@@ -1,6 +1,6 @@
 // The bypass API's wire types (api.md §6) and the errors the extension shows.
 
-/** Path of the bypass API on the edge's API listener. */
+/** Path of the bypass API on the edge's DNS over HTTPS port. */
 export const ALLOWS_PATH = '/v1/temporary-allows';
 /** Path of DoH on the same origin (edge.md §5). */
 export const DOH_PATH = '/dns-query';
@@ -61,7 +61,7 @@ export type ErrorKind =
   | 'busy'
   /** 400, 413: the edge refused the request as malformed. */
   | 'invalid'
-  /** 404: no bypass API on this listener (`"api": true` not set). */
+  /** 404: not an edge's DNS over HTTPS address. */
   | 'not_found'
   /** Any other HTTP status. */
   | 'http'
@@ -173,7 +173,7 @@ export function describeError(e: ApiError): string {
     case 'invalid':
       return `The edge refused the request: ${e.message}`;
     case 'not_found':
-      return 'This edge URL has no temporary-allows API: use a listener with "api": true.';
+      return 'This is not the address of an edge’s DNS over HTTPS: check the edges’ name and port in Picket under Settings → Access.';
     case 'http':
       return `The edge answered HTTP ${String(e.status ?? '?')}: ${e.message}`;
     case 'bad_response':

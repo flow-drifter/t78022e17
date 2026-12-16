@@ -49,7 +49,10 @@ pub const KEYS: &[&str] = &[
     "metrics.bind",
     "edge_api.port",
     "edge_api.bind",
+    "edge_dns.name",
     "edge_dns.port",
+    "edge_dns.dot_port",
+    "edge_dns.doh_port",
     "lanca.zones",
     "retention.query_logs",
     "retention.metrics",
@@ -276,16 +279,42 @@ impl Default for EdgeApiSettings {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct EdgeDnsSettings {
+    /// The name devices use for encrypted DNS (DoT and DoH), the same on every edge: each answers
+    /// it with its own address on the client's network. It must be under `lanca.zones`. Unless
+    /// set, it is `dns.` and the first of `lanca.zones`. Empty turns DoT and DoH off, and with
+    /// them the browser extension's temporary allows.
+    pub name: String,
     /// The port every edge answers plain DNS on, over UDP and TCP. Picket's redirects in UniFi
     /// send port 53 there. DNS on the redirected networks stops until each edge's redirects name
     /// a changed port, usually a few seconds.
     pub port: u16,
+    /// The port every edge answers DNS over TLS on.
+    pub dot_port: u16,
+    /// The port every edge answers DNS over HTTPS and temporary allow requests on.
+    pub doh_port: u16,
+}
+
+impl EdgeDnsSettings {
+    /// The edges' name unless one is set.
+    pub fn default_name(zones: &[String]) -> String {
+        format!("dns.{}", zones.first().map_or("home.arpa", String::as_str))
+    }
+
+    /// The edges' name as certificates and DNS use it, or `None` while DoT and DoH are off.
+    pub fn tls_name(&self) -> Option<String> {
+        let name = self.name.trim();
+        (!name.is_empty()).then(|| name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase())
+    }
 }
 
 impl Default for EdgeDnsSettings {
     fn default() -> Self {
+        use picket_api::edge_config as edge;
         Self {
-            port: picket_api::edge_config::DEFAULT_DNS_PORT,
+            name: Self::default_name(&LancaSettings::default().zones),
+            port: edge::DEFAULT_DNS_PORT,
+            dot_port: edge::DEFAULT_DOT_PORT,
+            doh_port: edge::DEFAULT_DOH_PORT,
         }
     }
 }
@@ -686,7 +715,15 @@ impl Snapshot {
                 stored.remove(key);
             }
         }
-        Ok((Self { settings, stored }, rows))
+        Ok((Self { settings, stored }.follow_zones(), rows))
+    }
+
+    /// The edges' name follows `lanca.zones` unless it is set.
+    fn follow_zones(mut self) -> Self {
+        if !self.stored.contains("edge_dns.name") {
+            self.settings.edge_dns.name = EdgeDnsSettings::default_name(&self.settings.lanca.zones);
+        }
+        self
     }
 }
 
@@ -713,7 +750,7 @@ pub fn load(conn: &Connection) -> Result<Snapshot> {
         stored.insert(key);
     }
     match serde_json::from_value::<Settings>(tree.clone()) {
-        Ok(settings) => Ok(Snapshot { settings, stored }),
+        Ok(settings) => Ok(Snapshot { settings, stored }.follow_zones()),
         Err(e) => {
             // One bad row must not stop core: fall back per key.
             tracing::warn!(error = %e, "stored settings don't parse together; dropping bad keys");
@@ -740,7 +777,8 @@ pub fn load(conn: &Connection) -> Result<Snapshot> {
             Ok(Snapshot {
                 settings: serde_json::from_value(tree)?,
                 stored,
-            })
+            }
+            .follow_zones())
         }
     }
 }
@@ -921,6 +959,45 @@ pub fn check_bind(ip: IpAddr) -> std::result::Result<(), String> {
 /// A settings problem: the key and a message.
 pub type SettingIssue = (String, String);
 
+/// Each port (its key, what it is for, its number) is set and differs from the ones before it.
+fn check_ports(ports: &[(&str, &str, u16)], err: &mut impl FnMut(&str, String)) {
+    for (i, (key, what, port)) in ports.iter().enumerate() {
+        if *port == 0 {
+            err(key, format!("{what} can't be 0"));
+        } else if let Some((_, other, _)) = ports[..i].iter().find(|(_, _, p)| p == port) {
+            err(key, format!("{what} must differ from {other}"));
+        }
+    }
+}
+
+/// Why the edges can't use `name`: every edge gets a certificate for it and its `*.name`. Edges are
+/// untrusted, so that must not cover a whole zone or one of core's own names (`web.names`): an edge
+/// could then present a LAN CA certificate for core's UI.
+pub fn edge_name_problem(dns: &EdgeDnsSettings, zones: &[String], web_names: &[String]) -> Option<String> {
+    let name = dns.tls_name()?;
+    if name.starts_with("*.") || !crate::lanca::is_dns_name(&name) {
+        return Some(format!("{:?} is not a DNS name", dns.name));
+    }
+    if !crate::lanca::name_under_zones(&name, zones) {
+        return Some(format!(
+            "{name:?} is not under lanca.zones ({}); the LAN CA can't sign it",
+            zones.join(", ")
+        ));
+    }
+    if zones.contains(&name) {
+        return Some(format!(
+            "{name:?} is a lanca zone itself; its certificate's *.{name} would cover every name in the zone, \
+             core's included: use a name under it (e.g. dns.{name})"
+        ));
+    }
+    web_names.iter().find_map(|w| {
+        let w = w.trim_end_matches('.').to_ascii_lowercase();
+        (w == name || w.split_once('.').is_some_and(|(_, parent)| parent == name)).then(|| {
+            format!("{name:?}'s certificate (with *.{name}) would cover core's own name {w:?} (web.names)")
+        })
+    })
+}
+
 /// Checks every setting's range and syntax (cross-entity rules live in `config::validate`).
 pub fn validate(s: &Settings) -> Vec<SettingIssue> {
     let mut out: Vec<SettingIssue> = Vec::new();
@@ -939,16 +1016,14 @@ pub fn validate(s: &Settings) -> Vec<SettingIssue> {
     if s.metrics.enabled {
         ports.push(("metrics.port", "the metrics port", s.metrics.port));
     }
-    for (i, (key, what, port)) in ports.iter().enumerate() {
-        if *port == 0 {
-            err(key, format!("{what} can't be 0"));
-        } else if let Some((_, other, _)) = ports[..i].iter().find(|(_, _, p)| p == port) {
-            err(key, format!("{what} must differ from {other}"));
-        }
+    check_ports(&ports, &mut err);
+    let d = &s.edge_dns;
+    let mut ports = vec![("edge_dns.port", "the edges' DNS port", d.port)];
+    if d.tls_name().is_some() {
+        ports.push(("edge_dns.dot_port", "the edges' DoT port", d.dot_port));
+        ports.push(("edge_dns.doh_port", "the edges' DoH port", d.doh_port));
     }
-    if s.edge_dns.port == 0 {
-        err("edge_dns.port", "the edges' DNS port can't be 0".into());
-    }
+    check_ports(&ports, &mut err);
     for (key, bind) in [
         ("web.bind", s.web.bind),
         ("edge_api.bind", s.edge_api.bind),
@@ -1004,6 +1079,9 @@ pub fn validate(s: &Settings) -> Vec<SettingIssue> {
                         format!("{n:?} is not a name under lanca.zones ({})", z.join(", ")),
                     );
                 }
+            }
+            if let Some(problem) = edge_name_problem(&s.edge_dns, &z, &s.web.names) {
+                err("edge_dns.name", problem);
             }
         }
         Err(e) => err("lanca.zones", e.to_string()),

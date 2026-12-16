@@ -38,7 +38,7 @@ tasks, not schema objects. On narrow screens the sidebar becomes a sheet behind 
 | **Investigate** | Queries · Alerts · *Check a name* (A-16) | Why did this happen? |
 | **Protect** | Devices · Profiles | Who gets which protection? |
 | **Lists and lookups** | Feed providers · Feeds · Bundles · Safety checks · Lookup providers | What do we block, and where does it come from? |
-| **Network** | Edges · Listeners · Networks · Upstreams · DNSSEC audit · *LAN CA* | Where is it enforced, and how do answers get resolved? |
+| **Network** | Edges · Networks · Upstreams · DNSSEC audit · *LAN CA* | Where is it enforced, and how do answers get resolved? |
 | **System** | Status · Secrets (#122) · *Queues* (A-22) · Proxies · *Application logs* (A-23) · Browser extension · Settings · History | Is Picket itself healthy? |
 
 Items in italics appear when their page exists. Changes from today:
@@ -135,7 +135,7 @@ Feed provider ──lists──▶ File ──added as──▶ Feed ──membe
      (source)                               (rules)           (purpose)          (protection)        ▲
                                                                                                      │ named by
 Lookup provider ───────attached to (before / after answering)──────────────────▶ Profile          Client
-Edge ◀──serves── Listener        Edge ◀──applies── published bundles and configuration
+Edge ◀──applies── published bundles and configuration
 ```
 
 - Every object page has a **Used by / Uses** strip: paired badges linking in both directions
@@ -188,7 +188,7 @@ Rules:
 | `/safety-checks` | What is compared with each reference bundle, its findings (`?bundle=` opens one), and what is not checked | Lists |
 | `/lookup-providers`, `/lookup-providers/$providerId` | Lookup providers (tabs: Overview, Settings, Activity) | Lists |
 | `/edges`, `/edges/$edgeId` | Edges | Network |
-| `/listeners`, `/upstreams`, `/lan-ca` | Network objects | Network |
+| `/upstreams`, `/lan-ca` | Network objects | Network |
 | `/trust-stores`, `/trust-stores/$storeId` | Trust stores: each store's certificates, first expiry and what uses it; a store's page shows the certificates as core read them, "Used by" and the PEM form (`/new/trust-store` creates one) | Network |
 | `/networks`, `/networks/controller` | Per-edge network, group and tag assignments, previews and controller settings | Protect |
 | `/client-devices`, `/unifi-devices` | UniFi clients and infrastructure, with offered DNS access, current location and read-back status; a client's page lists its temporary allows and revokes them; a device's activity is at `/client-devices/$edgeId/$id/activity` | Protect |
@@ -198,7 +198,7 @@ Rules:
 | `/settings` | Settings (tabs: Identity, Access, Retention, Alerts, Audits, Downloads and lookups; apart from the form: Password, Backup and restore) | System |
 | `/history` | The change journal for every object (A-32) | System |
 | `/browser-extension` | | System |
-| `/new/<kind>` | Create: `/new/profile`, `/new/bundle` (`?purpose=`), `/new/feed` (`?start=manual\|import`), `/new/feed-provider` (`?start=preset\|url\|module`), `/new/lookup-provider`, `/new/network` today; `listener`, `edge`, `upstream`, … as their areas land. Each is its own route, declared by the area that owns the kind. | owner of the kind |
+| `/new/<kind>` | Create: `/new/profile`, `/new/bundle` (`?purpose=`), `/new/feed` (`?start=manual\|import`), `/new/feed-provider` (`?start=preset\|url\|module`), `/new/lookup-provider`, `/new/network` today; `edge`, `upstream`, … as their areas land. Each is its own route, declared by the area that owns the kind. | owner of the kind |
 
 Rows without a page yet (`/system/queues`, `/system/logs`) are reserved names, not routes.
 
@@ -295,7 +295,7 @@ Every setting shows the value in effect and, under its name, where it comes from
 **Inherited from** preset _name_, **Picket default**, or **Managed by Picket**. Never "Not set". An
 overridden one has **Inherit** under its control, with the value that comes back and its source
 ("Answer anyway, Picket default"). A list of choices marks the one that would be inherited
-("Security (preset)"). An object that stores its defaults as a copy (a listener, a bundle's
+("Security (preset)"). An object that stores its defaults as a copy (a bundle's
 sizing: `copied`) does not follow a later default, so it says **Changed** or **Default**, with **Use the
 default**.
 Saving unrelated edits never turns an inherited value into an override: an object that stores its
@@ -420,7 +420,7 @@ paths set here (`features/profiles/model.ts`, `features/edges/settings.tsx`), a 
 path, Inherit takes it out and writes back what core says is inherited, and a save sends the
 managed fields and those paths only.
 
-**Elsewhere, until A-11 covers the kind** (`lib/provenance.ts`: listeners, bundle sizing). The other kinds store a default
+**Elsewhere, until A-11 covers the kind** (`lib/provenance.ts`: bundle sizing). The other kinds store a default
 the same way as a value typed in and core does not say which fields the admin set.
 `schemaProvenance(component, path, value)` therefore answers only what the document can tell:
 **Default** when the value equals the default the OpenAPI document states, **Changed** when it
@@ -435,7 +435,7 @@ an object's own rules and stay with its feature until A-10 serves them
 
 ### 6.4 Saved / built / published / applied (`patterns/rollout.tsx`, `features/rollout/`)
 
-A four-step status chain for anything delivered to edges (bundle, profile, listener, edge
+A four-step status chain for anything delivered to edges (bundle, profile, edge
 configuration). Each step is done, in progress, waiting, failed, or unknown, with text:
 "Applied on 2 of 3 edges". Below it, one line per edge that is not on the published version, with
 the reason (offline since…, activating, unconfirmed). A build that succeeded never implies edges
@@ -862,9 +862,8 @@ journey 9, adding several feeds in bulk is.
 7. **Investigate an incident interval.** Select 06:36:52–06:41:10 on a chart. The same interval
    and edge/device/profile scope applies to totals, top lists and the query log; the link can be
    shared and reopened unchanged; a relative link stays relative. *(#123, #130)*
-8. **Set up a listener on an edge.** Choose interfaces from what the edge reports, with addresses
-   and freshness; see per-edge validation for a listener on several edges; handle a planned or
-   offline interface deliberately; watch it apply. *(#125)*
+8. **Set up encrypted DNS.** One name and two ports for every edge, under Settings; see on each
+   edge whether it opened them, and copy the address for a device or a profile. *(#853)*
 9. **Review what a provider discovered.** One attention item per provider. Review new feeds
    together, add to a bundle / disable / delete per feed or in bulk; skipped files remain visible;
    nothing unresolved hides behind a completed review. *(#123)*
@@ -882,18 +881,18 @@ certificate warning, the optional `downloads.http_port` and `lanca/ca.crt` in Co
 directory), holds the new root from the authenticated response to save or copy, and asks
 before the page is left without it.
 With `web.tls` `file` or `off` the browser is not affected and the page says that instead. Names
-in use the new zones would not cover (`web.names`, listeners' LAN CA names) are listed before the
-change, as core refuses it (API-NEEDS A-33 would put the new root in core's answer).
+in use the new zones would not cover (`web.names`, the edges' name when it is set) are listed before the
+change, as core refuses it (API-NEEDS A-33 would put the new root in core's answer). An edges' name
+that isn't set follows the first zone: the page says which name devices have to be given.
 
 A rotation keeps no previous root and nothing waits for the edges (#160, decision record 0041), so
 the page has no "previous root" and no state in which the zones cannot change, other than core's
-clock not being synchronised. **Edge certificates** is a table of the assigned listeners with a
-LAN CA certificate, one row per listener and edge, from `lanca.listeners`: the listener and its
-edge, its state in words (Current root, Another root, No certificate yet, Edge offline; never
+clock not being synchronised. **Edge certificates** is a table of what each edge's DoT and DoH
+serve, one row for each, from `lanca.listeners`: the edge, which of the two, its state in words (Current root, Another root, No certificate yet, Edge offline; never
 colour alone), the root it serves, and what happens next. A `lanca_served` event reads it again;
 nothing polls. The table says nothing about devices, and it holds nothing up: the confirmation of
-a zones change lists the listeners that are offline or not on the current root ("this does not
-hold the change up") and offers the change all the same. A listener that stays off the current
+a zones change lists those that are offline or not on the current root ("this does not
+hold the change up") and offers the change all the same. An edge that stays off the current
 root is the alert `lanca_listener_other_root`, linked from the table.
 
 **An edge's release.** The edge page compares no versions: core says what brings the edge and
@@ -909,32 +908,15 @@ status again: when the edge turned out to be newer the same confirmation opens (
 request the update…") and the outcome stays on the page; any other `409` is core's refusal in
 its own words.
 
-**A listener draft on its edges.** Core checks the draft (`POST /listener-checks`, #125) once
-the address, the interfaces and the chosen edges have stood for a moment; the form words the
-answer per edge. "Nothing in the way" is said only of an edge whose current report holds
-everything the draft names; a missing interface or address is a problem with what follows from
-it; what core could not check is "Not known", with why (no report yet, the edge cannot list its
-interfaces, it is offline, its report is cut short, or core could not be asked). Another listener
-on an overlapping address (the same one in any spelling, or a wildcard that covers the other) is
-core's finding too. The check never stops a save:
-an interface may be planned. The interface pickers offer what the edges report
-(`EdgeStatusView.interfaces`) with each interface's link, kind and addresses per edge and when
-each edge reported; where they offer names, typing one by hand is behind **Add a planned or
-unlisted interface**, so free text is a deliberate step and not how a name is normally chosen (it
-is open from the start for a chosen name no report lists). They flag a chosen name an edge's
-current report does not have, unless the report is cut short; against a stale report such a name is "not known" (and "offline" is said
-only when the edge's status says so). The names chosen apply on every edge the listener is on:
-an edge that has some of them is "Some of its networks are not here", not broken. Core is asked
-again when a chosen edge's report changes while the form is open (a heartbeat with the same
-report asks nothing), and a page reads an edge's status again when core would stop counting it
-current, which core sends no event for. A saved listener says, per edge, core's check of it
-(`EdgeStatusView.listeners[].fit`) beside what the edge reports, and the edge page lists the
-interfaces the edge reports under how current that is, with an unavailable edge's last read.
-Each reported interface lists the listeners assigned to the edge that bind an IP it holds or
-accept queries from it.
-A wildcard or loopback address that names no interface needs nothing of the report, so nothing
-about it is "Not known". For one address the form offers the addresses the chosen edges report;
-choosing one sets the address only, never the networks it accepts queries from.
+**What an edge answers on.** The same for every edge, from the `edge_dns` settings, so the edge
+page's **DNS** panel reads them from there: plain DNS's port, and the DoH address and DoT name to
+copy, or "Off" without a name. Beside each it says whether the edge opened the port, from its
+`listener_failed` conditions; an offline edge's are "Not known while offline". Changing them is a
+link to Settings, since no edge has its own.
+
+**An edge's interfaces** are listed as it reports them (`EdgeStatusView.interfaces`), under how
+current that is, with an unavailable edge's last read. A page reads an edge's status again when core
+would stop counting it current, which core sends no event for.
 
 **An option in effect while unset.** A select whose object names no value shows the option in
 effect, not "Choose…", and writes nothing until another is chosen (a plain feed's "Names match"
@@ -1080,7 +1062,7 @@ screenshots use the Playwright installed on the machine and are not a project de
 | **Investigate** | Queries, Alerts (areas, evidence), Temporary allows (on a client's page), Check a name, DNSSEC audit results | 1, 7 |
 | **Protect** | Devices, Clients, Profiles, Trials, impact of protection changes | 2, 5 |
 | **Lists and lookups** | Feed providers (discovery review, activity), Feeds (updates, held/rejected), Bundles, Safety checks, Lookup providers | 3, 4, 9 |
-| **Network** | Edges (interfaces, rollout per edge), Listeners, Upstreams and groups, LAN CA | 8 |
+| **Network** | Edges (what each answers on, interfaces, rollout per edge), Upstreams and groups, LAN CA | 8 |
 | **System** | Overview and attention, Status and boundaries, Queues, Application logs, Settings (alert delays), Secrets, Backup/import, Sign-in | 6, 10 |
 
 ### What the System area built
@@ -1140,7 +1122,7 @@ keeps `useWindowState` for the old pages that still import it).
   provider's Connection section (not a `dns` provider's: its servers carry their own trust; a
   managed field, never shown as inherited) and in an HTTPS proxy's dialog (for the proxy's own
   certificate only). Under the chosen store: a warning when one of its certificates has expired
-  or expires within 30 days, and a link to open it. Settings → Access groups listener ports with their
+  or expires within 30 days, and a link to open it. Settings → Access groups ports with their
   bind addresses. Show the active download and metrics URLs independently of the draft.
   Metrics start disabled. Network isolation belongs to the host or VLAN firewall.
   The administration API still requires authentication.

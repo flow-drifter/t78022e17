@@ -75,7 +75,7 @@ describe("the demo's profiles and edges (#71)", () => {
     expect(request("GET", `/edges/${id}`).body as Rec).toHaveProperty("status");
   });
 
-  it("follow core's durations for the log retention, approve an edge with the default budget, and answer a save without listeners", () => {
+  it("follow core's durations for the log retention, approve an edge with the default budget", () => {
     const { state, request } = demo();
     for (const [retention, hours] of [["1w", 168], ["1d12h", 36]] as const) {
       expect(request("PUT", "/settings", { retention: { query_logs: retention } }).status).toBe(200);
@@ -99,7 +99,6 @@ describe("the demo's profiles and edges (#71)", () => {
     const e = state.edges[0]!.def;
     const put = request("PUT", `/edges/${e.id ?? ""}`, { name: e.name, key: e.key });
     const entity = (put.body as { entity: Rec }).entity;
-    expect(entity).not.toHaveProperty("listeners");
     expect(entity).not.toHaveProperty("status");
   });
 

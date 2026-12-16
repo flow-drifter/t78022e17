@@ -1,17 +1,18 @@
 // Edges (DESIGN §11 area 4): the collection says of each edge whether it is connected, what it
 // reports wrong and whether it runs what core published; a waiting key is approved only after it
-// was compared; an edge's page shows its listeners and versions, its measurements, its settings
+// was compared; an edge's page shows what it answers on, its versions, its measurements, its settings
 // with where each value comes from, and its history in words.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { qk } from "@/api/queries";
-import type { ChartLine, EdgeDef, EdgeStatusView, EdgeView, ListenerDef } from "@/api/types";
+import type { ChartLine, EdgeDef, EdgeStatusView, EdgeView } from "@/api/types";
+import fixtures from "@/test/fixtures/core.json";
 import { mutations, reply, type Call, type Route } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { clearFollows } from "@/features/rollout/follow";
 import { edgeView } from "@/test/local-core";
-import { CONFIG, EDGE, EDGE_B, EDGE_ID, LISTENER, STATUS, edgeStatus, networkCore, page, releaseState } from "@/features/network/testing";
+import { CONFIG, EDGE, EDGE_B, EDGE_ID, STATUS, edgeStatus, networkCore, page, releaseState } from "@/features/network/testing";
 import { inventoryWords } from "@/features/network/interface-inventory";
 import { cpuPercent, firewallFill, spoolAge } from "./charts";
 import { KEY_RE, conditionTone, conditionWords, conditionsOf, connectionWords, detailText, diagLogWords, eventWords, verdictTotal } from "./facts";
@@ -24,7 +25,7 @@ const T = { timeout: 8000 };
 afterEach(() => clearFollows());
 
 const NAME = "gw <img src=x onerror=alert(1)>";
-const FAILED = { kind: "listener_failed", key: "doh-lan", since: "2026-11-23T10:41:10Z", detail: "bind 192.168.1.1:443: Address already in use (os error 98)" };
+const FAILED = { kind: "listener_failed", key: "doh", since: "2026-11-23T10:41:10Z", detail: "bind [::]:9853: Address already in use (os error 98)" };
 const KEY_B = `SHA256:${"B".repeat(43)}`;
 
 /**
@@ -55,10 +56,10 @@ const WAITING = { key: "SHA256:abc+def/ghiABCDEFGHIJKLMNOPQRSTUVWXYZ0123456", ke
 describe("what an edge's status says, in words", () => {
   it("reads the open conditions whatever the list holds, with the edge's own words", () => {
     expect(conditionsOf(undefined)).toEqual([]);
-    expect(conditionsOf([null, { key: "x" }, FAILED])).toEqual([{ kind: "listener_failed", key: "doh-lan", since: FAILED.since, detail: FAILED.detail }]);
+    expect(conditionsOf([null, { key: "x" }, FAILED])).toEqual([{ kind: "listener_failed", key: "doh", since: FAILED.since, detail: FAILED.detail }]);
     const w = conditionWords(conditionsOf([FAILED])[0]!);
-    expect(w.title).toBe("A listener failed: doh-lan");
-    expect(w.effect).toBe("The listener is not serving on this edge. Devices that use it get no answers from it. The edge says: bind 192.168.1.1:443: Address already in use (os error 98)");
+    expect(w.title).toBe("A DNS port could not be opened: doh");
+    expect(w.effect).toBe("The edge does not answer on that port. Devices that use it get no answers from it. The edge says: bind [::]:9853: Address already in use (os error 98)");
     expect(conditionTone("listener_failed")).toBe("critical");
     expect(conditionTone("memory_low")).toBe("attention");
     // A structured detail is said as its fields, never as raw JSON.
@@ -83,12 +84,11 @@ describe("what an edge's status says, in words", () => {
   });
 
   it("says each kind of event as a sentence", () => {
-    expect(eventWords("condition", { kind: "listener_failed", key: "doh-lan", change: "appeared", detail: "port in use" })).toEqual({ title: "Condition opened", text: "A listener failed (doh-lan). The edge said: port in use" });
+    expect(eventWords("condition", { kind: "listener_failed", key: "doh", change: "appeared", detail: "port in use" })).toEqual({ title: "Condition opened", text: "A DNS port could not be opened (doh). The edge said: port in use" });
     expect(eventWords("condition", { kind: "memory_low", change: "cleared" })).toEqual({ title: "Condition cleared", text: "Memory is low" });
     expect(eventWords("activation_failed", { bundle: "block-common", head: "853ad822f1864f39", stage: "budget", reason: "over the bundle budget" }).text).toBe(
       'Could not apply bundle block-common, version 853ad822f1864f39, at the step "budget": over the bundle budget. Its rollout status shows what it serves now.',
     );
-    expect(eventWords("listener_rejected", { listener: "doh-lan", bind: "192.168.1.1:443" }).text).toBe("The listener doh-lan on 192.168.1.1:443: the edge's own configuration does not permit that address.");
     // A kind this UI has no sentence for still shows what the edge sent.
     expect(eventWords("panic", { task: "dns", message: "boom" })).toEqual({ title: "Internal error", text: "task: dns; message: boom" });
   });
@@ -185,7 +185,6 @@ describe("the Edges page", () => {
     expect(container.querySelector("img[src='x']")).toBeNull();
     expect(within(row).getByText("Never connected")).toBeInTheDocument();
     await waitFor(() => expect(within(row).getByText("Offline, not applied yet")).toBeInTheDocument(), T);
-    expect(within(row).getByRole("link", { name: "DoH LAN" })).toHaveAttribute("href", "/listeners/doh-lan");
     expect(screen.getByRole("link", { name: "Add edge" })).toHaveAttribute("href", "/new/edge");
   });
 
@@ -196,7 +195,7 @@ describe("the Edges page", () => {
     const table = await screen.findByRole("table", { name: "Edges" }, T);
     const row = within(table).getByRole("link", { name: NAME }).closest("tr") as HTMLElement;
     expect(within(row).getByText("Online")).toBeInTheDocument();
-    expect(within(row).getByText("A listener failed; Memory is low and 1 more")).toBeInTheDocument();
+    expect(within(row).getByText("A DNS port could not be opened; Memory is low and 1 more")).toBeInTheDocument();
     await waitFor(() => expect(within(row).getByText("Applied")).toBeInTheDocument(), T);
     expect(within(row).getByText("0.1.0")).toBeInTheDocument();
   });
@@ -297,62 +296,37 @@ describe("an edge's page", () => {
     expect(within(attention).getByText(message)).toBeInTheDocument();
   });
 
-  it("shows what needs attention, its listeners with what it reports, and what it runs of what core published", async () => {
+  it("shows what needs attention, what it answers on, and what it runs of what core published", async () => {
     networkCore({ statuses: { [EDGE_ID]: edgeStatus({ conditions: [FAILED] }) } });
     renderApp(`/edges/${EDGE_ID}`);
     const attention = await screen.findByRole("group", { name: "What needs attention on this edge" }, T);
-    expect(within(attention).getByText("A listener failed: doh-lan")).toBeInTheDocument();
-    expect(within(attention).getByText(/The edge says: bind 192\.168\.1\.1:443: Address already in use/)).toBeInTheDocument();
-    expect(within(attention).getByRole("link", { name: /Open the listener/ })).toHaveAttribute("href", "/listeners/doh-lan");
-    const listeners = await screen.findByRole("list", { name: "Listeners on this edge" }, T);
-    expect(within(listeners).getByRole("link", { name: "DoH LAN" })).toHaveAttribute("href", "/listeners/doh-lan");
-    expect(within(listeners).getByText("Failed to open")).toBeInTheDocument();
+    expect(within(attention).getByText("A DNS port could not be opened: doh")).toBeInTheDocument();
+    expect(within(attention).getByText(/The edge says: bind \[::\]:9853: Address already in use/)).toBeInTheDocument();
+    expect(within(attention).getByRole("link", { name: /Change the edges' DNS ports/ })).toHaveAttribute("href", "/settings/web");
+    const dns = screen.getByRole("region", { name: "DNS" });
+    const doh = (await within(dns).findByText("https://dns.home.arpa:9853/dns-query", undefined, T)).closest("li") as HTMLElement;
+    expect(doh).toHaveTextContent("Could not open the port");
+    expect(within(dns).getByText("dns.home.arpa").closest("li")).toHaveTextContent("Open");
+    expect(dns).toHaveTextContent(/Port 5335\s*Open/);
     const versions = screen.getByRole("list", { name: "Versions core published to this edge" });
     expect(within(versions).getAllByText("Applied")).toHaveLength(3);
     expect(within(versions).getByRole("link", { name: "block-common" })).toHaveAttribute("href", "/bundles/block-common");
-    expect(screen.getByRole("link", { name: /New listener on this edge/ })).toHaveAttribute("href", `/new/listener?edge=${EDGE_ID}`);
     // Its defining facts as paired badges.
     expect(screen.getByRole("group", { name: "This edge" })).toHaveTextContent(/Connection: Online.*Version: 0\.1\.0/);
   });
 
-  it("says its listeners are being read, or could not be read, never that none is assigned (#149)", async () => {
-    let resolveListeners!: (v: unknown) => void;
-    networkCore({}, [{ method: "GET", path: "/listeners", body: () => new Promise((r) => (resolveListeners = r)) }]);
+  it("says encrypted DNS is off without a name, and that the settings could not be read", async () => {
+    const settings = (body: unknown) => networkCore({}, [{ method: "GET", path: "/settings", body: () => body }]);
+    const saved = fixtures["/settings"];
+    settings({ ...saved, settings: { ...saved.settings, edge_dns: { name: "", port: 5400, dot_port: 853, doh_port: 9853 } } });
     const view = renderApp(`/edges/${EDGE_ID}`);
-    expect(await screen.findByText("Checking which listeners are assigned to this edge…", undefined, T)).toBeInTheDocument();
-    expect(screen.queryByText(/No other listener is assigned to this edge/)).toBeNull();
-    resolveListeners(page([]));
-    expect(await screen.findByText(/No other listener is assigned to this edge/, undefined, T)).toBeInTheDocument();
+    const dns = await screen.findByRole("region", { name: "DNS" }, T);
+    expect(await within(dns).findByText("Off", undefined, T)).toBeInTheDocument();
+    expect(dns).toHaveTextContent("Port 5400");
     view.unmount();
-    networkCore({}, [{ method: "GET", path: "/listeners", body: () => reply(500, { error: { code: "internal", message: "boom" } }) }]);
+    settings(reply(500, { error: { code: "internal", message: "boom" } }));
     renderApp(`/edges/${EDGE_ID}`);
-    expect(await screen.findByText("Which listeners are assigned to this edge is not known: the listeners could not be read.", undefined, T)).toBeInTheDocument();
-    expect(screen.queryByText(/No other listener is assigned to this edge/)).toBeNull();
-  });
-
-  it("says when a refresh of its listeners failed while it shows the last read, with Retry (#409)", async () => {
-    const user = userEvent.setup();
-    let failing = false;
-    networkCore({ statuses: { [EDGE_ID]: edgeStatus({ interfaces: INTERFACES_OK }) } }, [
-      { method: "GET", path: "/listeners", body: () => (failing ? reply(503, { error: { code: "busy", message: "core is busy" } }) : page([])) },
-    ]);
-    const { queryClient } = renderApp(`/edges/${EDGE_ID}`);
-    const panel = (title: string) => screen.getByRole("region", { name: title });
-    expect(await screen.findByText(/No other listener is assigned to this edge/, undefined, T)).toBeInTheDocument();
-    await screen.findByRole("table", { name: "Interfaces the edge reports" }, T);
-    expect(screen.queryByTestId("refetch-error")).toBeNull();
-    failing = true;
-    await act(async () => {
-      await queryClient.invalidateQueries({ queryKey: qk.config("listeners") });
-    });
-    await waitFor(() => expect(screen.getAllByTestId("refetch-error")).toHaveLength(2), T);
-    // The last read stays, each panel that uses it says it may be out of date.
-    expect(within(panel("Listeners")).getByTestId("refetch-error")).toHaveTextContent("Couldn't refresh the listeners: core is busy.");
-    expect(within(panel("Listeners")).getByText(/No other listener is assigned to this edge/)).toBeInTheDocument();
-    expect(within(panel("Network interfaces")).getByTestId("refetch-error")).toHaveTextContent("Couldn't refresh the listeners: core is busy.");
-    failing = false;
-    await user.click(within(within(panel("Listeners")).getByTestId("refetch-error")).getByRole("button", { name: "Retry" }));
-    await waitFor(() => expect(screen.queryByTestId("refetch-error")).toBeNull(), T);
+    expect(await screen.findByText("The settings could not be read.", undefined, T)).toBeInTheDocument();
   });
 
   it("lists the interfaces the edge reports, with each one's link, kind and addresses, and how current the report is (#7)", async () => {
@@ -366,10 +340,8 @@ describe("an edge's page", () => {
         { name: "eth8", index: 8, up: true, carrier: false, kind: "ethernet", mac: "02:00:00:00:00:08", addresses: [] },
       ],
     };
-    // The saved listener names an interface the edge does not have: core's check of it says so beside it.
     networkCore({
-      listeners: [{ ...LISTENER, interfaces: ["br7"] }],
-      statuses: { [EDGE_ID]: edgeStatus({ interfaces, listeners: [{ id: "doh-lan", bind: "192.168.1.1:443", allowed: true, fit: { state: "problem", inventory: "ok", problems: [{ code: "interface_missing", detail: "br7" }] } }] }) },
+      statuses: { [EDGE_ID]: edgeStatus({ interfaces }) },
     });
     renderApp(`/edges/${EDGE_ID}`);
     const table = await screen.findByRole("table", { name: "Interfaces the edge reports" }, T);
@@ -386,8 +358,6 @@ describe("an edge's page", () => {
     const fresh = screen.getByRole("list", { name: "How current the interface report is" });
     expect(within(fresh).getByText("Current")).toBeInTheDocument();
     expect(within(fresh).getByText(/^What the edge reports now \(last heard from .+\), unchanged since .+\.$/)).toBeInTheDocument();
-    const listeners = screen.getByRole("list", { name: "Listeners on this edge" });
-    expect(within(listeners).getByText("The edge reports no interface named br7, so this listener accepts nothing from it there.")).toBeInTheDocument();
   });
 
   it("says an offline edge's interfaces are its last report, and an edge without one says why (#7)", async () => {
@@ -459,66 +429,6 @@ describe("an edge's page", () => {
     expect(within(table).getByText("Addresses: None reported")).toBeInTheDocument();
   });
 
-  it("says which listeners use each interface the edge reports (#7)", async () => {
-    const interfaces = {
-      state: "ok",
-      reported_at: "2026-11-23T10:41:30Z",
-      since: null,
-      truncated: false,
-      items: [
-        { name: "br0", index: 3, up: true, carrier: true, kind: "bridge", mac: null, addresses: ["192.168.1.1/24"] },
-        { name: "eth8", index: 8, up: true, carrier: true, kind: "ethernet", mac: null, addresses: ["203.0.113.24/24"] },
-      ],
-    };
-    const bound = { ...LISTENER, id: "by-ip", name: "Bound DNS", bind: "[2001:0db8::2]:53", interfaces: [] };
-    interfaces.items[1]!.addresses.push("2001:db8::2/64");
-    networkCore({ listeners: [
-      { ...LISTENER, interfaces: ["br0"] }, bound, { ...bound, id: "other", name: "Other edge", edges: ["elsewhere"] },
-      { ...bound, id: "wild", name: "Wildcard", bind: "[::]:53" },
-    ], statuses: { [EDGE_ID]: edgeStatus({ interfaces }) } });
-    renderApp(`/edges/${EDGE_ID}`);
-    const table = await screen.findByRole("table", { name: "Interfaces the edge reports" }, T);
-    const br0 = within(table).getByText("br0").closest("tr") as HTMLElement;
-    const uses = within(br0).getByRole("list", { name: "What uses br0" });
-    expect(within(uses).getByRole("link", { name: "DoH LAN" })).toHaveAttribute("href", "/listeners/doh-lan");
-    expect(uses).toHaveTextContent(/Listener\s*DoH LAN\s*listens on 192\.168\.1\.1:443 and accepts queries from it/);
-    // A specific-IP listener counts even when its accepted interface list is empty.
-    const eth8 = within(table).getByText("eth8").closest("tr") as HTMLElement;
-    const boundUses = within(eth8).getByRole("list", { name: "What uses eth8" });
-    expect(within(boundUses).getAllByRole("listitem")).toHaveLength(1);
-    expect(boundUses).toHaveTextContent("listens on [2001:0db8::2]:53");
-  });
-
-  it("shows loading and error states for interface listener uses while listeners load or fail (#7)", async () => {
-    const interfaces = {
-      ...INTERFACES_OK,
-      items: [
-        ...INTERFACES_OK.items,
-        { name: "eth8", index: 8, up: true, carrier: true, kind: "ethernet", mac: null, addresses: ["203.0.113.24/24"] },
-      ],
-    };
-    let resolveListeners!: (v: unknown) => void;
-    networkCore(
-      { statuses: { [EDGE_ID]: edgeStatus({ interfaces }) } },
-      [{ method: "GET", path: "/listeners", body: () => new Promise((r) => (resolveListeners = r)) }],
-    );
-    const view = renderApp(`/edges/${EDGE_ID}`);
-    const table = await screen.findByRole("table", { name: "Interfaces the edge reports" }, T);
-    const eth8 = within(table).getByText("eth8").closest("tr") as HTMLElement;
-    expect(within(eth8).getAllByRole("cell")[4]).toHaveTextContent("Checking what uses it…");
-    resolveListeners(page([]));
-    await waitFor(() => expect(within(eth8).getAllByRole("cell")[4]).toHaveTextContent("—"), T);
-    view.unmount();
-    networkCore(
-      { statuses: { [EDGE_ID]: edgeStatus({ interfaces }) } },
-      [{ method: "GET", path: "/listeners", body: () => reply(500, { error: { code: "internal", message: "boom" } }) }],
-    );
-    renderApp(`/edges/${EDGE_ID}`);
-    const retryTable = await screen.findByRole("table", { name: "Interfaces the edge reports" }, T);
-    const retryEth8 = within(retryTable).getByText("eth8").closest("tr") as HTMLElement;
-    await waitFor(() => expect(within(retryEth8).getAllByRole("cell")[4]).toHaveTextContent("What uses it is not known: the listeners could not be read."), T);
-  });
-
   it("includes the raw interface report on the Advanced tab (#7)", async () => {
     networkCore({ statuses: { [EDGE_ID]: edgeStatus({ interfaces: INTERFACES_OK }) } });
     renderApp(`/edges/${EDGE_ID}/advanced`);
@@ -553,8 +463,7 @@ describe("an edge's page", () => {
     expect(within(versions).queryByText("Applied")).toBeNull();
     expect(within(versions).getAllByText("Offline, not applied yet")).toHaveLength(3);
     expect(screen.getByRole("group", { name: "This edge" })).toHaveTextContent("Connection: Never connected");
-    const listeners = screen.getByRole("list", { name: "Listeners on this edge" });
-    expect(within(listeners).getByText("Offline, not applied yet")).toBeInTheDocument();
+    expect(await within(screen.getByRole("region", { name: "DNS" })).findAllByText("Not known while offline", undefined, T)).toHaveLength(3);
   });
 
   it("asks the edge to flush its answer cache and shows the request waiting until the edge did it", async () => {
@@ -798,7 +707,7 @@ describe("an edge's page", () => {
 
   it("History says what happened in words, newest first", async () => {
     const events = [
-      { at: "2026-11-23T10:41:10Z", kind: "condition", detail: { kind: "listener_failed", key: "doh-lan", change: "appeared", time: "2026-11-23T10:41:10Z", detail: "port in use" } },
+      { at: "2026-11-23T10:41:10Z", kind: "condition", detail: { kind: "listener_failed", key: "doh", change: "appeared", time: "2026-11-23T10:41:10Z", detail: "port in use" } },
       { at: "2026-11-23T10:45:00Z", kind: "activation_failed", detail: { bundle: "block-common", head: "853ad822f1864f39", stage: "budget", reason: "over the bundle budget" } },
     ];
     const requests = [
@@ -813,7 +722,7 @@ describe("an edge's page", () => {
     expect(items[0]).toHaveTextContent("Could not apply a version");
     expect(items[0]).toHaveTextContent('Could not apply bundle block-common, version 853ad822f1864f39, at the step "budget": over the bundle budget.');
     expect(items[1]).toHaveTextContent("Condition opened");
-    expect(items[1]).toHaveTextContent("A listener failed (doh-lan). The edge said: port in use");
+    expect(items[1]).toHaveTextContent("A DNS port could not be opened (doh). The edge said: port in use");
     const list2 = screen.getByRole("list", { name: "Requests to this edge" });
     expect(within(list2).getByText("Flush the answer cache").closest("li")).toHaveTextContent("Done");
     const retired = within(list2).getByText("q9").closest("li");
@@ -983,7 +892,6 @@ describe("an edge's settings", () => {
     });
     // What the list adds for display is not sent back.
     expect(put.body).not.toHaveProperty("status");
-    expect(put.body).not.toHaveProperty("listeners");
     const chain = await screen.findByRole("region", { name: "These settings' way to the edge" }, T);
     expect(within(chain).getByText("Edge settings saved")).toBeInTheDocument();
   });
@@ -1210,16 +1118,15 @@ describe("an edge's settings", () => {
     await waitFor(() => expect(form.querySelector("[data-slot=form-conflict]")).toBeNull(), T);
   });
 
-  it("are saved without a question when only the edge's status or listeners changed meanwhile", async () => {
+  it("are saved without a question when only the edge's status changed meanwhile", async () => {
     const user = userEvent.setup();
     const { calls, state } = networkCore({ statuses: { [EDGE_ID]: edgeStatus() } });
     renderApp(`/edges/${EDGE_ID}/settings`);
     const form = await screen.findByRole("form", { name: "Edge settings" }, T);
     await user.clear(within(form).getByLabelText(/^Name/));
     await user.type(within(form).getByLabelText(/^Name/), "Mine");
-    // The edge reported in and a listener was assigned to it: neither is a setting of the edge.
+    // The edge reported in: that is no setting of the edge.
     state.edges = state.edges.map((e) => ({ ...e, status: { ...(e.status as object), last_seen: "2026-11-23T11:00:00Z", online: true } }));
-    state.listeners = [...state.listeners, { ...LISTENER, id: "lan-dns", proto: "dns", bind: "192.168.1.1:53", tls: null, api: false, edges: [EDGE_ID] }];
     await user.click(within(form).getByRole("button", { name: "Save settings" }));
     await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
     expect(mutations(calls)[0]!.body).toMatchObject({ name: "Mine" });
@@ -1232,36 +1139,24 @@ describe("an edge's settings", () => {
     const { router } = renderApp(`/edges/${EDGE_ID}/settings`);
     await user.click(await screen.findByRole("button", { name: "Delete edge" }, T));
     const dialog = await screen.findByRole("alertdialog", { name: `Delete the edge ${NAME}?` }, T);
-    expect(await within(dialog).findByRole("list", { name: "Affected objects" }, T)).toHaveTextContent("DoH LAN");
     await user.click(within(dialog).getByRole("button", { name: "Delete edge" }));
     await waitFor(() => expect(router.state.location.pathname).toBe("/edges"), T);
     expect(mutations(calls).map((c) => `${c.method} ${c.path}`)).toEqual([`DELETE /edges/${EDGE_ID}`]);
   });
 
-  it("deleting says which listeners lose the edge, then deletes it", async () => {
+  it("deleting says what it does, then deletes the edge", async () => {
     const user = userEvent.setup();
-    const both = { ...LISTENER, id: "lan-dns", name: "LAN DNS", proto: "dns", bind: "192.168.1.1:53", tls: null, api: false, edges: [EDGE_ID, "e-b"] };
     const unifi = { networks: [{ network: "lab", destination: "monitor" as const }] };
-    const { calls, state } = networkCore({ edges: [{ ...EDGE, unifi }, EDGE_B], listeners: [LISTENER, both] });
-    const { router, queryClient } = renderApp(`/edges/${EDGE_ID}/settings`);
+    const { calls } = networkCore({ edges: [{ ...EDGE, unifi }, EDGE_B] });
+    const { router } = renderApp(`/edges/${EDGE_ID}/settings`);
     const form = await screen.findByRole("form", { name: "Edge settings" }, T);
     await user.click(within(form).getByRole("button", { name: "Delete edge" }));
     const dialog = await screen.findByRole("alertdialog", { name: `Delete the edge ${NAME}?` }, T);
     expect(dialog).toHaveTextContent("Check Networks for outstanding redirect cleanup");
     expect(dialog).toHaveTextContent("Core forgets its key, so the machine can no longer connect");
-    const affected = await within(dialog).findByRole("list", { name: "Affected objects" }, T);
-    expect(within(affected).getByRole("link", { name: "DoH LAN" }).closest("li")).toHaveTextContent("no edge runs it afterwards");
-    expect(within(affected).getByRole("link", { name: "LAN DNS" }).closest("li")).toHaveTextContent("stays on its other edges");
     await user.click(within(dialog).getByRole("button", { name: "Delete edge" }));
     await waitFor(() => expect(router.state.location.pathname).toBe("/edges"), T);
     expect(mutations(calls).map((c) => `${c.method} ${c.path}`)).toEqual([`DELETE /edges/${EDGE_ID}`]);
-    expect(state.listeners.find((l) => l.id === "doh-lan")?.edges).toEqual([]);
-    // Core took the edge out of its listeners in the same change: the listeners the page holds
-    // are read again, so none is shown still running on an edge that no longer exists.
-    await waitFor(
-      () => expect((queryClient.getQueryData<ListenerDef[]>(qk.config("listeners")) ?? []).map((l) => [l.id, l.edges])).toEqual([["doh-lan", []], ["lan-dns", ["e-b"]]]),
-      T,
-    );
   });
 
   it("warn when the lookup providers checked before answering may take more than the memory planned for them", async () => {

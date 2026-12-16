@@ -32,6 +32,9 @@
     "port": 18964
    },
    "edge_dns": {
+    "doh_port": 9853,
+    "dot_port": 853,
+    "name": "dns.home.arpa",
     "port": 5335
    },
    "lanca": {
@@ -90,6 +93,7 @@
    "RWQAAAAAAAAAAA5pMKK7EBOb2uv67gn1XqmH3z7rjtF8/4sRaQSD+CLV"
   ],
   "read_only": [],
+  "stored": [],
   "lanca": {
    "zones": [
     "home.arpa"
@@ -102,7 +106,7 @@
     {
      "edge_id": "e-5fe9fbe4",
      "edge_name": "e1",
-     "listener": "lan-dot",
+     "listener": "dot",
      "state": "current",
      "root": "SHA256:4ec8432d929234bf8eece0779b61a7b909223190cf982cc7f601a89d813ba8e2"
     }
@@ -26446,7 +26450,7 @@
   "body": {
    "error": {
     "code": "invalid",
-    "message": "lanca.zones lan.example would orphan names in use: dns.home.arpa (listener lan-dot). Managed listener names and web.names must be under lanca.zones: rename them first, or move in two steps: widen lanca.zones to hold both zones, rename, then narrow it (each change is a new root)"
+    "message": "lanca.zones lan.example would orphan names in use: dns.home.arpa (edge_dns.name). edge_dns.name and web.names must be under lanca.zones: rename them first, or move in two steps: widen lanca.zones to hold both zones, rename, then narrow it (each change is a new root)"
    }
   },
   "sent": {
@@ -26493,6 +26497,9 @@
      "port": 18964
     },
     "edge_dns": {
+     "doh_port": 9853,
+     "dot_port": 853,
+     "name": "dns.home.arpa",
      "port": 5335
     },
     "lanca": {
@@ -26552,6 +26559,7 @@
     "RWQAAAAAAAAAAA5pMKK7EBOb2uv67gn1XqmH3z7rjtF8/4sRaQSD+CLV"
    ],
    "read_only": [],
+   "stored": [],
    "lanca": {
     "zones": [
      "home.arpa",
@@ -26565,7 +26573,7 @@
      {
       "edge_id": "e-5fe9fbe4",
       "edge_name": "e1",
-      "listener": "lan-dot",
+      "listener": "dot",
       "state": "other_root",
       "root": "SHA256:4ec8432d929234bf8eece0779b61a7b909223190cf982cc7f601a89d813ba8e2"
      }
@@ -26601,6 +26609,9 @@
     "port": 18964
    },
    "edge_dns": {
+    "doh_port": 9853,
+    "dot_port": 853,
+    "name": "dns.home.arpa",
     "port": 5335
    },
    "lanca": {
@@ -26660,6 +26671,7 @@
    "RWQAAAAAAAAAAA5pMKK7EBOb2uv67gn1XqmH3z7rjtF8/4sRaQSD+CLV"
   ],
   "read_only": [],
+  "stored": [],
   "lanca": {
    "zones": [
     "home.arpa",
@@ -26673,7 +26685,7 @@
     {
      "edge_id": "e-5fe9fbe4",
      "edge_name": "e1",
-     "listener": "lan-dot",
+     "listener": "dot",
      "state": "other_root",
      "root": "SHA256:4ec8432d929234bf8eece0779b61a7b909223190cf982cc7f601a89d813ba8e2"
     }
@@ -26718,6 +26730,9 @@
     "port": 18964
    },
    "edge_dns": {
+    "doh_port": 9853,
+    "dot_port": 853,
+    "name": "dns.home.arpa",
     "port": 5335
    },
    "lanca": {
@@ -26777,6 +26792,7 @@
    "RWQAAAAAAAAAAA5pMKK7EBOb2uv67gn1XqmH3z7rjtF8/4sRaQSD+CLV"
   ],
   "read_only": [],
+  "stored": [],
   "lanca": {
    "zones": [
     "home.arpa",
@@ -26790,7 +26806,7 @@
     {
      "edge_id": "e-5fe9fbe4",
      "edge_name": "e1",
-     "listener": "lan-dot",
+     "listener": "dot",
      "state": "offline",
      "root": null
     }
@@ -26818,6 +26834,9 @@
     "port": 18964
    },
    "edge_dns": {
+    "doh_port": 9853,
+    "dot_port": 853,
+    "name": "dns.home.arpa",
     "port": 5335
    },
    "lanca": {
@@ -26877,6 +26896,7 @@
    "RWQAAAAAAAAAAA5pMKK7EBOb2uv67gn1XqmH3z7rjtF8/4sRaQSD+CLV"
   ],
   "read_only": [],
+  "stored": [],
   "lanca": {
    "zones": [
     "home.arpa",
@@ -26890,7 +26910,7 @@
     {
      "edge_id": "e-5fe9fbe4",
      "edge_name": "e1",
-     "listener": "lan-dot",
+     "listener": "dot",
      "state": "current",
      "root": "SHA256:e21808c3addeb6727d703487c00a5d5170f11a12d6b51bd45dc10921055dfde9"
     }
@@ -26932,6 +26952,9 @@
     "port": 18964
    },
    "edge_dns": {
+    "doh_port": 9853,
+    "dot_port": 853,
+    "name": "dns.home.arpa",
     "port": 5335
    },
    "lanca": {
@@ -26991,6 +27014,7 @@
    "RWQAAAAAAAAAAA5pMKK7EBOb2uv67gn1XqmH3z7rjtF8/4sRaQSD+CLV"
   ],
   "read_only": [],
+  "stored": [],
   "lanca": {
    "zones": [
     "home.arpa",
@@ -27004,7 +27028,7 @@
     {
      "edge_id": "e-5fe9fbe4",
      "edge_name": "e1",
-     "listener": "lan-dot",
+     "listener": "dot",
      "state": "current",
      "root": "SHA256:e21808c3addeb6727d703487c00a5d5170f11a12d6b51bd45dc10921055dfde9"
     }
@@ -28582,6 +28606,9 @@
     "port": 18966
    },
    "edge_dns": {
+    "doh_port": 9853,
+    "dot_port": 853,
+    "name": "dns.home.arpa",
     "port": 5335
    },
    "lanca": {
@@ -28640,6 +28667,7 @@
    "RWQAAAAAAAAAAA5pMKK7EBOb2uv67gn1XqmH3z7rjtF8/4sRaQSD+CLV"
   ],
   "read_only": [],
+  "stored": [],
   "lanca": {
    "zones": [
     "home.arpa"

@@ -5,7 +5,7 @@ import type { usePageDraftGuard } from "@/components/patterns/drafts";
 import { Field } from "@/components/patterns/field";
 import { FormSection } from "@/components/patterns/form";
 import { FormShell, useFormState, type FormApi } from "@/components/patterns/form-shell";
-import { ConfirmImpact, ImpactNote, type Consumer } from "@/components/patterns/impact";
+import { ConfirmImpact, ImpactNote } from "@/components/patterns/impact";
 import { OutcomeNote, useOutcome } from "@/components/patterns/outcome";
 import { overrideChanges, type Overridden } from "@/components/patterns/overrides";
 import { SettingField, type Provenance } from "@/components/patterns/setting-field";
@@ -23,7 +23,7 @@ import { at, mergeIntents, overlapsOf, sameJson } from "@/features/lists/inherit
 import { InheritsPanel } from "@/features/lists/live";
 import { EdgeSteps } from "./steps";
 import { usableIntent } from "@/features/profiles/data";
-import type { EdgeDef, EdgeView, ListenerDef, ResolvedView } from "@/api/types";
+import type { EdgeDef, EdgeView, ResolvedView } from "@/api/types";
 import { QueryView } from "@/components/patterns/states";
 import { useQuery } from "@tanstack/react-query";
 import { schemaDefault } from "@/lib/provenance";
@@ -298,7 +298,7 @@ function edgeImpact(v: EdgeValues, edge: EdgeView) {
 
 /**
  * An edge's settings: who it is, its firewall wait, and its budgets and limits. Saving is
- * followed to the edge with the shared rollout chain; deleting says which listeners lose this edge.
+ * followed to the edge with the shared rollout chain.
  */
 export function EdgeSettings(props: Readonly<{ edge: EdgeView; guard: ReturnType<typeof usePageDraftGuard>; onDeleted: () => void }>) {
   const resolved = useEdgeResolved(props.edge.id ?? "");
@@ -317,18 +317,16 @@ export function EdgeSettings(props: Readonly<{ edge: EdgeView; guard: ReturnType
 /** Delete edge, alone: while the settings can't be edited, the edge can still be removed. */
 function DeleteEdgeOnly({ edge, guard, onDeleted }: Readonly<{ edge: EdgeView; guard: ReturnType<typeof usePageDraftGuard>; onDeleted: () => void }>) {
   const id = edge.id ?? "";
-  const listeners = useEntities("listeners");
   const remove = useEdgeMutation(() => unwrap(client.DELETE("/api/ui/v1/edges/{id}", { params: { path: { id } } })), { removes: true });
   const out = useOutcome();
   const [deleting, setDeleting] = React.useState(false);
-  const assigned = consumersOf(id, listeners.data);
   return (
     <>
       <Button type="button" variant="outline" className="text-critical-foreground" onClick={() => setDeleting(true)} disabled={out.busy}>
         <Trash2Icon /> Delete edge
       </Button>
       <OutcomeNote outcome={out.outcome} onDismiss={out.clear} />
-      <DeleteEdgeConfirm edge={edge} open={deleting} onOpenChange={setDeleting} listeners={listeners} assigned={assigned} onConfirm={() => {
+      <DeleteEdgeConfirm edge={edge} open={deleting} onOpenChange={setDeleting} onConfirm={() => {
         void out.run({ doing: "Deleting the edge…", done: "The edge was deleted", failed: "The edge was not deleted" }, () => remove.mutateAsync(undefined)).then((ok) => {
           if (ok === undefined) return;
           guard.allowNext();
@@ -339,29 +337,16 @@ function DeleteEdgeOnly({ edge, guard, onDeleted }: Readonly<{ edge: EdgeView; g
   );
 }
 
-/** The listeners that lose an edge when it is deleted. */
-function consumersOf(id: string, listeners: ListenerDef[] | undefined): Consumer[] {
-  return (listeners ?? [])
-    .filter((l) => (l.edges ?? []).includes(id))
-    .map((l) => ({
-      kind: "Listener",
-      label: l.name || l.id || "",
-      to: "/listeners/$listenerId" as const,
-      params: { listenerId: l.id ?? "" },
-      effect: (l.edges ?? []).length === 1 ? "no edge runs it afterwards" : "stays on its other edges",
-    }));
-}
-
 /** What deleting an edge does, asked before it is done. */
-function DeleteEdgeConfirm({ edge, open, onOpenChange, listeners, assigned, onConfirm }: Readonly<{ edge: EdgeView; open: boolean; onOpenChange: (o: boolean) => void; listeners: { data?: unknown; error: unknown }; assigned: Consumer[]; onConfirm: () => void }>) {
+function DeleteEdgeConfirm({ edge, open, onOpenChange, onConfirm }: Readonly<{ edge: EdgeView; open: boolean; onOpenChange: (o: boolean) => void; onConfirm: () => void }>) {
   return (
     <ConfirmImpact
       open={open}
       onOpenChange={onOpenChange}
       title={`Delete the edge ${edge.name || (edge.id ?? "")}?`}
-      effect="Core forgets its key, so the machine can no longer connect or receive changes. Core removes it from every assigned listener. The running edge refuses DNS once its assignment expires. Check Networks for outstanding redirect cleanup before stopping the edge."
-      consumers={listeners.data ? { state: "known", items: assigned } : listeners.error ? { state: "unknown", why: "the listeners could not be read" } : { state: "loading" }}
-      none="No listener runs on this edge."
+      effect="Core forgets its key, so the machine can no longer connect or receive changes. The running edge refuses DNS once its assignment expires. Check Networks for outstanding redirect cleanup before stopping the edge."
+      consumers={{ state: "known", items: [] }}
+      none="Nothing else in the configuration names an edge."
       confirmLabel="Delete edge"
       destructive
       onConfirm={onConfirm}
@@ -383,7 +368,6 @@ export function useEdgeResolved(id: string) {
 
 function EdgeSettingsForm({ edge, view, guard, onDeleted }: Readonly<{ edge: EdgeView; view: ResolvedView; guard: ReturnType<typeof usePageDraftGuard>; onDeleted: () => void }>) {
   const id = edge.id ?? "";
-  const listeners = useEntities("listeners");
   const profiles = useEntities("profiles");
   const providers = useEntities("lookup-providers");
   const statuses = useEdgeStatuses();
@@ -396,7 +380,7 @@ function EdgeSettingsForm({ edge, view, guard, onDeleted }: Readonly<{ edge: Edg
   const save = useEdgeMutation(({ compose }: { compose: () => Promise<Composed<EdgeDef>> }) => saveEdgeComposed(id, compose));
   const [asking, setAsking] = React.useState<{ lines: string[]; answer: (ok: boolean) => void } | null>(null);
   // The form starts from core's view alone: the settings the edge runs with and what it sets here,
-  // read together (#71); the list's read adds only its status and listeners.
+  // read together (#71); the list's read adds only its status.
   const current = React.useMemo<EdgeView>(() => ({ ...edge, ...(view.effective as EdgeDef) }), [edge, view]);
   const snapshot = React.useMemo<Snapshot>(() => ({ edge: current, view }), [current, view]);
   // The question a "Save mine over it" waits on; leaving the page answers no.
@@ -425,7 +409,7 @@ function EdgeSettingsForm({ edge, view, guard, onDeleted }: Readonly<{ edge: Edg
     initial: start,
     // What the draft was started from: the edge and core's view of it. A save reads core's view
     // again in the edge's turn of the write queue and checks its intent and settings are still
-    // those (its status and listeners change by themselves and are not compared), so a change made
+    // those (its status changes by itself and is not compared), so a change made
     // elsewhere, one that only sets a value equal to its default included, is asked about instead
     // of written over.
     source: snapshot,
@@ -510,7 +494,6 @@ function EdgeSettingsForm({ edge, view, guard, onDeleted }: Readonly<{ edge: Edg
   const total = verdictTotal(profiles.data, providers.data);
   const budget = wholeNumber(v.verdict_budget_mib, 1, 4096);
   const over = total !== null && budget !== null && total > budget;
-  const assigned = consumersOf(id, listeners.data);
   const overridden: Overridden[] = INHERITED_FIELDS.filter((f) => v.$overrides.includes(f)).map((f) => ({
     key: f,
     label: LABELS[f] ?? f,
@@ -704,7 +687,7 @@ function EdgeSettingsForm({ edge, view, guard, onDeleted }: Readonly<{ edge: Edg
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-      <DeleteEdgeConfirm edge={current} open={deleting} onOpenChange={setDeleting} listeners={listeners} assigned={assigned} onConfirm={() => {
+      <DeleteEdgeConfirm edge={current} open={deleting} onOpenChange={setDeleting} onConfirm={() => {
         void out.run({ doing: "Deleting the edge…", done: "The edge was deleted", failed: "The edge was not deleted" }, () => remove.mutateAsync(undefined)).then((ok) => {
           if (ok === undefined) return;
           guard.allowNext();

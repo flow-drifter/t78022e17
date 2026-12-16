@@ -1,6 +1,8 @@
 {
  "/unifi/bindings": [],
- "/unifi/status": { "edges": [] },
+ "/unifi/status": {
+  "edges": []
+ },
  "/unifi/controllers": [],
  "/unifi/profile-usage": [],
  "/unifi/networks": [],
@@ -611,18 +613,16 @@
     "at": "2026-11-23T10:40:24.201269Z",
     "diff": {
      "changes": {
-      "edges": {
-       "after": [
-        "e-cacc845b"
-       ],
-       "before": []
+      "name": {
+       "after": "Quad9 with ECS",
+       "before": "Quad9 ECS"
       }
      },
      "op": "update",
      "source": "ui"
     },
-    "entity": "listener",
-    "entity_id": "doh-lan",
+    "entity": "upstream",
+    "entity_id": "quad9-ecs",
     "id": 23,
     "source_ip": "127.0.0.1"
    },
@@ -704,28 +704,13 @@
     "at": "2026-11-23T10:40:16.348664Z",
     "diff": {
      "after": {
-      "api": true,
-      "bind": "192.168.1.1:443",
-      "edges": [],
-      "id": "doh-lan",
-      "interfaces": [],
-      "ips": [],
-      "limits": {
-       "idle_timeout_ms": 10000,
-       "max_connections": 512,
-       "udp_payload": 1232
-      },
-      "name": "DoH LAN",
-      "proto": "doh",
-      "tls": {
-       "managed": "dns.home.arpa"
-      }
+      "name": "Quad9 ECS"
      },
      "op": "create",
      "source": "ui"
     },
-    "entity": "listener",
-    "entity_id": "doh-lan",
+    "entity": "upstream",
+    "entity_id": "quad9-ecs",
     "id": 19,
     "source_ip": "127.0.0.1"
    }
@@ -745,7 +730,7 @@
     "properties": {
      "min_risk_score": {
       "default": 7.0,
-      "description": "Rows with a `risk_score` at or above this are kept (0\u201310).",
+      "description": "Rows with a `risk_score` at or above this are kept (0–10).",
       "format": "double",
       "type": "number"
      },
@@ -827,7 +812,7 @@
     "description": "An `http` feed provider's settings.",
     "properties": {
      "date_line_regex": {
-      "description": "A regular expression for the list's date line; its first capture group (or the whole\nmatch) is the time of the last change. Without it, a comment line such as\n`! Last modified: \u2026` or `# Updated : \u2026` is used.",
+      "description": "A regular expression for the list's date line; its first capture group (or the whole\nmatch) is the time of the last change. Without it, a comment line such as\n`! Last modified: …` or `# Updated : …` is used.",
       "type": [
        "string",
        "null"
@@ -887,9 +872,6 @@
      "client_inflight": 64,
      "client_qps": 100
     },
-    "listeners": [
-     "doh-lan"
-    ],
     "logging": {
      "batch_max": 1000,
      "retention_h": 72,
@@ -930,9 +912,6 @@
    "client_inflight": 64,
    "client_qps": 100
   },
-  "listeners": [
-   "doh-lan"
-  ],
   "logging": {
    "batch_max": 1000,
    "retention_h": 72,
@@ -976,22 +955,21 @@
    },
    "listeners": [
     {
-     "api": true,
-     "bind": "192.168.1.1:443",
-     "id": "doh-lan",
-     "interfaces": [],
-     "ips": [
-      "192.168.1.1"
-     ],
-     "limits": {
-      "idle_timeout_ms": 10000,
-      "max_connections": 512,
-      "udp_payload": 1232
-     },
-     "proto": "doh",
-     "tls": {
-      "managed": "dns.home.arpa"
-     }
+     "bind": "[::]:5335",
+     "id": "dns",
+     "proto": "dns"
+    },
+    {
+     "bind": "[::]:853",
+     "id": "dot",
+     "name": "dns.home.arpa",
+     "proto": "dot"
+    },
+    {
+     "bind": "[::]:9853",
+     "id": "doh",
+     "name": "dns.home.arpa",
+     "proto": "doh"
     }
    ],
    "logging": {
@@ -1146,13 +1124,6 @@
    "truncated": false
   },
   "last_seen": null,
-  "listeners": [
-   {
-    "allowed": null,
-    "bind": "192.168.1.1:443",
-    "id": "doh-lan"
-   }
-  ],
   "missing_heads": [],
   "missing_secrets": [],
   "missing_verdict_sets": [],
@@ -2458,7 +2429,11 @@
   "dataset": "d-0000000000000001",
   "fingerprint": "SHA256:pkPxy81t28AJItfPCK+UKSmlBhqHAqb9NNFsN6vJTu4",
   "instance_id": "ae2acedc72d5fa31ce5f5bae0aef5901",
-  "services": {"downloads": "https://core.example:8444", "downloads_http": null, "metrics": null},
+  "services": {
+   "downloads": "https://core.example:8444",
+   "downloads_http": null,
+   "metrics": null
+  },
   "lanca_download": "/lanca/ca.crt",
   "lanca_fingerprint": "SHA256:5b23f5292fe850ed0bc91cddd56f43034ab8e2e4d4921baff9530c3442953f9c",
   "lanca_zones": [
@@ -2483,31 +2458,6 @@
   "light_dropped": 0,
   "snapshot_epoch": "test-jobs-epoch",
   "snapshot_seq": 1
- },
- "/listeners": {
-  "items": [
-   {
-    "api": true,
-    "bind": "192.168.1.1:443",
-    "edges": [
-     "e-cacc845b"
-    ],
-    "id": "doh-lan",
-    "interfaces": [],
-    "ips": [],
-    "limits": {
-     "idle_timeout_ms": 10000,
-     "max_connections": 512,
-     "udp_payload": 1232
-    },
-    "name": "DoH LAN",
-    "proto": "doh",
-    "tls": {
-     "managed": "dns.home.arpa"
-    }
-   }
-  ],
-  "next_cursor": null
  },
  "/lookup-providers": {
   "items": [],
@@ -2643,7 +2593,7 @@
     {
      "edge_id": "e-cacc845b",
      "edge_name": "gw <img src=x onerror=alert(1)>",
-     "listener": "doh-lan",
+     "listener": "doh",
      "root": "SHA256:5b23f5292fe850ed0bc91cddd56f43034ab8e2e4d4921baff9530c3442953f9c",
      "state": "current"
     }
@@ -2682,6 +2632,9 @@
     "port": 17443
    },
    "edge_dns": {
+    "doh_port": 9853,
+    "dot_port": 853,
+    "name": "dns.home.arpa",
     "port": 5335
    },
    "feeds": {
@@ -2699,8 +2652,17 @@
    "lookups": {
     "verdict_delta_s": 300
    },
-   "downloads": {"port": 8444, "bind": null, "http_port": null, "public_url": null},
-   "metrics": {"enabled": false, "port": 9464, "bind": null},
+   "downloads": {
+    "port": 8444,
+    "bind": null,
+    "http_port": null,
+    "public_url": null
+   },
+   "metrics": {
+    "enabled": false,
+    "port": 9464,
+    "bind": null
+   },
    "resolver": "system",
    "retention": {
     "bundle_versions": "3d",
@@ -2726,7 +2688,12 @@
     "tls": "managed"
    }
   },
-  "stored": ["edge_api.port", "lanca.zones", "web.addresses", "web.port"],
+  "stored": [
+   "edge_api.port",
+   "lanca.zones",
+   "web.addresses",
+   "web.port"
+  ],
   "version": "6d85bf493a96f8d1"
  },
  "/upstream-groups": {

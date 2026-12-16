@@ -36,11 +36,9 @@ describe("a configuration save's delivery", () => {
     expect(status("e-cabin", 60_000).rollout.config).toMatchObject({ published: effects.edge_configs["e-cabin"], state: "pending", reason: "offline" });
   });
 
-  it("gives a listener and a profile save effects, and says when a save changes no edge", () => {
+  it("gives a profile save effects, and says when a save changes no edge", () => {
     const { state, request } = demo();
-    const listener = request<{ items: object[] }>("GET", "/listeners").body.items[0];
     const writes: [string, unknown][] = [
-      ["/listeners/lan-dns", listener],
       ["/profiles/kids", { ...state.profiles[1], query_log: "none" }],
     ];
     for (const [path, body] of writes) {

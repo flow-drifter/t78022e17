@@ -8,7 +8,7 @@ the rules written here.
 
 Anything that writes a wall-clock time core can't take back waits until the clock is
 synchronised: systemd-timesyncd's flag, or `timedatectl`'s `NTPSynchronized`
-(`apps/picket-core/src/clock.rs`). That covers dating certificates (edge listener CSRs, rotated
+(`apps/picket-core/src/clock.rs`). That covers dating certificates (edges' CSRs, rotated
 LAN CA roots), retention's wall-clock deletes, expiry sweeps and the other jobs that check
 `clock.synced()`. Until then they are refused or deferred and change nothing: a CSR gets `503`
 with code `clock` and the edge keeps serving the certificate it has; a rotation (`lanca.zones`
@@ -84,22 +84,23 @@ planned, disruptive maintenance: nothing waits for edges or devices, and nothing
 the next change up (#160, `docs/decisions/0041-lan-ca-rotation-without-a-previous-root.md`).
 
 - The rotation commits the new root with the settings and replaces the old one: core keeps no
-  previous root and trusts the current one alone. (Core's DNSSEC audit no longer uses the edge
-  listener path: it resolves through `dnssec.group` from core, #72. A rotation touches it only
+  previous root and trusts the current one alone. (Core's DNSSEC audit doesn't go through an
+  edge: it resolves through `dnssec.group` from core, #72. A rotation touches it only
   when a member of that group is checked against a trust store holding the old root; install the
   new root there, as for any pasted trust store below.)
-- Each edge replaces its managed listener certificates from the new root: an online edge within
-  moments, an offline one when it reconnects, straight from the root current then, however many
-  rotations it missed. Until a listener has re-issued, clients that trust only the new root reject
-  it.
-- Each edge reports what each managed listener serves (`cert_roots` in `hello` and every
-  heartbeat). Core keeps the last report in memory and shows each assigned managed listener as
+- Each edge replaces its DoT and DoH certificates from the new root: an online edge within moments,
+  an offline one when it reconnects, straight from the root current then, however many rotations
+  it missed. Until it has re-issued them, clients that trust only the new root reject it.
+- The edges' name for encrypted DNS follows the first zone unless it is set (`edge_dns.name`).
+  Devices set to the old name lose DNS until they are given the new one.
+- Each edge reports what its DoT and DoH serve (`cert_roots` in `hello` and every
+  heartbeat). Core keeps the last report in memory and shows each as
   `current`, `other_root`, `none` or `offline` (`GET settings` `lanca.listeners`; `lanca_served`
-  UI events tell of changes). An online listener left on another root raises
+  UI events tell of changes). An online edge left on another root raises
   `lanca_listener_other_root` after its delay (10 min by default): most often core's clock isn't
   synchronised, so every certificate request gets `503`.
 - Edge certificates say nothing about devices. Every device that trusts the LAN CA needs the new
   root installed, whatever the edges serve; so does a browser using the extension against an
   edge's HTTPS API, and any `trust_store` an operator pasted with the old root (an upstream or a
-  lookup provider pointing at an edge listener).
+  lookup provider pointing at an edge).
 - A rotation needs a synchronised clock (above), and an interrupted one is recovered at start.

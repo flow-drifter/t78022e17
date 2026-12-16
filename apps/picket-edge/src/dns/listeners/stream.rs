@@ -1,14 +1,19 @@
-//! TCP and DoT listeners (edge.md §5; RFC 7766, RFC 7858): length-prefixed messages with
-//! pipelining (queries are answered as they finish, out of order). `interfaces` matches the local
-//! address's interface. DoT takes a profile id from the SNI prefix `<profile id>.<tls name>`; its
-//! handshake is TLS 1.3 only, refusals reported ([`super::handshake`]).
+//! TCP and DoT listeners (RFC 7766, RFC 7858): length-prefixed messages with pipelining (queries
+//! are answered as they finish, out of order). DoT takes a profile id from the SNI prefix
+//! `<profile id>.<tls name>`; its handshake is TLS 1.3 only, refusals reported
+//! ([`super::handshake`]).
 //!
-//! Bounds (README §2 "Bounded", edge.md §16):
+//! A DoT client that names no profile and whose device has none gets no answer: its connection is
+//! closed. Android's automatic Private DNS tries DoT on the network's DNS server and takes any
+//! well-formed reply, a refusal too, as proof that the server works, so a phone on a network
+//! without a profile would switch to Picket and lose DNS.
+//!
+//! Bounds:
 //! - at most `max_connections` connections per listener, and a per-source share across every
 //!   stream listener ([`super::share`]), both taken at `accept`, so a TLS handshake holds them
 //!   too (at most [`HANDSHAKE_TIMEOUT`]);
 //! - a connection is idle when every query it sent has its reply written (RFC 7766 §6.2.3); one
-//!   idle with no progress (a complete query read or a reply written) for `idle_timeout_ms` is
+//!   idle with no progress (a complete query read or a reply written) for `idle_timeout` is
 //!   closed. The deadline is absolute: once it has passed it is checked before anything more is
 //!   read, so bytes trickled into a partial frame never keep a connection open, even when they
 //!   are ready at the same moment as the deadline;
@@ -31,8 +36,6 @@ use tokio::sync::{Notify, Semaphore, mpsc, watch};
 use picket_api::logs::Proto;
 
 use super::SharedSpec;
-use crate::dns::certs::CertSlot;
-use crate::dns::interfaces::Interfaces;
 use crate::dns::pipeline::{self, Admitted, Inbound};
 use crate::edge::Edge;
 
@@ -46,8 +49,8 @@ const LISTEN_BACKLOG: i32 = 1024;
 
 pub enum Kind {
     Tcp,
-    /// TLS 1.3 under this config ([`super::handshake`]), serving this slot's certificate.
-    Dot(Arc<rustls::ServerConfig>, Arc<CertSlot>),
+    /// TLS 1.3 under this config ([`super::handshake`]).
+    Dot(Arc<rustls::ServerConfig>),
 }
 
 /// Binds a TCP listening socket (dual-stack for a wildcard IPv6 bind).
@@ -123,21 +126,15 @@ pub struct ConnGuards {
     _share: super::share::ConnShare,
 }
 
-/// Admits an accepted connection: the listener's `max_connections`, its `interfaces`, then the
-/// source's share. `None`: closed at once (counted as `rejected`).
+/// Admits an accepted connection: the listener's `max_connections`, then the source's share.
+/// `None`: closed at once.
 pub fn admit_conn(
     edge: &Edge,
-    spec: &SharedSpec,
     count: &Arc<AtomicUsize>,
     tcp: &TcpStream,
     peer: SocketAddr,
 ) -> Option<ConnGuards> {
-    let sp = spec.load();
-    let slot = ConnCount::try_take(count, sp.limits.max_connections as usize)?;
-    let local = tcp.local_addr().ok()?;
-    if !interface_ok(edge, &sp, local) {
-        return None;
-    }
+    let slot = ConnCount::try_take(count, edge.dns.tuning.listener_limits.max_connections)?;
     let key = super::share::source_key(edge, peer);
     let Some(share) = edge.dns.listeners.shares.connect(key) else {
         edge.metrics.rejected.fetch_add(1, Relaxed);
@@ -149,23 +146,6 @@ pub fn admit_conn(
         _slot: slot,
         _share: share,
     })
-}
-
-/// True when a connection to `local` is accepted under `listed` and `interfaces`. When `listed`
-/// is non-empty and the latest interface refresh failed, this fails closed until a later refresh
-/// succeeds.
-fn interface_allowed(local: SocketAddr, listed: &[String], interfaces: &Interfaces) -> bool {
-    if listed.is_empty() {
-        return true;
-    }
-    interfaces
-        .interface_of(local.ip())
-        .is_some_and(|n| listed.iter().any(|x| x.as_str() == &*n))
-}
-
-/// True when a connection to `local` is accepted under the listener's `interfaces`.
-pub fn interface_ok(edge: &Edge, spec: &crate::dns::runtime::ListenerSpec, local: SocketAddr) -> bool {
-    interface_allowed(local, &spec.interfaces, &edge.dns.interfaces)
 }
 
 pub fn spawn_accept(
@@ -207,7 +187,7 @@ pub fn spawn_accept(
                     }
                 },
             };
-            let Some(guards) = admit_conn(&edge, &spec, &count, &tcp, peer) else {
+            let Some(guards) = admit_conn(&edge, &count, &tcp, peer) else {
                 continue;
             };
             let edge = Arc::clone(&edge);
@@ -235,7 +215,7 @@ async fn serve_conn(
     };
     match kind {
         Kind::Tcp => serve_stream(edge, tcp, peer, local, spec, None, Proto::Tcp, shutdown).await,
-        Kind::Dot(cfg, slot) => {
+        Kind::Dot(cfg) => {
             let id = Arc::clone(&spec.load().id);
             let transport = super::handshake::Transport::Dot;
             let Some(tls) =
@@ -244,34 +224,24 @@ async fn serve_conn(
                 return;
             };
             let sni = tls.get_ref().1.server_name().map(str::to_ascii_lowercase);
-            let names = tls_names(&spec.load(), slot);
-            let named = sni.as_deref().and_then(|s| profile_prefix(s, &names));
+            let own = spec.load().name.clone();
+            let named = sni
+                .as_deref()
+                .zip(own.as_deref())
+                .and_then(|(s, own)| profile_prefix(s, own));
             serve_stream(edge, tls, peer, local, spec, named, Proto::Dot, shutdown).await
         }
     }
 }
 
-/// The names a TLS listener answers to: its managed name, or the DNS names of its certificate.
-pub fn tls_names(spec: &crate::dns::runtime::ListenerSpec, slot: &CertSlot) -> Vec<String> {
-    match spec.tls.as_ref().and_then(|t| t.managed.clone()) {
-        Some(n) => vec![n.trim_end_matches('.').to_ascii_lowercase()],
-        None => slot
-            .names()
-            .into_iter()
-            .filter(|n| !n.starts_with("*."))
-            .collect(),
-    }
-}
-
-/// The profile id an SNI names (edge.md §5): `<profile id>.<tls name>` with a single-label
-/// prefix. The bare TLS name names none.
-pub fn profile_prefix(sni: &str, names: &[String]) -> Option<String> {
-    let sni = sni.trim_end_matches('.');
-    names.iter().find_map(|n| {
-        let rest = sni.strip_suffix(n.as_str())?;
-        let label = rest.strip_suffix('.')?;
-        (!label.is_empty() && !label.contains('.')).then(|| label.to_owned())
-    })
+/// The profile id an SNI names: `<profile id>.<tls name>` with a single-label prefix. The bare
+/// TLS name names none.
+pub fn profile_prefix(sni: &str, tls_name: &str) -> Option<String> {
+    let label = sni
+        .trim_end_matches('.')
+        .strip_suffix(tls_name)?
+        .strip_suffix('.')?;
+    (!label.is_empty() && !label.contains('.')).then(|| label.to_owned())
 }
 
 /// A connection's idle clock (RFC 7766 §6.2.3): the last progress (a complete query read or a
@@ -343,9 +313,7 @@ impl Drop for Owed {
     }
 }
 
-/// Serves length-prefixed DNS messages on one connection with pipelining. Each query is admitted
-/// under the listener's current `interfaces` for `local`, the connection's own address: a
-/// connection admitted before an interface was removed (or moved address) ends at its next query.
+/// Serves length-prefixed DNS messages on one connection with pipelining.
 #[expect(
     clippy::too_many_arguments,
     reason = "one connection's context, passed once from the accept loop"
@@ -372,6 +340,10 @@ pub async fn serve_stream<S>(
         // One frame buffer for the connection's life: no allocation per reply once warm.
         let mut frame = Vec::with_capacity(514);
         while let Some((r, mut delivery)) = rx.recv().await {
+            // No profile for this client: the connection ends without a reply.
+            if r.is_empty() {
+                return;
+            }
             let Ok(len) = u16::try_from(r.len()) else {
                 delivery.finish(picket_api::logs::DeliveryOutcome::Failed);
                 spare.put(r);
@@ -411,16 +383,13 @@ pub async fn serve_stream<S>(
         // for the listener's timeout since its last progress is closed. The deadline is absolute
         // and checked before the bytes of the last read are used, so a read that raced the
         // deadline (or a trickle of partial frames) never extends it (README §2 Bounded).
-        let idle = Duration::from_millis(u64::from(spec.load().limits.idle_timeout_ms));
+        let idle = edge.dns.tuning.listener_limits.idle_timeout;
         if progress.idle() && Instant::now() >= progress.deadline(idle) {
             break;
         }
         // Every complete frame in the buffer.
         while let Some(msg) = take_frame_pooled(&mut buf, &pool) {
             let sp = spec.load_full();
-            if !interface_ok(&edge, &sp, local) {
-                break 'conn;
-            }
             progress.touch();
             let permit = tokio::select! {
                 p = Arc::clone(&inflight).acquire_owned() => match p { Ok(p) => p, Err(_) => break 'conn },
@@ -446,7 +415,7 @@ pub async fn serve_stream<S>(
                         ingress: crate::dns::assigned::peer_ingress(&peer),
                         local: Some(local),
                         listener: &sp.id,
-                        udp_payload: sp.limits.udp_payload,
+                        udp_payload: edge.dns.tuning.listener_limits.udp_payload,
                         proto,
                         named_profile: named.as_deref(),
                         extension: false,
@@ -461,7 +430,8 @@ pub async fn serve_stream<S>(
                 .await;
                 pool.put(msg);
                 // The writer settles a reply it takes; anything else settles as `owed` drops.
-                if let Some(r) = out.reply
+                let reply = if out.close { Some(Vec::new()) } else { out.reply };
+                if let Some(r) = reply
                     && tx.send((r, delivery)).await.is_ok()
                 {
                     owed.handed_over();
@@ -500,62 +470,11 @@ mod tests {
 
     #[test]
     fn sni_profile_prefix() {
-        let names = vec!["dns.home.arpa".to_owned()];
-        assert_eq!(
-            profile_prefix("strict.dns.home.arpa", &names).as_deref(),
-            Some("strict")
-        );
-        assert_eq!(profile_prefix("dns.home.arpa", &names), None);
-        assert_eq!(profile_prefix("a.b.dns.home.arpa", &names), None);
-        assert_eq!(profile_prefix("xdns.home.arpa", &names), None);
-        assert_eq!(
-            profile_prefix("strict.dns.home.arpa.", &names).as_deref(),
-            Some("strict")
-        );
-    }
-
-    #[test]
-    fn restricted_stream_listener_fails_closed_after_refresh_failure_and_recovers() {
-        let ifs = Interfaces::with_manual_clock();
-        let mut t = crate::dns::interfaces::Table::default();
-        t.names.insert(2, "br0".into());
-        t.names.insert(3, "wg0".into());
-        t.addrs.insert("192.168.1.1".parse().unwrap(), 2);
-        t.addrs.insert("10.10.0.1".parse().unwrap(), 3);
-        ifs.set(t);
-
-        let br0 = vec!["br0".to_owned()];
-        let none: Vec<String> = Vec::new();
-        let br0_v4: SocketAddr = "192.168.1.1:853".parse().unwrap();
-        let br0_mapped: SocketAddr = "[::ffff:192.168.1.1]:853".parse().unwrap();
-        let wg0_v4: SocketAddr = "10.10.0.1:853".parse().unwrap();
-
-        assert!(interface_allowed(br0_v4, &br0, &ifs));
-        assert!(interface_allowed(br0_mapped, &br0, &ifs));
-        assert!(!interface_allowed(wg0_v4, &br0, &ifs));
-
-        // Independent admission expiry by deadline: restricted stream listeners fail closed past
-        // 35s even without `mark_unavailable()`, while unrestricted listeners continue accepting.
-        ifs.advance_clock(Duration::from_secs(35) + Duration::from_millis(1));
-        assert!(!interface_allowed(br0_v4, &br0, &ifs));
-        assert!(!interface_allowed(br0_mapped, &br0, &ifs));
-        assert!(interface_allowed(br0_v4, &none, &ifs));
-
-        // After a failed refresh, restricted TCP/DoT/DoH listeners stay fail-closed while
-        // unrestricted listeners continue accepting connections.
-        ifs.mark_unavailable();
-        assert!(!interface_allowed(br0_v4, &br0, &ifs));
-        assert!(!interface_allowed(br0_mapped, &br0, &ifs));
-        assert!(interface_allowed(br0_v4, &none, &ifs));
-
-        // Recovery with 192.168.1.1 reassigned to `wan0` and 192.168.2.1 on `br0`.
-        let mut recovered = crate::dns::interfaces::Table::default();
-        recovered.names.insert(2, "wan0".into());
-        recovered.names.insert(5, "br0".into());
-        recovered.addrs.insert("192.168.1.1".parse().unwrap(), 2);
-        recovered.addrs.insert("192.168.2.1".parse().unwrap(), 5);
-        ifs.set(recovered);
-        assert!(!interface_allowed(br0_v4, &br0, &ifs));
-        assert!(interface_allowed("192.168.2.1:853".parse().unwrap(), &br0, &ifs));
+        let named = |sni| profile_prefix(sni, "dns.home.arpa");
+        assert_eq!(named("strict.dns.home.arpa").as_deref(), Some("strict"));
+        assert_eq!(named("strict.dns.home.arpa.").as_deref(), Some("strict"));
+        assert_eq!(named("dns.home.arpa"), None);
+        assert_eq!(named("a.b.dns.home.arpa"), None);
+        assert_eq!(named("xdns.home.arpa"), None);
     }
 }

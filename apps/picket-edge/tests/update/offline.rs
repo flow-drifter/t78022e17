@@ -642,6 +642,28 @@ async fn a_trial_without_stored_policy_still_requires_an_empty_handoff() {
     empty.shutdown().await;
 }
 
+/// Sockets holding `bind` in UDP and TCP, so a `dns` listener can't open it.
+type Busy = (std::net::TcpListener, std::net::UdpSocket);
+
+fn hold(bind: &str) -> Busy {
+    (
+        std::net::TcpListener::bind(bind).unwrap(),
+        std::net::UdpSocket::bind(bind).unwrap(),
+    )
+}
+
+/// A port of `ip` free in both protocols, held, and its `ip:port`.
+fn busy_port(ip: &str) -> (Busy, String) {
+    loop {
+        let tcp = std::net::TcpListener::bind((ip, 0)).unwrap();
+        let addr = tcp.local_addr().unwrap();
+        if let Ok(udp) = std::net::UdpSocket::bind(addr) {
+            return ((tcp, udp), addr.to_string());
+        }
+    }
+}
+
+/// Hands over to a trial with `listeners` configured, of which the ones at `binds` open.
 async fn listener_handoff(d: &Dirs, listeners: Value, binds: &[&str]) {
     let core = MockCore::start().await;
     let (rel, sig) = release("9.9.9");
@@ -659,7 +681,7 @@ async fn listener_handoff(d: &Dirs, listeners: Value, binds: &[&str]) {
         &d.config,
         Some(&core),
         json!({
-            "updates_enabled":true, "release_keys":[rel.pk], "allowed_binds":binds
+            "updates_enabled":true, "release_keys":[rel.pk]
         }),
     );
     let source = restart(d, None).await;
@@ -685,6 +707,10 @@ async fn listener_handoff(d: &Dirs, listeners: Value, binds: &[&str]) {
         .await
         .unwrap();
     assert_eq!(reply["handed_off"], true);
+    // A stopped edge's process is gone, and its sockets with it.
+    for l in source.edge.dns.listeners.status().iter() {
+        source.edge.dns.listeners.end_tasks_for_test(&l.id).await;
+    }
     source.shutdown().await;
     trial(d, fs::read(d.data.join("complete")).unwrap().try_into().unwrap());
 }
@@ -703,10 +729,11 @@ async fn listener_trial_accepts_enrolled_policy_before_listener_assignment() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn listener_trial_waits_for_the_admin_socket_to_recover() {
     let d = dirs();
-    let lan = "127.0.0.1:0";
+    let (busy, lan) = busy_port("127.0.0.1");
     listener_handoff(&d, json!([{"id":"lan","proto":"dns","bind":lan}]), &[]).await;
     // The candidate can now bind a port that the source could not use.
-    write_edge_json(&d.config, None, json!({"allowed_binds":[lan]}));
+    drop(busy);
+    write_edge_json(&d.config, None, json!({}));
     let socket = d.run.join(picket_edge::paths::ADMIN_SOCKET);
     // A regular file at the socket path makes the first bind fail.
     fs::write(&socket, b"occupied").unwrap();
@@ -768,20 +795,14 @@ async fn listener_trial_includes_a_bind_recovered_during_download() {
     serve(&core, "9.9.9", &rel, &sig);
     let mut cfg = config(json!({"auto_update":false,"version":"9.9.9","blake3":rel.blake3}));
     // The retry needs both protocols on the same port.
-    let (busy, address) = loop {
-        let tcp = std::net::TcpListener::bind("127.0.0.3:0").unwrap();
-        let addr = tcp.local_addr().unwrap();
-        if let Ok(udp) = std::net::UdpSocket::bind(addr) {
-            break ((tcp, udp), addr.to_string());
-        }
-    };
+    let (busy, address) = busy_port("127.0.0.3");
     cfg["listeners"] = json!([{"id":"lan","proto":"dns","bind":address}]);
     core.set_config(&cfg);
     updater(&d);
     write_edge_json(
         &d.config,
         Some(&core),
-        json!({"updates_enabled":true, "release_keys":[rel.pk], "allowed_binds":[address]}),
+        json!({"updates_enabled":true, "release_keys":[rel.pk]}),
     );
     let mut settings = tuning(&d);
     settings.dns.rebind_every = Duration::from_millis(50);
@@ -807,8 +828,9 @@ async fn listener_trial_includes_a_bind_recovered_during_download() {
 async fn listener_trial_preserves_the_last_runtime_listener_when_config_exceeds_the_limit() {
     let d = dirs();
     let limit = picket_api::edge_limits::LISTENERS;
+    let (_busy, held) = busy_port("127.0.0.2");
     let mut listeners: Vec<_> = (0..=limit)
-        .map(|i| json!({"id":format!("dns-{i}"), "proto":"dns", "bind":"127.0.0.2:0"}))
+        .map(|i| json!({"id":format!("dns-{i}"), "proto":"dns", "bind":held}))
         .collect();
     // Only the last listener inside the runtime limit may bind.
     listeners[limit - 1]["bind"] = json!("127.0.0.1:0");
@@ -824,30 +846,35 @@ async fn listener_trial_preserves_the_last_runtime_listener_when_config_exceeds_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn listener_trial_requires_each_working_bind_and_allows_existing_failures() {
-    // Change only the local bind permissions, keeping the stored policy identical.
-    let lan = "127.0.0.1:0";
-    let iot = "127.0.0.2:0";
-    let listeners = json!([
-        {"id":"lan", "proto":"dns", "bind":lan},
-        {"id":"iot", "proto":"dns", "bind":iot}
-    ]);
+    // Change only which ports are taken, keeping the stored policy identical.
     for (before, after, ready) in [
-        (vec![lan, iot], vec![lan], false),
-        (vec![iot], vec![lan], false),
-        (vec![iot], vec![iot], true),
-        (vec![iot], vec![lan, iot], true),
+        ([true, true], [true, false], false),
+        ([false, true], [true, false], false),
+        ([false, true], [false, true], true),
+        ([false, true], [true, true], true),
     ] {
         let d = dirs();
-        listener_handoff(&d, listeners.clone(), &before).await;
-        write_edge_json(&d.config, None, json!({"allowed_binds":after}));
+        let (lan_busy, lan) = busy_port("127.0.0.1");
+        let (iot_busy, iot) = busy_port("127.0.0.2");
+        drop((lan_busy, iot_busy));
+        let binds = [lan.as_str(), iot.as_str()];
+        let take =
+            |free: [bool; 2]| -> Vec<Busy> { (0..2).filter(|&i| !free[i]).map(|i| hold(binds[i])).collect() };
+        let free: Vec<&str> = (0..2).filter(|&i| before[i]).map(|i| binds[i]).collect();
+        let listeners = json!([
+            {"id":"lan", "proto":"dns", "bind":lan},
+            {"id":"iot", "proto":"dns", "bind":iot}
+        ]);
+        let busy = take(before);
+        listener_handoff(&d, listeners, &free).await;
+        drop(busy);
+        let _busy = take(after);
+        write_edge_json(&d.config, None, json!({}));
         let candidate = restart(&d, None).await;
         assert!(
             wait_until(T, || {
                 let status = candidate.edge.dns.listeners.status();
-                status.len() == 2
-                    && status
-                        .iter()
-                        .all(|s| s.local.is_some() == after.contains(&s.bind.as_str()))
+                status.iter().map(|s| s.local.is_some()).eq(after)
             })
             .await
         );

@@ -166,7 +166,6 @@ test("registered pages and their linked tabs share the desktop shell gutters and
     "/feed-providers/$providerId": "/feed-providers/hagezi",
     "/feeds/$feedId": "/feeds/manual-block",
     "/forward-zones/$zoneId": "/forward-zones/home-lan",
-    "/listeners/$listenerId": "/listeners/lan-dns",
     "/lookup-providers/$providerId": "/lookup-providers/q9",
     "/networks/$edgeId/$object": "/networks/e-home/17ead656-8770-4e69-9b67-0a8b415df2e7",
     "/profiles/$profileId": "/profiles/kids",
@@ -182,7 +181,7 @@ test("registered pages and their linked tabs share the desktop shell gutters and
     const { routes } = await import("/src/routes/index.ts");
     return routes.filter(route => route.options.component).map(route => route.options.path);
   });
-  assert.ok(paths.includes("/edges") && paths.includes("/listeners/$listenerId"));
+  assert.ok(paths.includes("/edges") && paths.includes("/edges/$edgeId"));
   const pages = new Set(paths.map(path => {
     const route = path.includes("$") ? detailPages[path] : path;
     assert.ok(route, "Add a demo example for " + path);
@@ -676,7 +675,7 @@ test("desktop object links, numeric columns and primary actions use the same pre
     const heading = table.getByRole("columnheader", { name: "Entries", exact: true });
     assert.equal(await heading.evaluate(el => getComputedStyle(el.closest("table").tBodies[0].rows[0].cells[el.cellIndex]).textAlign), "right");
   }
-  for (const [path, name] of [["/edges", "Add edge"], ["/listeners", "New listener"], ["/profiles", "New profile"]]) {
+  for (const [path, name] of [["/edges", "Add edge"], ["/profiles", "New profile"]]) {
     await open(page, path);
     const action = page.locator("main header").getByRole("link", { name, exact: true });
     assert.equal((await action.boundingBox()).height, 36, name);

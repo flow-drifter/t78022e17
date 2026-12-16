@@ -14,13 +14,13 @@ describe("History", () => {
     mockApi();
     renderApp("/history");
     const rows = within(await table()).getAllByRole("row");
-    expect(rows[1]).toHaveTextContent("Listener doh-lan");
+    expect(rows[1]).toHaveTextContent("Upstream quad9-ecs");
     expect(rows[1]).toHaveTextContent("127.0.0.1");
     // How long changes are kept, from the settings.
     expect(await screen.findByText(/Changes are kept for .+ \(Settings, Retention\)\./, undefined, T)).toBeInTheDocument();
     await user.click(within(rows[1]!).getByRole("button", { name: "Show the change" }));
-    const panel = (await screen.findByRole("heading", { name: "Change to listener doh-lan" }, T)).closest("section") as HTMLElement;
-    expect(panel).toHaveTextContent('"e-cacc845b"');
+    const panel = (await screen.findByRole("heading", { name: "Change to upstream quad9-ecs" }, T)).closest("section") as HTMLElement;
+    expect(panel).toHaveTextContent('"Quad9 with ECS"');
     const button = within(rows[1]!).getByRole("button", { name: "Hide the change" });
     expect(button).toHaveAttribute("aria-expanded", "true");
     // The change opens under the list: its button names that region, and the focus moves there.
@@ -29,13 +29,13 @@ describe("History", () => {
     await waitFor(() => expect(region).toHaveFocus(), T);
     // Hiding it from there returns to the row's button, which no longer names a region.
     await user.click(within(panel).getByRole("button", { name: "Hide the change" }));
-    expect(screen.queryByRole("heading", { name: "Change to listener doh-lan" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Change to upstream quad9-ecs" })).toBeNull();
     const again = within(rows[1]!).getByRole("button", { name: "Show the change" });
     await waitFor(() => expect(again).toHaveFocus(), T);
     expect(again).not.toHaveAttribute("aria-controls");
     await user.click(again);
     await user.click(within(rows[1]!).getByRole("button", { name: "Hide the change" }));
-    expect(screen.queryByRole("heading", { name: "Change to listener doh-lan" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Change to upstream quad9-ecs" })).toBeNull();
   });
 
   it("keeps its rows and the open change when the next page fails; Retry loads it", async () => {

@@ -728,7 +728,6 @@ async fn references_and_impact_preview() {
     // Every object, not only those references reach.
     let mut targets: Vec<(K, String)> = Vec::new();
     targets.extend(m.edges.keys().map(|i| (K::Edge, i.clone())));
-    targets.extend(m.listeners.keys().map(|i| (K::Listener, i.clone())));
     targets.extend(m.profiles.keys().map(|i| (K::Profile, i.clone())));
     targets.extend(m.proxies.keys().map(|i| (K::Proxy, i.clone())));
     targets.extend(m.sqs_queues.keys().map(|i| (K::SqsQueue, i.clone())));
@@ -746,7 +745,6 @@ async fn references_and_impact_preview() {
         let mut cut = m.clone();
         let gone = match kind {
             K::Edge => cut.edges.remove(&id).is_some(),
-            K::Listener => cut.listeners.remove(&id).is_some(),
             K::Profile => cut.profiles.remove(&id).is_some(),
             K::Proxy => cut.proxies.remove(&id).is_some(),
             K::SqsQueue => cut.sqs_queues.remove(&id).is_some(),

@@ -5650,7 +5650,7 @@ mod tests {
     fn redirect_check_names_a_specific_listener_address() {
         let view = |bind: &str| {
             let c: EdgeConfig = serde_json::from_value(serde_json::json!({
-                "listeners": [{"id": "d", "proto": "dns", "bind": bind, "interfaces": ["br0"]}],
+                "listeners": [{"id": "d", "proto": "dns", "bind": bind}],
                 "unifi": {"networks": [{"network": "lan", "redirect": true}]},
             }))
             .unwrap();

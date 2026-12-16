@@ -161,6 +161,11 @@ describe("the page's own checks keep core's bounds (settings.rs `validate`)", ()
     expect(problems({ "downloads.port": 9000, "downloads.http_port": 9000 })["downloads.http_port"]).toMatch(/already used/);
     expect(problems({ "metrics.enabled": true, "metrics.port": 9000, "downloads.port": 9000 })["metrics.port"]).toMatch(/already used/);
     expect(problems({ "metrics.enabled": false, "metrics.port": 9000, "downloads.port": 9000 })).toEqual({});
+    // The edges' ports are on other machines than core's, and DoT and DoH need one only while they are on.
+    expect(problems({ "edge_dns.port": 8443, "web.port": 8443 })).toEqual({});
+    expect(problems({ "edge_dns.dot_port": 5335 })["edge_dns.dot_port"]).toMatch(/already used by DNS port on edges/);
+    expect(problems({ "edge_dns.doh_port": 853 })["edge_dns.doh_port"]).toMatch(/already used/);
+    expect(problems({ "edge_dns.name": "", "edge_dns.dot_port": 5335 })).toEqual({});
   });
 
   it("asks for the shared upstream group core's resolver and the cross-check name, as core does (#11)", () => {

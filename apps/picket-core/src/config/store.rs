@@ -366,40 +366,6 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
         }
     }
 
-    if want(EntityKind::Listener) {
-        let mut assign: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        let mut st =
-            conn.prepare("SELECT listener_id, edge_id FROM listener_edges ORDER BY listener_id, edge_id")?;
-        for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-            let (l, e) = row?;
-            assign.entry(l).or_default().push(e);
-        }
-        let mut st = conn.prepare(
-            "SELECT id, name, proto, bind, interfaces_json, tls_json, api, ips_json, limits_json FROM listeners",
-        )?;
-        let rows = st.query_map([], |r| {
-            Ok(ListenerDef {
-                id: r.get(0)?,
-                name: r.get(1)?,
-                proto: parse_enum(&r.get::<_, String>(2)?),
-                bind: r.get(3)?,
-                interfaces: json("listener interfaces", r.get(4)?),
-                tls: r
-                    .get::<_, Option<String>>(5)?
-                    .and_then(|s| serde_json::from_str(&s).ok()),
-                api: r.get::<_, i64>(6)? != 0,
-                ips: json("listener ips", r.get(7)?),
-                limits: json("listener limits", r.get(8)?),
-                edges: vec![],
-            })
-        })?;
-        for l in rows {
-            let mut l = l?;
-            l.edges = assign.remove(&l.id).unwrap_or_default();
-            m.listeners.insert(l.id.clone(), l);
-        }
-    }
-
     if want(EntityKind::Profile) {
         let mut st = conn.prepare("SELECT id, name, system, body_json, intent_json FROM profiles")?;
         let rows = st.query_map([], |r| {
@@ -757,35 +723,6 @@ fn intent_text(stored: &Option<Value>, of: impl FnOnce() -> Value) -> Result<Str
         Some(Value::String(raw)) => Ok(raw.clone()),
         _ => to_json(&of()),
     }
-}
-
-pub fn write_listener(tx: &Transaction<'_>, l: &ListenerDef) -> Result<()> {
-    tx.execute(
-        "INSERT INTO listeners(id, name, proto, bind, interfaces_json, tls_json, api, ips_json, limits_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-         ON CONFLICT(id) DO UPDATE SET name = excluded.name, proto = excluded.proto, bind = excluded.bind,
-            interfaces_json = excluded.interfaces_json, tls_json = excluded.tls_json, api = excluded.api,
-            ips_json = excluded.ips_json, limits_json = excluded.limits_json",
-        params![
-            l.id,
-            l.name,
-            enum_str(&l.proto),
-            l.bind,
-            to_json(&l.interfaces)?,
-            l.tls.as_ref().map(to_json).transpose()?,
-            l.api as i64,
-            to_json(&l.ips)?,
-            to_json(&l.limits)?
-        ],
-    )?;
-    tx.execute("DELETE FROM listener_edges WHERE listener_id = ?1", [&l.id])?;
-    for e in &l.edges {
-        tx.execute(
-            "INSERT OR IGNORE INTO listener_edges(listener_id, edge_id) VALUES (?1, ?2)",
-            params![l.id, e],
-        )?;
-    }
-    Ok(())
 }
 
 /// Writes a profile's row: its effective definition and its intent (#71, `profile_live`).
@@ -1423,7 +1360,6 @@ fn entity_values(m: &Model, kind: EntityKind) -> Vec<(String, Value)> {
     }
     match kind {
         EntityKind::Edge => vals(&m.edges),
-        EntityKind::Listener => vals(&m.listeners),
         EntityKind::Profile => vals(&m.profiles),
         EntityKind::Upstream => vals(&m.upstreams),
         EntityKind::Proxy => vals(&m.proxies),

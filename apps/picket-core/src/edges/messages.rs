@@ -23,7 +23,6 @@ pub const MAX_MESSAGE: usize = 1 << 20;
 pub const MAX_HAVE_IDS: usize = 8;
 pub const MAX_HAVE_TARGETS: usize = 512;
 pub const MAX_CONDITIONS: usize = picket_api::session::MAX_CONDITIONS;
-pub const MAX_ALLOWED_BINDS: usize = 1024;
 pub const MAX_FLUSH_LOOKUPS: usize = 256;
 /// Upstreams an edge reports, a member of a routed group as `<upstream>@<group>` (#66).
 pub const MAX_UPSTREAMS: usize = picket_api::edge_limits::UPSTREAMS + picket_api::edge_limits::ROUTED_MEMBERS;
@@ -564,7 +563,6 @@ pub fn sanitize_hello(h: &mut Hello) -> Result<(), MessageError> {
         mem_total: _,
         mem_available: _,
         lookup_modules,
-        allowed_binds,
         updates_enabled: _,
         have,
         boot,
@@ -584,8 +582,6 @@ pub fn sanitize_hello(h: &mut Hello) -> Result<(), MessageError> {
     cut_opt(firmware, 128);
     lookup_modules.retain(|m| is_label(m));
     lookup_modules.truncate(MAX_LOOKUP_PROVIDERS);
-    allowed_binds.retain(|b| b.len() <= 64);
-    allowed_binds.truncate(MAX_ALLOWED_BINDS);
     sanitize_have(have);
     sanitize_conditions(conditions);
     sanitize_applied(applied);

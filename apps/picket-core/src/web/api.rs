@@ -10,7 +10,7 @@
 //! Every route is added once, with its OpenAPI operation, to the list [`routes`] returns: the
 //! router serves that list and `web::openapi` documents it (docs/decisions/0007).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use axum::Json;
 use axum::Router;
@@ -64,7 +64,6 @@ const fn entity<T: JsonSchema>(kind: EntityKind, path: &'static str, title: &'st
 
 /// Every collection with plain CRUD (edges and secrets have their own routes).
 pub const ENTITY_ROUTES: &[EntityRoute] = &[
-    entity::<model::ListenerDef>(EntityKind::Listener, "listeners", "Listeners"),
     entity::<model::ProfileDef>(EntityKind::Profile, "profiles", "Profiles"),
     entity::<model::ProxyDef>(EntityKind::Proxy, "proxies", "Proxies"),
     entity::<model::SqsQueueDef>(EntityKind::SqsQueue, "sqs-queues", "SQS queues"),
@@ -466,79 +465,6 @@ fn entity_routes(r: EntityRoute) -> Routes {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Listener check (#125)
-
-/// How a listener draft fits one edge.
-#[derive(Clone, Debug, Serialize, JsonSchema)]
-pub struct ListenerEdgeFit {
-    pub edge: String,
-    /// The edge's name; `None` for an id that names no edge.
-    pub name: Option<String>,
-    pub state: crate::edges::interfaces::FitState,
-    /// How current the interface inventory is that the check used.
-    pub inventory: crate::edges::interfaces::InventoryState,
-    pub problems: Vec<crate::edges::interfaces::ListenerProblem>,
-}
-
-/// `POST listener-checks`: one entry per edge the draft is assigned to (every edge when it
-/// names none), by edge id.
-#[derive(Clone, Debug, Serialize, JsonSchema)]
-pub struct ListenerValidation {
-    pub edges: Vec<ListenerEdgeFit>,
-}
-
-/// Checks a listener draft against what each of its edges reports and permits, and against the
-/// other listeners saved there (all but the one with the draft's `id`), before it is saved. It
-/// changes nothing and refuses no problem: a listener may be saved with problems (an
-/// interface that isn't there yet), and the edge's own checks decide when it applies the config.
-/// It refuses a draft naming more distinct edges than are configured (at least one), rather than
-/// leave some of them out.
-async fn validate_listener(
-    State(s): State<SharedState>,
-    ApiJson(draft): ApiJson<model::ListenerDef>,
-) -> ApiResult<Json<ListenerValidation>> {
-    let m = s.config.model().await?;
-    let ids: BTreeSet<String> = if draft.edges.is_empty() {
-        m.edges.keys().cloned().collect()
-    } else {
-        draft.edges.iter().cloned().collect()
-    };
-    let bound = m.edges.len().max(1);
-    if ids.len() > bound {
-        return Err(ApiError::bad_request(format!(
-            "edges: names {} distinct edges; at most {bound} can be checked",
-            ids.len()
-        )));
-    }
-    let edges = ids
-        .into_iter()
-        .map(|id| {
-            let live = s.edges.hub.live(&id);
-            let mut fit = crate::edges::interfaces::check_listener(
-                &draft,
-                &live,
-                crate::edges::interfaces::current(&live),
-            );
-            if let Some(other) = crate::config::validate::bind_conflict(&m, &draft, &id) {
-                fit.state = crate::edges::interfaces::FitState::Problem;
-                fit.problems.push(crate::edges::interfaces::ListenerProblem {
-                    code: crate::edges::interfaces::ProblemCode::BindConflict,
-                    detail: other.id.clone(),
-                });
-            }
-            ListenerEdgeFit {
-                name: m.edges.get(&id).map(|e| e.name.clone()),
-                edge: id,
-                state: fit.state,
-                inventory: fit.inventory,
-                problems: fit.problems,
-            }
-        })
-        .collect();
-    Ok(Json(ListenerValidation { edges }))
-}
-
-// ---------------------------------------------------------------------------------------------
 // Secrets (write-only values)
 
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
@@ -590,8 +516,6 @@ async fn delete_secret(
 pub struct EdgeView {
     #[serde(flatten)]
     pub edge: EdgeDef,
-    /// Listener ids assigned to this edge.
-    pub listeners: Vec<String>,
     pub status: Option<StatusSummary>,
 }
 
@@ -613,17 +537,10 @@ async fn edge_views(s: &SharedState) -> ApiResult<Vec<(String, EdgeView)>> {
     Ok(m.edges
         .values()
         .map(|e| {
-            let listeners = m
-                .listeners
-                .values()
-                .filter(|l| l.edges.contains(&e.id))
-                .map(|l| l.id.clone())
-                .collect();
             (
                 e.id.clone(),
                 EdgeView {
                     edge: e.clone(),
-                    listeners,
                     status: statuses.get(&e.id).cloned(),
                 },
             )
@@ -1871,19 +1788,6 @@ pub fn routes() -> Routes {
             .query::<ConfigChangeQuery>()
             .ok::<ConfigChangePage>(),
             config_changes,
-        )
-        .route(
-            Op::post(
-                // Not under `/listeners/`: a literal segment there would take every method of
-                // the listener with that id.
-                "/listener-checks",
-                "checkListener",
-                "Check a listener draft against the interfaces and binds each of its edges reports",
-                "listeners",
-            )
-            .body::<model::ListenerDef>()
-            .ok::<ListenerValidation>(),
-            validate_listener,
         )
         .route(
             Op::get(

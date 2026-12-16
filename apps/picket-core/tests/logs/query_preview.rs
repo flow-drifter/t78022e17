@@ -563,7 +563,6 @@ async fn preview_uses_ui_auth_csrf_and_rejects_unbounded_or_invalid_inputs() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn managed_children_and_any_follow_the_edges_early_paths() {
     let (c, edge) = setup().await;
-    put_entity(&c,"listeners","preview-dot",json!({"id":"preview-dot","name":"Preview DoT","proto":"dot","bind":"192.0.2.1:853","ips":["192.0.2.1"],"edges":[edge.id],"tls":{"managed":"dns.home.arpa"}})).await;
     common::settled(&c).await;
     let serving = c.state.edges.publisher.current(&edge.id).unwrap();
     let runtime = picket_edge::dns::runtime::DnsRuntime::build(serving.config.clone()).unwrap();
@@ -586,17 +585,12 @@ async fn managed_children_and_any_follow_the_edges_early_paths() {
     for n in ["dns.home.arpa", "strict.dns.home.arpa", "STRICT.DNS.HOME.ARPA."] {
         let r = preview(&c, body(&edge, n)).await;
         let qname = picket_wire::QName::from_text(n).unwrap();
-        let actual = runtime.managed_answer(qname.as_name()).unwrap();
-        assert_eq!(r["before"]["response"]["source"], "managed_listener", "{r}");
-        assert_eq!(r["before"]["response"]["addresses"], json!(actual.ips));
+        assert!(runtime.is_own_name(qname.as_name()));
+        assert_eq!(r["before"]["response"]["source"], "edge_name", "{r}");
     }
     for n in ["a.strict.dns.home.arpa", "unmanaged.home.arpa"] {
         let r = preview(&c, body(&edge, n)).await;
-        assert!(
-            runtime
-                .managed_answer(picket_wire::QName::from_text(n).unwrap().as_name())
-                .is_none()
-        );
+        assert!(!runtime.is_own_name(picket_wire::QName::from_text(n).unwrap().as_name()));
         assert_eq!(r["before"]["response"]["rcode"], "NXDOMAIN");
         assert!(!r["before"]["unknowns"].as_array().unwrap().is_empty());
     }
@@ -1311,7 +1305,7 @@ async fn a_full_sample_is_decided_even_after_the_displayed_trace_ends() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn forward_zone_and_listener_limits_match_the_serving_edge() {
+async fn forward_zone_limits_match_the_serving_edge() {
     let (c, edge) = setup().await;
     let limit = picket_edge::dns::runtime::bounds::MAX_ZONES_PER_PROFILE;
     let group = c
@@ -1327,7 +1321,6 @@ async fn forward_zone_and_listener_limits_match_the_serving_edge() {
         .clone();
     // Seed the definitions in one fixture transaction, then attach the zones around validation too:
     // a save refuses more than an edge runs.
-    let edge_id = edge.id.clone();
     let ids = c
         .state
         .db
@@ -1350,20 +1343,6 @@ async fn forward_zone_and_listener_limits_match_the_serving_edge() {
                     },
                 )?;
                 ids.push(id);
-            }
-            let listeners = picket_edge::dns::runtime::bounds::MAX_LISTENERS;
-            for i in 0..=listeners {
-                let managed = i == 0 || i == listeners;
-                let listener = serde_json::from_value(json!({
-                    "id": format!("preview-limit-{i:03}"),
-                    "name": format!("Limit {i}"),
-                    "proto": if managed { "dot" } else { "dns" },
-                    "bind": format!("192.0.2.1:{}", 5600 + i),
-                    "ips": ["192.0.2.1"],
-                    "edges": [edge_id],
-                    "tls": if managed { json!({"managed":format!("limit{i}.home.arpa")}) } else { json!(null) }
-                }))?;
-                picket_core::config::store::write_listener(&tx, &listener)?;
             }
             tx.commit()?;
             Ok::<_, anyhow::Error>(ids)
@@ -1395,22 +1374,6 @@ async fn forward_zone_and_listener_limits_match_the_serving_edge() {
     assert!(actual.zones.longest_match(qn.as_name()).is_none());
     let r = preview(&c, body(&edge, "exact.preview.demo")).await;
     assert_eq!(r["before"]["outcome"], "block_response", "{r}");
-    let listener_limit = picket_edge::dns::runtime::bounds::MAX_LISTENERS;
-    assert!(serving.config.listeners.len() > listener_limit);
-    for (name, admitted) in [
-        ("limit0.home.arpa".to_owned(), true),
-        (format!("limit{listener_limit}.home.arpa"), false),
-    ] {
-        let qn = picket_wire::QName::from_text(&name).unwrap();
-        assert_eq!(runtime.managed_answer(qn.as_name()).is_some(), admitted);
-        let r = preview(&c, body(&edge, &name)).await;
-        if admitted {
-            assert_eq!(r["before"]["response"]["source"], "managed_listener", "{r}");
-        } else {
-            assert_eq!(r["before"]["response"]["source"], "local", "{r}");
-            assert_eq!(r["before"]["response"]["rcode"], "NXDOMAIN", "{r}");
-        }
-    }
     c.stop.cancel();
 }
 
@@ -1449,53 +1412,6 @@ async fn proposed_previews_honor_key_bound_edge_lookup_capabilities() {
         assert_eq!(status.is_success(), accepted, "{status}: {r}");
         if !accepted {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{r}");
-        }
-    }
-    c.stop.cancel();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn managed_listener_answers_filter_families_and_report_nodata() {
-    let (c, edge) = setup().await;
-    for (ips, cases) in [
-        (
-            json!(["192.0.2.1"]),
-            vec![
-                ("A", vec!["192.0.2.1"]),
-                ("AAAA", vec![]),
-                ("TXT", vec![]),
-                ("ANY", vec![]),
-            ],
-        ),
-        (
-            json!(["192.0.2.1", "2001:db8::1"]),
-            vec![("A", vec!["192.0.2.1"]), ("AAAA", vec!["2001:db8::1"])],
-        ),
-        (
-            json!(
-                (1..=32)
-                    .map(|i| format!("192.0.2.{i}"))
-                    .chain(std::iter::once("2001:db8::1".into()))
-                    .collect::<Vec<_>>()
-            ),
-            vec![("AAAA", vec![])],
-        ),
-    ] {
-        let listener = json!({"id":"preview-dot","name":"Preview DoT","proto":"dot","bind":"192.0.2.1:853","ips":ips,"edges":[edge.id],"tls":{"managed":"dns.home.arpa"}});
-        if ips.as_array().unwrap().len() > picket_api::edge_limits::LISTENER_IPS {
-            let def: picket_core::config::model::ListenerDef = serde_json::from_value(listener).unwrap();
-            store_around_validation(&c, move |tx| picket_core::config::store::write_listener(tx, &def)).await;
-        } else {
-            put_entity(&c, "listeners", "preview-dot", listener).await;
-        }
-        common::settled(&c).await;
-        for (qt, expected) in cases {
-            let mut b = body(&edge, "strict.dns.home.arpa");
-            b["qtype"] = json!(qt);
-            let r = preview(&c, b).await;
-            assert_eq!(r["before"]["response"]["addresses"], json!(expected), "{qt}: {r}");
-            assert_eq!(r["before"]["response"]["rcode"], "NOERROR", "{r}");
-            assert_eq!(r["before"]["response"]["nodata"], expected.is_empty(), "{r}");
         }
     }
     c.stop.cancel();

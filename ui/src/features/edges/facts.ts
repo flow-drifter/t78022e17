@@ -164,8 +164,6 @@ export function eventWords(kind: string, detail: unknown): { title: string; text
       return { title, text: `Started using ${versionSubject(d)}${d.part && d.part !== "head" ? ` (part ${detailText(d.part)})` : ""}, version ${short(d.head ?? d.config ?? d.bundle)}.` };
     case "activation_failed":
       return { title, text: `Could not apply ${versionSubject(d)}, version ${short(d.head)}${d.stage ? `, at the step "${detailText(d.stage)}"` : ""}: ${detailText(d.reason) ?? "the edge gave no reason"}. Its rollout status shows what it serves now.` };
-    case "listener_rejected":
-      return { title, text: `The listener ${detailText(d.listener) ?? "?"} on ${detailText(d.bind) ?? "?"}: the edge's own configuration does not permit that address.` };
     case "update_ok":
       return { title, text: d.version ? `Now running ${detailText(d.version)}.` : null };
     case "update_failed":

@@ -4,7 +4,7 @@
 // to keep here.
 import type { LinkProps } from "@tanstack/react-router";
 import type { EntityKind } from "@/api/entities";
-import type { FeedDef, ListenerDef, UpstreamDef } from "@/api/types";
+import type { FeedDef, UpstreamDef } from "@/api/types";
 import { partOf, type Part } from "@/components/patterns/steps";
 import { BUNDLE_LABELS } from "@/features/bundles/settings";
 import { LABELS as EDGE_LABELS } from "@/features/edges/settings";
@@ -13,7 +13,6 @@ import { PROVIDER_LABELS } from "@/features/feed-providers/settings";
 import { PROVIDER_PARTS } from "@/features/feed-providers/steps";
 import { FEED_LABELS, gateSpecs } from "@/features/feeds/settings";
 import { FEED_PARTS } from "@/features/feeds/steps";
-import { LABELS as LISTENER_LABELS, PATHS as LISTENER_PATHS } from "@/features/listeners/listener-page";
 import { LOOKUP_LABELS } from "@/features/lookup-providers/settings";
 import { LOOKUP_PARTS } from "@/features/lookup-providers/steps";
 import { FIELDS } from "@/features/profiles/model";
@@ -37,7 +36,7 @@ export interface Holder {
 }
 
 export interface FoundSetting {
-  /** Core's path for it, which its form knows it by. */
+  /** Core's path for it. */
   path: string;
   label: string;
   /** Null for a setting of Picket itself, on the Settings page. */
@@ -47,8 +46,6 @@ export interface FoundSetting {
   search: Record<string, string>;
   /** What it does, where the page has it as text. */
   help?: string;
-  /** Core's path, where the form knows the setting by another. */
-  corePath?: string;
   /** Whether one of the holder's objects has it, where not all do. */
   fits?: (object: unknown) => boolean;
 }
@@ -89,7 +86,6 @@ const UPSTREAM: Holder = { one: "upstream", many: "Upstreams", entity: "upstream
 const GROUP: Holder = { one: "upstream group", many: "Upstream groups", entity: "upstream-groups", to: "/upstream-groups/$groupId", param: "groupId" };
 const ZONE: Holder = { one: "forward zone", many: "Forward zones", entity: "forward-zones", to: "/forward-zones/$zoneId", param: "zoneId" };
 const TRUST_STORE: Holder = { one: "trust store", many: "Trust stores", entity: "trust-stores", to: "/trust-stores/$storeId", param: "storeId" };
-const LISTENER: Holder = { one: "listener", many: "Listeners", entity: "listeners", to: "/listeners/$listenerId", param: "listenerId" };
 
 const profileLabels = Object.fromEntries(Object.entries(FIELDS).map(([path, f]) => [path, f.label]));
 function inProfile(path: string): Place {
@@ -99,10 +95,6 @@ function inProfile(path: string): Place {
 
 /** A manual list has no download to judge, so most gates are not on its page. */
 const hasGate = (path: string) => (feed: unknown) => gateSpecs(feed as FeedDef).some((g) => g.path === path && g.applies?.applies !== false);
-
-/** The listener settings that only some protocols have. */
-const LISTENER_PROTO: Record<string, ListenerDef["proto"][]> = { udp_payload: ["dns"], "tls.managed": ["dot", "doh"], api: ["doh"] };
-const hasProto = (path: string) => (l: unknown) => LISTENER_PROTO[path]?.includes((l as ListenerDef).proto) ?? true;
 
 export const FOUND_SETTINGS: FoundSetting[] = [
   ...of(PROFILE, profileLabels, inProfile),
@@ -116,7 +108,6 @@ export const FOUND_SETTINGS: FoundSetting[] = [
   ...of(GROUP, GROUP_LABELS, onPage),
   ...of(ZONE, ZONE_LABELS, onPage),
   ...of(TRUST_STORE, TRUST_STORE_LABELS, onPage),
-  ...of(LISTENER, LISTENER_LABELS, onPage).map((s) => ({ ...s, corePath: LISTENER_PATHS[s.path as keyof typeof LISTENER_PATHS], fits: hasProto(s.path) })),
   ...SETTINGS.map((s): FoundSetting => ({ path: s.key, label: s.label, holder: null, place: tabLabel(s.tab), search: { tab: s.tab }, help: s.help })),
 ];
 
@@ -131,7 +122,7 @@ export function findSettings(typed: string, here?: Holder | null): FoundSetting[
   const want = words(typed);
   if (want.length === 0) return [];
   const score = (s: FoundSetting): number => {
-    const fields = [words(s.label), words(`${s.place ?? ""} ${s.holder?.many ?? "Settings"} ${s.path} ${s.corePath ?? ""}`), words(s.help ?? "")];
+    const fields = [words(s.label), words(`${s.place ?? ""} ${s.holder?.many ?? "Settings"} ${s.path}`), words(s.help ?? "")];
     let worst = 0;
     for (const w of want) {
       const at = fields.findIndex((f) => f.some((x) => x.startsWith(w)));

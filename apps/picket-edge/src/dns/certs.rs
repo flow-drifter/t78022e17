@@ -1,36 +1,29 @@
-//! Listener certificates (edge.md §5 "Certificates").
+//! The DoT and DoH certificates.
 //!
-//! - **Managed** (`"tls": {"managed": "dns.home.arpa"}`): the edge generates an ECDSA P-256 key
-//!   (browsers don't accept Ed25519 certificates) and sends a CSR to core (`POST /v1/csr`); core
-//!   signs a 397-day leaf whose SANs it takes from the listener's config (the name, `*.name` and
-//!   the listener IPs inside RFC 1918 or ULA). The edge renews it 265 days after issue, or at once
-//!   when its SANs no longer match the config, or when another root than the LAN CA root the
-//!   config names (`lanca_root`) issued it: a `lanca.zones` change makes a new root (core.md
-//!   §11), and an edge that was offline re-issues when it gets the config. On a synchronised
-//!   clock, a certificate that starts in the future (signed while a clock was ahead) is replaced
-//!   too (README §2 Clocks). A failed request is retried with the session backoff (1 s → 60 s,
-//!   jitter). An expired certificate is still served. The root that signed what each listener
-//!   serves goes to core in `hello` and every heartbeat (`cert_roots`, api.md §3), at once after a
-//!   new certificate: core shows each listener's state from it, and trusts only the current root
-//!   (core.md §11), so it reaches a listener once it serves a certificate from that root. Key and
-//!   chain are kept
-//!   together in `<data_dir>/tls/<listener>.pem` (0600) and served from there after a restart,
-//!   with or without core. The pair is replaced in one fsync'd rename, so a crash leaves the old
-//!   pair or the new one, never a new key with the old certificate; the pair it replaced stays in
-//!   `<listener>.prev.pem`, the fallback when the current file doesn't load (README §2
-//!   "Restarts").
-//! - **Files** (`cert_file`, `key_file`): read and reloaded on change (size or mtime), keeping
-//!   the last good pair when a new one doesn't load.
+//! The edge generates an ECDSA P-256 key (browsers don't accept Ed25519 certificates) and sends a
+//! CSR to core (`POST /v1/csr`); core signs a 397-day leaf for the listener's name and `*.name`.
+//! The edge renews it 265 days after issue, or at once when the config has another name, or when
+//! another root than the LAN CA root the config names (`lanca_root`) issued it: a `lanca.zones`
+//! change makes a new root, and an edge that was offline re-issues when it gets the config. On a
+//! synchronised clock, a certificate that starts in the future (signed while a clock was ahead) is
+//! replaced too. A failed request is retried with the session backoff (1 s → 60 s, jitter). An
+//! expired certificate is still served. The root that signed what each listener serves goes to core
+//! in `hello` and every heartbeat (`cert_roots`), at once after a new certificate: core shows each
+//! listener's state from it.
+//!
+//! Key and chain are kept together in `<data_dir>/tls/<listener>.pem` (0600) and served from there
+//! after a restart, with or without core. The pair is replaced in one fsync'd rename, so a crash
+//! leaves the old pair or the new one, never a new key with the old certificate; the pair it
+//! replaced stays in `<listener>.prev.pem`, the fallback when the current file doesn't load.
 //!
 //! A TLS listener serves whatever its slot holds now ([`CertSlot`] is the rustls resolver), so a
-//! renewal or reload never rebinds; with nothing to serve, handshakes fail until a certificate
-//! arrives. Listeners speak only TLS 1.3 ([`CertSlot::server_config`]).
+//! renewal never rebinds; with nothing to serve, handshakes fail until a certificate arrives.
+//! Listeners speak only TLS 1.3 ([`CertSlot::server_config`]).
 
 use std::collections::HashMap;
-use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use rustls::server::{ClientHello, ResolvesServerCert};
@@ -53,32 +46,24 @@ pub const RENEW_BEFORE_EXPIRY: Duration = Duration::from_secs((397 - 265) * 86_4
 /// Largest certificate or key file read.
 pub const MAX_PEM: u64 = 1 << 20;
 
-/// What a listener's certificate comes from.
+/// What a listener's certificate must be.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CertSource {
-    /// `root`: the LAN CA root that must have issued it (`EdgeConfig.lanca_root`), if named.
-    Managed {
-        name: String,
-        ips: Vec<IpAddr>,
-        root: Option<String>,
-    },
-    Files {
-        cert: PathBuf,
-        key: PathBuf,
-    },
+pub struct Wanted {
+    pub name: String,
+    /// The LAN CA root that must have issued it (`EdgeConfig.lanca_root`), if named.
+    pub root: Option<String>,
 }
 
 /// What `status` shows of a certificate.
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct CertInfo {
-    pub source: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub not_before: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub not_after: Option<String>,
     pub names: Vec<String>,
     /// The fingerprint (`picket_api::ids::cert_fingerprint`) of the chain certificate that signed
-    /// the leaf: the LAN CA root for a managed certificate.
+    /// the leaf: the LAN CA root.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub root: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -87,8 +72,6 @@ pub struct CertInfo {
     pub not_before_ts: Option<i64>,
     #[serde(skip)]
     pub not_after_ts: Option<i64>,
-    #[serde(skip)]
-    pub ip_sans: Vec<IpAddr>,
 }
 
 struct Retry {
@@ -99,16 +82,15 @@ struct Retry {
 /// One TLS listener's certificate, swapped in place.
 pub struct CertSlot {
     pub listener: Arc<str>,
-    source: ArcSwap<CertSource>,
+    wanted: ArcSwap<Wanted>,
     key: ArcSwapOption<CertifiedKey>,
     info: ArcSwap<CertInfo>,
     retry: Mutex<Retry>,
-    files_seen: Mutex<Option<(u64, SystemTime, u64, SystemTime)>>,
     loaded_from_disk: Mutex<bool>,
     /// The settings core last issued this slot's certificate for: a SAN mismatch asks again only
     /// when the settings changed since (core decides the SANs; a difference it keeps making
     /// mustn't turn into a request every backoff period).
-    issued_for: Mutex<Option<CertSource>>,
+    issued_for: Mutex<Option<Wanted>>,
 }
 
 impl std::fmt::Debug for CertSlot {
@@ -127,17 +109,16 @@ impl ResolvesServerCert for CertSlot {
 }
 
 impl CertSlot {
-    fn new(listener: Arc<str>, source: CertSource) -> Self {
+    fn new(listener: Arc<str>, wanted: Wanted) -> Self {
         Self {
             listener,
-            source: ArcSwap::from_pointee(source),
+            wanted: ArcSwap::from_pointee(wanted),
             key: ArcSwapOption::empty(),
             info: ArcSwap::from_pointee(CertInfo::default()),
             retry: Mutex::new(Retry {
                 next: None,
                 delay: Duration::ZERO,
             }),
-            files_seen: Mutex::new(None),
             loaded_from_disk: Mutex::new(false),
             issued_for: Mutex::new(None),
         }
@@ -149,12 +130,6 @@ impl CertSlot {
 
     pub fn info(&self) -> Arc<CertInfo> {
         self.info.load_full()
-    }
-
-    /// The DNS names the certificate holds (for the DoT SNI profile prefix of file
-    /// certificates).
-    pub fn names(&self) -> Vec<String> {
-        self.info.load().names.clone()
     }
 
     fn set(&self, key: Arc<CertifiedKey>, info: CertInfo) {
@@ -193,11 +168,8 @@ fn cert_date(unix_secs: i64) -> Option<String> {
     Some(dt.strftime("%Y-%m-%dT%H:%M:%S+00:00").to_string())
 }
 /// Parses a leaf for what `status` and renewal need.
-fn describe(chain: &[CertificateDer<'static>], source: &'static str) -> CertInfo {
-    let mut info = CertInfo {
-        source,
-        ..Default::default()
-    };
+fn describe(chain: &[CertificateDer<'static>]) -> CertInfo {
+    let mut info = CertInfo::default();
     let Some(leaf) = chain.first() else { return info };
     let Ok((_, c)) = x509_parser::parse_x509_certificate(leaf.as_ref()) else {
         return info;
@@ -218,17 +190,8 @@ fn describe(chain: &[CertificateDer<'static>], source: &'static str) -> CertInfo
     info.not_after = cert_date(na);
     if let Ok(Some(san)) = c.subject_alternative_name() {
         for n in &san.value.general_names {
-            match n {
-                x509_parser::extensions::GeneralName::DNSName(d) => info.names.push(d.to_ascii_lowercase()),
-                x509_parser::extensions::GeneralName::IPAddress(b) => {
-                    let ip = match b.len() {
-                        4 => <[u8; 4]>::try_from(*b).ok().map(IpAddr::from),
-                        16 => <[u8; 16]>::try_from(*b).ok().map(IpAddr::from),
-                        _ => None,
-                    };
-                    info.ip_sans.extend(ip);
-                }
-                _ => {}
+            if let x509_parser::extensions::GeneralName::DNSName(d) = n {
+                info.names.push(d.to_ascii_lowercase());
             }
         }
     }
@@ -261,23 +224,11 @@ pub fn certified_key(
     Ok((Arc::new(ck), chain))
 }
 
-/// The SANs core puts on a managed listener's leaf (edge.md §5): the name, `*.name`, and the
-/// listener IPs inside RFC 1918 or ULA.
-pub fn desired_sans(name: &str, ips: &[IpAddr]) -> (Vec<String>, Vec<IpAddr>) {
-    let name = name.trim_end_matches('.').to_ascii_lowercase();
-    let mut dns = vec![name.clone(), format!("*.{name}")];
-    dns.sort();
-    let mut v: Vec<IpAddr> = ips
-        .iter()
-        .map(|ip| ip.to_canonical())
-        .filter(|ip| match ip {
-            IpAddr::V4(a) => a.is_private(),
-            IpAddr::V6(a) => (a.segments()[0] & 0xfe00) == 0xfc00,
-        })
-        .collect();
-    v.sort();
-    v.dedup();
-    (dns, v)
+/// The names on a listener's certificate.
+pub fn desired_sans(name: &str) -> Vec<String> {
+    let mut names = vec![name.to_owned(), format!("*.{name}")];
+    names.sort();
+    names
 }
 
 /// The listener certificates.
@@ -295,7 +246,7 @@ impl Certs {
     }
 
     /// Makes the slots match the TLS listeners of a config; returns each listener's slot.
-    /// `lanca_root` is the config's LAN CA root, which must have issued managed certificates.
+    /// `lanca_root` is the config's LAN CA root, which must have issued their certificates.
     pub fn sync(
         &self,
         listeners: &[Arc<ListenerSpec>],
@@ -305,24 +256,15 @@ impl Certs {
         let mut next = HashMap::new();
         let mut changed = false;
         for l in listeners {
-            let Some(tls) = &l.tls else { continue };
-            let source = match (&tls.managed, &tls.cert_file, &tls.key_file) {
-                (Some(n), _, _) => CertSource::Managed {
-                    name: n.trim_end_matches('.').to_ascii_lowercase(),
-                    ips: l.ips.clone(),
-                    root: lanca_root.map(str::to_owned),
-                },
-                (None, Some(c), Some(k)) => CertSource::Files {
-                    cert: PathBuf::from(c),
-                    key: PathBuf::from(k),
-                },
-                _ => continue,
+            let Some(name) = &l.name else { continue };
+            let wanted = Wanted {
+                name: name.clone(),
+                root: lanca_root.map(str::to_owned),
             };
             let slot = match g.get(&l.id) {
                 Some(s) => {
-                    if **s.source.load() != source {
-                        s.source.store(Arc::new(source));
-                        *s.files_seen.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                    if **s.wanted.load() != wanted {
+                        s.wanted.store(Arc::new(wanted));
                         s.retry.lock().unwrap_or_else(|p| p.into_inner()).next = None;
                         changed = true;
                     }
@@ -330,7 +272,7 @@ impl Certs {
                 }
                 None => {
                     changed = true;
-                    Arc::new(CertSlot::new(Arc::clone(&l.id), source))
+                    Arc::new(CertSlot::new(Arc::clone(&l.id), wanted))
                 }
             };
             next.insert(Arc::clone(&l.id), slot);
@@ -351,14 +293,14 @@ impl Certs {
             .cloned()
     }
 
-    /// `cert_roots` for `hello` and `heartbeat` (api.md §3): each managed listener holding a
-    /// certificate, and the root that signed the one it serves now. Core shows each listener as on
-    /// the current root or another from it (core.md §11): a certificate core signed but the edge
-    /// never installed still shows the old root.
+    /// `cert_roots` for `hello` and `heartbeat`: each listener holding a certificate, and the root
+    /// that signed the one it serves now. Core shows each listener as on the current root or
+    /// another from it: a certificate core signed but the edge never installed still shows the old
+    /// root.
     pub fn served_roots(&self) -> std::collections::BTreeMap<String, String> {
         self.all()
             .into_iter()
-            .filter(|s| matches!(**s.source.load(), CertSource::Managed { .. }) && s.has_cert())
+            .filter(|s| s.has_cert())
             .filter_map(|s| Some((s.listener.to_string(), s.info().root.clone()?)))
             .collect()
     }
@@ -375,53 +317,7 @@ impl Certs {
     /// One pass over every slot.
     pub async fn check_all(&self, edge: &Edge, core: Option<&Arc<CoreClient>>) {
         for s in self.all() {
-            match &**s.source.load() {
-                CertSource::Files { cert, key } => check_files(&s, cert, key),
-                CertSource::Managed { name, ips, root } => {
-                    check_managed(edge, core, &s, name, ips, root.as_deref()).await
-                }
-            }
-        }
-    }
-}
-
-fn file_stamp(p: &Path) -> Option<(u64, SystemTime)> {
-    let m = std::fs::metadata(p).ok()?;
-    Some((m.len(), m.modified().ok()?))
-}
-
-fn check_files(s: &CertSlot, cert: &Path, key: &Path) {
-    let (Some(c), Some(k)) = (file_stamp(cert), file_stamp(key)) else {
-        if !s.has_cert() {
-            s.set_error(format!("{} or {} can't be read", cert.display(), key.display()));
-        }
-        return;
-    };
-    let stamp = (c.0, c.1, k.0, k.1);
-    {
-        let seen = s.files_seen.lock().unwrap_or_else(|p| p.into_inner());
-        if *seen == Some(stamp) {
-            return;
-        }
-    }
-    let loaded = fsutil::read_bounded(cert, MAX_PEM)
-        .and_then(|c| fsutil::read_bounded(key, MAX_PEM).map(|k| (c, k)))
-        .map_err(anyhow::Error::from)
-        .and_then(|(c, k)| certified_key(&c, &k));
-    match loaded {
-        Ok((ck, chain)) => {
-            s.set(ck, describe(&chain, "files"));
-            *s.files_seen.lock().unwrap_or_else(|p| p.into_inner()) = Some(stamp);
-        }
-        Err(e) => {
-            tracing::warn!(
-                "listener {}: certificate files don't load (keeping the last good pair): {}",
-                s.listener,
-                crate::diag::cap_chain(&e)
-            );
-            s.set_error(crate::diag::cap_chain(&e));
-            // Try again only when the files change again.
-            *s.files_seen.lock().unwrap_or_else(|p| p.into_inner()) = Some(stamp);
+            check(edge, core, &s).await;
         }
     }
 }
@@ -442,7 +338,7 @@ pub fn combined_pem(key_pem: &str, chain_pem: &str) -> String {
     s
 }
 
-/// Loads a managed listener's stored pair from `dir`: the current one, else the one it replaced.
+/// Loads a TLS listener's stored pair from `dir`: the current one, else the one it replaced.
 /// The flag says the previous one was used.
 pub fn load_stored(
     dir: &Path,
@@ -465,7 +361,7 @@ pub fn load_stored(
     None
 }
 
-/// Stores a managed listener's new pair (`pem`: key and chain) in `dir`: the current pair, when
+/// Stores a TLS listener's new pair (`pem`: key and chain) in `dir`: the current pair, when
 /// it loads, becomes the previous one, then the new one replaces it. Each step is one atomic,
 /// fsync'd write, so a crash at any point leaves a pair that loads.
 pub fn store_pair(dir: &Path, listener: &str, pem: &[u8]) -> std::io::Result<()> {
@@ -479,21 +375,15 @@ pub fn store_pair(dir: &Path, listener: &str, pem: &[u8]) -> std::io::Result<()>
     fsutil::atomic_write_at(&dirfd, &cur, pem, WriteOpts::mode(0o600))
 }
 
-/// Whether a managed certificate needs a new one: none; SANs that don't match the config, or
-/// another issuer than the LAN CA root it names (`root`, core.md §11), unless core issued it for
-/// these very settings (`issued_for_current`); or, on a synchronised clock, 265 days past issue,
-/// or a start (`not_before`) still in the future: signed while a clock was ahead, it isn't valid
-/// yet and nothing else would replace it before its renewal date (README §2 Clocks).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a pure decision over a slot's facts, kept apart from the slot so tests can call it"
-)]
+/// Whether a listener needs a new certificate: it has none; its names aren't the config's, or
+/// another root than the LAN CA root it names issued it, unless core issued it for these very
+/// settings (`issued_for_current`); or, on a synchronised clock, 265 days past issue, or a start
+/// (`not_before`) still in the future: signed while a clock was ahead, it isn't valid yet and
+/// nothing else would replace it before its renewal date.
 pub fn needs_renewal(
     info: &CertInfo,
     has: bool,
-    name: &str,
-    ips: &[IpAddr],
-    root: Option<&str>,
+    wanted: &Wanted,
     issued_for_current: bool,
     clock_synced: bool,
     now: i64,
@@ -501,14 +391,11 @@ pub fn needs_renewal(
     if !has {
         return true;
     }
-    let (want_dns, want_ips) = desired_sans(name, ips);
+    let want_dns = desired_sans(&wanted.name);
     let mut have_dns = info.names.clone();
     have_dns.sort();
-    let mut have_ips: Vec<IpAddr> = info.ip_sans.iter().map(|i| i.to_canonical()).collect();
-    have_ips.sort();
-    have_ips.dedup();
-    let other_root = root.is_some_and(|r| info.root.as_deref() != Some(r));
-    if !issued_for_current && (have_dns != want_dns || have_ips != want_ips || other_root) {
+    let other_root = wanted.root.is_some() && info.root != wanted.root;
+    if !issued_for_current && (have_dns != want_dns || other_root) {
         return true;
     }
     if !clock_synced {
@@ -521,14 +408,7 @@ pub fn needs_renewal(
     }
 }
 
-async fn check_managed(
-    edge: &Edge,
-    core: Option<&Arc<CoreClient>>,
-    s: &Arc<CertSlot>,
-    name: &str,
-    ips: &[IpAddr],
-    root: Option<&str>,
-) {
+async fn check(edge: &Edge, core: Option<&Arc<CoreClient>>, s: &Arc<CertSlot>) {
     let dir = edge.layout.tls_dir();
     {
         let mut loaded = s.loaded_from_disk.lock().unwrap_or_else(|p| p.into_inner());
@@ -541,25 +421,19 @@ async fn check_managed(
                         s.listener
                     );
                 }
-                s.set(ck, describe(&chain, "managed"));
+                s.set(ck, describe(&chain));
             }
         }
     }
     let info = s.info();
     let now = Timestamp::now().as_second();
-    let current = CertSource::Managed {
-        name: name.to_owned(),
-        ips: ips.to_vec(),
-        root: root.map(str::to_owned),
-    };
+    let current = Wanted::clone(&s.wanted.load());
     let issued_for_current =
         s.issued_for.lock().unwrap_or_else(|p| p.into_inner()).as_ref() == Some(&current);
     if !needs_renewal(
         &info,
         s.has_cert(),
-        name,
-        ips,
-        root,
+        &current,
         issued_for_current,
         edge.clock.synced(),
         now,
@@ -644,7 +518,7 @@ async fn request(core: &Arc<CoreClient>, s: &Arc<CertSlot>, dir: &Path) -> anyho
     }
     fsutil::create_dir_all_mode(dir, 0o700)?;
     store_pair(dir, &s.listener, combined_pem(&key_pem, &chain_pem).as_bytes())?;
-    s.set(ck, describe(&chain, "managed"));
+    s.set(ck, describe(&chain));
     tracing::info!("listener {}: new certificate from core", s.listener);
     Ok(())
 }
@@ -676,20 +550,6 @@ pub async fn run(edge: Arc<Edge>, core: Option<Arc<CoreClient>>) -> anyhow::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn sans_follow_the_config() {
-        let (dns, ips) = desired_sans(
-            "DNS.home.arpa.",
-            &[
-                "192.168.1.1".parse().unwrap(),
-                "8.8.8.8".parse().unwrap(),
-                "fd00::1".parse().unwrap(),
-            ],
-        );
-        assert_eq!(dns, vec!["*.dns.home.arpa", "dns.home.arpa"]);
-        assert_eq!(ips.len(), 2, "public listener IPs are left out");
-    }
 
     /// Golden (F4: `status`'s certificate dates; plan §5 step 1, unchanged after the move to
     /// jiff): RFC 3339 with `+00:00` in whole seconds, and the Unix seconds, including a
@@ -734,7 +594,7 @@ mod tests {
             params.not_before = nb;
             params.not_after = na;
             let cert = params.self_signed(&kp).unwrap();
-            let info = describe(&[cert.der().clone()], "user");
+            let info = describe(&[cert.der().clone()]);
             let got = (
                 info.not_before.as_deref().unwrap(),
                 info.not_before_ts.unwrap(),
@@ -755,7 +615,7 @@ mod tests {
     }
 
     fn leaf_names(dir: &Path) -> Option<(Vec<String>, bool)> {
-        load_stored(dir, "lan-dot").map(|(_, chain, prev)| (describe(&chain, "managed").names, prev))
+        load_stored(dir, "lan-dot").map(|(_, chain, prev)| (describe(&chain).names, prev))
     }
 
     /// D9 (README §2 Restarts, edge.md §5): a renewal interrupted at any point leaves a stored
@@ -803,78 +663,62 @@ mod tests {
 
     #[test]
     fn renewal_rules() {
-        let ips: Vec<IpAddr> = vec!["192.168.1.1".parse().unwrap()];
+        let want = |name: &str, root: Option<&str>| Wanted {
+            name: name.into(),
+            root: root.map(Into::into),
+        };
         let mut info = CertInfo {
             names: vec!["dns.home.arpa".into(), "*.dns.home.arpa".into()],
-            ip_sans: ips.clone(),
             not_before_ts: Some(0),
             not_after_ts: Some(397 * 86_400),
             ..Default::default()
         };
         let day = 86_400;
-        let n = "dns.home.arpa";
+        let w = want("dns.home.arpa", None);
         assert!(
-            needs_renewal(&info, false, n, &ips, None, false, true, 0),
+            needs_renewal(&info, false, &w, false, true, 0),
             "no certificate yet"
         );
-        assert!(!needs_renewal(&info, true, n, &ips, None, false, true, 264 * day));
-        assert!(needs_renewal(&info, true, n, &ips, None, false, true, 265 * day));
+        assert!(!needs_renewal(&info, true, &w, false, true, 264 * day));
+        assert!(needs_renewal(&info, true, &w, false, true, 265 * day));
         assert!(
-            !needs_renewal(&info, true, n, &ips, None, false, false, 400 * day),
+            !needs_renewal(&info, true, &w, false, false, 400 * day),
             "no wall-clock decision before the clock is synchronised"
         );
-        // README §2 Clocks: a start still in the future (signed while a clock was ahead) is
-        // replaced once the clock is synchronised, even when core issued it for these settings.
+        // A start still in the future (signed while a clock was ahead) is replaced once the clock
+        // is synchronised, even when core issued it for these settings.
         let future = CertInfo {
             not_before_ts: Some(10 * day),
             not_after_ts: Some(407 * day),
             ..info.clone()
         };
-        assert!(needs_renewal(&future, true, n, &ips, None, true, true, 9 * day));
-        assert!(!needs_renewal(&future, true, n, &ips, None, true, false, 9 * day));
-        assert!(!needs_renewal(&future, true, n, &ips, None, true, true, 10 * day));
-        let other = "other.home.arpa";
+        assert!(needs_renewal(&future, true, &w, true, true, 9 * day));
+        assert!(!needs_renewal(&future, true, &w, true, false, 9 * day));
+        assert!(!needs_renewal(&future, true, &w, true, true, 10 * day));
+        let other = want("other.home.arpa", None);
         assert!(
-            needs_renewal(&info, true, other, &ips, None, false, false, 0),
-            "SANs changed"
+            needs_renewal(&info, true, &other, false, false, 0),
+            "the name changed"
         );
         assert!(
-            !needs_renewal(&info, true, other, &ips, None, true, false, 0),
+            !needs_renewal(&info, true, &other, true, false, 0),
             "core already issued for these settings: no request loop"
         );
-        // core.md §11: a new LAN CA root replaces certificates from the old one at once, clock or
-        // not; one core issued for these settings ends the requests.
+        // A new LAN CA root replaces certificates from the old one at once, clock or not; one core
+        // issued for these settings ends the requests.
         info.root = Some("SHA256:old".into());
-        assert!(!needs_renewal(
-            &info,
-            true,
-            n,
-            &ips,
-            Some("SHA256:old"),
-            false,
-            false,
-            0
-        ));
+        let old = want("dns.home.arpa", Some("SHA256:old"));
+        assert!(!needs_renewal(&info, true, &old, false, false, 0));
+        let new = want("dns.home.arpa", Some("SHA256:new"));
         assert!(
-            needs_renewal(&info, true, n, &ips, Some("SHA256:new"), false, false, 0),
+            needs_renewal(&info, true, &new, false, false, 0),
             "another root issued it"
         );
-        assert!(!needs_renewal(
-            &info,
-            true,
-            n,
-            &ips,
-            Some("SHA256:new"),
-            true,
-            false,
-            0
-        ));
+        assert!(!needs_renewal(&info, true, &new, true, false, 0));
         assert!(
-            !needs_renewal(&info, true, n, &ips, None, false, false, 0),
+            !needs_renewal(&info, true, &w, false, false, 0),
             "a config without a root checks none"
         );
-        info.ip_sans.clear();
-        assert!(needs_renewal(&info, true, n, &ips, None, false, false, 0));
     }
 
     /// The issuer is read from the stored chain, and only a chain certificate that signed the
@@ -896,7 +740,7 @@ mod tests {
             .unwrap();
         let chain = vec![leaf.der().clone(), ca_cert.der().clone()];
         assert_eq!(
-            describe(&chain, "managed").root.as_deref(),
+            describe(&chain).root.as_deref(),
             Some(picket_api::ids::cert_fingerprint(ca_cert.der()).as_str())
         );
         // A chain whose second certificate didn't sign the leaf names no root.
@@ -908,6 +752,6 @@ mod tests {
             .push(rcgen::DnType::CommonName, "test root");
         let other = other.self_signed(&other_key).unwrap();
         let chain = vec![leaf.der().clone(), other.der().clone()];
-        assert_eq!(describe(&chain, "managed").root, None);
+        assert_eq!(describe(&chain).root, None);
     }
 }

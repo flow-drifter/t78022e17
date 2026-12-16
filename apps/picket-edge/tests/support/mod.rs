@@ -181,13 +181,12 @@ pub struct CsrSigner {
     pub ca_key_pem: String,
     pub ca_cert_pem: String,
     pub dns_names: Vec<String>,
-    pub ips: Vec<std::net::IpAddr>,
     /// (year, month, day) of `not_before`; `not_after` is 397 days later.
     pub not_before: (i32, u8, u8),
 }
 
 impl CsrSigner {
-    pub fn new(names: &[&str], ips: &[&str], not_before: (i32, u8, u8)) -> Self {
+    pub fn new(names: &[&str], not_before: (i32, u8, u8)) -> Self {
         let kp = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
         p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
@@ -199,7 +198,6 @@ impl CsrSigner {
             ca_key_pem: kp.serialize_pem(),
             ca_cert_pem: cert.pem(),
             dns_names: names.iter().map(|s| s.to_string()).collect(),
-            ips: ips.iter().map(|s| s.parse().unwrap()).collect(),
             not_before,
         }
     }
@@ -208,13 +206,11 @@ impl CsrSigner {
     /// them from the listener's config, api.md §2).
     pub fn sign(&self, csr_pem: &str) -> Option<(String, String)> {
         let mut req = rcgen::CertificateSigningRequestParams::from_pem(csr_pem).ok()?;
-        let mut sans: Vec<rcgen::SanType> = self
+        req.params.subject_alt_names = self
             .dns_names
             .iter()
             .map(|n| rcgen::SanType::DnsName(n.clone().try_into().unwrap()))
             .collect();
-        sans.extend(self.ips.iter().map(|ip| rcgen::SanType::IpAddress(*ip)));
-        req.params.subject_alt_names = sans;
         let (y, m, d) = self.not_before;
         req.params.not_before = rcgen::date_time_ymd(y, m, d);
         req.params.not_after = req.params.not_before + std::time::Duration::from_secs(397 * 86_400);

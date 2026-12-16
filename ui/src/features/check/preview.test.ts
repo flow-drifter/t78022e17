@@ -102,8 +102,8 @@ describe("names no list is read for", () => {
     const p = run({ forward_zones: ["lan", "deep"], block: ["b1"], allow: ["a1"] }, { b1: block, a1: allow }, { name: "p1.printers.lan.example", zones, lookups: [{ provider: "q9", skips: [], onlyIn: [] }] });
     expect(p.decision).toEqual({ kind: "forward", zone: "deep", group: "inside" });
     expect(results(p)).toEqual(["forward_zone:deep=decides", "allow_bundle:a1=skipped", "block_bundle:b1=skipped", "lookup:q9=skipped"]);
-    expect(p.could_change.join(" ")).toContain("A managed listener");
-    expect(headline(p, "p1.printers.lan.example", "Kids")).toContain("forward zone deep unless a managed listener answers first");
+    expect(p.could_change.join(" ")).toContain("The edge answers its own name");
+    expect(headline(p, "p1.printers.lan.example", "Kids")).toContain("forward zone deep unless it is the edge's own name");
     // A zone the profile does not use is not consulted, and a zone matches by whole labels.
     expect(run({ forward_zones: ["lan"], block: ["b1"] }, { b1: block }, { name: "x.example", zones }).decision.kind).toBe("block");
     expect(run({ forward_zones: ["lan"], block: ["b1"] }, { b1: block }, { name: "wlan.example", zones }).decision.kind).toBe("block");
@@ -120,7 +120,7 @@ describe("names no list is read for", () => {
     const local = run(profile, {}, { name: "other.test", zones });
     expect(local.decision.kind).toBe("local");
     expect(headline(local, "other.test", "Kids")).toContain("default answer");
-    expect(local.could_change.join(" ")).toContain("A managed listener answers its own name and its direct children");
+    expect(local.could_change.join(" ")).toContain("The edge answers its own name and its direct children");
     expect(run(profile, {}, { name: "a.lab.test", zones }).decision).toEqual({ kind: "forward", zone: "lab", group: "internal" });
     const v6 = run(profile, {}, { name: "APP.LOCALHOST", qtype: "AAAA", zones });
     expect(headline(v6, "app.localhost", "Kids")).toContain("::1");

@@ -369,29 +369,6 @@ impl ConfigStore {
     pub async fn issues(&self) -> CoreResult<Vec<Issue>> {
         let m = self.model().await?;
         let mut issues = validate::validate(&m, self.clock.now());
-        // Binds the edges' last hellos don't allow (core.md §4).
-        let reported = self
-            .db
-            .read(|c| {
-                let mut st =
-                    c.prepare("SELECT edge_id, hello_json FROM edge_status WHERE hello_json IS NOT NULL")?;
-                let rows = st
-                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                let mut out = std::collections::BTreeMap::new();
-                for (edge, hello) in rows {
-                    if let Some(b) = serde_json::from_str::<Value>(&hello)
-                        .ok()
-                        .and_then(|h| h.get("allowed_binds").cloned())
-                        .and_then(|b| serde_json::from_value::<Vec<String>>(b).ok())
-                    {
-                        out.insert(edge, b);
-                    }
-                }
-                Ok::<_, CoreError>(out)
-            })
-            .await?;
-        issues.extend(validate::allowed_binds(&m, &reported));
         issues.extend(
             self.db
                 .read(move |c| store::edge_module_issues(c, &m).map_err(CoreError::Other))

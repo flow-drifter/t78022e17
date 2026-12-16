@@ -5,7 +5,7 @@
 // installed beforehand, and with `web.tls` managed (the default) core's own web certificate comes
 // from the new root as soon as the change is made. Core keeps no previous root (#160, decision
 // record 0041): the old one is not trusted from that moment, by core either, and nothing about
-// the listeners holds the next change up; `lanca.listeners` shows what each serves.
+// the edges holds the next change up; `lanca.listeners` shows what each edge serves.
 import { LANCA_ROOT_CHANGED, StaleRoot, isCoreUnavailable } from "@/api/queries";
 import { ApiError, errorMessage } from "@/api/errors";
 import type { LancaEvent, LancaView, ListenerCertView, SettingsView } from "@/api/types";
@@ -33,19 +33,22 @@ export function plainRootUrl(web: WebTls, download: string): string | null {
 /**
  * What a zones change does (core.md §11: "a new CA root, trusted again on every device";
  * lanca::rotation), said before it is made, for core's web settings: the devices fail as soon as
- * their edge re-issues its listener certificates, and with `web.tls` managed core's web
- * certificate is re-issued at once, so this browser loses the page on its next connection.
+ * their edge re-issues its certificates, and with `web.tls` managed core's web certificate is
+ * re-issued at once, so this browser loses the page on its next connection. `rename`: the edges'
+ * name before and after, when it follows the zones (`edgeRename`).
  */
-export function rotationSteps(web: WebTls): string[] {
+export function rotationSteps(web: WebTls, rename: { from: string; to: string } | null = null): string[] {
   const steps = [
-    "Core makes a new CA root for the new zones. Each edge re-issues its DoT and DoH listener certificates from it by itself, an online edge within moments, an offline one when it reconnects; devices using its listeners fail as soon as it does, until they trust the new root. Install it on each device right after the change.",
+    "Core makes a new CA root for the new zones. Each edge re-issues its DoT and DoH certificates from it by itself, an online edge within moments, an offline one when it reconnects; devices using encrypted DNS fail as soon as it does, until they trust the new root. Install it on each device right after the change.",
   ];
+  if (rename)
+    steps.push(`The edges' name for encrypted DNS changes from ${rename.from} to ${rename.to}, as it follows the first zone. Devices set to the old name lose DNS until you change it on them. To keep the name, set it under Settings first; it has to be under one of the new zones.`);
   if (managedWeb(web))
     steps.push(
       `Core's web certificate is re-issued from the new root at once: this browser loses this page on its next connection to core. The new root can't be installed beforehand, since core makes it with this change: this page keeps the new root from the response for you to save and install${web?.downloads_http ? `; it is also served over the plain-HTTP port ${new URL(web.downloads_http).port || "80"}` : ""}.`,
     );
   steps.push(
-    "Core stops trusting the old root at once. Until an edge has re-issued, devices that trust only the new root reject its listeners. Edge certificates on this page shows what each listener serves. Nothing waits for the edges: the zones can change again at any time.",
+    "Core stops trusting the old root at once. Until an edge has re-issued, devices that trust only the new root reject its encrypted DNS. Edge certificates on this page shows what each edge serves. Nothing waits for the edges: the zones can change again at any time.",
   );
   return steps;
 }
@@ -100,32 +103,39 @@ export const wayBackText = (w: WayBack) => `${w.text}${w.link?.label ?? ""}${w.r
 /** A name in use that the new zones would not cover. */
 export interface Uncovered {
   name: string;
-  /** A listener's LAN CA name, or one of core's own names (`web.names`). */
-  use: "listener" | "web";
-  /** The listener's id, for `use: "listener"`. */
-  listener?: string;
+  /** The edges' name (`edge_dns.name`), or one of core's own names (`web.names`). */
+  use: "edges" | "web";
   /** This page is open under that name. */
   here: boolean;
 }
 
 /**
- * The names in use that `zones` would not cover (lanca::rotation `orphans`: managed listener
- * names, then `web.names`): core refuses the change with a 422 while any exists. `listeners` is
- * undefined while they aren't known; core's own names are still checked then. `hostname` is the
+ * The names in use that `zones` would not cover (lanca::rotation `orphans`: the edges' name, then
+ * `web.names`): core refuses the change with a 422 while any exists. `edges` is the edges' name
+ * when it is set, else null: one that isn't set follows the zones. `hostname` is the
  * name this page is open under: renaming it in `web.names` also changes the names core answers to
  * (its `Host` allowlist), so the person needs another way in.
  */
-export function uncoveredNames(zones: string[], web: WebTls, listeners: { id?: string; tls?: { managed?: string | null } | null }[] | undefined, hostname: string): Uncovered[] {
+export function uncoveredNames(zones: string[], web: WebTls, edges: string | null, hostname: string): Uncovered[] {
   const z = normalizeZones(zones);
   const host = hostname.replace(/\.$/, "").toLowerCase();
   const here = (n: string) => n.replace(/\.$/, "").toLowerCase() === host;
   const out: Uncovered[] = [];
-  for (const l of listeners ?? []) {
-    const n = l.tls?.managed;
-    if (n && !nameInZones(n, z)) out.push({ name: n, use: "listener", listener: l.id, here: here(n) });
-  }
+  if (edges && !nameInZones(edges, z)) out.push({ name: edges, use: "edges", here: here(edges) });
   for (const n of web?.names ?? []) if (!nameInZones(n, z)) out.push({ name: n, use: "web", here: here(n) });
   return out;
+}
+
+/**
+ * How a zones change renames the edges for encrypted DNS: their name follows the first zone unless
+ * it is set. Null when it stays.
+ */
+export function edgeRename(view: Pick<SettingsView, "settings" | "stored">, zones: string[]): { from: string; to: string } | null {
+  const from = view.settings.edge_dns?.name ?? "";
+  const first = normalizeZones(zones)[0];
+  if (!first || view.stored.includes("edge_dns.name")) return null;
+  const to = `dns.${first}`;
+  return to === from ? null : { from, to };
 }
 
 /** A root certificate as the LAN CA page holds it: its DER, and a PEM made from exactly those bytes. */
@@ -252,7 +262,7 @@ export interface ZonesRefusal {
    */
   kind: "stale" | "clock" | "orphans" | "other";
   title: string;
-  /** Core's own message: it names the edges and listeners, the roots, or the names. */
+  /** Core's own message: it names the edges, the roots, or the names. */
   message: string;
 }
 
@@ -261,9 +271,9 @@ export interface ZonesRefusal {
  * (core 07acc1c): `409 lanca_root_changed` when the root named in `lanca.rotate_from` was replaced
  * meanwhile (`StaleRoot`: reload and decide again), `503 unavailable` while core's clock isn't
  * synchronised (a 503 without core's code is a proxy's: the answer was lost, `answerLost`), `422`
- * for names in use the new zones wouldn't cover (managed listener names, `web.names`), or zones
+ * for names in use the new zones wouldn't cover (`edge_dns.name`, `web.names`), or zones
  * core won't take (not a DNS name, a public suffix). Nothing changes on a refusal. What the
- * listeners serve is never a reason (#160).
+ * edges serve is never a reason (#160).
  */
 export function zonesRefusal(e: unknown): ZonesRefusal {
   const message = errorMessage(e);
@@ -280,21 +290,21 @@ export function rotationBlocked(ca: Pick<LancaView, "clock_synced">): "clock" | 
 }
 
 /**
- * The assigned managed listeners that do not serve a certificate from the current root now
+ * The edges' DoT and DoH that do not serve a certificate from the current root now
  * (`lanca.listeners`): on another root, without a certificate, or on an edge that is offline. A
  * zones change does not wait for them; the page lists them before the change so it is made
- * knowing which listeners were already behind.
+ * knowing which edges were already behind.
  */
 export function listenersBehind(listeners: readonly ListenerCertView[]): ListenerCertView[] {
   return listeners.filter((l) => l.state !== "current");
 }
 
-/** How many of the listeners serve a certificate from the current root, in words. */
+/** How many serve a certificate from the current root, in words. */
 export function servedSummary(listeners: readonly ListenerCertView[]): { ok: boolean; text: string } {
   const n = listeners.length;
   const behind = listenersBehind(listeners);
-  if (n === 0) return { ok: true, text: "No listener with a LAN CA certificate is assigned to an edge, so no edge has a certificate to report." };
-  if (behind.length === 0) return { ok: true, text: n === 1 ? "The one listener with a LAN CA certificate serves it from the current root." : `All ${n} listeners with a LAN CA certificate serve it from the current root.` };
+  if (n === 0) return { ok: true, text: "No edge has a certificate to report: there is no edge yet, or encrypted DNS is off." };
+  if (behind.length === 0) return { ok: true, text: "Every edge serves its certificates from the current root." };
   const count = (state: ListenerCertView["state"]) => behind.filter((l) => l.state === state).length;
   const parts = [
     count("other_root") > 0 && `${count("other_root")} on another root`,
@@ -303,7 +313,7 @@ export function servedSummary(listeners: readonly ListenerCertView[]): { ok: boo
   ].filter(Boolean);
   const rest = behind.length - count("other_root") - count("none") - count("offline");
   if (rest > 0) parts.push(`${rest} whose state is not known`);
-  return { ok: false, text: `${n - behind.length} of ${n} ${n === 1 ? "listener serves" : "listeners serve"} a certificate from the current root; ${parts.join(", ")}.` };
+  return { ok: false, text: `${n - behind.length} of ${n} ${n === 1 ? "certificate is" : "certificates are"} from the current root; ${parts.join(", ")}.` };
 }
 
 /** The root the current one replaced, when the last `lanca` event says so (`rotated` to this root). Null otherwise. */

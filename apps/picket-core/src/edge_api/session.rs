@@ -208,7 +208,7 @@ async fn run(state: SharedState, peer: EdgePeer, socket: WebSocket) -> anyhow::R
             .cert_roots
             .is_some_and(|r| !r.is_empty())
     {
-        // Its managed listeners show `offline` now (`lanca::rotation::listener_certs`).
+        // Its TLS listeners show `offline` now (`lanca::rotation::listener_certs`).
         state.events.coalesced().lanca_served(&reg.id);
     }
     crate::edges::status::edge_status_event(&state, &reg.id, "session_ended");

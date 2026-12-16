@@ -1,6 +1,6 @@
-// The edges' side of a rotation as the page follows it: what each listener with a LAN CA
-// certificate serves (`lanca.listeners`), and core's `lanca` and `lanca_served` events that say
-// when it changed. Core keeps no previous root (#160): nothing waits for the listeners.
+// The edges' side of a rotation as the page follows it: what each edge's DoT and
+// DoH serve (`lanca.listeners`), and core's `lanca` and `lanca_served` events that say
+// when it changed. Core keeps no previous root (#160): nothing waits for the edges.
 import { describe, expect, it } from "vitest";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -15,9 +15,13 @@ import type { ListenerCertView, SettingsView, UiEventFrame } from "@/api/types";
 import { listenersBehind, replacedRoot, servedSummary } from "./rotation";
 import { FRESH, OFFLINE, ROTATED, ROTATING, T, bodyOf, gets, lancaEvent, lancaEvents, pause, settingsNow, socket, staleOf } from "./testing";
 
-/** The Edge certificates panel, and a listener's row in it. */
+/** The Edge certificates panel, and the row of an edge's DoT or DoH in it. */
 const panel = () => screen.getByRole("region", { name: "Edge certificates" });
-const rowOf = (listener: string) => within(panel()).getByRole("link", { name: listener }).closest("tr")!;
+const rowOf = (proto: "TLS" | "HTTPS", edge = "e1") =>
+  within(panel())
+    .getAllByRole("link", { name: edge })
+    .map((l) => l.closest("tr")!)
+    .find((row) => within(row).queryByText(`DNS over ${proto}`))!;
 
 describe("the lanca event names the root a rotation replaced", () => {
   it("captured: rotated names the new root and the one it replaced; it is the one kind core sends", () => {
@@ -71,14 +75,14 @@ describe("the lanca event names the root a rotation replaced", () => {
     const done = await screen.findByTestId("lanca-rotated", undefined, T);
     expect(done).toHaveTextContent(`replacing root ${FRESH.lanca.fingerprint}`);
     expect(done).toHaveTextContent("Core no longer trusts the old root.");
-    await waitFor(() => expect(within(rowOf("lan-dot")).getByText("Another root")).toBeInTheDocument(), T);
+    await waitFor(() => expect(within(rowOf("TLS")).getByText("Another root")).toBeInTheDocument(), T);
     await waitFor(() => expect(queryClient.isFetching()).toBe(0), T);
     act(() => socket().open());
     // The edge re-issued: its report changed.
     state = ROTATED;
     act(() => socket().emit(capturedEvent("lanca_served")));
-    await waitFor(() => expect(within(rowOf("lan-dot")).getByText("Current root")).toBeInTheDocument(), T);
-    expect(panel()).toHaveTextContent("The one listener with a LAN CA certificate serves it from the current root.");
+    await waitFor(() => expect(within(rowOf("TLS")).getByText("Current root")).toBeInTheDocument(), T);
+    expect(panel()).toHaveTextContent("Every edge serves its certificates from the current root.");
     // The new root stays held on the page; nothing "finished" is announced, since nothing waited.
     expect(screen.getByTestId("lanca-rotated")).toBeInTheDocument();
     expect(screen.queryByTestId("lanca-finished")).toBeNull();
@@ -86,48 +90,46 @@ describe("the lanca event names the root a rotation replaced", () => {
   });
 });
 
-describe("what each listener serves", () => {
+describe("what each edge serves", () => {
   it("says each state in words with what happens next: current, another root with its fingerprint, no certificate, edge offline", async () => {
     const of = (listener: string, state: ListenerCertView["state"], root: string | null = null): ListenerCertView => ({ edge_id: "e-5fe9fbe4", edge_name: "e1", listener, state, root });
     const view: SettingsView = {
       ...ROTATED,
       lanca: {
         ...ROTATED.lanca,
-        listeners: [of("lan-dot", "current", ROTATED.lanca.fingerprint), of("lan-doh", "other_root", FRESH.lanca.fingerprint), of("guest-dot", "none"), { ...of("cabin-dot", "offline"), edge_id: "e-cabin", edge_name: "Cabin" }],
+        listeners: [of("dot", "current", ROTATED.lanca.fingerprint), of("doh", "other_root", FRESH.lanca.fingerprint), { ...of("dot", "none"), edge_id: "e-guest", edge_name: "Guest" }, { ...of("dot", "offline"), edge_id: "e-cabin", edge_name: "Cabin" }],
       },
     };
     mockApi([{ method: "GET", path: "/settings", body: view }]);
     renderApp("/lan-ca");
-    const table = await within(await screen.findByRole("region", { name: "Edge certificates" }, T)).findByRole("table", { name: "Listener certificates, by edge" }, T);
+    const table = await within(await screen.findByRole("region", { name: "Edge certificates" }, T)).findByRole("table", { name: "Certificates, by edge" }, T);
     expect(within(table).getAllByRole("row")).toHaveLength(5);
-    expect(panel()).toHaveTextContent("1 of 4 listeners serve a certificate from the current root; 1 on another root, 1 without a certificate yet, 1 on an edge that is offline.");
-    expect(within(rowOf("lan-dot")).getByText("Current root")).toBeInTheDocument();
-    const other = rowOf("lan-doh");
+    expect(panel()).toHaveTextContent("1 of 4 certificates are from the current root; 1 on another root, 1 without a certificate yet, 1 on an edge that is offline.");
+    expect(within(rowOf("TLS")).getByText("Current root")).toBeInTheDocument();
+    const other = rowOf("HTTPS");
     expect(within(other).getByText("Another root")).toBeInTheDocument();
     // In words beside it, not in a tooltip; the root it names is whole.
     expect(other).toHaveTextContent(FRESH.lanca.fingerprint);
-    expect(other).toHaveTextContent(/Core cannot reach the listener meanwhile/);
-    expect(within(rowOf("guest-dot")).getByText("No certificate yet")).toBeInTheDocument();
-    const offline = rowOf("cabin-dot");
+    expect(other).toHaveTextContent(/Devices that trust the current root refuse it meanwhile/);
+    expect(within(rowOf("TLS", "Guest")).getByText("No certificate yet")).toBeInTheDocument();
+    const offline = rowOf("TLS", "Cabin");
     expect(within(offline).getByText("Edge offline")).toBeInTheDocument();
     expect(offline).toHaveTextContent(/When the edge reconnects it gets a certificate from the root that is current at that time/);
     expect(within(offline).getByRole("link", { name: "Cabin" })).toHaveAttribute("href", "/edges/e-cabin");
-    expect(within(offline).getByRole("link", { name: "cabin-dot" })).toHaveAttribute("href", "/listeners/cabin-dot");
     // The same counts as units.
-    expect(listenersBehind(view.lanca.listeners).map((l) => l.listener)).toEqual(["lan-doh", "guest-dot", "cabin-dot"]);
+    expect(listenersBehind(view.lanca.listeners).map((l) => `${l.edge_name} ${l.listener}`)).toEqual(["e1 doh", "Guest dot", "Cabin dot"]);
     expect(servedSummary([])).toMatchObject({ ok: true });
-    expect(servedSummary(view.lanca.listeners.slice(0, 1))).toEqual({ ok: true, text: "The one listener with a LAN CA certificate serves it from the current root." });
-    expect(servedSummary([of("a", "current"), of("b", "current")]).text).toBe("All 2 listeners with a LAN CA certificate serve it from the current root.");
+    expect(servedSummary(view.lanca.listeners.slice(0, 1))).toEqual({ ok: true, text: "Every edge serves its certificates from the current root." });
     // A state this version does not know (one core added since) is counted as not known, never an empty "; .".
-    expect(servedSummary([of("a", "current"), of("b", "renewing" as never)]).text).toBe("1 of 2 listeners serve a certificate from the current root; 1 whose state is not known.");
+    expect(servedSummary([of("a", "current"), of("b", "renewing" as never)]).text).toBe("1 of 2 certificates are from the current root; 1 whose state is not known.");
   });
 
-  it("an offline edge's listener is 'not known', and it does not keep the zones from changing", async () => {
+  it("what an offline edge serves is 'not known', and it does not keep the zones from changing", async () => {
     const user = userEvent.setup();
     mockApi([{ method: "GET", path: "/settings", body: OFFLINE }]);
     renderApp("/lan-ca");
     await screen.findByRole("region", { name: "Edge certificates" }, T);
-    const row = rowOf("lan-dot");
+    const row = rowOf("TLS");
     expect(within(row).getByText("Edge offline")).toBeInTheDocument();
     expect(row).toHaveTextContent(/when the edge reconnects/i);
     expect(screen.queryByTestId("lanca-blocked")).toBeNull();
@@ -135,11 +137,11 @@ describe("what each listener serves", () => {
     expect(screen.getByRole("button", { name: /Change zones/ })).toBeEnabled();
     await user.click(screen.getByRole("button", { name: /Change zones/ }));
     const dialog = await screen.findByRole("alertdialog", undefined, T);
-    expect(within(within(dialog).getByRole("list", { name: "Listeners not on the current root now" })).getByRole("listitem")).toHaveTextContent("lan-dot on e1: edge offline");
+    expect(within(within(dialog).getByRole("list", { name: "Certificates not from the current root now" })).getByRole("listitem")).toHaveTextContent("DNS over TLS on e1: edge offline");
     expect(dialog).toHaveTextContent("an offline one when it reconnects");
   });
 
-  it("the confirmation lists no listeners when every one is on the current root", async () => {
+  it("the confirmation lists no certificates when every one is on the current root", async () => {
     const user = userEvent.setup();
     mockApi([{ method: "GET", path: "/settings", body: ROTATED }]);
     renderApp("/lan-ca");
@@ -149,13 +151,13 @@ describe("what each listener serves", () => {
     expect(within(dialog).queryByTestId("lanca-behind")).toBeNull();
   });
 
-  it("lanca_served reads the LAN CA view again, so a listener's progress shows without polling; an edge's status events read nothing of it", async () => {
-    const two: SettingsView = { ...ROTATING, lanca: { ...ROTATING.lanca, listeners: [...ROTATING.lanca.listeners, { ...ROTATING.lanca.listeners[0]!, listener: "lan-doh" }] } };
+  it("lanca_served reads the LAN CA view again, so an edge's progress shows without polling; an edge's status events read nothing of it", async () => {
+    const two: SettingsView = { ...ROTATING, lanca: { ...ROTATING.lanca, listeners: [...ROTATING.lanca.listeners, { ...ROTATING.lanca.listeners[0]!, listener: "doh" }] } };
     let state: SettingsView = two;
     const { calls } = mockApi([{ method: "GET", path: "/settings", body: () => state }]);
     const { queryClient } = renderApp("/lan-ca");
     await screen.findByRole("region", { name: "Edge certificates" }, T);
-    expect(within(rowOf("lan-doh")).getByText("Another root")).toBeInTheDocument();
+    expect(within(rowOf("HTTPS")).getByText("Another root")).toBeInTheDocument();
     await waitFor(() => expect(queryClient.isFetching()).toBe(0), T);
     act(() => socket().open());
     // The socket's first open reads the settings once more (events keep them fresh: keptByEvents).
@@ -167,15 +169,15 @@ describe("what each listener serves", () => {
     for (const event of ["hello", "heartbeat", "session_ended"]) act(() => socket().emit(frames.find((f) => f.data.event === event)!));
     await pause(300);
     expect(gets(calls, "/settings")).toHaveLength(n);
-    // The edge's lan-doh listener now serves a certificate from the current root.
+    // The edge's DoH now serves a certificate from the current root.
     state = { ...two, lanca: { ...two.lanca, listeners: [two.lanca.listeners[0]!, { ...two.lanca.listeners[1]!, state: "current", root: two.lanca.fingerprint }] } };
     const frame = capturedEvent("lanca_served");
     expect(frame.data).toEqual({ edges: [ROTATING.lanca.listeners[0]!.edge_id], edges_truncated: false, reports: 1 });
     act(() => socket().emit(frame));
-    await waitFor(() => expect(within(rowOf("lan-doh")).getByText("Current root")).toBeInTheDocument(), T);
-    expect(within(rowOf("lan-dot")).getByText("Another root")).toBeInTheDocument();
+    await waitFor(() => expect(within(rowOf("HTTPS")).getByText("Current root")).toBeInTheDocument(), T);
+    expect(within(rowOf("TLS")).getByText("Another root")).toBeInTheDocument();
     expect(gets(calls, "/settings")).toHaveLength(n + 1);
-    // No timer reads the settings while listeners are behind (the clock is synchronised).
+    // No timer reads the settings while edges are behind (the clock is synchronised).
     const settings = queryClient.getQueryCache().find({ queryKey: qk.settings, exact: true })!;
     const interval = (settings.observers[0]!.options as { refetchInterval?: unknown }).refetchInterval;
     expect(typeof interval === "function" ? (interval as (q: unknown) => unknown)(settings) : interval).toBe(false);
@@ -195,7 +197,7 @@ describe("what each listener serves", () => {
     expect(lancaEvent("rotated").data.current).toBe(ROTATED.lanca.fingerprint);
     for (const f of lancaEvents) expect(checkSchema({ $ref: "#/components/schemas/UiEventFrame" }, f)).toEqual([]);
     const qc = new QueryClient();
-    const keys = [qk.settings, qk.identity, qk.edges, ["alerts"], qk.config("listeners")];
+    const keys = [qk.settings, qk.identity, qk.edges, ["alerts"], qk.config("profiles")];
     for (const k of keys) qc.setQueryData(k, {});
     applyEvent(qc, lancaEvent("rotated"));
     const stale = keys.filter((k) => qc.getQueryCache().find({ queryKey: k, exact: true })?.state.isInvalidated).map((k) => k.join("/"));
@@ -209,7 +211,7 @@ describe("what each listener serves", () => {
     const { queryClient } = renderApp("/lan-ca");
     await waitFor(() => expect(release).toBeDefined(), T);
     act(() => socket().open());
-    // The read's answer was made while the listener still served the old root; the edge's report
+    // The read's answer was made while the edge still served the old root; the edge's report
     // arrives while it is out.
     act(() => socket().emit(capturedEvent("lanca_served")));
     await act(async () => release!(ROTATING));
@@ -217,6 +219,6 @@ describe("what each listener serves", () => {
     await pause(100);
     expect(gets(calls, "/settings").length).toBeGreaterThan(1);
     expect(settingsNow(queryClient)?.lanca.listeners.map((l) => l.state)).toEqual(["current"]);
-    expect(within(rowOf("lan-dot")).getByText("Current root")).toBeInTheDocument();
+    expect(within(rowOf("TLS")).getByText("Current root")).toBeInTheDocument();
   });
 });

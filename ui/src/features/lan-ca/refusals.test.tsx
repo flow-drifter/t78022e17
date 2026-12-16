@@ -1,5 +1,5 @@
 // What core refuses of a zones change, each in words with its action: a root replaced meanwhile,
-// names the zones would orphan, zones it won't take, and its clock. What the listeners serve is
+// names the zones would orphan, zones it won't take, and its clock. What the edges serve is
 // never a refusal (#160): core's `409 conflict` for a previous root in use is gone.
 import { describe, expect, it, vi } from "vitest";
 import { act, screen, waitFor, within } from "@testing-library/react";
@@ -15,7 +15,7 @@ import { CLOCK_POLL_MS, clockPoll, normalizeZones, rotationBlocked, sameZones, z
 import { FRESH, OFFLINE, ROTATING, T, UNSYNCED, apiError, bodyOf, gets, intervalsOf, messageOf, polls, settingsNow } from "./testing";
 
 describe("PUT settings' 409 for a replaced root, with its words and action", () => {
-  it("captured: a replaced root is `lanca_root_changed`; core has no 409 for listeners that are behind", () => {
+  it("captured: a replaced root is `lanca_root_changed`; core has no 409 for edges that are behind", () => {
     expect(captured("PUT /settings lanca.zones (replaced root)")).toMatchObject({ status: 409, body: { error: { code: LANCA_ROOT_CHANGED } } });
     expect(captured("PUT /settings lanca.zones (stale rotate_from)")).toMatchObject({ status: 409, body: { error: { code: LANCA_ROOT_CHANGED } } });
     const err = (key: string) => {
@@ -28,7 +28,7 @@ describe("PUT settings' 409 for a replaced root, with its words and action", () 
     // A `409 conflict` is not one of core's answers to a zones change any more: it reads as any other refusal.
     expect(zonesRefusal(new ApiError(409, "conflict", "the previous LAN CA root is still in use")).kind).toBe("other");
     expect(zonesRefusal(new ApiError(409, "busy", "something else")).kind).toBe("other");
-    // The mocks' contract: a change from a state whose listener is on another root, or offline, passes, and a mock answering `conflict` fails.
+    // The mocks' contract: a change from a state whose edge is on another root, or offline, passes, and a mock answering `conflict` fails.
     const lookup = (view: SettingsView) => (p: string) => (p === "/settings" ? view : undefined);
     for (const view of [ROTATING, OFFLINE]) {
       expect(contractViolations("PUT", "/settings", new URLSearchParams(), { lanca: { zones: ["home.arpa"], rotate_from: view.lanca.fingerprint } }, lookup(view))).toEqual([]);
@@ -176,10 +176,8 @@ describe("core's refusals in words", () => {
     let answer = "PUT /settings lanca.zones (orphans)";
     mockApi([
       { method: "GET", path: "/settings", body: FRESH },
-      // The listeners can't be read, so the page doesn't know the names in use and offers the
-      // change: core's refusal names them. (When it knows them it says so before the change:
-      // features/lan-ca/lan-ca.test.tsx.)
-      { method: "GET", path: "/listeners", status: 500, body: { error: { code: "internal", message: "the listeners can't be read" } } },
+      // The edges' name was set meanwhile, so the page offers the change and core's refusal names
+      // it. (When the page knows, it says so before the change: features/lan-ca/lan-ca.test.tsx.)
       { method: "PUT", path: "/settings", refuses: true, body: () => reply(422, bodyOf(answer)) },
     ]);
     renderApp("/lan-ca");
@@ -191,7 +189,7 @@ describe("core's refusals in words", () => {
     await user.click(await screen.findByRole("button", { name: "Make a new root" }, T));
     let refusal = await screen.findByTestId("lanca-refusal", undefined, T);
     expect(refusal).toHaveTextContent("Names to move first");
-    expect(refusal).toHaveTextContent("dns.home.arpa (listener lan-dot)");
+    expect(refusal).toHaveTextContent("dns.home.arpa (edge_dns.name)");
     expect(refusal).toHaveTextContent(/add the new zone next to the old one, rename, then remove the old zone/);
     // The draft stays for another try.
     answer = "PUT /settings lanca.zones (public suffix)";
@@ -212,7 +210,7 @@ describe("core's refusals in words", () => {
     expect(zonesRefusal(apiError("PUT /settings lanca.zones (public suffix)")).kind).toBe("other");
     expect(zonesRefusal(apiError("PUT /settings lanca.zones (no rotate_from)")).kind).toBe("other");
     expect(rotationBlocked(FRESH.lanca)).toBeNull();
-    // A listener on another root, or an offline edge, blocks nothing.
+    // An edge on another root, or offline, blocks nothing.
     expect(rotationBlocked(ROTATING.lanca)).toBeNull();
     expect(rotationBlocked(OFFLINE.lanca)).toBeNull();
     expect(rotationBlocked(UNSYNCED.lanca)).toBe("clock");

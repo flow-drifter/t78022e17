@@ -1,8 +1,6 @@
-//! The kernel's interface and address tables, read unprivileged over rtnetlink: they tie a query
-//! to its interface without `SO_BINDTODEVICE`. Interface index → name (UDP's `IP_PKTINFO` gives
-//! the index a datagram arrived on), and local address → interface (TCP, DoT and DoH match the
-//! local address's interface). Refreshed every 30 s and on demand (rate-limited, whether the last
-//! attempt failed or not) when a name or address lookup misses.
+//! The kernel's interface and address tables, read unprivileged over rtnetlink: they place a query
+//! on its network ([`super::assigned`]) without `SO_BINDTODEVICE`. Refreshed every 30 s and on
+//! demand (rate-limited, whether the last attempt failed or not) when a query can't be placed.
 //!
 //! **Reading.** One refresh dumps the links, the IPv4 and the IPv6 addresses, each in its own
 //! request on one netlink socket, all within [`DUMP_TIMEOUT`]. It never opens an `AF_INET6`
@@ -17,7 +15,7 @@
 //!
 //! **Serving.** A read holds for [`MAX_MAPPING_AGE`], and while a refresh runs only until that
 //! refresh's deadline, so a blocked syscall can't keep old mappings alive. Once it is over, or a
-//! refresh fails, listeners restricted to interfaces drop their queries until a refresh succeeds.
+//! refresh fails, no client's network is known and queries are refused until a refresh succeeds.
 //! The last table is kept for what must stay excluded (`is_local`, `is_local_broadcast`) and for
 //! `interface_for_client`. More than [`MAX_ENTRIES`] local addresses leave it uncertain whether
 //! an address is local ([`LocalMembership::Uncertain`]); temporary allows are then refused.
@@ -73,7 +71,7 @@ use picket_api::time::Timestamp;
 const REFRESH: Duration = Duration::from_secs(30);
 const MIN_ON_DEMAND: Duration = Duration::from_secs(2);
 const DUMP_TIMEOUT: Duration = Duration::from_secs(5);
-/// Maximum time after a successful refresh before restricted-listener admission expires
+/// Maximum time after a successful refresh before its mappings expire
 /// independently on the monotonic clock (`REFRESH + DUMP_TIMEOUT`), even if a blocked RTNL
 /// syscall prevents the refresh task from reaching `mark_unavailable()`.
 const MAX_MAPPING_AGE: Duration = Duration::from_secs(35);
@@ -303,7 +301,8 @@ impl Snapshot {
 
     /// The name of interface `index` when this snapshot has current usable mappings, or `None`
     /// if unknown, unavailable, or expired.
-    pub fn name_of(&self, index: u32) -> Option<Arc<str>> {
+    #[cfg(test)]
+    pub(crate) fn name_of(&self, index: u32) -> Option<Arc<str>> {
         self.fresh
             .then(|| self.table.names.get(&index).cloned())
             .flatten()
@@ -551,11 +550,6 @@ impl Interfaces {
     }
 
     #[cfg(test)]
-    pub(crate) fn refresh_notified(&self) -> tokio::sync::futures::Notified<'_> {
-        self.refresh_now.notified()
-    }
-
-    #[cfg(test)]
     pub(crate) const MAX_MAPPING_AGE_FOR_TEST: Duration = MAX_MAPPING_AGE;
 
     /// Applies a synthetic healthy refresh from benign link/address fixtures (tests).
@@ -707,20 +701,15 @@ impl Interfaces {
         }
     }
 
-    /// The name of interface `index` within a pre-captured `snapshot`, requesting a rate-limited
-    /// on-demand refresh on `self` when the index is unknown or `snapshot` is unavailable.
-    pub fn name_of_in(&self, snapshot: &Snapshot, index: u32) -> Option<Arc<str>> {
-        let r = snapshot.name_of(index);
+    /// The name of interface `index`, or `None` when unknown, expired, or after a failed refresh:
+    /// a miss asks for a refresh.
+    #[cfg(test)]
+    pub(crate) fn name_of(&self, index: u32) -> Option<Arc<str>> {
+        let r = self.snapshot().name_of(index);
         if r.is_none() {
             self.ask_refresh();
         }
         r
-    }
-
-    /// The name of interface `index`, or `None` when unknown, expired, or after a failed refresh.
-    pub fn name_of(&self, index: u32) -> Option<Arc<str>> {
-        let snap = self.snapshot();
-        self.name_of_in(&snap, index)
     }
 
     /// True when the interface table is currently fresh (within `MAX_MAPPING_AGE` and any
@@ -783,7 +772,7 @@ impl Interfaces {
     /// True when `ip` is the directed broadcast address of an IPv4 subnet configured on any
     /// local interface (/31 and /32 networks have none, RFC 3021): one set lookup. False before
     /// the first successful read; preserves the last-known broadcast addresses across a failed
-    /// refresh so unrestricted UDP listeners keep rejecting local directed-broadcast sources
+    /// refresh so UDP listeners keep rejecting local directed-broadcast sources
     /// until a fresh read replaces them. A subnet added since the last read counts from the next
     /// one, within 30 s (this lookup doesn't ask for a refresh).
     pub fn is_local_broadcast(&self, ip: Ipv4Addr) -> bool {
@@ -791,8 +780,9 @@ impl Interfaces {
     }
 
     /// The interface a local address is configured on, or `None` when unknown, expired, or after
-    /// a failed refresh.
-    pub fn interface_of(&self, ip: IpAddr) -> Option<Arc<str>> {
+    /// a failed refresh: a miss asks for a refresh.
+    #[cfg(test)]
+    pub(crate) fn interface_of(&self, ip: IpAddr) -> Option<Arc<str>> {
         let snap = self.snapshot();
         let ip = ip.to_canonical();
         let r = snap
@@ -844,7 +834,7 @@ impl Interfaces {
                 Err(e) => {
                     if !warned {
                         tracing::warn!(
-                            "interface table unavailable ({}); listeners restricted by `interfaces` drop their queries",
+                            "interface table unavailable ({}); clients can't be placed on a network, so their queries are refused",
                             crate::diag::cap_chain(&e)
                         );
                         warned = true;

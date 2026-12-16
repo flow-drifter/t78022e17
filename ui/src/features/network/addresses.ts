@@ -27,12 +27,6 @@ export function canonicalIp(ip: string): string | null {
   return [hi >> 8, hi & 255, lo >> 8, lo & 255].join(".");
 }
 
-/** Whether an address is one every machine holds, as core judges a bind: unspecified or loopback, in any spelling. */
-export function isWildcardOrLoopback(ip: string): boolean {
-  const c = canonicalIp(ip);
-  return c !== null && (c === "0.0.0.0" || c === "::" || c === "::1" || c.startsWith("127."));
-}
-
 /** A port as typed: a whole number from 1 to 65535, or null. */
 export function parsePort(text: string): number | null {
   if (!/^\d{1,5}$/.test(text.trim())) return null;
@@ -40,27 +34,9 @@ export function parsePort(text: string): number | null {
   return n >= 1 && n <= 65535 ? n : null;
 }
 
-/** `192.168.1.1:853` or `[::]:53` into its address and port; null when it is neither. */
-export function splitBind(bind: string): { ip: string; port: string } | null {
-  const v6 = /^\[([^\]]*)\]:(\d+)$/.exec(bind);
-  if (v6?.[1] !== undefined && v6[2] !== undefined) return { ip: v6[1], port: v6[2] };
-  const v4 = /^([^:]+):(\d+)$/.exec(bind);
-  return v4?.[1] !== undefined && v4[2] !== undefined ? { ip: v4[1], port: v4[2] } : null;
-}
-
 /** An address and a port as core's `ip:port`, IPv6 in brackets. */
 export function joinBind(ip: string, port: string | number): string {
   return ip.includes(":") ? `[${ip}]:${port}` : `${ip}:${port}`;
-}
-
-/**
- * What to add after `bound`, the bind of the listener core says is in the way of `bind`, as core
- * words it: how the two relate, or nothing when they are the same text.
- */
-export function clashNote(bound: string, bind: string): string {
-  if (bound === bind) return "";
-  const ip = (b: string) => canonicalIp(splitBind(b)?.ip ?? "");
-  return ip(bound) === ip(bind) ? ` (the same address as ${bind})` : ` (which overlaps ${bind})`;
 }
 
 /** A DNS name as core checks one: labels of letters, digits and hyphens, at most 253 characters. */
@@ -76,10 +52,4 @@ export function nameInZones(name: string, zones: string[]): boolean {
     const zone = z.replace(/\.$/, "").toLowerCase();
     return zone !== "" && (n === zone || n.endsWith(`.${zone}`));
   });
-}
-
-/** Whether `name` is one of `zones` itself (a managed listener name must sit under a zone, not be one). */
-export function isZoneItself(name: string, zones: string[]): boolean {
-  const n = name.replace(/\.$/, "").toLowerCase();
-  return zones.some((z) => z.replace(/\.$/, "").toLowerCase() === n);
 }

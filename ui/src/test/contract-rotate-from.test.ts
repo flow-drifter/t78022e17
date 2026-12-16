@@ -14,8 +14,7 @@ const UNSYNCED = capturedSettings("/settings (clock not synchronised)");
 const bodyOf = (key: string) => captured(key).body;
 
 describe("the contract models rotate_from (unit)", () => {
-  const listeners = { items: [{ id: "lan-dot", tls: { managed: "dns.home.arpa" } }] };
-  const at = (s: SettingsView) => (p: string) => (p === "/settings" ? s : p === "/listeners" ? listeners : undefined);
+  const at = (s: SettingsView) => (p: string) => (p === "/settings" ? s : undefined);
   const put = (body: Rec, s: SettingsView) => contractViolations("PUT", "/settings", q(), body, at(s));
   const zones = (z: unknown, from?: unknown) => ({ lanca: from === undefined ? { zones: z } : { zones: z, rotate_from: from } });
 
@@ -41,7 +40,10 @@ describe("the contract models rotate_from (unit)", () => {
     const both = { ...ROTATING, lanca: { ...ROTATING.lanca, clock_synced: false } };
     expect(put(zones(["home.arpa"], ROTATING.lanca.fingerprint), both)).toEqual([expect.stringMatching(/^PUT \/settings: 503/)]);
     expect(captured("PUT /settings lanca.zones (orphans)").status).toBe(422);
-    expect(put(zones(["lan.example"], fp), FRESH)).toEqual([expect.stringMatching(/422 lanca\.zones lan\.example would orphan names in use: dns\.home\.arpa \(listener lan-dot\)/)]);
+    const named = { ...FRESH, stored: [...FRESH.stored, "edge_dns.name"] };
+    expect(put(zones(["lan.example"], fp), named)).toEqual([expect.stringMatching(/422 lanca\.zones lan\.example would orphan names in use: dns\.home\.arpa \(edge_dns\.name\)/)]);
+    // One that isn't set follows the zones.
+    expect(put(zones(["lan.example"], fp), FRESH)).toEqual([]);
     expect(put({ ...zones(["home.arpa", "lan.example"], fp), web: { names: ["core.other.example"] } }, FRESH)).toEqual([expect.stringMatching(/core\.other\.example \(web\.names\)/)]);
     expect(captured("PUT /settings lanca.zones (public suffix)").status).toBe(422);
     expect(put(zones(["com"], fp), FRESH)).toEqual([expect.stringMatching(/422 lanca zone "com" is a public suffix/)]);

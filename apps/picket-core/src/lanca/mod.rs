@@ -277,7 +277,7 @@ impl LanCa {
     }
 
     /// Checks names and IPs against the constraints (also used by config validation for
-    /// managed listener names and `web.names`, core.md §2).
+    /// `edge_dns.name` and `web.names`).
     pub fn check_sans(&self, names: &[String], ips: &[IpAddr]) -> Result<(), SignError> {
         check_sans(&self.zones, names, ips)
     }
@@ -419,42 +419,6 @@ pub fn name_under_zones(name: &str, zones: &[String]) -> bool {
     zones
         .iter()
         .any(|z| base == z || base.ends_with(&format!(".{z}")))
-}
-
-/// Why a leaf for an edge's listener must not be signed even within the zones: its SANs would
-/// cover one of core's own names (`web.names`, also under a `*.` SAN) or addresses, so the edge
-/// holding it could present a LAN-CA certificate for core's UI. Edges are untrusted (README §2);
-/// config validation refuses such names at save time, and the CSR route (`POST /v1/csr`, next
-/// wave, api.md §2) must refuse them here too, since only it knows core's current addresses.
-pub fn edge_leaf_conflict(
-    names: &[String],
-    ips: &[IpAddr],
-    web_names: &[String],
-    core_ips: &[IpAddr],
-) -> Option<String> {
-    for n in names {
-        let n = n.trim_end_matches('.').to_ascii_lowercase();
-        let (wild, base) = match n.strip_prefix("*.") {
-            Some(b) => (true, b.to_string()),
-            None => (false, n.clone()),
-        };
-        for w in web_names {
-            let w = w.trim_end_matches('.').to_ascii_lowercase();
-            let covered = if wild {
-                w.split_once('.').is_some_and(|(_, parent)| parent == base)
-            } else {
-                w == base
-            };
-            if covered {
-                return Some(format!("{n} covers core's own name {w}"));
-            }
-        }
-    }
-    let core: Vec<IpAddr> = core_ips.iter().map(|i| crate::net::canonical_ip(*i)).collect();
-    ips.iter()
-        .map(|i| crate::net::canonical_ip(*i))
-        .find(|i| core.contains(i))
-        .map(|i| format!("{i} is one of core's own addresses"))
 }
 
 /// Checks SANs against zones and LAN ranges.
@@ -739,21 +703,6 @@ mod tests {
         assert!(name_under_zones("*.dns.home.arpa", &zones));
         assert!(!name_under_zones("xhome.arpa", &zones));
         assert!(!name_under_zones("a..home.arpa", &zones));
-    }
-
-    #[test]
-    fn edge_leaves_never_cover_core() {
-        let web = vec!["core.home.arpa".to_string()];
-        let core_ips: Vec<IpAddr> = vec!["192.168.1.20".parse().unwrap()];
-        let n = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let lan: Vec<IpAddr> = vec!["192.168.1.1".parse().unwrap()];
-        assert!(
-            edge_leaf_conflict(&n(&["dns.home.arpa", "*.dns.home.arpa"]), &lan, &web, &core_ips).is_none()
-        );
-        assert!(edge_leaf_conflict(&n(&["home.arpa", "*.home.arpa"]), &[], &web, &core_ips).is_some());
-        assert!(edge_leaf_conflict(&n(&["core.home.arpa"]), &[], &web, &core_ips).is_some());
-        let mapped: IpAddr = "::ffff:192.168.1.20".parse().unwrap();
-        assert!(edge_leaf_conflict(&n(&["dns.home.arpa"]), &[mapped], &web, &core_ips).is_some());
     }
 
     #[test]

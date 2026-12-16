@@ -23,7 +23,6 @@ mod edge;
 mod feed;
 mod feed_provider;
 mod forward_zone;
-mod listener;
 mod lookup_provider;
 mod profile;
 mod proxy;
@@ -316,10 +315,6 @@ macro_rules! by_kind {
         match $kind {
             EntityKind::Edge => {
                 type $h = edge::Edge;
-                $body
-            }
-            EntityKind::Listener => {
-                type $h = listener::Listener;
                 $body
             }
             EntityKind::Profile => {

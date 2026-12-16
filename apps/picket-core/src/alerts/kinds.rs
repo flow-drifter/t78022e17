@@ -142,7 +142,7 @@ delayed_kinds! {
         "How long the free space of core's data directory must stay low, counted from when core first saw it low since it \
          started, before the alert is raised.";
     LANCA_LISTENER_OTHER_ROOT = "lanca_listener_other_root", 600,
-        "How long an online edge's managed listener must keep serving no certificate from the current LAN CA root, counted \
+        "How long an online edge's DoT or DoH must keep serving no certificate from the current LAN CA root, counted \
          from when core first saw it so, before the alert is raised.";
 }
 
@@ -451,23 +451,11 @@ pub const KINDS: &[KindDef] = &[
         NotRaised,
     ),
     k(
-        "edge_listener_rejected",
-        O,
-        H,
-        "Listener rejected by the edge",
-        "An edge refused a listener in its configuration (for example an address it may not open).",
-        EVENT,
-        Event(
-            "Resolved by an activation that no longer asks for the listener, or once the listener or the edge's allowed binds change so the edge may open it.",
-        ),
-        NotRaised,
-    ),
-    k(
         "edge_listener_failed",
         O,
         H,
-        "Listener failed",
-        "An edge reports that a listener it should serve isn't serving.",
+        "Edge can't open a DNS port",
+        "An edge can't open one of the ports it answers DNS on.",
         Waits(delayed::EDGE_LISTENER_FAILED),
         edge("listener_failed"),
         NotRaised,
@@ -1119,14 +1107,14 @@ pub const KINDS: &[KindDef] = &[
         "lanca_listener_other_root",
         O,
         H,
-        "Listener certificate not from the current LAN CA root",
-        "An online edge's managed listener serves a certificate from another root, or none, after a rotation: devices \
+        "Edge certificate not from the current LAN CA root",
+        "An online edge's DoT or DoH serves a certificate from another root, or none, after a rotation: devices \
          trusting the current root reject it. Often core's clock isn't synchronised (certificate requests are refused \
          until it is).",
         Waits(delayed::LANCA_LISTENER_OTHER_ROOT),
         Condition(
             None,
-            "Resolved when no online managed listener of the edge has served a certificate from another root, or none, for the delay, or the edge goes offline (edge_offline covers that).",
+            "Resolved when neither has served a certificate from another root, or none, for the delay, or the edge goes offline (edge_offline covers that).",
         ),
         NotRaised,
     ),

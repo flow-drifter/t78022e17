@@ -462,6 +462,30 @@ impl Resolved {
         Some(a.networks.get(usize::from(self.network?))?.id.as_str())
     }
 
+    /// The addresses the client reaches this edge at: its network's gateway addresses, or the one
+    /// its query came to (`local`) where that network's gateway is elsewhere (site-to-site).
+    pub fn edge_ips(&self, edge: &Edge, local: Option<SocketAddr>) -> Vec<IpAddr> {
+        // A link-local address means nothing without its link.
+        let usable = |ip: &IpAddr| {
+            !picket_api::is_unspecified(*ip) && !matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local())
+        };
+        let snap = edge.dns.interfaces.snapshot();
+        let network = self
+            .held
+            .as_ref()
+            .and_then(|h| h.assignment.networks.get(usize::from(self.network?)));
+        let mut ips: Vec<IpAddr> = network
+            .into_iter()
+            .flat_map(|n| n.subnets.iter().filter_map(|s| subnet(s)))
+            .map(|(gw, _)| gw)
+            .filter(|gw| usable(gw) && snap.is_own(*gw))
+            .collect();
+        if ips.is_empty() {
+            ips.extend(local.map(|l| l.ip().to_canonical()).filter(usable));
+        }
+        ips
+    }
+
     /// The assignment's id.
     pub fn assignment(&self) -> Option<&str> {
         self.held.as_ref().map(|h| h.lease.id.as_str())

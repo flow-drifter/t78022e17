@@ -3,9 +3,8 @@
 import { Link } from "@tanstack/react-router";
 import { AttentionCallout } from "@/components/patterns/attention";
 import { Explain, Facts, Panel } from "@/components/patterns/page";
-import { SafeText } from "@/components/patterns/text";
 import { TimeAgo } from "@/components/patterns/time";
-import { useIdentity, useBrowserLists, useConfigIssues, useEntities } from "@/api/queries";
+import { useIdentity, useBrowserLists, useConfigIssues, useSettings } from "@/api/queries";
 import type { BrowserListView, ProfileDef } from "@/api/types";
 import { formatCompact } from "@/lib/format";
 import { BROWSER_LIST_NOTE, BROWSER_LIST_VARIANTS } from "@/lib/terms";
@@ -15,7 +14,8 @@ import { CopyValue } from "./copy";
 import { isUsed, useProfileUsage } from "@/features/unifi/usage";
 import { useReach } from "./data";
 import { reachLine } from "./impact";
-import { FIELDS, fieldOf, profileEndpoints, valuesOf } from "./model";
+import { dohUrl, dotName, encryptedDns } from "@/features/network/edge-dns";
+import { FIELDS, fieldOf, valuesOf } from "./model";
 
 const settingsLink = (profileId: string, step: string) => (children: React.ReactNode, className: string) => (
   <Link to="/profiles/$profileId" params={{ profileId }} search={{ tab: "settings", step }} className={className}>
@@ -83,9 +83,9 @@ function Attention({ profile }: { profile: ProfileDef }) {
 /** Who got the profile lately, and the addresses that name it. Its assignments are above (`ProfileAssignments`). */
 function WhoGetsIt({ profile }: { profile: ProfileDef }) {
   const id = profile.id ?? "";
-  const listeners = useEntities("listeners");
+  const settings = useSettings();
   const reach = useReach(id);
-  const endpoints = listeners.data ? profileEndpoints(id, listeners.data) : null;
+  const dns = encryptedDns(settings.data?.settings);
   return (
     <Panel
       title="Who gets this profile"
@@ -105,27 +105,27 @@ function WhoGetsIt({ profile }: { profile: ProfileDef }) {
           ],
           [
             "Addresses that name it",
-            endpoints === null ? (
-              <span className="text-muted-foreground">{listeners.error ? "The listeners could not be read." : "Reading…"}</span>
-            ) : endpoints.length === 0 ? (
+            settings.data === undefined ? (
+              <span className="text-muted-foreground">{settings.error ? "The settings could not be read." : "Reading…"}</span>
+            ) : dns === null ? (
               <>
-                No DoH or DoT listener is assigned to an edge, so no address selects this profile.{" "}
-                <Link to="/listeners" className="underline underline-offset-2">
-                  Listeners
+                Encrypted DNS is off, so no address selects this profile.{" "}
+                <Link to="/settings" search={{ tab: "web" }} className="underline underline-offset-2">
+                  Set a name for the edges
                 </Link>
+                .
               </>
             ) : (
               <div className="space-y-1.5">
                 <ul className="space-y-1" aria-label="Addresses that select this profile">
-                  {endpoints.map((e) => (
-                    <li key={`${e.kind}:${e.value}`} className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                      <span className="w-9 shrink-0 text-small text-muted-foreground">{e.kind === "doh" ? "DoH" : "DoT"}</span>
-                      <CopyValue value={e.value} label={`Copy the ${e.kind === "doh" ? "DoH URL" : "DoT name"} of ${escapeControl(e.listener)}`} />
-                      <span className="text-small text-muted-foreground">
-                        listener <SafeText>{e.listener}</SafeText>
-                      </span>
-                    </li>
-                  ))}
+                  <li className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                    <span className="w-9 shrink-0 text-small text-muted-foreground">DoH</span>
+                    <CopyValue value={dohUrl(dns, id)} label="Copy the DoH URL" />
+                  </li>
+                  <li className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                    <span className="w-9 shrink-0 text-small text-muted-foreground">DoT</span>
+                    <CopyValue value={dotName(dns, id)} label="Copy the DoT name" />
+                  </li>
                 </ul>
                 <p className="text-small text-muted-foreground">The edge checks whether the device may use this named profile.</p>
               </div>

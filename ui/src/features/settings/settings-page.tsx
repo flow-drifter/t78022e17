@@ -81,7 +81,7 @@ function IdentityTab({ view }: { view: SettingsView | undefined }) {
       </Panel>
       <Panel title="Certificates for your network">
         <p className="text-body">
-          The certificate authority that signs the certificates of listeners and of this page, and the DNS zones it may sign names under, are on the{" "}
+          The certificate authority that signs the certificates of the edges' encrypted DNS and of this page, and the DNS zones it may sign names under, are on the{" "}
           <Link to="/lan-ca" className="font-medium underline underline-offset-2">
             LAN CA
           </Link>{" "}

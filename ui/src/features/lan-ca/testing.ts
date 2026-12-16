@@ -28,11 +28,11 @@ export const socket = () => {
 
 /** Before any zones change. */
 export const FRESH = capturedSettings("/settings (fresh)");
-/** After a change, an online edge's listener still serving a certificate from the root before it (`other_root`). */
+/** After a change, an online edge still serving a certificate from the root before it (`other_root`). */
 export const ROTATING = capturedSettings("/settings (rotating)");
-/** The same, the edge offline: what its listener serves is not known. */
+/** The same, the edge offline: what it serves is not known. */
 export const OFFLINE = capturedSettings("/settings (rotating, edge offline)");
-/** After the edge re-issued: its listener serves a certificate from the current root. */
+/** After the edge re-issued: it serves a certificate from the current root. */
 export const ROTATED = capturedSettings("/settings (rotated)");
 export const UNSYNCED = capturedSettings("/settings (clock not synchronised)");
 

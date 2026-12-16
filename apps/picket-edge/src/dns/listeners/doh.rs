@@ -1,4 +1,4 @@
-//! DoH listeners (edge.md §5; RFC 8484): hyper 1 serving h2 and http/1.1 over TLS 1.3 (refusals
+//! DoH listeners (RFC 8484): hyper 1 serving h2 and http/1.1 over TLS 1.3 (refusals
 //! reported: [`super::handshake`]).
 //!
 //! - Paths `/dns-query` and `/dns-query/<profile id>`; GET with `?dns=` (base64url) and POST
@@ -12,11 +12,11 @@
 //!   an explicit freshness lifetime, and zero is the one that lets nothing reuse it unchecked.
 //! - A profile named in the path that doesn't exist or doesn't admit the client: HTTP 403 with
 //!   the body `profile not permitted from this address`.
-//! - Bounds (README §2 "Bounded", edge.md §16, §17): `max_connections` per listener and the
+//! - Bounds: `max_connections` per listener and the
 //!   per-source share ([`super::share`]), taken at `accept` (TLS handshakes count); at most
 //!   [`MAX_STREAMS`] concurrent requests per connection, and small HTTP/2 receive windows, so a
 //!   client can't make the edge buffer more than a window of unread body data per stream and
-//!   per connection; a connection that completed no request for `idle_timeout_ms` (trickled
+//!   per connection; a connection that completed no request for `idle_timeout` (trickled
 //!   bytes don't count) is shut down gracefully.
 //! - **POST bodies** are read only after the device's limits admitted the query, each charged to
 //!   its source's and the total body budget while it is read ([`super::share`]); a body over the
@@ -25,8 +25,8 @@
 //!   read: the DNS message a REFUSED would echo is in that body, and reading it would let a
 //!   stalled over-limit body hold a stream and budget until the timeout (policy choice, flagged
 //!   for the owner). A GET carries its message in the URL and gets REFUSED as on every transport.
-//! - `api: true` listeners also serve the bypass API at `/v1/temporary-allows` (edge.md §12,
-//!   api.md §6; [`crate::bypass`]).
+//! - The bypass API at `/v1/temporary-allows` ([`crate::bypass`]). Each profile decides who may
+//!   use it.
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -49,7 +49,7 @@ use tokio::sync::watch;
 use picket_api::logs::Proto;
 
 use super::SharedSpec;
-use super::stream::{HANDSHAKE_TIMEOUT, admit_conn, interface_ok};
+use super::stream::{HANDSHAKE_TIMEOUT, admit_conn};
 use crate::dns::pipeline::{self, Admitted, Inbound};
 use crate::dns::upstream::doh::DNS_MESSAGE;
 use crate::edge::Edge;
@@ -144,7 +144,7 @@ pub fn spawn(
                     }
                 },
             };
-            let Some(guards) = admit_conn(&edge, &spec, &count, &tcp, peer) else {
+            let Some(guards) = admit_conn(&edge, &count, &tcp, peer) else {
                 continue;
             };
             let edge = Arc::clone(&edge);
@@ -169,9 +169,7 @@ pub fn spawn(
     }))
 }
 
-/// Serves one connection. `local` is its own address: each request is admitted under the
-/// listener's current `interfaces`, so a connection admitted before an interface was removed
-/// (or moved address) is refused and closed.
+/// Serves one connection. `local` is its own address.
 async fn serve_conn<S>(
     edge: Arc<Edge>,
     io: S,
@@ -197,9 +195,6 @@ async fn serve_conn<S>(
             let busy = InFlight::new(&activity);
             async move {
                 let _busy = busy;
-                if !interface_ok(&edge, &spec.load(), local) {
-                    return Ok::<_, Infallible>(status(StatusCode::FORBIDDEN, ""));
-                }
                 Ok::<_, Infallible>(handle(&edge, req, peer, local, &spec).await)
             }
         })
@@ -222,18 +217,15 @@ async fn serve_conn<S>(
         .max_pending_accept_reset_streams(Some(64));
     let conn = builder.serve_connection(TokioIo::new(io), svc);
     tokio::pin!(conn);
-    let idle = Duration::from_millis(u64::from(spec.load().limits.idle_timeout_ms));
+    let idle = edge.dns.tuning.listener_limits.idle_timeout;
     let mut tick = tokio::time::interval(Duration::from_millis(250).min(idle));
     let mut closing = false;
     loop {
         tokio::select! {
             _ = conn.as_mut() => return,
             _ = tick.tick(), if !closing => {
-                // Idle: no request in flight, and none finished for the idle timeout. Or no
-                // longer admitted under the listener's interfaces.
-                if activity.quiet().is_some_and(|q| q >= idle)
-                    || !interface_ok(&edge, &spec.load(), local)
-                {
+                // Idle: no request in flight, and none finished for the idle timeout.
+                if activity.quiet().is_some_and(|q| q >= idle) {
                     conn.as_mut().graceful_shutdown();
                     closing = true;
                 }
@@ -349,9 +341,6 @@ async fn handle(
 ) -> Response<ReplyBody> {
     let path = req.uri().path().to_owned();
     if path == crate::bypass::PATH {
-        if !spec.load().api {
-            return status(StatusCode::NOT_FOUND, "");
-        }
         let b = std::sync::Arc::clone(&edge.bypass);
         return b.handle_http(edge, req, peer).await.map(|inner| ReplyBody {
             inner,
@@ -425,7 +414,7 @@ async fn handle(
             ingress: crate::dns::assigned::peer_ingress(&peer),
             local: Some(local),
             listener: &sp.id,
-            udp_payload: sp.limits.udp_payload,
+            udp_payload: edge.dns.tuning.listener_limits.udp_payload,
             proto: Proto::Doh,
             named_profile: named.as_deref(),
             extension,

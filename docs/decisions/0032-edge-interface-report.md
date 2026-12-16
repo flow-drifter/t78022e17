@@ -2,6 +2,9 @@
 
 Issue: #125. UI need: `ui/API-NEEDS.md` A-13.
 
+The listener check below went with the listeners
+([0270](0270-one-dns-setup-for-every-edge.md)). The report stands.
+
 ## Context
 
 A listener names a `bind` address and, optionally, the interfaces whose traffic it accepts. Core

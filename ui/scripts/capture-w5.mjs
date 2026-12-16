@@ -8,9 +8,9 @@
 // pages, the per-edge trial metric, and a LAN CA rotation with core's refusals (names the new
 // zones wouldn't cover, a public suffix, a previous root still in use) and the root's use ending.
 // Since core 5ef64b0 (#160) a rotation keeps no previous root: the rotation part waits for the
-// listener's state in `lanca.listeners` instead (changed by hand, not run since).
+// certificate's state in `lanca.listeners` instead (changed by hand, not run since).
 // Since core c58ba80 also: rotations name `lanca.rotate_from` (refusals without it and with a
-// stale one), the edge reports the root behind its listener's certificate (`cert_roots`), a block
+// stale one), the edge reports the root behind its certificate (`cert_roots`), a block
 // by a sync lookup provider (`category_blocked` with `details.providers`), a second edge whose copy
 // makes an alert one of several edges (`edge` null) and is stored after newer ones (evidence pages
 // go newest stored first), an old-format evidence cursor (400), and a second throwaway core whose
@@ -501,9 +501,9 @@ const old = await ui("GET", `/alerts/${paged.id}/evidence?limit=2&cursor=${oldCu
 keep("/alerts/{paged}/evidence (old cursor)", { status: old.status, body: old.json, cursor: oldCursor });
 
 // The edge's session (api.md §3): a hello, then heartbeats every few seconds so it stays online.
-// `cert_roots` (api.md §3): the root behind each managed listener's certificate, once it has one.
+// `cert_roots` (api.md §3): the root behind each of the edge's certificates, once it has one.
 let certRoots = {};
-const hello = () => ({ type: "hello", data: { edge_version: identity.version, arch: "x86_64", os: "unifi", kernel: "6.1", boot: "b-cap", allowed_binds: ["*"], updates_enabled: false, have: {}, starts: 0, conditions: [], applied: {}, cert_roots: certRoots } });
+const hello = () => ({ type: "hello", data: { edge_version: identity.version, arch: "x86_64", os: "unifi", kernel: "6.1", boot: "b-cap", updates_enabled: false, have: {}, starts: 0, conditions: [], applied: {}, cert_roots: certRoots } });
 let edgeWs = await wsConnect(EDGE, "/v1/session", {}, edgeOpts);
 edgeWs.send(hello());
 await edgeWs.next((f) => f.type === "welcome");
@@ -641,8 +641,8 @@ const perEdge = await ui("GET", `/metrics?series=trial_would_block&window=1h&edg
 keep("/metrics?series=trial_would_block&edge={edge}", { status: perEdge.status, body: perEdge.json });
 
 // --- LAN CA rotation (core.md §11, security.md §2) ---------------------------------------------
-// A managed DoT listener on the edge: its name must stay under lanca.zones.
-await ok("POST", "/listeners", { id: "lan-dot", name: "lan-dot", proto: "dot", bind: "192.168.1.1:853", tls: { managed: "dns.home.arpa" }, edges: [edgeId] });
+// The edges' name, set: it must stay under lanca.zones.
+await ok("PUT", "/settings", { edge_dns: { name: "dns.home.arpa" } });
 const fresh = await ok("GET", "/settings");
 // A rotation names the root it replaces (`lanca.rotate_from`, core c58ba80).
 const zones = async (key, z, from) => {
@@ -655,47 +655,47 @@ await zones("PUT /settings lanca.zones (null rotate_from)", ["home.arpa", "lan.e
 await zones("PUT /settings lanca.zones (stale rotate_from)", ["home.arpa", "lan.example"], "SHA256:" + "0".repeat(64));
 await zones("PUT /settings lanca.zones (orphans)", ["lan.example"], fresh.lanca.fingerprint);
 await zones("PUT /settings lanca.zones (public suffix)", ["com"], fresh.lanca.fingerprint);
-// The edge asks for the listener's certificate (api.md §2 `POST /v1/csr`): the current root signs
-// it, and the edge reports that root behind the listener (`cert_roots`) from then on.
+// The edge asks for its DoT certificate (api.md §2 `POST /v1/csr`): the current root signs
+// it, and the edge reports that root (`cert_roots`) from then on.
 const csr = async () => {
   const k = path.join(work, "listener.key");
   const c = path.join(work, "listener.csr");
-  execFileSync("openssl", ["req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", k, "-subj", "/CN=lan-dot", "-out", c], { stdio: "ignore" });
-  const b = Buffer.from(JSON.stringify({ csr_pem: fs.readFileSync(c, "utf8"), listener: "lan-dot" }));
+  execFileSync("openssl", ["req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", k, "-subj", "/CN=dot", "-out", c], { stdio: "ignore" });
+  const b = Buffer.from(JSON.stringify({ csr_pem: fs.readFileSync(c, "utf8"), listener: "dot" }));
   const r = await req({ ...edgeOpts, method: "POST", path: "/v1/csr", headers: { "content-type": "application/json", "content-length": String(b.length) } }, b);
   if (r.status !== 200) throw new Error(`POST /v1/csr: ${r.status} ${r.buf.toString().slice(0, 300)}`);
 };
 await csr();
-certRoots = { "lan-dot": fresh.lanca.fingerprint };
+certRoots = { "dot": fresh.lanca.fingerprint };
 heartbeat();
 await sleep(1000);
 const rotated = await zones("PUT /settings lanca.zones (rotation)", ["home.arpa", "lan.example"], fresh.lanca.fingerprint);
 if (rotated.status !== 200) throw new Error(`rotation: ${rotated.status} ${rotated.buf.toString().slice(0, 300)}`);
 const newRoot = rotated.json.lanca.fingerprint;
-// #160: nothing waits for the edges. The listener serves the replaced root until its edge re-issues.
-keep("/settings (rotating)", await waitFor("the listener on the replaced root", async () => {
+// #160: nothing waits for the edges. The edge serves the replaced root until it re-issues.
+keep("/settings (rotating)", await waitFor("the edge on the replaced root", async () => {
   const s = await ok("GET", "/settings");
-  return s.lanca.listeners[0]?.state === "other_root" ? s : null;
+  return s.lanca.listeners.find((l) => l.listener === "dot")?.state === "other_root" ? s : null;
 }));
 // The old tab's rotation, sent again after this one: its root is no longer the current one.
 await zones("PUT /settings lanca.zones (replaced root)", ["home.arpa", "lan.example", "other.example"], fresh.lanca.fingerprint);
-// The edge goes offline: what its listener serves is not known.
+// The edge goes offline: what it serves is not known.
 clearInterval(beats);
 edgeWs.close();
 keep("/settings (rotating, edge offline)", await waitFor("the edge offline", async () => {
   const s = await ok("GET", "/settings");
-  return s.lanca.listeners[0]?.state === "offline" ? s : null;
+  return s.lanca.listeners.find((l) => l.listener === "dot")?.state === "offline" ? s : null;
 }));
-// A certificate from the new root, reported in the edge's next hello: the listener is on the current root.
+// A certificate from the new root, reported in the edge's next hello: it is on the current root.
 await csr();
-certRoots = { "lan-dot": newRoot };
+certRoots = { "dot": newRoot };
 edgeWs = await wsConnect(EDGE, "/v1/session", {}, edgeOpts);
 edgeWs.send(hello());
 await edgeWs.next((f) => f.type === "welcome");
 beats = setInterval(heartbeat, 3000);
-keep("/settings (rotated)", await waitFor("the listener on the current root", async () => {
+keep("/settings (rotated)", await waitFor("the edge on the current root", async () => {
   const s = await ok("GET", "/settings");
-  return s.lanca.listeners[0]?.state === "current" ? s : null;
+  return s.lanca.listeners.find((l) => l.listener === "dot")?.state === "current" ? s : null;
 }));
 await uiEvents.next((f) => f.type === "lanca_served").catch(() => null);
 clearInterval(beats);

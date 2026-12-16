@@ -1,14 +1,11 @@
 import { CollectionTable, type Column } from "@/components/patterns/collection";
 import { Panel } from "@/components/patterns/page";
 import { StatusText, type Tone } from "@/components/patterns/status";
-import { RefetchError } from "@/components/patterns/states";
 import { SafeText } from "@/components/patterns/text";
 import { useNow } from "@/components/patterns/time";
-import type { EdgeStatusView, EdgeView, ListenerDef } from "@/api/types";
+import type { EdgeStatusView } from "@/api/types";
 import { formatRelative, formatTime } from "@/lib/format";
 import { inventoryOf, linkWords, type EdgeInterface, type Inventory } from "./inventory";
-import { interfaceUses } from "./references";
-import { UsedBy } from "./used-by";
 
 export interface InventoryLine {
   tone: Tone;
@@ -82,24 +79,11 @@ function NameAndAddresses({ it, none }: Readonly<{ it: EdgeInterface; none: stri
   );
 }
 
-export type ListenersQuery = { data: ListenerDef[] | undefined; error: unknown; refetch: () => unknown };
-
-/** Listeners assigned to this edge that use one reported interface. */
-function InterfaceUsesCell({ it, edge, listeners }: Readonly<{ it: EdgeInterface; edge: EdgeView; listeners: ListenersQuery }>) {
-  const label = "What uses " + it.name;
-  if (listeners.data !== undefined) {
-    return <UsedBy consumers={{ state: "known", items: interfaceUses(it, edge, listeners.data) }} none="—" label={label} />;
-  }
-  const state = listeners.error ? ({ state: "unknown", why: "the listeners could not be read" } as const) : ({ state: "loading" } as const);
-  return <UsedBy consumers={state} none="—" label={label} />;
-}
-
 /**
  * The inventory's columns. `current`: the report is what the edge sees now (else its link is as
- * last reported, without a tone). `none`: what an empty address list says. `edge` and `listeners`:
- * what in the configuration names each interface, which is not part of the report.
+ * last reported, without a tone). `none`: what an empty address list says.
  */
-function inventoryColumns(current: boolean, none: string, edge: EdgeView, listeners: ListenersQuery): Column<EdgeInterface>[] {
+function inventoryColumns(current: boolean, none: string): Column<EdgeInterface>[] {
   const linkCell = (it: EdgeInterface) => {
     const link = linkWords(it);
     return <StatusText tone={current ? link.tone : "neutral"}>{link.word}</StatusText>;
@@ -109,19 +93,14 @@ function inventoryColumns(current: boolean, none: string, edge: EdgeView, listen
     { id: "link", header: current ? "Link" : "Link when last reported", priority: "status", cell: linkCell },
     { id: "kind", header: "Kind", priority: "detail", from: "sm", cell: (it) => <SafeText>{it.kind}</SafeText> },
     { id: "mac", header: "Hardware address", priority: "detail", from: "md", cell: (it) => <SafeText mono>{it.mac}</SafeText> },
-    { id: "used", header: "Used by", priority: "detail", from: "lg", cell: (it) => <InterfaceUsesCell it={it} edge={edge} listeners={listeners} /> },
   ];
 }
 
 /**
  * An edge's network interfaces as it reports them (`EdgeStatusView.interfaces`, #7): each with its
- * addresses, link state, kind and hardware address, under how current the report is, and beside
- * each which listeners use it.
- *
- * `listeners`: the listeners query (`data` and `error`), so "Used by" says when listeners are
- * still being read or could not be read rather than saying nothing uses an interface.
+ * addresses, link state, kind and hardware address, under how current the report is.
  */
-export function InterfaceInventory({ status, edge, listeners }: Readonly<{ status: EdgeStatusView; edge: EdgeView; listeners: ListenersQuery }>) {
+export function InterfaceInventory({ status }: Readonly<{ status: EdgeStatusView }>) {
   const now = useNow();
   const inv = inventoryOf(status);
   const lines = inventoryWords(inv, status.online, now);
@@ -130,7 +109,7 @@ export function InterfaceInventory({ status, edge, listeners }: Readonly<{ statu
   // A report cut short may leave an interface's addresses out: an empty list then proves nothing.
   const none = listed && inv.truncated ? "None reported" : "None";
   return (
-    <Panel title="Network interfaces" description="The interfaces the edge reports, the addresses each holds, and which listeners use each interface.">
+    <Panel title="Network interfaces" description="The interfaces the edge reports and the addresses each holds.">
       <div className="panel-table-group space-y-3">
         <ul aria-label="How current the interface report is" className="space-y-0.5">
           {lines.map((w) => (
@@ -139,11 +118,7 @@ export function InterfaceInventory({ status, edge, listeners }: Readonly<{ statu
             </li>
           ))}
         </ul>
-        {items.length > 0 && listeners.data !== undefined && !!listeners.error && <RefetchError what="the listeners" error={listeners.error} onRetry={() => void listeners.refetch()} />}
-        {items.length > 0 && <CollectionTable label="Interfaces the edge reports" columns={inventoryColumns(inv.state === "ok", none, edge, listeners)} rows={items} rowKey={(it) => it.name} rowLabel={(it) => it.name} />}
-        {listed && (inv.state !== "ok" || inv.truncated) && items.length > 0 && (
-          <p className="text-small text-muted-foreground">{inv.truncated ? "IP-bound listeners are shown only for addresses included in this report." : "IP-bound listeners are matched against the last reported addresses."}</p>
-        )}
+        {items.length > 0 && <CollectionTable label="Interfaces the edge reports" columns={inventoryColumns(inv.state === "ok", none)} rows={items} rowKey={(it) => it.name} rowLabel={(it) => it.name} />}
       </div>
     </Panel>
   );

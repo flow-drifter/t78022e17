@@ -59,10 +59,6 @@ impl Handler for Edge {
 
     fn remove(m: &mut Model, id: &str, _cascade: &mut Cascade) {
         m.edges.remove(id);
-        // The listener assignment is a relation: deleting the edge drops it.
-        for l in m.listeners.values_mut() {
-            l.edges.retain(|e| e != id);
-        }
     }
 
     fn write(tx: &Transaction<'_>, m: &Model, id: &str) -> Result<()> {
@@ -89,7 +85,6 @@ impl Handler for Edge {
 
     fn delete_rows(tx: &Transaction<'_>, _now: jiff::Timestamp, id: &str) -> Result<()> {
         tx.execute("DELETE FROM edges WHERE id = ?1", [id])?;
-        tx.execute("DELETE FROM listener_edges WHERE edge_id = ?1", [id])?;
         tx.execute("DELETE FROM edge_status WHERE edge_id = ?1", [id])?;
         tx.execute("DELETE FROM edge_requests WHERE edge_id = ?1", [id])?;
         // Grants wait for their edge as requests do (A-26): an edge added later under the

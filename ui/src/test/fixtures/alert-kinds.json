@@ -358,34 +358,9 @@
   "keeps_evidence": false
  },
  {
-  "kind": "edge_listener_rejected",
-  "title": "Listener rejected by the edge",
-  "description": "An edge refused a listener in its configuration (for example an address it may not open).",
-  "area": "health",
-  "type": "operational",
-  "delay": {
-   "applicable": false,
-   "default_s": null,
-   "effective_s": null,
-   "overridden": false,
-   "min_s": null,
-   "max_s": null,
-   "measures": null,
-   "reason": "Raised when it happens; there is no ongoing condition to wait on."
-  },
-  "boundary": null,
-  "resolves": {
-   "how": "event",
-   "condition": null,
-   "when": "Resolved by an activation that no longer asks for the listener, or once the listener or the edge's allowed binds change so the edge may open it."
-  },
-  "from_query_records": false,
-  "keeps_evidence": false
- },
- {
   "kind": "edge_listener_failed",
-  "title": "Listener failed",
-  "description": "An edge reports that a listener it should serve isn't serving.",
+  "title": "Edge can't open a DNS port",
+  "description": "An edge can't open one of the ports it answers DNS on.",
   "area": "health",
   "type": "operational",
   "delay": {
@@ -1858,8 +1833,8 @@
  },
  {
   "kind": "lanca_listener_other_root",
-  "title": "Listener certificate not from the current LAN CA root",
-  "description": "An online edge's managed listener serves a certificate from another root, or none, after a rotation: devices trusting the current root reject it. Often core's clock isn't synchronised (certificate requests are refused until it is).",
+  "title": "Edge certificate not from the current LAN CA root",
+  "description": "An online edge's DoT or DoH serves a certificate from another root, or none, after a rotation: devices trusting the current root reject it. Often core's clock isn't synchronised (certificate requests are refused until it is).",
   "area": "health",
   "type": "operational",
   "delay": {
@@ -1869,14 +1844,14 @@
    "overridden": false,
    "min_s": 0,
    "max_s": 604800,
-   "measures": "How long an online edge's managed listener must keep serving no certificate from the current LAN CA root, counted from when core first saw it so, before the alert is raised.",
+   "measures": "How long an online edge's DoT or DoH must keep serving no certificate from the current LAN CA root, counted from when core first saw it so, before the alert is raised.",
    "reason": null
   },
   "boundary": null,
   "resolves": {
    "how": "condition",
    "condition": null,
-   "when": "Resolved when no online managed listener of the edge has served a certificate from another root, or none, for the delay, or the edge goes offline (edge_offline covers that)."
+   "when": "Resolved when neither has served a certificate from another root, or none, for the delay, or the edge goes offline (edge_offline covers that)."
   },
   "from_query_records": false,
   "keeps_evidence": false

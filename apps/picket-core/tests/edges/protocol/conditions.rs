@@ -585,53 +585,14 @@ async fn a_recovery_unavailable_of_an_unheard_boot_older_than_the_hello_raises_n
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn crash_loops_and_listener_flags_from_hello() {
+async fn crash_loops_from_hello() {
     let c = common::start_core(plain()).await;
     let a = FakeEdge::registered(&c, "edge-a").await;
-    c.state
-        .config
-        .apply(
-            EntityKind::Listener,
-            Op::Create(json!({"id": "lan-dns", "name": "lan-dns", "proto": "dns", "bind": "192.168.1.1:5336", "edges": [a.id]})),
-            Actor::cli(),
-            None,
-        )
-        .await
-        .unwrap();
     let mut h = hello("b1");
     h["starts"] = json!(4);
-    h["allowed_binds"] = json!(["[::]:5336"]);
     let (_ws, _) = a.session(h).await;
     let crash = format!("edge_crash_loop:{}", a.id);
     assert!(eventually(|| alert_open(&c, &crash)).await);
-    let v = picket_core::edges::status::view(&c.state, &a.id).await.unwrap();
-    assert_eq!(
-        v.listeners[0].allowed,
-        Some(false),
-        "a bind outside allowed_binds is flagged"
-    );
-    // listener_rejected → alert; the listener unassigned → resolved by the watcher.
-    let r = a
-        .post_logs(&[
-            json!({"t": "event", "ts": ts(Timestamp::now()), "boot": "b1", "seq": 1, "kind": "listener_rejected",
-                           "listener": "lan-dns", "bind": "192.168.1.1:5336"}),
-        ])
-        .await;
-    assert_eq!(r.status(), 200);
-    let key = format!("edge_listener_rejected:{}:lan-dns", a.id);
-    assert!(alert_open(&c, &key).await);
-    c.state
-        .config
-        .apply(
-            EntityKind::Listener,
-            Op::Update("lan-dns".into(), json!({"id": "lan-dns", "name": "lan-dns", "proto": "dns", "bind": "192.168.1.1:5336", "edges": []})),
-            Actor::cli(),
-            None,
-        )
-        .await
-        .unwrap();
-    picket_core::edges::status::watch_once(&c.state).await.unwrap();
-    assert!(!alert_open(&c, &key).await);
 }
 
 #[tokio::test(flavor = "multi_thread")]

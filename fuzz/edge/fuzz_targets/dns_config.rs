@@ -24,7 +24,7 @@ fuzz_target!(|data: &[u8]| {
     if let Some(n) = named
         && let Ok(w) = picket_wire::WireName::from_text(n)
     {
-        let _ = rt.managed_answer(w.as_name());
+        let _ = rt.is_own_name(w.as_name());
         for p in rt.profiles.values() {
             let _ = p.zones.longest_match(w.as_name());
         }

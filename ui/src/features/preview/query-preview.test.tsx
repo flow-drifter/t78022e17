@@ -115,7 +115,7 @@ describe("offline query preview", () => {
 });
 
 describe("preview form state regressions", () => {
-  it("invalidates an earlier result when the listener profile changes", async () => {
+  it("invalidates an earlier result when the named profile changes", async () => {
     const { calls } = mockApi([edgeRoute, { method: "POST", path: "/preview", body: { name: "example.org", qtype: "A", source, before: result(), after: null } }]);
     const view = mount();
     const { user, dialog } = await open();
@@ -123,7 +123,7 @@ describe("preview form state regressions", () => {
     await within(dialog).findByText("Provider reputation verdict is unknown");
     view.rerenderPreview({ profile: "next-profile" });
     expect(within(dialog).queryByText("Provider reputation verdict is unknown")).not.toBeInTheDocument();
-    expect(within(dialog).getByText(/Through profile next-profile's listener endpoint/)).toBeVisible();
+    expect(within(dialog).getByText(/Through profile next-profile's own DoH or DoT address/)).toBeVisible();
     await user.click(within(dialog).getByRole("button", { name: "Preview query" }));
     await within(dialog).findByText("Provider reputation verdict is unknown");
     const requests = calls.filter((c) => c.path === "/preview");

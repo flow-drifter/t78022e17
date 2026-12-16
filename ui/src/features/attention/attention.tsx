@@ -60,8 +60,7 @@ const EFFECT: Record<string, { effect: string; next?: string }> = {
   edge_update_failed: { effect: "The edge could not install its software update and keeps running the previous version." },
   edge_memory_low: { effect: "The edge is short of memory. Filtering continues, but the edge may be restarted by its host." },
   edge_fw_set_full: { effect: "The edge's firewall set is full. New destinations may not be let through for profiles that enforce it." },
-  edge_listener_failed: { effect: "A listener on this edge is not serving. Devices using it get no answers." },
-  edge_listener_rejected: { effect: "The edge refused a listener's configuration and is not serving it." },
+  edge_listener_failed: { effect: "An edge can't open one of its DNS ports. Devices that use it get no answers." },
   edge_spool_evicting: { effect: "The edge is dropping query records it could not send. Filtering continues; the query log has gaps." },
   edge_crash_loop: { effect: "The edge service keeps restarting. Filtering is interrupted while it is down." },
   edge_key_mismatch: { effect: "An edge connected with a key core does not expect. It is not trusted and gets no configuration." },
@@ -83,7 +82,7 @@ const EFFECT: Record<string, { effect: string; next?: string }> = {
   attribution_unavailable: { effect: "Core could not replay a decision to check it, so that decision is not audited. Filtering is not affected." },
   alert_evidence_full: { effect: "The storage for alert evidence is full. Alerts are still raised, but copies of their records may not be kept." },
   upstream_invalid_spike: { effect: "An upstream returns many invalid answers. Devices may get failures for names it answers." },
-  edge_redirect_missing: { effect: "Some plain DNS queries may bypass filtering. Check TCP and UDP port 53 on the affected networks. Verify the listener address and port, rule order and IPv6 redirect or rejection." },
+  edge_redirect_missing: { effect: "Some plain DNS queries may bypass filtering. Check TCP and UDP port 53 on the affected networks. Verify the DNS port, rule order and IPv6 redirect or rejection." },
   edge_fw_catch_all: { effect: "Picket cannot confirm the required block for every address family. UniFi decides which destinations are reachable." },
   edge_fw_drift: { effect: "The firewall entries on the edge's device differ from the ones the edge keeps. What the firewall enforces may not match what Picket decided." },
   edge_fw_layout_unknown: { effect: "Picket cannot verify safe placement of temporary permissions. Existing UniFi blocks and exceptions still apply." },
@@ -124,7 +123,7 @@ const EFFECT: Record<string, { effect: string; next?: string }> = {
   edge_cold_unchecked: { effect: "The edge could not read part of a bundle from its disk, so names only that part blocks were let through until the read works again." },
   edge_page_file_refetched: { effect: "The edge could not read or verify a page file used by a bundle or verdict set." },
   edge_panic: { effect: "A task on the edge failed with an internal error. The alert names the task: a query's failure answers that query with an error; other tasks restart, or stop the edge if it cannot run without them. The edge's status shows whether it is running." },
-  edge_tls_version_refused: { effect: "An encrypted listener refused a device whose TLS handshake it cannot accept. That device gets no answers over DoT or DoH." },
+  edge_tls_version_refused: { effect: "An edge refused a device whose TLS handshake it cannot accept. That device gets no answers over DoT or DoH." },
   edge_unifi_nat: { effect: "Port 53 traffic may miss Picket or point to a closed port.", next: "Check both address families in Networks and resolve any rule conflicts or pending cleanup in UniFi." },
   edge_unifi_assignment: { effect: "This edge refuses DNS until it can verify an assignment for its site.", next: "Check the edge clock, site and assignment expiry in Networks." },
   edge_unifi_controller: { effect: "The edge could not read or update its UniFi controller.", next: "Check the controller certificate, API key permissions and connection status." },
@@ -141,7 +140,7 @@ const EFFECT: Record<string, { effect: string; next?: string }> = {
   edge_firmware_check_failed: { effect: "The edge's self-check after a firmware change failed. Parts of its setup on the device may no longer be in place." },
   edge_firmware_unsupported: { effect: "The edge's device runs a firmware version Picket does not support. It may not work as expected." },
   release_invalid: { effect: "A software release failed verification and was not installed. Edges keep their current version." },
-  lanca_listener_other_root: { effect: "An encrypted listener on an online edge still serves a certificate from another LAN CA root, or none, so devices that trust the current root refuse it. Often core's clock isn't synchronised, and the edge's certificate requests wait for it." },
+  lanca_listener_other_root: { effect: "An online edge still serves a certificate from another LAN CA root, or none, so devices that trust the current root refuse it. Often core's clock isn't synchronised, and the edge's certificate requests wait for it." },
 };
 
 /** A provider's selected files that got no feed because it has as many feeds as one provider may have. */

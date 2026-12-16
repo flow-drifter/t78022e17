@@ -1,7 +1,6 @@
 import * as React from "react";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { PlusIcon } from "lucide-react";
 import { MetricPanel } from "@/components/charts/metric-panel";
 import type { Boundary } from "@/components/charts/boundaries";
 import { AttentionCallout } from "@/components/patterns/attention";
@@ -21,17 +20,16 @@ import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, 
 import { Button } from "@/components/ui/button";
 import { ApiError } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
-import { qk, useEdgeMutation, useEdgeStatus, useEdges, useEntities } from "@/api/queries";
+import { qk, useEdgeMutation, useEdgeStatus, useEdges, useSettings } from "@/api/queries";
 import type { EdgeConfigHeldReason, EdgeStatusView, EdgeView } from "@/api/types";
 import { formatBytes, formatNumber, formatPercent, formatSeconds, formatTime } from "@/lib/format";
-import { EDGE_REQUEST, FW_SERVFAIL, LISTENER_PROTO, REQUEST_RETIRED, REQUEST_STATE, label, term } from "@/lib/terms";
+import { EDGE_REQUEST, FW_SERVFAIL, REQUEST_RETIRED, REQUEST_STATE, label, term } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { ConfigRollout, configRollout, edgeVersions } from "@/features/rollout/rollout";
-import { listenerOnEdge } from "@/features/listeners/checks";
-import { FitNote, stateOf } from "@/features/listeners/on-edges";
+import { ConfigRollout, edgeVersions } from "@/features/rollout/rollout";
 import { CopyValue } from "@/features/network/copy";
 import { useReadAgainWhenSilent } from "@/features/network/freshness";
-import { InterfaceInventory, type ListenersQuery } from "@/features/network/interface-inventory";
+import { dohUrl, dotName, encryptedDns } from "@/features/network/edge-dns";
+import { InterfaceInventory } from "@/features/network/interface-inventory";
 import { cpuPercent, firewallFill, ratioPercent, spoolAge, swapBackingLabel } from "./charts";
 import { conditionTone, conditionWords, conditionsOf, connectionWords, diagLogWords, eventWords, pendingRequest, releaseNextWords, releaseOf } from "./facts";
 import { edgeFollowKey, type EdgeTab } from "./search";
@@ -169,11 +167,11 @@ function Attention({ status: s }: { status: EdgeStatusView }) {
               effect: w.effect,
               next: [c.since ? `Open since ${formatTime(c.since)}.` : null, s.online ? null : "The edge is offline: this is what it last reported."].filter(Boolean).join(" ") || undefined,
               action:
-                c.kind === "listener_failed" && c.key
+                c.kind === "listener_failed"
                   ? {
-                      label: "Open the listener",
+                      label: "Change the edges' DNS ports",
                       link: (children, className) => (
-                        <Link to="/listeners/$listenerId" params={{ listenerId: c.key ?? "" }} className={className}>
+                        <Link to="/settings" search={{ tab: "web" }} className={className}>
                           {children}
                         </Link>
                       ),
@@ -191,67 +189,49 @@ function Attention({ status: s }: { status: EdgeStatusView }) {
 }
 
 /**
- * How far the listener list is known: while it is unread, which listeners are assigned is not
- * known (never "none"); after a later read failed, what is shown is the last read.
+ * What this edge answers DNS on: the same ports and name on every edge, from the settings, and
+ * whether it opened each port. An offline edge's are not known.
  */
-function listenersReadNote(listeners: ListenersQuery): React.ReactNode {
-  if (listeners.data === undefined) {
-    return listeners.error ? (
-      <p className="text-small text-attention-foreground">Which listeners are assigned to this edge is not known: the listeners could not be read.</p>
-    ) : (
-      <p className="text-small text-muted-foreground">Checking which listeners are assigned to this edge…</p>
-    );
-  }
-  return listeners.error ? <RefetchError what="the listeners" error={listeners.error} onRetry={() => void listeners.refetch()} className="mb-2" /> : null;
-}
-
-/** The listeners assigned to this edge, each with what the edge reports about it. */
-function Listeners({ edge, status, listeners }: Readonly<{ edge: EdgeView; status: EdgeStatusView | undefined; listeners: ListenersQuery }>) {
-  const id = edge.id ?? "";
-  const mine = (listeners.data ?? []).filter((l) => (l.edges ?? []).includes(id));
-  const rollout = configRollout({ edges: [edge], statuses: new Map(status ? [[id, status]] : []), loading: false, unread: [], error: null })[0];
-  const add = (
-    <Button asChild variant="outline" size="sm">
-      <Link to="/new/listener" search={{ edge: id }}>
-        <PlusIcon /> New listener on this edge
-      </Link>
-    </Button>
-  );
+function EdgeDns({ status: s }: Readonly<{ status: EdgeStatusView }>) {
+  const settings = useSettings();
+  const d = settings.data?.settings.edge_dns;
+  const encrypted = encryptedDns(settings.data?.settings);
+  const state = (listener: string) => {
+    if (!s.online) return <StatusText tone="neutral">Not known while offline</StatusText>;
+    if (conditionsOf(s.conditions).some((c) => c.kind === "listener_failed" && c.key === listener)) return <StatusText tone="critical">Could not open the port</StatusText>;
+    return <StatusText tone="ok">Open</StatusText>;
+  };
   return (
-    <Panel title="Listeners" description="The addresses on which this edge answers DNS queries, and whether it opened each." actions={add}>
-      {listenersReadNote(listeners)}
-      {listeners.data !== undefined && (mine.length === 0 ? (
-        <p className="text-body text-muted-foreground">
-          No other listener is assigned to this edge. Plain DNS is built in, on the port set under Settings. For DNS over TLS or HTTPS, assign one on its page under{" "}
-          <Link to="/listeners" className="underline underline-offset-2">
-            Listeners
-          </Link>
-          , or add a new one.
-        </p>
+    <Panel title="DNS" description="What this edge answers on. Every edge uses the same ports and name.">
+      {d === undefined ? (
+        <p className="text-small text-muted-foreground">{settings.error ? "The settings could not be read." : "Reading…"}</p>
       ) : (
-        <ul aria-label="Listeners on this edge" aria-live="polite" className="divide-y rounded-md border text-body">
-          {mine.map((l) => {
-            const r = listenerOnEdge(l, edge, status, rollout);
-            return (
-              <li key={l.id} data-listener={l.id} data-state={r.state} className="space-y-0.5 px-3 py-2">
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
-                  <Link to="/listeners/$listenerId" params={{ listenerId: l.id ?? "" }} className="font-medium underline underline-offset-2">
-                    <SafeText>{l.name || l.id}</SafeText>
-                  </Link>
-                  <span className="text-small text-muted-foreground">
-                    {label(LISTENER_PROTO, l.proto)} on <Mono>{l.bind}</Mono>
-                  </span>
-                  <StatusText tone={stateOf(r).tone}>{stateOf(r).word}</StatusText>
-                </div>
-                <p className="text-small text-muted-foreground">
-                  <SafeText>{r.detail}</SafeText>
-                </p>
-                <FitNote fit={r.fit} />
-              </li>
-            );
-          })}
-        </ul>
-      ))}
+        <Facts
+          items={[
+            ["Plain DNS", <>Port {d.port} {state("dns")}</>],
+            [
+              "Encrypted DNS",
+              encrypted ? (
+                <ul className="space-y-1">
+                  <li className="flex flex-wrap items-center gap-x-2">
+                    DoH <CopyValue value={dohUrl(encrypted)} label="Copy the DoH URL" /> {state("doh")}
+                  </li>
+                  <li className="flex flex-wrap items-center gap-x-2">
+                    DoT <CopyValue value={dotName(encrypted)} label="Copy the DoT name" /> {state("dot")}
+                  </li>
+                </ul>
+              ) : (
+                "Off"
+              ),
+            ],
+          ]}
+        />
+      )}
+      <p className="text-small">
+        <Link to="/settings" search={{ tab: "web" }} className="underline underline-offset-2">
+          Change them for every edge
+        </Link>
+      </p>
     </Panel>
   );
 }
@@ -288,7 +268,7 @@ function ConnectionNow({ status: s }: Readonly<{ status: EdgeStatusView }>) {
   );
 }
 
-function Overview({ edge, status: s, listeners }: Readonly<{ edge: EdgeView; status: EdgeStatusView; listeners: ListenersQuery }>) {
+function Overview({ status: s }: Readonly<{ status: EdgeStatusView }>) {
   const release = releaseOf(s);
   const { offered, running } = release;
   const releaseNext = releaseNextWords(release);
@@ -347,8 +327,8 @@ function Overview({ edge, status: s, listeners }: Readonly<{ edge: EdgeView; sta
           />
         </Panel>
       </div>
-      <Listeners edge={edge} status={s} listeners={listeners} />
-      <InterfaceInventory status={s} edge={edge} listeners={listeners} />
+      <EdgeDns status={s} />
+      <InterfaceInventory status={s} />
       <Panel title="Published and applied" description="Each version core published to this edge, and whether the edge reports running it.">
         <EdgeRolloutList edges={versions} label="Versions core published to this edge" empty="Core has not published anything to this edge yet." />
       </Panel>
@@ -634,7 +614,6 @@ function Advanced({ edge, status }: { edge: EdgeView; status: EdgeStatusView | u
             ["Key fingerprint", <CopyValue value={edge.key ?? ""} label="Copy the key fingerprint" />],
             ["Added", edge.created_at ? formatTime(edge.created_at) : "Not recorded"],
             ["Configuration core serves it", status?.config ? <CopyValue value={status.config} label="Copy the configuration's id" /> : "None yet"],
-            ["Listener addresses its own configuration permits", status?.hello ? ((status.hello.allowed_binds ?? []).length > 0 ? <SafeText mono>{(status.hello.allowed_binds ?? []).join(", ")}</SafeText> : "None") : "Not reported yet"],
           ]}
         />
       </Panel>
@@ -700,7 +679,7 @@ function Advanced({ edge, status }: { edge: EdgeView; status: EdgeStatusView | u
 
 /**
  * One edge (DESIGN §3 object page): who it is and whether it is connected, what needs attention
- * on it, then Overview (connection, its listeners, what it runs of what core published), Traffic
+ * on it, then Overview (connection, what it answers on, what it runs of what core published), Traffic
  * (its measurements over the shared range), Settings, UniFi (its own controller), History and Advanced.
  */
 export function EdgePage({ gateway }: Readonly<{ gateway?: {
@@ -712,7 +691,6 @@ export function EdgePage({ gateway }: Readonly<{ gateway?: {
   const status = useEdgeStatus(edgeId);
   // Core sends no event when an edge stops counting as current: its status is read again then.
   useReadAgainWhenSilent([status.data]);
-  const listeners = useEntities("listeners");
   const tabs = gateway ? TABS : TABS.filter(t => t.id !== "access" && t.id !== "activity");
   const tab = useTab(tabs);
   // The Settings form stays mounted, out of sight, while it holds a draft: another tab is not leaving.
@@ -776,7 +754,7 @@ export function EdgePage({ gateway }: Readonly<{ gateway?: {
         <div {...tabPanelProps("overview")} className="space-y-4 outline-none">
           {gateway?.details}
           <QueryView query={status} what="The edge's status" rows={6}>
-            {(st) => <Overview edge={edge} status={st} listeners={listeners} />}
+            {(st) => <Overview status={st} />}
           </QueryView>
         </div>
       )}

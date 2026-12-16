@@ -53,7 +53,7 @@ pub struct EdgeConfig {
     pub logging: LoggingConfig,
     pub limits: Limits,
     pub memory: MemoryConfig,
-    /// The fingerprint (`ids::cert_fingerprint`) of the LAN CA root that signs managed listener
+    /// The fingerprint (`ids::cert_fingerprint`) of the LAN CA root that signs TLS listener
     /// certificates now. A `lanca.zones` change makes a new root (core.md §11); the edge then
     /// replaces each managed certificate another root issued (edge.md §5). Null: no check.
     pub lanca_root: Option<String>,
@@ -173,59 +173,28 @@ pub enum ListenerProto {
     Doh,
 }
 
-/// The id of the plain-DNS listener core gives every edge: on every address, over IPv4 and IPv6.
-/// UniFi's redirects send port 53 to it, and the edge refuses a source on no known network.
+/// The ids of the listeners core gives an edge. Plain DNS is always there: on every address, over
+/// IPv4 and IPv6. UniFi's redirects send port 53 to it, and the edge refuses a source on no known
+/// network. DoT and DoH are there while the edges have a name.
 pub const DNS_LISTENER: &str = "dns";
-/// The port it listens on unless `edge_dns.port` names another. UniFi OS holds port 53 itself.
+pub const DOT_LISTENER: &str = "dot";
+pub const DOH_LISTENER: &str = "doh";
+/// The ports they listen on unless `edge_dns` names others. UniFi OS holds ports 53 and 443 itself.
 pub const DEFAULT_DNS_PORT: u16 = 5335;
+pub const DEFAULT_DOT_PORT: u16 = 853;
+pub const DEFAULT_DOH_PORT: u16 = 9853;
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct Listener {
     pub id: String,
     pub proto: ListenerProto,
-    /// `ip:port`, e.g. `[::]:5335` or `192.168.1.1:853`; matched exactly against `allowed_binds`.
+    /// `ip:port`, e.g. `[::]:5335`.
     pub bind: String,
-    /// Interfaces whose traffic the listener accepts; empty = all.
-    pub interfaces: Vec<String>,
-    pub tls: Option<ListenerTls>,
-    /// Also serve the bypass API (DoH listeners).
-    pub api: bool,
-    /// The addresses clients reach this listener at, answered for its managed TLS name and its
-    /// `*.name` (edge.md §4). Core fills it from a specific bind; set by hand for a wildcard bind.
-    pub ips: Vec<IpAddr>,
-    pub limits: ListenerLimits,
-}
-
-/// Either a managed certificate (`{"managed": "dns.home.arpa"}`) or files.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(default)]
-pub struct ListenerTls {
-    /// The managed TLS name; the edge generates a P-256 key and sends a CSR to core.
+    /// The name DoT and DoH clients connect to. The edge answers DNS for it and its `*.name` (a
+    /// profile's DoT name), and serves a LAN CA certificate for both.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub managed: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cert_file: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub key_file: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(default)]
-pub struct ListenerLimits {
-    pub max_connections: u32,
-    pub idle_timeout_ms: u32,
-    pub udp_payload: u16,
-}
-
-impl Default for ListenerLimits {
-    fn default() -> Self {
-        Self {
-            max_connections: 512,
-            idle_timeout_ms: 10_000,
-            udp_payload: 1232,
-        }
-    }
+    pub name: Option<String>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1161,8 +1130,8 @@ mod tests {
         let doc = r#"{
           "edge": {"id": "e-01", "name": "ucg-fiber"},
           "listeners": [
-            {"id": "lan-dns", "proto": "dns", "bind": "[::]:5335", "interfaces": ["br0"]},
-            {"id": "lan-doh", "proto": "doh", "bind": "192.168.1.1:9853", "tls": {"managed": "dns.home.arpa"}, "api": true}
+            {"id": "dns", "proto": "dns", "bind": "[::]:5335"},
+            {"id": "doh", "proto": "doh", "bind": "[::]:9853", "name": "dns.home.arpa"}
           ],
           "profiles": {"adults": {"allow": ["allow-common"], "block": ["block-common"],
               "lookup_providers": [{"provider": "am-rt", "timing": "before_answer", "exclude_bundles": ["my-domains"]}],
@@ -1181,7 +1150,8 @@ mod tests {
         assert_eq!(p.block_response.ttl, 10);
         assert!(p.temporary_allows.self_service);
         assert_eq!(p.temporary_allows.max_active, 50);
-        assert_eq!(c.listeners[0].limits.udp_payload, 1232);
+        assert_eq!(c.listeners[0].name, None);
+        assert_eq!(c.listeners[1].name.as_deref(), Some("dns.home.arpa"));
         let lp = &c.lookup_providers["am-rt"];
         assert_eq!(lp.module, "http_json");
         assert_eq!(lp.settings.after_answer_timeout_ms, 10_000);

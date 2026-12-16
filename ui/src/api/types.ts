@@ -36,9 +36,6 @@ export type Imported = S["Imported"];
 export type Issue = S["Issue"];
 export type JobEvent = S["JobEvent"];
 export type JobsView = S["JobsView"];
-export type ListenerDef = S["ListenerDef"];
-/** A listener draft checked against one edge (`POST /listener-checks`). */
-export type ListenerEdgeFit = S["ListenerEdgeFit"];
 export type LookupProviderDef = S["LookupProviderDef"];
 export type ModuleInfo = S["ModuleInfo"];
 export type Outcome = S["Outcome"];
@@ -113,7 +110,7 @@ export type AllowView = S["AllowView"];
 export type AllowState = S["AllowState"];
 export type EvidenceRecord = S["EvidenceRecord"];
 export type LancaView = S["LancaView"];
-/** What one assigned managed listener serves, as its edge reports it now (#160: `lanca.listeners`). */
+/** What one edge's DoT or DoH listener serves, as its edge reports it now (#160: `lanca.listeners`). */
 export type ListenerCertView = S["ListenerCertView"];
 export type ListenerCertState = S["ListenerCertState"];
 export type UiEventFrame = S["UiEventFrame"];

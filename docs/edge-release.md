@@ -102,7 +102,7 @@ grants access to the admin socket.
    sorted bundle names with full head IDs and cold-part presence, and sorted
    verdict set names with full head IDs. All zeros indicate an edge with no
    active or stored policy. The edge follows the digest with an eight-byte
-   little-endian mask of bound listeners. Bit zero names the first listener in
+   little-endian mask of bound listeners (plain DNS, DoT and DoH). Bit zero names the first in
    the stored config. If the listener status still describes a different config,
    the edge defers the handoff. The updater publishes the version directory by
    rename and saves the fingerprint, listener mask, version and run ID in
@@ -132,7 +132,7 @@ existing degraded startup rules.
 
 The candidate must bind every listener that was bound at handoff. A listener
 that was already unavailable may remain down or recover. If none were bound,
-including when an enrolled edge has no assigned listeners, the candidate
+the candidate
 needs a bound admin socket to confirm the update. A recovered DNS port can
 serve the verified policy while the admin socket retries. The admin task
 accepts commands during the offline policy load and the readiness write.

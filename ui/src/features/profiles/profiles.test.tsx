@@ -306,8 +306,9 @@ describe("a profile's page: one draft across its tabs", () => {
     expect(tab(/^Overview/)).toHaveAttribute("aria-selected", "true");
     // Addresses clients can use to request the named profile.
     const addresses = await screen.findByRole("list", { name: "Addresses that select this profile" }, T);
-    expect(addresses).toHaveTextContent("https://dns.home.arpa/dns-query/kids");
-    expect(within(addresses).getByRole("button", { name: "Copy the DoH URL of DoH LAN" })).toBeInTheDocument();
+    expect(addresses).toHaveTextContent("https://dns.home.arpa:9853/dns-query/kids");
+    expect(within(addresses).getByRole("button", { name: "Copy the DoH URL" })).toBeInTheDocument();
+    expect(addresses).toHaveTextContent("kids.dns.home.arpa");
     // Who got it is core's count from the records (API-NEEDS A-4).
     expect(await screen.findByText(/No logged query got it in the last 24 hours/, undefined, T)).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "See its devices and what they asked" })).toHaveAttribute("href", "/profiles/kids/devices");

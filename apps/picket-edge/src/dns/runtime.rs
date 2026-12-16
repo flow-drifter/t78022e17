@@ -14,8 +14,7 @@ use std::sync::Arc;
 
 use picket_api::duration::DurationStr;
 use picket_api::edge_config::{
-    CacheSettings, EdgeConfig, Limits, ListenerLimits, ListenerProto, ListenerTls, LookupAttachment,
-    LookupTiming, Profile,
+    CacheSettings, EdgeConfig, Limits, ListenerProto, LookupAttachment, LookupTiming, Profile,
 };
 use picket_wire::{NameRef, WireName};
 
@@ -31,14 +30,9 @@ pub mod bounds {
     use picket_api::edge_limits as shared;
 
     pub const MAX_LISTENERS: usize = shared::LISTENERS;
-    pub const MAX_LISTENER_IPS: usize = shared::LISTENER_IPS;
-    pub const MAX_LISTENER_INTERFACES: usize = shared::LISTENER_INTERFACES;
     pub const MAX_PROFILES: usize = shared::PROFILES;
     pub const MAX_ZONES_PER_PROFILE: usize = shared::PROFILE_FORWARD_ZONES;
     pub const MAX_ATTACHMENTS: usize = shared::PROFILE_SYNC_ATTACHMENTS;
-    pub const CONNECTIONS: RangeInclusive<u32> = shared::LISTENER_MAX_CONNECTIONS;
-    pub const IDLE_MS: RangeInclusive<u32> = shared::LISTENER_IDLE_TIMEOUT_MS;
-    pub const UDP_PAYLOAD: RangeInclusive<u16> = shared::LISTENER_UDP_PAYLOAD;
     pub const CACHE_MIB: RangeInclusive<u32> = shared::CACHE_SIZE_MIB;
     pub const STALE_TTL_S: RangeInclusive<u32> = shared::CACHE_STALE_TTL_S;
     pub const STALE_MAX_S: u32 = shared::TTL_MAX_S;
@@ -74,18 +68,6 @@ pub fn limit_warnings(cfg: &EdgeConfig) -> Vec<String> {
         }
     };
     count("listeners".into(), cfg.listeners.len(), bounds::MAX_LISTENERS);
-    for l in cfg.listeners.iter().take(bounds::MAX_LISTENERS) {
-        count(
-            format!("listener {:?} ips", l.id),
-            l.ips.len(),
-            bounds::MAX_LISTENER_IPS,
-        );
-        count(
-            format!("listener {:?} interfaces", l.id),
-            l.interfaces.len(),
-            bounds::MAX_LISTENER_INTERFACES,
-        );
-    }
     for (id, p) in &cfg.profiles {
         count(
             format!("profile {id:?} forward_zones"),
@@ -122,27 +104,6 @@ pub fn limit_warnings(cfg: &EdgeConfig) -> Vec<String> {
         }
     };
     let wide = |r: RangeInclusive<u32>| u64::from(*r.start())..=u64::from(*r.end());
-    for l in cfg.listeners.iter().take(bounds::MAX_LISTENERS) {
-        let lim = &l.limits;
-        // 0 takes the default (`sane_limits`).
-        if lim.max_connections != 0 {
-            range(
-                &format!("listener {:?} max_connections", l.id),
-                u64::from(lim.max_connections),
-                wide(bounds::CONNECTIONS),
-            );
-        }
-        range(
-            &format!("listener {:?} idle_timeout_ms", l.id),
-            u64::from(lim.idle_timeout_ms),
-            wide(bounds::IDLE_MS),
-        );
-        range(
-            &format!("listener {:?} udp_payload", l.id),
-            u64::from(lim.udp_payload),
-            u64::from(*bounds::UDP_PAYLOAD.start())..=u64::from(*bounds::UDP_PAYLOAD.end()),
-        );
-    }
     let c = &cfg.cache;
     range("cache.size_mib", u64::from(c.size_mib), wide(bounds::CACHE_MIB));
     range(
@@ -221,16 +182,10 @@ pub struct ListenerSpec {
     pub proto: ListenerProto,
     /// `None` when the bind text isn't an `ip:port`.
     pub bind: Option<SocketAddr>,
-    /// The bind text, matched exactly against `allowed_binds` (edge.md §2).
+    /// The bind text, for `status` and the journal.
     pub bind_text: String,
-    pub interfaces: Vec<String>,
-    pub tls: Option<ListenerTls>,
-    pub api: bool,
-    /// The addresses its managed name answers with.
-    pub ips: Vec<IpAddr>,
-    pub limits: ListenerLimits,
-    /// The managed TLS name, checked.
-    pub managed: Option<WireName>,
+    /// Its TLS name (DoT and DoH), lowercase and without a trailing dot.
+    pub name: Option<String>,
 }
 
 impl ListenerSpec {
@@ -240,21 +195,14 @@ impl ListenerSpec {
     }
 }
 
-/// A managed listener TLS name the edge answers itself (edge.md §4 "Special names").
-#[derive(Clone, Debug)]
-pub struct ManagedName {
-    pub name: WireName,
-    pub ips: Vec<IpAddr>,
-    pub listener: Arc<str>,
-}
-
 /// The compiled config.
 #[derive(Debug)]
 pub struct DnsRuntime {
     pub config: Arc<EdgeConfig>,
     pub profiles: HashMap<String, Arc<ProfileRt>>,
     pub listeners: Vec<Arc<ListenerSpec>>,
-    pub managed: Vec<ManagedName>,
+    /// The edge's own names, which it answers itself: its DoT and DoH listeners'.
+    pub names: Vec<WireName>,
     pub limits: Limits,
     pub cache: CacheSettings,
     /// What was skipped while building (for the journal and `status`).
@@ -263,22 +211,6 @@ pub struct DnsRuntime {
 
 fn clamp_u32(v: u32, r: RangeInclusive<u32>) -> u32 {
     v.clamp(*r.start(), *r.end())
-}
-
-/// The listener limits, clamped into range.
-pub fn sane_limits(l: &ListenerLimits) -> ListenerLimits {
-    let d = ListenerLimits::default();
-    ListenerLimits {
-        max_connections: if l.max_connections == 0 {
-            d.max_connections
-        } else {
-            l.max_connections.min(*bounds::CONNECTIONS.end())
-        },
-        idle_timeout_ms: clamp_u32(l.idle_timeout_ms, bounds::IDLE_MS),
-        udp_payload: l
-            .udp_payload
-            .clamp(*bounds::UDP_PAYLOAD.start(), *bounds::UDP_PAYLOAD.end()),
-    }
 }
 
 /// The cache settings, clamped into range.
@@ -389,6 +321,9 @@ pub fn served_allows(rt: &DnsRuntime, config: &EdgeConfig) -> BTreeMap<String, V
 }
 
 pub enum NameRoute<'a> {
+    /// One of the edge's own names: the addresses the client reaches it at
+    /// ([`super::assigned::Resolved::edge_ips`]).
+    Edge,
     /// Some addresses (possibly empty) for an existing name, or NXDOMAIN.
     Local(Option<&'a [IpAddr]>),
     /// The selected zone and whether its default fallback is effective.
@@ -473,59 +408,31 @@ impl DnsRuntime {
         }
 
         let mut listeners = vec![];
-        let mut managed = vec![];
+        let mut names: Vec<WireName> = vec![];
         for l in cfg.listeners.iter().take(bounds::MAX_LISTENERS) {
             let bind = l.bind.parse::<SocketAddr>().ok();
             if bind.is_none() {
                 warnings.push(format!("listener {}: bind {:?} isn't ip:port", l.id, l.bind));
             }
-            let managed_name = match l.tls.as_ref().and_then(|t| t.managed.as_deref()) {
-                Some(n) => match WireName::from_text(n) {
-                    Ok(w) if !w.as_name().is_root() => Some(w),
-                    _ => {
-                        warnings.push(format!("listener {}: bad managed TLS name", l.id));
-                        None
+            let name = l.name.as_deref().and_then(|n| match WireName::from_text(n) {
+                Ok(w) if !w.as_name().is_root() => {
+                    if !names.contains(&w) {
+                        names.push(w);
                     }
-                },
-                None => None,
-            };
-            let mut ips: Vec<IpAddr> = l
-                .ips
-                .iter()
-                .map(|ip| ip.to_canonical())
-                .take(bounds::MAX_LISTENER_IPS)
-                .collect();
-            if ips.is_empty()
-                && let Some(b) = bind
-                && !picket_api::is_unspecified(b.ip())
-            {
-                ips.push(b.ip().to_canonical());
-            }
-            let spec = ListenerSpec {
+                    Some(n.trim_end_matches('.').to_ascii_lowercase())
+                }
+                _ => {
+                    warnings.push(format!("listener {}: bad TLS name", l.id));
+                    None
+                }
+            });
+            listeners.push(Arc::new(ListenerSpec {
                 id: l.id.as_str().into(),
                 proto: l.proto,
                 bind,
                 bind_text: l.bind.clone(),
-                interfaces: l
-                    .interfaces
-                    .iter()
-                    .take(bounds::MAX_LISTENER_INTERFACES)
-                    .cloned()
-                    .collect(),
-                tls: l.tls.clone(),
-                api: l.api,
-                ips: ips.clone(),
-                limits: sane_limits(&l.limits),
-                managed: managed_name.clone(),
-            };
-            if let Some(n) = managed_name {
-                managed.push(ManagedName {
-                    name: n,
-                    ips,
-                    listener: spec.id.clone(),
-                });
-            }
-            listeners.push(Arc::new(spec));
+                name,
+            }));
         }
         let limits = Limits {
             client_qps: clamp_u32(cfg.limits.client_qps, bounds::CLIENT_QPS),
@@ -536,7 +443,7 @@ impl DnsRuntime {
         Ok(DnsRuntime {
             profiles,
             listeners,
-            managed,
+            names,
             limits,
             cache: sane_cache(&cfg.cache),
             warnings,
@@ -557,8 +464,8 @@ impl DnsRuntime {
         {
             return NameRoute::Local(answer);
         }
-        if let Some(managed) = self.managed_answer(name) {
-            return NameRoute::Local(Some(&managed.ips));
+        if self.is_own_name(name) {
+            return NameRoute::Edge;
         }
         let private = special.private_route(
             name,
@@ -579,11 +486,12 @@ impl DnsRuntime {
         NameRoute::Default
     }
 
-    /// The managed name `name` is, or is a direct child of (`*.name`: a profile id under it).
-    pub fn managed_answer(&self, name: NameRef<'_>) -> Option<&ManagedName> {
-        self.managed.iter().find(|m| {
-            let m_name = m.name.as_name();
-            name == m_name || name.parent().is_some_and(|p| p == m_name)
+    /// Whether `name` is one of the edge's own, or a direct child of one (`*.name`: a profile id
+    /// under it).
+    pub fn is_own_name(&self, name: NameRef<'_>) -> bool {
+        self.names.iter().any(|n| {
+            let own = n.as_name();
+            name == own || name.parent().is_some_and(|p| p == own)
         })
     }
 }
@@ -596,8 +504,8 @@ mod tests {
     fn builds_clamps_and_skips_bad_items() {
         let cfg: EdgeConfig = serde_json::from_value(serde_json::json!({
             "listeners": [
-                {"id": "lan-dns", "proto": "dns", "bind": "[::]:5335", "limits": {"udp_payload": 100, "idle_timeout_ms": 0}},
-                {"id": "lan-doh", "proto": "doh", "bind": "192.168.1.1:9853", "tls": {"managed": "DNS.home.arpa"}},
+                {"id": "lan-dns", "proto": "dns", "bind": "[::]:5335"},
+                {"id": "lan-doh", "proto": "doh", "bind": "192.168.1.1:9853", "name": "DNS.home.arpa."},
                 {"id": "bad", "proto": "dns", "bind": "nowhere"}
             ],
             "profiles": {"kids": {"forward_zones": ["localdomain", "missing"]}},
@@ -607,24 +515,20 @@ mod tests {
         .unwrap();
         let rt = DnsRuntime::build(Arc::new(cfg)).unwrap();
         assert_eq!(rt.listeners.len(), 3);
-        assert_eq!(rt.listeners[0].limits.udp_payload, 512);
-        assert_eq!(rt.listeners[0].limits.idle_timeout_ms, 1_000);
+        assert_eq!(rt.listeners[1].name.as_deref(), Some("dns.home.arpa"));
         assert!(rt.listeners[2].bind.is_none());
         assert_eq!(rt.cache.size_mib, 1);
-        assert_eq!(rt.managed.len(), 1);
-        assert_eq!(rt.managed[0].ips, vec!["192.168.1.1".parse::<IpAddr>().unwrap()]);
+        assert_eq!(rt.names.len(), 1);
         let n = WireName::from_text("strict.dns.home.arpa").unwrap();
-        assert!(rt.managed_answer(n.as_name()).is_some(), "*.name");
+        assert!(rt.is_own_name(n.as_name()), "*.name");
         let n = WireName::from_text("a.strict.dns.home.arpa").unwrap();
-        assert!(rt.managed_answer(n.as_name()).is_none());
+        assert!(!rt.is_own_name(n.as_name()));
         let kids = rt.profile("kids").unwrap();
         assert_eq!(kids.zones.len(), 1);
         assert!(rt.warnings.iter().any(|w| w.contains("missing")));
         assert!(rt.warnings.iter().any(|w| w.contains("nowhere")));
         // What it lowered is said too (#172).
         for w in [
-            "listener \"lan-dns\" udp_payload 100 is outside 512–4096; using 512",
-            "listener \"lan-dns\" idle_timeout_ms 0 is outside 1000–600000; using 1000",
             "cache.size_mib 0 is outside 1–1024; using 1",
             "cache.stale_ttl_s 0 is outside 1–3600; using 1",
         ] {
@@ -645,9 +549,7 @@ mod tests {
             .collect();
         let listeners: Vec<serde_json::Value> = (0..=shared::LISTENERS)
             .map(|i| {
-                serde_json::json!({"id": format!("l{i}"), "proto": "dns", "bind": format!("192.0.2.1:{}", 5000 + i),
-                    "ips": vec!["192.0.2.1"; if i == 0 { shared::LISTENER_IPS + 1 } else { 1 }],
-                    "interfaces": vec!["br0"; if i == 0 { shared::LISTENER_INTERFACES + 1 } else { 1 }]})
+                serde_json::json!({"id": format!("l{i}"), "proto": "dns", "bind": format!("192.0.2.1:{}", 5000 + i)})
             })
             .collect();
         let upstreams: serde_json::Map<String, serde_json::Value> = (0..=shared::UPSTREAMS)
@@ -670,8 +572,6 @@ mod tests {
         let w = limit_warnings(&cfg);
         for want in [
             "listeners: 65 listed, using the first 64",
-            "listener \"l0\" ips: 33 listed, using the first 32",
-            "listener \"l0\" interfaces: 65 listed, using the first 64",
             "profile \"p\" forward_zones: 257 listed, using the first 256",
             "profile \"p\" sync lookup providers: 33 listed, using the first 32",
             "upstreams: 65 listed, using the first 64",
@@ -682,12 +582,10 @@ mod tests {
         ] {
             assert!(w.iter().any(|x| x == want), "{want}: {w:?}");
         }
-        assert_eq!(w.len(), 10, "{w:?}");
+        assert_eq!(w.len(), 8, "{w:?}");
         let rt = DnsRuntime::build(Arc::new(cfg)).unwrap();
         assert!(rt.warnings.starts_with(&w));
         assert_eq!(rt.listeners.len(), shared::LISTENERS);
-        assert_eq!(rt.listeners[0].ips.len(), shared::LISTENER_IPS);
-        assert_eq!(rt.listeners[0].interfaces.len(), shared::LISTENER_INTERFACES);
         assert!(limit_warnings(&EdgeConfig::default()).is_empty());
     }
 

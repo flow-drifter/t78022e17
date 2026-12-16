@@ -413,7 +413,7 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
       if (!e) return notFound("edge");
       const intent = intents(s, "edges").get(seg[1]);
       const runs = edgeView(e, s) as Record<string, unknown>;
-      const { status: _status, listeners: _listeners, ...def } = runs;
+      const { status: _status, ...def } = runs;
       return ok(intent ? { ...edgeIntentView(intent, demoRetentionH(s)), effective: def } : edgeResolvedView(runs));
     }
     if (path === "/profiles") return ok(page(s.profiles));

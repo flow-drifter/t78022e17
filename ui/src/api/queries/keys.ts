@@ -16,8 +16,6 @@ export const qk = {
   secrets: ["config", "secrets"] as const,
   edges: ["edges"] as const,
   edgeStatus: (id: string) => ["edges", id, "status"] as const,
-  /** A listener draft's check (`POST /listener-checks`): not under "edges", so a heartbeat does not send it again. */
-  listenerCheck: (bind: string, interfaces: string[], edges: string[], id: string) => ["listener-check", bind, interfaces, edges, id] as const,
   edgeConfig: (id: string) => ["edges", id, "config"] as const,
   pending: ["edges", "pending"] as const,
   alerts: (filter: object) => ["alerts", filter] as const,

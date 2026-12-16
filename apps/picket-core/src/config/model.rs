@@ -8,12 +8,12 @@
 //! `preset`; an edge's budgets.
 
 use std::collections::BTreeMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 
 use picket_api::DurationStr;
 use picket_api::edge_config::{
-    CacheSettings, FirewallConfig, GroupStrategy, Limits, ListenerLimits, ListenerProto, ListenerTls,
-    LoggingConfig, LookupSettings, Profile, UpstreamProtocol, ZoneFallback,
+    CacheSettings, FirewallConfig, GroupStrategy, Limits, LoggingConfig, LookupSettings, Profile,
+    UpstreamProtocol, ZoneFallback,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -30,7 +30,6 @@ pub struct Model {
     /// The settings in effect with the keys stored.
     pub settings: Snapshot,
     pub edges: BTreeMap<String, EdgeDef>,
-    pub listeners: BTreeMap<String, ListenerDef>,
     pub profiles: BTreeMap<String, ProfileDef>,
     pub proxies: BTreeMap<String, ProxyDef>,
     pub sqs_queues: BTreeMap<String, SqsQueueDef>,
@@ -147,43 +146,6 @@ pub struct PendingEdge {
     pub claimed_name: Option<String>,
     pub first_seen: String,
     pub last_seen: String,
-}
-
-// ---------------------------------------------------------------------------------------------
-// Listeners (edge.md §5)
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(default)]
-pub struct ListenerDef {
-    pub id: String,
-    pub name: String,
-    /// `dns` (UDP and TCP), `dot` or `doh`.
-    pub proto: ListenerProto,
-    /// `ip:port`, e.g. `[::]:5335` or `192.168.1.1:853`.
-    pub bind: String,
-    /// Interfaces whose traffic it accepts; empty = all.
-    pub interfaces: Vec<String>,
-    /// `{"managed": "dns.home.arpa"}` (a LAN-CA certificate) or `{"cert_file", "key_file"}`.
-    pub tls: Option<ListenerTls>,
-    /// Also serve the bypass API (DoH listeners).
-    pub api: bool,
-    /// Addresses clients reach it at; filled from a specific bind when empty.
-    pub ips: Vec<IpAddr>,
-    pub limits: ListenerLimits,
-    /// The edges it is assigned to.
-    pub edges: Vec<String>,
-}
-
-impl ListenerDef {
-    /// The socket address `bind` names, the same for every spelling of it: an IPv4-mapped IPv6
-    /// address is its IPv4 address. `None` when `bind` is not `ip:port`. Only for comparing
-    /// listeners: an edge's `allowed_binds` is matched against the text of `bind`.
-    pub fn bind_addr(&self) -> Option<SocketAddr> {
-        let mut addr: SocketAddr = self.bind.parse().ok()?;
-        // Keeps an IPv6 scope id: one link-local address on two links is two addresses.
-        addr.set_ip(addr.ip().to_canonical());
-        Some(addr)
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1425,7 +1387,6 @@ pub struct SecretMeta {
 #[serde(rename_all = "snake_case")]
 pub enum EntityKind {
     Edge,
-    Listener,
     Profile,
     Upstream,
     UpstreamGroup,
@@ -1446,7 +1407,6 @@ impl EntityKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Edge => "edge",
-            Self::Listener => "listener",
             Self::Profile => "profile",
             Self::Upstream => "upstream",
             Self::Proxy => "proxy",
@@ -1467,7 +1427,6 @@ impl EntityKind {
     pub fn parse_str(s: &str) -> Option<Self> {
         match s {
             "edge" => Some(Self::Edge),
-            "listener" => Some(Self::Listener),
             "profile" => Some(Self::Profile),
             "upstream" => Some(Self::Upstream),
             "proxy" => Some(Self::Proxy),
@@ -1493,7 +1452,6 @@ impl EntityKind {
         match self {
             Self::FeedProvider | Self::Feed | Self::LookupProvider => true,
             Self::Edge
-            | Self::Listener
             | Self::Profile
             | Self::Upstream
             | Self::Proxy
@@ -1516,7 +1474,6 @@ impl EntityKind {
             Self::FeedProvider => &["config", "trigger"],
             Self::LookupProvider => &["config", "preset"],
             Self::Edge
-            | Self::Listener
             | Self::Profile
             | Self::Upstream
             | Self::Proxy
@@ -1537,7 +1494,6 @@ impl Model {
     pub fn count(&self, kind: EntityKind) -> usize {
         match kind {
             EntityKind::Edge => self.edges.len(),
-            EntityKind::Listener => self.listeners.len(),
             EntityKind::Profile => self.profiles.len(),
             // A group preset's members are the group's, not entities of their own.
             EntityKind::Upstream => self.upstreams.values().filter(|u| u.owner.is_none()).count(),
@@ -1559,7 +1515,6 @@ impl Model {
     pub fn entity_value(&self, kind: EntityKind, id: &str) -> Option<Value> {
         let v = match kind {
             EntityKind::Edge => serde_json::to_value(self.edges.get(id)?),
-            EntityKind::Listener => serde_json::to_value(self.listeners.get(id)?),
             EntityKind::Profile => serde_json::to_value(self.profiles.get(id)?),
             EntityKind::Upstream => serde_json::to_value(self.upstreams.get(id)?),
             EntityKind::Proxy => serde_json::to_value(self.proxies.get(id)?),
@@ -1697,7 +1652,6 @@ mod tests {
     fn entity_kind_parse_str_round_trips_all_variants() {
         let all = [
             EntityKind::Edge,
-            EntityKind::Listener,
             EntityKind::Profile,
             EntityKind::Upstream,
             EntityKind::Proxy,

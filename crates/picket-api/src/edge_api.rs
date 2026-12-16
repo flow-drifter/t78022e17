@@ -57,7 +57,7 @@ pub mod keys {
 #[serde(default)]
 pub struct CsrRequest {
     pub csr_pem: String,
-    /// The managed listener's id.
+    /// The TLS listener's id.
     pub listener: String,
 }
 

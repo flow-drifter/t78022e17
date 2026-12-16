@@ -132,8 +132,8 @@ impl RequestHandler for DnsRequests {
     }
 }
 
-/// The `listeners` self-check after a firmware change (edge-unifi.md §1): `ready_version` is set
-/// this run and every listener `allowed_binds` allows is bound.
+/// The `listeners` self-check after a firmware change: `ready_version` is set
+/// this run and every listener is bound.
 pub struct ListenersCheck;
 
 #[async_trait]

@@ -22,13 +22,13 @@ describe("the current root and a zones change", () => {
     expect(within(root).getByRole("link", { name: /DER/ })).toHaveAttribute("href", "https://core.example:8444" + FRESH.lanca.download);
     expect(within(root).getByRole("link", { name: /PEM/ })).toHaveAttribute("href", "https://core.example:8444/lanca/ca.pem");
     expect(within(root).queryByText("—")).toBeNull();
-    // Its listener serves a certificate from this root: nothing is behind.
+    // The edge serves a certificate from this root: nothing is behind.
     const edges = screen.getByRole("region", { name: "Edge certificates" });
-    expect(edges).toHaveTextContent("The one listener with a LAN CA certificate serves it from the current root.");
-    expect(within(within(edges).getByRole("link", { name: "lan-dot" }).closest("tr")!).getByText("Current root")).toBeInTheDocument();
+    expect(edges).toHaveTextContent("Every edge serves its certificates from the current root.");
+    expect(within(within(edges).getByRole("link", { name: "e1" }).closest("tr")!).getByText("Current root")).toBeInTheDocument();
   });
 
-  it("changes the zones after a warning: one PUT of lanca.zones with the root it replaces, then the new root and what each listener serves; nothing holds up the next change", async () => {
+  it("changes the zones after a warning: one PUT of lanca.zones with the root it replaces, then the new root and what each edge serves; nothing holds up the next change", async () => {
     const user = userEvent.setup();
     let state: SettingsView = FRESH;
     const { calls } = mockApi([
@@ -70,25 +70,25 @@ describe("the current root and a zones change", () => {
     // The draft is now the zones as core keeps them.
     expect(within(zones.parentElement!).queryByText("HOME.ARPA.")).toBeNull();
     expect(within(zones.parentElement!).getByText("lan.example")).toBeInTheDocument();
-    // The settings read again: the edge's listener still serves a certificate from the old root.
+    // The settings read again: the edge still serves a certificate from the old root.
     const edges = screen.getByRole("region", { name: "Edge certificates" });
-    const row = (await within(edges).findByRole("link", { name: "lan-dot" }, T)).closest("tr")!;
+    const row = (await within(edges).findByRole("link", { name: "e1" }, T)).closest("tr")!;
     await waitFor(() => expect(within(row).getByText("Another root")).toBeInTheDocument(), T);
     expect(within(row).getByRole("link", { name: "e1" })).toHaveAttribute("href", "/edges/e-5fe9fbe4");
     expect(within(row).getByText(FRESH.lanca.fingerprint)).toBeInTheDocument();
-    expect(edges).toHaveTextContent("0 of 1 listener serves a certificate from the current root; 1 on another root.");
+    expect(edges).toHaveTextContent("0 of 1 certificate is from the current root; 1 on another root.");
     // Its own rotation is no change "elsewhere": the draft is based on the new root.
     expect(screen.queryByTestId("lanca-moved")).toBeNull();
-    // A listener behind holds nothing up (#160): another change can be made at once, and its
-    // confirmation names the listener without stopping it.
+    // An edge behind holds nothing up (#160): another change can be made at once, and its
+    // confirmation names it without stopping it.
     await waitFor(() => expect(done).toHaveFocus(), T);
     await user.type(zones, "more.example{Enter}");
     await waitFor(() => expect(screen.getByRole("button", { name: /Change zones/ })).toBeEnabled(), T);
     await user.click(screen.getByRole("button", { name: /Change zones/ }));
     const again = await screen.findByRole("alertdialog", undefined, T);
     expect(within(again).getByText("home.arpa, lan.example, more.example")).toBeInTheDocument();
-    const behind = within(again).getByRole("list", { name: "Listeners not on the current root now" });
-    expect(within(behind).getByRole("listitem")).toHaveTextContent("lan-dot on e1: another root");
+    const behind = within(again).getByRole("list", { name: "Certificates not from the current root now" });
+    expect(within(behind).getByRole("listitem")).toHaveTextContent("DNS over TLS on e1: another root");
     expect(again).toHaveTextContent("This does not hold the change up.");
     expect(within(again).getByRole("button", { name: "Make a new root" })).toBeEnabled();
   });
