@@ -14,6 +14,7 @@ import { JsonBlock, Mono, SafeText } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
 import type { Alert } from "@/api/types";
 import { DeviceLink, DeviceQueries } from "@/features/devices/link";
+import { DeviceName } from "@/features/devices/names";
 import { DecisionBadge } from "@/features/queries/evidence";
 import { reasonWords } from "@/features/queries/reason";
 import { saveBase64, saveJson } from "@/lib/bytes";
@@ -77,6 +78,8 @@ const ANSWER_SOURCE: Record<string, { label: string; help: string }> = {
   crosscheck: { label: "Cross-check resolver", help: "The cross-check resolver's answer" },
 };
 
+const deviceOf = ({ it }: { it: Copy }) => <DeviceName mac={it.device ?? it.source_addr} edge={it.edge} />;
+
 /** One copy in words, then as core stored it. */
 function CopyDetail({ copy: it, alertId }: { copy: Copy; alertId: number }) {
   const who = it.device ?? it.source_addr;
@@ -104,7 +107,7 @@ function CopyDetail({ copy: it, alertId }: { copy: Copy; alertId: number }) {
       who ? (
         <span className="flex flex-wrap gap-x-3">
           <DeviceLink id={it.device_id} search={scope} className={link}>
-            <SafeText>{who}</SafeText>
+            <DeviceName mac={who} edge={it.edge} />
           </DeviceLink>
           <DeviceQueries id={it.device_id} address={it.source_addr} search={scope} className={link}>
             View surrounding queries
@@ -198,7 +201,7 @@ function EvidenceBody({ ev, alertId }: { ev: Evidence; alertId: number }) {
     },
     // Below sm the time is under the name (above): the column is hidden there, and not repeated in the row's disclosure.
     { id: "time", header: "Time", priority: "status", hiddenBelowSm: true, className: "text-small whitespace-nowrap", cell: ({ it }) => formatTime(it.ts) },
-    { id: "device", header: "Device", priority: "detail", from: "md", className: "text-small", cell: ({ it }) => <SafeText>{it.device ?? it.source_addr}</SafeText> },
+    { id: "device", header: "Device", priority: "detail", from: "md", className: "text-small", cell: deviceOf },
     { id: "edge", header: "Edge", priority: "detail", from: "lg", className: "text-small", cell: ({ it }) => <SafeText>{it.edge}</SafeText> },
   ];
   return (

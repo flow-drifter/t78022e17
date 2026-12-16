@@ -325,7 +325,17 @@ impl Filters {
     }
 }
 
-/// `GET logs/totals`: how many records the filters match, by decision (A-31).
+/// The names and devices with the most of the records counted, ten of each.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct MostOf {
+    pub names: Vec<TopItem>,
+    /// By the records that were blocked.
+    pub blocked_names: Vec<TopItem>,
+    /// By the device's MAC, else the source address.
+    pub devices: Vec<TopItem>,
+}
+
+/// `GET logs/totals`: how many records the filters match, by decision and over time.
 #[derive(Clone, Debug, Default, Serialize, JsonSchema)]
 pub struct LogTotals {
     pub total: u64,
@@ -338,6 +348,11 @@ pub struct LogTotals {
     /// counted) and to.
     pub from: String,
     pub to: String,
+    /// The records of each decision in steps of `step_s`: at most about a hundred.
+    pub over_time: Vec<crate::metrics::query::Line>,
+    pub step_s: i64,
+    /// Null unless asked for (`most`).
+    pub most: Option<MostOf>,
 }
 
 /// `GET logs/totals`: the filters of `GET logs`, without paging.
@@ -369,6 +384,8 @@ pub struct LogTotalsQuery {
     pub bundle: Option<String>,
     /// The records a trial of this bundle counted.
     pub would_block: Option<String>,
+    /// Also the names and devices with the most of them.
+    pub most: Option<bool>,
 }
 
 impl From<LogTotalsQuery> for LogQuery {
@@ -403,6 +420,7 @@ const _: () = assert!(TOTALS_MAX_PARTITIONS == 74);
 pub fn totals(
     store: &LogStore,
     q: &LogQuery,
+    most: bool,
     retention: std::time::Duration,
     now: Timestamp,
 ) -> Result<LogTotals> {
@@ -414,12 +432,21 @@ pub fn totals(
     let mut total = 0u64;
     let hours = partitions_between(store, f.from, f.to)?;
     let complete = hours.len() <= TOTALS_MAX_PARTITIONS;
-    let mut from = f.from;
+    // Newest first: the last one counted is where counting begins.
+    let from = match hours.get(TOTALS_MAX_PARTITIONS - 1) {
+        Some(oldest) if !complete => f.from.max(*oldest),
+        _ => f.from,
+    };
+    // A third of the points a line chart has: each is drawn as a bar.
+    let secs = f.to.as_second() - from.as_second();
+    let step_s = crate::web::range::step_for(secs.saturating_mul(3), 60);
+    let mut steps: BTreeMap<(String, i64), u64> = BTreeMap::new();
+    let tmp = if most {
+        Some([agg_table()?, agg_table()?, agg_table()?])
+    } else {
+        None
+    };
     for hour in hours.into_iter().take(TOTALS_MAX_PARTITIONS) {
-        if !complete {
-            // Newest first: the last one counted is where counting began.
-            from = f.from.max(hour);
-        }
         let Some(p) = store.open(&hour, false)? else {
             continue;
         };
@@ -428,7 +455,8 @@ pub fn totals(
         };
         let refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
         let mut st = p.conn.prepare(&format!(
-            "SELECT e.decision, count(*) FROM events e {clause} GROUP BY e.decision"
+            "SELECT e.decision, count(*), CAST(strftime('%s', substr(e.ts, 1, 19)) AS INTEGER) / {step_s} AS step
+             FROM events e {clause} GROUP BY e.decision, step"
         ))?;
         let mut rows = st.query(refs.as_slice())?;
         while let Some(r) = rows.next()? {
@@ -436,16 +464,55 @@ pub fn totals(
             let n = crate::util::nonneg(r.get(1)?);
             total += n;
             if let Some(d) = d {
-                *by.entry(d).or_default() += n;
+                *by.entry(d.clone()).or_default() += n;
+                *steps.entry((d, r.get(2)?)).or_default() += n;
             }
         }
+        if let Some([names, blocked, devices]) = &tmp {
+            count_into(names, &p, &clause, &refs, "qname")?;
+            count_into(
+                blocked,
+                &p,
+                &format!("{clause} AND e.decision = 'block'"),
+                &refs,
+                "qname",
+            )?;
+            count_into(devices, &p, &clause, &refs, "coalesce(device, client_ip)")?;
+        }
     }
+    let span = from.as_second() / step_s..=f.to.as_second() / step_s;
+    let over_time = by
+        .keys()
+        .map(|d| crate::metrics::query::Line {
+            name: "decisions".into(),
+            labels: crate::metrics::labels("", &[("decision", d)]),
+            edge: q.edge.clone().filter(|e| e != "all"),
+            points: span
+                .clone()
+                .map(|i| {
+                    let n = steps.get(&(d.clone(), i)).copied().unwrap_or(0);
+                    (i * step_s, Some(n as f64))
+                })
+                .collect(),
+        })
+        .collect();
+    let most = match &tmp {
+        Some([names, blocked, devices]) => Some(MostOf {
+            names: agg_top(names, TOP_DEFAULT)?,
+            blocked_names: agg_top(blocked, TOP_DEFAULT)?,
+            devices: agg_top(devices, TOP_DEFAULT)?,
+        }),
+        None => None,
+    };
     Ok(LogTotals {
         total,
         by_decision: by,
         complete,
         from: crate::util::ts(&from),
         to: crate::util::ts(&f.to),
+        over_time,
+        step_s,
+        most,
     })
 }
 
@@ -1459,8 +1526,7 @@ fn agg_table() -> Result<Connection> {
     Ok(tmp)
 }
 
-/// Runs the count (selecting `(key, count, bundle)`) on one partition of the scope and merges it
-/// into `tmp`'s `agg`.
+/// Counts one partition's records of the scope into `tmp`'s `agg`.
 fn aggregate_into(
     tmp: &Connection,
     p: &Partition,
@@ -1482,16 +1548,28 @@ fn aggregate_into(
         args.push(e);
         clause.push_str(&format!(" AND edge_id = ?{}", args.len()));
     }
+    count_into(tmp, p, &clause, &args, key_expr)
+}
+
+/// Counts the records of one partition that `clause` keeps by `key_expr`, each with the bundle
+/// that decided most of them, and merges the counts into `tmp`'s `agg`.
+fn count_into(
+    tmp: &Connection,
+    p: &Partition,
+    clause: &str,
+    args: &[&dyn rusqlite::ToSql],
+    key_expr: &str,
+) -> Result<()> {
     let bundle_col = if p.has_column("events", "bundle") {
         "bundle"
     } else {
         "NULL"
     };
     let sql = format!(
-        "SELECT {key_expr} AS k, count(*), {bundle_col}, count({bundle_col}) FROM events {clause} GROUP BY k, {bundle_col}"
+        "SELECT {key_expr} AS k, count(*), {bundle_col}, count({bundle_col}) FROM events e {clause} GROUP BY k, {bundle_col}"
     );
     let mut st = p.conn.prepare(&sql)?;
-    let mut rows = st.query(args.as_slice())?;
+    let mut rows = st.query(args)?;
     let mut ins = tmp.prepare_cached(
         "INSERT INTO agg(key, n, bundle, bn) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(key) DO UPDATE SET n = n + excluded.n,
@@ -2942,26 +3020,27 @@ mod totals_tests {
             ..LogQuery::default()
         };
         let oldest = now - SignedDuration::from_hours(crate::util::sat_i64(hours));
-        let t = totals(&store, &q(oldest, end), retention, end).unwrap();
+        let t = totals(&store, &q(oldest, end), false, retention, end).unwrap();
         assert!(!t.complete);
         assert_eq!(t.total, u64::try_from(TOTALS_MAX_PARTITIONS).unwrap());
         assert_eq!(t.by_decision["block"], t.total);
         let first = now - SignedDuration::from_hours(crate::util::sat_i64(TOTALS_MAX_PARTITIONS - 1));
         assert_eq!(t.from, crate::util::ts(&first), "where counting began");
         // Within the bound: whole.
-        let t = totals(&store, &q(first, end), retention, end).unwrap();
+        let t = totals(&store, &q(first, end), false, retention, end).unwrap();
         assert!(t.complete);
         assert_eq!(t.total, u64::try_from(TOTALS_MAX_PARTITIONS).unwrap());
         assert_eq!(t.from, crate::util::ts(&first));
         // Half-open: a record at `to` is not counted, nor listed.
         let at = now + SignedDuration::from_mins(1);
-        let t = totals(&store, &q(now, at), retention, end).unwrap();
+        let t = totals(&store, &q(now, at), false, retention, end).unwrap();
         assert_eq!(t.total, 0);
         let page = search(&store, &q(now, at), retention, end).unwrap();
         assert!(page.items.is_empty());
         let t = totals(
             &store,
             &q(now, at + SignedDuration::from_micros(1)),
+            false,
             retention,
             end,
         )

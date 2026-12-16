@@ -323,8 +323,8 @@ function Result({ name, qtype, profile }: Readonly<{ name: string; qtype: string
               Queries for this name
             </Link>
             : the decision the edge made, with the lists it had then. Which profile a device gets, and why, is on its page under{" "}
-            <Link to="/devices" className="underline underline-offset-2">
-              Devices
+            <Link to="/client-devices" className="underline underline-offset-2">
+              Client Devices
             </Link>
             .
           </Explain>

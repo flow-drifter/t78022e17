@@ -5081,7 +5081,7 @@ export type LogRecord = {
 };
 
 /**
- * `GET logs/totals`: how many records the filters match, by decision (A-31).
+ * `GET logs/totals`: how many records the filters match, by decision and over time.
  */
 export type LogTotals = {
     /**
@@ -5100,6 +5100,15 @@ export type LogTotals = {
      * counted) and to.
      */
     from: string;
+    /**
+     * Null unless asked for (`most`).
+     */
+    most?: MostOf | null;
+    /**
+     * The records of each decision in steps of `step_s`: at most about a hundred.
+     */
+    over_time: Array<Line>;
+    step_s: number;
     to: string;
     total: number;
 };
@@ -5637,6 +5646,21 @@ export type ModuleInfo = {
 };
 
 export type ModuleInfoList = Array<ModuleInfo>;
+
+/**
+ * The names and devices with the most of the records counted, ten of each.
+ */
+export type MostOf = {
+    /**
+     * By the records that were blocked.
+     */
+    blocked_names: Array<TopItem>;
+    /**
+     * By the device's MAC, else the source address.
+     */
+    devices: Array<TopItem>;
+    names: Array<TopItem>;
+};
 
 export type NamedState = 'active' | 'pending';
 
@@ -15212,6 +15236,10 @@ export type GetLogTotalsData = {
          */
         match?: 'exact' | 'suffix' | 'substring';
         /**
+         * Also the names and devices with the most of them.
+         */
+        most?: boolean;
+        /**
          * A profile id.
          */
         profile?: string;
@@ -19231,6 +19259,7 @@ export interface components {
     Modes: Modes;
     ModuleInfo: ModuleInfo;
     ModuleInfoList: ModuleInfoList;
+    MostOf: MostOf;
     NamedState: NamedState;
     NamedVersion: NamedVersion;
     NamedView: NamedView;

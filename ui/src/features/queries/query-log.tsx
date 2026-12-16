@@ -17,12 +17,14 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { useEntities, usePagedList } from "@/api/queries";
 import { client, unwrap } from "@/api/http";
 import type { LogRecord } from "@/api/types";
+import { DeviceName } from "@/features/devices/names";
 import { DevicePicker } from "@/features/devices/picker";
 import { DECISION, options } from "@/lib/terms";
 import { formatInstant, toInputValue, type Zone } from "@/lib/time-range";
 import { DecisionBadge, RecordFlags } from "./evidence";
 import { reasonWords } from "./reason";
 import { RecordView } from "./record";
+import { Volume } from "./volume";
 import { filterCount, logFilters, type QueriesSearch } from "./search";
 
 const ANY = "__any__";
@@ -44,6 +46,8 @@ function RecordTime({ ts, zone }: { ts: string; zone: Zone }) {
   const today = toInputValue(new Date(), zone).slice(0, 10) === toInputValue(d, zone).slice(0, 10);
   return <time dateTime={d.toISOString()}>{formatInstant(d, zone, { date: !today })}</time>;
 }
+
+const deviceOf = (r: LogRecord) => <DeviceName mac={r.device ?? r.source_addr} edge={r.edge} />;
 
 export function QueryLogPage() {
   const search: QueriesSearch = useSearch({ strict: false });
@@ -110,7 +114,7 @@ export function QueryLogPage() {
       ),
     },
     { id: "time", header: "Time", priority: "detail", from: "sm", className: "text-small whitespace-nowrap tabular-nums", cell: (r) => <RecordTime ts={r.ts} zone={inv.zone} /> },
-    { id: "device", header: "Device", priority: "detail", from: "md", className: "text-small", cell: (r) => <SafeText>{r.device ?? r.source_addr}</SafeText> },
+    { id: "device", header: "Device", priority: "detail", from: "md", className: "text-small", cell: deviceOf },
     { id: "profile", header: "Profile", priority: "detail", from: "lg", className: "text-small", cell: (r) => <SafeText mono>{r.profile}</SafeText> },
     { id: "edge", header: "Edge", priority: "detail", from: "lg", className: "text-small", cell: (r) => <SafeText>{r.edge}</SafeText> },
   ];
@@ -129,6 +133,7 @@ export function QueryLogPage() {
           All queries from the address <SafeText mono>{filters.source_addr}</SafeText>, including any attributed to a named device.
         </Explain>
       )}
+      <Volume search={search} inv={inv} />
       {q.data === undefined ? (
         q.error ? (
           <ErrorState error={q.error} onRetry={() => void q.refetch()} />

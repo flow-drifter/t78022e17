@@ -96,6 +96,9 @@ export function w5Get(path: string, query: URLSearchParams): unknown {
   switch (path) {
     case "/logs":
       return query.get("limit") === "3" ? W5["/logs?limit=3"] : W5["/logs"];
+    // Nothing to count, so no chart: a test of it gives its own.
+    case "/logs/totals":
+      return { total: 0, by_decision: { allow: 0, block: 0, refused: 0, rewrite: 0, servfail: 0 }, complete: true, from: "2026-11-22T01:30:00Z", to: "2026-11-25T01:30:00Z", over_time: [], step_s: 3600, most: null };
     case "/top":
       return W5[`/top?kind=${query.get("kind")}`];
     case "/devices":

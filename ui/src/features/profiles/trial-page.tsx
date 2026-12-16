@@ -26,9 +26,10 @@ import { formatNumber, formatTime } from "@/lib/format";
 import { MATCH_ROLE, QUERY_LOG, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { describeRange } from "@/lib/time-range";
-import { useSeenDevices } from "@/features/devices/devices-page";
+import { useKnownDevices } from "@/features/devices/picker";
 import { DeviceLink, deviceFilter } from "@/features/devices/link";
-import { deviceLabel, sourceAddressOf } from "@/features/devices/mac";
+import { sourceAddressOf } from "@/features/devices/mac";
+import { DeviceName, useDeviceNames } from "@/features/devices/names";
 import { stageText } from "@/features/queries/reason";
 import { endFollow, followEffects, type Follow } from "@/features/rollout/follow";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
@@ -201,7 +202,7 @@ export function TrialPage() {
   const results = useTrialResults(profileId, bundleId, window, inv.edge, inv.refetchInterval);
   const counts = useTrialCounts(window, inv.edge);
   const statuses = useBundleStatuses();
-  const devices = useSeenDevices();
+  const known = useKnownDevices();
   const since = useTrialSince(profileId, bundleId);
   const reach = useReach(profileId);
   const p = profile.data;
@@ -230,12 +231,9 @@ export function TrialPage() {
       ? `${rangeWords} · from the metric, because the detailed results could not be read`
       : `${rangeWords}${inv.edge === "all" ? "" : " · one edge"}`;
 
-  const labelOf = (key: string) => {
-    const d = devices.data?.items.find((x) => x.key === key);
-    return d ? deviceLabel(d) : key;
-  };
-  const origin = devices.data?.items.find((x) => x.id === search.device);
-  const cameFrom = origin ? deviceLabel(origin) : (search.device ?? "");
+  const labelOf = useDeviceNames();
+  const origin = known.data?.find((d) => d.id === search.device);
+  const cameFrom = origin?.name ?? origin?.mac ?? search.device ?? "";
   const cameFromNote = results.data?.devices.some((d) => d.id === search.device)
     ? "It is marked in the list of devices below."
     : "It is not in the list of devices below: it had no match in this time range, or the list was cut before it.";
@@ -283,15 +281,14 @@ export function TrialPage() {
         // A record with neither a device nor a source address: there is nothing to open.
         if (d.key === "") return <span className="text-muted-foreground">No device or source address recorded</span>;
         const address = sourceAddressOf(d.key);
-        const shown = labelOf(d.key);
         return (
           <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
             <DeviceLink id={d.id} search={{ range: links.range, edge: links.edge }} className="underline underline-offset-2">
-              <SafeText>{shown}</SafeText>
+              <DeviceName mac={d.key} edge={inv.edge} />
             </DeviceLink>
             {address !== null && (
               <span className="text-small text-muted-foreground">
-                {shown === address ? "Source address: the edges did not identify the device" : <>Source address {escapeControl(address)}: the edges did not identify the device</>}
+                Source address: the edges did not identify the device
               </span>
             )}
             {search.device !== undefined && search.device === d.id && <StatusText tone="info">The device you came from</StatusText>}

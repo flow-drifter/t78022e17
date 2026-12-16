@@ -17,6 +17,7 @@ import { formatCompact, formatPercent } from "@/lib/format";
 import { DECISION, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { toUrlInstant, type Resolved, type Zone } from "@/lib/time-range";
+import type { QueriesSearch } from "@/features/queries/search";
 import { AllowStateBadge } from "@/features/temporary-allows/allow-state";
 
 /** `GET query-summary`: a device's view (`device`) or a profile's (`profile`). */
@@ -32,7 +33,7 @@ export function useQuerySummary(subject: { device: string } | { profile: string 
 /** The summary as the client returns it. */
 export type QuerySummary = NonNullable<ReturnType<typeof useQuerySummary>["data"]>;
 
-function TopNames({ title, items, search }: { title: string; items: QuerySummary["top"]; search: Record<string, string | undefined> }) {
+export function TopNames({ title, items, search }: Readonly<{ title: string; items: QuerySummary["top"]; search: QueriesSearch }>) {
   return (
     <Panel title={title}>
       {!items.length ? (

@@ -963,6 +963,49 @@ async fn the_log_lists_what_a_trial_counted_and_totals_its_filters() {
     assert_eq!(t["by_decision"]["block"], 1);
     assert_eq!(t["by_decision"]["servfail"], 0, "every decision is present");
     assert_eq!(t["complete"], true);
+    assert_eq!(t["most"], Value::Null, "only when asked for");
+    // Over time: the same records by decision, in steps from the range's start to its end.
+    let of = |t: &Value, decision: &str| -> Vec<(i64, f64)> {
+        let lines = t["over_time"].as_array().unwrap();
+        let line = lines
+            .iter()
+            .find(|l| l["labels"]["decision"] == decision)
+            .unwrap();
+        serde_json::from_value(line["points"].clone()).unwrap()
+    };
+    let (from, to) = (
+        now - jiff::SignedDuration::from_mins(30),
+        now + jiff::SignedDuration::from_mins(1),
+    );
+    let range = format!("from={}&to={}", ts(from), ts(to));
+    let (_, t) = get(&s.c, &format!("/logs/totals?{range}&most=true")).await;
+    assert_eq!(t["step_s"], 60, "{t}");
+    for (decision, n) in [("allow", 2.0), ("block", 1.0), ("servfail", 0.0)] {
+        let points = of(&t, decision);
+        assert_eq!(points.len(), 32, "{decision}: {points:?}");
+        let step = now.as_second() / 60 * 60;
+        let here: Vec<_> = points.iter().filter(|p| p.1 > 0.0).copied().collect();
+        assert_eq!(here, if n > 0.0 { vec![(step, n)] } else { vec![] }, "{decision}");
+    }
+    let keys = |list: &str| -> Vec<&str> {
+        let items = t["most"][list].as_array().unwrap();
+        items.iter().map(|i| i["key"].as_str().unwrap()).collect()
+    };
+    assert_eq!(
+        keys("names"),
+        ["ads.example", "ok.example", "trial.example"],
+        "{t}"
+    );
+    assert_eq!(keys("blocked_names"), ["ads.example"], "{t}");
+    assert_eq!(t["most"]["devices"][0]["count"], 3, "{t}");
+    // The filters hold for all of it.
+    let (_, t) = get(&s.c, "/logs/totals?qname=ok.example&most=true").await;
+    assert_eq!(
+        (t["total"].as_u64(), t["most"]["names"].as_array().unwrap().len()),
+        (Some(1), 1),
+        "{t}"
+    );
+    assert_eq!(t["most"]["blocked_names"], json!([]), "{t}");
     let (st, _) = get(&s.c, "/logs/totals?decision=maybe").await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 }

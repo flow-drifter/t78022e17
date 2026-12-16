@@ -1179,6 +1179,12 @@ keeps `useWindowState` for the old pages that still import it).
   profiles it changes and the bundles of another kind that hold the same list, where the same
   line does something else (an allow line in a block bundle is an exception for that bundle
   only). An exception in the record's reason is worded as that, not as an allow.
+- **Above the list** is how many queries the filters match, as bars over time by decision, from core's
+  count with the same filters and range (`GET /logs/totals`). Dragging across it zooms the page to that
+  span. *Top names and devices*, read when it is opened, lists the most asked and most blocked names and
+  the busiest devices; each narrows the page to itself and keeps the other filters.
+- **A device is shown by its name in UniFi** wherever a record names one by its MAC (`devices/names.tsx`):
+  the MAC is on hover and in the record, and stands in for a name no controller has.
 - **A device is named by the UniFi controller's ID of it** (`device=`, `/devices/$id`), so no MAC is
   in an address. The filter is a picker over the clients and UniFi devices the edges' controllers
   list, by name or MAC; core finds the MAC the records hold. A source without an ID (no MAC, or a MAC

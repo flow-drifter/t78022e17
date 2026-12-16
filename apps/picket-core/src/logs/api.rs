@@ -118,13 +118,18 @@ async fn totals(
 ) -> ApiResult<Json<query::LogTotals>> {
     let store = s.logs.writer().store().clone();
     let retention = s.settings().retention.query_logs.as_duration();
+    let most = q.most.unwrap_or(false);
     let mut q: query::LogQuery = q.into();
     q.device = device_filter(&s, q.device).await?;
     let clock = s.clock.clone();
-    let t = tokio::task::spawn_blocking(move || query::totals(&store, &q, retention, clock.now()))
+    let edge = q.edge.clone();
+    let mut t = tokio::task::spawn_blocking(move || query::totals(&store, &q, most, retention, clock.now()))
         .await
         .map_err(|e| ApiError::from(anyhow::anyhow!("totals task: {e}")))?
         .map_err(map_err)?;
+    if let Some(m) = &mut t.most {
+        set_device_ids(&s, edge.as_deref(), &mut m.devices).await?;
+    }
     Ok(Json(t))
 }
 
