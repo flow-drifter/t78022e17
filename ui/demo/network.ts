@@ -355,9 +355,9 @@ const MIB = 1024 * 1024;
  * small wave (`v`, about 0 to 12); here each named series gets the size it has on an edge, so
  * memory is in bytes, a counter in its step's units and the limits sit where they would.
  */
+const FW_MAXELEM = 262_144;
+
 const EDGE_SERIES: Record<string, (v: number, t: number, step: number) => number> = {
-  "fw.entries": (v) => Math.round(9_000 + v * 1_400),
-  "fw.max": () => 65_536,
   "cgroup_mem.unit": (v) => Math.round((300 + v * 9) * MIB),
   rss: (v) => Math.round((210 + v * 7) * MIB),
   bundle_mem: (v) => Math.round((96 + v) * MIB),
@@ -390,6 +390,8 @@ const EDGE_SERIES: Record<string, (v: number, t: number, step: number) => number
 
 /** The series an edge splits by a label, with its values' lines, each sized as above. */
 const SPLIT_SERIES: Record<string, { label: string; lines: Record<string, (v: number) => number> }> = {
+  "fw.entries": { label: "set", lines: { picket4: (v) => Math.round(9_000 + v * 1_400), picket6: (v) => Math.round(2_500 + v * 400), "picket-g4": () => 0, "picket-g6": () => 0 } },
+  "fw.max": { label: "set", lines: { picket4: () => FW_MAXELEM, picket6: () => FW_MAXELEM, "picket-g4": () => FW_MAXELEM, "picket-g6": () => FW_MAXELEM } },
   convergence_lag_s: { label: "kind", lines: { config: (v) => Math.round((2 + v * 0.5) * 10) / 10, bundle: (v) => Math.round((5 + v * 0.7) * 10) / 10, verdict_set: (v) => Math.round((1 + v * 0.2) * 10) / 10 } },
   activations_failed: { label: "kind", lines: { config: () => 0, bundle: () => 0 } },
   fw_drift: { label: "kind", lines: { missing: () => 0, unknown: () => 0, longer: () => 0 } },

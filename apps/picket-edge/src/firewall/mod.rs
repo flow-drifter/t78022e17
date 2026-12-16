@@ -114,7 +114,7 @@ use picket_api::helper::{
     MAX_TIMEOUT_S, PROTO_VERSION, RulesRepaired, SetFull, StatusResponse, error_code, kind, sets,
 };
 use picket_api::logs::event_kind;
-use picket_api::session::{FwStats, condition_kind};
+use picket_api::session::{FwSetStats, FwStats, condition_kind};
 use picket_api::time::Timestamp;
 
 use crate::allows::AllowsStore;
@@ -4943,8 +4943,19 @@ impl FwClient {
                 st2
             });
             fw = Some(FwStats {
-                entries: s.sets.iter().map(|x| x.entries).sum(),
-                max: s.sets.iter().map(|x| x.max).sum(),
+                sets: s
+                    .sets
+                    .iter()
+                    .map(|x| {
+                        (
+                            x.name.clone(),
+                            FwSetStats {
+                                entries: x.entries,
+                                max: x.max,
+                            },
+                        )
+                    })
+                    .collect(),
                 rejects: rj,
                 mon_rejects: mrj,
             });
@@ -8917,6 +8928,65 @@ mod tests {
         assert!(until(Duration::from_secs(5), || c.state.load().rules_ok).await);
         assert!(c.state.load().apply_error.is_none());
         assert!(f.st().applies.len() >= 2);
+    }
+
+    #[tokio::test]
+    async fn snapshot_reports_firewall_set_fill_per_set() {
+        let f = fake(Duration::ZERO);
+        f.st().status_sets = vec![
+            picket_api::helper::SetStatus {
+                name: sets::PICKET4.into(),
+                entries: 262_144,
+                max: sets::MAXELEM as u64,
+            },
+            picket_api::helper::SetStatus {
+                name: sets::PICKET6.into(),
+                entries: 12,
+                max: sets::MAXELEM as u64,
+            },
+            picket_api::helper::SetStatus {
+                name: sets::PICKET_G4.into(),
+                entries: 0,
+                max: sets::MAXELEM as u64,
+            },
+            picket_api::helper::SetStatus {
+                name: sets::PICKET_G6.into(),
+                entries: 0,
+                max: sets::MAXELEM as u64,
+            },
+        ];
+        let c = client(&f.path);
+        ready(&c).await;
+        let fw = c.snapshot().await.fw.expect("fw stats");
+        assert_eq!(fw.sets.len(), 4);
+        assert_eq!(
+            fw.sets[sets::PICKET4],
+            FwSetStats {
+                entries: 262_144,
+                max: sets::MAXELEM as u64,
+            }
+        );
+        assert_eq!(
+            fw.sets[sets::PICKET6],
+            FwSetStats {
+                entries: 12,
+                max: sets::MAXELEM as u64,
+            }
+        );
+        assert_eq!(
+            fw.sets[sets::PICKET_G4],
+            FwSetStats {
+                entries: 0,
+                max: sets::MAXELEM as u64,
+            }
+        );
+        assert_eq!(
+            fw.sets[sets::PICKET_G6],
+            FwSetStats {
+                entries: 0,
+                max: sets::MAXELEM as u64,
+            }
+        );
     }
 
     /// A config without the helper that can't take over (the helper refuses the empty `apply`)

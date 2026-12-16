@@ -62,6 +62,7 @@ const VALUES: Record<string, string[]> = {
   profile: ["default"],
   upstream: ["cf"],
   backing: ["disk", "zram"],
+  set: ["picket4", "picket6", "picket-g4", "picket-g6"],
 };
 const T0 = 1_800_000_000;
 

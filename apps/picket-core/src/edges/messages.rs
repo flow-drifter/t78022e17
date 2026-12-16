@@ -11,9 +11,9 @@
 use std::collections::BTreeMap;
 
 use picket_api::session::{
-    ActivationFailure, ActivationStatus, Applied, ColdMetrics, Condition, DiagDestination, Have, Heartbeat,
-    Hello, InProgress, LogsInfo, LookupMetrics, Metrics, NotLoadedPart, SessionMessage, UpdateOutcome,
-    UpstreamMetrics,
+    ActivationFailure, ActivationStatus, Applied, ColdMetrics, Condition, DiagDestination, FwStats, Have,
+    Heartbeat, Hello, InProgress, LogsInfo, LookupMetrics, Metrics, NotLoadedPart, SessionMessage,
+    UpdateOutcome, UpstreamMetrics,
 };
 
 /// Largest session message core reads (a hello with long `have` lists is a few KiB).
@@ -29,6 +29,8 @@ pub const MAX_UPSTREAMS: usize = picket_api::edge_limits::UPSTREAMS + picket_api
 pub const MAX_LOOKUP_PROVIDERS: usize = 64;
 pub const MAX_COLD_BUNDLES: usize = 256;
 pub const MAX_REASONS: usize = 32;
+/// Timed firewall sets one heartbeat may report (`fw.sets`).
+pub const MAX_FW_SETS: usize = 16;
 /// Listeners whose certificate's root one message may report (`cert_roots`).
 pub const MAX_CERT_ROOTS: usize = 256;
 /// A label's longest key: `<upstream>@<group>`, two ids of at most 64 and the `@` (#66).
@@ -608,7 +610,7 @@ pub fn sanitize_heartbeat(hb: &mut Heartbeat) -> Result<(), MessageError> {
         cpu_ms: _,
         cgroup_mem: _,
         disk: _,
-        fw: _,
+        fw,
         versions,
         ready_version,
         have,
@@ -625,6 +627,14 @@ pub fn sanitize_heartbeat(hb: &mut Heartbeat) -> Result<(), MessageError> {
     sanitize_networks(unifi_networks);
     sanitize_metrics(metrics);
     bounded_map(dropped, MAX_REASONS);
+    if let Some(FwStats {
+        sets,
+        rejects: _,
+        mon_rejects: _,
+    }) = fw
+    {
+        bounded_map(sets, MAX_FW_SETS);
+    }
     if let Some(v) = versions
         && crate::logs::decode::check_versions(v).is_none()
     {
@@ -842,19 +852,30 @@ mod tests {
             "u0".into(),
             serde_json::json!({"queries": 1, "invalid": reasons, "scrubbed": reasons}),
         );
+        let fw_sets: serde_json::Map<String, serde_json::Value> = (0..MAX_FW_SETS + 5)
+            .map(|i| (format!("s{i}"), serde_json::json!({"entries": 1, "max": 100})))
+            .chain([(
+                "bad set".to_string(),
+                serde_json::json!({"entries": 1, "max": 100}),
+            )])
+            .collect();
         let msg = serde_json::json!({"type": "heartbeat", "data": {
             "ts": "2026-11-13T10:00:00Z", "boot": "b1", "up_ms": 5,
             "metrics": {
                 "upstream": up,
                 "fw_servfail": reasons,
                 "latency_us": {"buckets": vec![1u64; 80], "sum": 1, "count": 1}
-            }
+            },
+            "fw": {"sets": fw_sets, "rejects": 1, "mon_rejects": 2}
         }});
         let Incoming::Heartbeat(hb) = decode(&msg.to_string()).unwrap() else {
             panic!()
         };
         assert_eq!(hb.metrics.upstream.len(), MAX_UPSTREAMS);
         assert!(hb.metrics.upstream.keys().all(|k| is_label(k)));
+        let fw = hb.fw.as_ref().expect("fw present");
+        assert_eq!(fw.sets.len(), MAX_FW_SETS);
+        assert!(fw.sets.keys().all(|k| is_label(k)));
         // A routed member's key (#66): the longest legal upstream and group ids.
         let routed = format!("{}@{}", "u".repeat(64), "g".repeat(64));
         assert!(is_label(&routed));

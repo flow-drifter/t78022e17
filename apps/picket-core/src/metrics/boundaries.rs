@@ -183,7 +183,47 @@ pub fn for_chart(
                     }
                 }
             }
-            name @ ("fw.entries" | "disk.data_dir.used" | "disk.ssd_dir.used" | "rss" | "cgroup_mem.unit"
+            "fw.entries" => {
+                for edge in edges_of(state, sel, known) {
+                    let live = state.edges.hub.live(&edge);
+                    let Some(fw) = live.heartbeat.as_ref().and_then(|h| h.fw.as_ref()) else {
+                        continue;
+                    };
+                    let set_filter = req.filters.get("set").map(String::as_str);
+                    let positive: Vec<(&str, u64)> = fw
+                        .sets
+                        .iter()
+                        .filter(|(name, s)| {
+                            s.max > 0 && set_filter.is_none_or(|wanted| wanted == name.as_str())
+                        })
+                        .map(|(name, s)| (name.as_str(), s.max))
+                        .collect();
+                    if positive.is_empty() {
+                        continue;
+                    }
+                    let first = positive[0].1;
+                    if positive.iter().all(|(_, max)| *max == first) {
+                        out.push(limit(
+                            "Firewall set size",
+                            bytes(first),
+                            "entries",
+                            Some(edge.clone()),
+                            "edge_report",
+                        ));
+                    } else {
+                        for (name, max) in positive {
+                            out.push(limit(
+                                &format!("Firewall set size ({name})"),
+                                bytes(max),
+                                "entries",
+                                Some(edge.clone()),
+                                "edge_report",
+                            ));
+                        }
+                    }
+                }
+            }
+            name @ ("disk.data_dir.used" | "disk.ssd_dir.used" | "rss" | "cgroup_mem.unit"
             | "mem_available") => {
                 for edge in edges_of(state, sel, known) {
                     let live = state.edges.hub.live(&edge);
@@ -192,9 +232,7 @@ pub fn for_chart(
                     };
                     #[allow(clippy::cast_precision_loss, reason = "a capacity drawn as a line")]
                     let found = match name {
-                        "fw.entries" => h.fw.map(|f| ("Firewall set size", f.max as f64, "entries")),
-                        // The file system's size, as core's own "Disk size" is (an edge too old
-                        // to report it draws no line).
+                        // The file system's size, as core's own "Disk size" is.
                         "disk.data_dir.used" => h
                             .disk
                             .data_dir
