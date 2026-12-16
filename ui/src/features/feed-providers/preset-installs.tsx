@@ -31,7 +31,7 @@ export const feedLink = (id: string) => (
   </Link>
 );
 
-type Installed = { provider?: string | null; feeds: string[]; bundle_added: boolean; pending?: FeedPresetView["pending"]; at: number };
+type Installed = { provider?: string | null; feeds: string[]; bundle_added: boolean; pending: FeedPresetView["pending"]; at: number };
 
 /** What an install did, in a word or two: done, waiting for its feeds, or why they won't join. */
 function installedWords(pending: FeedPresetView["pending"]): string {
@@ -161,7 +161,12 @@ export function FeedPresetInstalls({ makes }: { makes: "provider" | "feed" }) {
   const install = useMutation({
     mutationKey: INSTALL,
     // When the answer came: a list of presets read later knows more about what still waits.
-    mutationFn: async (id: string): Promise<Installed> => ({ ...(await unwrap(client.POST("/api/ui/v1/feed-presets/{id}", { params: { path: { id } } }))), at: Date.now() }),
+    mutationFn: async (id: string): Promise<Installed> => {
+      const r = await unwrap(client.POST("/api/ui/v1/feed-presets/{id}", { params: { path: { id } } }));
+      return { ...r, pending: r.pending, at: Date.now() };
+    },
+    // Kept for the session, not for the minutes a closed picker's mutations are kept otherwise.
+    gcTime: Infinity,
     onSuccess: () => {
       invalidateConfig(qc);
       void qc.invalidateQueries({ queryKey: qk.presets });
