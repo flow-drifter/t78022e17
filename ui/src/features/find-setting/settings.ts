@@ -137,11 +137,14 @@ export function findSettings(typed: string, here?: Holder | null): FoundSetting[
     .map((x) => x.s);
 }
 
-/** The holder whose object's page is at `pathname`, with the object's id. A UniFi device's page (`device`) is its edge's when it is the gateway the edge runs on. */
-export function holderAt(pathname: string): { holder: Holder; id: string; device?: string } | null {
+/**
+ * The holder whose object's page is at `pathname`, with the object's id. A UniFi device's page is its edge's when it is
+ * the gateway the edge runs on: its address names the device (`device`), not the edge.
+ */
+export function holderAt(pathname: string): { holder: Holder; id: string } | { holder: Holder; device: string } | null {
   const [, area, id, ...rest] = pathname.split("/");
-  if (area === "unifi-devices" && id) return { holder: EDGE, id: decodeURIComponent(id), device: decodeURIComponent(rest[0] ?? "") };
   if (!area || !id || rest.length > 0) return null;
+  if (area === "unifi-devices") return { holder: EDGE, device: decodeURIComponent(id) };
   const holder = FOUND_SETTINGS.find((s) => s.holder?.to?.startsWith(`/${area}/`))?.holder;
   return holder ? { holder, id: decodeURIComponent(id) } : null;
 }

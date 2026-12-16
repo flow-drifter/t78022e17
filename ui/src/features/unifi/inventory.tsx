@@ -149,7 +149,7 @@ function DeviceEditor({ d, names, title, close, peers, selectPeer }: Readonly<{
   const access = <DeviceAccess d={d} />;
   const preview = <QueryPreview device={d.mac} edge={d.edge} />;
   const activity = d.id && <DeviceActivity id={d.id} edge={d.edge} />;
-  if (d.parent) return <EdgePage gateway={{ name: nameOf(d), details, access: <div className="space-y-4">{access}{preview}</div>, activity, search: { edge, q, edgesOnly } }} />;
+  if (d.parent) return <EdgePage gateway={{ edge: d.edge, name: nameOf(d), details, access: <div className="space-y-4">{access}{preview}</div>, activity, search: { edge, q, edgesOnly } }} />;
   return <EditorPage title={nameOf(d)} back={title} close={close} description={<>
     <EdgeName edge={d.edge} /> · <Connection device={d} names={names} />
   </>}>
@@ -167,18 +167,19 @@ function DeviceEditor({ d, names, title, close, peers, selectPeer }: Readonly<{
 
 function Inventory({ infrastructure }: { infrastructure: boolean }) {
   const { edge, q, edgesOnly, change } = useInventoryScope();
-  const { edgeId, id } = useParams({ strict: false });
+  const { id } = useParams({ strict: false });
   const navigate = useNavigate();
   const list = infrastructure ? "/unifi-devices" : "/client-devices";
   const close = () => void navigate({ to: list, search: { edge, q, edgesOnly } });
   // An edge remains manageable even without a controller device ID.
   const show = (d?: Device) => {
     if (d?.parent && !d.id) void navigate({ to: "/edges/$edgeId", params: { edgeId: d.edge } });
-    else if (d?.id) void navigate({ to: `${list}/$edgeId/$id`, params: { edgeId: d.edge, id: d.id }, search: { edge, q, edgesOnly } });
+    else if (d?.id) void navigate({ to: `${list}/$id`, params: { id: d.id }, search: { edge, q, edgesOnly } });
   };
   const [limit, setLimit] = useState(100);
-  // A device's page reads its own edge; the list's edge filter is kept only for going back.
-  const reads = edgeId ?? edge;
+  // A device's address does not name its edge, so its page reads every edge's devices. The list's edge filter
+  // is kept only for going back.
+  const reads = id ? undefined : edge;
   const names = useNames(reads);
   const status = useControllerStatus();
   const title = infrastructure ? "UniFi Devices" : "Client Devices";
@@ -214,15 +215,14 @@ function Inventory({ infrastructure }: { infrastructure: boolean }) {
     }
     return { devices, counts, parents };
   }, [rows, q, names, edgesOnly]);
-  const chosen = (d: Report) => !!id && d.id === id && d.edge === edgeId;
+  const chosen = (d: Report) => !!id && d.id === id;
   const current = rows.find(chosen) ?? unassigned(devices.data?.find(chosen));
   if (current) return <DeviceEditor key={keyOf(current)} d={current} names={names} title={title} close={close}
     peers={rows} selectPeer={show} />;
-  // A device's path stays on its page while its edge's list loads or fails, so the page never mixes
-  // the path's edge with the list's filter.
-  if (id) return <EditorPage title={id} back={title} close={close} description={<EdgeName edge={edgeId ?? ""} />}>
+  // A device's path stays on its page while the devices load or fail.
+  if (id) return <EditorPage title={id} back={title} close={close}>
     <QueryView query={devices} what={title}>
-      {() => <NotListed edge={edgeId ?? ""} title="Device not listed">This edge lists no device with this ID.</NotListed>}
+      {() => <NotListed title="Device not listed">No edge’s UniFi controller lists a device with this ID now. A controller gives a device it forgot and found again a new ID.</NotListed>}
     </QueryView>
   </EditorPage>;
   return (

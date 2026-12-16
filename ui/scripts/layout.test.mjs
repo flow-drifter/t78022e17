@@ -75,7 +75,7 @@ test("side-by-side fields align their labels and controls and stack on phones", 
   const forms = [
     { path: "/sqs-queues", button: "New queue", name: "New SQS queue", pairs: [["Name", "ID"]] },
     { path: "/proxies", button: "New proxy", name: "New proxy", pairs: [["Name", "ID"], ["Protocol", "Proxy address"]] },
-    { path: "/client-devices/e-home/5d1c7a40-3b8e-4f26-9a71-6e0b52c4d917", button: "Preview a query", name: "Preview a query", pairs: [["Edge", "Device"], ["Source address", "Name"], ["Query type", "Compare with"]] },
+    { path: "/client-devices/5d1c7a40-3b8e-4f26-9a71-6e0b52c4d917", button: "Preview a query", name: "Preview a query", pairs: [["Edge", "Device"], ["Source address", "Name"], ["Query type", "Compare with"]] },
   ];
   for (const width of [1440, 640, 390]) {
     const page = await browser.newPage({ baseURL, isMobile: width === 390, viewport: { width, height: 900 } });
@@ -160,7 +160,7 @@ test("registered pages and their linked tabs share the desktop shell gutters and
   const detailPages = {
     "/alerts/$alertId": "/alerts/102",
     "/bundles/$bundleId": "/bundles/block-common",
-    "/client-devices/$edgeId/$id": "/client-devices/e-home/5d1c7a40-3b8e-4f26-9a71-6e0b52c4d914",
+    "/client-devices/$id": "/client-devices/5d1c7a40-3b8e-4f26-9a71-6e0b52c4d914",
     "/devices/$id": "/devices/5d1c7a40-3b8e-4f26-9a71-6e0b52c4d918",
     "/edges/$edgeId": "/edges/e-home",
     "/feed-providers/$providerId": "/feed-providers/hagezi",
@@ -172,7 +172,7 @@ test("registered pages and their linked tabs share the desktop shell gutters and
     "/profiles/$profileId/trials/$bundleId": "/profiles/default/trials/block-social-trial",
     "/queries/$recordId": "/queries/" + encodeURIComponent(record),
     "/trust-stores/$storeId": "/trust-stores/home-ca",
-    "/unifi-devices/$edgeId/$id": "/unifi-devices/e-home/5d1c7a40-3b8e-4f26-9a71-6e0b52c4d901",
+    "/unifi-devices/$id": "/unifi-devices/5d1c7a40-3b8e-4f26-9a71-6e0b52c4d901",
     "/upstream-groups/$groupId": "/upstream-groups/cloudflare",
     "/upstreams/$upstreamId": "/upstreams/quad9-ecs",
   };
@@ -221,7 +221,7 @@ test("registered pages and their linked tabs share the desktop shell gutters and
     assert.deepEqual(await failedReads(), [], route);
   }
 
-  assert.ok(pages.has(detailPages["/unifi-devices/$edgeId/$id"] + "/settings"), "Visited Edge Settings");
+  assert.ok(pages.has(detailPages["/unifi-devices/$id"] + "/settings"), "Visited Edge Settings");
   t.diagnostic(`Checked ${routeCount} pages and ${pages.size - routeCount} linked tabs`);
 
   await open(page, "/profiles");
@@ -970,7 +970,7 @@ test("UniFi demo shows the moved console at its current port and keeps the earli
   await page.getByText(/Office switch · Port 5 · Living room/).filter({ visible: true }).first().waitFor();
   const activity = page.getByRole("tab", { name: "Activity", exact: true });
   await activity.waitFor();
-  assert.equal(await activity.getAttribute("href"), "/client-devices/e-home/5d1c7a40-3b8e-4f26-9a71-6e0b52c4d917/activity");
+  assert.equal(await activity.getAttribute("href"), "/client-devices/5d1c7a40-3b8e-4f26-9a71-6e0b52c4d917/activity");
   const { items } = await (await page.request.get("/api/ui/v1/alerts")).json();
   const replay = items.find(a => a.kind === "category_answered" && a.details.device === "7c:bb:8a:44:55:66");
   await open(page, "/alerts/" + replay.id);

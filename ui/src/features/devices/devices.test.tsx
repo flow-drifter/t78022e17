@@ -38,7 +38,7 @@ describe("a device", () => {
     const { router } = renderApp("/devices/c-02?range=6h");
     const panel = (await screen.findByRole("heading", { name: "Profiles used" }, T)).closest("section") as HTMLElement;
     await waitFor(() => expect(panel).toHaveTextContent(/Kids ?Network profile ?\d+ quer(y|ies) through plain-53, last /), T);
-    expect(router.state.location.pathname).toBe(`/client-devices/${EDGE}/c-02`);
+    expect(router.state.location.pathname).toBe(`/client-devices/c-02`);
     expect(router.state.location.search).toMatchObject({ range: "6h", tab: "activity" });
     expect(screen.getByRole("tab", { name: "Activity" })).toHaveAttribute("aria-selected", "true");
     // A client is one edge's: its page reads that edge's records and offers no other.
@@ -56,12 +56,12 @@ describe("a device", () => {
     core([{ method: "GET", path: "/unifi/devices", body: [ap] }, { method: "GET", path: "/unifi/known-devices", body: [{ id: ap.id, edge: EDGE, mac: ap.mac, name: ap.name, unifi_device: true }] }]);
     const { router } = renderApp("/devices/d-ap");
     expect(await screen.findByRole("heading", { level: 1, name: "Hall access point" }, T)).toBeInTheDocument();
-    expect(router.state.location.pathname).toBe(`/unifi-devices/${EDGE}/d-ap`);
+    expect(router.state.location.pathname).toBe(`/unifi-devices/d-ap`);
   });
 
   it("keeps a page, and its activity, while its edge has no assignment", async () => {
     core([], [{ ...CLIENTS[0]!, effective: [] }]);
-    renderApp(`/client-devices/${EDGE}/c-02`);
+    renderApp(`/client-devices/c-02`);
     expect(await screen.findByText("No DNS assignment available", undefined, T)).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: "Activity" })).toBeInTheDocument();
   });
@@ -69,7 +69,7 @@ describe("a device", () => {
   it("keeps its access editor, so what is typed there, while its activity is open", async () => {
     const user = userEvent.setup();
     core();
-    renderApp(`/client-devices/${EDGE}/c-tablet`);
+    renderApp(`/client-devices/c-tablet`);
     const alias = await screen.findByLabelText("Client alias", undefined, T);
     await user.click(screen.getByRole("tab", { name: "Activity" }));
     await screen.findByRole("heading", { name: "Profiles used" }, T);
@@ -88,7 +88,7 @@ describe("a device", () => {
         stages: [], providers: [], sample_returned: null, host_mapping_rewrites: false, grants: [], unknowns: ["First device result"], notes: [],
       },
     } }]);
-    const { router } = renderApp(`/client-devices/${EDGE}/c-tablet`);
+    const { router } = renderApp(`/client-devices/c-tablet`);
     await user.click(await screen.findByRole("button", { name: "Preview a query" }, T));
     let dialog = await screen.findByRole("dialog", { name: "Preview a query" });
     await user.click(within(dialog).getByRole("combobox", { name: "Edge" }));
@@ -97,7 +97,7 @@ describe("a device", () => {
     await user.click(within(dialog).getByRole("button", { name: "Preview query" }));
     await within(dialog).findByText("First device result");
     await user.click(within(dialog).getByRole("button", { name: "Close" }));
-    await act(() => router.navigate({ to: "/client-devices/$edgeId/$id", params: { edgeId: EDGE, id: "c-02" }, search: {} }));
+    await act(() => router.navigate({ to: "/client-devices/$id", params: { id: "c-02" }, search: {} }));
     await screen.findByRole("heading", { level: 1, name: "02:aa:bb:cc:dd:02" }, T);
     await user.click(screen.getByRole("button", { name: "Preview a query" }));
     dialog = await screen.findByRole("dialog", { name: "Preview a query" });

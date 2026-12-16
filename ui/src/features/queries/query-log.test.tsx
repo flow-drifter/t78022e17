@@ -976,7 +976,7 @@ describe("a record (GET logs/{id})", () => {
     expect(within(at).getByText("step 3 · b1 · subs")).toBeInTheDocument();
     // The actions on the name, and how a temporary allow is made.
     expect(within(sheet).getByRole("button", { name: /Allow permanently/ })).toBeEnabled();
-    expect(within(sheet).getByRole("link", { name: "the device's page" })).toHaveAttribute("href", "/client-devices/e-5fe9fbe4/c-tablet");
+    expect(within(sheet).getByRole("link", { name: "the device's page" })).toHaveAttribute("href", "/client-devices/c-tablet");
     expect(within(sheet).getByRole("link", { name: /Open as a page/ })).toHaveAttribute("href", `/queries/${recordId(2)}`);
     await user.keyboard("{Escape}");
     await waitFor(() => expect(router.state.location.search.record).toBeUndefined(), T);

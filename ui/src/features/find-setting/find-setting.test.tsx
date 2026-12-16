@@ -47,7 +47,7 @@ describe("what is found", () => {
 
   it("knows a page of an object from a list, a trial or a new one", () => {
     expect(holderAt("/profiles/kids")).toMatchObject({ holder: { one: "profile" }, id: "kids" });
-    expect(holderAt("/unifi-devices/e1/d1")).toMatchObject({ holder: { one: "edge" }, id: "e1", device: "d1" });
+    expect(holderAt("/unifi-devices/d1")).toMatchObject({ holder: { one: "edge" }, device: "d1" });
     for (const p of ["/profiles", "/profiles/kids/trials/b", "/new/profile", "/settings"]) expect(holderAt(p)).toBeNull();
   });
 });
