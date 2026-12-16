@@ -68,7 +68,17 @@
     let lastHdrKey = "";
     let lastLoginKey = "";
     let lastPopoverKey = "";
+    let observedAnchor = null;
     let rafId = 0;
+    const resizeObs =
+      typeof ResizeObserver === "function" ? new ResizeObserver(() => scheduleRender()) : null;
+
+    function observeAnchor(el) {
+      if (!resizeObs || el === observedAnchor) return;
+      if (observedAnchor) resizeObs.unobserve(observedAnchor);
+      observedAnchor = el || null;
+      if (observedAnchor) resizeObs.observe(observedAnchor);
+    }
 
     const host = document.createElement("div");
     host.id = "picket-guard-ui-host";
@@ -751,6 +761,7 @@
         loginTip.classList.remove("open");
 
         const { header, rect } = topHeader;
+        observeAnchor(header);
         applyTheme(detectDark(header));
         const { rightOffset, availableWidth } = measureHeaderPlacement(header);
 
@@ -799,6 +810,7 @@
 
       if (isLogin) {
         const form = document.querySelector("#portal-root main form");
+        observeAnchor(form);
         const leftPanel = form ? form.parentElement : null;
         applyTheme(detectDark(leftPanel || document.querySelector("#portal-root main")));
 
@@ -886,6 +898,7 @@
         return;
       }
 
+      observeAnchor(null);
       loginSlot.classList.remove("visible");
       loginTip.classList.remove("open");
     }
@@ -907,18 +920,22 @@
       scheduleRender();
     });
 
-    document.addEventListener("click", (ev) => {
-      const path = ev.composedPath ? ev.composedPath() : [];
-      if (popoverOpen && !path.includes(host)) {
-        popoverOpen = false;
-        scheduleRender();
-      }
-      if (loginTipPinned && !path.includes(host)) {
-        loginTipPinned = false;
-        loginTipOpen = false;
-        loginTip.classList.remove("open");
-      }
-    });
+    document.addEventListener(
+      "pointerdown",
+      (ev) => {
+        const path = ev.composedPath ? ev.composedPath() : [];
+        if (popoverOpen && !path.includes(host)) {
+          popoverOpen = false;
+          scheduleRender();
+        }
+        if (loginTipPinned && !path.includes(host)) {
+          loginTipPinned = false;
+          loginTipOpen = false;
+          loginTip.classList.remove("open");
+        }
+      },
+      true
+    );
 
     document.addEventListener("keydown", (ev) => {
       if (ev.key === "Escape" && (popoverOpen || loginTipOpen)) {
@@ -996,10 +1013,11 @@
         childList: true,
         subtree: true,
       });
+      const themeMo = new MutationObserver(scheduleRender);
       const themeOpts = { attributes: true, attributeFilter: ["class", "style", "data-theme"] };
-      mo.observe(document.documentElement, themeOpts);
-      mo.observe(document.body, themeOpts);
-      if (portalRoot) mo.observe(portalRoot, themeOpts);
+      themeMo.observe(document.documentElement, themeOpts);
+      themeMo.observe(document.body, themeOpts);
+      if (portalRoot) themeMo.observe(portalRoot, themeOpts);
       window.addEventListener("resize", scheduleRender);
       window.addEventListener("popstate", () => {
         popoverOpen = false;
