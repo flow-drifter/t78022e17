@@ -45,6 +45,7 @@ static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 pub trait NginxControl {
     fn is_running(&self) -> bool;
     fn version(&self) -> Result<(u32, u32, u32)>;
+    fn supports_sub_filter(&self) -> Result<bool>;
     fn test_config(&self) -> Result<()>;
     fn reload(&self) -> Result<()>;
 }
@@ -83,6 +84,24 @@ impl NginxControl for SystemNginx {
         );
         parse_nginx_version(&combined)
             .with_context(|| format!("could not parse nginx version from: {}", combined.trim()))
+    }
+
+    fn supports_sub_filter(&self) -> Result<bool> {
+        let out = Command::new("nginx")
+            .arg("-V")
+            .stdin(Stdio::null())
+            .output()
+            .context("failed executing `nginx -V`")?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            bail!("`nginx -V` failed ({}): {}", out.status, stderr.trim());
+        }
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
+        );
+        Ok(parse_nginx_supports_sub_filter(&combined))
     }
 
     fn test_config(&self) -> Result<()> {
@@ -132,6 +151,12 @@ pub fn parse_nginx_version(text: &str) -> Option<(u32, u32, u32)> {
 
 pub fn supports_add_header_inherit(version: (u32, u32, u32)) -> bool {
     version >= MIN_NGINX_VERSION
+}
+
+pub fn parse_nginx_supports_sub_filter(nginx_v_output: &str) -> bool {
+    nginx_v_output
+        .split_whitespace()
+        .any(|tok| tok == "--with-http_sub_module")
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -305,6 +330,13 @@ mod tests {
         assert!(supports_add_header_inherit((2, 0, 0)));
         assert!(!supports_add_header_inherit((1, 29, 2)));
         assert!(!supports_add_header_inherit((1, 24, 0)));
+
+        assert!(parse_nginx_supports_sub_filter(
+            "nginx version: nginx/1.30.7\nconfigure arguments: --with-http_ssl_module --with-http_sub_module --with-http_v2_module\n"
+        ));
+        assert!(!parse_nginx_supports_sub_filter(
+            "nginx version: nginx/1.30.7\nconfigure arguments: --with-http_ssl_module --with-http_v2_module\n"
+        ));
     }
 
     fn test_paths(http_config_dir: &Path) -> CspPaths<'_> {

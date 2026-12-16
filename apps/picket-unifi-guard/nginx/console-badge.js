@@ -1,0 +1,1020 @@
+// Managed by picket-unifi-guard; do not edit manually.
+(() => {
+  try {
+    if (window.__picketGuardUiLoaded) return;
+    window.__picketGuardUiLoaded = true;
+
+    const HIDE_REMOTE_ACCESS_NOTICE = {{HIDE_REMOTE_ACCESS_NOTICE}};
+    const LOGIN_STYLE_ID = "picket-guard-login-style";
+    const LOGIN_HIDE_CSS =
+      '#portal-root main form > div:has(a[href*="unifi.ui.com"]) { display: none !important; }';
+    const PUBLIC_STATUS_URL = "/picket-guard/public.json";
+    const AUTH_STATUS_URL = "/picket-guard/status.json";
+    const POLL_MS = 60000;
+    const DEFAULT_MAX_AGE_SECS = 1800;
+
+    function isLoginPath(pathname) {
+      return pathname === "/login" || pathname.startsWith("/login/");
+    }
+
+    function syncLoginNoticeStyle(isLogin) {
+      const existing = document.getElementById(LOGIN_STYLE_ID);
+      if (HIDE_REMOTE_ACCESS_NOTICE && isLogin) {
+        if (!existing) {
+          const el = document.createElement("style");
+          el.id = LOGIN_STYLE_ID;
+          el.textContent = LOGIN_HIDE_CSS;
+          (document.head || document.documentElement).appendChild(el);
+        }
+      } else if (existing) {
+        existing.remove();
+      }
+    }
+    syncLoginNoticeStyle(isLoginPath(location.pathname));
+
+    const FENCE_SVG =
+      '<svg class="ic-fence" viewBox="0 0 32 32" fill="none" aria-hidden="true">' +
+      '<path d="M9 25V7m7 18V7m7 18V7M6 12h20M6 20h20" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>' +
+      "</svg>";
+    const WARN_TRI_SVG =
+      '<svg class="ic-tri" viewBox="0 0 16 16" fill="none" aria-hidden="true">' +
+      '<path d="M7.14 2.45a1 1 0 0 1 1.72 0l5.6 9.5A1 1 0 0 1 13.6 13.5H2.4a1 1 0 0 1-.86-1.55l5.6-9.5Z" fill="var(--pg-warn)"/>' +
+      '<path d="M8 5.8v3.4M8 11.2h.01" stroke="var(--pg-tri-mark)" stroke-width="1.5" stroke-linecap="round"/>' +
+      "</svg>";
+    const SHIELD_OK_SVG =
+      '<svg class="ic-shield" viewBox="0 0 16 16" fill="none" aria-hidden="true">' +
+      '<path d="M8 1.5L2.75 3.75V7.7C2.75 11.15 4.98 14.08 8 15C11.02 14.08 13.25 11.15 13.25 7.7V3.75L8 1.5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>' +
+      '<path d="M5.75 8.1L7.3 9.65L10.45 6.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>' +
+      "</svg>";
+    const SHIELD_WARN_SVG =
+      '<svg class="ic-shield" viewBox="0 0 16 16" fill="none" aria-hidden="true">' +
+      '<path d="M8 1.5L2.75 3.75V7.7C2.75 11.15 4.98 14.08 8 15C11.02 14.08 13.25 11.15 13.25 7.7V3.75L8 1.5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>' +
+      '<path d="M8 5.2V8.6M8 10.9H8.01" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>' +
+      "</svg>";
+
+    let latestData = null;
+    let latestIsAuth = false;
+    let hasLoaded = false;
+    let serverNowAtFetchSecs = null;
+    let clientNowAtFetchMs = 0;
+    let fetchInFlight = false;
+    let pendingRefetch = false;
+    let popoverOpen = false;
+    let loginTipOpen = false;
+    let loginTipPinned = false;
+    let lastPathname = location.pathname;
+    let lastHadHeader = false;
+    let lastDark = null;
+    let lastHdrKey = "";
+    let lastLoginKey = "";
+    let lastPopoverKey = "";
+    let rafId = 0;
+
+    const host = document.createElement("div");
+    host.id = "picket-guard-ui-host";
+    host.style.cssText = "position:fixed;inset:0;pointer-events:none;z-index:100;";
+    const shadow = host.attachShadow({ mode: "open" });
+
+    const style = document.createElement("style");
+    style.textContent = `
+      :host {
+        font-family: Inter, "UI Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        font-size: 12px;
+        line-height: 1.4;
+        -webkit-font-smoothing: antialiased;
+      }
+      .hdr-slot {
+        position: fixed;
+        display: none;
+        align-items: center;
+        pointer-events: auto;
+      }
+      .hdr-slot.visible { display: flex; }
+      .hdr-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        margin: 0;
+        border: 0;
+        background: transparent;
+        color: var(--pg-icon);
+        font: inherit;
+        font-size: 12.5px;
+        font-weight: 500;
+        cursor: pointer;
+        border-radius: 6px;
+        transition: color 120ms ease, background 120ms ease;
+        white-space: nowrap;
+        box-sizing: border-box;
+      }
+      .hdr-btn.healthy {
+        width: 24px;
+        height: 24px;
+        padding: 0;
+      }
+      .hdr-btn.healthy:hover {
+        color: var(--pg-fg);
+      }
+      .hdr-btn.attention {
+        height: 28px;
+        padding: 0 6px;
+        color: var(--pg-fg);
+      }
+      .hdr-btn.attention:hover {
+        background: var(--pg-hover-bg);
+      }
+      .hdr-btn:focus-visible,
+      .login-trigger:focus-visible {
+        outline: 2px solid var(--pg-focus);
+        outline-offset: 2px;
+      }
+      .ic-fence {
+        width: 18px;
+        height: 18px;
+        flex: 0 0 auto;
+        display: block;
+      }
+      .ic-tri {
+        width: 15px;
+        height: 15px;
+        flex: 0 0 auto;
+        display: block;
+      }
+      .ic-shield {
+        width: 14px;
+        height: 14px;
+        flex: 0 0 auto;
+        display: block;
+      }
+
+      /* Login caption */
+      .login-slot {
+        position: fixed;
+        display: none;
+        flex-direction: column;
+        align-items: center;
+        pointer-events: none;
+      }
+      .login-slot.visible { display: flex; }
+      .login-healthy {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        color: var(--pg-login-muted);
+        font-size: 12px;
+        font-weight: 400;
+        user-select: none;
+        pointer-events: none;
+        white-space: nowrap;
+      }
+      .login-trigger {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        margin: 0;
+        padding: 2px 6px;
+        border: 0;
+        border-radius: 4px;
+        background: transparent;
+        color: var(--pg-warn);
+        font: inherit;
+        font-size: 12px;
+        font-weight: 500;
+        cursor: pointer;
+        pointer-events: auto;
+        white-space: nowrap;
+      }
+      .login-tip {
+        position: relative;
+        margin-top: 8px;
+        padding: 8px 12px;
+        border-radius: 6px;
+        background: #212429;
+        color: #f3f4f6;
+        font-size: 12px;
+        line-height: 1.45;
+        text-align: center;
+        box-shadow: 0 8px 20px rgba(0, 0, 0, 0.24);
+        max-width: 260px;
+        display: none;
+        pointer-events: none;
+      }
+      .login-tip.open { display: block; }
+      .login-tip::before {
+        content: "";
+        position: absolute;
+        top: -5px;
+        left: 50%;
+        width: 10px;
+        height: 10px;
+        background: #212429;
+        transform: translateX(-50%) rotate(45deg);
+      }
+      .login-slot.fallback {
+        flex-direction: column-reverse;
+        align-items: flex-start;
+      }
+      .login-slot.fallback .login-tip {
+        margin-top: 0;
+        margin-bottom: 8px;
+      }
+      .login-slot.fallback .login-tip::before {
+        top: auto;
+        bottom: -5px;
+        left: 24px;
+        transform: rotate(45deg);
+      }
+      .login-tip-sub {
+        color: #cbd5e1;
+      }
+
+      /* Authenticated popover */
+      .popover {
+        position: fixed;
+        width: 288px;
+        max-width: calc(100vw - 24px);
+        padding: 12px 14px;
+        border-radius: 8px;
+        border: 1px solid var(--pg-pop-border);
+        background: var(--pg-pop-bg);
+        color: var(--pg-fg);
+        box-shadow: 0 12px 28px rgba(0, 0, 0, 0.22);
+        pointer-events: auto;
+        display: none;
+        box-sizing: border-box;
+      }
+      .popover.open { display: block; }
+      .pop-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding-bottom: 9px;
+        margin-bottom: 9px;
+        border-bottom: 1px solid var(--pg-divider);
+      }
+      .pop-title {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        font-size: 13px;
+        font-weight: 600;
+      }
+      .pop-title .ic-fence {
+        width: 15px;
+        height: 15px;
+        color: var(--pg-icon);
+      }
+      .chip {
+        font-size: 11px;
+        font-weight: 600;
+        padding: 2px 8px;
+        border-radius: 999px;
+        white-space: nowrap;
+      }
+      .chip.ok {
+        background: var(--pg-ok-bg);
+        color: var(--pg-ok-fg);
+      }
+      .chip.warn {
+        background: var(--pg-warn-bg);
+        color: var(--pg-warn-fg);
+      }
+      .pop-sec {
+        padding: 7px 0;
+        border-bottom: 1px solid var(--pg-divider);
+      }
+      .pop-sec:first-of-type { padding-top: 0; }
+      .pop-sec:last-of-type { border-bottom: 0; padding-bottom: 0; }
+      .pop-sec-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin-bottom: 4px;
+        font-size: 12px;
+        font-weight: 600;
+      }
+      .pop-row {
+        display: flex;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 2px 0;
+        font-size: 11.5px;
+      }
+      .pop-k { color: var(--pg-muted); }
+      .pop-v {
+        color: var(--pg-fg);
+        font-weight: 500;
+        text-align: right;
+      }
+      .pop-v.mono {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 11px;
+      }
+      .pop-note {
+        margin-top: 6px;
+        font-size: 11px;
+        color: var(--pg-muted);
+        word-break: break-word;
+      }
+      .pop-note.warn {
+        color: var(--pg-warn-fg);
+      }
+      .pop-foot {
+        margin-top: 9px;
+        padding-top: 8px;
+        border-top: 1px solid var(--pg-divider);
+        display: flex;
+        justify-content: flex-end;
+      }
+      .pop-link {
+        color: var(--pg-link);
+        text-decoration: none;
+        font-size: 12px;
+        font-weight: 500;
+      }
+      .pop-link:hover {
+        text-decoration: underline;
+      }
+    `;
+
+    const hdrSlot = document.createElement("div");
+    hdrSlot.className = "hdr-slot";
+    const hdrBtn = document.createElement("button");
+    hdrBtn.type = "button";
+    hdrBtn.className = "hdr-btn";
+    hdrSlot.appendChild(hdrBtn);
+
+    const loginSlot = document.createElement("div");
+    loginSlot.className = "login-slot";
+    const loginTriggerWrap = document.createElement("div");
+    const loginTip = document.createElement("div");
+    loginTip.className = "login-tip";
+    loginTip.setAttribute("role", "tooltip");
+    loginSlot.append(loginTriggerWrap, loginTip);
+
+    const popover = document.createElement("div");
+    popover.className = "popover";
+    popover.setAttribute("role", "dialog");
+    popover.setAttribute("aria-label", "Picket status");
+
+    shadow.append(style, hdrSlot, loginSlot, popover);
+
+    function parseRgbLuminance(bg) {
+      const m = bg && bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([0-9.]+))?\)/);
+      if (!m) return null;
+      if (m[4] !== undefined && parseFloat(m[4]) === 0) return null;
+      return 0.299 * +m[1] + 0.587 * +m[2] + 0.114 * +m[3];
+    }
+
+    function detectDark(refEl) {
+      const candidates = [
+        refEl,
+        document.querySelector("#portal-root header"),
+        document.querySelector("#portal-root main"),
+        document.body,
+      ];
+      for (const el of candidates) {
+        if (!el) continue;
+        const lum = parseRgbLuminance(getComputedStyle(el).backgroundColor);
+        if (lum !== null) return lum < 128;
+      }
+      return false;
+    }
+
+    function applyTheme(dark) {
+      if (dark === lastDark) return;
+      lastDark = dark;
+      const vars = dark
+        ? {
+            "--pg-fg": "#eef0f4",
+            "--pg-muted": "#9aa3b2",
+            "--pg-login-muted": "#9aa3b2",
+            "--pg-icon": "#9aa3b2",
+            "--pg-hover-bg": "rgba(255, 255, 255, 0.08)",
+            "--pg-pop-bg": "#22252b",
+            "--pg-pop-border": "rgba(255, 255, 255, 0.14)",
+            "--pg-divider": "rgba(255, 255, 255, 0.09)",
+            "--pg-ok-bg": "rgba(55, 190, 95, 0.16)",
+            "--pg-ok-fg": "#5ce082",
+            "--pg-warn": "var(--color-orange-06, #e79913)",
+            "--pg-warn-bg": "rgba(231, 153, 19, 0.18)",
+            "--pg-warn-fg": "#f5b841",
+            "--pg-tri-mark": "#1e2126",
+            "--pg-link": "#4797ff",
+            "--pg-focus": "#4797ff",
+          }
+        : {
+            "--pg-fg": "#212327",
+            "--pg-muted": "#5c6470",
+            "--pg-login-muted": "#6b7280",
+            "--pg-icon": "#808893",
+            "--pg-hover-bg": "rgba(33, 35, 39, 0.06)",
+            "--pg-pop-bg": "#ffffff",
+            "--pg-pop-border": "rgba(33, 35, 39, 0.12)",
+            "--pg-divider": "rgba(33, 35, 39, 0.08)",
+            "--pg-ok-bg": "rgba(56, 204, 101, 0.14)",
+            "--pg-ok-fg": "#117a3f",
+            "--pg-warn": "var(--color-orange-06, #f5a524)",
+            "--pg-warn-bg": "rgba(245, 165, 36, 0.16)",
+            "--pg-warn-fg": "#b45309",
+            "--pg-tri-mark": "#ffffff",
+            "--pg-link": "#006eff",
+            "--pg-focus": "#006eff",
+          };
+      for (const [k, v] of Object.entries(vars)) {
+        host.style.setProperty(k, v);
+      }
+    }
+
+    function currentGatewayNowSecs() {
+      if (serverNowAtFetchSecs !== null) {
+        return serverNowAtFetchSecs + Math.max(0, Math.floor((Date.now() - clientNowAtFetchMs) / 1000));
+      }
+      return Math.floor(Date.now() / 1000);
+    }
+
+    function formatAge(unixSecs, nowSecs) {
+      if (typeof unixSecs !== "number" || !Number.isFinite(unixSecs) || unixSecs <= 0) {
+        return "never";
+      }
+      const diff = Math.max(0, nowSecs - unixSecs);
+      if (diff < 60) return `${diff}s ago`;
+      if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+      if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+      return `${Math.floor(diff / 86400)}d ago`;
+    }
+
+    function isSafeHttpUrl(raw) {
+      if (typeof raw !== "string") return false;
+      const trimmed = raw.trim();
+      return /^https?:\/\/[^\s"'<>]+$/i.test(trimmed);
+    }
+
+    function computeState() {
+      if (!latestData || typeof latestData !== "object") {
+        return {
+          healthy: false,
+          edgeInstalled: false,
+          edgeActive: false,
+          edgeVersion: null,
+          guardVersion: null,
+          guardBadge: "Pending",
+          guardOk: false,
+          mode: "unknown",
+          age: "awaiting check",
+          checkedAtUnix: null,
+          repairCount: null,
+          failures: [],
+          summary: "Waiting for first self-test report.",
+          picketUiUrl: null,
+          name: "Picket Guard",
+          reason: "Picket Guard check pending.",
+        };
+      }
+
+      const d = latestData;
+      const edgeObj = d.edge && typeof d.edge === "object" ? d.edge : null;
+      const edgeInstalled = Boolean(edgeObj && edgeObj.installed);
+      const edgeActive = Boolean(edgeObj && edgeObj.active);
+      const edgeVersion = edgeObj && typeof edgeObj.version === "string" ? edgeObj.version : null;
+      const guardVersion = typeof d.guard_version === "string" ? d.guard_version : null;
+      const mode = typeof d.mode === "string" ? d.mode : "unknown";
+      const checkedAt = typeof d.checked_at_unix === "number" ? d.checked_at_unix : null;
+      const maxAge =
+        typeof d.max_age_secs === "number" && d.max_age_secs > 0
+          ? d.max_age_secs
+          : DEFAULT_MAX_AGE_SECS;
+      const nowSecs = currentGatewayNowSecs();
+      const stale = checkedAt === null || nowSecs - checkedAt > maxAge;
+      const age = formatAge(checkedAt, nowSecs);
+
+      const edgeProblem = edgeInstalled && !edgeActive;
+      let guardOk = d.guard_ok === true;
+      let guardBadge = typeof d.guard_state === "string" ? d.guard_state : "Pending";
+      let healthy = d.healthy === true;
+      let reason = typeof d.reason === "string" ? d.reason : "";
+
+      if (stale) {
+        guardOk = false;
+        guardBadge = "Stale";
+        healthy = false;
+        reason = edgeProblem
+          ? "Picket Edge and Picket Guard need attention."
+          : "Picket Guard check is stale.";
+      } else if (!healthy && !reason) {
+        reason = "Picket Guard needs attention.";
+      }
+
+      const name = edgeInstalled ? "Picket" : "Picket Guard";
+      const failures =
+        latestIsAuth && Array.isArray(d.failures)
+          ? d.failures.filter((x) => typeof x === "string" && x.trim().length > 0)
+          : [];
+      const repairCount =
+        latestIsAuth && typeof d.repair_count === "number" ? d.repair_count : null;
+      const summary =
+        latestIsAuth && typeof d.summary === "string" && d.summary.trim().length > 0
+          ? d.summary.trim()
+          : healthy
+            ? "Egress guard check passed."
+            : reason;
+      const picketUiUrl =
+        latestIsAuth && isSafeHttpUrl(d.picket_ui_url) ? d.picket_ui_url.trim() : null;
+
+      return {
+        healthy,
+        edgeInstalled,
+        edgeActive,
+        edgeVersion,
+        guardVersion,
+        guardBadge,
+        guardOk,
+        mode,
+        age,
+        checkedAtUnix: checkedAt,
+        repairCount,
+        failures,
+        summary,
+        picketUiUrl,
+        name,
+        reason,
+      };
+    }
+
+    function kvRow(label, value, mono) {
+      const row = document.createElement("div");
+      row.className = "pop-row";
+      const k = document.createElement("span");
+      k.className = "pop-k";
+      k.textContent = label;
+      const v = document.createElement("span");
+      v.className = mono ? "pop-v mono" : "pop-v";
+      v.textContent = value;
+      row.append(k, v);
+      return row;
+    }
+
+    function chipEl(text, ok) {
+      const el = document.createElement("span");
+      el.className = ok ? "chip ok" : "chip warn";
+      el.textContent = text;
+      return el;
+    }
+
+    function renderPopover(st, headerRect, rightOffset) {
+      popover.style.top = `${Math.round(headerRect.bottom + 8)}px`;
+      popover.style.right = `${rightOffset}px`;
+      popover.classList.toggle("open", popoverOpen);
+      if (!popoverOpen) return;
+
+      const popKey = JSON.stringify([
+        st.healthy,
+        st.name,
+        st.edgeInstalled,
+        st.edgeActive,
+        st.edgeVersion,
+        st.guardBadge,
+        st.guardOk,
+        st.mode,
+        st.guardVersion,
+        st.checkedAtUnix,
+        st.age,
+        st.repairCount,
+        st.failures,
+        st.summary,
+        st.picketUiUrl,
+      ]);
+      if (popKey === lastPopoverKey) return;
+      lastPopoverKey = popKey;
+
+      popover.replaceChildren();
+
+      const head = document.createElement("div");
+      head.className = "pop-head";
+      const title = document.createElement("span");
+      title.className = "pop-title";
+      title.innerHTML = FENCE_SVG;
+      const titleText = document.createElement("span");
+      titleText.textContent = st.name;
+      title.appendChild(titleText);
+      head.append(title, chipEl(st.healthy ? "Healthy" : "Needs attention", st.healthy));
+      popover.appendChild(head);
+
+      if (st.edgeInstalled) {
+        const edgeSec = document.createElement("div");
+        edgeSec.className = "pop-sec";
+        const secHead = document.createElement("div");
+        secHead.className = "pop-sec-head";
+        const secTitle = document.createElement("span");
+        secTitle.textContent = "Picket Edge";
+        secHead.append(secTitle, chipEl(st.edgeActive ? "Running" : "Stopped", st.edgeActive));
+        edgeSec.appendChild(secHead);
+        if (st.edgeVersion) {
+          edgeSec.appendChild(kvRow("Version", st.edgeVersion, true));
+        }
+        popover.appendChild(edgeSec);
+      }
+
+      const guardSec = document.createElement("div");
+      guardSec.className = "pop-sec";
+      const gHead = document.createElement("div");
+      gHead.className = "pop-sec-head";
+      const gTitle = document.createElement("span");
+      gTitle.textContent = "Picket Guard";
+      gHead.append(gTitle, chipEl(st.guardBadge, st.guardOk));
+      guardSec.appendChild(gHead);
+      guardSec.appendChild(kvRow("Mode", st.mode, false));
+      if (st.guardVersion) {
+        guardSec.appendChild(kvRow("Version", st.guardVersion, true));
+      }
+      const checkedLabel = st.checkedAtUnix
+        ? `${st.age} (${new Date(st.checkedAtUnix * 1000).toLocaleTimeString()})`
+        : st.age;
+      guardSec.appendChild(kvRow("Last self-test", checkedLabel, false));
+      if (st.repairCount !== null) {
+        guardSec.appendChild(kvRow("Repairs", String(st.repairCount), false));
+      }
+      if (st.failures.length > 0) {
+        const note = document.createElement("div");
+        note.className = "pop-note warn";
+        for (let i = 0; i < st.failures.length; i++) {
+          if (i > 0) note.appendChild(document.createElement("br"));
+          note.appendChild(document.createTextNode(st.failures[i]));
+        }
+        guardSec.appendChild(note);
+      } else if (st.summary) {
+        const note = document.createElement("div");
+        note.className = st.guardOk ? "pop-note" : "pop-note warn";
+        note.textContent = st.summary;
+        guardSec.appendChild(note);
+      }
+      popover.appendChild(guardSec);
+
+      if (st.picketUiUrl) {
+        const foot = document.createElement("div");
+        foot.className = "pop-foot";
+        const link = document.createElement("a");
+        link.className = "pop-link";
+        link.href = st.picketUiUrl;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.textContent = "Open Picket \u2197";
+        foot.appendChild(link);
+        popover.appendChild(foot);
+      }
+    }
+
+    function findTopHeader() {
+      const header = document.querySelector("#portal-root header");
+      if (!header) return null;
+      const rect = header.getBoundingClientRect();
+      if (rect.height < 40 || rect.height > 64 || rect.top > 4 || rect.width < 300) {
+        return null;
+      }
+      return { header, rect };
+    }
+
+    function measureHeaderPlacement(header) {
+      let rightEdge = window.innerWidth - 112;
+      const flowChildren = Array.from(header.children).filter((el) => {
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 && getComputedStyle(el).position !== "absolute";
+      });
+      const rightGroup = flowChildren.length > 1 ? flowChildren[flowChildren.length - 1] : null;
+      if (rightGroup) {
+        const rr = rightGroup.getBoundingClientRect();
+        if (rr.left > window.innerWidth / 2) {
+          rightEdge = Math.round(rr.left) - 16;
+        }
+      }
+      const rightOffset = Math.max(16, window.innerWidth - rightEdge);
+
+      let leftBound = Math.round(window.innerWidth / 2) + 44;
+      const absChildren = Array.from(header.children).filter((el) => {
+        return getComputedStyle(el).position === "absolute";
+      });
+      for (const el of absChildren) {
+        const svg = el.querySelector("svg");
+        if (svg) {
+          const sr = svg.getBoundingClientRect();
+          if (sr.width > 0 && sr.right > 0) {
+            leftBound = Math.max(leftBound, Math.round(sr.right) + 12);
+          }
+        }
+      }
+      if (flowChildren.length > 0) {
+        const lr = flowChildren[0].getBoundingClientRect();
+        if (lr.right > 0) {
+          leftBound = Math.max(leftBound, Math.round(lr.right) + 12);
+        }
+      }
+
+      return {
+        rightOffset,
+        availableWidth: Math.max(0, rightEdge - leftBound),
+      };
+    }
+
+    function render() {
+      const pathname = location.pathname;
+      const isLogin = isLoginPath(pathname);
+      syncLoginNoticeStyle(isLogin);
+
+      if (!document.getElementById("portal-root")) {
+        hdrSlot.classList.remove("visible");
+        loginSlot.classList.remove("visible");
+        popover.classList.remove("open");
+        return;
+      }
+
+      const topHeader = !isLogin ? findTopHeader() : null;
+      const hasHeader = Boolean(topHeader);
+
+      if (pathname !== lastPathname || hasHeader !== lastHadHeader) {
+        lastPathname = pathname;
+        lastHadHeader = hasHeader;
+        popoverOpen = false;
+        loginTipOpen = false;
+        loginTipPinned = false;
+        fetchStatus();
+      }
+
+      if (!hasLoaded) return;
+
+      const st = computeState();
+
+      if (topHeader) {
+        loginSlot.classList.remove("visible");
+        loginTip.classList.remove("open");
+
+        const { header, rect } = topHeader;
+        applyTheme(detectDark(header));
+        const { rightOffset, availableWidth } = measureHeaderPlacement(header);
+
+        const fullLabel = `${st.name} needs attention`;
+        const fullMinWidth = st.name === "Picket" ? 190 : 230;
+        const textLabel = st.healthy
+          ? ""
+          : availableWidth >= fullMinWidth
+            ? fullLabel
+            : availableWidth >= 100
+              ? "Picket"
+              : "";
+        const hdrKey = `${st.healthy}|${st.name}|${textLabel}|${st.reason}`;
+        if (hdrKey !== lastHdrKey) {
+          lastHdrKey = hdrKey;
+          hdrBtn.replaceChildren();
+          if (st.healthy) {
+            hdrBtn.className = "hdr-btn healthy";
+            hdrBtn.innerHTML = FENCE_SVG;
+            hdrBtn.setAttribute("aria-label", `${st.name}: Healthy`);
+            hdrBtn.title = `${st.name}: Healthy`;
+          } else {
+            hdrBtn.className = "hdr-btn attention";
+            hdrBtn.innerHTML = WARN_TRI_SVG;
+            if (textLabel) {
+              const span = document.createElement("span");
+              span.textContent = textLabel;
+              hdrBtn.appendChild(span);
+            }
+            hdrBtn.setAttribute("aria-label", fullLabel);
+            hdrBtn.title = `${fullLabel} \u2014 ${st.reason}`;
+          }
+        }
+        hdrSlot.style.top = `${Math.round(rect.top + (rect.height - (st.healthy ? 24 : 28)) / 2)}px`;
+        hdrBtn.setAttribute("aria-expanded", String(popoverOpen));
+        hdrSlot.style.right = `${rightOffset}px`;
+        hdrSlot.classList.add("visible");
+
+        renderPopover(st, rect, rightOffset);
+        return;
+      }
+
+      hdrSlot.classList.remove("visible");
+      popoverOpen = false;
+      popover.classList.remove("open");
+
+      if (isLogin) {
+        const form = document.querySelector("#portal-root main form");
+        const leftPanel = form ? form.parentElement : null;
+        applyTheme(detectDark(leftPanel || document.querySelector("#portal-root main")));
+
+        const loginKey = `${st.healthy}|${st.name}|${st.reason}`;
+        if (loginKey !== lastLoginKey) {
+          lastLoginKey = loginKey;
+          loginTriggerWrap.replaceChildren();
+          if (st.healthy) {
+            loginTipOpen = false;
+            loginTipPinned = false;
+            loginTip.classList.remove("open");
+            const caption = document.createElement("span");
+            caption.className = "login-healthy";
+            caption.innerHTML = SHIELD_OK_SVG;
+            const txt = document.createElement("span");
+            txt.textContent = `Protected by ${st.name}`;
+            caption.appendChild(txt);
+            loginTriggerWrap.appendChild(caption);
+          } else {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "login-trigger";
+            btn.innerHTML = SHIELD_WARN_SVG;
+            const txt = document.createElement("span");
+            txt.textContent = `${st.name} needs attention`;
+            btn.appendChild(txt);
+            btn.addEventListener("mouseenter", () => {
+              loginTipOpen = true;
+              loginTip.classList.add("open");
+            });
+            btn.addEventListener("mouseleave", () => {
+              if (!loginTipPinned) {
+                loginTipOpen = false;
+                loginTip.classList.remove("open");
+              }
+            });
+            btn.addEventListener("focus", () => {
+              loginTipOpen = true;
+              loginTip.classList.add("open");
+            });
+            btn.addEventListener("blur", () => {
+              if (!loginTipPinned) {
+                loginTipOpen = false;
+                loginTip.classList.remove("open");
+              }
+            });
+            btn.addEventListener("click", (ev) => {
+              ev.stopPropagation();
+              loginTipPinned = !loginTipPinned;
+              loginTipOpen = loginTipPinned;
+              loginTip.classList.toggle("open", loginTipOpen);
+            });
+            loginTriggerWrap.appendChild(btn);
+
+            loginTip.replaceChildren();
+            const line1 = document.createElement("div");
+            line1.textContent = st.reason;
+            const line2 = document.createElement("div");
+            line2.className = "login-tip-sub";
+            line2.textContent = "Sign in for details.";
+            loginTip.append(line1, line2);
+          }
+        }
+        loginTip.classList.toggle("open", !st.healthy && loginTipOpen);
+
+        if (form) {
+          const fr = form.getBoundingClientRect();
+          if (fr.width >= 160 && fr.bottom > 0 && fr.bottom + 48 < window.innerHeight) {
+            const centerX = Math.round(fr.left + fr.width / 2);
+            loginSlot.classList.remove("fallback");
+            loginSlot.style.left = `${centerX}px`;
+            loginSlot.style.top = `${Math.round(fr.bottom + 20)}px`;
+            loginSlot.style.bottom = "auto";
+            loginSlot.style.transform = "translateX(-50%)";
+            loginSlot.classList.add("visible");
+            return;
+          }
+        }
+        loginSlot.classList.add("fallback");
+        loginSlot.style.left = "20px";
+        loginSlot.style.top = "auto";
+        loginSlot.style.bottom = "18px";
+        loginSlot.style.transform = "none";
+        loginSlot.classList.add("visible");
+        return;
+      }
+
+      loginSlot.classList.remove("visible");
+      loginTip.classList.remove("open");
+    }
+
+    function scheduleRender() {
+      if (rafId) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        try {
+          render();
+        } catch {}
+      });
+    }
+
+    hdrBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      popoverOpen = !popoverOpen;
+      if (popoverOpen) fetchStatus();
+      scheduleRender();
+    });
+
+    document.addEventListener("click", (ev) => {
+      const path = ev.composedPath ? ev.composedPath() : [];
+      if (popoverOpen && !path.includes(host)) {
+        popoverOpen = false;
+        scheduleRender();
+      }
+      if (loginTipPinned && !path.includes(host)) {
+        loginTipPinned = false;
+        loginTipOpen = false;
+        loginTip.classList.remove("open");
+      }
+    });
+
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape" && (popoverOpen || loginTipOpen)) {
+        popoverOpen = false;
+        loginTipPinned = false;
+        loginTipOpen = false;
+        scheduleRender();
+      }
+    });
+
+    async function fetchJson(url) {
+      const res = await fetch(url, { cache: "no-store", credentials: "same-origin" });
+      if (!res.ok) return null;
+      const ct = res.headers.get("content-type") || "";
+      if (!ct.includes("application/json")) return null;
+      const dateHeader = res.headers.get("date");
+      const parsedDate = dateHeader ? Date.parse(dateHeader) : NaN;
+      if (Number.isFinite(parsedDate)) {
+        serverNowAtFetchSecs = Math.floor(parsedDate / 1000);
+        clientNowAtFetchMs = Date.now();
+      }
+      return await res.json();
+    }
+
+    async function fetchStatus() {
+      if (fetchInFlight) {
+        pendingRefetch = true;
+        return;
+      }
+      fetchInFlight = true;
+      try {
+        const isLogin = isLoginPath(location.pathname);
+        const hasHeader = !isLogin && Boolean(findTopHeader());
+        let data = null;
+        let isAuth = false;
+
+        if (hasHeader) {
+          data = await fetchJson(AUTH_STATUS_URL);
+          if (data) isAuth = true;
+        }
+        if (!data) {
+          data = await fetchJson(PUBLIC_STATUS_URL);
+          isAuth = false;
+        }
+        latestData = data;
+        latestIsAuth = isAuth;
+      } catch {
+        latestData = null;
+        latestIsAuth = false;
+      } finally {
+        hasLoaded = true;
+        fetchInFlight = false;
+        scheduleRender();
+        if (pendingRefetch) {
+          pendingRefetch = false;
+          fetchStatus();
+        }
+      }
+    }
+
+    function init() {
+      if (!document.body) return;
+      document.body.appendChild(host);
+      const portalRoot = document.getElementById("portal-root");
+      const observeTarget = portalRoot || document.body;
+      const mo = new MutationObserver((records) => {
+        for (const rec of records) {
+          if (rec.target !== host) {
+            scheduleRender();
+            break;
+          }
+        }
+      });
+      mo.observe(observeTarget, {
+        childList: true,
+        subtree: true,
+      });
+      const themeOpts = { attributes: true, attributeFilter: ["class", "style", "data-theme"] };
+      mo.observe(document.documentElement, themeOpts);
+      mo.observe(document.body, themeOpts);
+      if (portalRoot) mo.observe(portalRoot, themeOpts);
+      window.addEventListener("resize", scheduleRender);
+      window.addEventListener("popstate", () => {
+        popoverOpen = false;
+        loginTipPinned = false;
+        loginTipOpen = false;
+        fetchStatus();
+      });
+      fetchStatus();
+      setInterval(fetchStatus, POLL_MS);
+    }
+
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", init, { once: true });
+    } else {
+      init();
+    }
+  } catch {}
+})();

@@ -6,12 +6,20 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 
-use crate::config::{ConsoleCspConfig, DEFAULT_UNIFI_UIDB_SEED_PATH, GuardConfig, UidbLoopbackConfig};
+use crate::config::{
+    ConsoleBadgeConfig, ConsoleCspConfig, DEFAULT_CONSOLE_BADGE_JS_PATH, DEFAULT_PUBLIC_STATUS_FILE,
+    DEFAULT_UNIFI_UIDB_SEED_PATH, GuardConfig, UidbLoopbackConfig,
+};
 use crate::csp::{
     CspPaths, MANAGED_HEADER, MIN_NGINX_VERSION, NginxControl, SystemNginx, atomic_write_0644,
     atomic_write_bytes_0644, csp_config_path, read_existing_file, render_csp_nginx_conf, rollback_file,
     supports_add_header_inherit,
 };
+
+pub const UI_NGINX_FILENAME: &str = "shared-runnable-picket-ui.conf";
+const CONSOLE_UI_NGINX_TEMPLATE: &str = include_str!("../nginx/console-ui.conf");
+const CONSOLE_UI_AUTH_TEMPLATE: &str = include_str!("../nginx/console-ui-auth-status.conf");
+const CONSOLE_BADGE_JS_TEMPLATE: &str = include_str!("../nginx/console-badge.js");
 
 pub const UIDB_NGINX_FILENAME: &str = "site-picket-uidb.conf";
 const UIDB_NGINX_TEMPLATE: &str = include_str!("../nginx/uidb-loopback.conf");
@@ -80,6 +88,7 @@ pub struct ApplyFilesSummary {
     pub removed_paths: Vec<PathBuf>,
     pub nginx_reloaded: bool,
     pub nginx_skipped_not_running: bool,
+    pub badge_skipped_unsupported: bool,
     pub uidb_seeded: bool,
     pub uidb_skipped_no_source: bool,
     pub override_changed: bool,
@@ -201,6 +210,8 @@ pub struct ManagedFileControls<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct ManagedFilePaths<'a> {
     pub csp: CspPaths<'a>,
+    pub badge_js_path: &'a Path,
+    pub public_status_path: &'a Path,
     pub unifi_core_overrides_dir: &'a Path,
     pub uidb_seed_path: &'a Path,
     pub systemd_runtime_dir: &'a Path,
@@ -211,12 +222,18 @@ impl Default for ManagedFilePaths<'static> {
     fn default() -> Self {
         Self {
             csp: CspPaths::default(),
+            badge_js_path: Path::new(DEFAULT_CONSOLE_BADGE_JS_PATH),
+            public_status_path: Path::new(DEFAULT_PUBLIC_STATUS_FILE),
             unifi_core_overrides_dir: Path::new(DEFAULT_UNIFI_CORE_OVERRIDES_DIR),
             uidb_seed_path: Path::new(DEFAULT_UNIFI_UIDB_SEED_PATH),
             systemd_runtime_dir: Path::new(DEFAULT_SYSTEMD_RUNTIME_DIR),
             syslog_ng_conf_d: Path::new(DEFAULT_SYSLOG_NG_CONF_D),
         }
     }
+}
+
+pub fn ui_nginx_config_path(http_config_dir: &Path) -> PathBuf {
+    http_config_dir.join(UI_NGINX_FILENAME)
 }
 
 pub fn uidb_nginx_config_path(http_config_dir: &Path) -> PathBuf {
@@ -248,6 +265,49 @@ pub fn parse_systemd_version(text: &str) -> Option<u32> {
         }
     }
     None
+}
+
+pub fn render_console_badge_js(cfg: &ConsoleBadgeConfig) -> String {
+    CONSOLE_BADGE_JS_TEMPLATE.replace(
+        "{{HIDE_REMOTE_ACCESS_NOTICE}}",
+        if cfg.hide_remote_access_notice {
+            "true"
+        } else {
+            "false"
+        },
+    )
+}
+
+fn vendor_auth_include_dir(vendor_http_dir: Option<&Path>) -> Option<&Path> {
+    let dir = vendor_http_dir?;
+    path_is_file(&dir.join("auth.conf")).then_some(dir)
+}
+
+pub fn render_console_ui_nginx_conf(cfg: &GuardConfig, paths: ManagedFilePaths<'_>) -> String {
+    let mut rendered = CONSOLE_UI_NGINX_TEMPLATE
+        .replace("{{BADGE_JS_PATH}}", &paths.badge_js_path.display().to_string())
+        .replace(
+            "{{PUBLIC_STATUS_PATH}}",
+            &paths.public_status_path.display().to_string(),
+        );
+    if !rendered.ends_with('\n') {
+        rendered.push('\n');
+    }
+    if let (Some(auth_status_path), Some(vendor_dir)) = (
+        cfg.check.status_file.as_deref(),
+        vendor_auth_include_dir(paths.csp.vendor_http_dir),
+    ) {
+        rendered.push('\n');
+        rendered.push_str(
+            &CONSOLE_UI_AUTH_TEMPLATE
+                .replace("{{VENDOR_HTTP_DIR}}", &vendor_dir.display().to_string())
+                .replace("{{AUTH_STATUS_PATH}}", auth_status_path),
+        );
+        if !rendered.ends_with('\n') {
+            rendered.push('\n');
+        }
+    }
+    rendered
 }
 
 pub fn render_uidb_nginx_conf(cfg: &UidbLoopbackConfig) -> String {
@@ -402,6 +462,7 @@ struct ReconcileBatch {
     backups: Vec<FileBackup>,
     written: Vec<PathBuf>,
     removed: Vec<PathBuf>,
+    nginx_config_changed: bool,
 }
 
 impl ReconcileBatch {
@@ -410,20 +471,26 @@ impl ReconcileBatch {
             backups: Vec::new(),
             written: Vec::new(),
             removed: Vec::new(),
+            nginx_config_changed: false,
         }
     }
 }
 
+struct NginxFileSpec<'a> {
+    target: &'a Path,
+    desired: Option<&'a str>,
+    label: &'static str,
+    is_nginx_config: bool,
+}
+
 fn apply_nginx_file(
     http_config_dir: &Path,
-    target: &Path,
-    desired: Option<&str>,
-    label: &'static str,
+    spec: &NginxFileSpec<'_>,
     skip_writes_not_running: bool,
     batch: &mut ReconcileBatch,
 ) -> Result<()> {
-    let prev = read_existing_file(target)?;
-    match desired {
+    let prev = read_existing_file(spec.target)?;
+    match spec.desired {
         Some(content) => {
             if skip_writes_not_running || prev.as_deref() == Some(content) {
                 return Ok(());
@@ -431,30 +498,42 @@ fn apply_nginx_file(
             if !path_is_dir(http_config_dir) {
                 bail!(
                     "UniFi nginx HTTP config directory does not exist: {} \
-                     (disable console_csp and uidb_loopback on non-UniFi hosts)",
+                     (disable console_csp, console_badge, and uidb_loopback on non-UniFi hosts)",
                     http_config_dir.display()
                 );
             }
-            atomic_write_0644(target, content)?;
+            if !spec.is_nginx_config
+                && let Some(parent) = spec.target.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                ensure_dir_0755(parent)?;
+            }
+            atomic_write_0644(spec.target, content)?;
             batch.backups.push(FileBackup {
-                path: target.to_path_buf(),
+                path: spec.target.to_path_buf(),
                 prev,
-                label,
+                label: spec.label,
             });
-            batch.written.push(target.to_path_buf());
+            batch.written.push(spec.target.to_path_buf());
+            if spec.is_nginx_config {
+                batch.nginx_config_changed = true;
+            }
         }
         None => {
             let Some(old) = prev else {
                 return Ok(());
             };
-            fs::remove_file(target)
-                .with_context(|| format!("failed removing {label} {}", target.display()))?;
+            fs::remove_file(spec.target)
+                .with_context(|| format!("failed removing {} {}", spec.label, spec.target.display()))?;
             batch.backups.push(FileBackup {
-                path: target.to_path_buf(),
+                path: spec.target.to_path_buf(),
                 prev: Some(old),
-                label,
+                label: spec.label,
             });
-            batch.removed.push(target.to_path_buf());
+            batch.removed.push(spec.target.to_path_buf());
+            if spec.is_nginx_config {
+                batch.nginx_config_changed = true;
+            }
         }
     }
     Ok(())
@@ -462,14 +541,16 @@ fn apply_nginx_file(
 
 fn reconcile_nginx_files(
     csp_cfg: Option<&ConsoleCspConfig>,
+    badge_cfg: Option<&GuardConfig>,
     uidb_cfg: Option<&UidbLoopbackConfig>,
-    paths: CspPaths<'_>,
+    paths: ManagedFilePaths<'_>,
     nginx: &dyn NginxControl,
     reload: bool,
     summary: &mut ApplyFilesSummary,
 ) -> Result<()> {
-    let csp_path = csp_config_path(paths.http_config_dir);
-    let uidb_path = uidb_nginx_config_path(paths.http_config_dir);
+    let csp_path = csp_config_path(paths.csp.http_config_dir);
+    let ui_nginx_path = ui_nginx_config_path(paths.csp.http_config_dir);
+    let uidb_path = uidb_nginx_config_path(paths.csp.http_config_dir);
 
     let nginx_running = nginx.is_running();
     let skip_writes_not_running = reload && !nginx_running;
@@ -478,25 +559,72 @@ fn reconcile_nginx_files(
         ensure_nginx_csp_version(nginx, &csp_path)?;
     }
 
-    let desired_csp = csp_cfg.map(|c| render_csp_nginx_conf(c, paths));
+    let badge_active = if let Some(cfg) = badge_cfg {
+        if skip_writes_not_running {
+            Some(cfg)
+        } else {
+            match nginx.supports_sub_filter() {
+                Ok(true) => Some(cfg),
+                Ok(false) => {
+                    summary.badge_skipped_unsupported = true;
+                    None
+                }
+                Err(err) => {
+                    eprintln!(
+                        "WARNING: cannot check nginx http_sub_module support: {err:#}; skipping console badge"
+                    );
+                    summary.badge_skipped_unsupported = true;
+                    None
+                }
+            }
+        }
+    } else {
+        None
+    };
+
+    let desired_csp = csp_cfg.map(|c| render_csp_nginx_conf(c, paths.csp));
+    let desired_ui_nginx = badge_active.map(|c| render_console_ui_nginx_conf(c, paths));
+    let desired_badge_js = badge_active.map(|c| render_console_badge_js(&c.console_badge));
     let desired_uidb = uidb_cfg.map(render_uidb_nginx_conf);
 
-    if skip_writes_not_running && (desired_csp.is_some() || desired_uidb.is_some()) {
+    if skip_writes_not_running
+        && (desired_csp.is_some() || desired_ui_nginx.is_some() || desired_uidb.is_some())
+    {
         summary.nginx_skipped_not_running = true;
     }
 
-    let specs: [(&Path, Option<&str>, &'static str); 2] = [
-        (&csp_path, desired_csp.as_deref(), "console CSP nginx config"),
-        (&uidb_path, desired_uidb.as_deref(), "uidb loopback nginx config"),
+    let specs = [
+        NginxFileSpec {
+            target: &csp_path,
+            desired: desired_csp.as_deref(),
+            label: "console CSP nginx config",
+            is_nginx_config: true,
+        },
+        NginxFileSpec {
+            target: paths.badge_js_path,
+            desired: desired_badge_js.as_deref(),
+            label: "console badge script",
+            is_nginx_config: false,
+        },
+        NginxFileSpec {
+            target: &ui_nginx_path,
+            desired: desired_ui_nginx.as_deref(),
+            label: "console badge nginx config",
+            is_nginx_config: true,
+        },
+        NginxFileSpec {
+            target: &uidb_path,
+            desired: desired_uidb.as_deref(),
+            label: "uidb loopback nginx config",
+            is_nginx_config: true,
+        },
     ];
 
     let mut batch = ReconcileBatch::new();
-    for (target, desired, label) in specs {
+    for spec in &specs {
         if let Err(err) = apply_nginx_file(
-            paths.http_config_dir,
-            target,
-            desired,
-            label,
+            paths.csp.http_config_dir,
+            spec,
             skip_writes_not_running,
             &mut batch,
         ) {
@@ -505,7 +633,7 @@ fn reconcile_nginx_files(
         }
     }
 
-    if !batch.backups.is_empty() && reload && nginx_running {
+    if batch.nginx_config_changed && reload && nginx_running {
         if let Err(err) = nginx.test_config() {
             rollback_all(&batch.backups);
             return Err(err.context("nginx rejected managed config; rolled back"));
@@ -748,6 +876,26 @@ fn print_dry_run(cfg: &GuardConfig, paths: ManagedFilePaths<'_>, opts: ApplyFile
         );
     }
 
+    let ui_nginx_target = ui_nginx_config_path(paths.csp.http_config_dir);
+    if cfg.console_badge.enabled {
+        println!(
+            "\n=== Console status badge nginx snippet ({}) ===\n{}",
+            ui_nginx_target.display(),
+            render_console_ui_nginx_conf(cfg, paths).trim_end()
+        );
+        println!(
+            "\n=== Console status badge script ({}, hide_remote_access_notice={}) ===",
+            paths.badge_js_path.display(),
+            cfg.console_badge.hide_remote_access_notice
+        );
+    } else {
+        println!(
+            "\n=== Console status badge disabled (would remove {} and {}) ===",
+            ui_nginx_target.display(),
+            paths.badge_js_path.display()
+        );
+    }
+
     let source_path = Path::new(&cfg.uidb_loopback.source_path);
     let source_present = path_is_file(source_path);
     let seed_present = path_is_file(paths.uidb_seed_path);
@@ -876,13 +1024,15 @@ pub fn apply_managed_files_with(
     }
 
     let csp_cfg = cfg.console_csp.enabled.then_some(&cfg.console_csp);
+    let badge_cfg = cfg.console_badge.enabled.then_some(cfg);
     let uidb_cfg = uidb_active.then_some(&cfg.uidb_loopback);
 
     let mut nginx_failed = false;
     if let Err(err) = reconcile_nginx_files(
         csp_cfg,
+        badge_cfg,
         uidb_cfg,
-        paths.csp,
+        paths,
         controls.nginx,
         opts.reload,
         &mut summary,
@@ -954,7 +1104,7 @@ pub fn remove_managed_files_with(
 ) -> Result<ApplyFilesSummary> {
     let mut summary = ApplyFilesSummary::default();
     let mut errors: Vec<String> = Vec::new();
-    if let Err(err) = reconcile_nginx_files(None, None, paths.csp, controls.nginx, true, &mut summary) {
+    if let Err(err) = reconcile_nginx_files(None, None, None, paths, controls.nginx, true, &mut summary) {
         errors.push(format!("{err:#}"));
     }
     if let Err(err) = reconcile_uidb_override(None, paths.unifi_core_overrides_dir, &mut summary) {
@@ -1052,7 +1202,41 @@ pub fn verify_managed_files_with(
         &mut failures,
     );
 
-    // 2. UIDB loopback mirror + nginx site + UniFi Core override
+    // 2. Console status badge nginx drop-in + script
+    let badge_expected = if cfg.console_badge.enabled {
+        match controls.nginx.supports_sub_filter() {
+            Ok(supported) => Some(supported),
+            Err(err) => {
+                failures.push(format!(
+                    "cannot check nginx http_sub_module support for console badge: {err:#}"
+                ));
+                None
+            }
+        }
+    } else {
+        Some(false)
+    };
+    let badge_active = badge_expected == Some(true);
+    if let Some(expect_present) = badge_expected {
+        let ui_nginx_expected = expect_present.then(|| render_console_ui_nginx_conf(cfg, paths));
+        verify_managed_file(
+            &ui_nginx_config_path(paths.csp.http_config_dir),
+            ui_nginx_expected.as_deref(),
+            "console badge nginx config",
+            false,
+            &mut failures,
+        );
+        let badge_js_expected = expect_present.then(|| render_console_badge_js(&cfg.console_badge));
+        verify_managed_file(
+            paths.badge_js_path,
+            badge_js_expected.as_deref(),
+            "console badge script",
+            false,
+            &mut failures,
+        );
+    }
+
+    // 3. UIDB loopback mirror + nginx site + UniFi Core override
     let source_path = Path::new(&cfg.uidb_loopback.source_path);
     let source_exists = path_is_file(source_path);
     let seed_exists = path_is_file(paths.uidb_seed_path);
@@ -1084,7 +1268,7 @@ pub fn verify_managed_files_with(
         &mut failures,
     );
 
-    if (cfg.console_csp.enabled || uidb_active) && !controls.nginx.is_running() {
+    if (cfg.console_csp.enabled || badge_active || uidb_active) && !controls.nginx.is_running() {
         failures.push("managed nginx integration enabled, but nginx is not running".to_string());
     }
 
@@ -1167,6 +1351,37 @@ pub fn print_managed_files_status(cfg: &GuardConfig) {
 
         println!("\n=== Managed UniFi OS Integration Files ===");
         println!("console_csp ({csp_mode}): {} ({csp_state})", csp_target.display());
+
+        // Console status badge
+        let ui_nginx_target = ui_nginx_config_path(paths.csp.http_config_dir);
+        let sub_filter_supported = if cfg.console_badge.enabled {
+            controls.nginx.supports_sub_filter().ok()
+        } else {
+            None
+        };
+        let badge_active = cfg.console_badge.enabled && sub_filter_supported == Some(true);
+        let ui_nginx_expected = badge_active.then(|| render_console_ui_nginx_conf(cfg, paths));
+        let badge_js_expected = badge_active.then(|| render_console_badge_js(&cfg.console_badge));
+        let badge_label = if !cfg.console_badge.enabled {
+            "disabled"
+        } else if sub_filter_supported == Some(true) {
+            "enabled"
+        } else if sub_filter_supported == Some(false) {
+            "skipped (nginx lacks http_sub_module)"
+        } else {
+            "enabled (nginx module support unknown)"
+        };
+        println!("console_badge ({badge_label}):");
+        println!(
+            "  nginx snippet: {} ({})",
+            ui_nginx_target.display(),
+            describe_file_state(&ui_nginx_target, ui_nginx_expected.as_deref(), false)
+        );
+        println!(
+            "  badge script: {} ({})",
+            paths.badge_js_path.display(),
+            describe_file_state(paths.badge_js_path, badge_js_expected.as_deref(), false)
+        );
 
         // UIDB loopback
         let source_path = Path::new(&cfg.uidb_loopback.source_path);
@@ -1269,6 +1484,7 @@ mod tests {
     struct FakeNginx {
         running: bool,
         version: Result<(u32, u32, u32), String>,
+        sub_filter: Result<bool, String>,
         test_ok: bool,
         reload_ok: bool,
         calls: RefCell<Vec<&'static str>>,
@@ -1279,6 +1495,7 @@ mod tests {
             Self {
                 running,
                 version: Ok((1, 30, 7)),
+                sub_filter: Ok(true),
                 test_ok: true,
                 reload_ok: true,
                 calls: RefCell::new(Vec::new()),
@@ -1294,6 +1511,14 @@ mod tests {
         fn version(&self) -> Result<(u32, u32, u32)> {
             self.calls.borrow_mut().push("version");
             match &self.version {
+                Ok(v) => Ok(*v),
+                Err(msg) => bail!("{msg}"),
+            }
+        }
+
+        fn supports_sub_filter(&self) -> Result<bool> {
+            self.calls.borrow_mut().push("sub_filter");
+            match &self.sub_filter {
                 Ok(v) => Ok(*v),
                 Err(msg) => bail!("{msg}"),
             }
@@ -1398,6 +1623,8 @@ mod tests {
     struct TestEnv {
         _tmp: tempfile::TempDir,
         http_dir: PathBuf,
+        badge_js: PathBuf,
+        public_status: PathBuf,
         overrides_dir: PathBuf,
         uidb_seed: PathBuf,
         uidb_mirror: PathBuf,
@@ -1409,6 +1636,8 @@ mod tests {
         fn new() -> Self {
             let tmp = tempfile::tempdir().unwrap();
             let http_dir = tmp.path().join("unifi-core/config/http");
+            let badge_js = tmp.path().join("guard/console-badge.js");
+            let public_status = tmp.path().join("run/picket-unifi-guard/public-status.json");
             let overrides_dir = tmp.path().join("unifi-core/config/overrides");
             let uidb_seed = tmp.path().join("unifi-core/uidb.json");
             let uidb_mirror = tmp.path().join("guard/uidb.json");
@@ -1420,6 +1649,8 @@ mod tests {
             Self {
                 _tmp: tmp,
                 http_dir,
+                badge_js,
+                public_status,
                 overrides_dir,
                 uidb_seed,
                 uidb_mirror,
@@ -1439,6 +1670,8 @@ mod tests {
                     vendor_http_dir: None,
                     network_images_dir: None,
                 },
+                badge_js_path: &self.badge_js,
+                public_status_path: &self.public_status,
                 unifi_core_overrides_dir: &self.overrides_dir,
                 uidb_seed_path: &self.uidb_seed,
                 systemd_runtime_dir: &self.systemd_dir,
@@ -1512,7 +1745,7 @@ mod tests {
             syslog_ng: &syslog_ng,
         };
 
-        // First apply writes all 6 managed files and reloads each daemon exactly once
+        // First apply writes all 8 managed files and reloads each daemon exactly once
         let summary = apply_managed_files_with(
             &cfg,
             env.paths(),
@@ -1529,8 +1762,11 @@ mod tests {
         assert!(summary.override_changed);
         assert!(summary.systemd_reloaded);
         assert!(summary.syslog_ng_reloaded);
-        assert_eq!(summary.changed_paths.len(), 6);
-        assert_eq!(*nginx.calls.borrow(), vec!["version", "test", "reload"]);
+        assert_eq!(summary.changed_paths.len(), 8);
+        assert_eq!(
+            *nginx.calls.borrow(),
+            vec!["version", "sub_filter", "test", "reload"]
+        );
         assert_eq!(*systemd.calls.borrow(), vec!["version", "daemon-reload"]);
         assert_eq!(*syslog_ng.calls.borrow(), vec!["test", "reload"]);
         assert_eq!(fs::read_to_string(&env.uidb_mirror).unwrap(), r#"{"devices":[]}"#);
@@ -1556,17 +1792,17 @@ mod tests {
         assert!(!second.nginx_reloaded);
         assert!(!second.systemd_reloaded);
         assert!(!second.syslog_ng_reloaded);
-        assert_eq!(*nginx.calls.borrow(), vec!["version"]);
+        assert_eq!(*nginx.calls.borrow(), vec!["version", "sub_filter"]);
         assert_eq!(*systemd.calls.borrow(), vec!["version"]);
         assert!(syslog_ng.calls.borrow().is_empty());
 
-        // Remove cleans up all 6 foreign integration files and empty drop-in/overrides dirs,
+        // Remove cleans up all 8 managed integration files and empty drop-in/overrides dirs,
         // while preserving the mirror file in the guard data directory.
         nginx.calls.borrow_mut().clear();
         systemd.calls.borrow_mut().clear();
         syslog_ng.calls.borrow_mut().clear();
         let removed = remove_managed_files_with(env.paths(), &controls).unwrap();
-        assert_eq!(removed.removed_paths.len(), 6);
+        assert_eq!(removed.removed_paths.len(), 8);
         assert!(removed.nginx_reloaded);
         assert!(removed.systemd_reloaded);
         assert!(removed.syslog_ng_reloaded);
@@ -1574,6 +1810,8 @@ mod tests {
         assert_eq!(*systemd.calls.borrow(), vec!["daemon-reload"]);
         assert_eq!(*syslog_ng.calls.borrow(), vec!["test", "reload"]);
         assert!(!csp_config_path(&env.http_dir).try_exists().unwrap());
+        assert!(!ui_nginx_config_path(&env.http_dir).try_exists().unwrap());
+        assert!(!env.badge_js.try_exists().unwrap());
         assert!(!uidb_nginx_config_path(&env.http_dir).try_exists().unwrap());
         assert!(!env.overrides_dir.try_exists().unwrap());
         assert!(!env.systemd_dir.join("mcagent.service.d").try_exists().unwrap());
@@ -1612,6 +1850,8 @@ mod tests {
         assert!(boot.nginx_skipped_not_running);
         assert!(!boot.nginx_reloaded);
         assert!(!csp_config_path(&env.http_dir).try_exists().unwrap());
+        assert!(!ui_nginx_config_path(&env.http_dir).try_exists().unwrap());
+        assert!(!env.badge_js.try_exists().unwrap());
         assert!(!uidb_nginx_config_path(&env.http_dir).try_exists().unwrap());
         assert!(uidb_override_path(&env.overrides_dir).try_exists().unwrap());
         assert!(
@@ -1623,8 +1863,8 @@ mod tests {
         assert_eq!(*syslog_ng.calls.borrow(), vec!["test"]);
         assert!(!boot.syslog_ng_reloaded);
 
-        // unifi-core ExecStartPre: `apply-files --http-only --no-reload` writes both nginx files
-        // without touching systemd/syslog-ng or reloading nginx.
+        // unifi-core ExecStartPre: `apply-files --http-only --no-reload` writes all nginx files
+        // and the console badge script without touching systemd/syslog-ng or reloading nginx.
         systemd.calls.borrow_mut().clear();
         syslog_ng.calls.borrow_mut().clear();
         let pre_start = apply_managed_files_with(
@@ -1638,11 +1878,13 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(pre_start.changed_paths.len(), 2);
+        assert_eq!(pre_start.changed_paths.len(), 4);
         assert!(!pre_start.nginx_reloaded);
         assert!(csp_config_path(&env.http_dir).try_exists().unwrap());
+        assert!(ui_nginx_config_path(&env.http_dir).try_exists().unwrap());
+        assert!(env.badge_js.try_exists().unwrap());
         assert!(uidb_nginx_config_path(&env.http_dir).try_exists().unwrap());
-        assert_eq!(*nginx.calls.borrow(), vec!["version"]);
+        assert_eq!(*nginx.calls.borrow(), vec!["version", "sub_filter"]);
         assert!(systemd.calls.borrow().is_empty());
         assert!(syslog_ng.calls.borrow().is_empty());
     }
@@ -1725,6 +1967,7 @@ mod tests {
         let mut disabled = cfg;
         disabled.uidb_loopback.enabled = false;
         disabled.console_csp.enabled = false;
+        disabled.console_badge.enabled = false;
         disabled.log_filters.systemd = false;
         disabled.log_filters.syslog_ng = false;
         assert!(verify_managed_files_with(&disabled, env.paths(), &controls).is_empty());
@@ -1794,6 +2037,7 @@ mod tests {
         let cfg_v1 = env.default_cfg();
         let mut cfg_v2 = env.default_cfg();
         cfg_v2.console_csp.report_only = true;
+        cfg_v2.console_badge.hide_remote_access_notice = false;
         cfg_v2.uidb_loopback.listen_port = 11441;
 
         let ok_nginx = FakeNginx::healthy(true);
@@ -1805,7 +2049,7 @@ mod tests {
             syslog_ng: &syslog_ng,
         };
 
-        // Fresh install failing nginx -t rolls back BOTH nginx files and skips production.yaml
+        // Fresh install failing nginx -t rolls back ALL nginx/badge files and skips production.yaml
         let mut bad_test = FakeNginx::healthy(true);
         bad_test.test_ok = false;
         let bad_test_controls = ManagedFileControls {
@@ -1827,6 +2071,8 @@ mod tests {
             .is_err()
         );
         assert!(!csp_config_path(&env.http_dir).try_exists().unwrap());
+        assert!(!ui_nginx_config_path(&env.http_dir).try_exists().unwrap());
+        assert!(!env.badge_js.try_exists().unwrap());
         assert!(!uidb_nginx_config_path(&env.http_dir).try_exists().unwrap());
         assert!(!uidb_override_path(&env.overrides_dir).try_exists().unwrap());
 
@@ -1843,9 +2089,11 @@ mod tests {
         )
         .unwrap();
         let v1_csp = fs::read_to_string(csp_config_path(&env.http_dir)).unwrap();
+        let v1_ui = fs::read_to_string(ui_nginx_config_path(&env.http_dir)).unwrap();
+        let v1_js = fs::read_to_string(&env.badge_js).unwrap();
         let v1_uidb = fs::read_to_string(uidb_nginx_config_path(&env.http_dir)).unwrap();
 
-        // Update v1 -> v2 failing nginx -s reload restores BOTH v1 files verbatim
+        // Update v1 -> v2 failing nginx -s reload restores ALL v1 files verbatim
         let mut bad_reload = FakeNginx::healthy(true);
         bad_reload.reload_ok = false;
         let bad_reload_controls = ManagedFileControls {
@@ -1871,16 +2119,26 @@ mod tests {
             v1_csp
         );
         assert_eq!(
+            fs::read_to_string(ui_nginx_config_path(&env.http_dir)).unwrap(),
+            v1_ui
+        );
+        assert_eq!(fs::read_to_string(&env.badge_js).unwrap(), v1_js);
+        assert_eq!(
             fs::read_to_string(uidb_nginx_config_path(&env.http_dir)).unwrap(),
             v1_uidb
         );
 
-        // Removal failing nginx -s reload restores both files
+        // Removal failing nginx -s reload restores all files
         assert!(remove_managed_files_with(env.paths(), &bad_reload_controls).is_err());
         assert_eq!(
             fs::read_to_string(csp_config_path(&env.http_dir)).unwrap(),
             v1_csp
         );
+        assert_eq!(
+            fs::read_to_string(ui_nginx_config_path(&env.http_dir)).unwrap(),
+            v1_ui
+        );
+        assert_eq!(fs::read_to_string(&env.badge_js).unwrap(), v1_js);
         assert_eq!(
             fs::read_to_string(uidb_nginx_config_path(&env.http_dir)).unwrap(),
             v1_uidb
@@ -1914,6 +2172,7 @@ mod tests {
         let env = TestEnv::new();
         let mut cfg = env.default_cfg();
         cfg.console_csp.enabled = false;
+        cfg.console_badge.enabled = false;
         cfg.uidb_loopback.enabled = false;
         cfg.log_filters.systemd = false;
 
@@ -2005,6 +2264,8 @@ mod tests {
         assert!(summary.dry_run);
         assert!(!env.uidb_mirror.try_exists().unwrap());
         assert!(!csp_config_path(&env.http_dir).try_exists().unwrap());
+        assert!(!ui_nginx_config_path(&env.http_dir).try_exists().unwrap());
+        assert!(!env.badge_js.try_exists().unwrap());
         assert!(!uidb_nginx_config_path(&env.http_dir).try_exists().unwrap());
         assert!(!uidb_override_path(&env.overrides_dir).try_exists().unwrap());
         assert!(!syslog_ng_filter_path(&env.syslog_dir).try_exists().unwrap());
@@ -2037,6 +2298,12 @@ mod tests {
         // Before apply: reports every missing managed file + missing mirror
         let missing = verify_managed_files_with(&cfg, env.paths(), &running_controls);
         assert!(missing.iter().any(|f| f.contains("console CSP config missing")));
+        assert!(
+            missing
+                .iter()
+                .any(|f| f.contains("console badge nginx config missing"))
+        );
+        assert!(missing.iter().any(|f| f.contains("console badge script missing")));
         assert!(missing.iter().any(|f| f.contains("uidb loopback mirror missing")));
         assert!(
             missing
@@ -2081,12 +2348,181 @@ mod tests {
         // Disabling everything reports stale files
         let mut disabled = cfg;
         disabled.console_csp.enabled = false;
+        disabled.console_badge.enabled = false;
         disabled.uidb_loopback.enabled = false;
         disabled.log_filters.systemd = false;
         disabled.log_filters.syslog_ng = false;
         let stale = verify_managed_files_with(&disabled, env.paths(), &running_controls);
-        assert_eq!(stale.len(), 6);
+        assert_eq!(stale.len(), 8);
         assert!(stale.iter().all(|f| f.contains("stale")));
+    }
+
+    #[test]
+    fn renders_console_badge_nginx_and_js_with_and_without_vendor_auth() {
+        let env = TestEnv::new();
+        let mut cfg = env.default_cfg();
+
+        // Without vendor auth.conf: omits /picket-guard/status.json
+        let without_auth = render_console_ui_nginx_conf(&cfg, env.paths());
+        assert!(without_auth.starts_with(MANAGED_HEADER));
+        assert!(without_auth.contains("sub_filter '</body></html>'"));
+        assert!(without_auth.contains("location = /picket-guard/badge.js"));
+        assert!(without_auth.contains("location = /picket-guard/public.json"));
+        assert!(!without_auth.contains("location = /picket-guard/status.json"));
+        assert!(!without_auth.contains("{{"));
+
+        // With vendor auth.conf and configured status_file: emits authenticated status endpoint
+        let vendor_dir = env._tmp.path().join("vendor-http");
+        fs::create_dir_all(&vendor_dir).unwrap();
+        fs::write(
+            vendor_dir.join("auth.conf"),
+            "auth_request /internal/auth/public-api;\n",
+        )
+        .unwrap();
+        let mut paths = env.paths();
+        paths.csp.vendor_http_dir = Some(&vendor_dir);
+
+        let with_auth = render_console_ui_nginx_conf(&cfg, paths);
+        assert!(with_auth.contains("location = /picket-guard/status.json"));
+        assert!(with_auth.contains(&format!("include {}/auth.conf;", vendor_dir.display())));
+        assert!(with_auth.contains("alias /run/picket-health/picket-unifi-guard.json;"));
+        assert!(!with_auth.contains("{{"));
+
+        // With status_file = None: omits /picket-guard/status.json even if auth.conf exists
+        cfg.check.status_file = None;
+        let no_status_file = render_console_ui_nginx_conf(&cfg, paths);
+        assert!(!no_status_file.contains("location = /picket-guard/status.json"));
+
+        // JS template substitutes hide_remote_access_notice cleanly
+        let js_hide = render_console_badge_js(&ConsoleBadgeConfig {
+            enabled: true,
+            hide_remote_access_notice: true,
+            picket_ui_url: None,
+        });
+        assert!(js_hide.contains("const HIDE_REMOTE_ACCESS_NOTICE = true;"));
+        assert!(!js_hide.contains("{{"));
+
+        let js_show = render_console_badge_js(&ConsoleBadgeConfig {
+            enabled: true,
+            hide_remote_access_notice: false,
+            picket_ui_url: None,
+        });
+        assert!(js_show.contains("const HIDE_REMOTE_ACCESS_NOTICE = false;"));
+        assert!(!js_show.contains("{{"));
+    }
+
+    #[test]
+    fn skips_console_badge_without_sub_filter_and_avoids_reload_on_js_only_change() {
+        let env = TestEnv::new();
+        let mut cfg = env.default_cfg();
+        cfg.console_csp.enabled = false;
+        cfg.uidb_loopback.enabled = false;
+        cfg.log_filters.systemd = false;
+        cfg.log_filters.syslog_ng = false;
+
+        let systemd = FakeSystemd::healthy(257);
+        let syslog_ng = FakeSyslogNg::healthy(true);
+
+        // Initial apply with http_sub_module writes nginx snippet + badge JS and reloads nginx
+        let ok_nginx = FakeNginx::healthy(true);
+        let ok_controls = ManagedFileControls {
+            nginx: &ok_nginx,
+            systemd: &systemd,
+            syslog_ng: &syslog_ng,
+        };
+        let first = apply_managed_files_with(
+            &cfg,
+            env.paths(),
+            &ok_controls,
+            ApplyFilesOptions {
+                dry_run: false,
+                reload: true,
+                http_only: false,
+            },
+        )
+        .unwrap();
+        assert!(first.nginx_reloaded);
+        assert!(!first.badge_skipped_unsupported);
+        assert!(ui_nginx_config_path(&env.http_dir).try_exists().unwrap());
+        assert!(env.badge_js.try_exists().unwrap());
+
+        // Toggling hide_remote_access_notice updates only console-badge.js without reloading nginx
+        ok_nginx.calls.borrow_mut().clear();
+        cfg.console_badge.hide_remote_access_notice = false;
+        let js_only = apply_managed_files_with(
+            &cfg,
+            env.paths(),
+            &ok_controls,
+            ApplyFilesOptions {
+                dry_run: false,
+                reload: true,
+                http_only: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(js_only.changed_paths, vec![env.badge_js.clone()]);
+        assert!(!js_only.nginx_reloaded);
+        assert_eq!(*ok_nginx.calls.borrow(), vec!["sub_filter"]);
+        assert!(
+            fs::read_to_string(&env.badge_js)
+                .unwrap()
+                .contains("const HIDE_REMOTE_ACCESS_NOTICE = false;")
+        );
+
+        // When nginx lacks http_sub_module, badge is skipped and stale files are cleaned up
+        let mut no_sub = FakeNginx::healthy(true);
+        no_sub.sub_filter = Ok(false);
+        let no_sub_controls = ManagedFileControls {
+            nginx: &no_sub,
+            systemd: &systemd,
+            syslog_ng: &syslog_ng,
+        };
+        let skipped = apply_managed_files_with(
+            &cfg,
+            env.paths(),
+            &no_sub_controls,
+            ApplyFilesOptions {
+                dry_run: false,
+                reload: true,
+                http_only: false,
+            },
+        )
+        .unwrap();
+        assert!(skipped.badge_skipped_unsupported);
+        assert!(skipped.nginx_reloaded);
+        assert!(!ui_nginx_config_path(&env.http_dir).try_exists().unwrap());
+        assert!(!env.badge_js.try_exists().unwrap());
+        assert!(verify_managed_files_with(&cfg, env.paths(), &no_sub_controls).is_empty());
+
+        // When `nginx -V` errors, console badge must fail open without blocking CSP or UIDB
+        env.write_seed(r#"{"devices":[]}"#);
+        let mut all_cfg = env.default_cfg();
+        all_cfg.log_filters.systemd = false;
+        all_cfg.log_filters.syslog_ng = false;
+        let mut err_sub = FakeNginx::healthy(true);
+        err_sub.sub_filter = Err("simulated nginx -V failure".to_string());
+        let err_sub_controls = ManagedFileControls {
+            nginx: &err_sub,
+            systemd: &systemd,
+            syslog_ng: &syslog_ng,
+        };
+        let fail_open = apply_managed_files_with(
+            &all_cfg,
+            env.paths(),
+            &err_sub_controls,
+            ApplyFilesOptions {
+                dry_run: false,
+                reload: true,
+                http_only: false,
+            },
+        )
+        .unwrap();
+        assert!(fail_open.badge_skipped_unsupported);
+        assert!(fail_open.nginx_reloaded);
+        assert!(csp_config_path(&env.http_dir).try_exists().unwrap());
+        assert!(uidb_nginx_config_path(&env.http_dir).try_exists().unwrap());
+        assert!(!ui_nginx_config_path(&env.http_dir).try_exists().unwrap());
+        assert!(!env.badge_js.try_exists().unwrap());
     }
 
     #[test]

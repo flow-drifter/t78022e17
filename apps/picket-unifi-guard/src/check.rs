@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{ErrorKind, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
@@ -13,8 +14,8 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
-    DEFAULT_STATUS_FILE, GuardConfig, Mode, ProbeTarget, ResolvedUids, iface_pattern_matches,
-    lookup_system_user,
+    DEFAULT_PUBLIC_STATUS_FILE, DEFAULT_STATUS_FILE, GuardConfig, Mode, ProbeTarget, ResolvedUids,
+    iface_pattern_matches, lookup_system_user,
 };
 use crate::files::{
     ApplyFilesOptions, ManagedFileControls, ManagedFilePaths, apply_managed_files_with,
@@ -32,6 +33,75 @@ pub const HEALTH_STATUS_VERSION: u32 = 1;
 pub const HEALTH_CHECK_NAME: &str = "picket-unifi-guard";
 /// 3x the default 10-minute timer interval; reports older than this are treated as stale.
 pub const HEALTH_MAX_AGE_SECS: u64 = 1800;
+pub const DEFAULT_PICKET_EDGE_UNIT_PATH: &str = "/etc/systemd/system/picket-edge.service";
+pub const DEFAULT_PICKET_EDGE_CURRENT_LINK: &str = "/data/picket/bin/current";
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EdgeServiceStatus {
+    pub installed: bool,
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PublicHealthStatus {
+    pub version: u32,
+    pub status: String,
+    pub mode: String,
+    pub checked_at_unix: u64,
+    pub max_age_secs: u64,
+    pub healthy: bool,
+    pub guard_ok: bool,
+    pub guard_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge: Option<EdgeServiceStatus>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ConsoleHealthVerdict {
+    healthy: bool,
+    guard_ok: bool,
+    guard_state: &'static str,
+    reason: Option<&'static str>,
+}
+
+fn evaluate_console_health(
+    status: &str,
+    mode: Mode,
+    edge: Option<&EdgeServiceStatus>,
+) -> ConsoleHealthVerdict {
+    let (guard_ok, guard_state, guard_reason) = if status == "failed" {
+        (false, "Failed", Some("Picket Guard check failed."))
+    } else if mode == Mode::Monitor {
+        (false, "Monitor", Some("Picket Guard is in monitor mode."))
+    } else if status == "ok" || status == "repaired" {
+        (true, "Enforcing", None)
+    } else {
+        (false, "Pending", Some("Picket Guard status is unknown."))
+    };
+
+    let edge_problem = edge.is_some_and(|e| e.installed && !e.active);
+    let healthy = guard_ok && !edge_problem;
+    let reason = if healthy {
+        None
+    } else if edge_problem && !guard_ok {
+        Some("Picket Edge and Picket Guard need attention.")
+    } else if edge_problem {
+        Some("Picket Edge isn't running.")
+    } else {
+        guard_reason
+    };
+
+    ConsoleHealthVerdict {
+        healthy,
+        guard_ok,
+        guard_state,
+        reason,
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProbeOutcome {
@@ -59,6 +129,20 @@ pub struct HealthStatusReport {
     pub repair_count: u64,
     pub repaired_issues: Vec<String>,
     pub failures: Vec<String>,
+    #[serde(default)]
+    pub healthy: bool,
+    #[serde(default)]
+    pub guard_ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge: Option<EdgeServiceStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picket_ui_url: Option<String>,
 }
 
 fn is_unreachable(err: &std::io::Error) -> bool {
@@ -355,15 +439,123 @@ fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
     ma.dev() == mb.dev() && ma.ino() == mb.ino()
 }
 
-pub fn write_status_file(
-    path: &Path,
+pub fn detect_picket_edge_status_with(
+    unit_path: &Path,
+    current_link: &Path,
+    is_active: impl FnOnce() -> bool,
+) -> EdgeServiceStatus {
+    let unit_exists = fs::symlink_metadata(unit_path).is_ok();
+    let bin_exists = fs::metadata(current_link.join("picket-edge")).is_ok_and(|m| m.is_file());
+    if !unit_exists && !bin_exists {
+        return EdgeServiceStatus {
+            installed: false,
+            active: false,
+            version: None,
+        };
+    }
+    let version = fs::read_link(current_link).ok().and_then(|target| {
+        target
+            .file_name()
+            .and_then(OsStr::to_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    });
+    EdgeServiceStatus {
+        installed: true,
+        active: is_active(),
+        version,
+    }
+}
+
+pub fn detect_picket_edge_status() -> EdgeServiceStatus {
+    detect_picket_edge_status_with(
+        Path::new(DEFAULT_PICKET_EDGE_UNIT_PATH),
+        Path::new(DEFAULT_PICKET_EDGE_CURRENT_LINK),
+        || {
+            Command::new("systemctl")
+                .args(["is-active", "--quiet", "picket-edge.service"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        },
+    )
+}
+
+fn atomic_write_json_0644<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.try_exists()?
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create status directory {}", parent.display()))?;
+        // Only chmod a directory we actually created; never alter permissions of an existing
+        // shared directory such as /tmp or /run.
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o755)) // NOSONAR: health drop-in dir must be traversable/readable by unprivileged picket/nginx users while root-owned
+            .with_context(|| format!("cannot chmod {}", parent.display()))?;
+    }
+
+    let tmp = PathBuf::from(format!("{}.tmp.{}", path.display(), random_temp_suffix()));
+    let data = serde_json::to_vec_pretty(value).context("failed serializing status JSON")?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .with_context(|| format!("cannot create {}", tmp.display()))?;
+    if let Err(err) = file
+        .set_permissions(fs::Permissions::from_mode(0o644)) // NOSONAR: non-secret status JSON must be readable by unprivileged picket/nginx users
+        .and_then(|()| file.write_all(&data))
+        .and_then(|()| file.write_all(b"\n"))
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        drop(fs::remove_file(&tmp));
+        return Err(err).with_context(|| format!("cannot write {}", tmp.display()));
+    }
+    drop(file);
+    if let Err(err) = fs::rename(&tmp, path) {
+        drop(fs::remove_file(&tmp));
+        return Err(err).with_context(|| format!("cannot rename {} to {}", tmp.display(), path.display()));
+    }
+    Ok(())
+}
+
+pub fn remove_public_status_file(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed removing public status {}", path.display()));
+        }
+    }
+    if let Some(parent) = path.parent()
+        && parent.file_name() == Some(OsStr::new("picket-unifi-guard"))
+        && let Err(err) = fs::remove_dir(parent)
+        && !matches!(err.kind(), ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty)
+    {
+        return Err(err).with_context(|| format!("failed removing empty directory {}", parent.display()));
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal testable writer separating full/public paths and optional metadata"
+)]
+pub fn write_status_files_with(
+    status_path: Option<&Path>,
+    public_status_path: Option<&Path>,
     mode: Mode,
     repaired: bool,
     repaired_issues: &[String],
     failures: &[String],
+    edge: Option<EdgeServiceStatus>,
+    picket_ui_url: Option<String>,
 ) -> Result<()> {
-    let prev: Option<HealthStatusReport> = fs::read_to_string(path)
-        .ok()
+    let prev: Option<HealthStatusReport> = status_path
+        .and_then(|p| fs::read_to_string(p).ok())
         .and_then(|text| serde_json::from_str(&text).ok());
 
     let now = unix_now();
@@ -399,55 +591,61 @@ pub fn write_status_file(
         )
     };
 
-    let report = HealthStatusReport {
-        version: HEALTH_STATUS_VERSION,
-        name: HEALTH_CHECK_NAME.to_string(),
-        status,
-        checked_at_unix: now,
-        max_age_secs: HEALTH_MAX_AGE_SECS,
-        mode: mode.as_str().to_string(),
-        summary,
-        repaired,
-        last_repair_at_unix,
-        repair_count,
-        repaired_issues: repaired_issues.to_vec(),
-        failures: failures.to_vec(),
-    };
+    let verdict = evaluate_console_health(&status, mode, edge.as_ref());
 
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-        && !parent.try_exists()?
-    {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("cannot create status directory {}", parent.display()))?;
-        // Only chmod a directory we actually created; never alter permissions of an existing
-        // shared directory such as /tmp or /run.
-        fs::set_permissions(parent, fs::Permissions::from_mode(0o755)) // NOSONAR: health drop-in dir must be traversable/readable by unprivileged picket user while root-owned
-            .with_context(|| format!("cannot chmod {}", parent.display()))?;
+    // Write the primary health report first so a failed public badge write never
+    // prevents picket-edge from receiving fresh health status.
+    if let Some(path) = status_path {
+        let report = HealthStatusReport {
+            version: HEALTH_STATUS_VERSION,
+            name: HEALTH_CHECK_NAME.to_string(),
+            status: status.clone(),
+            checked_at_unix: now,
+            max_age_secs: HEALTH_MAX_AGE_SECS,
+            mode: mode.as_str().to_string(),
+            summary,
+            repaired,
+            last_repair_at_unix,
+            repair_count,
+            repaired_issues: repaired_issues.to_vec(),
+            failures: failures.to_vec(),
+            healthy: verdict.healthy,
+            guard_ok: verdict.guard_ok,
+            guard_state: Some(verdict.guard_state.to_string()),
+            reason: verdict.reason.map(str::to_string),
+            guard_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            edge: edge.clone(),
+            picket_ui_url,
+        };
+        atomic_write_json_0644(path, &report)?;
     }
 
-    let tmp = PathBuf::from(format!("{}.tmp.{}", path.display(), random_temp_suffix()));
-    let data = serde_json::to_vec_pretty(&report).context("failed serializing status JSON")?;
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .with_context(|| format!("cannot create {}", tmp.display()))?;
-    if let Err(err) = file
-        .set_permissions(fs::Permissions::from_mode(0o644)) // NOSONAR: non-secret status JSON must be readable by unprivileged picket user
-        .and_then(|()| file.write_all(&data))
-        .and_then(|()| file.write_all(b"\n"))
-        .and_then(|()| file.sync_all())
-    {
-        drop(file);
-        drop(fs::remove_file(&tmp));
-        return Err(err).with_context(|| format!("cannot write {}", tmp.display()));
+    if let Some(pub_path) = public_status_path {
+        let public_edge = edge.map(|e| EdgeServiceStatus {
+            installed: e.installed,
+            active: e.active,
+            version: None,
+        });
+        let public_report = PublicHealthStatus {
+            version: HEALTH_STATUS_VERSION,
+            status,
+            mode: mode.as_str().to_string(),
+            checked_at_unix: now,
+            max_age_secs: HEALTH_MAX_AGE_SECS,
+            healthy: verdict.healthy,
+            guard_ok: verdict.guard_ok,
+            guard_state: verdict.guard_state.to_string(),
+            reason: verdict.reason.map(str::to_string),
+            edge: public_edge,
+        };
+        if let Err(err) = atomic_write_json_0644(pub_path, &public_report) {
+            eprintln!(
+                "WARNING: failed writing public console status to {}: {err:#}",
+                pub_path.display()
+            );
+        }
     }
-    drop(file);
-    if let Err(err) = fs::rename(&tmp, path) {
-        drop(fs::remove_file(&tmp));
-        return Err(err).with_context(|| format!("cannot rename {} to {}", tmp.display(), path.display()));
-    }
+
     Ok(())
 }
 
@@ -467,9 +665,20 @@ pub fn clear_stale_default_status(status_file: Option<&str>) {
     }
 }
 
-pub fn write_startup_failure_status(path: &Path, mode: Mode, message: &str) {
+pub fn write_startup_failure_status(path: &Path, write_public: bool, mode: Mode, message: &str) {
     let failures = [message.to_string()];
-    if let Err(err) = write_status_file(path, mode, false, &[], &failures) {
+    let edge = detect_picket_edge_status();
+    let public_path = write_public.then_some(Path::new(DEFAULT_PUBLIC_STATUS_FILE));
+    if let Err(err) = write_status_files_with(
+        Some(path),
+        public_path,
+        mode,
+        false,
+        &[],
+        &failures,
+        Some(edge),
+        None,
+    ) {
         eprintln!(
             "WARNING: failed writing failure status to {}: {err:#}",
             path.display()
@@ -483,19 +692,33 @@ fn persist_status_best_effort(
     repaired_issues: &[String],
     failures: &[String],
 ) -> bool {
-    let Some(status_path) = &cfg.check.status_file else {
+    let status_path = cfg.check.status_file.as_deref().map(Path::new);
+    let public_path = cfg
+        .console_badge
+        .enabled
+        .then_some(Path::new(DEFAULT_PUBLIC_STATUS_FILE));
+    if !cfg.console_badge.enabled
+        && let Err(err) = remove_public_status_file(Path::new(DEFAULT_PUBLIC_STATUS_FILE))
+    {
+        eprintln!("WARNING: {err:#}");
+    }
+    if status_path.is_none() && public_path.is_none() {
         return true;
-    };
-    match write_status_file(
-        Path::new(status_path),
+    }
+    let edge = detect_picket_edge_status();
+    match write_status_files_with(
+        status_path,
+        public_path,
         cfg.mode,
         repaired,
         repaired_issues,
         failures,
+        Some(edge),
+        cfg.console_badge.picket_ui_url.clone(),
     ) {
         Ok(()) => true,
         Err(err) => {
-            eprintln!("WARNING: failed writing status file {status_path}: {err:#}");
+            eprintln!("WARNING: failed writing status file(s): {err:#}");
             false
         }
     }
@@ -963,12 +1186,15 @@ default via fe80::1 dev eth4 table 201 proto ra metric 1024
         fs::set_permissions(&existing_dir, fs::Permissions::from_mode(0o1777)).unwrap();
         let existing_status = existing_dir.join("guard.json");
 
-        write_status_file(
-            &existing_status,
+        write_status_files_with(
+            Some(&existing_status),
+            None,
             Mode::Enforce,
             true,
             &["IPv4 *raw: displaced hook".to_string()],
             &[],
+            None,
+            None,
         )
         .unwrap();
         let mode_after = fs::metadata(&existing_dir).unwrap().permissions().mode() & 0o7777;
@@ -985,7 +1211,17 @@ default via fe80::1 dev eth4 table 201 proto ra metric 1024
         assert!(r1.last_repair_at_unix.is_some());
 
         // Subsequent clean run transitions status back to "ok" while retaining repair history
-        write_status_file(&existing_status, Mode::Enforce, false, &[], &[]).unwrap();
+        write_status_files_with(
+            Some(&existing_status),
+            None,
+            Mode::Enforce,
+            false,
+            &[],
+            &[],
+            None,
+            None,
+        )
+        .unwrap();
         let r2: HealthStatusReport =
             serde_json::from_str(&fs::read_to_string(&existing_status).unwrap()).unwrap();
         assert_eq!(r2.status, "ok");
@@ -1020,6 +1256,9 @@ default via fe80::1 dev eth4 table 201 proto ra metric 1024
             }
             fn version(&self) -> Result<(u32, u32, u32)> {
                 Ok((1, 30, 7))
+            }
+            fn supports_sub_filter(&self) -> Result<bool> {
+                Ok(true)
             }
             fn test_config(&self) -> Result<()> {
                 Ok(())
@@ -1057,6 +1296,8 @@ default via fe80::1 dev eth4 table 201 proto ra metric 1024
         let overrides_dir = tmp.path().join("unifi-core/config/overrides");
         let seed_path = tmp.path().join("unifi-core/uidb.json");
         let mirror_path = tmp.path().join("guard/uidb.json");
+        let badge_js_path = tmp.path().join("guard/console-badge.js");
+        let public_status_path = tmp.path().join("run/picket-unifi-guard/public-status.json");
         let systemd_dir = tmp.path().join("run/systemd/system");
         let syslog_dir = tmp.path().join("etc/syslog-ng/conf.d");
         fs::create_dir_all(&http_dir).unwrap();
@@ -1070,6 +1311,8 @@ default via fe80::1 dev eth4 table 201 proto ra metric 1024
                 vendor_http_dir: None,
                 network_images_dir: None,
             },
+            badge_js_path: &badge_js_path,
+            public_status_path: &public_status_path,
             unifi_core_overrides_dir: &overrides_dir,
             uidb_seed_path: &seed_path,
             systemd_runtime_dir: &systemd_dir,
@@ -1102,7 +1345,7 @@ default via fe80::1 dev eth4 table 201 proto ra metric 1024
             &mut repaired,
             &mut repaired_issues,
         );
-        assert_eq!(failures.len(), 7);
+        assert_eq!(failures.len(), 9);
         assert!(!repaired);
 
         // With --repair: restores all integration files and records drift in repaired_issues
@@ -1118,7 +1361,7 @@ default via fe80::1 dev eth4 table 201 proto ra metric 1024
         );
         assert!(failures.is_empty(), "unexpected failures: {failures:?}");
         assert!(repaired);
-        assert_eq!(repaired_issues.len(), 7);
+        assert_eq!(repaired_issues.len(), 9);
 
         // Subsequent check passes cleanly with zero repair
         repaired = false;
@@ -1134,5 +1377,208 @@ default via fe80::1 dev eth4 table 201 proto ra metric 1024
         );
         assert!(failures.is_empty());
         assert!(!repaired);
+    }
+
+    #[test]
+    fn writes_split_public_status_without_sensitive_fields_and_cleans_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let full_path = tmp.path().join("picket-health/picket-unifi-guard.json");
+        let public_path = tmp.path().join("picket-unifi-guard/public-status.json");
+        let edge = EdgeServiceStatus {
+            installed: true,
+            active: false,
+            version: Some("0.9.0".to_string()),
+        };
+
+        write_status_files_with(
+            Some(&full_path),
+            Some(&public_path),
+            Mode::Enforce,
+            false,
+            &[],
+            &["LEAK DETECTED: probe failed".to_string()],
+            Some(edge.clone()),
+            Some("https://picket.example.test".to_string()),
+        )
+        .unwrap();
+
+        let full_text = fs::read_to_string(&full_path).unwrap();
+        let full: HealthStatusReport = serde_json::from_str(&full_text).unwrap();
+        assert_eq!(full.status, "failed");
+        assert_eq!(full.edge, Some(edge));
+        assert_eq!(full.guard_version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+        assert_eq!(full.picket_ui_url.as_deref(), Some("https://picket.example.test"));
+
+        let pub_text = fs::read_to_string(&public_path).unwrap();
+        assert!(!pub_text.contains("LEAK DETECTED"));
+        assert!(!pub_text.contains("picket.example.test"));
+        assert!(!pub_text.contains("failures"));
+        assert!(!pub_text.contains("0.9.0"));
+        let public: PublicHealthStatus = serde_json::from_str(&pub_text).unwrap();
+        assert_eq!(public.status, "failed");
+        assert_eq!(public.mode, "enforce");
+        assert!(!public.healthy);
+        assert!(!public.guard_ok);
+        assert_eq!(public.guard_state, "Failed");
+        assert_eq!(
+            public.reason.as_deref(),
+            Some("Picket Edge and Picket Guard need attention.")
+        );
+        assert_eq!(
+            public.edge,
+            Some(EdgeServiceStatus {
+                installed: true,
+                active: false,
+                version: None,
+            })
+        );
+
+        remove_public_status_file(&public_path).unwrap();
+        assert!(!public_path.try_exists().unwrap());
+        assert!(!public_path.parent().unwrap().try_exists().unwrap());
+
+        // A failing public-status write must not block the primary health report
+        let blocker = tmp.path().join("not-a-dir");
+        fs::write(&blocker, b"file").unwrap();
+        let bad_public_path = blocker.join("public-status.json");
+        let fresh_full = tmp.path().join("picket-health/fresh.json");
+        write_status_files_with(
+            Some(&fresh_full),
+            Some(&bad_public_path),
+            Mode::Enforce,
+            false,
+            &[],
+            &[],
+            None,
+            None,
+        )
+        .unwrap();
+        let fresh: HealthStatusReport =
+            serde_json::from_str(&fs::read_to_string(&fresh_full).unwrap()).unwrap();
+        assert_eq!(fresh.status, "ok");
+        assert!(fresh.healthy);
+        assert!(fresh.guard_ok);
+        assert_eq!(fresh.guard_state.as_deref(), Some("Enforcing"));
+        assert_eq!(fresh.reason, None);
+    }
+
+    #[test]
+    fn evaluates_console_health_verdict_matrix() {
+        let edge_running = EdgeServiceStatus {
+            installed: true,
+            active: true,
+            version: Some("0.9.0".to_string()),
+        };
+        let edge_stopped = EdgeServiceStatus {
+            installed: true,
+            active: false,
+            version: Some("0.9.0".to_string()),
+        };
+        let edge_absent = EdgeServiceStatus {
+            installed: false,
+            active: false,
+            version: None,
+        };
+
+        assert_eq!(
+            evaluate_console_health("ok", Mode::Enforce, Some(&edge_running)),
+            ConsoleHealthVerdict {
+                healthy: true,
+                guard_ok: true,
+                guard_state: "Enforcing",
+                reason: None,
+            }
+        );
+        assert_eq!(
+            evaluate_console_health("repaired", Mode::Enforce, Some(&edge_absent)),
+            ConsoleHealthVerdict {
+                healthy: true,
+                guard_ok: true,
+                guard_state: "Enforcing",
+                reason: None,
+            }
+        );
+        assert_eq!(
+            evaluate_console_health("ok", Mode::Enforce, Some(&edge_stopped)),
+            ConsoleHealthVerdict {
+                healthy: false,
+                guard_ok: true,
+                guard_state: "Enforcing",
+                reason: Some("Picket Edge isn't running."),
+            }
+        );
+        assert_eq!(
+            evaluate_console_health("ok", Mode::Monitor, Some(&edge_running)),
+            ConsoleHealthVerdict {
+                healthy: false,
+                guard_ok: false,
+                guard_state: "Monitor",
+                reason: Some("Picket Guard is in monitor mode."),
+            }
+        );
+        assert_eq!(
+            evaluate_console_health("failed", Mode::Enforce, Some(&edge_running)),
+            ConsoleHealthVerdict {
+                healthy: false,
+                guard_ok: false,
+                guard_state: "Failed",
+                reason: Some("Picket Guard check failed."),
+            }
+        );
+        assert_eq!(
+            evaluate_console_health("failed", Mode::Enforce, Some(&edge_stopped)),
+            ConsoleHealthVerdict {
+                healthy: false,
+                guard_ok: false,
+                guard_state: "Failed",
+                reason: Some("Picket Edge and Picket Guard need attention."),
+            }
+        );
+    }
+
+    #[test]
+    fn detects_picket_edge_presence_version_and_active_state() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let unit = tmp.path().join("systemd/picket-edge.service");
+        let bin_dir = tmp.path().join("picket/bin/0.9.1");
+        let current = tmp.path().join("picket/bin/current");
+
+        // Neither unit nor binary present
+        let absent = detect_picket_edge_status_with(&unit, &current, || unreachable!("should not query"));
+        assert_eq!(
+            absent,
+            EdgeServiceStatus {
+                installed: false,
+                active: false,
+                version: None,
+            }
+        );
+
+        // Symlinked release directory + binary present
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::write(bin_dir.join("picket-edge"), b"").unwrap();
+        symlink(&bin_dir, &current).unwrap();
+
+        let running = detect_picket_edge_status_with(&unit, &current, || true);
+        assert_eq!(
+            running,
+            EdgeServiceStatus {
+                installed: true,
+                active: true,
+                version: Some("0.9.1".to_string()),
+            }
+        );
+
+        let stopped = detect_picket_edge_status_with(&unit, &current, || false);
+        assert_eq!(
+            stopped,
+            EdgeServiceStatus {
+                installed: true,
+                active: false,
+                version: Some("0.9.1".to_string()),
+            }
+        );
     }
 }

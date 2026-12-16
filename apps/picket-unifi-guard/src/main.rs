@@ -15,12 +15,12 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use crate::check::{
-    clear_stale_default_status, format_probe_outcome_line, run_check, run_probe_connect,
-    write_startup_failure_status,
+    clear_stale_default_status, format_probe_outcome_line, remove_public_status_file, run_check,
+    run_probe_connect, write_startup_failure_status,
 };
 use crate::config::{
-    DEFAULT_BLACKHOLE_IPV4, DEFAULT_CONFIG_PATH, DEFAULT_INSTALL_DIR, DEFAULT_STATUS_FILE,
-    DEFAULT_SYSTEMD_DIR, Mode, load_config, parse_probe_target, resolve_uids,
+    DEFAULT_BLACKHOLE_IPV4, DEFAULT_CONFIG_PATH, DEFAULT_INSTALL_DIR, DEFAULT_PUBLIC_STATUS_FILE,
+    DEFAULT_STATUS_FILE, DEFAULT_SYSTEMD_DIR, Mode, load_config, parse_probe_target, resolve_uids,
 };
 use crate::files::{
     ApplyFilesOptions, apply_managed_files, print_managed_files_status, remove_managed_files,
@@ -58,7 +58,7 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Reconcile add-only UniFi OS integration files (nginx CSP/UIDB, Core override, log filters).
+    /// Reconcile add-only UniFi OS integration files (nginx CSP/badge/UIDB, Core override, log filters).
     ApplyFiles {
         /// Print rendered integration files without modifying disk or reloading daemons.
         #[arg(long)]
@@ -159,9 +159,9 @@ fn prior_state_path_for(config_path: &Path) -> PathBuf {
         .join("prior-unifi-state.json")
 }
 
-fn record_failure_if_enabled(status_file: Option<&str>, mode: Mode, msg: &str) {
+fn record_failure_if_enabled(status_file: Option<&str>, write_public: bool, mode: Mode, msg: &str) {
     if let Some(sp) = status_file {
-        write_startup_failure_status(Path::new(sp), mode, msg);
+        write_startup_failure_status(Path::new(sp), write_public, mode, msg);
     }
 }
 
@@ -172,6 +172,7 @@ fn cmd_apply(config_path: &Path, dry_run: bool) -> Result<bool> {
             if !dry_run {
                 write_startup_failure_status(
                     Path::new(DEFAULT_STATUS_FILE),
+                    true,
                     Mode::Enforce,
                     &format!("apply failed loading config: {err:#}"),
                 );
@@ -185,6 +186,7 @@ fn cmd_apply(config_path: &Path, dry_run: bool) -> Result<bool> {
             if !dry_run {
                 record_failure_if_enabled(
                     cfg.check.status_file.as_deref(),
+                    cfg.console_badge.enabled,
                     cfg.mode,
                     &format!("apply failed resolving UIDs: {err:#}"),
                 );
@@ -196,6 +198,7 @@ fn cmd_apply(config_path: &Path, dry_run: bool) -> Result<bool> {
         if !dry_run {
             record_failure_if_enabled(
                 cfg.check.status_file.as_deref(),
+                cfg.console_badge.enabled,
                 cfg.mode,
                 &format!("apply failed: {err:#}"),
             );
@@ -232,6 +235,9 @@ fn cmd_apply_files(config_path: &Path, dry_run: bool, no_reload: bool, http_only
     }
     if summary.nginx_skipped_not_running {
         println!("Skipped managed nginx snippets (nginx is not running).");
+    }
+    if summary.badge_skipped_unsupported {
+        println!("Skipped console status badge (nginx lacks http_sub_module).");
     }
     if summary.systemd_skipped_unsupported {
         println!("Skipped systemd LogFilterPatterns drop-ins (requires systemd >= 253).");
@@ -271,6 +277,7 @@ fn cmd_apply_files(config_path: &Path, dry_run: bool, no_reload: bool, http_only
 
 fn cmd_remove_files() -> Result<bool> {
     let summary = remove_managed_files()?;
+    remove_public_status_file(Path::new(DEFAULT_PUBLIC_STATUS_FILE))?;
     if !summary.removed_paths.is_empty() {
         println!(
             "Removed {} managed UniFi OS integration file(s).",
@@ -286,6 +293,7 @@ fn cmd_check(config_path: &Path, repair: bool) -> Result<bool> {
         Err(err) => {
             write_startup_failure_status(
                 Path::new(DEFAULT_STATUS_FILE),
+                true,
                 Mode::Enforce,
                 &format!("check failed loading config: {err:#}"),
             );
@@ -297,6 +305,7 @@ fn cmd_check(config_path: &Path, repair: bool) -> Result<bool> {
         Err(err) => {
             record_failure_if_enabled(
                 cfg.check.status_file.as_deref(),
+                cfg.console_badge.enabled,
                 cfg.mode,
                 &format!("check failed resolving UIDs: {err:#}"),
             );
@@ -388,6 +397,7 @@ fn cmd_remove(config_path: &Path, force: bool) -> Result<bool> {
     };
     remove_rules(blackhole_v4, force)?;
     let removed = remove_managed_files()?;
+    remove_public_status_file(Path::new(DEFAULT_PUBLIC_STATUS_FILE))?;
     if !removed.removed_paths.is_empty() {
         println!(
             "Removed {} managed UniFi OS integration file(s).",
