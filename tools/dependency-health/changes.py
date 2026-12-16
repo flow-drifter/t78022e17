@@ -173,10 +173,10 @@ def inspect_dependency(result, kind, name, version, licence, source=""):
     if licence:
         result.notes.add(f"{label}: licence {licence}")
     with result.probe(label):
-        repo = upstream.github_repo(registry(result, kind, name, version, source))
+        url = registry(result, kind, name, version, source)
+        repo = upstream.github_repo(url)
         if not repo:
-            # An entry names the registry package, not a fork of the same name.
-            if source not in ("", upstream.CRATES_IO) or not upstream.accepted("unmapped", name):
+            if not upstream.accepted("unmapped", url):
                 result.warnings.add(f"{label}: verify maintenance manually")
             return
         info = project(repo)

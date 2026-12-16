@@ -313,7 +313,7 @@ def weekly():
         repo = github_repo(url)
         if repo:
             projects.add(repo)
-        elif not accepted("unmapped", name):
+        elif not accepted("unmapped", url):
             yield f"Check upstream manually (no GitHub mapping): {name}"
     with ThreadPoolExecutor(max_workers=3) as pool:
         yield from filter(None, pool.map(project_status, sorted(projects)))

@@ -161,14 +161,17 @@ source = "{}"
         changes.inspect_dependency(self.result, "npm", "app", "1", "MIT")
         self.assertIn("npm app 1: archived org/app", self.result.blocks)
 
-    @patch.dict(upstream.ACCEPTED, unmapped={"lib": "reviewed"})
-    @patch("upstream.fetch", return_value={"crate": {"max_stable_version": "1"}, "versions": [{"num": "1", "yanked": False}]})
-    @patch("changes.time.sleep")
-    def test_accepted_package_does_not_cover_a_fork(self, _sleep, _fetch):
-        changes.inspect_dependency(self.result, "Cargo", "lib", "1", "", upstream.CRATES_IO)
+    @patch.dict(upstream.ACCEPTED, unmapped={"https://example.org/lib": "reviewed"})
+    @patch("upstream.npm_info")
+    def test_accepted_host_covers_neither_a_move_nor_a_missing_repository(self, npm):
+        npm.return_value = (None, {"repository": "https://example.org/lib", "version": "1"})
+        changes.inspect_dependency(self.result, "npm", "lib", "1", "MIT")
         self.assertFalse(self.result.warnings | self.result.errors)
-        changes.inspect_dependency(self.result, "Cargo", "lib", "1", "", "git+https://example.org/lib")
-        self.assertEqual(self.result.warnings, {"Cargo lib 1: verify maintenance manually"})
+        for moved in ("https://example.net/lib", None):
+            self.result.warnings.clear()
+            npm.return_value = (None, {"repository": moved, "version": "1"})
+            changes.inspect_dependency(self.result, "npm", "lib", "1", "MIT")
+            self.assertEqual(self.result.warnings, {"npm lib 1: verify maintenance manually"})
 
     @patch("upstream.npm_info", side_effect=OSError("unavailable"))
     def test_outage_alone_warns(self, _npm):
