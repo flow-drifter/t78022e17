@@ -133,7 +133,7 @@ function Results() {
   const results = useDnssecResults(shown === ALL ? undefined : shown);
   const items = results.data?.pages.flatMap((p) => p.items) ?? [];
   const open = search.result ? items.find((r) => String(r.id) === search.result) : undefined;
-  const set = (patch: Partial<DnssecSearch>, replace = false) => void navigate({ to: "/dnssec", search: { ...search, ...patch }, replace });
+  const set = (patch: Partial<DnssecSearch>, replace = false) => void navigate({ to: "/dnssec", search: { ...search, ...patch }, replace, resetScroll: false });
   const columns: Column<DnssecResult>[] = [
     {
       id: "name",
@@ -141,7 +141,7 @@ function Results() {
       priority: "primary",
       cell: (r) => (
         <span className="flex flex-col gap-0.5">
-          <Link to="/dnssec" search={{ ...search, result: String(r.id) }} className="underline-offset-2 hover:underline" data-result={r.id} onClick={(e) => e.stopPropagation()}>
+          <Link to="/dnssec" search={{ ...search, result: String(r.id) }} resetScroll={false} className="underline-offset-2 hover:underline" data-result={r.id} onClick={(e) => e.stopPropagation()}>
             <SafeText mono>{r.name}</SafeText> <span className="text-caption text-muted-foreground">{escapeControl(r.qtype)}</span>
           </Link>
           {r.zone && (

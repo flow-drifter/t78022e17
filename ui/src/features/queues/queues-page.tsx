@@ -75,7 +75,7 @@ export function QueuesPage() {
     queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/queues/{id}", { params: { path: { id: id ?? "" }, query: { window } }, signal })),
   });
   const columns: Column<Row>[] = [
-    { id: "queue", header: "Queue", priority: "primary", cell: (r) => <Link to="/system/queues" search={{ ...search, record: r.id }} data-queue={r.id} onClick={(e) => e.stopPropagation()} className="font-medium underline-offset-2 hover:underline">{r.name}</Link> },
+    { id: "queue", header: "Queue", priority: "primary", cell: (r) => <Link to="/system/queues" search={{ ...search, record: r.id }} resetScroll={false} data-queue={r.id} onClick={(e) => e.stopPropagation()} className="font-medium underline-offset-2 hover:underline">{r.name}</Link> },
     { id: "lane", header: "Lane", priority: "detail", cell: (r) => r.lane === "heavy" ? "Heavy" : "Light" },
     { id: "ready", align: "right", header: "Ready", priority: "detail", cell: (r) => depth(r, r.ready), sort: (a, b) => a.ready - b.ready },
     { id: "delayed", align: "right", header: "Delayed", priority: "detail", cell: (r) => depth(r, r.delayed) },
@@ -95,10 +95,10 @@ export function QueuesPage() {
         </Select>
       </div>
       <QueryView query={queues}>{(rows) => <CollectionTable label="Background queues" columns={columns} rows={rows} rowKey={(r) => r.id}
-        rowLabel={(r) => r.name} selectedRow={id} onRowClick={(r) => void navigate({ search: { ...search, record: r.id } })}
+        rowLabel={(r) => r.name} selectedRow={id} onRowClick={(r) => void navigate({ search: { ...search, record: r.id }, resetScroll: false })}
         empty={<Empty title="No queues registered" />} />}</QueryView>
       <DetailSheet open={id !== undefined} title={detail.data?.name ?? queues.data?.find((r) => r.id === id)?.name ?? "Queue detail"}
-        description="Current work, retries and recent drops." onClose={() => void navigate({ search: { ...search, record: undefined }, replace: true })}
+        description="Current work, retries and recent drops." onClose={() => void navigate({ search: { ...search, record: undefined }, replace: true, resetScroll: false })}
         returnFocus={() => document.querySelector<HTMLElement>(`[data-queue="${CSS.escape(id ?? "")}"]`)}>
         {id && <QueryView query={detail}>{(row) => <QueueFacts row={row} />}</QueryView>}
       </DetailSheet>

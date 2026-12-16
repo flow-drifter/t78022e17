@@ -296,7 +296,7 @@ export function RecordView({ id }: { id: string }) {
               ["Decision", <span className="flex flex-wrap items-center gap-1">{label(DECISION, r.decision)} <Mono>{escapeControl(r.rcode)}</Mono></span>],
               ["Technical reason", reasonText(r.reason) ? <SafeText mono>{reasonText(r.reason)}</SafeText> : "—"],
               ["Source address", <SafeText mono>{r.source_addr}</SafeText>],
-              ["Device", r.device ? <span><DeviceName mac={r.device} edge={r.edge} /> <SafeText mono className="text-muted-foreground">{nameOf(r.device, r.edge) === r.device ? "" : r.device}</SafeText></span> : <span className="text-muted-foreground">Not identified: only the source address is known</span>],
+              ["Device", r.device ? <span><DeviceName mac={r.device} edge={r.edge} />{nameOf(r.device, r.edge) !== r.device && <> <SafeText mono className="text-muted-foreground">{r.device}</SafeText></>}</span> : <span className="text-muted-foreground">Not identified: only the source address is known</span>],
               ["Profile", r.profile ? <SafeText mono>{r.profile}</SafeText> : <span className="text-muted-foreground">None applied</span>],
               ["Edge", <SafeText>{r.edge}</SafeText>],
               [

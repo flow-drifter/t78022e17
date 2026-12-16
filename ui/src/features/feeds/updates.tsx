@@ -493,7 +493,7 @@ export function Updates({ feed, open }: { feed: FeedDef; open: number | undefine
   // As core counts it (feeds/store.rs `newest_download`): the newest download or manual save,
   // one without a stated kind included, whatever came of it.
   const newestDownload = items.find((r) => r.kind === "save" || (r.kind ?? "download") === "download");
-  const setOpen = (id: number | undefined) => void navigate({ to: ".", search: ((prev: Record<string, unknown>) => ({ ...prev, update: id })) as never, replace: id === undefined });
+  const setOpen = (id: number | undefined) => void navigate({ to: ".", search: ((prev: Record<string, unknown>) => ({ ...prev, update: id })) as never, replace: id === undefined, resetScroll: false });
   const columns: Column<RunRow>[] = [
     {
       id: "update",
@@ -501,7 +501,7 @@ export function Updates({ feed, open }: { feed: FeedDef; open: number | undefine
       priority: "primary",
       cell: (r) => (
         <span className="flex flex-col gap-0.5">
-          <Link to="." search={((prev: Record<string, unknown>) => ({ ...prev, update: r.id })) as never} className="font-medium underline underline-offset-2">
+          <Link to="." search={((prev: Record<string, unknown>) => ({ ...prev, update: r.id })) as never} resetScroll={false} className="font-medium underline underline-offset-2">
             Update {r.id}
           </Link>
           <span className="text-caption text-muted-foreground">

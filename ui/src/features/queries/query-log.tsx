@@ -74,7 +74,7 @@ export function QueryLogPage() {
     interval: inv.refetchInterval || undefined,
   });
   const apply = (s: QueriesSearch) => void navigate({ to: "/queries", search: s });
-  const open = (id: string | undefined) => void navigate({ to: "/queries", search: { ...search, record: id } });
+  const open = (id: string | undefined) => void navigate({ to: "/queries", search: { ...search, record: id }, resetScroll: false });
   const records = q.data?.pages.flatMap((p) => p.items) ?? [];
   const narrowed = filterCount(search);
   // The record last opened: where focus returns when the sheet closes after a page load with it open.
@@ -90,7 +90,7 @@ export function QueryLogPage() {
       cell: (r) => (
         <>
           {/* The row's link: the keyboard and "open in a new tab" reach the record through it. */}
-          <Link to="/queries" search={{ ...search, record: r.id }} data-record={r.id} className="hover:underline" onClick={(e) => e.stopPropagation()}>
+          <Link to="/queries" search={{ ...search, record: r.id }} resetScroll={false} data-record={r.id} className="hover:underline" onClick={(e) => e.stopPropagation()}>
             <SafeText mono>{r.qname}</SafeText>
           </Link>
           <span className="ml-1.5 text-caption text-muted-foreground">{r.qtype}</span>
