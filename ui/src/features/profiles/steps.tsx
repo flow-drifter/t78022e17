@@ -30,7 +30,10 @@ function lookupsSay(v: ProfileValues): string {
   if (v.lookup_providers.length === 0) return "No lookup provider is asked";
   const before = v.lookup_providers.filter((a) => a.timing === "before_answer").map((a) => a.provider);
   const after = v.lookup_providers.length - before.length;
-  return [before.length > 0 ? `Asks ${few(before)} before answering, for ${valueWords("before_answer_budget_ms", v)} at most` : "", after > 0 ? `${before.length > 0 ? "" : "Asks "}${formatNumber(after)} afterwards, for alerts` : ""].filter(Boolean).join("; ");
+  const says = [];
+  if (before.length > 0) says.push(`Asks ${few(before)} before answering, for ${valueWords("before_answer_budget_ms", v)} at most`);
+  if (after > 0) says.push(`${before.length > 0 ? "" : "Asks "}${formatNumber(after)} afterwards, for alerts`);
+  return says.join("; ");
 }
 
 const SAYS: Record<keyof typeof PROFILE_PARTS, (v: ProfileValues) => string> = {
