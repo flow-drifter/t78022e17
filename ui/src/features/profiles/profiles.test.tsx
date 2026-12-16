@@ -75,6 +75,38 @@ describe("shared assignments", () => {
   });
 });
 
+describe("a profile's colour", () => {
+  const coloured = [{ ...DEFAULT, colour: "teal" }, { ...KIDS, colour: "indigo" }];
+
+  it("is chosen in Basics, said before it is saved, and shown where the profile is named", async () => {
+    const user = userEvent.setup();
+    const { calls } = core(coloured);
+    renderApp("/profiles/kids/settings");
+    await user.click(await screen.findByRole("button", { name: "Colour: Indigo" }, T));
+    const colours = await screen.findByRole("radiogroup", { name: "Colour" }, T);
+    expect(within(colours).getAllByRole("radio")).toHaveLength(8);
+    expect(within(colours).getByRole("radio", { name: "Indigo" })).toBeChecked();
+    await user.click(within(colours).getByRole("radio", { name: "Olive" }));
+    expect(screen.getByRole("button", { name: "Colour: Olive" })).toBeInTheDocument();
+    expect(impact()).toHaveTextContent("Shown in Olive instead of Indigo. No reply changes.");
+    await user.click(screen.getByRole("button", { name: "Save profile" }));
+    await waitFor(() => expect(puts(calls)).toHaveLength(1), T);
+    expect(puts(calls)[0]!.body).toMatchObject({ id: "kids", colour: "olive" });
+    await user.click(within(screen.getByRole("navigation", { name: "Breadcrumb" })).getByRole("link", { name: "Profiles" }));
+    const row = (await screen.findByRole("link", { name: "Kids" }, T)).closest("tr, li") as HTMLElement;
+    await waitFor(() => expect(row.querySelector("[data-profile-colour]")).toHaveAttribute("data-profile-colour", "olive"), T);
+  });
+
+  it("starts, for a new profile or a copy, as one no other profile has", async () => {
+    core(coloured);
+    const made = renderApp("/new/profile");
+    expect(await screen.findByRole("button", { name: "Colour: Orange" }, T)).toBeInTheDocument();
+    made.unmount();
+    renderApp("/new/profile?from=kids");
+    expect(await screen.findByRole("button", { name: "Colour: Orange" }, T)).toBeInTheDocument();
+  });
+});
+
 describe("creating a profile", () => {
   it("derives the id from the name until the id is typed, creates it and opens it", async () => {
     const user = userEvent.setup();

@@ -775,6 +775,9 @@ Components use tokens only — no literal colours.
   `muted-foreground`, `primary`; status roles `ok`, `attention`, `critical`, `info`,
   `observing`, each with a `-surface` (tinted background) and `-foreground` (text on the
   surface or on the page) pair; chart series `chart-1…6` and `chart-boundary`.
+- **A profile's colour** is the profile's own setting (`ProfileDef.colour`, core's list), shown with
+  `data-profile-colour` beside its name. Its eight hues lie between those of the status roles, so a
+  profile never reads as working or failed. A new profile starts with one that no other has.
 - **Contrast.** Text tokens meet WCAG AA (4.5:1) on every surface they are used on, in both
   themes; non-text UI (borders of inputs, focus ring, chart lines) meets 3:1.
   `src/theme.test.ts` computes the ratios from `index.css` and fails on a regression. This

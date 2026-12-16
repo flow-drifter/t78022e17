@@ -10,7 +10,7 @@ import { formatNumber, parseDuration } from "@/lib/format";
 import { isProfileId, profileIdFromName } from "@/lib/ids";
 import { deepEqual } from "@/lib/merge";
 import { schemaDefault } from "@/lib/provenance";
-import { BLOCK_RESPONSE, CATEGORY, FW_GRANULARITY, FW_CONFIRM, FW_ON_FULL, LOOKUP_TIMING, PRIVATE_REVERSE, QUERY_LOG, RESPONSE_CHECKS, label } from "@/lib/terms";
+import { BLOCK_RESPONSE, CATEGORY, FW_GRANULARITY, FW_CONFIRM, FW_ON_FULL, LOOKUP_TIMING, PRIVATE_REVERSE, PROFILE_COLOUR, QUERY_LOG, RESPONSE_CHECKS, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { isIpv4Address, isIpv6Address } from "@/features/network/addresses";
 
@@ -29,6 +29,7 @@ export interface Attachment {
 export interface ProfileValues {
   id: string;
   name: string;
+  colour: ProfileColour;
   upstream_group: string;
   query_log: string;
   block: string[];
@@ -58,7 +59,7 @@ export interface ProfileValues {
 // Live defaults (#71, decision record 0220): a profile stores its intent.
 
 /** A profile's identity and relationships: never inherited, always sent. */
-export const PROFILE_MANAGED = ["id", "name", "allow", "block", "upstream_group", "forward_zones", "lookup_providers", "trial_bundles"] as const;
+export const PROFILE_MANAGED = ["id", "name", "colour", "allow", "block", "upstream_group", "forward_zones", "lookup_providers", "trial_bundles"] as const;
 
 /** A profile's intent as "Save mine over it" merges it (features/lists/inherit.ts `mergeIntents`). */
 export const PROFILE_LAYERS = {
@@ -163,6 +164,7 @@ export function valuesOf(p: Partial<ProfileDef> | undefined, overrides: readonly
   return {
     id: p?.id ?? "",
     name: p?.name ?? "",
+    colour: p?.colour ?? COLOURS[0],
     upstream_group: p?.upstream_group ?? d.upstream_group,
     query_log: p?.query_log ?? d.query_log,
     block: [...(p?.block ?? [])],
@@ -226,9 +228,19 @@ function blockResponseOf(b: ProfileValues["block_response"]): Record<string, unk
   return out;
 }
 
+export type ProfileColour = NonNullable<ProfileDef["colour"]>;
+
+export const COLOURS = Object.keys(PROFILE_COLOUR) as [ProfileColour, ...ProfileColour[]];
+
+/** The colour a new profile starts with: the first that no other has, or that the fewest have. */
+export function nextColour(profiles: readonly ProfileDef[]): ProfileColour {
+  const used = (c: ProfileColour) => profiles.filter((p) => p.colour === c).length;
+  return COLOURS.reduce((best, c) => (used(c) < used(best) ? c : best));
+}
+
 /** A copy to start a new profile from: everything but what identifies the original. Its intent comes with it (`overridesOf` the original's `stored`): what the original inherits, the copy inherits. */
 export function copyOf(p: ProfileDef): Partial<ProfileDef> {
-  const { id: _id, system: _system, ...rest } = p;
+  const { id: _id, system: _system, colour: _colour, ...rest } = p;
   const name = p.name ? `${p.name} copy` : "";
   return { ...rest, name, id: profileIdFromName(name) };
 }
@@ -240,6 +252,7 @@ export function copyOf(p: ProfileDef): Partial<ProfileDef> {
 export const FIELDS = {
   name: { label: "Name", section: "basics" },
   id: { label: "Id", section: "basics" },
+  colour: { label: "Colour", section: "basics" },
   upstream_group: { label: "Upstream group", section: "basics" },
   query_log: { label: "Query log", section: "basics" },
   block: { label: "Block bundles", section: "block" },
@@ -318,6 +331,7 @@ const onOff = (b: boolean) => (b ? "On" : "Off");
 
 /** A field's default in words, for "Default would be …". */
 const SAY: Record<string, (def: never) => string> = {
+  colour: (d: string) => label(PROFILE_COLOUR, d),
   query_log: (d: string) => label(QUERY_LOG, d),
   before_answer_budget_ms: (d: number) => `${formatNumber(d)} ms`,
   "block_response.type": (d: string) => label(BLOCK_RESPONSE, d),
@@ -703,6 +717,7 @@ export function profileEndpoints(profileId: string, listeners: ListenerDef[]): P
  */
 export function changeLines(saved: ProfileValues, draft: ProfileValues): string[] {
   const out: string[] = [];
+  if (saved.colour !== draft.colour) out.push(`Shown in ${label(PROFILE_COLOUR, draft.colour)} instead of ${label(PROFILE_COLOUR, saved.colour)}. No reply changes.`);
   const names = (ids: string[]) => ids.map(escapeControl).join(", ");
   const added = (a: string[], b: string[]) => b.filter((x) => !a.includes(x));
   const enforced = added(saved.block, draft.block).filter((b) => saved.trial_bundles.includes(b));

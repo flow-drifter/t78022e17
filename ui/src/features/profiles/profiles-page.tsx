@@ -1,8 +1,6 @@
 import { EdgeSelector } from "@/components/patterns/scope";
 import { useScope } from "@/features/unifi/shared";
 import { deviceCount, useProfileUsage } from "@/features/unifi/usage";
-import { profileColour } from "@/features/unifi/listing";
-import { cn } from "@/lib/utils";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { CopyIcon, PlusIcon, ShieldCheckIcon, CircleHelpIcon } from "lucide-react";
 import { CollectionTable, type Column } from "@/components/patterns/collection";
@@ -42,7 +40,7 @@ function columns(usage: ReturnType<typeof useProfileUsage>["data"], edge?: strin
       sort: (a, b) => (a.name ?? "").localeCompare(b.name ?? ""),
       cell: (p) => (
         <div className="flex items-center gap-3">
-          <span className={cn("flex size-7 shrink-0 items-center justify-center rounded-lg border sm:size-9", profileColour(p.id))}>
+          <span data-profile-colour={p.colour} className="flex size-7 shrink-0 items-center justify-center rounded-lg border sm:size-9">
             <ShieldCheckIcon className="size-4 sm:size-5" aria-hidden />
           </span>
           <span>

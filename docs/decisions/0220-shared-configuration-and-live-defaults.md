@@ -405,7 +405,7 @@ override nobody made, and an admin who explicitly set the default value was show
 
 - **Layers:** code defaults ← the profile's overrides. There are no profile presets: Duplicate
   copies a profile once (its intent: what the original sets, and nothing it inherits).
-- **Managed** (identity and relationships, never inherited): `id`, `name`, `system`,
+- **Managed** (identity and relationships, never inherited): `id`, `name`, `colour`, `system`,
   `admitted_sources`, `allow`, `block`, `upstream_group`, `forward_zones`, `lookup_providers`,
   `trial_bundles`.
 - **Inherited:** `ttl`, `block_response`, `response_checks`, `firewall`, `query_log`,

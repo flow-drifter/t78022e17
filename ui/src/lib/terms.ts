@@ -100,6 +100,18 @@ const UNLOGGED = [
   "An alert that check raises keeps copies of the records it concerns until the alert is deleted.",
 ];
 
+/** The colours a profile can be shown in (`ProfileDef.colour`; `index.css` has the values), in the order new profiles take them. */
+export const PROFILE_COLOUR = {
+  teal: { label: "Teal" },
+  indigo: { label: "Indigo" },
+  orange: { label: "Orange" },
+  pink: { label: "Pink" },
+  olive: { label: "Olive" },
+  cyan: { label: "Cyan" },
+  magenta: { label: "Magenta" },
+  brown: { label: "Brown" },
+} satisfies Record<import("@/api/schema").components["schemas"]["ProfileColour"], Term>;
+
 /**
  * Which of a profile's queries core keeps as records (`ProfileDef.query_log`): what the query log and everything
  * that reads it can see. Checks get the queries they need under every choice: lookups (decision record 0042) and

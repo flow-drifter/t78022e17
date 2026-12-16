@@ -196,6 +196,22 @@ pub struct BrowserList {
     pub enabled: bool,
 }
 
+/// The colour a profile is shown in wherever it is named. None is a colour a state is shown in
+/// (green, amber, red, blue, purple), so a profile never reads as working or failed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileColour {
+    #[default]
+    Teal,
+    Indigo,
+    Orange,
+    Pink,
+    Olive,
+    Cyan,
+    Magenta,
+    Brown,
+}
+
 /// A profile: the edge's fields plus core-only ones.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -203,6 +219,8 @@ pub struct ProfileDef {
     /// A DNS label that never changes; it appears in DoH URLs and DoT names.
     pub id: String,
     pub name: String,
+    /// What it is shown in on every page. Nothing but the UI reads it.
+    pub colour: ProfileColour,
     /// System profiles can be edited but not deleted (read-only).
     pub system: bool,
     /// The edge's fields.

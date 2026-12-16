@@ -5,6 +5,8 @@ import { describe, expect, it } from "vitest";
 import type { BundleDef, ConfigChange, LookupProviderDef, ProfileDef } from "@/api/types";
 import { COUPLED_FIELDS, mergeKeepingMine } from "@/lib/merge";
 import {
+  COLOURS,
+  nextColour,
   TRIAL_CAPS,
   TRIAL_DEVICE_ROWS,
   awaitingFirstBuild,
@@ -45,7 +47,7 @@ describe("a profile's values", () => {
     const v = valuesOf({ id: "kids", name: "Kids" });
     expect(v).toMatchObject({ upstream_group: "cloudflare", query_log: "all", before_answer_budget_ms: 150, block_response: { type: "null_ip", ttl: 10, ipv4: null, ipv6: null }, ttl: { min: 0, max: 300 }, traffic_alerts: { lookup_providers: null } });
     // A save sends the profile's intent (#71): its identity and relationships, nothing it inherits.
-    expect(bodyOf({ ...v, name: " Kids " }, { id: "kids", system: true })).toEqual({ id: "kids", name: "Kids", allow: [], block: [], upstream_group: "cloudflare", forward_zones: [], lookup_providers: [], trial_bundles: [] });
+    expect(bodyOf({ ...v, name: " Kids " }, { id: "kids", system: true })).toEqual({ id: "kids", name: "Kids", colour: "teal", allow: [], block: [], upstream_group: "cloudflare", forward_zones: [], lookup_providers: [], trial_bundles: [] });
     // A list set to empty stays empty: it is a choice, not a missing value.
     expect(valuesOf({ traffic_alerts: { lookup_providers: [] } })).toMatchObject({ traffic_alerts: { lookup_providers: [] } });
   });
@@ -393,5 +395,14 @@ describe("how far a trial's figures can be trusted", () => {
     expect(awaitingFirstBuild("t", [st("t", "abc")])).toBe(false);
     expect(awaitingFirstBuild("t", undefined)).toBeNull();
     expect(awaitingFirstBuild("t", [st("other", "abc")])).toBeNull();
+  });
+});
+
+describe("nextColour", () => {
+  it("is the first no profile has, then the one the fewest have", () => {
+    const having = (...colours: string[]) => colours.map((colour) => ({ colour }) as ProfileDef);
+    expect(nextColour([])).toBe("teal");
+    expect(nextColour(having("teal", "orange"))).toBe("indigo");
+    expect(nextColour(having(...COLOURS, "teal"))).toBe("indigo");
   });
 });

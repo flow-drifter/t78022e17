@@ -2,7 +2,7 @@
 //! ([`super::net_live`]), a profile stores its intent and core resolves it on every read from
 //! this release's code defaults and the profile's overrides. There are no profile presets.
 //!
-//! - **Managed** fields never inherit: identity (`id`, `name`, `system`) and relationships
+//! - **Managed** fields never inherit: identity (`id`, `name`, `colour`, `system`) and relationships
 //!   (`allow`, `block`, `upstream_group`, `forward_zones`,
 //!   `lookup_providers`, `trial_bundles`).
 //! - **Code defaults**: `ProfileDef`'s defaults for every other field: `ttl`, `block_response`,
@@ -27,6 +27,7 @@ use super::model::ProfileDef;
 pub const MANAGED: &[&str] = &[
     "id",
     "name",
+    "colour",
     "system",
     "allow",
     "block",
@@ -274,6 +275,19 @@ mod tests {
         );
         // Managed fields have no provenance.
         assert!(!r.provenance.contains_key("block"));
+    }
+
+    #[test]
+    fn a_colour_is_the_profiles_own_and_one_of_the_palette() {
+        let (own, stored) = split(&json!({"id": "p", "name": "P", "colour": "olive", "query_log": "none"}));
+        assert_eq!(stored, json!({"query_log": "none"}));
+        let (p, r) = resolve(&own, &stored).unwrap();
+        assert_eq!(p.colour, crate::config::model::ProfileColour::Olive);
+        assert!(!r.provenance.contains_key("colour"));
+        assert!(defaults().get("colour").is_none());
+        let mut green = own;
+        green.insert("colour".into(), json!("green"));
+        assert!(resolve(&green, &stored).is_err());
     }
 
     #[test]

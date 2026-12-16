@@ -3,35 +3,22 @@ import { ArrowLeftIcon, RouterIcon } from "lucide-react";
 import { useControllerStatus, useEntities } from "@/api/queries";
 import { CollectionTable, type Column } from "@/components/patterns/collection";
 import { PageHeader, Panel } from "@/components/patterns/page";
+import type { ProfileDef } from "@/api/types";
 import { SafeText } from "@/components/patterns/text";
 import { escapeControl } from "@/lib/text";
 import { cn } from "@/lib/utils";
 
-const colours = [
-  "bg-info-surface text-info-foreground border-info/20",
-  "bg-observing-surface text-observing-foreground border-observing/20",
-  "bg-ok-surface text-ok-foreground border-ok/20",
-];
-
-/**
- * A profile's colour: a visual key only, derived from its ID so it is the same on every page and
- * edge (the Profiles list shows it beside each profile). No profile is grey.
- */
-export function profileColour(id?: string | null) {
-  return id ? colours[Array.from(id).reduce((sum, ch) => (sum * 37 + ch.charCodeAt(0)) >>> 0, 0) % colours.length]
-    : "bg-muted text-muted-foreground";
-}
-
-/** Profile names by ID, for showing a profile a report names by ID. */
-export function useProfileNames(): Map<string, string> {
+/** Profiles by ID, for showing a profile a report names by ID. */
+export function useProfilesById(): Map<string, ProfileDef> {
   const profiles = useEntities("profiles");
-  return new Map(profiles.data?.flatMap(p => p.id && p.name ? [[p.id, p.name]] : []));
+  return new Map(profiles.data?.flatMap(p => p.id ? [[p.id, p]] : []));
 }
 
+/** A profile in its colour. Grey: no profile, or one that is not read. */
 export function ProfilePill({ id, name }: Readonly<{ id?: string | null; name?: string }>) {
-  const names = useProfileNames();
-  return <span className={cn("inline-flex max-w-full rounded border px-2 py-0.5 text-caption font-semibold wrap-anywhere", profileColour(id))}>
-    <SafeText>{name || (id && names.get(id)) || id || "Blocked"}</SafeText>
+  const profile = useProfilesById().get(id ?? "");
+  return <span data-profile-colour={profile?.colour} className={cn("inline-flex max-w-full rounded border px-2 py-0.5 text-caption font-semibold wrap-anywhere", !profile?.colour && "bg-muted text-muted-foreground")}>
+    <SafeText>{name || profile?.name || id || "Blocked"}</SafeText>
   </span>;
 }
 
@@ -76,10 +63,10 @@ function NameCell({ row, noPage, open }: Readonly<{ row: Entry; noPage?: boolean
 }
 
 function ProfileCell({ row }: Readonly<{ row: Entry }>) {
-  const names = useProfileNames();
+  const profiles = useProfilesById();
   return <>
     <ProfilePill id={row.profile} name={row.profile ? undefined : row.fallback} />
-    {!!row.more?.length && <div className="mt-0.5 text-caption text-muted-foreground">+ <SafeText>{row.more.map(id => names.get(id) || id).join(", ")}</SafeText> via DoH / DoT</div>}
+    {!!row.more?.length && <div className="mt-0.5 text-caption text-muted-foreground">+ <SafeText>{row.more.map(id => profiles.get(id)?.name || id).join(", ")}</SafeText> via DoH / DoT</div>}
     {row.warning && <div className="text-caption text-attention-foreground">{row.warning}</div>}
   </>;
 }

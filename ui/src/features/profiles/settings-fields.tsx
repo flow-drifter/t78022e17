@@ -20,6 +20,7 @@ import { BLOCK_RESPONSE, BROWSER_LIST_NOTE, BROWSER_LIST_VARIANTS, CATEGORY, FW_
 import { escapeControl } from "@/lib/text";
 import { forwardingGroupProblem } from "@/features/network/references";
 import { GroupPicker } from "@/features/upstreams/group-picker";
+import { ColourPicker } from "./colour-picker";
 import { FIELDS, profileWarnings } from "./model";
 import { OrderedIdList } from "./ordered-list";
 import type { ProfileFormApi } from "./profile-form";
@@ -128,6 +129,9 @@ export function BasicsFields({ api }: { api: ProfileFormApi }) {
       ) : (
         <SettingField label="Id" id={api.field("id").id} provenance={{ source: "managed", reason: "A profile's id never changes: it is part of its DoH URL and DoT name." }} effective={<span className="font-mono">{escapeControl(v.id)}</span>} />
       )}
+      <Field label="Colour" help="Marks the profile wherever a device, a network or a list names it." {...api.field("colour")}>
+        {(control) => <ColourPicker control={control} value={v.colour} onChange={(c) => api.form.set("colour", c)} />}
+      </Field>
       <GroupPicker
         label="Upstream group"
         required

@@ -12,12 +12,12 @@ import { ConfirmImpact } from "@/components/patterns/impact";
 import { OutcomeNote, useOutcome } from "@/components/patterns/outcome";
 import { Explain, PageHeader, Panel } from "@/components/patterns/page";
 import { PairBadge, PairBadges } from "@/components/patterns/pair-badge";
-import { QueryView } from "@/components/patterns/states";
+import { LoadingState, QueryView } from "@/components/patterns/states";
 import { StatusBadge } from "@/components/patterns/status";
 import { ObjectTabs, tabPanelProps, useTab } from "@/components/patterns/tabs";
 import { SafeText } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
-import { useDeleteEntity, useEntity } from "@/api/queries";
+import { useDeleteEntity, useEntities, useEntity } from "@/api/queries";
 import type { ProfileDef, ResolvedView } from "@/api/types";
 import { endFollow, followEffects } from "@/features/rollout/follow";
 import { InheritsPanel } from "@/features/lists/live";
@@ -25,7 +25,7 @@ import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/r
 import { profileFollowKey, useProfileCopySource, useProfileResolved } from "./data";
 import { ProfileHistory } from "./history";
 import { deletionConsumers, ProfileImpact } from "./impact";
-import { FIELDS, copyOf, fieldOf, overridesOf } from "./model";
+import { FIELDS, copyOf, fieldOf, nextColour, overridesOf } from "./model";
 import { ProfileOverview } from "./overview";
 import { useProfileForm, type ProfileFormApi } from "./profile-form";
 import { PROFILES_FOLLOW } from "./profiles-page";
@@ -228,7 +228,11 @@ export function ProfilePage() {
 
 function NewProfileForm({ initial, initialOverrides }: Readonly<{ initial?: Partial<ProfileDef>; initialOverrides?: string[] }>) {
   const navigate = useNavigate();
-  const api = useProfileForm({ initial, initialOverrides, onSaved: (id) => void navigate({ to: "/profiles/$profileId", params: { profileId: id } }) });
+  // Chosen once: a profile made elsewhere meanwhile does not change the form under the reader.
+  const others = useEntities("profiles").data;
+  const [colour] = React.useState(() => nextColour(others ?? []));
+  const start = React.useMemo(() => ({ ...initial, colour }), [initial, colour]);
+  const api = useProfileForm({ initial: start, initialOverrides, onSaved: (id) => void navigate({ to: "/profiles/$profileId", params: { profileId: id } }) });
   return (
     <div className="space-y-4" onClickCapture={api.onProblemLink}>
       <FormShell form={api.form} label="New profile" labels={api.labels} unshown={api.unshown} saveLabel="Create profile" savingLabel="Creating…" guard={api.guard}>
@@ -251,6 +255,7 @@ const STARTER: Partial<ProfileDef> = { allow: ["allow-common"], block: ["block-c
 
 export function NewProfilePage() {
   const search: NewProfileSearch = useSearch({ strict: false });
+  const profiles = useEntities("profiles");
   // The copy is drawn from one read of core's view of the original, made for this page: what it
   // runs with and what it sets here together (#71), never an older read of the profile, nor a
   // view read for another page. A read that fails offers Retry and no form.
@@ -273,7 +278,7 @@ export function NewProfilePage() {
         description="Choose how this profile handles DNS. Assign it in Networks through a UniFi network, client group or device tag."
       />
       {search.from ? (
-        <QueryView query={{ data: source ?? (copy.error ? undefined : copy.data), isPending: copy.isPending, error: source ? null : copy.error, refetch: copy.refetch }} what="The profile to copy" rows={6}>
+        <QueryView query={{ data: profiles.isPending ? undefined : (source ?? (copy.error ? undefined : copy.data)), isPending: copy.isPending || profiles.isPending, error: source ? null : copy.error, refetch: copy.refetch }} what="The profile to copy" rows={6}>
           {(view) => {
             const profile = view.effective as ProfileDef;
             return (
@@ -286,6 +291,8 @@ export function NewProfilePage() {
             );
           }}
         </QueryView>
+      ) : profiles.isPending ? (
+        <LoadingState rows={6} />
       ) : (
         <NewProfileForm initial={STARTER} />
       )}

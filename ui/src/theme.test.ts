@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { PROFILE_COLOUR } from "@/lib/terms";
 
 // The theme's contrast (DESIGN §7): text tokens reach 4.5:1 on every surface they are used on,
 // non-text UI 3:1, in the light and the dark theme. The ratios are computed from index.css, so a
@@ -100,4 +101,21 @@ describe.each([
 
 it("defines every token in both themes", () => {
   expect(Object.keys(tokens(".dark")).sort()).toEqual(Object.keys(tokens(":root")).sort());
+});
+
+describe("a profile's colours", () => {
+  /** The declarations of a rule, the last one given for a name. */
+  const rule = (selector: string) => {
+    const start = css.indexOf(`${selector} {`);
+    if (start < 0) return {};
+    return Object.fromEntries([...css.slice(start, css.indexOf("}", start)).matchAll(/--(hue|profile-surface|profile-text): ([\d. ]+);/g)].map((m) => [m[1]!, m[2]!.split(" ").map(Number)]));
+  };
+  it.each(Object.keys(PROFILE_COLOUR))("%s reads on its own surface in both themes", (colour) => {
+    const own = `  [data-profile-colour="${colour}"]`;
+    for (const given of [{ ...rule(":root"), ...rule(own) }, { ...rule(".dark"), ...rule(own), ...rule(`.dark [data-profile-colour="${colour}"]`) }]) {
+      const [hue] = given.hue!;
+      const at = ([l, c]: number[]): [number, number, number] => [l!, c!, hue!];
+      expect(contrast(at(given["profile-text"]!), at(given["profile-surface"]!))).toBeGreaterThanOrEqual(4.5);
+    }
+  });
 });
