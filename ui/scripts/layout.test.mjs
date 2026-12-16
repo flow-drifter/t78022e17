@@ -490,6 +490,30 @@ test("Find a setting brings the setting into view, and its button fits the narro
   await page.close();
 });
 
+test("a record, a result or an update opens beside the place on the page it was chosen at, and closing it leaves that place", async () => {
+  const page = await browser.newPage({ baseURL, viewport: { width: 1280, height: 400 } });
+  const down = () => page.evaluate(() => Math.round(scrollY));
+  for (const [path, name] of [["/queries", "Queries"], ["/system/queues", "Background queues"], ["/dnssec?outcome=all", "DNSSEC results"], ["/feeds/hagezi-pro/updates", "Updates"], ["/alerts/102", "Evidence copies"]]) {
+    await open(page, path);
+    const row = page.getByRole("table", { name, exact: true }).locator("tbody tr").last();
+    await row.evaluate(el => el.scrollIntoView({ block: "center" }));
+    const before = await down();
+    assert.ok(before > 0, `${path} is scrolled`);
+    // The keyboard's way in is the link of the row, the mouse's the row itself.
+    for (const way of [() => row.locator("a").first().press("Enter"), () => row.click({ position: { x: 4, y: 4 } })]) {
+      await way();
+      await page.getByRole("dialog").waitFor();
+      await page.waitForTimeout(100);
+      assert.equal(await down(), before, `${path} with it open`);
+      await page.keyboard.press("Escape");
+      await page.getByRole("dialog").waitFor({ state: "detached" });
+      await page.waitForTimeout(100);
+      assert.equal(await down(), before, `${path} with it closed`);
+    }
+  }
+  await page.close();
+});
+
 test("the secret picker is a dialog on a desktop and a full-height sheet at phone width, its long list scrolling (#122)", async () => {
   let page = await browser.newPage({ baseURL, viewport: { width: 1280, height: 900 } });
   await open(page, "/feed-providers/hagezi/settings/source");

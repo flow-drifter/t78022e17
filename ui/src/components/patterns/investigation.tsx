@@ -77,7 +77,7 @@ export function useInvestigation({ sources, windowsOnly = false, fallback = DEFA
   const retention = useRetention(sources);
   const edge = typeof sEdge === "string" && sEdge ? sEdge : "all";
 
-  const patch = React.useCallback((next: Record<string, unknown>) => void navigate({ to: ".", search: ((prev: Record<string, unknown>) => ({ ...prev, ...next })) as never }), [navigate]);
+  const patch = React.useCallback((next: Record<string, unknown>) => void navigate({ to: ".", search: ((prev: Record<string, unknown>) => ({ ...prev, ...next })) as never, resetScroll: false }), [navigate]);
   const setRange = React.useCallback(
     (r: TimeRange) => {
       refresh();

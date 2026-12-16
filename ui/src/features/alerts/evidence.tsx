@@ -168,7 +168,7 @@ function EvidenceBody({ ev, alertId }: { ev: Evidence; alertId: number }) {
   );
   type Row = (typeof rows)[number];
   const open = search.copy ? rows.find((r) => r.ref === search.copy) : undefined;
-  const show = (ref: string | undefined) => void navigate({ to: ".", search: ((prev: Record<string, unknown>) => ({ ...prev, copy: ref })) as never, replace: ref === undefined });
+  const show = (ref: string | undefined) => void navigate({ to: ".", search: ((prev: Record<string, unknown>) => ({ ...prev, copy: ref })) as never, replace: ref === undefined, resetScroll: false });
   const other = (k: string) => Object.values(ev.counts[k] ?? {}).reduce((x, y) => x + y, 0);
   const columns: Column<Row>[] = [
     {
@@ -177,7 +177,7 @@ function EvidenceBody({ ev, alertId }: { ev: Evidence; alertId: number }) {
       priority: "primary",
       cell: ({ it, ref }) => (
         <span className="flex flex-col gap-0.5">
-          <Link to="." search={((prev: Record<string, unknown>) => ({ ...prev, copy: ref })) as never} className="underline-offset-2 hover:underline" data-copy={ref} onClick={(e) => e.stopPropagation()}>
+          <Link to="." search={((prev: Record<string, unknown>) => ({ ...prev, copy: ref })) as never} resetScroll={false} className="underline-offset-2 hover:underline" data-copy={ref} onClick={(e) => e.stopPropagation()}>
             <SafeText mono>{it.qname}</SafeText> <span className="text-caption text-muted-foreground">{escapeControl(it.qtype)}</span>
           </Link>
           <span className="text-caption text-muted-foreground sm:hidden">{formatTime(it.ts)}</span>
