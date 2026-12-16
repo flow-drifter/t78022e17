@@ -99,11 +99,14 @@ function More({ n, none }: Readonly<{ n: number; none: string }>) {
 export default function FindSettingDialog({ onClose }: Readonly<{ onClose: () => void }>) {
   const navigate = useNavigate();
   const here = holderAt(useLocation({ select: (l) => l.pathname }));
-  const reports = useQuery({ ...reportQuery(true, here?.id), enabled: here?.device !== undefined });
-  const isOpen = here?.device === undefined || gateways(reports.data ?? []).get(here.id)?.id === here.device;
+  const device = here && "device" in here ? here.device : undefined;
+  const { data: reports = [] } = useQuery({ ...reportQuery(true), enabled: device !== undefined });
+  // The object that is open: for a UniFi device, its edge once the devices are read.
+  const hereId = here && "id" in here ? here.id : reports.find((d) => d.id === device)?.edge;
+  const isOpen = device === undefined || (hereId !== undefined && gateways(reports).get(hereId)?.id === device);
   // The open object, as its page read it: whether it has a setting.
   const qc = useQueryClient();
-  const current = here && here.holder.entity !== "edges" ? qc.getQueryData(qk.entity(here.holder.entity, here.id)) : undefined;
+  const current = here && hereId !== undefined && here.holder.entity !== "edges" ? qc.getQueryData(qk.entity(here.holder.entity, hereId)) : undefined;
   const [typed, setTyped] = React.useState("");
   const [asking, setAsking] = React.useState<(FoundSetting & { holder: Holder }) | null>(null);
   const found = findSettings(typed, here?.holder);
@@ -118,12 +121,12 @@ export default function FindSettingDialog({ onClose }: Readonly<{ onClose: () =>
     const to = s.holder ? s.holder.to : "/settings";
     const params = s.holder && id !== undefined ? { [s.holder.param]: id } : {};
     // The object that is open stays at its own address: leaving it for another would ask about its draft.
-    const stay = s.holder !== null && s.holder === here?.holder && id === here.id && isOpen;
+    const stay = s.holder !== null && s.holder === here?.holder && id === hereId && isOpen;
     void navigate({ resetScroll: false, to: stay ? "." : to, params: (stay ? true : params) as never, search: s.search as never, state: { field: s.path } });
   };
   const choose = (s: FoundSetting) => {
     if (s.holder === null) open(s);
-    else if (here?.holder === s.holder && (!current || (s.fits?.(current) ?? true))) open(s, here.id);
+    else if (here?.holder === s.holder && hereId !== undefined && (!current || (s.fits?.(current) ?? true))) open(s, hereId);
     else setAsking({ ...s, holder: s.holder });
   };
   return (

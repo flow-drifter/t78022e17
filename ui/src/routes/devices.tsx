@@ -13,10 +13,10 @@ function infrastructureSearch(s: Record<string, unknown>): ReturnType<typeof par
 export const routes = [
   page("/client-devices", () => import("@/features/unifi/inventory"), "ClientsPage", parseInventorySearch),
   page("/unifi-devices", () => import("@/features/unifi/inventory"), "InfrastructurePage", infrastructureSearch),
-  // One reported device: the edge whose controller reported it, then the controller's ID of it.
-  page("/client-devices/$edgeId/$id", () => import("@/features/unifi/inventory"), "ClientsPage", s => ({ ...parseDeviceSearch(s), ...parseInventorySearch(s), ...parseDeviceTab(s) })),
-  page("/unifi-devices/$edgeId/$id", () => import("@/features/unifi/inventory"), "InfrastructurePage", s => ({ ...infrastructureSearch(s), ...parseEdgeSearch(s) })),
-  // A record names a device by the controller's ID alone: this opens its page in one of the two lists.
+  // One reported device, by the controller's ID of it.
+  page("/client-devices/$id", () => import("@/features/unifi/inventory"), "ClientsPage", s => ({ ...parseDeviceSearch(s), ...parseInventorySearch(s), ...parseDeviceTab(s) })),
+  page("/unifi-devices/$id", () => import("@/features/unifi/inventory"), "InfrastructurePage", s => ({ ...infrastructureSearch(s), ...parseEdgeSearch(s) })),
+  // A record does not say which of the two lists has its device: this opens the device's page there.
   page("/devices/$id", () => import("@/features/devices/device-page"), "DevicePage", parseDeviceSearch),
 ];
 

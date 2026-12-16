@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactNode } from "react";
+import { Fragment, useEffect, useRef, type ReactNode } from "react";
 import { ProfilePill } from "./listing";
 import { assignmentReason } from "./reasons";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
@@ -90,14 +90,16 @@ export function InventoryHeader({ title, description }: { title: string; descrip
   );
 }
 
-/** No row for an object's path. The edge's last read says whether its list may be incomplete. */
-export function NotListed({ edge, title, children }: Readonly<{ edge: string; title: string; children: ReactNode }>) {
+/** No row for an object's path. The last read of `edge`, else of each edge, says whether the list may be incomplete. */
+export function NotListed({ edge, title, children }: Readonly<{ edge?: string; title: string; children: ReactNode }>) {
   const status = useControllerStatus();
-  const owner = status.data?.edges.find(e => e.edge === edge);
+  const owners = status.data?.edges.filter(e => edge === undefined || e.edge === edge) ?? [];
   return <>
     {status.error && <p role="alert">Cannot verify controller status. {errorMessage(status.error)}</p>}
-    {owner?.last_read?.error && <p role="alert">The last controller read failed: <SafeText>{owner.last_read.error.detail ?? owner.last_read.error.code}</SafeText></p>}
-    {owner && owner.site.freshness !== "fresh" && <p className="text-attention-foreground">Inventory {owner.site.freshness}</p>}
+    {owners.map(e => <Fragment key={e.edge}>
+      {e.last_read?.error && <p role="alert"><EdgeName edge={e.edge} /> · The last controller read failed: <SafeText>{e.last_read.error.detail ?? e.last_read.error.code}</SafeText></p>}
+      {e.site.freshness !== "fresh" && <p className="text-attention-foreground"><EdgeName edge={e.edge} /> · <span>Inventory {e.site.freshness}</span></p>}
+    </Fragment>)}
     <Empty title={title}>{children}</Empty>
   </>;
 }

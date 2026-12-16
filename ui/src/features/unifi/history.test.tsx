@@ -101,7 +101,7 @@ it("compares the saved port only with a report for this edge and site from the c
   renderApp(`/queries/${recordId(2)}`);
   await user.click(await screen.findByRole("button", { name: "Compare current location" }));
   const saved = screen.getByRole("region", { name: "Device location at query time" });
-  expect(await within(saved).findByRole("link", { name: "Latest guest" })).toHaveAttribute("href", `/client-devices/${edge}/${report.id}?edge=${edge}`);
+  expect(await within(saved).findByRole("link", { name: "Latest guest" })).toHaveAttribute("href", `/client-devices/${report.id}?edge=${edge}`);
   expect(saved).toHaveTextContent("Offline · Inventory stale");
   expect(saved).toHaveTextContent("Port 4");
   expect(saved).toHaveTextContent("Port 7");

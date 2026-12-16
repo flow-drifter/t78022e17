@@ -27,7 +27,7 @@ function refreshOf(qc: QueryClient, queryKey: QueryKey) {
 
 const EDGE = "e-5fe9fbe4";
 const DEVICE = "c-tablet";
-const PAGE = `/client-devices/${EDGE}/${DEVICE}`;
+const PAGE = `/client-devices/${DEVICE}`;
 /** Core with the captured allows, and the tablet they are for among the edge's clients. */
 const mockDevice = (routes: Route[] = []) =>
   mockApi([

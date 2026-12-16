@@ -16,9 +16,9 @@ const PAGES: Record<string, { ids: number; tabs: readonly string[] } | undefined
   "feed-providers": { ids: 1, tabs: PROVIDER_TABS },
   "lookup-providers": { ids: 1, tabs: LOOKUP_TABS },
   edges: { ids: 1, tabs: EDGE_TABS },
-  "client-devices": { ids: 2, tabs: ["activity"] },
+  "client-devices": { ids: 1, tabs: ["activity"] },
   // A gateway's page is its edge's.
-  "unifi-devices": { ids: 2, tabs: EDGE_TABS },
+  "unifi-devices": { ids: 1, tabs: EDGE_TABS },
   // An alert's id is a number, so no alert is at a tab's address.
   alerts: { ids: 0, tabs: ["lists", "health"] },
   settings: { ids: 0, tabs: SETTINGS_TABS.map((t) => t.id) },

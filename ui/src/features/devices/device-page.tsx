@@ -5,7 +5,7 @@ import { SafeText } from "@/components/patterns/text";
 import { useKnownDevices } from "./picker";
 
 /**
- * A query, an alert or a trial names a device by the controller's ID of it, not by its edge or
+ * A query, an alert or a trial names a device by the controller's ID of it, not by
  * which list it is in. This opens the device's one page, on its activity.
  */
 export function DevicePage() {
@@ -13,7 +13,7 @@ export function DevicePage() {
   const search: Record<string, unknown> = useSearch({ strict: false });
   const known = useKnownDevices();
   const device = known.data?.find((d) => d.id === id);
-  if (device) return <Navigate replace to={device.unifi_device ? "/unifi-devices/$edgeId/$id" : "/client-devices/$edgeId/$id"} params={{ edgeId: device.edge, id }} search={{ ...search, edge: undefined, tab: "activity" }} />;
+  if (device) return <Navigate replace to={device.unifi_device ? "/unifi-devices/$id" : "/client-devices/$id"} params={{ id }} search={{ ...search, edge: undefined, tab: "activity" }} />;
   return (
     <div className="space-y-4">
       <PageHeader title={<SafeText>{id}</SafeText>} crumbs={[{ label: "Client Devices", to: "/client-devices" }, { label: "Device" }]} />

@@ -683,9 +683,10 @@ function Advanced({ edge, status }: { edge: EdgeView; status: EdgeStatusView | u
  * (its measurements over the shared range), Settings, UniFi (its own controller), History and Advanced.
  */
 export function EdgePage({ gateway }: Readonly<{ gateway?: {
-  name: string; details: React.ReactNode; access: React.ReactNode; activity: React.ReactNode; search: Record<string, unknown>;
+  edge: string; name: string; details: React.ReactNode; access: React.ReactNode; activity: React.ReactNode; search: Record<string, unknown>;
 } }>) {
-  const { edgeId = "" } = useParams({ strict: false });
+  const params = useParams({ strict: false });
+  const edgeId = gateway?.edge ?? params.edgeId ?? "";
   const navigate = useNavigate();
   const edges = useEdges();
   const status = useEdgeStatus(edgeId);

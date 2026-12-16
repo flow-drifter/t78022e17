@@ -110,7 +110,7 @@ export function AssignmentList({ label, noun, column, entries, open, empty, more
 }
 
 export function EditorPage({ back, close, title, description, children }: Readonly<{
-  back: string; close: () => void; title: string; description: ReactNode; children: ReactNode;
+  back: string; close: () => void; title: string; description?: ReactNode; children: ReactNode;
 }>) {
   const region = useRef<HTMLElement>(null);
   useEffect(() => { region.current?.focus({ preventScroll: true }); }, []);

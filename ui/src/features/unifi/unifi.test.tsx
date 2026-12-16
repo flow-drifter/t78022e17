@@ -85,15 +85,15 @@ describe("UniFi assignments", () => {
     await user.click(await screen.findByRole("button", { name: client.name }, T));
     expect(await screen.findByRole("region", { name: client.name })).toBeVisible();
     expect(router.state.location.search).toMatchObject({ edge: scope.edge, q: "192.0.2.44" });
-    expect(router.state.location.href).toBe(`/client-devices/${scope.edge}/${client.id}?edge=${scope.edge}&q=192.0.2.44`);
+    expect(router.state.location.href).toBe(`/client-devices/${client.id}?edge=${scope.edge}&q=192.0.2.44`);
   });
 
-  it("opens a device at its own path, reading its own edge, and goes back to the filtered list", async () => {
+  it("opens a device by its ID whatever edge the list was filtered to, and goes back to the filtered list", async () => {
     const user = userEvent.setup();
     const { calls } = inventory(false);
-    const { router } = renderApp(`/client-devices/${scope.edge}/${client.id}?edge=south&q=lab`);
+    const { router } = renderApp(`/client-devices/${client.id}?edge=south&q=lab`);
     const editor = within(await screen.findByRole("region", { name: client.name }, T));
-    expect(calls.find((c) => c.path === "/unifi/clients")?.query.get("edge")).toBe(scope.edge);
+    expect(calls.some((c) => c.path === "/unifi/clients" && c.query.has("edge"))).toBe(false);
     // The edge has not applied what core offers, so the panel says so rather than "Current access".
     expect(editor.getByText("Offered access")).toBeVisible();
     expect(editor.getByText(client.mac)).toBeVisible();
@@ -123,13 +123,13 @@ describe("UniFi assignments", () => {
 
   it("says when the device at a path is not listed", async () => {
     inventory(false);
-    renderApp(`/client-devices/${scope.edge}/665f1c2ab7e4d90012ab34ff`);
+    renderApp(`/client-devices/665f1c2ab7e4d90012ab34ff`);
     expect(await screen.findByText("Device not listed", {}, T)).toBeVisible();
   });
 
-  it("stays on a device's page with a retry when its edge's list cannot be read", async () => {
+  it("stays on a device's page with a retry when the devices cannot be read", async () => {
     inventory(false, [{ path: "/unifi/clients", status: 500, body: { code: "internal", message: "down" } }]);
-    renderApp(`/client-devices/${scope.edge}/${client.id}?edge=south`);
+    renderApp(`/client-devices/${client.id}?edge=south`);
     const page = within(await screen.findByRole("region", { name: client.id }, T));
     expect(await page.findByRole("button", { name: /Retry/ }, T)).toBeVisible();
     expect(screen.queryByRole("combobox", { name: "Edge" })).toBeNull();
@@ -143,7 +143,7 @@ describe("UniFi assignments", () => {
       site: { id: "site-a", name: "default", desc: "Campus", read_id: "sample", observed_at: seen, freshness: "stale" },
       assignment: "r2", applied: "r1", lease_observed_at: seen, lease_expires_at: "2026-03-11T12:00:00Z", state: "pending",
     }] } }]);
-    renderApp(`/client-devices/${scope.edge}/665f1c2ab7e4d90012ab34ff`);
+    renderApp(`/client-devices/665f1c2ab7e4d90012ab34ff`);
     expect(await screen.findByText("Device not listed", {}, T)).toBeVisible();
     expect(screen.getByRole("alert")).toHaveTextContent("The controller did not answer");
     expect(screen.getByText("Inventory stale")).toBeVisible();
@@ -151,7 +151,7 @@ describe("UniFi assignments", () => {
 
   it("says when a device is not listed and the controller status cannot be read", async () => {
     inventory(false, [{ path: "/unifi/status", status: 500, body: { error: { code: "internal", message: "status is down" } } }]);
-    renderApp(`/client-devices/${scope.edge}/665f1c2ab7e4d90012ab34ff`);
+    renderApp(`/client-devices/665f1c2ab7e4d90012ab34ff`);
     expect(await screen.findByText("Device not listed", {}, T)).toBeVisible();
     expect(await screen.findByRole("alert", {}, T)).toHaveTextContent("Cannot verify controller status.");
   });
@@ -165,7 +165,7 @@ describe("UniFi assignments", () => {
     await user.click(screen.getByRole("button", { name: "Rename in UniFi" }));
     expect(await screen.findByRole("alertdialog")).toBeVisible();
     act(() => {
-      queryClient.setQueryData(["unifi", "clients", scope.edge], [{ ...client, generation: "replacement" }]);
+      queryClient.setQueryData(["unifi", "clients", undefined], [{ ...client, generation: "replacement" }]);
     });
     await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
     expect(screen.getByLabelText("Client alias")).toHaveValue(client.name);
@@ -184,13 +184,13 @@ describe("UniFi assignments", () => {
     await user.click(screen.getByRole("button", { name: "Save profiles" }));
     expect(await screen.findByRole("alertdialog")).toBeVisible();
     act(() => {
-      queryClient.setQueryData(["unifi", "clients", scope.edge], [{ ...client, name: "New alias", allowed: ["kids"] }]);
+      queryClient.setQueryData(["unifi", "clients", undefined], [{ ...client, name: "New alias", allowed: ["kids"] }]);
     });
     await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
     expect(screen.getByLabelText("Client alias")).toHaveValue("New alias");
     expect(screen.getByRole("button", { name: "Rename in UniFi" })).toBeDisabled();
     act(() => {
-      queryClient.setQueryData(["unifi", "clients", scope.edge], [client]);
+      queryClient.setQueryData(["unifi", "clients", undefined], [client]);
     });
     await waitFor(() => expect(screen.getByRole("checkbox", { name: "Kids" })).not.toBeChecked());
     expect(screen.getByRole("button", { name: "Save profiles" })).toBeDisabled();
@@ -601,7 +601,7 @@ describe("Site-specific device details", () => {
     inventory(false, [{ path: "/unifi/devices", body: [{ ...gateway, effective: [] }] }]);
     const { router } = renderApp("/edges/north/access?range=24h");
     expect(await screen.findByText("No DNS assignment available", {}, T)).toBeVisible();
-    expect(router.state.location.pathname).toBe(`/unifi-devices/north/${gateway.id}`);
+    expect(router.state.location.pathname).toBe(`/unifi-devices/${gateway.id}`);
     expect(router.state.location.search).toMatchObject({ tab: "access", range: "24h" });
   });
 
