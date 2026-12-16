@@ -1,9 +1,9 @@
 import { ProfileAssignments, useProfileUsage } from "@/features/unifi/usage";
 import { QueryPreview } from "@/features/preview/query-preview";
-// One profile (DESIGN §3 object page): Overview, Protection, Settings and History. Protection and
-// Settings edit one draft, held above the tabs, so a tab switch keeps it; while it holds unsaved
-// changes the Save bar and what saving changes are on every tab, and each tab says when it holds
-// unsaved changes or problems.
+// One profile (DESIGN §3 object page): Overview, Settings and History. Settings edits a draft held
+// above the tabs, so a tab switch keeps it; while it holds unsaved changes the Save bar and what
+// saving changes are on every tab, and the Settings tab says when it holds unsaved changes or
+// problems.
 import * as React from "react";
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { CopyIcon, Trash2Icon } from "lucide-react";
@@ -36,10 +36,13 @@ import { Step } from "@/components/patterns/steps";
 import type { NewProfileSearch } from "./search";
 import { AdvancedFields, BasicsFields } from "./settings-fields";
 
-const TAB_IDS = [{ id: "overview", label: "Overview" }, { id: "protection", label: "Protection" }, { id: "settings", label: "Settings" }, { id: "history", label: "History" }] as const;
+const TAB_IDS = [{ id: "overview", label: "Overview" }, { id: "settings", label: "Settings" }, { id: "history", label: "History" }] as const;
 
 /** A tab's label with what it holds: problems first, else unsaved changes. */
-const marked = (name: string, m: { dirty: boolean; errors: number }) => (m.errors > 0 ? `${name} · ${m.errors} ${m.errors === 1 ? "problem" : "problems"}` : m.dirty ? `${name} · unsaved` : name);
+function marked(name: string, { problems, form }: ProfileFormApi): string {
+  if (problems > 0) return `${name} · ${problems} ${problems === 1 ? "problem" : "problems"}`;
+  return form.dirty ? `${name} · unsaved` : name;
+}
 
 /** What core warned about on the last save: the profile was saved, and may not do what is meant. */
 function SaveWarnings({ api }: { api: ProfileFormApi }) {
@@ -134,37 +137,32 @@ function ProfileBody({ profile, view }: { profile: ProfileDef; view: ResolvedVie
   const api = useProfileForm({ saved: current, view, onSaved: () => undefined, tab });
   const tabs = [
     TAB_IDS[0],
-    { id: "protection", label: marked("Protection", api.marks.protection) },
-    { id: "settings", label: marked("Settings", api.marks.settings) },
-    TAB_IDS[3],
+    { id: "settings", label: marked("Settings", api) },
+    TAB_IDS[2],
   ] as const;
   const panel = (
     <div {...tabPanelProps(tab)} className="space-y-4 outline-none">
       {tab === "overview" && <ProfileOverview profile={profile} dirty={api.form.dirty} />}
-      {(tab === "protection" || tab === "settings") && <InheritsPanel view={view} own="This profile" what="profile" items={api.overridden} onInherit={api.inherit} />}
-      {(tab === "protection" || tab === "settings") && (
-        <ProfileSteps api={api} tab={tab}>
-          {tab === "protection" ? (
+      {tab === "settings" && (
+        <>
+          <InheritsPanel view={view} own="This profile" what="profile" items={api.overridden} onInherit={api.inherit} />
+          <ProfileSteps api={api}>
+            <BasicsFields api={api} />
             <ProtectionFields api={api} />
-          ) : (
-            <>
-              <BasicsFields api={api} />
-              <AdvancedFields api={api} />
-              <Step id="basics">
-                <DeleteProfile profile={profile} allowNext={api.guard.allowNext} />
-              </Step>
-            </>
-          )}
-        </ProfileSteps>
+            <AdvancedFields api={api} />
+            <Step id="basics">
+              <DeleteProfile profile={profile} allowNext={api.guard.allowNext} />
+            </Step>
+          </ProfileSteps>
+        </>
       )}
       {tab === "history" && <ProfileHistory profileId={id} />}
     </div>
   );
-  // The form's frame (problems, the choice after a change elsewhere, the save bar) is on the two
-  // tabs that edit, and on the others for as long as there is something of the form's to show:
-  // a tab that only reads has no Save button under it.
-  const editing = tab === "protection" || tab === "settings";
-  const framed = editing || api.form.dirty || api.form.conflict !== null || api.form.submitting || api.form.failure !== null || Object.keys(api.form.errors).length > 0;
+  // The form's frame (problems, the choice after a change elsewhere, the save bar) is on Settings,
+  // and on the others for as long as there is something of the form's to show: a tab that only
+  // reads has no Save button under it.
+  const framed = tab === "settings" || api.form.dirty || api.form.conflict !== null || api.form.submitting || api.form.failure !== null || Object.keys(api.form.errors).length > 0;
   return (
     // A problem's link in the form's summary is caught here: its field may be on another tab.
     <div className="space-y-4" onClickCapture={api.onProblemLink}>

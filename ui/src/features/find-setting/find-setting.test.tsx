@@ -72,7 +72,7 @@ describe("Find a setting", () => {
     await user.type(which, "kid");
     await user.keyboard("{ArrowDown}{Enter}");
     await waitFor(() => expect(router.state.location.pathname).toBe("/profiles/kids"), T);
-    expect(router.state.location.search).toMatchObject({ tab: "protection", step: "blocked" });
+    expect(router.state.location.search).toMatchObject({ tab: "settings", step: "blocked" });
     await waitFor(() => expect(screen.getByLabelText("Blocked reply lifetime")).toHaveFocus(), T);
     expect(screen.queryByRole("dialog")).toBeNull();
   });

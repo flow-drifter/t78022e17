@@ -290,13 +290,13 @@ describe("a profile's page: one draft across its tabs", () => {
     expect(await screen.findByText("This profile blocks nothing", undefined, T)).toBeInTheDocument();
     expect(await screen.findByText("No assignments use this profile", undefined, T)).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Assign it in Networks" })).toHaveAttribute("href", "/networks");
-    expect(screen.getAllByRole("link", { name: "Open Protection" })[0]).toHaveAttribute("href", "/profiles/spare?tab=protection&step=block");
+    expect(screen.getAllByRole("link", { name: "Choose its block bundles" })[0]).toHaveAttribute("href", "/profiles/spare?tab=settings&step=block");
   });
 
   it("keeps a draft when the tab changes, marks the tab, and says what saving does on every tab", async () => {
     const user = userEvent.setup();
     const { calls } = core();
-    renderApp("/profiles/kids?tab=protection&step=trial");
+    renderApp("/profiles/kids?tab=settings&step=trial");
     await user.click(await screen.findByRole("button", { name: "Enforce block-new" }, T));
     expect(screen.getByRole("group", { name: "Bundles on trial" })).toHaveTextContent("No bundle is on trial.");
     expect(card(/^Block bundles/)).toHaveTextContent("Unsaved");
@@ -307,10 +307,10 @@ describe("a profile's page: one draft across its tabs", () => {
     expect(puts(calls)).toHaveLength(0);
     expect(impact()).toHaveTextContent("block-new: from trial to enforcing. Names it matches are blocked for every device that gets this profile.");
     await waitFor(() => expect(impact()).toHaveTextContent("No logged query got it in the last 24 hours."), T);
-    expect(tab(/^Protection/)).toHaveAccessibleName("Protection · unsaved");
+    expect(tab(/^Settings/)).toHaveAccessibleName("Settings · unsaved");
 
-    // Another tab of the same page is not leaving: no question, the draft and its impact stay.
-    await user.click(tab(/^Settings/));
+    // Another part or tab of the same page is not leaving: no question, the draft and its impact stay.
+    await user.click(card(/^Basics/));
     expect(await screen.findByLabelText("Name", undefined, T)).toHaveValue("Kids");
     expect(screen.queryByText("Discard your changes?")).toBeNull();
     expect(impact()).toHaveTextContent("block-new: from trial to enforcing.");
@@ -323,7 +323,7 @@ describe("a profile's page: one draft across its tabs", () => {
     await waitFor(() => expect(puts(calls)).toHaveLength(1), T);
     expect(puts(calls)[0]!.body).toMatchObject({ id: "kids", block: ["block-common", "block-new"], trial_bundles: [] });
     expect(await screen.findByRole("region", { name: "This profile's way to the edges" }, T)).toHaveTextContent("Profile saved");
-    await waitFor(() => expect(tab(/^Protection/)).toHaveAccessibleName("Protection"), T);
+    await waitFor(() => expect(tab(/^Settings/)).toHaveAccessibleName("Settings"), T);
     expect(document.querySelector("[data-slot=impact]")).toBeNull();
   });
 
@@ -360,8 +360,10 @@ describe("a profile's page: one draft across its tabs", () => {
     }, T);
     // Core's path is named by the field's label, and the tab that holds it says so.
     expect(summary).toHaveTextContent("Blocked reply lifetime: block_response.ttl is at most 86400");
-    expect(tab(/^Protection/)).toHaveAccessibleName("Protection · 1 problem");
-    await user.click(within(summary).getByRole("link", { name: "Blocked reply lifetime" }));
+    expect(tab(/^Settings/)).toHaveAccessibleName("Settings · 1 problem");
+    await user.click(tab(/^Overview/));
+    await waitFor(() => expect(screen.queryByLabelText("Name")).toBeNull(), T);
+    await user.click(within(document.querySelector("[data-slot=error-summary]") as HTMLElement).getByRole("link", { name: "Blocked reply lifetime" }));
     // The tab opens with focus on the invalid field.
     const field = await screen.findByLabelText("Blocked reply lifetime", undefined, T);
     await waitFor(() => expect(field).toHaveFocus(), T);

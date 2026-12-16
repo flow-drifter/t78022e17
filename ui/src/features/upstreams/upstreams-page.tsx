@@ -16,7 +16,6 @@ import { groupTransport, groupUsers, readState, upstreamUsers, zoneUsers, type G
 import type { PresetInfo } from "@/features/lists/live";
 import { PresetOf } from "@/features/presets/preset-link";
 import { PresetPicker, PresetsButton } from "@/features/presets/preset-picker";
-import { OverrideCount } from "@/features/lists/override-count";
 import { useGroupPresets, useUpstreamPresets } from "./data";
 import { TRANSPORT_WORD } from "./group-page";
 import { UPSTREAMS_FOLLOW } from "./upstream-page";
@@ -98,7 +97,6 @@ function Groups({ groups, upstreams, profiles, zones, namers, users, presets }: 
             <SafeText>{g.name || g.id}</SafeText>
           </Link>
           <PresetOf kind="group" def={g} presets={presets} />
-          <OverrideCount kind="upstream_groups" id={g.id} />
         </span>
       ),
     },
@@ -192,7 +190,6 @@ function Upstreams({ upstreams, groups, presets }: Readonly<{ upstreams: Upstrea
           ) : (
             <PresetOf kind="upstream" def={u} presets={presets} />
           )}
-          <OverrideCount kind="upstreams" id={u.id} />
         </span>
       ),
     },

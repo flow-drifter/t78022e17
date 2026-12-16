@@ -271,11 +271,6 @@ export function useConfigIssues(refetchInterval?: number) {
   });
 }
 
-/** How many settings each object overrides, for the lists of every kind that inherits. */
-export function useOverrideCounts() {
-  return useQuery({ queryKey: qk.overrideCounts, queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/override-counts", { signal })) });
-}
-
 export function useSecrets() {
   return useQuery({
     queryKey: qk.secrets,

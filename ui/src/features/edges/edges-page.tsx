@@ -17,7 +17,6 @@ import type { EdgeView, ListenerDef, PendingEdge } from "@/api/types";
 import { EDGE_CONDITION, label } from "@/lib/terms";
 import { configRollout, useEdgeStatuses, type EdgeStatuses } from "@/features/rollout/rollout";
 import { CopyValue } from "@/features/network/copy";
-import { OverrideCount } from "@/features/lists/override-count";
 import { conditionsOf, connectionWords } from "./facts";
 
 const TABS = [
@@ -63,7 +62,6 @@ function Edges({ edges, statuses, listeners }: { edges: EdgeView[]; statuses: Ed
           <Link to="/edges/$edgeId" params={{ edgeId: e.id ?? "" }} className="font-medium hover:underline">
             <SafeText>{e.name || e.id}</SafeText>
           </Link>
-          <OverrideCount kind="edges" id={e.id} />
         </span>
       ),
     },

@@ -12,7 +12,6 @@ export const qk = {
   session: ["session"] as const,
   settings: ["settings"] as const,
   issues: ["config", "issues"] as const,
-  overrideCounts: ["config", "override-counts"] as const,
   changes: ["config", "changes"] as const,
   secrets: ["config", "secrets"] as const,
   edges: ["edges"] as const,

@@ -65,7 +65,7 @@ describe("the lookup provider collection", () => {
     const row = within(table).getByRole("link", { name: String(PROVIDER.name) }).closest("tr")!;
     expect(within(row).getByRole("link", { name: String(PROVIDER.name) })).toHaveAttribute("href", "/lookup-providers/q9");
     expect(row).toHaveTextContent("Not run yet");
-    await waitFor(() => expect(within(row).getByRole("link", { name: "default" })).toHaveAttribute("href", "/profiles/default?tab=protection&step=lookups"), T);
+    await waitFor(() => expect(within(row).getByRole("link", { name: "default" })).toHaveAttribute("href", "/profiles/default?tab=settings&step=lookups"), T);
     expect(row).toHaveTextContent("default after answering");
     expect(screen.getByRole("link", { name: /New lookup provider/ })).toHaveAttribute("href", "/new/lookup-provider");
   });
@@ -170,7 +170,7 @@ describe("a lookup provider's overview (status, Test now, Flush)", () => {
     attach(profiles, "before_answer");
     renderApp("/lookup-providers/q9");
     const asked = await screen.findByRole("link", { name: /Before answering for.*default/ }, T);
-    expect(asked).toHaveAttribute("href", "/profiles/default?tab=protection&step=lookups");
+    expect(asked).toHaveAttribute("href", "/profiles/default?tab=settings&step=lookups");
   });
 
   it("runs Test now and keeps the result on the page; shows core's refusal when the module has no self-test", async () => {
@@ -409,7 +409,7 @@ describe("deleting a lookup provider", () => {
     attach(profiles, "before_answer");
     renderApp("/lookup-providers/q9?tab=settings");
     const why = await screen.findByText(/Core refuses to delete a lookup provider that something still names/, undefined, T);
-    expect(within(why.parentElement!).getByRole("link", { name: "Default" })).toHaveAttribute("href", "/profiles/default?tab=protection&step=lookups");
+    expect(within(why.parentElement!).getByRole("link", { name: "Default" })).toHaveAttribute("href", "/profiles/default?tab=settings&step=lookups");
     expect(why.parentElement!).toHaveTextContent("Profile Default asks it before answering.");
     expect(screen.queryByRole("button", { name: /Delete lookup provider/ })).toBeNull();
     expect(mutations(calls)).toHaveLength(0);

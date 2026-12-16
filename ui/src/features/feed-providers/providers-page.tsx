@@ -20,7 +20,6 @@ import { formatNumber } from "@/lib/format";
 import { escapeControl } from "@/lib/text";
 import { PresetOf } from "@/features/presets/preset-link";
 import { PresetPicker, PresetsButton } from "@/features/presets/preset-picker";
-import { OverrideCount } from "@/features/lists/override-count";
 import { PROVIDER_STATE, pendingByProvider, providerState, providerUrl, triggerLabel, useFeedPresets, type ProviderState } from "./data";
 
 type Row = FeedProviderDef & { st?: ProviderStatus; state: ProviderState | null; pending: number | null };
@@ -44,7 +43,6 @@ function columns(reading: boolean, presets: React.ComponentProps<typeof PresetOf
           </span>
           <span className="font-mono text-caption text-muted-foreground">{escapeControl(p.id ?? "")}</span>
           <PresetOf kind="feed" def={p} presets={presets} />
-          <OverrideCount kind="feed_providers" id={p.id} />
         </span>
       ),
     },

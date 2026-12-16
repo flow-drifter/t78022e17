@@ -977,7 +977,8 @@ test("Protect lists and their editors fit a phone and keep the chosen device in 
   await page.getByRole("link", { name: "Default", exact: true }).click();
   await page.getByRole("heading", { name: "Who gets this profile", exact: true }).waitFor();
   await fits();
-  await page.getByRole("tab", { name: "Protection", exact: true }).click();
+  await page.getByRole("tab", { name: "Settings", exact: true }).click();
+  await page.getByRole("link", { name: /^Block bundles/ }).click();
   await page.getByRole("heading", { name: "Block bundles", exact: true }).waitFor();
   await page.getByRole("link", { name: /^Blocked replies/ }).click();
   await page.getByRole("combobox", { name: "Blocked reply", exact: true }).waitFor();

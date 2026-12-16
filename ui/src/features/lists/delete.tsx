@@ -38,7 +38,7 @@ const profile = (p: ProfileDef, how: string, step: "block" | "allow" | "trial" |
   label: p.name || p.id || "",
   to: "/profiles/$profileId",
   params: { profileId: p.id ?? "" },
-  search: { tab: step === "alerts" ? "settings" : "protection", step },
+  search: { tab: "settings", step },
   how,
 });
 

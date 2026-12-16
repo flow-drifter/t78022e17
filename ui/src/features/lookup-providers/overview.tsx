@@ -73,7 +73,7 @@ export function AskedBy({ provider }: { provider: LookupProviderDef }) {
   return (
     <PairBadges label="Asked by">
       {uses.map(({ profile, timing }) => (
-        <PairBadge key={`${profile.id}-${timing}`} k={`${label(LOOKUP_TIMING, timing)} for`} to="/profiles/$profileId" params={{ profileId: profile.id ?? "" }} search={{ tab: "protection", step: "lookups" }} tone={timing === "before_answer" ? "neutral" : "observing"} mono>
+        <PairBadge key={`${profile.id}-${timing}`} k={`${label(LOOKUP_TIMING, timing)} for`} to="/profiles/$profileId" params={{ profileId: profile.id ?? "" }} search={{ tab: "settings", step: "lookups" }} tone={timing === "before_answer" ? "neutral" : "observing"} mono>
           {profile.id}
         </PairBadge>
       ))}
