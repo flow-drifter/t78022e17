@@ -667,9 +667,7 @@ fn ids_redirect(nat4: &str, nat6: &str, interfaces: &[&str], ipv6: bool, port: u
         redirect: vec![RedirectCheck {
             interfaces: interfaces.iter().map(|s| s.to_string()).collect(),
             port,
-            addr: None,
             ipv6,
-            ipv6_listener: None,
         }],
         ..req(&[("br0", FwMode::Enforce)])
     };
@@ -719,9 +717,7 @@ fn ucgf_6019_block_all_reject_all_three_logging_modes() {
     with_dns6.redirect = vec![RedirectCheck {
         interfaces: vec!["br0".into(), "br99".into()],
         port: 5335,
-        addr: None,
         ipv6: false,
-        ipv6_listener: None,
     }];
     g.b.set_table(
         Family::V4,
@@ -922,9 +918,7 @@ fn ucgf_6019_nat_prerouting_order_and_dnsfilter() {
         redirect: vec![RedirectCheck {
             interfaces: vec!["br0".into(), "br99".into()],
             port: 5335,
-            addr: None,
             ipv6: true,
-            ipv6_listener: None,
         }],
         ..req(&[("br0", FwMode::Enforce), ("br99", FwMode::Enforce)])
     };

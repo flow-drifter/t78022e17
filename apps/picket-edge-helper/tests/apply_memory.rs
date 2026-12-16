@@ -77,9 +77,7 @@ fn bounded_apply_decode_and_semantic_parity() {
         redirect: vec![RedirectCheck {
             interfaces: (0..MAX_INTERFACES).map(|i| format!("br{i}")).collect(),
             port: 5335,
-            addr: None,
             ipv6: true,
-            ipv6_listener: None,
         }],
     };
     for mode in [FwMode::Enforce, FwMode::Monitor, FwMode::Off] {

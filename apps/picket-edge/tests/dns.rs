@@ -5104,54 +5104,77 @@ async fn an_answer_the_firewall_refuses_is_a_servfail_that_says_why() {
     env.shutdown().await;
 }
 
+/// Moves the config's first listener to a port free for UDP and TCP on every address, and waits
+/// until it is bound. Another test may take the port first: then to another one.
+async fn move_to_free_port(env: &Env, cfg: &mut Value) -> u16 {
+    use picket_edge::dns::listeners::ListenerState;
+    loop {
+        let udp = std::net::UdpSocket::bind("[::]:0").unwrap();
+        let at = udp.local_addr().unwrap();
+        if std::net::TcpListener::bind(at).is_err() {
+            continue;
+        }
+        drop(udp);
+        cfg["listeners"][0]["bind"] = json!(at.to_string());
+        env.set_config(cfg).await;
+        let state = || {
+            let all = env.edge().dns.listeners.status();
+            all.iter()
+                .find(|l| l.bind == at.to_string())
+                .map(|l| l.state.clone())
+        };
+        assert!(wait_until(T, || state().is_some()).await);
+        if state() == Some(ListenerState::Bound) {
+            return at.port();
+        }
+    }
+}
+
 /// A port change closes the old port as the new one opens. The new one is probed and reported at
 /// once: redirects can't follow it before that, so clients have no DNS until then.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_moved_listener_closes_its_old_port_and_is_probed_at_once() {
+async fn a_moved_listener_closes_its_old_port_and_is_reported_at_once() {
+    let h = crate::helperkit::start();
     let up = FakeUpstream::plain(ok_upstream()).await;
     let mut cfg = one_upstream(&up, "udp");
-    cfg["listeners"] = json!([{"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"}]);
+    cfg["listeners"] = json!([{"id": "lan-dns", "proto": "dns", "bind": "[::]:0"}]);
     cfg["unifi"] = json!({"networks": [{"network": picket_edge::testkit::NETWORK, "redirect": true}]});
     let env = start(cfg.clone(), |t| {
-        // There is no helper to wait for.
-        t.firewall.seed_wait = Duration::from_millis(50);
+        t.firewall.socket = h.path.clone();
         // Only a new target sends a heartbeat within this test.
         t.session.heartbeat = Duration::from_secs(60);
         // The watchdog's query to a port that closes meanwhile holds up the probe until it times out.
         t.dns.watchdog_every = Duration::from_secs(60);
     })
     .await;
-    let listeners = &env.edge().dns.listeners;
-    let proven = |at| wait_until(T, move || listeners.proven_targets().iter().eq([&at]));
-    let old = env.addr("lan-dns");
-    cfg["listeners"][0]["bind"] = json!("127.0.0.2:0");
-    let heartbeats = || env.core.with(|s| s.heartbeats.len());
-    assert!(proven(old).await);
-    assert!(wait_until(T, || heartbeats() > 0).await);
-    let before = heartbeats();
-    env.set_config(&cfg).await;
-    assert!(
-        wait_until(T, || listeners
-            .local_addrs("lan-dns")
-            .first()
-            .is_some_and(|a| *a != old))
-        .await
-    );
-    let new = env.addr("lan-dns");
+    // At the network's gateway address.
+    let target = |port: u16| std::net::SocketAddr::from(([127, 255, 255, 254], port));
+    let core = &env.core;
+    let reported = |port| {
+        let at = Some(target(port));
+        wait_until(T, move || {
+            core.with(|s| {
+                let mut families = s
+                    .heartbeats
+                    .iter()
+                    .flat_map(|hb| hb.unifi_networks.iter().flat_map(|n| &n.families));
+                families.any(|f| f.target == at)
+            })
+        })
+    };
+    let old = move_to_free_port(&env, &mut cfg).await;
+    assert!(reported(old).await);
+    let new = move_to_free_port(&env, &mut cfg).await;
     let opened = std::time::Instant::now();
-    assert!(proven(new).await);
-    assert!(
-        wait_until(T, || heartbeats() > before).await,
-        "a heartbeat at once"
-    );
+    assert!(reported(new).await);
     assert!(
         opened.elapsed() < Duration::from_secs(2),
         "{:?}",
         opened.elapsed()
     );
-    assert_eq!(udp_q(new, &Q::new("x.example", 1)).await.rcode, 0);
+    assert_eq!(udp_q(target(new), &Q::new("x.example", 1)).await.rcode, 0);
     assert!(
-        udp(old, &Q::new("x.example", 1).bytes()).await.is_none(),
+        udp(target(old), &Q::new("x.example", 1).bytes()).await.is_none(),
         "the old port is closed"
     );
     env.shutdown().await;

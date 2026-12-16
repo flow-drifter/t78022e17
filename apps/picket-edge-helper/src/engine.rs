@@ -16,8 +16,8 @@ use ipnet::IpNet;
 use picket_api::edge_config::FwMode;
 use picket_api::helper::{
     ApplyRequest, ApplyResponse, CatchAllFinding, Conditions, DnsCoverage, FwNetwork, HelperError, IfName,
-    LocalDst, MAX_LOCAL_DST_NETS, MAX_LOCAL_DST_TOTAL, RedirectCheck, RulesRepaired, SetStatus, error_code,
-    sets,
+    ListenerTarget, LocalDst, MAX_LOCAL_DST_NETS, MAX_LOCAL_DST_TOTAL, RedirectCheck, RulesRepaired,
+    SetStatus, error_code, sets,
 };
 use tokio::sync::oneshot;
 
@@ -841,15 +841,9 @@ impl<B: Backend> Engine<B> {
         let mut out: BTreeMap<Family, BTreeMap<String, bool>> = BTreeMap::new();
         for (f, t) in tables {
             for r in checks.iter().filter(|r| *f == Family::V4 || r.ipv6) {
-                let l = r.listener(*f == Family::V6);
-                out.entry(*f).or_default().extend(redirect_coverage(
-                    t,
-                    *f,
-                    &r.interfaces,
-                    l.port,
-                    l.addr,
-                    addrs,
-                ));
+                out.entry(*f)
+                    .or_default()
+                    .extend(redirect_coverage(t, *f, &r.interfaces, r.port, addrs));
             }
         }
         out
@@ -971,7 +965,7 @@ impl<B: Backend> Engine<B> {
                         interface: iface.clone(),
                         family: f.label().into(),
                         coverage: coverage.into(),
-                        listener: (coverage == "redirect").then(|| r.listener(f == Family::V6)),
+                        listener: (coverage == "redirect").then_some(ListenerTarget { port: r.port }),
                         reason,
                     });
                 }

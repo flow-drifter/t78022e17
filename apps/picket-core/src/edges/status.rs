@@ -336,24 +336,33 @@ fn condition_steps(c: &Condition, dns: &crate::settings::EdgeDnsSettings) -> Opt
             };
             let bypass =
                 "so clients on these networks may use another resolver and bypass Picket's DNS filtering";
-            if c.detail.as_ref().is_some_and(|d| d["reason"].is_string()) {
+            let rejects = reported_links(c, "reject_interfaces");
+            let redirects: Vec<_> = links.into_iter().filter(|i| !rejects.contains(i)).collect();
+            let unread = c.detail.as_ref().is_some_and(|d| d["reason"].is_string());
+            // The failed read may concern only the rejects or only the redirects: with both, each
+            // keeps its own advice.
+            if unread && (rejects.is_empty() || redirects.is_empty()) {
                 return Some(format!(
                     "Picket couldn't check {family} DNS interception on the redirected networks{nets} at all, {bypass}. \
                      It checks again every few seconds; if this persists, see picket-edge-helper's log on the edge."
                 ));
             }
-            let rejects = reported_links(c, "reject_interfaces");
             if family == "ipv6" && !rejects.is_empty() {
-                let redirects: Vec<_> = links.into_iter().filter(|i| !rejects.contains(i)).collect();
                 let mut steps = format!(
                     "Verify the IPv6 DNS reject on {}. Check that no firewall policy accepts port 53 or DNS-over-TLS ahead of the gateway's user hooks.",
                     rejects.join(", ")
                 );
                 if !redirects.is_empty() {
                     steps.push_str(&format!(
-                        " Check the IPv6 Destination NAT rule on {}.",
+                        " Check that the IPv6 Destination NAT rule on {} sends TCP and UDP port 53 to the gateway's own IPv6 address on that network at port {dns_port}.",
                         redirects.join(", ")
                     ));
+                }
+                if unread {
+                    steps.push_str(
+                        " Part of the gateway's rules couldn't be read, so some of this may be in place. Picket checks \
+                         again every few seconds; if this persists, see picket-edge-helper's log on the edge.",
+                    );
                 }
                 return Some(steps);
             }
@@ -2339,9 +2348,17 @@ mod tests {
         assert!(reject_only.contains("IPv6 DNS reject on br0"), "{reject_only}");
         assert!(!reject_only.contains("Destination NAT"), "{reject_only}");
         let detail = json!({"interfaces":["br0","br1"], "reject_interfaces":["br0"]});
-        let mixed = condition_steps(&c("ipv6", Some(detail)), &dns(5335)).unwrap();
+        let mixed = condition_steps(&c("ipv6", Some(detail)), &dns(5400)).unwrap();
         assert!(
-            mixed.contains("reject on br0") && mixed.contains("NAT rule on br1"),
+            mixed.contains("reject on br0")
+                && mixed.contains("NAT rule on br1")
+                && mixed.contains("own IPv6 address on that network at port 5400"),
+            "{mixed}"
+        );
+        let detail = json!({"interfaces":["br0","br1"], "reject_interfaces":["br0"], "reason": "x"});
+        let mixed = condition_steps(&c("ipv6", Some(detail)), &dns(5400)).unwrap();
+        assert!(
+            mixed.contains("at port 5400") && mixed.contains("couldn't be read"),
             "{mixed}"
         );
         let s = condition_steps(

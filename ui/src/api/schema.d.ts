@@ -3441,8 +3441,7 @@ export type FamilyStatus = {
     family?: Family;
     /**
      * The address and port a redirect of this family must reach: the bound `dns` listener at
-     * the network's gateway address (a wildcard listener) or at its own address, once a probe
-     * over UDP and TCP to that address and port was answered. `None` while none is proven
+     * the network's gateway address, once a probe over UDP and TCP there was answered. `None` while none is proven
      * there; core then keeps the target it had.
      */
     target?: string | null;

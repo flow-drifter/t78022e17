@@ -211,40 +211,16 @@ pub struct ApplyRequest {
 #[serde(default)]
 pub struct RedirectCheck {
     pub interfaces: Vec<String>,
-    /// The `dns` listener's port the redirect must target.
+    /// The `dns` listener's port: the redirect must reach it at one of the gateway's own addresses.
     pub port: u16,
-    /// The listener's address when it binds a specific one: the only address the redirect may
-    /// target. `None` for a wildcard bind (any of the gateway's own addresses).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub addr: Option<IpAddr>,
     pub ipv6: bool,
-    /// With `ipv6`: the listener IPv6's redirect must target when it isn't `port` and `addr`
-    /// (separate `dns` listeners per family).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ipv6_listener: Option<ListenerTarget>,
 }
 
-/// A `dns` listener a redirect must target.
+/// The `dns` listener a redirect was proven to reach.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ListenerTarget {
     pub port: u16,
-    /// Its address when it binds a specific one; `None` for a wildcard bind.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub addr: Option<IpAddr>,
-}
-
-impl RedirectCheck {
-    /// The listener the redirect of IPv4 (`v6` false) or IPv6 must target.
-    pub fn listener(&self, v6: bool) -> ListenerTarget {
-        match self.ipv6_listener {
-            Some(l) if v6 => l,
-            _ => ListenerTarget {
-                port: self.port,
-                addr: self.addr,
-            },
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
