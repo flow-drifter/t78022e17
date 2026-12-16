@@ -17,7 +17,7 @@ async fn csr_signs_only_assigned_managed_listeners_with_names_from_core() {
         ("b-dot", &b.id, true),
     ] {
         let mut body = json!({"id": id, "name": id, "proto": if managed { "dot" } else { "dns" },
-            "bind": if id == "b-dot" { "192.168.1.2:853" } else if managed { "192.168.1.1:853" } else { "192.168.1.1:5335" },
+            "bind": if id == "b-dot" { "192.168.1.2:853" } else if managed { "192.168.1.1:853" } else { "192.168.1.1:5336" },
             "edges": [edge]});
         if managed {
             body["tls"] = json!({"managed": if id == "b-dot" { "b.home.arpa" } else { "dns.home.arpa" }});

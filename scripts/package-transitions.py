@@ -11,12 +11,11 @@ systemd and the packages; this file talks to core and to the edge's DNS listener
   expect HOST:PORT NAME allowed|blocked
                              (root) asks the edge for NAME (A) from that client and checks the answer
   enroll NAME                approves the one pending edge as NAME; prints its id
-  policy EDGE UPSTREAM_PORT LISTENER_BIND CONTROLLER
+  policy EDGE UPSTREAM_PORT CONTROLLER
                              connects EDGE to the UniFi controller CONTROLLER names (the file
                              `picket-test-edge controller` wrote) and gives its network the
                              default profile, with the policy E2 checks: an upstream group with
-                             the local server above, a dns listener on LISTENER_BIND for EDGE,
-                             BLOCKED_NAME in the manual block feed, and automatic updates off for
+                             the local server above, BLOCKED_NAME in the manual block feed, and automatic updates off for
                              EDGE (the update E2 makes is the operator's)
   edge-id NAME               the id of the edge named NAME
   edge-port                  core's edge API port (settings)
@@ -395,7 +394,7 @@ def unifi_status(edge: str) -> dict:
     return next((e for e in get("/unifi/status")["edges"] if e["edge"] == edge), {})
 
 
-def policy(edge: str, upstream_port: int, bind: str, controller: str) -> None:
+def policy(edge: str, upstream_port: int, controller: str) -> None:
     connect(edge, controller)
     api(
         "POST",
@@ -407,7 +406,6 @@ def policy(edge: str, upstream_port: int, bind: str, controller: str) -> None:
     profile = get("/profiles/default")
     profile["upstream_group"] = "e2-local"
     api("PUT", "/profiles/default", profile)
-    api("POST", "/listeners", {"id": "e2-dns", "name": "E2 DNS", "proto": "dns", "bind": bind, "edges": [edge]})
     # Both names match the block bundle. Only the allow bundle can rescue ALLOWED_NAME.
     api("POST", "/feeds/manual-allow/file/lines", {"lines": [f"||{ALLOWED_NAME}^"]})
     api("POST", "/feeds/manual-block/file/lines", {"lines": [f"||{BLOCKED_NAME}^", f"||{ALLOWED_NAME}^"]})
@@ -517,7 +515,7 @@ def main(argv: list[str]) -> None:
         "lan": lambda: lan(args[0], args[1]),
         "expect": lambda: (enter_lan(), expect(args[0], args[1], args[2])),
         "enroll": lambda: enroll(args[0]),
-        "policy": lambda: policy(args[0], int(args[1]), args[2], args[3]),
+        "policy": lambda: policy(args[0], int(args[1]), args[2]),
         "edge-id": lambda: edge_id(args[0]),
         "edge-port": edge_port,
         "wait-online": lambda: wait_online(args[0], args[1], int(args[2])),

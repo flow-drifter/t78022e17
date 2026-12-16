@@ -31,6 +31,9 @@
     "bind": null,
     "port": 18964
    },
+   "edge_dns": {
+    "port": 5335
+   },
    "lanca": {
     "zones": [
      "home.arpa"
@@ -26541,6 +26544,9 @@
      "bind": null,
      "port": 18964
     },
+    "edge_dns": {
+     "port": 5335
+    },
     "lanca": {
      "zones": [
       "home.arpa",
@@ -26645,6 +26651,9 @@
    "edge_api": {
     "bind": null,
     "port": 18964
+   },
+   "edge_dns": {
+    "port": 5335
    },
    "lanca": {
     "zones": [
@@ -26760,6 +26769,9 @@
     "bind": null,
     "port": 18964
    },
+   "edge_dns": {
+    "port": 5335
+   },
    "lanca": {
     "zones": [
      "home.arpa",
@@ -26856,6 +26868,9 @@
    "edge_api": {
     "bind": null,
     "port": 18964
+   },
+   "edge_dns": {
+    "port": 5335
    },
    "lanca": {
     "zones": [
@@ -26967,6 +26982,9 @@
    "edge_api": {
     "bind": null,
     "port": 18964
+   },
+   "edge_dns": {
+    "port": 5335
    },
    "lanca": {
     "zones": [
@@ -28614,6 +28632,9 @@
    "edge_api": {
     "bind": null,
     "port": 18966
+   },
+   "edge_dns": {
+    "port": 5335
    },
    "lanca": {
     "zones": [

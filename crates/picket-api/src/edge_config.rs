@@ -176,6 +176,12 @@ pub enum ListenerProto {
     Doh,
 }
 
+/// The id of the plain-DNS listener core gives every edge: on every address, over IPv4 and IPv6.
+/// UniFi's redirects send port 53 to it, and the edge refuses a source on no known network.
+pub const DNS_LISTENER: &str = "dns";
+/// The port it listens on unless `edge_dns.port` names another. UniFi OS holds port 53 itself.
+pub const DEFAULT_DNS_PORT: u16 = 5335;
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct Listener {

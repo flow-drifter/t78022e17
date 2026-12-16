@@ -475,7 +475,7 @@ async fn approved(c: &common::Core, d: &Dirs) -> (service::Running, String) {
 /// name too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_real_edge_activates_a_bundle_and_blocks_a_name() {
-    use common::bundles::{build, put_entity, save};
+    use common::bundles::{build, save};
     let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
     c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
     save(&c, "manual-block", "||blocked.example^\n").await;
@@ -483,14 +483,6 @@ async fn the_real_edge_activates_a_bundle_and_blocks_a_name() {
     let d = dirs();
     let (r, id) = approved(&c, &d).await;
     let edge = Arc::clone(&r.edge);
-    put_entity(
-        &c,
-        "listeners",
-        "lan-dns",
-        json!({"id": "lan-dns", "name": "lan-dns", "proto": "dns",
-               "bind": format!("127.0.0.1:{}", common::free_port()), "edges": [id]}),
-    )
-    .await;
     let runs_head = |edge: &Arc<picket_edge::edge::Edge>, h: &str| {
         let short = picket_api::ids::short_id(h).to_owned();
         edge.active().versions.as_ref().is_some_and(|v| {
@@ -499,14 +491,14 @@ async fn the_real_edge_activates_a_bundle_and_blocks_a_name() {
     };
     assert!(
         eventually_long(|| async {
-            runs_head(&edge, &h1) && !edge.dns.listeners.local_addrs("lan-dns").is_empty()
+            runs_head(&edge, &h1) && !edge.dns.listeners.local_addrs("dns").is_empty()
         })
         .await,
         "the edge runs block-common {h1} with its listener up: versions {:?}",
         edge.active().versions
     );
     let _controller = common::unifi::assign_simulated(&c, &edge, &id, "default").await;
-    let addr = edge.dns.listeners.local_addrs("lan-dns")[0];
+    let addr = edge.dns.listeners.local_addrs("dns")[0];
     assert!(
         blocked(addr, "blocked.example").await,
         "blocked through the edge's listener"
@@ -552,17 +544,9 @@ async fn a_moved_network_keeps_its_dns_while_the_edges_config_is_held() {
     let d = dirs();
     let (r, id) = approved(&c, &d).await;
     let edge = Arc::clone(&r.edge);
-    put_entity(
-        &c,
-        "listeners",
-        "lan-dns",
-        json!({"id": "lan-dns", "name": "lan-dns", "proto": "dns",
-               "bind": format!("127.0.0.1:{}", common::free_port()), "edges": [id]}),
-    )
-    .await;
-    assert!(eventually_long(|| async { !edge.dns.listeners.local_addrs("lan-dns").is_empty() }).await);
+    assert!(eventually_long(|| async { !edge.dns.listeners.local_addrs("dns").is_empty() }).await);
     let _controller = common::unifi::assign_simulated(&c, &edge, &id, "default").await;
-    let addr = edge.dns.listeners.local_addrs("lan-dns")[0];
+    let addr = edge.dns.listeners.local_addrs("dns")[0];
     assert!(eventually_long(|| async { blocked(addr, "blocked.example").await }).await);
 
     // The new profile needs a list over the edge's budget, so core holds the edge's config.

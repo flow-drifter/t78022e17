@@ -42,8 +42,8 @@ pub fn link_table(name: &str) -> Table {
     table
 }
 
-/// Puts the edge on the simulated LAN, its clients `127.0.0.1` to `127.0.1.255` and `::1`.
-/// Storage is the data directory alone.
+/// Puts the edge on the simulated LAN, its clients `127.0.0.1` to `127.0.1.255` and `::1`, and its
+/// built-in DNS on a free port of 127.0.0.1. Storage is the data directory alone.
 pub fn simulate(t: &mut Tuning) {
     t.interfaces = Some(Interfaces::simulated(link_table("lo")));
     let neighbours = Neighbours::new();
@@ -58,6 +58,7 @@ pub fn simulate(t: &mut Tuning) {
     neighbours.replace_on(&entries);
     t.neighbours = Some(neighbours);
     t.storage.cold_in_data_dir = true;
+    t.dns.dns_bind = Some((std::net::Ipv4Addr::LOCALHOST, 0).into());
 }
 
 /// A controller with one site, whose one network has `subnets`: an IPv4 one, then any IPv6 one,

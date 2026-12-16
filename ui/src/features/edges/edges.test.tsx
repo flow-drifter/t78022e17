@@ -319,14 +319,14 @@ describe("an edge's page", () => {
     networkCore({}, [{ method: "GET", path: "/listeners", body: () => new Promise((r) => (resolveListeners = r)) }]);
     const view = renderApp(`/edges/${EDGE_ID}`);
     expect(await screen.findByText("Checking which listeners are assigned to this edge…", undefined, T)).toBeInTheDocument();
-    expect(screen.queryByText(/No listener is assigned to this edge/)).toBeNull();
+    expect(screen.queryByText(/No other listener is assigned to this edge/)).toBeNull();
     resolveListeners(page([]));
-    expect(await screen.findByText(/No listener is assigned to this edge, so it answers no queries/, undefined, T)).toBeInTheDocument();
+    expect(await screen.findByText(/No other listener is assigned to this edge/, undefined, T)).toBeInTheDocument();
     view.unmount();
     networkCore({}, [{ method: "GET", path: "/listeners", body: () => reply(500, { error: { code: "internal", message: "boom" } }) }]);
     renderApp(`/edges/${EDGE_ID}`);
     expect(await screen.findByText("Which listeners are assigned to this edge is not known: the listeners could not be read.", undefined, T)).toBeInTheDocument();
-    expect(screen.queryByText(/No listener is assigned to this edge/)).toBeNull();
+    expect(screen.queryByText(/No other listener is assigned to this edge/)).toBeNull();
   });
 
   it("says when a refresh of its listeners failed while it shows the last read, with Retry (#409)", async () => {
@@ -337,7 +337,7 @@ describe("an edge's page", () => {
     ]);
     const { queryClient } = renderApp(`/edges/${EDGE_ID}`);
     const panel = (title: string) => screen.getByRole("region", { name: title });
-    expect(await screen.findByText(/No listener is assigned to this edge/, undefined, T)).toBeInTheDocument();
+    expect(await screen.findByText(/No other listener is assigned to this edge/, undefined, T)).toBeInTheDocument();
     await screen.findByRole("table", { name: "Interfaces the edge reports" }, T);
     expect(screen.queryByTestId("refetch-error")).toBeNull();
     failing = true;
@@ -347,7 +347,7 @@ describe("an edge's page", () => {
     await waitFor(() => expect(screen.getAllByTestId("refetch-error")).toHaveLength(2), T);
     // The last read stays, each panel that uses it says it may be out of date.
     expect(within(panel("Listeners")).getByTestId("refetch-error")).toHaveTextContent("Couldn't refresh the listeners: core is busy.");
-    expect(within(panel("Listeners")).getByText(/No listener is assigned to this edge/)).toBeInTheDocument();
+    expect(within(panel("Listeners")).getByText(/No other listener is assigned to this edge/)).toBeInTheDocument();
     expect(within(panel("Network interfaces")).getByTestId("refetch-error")).toHaveTextContent("Couldn't refresh the listeners: core is busy.");
     failing = false;
     await user.click(within(within(panel("Listeners")).getByTestId("refetch-error")).getByRole("button", { name: "Retry" }));

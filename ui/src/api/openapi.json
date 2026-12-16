@@ -5101,6 +5101,20 @@
         ],
         "type": "object"
       },
+      "EdgeDnsSettings": {
+        "description": "DNS on every edge.",
+        "properties": {
+          "port": {
+            "default": 5335,
+            "description": "The port every edge answers plain DNS on, over UDP and TCP. Picket's redirects in UniFi\nsend port 53 there. DNS on the redirected networks stops until each edge's redirects name\na changed port, usually a few seconds.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
       "EdgeDraft": {
         "additionalProperties": true,
         "description": "An edge as a save would send it: its identity and host fields, and the settings it sets only.",
@@ -18998,6 +19012,12 @@
               "port": 7443
             }
           },
+          "edge_dns": {
+            "$ref": "#/components/schemas/EdgeDnsSettings",
+            "default": {
+              "port": 5335
+            }
+          },
           "feeds": {
             "$ref": "#/components/schemas/FeedsSettings",
             "default": {
@@ -19413,6 +19433,28 @@
                   }
                 ],
                 "description": "The edge API port (mTLS)."
+              }
+            },
+            "type": "object"
+          },
+          "edge_dns": {
+            "description": "DNS on every edge.",
+            "properties": {
+              "port": {
+                "anyOf": [
+                  {
+                    "default": 5335,
+                    "description": "The port every edge answers plain DNS on, over UDP and TCP. Picket's redirects in UniFi\nsend port 53 there. DNS on the redirected networks stops until each edge's redirects name\na changed port, usually a few seconds.",
+                    "format": "uint16",
+                    "maximum": 65535,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The port every edge answers plain DNS on, over UDP and TCP. Picket's redirects in UniFi\nsend port 53 there. DNS on the redirected networks stops until each edge's redirects name\na changed port, usually a few seconds."
               }
             },
             "type": "object"

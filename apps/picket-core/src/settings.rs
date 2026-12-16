@@ -49,6 +49,7 @@ pub const KEYS: &[&str] = &[
     "metrics.bind",
     "edge_api.port",
     "edge_api.bind",
+    "edge_dns.port",
     "lanca.zones",
     "retention.query_logs",
     "retention.metrics",
@@ -102,6 +103,7 @@ pub struct Settings {
     pub lists: ListsSettings,
     pub metrics: MetricsSettings,
     pub edge_api: EdgeApiSettings,
+    pub edge_dns: EdgeDnsSettings,
     pub lanca: LancaSettings,
     pub retention: RetentionSettings,
     /// Core's own resolver for feed, SQS and lookup-provider hostnames: `system` (the host's), or
@@ -266,6 +268,24 @@ impl Default for EdgeApiSettings {
         Self {
             port: picket_api::edge_api::DEFAULT_EDGE_PORT,
             bind: None,
+        }
+    }
+}
+
+/// DNS on every edge.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct EdgeDnsSettings {
+    /// The port every edge answers plain DNS on, over UDP and TCP. Picket's redirects in UniFi
+    /// send port 53 there. DNS on the redirected networks stops until each edge's redirects name
+    /// a changed port, usually a few seconds.
+    pub port: u16,
+}
+
+impl Default for EdgeDnsSettings {
+    fn default() -> Self {
+        Self {
+            port: picket_api::edge_config::DEFAULT_DNS_PORT,
         }
     }
 }
@@ -925,6 +945,9 @@ pub fn validate(s: &Settings) -> Vec<SettingIssue> {
         } else if let Some((_, other, _)) = ports[..i].iter().find(|(_, _, p)| p == port) {
             err(key, format!("{what} must differ from {other}"));
         }
+    }
+    if s.edge_dns.port == 0 {
+        err("edge_dns.port", "the edges' DNS port can't be 0".into());
     }
     for (key, bind) in [
         ("web.bind", s.web.bind),

@@ -246,6 +246,9 @@ pub struct DnsTuning {
     /// How long a cold read runs on after its query left before the drive counts as stalled
     /// ([`crate::bundles::pages::STALL_FLOOR`]).
     pub cold_stall_floor: Duration,
+    /// Where the built-in plain DNS listener binds instead of its port on every address.
+    #[cfg(feature = "testkit")]
+    pub dns_bind: Option<std::net::SocketAddr>,
 }
 
 impl Default for DnsTuning {
@@ -265,6 +268,8 @@ impl Default for DnsTuning {
             cold_budget: cold::QUERY_BUDGET,
             cold_hold: cold::HOLD,
             cold_stall_floor: crate::bundles::pages::STALL_FLOOR,
+            #[cfg(feature = "testkit")]
+            dns_bind: None,
         }
     }
 }

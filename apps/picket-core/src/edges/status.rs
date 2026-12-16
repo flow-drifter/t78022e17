@@ -49,8 +49,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use jiff::Timestamp;
+use picket_api::edge_config::DNS_LISTENER;
 use picket_api::logs::{BundleVersion, Versions, event_kind};
-use picket_api::session::{Condition, Heartbeat, Hello, UpdateOutcome};
+use picket_api::session::{Condition, Heartbeat, Hello, UpdateOutcome, condition_kind};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -185,6 +186,17 @@ fn condition_title(c: &Condition, name: &str) -> String {
             "unsupported" => "this UniFi controller has no NAT rule endpoint Picket can read".into(),
             _ => format!("a UniFi DNS redirect rule isn't confirmed ({key})"),
         },
+        "listener_failed" if key == DNS_LISTENER => {
+            let why = c
+                .detail
+                .as_ref()
+                .and_then(Value::as_str)
+                .unwrap_or("no reason reported");
+            format!(
+                "it doesn't answer plain DNS: {}",
+                crate::util::sanitize_for_message(why, 200)
+            )
+        }
         "listener_failed" => format!("listener {key} failed"),
         "ssd_unavailable" => "the SSD is unavailable".into(),
         "memory_low" => "memory is low".into(),
@@ -292,8 +304,13 @@ fn reported_links(c: &Condition, field: &str) -> Vec<String> {
 }
 
 /// Recovery steps for the administrator.
-fn condition_steps(c: &Condition) -> Option<String> {
+fn condition_steps(c: &Condition, dns_port: u16) -> Option<String> {
     match c.kind.as_str() {
+        "listener_failed" if c.key.as_deref() == Some(DNS_LISTENER) => Some(format!(
+            "Networks with a DNS profile get no answers from this edge. If another process on the gateway \
+             holds port {dns_port} (ss -ltnup shows it), stop it or set another port for the edges' DNS under \
+             Settings → Access. The edge keeps trying to open the port."
+        )),
         "redirect_missing" => {
             let family = c.key.as_deref().unwrap_or("ipv4");
             let links = reported_links(c, "interfaces");
@@ -327,9 +344,9 @@ fn condition_steps(c: &Condition) -> Option<String> {
             }
             Some(format!(
                 "Picket couldn't verify that every TCP and UDP port-53 flow on the redirected networks{nets} \
-                 reaches the gateway's own {family} address on that network, the dns listener's port, {bypass}. \
+                 reaches the gateway's own {family} address on that network at port {dns_port}, {bypass}. \
                  In the UniFi Network app, under Settings → Policy Table, check that each of these networks \
-                 has a Destination NAT rule for both TCP and UDP port 53 to that address and port, and that \
+                 has Picket's Destination NAT rule for both TCP and UDP port 53 to that address and port, and that \
                  no earlier NAT rule sends some port-53 traffic elsewhere. Picket checks a limited number of \
                  NAT rules, so a long chain of earlier rules can also stop it verifying the redirect."
             ))
@@ -404,12 +421,16 @@ impl ConditionContext {
         let edge = self.edge.as_str();
         let mut out = Vec::new();
         for c in list {
-            let Some((delayed, severity)) = condition_alert(&c.kind) else {
+            let Some((delayed, mut severity)) = condition_alert(&c.kind) else {
                 continue;
             };
+            // Every redirected network depends on it.
+            if c.kind == condition_kind::LISTENER_FAILED && c.key.as_deref() == Some(DNS_LISTENER) {
+                severity = Severity::Critical;
+            }
             let kind = delayed.kind();
             let mut details = json!({"edge": edge, "condition": c.kind, "key": c.key, "since": crate::util::ts(&c.since), "detail": c.detail});
-            if let Some(steps) = condition_steps(c) {
+            if let Some(steps) = condition_steps(c, self.settings.edge_dns.port) {
                 details["steps"] = Value::String(steps);
             }
             let spec = RaiseSpec::new(
@@ -2324,6 +2345,22 @@ mod tests {
     }
 
     #[test]
+    fn an_edge_that_cant_open_its_dns_port_says_so() {
+        let c = Condition {
+            kind: "listener_failed".into(),
+            key: Some("dns".into()),
+            since: Timestamp::UNIX_EPOCH,
+            detail: Some(json!("bind udp [::]:5335: Address already in use")),
+        };
+        assert_eq!(
+            condition_title(&c, "gw"),
+            "Edge gw: it doesn't answer plain DNS: bind udp [::]:5335: Address already in use"
+        );
+        let steps = condition_steps(&c, 5335).unwrap();
+        assert!(steps.contains("holds port 5335"), "{steps}");
+    }
+
+    #[test]
     fn redirect_steps_for_the_ipv6_reject_and_an_unreadable_table() {
         let c = |key: &str, detail: Option<Value>| Condition {
             kind: "redirect_missing".into(),
@@ -2331,27 +2368,36 @@ mod tests {
             since: Timestamp::UNIX_EPOCH,
             detail,
         };
-        let reject_only = condition_steps(&c(
-            "ipv6",
-            Some(json!({"interfaces": ["br0"], "reject_interfaces": ["br0"]})),
-        ))
+        let reject_only = condition_steps(
+            &c(
+                "ipv6",
+                Some(json!({"interfaces": ["br0"], "reject_interfaces": ["br0"]})),
+            ),
+            5335,
+        )
         .unwrap();
         assert!(reject_only.contains("IPv6 DNS reject on br0"), "{reject_only}");
         assert!(!reject_only.contains("Destination NAT"), "{reject_only}");
         let detail = json!({"interfaces":["br0","br1"], "reject_interfaces":["br0"]});
-        let mixed = condition_steps(&c("ipv6", Some(detail))).unwrap();
+        let mixed = condition_steps(&c("ipv6", Some(detail)), 5335).unwrap();
         assert!(
             mixed.contains("reject on br0") && mixed.contains("NAT rule on br1"),
             "{mixed}"
         );
-        let s = condition_steps(&c("ipv4", Some(json!({"interfaces": ["br0"], "reason": "x"})))).unwrap();
+        let s = condition_steps(
+            &c("ipv4", Some(json!({"interfaces": ["br0"], "reason": "x"}))),
+            5335,
+        )
+        .unwrap();
         assert!(s.contains("couldn't check ipv4 DNS interception"), "{s}");
+        let s = condition_steps(&c("ipv4", Some(json!({"interfaces": ["br0"]}))), 5400).unwrap();
+        assert!(s.contains("at port 5400"), "{s}");
         assert!(s.contains("(br0)"), "{s}");
-        let s = condition_steps(&c("ipv4", Some(json!({"interfaces": ["br0"]})))).unwrap();
+        let s = condition_steps(&c("ipv4", Some(json!({"interfaces": ["br0"]}))), 5335).unwrap();
         assert!(s.contains("Destination NAT rule"), "{s}");
         assert!(s.contains("(br0)"), "{s}");
         assert!(!s.contains("monitor and off"), "{s}");
-        let no_detail = condition_steps(&c("ipv4", None)).unwrap();
+        let no_detail = condition_steps(&c("ipv4", None), 5335).unwrap();
         assert!(!no_detail.contains("()"), "{no_detail}");
     }
 

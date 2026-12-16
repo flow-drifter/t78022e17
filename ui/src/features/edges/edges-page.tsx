@@ -103,7 +103,7 @@ function Edges({ edges, statuses, listeners }: { edges: EdgeView[]; statuses: Ed
       from: "md",
       cell: (e) => {
         const ids = e.listeners;
-        if (ids.length === 0) return <StatusText tone="neutral">None: it answers no queries</StatusText>;
+        if (ids.length === 0) return <StatusText tone="neutral">Plain DNS only</StatusText>;
         return (
           <span>
             {ids.slice(0, 4).map((id, i) => (

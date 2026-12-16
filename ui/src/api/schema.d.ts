@@ -2548,6 +2548,18 @@ export type EdgeDiagRecord = {
 };
 
 /**
+ * DNS on every edge.
+ */
+export type EdgeDnsSettings = {
+    /**
+     * The port every edge answers plain DNS on, over UDP and TCP. Picket's redirects in UniFi
+     * send port 53 there. DNS on the redirected networks stops until each edge's redirects name
+     * a changed port, usually a few seconds.
+     */
+    port?: number;
+};
+
+/**
  * An edge as a save would send it: its identity and host fields, and the settings it sets only.
  */
 export type EdgeDraft = {
@@ -8625,6 +8637,7 @@ export type Settings = {
     dnssec?: DnssecSettings;
     downloads?: DownloadsSettings;
     edge_api?: EdgeApiSettings;
+    edge_dns?: EdgeDnsSettings;
     feeds?: FeedsSettings;
     lanca?: LancaSettings;
     lists?: ListsSettings;
@@ -8734,6 +8747,17 @@ export type SettingsPatch = {
         bind?: string | null | null;
         /**
          * The edge API port (mTLS).
+         */
+        port?: number | null;
+    };
+    /**
+     * DNS on every edge.
+     */
+    edge_dns?: {
+        /**
+         * The port every edge answers plain DNS on, over UDP and TCP. Picket's redirects in UniFi
+         * send port 53 there. DNS on the redirected networks stops until each edge's redirects name
+         * a changed port, usually a few seconds.
          */
         port?: number | null;
     };
@@ -19456,6 +19480,7 @@ export interface components {
     EdgeDiagGap: EdgeDiagGap;
     EdgeDiagPage: EdgeDiagPage;
     EdgeDiagRecord: EdgeDiagRecord;
+    EdgeDnsSettings: EdgeDnsSettings;
     EdgeDraft: EdgeDraft;
     EdgeFirewall: EdgeFirewall;
     EdgePreview: EdgePreview;

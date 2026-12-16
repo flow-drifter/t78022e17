@@ -2680,6 +2680,9 @@
     "bind": null,
     "port": 17443
    },
+   "edge_dns": {
+    "port": 5335
+   },
    "feeds": {
     "max_download_mib": 256,
     "max_per_provider": 50

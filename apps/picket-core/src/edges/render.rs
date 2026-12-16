@@ -22,8 +22,8 @@ use std::net::SocketAddr;
 
 use picket_api::EdgeConfig;
 use picket_api::edge_config::{
-    EdgeInfo, InstallNow, Listener, LookupProviderConfig, LookupTiming, Manifest, MemoryConfig, ReleaseOffer,
-    RevokedAllows, Upstream, UpstreamGroup,
+    DNS_LISTENER, EdgeInfo, InstallNow, Listener, ListenerProto, LookupProviderConfig, LookupTiming,
+    Manifest, MemoryConfig, ReleaseOffer, RevokedAllows, Upstream, UpstreamGroup,
 };
 use serde::{Deserialize, Serialize};
 
@@ -430,6 +430,13 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
         ..EdgeConfig::default()
     };
 
+    // Plain DNS first: redirects go to the first plain listener that fits a network.
+    cfg.listeners.push(Listener {
+        id: DNS_LISTENER.into(),
+        proto: ListenerProto::Dns,
+        bind: format!("[::]:{}", model.settings.edge_dns.port),
+        ..Listener::default()
+    });
     // Listeners assigned to this edge, by id.
     for l in model
         .listeners
@@ -1596,14 +1603,23 @@ mod tests {
         assert_eq!(c.lanca_root, state().lanca_root);
         assert_eq!(
             c.listeners.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(),
-            vec!["lan-dns", "lan-doh"]
+            vec!["dns", "lan-dns", "lan-doh"]
         );
         // ips filled from a specific bind only.
         assert_eq!(
-            c.listeners[1].ips,
+            c.listeners[2].ips,
             vec!["192.168.1.1".parse::<std::net::IpAddr>().unwrap()]
         );
-        assert!(c.listeners[0].ips.is_empty());
+        assert!(c.listeners[1].ips.is_empty());
+        // Every edge's own plain DNS, first: at the port set for all of them.
+        let dns = &c.listeners[0];
+        assert_eq!((dns.proto, dns.bind.as_str()), (ListenerProto::Dns, "[::]:5335"));
+        let mut m = model();
+        m.settings.edge_dns.port = 5400;
+        assert_eq!(
+            render(&m, "e-01", &state()).unwrap().config.listeners[0].bind,
+            "[::]:5400"
+        );
         // Bundles: allow, block, scope; never trial, warn or unreferenced ones.
         let b: Vec<&str> = r.manifest.bundles.keys().map(String::as_str).collect();
         assert_eq!(b, vec!["adult", "allow-common", "block-common", "lookup-exclude"]);
@@ -1649,7 +1665,7 @@ mod tests {
         let mut s2 = state();
         s2.running = EdgeRunning::default();
         let r2 = render(&model(), "e-02", &s2).unwrap();
-        assert_eq!(r2.config.listeners.len(), 1);
+        assert_eq!(r2.config.listeners.len(), 2);
         assert!(r2.manifest.release.is_none());
         assert!(render(&model(), "nope", &s2).is_err());
     }

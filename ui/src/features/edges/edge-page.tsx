@@ -221,7 +221,7 @@ function Listeners({ edge, status, listeners }: Readonly<{ edge: EdgeView; statu
       {listenersReadNote(listeners)}
       {listeners.data !== undefined && (mine.length === 0 ? (
         <p className="text-body text-muted-foreground">
-          No listener is assigned to this edge, so it answers no queries. Assign one on its page under{" "}
+          No other listener is assigned to this edge. Plain DNS is built in, on the port set under Settings. For DNS over TLS or HTTPS, assign one on its page under{" "}
           <Link to="/listeners" className="underline underline-offset-2">
             Listeners
           </Link>

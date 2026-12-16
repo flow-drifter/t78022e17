@@ -592,7 +592,7 @@ async fn crash_loops_and_listener_flags_from_hello() {
         .config
         .apply(
             EntityKind::Listener,
-            Op::Create(json!({"id": "lan-dns", "name": "lan-dns", "proto": "dns", "bind": "192.168.1.1:5335", "edges": [a.id]})),
+            Op::Create(json!({"id": "lan-dns", "name": "lan-dns", "proto": "dns", "bind": "192.168.1.1:5336", "edges": [a.id]})),
             Actor::cli(),
             None,
         )
@@ -600,7 +600,7 @@ async fn crash_loops_and_listener_flags_from_hello() {
         .unwrap();
     let mut h = hello("b1");
     h["starts"] = json!(4);
-    h["allowed_binds"] = json!(["[::]:5335"]);
+    h["allowed_binds"] = json!(["[::]:5336"]);
     let (_ws, _) = a.session(h).await;
     let crash = format!("edge_crash_loop:{}", a.id);
     assert!(eventually(|| alert_open(&c, &crash)).await);
@@ -614,7 +614,7 @@ async fn crash_loops_and_listener_flags_from_hello() {
     let r = a
         .post_logs(&[
             json!({"t": "event", "ts": ts(Timestamp::now()), "boot": "b1", "seq": 1, "kind": "listener_rejected",
-                           "listener": "lan-dns", "bind": "192.168.1.1:5335"}),
+                           "listener": "lan-dns", "bind": "192.168.1.1:5336"}),
         ])
         .await;
     assert_eq!(r.status(), 200);
@@ -624,7 +624,7 @@ async fn crash_loops_and_listener_flags_from_hello() {
         .config
         .apply(
             EntityKind::Listener,
-            Op::Update("lan-dns".into(), json!({"id": "lan-dns", "name": "lan-dns", "proto": "dns", "bind": "192.168.1.1:5335", "edges": []})),
+            Op::Update("lan-dns".into(), json!({"id": "lan-dns", "name": "lan-dns", "proto": "dns", "bind": "192.168.1.1:5336", "edges": []})),
             Actor::cli(),
             None,
         )

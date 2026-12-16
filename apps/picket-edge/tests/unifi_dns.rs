@@ -371,7 +371,12 @@ impl Env {
         }
         let m = parse(&out.reply.expect("a reply"));
         if m.rcode == 5 {
-            assert_eq!(m.ede_codes(), vec![18], "{name}");
+            // Over UDP a source on no network gets no reason, so the reply is no longer than its query.
+            let codes = m.ede_codes();
+            assert!(
+                codes == [18] || (codes.is_empty() && proto == Proto::Udp),
+                "{name}: {codes:?}"
+            );
             Heard::Refused
         } else if m.ede_codes().contains(&15) {
             Heard::Blocked

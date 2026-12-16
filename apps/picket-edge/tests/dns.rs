@@ -3669,61 +3669,31 @@ async fn tc_on_a_udp_upstreams_tcp_retry_fails_that_upstream() {
     env.shutdown().await;
 }
 
-/// D6 (edge.md §16 "Not an open resolver"): a listener binds to a LAN address or to a wildcard
-/// restricted by `interfaces`. A wildcard bind without `interfaces` isn't opened, for any
-/// protocol, and holds `listener_failed` with the reason; with `interfaces` it serves.
+/// A listener on every address is no open resolver: it answers the assignment's networks and
+/// refuses any other source.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn wildcard_listeners_need_interfaces() {
+async fn a_wildcard_listener_answers_only_known_networks() {
+    let tcp_rcode = async |at, name: &str| parse(&tcp(at, &[Q::new(name, 1).bytes()]).await[0]).rcode;
     let up = FakeUpstream::plain(ok_upstream()).await;
     let mut cfg = one_upstream(&up, "udp");
-    cfg["listeners"] = json!([
-        {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"},
-        {"id": "open4", "proto": "dns", "bind": "0.0.0.0:0"},
-        {"id": "open6", "proto": "dot", "bind": "[::]:0", "tls": {"managed": "dns.home.arpa"}},
-        {"id": "lo-only", "proto": "dns", "bind": "0.0.0.0:0", "interfaces": ["lo"]},
-    ]);
-    let env = start(cfg.clone(), |_| {}).await;
+    cfg["listeners"] = json!([{"id": "lan-dns", "proto": "dns", "bind": "[::]:0"}]);
+    let env = start(cfg, |_| {}).await;
     let edge = Arc::clone(env.edge());
-    assert!(wait_until(T, || !edge.dns.listeners.local_addrs("lo-only").is_empty()).await);
-    let st = edge.dns.listeners.status();
-    for id in ["open4", "open6"] {
-        let s = st.iter().find(|s| s.id == id).unwrap();
-        assert_eq!(
-            s.state,
-            picket_edge::dns::listeners::ListenerState::Failed,
-            "{id}"
-        );
-        assert_eq!(
-            s.error.as_deref(),
-            Some(picket_edge::dns::listeners::OPEN_WILDCARD)
-        );
-        assert!(s.local.is_none(), "{id} isn't bound");
-        assert!(
-            edge.conditions
-                .snapshot()
-                .iter()
-                .any(|c| c.kind == "listener_failed" && c.key.as_deref() == Some(id)),
-            "{id} holds listener_failed"
-        );
-    }
-    // The wildcard restricted to `lo` answers on the loopback interface.
-    let port = edge.dns.listeners.local_addrs("lo-only")[0].port();
-    let m = udp_q(([127, 0, 0, 1], port).into(), &Q::new("x.example", 1)).await;
-    assert_eq!(m.rcode, 0);
-    // Adding interfaces opens it and clears the condition.
-    cfg["listeners"][1]["interfaces"] = json!(["lo"]);
-    env.set_config(&cfg).await;
-    assert!(wait_until(T, || !edge.dns.listeners.local_addrs("open4").is_empty()).await);
-    assert!(
-        wait_until(T, || {
-            !edge
-                .conditions
-                .snapshot()
-                .iter()
-                .any(|c| c.kind == "listener_failed" && c.key.as_deref() == Some("open4"))
-        })
-        .await
-    );
+    let port = env.dns().port();
+    let at = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    assert_eq!(udp_q(at, &Q::new("x.example", 1)).await.rcode, 0);
+    assert_eq!(tcp_rcode(at, "y.example").await, 0);
+    let mut none = picket_edge::testkit::assignment("default", vec![]);
+    none.networks.clear();
+    let version = edge.active().config_version.clone().unwrap();
+    picket_edge::testkit::hold(&edge, none, &version);
+    let asked = up.count();
+    assert_eq!(udp_q(at, &Q::new("z.example", 1)).await.rcode, 5);
+    assert_eq!(tcp_rcode(at, "z.example").await, 5);
+    assert_eq!(up.count(), asked, "nothing is looked up for it");
+    let q = Q::new("z.example", 1).bytes();
+    let reply = udp(at, &q).await.unwrap();
+    assert!(reply.len() <= q.len(), "{} bytes for {}", reply.len(), q.len());
     env.shutdown().await;
 }
 
