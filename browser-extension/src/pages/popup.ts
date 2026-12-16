@@ -6,8 +6,6 @@
 // edge's clock (this device's plus the skew the background learnt), and listed again once one
 // runs out: this device's own clock may be off by any amount.
 
-import browser from 'webextension-polyfill';
-
 import { describeError, DURATIONS, OUTCOME_UNKNOWN, type ApiError } from '../shared/api';
 import { send, type AllowList, type NewAllow, type State, type TabBlock } from '../shared/messages';
 import { DETECTION_ON_AFTER_RESTART } from '../shared/permissions';

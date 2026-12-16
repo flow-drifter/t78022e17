@@ -16,8 +16,8 @@ import { badScript } from './remote-code.mjs';
 export const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const dist = path.join(root, 'dist');
 
-/** Browsers' minimums: Brave (Chromium 120+) and Firefox 128 ESR. */
-const TARGET = ['chrome120', 'firefox128'];
+/** Browsers' minimums: Brave (Chromium 148+, the first with the `browser` namespace) and Firefox 128 ESR. */
+const TARGET = ['chrome148', 'firefox128'];
 
 export async function version() {
   const env = process.env['PICKET_VERSION'];

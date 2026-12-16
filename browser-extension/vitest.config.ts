@@ -2,17 +2,13 @@ import { fileURLToPath } from 'node:url';
 
 import { defineConfig } from 'vitest/config';
 
-// Tests run in jsdom with an in-memory stand-in for the WebExtension APIs (test/fake-browser.ts)
-// in place of webextension-polyfill.
+// Tests run in jsdom with an in-memory stand-in for the WebExtension APIs (test/fake-browser.ts),
+// which sets itself as the global `browser`.
 export default defineConfig({
-  resolve: {
-    alias: {
-      'webextension-polyfill': fileURLToPath(new URL('./test/fake-browser.ts', import.meta.url)),
-    },
-  },
   test: {
     environment: 'jsdom',
     include: ['test/**/*.test.ts'],
+    setupFiles: ['./test/fake-browser.ts'],
     restoreMocks: true,
     // `npm test -- --coverage` writes coverage/cobertura-coverage.xml, which the coverage workflow
     // uploads. Its paths are relative to the repository root, as GitHub shows them.

@@ -60,7 +60,7 @@ export function manifest(target, version) {
       ...base,
       ...(base.version === version ? {} : { version_name: version }),
       key: CHROMIUM_KEY,
-      minimum_chrome_version: '120',
+      minimum_chrome_version: '148',
       background: { service_worker: 'background.js' },
     };
   }

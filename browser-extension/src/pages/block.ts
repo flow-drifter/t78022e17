@@ -3,8 +3,6 @@
 // edge's `retry_after_s` to a fixed deadline (a hidden tab's timers are throttled), then has the
 // background load the original URL again.
 
-import browser from 'webextension-polyfill';
-
 import { describeError, DURATIONS, OUTCOME_UNKNOWN, type ApiError } from '../shared/api';
 import { fromQuery, keptUrl, MAX_URL } from '../shared/block-info';
 import { send, type NewAllow } from '../shared/messages';

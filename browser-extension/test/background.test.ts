@@ -294,7 +294,7 @@ describe('background', () => {
     const { fake } = await start(blocked, configure);
     const webRequest = { onErrorOccurred: new FakeEvent() };
     (fake as unknown as { webRequest: unknown }).webRequest = webRequest;
-    // The namespace is there (as webextension-polyfill keeps it), but not the permission.
+    // The namespace is there, but not the permission.
     fake.permissions.onAdded.emit();
     await new Promise((r) => setTimeout(r, 5));
     expect(webRequest.onErrorOccurred.listeners).toHaveLength(0);
@@ -303,7 +303,7 @@ describe('background', () => {
     await vi.waitFor(() => {
       expect(webRequest.onErrorOccurred.listeners).toHaveLength(1);
     });
-    // Removed: the polyfill still has `browser.webRequest`, so only the permission check can tell.
+    // Removed, with `browser.webRequest` still there: only the permission check can tell.
     fake.granted.permissions.delete('webRequest');
     fake.granted.origins.delete('<all_urls>');
     fake.permissions.onRemoved.emit();
@@ -312,12 +312,17 @@ describe('background', () => {
     });
   });
 
-  it('notes a detection grant on Brave until the browser restarts, and drops the note with the permission', async () => {
+  it("notes a detection grant on Brave, and drops the note with the permission or at the browser's next start", async () => {
     const { fake } = await start(blocked, configure);
     grantDetection(fake);
     fake.permissions.onAdded.emit({ permissions: ['webRequest'], origins: ['<all_urls>'] } as never);
     await vi.waitFor(async () => {
       expect(await fake.runtime.sendMessage({ type: 'getState' })).toMatchObject({ value: { detection: true, detectionAfterRestart: true } });
+    });
+    fake.granted.permissions.delete('webRequest');
+    fake.permissions.onRemoved.emit({ permissions: ['webRequest'], origins: ['<all_urls>'] } as never);
+    await vi.waitFor(() => {
+      expect(fake.storage.session.data.has('detectionAfterRestart')).toBe(false);
     });
     // The browser's next start begins with an empty storage.session.
     const next = await start(blocked, (f) => {
@@ -325,11 +330,6 @@ describe('background', () => {
       grantDetection(f);
     });
     expect(await next.fake.runtime.sendMessage({ type: 'getState' })).toMatchObject({ value: { detection: true, detectionAfterRestart: false } });
-    fake.granted.permissions.delete('webRequest');
-    fake.permissions.onRemoved.emit({ permissions: ['webRequest'], origins: ['<all_urls>'] } as never);
-    await vi.waitFor(() => {
-      expect(fake.storage.session.data.has('detectionAfterRestart')).toBe(false);
-    });
   });
 
   it("drops the restart note at Brave's first request, which shows no restart is needed (issue #61)", async () => {

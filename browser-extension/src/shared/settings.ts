@@ -1,8 +1,6 @@
 // Settings (browser-extension.md §2, §4): the extension stores only the edge API URL and,
 // optionally, core's UI URL, in `storage.local`.
 
-import browser from 'webextension-polyfill';
-
 export interface Settings {
   /** The edge API origin, e.g. `https://dns.home.arpa:9853`; null until set up. */
   edgeUrl: string | null;
