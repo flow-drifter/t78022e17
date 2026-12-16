@@ -64,8 +64,8 @@ describe("a trial's results", () => {
 
     expect(screen.getByRole("button", { name: "Enforce…" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Stop trial…" })).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "The bundle's list safety check findings" })).toHaveAttribute("href", "/bundles/block-new?tab=findings");
-    expect(screen.getByRole("link", { name: "The profile's trials" })).toHaveAttribute("href", "/profiles/kids?tab=settings&step=trial");
+    expect(screen.getByRole("link", { name: "The bundle's list safety check findings" })).toHaveAttribute("href", "/bundles/block-new/findings");
+    expect(screen.getByRole("link", { name: "The profile's trials" })).toHaveAttribute("href", "/profiles/kids/settings/trial");
   });
 
   it("shows a limit core states that the UI does not already say", async () => {
@@ -191,7 +191,7 @@ describe("a trial's results", () => {
     renderApp(TRIAL);
     expect(await screen.findByText("Query log is Blocked and problem queries", undefined, T)).toBeInTheDocument();
     expect(screen.getByText(/Ordinary allowed queries, the ones a trial is about, are not logged/)).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Open the profile's settings" })).toHaveAttribute("href", "/profiles/kids?tab=settings");
+    expect(screen.getByRole("link", { name: "Open the profile's settings" })).toHaveAttribute("href", "/profiles/kids/settings");
     expect(figure("Checked now")).toHaveTextContent("Only what the profile logs can be checked.");
   });
 

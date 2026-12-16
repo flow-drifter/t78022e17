@@ -3,6 +3,7 @@ import { LockIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { PROVENANCE } from "@/lib/terms";
 import { cn } from "@/lib/utils";
+import { Details } from "./page";
 import { Field, FieldRows, ROW, STACKED, type ControlProps } from "./field";
 
 /** Where an effective value comes from (terminology §4 "Setting provenance"). */
@@ -112,6 +113,7 @@ export function SettingField({
   error,
   children,
   effective,
+  details,
   className,
   required,
   copied,
@@ -128,6 +130,8 @@ export function SettingField({
   children?: (control: ControlProps) => React.ReactNode;
   /** The value in effect, in words, when the control alone does not show it (or there is none). */
   effective?: React.ReactNode;
+  /** What else the value in effect means, under Details. */
+  details?: readonly string[];
   className?: string;
   required?: boolean;
   /** The object stores its defaults as a copy: the value does not follow a later default. */
@@ -148,6 +152,7 @@ export function SettingField({
       after={
         <>
           {!managed && effective && <p className="text-small text-muted-foreground">{effective}</p>}
+          {details && <Details items={details} />}
           {!managed && <InheritAction label={label} provenance={provenance} onReset={onReset} copied={copied} />}
         </>
       }

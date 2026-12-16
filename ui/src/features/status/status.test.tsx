@@ -125,7 +125,7 @@ describe("Status: now", () => {
       expect(el).toHaveTextContent("The cross-check is off, so there is nothing to chart.");
       return el as HTMLElement;
     }, T);
-    expect(within(off).getByRole("link", { name: "Settings, Audits" })).toHaveAttribute("href", "/settings?tab=dnssec");
+    expect(within(off).getByRole("link", { name: "Settings, Audits" })).toHaveAttribute("href", "/settings/dnssec");
     expect(screen.queryByRole("heading", { name: "Cross-check queue" })).toBeNull();
     expect(await panel("Now")).toHaveTextContent("Cross-check: Off");
     view.unmount();

@@ -21,7 +21,7 @@ describe("a profile's settings", () => {
   it("shows where each value comes from, and Reset writes the default back", async () => {
     const user = userEvent.setup();
     const { calls } = core();
-    renderApp("/profiles/kids?tab=settings");
+    renderApp("/profiles/kids/settings");
     await screen.findByLabelText("Name", undefined, T);
     // Name and the upstream group are choices, not settings with a default: no provenance, no Reset.
     expect(fieldOf("Name").querySelector("[data-provenance]")).toBeNull();
@@ -70,7 +70,7 @@ describe("a profile's settings", () => {
   it("renders only the settings that apply, and marks a card about what is in it", async () => {
     const user = userEvent.setup();
     core([DEFAULT, VALIDATOR, { ...KIDS, block_response: { type: "custom_ip", ipv4: "192.168.1.2", ttl: 10 } }]);
-    renderApp("/profiles/kids?tab=settings");
+    renderApp("/profiles/kids/settings");
     await screen.findByLabelText("Name", undefined, T);
     expect(card(/^Blocked replies/)).toHaveTextContent("Custom address, kept 10 seconds Warning1 overridden");
     await user.click(card(/^Blocked replies/));
@@ -98,7 +98,7 @@ describe("a profile's settings", () => {
       { method: "GET", path: "/upstream-groups", body: page(groups) },
       { method: "GET", path: "/upstreams", body: page([...fx["/upstreams"]!.items, router]) },
     ]);
-    renderApp("/profiles/kids?tab=settings");
+    renderApp("/profiles/kids/settings");
     await screen.findByLabelText("Name", undefined, T);
     expect(screen.queryByRole("combobox", { name: "Upstream group" })).toBeNull();
     // The chosen group is shown read-only, with Change.
@@ -121,11 +121,11 @@ describe("a profile's settings", () => {
   it("offers confirming the firewall before answering as an enforcing setting, says what it does not cover, and warns about a short grace (#133)", async () => {
     const user = userEvent.setup();
     const { calls } = core();
-    renderApp("/profiles/kids?tab=settings");
+    renderApp("/profiles/kids/settings");
     await screen.findByLabelText("Name", undefined, T);
     await user.click(card(/^Edge firewall/));
     const field = fieldOf("Confirm the firewall before answering");
-    expect(field).toHaveTextContent("the device gets a failed query (SERVFAIL) instead, a full firewall set included, whatever is chosen above.");
+    expect(field).toHaveTextContent("the device gets a failed query (SERVFAIL), whatever is chosen above.");
     expect(field).toHaveTextContent("Enforcing");
     expect(field).toHaveTextContent("An answer leaves after the edge's short wait, whether or not the firewall is confirmed open.");
     expect(screen.queryByText(/not which name or app uses the address afterwards/)).toBeNull();
@@ -153,7 +153,7 @@ describe("a profile's settings", () => {
   it("says which lookup providers alert now when the setting means every security provider", async () => {
     const user = userEvent.setup();
     core(undefined, [{ method: "GET", path: "/lookup-providers", body: page([Q9]) }]);
-    renderApp("/profiles/kids?tab=settings");
+    renderApp("/profiles/kids/settings");
     await user.click(await screen.findByRole("link", { name: /^Traffic alert rules/ }, T));
     const field = fieldOf("Lookup providers that alert");
     await waitFor(() => expect(field).toHaveTextContent("Now: q9. A security lookup provider added later is included."), T);
@@ -174,7 +174,7 @@ describe("a profile's settings", () => {
         body: (c: Call) => ({ id: "kids", entity: c.body, warnings: [{ severity: "warning", entity: "profile", id: "kids", field: "block.0", code: "empty_bundle", message: "block-common has no feeds" }] }),
       },
     ]);
-    renderApp("/profiles/kids?tab=settings");
+    renderApp("/profiles/kids/settings");
     await user.type(await screen.findByLabelText("Name", undefined, T), " two");
     await user.click(screen.getByRole("button", { name: "Save profile" }));
     expect(await screen.findByText("Saved, with a warning from core", undefined, T)).toBeInTheDocument();
@@ -193,7 +193,7 @@ describe("the limits core checks on every save", () => {
   it("sends the saved number, not an empty one, for a limit whose field was emptied and then hidden", async () => {
     const user = userEvent.setup();
     const { calls } = core([DEFAULT, VALIDATOR, { ...KIDS, temporary_allows: { self_service: false, ips: false, max_active: 7, max_duration: "2h", rate_per_hour: 3 } }]);
-    renderApp("/profiles/kids?tab=settings");
+    renderApp("/profiles/kids/settings");
     await screen.findByLabelText("Name", undefined, T);
     // Temporary allows: shown with Self-service, emptied, then hidden again by Off.
     await user.click(card(/^Temporary allows/));
@@ -229,7 +229,7 @@ describe("the limits core checks on every save", () => {
   it("checks the lifetimes before sending: an empty one is said on its field", async () => {
     const user = userEvent.setup();
     const { calls } = core();
-    renderApp("/profiles/kids?tab=settings");
+    renderApp("/profiles/kids/settings");
     await screen.findByLabelText("Name", undefined, T);
     await user.click(card(/^Answers and resolution/));
     const longest = screen.getByLabelText("Longest answer lifetime");
@@ -275,7 +275,7 @@ describe("the limits core checks on every save", () => {
         },
       ],
     );
-    renderApp("/profiles/kids?tab=settings");
+    renderApp("/profiles/kids/settings");
     await user.type(await screen.findByLabelText("Name", undefined, T), " two");
     await user.click(screen.getByRole("button", { name: "Save profile" }));
     const summary = await summaryOf();
@@ -296,7 +296,7 @@ describe("a profile changed elsewhere", () => {
   it("follows core while nothing is unsaved, so a later save keeps what was changed elsewhere", async () => {
     const user = userEvent.setup();
     const c = core();
-    const { queryClient } = renderApp("/profiles/kids?tab=settings&step=trial");
+    const { queryClient } = renderApp("/profiles/kids/settings/trial");
     await screen.findByRole("button", { name: "Enforce block-new" }, T);
     c.elsewhere("kids", enforcedElsewhere);
     await act(() => queryClient.invalidateQueries({ queryKey: PROFILES }));
@@ -312,7 +312,7 @@ describe("a profile changed elsewhere", () => {
   it("keeps the draft and says so when the profile changes under it; Load the latest drops the draft", async () => {
     const user = userEvent.setup();
     const c = core();
-    const { queryClient } = renderApp("/profiles/kids?tab=settings");
+    const { queryClient } = renderApp("/profiles/kids/settings");
     await user.type(await screen.findByLabelText("Name", undefined, T), " two");
     c.elsewhere("kids", (p) => ({ ...p, name: "Children" }));
     await act(() => queryClient.invalidateQueries({ queryKey: PROFILES }));
@@ -327,7 +327,7 @@ describe("a profile changed elsewhere", () => {
   it("keeps the reader's changes on top of an enforcement that arrived under the draft", async () => {
     const user = userEvent.setup();
     const c = core();
-    const { queryClient } = renderApp("/profiles/kids?tab=settings");
+    const { queryClient } = renderApp("/profiles/kids/settings");
     await user.type(await screen.findByLabelText("Name", undefined, T), " two");
     c.elsewhere("kids", enforcedElsewhere);
     await act(() => queryClient.invalidateQueries({ queryKey: PROFILES }));
@@ -341,7 +341,7 @@ describe("a profile changed elsewhere", () => {
   it("does not save over a change it has not seen; saving mine keeps the other change where the two do not meet", async () => {
     const user = userEvent.setup();
     const c = core();
-    renderApp("/profiles/kids?tab=settings");
+    renderApp("/profiles/kids/settings");
     await user.type(await screen.findByLabelText("Name", undefined, T), " two");
     c.elsewhere("kids", enforcedElsewhere);
     await user.click(screen.getByRole("button", { name: "Save profile" }));
@@ -357,7 +357,7 @@ describe("a profile changed elsewhere", () => {
   it("says in words what saving mine replaces when both sides changed the lists core checks together", async () => {
     const user = userEvent.setup();
     const c = core();
-    renderApp("/profiles/kids?tab=settings&step=trial");
+    renderApp("/profiles/kids/settings/trial");
     await screen.findByRole("combobox", { name: "Start a trial of a block bundle (Bundles on trial)" }, T);
     await user.click(within(await optionsOf(user, "Start a trial of a block bundle (Bundles on trial)")).getByRole("option", { name: "block-extra" }));
     c.elsewhere("kids", enforcedElsewhere);
@@ -385,7 +385,7 @@ describe("a profile's intent changed elsewhere (#71)", () => {
   it("does not drop a value set elsewhere that equals its default: a rename asks first, and saving mine keeps it", async () => {
     const user = userEvent.setup();
     const c = core();
-    renderApp("/profiles/kids?tab=settings");
+    renderApp("/profiles/kids/settings");
     await user.type(await screen.findByLabelText("Name", undefined, T), " two");
     // Elsewhere, the query log is set here to what it inherits: nothing a read of the profile shows.
     c.elsewhereIntent("kids", (i) => ({ ...i, query_log: "all" }));
@@ -401,7 +401,7 @@ describe("a profile's intent changed elsewhere (#71)", () => {
   it("does not bring back a value reset elsewhere when saving mine over it", async () => {
     const user = userEvent.setup();
     const c = core([DEFAULT, VALIDATOR, { ...KIDS, query_log: "none" }]);
-    renderApp("/profiles/kids?tab=settings");
+    renderApp("/profiles/kids/settings");
     await user.type(await screen.findByLabelText("Name", undefined, T), " two");
     // Elsewhere, the query log is reset: it inherits again.
     c.elsewhereIntent("kids", (i) => Object.fromEntries(Object.entries(i).filter(([k]) => k !== "query_log")));
@@ -415,7 +415,7 @@ describe("a profile's intent changed elsewhere (#71)", () => {
   it("does not write over a change that lands between the read a save composes from and its write", async () => {
     const user = userEvent.setup();
     const c = core();
-    renderApp("/profiles/kids?tab=settings");
+    renderApp("/profiles/kids/settings");
     await user.type(await screen.findByLabelText("Name", undefined, T), " two");
     // Another editor's write lands after the save read core's view: core refuses the save sent on that read.
     c.beforeNextWrite(() => c.elsewhereIntent("kids", (i) => ({ ...i, query_log: "all" })));
@@ -430,7 +430,7 @@ describe("a profile's intent changed elsewhere (#71)", () => {
   it("composes again on what core has when a write lands under a save of mine over it", async () => {
     const user = userEvent.setup();
     const c = core();
-    renderApp("/profiles/kids?tab=settings");
+    renderApp("/profiles/kids/settings");
     await user.type(await screen.findByLabelText("Name", undefined, T), " two");
     c.elsewhereIntent("kids", (i) => ({ ...i, query_log: "all" }));
     await user.click(screen.getByRole("button", { name: "Save profile" }));
@@ -445,7 +445,7 @@ describe("a profile's intent changed elsewhere (#71)", () => {
     const user = userEvent.setup();
     // Core's view holds the query log set here to none; the profile's own read is older.
     const c = core([DEFAULT, VALIDATOR, { ...KIDS, query_log: "none" }], [{ method: "GET", path: "/profiles/kids", body: { ...KIDS, query_log: "all" } }]);
-    renderApp("/profiles/kids?tab=settings");
+    renderApp("/profiles/kids/settings");
     await user.type(await screen.findByLabelText("Name", undefined, T), " two");
     await user.click(screen.getByRole("button", { name: "Save profile" }));
     await waitFor(() => expect(puts(c.calls)).toHaveLength(1), T);
@@ -455,7 +455,7 @@ describe("a profile's intent changed elsewhere (#71)", () => {
   it("asks again, on what core has then, when a change lands elsewhere while the question is open", async () => {
     const user = userEvent.setup();
     const c = core();
-    renderApp("/profiles/kids?tab=settings");
+    renderApp("/profiles/kids/settings");
     await screen.findByLabelText("Name", undefined, T);
     await user.click(within(await optionsOf(user, "Query log")).getByRole("option", { name: "No queries" }));
     c.elsewhereIntent("kids", (i) => ({ ...i, query_log: "blocked_and_problems" }));
@@ -473,7 +473,7 @@ describe("a profile's intent changed elsewhere (#71)", () => {
   it("asks again when the other side's value at a confirmed setting moved meanwhile", async () => {
     const user = userEvent.setup();
     const c = core();
-    renderApp("/profiles/kids?tab=settings");
+    renderApp("/profiles/kids/settings");
     await screen.findByLabelText("Name", undefined, T);
     await user.click(within(await optionsOf(user, "Query log")).getByRole("option", { name: "No queries" }));
     c.elsewhereIntent("kids", (i) => ({ ...i, query_log: "blocked_and_problems" }));
@@ -493,7 +493,7 @@ describe("a profile's intent changed elsewhere (#71)", () => {
   it("leaves nothing waiting when the page goes while the question is open", async () => {
     const user = userEvent.setup();
     const c = core();
-    const first = renderApp("/profiles/kids?tab=settings");
+    const first = renderApp("/profiles/kids/settings");
     await screen.findByLabelText("Name", undefined, T);
     await user.click(within(await optionsOf(user, "Query log")).getByRole("option", { name: "No queries" }));
     c.elsewhereIntent("kids", (i) => ({ ...i, query_log: "blocked_and_problems" }));
@@ -512,7 +512,7 @@ describe("a profile's intent changed elsewhere (#71)", () => {
   it("keeps a system profile system through a save (#71)", async () => {
     const user = userEvent.setup();
     const c = core([DEFAULT, { ...KIDS, system: true }]);
-    renderApp("/profiles/kids?tab=settings");
+    renderApp("/profiles/kids/settings");
     await user.type(await screen.findByLabelText("Name", undefined, T), " two");
     await user.click(screen.getByRole("button", { name: "Save profile" }));
     await waitFor(() => expect(puts(c.calls)).toHaveLength(1), T);
@@ -523,7 +523,7 @@ describe("a profile's intent changed elsewhere (#71)", () => {
   it("says before saving where both sides set the same setting differently", async () => {
     const user = userEvent.setup();
     const c = core();
-    renderApp("/profiles/kids?tab=settings");
+    renderApp("/profiles/kids/settings");
     await screen.findByLabelText("Name", undefined, T);
     await user.click(within(await optionsOf(user, "Query log")).getByRole("option", { name: "No queries" }));
     c.elsewhereIntent("kids", (i) => ({ ...i, query_log: "blocked_and_problems" }));
@@ -539,7 +539,7 @@ describe("a profile's intent changed elsewhere (#71)", () => {
   it("never merges firewall entries off from one side with confirmation on from the other: it says so and takes both from mine (#71)", async () => {
     const user = userEvent.setup();
     const c = core();
-    renderApp("/profiles/kids?tab=settings");
+    renderApp("/profiles/kids/settings");
     await screen.findByLabelText("Name", undefined, T);
     await user.click(card(/^Edge firewall/));
     await user.click(screen.getByRole("switch", { name: "Open the firewall for answers" }));
@@ -560,7 +560,7 @@ describe("a profile's intent changed elsewhere (#71)", () => {
   it("says when mine resets a setting the other side set: saving it follows the default again (#71)", async () => {
     const user = userEvent.setup();
     const c = core([DEFAULT, VALIDATOR, { ...KIDS, query_log: "none" }]);
-    renderApp("/profiles/kids?tab=settings");
+    renderApp("/profiles/kids/settings");
     const field = (await screen.findByText("Query log", { selector: "label" }, T)).closest("[data-slot=field]") as HTMLElement;
     await user.click(within(field).getByRole("button", { name: /^Inherit / }));
     c.elsewhereIntent("kids", (i) => ({ ...i, query_log: "all" }));
@@ -573,7 +573,7 @@ describe("a profile's intent changed elsewhere (#71)", () => {
   it("says a value the other side reset is inherited, not set elsewhere (#71)", async () => {
     const user = userEvent.setup();
     const c = core([DEFAULT, VALIDATOR, { ...KIDS, query_log: "none" }]);
-    renderApp("/profiles/kids?tab=settings");
+    renderApp("/profiles/kids/settings");
     await screen.findByLabelText("Name", undefined, T);
     await user.click(within(await optionsOf(user, "Query log")).getByRole("option", { name: "Blocked and problem queries" }));
     // Elsewhere, the query log is reset: it inherits again.
@@ -589,7 +589,7 @@ describe("deleting a profile", () => {
   it("deletes a profile nothing names, after saying what it does, and follows the change", async () => {
     const user = userEvent.setup();
     const c = core([DEFAULT, VALIDATOR, { ...KIDS, id: "spare", name: "Spare" }]);
-    const { router } = renderApp("/profiles/spare?tab=settings");
+    const { router } = renderApp("/profiles/spare/settings");
     await user.click(await screen.findByRole("button", { name: /Delete profile/ }, T));
     const dialog = await screen.findByRole("alertdialog", { name: "Delete the profile Spare?" }, T);
     expect(dialog).toHaveTextContent("A device set up with this profile's DoH URL or DoT name is refused at that address afterwards");
@@ -611,7 +611,7 @@ describe("deleting a profile", () => {
         { ...at, kind: "device_tag", role: "profile", name: "Switch" },
       ],
     }] }]);
-    renderApp("/profiles/spare?tab=settings");
+    renderApp("/profiles/spare/settings");
     await user.click(await screen.findByRole("button", { name: /Delete profile/ }, T));
     const dialog = await screen.findByRole("alertdialog", { name: "Delete the profile Spare?" }, T);
     const row = (name: string) => within(dialog).getByText(name).closest("li");
@@ -661,7 +661,7 @@ describe("a profile's history", () => {
         },
       },
     ]);
-    renderApp("/profiles/kids?tab=history");
+    renderApp("/profiles/kids/history");
     const table = await screen.findByRole("table", { name: "Changes to this profile" }, T);
     const shown = within(table).getAllByRole("row").slice(1);
     expect(shown).toHaveLength(3);
@@ -675,7 +675,7 @@ describe("a profile's history", () => {
 
   it("says where older changes are when the profile has more than were read", async () => {
     core(undefined, [{ method: "GET", path: "/config-changes", body: { items: [profileChange(32, "2026-11-20T09:00:00Z", "kids", { query_log: { before: "all", after: "blocked_and_problems" } })], next_cursor: "31" } }]);
-    renderApp("/profiles/kids?tab=history");
+    renderApp("/profiles/kids/history");
     expect(await screen.findByText(/These are its newest 200 changes; older ones are on the History page\./, undefined, T)).toBeInTheDocument();
   });
 });

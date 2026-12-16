@@ -63,7 +63,7 @@ describe("a feed's check-derived views read again on every feed_run", () => {
 
   it("an open feed's status and learned schedule read again on an event listing only another feed's run (its check found it unchanged)", async () => {
     const calls = providerFeed();
-    const { queryClient } = renderApp("/feeds/hagezi-pro?tab=advanced");
+    const { queryClient } = renderApp("/feeds/hagezi-pro/advanced");
     await waitFor(() => expect(gets(calls, "/feeds/hagezi-pro/schedule").length).toBeGreaterThan(0), T);
     act(() => socket().open());
     await waitFor(() => expect(queryClient.isFetching()).toBe(0), T);

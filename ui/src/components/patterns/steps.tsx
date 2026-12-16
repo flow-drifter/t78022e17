@@ -1,6 +1,6 @@
 // A settings form laid out by what its object does (DESIGN §6.8 "Steps"): cards that say what each
 // part does with the values in effect, drawn in the order things happen where there is one, and
-// the settings of the chosen card beside them. The cards are links (`?step=`), so Back, reload and a
+// the settings of the chosen card beside them. The cards are links (the part is in the address), so Back, reload and a
 // shared link keep the part open.
 //
 // Every part stays mounted, out of sight while another is shown: the form is one draft, and a
@@ -98,6 +98,12 @@ function Part({ id, open, children }: Readonly<{ id: string; open: Open; childre
   );
 }
 
+/** Whether text inside the element is selected. */
+function isSelecting(el: Element): boolean {
+  const s = window.getSelection();
+  return s !== null && !s.isCollapsed && s.containsNode(el, true);
+}
+
 function Card({ card, current, held }: Readonly<{ card: StepCard; current: boolean; /** A control in it holds text that is not in the form yet. */ held: boolean }>) {
   const { icon: Icon, errors = 0, overridden = 0 } = card;
   return (
@@ -105,9 +111,12 @@ function Card({ card, current, held }: Readonly<{ card: StepCard; current: boole
       to="."
       search={((prev: Record<string, unknown>) => ({ ...prev, step: card.id })) as never}
       resetScroll={false}
+      // What a card says can be selected and copied: a drag over it is not a drag of the link, nor a choice of the card.
+      draggable={false}
+      onClick={(e) => e.detail > 0 && isSelecting(e.currentTarget) && e.preventDefault()}
       aria-current={current ? "true" : undefined}
       data-slot="step-card"
-      className={cn("flex min-w-0 flex-1 items-start gap-2.5 rounded-lg border bg-card p-2.5 transition-colors hover:border-primary", errors > 0 && "border-critical", current && "border-primary bg-primary/5 ring-1 ring-primary")}
+      className={cn("flex min-w-0 flex-1 select-text items-start gap-2.5 rounded-lg border bg-card p-2.5 transition-colors hover:border-primary", errors > 0 && "border-critical", current && "border-primary bg-primary/5 ring-1 ring-primary")}
     >
       <span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary">
         <Icon className="size-4" aria-hidden />
@@ -213,14 +222,19 @@ export function Steps({
     wanted.current = null;
     field.focus();
   }, [current]);
-  // On a narrow page the settings are below the cards: choosing one brings its settings into view.
+  // Beside the cards, the open part stays in view while they are scrolled through (it is sticky), and
+  // one taller than the window scrolls by itself, so neither waits for the other's end. Below the
+  // cards, on a narrow page, choosing one brings its settings into view.
   const parts = React.useRef<HTMLDivElement>(null);
   const shown = React.useRef(current);
   React.useEffect(() => {
     if (shown.current === current) return;
     shown.current = current;
     const el = parts.current;
-    if (el && search.step === current && el.getBoundingClientRect().top > window.innerHeight / 2) el.scrollIntoView({ block: "start" });
+    if (!el || search.step !== current) return;
+    el.scrollTop = 0;
+    const { top } = el.getBoundingClientRect();
+    if (top < 0 || top > window.innerHeight / 2) el.scrollIntoView({ block: "start" });
   }, [current, search.step]);
   return (
     <div ref={root} className="@container">
@@ -230,7 +244,7 @@ export function Steps({
             <Lane key={l.cards.flat()[0]?.id} lane={l} current={current} held={Object.values(held)} />
           ))}
         </nav>
-        <div ref={parts} className="min-w-0 scroll-mt-16 space-y-4">
+        <div ref={parts} className="min-w-0 scroll-mt-16 space-y-4 @4xl:sticky @4xl:top-15 @4xl:-m-1 @4xl:max-h-[calc(100dvh-8.5rem)] @4xl:overflow-y-auto @4xl:p-1 @4xl:[scrollbar-width:thin]">
           <Open value={open}>{children}</Open>
         </div>
       </div>

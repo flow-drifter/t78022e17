@@ -130,11 +130,11 @@ device and profile views, traffic alerts, the DNSSEC audit, trials and alert evi
 decide which checks run: after-answer lookups, re-checks, retries and the alerts for answers a
 lookup provider marks bad take the queries they need under every choice (decision record 0042, #21),
 and the check of a rule update takes every query served during it (decision record 0043, #32).
-Checks are processing, not logging. The field's help says so: "Checks always receive what they need,
-including every query during a rule update (of those the log doesn't keep, about 100,000 per update;
-the check reports the rest as not kept). Anything the log doesn't keep is dropped once checked;
-while a late report about the update could still change its check, it stays until the query log
-retention. Copies an alert keeps as evidence stay until the alert is deleted."
+Checks are processing, not logging. The chosen value says so in a sentence in view ("Lookups and
+rule updates still check its queries on core."), and its **Details** say what core gets and how long it
+keeps it: that up to about 100,000 unlogged queries per rule update are checked and the rest reported
+as not kept, that they are dropped once checked (or at the query log retention, while a late report
+could still change the check), and that copies an alert keeps as evidence stay until it is deleted.
 
 | Choice | Label | Stated consequences |
 |---|---|---|

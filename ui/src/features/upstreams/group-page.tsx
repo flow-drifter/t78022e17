@@ -806,7 +806,7 @@ function GroupFormBody({
           <FormSection title="Route" tally={live.tally(["proxy"])}>
             <SettingField
               label={LABELS.proxy}
-              help="How every consumer of the group reaches its upstreams: directly, or through a saved proxy, to each upstream's own address with its own certificate check. Edges forwarding queries, core's resolver, the cross-check, the DNSSEC audit and DNS lookup providers all follow it."
+              help="How its upstreams are reached, directly or through a saved proxy, by everything that uses the group: edges, core's resolver, the cross-check, the DNSSEC audit and DNS lookup providers."
               provenance={live.prov("proxy", (x) => (typeof x === "string" ? x : "Direct"))}
               onReset={() => live.reset("proxy")}
               {...form.field("proxy")}

@@ -16,7 +16,8 @@ import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, 
 import { Skeleton } from "@/components/ui/skeleton";
 import { ObjectTabs } from "@/components/patterns/tabs";
 import { BackupTab } from "./backup";
-import { APPLIES_TEXT, FIELD_KEYS, FORM_TABS, LABELS, OLD_TABS, SETTING, SETTINGS, SETTINGS_TABS, appliesLater, storedWords, tabLabel, validate, type SettingsTab } from "./model";
+import { APPLIES_TEXT, FIELD_KEYS, FORM_TABS, LABELS, OLD_TABS, SETTING, SETTINGS, appliesLater, storedWords, validate } from "./model";
+import { SETTINGS_TABS, tabLabel, type SettingsTab } from "./tabs";
 import { PasswordTab } from "./password";
 import { useSettingsForm, type MovedSetting, type SettingsFormApi } from "./settings-form";
 import { AUDIT_KEYS, AccessTab, AlertsTab, AuditsTab, DownloadsTab, RetentionTab } from "./settings-tabs";

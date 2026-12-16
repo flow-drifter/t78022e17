@@ -191,6 +191,20 @@ export function Empty({ title, children, action, className }: { title: string; c
   );
 }
 
+/** What is true and worth reading once, but not each time the page is open: closed until asked for. */
+export function Details({ items }: Readonly<{ items: readonly string[] }>) {
+  return (
+    <details className="max-w-3xl text-small text-muted-foreground" data-slot="details">
+      <summary className="w-fit cursor-pointer underline underline-offset-2 hover:text-foreground">Details</summary>
+      <ul className="mt-1.5 list-disc space-y-1 pl-5">
+        {items.map((x) => (
+          <li key={x}>{x}</li>
+        ))}
+      </ul>
+    </details>
+  );
+}
+
 /** A sentence that explains a concept in place, where a tooltip would hide it. */
 export function Explain({ children, className }: { children: React.ReactNode; className?: string }) {
   return <p className={cn("max-w-3xl text-small text-muted-foreground", className)}>{children}</p>;

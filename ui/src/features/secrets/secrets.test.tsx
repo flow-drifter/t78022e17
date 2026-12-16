@@ -112,7 +112,7 @@ describe("Secrets", () => {
     }] }]);
     renderApp("/secrets");
     const key = within(await row("spare"));
-    expect(await key.findByRole("link", { name: "north" })).toHaveAttribute("href", "/edges/north?tab=unifi");
+    expect(await key.findByRole("link", { name: "north" })).toHaveAttribute("href", "/edges/north/unifi");
     expect(key.getByRole("button", { name: "Delete spare" })).toBeDisabled();
   });
 

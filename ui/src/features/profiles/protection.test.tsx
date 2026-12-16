@@ -16,7 +16,7 @@ describe("protection lists", () => {
   it("names each list's controls by the list and the row they act on", async () => {
     const user = userEvent.setup();
     core();
-    renderApp("/profiles/kids?tab=settings&step=block");
+    renderApp("/profiles/kids/settings/block");
     expect(await screen.findByRole("combobox", { name: "Add a block bundle (Block bundles)" }, T)).toBeInTheDocument();
     expect(within(group("Block bundles")).getByRole("button", { name: "Remove block-common from Block bundles" })).toBeInTheDocument();
     // A bundle on trial is not offered as a block bundle: Enforce is the way.
@@ -35,7 +35,7 @@ describe("protection lists", () => {
   it("keeps the focus on a moved row, announces its place once, and says what the order changes", async () => {
     const user = userEvent.setup();
     core([{ ...KIDS, block: ["block-common", "block-extra", "block-new"], trial_bundles: [] }]);
-    renderApp("/profiles/kids?tab=settings&step=block");
+    renderApp("/profiles/kids/settings/block");
     const up = await screen.findByRole("button", { name: "Move block-new up" }, T);
     up.focus();
     await user.keyboard("{Enter}");
@@ -53,7 +53,7 @@ describe("protection lists", () => {
   it("after a row is removed puts the focus on the next row, else the previous one, else the add control", async () => {
     const user = userEvent.setup();
     core([{ ...KIDS, block: ["block-common", "block-extra", "block-new"], trial_bundles: [] }]);
-    renderApp("/profiles/kids?tab=settings&step=block");
+    renderApp("/profiles/kids/settings/block");
     const remove = (id: string) => screen.getByRole("button", { name: `Remove ${id} from Block bundles` });
     (await screen.findByRole("button", { name: "Remove block-extra from Block bundles" }, T)).focus();
     await user.keyboard("{Enter}");
@@ -72,7 +72,7 @@ describe("protection lists", () => {
   it("keeps the focus in the trial list after Enforce and after Stop trial", async () => {
     const user = userEvent.setup();
     core([{ ...KIDS, block: ["block-common"], trial_bundles: ["block-new", "block-extra"] }]);
-    renderApp("/profiles/kids?tab=settings&step=trial");
+    renderApp("/profiles/kids/settings/trial");
     (await screen.findByRole("button", { name: "Enforce block-new" }, T)).focus();
     await user.keyboard("{Enter}");
     // The bundle left the trial list for the block list: the next trial's Enforce has the focus.
@@ -91,7 +91,7 @@ describe("protection lists", () => {
   it("offers a trial only of bundles core accepts, with the reason for the others", async () => {
     const user = userEvent.setup();
     core();
-    renderApp("/profiles/kids?tab=settings&step=trial");
+    renderApp("/profiles/kids/settings/trial");
     await screen.findByRole("combobox", { name: "Start a trial of a block bundle (Bundles on trial)" }, T);
     const options = await optionsOf(user, "Start a trial of a block bundle (Bundles on trial)");
     expect(within(options).getByRole("option", { name: "block-common (already blocks for this profile)" })).toHaveAttribute("aria-disabled", "true");
@@ -102,7 +102,7 @@ describe("protection lists", () => {
     expect(row).toHaveTextContent("Observing");
     expect(row).toHaveTextContent("Starts when the profile is saved. Queries from before then are not checked.");
     // The findings that need no traffic are one step away before the trial starts (#129).
-    expect(within(row).getByRole("link", { name: "List safety check findings" })).toHaveAttribute("href", "/bundles/block-extra?tab=findings");
+    expect(within(row).getByRole("link", { name: "List safety check findings" })).toHaveAttribute("href", "/bundles/block-extra/findings");
     expect(within(row).queryByRole("link", { name: "Trial results" })).toBeNull();
     expect(impact()).toHaveTextContent("Starts a trial of block-extra: core counts what it would have blocked from then on. No reply changes.");
   });
@@ -113,7 +113,7 @@ describe("protection lists", () => {
       { method: "GET", path: "/metrics", body: trialMetric("kids", "block-new", [3, 4]) },
       { method: "GET", path: "/bundle-status", body: [...BUNDLE_STATUS, { ...BUNDLE_STATUS[1], bundle: "block-new" }] },
     ]);
-    renderApp("/profiles/kids?tab=settings&step=trial");
+    renderApp("/profiles/kids/settings/trial");
     const row = (await screen.findByRole("button", { name: "Enforce block-new" }, T)).closest("li")!;
     await waitFor(() => expect(row).toHaveTextContent(/On trial since .*2026.*\. Would have blocked 7 queries in the last 24 hours\./), T);
     expect(within(row).getByRole("link", { name: "Trial results" })).toHaveAttribute("href", "/profiles/kids/trials/block-new");
@@ -121,7 +121,7 @@ describe("protection lists", () => {
 
   it("does not show a count for a trial whose bundle has no built version, nor a start the journal does not hold", async () => {
     core(undefined, [{ method: "GET", path: "/bundle-status", body: [...BUNDLE_STATUS, { ...BUNDLE_STATUS[1], bundle: "block-new", head: null, built_at: null }] }]);
-    renderApp("/profiles/kids?tab=settings&step=trial");
+    renderApp("/profiles/kids/settings/trial");
     const row = (await screen.findByRole("button", { name: "Enforce block-new" }, T)).closest("li")!;
     await waitFor(() => expect(row).toHaveTextContent("Waiting for the bundle's first build: nothing is checked against it until it has one."), T);
     await waitFor(() => expect(row).toHaveTextContent("Start not known (it is not among the profile's last 200 recorded changes)"), T);
@@ -130,7 +130,7 @@ describe("protection lists", () => {
 
   it("warns that a trial sees only what the profile logs", async () => {
     core([{ ...KIDS, query_log: "blocked_and_problems" }]);
-    renderApp("/profiles/kids?tab=settings&step=trial");
+    renderApp("/profiles/kids/settings/trial");
     await screen.findByRole("button", { name: "Enforce block-new" }, T);
     expect(screen.getByText(/This profile now logs only blocked and problem queries/)).toBeInTheDocument();
   });
@@ -138,7 +138,7 @@ describe("protection lists", () => {
   it("attaches a lookup provider, says whether it can block, and saves it as core reads it", async () => {
     const user = userEvent.setup();
     const { calls } = core(undefined, [{ method: "GET", path: "/lookup-providers", body: page([Q9]) }]);
-    renderApp("/profiles/kids?tab=settings&step=lookups");
+    renderApp("/profiles/kids/settings/lookups");
     await screen.findByRole("combobox", { name: "Attach a lookup provider (Lookup providers)" }, T);
     // With no lookup asked before answering, its time budget has nothing to apply to.
     expect(screen.queryByLabelText("Lookup time budget")).toBeNull();

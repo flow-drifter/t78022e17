@@ -47,7 +47,7 @@ describe("Settings → Password", () => {
 
   it("shows this browser's sign-in, and marks the fields for a password manager", async () => {
     mockApi();
-    renderApp("/settings?tab=password");
+    renderApp("/settings/password");
     const form = await screen.findByRole("form", { name: "Change the administrator password" }, T);
     expect(within(form).getByLabelText("Current password")).toHaveAttribute("autocomplete", "current-password");
     expect(within(form).getByLabelText("New password")).toHaveAttribute("autocomplete", "new-password");
@@ -65,7 +65,7 @@ describe("Settings → Password", () => {
   it("checks the new password before sending anything", async () => {
     const user = userEvent.setup();
     const { calls } = mockApi([{ method: "POST", path: "/account/password", status: 204, body: "" }]);
-    renderApp("/settings?tab=password");
+    renderApp("/settings/password");
     const form = await fill(user, "", "short", "other");
     expect(within(form).getByText("Enter the current password.")).toBeInTheDocument();
     expect(within(form).getByText("Use at least 12 characters.")).toBeInTheDocument();
@@ -76,7 +76,7 @@ describe("Settings → Password", () => {
   it("changes the password, says who was signed out, clears the fields and reads the new session", async () => {
     const user = userEvent.setup();
     const { calls } = mockApi([{ method: "POST", path: "/account/password", status: 204, body: "" }]);
-    renderApp("/settings?tab=password");
+    renderApp("/settings/password");
     await waitFor(() => expect(gets(calls, "/session").length).toBeGreaterThan(0), T);
     const reads = gets(calls, "/session").length;
     const form = await fill(user, "the old password", "a new long password");
@@ -93,7 +93,7 @@ describe("Settings → Password", () => {
       { method: "GET", path: "/session", refuses: true, body: () => changed ? refusal(503, "unavailable", "session unavailable") : SESSION },
       { method: "POST", path: "/account/password", body: () => { changed = true; return reply(204, undefined); } },
     ]);
-    const app = renderApp("/settings?tab=password");
+    const app = renderApp("/settings/password");
     await waitFor(() => expect(app.queryClient.getQueryData(qk.session)).toEqual(SESSION), T);
     const form = await fill(userEvent.setup(), "the old password", "a new long password");
     await within(form).findByText(/Password changed\. Every other browser/, undefined, T);
@@ -126,7 +126,7 @@ describe("Settings → Password", () => {
       },
       { method: "POST", path: "/account/password", status: 204, body: "" },
     ]);
-    const app = renderApp("/settings?tab=password", { retry: true });
+    const app = renderApp("/settings/password", { retry: true });
     await waitFor(() => expect(reads).toBe(1), T);
     const form = await fill(userEvent.setup(), "the old password", "a new long password");
     expect(await within(form).findByText(/Password changed\. Every other browser/, undefined, T)).toBeInTheDocument();
@@ -165,7 +165,7 @@ describe("Settings → Password", () => {
         return reply(200, {});
       } },
     ]);
-    const app = renderApp("/settings?tab=password");
+    const app = renderApp("/settings/password");
     const form = await fill(user, "the old password", "a new long password");
     const alert = await within(form).findByRole("alert", undefined, T);
     expect(alert).toHaveTextContent("Password change unconfirmed");
@@ -183,7 +183,7 @@ describe("Settings → Password", () => {
       body: { error: { code: "unavailable", message: "session policy is updating; try again" } },
       headers: { "Retry-After": "1" },
     }]);
-    renderApp("/settings?tab=password");
+    renderApp("/settings/password");
     const form = await fill(user, "the old password", "a new long password");
     const alert = await within(form).findByRole("alert", undefined, T);
     expect(alert).toHaveTextContent("session policy is updating; try again");
@@ -194,7 +194,7 @@ describe("Settings → Password", () => {
   it("a wrong current password is said in words, and the typed passwords stay", async () => {
     const user = userEvent.setup();
     mockApi([{ method: "POST", path: "/account/password", refuses: true, body: () => refusal(403, "forbidden", "the current password is wrong") }]);
-    renderApp("/settings?tab=password");
+    renderApp("/settings/password");
     const form = await fill(user, "not the password", "a new long password");
     const alert = (await within(form).findByText("The password was not changed", undefined, T)).closest("[role=alert]") as HTMLElement;
     expect(alert).toHaveTextContent("The current password is wrong. Nothing was changed. Wrong attempts count toward the limit on failed sign-ins.");
@@ -209,7 +209,7 @@ describe("Settings → Password", () => {
       { method: "GET", path: "/session", refuses: true, body: () => (changedElsewhere ? refusal(401, "session_expired", "the session ended") : SESSION) },
       { method: "POST", path: "/account/password", refuses: true, body: () => ((changedElsewhere = true), refusal(409, "conflict", "the password changed during this request")) },
     ]);
-    renderApp("/settings?tab=password");
+    renderApp("/settings/password");
     const form = await fill(user, "the old password", "a new long password");
     expect(await screen.findByRole("dialog", { name: "Your session ended" }, T)).toBeInTheDocument();
     expect(form).toHaveTextContent("The password was changed somewhere else at the same moment. Yours was not applied");
@@ -228,7 +228,7 @@ describe("Settings → Password", () => {
         return refusal(409, "conflict", "the password changed during this request");
       } },
     ]);
-    const { queryClient } = renderApp("/settings?tab=password");
+    const { queryClient } = renderApp("/settings/password");
     const form = await fill(user, "the old password", "a new long password");
     await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
     current = replacement;
@@ -244,7 +244,7 @@ describe("Settings → Password", () => {
 
   it("offers no form when the sign-in was not checked against Picket's own password, and no way to it in the top bar", async () => {
     mockApi([{ method: "GET", path: "/session", body: { ...SESSION, provider: "oidc" } }]);
-    renderApp("/settings?tab=password");
+    renderApp("/settings/password");
     expect(await screen.findByText(/This sign-in was not checked against a password stored in Picket \(oidc\), so there is no password to change here\./, undefined, T)).toBeInTheDocument();
     expect(screen.queryByRole("form", { name: "Change the administrator password" })).toBeNull();
     expect(screen.getByRole("button", { name: "Sign out" })).toBeInTheDocument();

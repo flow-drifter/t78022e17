@@ -189,17 +189,19 @@ test("registered pages and their linked tabs share the desktop shell gutters and
     return route;
   }));
   const routeCount = pages.size;
+  const linked = new Set();
   assert.equal((await page.locator("main").boundingBox()).width, 1600);
   for (const route of pages) {
     await open(page, route);
     await page.locator("main h1").waitFor();
-    if (new URL(route, baseURL).searchParams.has("tab")) {
+    if (linked.has(route)) {
       await page.getByRole("tabpanel").first().waitFor();
     } else {
-      const tabs = await page.locator('main a[role="tab"][href]').evaluateAll(links =>
-        links.filter(link => link.pathname === location.pathname && new URL(link.href).searchParams.has("tab")).map(link => link.pathname + link.search)
-      );
-      for (const tab of tabs) pages.add(tab);
+      const tabs = await page.locator('main a[role="tab"][href]:not([aria-selected="true"])').evaluateAll(links => links.map(link => link.pathname + link.search));
+      for (const tab of tabs) {
+        linked.add(tab);
+        pages.add(tab);
+      }
     }
     const positions = await page.locator("main").evaluate(main => {
       const bounds = main.getBoundingClientRect();
@@ -221,7 +223,7 @@ test("registered pages and their linked tabs share the desktop shell gutters and
     assert.deepEqual(await failedReads(), [], route);
   }
 
-  assert.ok(pages.has(detailPages["/unifi-devices/$edgeId/$id"] + "?tab=settings"), "Visited Edge Settings");
+  assert.ok(pages.has(detailPages["/unifi-devices/$edgeId/$id"] + "/settings"), "Visited Edge Settings");
   t.diagnostic(`Checked ${routeCount} pages and ${pages.size - routeCount} linked tabs`);
 
   await open(page, "/profiles");
@@ -243,7 +245,7 @@ test("chart headings, technical text and standalone status messages use the shar
     return [style.fontSize, style.lineHeight, style.fontWeight];
   });
 
-  await open(page, "/lookup-providers/q9?tab=activity");
+  await open(page, "/lookup-providers/q9/activity");
   for (const [name, level] of [["On the edges", 2], ["Calls, timeouts and errors", 3]]) {
     assert.deepEqual(await typography(page.getByRole("heading", { name, level, exact: true })), ["15px", "22px", "600"], name);
   }
@@ -381,7 +383,7 @@ test("presets, a group's preset members and the new-group dialog fit a phone vie
   await open(page, "/upstreams/quad9-ecs");
   await page.getByRole("button", { name: /^Inherit IP address/ }).waitFor();
   await fits("upstream page");
-  await open(page, "/lookup-providers/q9?tab=settings&step=connection");
+  await open(page, "/lookup-providers/q9/settings/connection");
   await page.getByRole("button", { name: "Upstream group", exact: true }).click();
   await page.getByRole("dialog", { name: "Choose an upstream group" }).getByRole("button", { name: "New upstream group" }).click();
   const dialog = page.getByRole("dialog", { name: "New upstream group" });
@@ -408,7 +410,7 @@ test("presets, a group's preset members and the new-group dialog fit a phone vie
 });
 
 test("a settings page shows its cards beside the open part, and a phone brings the part a tap opens into view", async () => {
-  for (const path of ["/profiles/kids?tab=settings", "/lookup-providers/q9?tab=settings", "/feed-providers/hagezi?tab=settings", "/feeds/manual-block?tab=settings", "/edges/e-home?tab=settings"]) {
+  for (const path of ["/profiles/kids/settings", "/lookup-providers/q9/settings", "/feed-providers/hagezi/settings", "/feeds/manual-block/settings", "/edges/e-home/settings"]) {
     const page = await browser.newPage({ baseURL, viewport: { width: 1280, height: 900 } });
     await open(page, path);
     const cards = page.locator("[data-slot=step-card]");
@@ -417,6 +419,23 @@ test("a settings page shows its cards beside the open part, and a phone brings t
     const nav = await page.locator("nav", { has: cards }).last().boundingBox();
     const box = await part.boundingBox();
     assert.ok(box.x >= nav.x + nav.width && Math.abs(box.y - nav.y) < 4, `${path}: the open part is beside the cards`);
+    // It stays beside them however far down the card is.
+    await cards.last().click();
+    await page.waitForFunction(() => {
+      const top = document.querySelector("[data-step]:not([hidden])")?.getBoundingClientRect().top ?? -1;
+      return top >= 48 && top < innerHeight / 2;
+    });
+    await cards.first().click();
+    // What a card says can be selected, and selecting it does not open the card.
+    const at = page.url();
+    const says = await cards.last().locator("span.text-small").first().boundingBox();
+    await page.mouse.move(says.x + 2, says.y + 8);
+    await page.mouse.down();
+    await page.mouse.move(says.x + 70, says.y + 8, { steps: 5 });
+    await page.mouse.up();
+    assert.ok((await page.evaluate(() => getSelection().toString())).length > 3, `${path}: a card's words can be selected`);
+    assert.equal(page.url(), at);
+    await page.evaluate(() => getSelection().removeAllRanges());
     await page.setViewportSize({ width: 390, height: 800 });
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${path}: fits a phone`);
     await cards.last().click();
@@ -435,7 +454,7 @@ test("Find a setting brings the setting into view, and its button fits the narro
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "the top bar fits");
   await page.setViewportSize({ width: 1280, height: 800 });
   // Far down a page that is open already, and on an edge, whose address leads to its gateway's page.
-  for (const [at, typed, label] of [["/settings?tab=web", "dns port on edges", "DNS port on edges"], ["/", "wait for the firewall", "Wait for the firewall before answering"]]) {
+  for (const [at, typed, label] of [["/settings/web", "dns port on edges", "DNS port on edges"], ["/", "wait for the firewall", "Wait for the firewall before answering"]]) {
     await open(page, at);
     await page.keyboard.press("Control+k");
     await page.getByRole("textbox", { name: "Find a setting" }).fill(typed);
@@ -450,19 +469,19 @@ test("Find a setting brings the setting into view, and its button fits the narro
     assert.ok(await control.evaluate(el => el === document.activeElement), `${label} has the focus`);
   }
   // On the gateway's page that is open, another of its edge's settings keeps the draft and the address.
-  const { pathname } = new URL(page.url());
+  const pathname = new URL(page.url()).pathname.replace(/\/settings\/.*$/, "");
   assert.ok(pathname.startsWith("/unifi-devices/"), pathname);
   await page.keyboard.type("5");
   await page.keyboard.press("Control+k");
   await page.getByRole("textbox", { name: "Find a setting" }).fill("answer cache size");
   await page.keyboard.press("Enter");
   await page.waitForFunction(() => document.activeElement?.id.endsWith("-cache.size_mib"));
-  assert.equal(new URL(page.url()).pathname, pathname);
+  assert.equal(new URL(page.url()).pathname, `${pathname}/settings/cache`);
   assert.equal(await page.getByText("Discard your changes?").count(), 0);
   await page.getByText(/^Unsaved changes/).waitFor();
   // A manual list that is open does not have a gate for downloads: the search asks for one that has.
   const other = await browser.newPage({ baseURL, viewport: { width: 1280, height: 800 } });
-  await open(other, "/feeds/manual-block?tab=settings");
+  await open(other, "/feeds/manual-block/settings");
   await other.keyboard.press("Control+k");
   await other.getByRole("textbox", { name: "Find a setting" }).fill("change limit");
   await other.keyboard.press("Enter");
@@ -474,7 +493,7 @@ test("Find a setting brings the setting into view, and its button fits the narro
 
 test("the secret picker is a dialog on a desktop and a full-height sheet at phone width, its long list scrolling (#122)", async () => {
   let page = await browser.newPage({ baseURL, viewport: { width: 1280, height: 900 } });
-  await open(page, "/feed-providers/hagezi?tab=settings&step=source");
+  await open(page, "/feed-providers/hagezi/settings/source");
   await page.getByRole("button", { name: "Change the secret for Token" }).click();
   let dialog = page.getByRole("dialog", { name: "Choose a secret" });
   await dialog.getByRole("button", { name: /^github_token/ }).waitFor();
@@ -483,7 +502,7 @@ test("the secret picker is a dialog on a desktop and a full-height sheet at phon
   assert.ok(await dialog.getByRole("textbox", { name: "Search secrets" }).evaluate(el => el === document.activeElement), "the search box has the focus");
   await page.close();
   page = await browser.newPage({ baseURL, isMobile: true, viewport: { width: 400, height: 800 } });
-  await open(page, "/feed-providers/hagezi?tab=settings&step=source");
+  await open(page, "/feed-providers/hagezi/settings/source");
   await page.getByRole("button", { name: "Change the secret for Token" }).click();
   dialog = page.getByRole("dialog", { name: "Choose a secret" });
   await dialog.getByRole("button", { name: /^github_token/ }).waitFor();
@@ -681,7 +700,7 @@ test("linked Settings tabs stay visible and the resolver choice labels both its 
   const page = await browser.newPage({ baseURL });
   for (const width of [1024, 390]) {
     await page.setViewportSize({ width, height: 850 });
-    await open(page, "/settings?tab=export");
+    await open(page, "/settings/export");
     await page.getByRole("heading", { name: "Back up this instance", exact: true }).waitFor();
     const active = page.getByRole("tab", { selected: true });
     assert.equal(await active.innerText(), "Backup and recovery");
@@ -700,7 +719,7 @@ test("linked Settings tabs stay visible and the resolver choice labels both its 
   });
   // A choice with a field under it (core's resolver, #11): the summary's link lands on the field
   // under the choice, which keeps its own description; a draft survives leaving the tab.
-  await open(page, "/settings?tab=feeds");
+  await open(page, "/settings/feeds");
   const mode = page.getByRole("combobox", { name: "Resolver for Picket's own lookups", exact: true });
   assert.ok(await mode.getAttribute("aria-describedby"));
   await mode.click();
@@ -731,9 +750,9 @@ test("phone actions, badges and provider timestamps stay in their own table cell
   for (const width of [320, 390]) {
     await page.setViewportSize({ width, height: 844 });
     for (const [path, name, selector] of [
-      ["/edges?tab=waiting", "Keys waiting for approval", "td a, td code, td button"],
+      ["/waiting-edges", "Keys waiting for approval", "td a, td code, td button"],
       ["/profiles", "Profiles", 'td [data-tone], td a[aria-label^="Duplicate"]'],
-      ["/feed-providers/hagezi?tab=activity", "Provider checks", "td:first-child > span, td [data-tone], td button, tr[data-slot=row-detail] dd"],
+      ["/feed-providers/hagezi/activity", "Provider checks", "td:first-child > span, td [data-tone], td button, tr[data-slot=row-detail] dd"],
     ]) {
       await open(page, path);
       const table = page.getByRole("table", { name, exact: true });

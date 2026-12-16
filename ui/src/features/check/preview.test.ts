@@ -18,9 +18,9 @@ const profile = (p: Partial<ProfileDef>): ProfileDef => ({ id: "kids", name: "Ki
 const run = (
   p: Partial<ProfileDef>,
   explanations: Record<string, Explanation | undefined>,
-  more: { name?: string; zones?: ForwardZoneDef[]; lookups?: LookupScope[]; statuses?: Record<string, BundleStatus | undefined>; missing?: string[]; qtype?: string; sourceAddress?: boolean } = {},
+  more: { name?: string; zones?: ForwardZoneDef[]; lookups?: LookupScope[]; statuses?: Record<string, BundleStatus | undefined>; missing?: string[]; qtype?: string } = {},
 ): Preview =>
-  previewFromLists({ name: more.name ?? "ads.example", profile: profile(p), forwardZones: more.zones ?? [], explanations, statuses: more.statuses, missing: more.missing, qtype: more.qtype, sourceAddress: more.sourceAddress }, more.lookups);
+  previewFromLists({ name: more.name ?? "ads.example", profile: profile(p), forwardZones: more.zones ?? [], explanations, statuses: more.statuses, missing: more.missing, qtype: more.qtype }, more.lookups);
 const results = (p: Preview) => p.steps.map((s) => `${s.step}:${s.id}=${s.result}`);
 
 describe("the order the edge consults a profile's lists in", () => {
@@ -247,8 +247,7 @@ describe("bundles on trial, lookups and the checks of the answer", () => {
     expect(text(run({ block: ["b1"] }, { b1: none }))).toMatch(/Explain reads at most 200,000 pattern rules of a bundle: for a larger bundle “no rule” is not guaranteed\./);
     // A pattern exception Explain did not read would undo a block; a block it did not read would undo an allow's "no block".
     for (const p of [run({ block: ["b1"] }, { b1: block }), run({ allow: ["a1"] }, { a1: allow }), run({ block: ["b1"] }, { b1: rewrite })]) expect(text(p)).toMatch(/Explain reads at most 200,000 pattern rules of a bundle: in a larger bundle, a rule it did not read can change this\./);
-    expect(text(run({ block: ["b1"] }, { b1: none }))).toMatch(/No source address is given: a rule limited to a client's address or address range does not match in this check\./);
-    expect(text(run({ block: ["b1"] }, { b1: none }, { sourceAddress: true }))).not.toMatch(/No source address/);
+    expect(text(run({ block: ["b1"] }, { b1: none }))).toMatch(/A rule limited to certain clients does not match in this check\./);
   });
 
   it("says when the answer is still checked after an allow or an exception (response checks: all)", () => {

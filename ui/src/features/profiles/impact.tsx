@@ -2,13 +2,11 @@
 // two ways a profile changes: the staged changes of its form, and Enforce on a trial's page.
 import { ImpactNote, type Consumers } from "@/components/patterns/impact";
 import type { ProfileMember, ProfileUsage } from "@/api/schema";
-import type { ProfileDef } from "@/api/types";
 import { formatNumber } from "@/lib/format";
-import { QueryPreviewTrigger } from "@/features/preview/query-preview";
 import { deviceCount, memberPage, useProfileUsage } from "@/features/unifi/usage";
 import { SafeText } from "@/components/patterns/text";
 import { useReach, type Reach } from "./data";
-import { bodyOf, changeLines, type ProfileValues } from "./model";
+import { changeLines, type ProfileValues } from "./model";
 
 const count = (n: number) => `${formatNumber(n)} ${n === 1 ? "device" : "devices"}`;
 
@@ -57,13 +55,11 @@ export function deletionConsumers(usage: ProfileUsage | undefined): Consumers {
 export function ProfileImpact({
   profileId,
   saved,
-  savedProfile,
   draft,
   creating,
 }: {
   profileId: string;
   saved: ProfileValues;
-  savedProfile?: ProfileDef;
   draft: ProfileValues;
   creating: boolean;
 }) {
@@ -71,7 +67,6 @@ export function ProfileImpact({
   const usage = useProfileUsage();
   const row = usage.data?.find((row) => row.profile === profileId);
   if (creating) {
-    const newId = draft.id.trim();
     return (
       <ImpactNote
         title="What creating this profile does"
@@ -80,14 +75,6 @@ export function ProfileImpact({
           draft.trial_bundles.length > 0 && "Its trials start counting once devices get it and their queries are logged.",
           "Edges learn the profile once they apply the change; an offline edge follows when it reconnects.",
         ]}
-        action={
-          newId ? (
-            <QueryPreviewTrigger
-              profile={newId}
-              proposedChange={{ kind: "profile", op: "create", body: bodyOf(draft) }}
-            />
-          ) : undefined
-        }
       />
     );
   }
@@ -103,12 +90,6 @@ export function ProfileImpact({
         reachLine(reach),
         "Edges use the change once they apply it. Offline edges follow when they reconnect.",
       ]}
-      action={
-        <QueryPreviewTrigger
-          profile={profileId}
-          proposedChange={{ kind: "profile", op: "put", id: profileId, body: bodyOf(draft, savedProfile) }}
-        />
-      }
     />
   );
 }

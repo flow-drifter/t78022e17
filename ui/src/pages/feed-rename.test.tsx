@@ -99,7 +99,7 @@ describe("renaming a feed from its detail page (issue 96)", () => {
   it("renames a provider feed, keeping its provider, file and the rest of its settings", async () => {
     const user = userEvent.setup();
     const { calls } = feedCore(PROVIDER);
-    const { router } = renderApp("/feeds/hagezi-tif?tab=settings");
+    const { router } = renderApp("/feeds/hagezi-tif/settings");
     await openRename(user);
     await user.keyboard("Threat intel");
     await user.click(screen.getByRole("button", { name: "Save feed" }));

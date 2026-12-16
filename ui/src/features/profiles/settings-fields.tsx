@@ -30,6 +30,7 @@ function Setting({
   path,
   help,
   effective,
+  details,
   children,
 }: {
   api: ProfileFormApi;
@@ -37,11 +38,12 @@ function Setting({
   help: React.ReactNode;
   /** The value in words: under the control, or in its place when Picket manages the setting. */
   effective?: React.ReactNode;
+  details?: readonly string[];
   children: (control: ControlProps) => React.ReactNode;
 }) {
   const provenance = api.prov(path);
   return (
-    <SettingField label={FIELDS[path].label} help={help} {...api.field(path)} provenance={provenance} onReset={() => api.reset(path)} effective={effective}>
+    <SettingField label={FIELDS[path].label} help={help} {...api.field(path)} provenance={provenance} onReset={() => api.reset(path)} effective={effective} details={details}>
       {children}
     </SettingField>
   );
@@ -61,7 +63,7 @@ function NumberInput({ value, onChange, unit, max, ...control }: { value: number
 function Choice({ api, path, terms, help }: { api: ProfileFormApi; path: keyof typeof FIELDS; terms: Record<string, Term>; help: React.ReactNode }) {
   const value = String(valueAtPath(api, path));
   return (
-    <Setting api={api} path={path} help={help} effective={api.prov(path)?.source === "managed" ? label(terms, value) : term(terms, value).help}>
+    <Setting api={api} path={path} help={help} effective={api.prov(path)?.source === "managed" ? label(terms, value) : term(terms, value).help} details={term(terms, value).details}>
       {(control) => <IdSelect {...control} className="w-full max-w-md" value={value} onChange={(x) => x !== null && api.set(path, x)} options={options(terms).map((o) => ({ value: o.value, label: o.label }))} />}
     </Setting>
   );
@@ -148,7 +150,7 @@ export function BasicsFields({ api }: { api: ProfileFormApi }) {
         api={api}
         path="query_log"
         terms={QUERY_LOG}
-        help="Which of this profile's queries core keeps. It decides what the query log, device views, traffic alerts and trials can see: a profile that logs less costs less traffic and storage, and they are blind to the same degree. Checks always receive what they need, including every query during a rule update (of those the log doesn't keep, about 100,000 per update; the check reports the rest as not kept). Anything the log doesn't keep is dropped once checked; while a late report about the update could still change its check, it stays until the query log retention. Copies an alert keeps as evidence stay until the alert is deleted."
+        help="Which of this profile's queries core keeps. The query log, device views, traffic alerts and trials see only those."
       />
     </FormSection>
   );
@@ -270,7 +272,7 @@ export function AdvancedFields({ api }: { api: ProfileFormApi }) {
 
       <FormSection
         title="Traffic alert rules"
-        description="Which blocks of this profile raise a traffic alert. Alerts are raised from the queries the query log keeps, so they also depend on the Query log setting. Only answers a lookup provider marks bad are checked under every choice: for queries the log doesn't keep, against the providers named here or, with none named, the security providers this profile attaches."
+        description="Which blocks of this profile raise a traffic alert. Only queries the Query log setting keeps can raise one, except answers a lookup provider marks bad: those are checked under every choice."
         advanced
         step="alerts"
         errors={api.errorsIn("alerts")}
@@ -361,8 +363,8 @@ export function AdvancedFields({ api }: { api: ProfileFormApi }) {
               path="firewall.confirm_before_answer"
               help={
                 <>
-                  Where an edge's firewall enforces for the device, hold each answer until the firewall is confirmed open for every address in it. If that fails or takes longer than the edge's wait, the device gets a failed query (SERVFAIL) instead, a full
-                  firewall set included, whatever is chosen above. <ModeBadge mode="enforcing" />
+                  Where an edge&apos;s firewall enforces, hold each answer until the firewall is open for every address in it. If that fails or takes too long, the device gets a failed query (SERVFAIL), whatever is chosen above.{" "}
+                  <ModeBadge mode="enforcing" />
                 </>
               }
               on={FW_CONFIRM.true.help}

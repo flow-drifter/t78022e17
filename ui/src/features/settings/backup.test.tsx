@@ -51,7 +51,7 @@ describe("the backup", () => {
         headers: { "content-type": "application/zstd", "content-disposition": 'attachment; filename="picket-backup-a1b2-20261124-120000.tar.zst"' },
       },
     ]);
-    renderApp("/settings?tab=export");
+    renderApp("/settings/export");
     expect(await screen.findByText("A backup doesn't contain:", undefined, T)).toBeInTheDocument();
     expect(screen.getByText(/holds this server's private keys/)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Download a backup" }));
@@ -67,7 +67,7 @@ describe("the backup", () => {
       { method: "GET", path: "/instance/recovery", body: view(null) },
       { method: "GET", path: "/instance/backup", body: reply(409, { error: { code: "busy", message: "another backup is being downloaded; wait for it to finish" } }) },
     ]);
-    renderApp("/settings?tab=export");
+    renderApp("/settings/export");
     await user.click(await screen.findByRole("button", { name: "Download a backup" }, T));
     expect(await screen.findByText(/The backup failed: another backup is being downloaded/, undefined, T)).toBeInTheDocument();
   });
@@ -96,7 +96,7 @@ describe("recovery instructions and history", () => {
         ]),
       },
     ]);
-    renderApp("/settings?tab=export");
+    renderApp("/settings/export");
     expect(await screen.findByText("What a recovery does:", undefined, T)).toBeInTheDocument();
     expect(screen.getByText(/sudo -u picket-core picket-core recover/)).toBeInTheDocument();
     expect(screen.getByText(/docker run --rm/)).toBeInTheDocument();
@@ -121,7 +121,7 @@ describe("recovery instructions and history", () => {
             : view(null, [op({ phase: "completed", finished_at: "2026-11-24T12:00:20.000000Z" })]),
       },
     ]);
-    renderApp("/settings?tab=export");
+    renderApp("/settings/export");
     expect(await screen.findByText("core can't read its recovery state now", undefined, T)).toBeInTheDocument();
     fail = false;
     await user.click(screen.getByRole("button", { name: "Retry" }));

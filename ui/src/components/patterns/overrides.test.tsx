@@ -39,7 +39,7 @@ describe("Compare overrides", () => {
     const user = userEvent.setup();
     const core = lookupCore([{ ...STORED, cache: { block_ttl_s: 3600, clean_ttl_s: 60 }, category: "mixed" }]);
     const { calls } = mockApi(core.routes);
-    renderApp("/lookup-providers/q9?tab=settings");
+    renderApp("/lookup-providers/q9/settings");
     const { dialog, rows } = await compare(user);
     expect(rows).toEqual([
       ["Keep a Block verdict for", "3,600 seconds", "86,400 secondsPicket default"],
@@ -63,7 +63,7 @@ describe("Compare overrides", () => {
     const user = userEvent.setup();
     const set = { temporary_allows: { self_service: true, max_active: 5 }, block_response: { type: "nxdomain", ttl: 60 }, query_log: "none" };
     const { calls } = profiles([{ ...KIDS, ...set }]);
-    renderApp("/profiles/kids?tab=settings");
+    renderApp("/profiles/kids/settings");
     const { dialog, rows } = await compare(user);
     expect(rows.map((r) => r[0])).toEqual(["Blocked replies", "Query log", "Active allows per device", "Temporary allows"]);
     await user.click(within(dialog).getByRole("button", { name: "Inherit all 4" }));

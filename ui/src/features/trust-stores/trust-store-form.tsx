@@ -136,7 +136,7 @@ export function TrustStoreForm({ saved, onSaved, onCancel, onDirty, actions }: {
         {!saved && <IdField value={v.id} onChange={names.setId} field={form.field("id")} />}
         <Field
           label={LABELS.mozilla_roots}
-          help="On: whatever uses this store trusts the public certificate authorities (Mozilla's list) and these certificates, so a private authority can be added without copying public ones. Off: these certificates are the only authorities trusted, for a server whose certificate must come from your own authority. It applies to everything that uses the store; for the other choice, make a second store."
+          help="On: the public certificate authorities (Mozilla's list) are trusted beside these certificates. Off: only these certificates are, for everything that uses the store."
           {...form.field("mozilla_roots")}
         >
           {(control) => <Switch {...control} checked={v.mozilla_roots} onCheckedChange={(x) => form.set("mozilla_roots", x)} />}
@@ -147,7 +147,7 @@ export function TrustStoreForm({ saved, onSaved, onCancel, onDirty, actions }: {
         <Field
           label="Certificates"
           required={!v.mozilla_roots}
-          help={`PEM certificates, each from -----BEGIN CERTIFICATE----- to -----END CERTIFICATE-----: ${v.mozilla_roots ? "up to" : "1 to"} 256 of them, at most 64 KiB. ${v.mozilla_roots ? "They are trusted beside Mozilla's roots; none is fine." : "They are the only authorities trusted by whatever uses this store, in place of the public ones."} Never paste a private key: core refuses anything but certificates.`}
+          help={`${v.mozilla_roots ? "Up to" : "1 to"} 256 PEM certificates, at most 64 KiB. Never paste a private key: core refuses anything but certificates.`}
           {...form.field("pem")}
         >
           {(control) => <Textarea {...control} value={v.pem} onChange={(e) => form.set("pem", e.target.value)} rows={10} spellCheck={false} placeholder="-----BEGIN CERTIFICATE-----" className="font-mono text-small" />}

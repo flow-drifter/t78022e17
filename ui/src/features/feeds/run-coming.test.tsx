@@ -80,7 +80,7 @@ describe("the feed's status says whether a run is coming", () => {
         body: () => ({ ...(fixtures["/feeds/manual-block/status"] as object), manual_retry_at: "2026-11-23T10:42:00.000000Z" }),
       },
     ]);
-    renderApp("/feeds/manual-block?tab=overview");
+    renderApp("/feeds/manual-block/overview");
     expect(await screen.findByText("406dfda686b20c67", undefined, T)).toBeInTheDocument();
     expect(screen.getByText(/Core tries again at/)).toBeInTheDocument();
   });

@@ -153,7 +153,7 @@ describe("creating a profile", () => {
     core([{ ...KIDS, query_log: "none" }], [
       { method: "GET", path: "/profiles/kids/resolved", refuses: true, body: () => (refuse ? reply(409, { error: { code: "intent_unreadable", message: "this profile's stored settings can't be read" } }) : profileIntentView({ ...KIDS, query_log: "none" })) },
     ]);
-    const { router } = renderApp("/profiles/kids?tab=settings");
+    const { router } = renderApp("/profiles/kids/settings");
     await screen.findByLabelText("Name", undefined, T);
     refuse = true;
     await act(() => router.navigate({ to: "/new/profile", search: { from: "kids" } }));
@@ -290,13 +290,13 @@ describe("a profile's page: one draft across its tabs", () => {
     expect(await screen.findByText("This profile blocks nothing", undefined, T)).toBeInTheDocument();
     expect(await screen.findByText("No assignments use this profile", undefined, T)).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Assign it in Networks" })).toHaveAttribute("href", "/networks");
-    expect(screen.getAllByRole("link", { name: "Choose its block bundles" })[0]).toHaveAttribute("href", "/profiles/spare?tab=settings&step=block");
+    expect(screen.getAllByRole("link", { name: "Choose its block bundles" })[0]).toHaveAttribute("href", "/profiles/spare/settings/block");
   });
 
   it("keeps a draft when the tab changes, marks the tab, and says what saving does on every tab", async () => {
     const user = userEvent.setup();
     const { calls } = core();
-    renderApp("/profiles/kids?tab=settings&step=trial");
+    renderApp("/profiles/kids/settings/trial");
     await user.click(await screen.findByRole("button", { name: "Enforce block-new" }, T));
     expect(screen.getByRole("group", { name: "Bundles on trial" })).toHaveTextContent("No bundle is on trial.");
     expect(card(/^Block bundles/)).toHaveTextContent("Unsaved");
@@ -330,7 +330,7 @@ describe("a profile's page: one draft across its tabs", () => {
   it("asks before leaving the page with unsaved changes", async () => {
     const user = userEvent.setup();
     core();
-    const { router } = renderApp("/profiles/kids?tab=settings");
+    const { router } = renderApp("/profiles/kids/settings");
     await user.type(await screen.findByLabelText("Name", undefined, T), " two");
     await user.click(within(screen.getByRole("navigation", { name: "Breadcrumb" })).getByRole("link", { name: "Profiles" }));
     expect(await screen.findByText("Discard your changes?", undefined, T)).toBeInTheDocument();
@@ -350,7 +350,7 @@ describe("a profile's page: one draft across its tabs", () => {
         body: { error: { code: "validation", message: "the change was refused", issues: [{ severity: "error", entity: "profile", id: "kids", field: "block_response.ttl", code: "bad_ttl", message: "block_response.ttl is at most 86400" }] } },
       },
     ]);
-    renderApp("/profiles/kids?tab=settings");
+    renderApp("/profiles/kids/settings");
     await user.type(await screen.findByLabelText("Name", undefined, T), " two");
     await user.click(screen.getByRole("button", { name: "Save profile" }));
     const summary = await waitFor(() => {
@@ -378,7 +378,7 @@ describe("a profile's page: one draft across its tabs", () => {
     const user = userEvent.setup();
     let fail = false;
     core(undefined, [{ method: "GET", path: "/profiles/kids", refuses: true, body: () => (fail ? reply(500, { error: { code: "internal", message: "core is busy" } }) : KIDS) }]);
-    const { queryClient } = renderApp("/profiles/kids?tab=settings");
+    const { queryClient } = renderApp("/profiles/kids/settings");
     await user.type(await screen.findByLabelText("Name", undefined, T), " two");
     fail = true;
     await queryClient.invalidateQueries({ queryKey: ["config", "profiles"] });
