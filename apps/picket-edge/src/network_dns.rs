@@ -442,18 +442,36 @@ const EVERY: Duration = Duration::from_secs(10);
 /// Keeps the helper's networks on the current ingress, and the targets redirects may reach probed.
 pub async fn run(edge: Arc<Edge>) -> anyhow::Result<()> {
     let mut inventory = edge.dns.interfaces.subscribe_complete_inventory();
+    let mut last_reported = report(&edge);
+    let mut next_probe = tokio::time::Instant::now() + EVERY;
     loop {
+        let mut probed = false;
         tokio::select! {
             // Not `assignment.changed`: that wakes one waiter, the assignment's own task.
-            () = tokio::time::sleep(EVERY) => {}
-            () = edge.dns.listeners.probe.notified() => {}
+            () = tokio::time::sleep_until(next_probe) => { probed = true; }
+            () = edge.dns.listeners.probe.notified() => { probed = true; }
+            () = edge.fw.status_changed.notified() => {}
             r = inventory.changed() => {
                 if r.is_err() {
                     inventory = edge.dns.interfaces.subscribe_complete_inventory();
                 }
+                probed = true;
             }
         }
-        step(&edge).await;
+        let notified = if probed {
+            let n = step_inner(&edge).await;
+            next_probe = tokio::time::Instant::now() + EVERY;
+            n
+        } else {
+            false
+        };
+        let current = report(&edge);
+        if current != last_reported {
+            last_reported = current;
+            if !notified {
+                edge.heartbeat_now.notify_one();
+            }
+        }
     }
 }
 
@@ -464,11 +482,16 @@ pub(crate) fn refresh_ingress(edge: &Edge) {
 
 /// One pass of [`run`].
 pub async fn step(edge: &Arc<Edge>) {
+    let _ = step_inner(edge).await;
+}
+
+/// One pass of [`run`]; returns whether `heartbeat_now` was already notified.
+async fn step_inner(edge: &Arc<Edge>) -> bool {
     refresh_ingress(edge);
     let mut updates = edge.dns.interfaces.subscribe_complete_inventory();
     let active = edge.active();
     let Some(cfg) = active.config.as_ref().map(|c| &c.policy) else {
-        return;
+        return false;
     };
     // Targets: a listener a redirect would reach counts once it answers there.
     let wanted = candidates(cfg, &edge.fw.ingress(), &edge.dns.listeners.status());
@@ -479,7 +502,7 @@ pub async fn step(edge: &Arc<Edge>) {
         let answered = tokio::select! {
             _ = updates.changed() => {
                 refresh_ingress(edge);
-                return;
+                return false;
             }
             ok = crate::dns::pipeline::probe_listener(edge,t) => ok,
         };
@@ -492,12 +515,14 @@ pub async fn step(edge: &Arc<Edge>) {
     if edge.active().config_version != active.config_version {
         // These proofs are the last config's: probe again for the one in force.
         edge.dns.listeners.probe.notify_one();
-        return;
+        return false;
     }
     if edge.dns.listeners.set_proven_targets(proven) {
         // Redirects follow the target core knows, and DNS fails until they do.
         edge.heartbeat_now.notify_one();
+        return true;
     }
+    false
 }
 
 /// A clean stop: warns when networks' DNS is redirected to this edge by rules Picket manages,

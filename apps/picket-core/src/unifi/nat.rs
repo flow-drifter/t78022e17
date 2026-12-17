@@ -799,6 +799,77 @@ pub fn load_reports(c: &Connection, edges: &[String]) -> rusqlite::Result<Report
     })
 }
 
+/// Overlays an edge's newer live heartbeat network statuses onto `reports` for UI reads without
+/// writing to SQLite. Preserves the persisted rows when they are at least as fresh as
+/// `reported_at`, and carries forward a redirected family's proven target under the same
+/// generation identically to [`note_networks`].
+pub fn overlay_live_status(
+    reports: &mut Reports,
+    edge: &str,
+    networks: &[NetworkStatus],
+    reported_at: jiff::Timestamp,
+) {
+    let persisted_max = reports
+        .status
+        .iter()
+        .filter(|r| r.edge == edge)
+        .filter_map(|r| crate::util::parse_ts(&r.reported_at))
+        .max();
+    if persisted_max.is_some_and(|p| reported_at <= p) {
+        return;
+    }
+    let prev_targets: BTreeMap<(String, Family), (String, Option<SocketAddr>)> = reports
+        .status
+        .iter()
+        .filter(|r| r.edge == edge)
+        .map(|r| ((r.network.clone(), r.family), (r.generation.clone(), r.target)))
+        .collect();
+    reports.status.retain(|r| r.edge != edge);
+    let reported_s = crate::util::ts(&reported_at);
+    // Deduplicate by (network, family) with last-write-wins, matching `unifi_network_status`'s
+    // primary key and `ORDER BY network_id, family`.
+    let mut live_rows: BTreeMap<(String, &'static str), StatusRow> = BTreeMap::new();
+    for n in networks {
+        let applied = AppliedNetwork {
+            network: n.network.clone(),
+            redirect: n.redirect,
+            ipv6: n.ipv6,
+            destination: n.destination,
+        };
+        for f in &n.families {
+            let keep = applied.redirected().contains(&f.family);
+            let target = f.target.or_else(|| {
+                keep.then(|| {
+                    prev_targets
+                        .get(&(n.network.clone(), f.family))
+                        .filter(|(g, _)| g == &n.generation)
+                        .and_then(|(_, t)| *t)
+                })
+                .flatten()
+            });
+            live_rows.insert(
+                (n.network.clone(), f.family.as_str()),
+                StatusRow {
+                    edge: edge.to_owned(),
+                    network: n.network.clone(),
+                    family: f.family,
+                    generation: n.generation.clone(),
+                    interface: n.interface.clone(),
+                    ingress_reason: n.ingress_reason.clone(),
+                    dns: f.dns,
+                    dns_reason: f.dns_reason.clone(),
+                    destination: f.destination,
+                    destination_reason: f.destination_reason.clone(),
+                    target,
+                    reported_at: reported_s.clone(),
+                    applied: applied.clone(),
+                },
+            );
+        }
+    }
+    reports.status.extend(live_rows.into_values());
+}
+
 fn secs(ts: &str) -> i64 {
     crate::util::parse_ts(ts).map_or(0, |t| t.as_second())
 }
@@ -1704,5 +1775,80 @@ mod tests {
         assert!(note_networks(&tx, "a", &report(Some("192.168.1.1:53"), "g2"), "t6").unwrap());
         assert!(note_networks(&tx, "a", &[], "t7").unwrap(), "the network is gone");
         assert!(load_targets(&tx).unwrap().is_empty());
+    }
+
+    #[test]
+    fn overlay_live_status_prefers_fresher_live_report_and_preserves_target_stickiness() {
+        let t1 = jiff::Timestamp::from_second(1_700_000_000).unwrap();
+        let t2 = jiff::Timestamp::from_second(1_700_000_010).unwrap();
+        let t0 = jiff::Timestamp::from_second(1_699_999_990).unwrap();
+        let target: SocketAddr = "192.168.1.1:5353".parse().unwrap();
+
+        let persisted = || Reports {
+            status: vec![StatusRow {
+                edge: "a".into(),
+                network: "n1".into(),
+                family: Family::Ipv4,
+                generation: "g1".into(),
+                interface: Some("br0".into()),
+                ingress_reason: None,
+                dns: DnsState::Missing,
+                dns_reason: Some("redirect missing".into()),
+                destination: DestinationState::Off,
+                destination_reason: None,
+                target: Some(target),
+                reported_at: crate::util::ts(&t1),
+                applied: AppliedNetwork {
+                    network: "n1".into(),
+                    redirect: true,
+                    ipv6: Ipv6Dns::Reject,
+                    destination: FwMode::Off,
+                },
+            }],
+            ..Default::default()
+        };
+
+        let live_net = |generation: &str, dns: DnsState, target: Option<SocketAddr>| NetworkStatus {
+            network: "n1".into(),
+            generation: generation.into(),
+            redirect: true,
+            ipv6: Ipv6Dns::Reject,
+            destination: FwMode::Off,
+            interface: Some("br0".into()),
+            ingress_reason: None,
+            families: vec![FamilyStatus {
+                family: Family::Ipv4,
+                dns,
+                dns_reason: None,
+                target,
+                destination: DestinationState::Off,
+                destination_reason: None,
+            }],
+        };
+
+        // Older or equal live heartbeat never overwrites persisted status.
+        let mut reports = persisted();
+        overlay_live_status(&mut reports, "a", &[live_net("g1", DnsState::Redirect, None)], t0);
+        assert_eq!(reports.status[0].dns, DnsState::Missing);
+        overlay_live_status(&mut reports, "a", &[live_net("g1", DnsState::Redirect, None)], t1);
+        assert_eq!(reports.status[0].dns, DnsState::Missing);
+
+        // Newer live heartbeat replaces status and carries forward sticky target under same generation.
+        overlay_live_status(&mut reports, "a", &[live_net("g1", DnsState::Redirect, None)], t2);
+        assert_eq!(reports.status.len(), 1);
+        assert_eq!(reports.status[0].dns, DnsState::Redirect);
+        assert_eq!(reports.status[0].target, Some(target));
+        assert_eq!(reports.status[0].reported_at, crate::util::ts(&t2));
+
+        // Generation change drops sticky target.
+        let mut reports = persisted();
+        overlay_live_status(&mut reports, "a", &[live_net("g2", DnsState::Redirect, None)], t2);
+        assert_eq!(reports.status[0].generation, "g2");
+        assert_eq!(reports.status[0].target, None);
+
+        // Empty live report clears the edge's statuses when newer.
+        let mut reports = persisted();
+        overlay_live_status(&mut reports, "a", &[], t2);
+        assert!(reports.status.is_empty());
     }
 }

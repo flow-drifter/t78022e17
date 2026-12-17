@@ -1004,6 +1004,37 @@ fn nat_state_changed(last: Option<&Heartbeat>, hb: &Heartbeat) -> bool {
     }
 }
 
+/// Whether two controller write results agree on every meaningful field (ignoring `at`).
+fn write_result_same(a: &picket_api::unifi::WriteResult, b: &picket_api::unifi::WriteResult) -> bool {
+    let picket_api::unifi::WriteResult {
+        state: a_state,
+        error: a_error,
+        created: a_created,
+        at: _,
+    } = a;
+    let picket_api::unifi::WriteResult {
+        state: b_state,
+        error: b_error,
+        created: b_created,
+        at: _,
+    } = b;
+    a_state == b_state && a_error == b_error && a_created == b_created
+}
+
+/// Whether `hb` reports any newly reported or meaningfully changed UniFi controller write result
+/// relative to `last` (ignoring pruned write IDs and timestamp-only changes).
+fn controller_writes_changed(last: Option<&Heartbeat>, hb: &Heartbeat) -> bool {
+    match last {
+        Some(prev) => hb.applied.controller_writes.iter().any(|(id, cur)| {
+            prev.applied
+                .controller_writes
+                .get(id)
+                .is_none_or(|old| !write_result_same(old, cur))
+        }),
+        None => !hb.applied.controller_writes.is_empty(),
+    }
+}
+
 /// Processes a heartbeat from session `sid`, whose hello reported `boot`. Returns false when
 /// the session is no longer the edge's (replaced, or its key no longer registered).
 pub async fn on_heartbeat(
@@ -1038,8 +1069,9 @@ pub async fn on_heartbeat(
     let hb = Arc::new(hb);
     let prev_hb = hub.live(&edge.id).heartbeat;
     let new_target = names_new_target(prev_hb.as_deref(), &hb);
-    let nat_changed = nat_state_changed(prev_hb.as_deref(), &hb);
-    if !hub.heartbeat_due(&edge.id, arrived, new_target, nat_changed) {
+    let controller_changed =
+        nat_state_changed(prev_hb.as_deref(), &hb) || controller_writes_changed(prev_hb.as_deref(), &hb);
+    if !hub.heartbeat_due(&edge.id, arrived, new_target, controller_changed) {
         // README §2, Bounded: sooner than the interval after the last stored one, a heartbeat
         // only updates the live copy; the next one after the interval is stored (its running
         // totals cover this one's time, api.md §3).
@@ -1192,7 +1224,7 @@ pub async fn on_heartbeat(
                     l.update = update;
                 }
             });
-            hub.heartbeat_stored(&edge_id, arrived, new_target, nat_changed);
+            hub.heartbeat_stored(&edge_id, arrived, new_target, controller_changed);
             Ok(Some((fx, ch)))
         })
         .await;
@@ -2433,5 +2465,51 @@ mod tests {
         }
         assert!(condition_alert("future_kind").is_none());
         assert_eq!(CONDITION_ALERT_KINDS.len(), 26);
+    }
+
+    #[test]
+    fn controller_writes_changed_ignores_pruning_and_timestamp_only_updates() {
+        use picket_api::unifi::{ControllerError, WriteResult, WriteState};
+
+        let make = |writes: Vec<(&str, WriteResult)>| {
+            let mut hb = Heartbeat::default();
+            for (id, res) in writes {
+                hb.applied.controller_writes.insert(id.into(), res);
+            }
+            hb
+        };
+        let res = |state: WriteState, created: Option<&str>, error: Option<&str>, at: i64| WriteResult {
+            state,
+            error: error.map(|c| ControllerError::new(c, "detail")),
+            created: created.map(str::to_owned),
+            at,
+        };
+
+        let empty = make(vec![]);
+        let w1_acc = make(vec![("w1", res(WriteState::Accepted, Some("g1"), None, 100))]);
+        let w1_acc_later = make(vec![("w1", res(WriteState::Accepted, Some("g1"), None, 120))]);
+        let w1_ver = make(vec![("w1", res(WriteState::Verified, Some("g1"), None, 120))]);
+        let w1_w2 = make(vec![
+            ("w1", res(WriteState::Verified, Some("g1"), None, 120)),
+            ("w2", res(WriteState::Failed, None, Some("unsupported"), 121)),
+        ]);
+
+        assert!(!controller_writes_changed(None, &empty));
+        assert!(controller_writes_changed(None, &w1_acc));
+        assert!(controller_writes_changed(Some(&empty), &w1_acc));
+        assert!(
+            !controller_writes_changed(Some(&w1_acc), &w1_acc_later),
+            "timestamp-only bump must not trigger an early store"
+        );
+        assert!(controller_writes_changed(Some(&w1_acc), &w1_ver));
+        assert!(controller_writes_changed(Some(&w1_ver), &w1_w2));
+        assert!(
+            !controller_writes_changed(Some(&w1_w2), &w1_ver),
+            "pruning a finished write must not trigger an early store"
+        );
+        assert!(
+            !controller_writes_changed(Some(&w1_ver), &empty),
+            "pruning all finished writes must not trigger an early store"
+        );
     }
 }

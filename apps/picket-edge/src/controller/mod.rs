@@ -762,6 +762,7 @@ impl Worker {
         match r {
             Ok(()) => {
                 self.unsaved.clear();
+                self.edge.heartbeat_now.notify_one();
                 true
             }
             Err(e) => {
@@ -808,11 +809,11 @@ impl Worker {
                     // Wait for a complete read (one is due on start).
                     None => {
                         self.soon();
-                        return;
+                        break;
                     }
                     // Reads have been failing for a while: what it found may be gone. Wait
                     // for the retries already due to succeed.
-                    Some(_) if !recent => return,
+                    Some(_) if !recent => break,
                     Some(l) if !write::supported(&w.op, &l.capabilities) => Some(ControllerError::new(
                         code::UNSUPPORTED,
                         "the controller has no client groups or device tags for this write",

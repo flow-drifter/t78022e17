@@ -274,6 +274,8 @@ pub struct Plan {
     /// IPv6 DNS reject interfaces: whether their `PICKET-DNS6` jumps are in place and every
     /// port-53 query arriving on them is proven to reach the hooks they sit in.
     pub dns6_reached: Vec<(String, bool)>,
+    /// Desired rule body for each needed Picket chain (`PICKET-FWD`, `PICKET-MON`, `PICKET-DNS6`).
+    pub chain_rules: HashMap<&'static str, Vec<String>>,
 }
 
 impl Plan {
@@ -485,6 +487,9 @@ pub fn plan(t: &Table, w: &Want<'_>) -> Plan {
             } else {
                 chain_rules(w.family, name, &pairs)
             };
+            if needed {
+                p.chain_rules.insert(name, expected.clone());
+            }
             match t.chain(name) {
                 Some(c) if needed => {
                     if chain_content_ok(c, &expected) {

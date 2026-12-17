@@ -2241,6 +2241,56 @@ mod nat_rules {
         r.shutdown().await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn controller_write_wakes_heartbeat_immediately() {
+        let core = MockCore::start().await;
+        let d = dirs();
+        let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
+        let mut t = tuning(&d);
+        // Long periodic interval so only explicit `heartbeat_now` wakeups arrive during the test.
+        t.session.heartbeat = Duration::from_secs(600);
+        let (r, env) = integrated(&core, &d, &f, t).await;
+        let before = core.with(|s| s.heartbeats.len());
+        let w_ok = json!({
+            "id": "w-fast-1",
+            "generation": "gen1",
+            "site": "s1",
+            "op": {"rename_client": {"mac": "aa:bb:cc:00:00:01", "name": "renamed-fast"}}
+        });
+        let w_bad = json!({
+            "id": "w-fast-bad",
+            "generation": "gen1",
+            "site": "s1",
+            "op": {"rename_client": {"mac": "not-a-mac", "name": "bad"}}
+        });
+        let m = core.set_config(&doc(json!({
+            "secrets": {"id": env},
+            "unifi": {"controller": f.config()},
+            "controller_authority": grant("gen1"),
+            "controller_writes": [w_ok, w_bad],
+        })));
+        core.changed(&m);
+        assert!(
+            wait_until(T, || {
+                core.with(|s| {
+                    s.heartbeats.iter().skip(before).any(|h| {
+                        h.applied
+                            .controller_writes
+                            .get("w-fast-1")
+                            .is_some_and(|res| res.state == WriteState::Verified)
+                            && h.applied
+                                .controller_writes
+                                .get("w-fast-bad")
+                                .is_some_and(|res| res.state == WriteState::Failed)
+                    })
+                })
+            })
+            .await,
+            "completed and locally rejected controller writes must wake heartbeat immediately"
+        );
+        r.shutdown().await;
+    }
+
     fn rules(f: &Fixture) -> Vec<Value> {
         f.with(|s| s.sites[0].nat.clone().unwrap_or_default())
     }

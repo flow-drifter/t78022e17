@@ -1889,9 +1889,19 @@ async fn policy_rows(s: &AppState, edge: Option<&str>) -> CoreResult<Vec<super::
     }
     let inputs = super::inputs(s).await?;
     let edges: Vec<String> = inputs.snapshots.keys().cloned().collect();
-    let reports =
+    let mut reports =
         s.db.read(move |c| super::nat::load_reports(c, &edges).map_err(CoreError::from))
             .await?;
+    for id in model
+        .edges
+        .keys()
+        .filter(|id| edge.is_none_or(|e| e == id.as_str()))
+    {
+        let live = s.edges.hub.live(id);
+        if let (Some(hb), Some(hb_at)) = (live.heartbeat.as_deref(), live.heartbeat_at) {
+            super::nat::overlay_live_status(&mut reports, id, &hb.unifi_networks, hb_at);
+        }
+    }
     Ok(super::nat::rows(&inputs, &model, &reports, edge))
 }
 

@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
+use picket_api::logs::Refusal;
 use picket_rules::matcher::Outcome;
 use picket_wire::QName;
 use picket_wire::types::rtype;
@@ -27,6 +28,37 @@ fn outcome_text(o: &Outcome) -> Value {
         Outcome::Rewrite(a) => json!({"rewrite": format!("{a:?}")}),
         Outcome::HostMapping(ips) => json!({"host_mapping": ips}),
     }
+}
+
+fn refusal_why(refusal: Option<Refusal>, choice: &Choice) -> String {
+    let reason = match refusal {
+        Some(Refusal::NetworkUnassigned) => "the client's network has no DNS profile",
+        Some(Refusal::GroupConflict) => "the client is in multiple Picket profile groups",
+        Some(Refusal::TagConflict) => "the UniFi device has multiple Picket profile tags",
+        Some(Refusal::DeviceUntagged) => "the adopted UniFi device has no Picket profile tag",
+        Some(Refusal::PendingAdoption) => "the UniFi device is pending adoption",
+        Some(Refusal::AdoptionUnknown) => "the controller didn't report the UniFi device's adoption state",
+        Some(Refusal::UnknownNetwork) => "the client's network isn't in the UniFi assignment",
+        Some(Refusal::UnresolvedIdentity) => "the client's local identity isn't resolved yet",
+        Some(Refusal::AssignmentExpired) => "the UniFi assignment lease expired",
+        Some(Refusal::AssignmentMissing) => "no verifiable UniFi assignment is active",
+        Some(Refusal::NamedNotPermitted) => "the named profile isn't one the client may use",
+        Some(Refusal::GatewayUnverified) => {
+            "the query couldn't be verified as originating from the gateway itself"
+        }
+        Some(Refusal::SharedResolver) => {
+            "the query came from a shared local resolver rather than directly from a client"
+        }
+        None => match choice {
+            Choice::NamedRefused => "the named profile isn't one the client may use",
+            Choice::Refused | Choice::Profile(_) => "the UniFi assignment gives the client no profile",
+        },
+    };
+    let wire = match choice {
+        Choice::NamedRefused => "DoH 403, DoT REFUSED, EDE 18",
+        Choice::Refused | Choice::Profile(_) => "REFUSED, EDE 18",
+    };
+    format!("{reason} ({wire})")
 }
 
 fn reason_json(b: &picket_bundle::Bundle, r: &picket_bundle::Reason, labels: &[&[u8]]) -> Value {
@@ -90,15 +122,9 @@ pub async fn explain(edge: Arc<Edge>, args: Value) -> Result<Value, AdminError> 
     });
     let pid = match r.choice.clone() {
         Choice::Profile(p) => p,
-        Choice::Refused => {
+        Choice::Refused | Choice::NamedRefused => {
             out["decision"] = json!("refused");
-            out["why"] = json!("the UniFi assignment gives the client no profile (REFUSED, EDE 18)");
-            return Ok(out);
-        }
-        Choice::NamedRefused => {
-            out["decision"] = json!("refused");
-            out["why"] =
-                json!("the named profile isn't one the client may use (DoH 403, DoT REFUSED, EDE 18)");
+            out["why"] = json!(refusal_why(r.refusal, &r.choice));
             return Ok(out);
         }
     };
@@ -268,4 +294,48 @@ pub async fn explain(edge: Arc<Edge>, args: Value) -> Result<Value, AdminError> 
     out["decided_by"] = decided.unwrap_or(Value::Null);
     out["upstream_group"] = json!(&*profile.group);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refusal_why_matches_actual_refusal_even_for_named_queries() {
+        let why = refusal_why(Some(Refusal::GatewayUnverified), &Choice::NamedRefused);
+        assert!(why.contains("gateway"), "unexpected why: {why}");
+        assert!(
+            why.ends_with("(DoH 403, DoT REFUSED, EDE 18)"),
+            "unexpected wire suffix: {why}"
+        );
+        assert!(
+            !why.contains("named profile"),
+            "must not misattribute gateway refusal: {why}"
+        );
+
+        let plain = refusal_why(Some(Refusal::GatewayUnverified), &Choice::Refused);
+        assert!(plain.contains("gateway"), "unexpected why: {plain}");
+        assert!(
+            plain.ends_with("(REFUSED, EDE 18)"),
+            "unexpected wire suffix: {plain}"
+        );
+
+        let named = refusal_why(Some(Refusal::NamedNotPermitted), &Choice::NamedRefused);
+        assert!(named.contains("named profile"), "unexpected why: {named}");
+        assert!(
+            named.ends_with("(DoH 403, DoT REFUSED, EDE 18)"),
+            "unexpected wire suffix: {named}"
+        );
+
+        for r in Refusal::ALL {
+            let text = refusal_why(Some(r), &Choice::NamedRefused);
+            assert!(text.ends_with("(DoH 403, DoT REFUSED, EDE 18)"));
+            if r != Refusal::NamedNotPermitted {
+                assert!(
+                    !text.contains("named profile"),
+                    "refusal {r:?} should not claim named profile refusal: {text}"
+                );
+            }
+        }
+    }
 }

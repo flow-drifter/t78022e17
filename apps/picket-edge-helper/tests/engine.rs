@@ -2014,3 +2014,68 @@ fn a_redirect_only_network_gets_its_ipv6_reject_proven() {
         .unwrap();
     assert_eq!(d.coverage, "reject", "{d:?}");
 }
+
+#[test]
+fn intentional_policy_change_does_not_emit_rules_repaired() {
+    let mut g = unifi("filter-block-all-reject.rules");
+    // Initial empty policy establishes baseline PICKET-FWD and PICKET-MON chains.
+    g.apply(&req(&[]));
+    let _ = g.take_events();
+
+    // Off -> Monitor rewrites PICKET-FWD and PICKET-MON with per-interface pair rules: not a repair.
+    g.b.advance(Duration::from_secs(5));
+    let r = g.apply(&req(&[("br0", FwMode::Monitor)]));
+    assert!(r.rules_ok, "{r:?}");
+    assert!(
+        g.take_events().repaired.is_none(),
+        "off -> monitor policy change must not emit rules_repaired"
+    );
+
+    // Monitor -> Enforce may add guard rules to PICKET-FWD: not a repair.
+    g.b.advance(Duration::from_secs(5));
+    let r = g.apply(&req(&[("br0", FwMode::Enforce)]));
+    assert!(r.rules_ok, "{r:?}");
+    assert!(
+        g.take_events().repaired.is_none(),
+        "monitor -> enforce policy change must not emit rules_repaired"
+    );
+
+    // Enforce -> Off removes per-interface pair rules and guards: not a repair.
+    g.b.advance(Duration::from_secs(5));
+    let r = g.apply(&req(&[]));
+    assert!(r.rules_ok, "{r:?}");
+    assert!(
+        g.take_events().repaired.is_none(),
+        "enforce -> off policy change must not emit rules_repaired"
+    );
+
+    // External tampering on a chain whose desired body did not change is still reported on apply,
+    // including across a Monitor -> Enforce switch that adds no guard rules.
+    let mon = req(&[("br0", FwMode::Monitor)]);
+    g.apply(&mon);
+    let _ = g.take_events();
+    let mut t = g.b.table(Family::V4, TableName::Filter);
+    if let Some(c) = t.chains.iter_mut().find(|c| c.name == "PICKET-MON") {
+        c.rules.clear();
+    }
+    g.b.st().tables.insert((Family::V4, TableName::Filter), t);
+    g.b.advance(Duration::from_secs(2));
+    g.apply(&mon);
+    let ev = g
+        .take_events()
+        .repaired
+        .expect("genuine external chain wipe must still report rules_repaired on apply");
+    assert!(ev.missing.iter().any(|m| m == "chain4:PICKET-MON"), "{ev:?}");
+
+    let mut t = g.b.table(Family::V4, TableName::Filter);
+    if let Some(c) = t.chains.iter_mut().find(|c| c.name == "PICKET-FWD") {
+        c.rules.clear();
+    }
+    g.b.st().tables.insert((Family::V4, TableName::Filter), t);
+    g.b.advance(Duration::from_secs(2));
+    g.apply(&req(&[("br0", FwMode::Enforce)]));
+    let ev = g.take_events().repaired.expect(
+        "external PICKET-FWD wipe must still report rules_repaired when Monitor -> Enforce adds no guards",
+    );
+    assert!(ev.missing.iter().any(|m| m == "chain4:PICKET-FWD"), "{ev:?}");
+}

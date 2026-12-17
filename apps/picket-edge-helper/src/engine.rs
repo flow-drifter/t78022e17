@@ -185,6 +185,9 @@ pub struct Engine<B: Backend> {
     dns_bypass: bool,
     /// When each object (internal key) was last seen in place.
     last_ok: HashMap<String, Duration>,
+    /// The desired rule body of each Picket chain when it was last verified in place, so an
+    /// intentional policy or guard rewrite is distinguished from external chain tampering.
+    last_chain_rules: HashMap<(Family, &'static str), Vec<String>>,
     counter_last: HashMap<(Family, &'static str), u64>,
     /// Per family checked: each redirect interface and whether its redirect is proven, or why
     /// nothing can be proven (its nat table or the gateway's addresses can't be read). A failed
@@ -255,6 +258,7 @@ impl<B: Backend> Engine<B> {
             disabled: false,
             dns_bypass: false,
             last_ok: HashMap::new(),
+            last_chain_rules: HashMap::new(),
             counter_last: HashMap::new(),
             redirect_cov: BTreeMap::new(),
             dns6_reached: Ok(BTreeMap::new()),
@@ -617,6 +621,8 @@ impl<B: Backend> Engine<B> {
     fn prune(&mut self) {
         let keep = self.desired_keys();
         self.last_ok.retain(|k, _| keep.contains(k));
+        self.last_chain_rules
+            .retain(|(f, c), _| keep.contains(&internal_key(*f, &Obj::Chain(c), None)));
     }
 
     /// Checks (and creates or replaces) `d`'s kernel set for `ingress`.
@@ -1530,7 +1536,11 @@ impl<B: Backend> Engine<B> {
                 Obj::Jump(i) => self.mode_target(i),
                 _ => None,
             };
-            if let Some(t) = self.last_ok.get(&internal_key(f, o, target)) {
+            let chain_body_changed = matches!(
+                o,
+                Obj::Chain(c) if self.last_chain_rules.get(&(f, *c)) != last.chain_rules.get(c)
+            );
+            if !chain_body_changed && let Some(t) = self.last_ok.get(&internal_key(f, o, target)) {
                 rep.repaired.push(label(f, o, *st));
                 rep.gap = rep.gap.max(now.saturating_sub(*t));
             }
@@ -1542,6 +1552,11 @@ impl<B: Backend> Engine<B> {
                     _ => None,
                 };
                 self.last_ok.insert(internal_key(f, o, target), now);
+                if let Obj::Chain(c) = o
+                    && let Some(rules) = last.chain_rules.get(c)
+                {
+                    self.last_chain_rules.insert((f, *c), rules.clone());
+                }
             }
         }
     }

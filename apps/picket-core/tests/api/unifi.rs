@@ -2758,3 +2758,191 @@ async fn nat_target_reservation_and_verification_persist_within_one_heartbeat_in
         "timestamp-only update must not bypass heartbeat storage interval"
     );
 }
+
+/// An unstored early heartbeat carrying updated helper network status immediately updates
+/// `GET /unifi/network-policies` without writing an extra row to SQLite.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_network_status_updates_policy_ui_without_extra_db_write() {
+    let (c, e1, _e2) = setup(json!({})).await;
+    let id1 = e1.id.clone();
+    let mut r = read("live-r1", Timestamp::now(), true, "Emma");
+    r["capabilities"]["nat"] = json!(true);
+    post_read(&c, &e1, &r).await;
+    let g = generation(&c, &e1).await;
+    let _lan = bind(&c, &e1, json!({"object": "lan", "profile": "home"})).await;
+
+    let (mut ws1, _) = e1.session(hello("b1")).await;
+    let initial_nets = json!([{
+        "network": "lan", "generation": g, "redirect": true, "ipv6": "reject", "destination": "off",
+        "interface": "br0",
+        "families": [{"family": "ipv4", "dns": "missing", "target": "192.168.1.1:5353", "destination": "off"}]
+    }]);
+    let mut hb0 = heartbeat("b1", Timestamp::now(), 1000, 0);
+    hb0["unifi_networks"] = initial_nets;
+    stored_heartbeat(&c, &e1, &mut ws1, json!({"type": "heartbeat", "data": hb0})).await;
+
+    let hub = &c.state.edges.hub;
+    hub.set_heartbeat_interval(Duration::from_secs(600));
+
+    let policies = async || {
+        let (st, v) = get(&c, &format!("/unifi/network-policies?edge={id1}")).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        v.as_array().unwrap().clone()
+    };
+    let lan_row = policies()
+        .await
+        .into_iter()
+        .find(|r| r["network"] == "lan")
+        .unwrap();
+    assert_eq!(lan_row["status"]["families"][0]["dns"], json!("missing"));
+
+    // Send an early heartbeat (within the 600 s interval, no new target and no NAT/write change)
+    // reporting that DNAT is now active (`dns: "redirect"`).
+    let mut hb1 = heartbeat("b1", Timestamp::now(), 1000, 0);
+    hb1["unifi_networks"] = json!([{
+        "network": "lan", "generation": g, "redirect": true, "ipv6": "reject", "destination": "off",
+        "interface": "br0",
+        "families": [{"family": "ipv4", "dns": "redirect", "target": "192.168.1.1:5353", "destination": "off"}]
+    }]);
+    send(&mut ws1, json!({"type": "heartbeat", "data": hb1})).await;
+
+    until(
+        "live network status visible in network-policies immediately",
+        || async {
+            policies()
+                .await
+                .iter()
+                .find(|r| r["network"] == "lan")
+                .is_some_and(|r| r["status"]["families"][0]["dns"] == json!("redirect"))
+        },
+    )
+    .await;
+
+    // Confirm SQLite was NOT written by the early heartbeat.
+    let db_dns: String = c
+        .state
+        .db
+        .read(move |conn| {
+            conn.query_row(
+                "SELECT dns_state FROM unifi_network_status WHERE edge_id = ?1 AND network_id = 'lan' AND family = 'ipv4'",
+                [id1],
+                |row| row.get(0),
+            )
+            .map_err(picket_core::error::CoreError::from)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        db_dns, "missing",
+        "live status overlay must not trigger an extra database write"
+    );
+}
+
+/// A newly reported controller write result persists immediately within one heartbeat interval,
+/// while pruning that write ID or bumping only `at` does not force another database write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn controller_write_result_persists_within_one_heartbeat_interval() {
+    let (c, e1, _e2) = setup(json!({})).await;
+    let id1 = e1.id.clone();
+    post_read(&c, &e1, &read("w-r1", Timestamp::now(), true, "Emma")).await;
+    let g = generation(&c, &e1).await;
+
+    let (st, w) = send_ui(
+        &c,
+        Method::POST,
+        "/unifi/writes",
+        Some(json!({
+            "edge": id1,
+            "generation": g,
+            "op": {"rename_client": {"mac": MAC1, "name": "Emma-Fast"}}
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{w}");
+    let wid = w["id"].as_str().unwrap().to_owned();
+
+    let (mut ws1, _) = e1.session(hello("b1")).await;
+    stored_heartbeat(
+        &c,
+        &e1,
+        &mut ws1,
+        json!({"type": "heartbeat", "data": heartbeat("b1", Timestamp::now(), 1000, 0)}),
+    )
+    .await;
+
+    let hub = &c.state.edges.hub;
+    hub.set_heartbeat_interval(Duration::from_secs(600));
+
+    let now = Timestamp::now().as_second();
+    let mut hb1 = heartbeat("b1", Timestamp::now(), 1000, 0);
+    hb1["applied"] = json!({
+        "controller_writes": {
+            wid.clone(): {"state": "verified", "at": now}
+        }
+    });
+    send(&mut ws1, json!({"type": "heartbeat", "data": hb1})).await;
+
+    let write_row = async || {
+        let (st, v) = get(&c, &format!("/unifi/writes?edge={id1}")).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        v.as_array().unwrap().iter().find(|r| r["id"] == wid).cloned()
+    };
+    until(
+        "controller write acknowledgement persisted immediately",
+        || async {
+            write_row()
+                .await
+                .is_some_and(|r| r["reported_at"].is_string() && r["state"] != "requested")
+        },
+    )
+    .await;
+
+    // A follow-up heartbeat that only prunes the completed write updates live state without
+    // consuming an early DB store.
+    let stored_before: String = c
+        .state
+        .db
+        .read({
+            let id1 = id1.clone();
+            move |conn| {
+                conn.query_row(
+                    "SELECT last_seen FROM edge_status WHERE edge_id = ?1",
+                    [id1],
+                    |row| row.get(0),
+                )
+                .map_err(picket_core::error::CoreError::from)
+            }
+        })
+        .await
+        .unwrap();
+    let hb2 = heartbeat("b1", Timestamp::now(), 1000, 0);
+    send(&mut ws1, json!({"type": "heartbeat", "data": hb2})).await;
+    until("pruned write heartbeat reached live state", || async {
+        hub.live(&id1)
+            .heartbeat
+            .as_ref()
+            .is_some_and(|h| h.applied.controller_writes.is_empty())
+    })
+    .await;
+    common::wait::settled(&c).await;
+    let stored_after: String = c
+        .state
+        .db
+        .read({
+            let id1 = id1.clone();
+            move |conn| {
+                conn.query_row(
+                    "SELECT last_seen FROM edge_status WHERE edge_id = ?1",
+                    [id1],
+                    |row| row.get(0),
+                )
+                .map_err(picket_core::error::CoreError::from)
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        stored_after, stored_before,
+        "pruning finished controller writes must not bypass heartbeat storage interval"
+    );
+}
