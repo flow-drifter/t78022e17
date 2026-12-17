@@ -1348,7 +1348,7 @@ fn format_untracked_unifi_warnings(
 /// Read-only Pass 2 scan for untracked UniFi resources matching PicketGuard prefixes.
 ///
 /// Alert-only: pushes findings into `warnings` (never failing Layer 1 firewall health and never
-/// auto-deleting). Uses a non-blocking [`ControllerLock`] attempt so an in-progress
+/// auto-deleting). Uses a non-blocking [`crate::state::ControllerLock`] attempt so an in-progress
 /// `provision-unifi` never races and looks like an orphan.
 fn check_untracked_unifi_resources(cfg: &GuardConfig, state_path: &Path, warnings: &mut Vec<String>) {
     let key_path = Path::new(&cfg.backstop.api_key_file);

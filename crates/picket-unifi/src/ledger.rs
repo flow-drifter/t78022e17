@@ -178,6 +178,10 @@ impl fmt::Display for ResourceKind {
     }
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// One UniFi resource created and tracked by a Picket component.
 ///
 /// Supports both named resources (NAT rules, firewall groups, WAN SLAs) and unnamed ID-tracked
@@ -199,6 +203,13 @@ pub struct TrackedResource {
     /// Ownership marker carried in the description (for example, the edge's 16-hex-char marker).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marker: Option<String>,
+    /// Whether ownership of this resource was explicitly released to the administrator.
+    ///
+    /// Released resources stay in the ledger while live so Pass 2 orphan detection and explicit
+    /// cleanup never classify them as untracked or delete them, even if their name still carries a
+    /// Picket prefix.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub released: bool,
     /// Preserved unknown fields for forward/backward rollback compatibility.
     #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, serde_json::Value>,
@@ -426,7 +437,7 @@ impl StateLedger {
 
         let file_name = path
             .file_name()
-            .and_then(|n| n.to_str())
+            .and_then(std::ffi::OsStr::to_str)
             .unwrap_or("unifi-state.json");
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
@@ -583,7 +594,7 @@ impl StateLedger {
         let mut obsolete: Vec<TrackedResource> = self
             .resources
             .iter()
-            .filter(|r| !keep.contains(&(r.kind, r.unifi_id.as_str(), r.site.as_deref())))
+            .filter(|r| !r.released && !keep.contains(&(r.kind, r.unifi_id.as_str(), r.site.as_deref())))
             .cloned()
             .collect();
         obsolete.sort_by(|a, b| {
@@ -1135,9 +1146,20 @@ mod tests {
                 name: Some(ManagedOwner::Guard.format_name(key)),
                 site: Some("default".into()),
                 marker: None,
+                released: false,
                 extra: BTreeMap::new(),
             });
         }
+        ledger.record_resource(TrackedResource {
+            logical_key: "nat:released".into(),
+            kind: ResourceKind::NatRule,
+            unifi_id: "nat-released".into(),
+            name: Some("PicketGuard:Admin Taken Over".into()),
+            site: Some("default".into()),
+            marker: None,
+            released: true,
+            extra: BTreeMap::new(),
+        });
 
         let active = vec![TrackedResource {
             logical_key: "nat:keep".into(),
@@ -1146,6 +1168,7 @@ mod tests {
             name: None,
             site: Some("default".into()),
             marker: None,
+            released: false,
             extra: BTreeMap::new(),
         }];
         let obsolete = ledger.obsolete_resources(&active);
@@ -1171,6 +1194,7 @@ mod tests {
             name: Some("PicketGuard:Allow NTP W1".into()),
             site: Some("default".into()),
             marker: None,
+            released: false,
             extra: BTreeMap::new(),
         }];
         let live = vec![
@@ -1328,6 +1352,7 @@ mod tests {
             name: Some("PicketEdge:DNS[0123456789abcdef]".into()),
             site: Some("default".into()),
             marker: Some("0123456789abcdef".into()),
+            released: false,
             extra: BTreeMap::new(),
         });
         ledger.save_or_remove_atomic(&path, 0o600).unwrap();

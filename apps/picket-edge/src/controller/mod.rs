@@ -756,7 +756,7 @@ impl Worker {
             .filter(|r| {
                 matches!(
                     r.state,
-                    RuleState::Owned | RuleState::Unproven | RuleState::Unknown
+                    RuleState::Owned | RuleState::Unproven | RuleState::Unknown | RuleState::Released
                 )
             })
             .filter_map(|r| {
@@ -772,10 +772,12 @@ impl Worker {
                     name: Some(name),
                     site: site.clone(),
                     marker: Some(r.marker.clone()),
+                    released: r.state == RuleState::Released,
                     extra: BTreeMap::new(),
                 })
             })
             .collect();
+        let live_descriptions = live_descriptions.clone();
 
         let res = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
             let mut ledger = match StateLedger::load(&path, ManagedOwner::Edge) {
@@ -798,20 +800,35 @@ impl Worker {
                     .map(|r| ((r.unifi_id.clone(), r.site.clone()), r.extra.clone()))
                     .collect();
             let desired_ids: HashSet<String> = desired_nat.iter().map(|r| r.unifi_id.clone()).collect();
-            // Preserve all non-NAT resources (e.g. additive kinds from newer releases). When
-            // reconciling with an empty manifest (`preserve_live_nat_ids = Some(...)`), also keep
-            // any previously tracked NAT rule whose `_id` is still live on the controller so a
+            // Preserve all non-NAT resources (e.g. additive kinds from newer releases). Also keep
+            // any previously released NAT rule while it remains live on the controller so cleanup
+            // never classifies it as untracked, and when reconciling with an empty manifest
+            // (`preserve_live_nat_ids = Some(...)`), keep previously tracked live NAT rules so a
             // wiped Core DB never strips IDs needed for cleanup.
             let mut merged: Vec<TrackedResource> = ledger
                 .resources
                 .into_iter()
-                .filter(|r| {
+                .filter_map(|mut r| {
                     if r.kind != ResourceKind::NatRule {
-                        return true;
+                        return Some(r);
+                    }
+                    if desired_ids.contains(&r.unifi_id) {
+                        return None;
+                    }
+                    let live_now = live_descriptions.contains_key(&r.unifi_id)
+                        || preserve_live_nat_ids
+                            .as_ref()
+                            .is_some_and(|live| live.contains(&r.unifi_id));
+                    if r.released && live_now {
+                        if let Some(desc) = live_descriptions.get(&r.unifi_id) {
+                            r.name = Some(desc.clone());
+                        }
+                        return Some(r);
                     }
                     preserve_live_nat_ids
                         .as_ref()
-                        .is_some_and(|live| live.contains(&r.unifi_id) && !desired_ids.contains(&r.unifi_id))
+                        .is_some_and(|live| live.contains(&r.unifi_id))
+                        .then_some(r)
                 })
                 .collect();
             for mut entry in desired_nat {
@@ -1104,6 +1121,38 @@ impl Worker {
         .await;
     }
 
+    /// Pass 2 untracked NAT scan and empty-manifest ledger sync after a complete controller read.
+    async fn reconcile_live_nat_after_read(
+        &mut self,
+        cfg: &ControllerConfig,
+        inv: &Inventory,
+        nat_rules: &[nat::Rule],
+    ) {
+        let st = self.edge.state.get();
+        let req = self.edge.controller.requests();
+        let mut known = st.applied.controller_nat_rules.clone();
+        for (m, r) in &st.unifi_nat {
+            known.entry(m.clone()).or_insert_with(|| r.clone());
+        }
+        for r in &req.nat_rules {
+            known.entry(r.marker.clone()).or_insert_with(|| r.clone());
+        }
+        let site_name = inv.site.as_ref().map(|s| s.name.as_str());
+        self.nat_untracked = nat::find_untracked(nat_rules, &known, site_name);
+        self.set_nat_condition(&st.applied.controller_nat, &st.applied.controller_nat_rules);
+        if !self.edge.state.is_trial()
+            && self.edge.controller.requests_known.load(SeqCst)
+            && req.nat.is_empty()
+            && req.nat_rules.is_empty()
+            && st.unifi_nat.is_empty()
+            && st.applied.controller_nat_rules.is_empty()
+        {
+            let live_ids: HashSet<String> = nat_rules.iter().map(|r| r.id.clone()).collect();
+            self.sync_unifi_state_ledger(cfg, site_name, &BTreeMap::new(), &BTreeMap::new(), Some(live_ids))
+                .await;
+        }
+    }
+
     async fn read_and_send(&mut self) {
         let (Some(client), Some((cfg, _))) = (self.client.clone(), self.built.clone()) else {
             self.next_read = None;
@@ -1160,37 +1209,8 @@ impl Worker {
             self.reverify(&inv).await;
             self.last = Some(Arc::new(inv.clone()));
             self.last_at = Some(Instant::now());
-            // Pass 2: surface untracked `PicketEdge:` NAT rules even when no NAT intents are active.
             if let Some(ref nat_rules) = live_nat {
-                let st = self.edge.state.get();
-                let req = self.edge.controller.requests();
-                let mut known = st.applied.controller_nat_rules.clone();
-                for (m, r) in &st.unifi_nat {
-                    known.entry(m.clone()).or_insert_with(|| r.clone());
-                }
-                for r in &req.nat_rules {
-                    known.entry(r.marker.clone()).or_insert_with(|| r.clone());
-                }
-                let site_name = inv.site.as_ref().map(|s| s.name.as_str());
-                self.nat_untracked = nat::find_untracked(nat_rules, &known, site_name);
-                self.set_nat_condition(&st.applied.controller_nat, &st.applied.controller_nat_rules);
-                if !self.edge.state.is_trial()
-                    && self.edge.controller.requests_known.load(SeqCst)
-                    && req.nat.is_empty()
-                    && req.nat_rules.is_empty()
-                    && st.unifi_nat.is_empty()
-                    && st.applied.controller_nat_rules.is_empty()
-                {
-                    let live_ids: HashSet<String> = nat_rules.iter().map(|r| r.id.clone()).collect();
-                    self.sync_unifi_state_ledger(
-                        &cfg,
-                        site_name,
-                        &BTreeMap::new(),
-                        &BTreeMap::new(),
-                        Some(live_ids),
-                    )
-                    .await;
-                }
+                self.reconcile_live_nat_after_read(&cfg, &inv, nat_rules).await;
             }
         }
         let sent = match body {

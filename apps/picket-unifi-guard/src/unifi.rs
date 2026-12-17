@@ -892,6 +892,98 @@ fn is_guard_owned_name(live_name: &str, tracked_name: Option<&str>, cfg: &GuardC
     tracked_name.is_some_and(|n| live_name == n)
 }
 
+struct WanSlaLedger<'a> {
+    ledger: &'a mut StateLedger,
+    state_path: Option<&'a Path>,
+    dry_run: bool,
+}
+
+fn record_managed_wan_sla(
+    site: &str,
+    sla_id: &str,
+    sla_name: &str,
+    live_sla_ids: &BTreeSet<&str>,
+    ctx: &mut WanSlaLedger<'_>,
+) -> Result<()> {
+    if ctx.dry_run {
+        return Ok(());
+    }
+    // Drop any stale missing IDs for KEY_WAN_SLA so a dead ID never sorts ahead of the
+    // live one on a subsequent retry.
+    let stale_ids: Vec<String> = ctx
+        .ledger
+        .resources_for_key(KEY_WAN_SLA, ResourceKind::WanSla)
+        .into_iter()
+        .filter(|r| r.unifi_id != sla_id && !live_sla_ids.contains(r.unifi_id.as_str()))
+        .map(|r| r.unifi_id.clone())
+        .collect();
+    for stale in stale_ids {
+        let _ = ctx.ledger.remove_resource(ResourceKind::WanSla, &stale);
+    }
+    ctx.ledger.record_resource(TrackedResource {
+        logical_key: KEY_WAN_SLA.to_string(),
+        kind: ResourceKind::WanSla,
+        unifi_id: sla_id.to_string(),
+        name: Some(sla_name.to_string()),
+        site: Some(site.to_string()),
+        marker: None,
+        released: false,
+        extra: BTreeMap::new(),
+    });
+    save_unifi_ledger(ctx.state_path, ctx.ledger)
+}
+
+fn resolve_networks_after_sla_attach(
+    site: &str,
+    wans: &[WNetwork],
+    networkconfs: &[WNetwork],
+    sla_id: &str,
+    client: &mut dyn UnifiTransport,
+    dry_run: bool,
+) -> Result<Vec<WNetwork>> {
+    if !dry_run {
+        return list::<WNetwork>(client, &networks_path(site, None));
+    }
+    let attached_ids: BTreeSet<&str> = wans.iter().map(|w| w.id.as_str()).collect();
+    Ok(networkconfs
+        .iter()
+        .cloned()
+        .map(|mut n| {
+            if attached_ids.contains(n.id.as_str()) {
+                n.wan_sla = Some(sla_id.to_string());
+            }
+            n
+        })
+        .collect())
+}
+
+fn remove_tracked_wan_slas(
+    site: &str,
+    slas: &[WanSla],
+    networks: &[WNetwork],
+    targets: &[TrackedResource],
+    client: &mut dyn UnifiTransport,
+    ctx: &mut WanSlaLedger<'_>,
+) -> Result<()> {
+    for old in targets {
+        detach_and_delete_wan_sla(
+            site,
+            &old.unifi_id,
+            old.name.as_deref().unwrap_or(&old.logical_key),
+            slas,
+            networks,
+            Some(&mut ctx.ledger.prior.wan_slas),
+            client,
+            ctx.dry_run,
+        )?;
+        if !ctx.dry_run {
+            let _ = ctx.ledger.remove_resource(ResourceKind::WanSla, &old.unifi_id);
+            save_unifi_ledger(ctx.state_path, ctx.ledger)?;
+        }
+    }
+    Ok(())
+}
+
 fn reconcile_wan_sla(
     cfg: &GuardConfig,
     client: &mut dyn UnifiTransport,
@@ -909,105 +1001,52 @@ fn reconcile_wan_sla(
         .into_iter()
         .find_map(|t| slas.iter().find(|s| s.id == t.unifi_id));
 
+    let mut ctx = WanSlaLedger {
+        ledger,
+        state_path,
+        dry_run,
+    };
+
     if let Some(desired) = plan_wan_sla(cfg) {
         let sla_id = ensure_managed_wan_sla(cfg, client, existing_sla, &desired, dry_run)?;
-        if !dry_run {
-            // Drop any stale missing IDs for KEY_WAN_SLA so a dead ID never sorts ahead of the
-            // live one on a subsequent retry.
-            let stale_ids: Vec<String> = ledger
-                .resources_for_key(KEY_WAN_SLA, ResourceKind::WanSla)
-                .into_iter()
-                .filter(|r| r.unifi_id != sla_id && !live_sla_ids.contains(r.unifi_id.as_str()))
-                .map(|r| r.unifi_id.clone())
-                .collect();
-            for stale in stale_ids {
-                let _ = ledger.remove_resource(ResourceKind::WanSla, &stale);
-            }
-            ledger.record_resource(TrackedResource {
-                logical_key: KEY_WAN_SLA.to_string(),
-                kind: ResourceKind::WanSla,
-                unifi_id: sla_id.clone(),
-                name: Some(desired.name.clone()),
-                site: Some(site.clone()),
-                marker: None,
-                extra: BTreeMap::new(),
-            });
-            save_unifi_ledger(state_path, ledger)?;
-        }
-        attach_wan_sla_to_wans(site, client, wans, &sla_id, dry_run, ledger, state_path)?;
+        record_managed_wan_sla(site, &sla_id, &desired.name, &live_sla_ids, &mut ctx)?;
+        attach_wan_sla_to_wans(site, client, wans, &sla_id, dry_run, ctx.ledger, state_path)?;
 
         // Clean up any other superseded tracked WAN SLAs using fresh networkconfs so WANs just
         // switched to `sla_id` are never reverted back to their prior SLA.
-        let obsolete_slas: Vec<TrackedResource> = ledger
+        let obsolete_slas: Vec<TrackedResource> = ctx
+            .ledger
             .resources
             .iter()
             .filter(|r| r.kind == ResourceKind::WanSla && r.unifi_id != sla_id)
             .cloned()
             .collect();
         if !obsolete_slas.is_empty() {
-            let current_networks: Vec<WNetwork> = if dry_run {
-                let attached_ids: BTreeSet<&str> = wans.iter().map(|w| w.id.as_str()).collect();
-                networkconfs
-                    .iter()
-                    .cloned()
-                    .map(|mut n| {
-                        if attached_ids.contains(n.id.as_str()) {
-                            n.wan_sla = Some(sla_id.clone());
-                        }
-                        n
-                    })
-                    .collect()
-            } else {
-                list::<WNetwork>(client, &networks_path(site, None))?
-            };
-            for old in obsolete_slas {
-                detach_and_delete_wan_sla(
-                    site,
-                    &old.unifi_id,
-                    old.name.as_deref().unwrap_or(&old.logical_key),
-                    &slas,
-                    &current_networks,
-                    Some(&mut ledger.prior.wan_slas),
-                    client,
-                    dry_run,
-                )?;
-                if !dry_run {
-                    let _ = ledger.remove_resource(ResourceKind::WanSla, &old.unifi_id);
-                    save_unifi_ledger(state_path, ledger)?;
-                }
-            }
+            let current_networks =
+                resolve_networks_after_sla_attach(site, wans, networkconfs, &sla_id, client, dry_run)?;
+            remove_tracked_wan_slas(site, &slas, &current_networks, &obsolete_slas, client, &mut ctx)?;
         }
         return Ok(());
     }
 
-    let tracked_slas: Vec<TrackedResource> = ledger
+    let tracked_slas: Vec<TrackedResource> = ctx
+        .ledger
         .resources
         .iter()
         .filter(|r| r.kind == ResourceKind::WanSla)
         .cloned()
         .collect();
-    for old in tracked_slas {
-        detach_and_delete_wan_sla(
-            site,
-            &old.unifi_id,
-            old.name.as_deref().unwrap_or(&old.logical_key),
-            &slas,
-            networkconfs,
-            Some(&mut ledger.prior.wan_slas),
-            client,
-            dry_run,
-        )?;
-        if !dry_run {
-            let _ = ledger.remove_resource(ResourceKind::WanSla, &old.unifi_id);
-            save_unifi_ledger(state_path, ledger)?;
-        }
-    }
+    remove_tracked_wan_slas(site, &slas, networkconfs, &tracked_slas, client, &mut ctx)?;
     if !dry_run
-        && !ledger.resources.iter().any(|r| r.kind == ResourceKind::WanSla)
-        && !ledger.prior.wan_slas.is_empty()
+        && !ctx
+            .ledger
+            .resources
+            .iter()
+            .any(|r| r.kind == ResourceKind::WanSla)
+        && !ctx.ledger.prior.wan_slas.is_empty()
     {
-        ledger.prior.wan_slas.clear();
-        save_unifi_ledger(state_path, ledger)?;
+        ctx.ledger.prior.wan_slas.clear();
+        save_unifi_ledger(state_path, ctx.ledger)?;
     }
     Ok(())
 }
@@ -1151,6 +1190,7 @@ fn reconcile_firewall_group(
                 name: Some(group_name.to_string()),
                 site: Some(site.to_string()),
                 marker: None,
+                released: false,
                 extra: BTreeMap::new(),
             });
             save_unifi_ledger(state_path, ledger)?;
@@ -1195,6 +1235,7 @@ fn reconcile_firewall_group(
         name: Some(group_name.to_string()),
         site: Some(site.to_string()),
         marker: None,
+        released: false,
         extra: BTreeMap::new(),
     });
     save_unifi_ledger(state_path, ledger)?;
@@ -1300,6 +1341,7 @@ fn active_group_resources(site: &str, groups: &ManagedGroupIds) -> Vec<TrackedRe
         name: None,
         site: Some(site.to_string()),
         marker: None,
+        released: false,
         extra: BTreeMap::new(),
     };
     let mut active = vec![make(KEY_GROUP_GATEWAY_IPS, &groups.gateway_ips)];
@@ -1506,6 +1548,7 @@ fn reconcile_nat_backstop(
             name: desc,
             site: Some(site.clone()),
             marker: None,
+            released: false,
             extra: BTreeMap::new(),
         };
         // Persist each newly created _id immediately before deleting any superseded _id so a crash
@@ -1752,6 +1795,7 @@ pub fn sync_gateway_ip_group(
         name: Some(group_name.clone()),
         site: Some(site.clone()),
         marker: None,
+        released: false,
         extra: BTreeMap::new(),
     });
     save_unifi_ledger(state_path, &ledger)?;
@@ -2849,6 +2893,7 @@ mod tests {
                 name: Some("PicketGuard:Gateway IPs".to_string()),
                 site: Some("default".to_string()),
                 marker: None,
+                released: false,
                 extra: BTreeMap::new(),
             });
             Ok(())
@@ -2926,6 +2971,7 @@ mod tests {
                 name: Some("PicketGuard:Old SLA".to_string()),
                 site: Some("default".to_string()),
                 marker: None,
+                released: false,
                 extra: BTreeMap::new(),
             });
             Ok(())

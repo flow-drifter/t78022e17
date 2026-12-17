@@ -60,6 +60,7 @@ pub struct CleanupReport {
     pub tracked_nat_to_delete: Vec<TrackedResource>,
     pub tracked_nat_already_gone: Vec<TrackedResource>,
     pub tracked_nat_skipped_modified: Vec<TrackedResource>,
+    pub tracked_nat_released: Vec<TrackedResource>,
     pub untracked_nat: Vec<UntrackedResource>,
     pub known_profile_groups: Vec<(String, String)>,
     pub untracked_profile_groups: Vec<(String, String)>,
@@ -231,16 +232,7 @@ async fn optional_get<T: serde::de::DeserializeOwned>(
     }
 }
 
-/// Inspects (and with `opts.yes`, removes) Picket-managed UniFi resources on the controller.
-pub async fn run_cleanup(
-    client: &ControllerClient,
-    state_path: &Path,
-    known_profiles: &BTreeSet<String>,
-    opts: CleanupOptions,
-) -> Result<CleanupReport> {
-    let mut ledger = StateLedger::load(state_path, ManagedOwner::Edge)
-        .with_context(|| format!("loading {}", state_path.display()))?;
-
+async fn resolve_single_site(client: &ControllerClient) -> Result<String> {
     let sp = sites_path();
     let sites: Vec<WSite> = client
         .get::<Legacy<WSite>>(&sp, MAX_META_BYTES)
@@ -249,117 +241,129 @@ pub async fn run_cleanup(
         .ok(&sp)
         .map_err(error)
         .map_err(|e| anyhow!("reading UniFi sites: {} ({})", e.detail, e.code))?;
-    let site = match sites.as_slice() {
-        [one] => one.name.clone(),
+    match sites.as_slice() {
+        [one] => Ok(one.name.clone()),
         [] => bail!("controller lists no site the API key can see"),
         _ => bail!("controller lists multiple sites; refusing ambiguous cleanup"),
-    };
+    }
+}
 
-    let np = nat_path(&site, None);
-    let live_nat: Option<Vec<nat::Rule>> = {
-        let reply = client
-            .call(Method::GET, &np, None, MAX_META_BYTES)
-            .await
-            .map_err(|e| anyhow!("reading NAT rules: {} ({})", e.detail, e.code))?;
-        if reply.status == StatusCode::NOT_FOUND {
-            None
-        } else {
-            let val =
-                decode(&np, &reply).map_err(|e| anyhow!("decoding NAT rules: {} ({})", e.detail, e.code))?;
-            Some(
-                nat::parse_list(&np, val)
-                    .map_err(|e| anyhow!("parsing NAT rules: {} ({})", e.detail, e.code))?,
-            )
-        }
-    };
+async fn fetch_live_nat(client: &ControllerClient, site: &str) -> Result<Option<Vec<nat::Rule>>> {
+    let np = nat_path(site, None);
+    let reply = client
+        .call(Method::GET, &np, None, MAX_META_BYTES)
+        .await
+        .map_err(|e| anyhow!("reading NAT rules: {} ({})", e.detail, e.code))?;
+    if reply.status == StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    let val = decode(&np, &reply).map_err(|e| anyhow!("decoding NAT rules: {} ({})", e.detail, e.code))?;
+    let parsed =
+        nat::parse_list(&np, val).map_err(|e| anyhow!("parsing NAT rules: {} ({})", e.detail, e.code))?;
+    Ok(Some(parsed))
+}
 
-    let mut report = CleanupReport {
-        site: site.clone(),
-        nat_endpoint_unavailable: live_nat.is_none(),
-        ..Default::default()
-    };
-
-    if let Some(ref live_nat) = live_nat {
-        for tracked in ledger
-            .resources_in_delete_order()
-            .into_iter()
-            .filter(|r| r.kind == ResourceKind::NatRule)
-        {
-            if tracked.site.as_deref().is_some_and(|s| s != site) {
-                continue;
-            }
-            match live_nat.iter().find(|r| r.id == tracked.unifi_id) {
-                None => report.tracked_nat_already_gone.push(tracked),
-                Some(live) => {
-                    let marker_ok = tracked
-                        .marker
-                        .as_deref()
-                        .is_none_or(|m| live.description().contains(&format!("[{m}]")));
-                    if marker_ok {
-                        report.tracked_nat_to_delete.push(tracked);
-                    } else {
-                        report.tracked_nat_skipped_modified.push(tracked);
-                    }
+fn plan_nat_cleanup(ledger: &StateLedger, site: &str, live_nat: &[nat::Rule], report: &mut CleanupReport) {
+    for tracked in ledger
+        .resources_in_delete_order()
+        .into_iter()
+        .filter(|r| r.kind == ResourceKind::NatRule && r.site.as_deref().is_none_or(|s| s == site))
+    {
+        match live_nat.iter().find(|r| r.id == tracked.unifi_id) {
+            None => report.tracked_nat_already_gone.push(tracked),
+            Some(_) if tracked.released => report.tracked_nat_released.push(tracked),
+            Some(live) => {
+                let marker_ok = tracked
+                    .marker
+                    .as_deref()
+                    .is_none_or(|m| live.description().contains(&format!("[{m}]")));
+                if marker_ok {
+                    report.tracked_nat_to_delete.push(tracked);
+                } else {
+                    report.tracked_nat_skipped_modified.push(tracked);
                 }
             }
         }
-
-        let live_resources: Vec<LiveResource> = live_nat
-            .iter()
-            .map(|r| LiveResource {
-                kind: ResourceKind::NatRule,
-                unifi_id: r.id.clone(),
-                name: r.description().to_owned(),
-                site: Some(site.clone()),
-            })
-            .collect();
-        report.untracked_nat =
-            find_untracked_resources(ManagedOwner::Edge, &[], &live_resources, &ledger.resources);
     }
 
-    if let Some(groups) = optional_get::<Vec<WGroup>>(client, &groups_path(&site)).await? {
-        let mut known_matched: BTreeSet<(String, String)> = BTreeSet::new();
-        let mut untracked_matched: BTreeSet<(String, String)> = BTreeSet::new();
-        for g in groups {
-            if g.kind != CLIENTS || !is_object_id(&g.id) || !claims_profile_prefix(&g.name) {
-                continue;
-            }
-            if matches_known_profile(&g.name, known_profiles) {
-                known_matched.insert((g.name, g.id));
-            } else {
-                untracked_matched.insert((g.name, g.id));
-            }
+    let live_resources: Vec<LiveResource> = live_nat
+        .iter()
+        .map(|r| LiveResource {
+            kind: ResourceKind::NatRule,
+            unifi_id: r.id.clone(),
+            name: r.description().to_owned(),
+            site: Some(site.to_owned()),
+        })
+        .collect();
+    report.untracked_nat =
+        find_untracked_resources(ManagedOwner::Edge, &[], &live_resources, &ledger.resources);
+}
+
+struct ClassifiedProfileObjects {
+    known: Vec<(String, String)>,
+    untracked: Vec<(String, String)>,
+}
+
+fn classify_profile_objects(
+    entries: impl Iterator<Item = (String, String)>,
+    known_profiles: &BTreeSet<String>,
+) -> ClassifiedProfileObjects {
+    let mut known_matched: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut untracked_matched: BTreeSet<(String, String)> = BTreeSet::new();
+    for (id, name) in entries {
+        if !is_object_id(&id) || !claims_profile_prefix(&name) {
+            continue;
         }
-        report.known_profile_groups = known_matched.into_iter().map(|(n, id)| (id, n)).collect();
-        report.untracked_profile_groups = untracked_matched.into_iter().map(|(n, id)| (id, n)).collect();
-    }
-    if let Some(tags) = optional_get::<Vec<WTag>>(client, &tags_path(&site, None)).await? {
-        let mut known_matched: BTreeSet<(String, String)> = BTreeSet::new();
-        let mut untracked_matched: BTreeSet<(String, String)> = BTreeSet::new();
-        for t in tags {
-            if !is_object_id(&t.id) || !claims_profile_prefix(&t.name) {
-                continue;
-            }
-            if matches_known_profile(&t.name, known_profiles) {
-                known_matched.insert((t.name, t.id));
-            } else {
-                untracked_matched.insert((t.name, t.id));
-            }
+        if matches_known_profile(&name, known_profiles) {
+            known_matched.insert((name, id));
+        } else {
+            untracked_matched.insert((name, id));
         }
-        report.known_profile_tags = known_matched.into_iter().map(|(n, id)| (id, n)).collect();
-        report.untracked_profile_tags = untracked_matched.into_iter().map(|(n, id)| (id, n)).collect();
     }
-
-    if !opts.yes {
-        return Ok(report);
+    ClassifiedProfileObjects {
+        known: known_matched.into_iter().map(|(n, id)| (id, n)).collect(),
+        untracked: untracked_matched.into_iter().map(|(n, id)| (id, n)).collect(),
     }
+}
 
-    if live_nat.is_some() {
+async fn scan_profile_objects(
+    client: &ControllerClient,
+    site: &str,
+    known_profiles: &BTreeSet<String>,
+    report: &mut CleanupReport,
+) -> Result<()> {
+    if let Some(groups) = optional_get::<Vec<WGroup>>(client, &groups_path(site)).await? {
+        let client_groups = groups
+            .into_iter()
+            .filter(|g| g.kind == CLIENTS)
+            .map(|g| (g.id, g.name));
+        let classified = classify_profile_objects(client_groups, known_profiles);
+        report.known_profile_groups = classified.known;
+        report.untracked_profile_groups = classified.untracked;
+    }
+    if let Some(tags) = optional_get::<Vec<WTag>>(client, &tags_path(site, None)).await? {
+        let tag_items = tags.into_iter().map(|t| (t.id, t.name));
+        let classified = classify_profile_objects(tag_items, known_profiles);
+        report.known_profile_tags = classified.known;
+        report.untracked_profile_tags = classified.untracked;
+    }
+    Ok(())
+}
+
+async fn apply_nat_cleanup(
+    client: &ControllerClient,
+    state_path: &Path,
+    site: &str,
+    ledger: &mut StateLedger,
+    opts: CleanupOptions,
+    report: &mut CleanupReport,
+) -> Result<()> {
+    if !report.nat_endpoint_unavailable {
         for gone in &report.tracked_nat_already_gone {
             let _ = ledger.remove_resource(ResourceKind::NatRule, &gone.unifi_id);
         }
         for res in &report.tracked_nat_to_delete {
-            if delete_ignoring_not_found(client, &nat_path(&site, Some(&res.unifi_id))).await? {
+            if delete_ignoring_not_found(client, &nat_path(site, Some(&res.unifi_id))).await? {
                 report.deleted_tracked_nat += 1;
             }
             let _ = ledger.remove_resource(ResourceKind::NatRule, &res.unifi_id);
@@ -376,37 +380,84 @@ pub async fn run_cleanup(
 
     if opts.include_untracked {
         for item in &report.untracked_nat {
-            if delete_ignoring_not_found(client, &nat_path(&site, Some(&item.unifi_id))).await? {
+            if delete_ignoring_not_found(client, &nat_path(site, Some(&item.unifi_id))).await? {
                 report.deleted_untracked_nat += 1;
             }
         }
     }
+    Ok(())
+}
 
-    if opts.include_profile_objects {
-        for (id, _) in &report.known_profile_groups {
-            if delete_ignoring_not_found(client, &group_path(&site, Some(id))).await? {
-                report.deleted_profile_groups += 1;
-            }
-        }
-        for (id, _) in &report.known_profile_tags {
-            if delete_ignoring_not_found(client, &delete_tag_path(id)).await? {
-                report.deleted_profile_tags += 1;
-            }
-        }
-        if opts.include_untracked {
-            for (id, _) in &report.untracked_profile_groups {
-                if delete_ignoring_not_found(client, &group_path(&site, Some(id))).await? {
-                    report.deleted_untracked_profile_groups += 1;
-                }
-            }
-            for (id, _) in &report.untracked_profile_tags {
-                if delete_ignoring_not_found(client, &delete_tag_path(id)).await? {
-                    report.deleted_untracked_profile_tags += 1;
-                }
-            }
+async fn delete_id_list(
+    client: &ControllerClient,
+    items: &[(String, String)],
+    path_for: impl Fn(&str) -> String,
+) -> Result<usize> {
+    let mut deleted = 0;
+    for (id, _) in items {
+        if delete_ignoring_not_found(client, &path_for(id)).await? {
+            deleted += 1;
         }
     }
+    Ok(deleted)
+}
 
+async fn apply_profile_cleanup(
+    client: &ControllerClient,
+    site: &str,
+    opts: CleanupOptions,
+    report: &mut CleanupReport,
+) -> Result<()> {
+    if !opts.include_profile_objects {
+        return Ok(());
+    }
+    report.deleted_profile_groups += delete_id_list(client, &report.known_profile_groups, |id| {
+        group_path(site, Some(id))
+    })
+    .await?;
+    report.deleted_profile_tags +=
+        delete_id_list(client, &report.known_profile_tags, delete_tag_path).await?;
+    if opts.include_untracked {
+        report.deleted_untracked_profile_groups +=
+            delete_id_list(client, &report.untracked_profile_groups, |id| {
+                group_path(site, Some(id))
+            })
+            .await?;
+        report.deleted_untracked_profile_tags +=
+            delete_id_list(client, &report.untracked_profile_tags, delete_tag_path).await?;
+    }
+    Ok(())
+}
+
+/// Inspects (and with `opts.yes`, removes) Picket-managed UniFi resources on the controller.
+pub async fn run_cleanup(
+    client: &ControllerClient,
+    state_path: &Path,
+    known_profiles: &BTreeSet<String>,
+    opts: CleanupOptions,
+) -> Result<CleanupReport> {
+    let mut ledger = StateLedger::load(state_path, ManagedOwner::Edge)
+        .with_context(|| format!("loading {}", state_path.display()))?;
+    let site = resolve_single_site(client).await?;
+    let live_nat = fetch_live_nat(client, &site).await?;
+
+    let mut report = CleanupReport {
+        site: site.clone(),
+        nat_endpoint_unavailable: live_nat.is_none(),
+        ..Default::default()
+    };
+
+    if let Some(ref live_nat) = live_nat {
+        plan_nat_cleanup(&ledger, &site, live_nat, &mut report);
+    }
+    scan_profile_objects(client, &site, known_profiles, &mut report).await?;
+
+    if !opts.yes {
+        return Ok(report);
+    }
+
+    apply_nat_cleanup(client, state_path, &site, &mut ledger, opts, &mut report).await?;
+    apply_profile_cleanup(client, &site, opts, &mut report).await?;
     Ok(report)
 }
 
@@ -483,6 +534,7 @@ mod tests {
             name: Some("PicketEdge:DNS[0123456789abcdef]".into()),
             site: Some("default".into()),
             marker: Some("0123456789abcdef".into()),
+            released: false,
             extra: BTreeMap::new(),
         });
         ledger.record_resource(TrackedResource {
@@ -492,6 +544,7 @@ mod tests {
             name: Some("PicketEdge:DNS[1111111111111111]".into()),
             site: Some("default".into()),
             marker: Some("1111111111111111".into()),
+            released: false,
             extra: BTreeMap::new(),
         });
         ledger.record_resource(TrackedResource {
@@ -501,6 +554,7 @@ mod tests {
             name: Some("PicketEdge:DNS[2222222222222222]".into()),
             site: Some("default".into()),
             marker: Some("2222222222222222".into()),
+            released: false,
             extra: BTreeMap::new(),
         });
         ledger.save_atomic(&state_path, 0o640).unwrap();
@@ -634,6 +688,7 @@ mod tests {
             name: Some("PicketEdge:DNS[0123456789abcdef]".into()),
             site: Some("default".into()),
             marker: Some("0123456789abcdef".into()),
+            released: false,
             extra: BTreeMap::new(),
         });
         ledger.save_atomic(&state_path, 0o640).unwrap();
@@ -656,5 +711,77 @@ mod tests {
         let after = StateLedger::load(&state_path, ManagedOwner::Edge).unwrap();
         assert_eq!(after.resources.len(), 1);
         assert_eq!(after.resources[0].unifi_id, "nat_keep_me");
+    }
+
+    #[tokio::test]
+    async fn cleanup_unifi_never_deletes_released_nat_rule_even_with_picket_prefix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = tmp.path().join("unifi-state.json");
+
+        let site = Site {
+            id: "site1".into(),
+            name: "default".into(),
+            role: "admin".into(),
+            nat: Some(vec![json!({
+                "_id": "nat_released_prefixed",
+                "type": "DNAT",
+                "description": "PicketEdge:DNS admin edited without marker",
+                "rule_index": 1,
+            })]),
+            ..Site::default()
+        };
+        let server = Server::start(vec![site], Duration::ZERO).await;
+        let client = ControllerClient::with_trust(&server.url(), KEY, Trust::Loopback).unwrap();
+
+        let mut ledger = StateLedger::new(ManagedOwner::Edge);
+        ledger.controller_url = Some(server.url());
+        ledger.site = Some("default".into());
+        ledger.record_resource(TrackedResource {
+            logical_key: "nat:lan1:ipv4".into(),
+            kind: ResourceKind::NatRule,
+            unifi_id: "nat_released_prefixed".into(),
+            name: Some("PicketEdge:DNS admin edited without marker".into()),
+            site: Some("default".into()),
+            marker: Some("0123456789abcdef".into()),
+            released: true,
+            extra: BTreeMap::new(),
+        });
+        ledger.save_atomic(&state_path, 0o640).unwrap();
+
+        let preview = run_cleanup(
+            &client,
+            &state_path,
+            &BTreeSet::new(),
+            CleanupOptions {
+                yes: false,
+                include_untracked: true,
+                include_profile_objects: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(preview.tracked_nat_released.len(), 1);
+        assert!(preview.tracked_nat_to_delete.is_empty());
+        assert!(preview.untracked_nat.is_empty());
+
+        let applied = run_cleanup(
+            &client,
+            &state_path,
+            &BTreeSet::new(),
+            CleanupOptions {
+                yes: true,
+                include_untracked: true,
+                include_profile_objects: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(applied.deleted_tracked_nat, 0);
+        assert_eq!(applied.deleted_untracked_nat, 0);
+        assert_eq!(server.with(|st| st.sites[0].nat.as_ref().unwrap().len()), 1);
+
+        let after = StateLedger::load(&state_path, ManagedOwner::Edge).unwrap();
+        assert_eq!(after.resources.len(), 1);
+        assert!(after.resources[0].released);
     }
 }

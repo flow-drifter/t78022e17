@@ -420,6 +420,135 @@ async fn dispatch(cmd: Cmd) -> Result<()> {
     }
 }
 
+fn print_profile_dry_run(
+    kind: &str,
+    known: &[(String, String)],
+    untracked: &[(String, String)],
+    opts: crate::controller::cleanup::CleanupOptions,
+) {
+    let known_tag = if opts.include_profile_objects {
+        format!("delete profile {kind}")
+    } else {
+        format!("keep profile {kind} (pass --include-profile-objects to delete)")
+    };
+    for (id, name) in known {
+        println!("  [dry-run] {known_tag}: _id={id} name={name:?}");
+    }
+    let untracked_tag = if opts.include_profile_objects && opts.include_untracked {
+        format!("delete untracked profile {kind}")
+    } else {
+        format!("untracked profile {kind} (pass --include-profile-objects --include-untracked to delete)")
+    };
+    for (id, name) in untracked {
+        println!("  [dry-run] {untracked_tag}: _id={id} name={name:?}");
+    }
+}
+
+fn print_cleanup_dry_run(
+    report: &crate::controller::cleanup::CleanupReport,
+    opts: crate::controller::cleanup::CleanupOptions,
+) {
+    for r in &report.tracked_nat_to_delete {
+        println!(
+            "  [dry-run] delete tracked nat_rule: _id={} name={:?}",
+            r.unifi_id,
+            r.name.as_deref().unwrap_or(&r.logical_key)
+        );
+    }
+    for r in &report.tracked_nat_already_gone {
+        println!(
+            "  [dry-run] prune already-absent tracked nat_rule: _id={}",
+            r.unifi_id
+        );
+    }
+    for r in &report.tracked_nat_skipped_modified {
+        println!(
+            "  [skip] tracked nat_rule _id={} lost its Picket marker (modified externally; will not delete)",
+            r.unifi_id
+        );
+    }
+    for r in &report.tracked_nat_released {
+        println!(
+            "  [skip] released nat_rule _id={} (handed over to administrator; will not delete)",
+            r.unifi_id
+        );
+    }
+    let untracked_tag = if opts.include_untracked {
+        "delete untracked"
+    } else {
+        "untracked (pass --include-untracked to delete)"
+    };
+    for u in &report.untracked_nat {
+        println!(
+            "  [dry-run] {untracked_tag} {}: _id={} name={:?}",
+            u.kind, u.unifi_id, u.name
+        );
+    }
+    print_profile_dry_run(
+        "client_group",
+        &report.known_profile_groups,
+        &report.untracked_profile_groups,
+        opts,
+    );
+    print_profile_dry_run(
+        "device_tag",
+        &report.known_profile_tags,
+        &report.untracked_profile_tags,
+        opts,
+    );
+
+    let has_any = !report.tracked_nat_to_delete.is_empty()
+        || !report.tracked_nat_already_gone.is_empty()
+        || !report.tracked_nat_skipped_modified.is_empty()
+        || !report.tracked_nat_released.is_empty()
+        || !report.untracked_nat.is_empty()
+        || !report.known_profile_groups.is_empty()
+        || !report.untracked_profile_groups.is_empty()
+        || !report.known_profile_tags.is_empty()
+        || !report.untracked_profile_tags.is_empty();
+    if has_any {
+        println!("Dry-run only (nothing deleted). Re-run with `--yes` to apply.");
+    } else {
+        println!("No Picket-managed UniFi resources found.");
+    }
+}
+
+fn print_cleanup_applied(
+    report: &crate::controller::cleanup::CleanupReport,
+    opts: crate::controller::cleanup::CleanupOptions,
+) {
+    for r in &report.tracked_nat_skipped_modified {
+        eprintln!(
+            "WARNING: skipped tracked nat_rule _id={} (marker missing; modified externally)",
+            r.unifi_id
+        );
+    }
+    for r in &report.tracked_nat_released {
+        println!(
+            "Skipped released nat_rule _id={} (handed over to administrator).",
+            r.unifi_id
+        );
+    }
+    if !opts.include_untracked && !report.untracked_nat.is_empty() {
+        eprintln!(
+            "WARNING: {} untracked PicketEdge NAT rule(s) remain (pass --include-untracked --yes to delete):",
+            report.untracked_nat.len()
+        );
+        for u in &report.untracked_nat {
+            eprintln!("  {}: _id={} name={:?}", u.kind, u.unifi_id, u.name);
+        }
+    }
+    println!(
+        "Cleaned up {} tracked NAT rule(s), {} untracked NAT rule(s), {} profile group(s) (+{} untracked), {} device tag(s) (+{} untracked).",
+        report.deleted_tracked_nat,
+        report.deleted_untracked_nat,
+        report.deleted_profile_groups,
+        report.deleted_untracked_profile_groups,
+        report.deleted_profile_tags,
+        report.deleted_untracked_profile_tags,
+    );
+}
+
 async fn cleanup_unifi(
     common: &Common,
     opts: crate::controller::cleanup::CleanupOptions,
@@ -445,116 +574,11 @@ async fn cleanup_unifi(
             state_path.display()
         );
     }
-    if !opts.yes {
-        for r in &report.tracked_nat_to_delete {
-            println!(
-                "  [dry-run] delete tracked nat_rule: _id={} name={:?}",
-                r.unifi_id,
-                r.name.as_deref().unwrap_or(&r.logical_key)
-            );
-        }
-        for r in &report.tracked_nat_already_gone {
-            println!(
-                "  [dry-run] prune already-absent tracked nat_rule: _id={}",
-                r.unifi_id
-            );
-        }
-        for r in &report.tracked_nat_skipped_modified {
-            println!(
-                "  [skip] tracked nat_rule _id={} lost its Picket marker (modified externally; will not delete)",
-                r.unifi_id
-            );
-        }
-        for u in &report.untracked_nat {
-            let tag = if opts.include_untracked {
-                "delete untracked"
-            } else {
-                "untracked (pass --include-untracked to delete)"
-            };
-            println!(
-                "  [dry-run] {tag} {}: _id={} name={:?}",
-                u.kind, u.unifi_id, u.name
-            );
-        }
-        for (id, name) in &report.known_profile_groups {
-            let tag = if opts.include_profile_objects {
-                "delete profile client_group"
-            } else {
-                "keep profile client_group (pass --include-profile-objects to delete)"
-            };
-            println!("  [dry-run] {tag}: _id={id} name={name:?}");
-        }
-        for (id, name) in &report.untracked_profile_groups {
-            let tag = if opts.include_profile_objects && opts.include_untracked {
-                "delete untracked profile client_group"
-            } else {
-                "untracked profile client_group (pass --include-profile-objects --include-untracked to delete)"
-            };
-            println!("  [dry-run] {tag}: _id={id} name={name:?}");
-        }
-        for (id, name) in &report.known_profile_tags {
-            let tag = if opts.include_profile_objects {
-                "delete profile device_tag"
-            } else {
-                "keep profile device_tag (pass --include-profile-objects to delete)"
-            };
-            println!("  [dry-run] {tag}: _id={id} name={name:?}");
-        }
-        for (id, name) in &report.untracked_profile_tags {
-            let tag = if opts.include_profile_objects && opts.include_untracked {
-                "delete untracked profile device_tag"
-            } else {
-                "untracked profile device_tag (pass --include-profile-objects --include-untracked to delete)"
-            };
-            println!("  [dry-run] {tag}: _id={id} name={name:?}");
-        }
-        let actionable = report.tracked_nat_to_delete.len()
-            + report.tracked_nat_already_gone.len()
-            + usize::from(opts.include_untracked) * report.untracked_nat.len()
-            + usize::from(opts.include_profile_objects)
-                * (report.known_profile_groups.len()
-                    + report.known_profile_tags.len()
-                    + usize::from(opts.include_untracked)
-                        * (report.untracked_profile_groups.len() + report.untracked_profile_tags.len()));
-        if actionable == 0
-            && report.untracked_nat.is_empty()
-            && report.tracked_nat_skipped_modified.is_empty()
-            && report.known_profile_groups.is_empty()
-            && report.untracked_profile_groups.is_empty()
-            && report.known_profile_tags.is_empty()
-            && report.untracked_profile_tags.is_empty()
-        {
-            println!("No Picket-managed UniFi resources found.");
-        } else {
-            println!("Dry-run only (nothing deleted). Re-run with `--yes` to apply.");
-        }
-        return Ok(());
+    if opts.yes {
+        print_cleanup_applied(&report, opts);
+    } else {
+        print_cleanup_dry_run(&report, opts);
     }
-
-    for r in &report.tracked_nat_skipped_modified {
-        eprintln!(
-            "WARNING: skipped tracked nat_rule _id={} (marker missing; modified externally)",
-            r.unifi_id
-        );
-    }
-    if !opts.include_untracked && !report.untracked_nat.is_empty() {
-        eprintln!(
-            "WARNING: {} untracked PicketEdge NAT rule(s) remain (pass --include-untracked --yes to delete):",
-            report.untracked_nat.len()
-        );
-        for u in &report.untracked_nat {
-            eprintln!("  {}: _id={} name={:?}", u.kind, u.unifi_id, u.name);
-        }
-    }
-    println!(
-        "Cleaned up {} tracked NAT rule(s), {} untracked NAT rule(s), {} profile group(s) (+{} untracked), {} device tag(s) (+{} untracked).",
-        report.deleted_tracked_nat,
-        report.deleted_untracked_nat,
-        report.deleted_profile_groups,
-        report.deleted_untracked_profile_groups,
-        report.deleted_profile_tags,
-        report.deleted_untracked_profile_tags,
-    );
     Ok(())
 }
 

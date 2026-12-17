@@ -399,6 +399,7 @@ pub fn find_untracked(
                 name: None,
                 site: site.map(str::to_owned),
                 marker: Some(r.marker.clone()),
+                released: r.state == RuleState::Released,
                 extra: BTreeMap::new(),
             })
         })

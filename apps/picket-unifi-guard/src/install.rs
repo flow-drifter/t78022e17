@@ -392,7 +392,7 @@ pub fn run_install(install_dir: &Path, config_path: &Path, systemd_dir: &Path, e
                     if let Some(parent) = p.parent()
                         && parent
                             .file_name()
-                            .and_then(|n| n.to_str())
+                            .and_then(std::ffi::OsStr::to_str)
                             .is_some_and(|n| n.ends_with(".service.d"))
                     {
                         #[expect(
@@ -479,7 +479,7 @@ fn remove_tracked_systemd_files(systemd_dir: &Path, state_path: &Path) -> Result
                 if let Some(parent) = path.parent()
                     && parent
                         .file_name()
-                        .and_then(|n| n.to_str())
+                        .and_then(std::ffi::OsStr::to_str)
                         .is_some_and(|n| n.ends_with(".service.d"))
                     && let Err(err) = fs::remove_dir(parent)
                     && !matches!(

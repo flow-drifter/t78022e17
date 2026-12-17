@@ -270,7 +270,10 @@ impl StateStore {
 
     /// Whether this edge process is running an unconfirmed update trial.
     pub fn is_trial(&self) -> bool {
-        self.trial.lock().unwrap_or_else(|p| p.into_inner()).is_some()
+        self.trial
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
     }
 
     pub(crate) fn begin_trial(&mut self, result_id: String) {
