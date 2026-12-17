@@ -11,9 +11,8 @@ use anyhow::{Context, Result};
 
 use crate::config::{GuardConfig, load_config, resolve_uids};
 use crate::iptables::{active_backstop_snat_sources, detect_local_gateway_ipv4s, nat_exemption_active};
-use crate::unifi::{
-    GroupSyncOutcome, HttpUnifiClient, acquire_controller_lock, read_api_key, sync_gateway_ip_group,
-};
+use crate::state::acquire_controller_lock;
+use crate::unifi::{GroupSyncOutcome, HttpUnifiClient, read_api_key, sync_gateway_ip_group};
 
 pub const DEFAULT_DEBOUNCE_SECS: u64 = 5;
 const MAX_RETRY_ATTEMPTS: u32 = 5;
@@ -244,7 +243,7 @@ enum ControllerSync {
 
 struct LiveWatchBackend {
     config_path: PathBuf,
-    prior_state_path: PathBuf,
+    state_path: PathBuf,
     /// When Layer 2 is unprovisioned (`Gateway IPs` group absent), remember the local IP set we
     /// already checked so unchanged DHCP renewals do not repeatedly query the controller.
     group_missing_for: Option<BTreeSet<Ipv4Addr>>,
@@ -276,7 +275,7 @@ impl LiveWatchBackend {
                     return ControllerSync::RetryableError;
                 }
             };
-        match sync_gateway_ip_group(cfg, &mut client, local_ips) {
+        match sync_gateway_ip_group(cfg, &mut client, local_ips, Some(&self.state_path)) {
             Ok(GroupSyncOutcome::Updated) => ControllerSync::Updated,
             Ok(GroupSyncOutcome::UpToDate) => ControllerSync::UpToDate,
             Ok(GroupSyncOutcome::GroupMissing) => ControllerSync::GroupMissing,
@@ -293,7 +292,7 @@ impl LiveWatchBackend {
         local_set: BTreeSet<Ipv4Addr>,
         last_synced_local: &mut Option<BTreeSet<Ipv4Addr>>,
     ) -> ReconcileStatus {
-        let _lock = match acquire_controller_lock(&self.prior_state_path) {
+        let _lock = match acquire_controller_lock(&self.state_path) {
             Ok(l) => l,
             Err(err) => {
                 eprintln!("WARNING: watch failed acquiring controller lock: {err:#}");
@@ -455,11 +454,11 @@ fn spawn_ip_monitor() -> Result<(ChildGuard, mpsc::Receiver<WatchEvent>)> {
     Ok((guard, rx))
 }
 
-pub fn run_watch(config_path: &Path, prior_state_path: &Path, debounce: Duration) -> Result<()> {
+pub fn run_watch(config_path: &Path, state_path: &Path, debounce: Duration) -> Result<()> {
     let timing = WatchTiming::from_debounce(debounce);
     let mut backend = LiveWatchBackend {
         config_path: config_path.to_path_buf(),
-        prior_state_path: prior_state_path.to_path_buf(),
+        state_path: state_path.to_path_buf(),
         group_missing_for: None,
     };
     let mut last_synced_local: Option<BTreeSet<Ipv4Addr>> = None;

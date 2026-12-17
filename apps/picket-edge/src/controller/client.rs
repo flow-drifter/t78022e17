@@ -36,7 +36,7 @@ pub fn error(e: picket_unifi::Error) -> ControllerError {
 }
 
 /// 64 lowercase hex digits as bytes.
-fn parse_hex32(s: &str) -> Option<[u8; 32]> {
+pub(crate) fn parse_hex32(s: &str) -> Option<[u8; 32]> {
     if !picket_api::ids::is_object_id(s) {
         return None;
     }
@@ -71,10 +71,19 @@ pub struct ControllerClient(picket_unifi::Client);
 
 impl ControllerClient {
     pub fn new(cfg: &ControllerConfig, api_key: &str) -> Result<Self, ControllerError> {
+        Self::with_trust(&cfg.url, api_key, trust(cfg)?)
+    }
+
+    pub fn with_trust(url: &str, api_key: &str, trust: Trust) -> Result<Self, ControllerError> {
         let agent = format!("picket-edge/{}", picket_api::release_version());
-        picket_unifi::Client::new(&cfg.url, api_key, trust(cfg)?, &agent)
+        picket_unifi::Client::new(url, api_key, trust, &agent)
             .map(Self)
             .map_err(error)
+    }
+
+    /// The parsed controller origin (`scheme`, `host`, `port`).
+    pub fn origin(&self) -> &picket_unifi::client::Origin {
+        self.0.origin()
     }
 
     /// [`picket_unifi::Client::call`].

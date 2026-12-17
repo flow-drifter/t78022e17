@@ -14,20 +14,22 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
-    DEFAULT_PUBLIC_STATUS_FILE, DEFAULT_STATUS_FILE, GuardConfig, Mode, ProbeTarget, ResolvedUids,
-    iface_pattern_matches, lookup_system_user, validate_picket_ui_url,
+    DEFAULT_INSTALL_DIR, DEFAULT_PUBLIC_STATUS_FILE, DEFAULT_STATUS_FILE, GuardConfig, Mode, ProbeTarget,
+    ResolvedUids, iface_pattern_matches, lookup_system_user, validate_picket_ui_url,
 };
 use crate::files::{
     ApplyFilesOptions, DEFAULT_SYSTEMD_RUNTIME_DIR, ManagedFileControls, ManagedFilePaths,
-    apply_managed_files_with, verify_managed_files_with, with_system_controls,
+    repair_managed_files_with, verify_managed_files_with, with_system_controls,
 };
 use crate::install::WATCH_UNIT;
 use crate::iptables::{
     TableDump, active_backstop_snat_sources, active_backstop_snat_sources_from_dump, apply_rules,
     detect_local_gateway_ipv4s, verify_applied_rules_with_nat,
 };
+use crate::state::{acquire_controller_lock, load_ledger, try_acquire_controller_lock};
 use crate::unifi::{
-    HttpUnifiClient, ProvisionOptions, acquire_controller_lock, provision_unifi, read_api_key,
+    HttpUnifiClient, ProvisionOptions, UnifiTransport, provision_unifi, read_api_key,
+    scan_untracked_unifi_resources,
 };
 
 pub const HEALTH_STATUS_VERSION: u32 = 1;
@@ -136,6 +138,8 @@ pub struct HealthStatusReport {
     pub repair_count: u64,
     pub repaired_issues: Vec<String>,
     pub failures: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     #[serde(default)]
     pub healthy: bool,
     #[serde(default)]
@@ -463,7 +467,7 @@ fn canonicalize_existing_prefix(path: &Path) -> Option<PathBuf> {
     }
 }
 
-fn paths_share_destination(a: &Path, b: &Path) -> bool {
+pub(crate) fn paths_share_destination(a: &Path, b: &Path) -> bool {
     if a == b || paths_refer_to_same_file(a, b) {
         return true;
     }
@@ -471,6 +475,44 @@ fn paths_share_destination(a: &Path, b: &Path) -> bool {
         (canonicalize_existing_prefix(a), canonicalize_existing_prefix(b)),
         (Some(ca), Some(cb)) if ca == cb
     )
+}
+
+fn has_reserved_state_basename(path: &Path) -> bool {
+    path.file_name().and_then(OsStr::to_str).is_some_and(|name| {
+        matches!(
+            name,
+            crate::state::STATE_FILENAME
+                | crate::state::CONTROLLER_LOCK_FILENAME
+                | crate::state::STATE_LOCK_FILENAME
+        )
+    })
+}
+
+/// Returns `true` when `candidate` is (or aliases) `unifi-state.json` or either advisory lock file
+/// in the default install directory or next to `active_state_path`.
+pub(crate) fn is_reserved_state_or_lock_path(candidate: &Path, active_state_path: Option<&Path>) -> bool {
+    if has_reserved_state_basename(candidate)
+        || canonicalize_existing_prefix(candidate)
+            .as_deref()
+            .is_some_and(has_reserved_state_basename)
+    {
+        return true;
+    }
+    let default_state = Path::new(DEFAULT_INSTALL_DIR).join(crate::state::STATE_FILENAME);
+    if crate::state::reserved_state_paths(&default_state)
+        .iter()
+        .any(|reserved| paths_share_destination(candidate, reserved))
+    {
+        return true;
+    }
+    if let Some(state_path) = active_state_path
+        && crate::state::reserved_state_paths(state_path)
+            .iter()
+            .any(|reserved| paths_share_destination(candidate, reserved))
+    {
+        return true;
+    }
+    false
 }
 
 pub fn detect_picket_edge_status_with(
@@ -794,6 +836,42 @@ pub fn write_status_files_with(
     edge: Option<EdgeServiceStatus>,
     picket_ui_url: Option<String>,
 ) -> Result<()> {
+    write_status_files_with_warnings(
+        status_path,
+        public_status_path,
+        mode,
+        repaired,
+        repaired_issues,
+        failures,
+        &[],
+        edge,
+        picket_ui_url,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal testable writer separating full/public paths, warnings, and optional metadata"
+)]
+fn write_status_files_with_warnings(
+    status_path: Option<&Path>,
+    public_status_path: Option<&Path>,
+    mode: Mode,
+    repaired: bool,
+    repaired_issues: &[String],
+    failures: &[String],
+    warnings: &[String],
+    edge: Option<EdgeServiceStatus>,
+    picket_ui_url: Option<String>,
+) -> Result<()> {
+    if let Some(primary) = status_path
+        && is_reserved_state_or_lock_path(primary, None)
+    {
+        bail!(
+            "refusing to write health status to reserved state ledger or lock path ({})",
+            primary.display()
+        );
+    }
     if let (Some(primary), Some(public)) = (status_path, public_status_path)
         && paths_share_destination(primary, public)
     {
@@ -859,6 +937,7 @@ pub fn write_status_files_with(
             repair_count,
             repaired_issues: repaired_issues.to_vec(),
             failures: failures.to_vec(),
+            warnings: warnings.to_vec(),
             healthy: verdict.healthy,
             guard_ok: verdict.guard_ok,
             guard_state: Some(verdict.guard_state.to_string()),
@@ -940,6 +1019,7 @@ fn persist_status_best_effort(
     repaired: bool,
     repaired_issues: &[String],
     failures: &[String],
+    warnings: &[String],
 ) -> bool {
     let status_path = cfg.check.status_file.as_deref().map(Path::new);
     let public_path = cfg
@@ -960,13 +1040,14 @@ fn persist_status_best_effort(
         .picket_ui_url
         .clone()
         .or_else(|| edge.installed.then(detect_picket_edge_ui_url).flatten());
-    match write_status_files_with(
+    match write_status_files_with_warnings(
         status_path,
         public_path,
         cfg.mode,
         repaired,
         repaired_issues,
         failures,
+        warnings,
         Some(edge),
         picket_ui_url,
     ) {
@@ -986,7 +1067,7 @@ fn resolve_probe_user(cfg: &GuardConfig, uids: &ResolvedUids) -> Result<(u32, u3
                 "check.probe_user {:?} does not exist in /etc/passwd",
                 cfg.check.probe_user
             );
-            persist_status_best_effort(cfg, false, &[], std::slice::from_ref(&msg));
+            persist_status_best_effort(cfg, false, &[], std::slice::from_ref(&msg), &[]);
             bail!("{msg}");
         }
     };
@@ -995,7 +1076,7 @@ fn resolve_probe_user(cfg: &GuardConfig, uids: &ResolvedUids) -> Result<(u32, u3
             "check.probe_user ({}) has the same UID ({}) as picket",
             cfg.check.probe_user, uids.picket_uid
         );
-        persist_status_best_effort(cfg, false, &[], std::slice::from_ref(&msg));
+        persist_status_best_effort(cfg, false, &[], std::slice::from_ref(&msg), &[]);
         bail!("{msg}");
     }
     Ok((probe_uid, probe_gid))
@@ -1031,7 +1112,7 @@ fn check_and_repair_chains(cfg: &GuardConfig, uids: &ResolvedUids, repair: bool)
     if let Err(err) = apply_rules(cfg, uids, false) {
         let msg = format!("repair apply failed: {err:#}");
         rule_failures.push(msg.clone());
-        persist_status_best_effort(cfg, false, &[], &rule_failures);
+        persist_status_best_effort(cfg, false, &[], &rule_failures, &[]);
         bail!("{msg}");
     }
     // Discard pre-repair NAT snapshot and verify against fresh post-repair dumps.
@@ -1109,7 +1190,7 @@ fn refresh_backstop_snat(
     local_ips: &[Ipv4Addr],
     desired_set: &BTreeSet<Ipv4Addr>,
     nat_exemption_ready: bool,
-    prior_state_path: &Path,
+    state_path: &Path,
 ) -> Result<Vec<Ipv4Addr>> {
     let key = read_api_key(Path::new(&cfg.backstop.api_key_file))?;
     let mut client = HttpUnifiClient::new(&cfg.backstop.controller_url, key, cfg.backstop.insecure_tls)?;
@@ -1120,8 +1201,8 @@ fn refresh_backstop_snat(
         nat_exemption_ready,
         force_recreate: true,
     };
-    let lock = acquire_controller_lock(prior_state_path)?;
-    provision_unifi(cfg, &mut client, opts, local_ips, Some(prior_state_path))?;
+    let lock = acquire_controller_lock(state_path)?;
+    provision_unifi(cfg, &mut client, opts, local_ips, Some(state_path))?;
     drop(lock);
 
     Ok(wait_backstop_snat(cfg.backstop.blackhole_ipv4, desired_set))
@@ -1133,7 +1214,7 @@ fn refresh_backstop_snat(
 fn check_and_repair_backstop_snat(
     cfg: &GuardConfig,
     repair: bool,
-    prior_state_path: &Path,
+    state_path: &Path,
     nat_dump: Option<&TableDump>,
     rule_failures: &mut Vec<String>,
     repaired: &mut bool,
@@ -1188,7 +1269,7 @@ fn check_and_repair_backstop_snat(
         &local_ips,
         &desired_set,
         rule_failures.is_empty(),
-        prior_state_path,
+        state_path,
     ) {
         Ok(still_missing) if still_missing.is_empty() => {
             *repaired = true;
@@ -1208,32 +1289,40 @@ fn check_and_repair_backstop_snat(
     }
 }
 
+#[derive(Default)]
+struct ManagedFileCheckState {
+    rule_failures: Vec<String>,
+    warnings: Vec<String>,
+    repaired: bool,
+    repaired_issues: Vec<String>,
+}
+
 fn check_and_repair_managed_files_with(
     cfg: &GuardConfig,
     repair: bool,
     paths: ManagedFilePaths<'_>,
     controls: &ManagedFileControls<'_>,
-    rule_failures: &mut Vec<String>,
-    repaired: &mut bool,
-    repaired_issues: &mut Vec<String>,
+    state: &mut ManagedFileCheckState,
 ) {
-    let file_failures = verify_managed_files_with(cfg, paths, controls);
-    if file_failures.is_empty() {
+    let report = verify_managed_files_with(cfg, paths, controls);
+    if report.failures.is_empty() {
+        state.warnings.extend(report.warnings);
         return;
     }
     if !repair {
-        rule_failures.extend(file_failures);
+        state.rule_failures.extend(report.failures);
+        state.warnings.extend(report.warnings);
         return;
     }
 
     eprintln!(
         "WARNING: detected {} managed UniFi OS integration file drift issue(s); reconciling...",
-        file_failures.len()
+        report.failures.len()
     );
-    for issue in &file_failures {
+    for issue in &report.failures {
         eprintln!("  drift: {issue}");
     }
-    match apply_managed_files_with(
+    match repair_managed_files_with(
         cfg,
         paths,
         controls,
@@ -1245,15 +1334,24 @@ fn check_and_repair_managed_files_with(
     ) {
         Ok(_) => {
             let after = verify_managed_files_with(cfg, paths, controls);
-            if after.is_empty() {
-                *repaired = true;
-                repaired_issues.extend(file_failures);
-            } else {
-                rule_failures.extend(after);
+            let after_set: BTreeSet<&str> = after.failures.iter().map(String::as_str).collect();
+            let fixed: Vec<String> = report
+                .failures
+                .into_iter()
+                .filter(|f| !after_set.contains(f.as_str()))
+                .collect();
+            if !fixed.is_empty() {
+                state.repaired = true;
+                state.repaired_issues.extend(fixed);
             }
+            state.rule_failures.extend(after.failures);
+            state.warnings.extend(after.warnings);
         }
         Err(err) => {
-            rule_failures.push(format!("managed integration file repair failed: {err:#}"));
+            state
+                .rule_failures
+                .push(format!("managed integration file repair failed: {err:#}"));
+            state.warnings.extend(report.warnings);
         }
     }
 }
@@ -1261,21 +1359,84 @@ fn check_and_repair_managed_files_with(
 fn check_and_repair_managed_files(
     cfg: &GuardConfig,
     repair: bool,
-    rule_failures: &mut Vec<String>,
-    repaired: &mut bool,
-    repaired_issues: &mut Vec<String>,
+    state_path: &Path,
+    state: &mut ManagedFileCheckState,
 ) {
     with_system_controls(|controls| {
         check_and_repair_managed_files_with(
             cfg,
             repair,
-            ManagedFilePaths::default(),
+            ManagedFilePaths::for_state(state_path),
             controls,
-            rule_failures,
-            repaired,
-            repaired_issues,
+            state,
         );
     });
+}
+
+fn format_untracked_unifi_warnings(
+    cfg: &GuardConfig,
+    client: &mut dyn UnifiTransport,
+    ledger: &picket_unifi::ledger::StateLedger,
+) -> Result<Vec<String>> {
+    let untracked = scan_untracked_unifi_resources(cfg, client, ledger)?;
+    Ok(untracked
+        .into_iter()
+        .map(|item| {
+            format!(
+                "untracked UniFi {} matching PicketGuard prefix: _id={} name={:?} \
+                 (inspect and run 'picket-unifi-guard cleanup-orphans --yes' to remove)",
+                item.kind, item.unifi_id, item.name
+            )
+        })
+        .collect())
+}
+
+/// Read-only Pass 2 scan for untracked UniFi resources matching PicketGuard prefixes.
+///
+/// Alert-only: pushes findings into `warnings` (never failing Layer 1 firewall health and never
+/// auto-deleting). Uses a non-blocking [`crate::state::ControllerLock`] attempt so an in-progress
+/// `provision-unifi` never races and looks like an orphan.
+fn check_untracked_unifi_resources(cfg: &GuardConfig, state_path: &Path, warnings: &mut Vec<String>) {
+    let key_path = Path::new(&cfg.backstop.api_key_file);
+    if !key_path.try_exists().unwrap_or(false) {
+        return;
+    }
+    let _lock = match try_acquire_controller_lock(state_path) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => return,
+        Err(err) => {
+            eprintln!("WARNING: cannot lock UniFi controller for orphan check: {err:#}");
+            return;
+        }
+    };
+    let ledger = match load_ledger(state_path) {
+        Ok(l) => l,
+        Err(err) => {
+            warnings.push(format!("{err:#}"));
+            return;
+        }
+    };
+    let api_key = match read_api_key(key_path) {
+        Ok(k) => k,
+        Err(err) => {
+            eprintln!("WARNING: cannot read UniFi API key for orphan check: {err:#}");
+            return;
+        }
+    };
+    let mut client =
+        match HttpUnifiClient::new(&cfg.backstop.controller_url, api_key, cfg.backstop.insecure_tls) {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("WARNING: cannot initialize UniFi client for orphan check: {err:#}");
+                return;
+            }
+        };
+    match format_untracked_unifi_warnings(cfg, &mut client, &ledger) {
+        Ok(untracked) => warnings.extend(untracked),
+        Err(err) => {
+            eprintln!("WARNING: cannot scan UniFi controller for untracked resources: {err:#}");
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1472,12 +1633,7 @@ fn run_probe_suite(
     (targets, outcomes)
 }
 
-pub fn run_check(
-    cfg: &GuardConfig,
-    uids: &ResolvedUids,
-    repair: bool,
-    prior_state_path: &Path,
-) -> Result<bool> {
+pub fn run_check(cfg: &GuardConfig, uids: &ResolvedUids, repair: bool, state_path: &Path) -> Result<bool> {
     let (probe_uid, probe_gid) = resolve_probe_user(cfg, uids)?;
     let ChainCheckResult {
         mut rule_failures,
@@ -1488,19 +1644,26 @@ pub fn run_check(
     check_and_repair_backstop_snat(
         cfg,
         repair,
-        prior_state_path,
+        state_path,
         nat_dump.as_ref(),
         &mut rule_failures,
         &mut repaired,
         &mut repaired_issues,
     );
-    check_and_repair_managed_files(
-        cfg,
-        repair,
-        &mut rule_failures,
-        &mut repaired,
-        &mut repaired_issues,
-    );
+    let mut file_state = ManagedFileCheckState {
+        rule_failures,
+        warnings: Vec::new(),
+        repaired,
+        repaired_issues,
+    };
+    check_and_repair_managed_files(cfg, repair, state_path, &mut file_state);
+    let ManagedFileCheckState {
+        rule_failures,
+        mut warnings,
+        repaired,
+        repaired_issues,
+    } = file_state;
+    check_untracked_unifi_resources(cfg, state_path, &mut warnings);
 
     let (route_failures, has_v6_default) = collect_route_failures(cfg);
     let (targets, outcomes) = run_probe_suite(cfg, probe_uid, probe_gid, has_v6_default);
@@ -1513,6 +1676,9 @@ pub fn run_check(
             println!("chains & hooks: FAIL ({f})");
         }
     }
+    for w in &warnings {
+        eprintln!("WARNING: {w}");
+    }
     match &watch_outcome {
         WatchCheckOutcome::Skipped => {}
         WatchCheckOutcome::Ok => println!("watch service: OK"),
@@ -1524,7 +1690,7 @@ pub fn run_check(
     if let WatchCheckOutcome::Failed(f) = watch_outcome {
         failures.push(f);
     }
-    let persisted = persist_status_best_effort(cfg, repaired, &repaired_issues, &failures);
+    let persisted = persist_status_best_effort(cfg, repaired, &repaired_issues, &failures, &warnings);
 
     if failures.is_empty() {
         if persisted {
@@ -1737,6 +1903,7 @@ default via fe80::1 dev eth4 table 201 proto ra metric 1024
         let public_status_path = tmp.path().join("run/picket-unifi-guard/public-status.json");
         let systemd_dir = tmp.path().join("run/systemd/system");
         let syslog_dir = tmp.path().join("etc/syslog-ng/conf.d");
+        let state_path = tmp.path().join("guard/unifi-state.json");
         fs::create_dir_all(&http_dir).unwrap();
         fs::create_dir_all(&systemd_dir).unwrap();
         fs::create_dir_all(&syslog_dir).unwrap();
@@ -1754,6 +1921,8 @@ default via fe80::1 dev eth4 table 201 proto ra metric 1024
             uidb_seed_path: &seed_path,
             systemd_runtime_dir: &systemd_dir,
             syslog_ng_conf_d: &syslog_dir,
+            systemd_dir: None,
+            state_path: Some(&state_path),
         };
         let cfg = crate::config::parse_config_str(&format!(
             r#"{{"uidb_loopback":{{"source_path":"{}"}}}}"#,
@@ -1770,50 +1939,41 @@ default via fe80::1 dev eth4 table 201 proto ra metric 1024
         };
 
         // Without --repair: reports missing integration files
-        let mut failures = Vec::new();
-        let mut repaired = false;
-        let mut repaired_issues = Vec::new();
-        check_and_repair_managed_files_with(
-            &cfg,
-            false,
-            paths,
-            &controls,
-            &mut failures,
-            &mut repaired,
-            &mut repaired_issues,
-        );
-        assert_eq!(failures.len(), 9);
-        assert!(!repaired);
+        let mut state = ManagedFileCheckState::default();
+        check_and_repair_managed_files_with(&cfg, false, paths, &controls, &mut state);
+        assert_eq!(state.rule_failures.len(), 9);
+        assert!(state.warnings.is_empty());
+        assert!(!state.repaired);
 
         // With --repair: restores all integration files and records drift in repaired_issues
-        failures.clear();
-        check_and_repair_managed_files_with(
-            &cfg,
-            true,
-            paths,
-            &controls,
-            &mut failures,
-            &mut repaired,
-            &mut repaired_issues,
+        state.rule_failures.clear();
+        check_and_repair_managed_files_with(&cfg, true, paths, &controls, &mut state);
+        assert!(
+            state.rule_failures.is_empty(),
+            "unexpected failures: {:?}",
+            state.rule_failures
         );
-        assert!(failures.is_empty(), "unexpected failures: {failures:?}");
-        assert!(repaired);
-        assert_eq!(repaired_issues.len(), 9);
+        assert!(state.repaired);
+        assert_eq!(state.repaired_issues.len(), 9);
 
         // Subsequent check passes cleanly with zero repair
-        repaired = false;
-        repaired_issues.clear();
-        check_and_repair_managed_files_with(
-            &cfg,
-            true,
-            paths,
-            &controls,
-            &mut failures,
-            &mut repaired,
-            &mut repaired_issues,
-        );
-        assert!(failures.is_empty());
-        assert!(!repaired);
+        state.repaired = false;
+        state.repaired_issues.clear();
+        check_and_repair_managed_files_with(&cfg, true, paths, &controls, &mut state);
+        assert!(state.rule_failures.is_empty());
+        assert!(!state.repaired);
+
+        // Untracked prefixed host file surfaces as an alert-only warning, never failing health or
+        // auto-deleting even under --repair.
+        let orphan = http_dir.join("shared-runnable-picket-orphan.conf");
+        fs::write(&orphan, "# orphan\n").unwrap();
+        state.warnings.clear();
+        check_and_repair_managed_files_with(&cfg, true, paths, &controls, &mut state);
+        assert!(state.rule_failures.is_empty());
+        assert!(!state.repaired);
+        assert_eq!(state.warnings.len(), 1);
+        assert!(state.warnings[0].contains("shared-runnable-picket-orphan.conf"));
+        assert!(orphan.try_exists().unwrap());
     }
 
     #[test]
@@ -2448,5 +2608,61 @@ default via fe80::1 dev eth4 table 201 proto ra metric 1024
             wait_backstop_snat_with(&desired, 3, || Ok([ip1].into_iter().collect()), || sleeps += 1);
         assert_eq!(missing, vec![ip2]);
         assert_eq!(sleeps, 3);
+    }
+
+    #[test]
+    fn check_surfaces_untracked_unifi_resources_without_auto_deleting() {
+        use picket_unifi::ledger::{ManagedOwner, StateLedger};
+        use picket_unifi::testkit::{Site, State};
+        use serde_json::json;
+
+        struct TestClient(State);
+        impl UnifiTransport for TestClient {
+            fn request(
+                &mut self,
+                method: &str,
+                path: &str,
+                body: Option<&serde_json::Value>,
+            ) -> Result<serde_json::Value> {
+                let (status, reply) = self.0.call(&method.parse()?, path, body);
+                if !(200..300).contains(&status) {
+                    bail!("{method} {path} failed ({status})");
+                }
+                Ok(reply.unwrap_or_default())
+            }
+        }
+
+        let cfg = crate::config::parse_config_str("{}").unwrap();
+        let mut client = TestClient(State::new(vec![Site {
+            name: "default".into(),
+            nat: Some(vec![json!({
+                "_id": "orphan-nat-1",
+                "description": "PicketGuard:Old Rule",
+                "type": "SNAT",
+                "rule_index": 5,
+            })]),
+            firewall_groups: vec![json!({
+                "_id": "orphan-fg-1",
+                "name": "PicketGuard:Old Group",
+                "group_type": "address-group",
+                "group_members": ["192.0.2.10"],
+            })],
+            ..Site::default()
+        }]));
+        let empty = StateLedger::new(ManagedOwner::Guard);
+
+        let warnings = format_untracked_unifi_warnings(&cfg, &mut client, &empty).unwrap();
+        assert_eq!(warnings.len(), 2);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("nat_rule") && w.contains("orphan-nat-1"))
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("firewall_group") && w.contains("orphan-fg-1"))
+        );
+        assert!(client.0.requests.iter().all(|(m, _)| m == "GET"));
     }
 }

@@ -153,6 +153,34 @@ pub enum Cmd {
         #[command(subcommand)]
         action: SecretsKeyCmd,
     },
+    /// Preview or remove Picket-managed UniFi resources before uninstalling this edge.
+    CleanupUnifi {
+        #[command(flatten)]
+        common: Common,
+        /// Actually delete the listed UniFi resources (default is read-only preview).
+        #[arg(long)]
+        yes: bool,
+        /// Also delete untracked PicketEdge: NAT rules (and unknown Picket:Profile:/Allow: objects
+        /// when combined with --include-profile-objects).
+        #[arg(long)]
+        include_untracked: bool,
+        /// Also delete Picket:Profile:* and Picket:Allow:* client groups and device tags matching
+        /// known profiles from this edge's stored config (opt-in; wipes client/device memberships).
+        #[arg(long)]
+        include_profile_objects: bool,
+        /// Override controller URL (defaults to stored edge config or unifi-state.json).
+        #[arg(long)]
+        controller_url: Option<String>,
+        /// Read the UniFi API key from this file instead of the stored secrets envelope.
+        #[arg(long)]
+        api_key_file: Option<PathBuf>,
+        /// Trust any TLS certificate on a loopback controller (or plain HTTP to loopback).
+        #[arg(long)]
+        insecure_tls: bool,
+        /// Override controller TLS leaf certificate SHA-256 pin (64 lowercase hex digits).
+        #[arg(long)]
+        pin_sha256: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -363,7 +391,195 @@ async fn dispatch(cmd: Cmd) -> Result<()> {
             );
             Ok(())
         }
+        Cmd::CleanupUnifi {
+            common,
+            yes,
+            include_untracked,
+            include_profile_objects,
+            controller_url,
+            api_key_file,
+            insecure_tls,
+            pin_sha256,
+        } => {
+            cleanup_unifi(
+                &common,
+                crate::controller::cleanup::CleanupOptions {
+                    yes,
+                    include_untracked,
+                    include_profile_objects,
+                },
+                crate::controller::cleanup::ClientOverrides {
+                    controller_url,
+                    api_key_file,
+                    insecure_tls,
+                    pin_sha256,
+                },
+            )
+            .await
+        }
     }
+}
+
+fn print_profile_dry_run(
+    kind: &str,
+    known: &[(String, String)],
+    untracked: &[(String, String)],
+    opts: crate::controller::cleanup::CleanupOptions,
+) {
+    let known_tag = if opts.include_profile_objects {
+        format!("delete profile {kind}")
+    } else {
+        format!("keep profile {kind} (pass --include-profile-objects to delete)")
+    };
+    for (id, name) in known {
+        println!("  [dry-run] {known_tag}: _id={id} name={name:?}");
+    }
+    let untracked_tag = if opts.include_profile_objects && opts.include_untracked {
+        format!("delete untracked profile {kind}")
+    } else {
+        format!("untracked profile {kind} (pass --include-profile-objects --include-untracked to delete)")
+    };
+    for (id, name) in untracked {
+        println!("  [dry-run] {untracked_tag}: _id={id} name={name:?}");
+    }
+}
+
+fn print_cleanup_dry_run(
+    report: &crate::controller::cleanup::CleanupReport,
+    opts: crate::controller::cleanup::CleanupOptions,
+) {
+    for r in &report.tracked_nat_to_delete {
+        println!(
+            "  [dry-run] delete tracked nat_rule: _id={} name={:?}",
+            r.unifi_id,
+            r.name.as_deref().unwrap_or(&r.logical_key)
+        );
+    }
+    for r in &report.tracked_nat_already_gone {
+        println!(
+            "  [dry-run] prune already-absent tracked nat_rule: _id={}",
+            r.unifi_id
+        );
+    }
+    for r in &report.tracked_nat_skipped_modified {
+        println!(
+            "  [skip] tracked nat_rule _id={} lost its Picket marker (modified externally; will not delete)",
+            r.unifi_id
+        );
+    }
+    for r in &report.tracked_nat_released {
+        println!(
+            "  [skip] released nat_rule _id={} (handed over to administrator; will not delete)",
+            r.unifi_id
+        );
+    }
+    let untracked_tag = if opts.include_untracked {
+        "delete untracked"
+    } else {
+        "untracked (pass --include-untracked to delete)"
+    };
+    for u in &report.untracked_nat {
+        println!(
+            "  [dry-run] {untracked_tag} {}: _id={} name={:?}",
+            u.kind, u.unifi_id, u.name
+        );
+    }
+    print_profile_dry_run(
+        "client_group",
+        &report.known_profile_groups,
+        &report.untracked_profile_groups,
+        opts,
+    );
+    print_profile_dry_run(
+        "device_tag",
+        &report.known_profile_tags,
+        &report.untracked_profile_tags,
+        opts,
+    );
+
+    let has_any = !report.tracked_nat_to_delete.is_empty()
+        || !report.tracked_nat_already_gone.is_empty()
+        || !report.tracked_nat_skipped_modified.is_empty()
+        || !report.tracked_nat_released.is_empty()
+        || !report.untracked_nat.is_empty()
+        || !report.known_profile_groups.is_empty()
+        || !report.untracked_profile_groups.is_empty()
+        || !report.known_profile_tags.is_empty()
+        || !report.untracked_profile_tags.is_empty();
+    if has_any {
+        println!("Dry-run only (nothing deleted). Re-run with `--yes` to apply.");
+    } else {
+        println!("No Picket-managed UniFi resources found.");
+    }
+}
+
+fn print_cleanup_applied(
+    report: &crate::controller::cleanup::CleanupReport,
+    opts: crate::controller::cleanup::CleanupOptions,
+) {
+    for r in &report.tracked_nat_skipped_modified {
+        eprintln!(
+            "WARNING: skipped tracked nat_rule _id={} (marker missing; modified externally)",
+            r.unifi_id
+        );
+    }
+    for r in &report.tracked_nat_released {
+        println!(
+            "Skipped released nat_rule _id={} (handed over to administrator).",
+            r.unifi_id
+        );
+    }
+    if !opts.include_untracked && !report.untracked_nat.is_empty() {
+        eprintln!(
+            "WARNING: {} untracked PicketEdge NAT rule(s) remain (pass --include-untracked --yes to delete):",
+            report.untracked_nat.len()
+        );
+        for u in &report.untracked_nat {
+            eprintln!("  {}: _id={} name={:?}", u.kind, u.unifi_id, u.name);
+        }
+    }
+    println!(
+        "Cleaned up {} tracked NAT rule(s), {} untracked NAT rule(s), {} profile group(s) (+{} untracked), {} device tag(s) (+{} untracked).",
+        report.deleted_tracked_nat,
+        report.deleted_untracked_nat,
+        report.deleted_profile_groups,
+        report.deleted_untracked_profile_groups,
+        report.deleted_profile_tags,
+        report.deleted_untracked_profile_tags,
+    );
+}
+
+async fn cleanup_unifi(
+    common: &Common,
+    opts: crate::controller::cleanup::CleanupOptions,
+    overrides: crate::controller::cleanup::ClientOverrides,
+) -> Result<()> {
+    if opts.yes && admin::call(&common.socket(), "status", json!({})).await.is_ok() {
+        bail!(
+            "picket-edge is still running (admin socket {} answered); \
+             stop picket-edge.service before running `cleanup-unifi --yes`",
+            common.socket().display()
+        );
+    }
+    let (_, _, layout) = layout_for(common)?;
+    let client = crate::controller::cleanup::build_cleanup_client(&layout, &overrides)?;
+    let state_path = layout.unifi_state_json();
+    let known_profiles = crate::controller::cleanup::load_stored_known_profiles(&layout);
+    let report = crate::controller::cleanup::run_cleanup(&client, &state_path, &known_profiles, opts).await?;
+
+    println!("UniFi site: {}", report.site);
+    if report.nat_endpoint_unavailable {
+        eprintln!(
+            "WARNING: UniFi controller NAT endpoint returned 404; preserving tracked NAT entries in {}",
+            state_path.display()
+        );
+    }
+    if opts.yes {
+        print_cleanup_applied(&report, opts);
+    } else {
+        print_cleanup_dry_run(&report, opts);
+    }
+    Ok(())
 }
 
 fn unreachable_run() -> Result<()> {

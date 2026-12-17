@@ -2582,7 +2582,7 @@ mod nat_rules {
     #[tokio::test]
     async fn an_interrupted_create_is_found_by_its_marker_never_by_name() {
         let lookalike = json!({
-            "_id": "lookalike", "type": "DNAT", "enabled": false, "description": "Picket DNS redirect [0000]",
+            "_id": "lookalike", "type": "DNAT", "enabled": false, "description": "PicketEdge:DNS[0000]",
             "in_interface": "s1n2", "ip_version": "IPV4", "protocol": "tcp_udp", "ip_address": "192.168.20.1",
             "port": "53", "destination_filter": {"port": "53"}
         });
@@ -3098,5 +3098,411 @@ mod nat_rules {
         assert!(out.rules.values().all(|r| r.state == RuleState::Owned));
         assert_eq!(count(&f, Method::DELETE), 0);
         assert_eq!(rules(&f).len(), 1);
+    }
+
+    /// Pass 2 raises `unifi_nat:untracked` for untracked `PicketEdge:` NAT rules even when no NAT
+    /// intents are active (without auto-deleting them or flagging `PicketGuard:` rules), and live
+    /// NAT passes persist tracked NAT IDs to `unifi-state.json` without wiping them on transient
+    /// controller errors.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn unifi_state_ledger_and_untracked_nat_alert() {
+        use picket_unifi::ledger::{ManagedOwner, ResourceKind, StateLedger};
+
+        let orphan = json!({
+            "_id": "orphan_edge_nat",
+            "type": "DNAT",
+            "enabled": true,
+            "description": "PicketEdge:DNS[fedcba9876543210]",
+            "in_interface": "s1n1",
+            "ip_version": "IPV4",
+            "protocol": "tcp_udp",
+            "ip_address": "192.168.1.53",
+            "port": "53",
+            "destination_filter": {"port": "53"},
+            "source_filter": {"filter_type": "NONE"}
+        });
+        let guard_rule = json!({
+            "_id": "guard_nat_rule",
+            "type": "DNAT",
+            "enabled": true,
+            "description": "PicketGuard:Block GW",
+            "in_interface": "s1n1",
+            "ip_version": "IPV4",
+            "protocol": "tcp_udp",
+            "ip_address": "192.168.1.1",
+            "port": "443",
+            "destination_filter": {"port": "443"},
+            "source_filter": {"filter_type": "NONE"}
+        });
+
+        let core = MockCore::start().await;
+        let d = dirs();
+        let f = with_nat(vec![orphan.clone(), guard_rule.clone()]).await;
+        let (r, env) = integrated(&core, &d, &f, tuning(&d)).await;
+
+        // Even with 0 active NAT intents, Pass 2 raises `unifi_nat:untracked` for the orphan
+        // `PicketEdge:` rule only, without touching the controller.
+        assert!(
+            wait_until(T, || {
+                r.edge
+                    .conditions
+                    .snapshot()
+                    .iter()
+                    .any(|c| c.kind == "unifi_nat" && c.key.as_deref() == Some("untracked"))
+            })
+            .await,
+            "expected unifi_nat:untracked condition: {:?}",
+            r.edge.conditions.snapshot()
+        );
+        let cond = r
+            .edge
+            .conditions
+            .snapshot()
+            .into_iter()
+            .find(|c| c.kind == "unifi_nat" && c.key.as_deref() == Some("untracked"))
+            .unwrap();
+        let detail = cond.detail.as_ref().unwrap();
+        assert_eq!(detail["count"], 1, "{detail}");
+        assert_eq!(detail["resources"][0]["unifi_id"], "orphan_edge_nat");
+        assert_eq!(detail["resources"][0]["kind"], "nat_rule");
+        assert_eq!(count(&f, Method::DELETE), 0, "Pass 2 must be alert-only");
+        assert!(rules(&f).iter().any(|x| x["_id"] == "orphan_edge_nat"));
+
+        // Configure a managed NAT intent on s1n2 -> edge creates its own rule and persists it to
+        // `unifi-state.json`.
+        let mut i = managed("k4", "192.0.2.1:5353");
+        i.generation = "gen1".into();
+        let serve = |known: &[NatRule]| {
+            let m = core.set_config(&doc(json!({
+                "secrets": {"id": env},
+                "unifi": {"controller": f.config()},
+                "controller_authority": grant("gen1"),
+                "controller_nat": [i],
+                "controller_nat_rules": known,
+            })));
+            core.changed(&m);
+        };
+        serve(&[]);
+        assert!(
+            wait_until(T, || {
+                r.edge
+                    .state
+                    .get()
+                    .applied
+                    .controller_nat_rules
+                    .values()
+                    .any(|v| v.state == RuleState::Creating)
+            })
+            .await
+        );
+        let rec = r
+            .edge
+            .state
+            .get()
+            .applied
+            .controller_nat_rules
+            .values()
+            .next()
+            .cloned()
+            .unwrap();
+        serve(std::slice::from_ref(&rec));
+        assert!(
+            wait_until(T, || {
+                r.edge
+                    .state
+                    .get()
+                    .applied
+                    .controller_nat_rules
+                    .values()
+                    .any(|v| v.state == RuleState::Owned)
+            })
+            .await
+        );
+        let owned = r
+            .edge
+            .state
+            .get()
+            .applied
+            .controller_nat_rules
+            .values()
+            .find(|v| v.state == RuleState::Owned)
+            .cloned()
+            .unwrap();
+        let state_path = d.data.join("unifi-state.json");
+        assert!(
+            wait_until(T, || {
+                StateLedger::load(&state_path, ManagedOwner::Edge).is_ok_and(|l| l.resources.len() == 1)
+            })
+            .await
+        );
+        let ledger = StateLedger::load(&state_path, ManagedOwner::Edge).unwrap();
+        assert_eq!(ledger.owner, ManagedOwner::Edge);
+        assert_eq!(ledger.site.as_deref(), Some("default"));
+        assert_eq!(ledger.controller_generation.as_deref(), Some("gen1"));
+        assert_eq!(ledger.resources.len(), 1);
+        assert_eq!(ledger.resources[0].kind, ResourceKind::NatRule);
+        assert_eq!(ledger.resources[0].unifi_id, owned.rule_id.clone().unwrap());
+        assert_eq!(ledger.resources[0].marker.as_deref(), Some(owned.marker.as_str()));
+        assert!(
+            ledger.resources[0]
+                .name
+                .as_deref()
+                .is_some_and(|n| n.starts_with("PicketEdge:DNS[")),
+            "{:?}",
+            ledger.resources[0]
+        );
+
+        // A transient controller 500 on /nat must never wipe unifi-state.json.
+        f.with(|s| s.fail.insert("default/nat".into(), 500));
+        let remove = NatRule {
+            remove: true,
+            ..owned.clone()
+        };
+        let m = core.set_config(&doc(json!({
+            "secrets": {"id": env},
+            "unifi": {"controller": f.config()},
+            "controller_authority": grant("gen1"),
+            "controller_nat": [],
+            "controller_nat_rules": [remove],
+        })));
+        core.changed(&m);
+        assert!(
+            wait_until(T, || {
+                r.edge
+                    .state
+                    .get()
+                    .applied
+                    .controller_nat_rules
+                    .values()
+                    .any(|v| v.state == RuleState::Unknown)
+            })
+            .await
+        );
+        let kept = StateLedger::load(&state_path, ManagedOwner::Edge).unwrap();
+        assert_eq!(
+            kept.resources.len(),
+            1,
+            "transient controller failure must not wipe unifi-state.json"
+        );
+        assert_eq!(kept.resources[0].unifi_id, owned.rule_id.unwrap());
+
+        r.shutdown().await;
+    }
+
+    /// During an unconfirmed update trial, `picket-edge` must neither apply controller writes nor
+    /// delete/reconcile NAT rules or sweep `unifi-state.json`; once confirmed, deferred writes and
+    /// NAT cleanup proceed immediately.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn trial_mode_defers_unifi_writes_and_ledger_updates_until_confirmed() {
+        use picket_edge::controller::ControllerRequests;
+        use picket_edge_update::release::{HANDOFF, Handoff};
+        use picket_edge_update::snapshot::NAME as SNAPSHOT_NAME;
+        use picket_edge_update::update::READY_FILE;
+        use picket_unifi::ledger::{ManagedOwner, StateLedger};
+
+        let core = MockCore::start().await;
+        let d = dirs();
+        let f = with_nat(vec![]).await;
+        let (r1, env) = integrated(&core, &d, &f, tuning(&d)).await;
+
+        // First boot (confirmed): create one owned NAT rule and persist unifi-state.json.
+        let mut i = managed("k4", "192.0.2.1:5353");
+        i.generation = "gen1".into();
+        let serve = |known: &[NatRule]| {
+            let m = core.set_config(&doc(json!({
+                "secrets": {"id": env},
+                "unifi": {"controller": f.config()},
+                "controller_authority": grant("gen1"),
+                "controller_nat": [i],
+                "controller_nat_rules": known,
+            })));
+            core.changed(&m);
+        };
+        serve(&[]);
+        assert!(
+            wait_until(T, || {
+                r1.edge
+                    .state
+                    .get()
+                    .applied
+                    .controller_nat_rules
+                    .values()
+                    .any(|v| v.state == RuleState::Creating)
+            })
+            .await
+        );
+        let rec = r1
+            .edge
+            .state
+            .get()
+            .applied
+            .controller_nat_rules
+            .values()
+            .next()
+            .cloned()
+            .unwrap();
+        serve(std::slice::from_ref(&rec));
+        assert!(
+            wait_until(T, || {
+                r1.edge
+                    .state
+                    .get()
+                    .applied
+                    .controller_nat_rules
+                    .values()
+                    .any(|v| v.state == RuleState::Owned)
+            })
+            .await
+        );
+        let owned = r1
+            .edge
+            .state
+            .get()
+            .applied
+            .controller_nat_rules
+            .values()
+            .find(|v| v.state == RuleState::Owned)
+            .cloned()
+            .unwrap();
+        let state_path = d.data.join("unifi-state.json");
+        assert!(
+            wait_until(T, || {
+                StateLedger::load(&state_path, ManagedOwner::Edge).is_ok_and(|l| l.resources.len() == 1)
+            })
+            .await
+        );
+        let active_cfg_hash = r1.edge.active().config_hash.clone().unwrap();
+        assert!(
+            wait_until(T, || {
+                r1.edge
+                    .state
+                    .get()
+                    .configs
+                    .iter()
+                    .any(|c| c.hash == active_cfg_hash)
+            })
+            .await
+        );
+        r1.shutdown().await;
+
+        // Prepare an unconfirmed trial restart against the same data dir.
+        let run_id = "1111222233334444";
+        std::fs::create_dir_all(d.data.join(SNAPSHOT_NAME)).unwrap();
+        let current_link = d.data.join("current");
+        if std::fs::symlink_metadata(&current_link).is_err() {
+            std::os::unix::fs::symlink(picket_api::release_version(), &current_link).unwrap();
+        }
+        let policy_bytes = serde_json::to_vec(&(
+            &active_cfg_hash,
+            BTreeMap::<&str, (&str, bool)>::new(),
+            BTreeMap::<&str, &str>::new(),
+        ))
+        .unwrap();
+        let handoff = Handoff {
+            version: picket_api::release_version().to_owned(),
+            result_id: run_id.into(),
+            policy: *blake3::hash(&policy_bytes).as_bytes(),
+            bound_listeners: 1,
+        };
+        std::fs::write(d.data.join(HANDOFF), serde_json::to_vec(&handoff).unwrap()).unwrap();
+
+        // While the candidate restarts in trial mode, Core requests a write and removal of the
+        // existing NAT rule.
+        let remove = NatRule {
+            remove: true,
+            ..owned.clone()
+        };
+        let m = core.set_config(&doc(json!({
+            "secrets": {"id": env},
+            "unifi": {"controller": f.config()},
+            "controller_authority": grant("gen1"),
+            "controller_writes": [{
+                "id": "w-trial-1",
+                "generation": "gen1",
+                "site": "s1",
+                "op": {"rename_client": {"mac": "aa:bb:cc:00:00:01", "name": "After Trial"}}
+            }],
+            "controller_nat": [],
+            "controller_nat_rules": [remove],
+        })));
+        core.changed(&m);
+
+        let writes_before = f.writes_seen().len();
+        let mut t = tuning(&d);
+        let result_path = d.data.join("update-result.json");
+        t.update_result = Some(result_path.clone());
+        let r2 = start(&d, t).await;
+        assert!(r2.edge.state.is_trial(), "edge must start in trial mode");
+        assert!(
+            wait_until(T, || d.data.join(READY_FILE).exists()).await,
+            "trial candidate should pass offline readiness"
+        );
+        // Even if controller requests (a write and a NAT removal) are already queued on the
+        // worker during the trial, `Worker` must defer all UniFi mutations and ledger sweeps
+        // until the trial is confirmed.
+        r2.edge.controller.set_requests(ControllerRequests {
+            writes: vec![ControllerWrite {
+                id: "w-trial-1".into(),
+                generation: "gen1".into(),
+                site: "s1".into(),
+                op: WriteOp::RenameClient {
+                    mac: "aa:bb:cc:00:00:01".into(),
+                    name: "After Trial".into(),
+                },
+            }],
+            refresh: None,
+            authority: Some(picket_api::unifi::ControllerAuthority {
+                generation: "gen1".into(),
+            }),
+            nat: Vec::new(),
+            nat_rules: vec![remove],
+        });
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        assert_eq!(
+            f.writes_seen().len(),
+            writes_before,
+            "no controller mutations may occur during an unconfirmed trial: {:?}",
+            f.writes_seen()
+        );
+        assert_eq!(rules(&f).len(), 1, "existing NAT rule must remain during trial");
+        let during_trial = StateLedger::load(&state_path, ManagedOwner::Edge).unwrap();
+        assert_eq!(
+            during_trial.resources.len(),
+            1,
+            "unifi-state.json must preserve previous-release IDs during trial"
+        );
+
+        // Confirm the trial -> pending write and NAT cleanup proceed immediately.
+        let confirmed = json!({
+            "outcome": "ok",
+            "result_id": run_id,
+            "version": picket_api::release_version(),
+        });
+        std::fs::write(&result_path, confirmed.to_string()).unwrap();
+
+        assert!(
+            wait_until(T, || {
+                !r2.edge.state.is_trial()
+                    && r2
+                        .edge
+                        .state
+                        .get()
+                        .applied
+                        .controller_writes
+                        .get("w-trial-1")
+                        .is_some_and(|w| w.state == WriteState::Verified)
+                    && rules(&f).is_empty()
+            })
+            .await,
+            "deferred writes and NAT cleanup should complete after trial confirmation"
+        );
+        assert!(
+            wait_until(T, || {
+                StateLedger::load(&state_path, ManagedOwner::Edge).is_ok_and(|l| l.resources.is_empty())
+            })
+            .await
+        );
+        r2.shutdown().await;
     }
 }

@@ -522,6 +522,15 @@ async fn legacy_list<T: serde::de::DeserializeOwned>(
 /// Reads the controller's one site, one request at a time. Never fails: an error leaves the
 /// read incomplete, with what it had read, and says why.
 pub async fn read(client: &ControllerClient, cfg: &ControllerConfig, read_id: String) -> Inventory {
+    read_with_nat(client, cfg, read_id).await.0
+}
+
+/// Like [`read`], also returning the parsed NAT rule list when the controller exposes `/nat`.
+pub async fn read_with_nat(
+    client: &ControllerClient,
+    cfg: &ControllerConfig,
+    read_id: String,
+) -> (Inventory, Option<Vec<super::nat::Rule>>) {
     let started_at = Timestamp::now();
     let mut inv = Inventory {
         read_id,
@@ -530,18 +539,23 @@ pub async fn read(client: &ControllerClient, cfg: &ControllerConfig, read_id: St
         observed_at: started_at,
         ..Default::default()
     };
-    match read_sites(client, &mut inv).await {
-        Ok(()) => inv.complete = true,
+    let live_nat = match read_sites(client, &mut inv).await {
+        Ok(nat) => {
+            inv.complete = true;
+            nat
+        }
         Err(e) => {
             inv.complete = false;
             inv.error = Some(ControllerError::new(
                 e.code,
                 crate::diag::truncate(&e.detail, 1024),
             ));
+            None
         }
-    }
+    };
     inv.observed_at = Timestamp::now().max(inv.started_at);
-    checked(inv)
+    let inv = checked(inv);
+    (inv, live_nat)
 }
 
 /// `inv`, or, when it fails core's check, incomplete without its site (core would refuse it
@@ -558,7 +572,10 @@ pub fn checked(mut inv: Inventory) -> Inventory {
     inv
 }
 
-async fn read_sites(client: &ControllerClient, inv: &mut Inventory) -> Result<(), ControllerError> {
+async fn read_sites(
+    client: &ControllerClient,
+    inv: &mut Inventory,
+) -> Result<Option<Vec<super::nat::Rule>>, ControllerError> {
     let path = sites_path();
     let listed: Vec<WSite> = legacy_list(client, &path, MAX_META_BYTES).await?;
     let site = match listed.as_slice() {
@@ -604,14 +621,15 @@ async fn read_sites(client: &ControllerClient, inv: &mut Inventory) -> Result<()
     // The NAT rule list, as the redirect work reads it: the capability is what the
     // controller answers, never assumed. A failure here costs only the capability.
     let nat_path = nat_path(&name, None);
-    let nat_cap = match optional::<serde_json::Value>(client, &nat_path, MAX_META_BYTES).await {
-        Ok(Some(v)) => super::nat::parse_list(&nat_path, v).is_ok(),
-        Ok(None) => false,
+    let live_nat = match optional::<serde_json::Value>(client, &nat_path, MAX_META_BYTES).await {
+        Ok(Some(v)) => super::nat::parse_list(&nat_path, v).ok(),
+        Ok(None) => None,
         Err(e) => {
             tracing::debug!(code = %e.code, "reading the NAT rule list for its capability");
-            false
+            None
         }
     };
+    let nat_cap = live_nat.is_some();
     let (s, adoption) = assemble(SiteLists {
         site: WSite {
             id: site.id.clone(),
@@ -634,7 +652,7 @@ async fn read_sites(client: &ControllerClient, inv: &mut Inventory) -> Result<()
         port_history: false,
         nat: nat_cap,
     };
-    Ok(())
+    Ok(live_nat)
 }
 
 #[cfg(test)]

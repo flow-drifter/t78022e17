@@ -340,6 +340,7 @@ impl Trial {
                 let state = Arc::clone(&edge.state);
                 tokio::task::spawn_blocking(move || state.confirm_trial()).await??;
                 edge.bundles.set_trial(false);
+                edge.controller.wake();
                 return Ok(());
             }
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs;
-use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -13,16 +13,63 @@ use picket_unifi::api::{
     firewall_groups_path, nat_path, networks_path, settings_path, wan_slas_path,
 };
 use picket_unifi::client::{Client, Origin, Trust, is_html_document};
+use picket_unifi::ledger::{
+    LiveResource, ManagedOwner, ResourceKind, StateLedger, TrackedResource, UntrackedResource,
+    find_untracked_resources,
+};
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::config::{GuardConfig, MAX_UNIFI_NAME_LEN};
+use crate::state::{load_ledger, persist_unifi_section};
 
 /// The longest one request may take, its connection included.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// Most bytes of one reply.
 const MAX_REPLY: u64 = 8 << 20;
+
+const KEY_GROUP_GATEWAY_IPS: &str = "firewall_group:gateway_ips";
+const KEY_GROUP_WAN_SLA_IPS: &str = "firewall_group:wan_sla_ips";
+const KEY_GROUP_NTP_SERVERS: &str = "firewall_group:ntp_servers";
+const KEY_GROUP_NTP_PORT: &str = "firewall_group:ntp_port";
+const KEY_WAN_SLA: &str = "wan_sla:default";
+
+#[derive(Debug)]
+struct UnifiHttpError {
+    method: String,
+    path: String,
+    status: u16,
+    body: String,
+}
+
+impl fmt::Display for UnifiHttpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "UniFi API {} {} failed ({}): {}",
+            self.method, self.path, self.status, self.body
+        )
+    }
+}
+
+impl std::error::Error for UnifiHttpError {}
+
+fn is_already_absent(err: &anyhow::Error, kind: ResourceKind) -> bool {
+    let Some(http_err) = err.downcast_ref::<UnifiHttpError>() else {
+        return false;
+    };
+    if http_err.status == 404 {
+        return true;
+    }
+    kind == ResourceKind::FirewallGroup
+        && http_err.status == 400
+        && http_err.body.contains("api.err.IdInvalid")
+}
+
+fn is_firewall_group_exists(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<UnifiHttpError>()
+        .is_some_and(|e| e.status == 400 && e.body.contains("api.err.FirewallGroupExisted"))
+}
 
 pub trait UnifiTransport {
     fn request(&mut self, method: &str, path: &str, body: Option<&Value>) -> Result<Value>;
@@ -85,8 +132,14 @@ impl UnifiTransport for HttpUnifiClient {
             .body
             .with_context(|| format!("failed reading response body for {method} {path} ({status})"))?;
         if !status.is_success() {
-            let text = String::from_utf8_lossy(&bytes);
-            bail!("UniFi API {method} {path} failed ({status}): {text}");
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            return Err(UnifiHttpError {
+                method: method.to_string(),
+                path: path.to_string(),
+                status: status.as_u16(),
+                body: text,
+            }
+            .into());
         }
         parse_response_body(method, path, &bytes)
     }
@@ -135,86 +188,17 @@ pub fn read_api_key(path: &Path) -> Result<String> {
     Ok(key)
 }
 
-pub struct ControllerLock(
-    #[expect(dead_code, reason = "RAII guard keeping OS flock held until drop")] fs::File,
-);
-
-/// Acquires an exclusive advisory lock alongside `prior_state_path` so concurrent runs of
-/// `provision-unifi`, `unprovision-unifi`, `check --repair`, and `watch` never race on controller
-/// updates or `prior-unifi-state.json`.
-pub fn acquire_controller_lock(prior_state_path: &Path) -> Result<ControllerLock> {
-    let lock_path = prior_state_path.with_extension("lock");
-    if let Some(parent) = lock_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).with_context(|| format!("cannot create {}", parent.display()))?;
-    }
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)
-        .with_context(|| format!("cannot open controller lock {}", lock_path.display()))?;
-    file.set_permissions(fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("cannot chmod controller lock {}", lock_path.display()))?;
-    file.lock()
-        .with_context(|| format!("cannot acquire exclusive lock on {}", lock_path.display()))?;
-    Ok(ControllerLock(file))
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PriorUnifiState {
-    #[serde(default)]
-    pub wan_slas: BTreeMap<String, String>,
-    pub ntp: Option<NtpSetting>,
-}
-
-impl PriorUnifiState {
-    fn is_empty(&self) -> bool {
-        self.wan_slas.is_empty() && self.ntp.is_none()
+fn load_unifi_ledger(state_path: Option<&Path>) -> Result<StateLedger> {
+    match state_path {
+        Some(p) => load_ledger(p),
+        None => Ok(StateLedger::new(ManagedOwner::Guard)),
     }
 }
 
-fn load_prior_state(path: &Path) -> Result<PriorUnifiState> {
-    match fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str(&text)
-            .with_context(|| format!("invalid prior state JSON in {}", path.display())),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(PriorUnifiState::default()),
-        Err(err) => Err(err).with_context(|| format!("cannot read {}", path.display())),
+fn save_unifi_ledger(state_path: Option<&Path>, ledger: &StateLedger) -> Result<()> {
+    if let Some(p) = state_path {
+        persist_unifi_section(p, ledger)?;
     }
-}
-
-fn save_prior_state(path: &Path, state: &PriorUnifiState) -> Result<()> {
-    if state.is_empty() {
-        match fs::remove_file(path) {
-            Ok(()) => return Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(err) => return Err(err).with_context(|| format!("cannot remove {}", path.display())),
-        }
-    }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).with_context(|| format!("cannot create {}", parent.display()))?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    let data = serde_json::to_vec_pretty(state).context("failed serializing prior UniFi state")?;
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&tmp)
-        .with_context(|| format!("cannot create {}", tmp.display()))?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("cannot chmod {}", tmp.display()))?;
-    file.write_all(&data)
-        .with_context(|| format!("cannot write {}", tmp.display()))?;
-    file.write_all(b"\n")
-        .with_context(|| format!("cannot write {}", tmp.display()))?;
-    file.sync_all()
-        .with_context(|| format!("cannot fsync {}", tmp.display()))?;
-    drop(file);
-    fs::rename(&tmp, path)
-        .with_context(|| format!("cannot rename {} to {}", tmp.display(), path.display()))?;
     Ok(())
 }
 
@@ -246,14 +230,6 @@ pub struct ProvisionOptions {
     /// When true (used by `check --repair` after live kernel SNAT drift), recreate managed NAT
     /// rules even if controller objects already match config so `udapi-server` reloads iptables.
     pub force_recreate: bool,
-}
-
-fn is_managed_nat_rule(rule: &Value, prefix: &str) -> bool {
-    let Some(desc) = rule.get("description").and_then(Value::as_str) else {
-        return false;
-    };
-    desc.strip_prefix(prefix)
-        .is_some_and(|rest| rest.starts_with(" - "))
 }
 
 #[derive(Clone, Debug)]
@@ -349,8 +325,16 @@ fn next_free_index(used: &mut BTreeSet<i64>, start: i64) -> i64 {
     idx
 }
 
+fn normalized_prefix_delimiter(prefix: &str) -> String {
+    if prefix.ends_with(':') {
+        prefix.to_string()
+    } else {
+        format!("{prefix}:")
+    }
+}
+
 fn format_unifi_name(prefix: &str, suffix: &str) -> String {
-    let full = format!("{prefix} - {suffix}");
+    let full = format!("{}{suffix}", normalized_prefix_delimiter(prefix));
     if full.chars().count() <= MAX_UNIFI_NAME_LEN {
         return full;
     }
@@ -385,6 +369,12 @@ pub struct ManagedGroupIds {
     pub ntp_port: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+pub struct PlannedNatRule {
+    pub logical_key: String,
+    pub body: Value,
+}
+
 fn gateway_group_src_filter(group_id: &str) -> Value {
     json!({
         "filter_type": "FIREWALL_GROUPS",
@@ -407,7 +397,7 @@ fn push_wan_excludes(
     wtag: &str,
     groups: &ManagedGroupIds,
     used_indices: &mut BTreeSet<i64>,
-    excludes: &mut Vec<Value>,
+    excludes: &mut Vec<PlannedNatRule>,
     max_exclude_index: &mut i64,
 ) {
     let prefix = &cfg.backstop.rule_prefix;
@@ -416,46 +406,52 @@ fn push_wan_excludes(
     if let Some(icmp_gid) = &groups.icmp_targets {
         let idx = next_free_index(used_indices, 1);
         *max_exclude_index = (*max_exclude_index).max(idx);
-        excludes.push(json!({
-            "type": "MASQUERADE",
-            "enabled": true,
-            "description": format_unifi_name(prefix, &format!("Allow SLA{wtag}")),
-            "rule_index": idx,
-            "protocol": "icmp",
-            "logging": false,
-            "exclude": true,
-            "ip_version": "IPV4",
-            "out_interface": wan_id,
-            "source_filter": src_filter,
-            "destination_filter": {
-                "filter_type": "FIREWALL_GROUPS",
-                "firewall_group_ids": [icmp_gid],
-                "invert_address": false,
-            },
-        }));
+        excludes.push(PlannedNatRule {
+            logical_key: format!("nat:allow_sla:{wan_id}"),
+            body: json!({
+                "type": "MASQUERADE",
+                "enabled": true,
+                "description": format_unifi_name(prefix, &format!("Allow SLA{wtag}")),
+                "rule_index": idx,
+                "protocol": "icmp",
+                "logging": false,
+                "exclude": true,
+                "ip_version": "IPV4",
+                "out_interface": wan_id,
+                "source_filter": src_filter,
+                "destination_filter": {
+                    "filter_type": "FIREWALL_GROUPS",
+                    "firewall_group_ids": [icmp_gid],
+                    "invert_address": false,
+                },
+            }),
+        });
     }
 
     if let (Some(ntp_gid), Some(ntp_port_gid)) = (&groups.ntp_servers, &groups.ntp_port) {
         let idx = next_free_index(used_indices, 1);
         *max_exclude_index = (*max_exclude_index).max(idx);
-        excludes.push(json!({
-            "type": "MASQUERADE",
-            "enabled": true,
-            "description": format_unifi_name(prefix, &format!("Allow NTP{wtag}")),
-            "rule_index": idx,
-            "protocol": "udp",
-            "logging": false,
-            "exclude": true,
-            "ip_version": "IPV4",
-            "out_interface": wan_id,
-            "source_filter": src_filter,
-            "destination_filter": {
-                "filter_type": "FIREWALL_GROUPS",
-                "firewall_group_ids": [ntp_gid, ntp_port_gid],
-                "invert_address": false,
-                "invert_port": false,
-            },
-        }));
+        excludes.push(PlannedNatRule {
+            logical_key: format!("nat:allow_ntp:{wan_id}"),
+            body: json!({
+                "type": "MASQUERADE",
+                "enabled": true,
+                "description": format_unifi_name(prefix, &format!("Allow NTP{wtag}")),
+                "rule_index": idx,
+                "protocol": "udp",
+                "logging": false,
+                "exclude": true,
+                "ip_version": "IPV4",
+                "out_interface": wan_id,
+                "source_filter": src_filter,
+                "destination_filter": {
+                    "filter_type": "FIREWALL_GROUPS",
+                    "firewall_group_ids": [ntp_gid, ntp_port_gid],
+                    "invert_address": false,
+                    "invert_port": false,
+                },
+            }),
+        });
     }
 
     for (i, extra) in cfg.unifi.extra_allow.iter().enumerate() {
@@ -478,19 +474,22 @@ fn push_wan_excludes(
         };
         let idx = next_free_index(used_indices, 1);
         *max_exclude_index = (*max_exclude_index).max(idx);
-        excludes.push(json!({
-            "type": "MASQUERADE",
-            "enabled": true,
-            "description": format_unifi_name(prefix, &suffix),
-            "rule_index": idx,
-            "protocol": extra.proto.as_unifi_str(),
-            "logging": false,
-            "exclude": true,
-            "ip_version": "IPV4",
-            "out_interface": wan_id,
-            "source_filter": src_filter,
-            "destination_filter": dst_filter,
-        }));
+        excludes.push(PlannedNatRule {
+            logical_key: format!("nat:extra:{i}:{wan_id}"),
+            body: json!({
+                "type": "MASQUERADE",
+                "enabled": true,
+                "description": format_unifi_name(prefix, &suffix),
+                "rule_index": idx,
+                "protocol": extra.proto.as_unifi_str(),
+                "logging": false,
+                "exclude": true,
+                "ip_version": "IPV4",
+                "out_interface": wan_id,
+                "source_filter": src_filter,
+                "destination_filter": dst_filter,
+            }),
+        });
     }
 }
 
@@ -499,12 +498,19 @@ pub fn plan_unifi_nat_rules(
     selected: &SelectedGateway,
     groups: &ManagedGroupIds,
     existing_nat_rules: &[Value],
-    avoid_managed_indices: bool,
-) -> Result<Vec<Value>> {
+    tracked_nat_ids: &BTreeSet<String>,
+    avoid_tracked_indices: bool,
+) -> Result<Vec<PlannedNatRule>> {
     let prefix = &cfg.backstop.rule_prefix;
     let mut used_indices: BTreeSet<i64> = existing_nat_rules
         .iter()
-        .filter(|r| avoid_managed_indices || !is_managed_nat_rule(r, prefix))
+        .filter(|r| {
+            avoid_tracked_indices
+                || !r
+                    .get("_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| tracked_nat_ids.contains(id))
+        })
         .filter_map(|r| r.get("rule_index").and_then(Value::as_i64))
         .collect();
 
@@ -512,11 +518,6 @@ pub fn plan_unifi_nat_rules(
     let bh_v4 = cfg.backstop.blackhole_ipv4.to_string();
     let total_wans = selected.wans.len();
 
-    // Scope BOTH exclude rules (MASQUERADE + exclude: true, omitting dummy ip_address) and
-    // blackhole rules (SNAT -> blackhole_ipv4) strictly to the managed UniFi Address Group
-    // containing only the gateway's own IPv4 host addresses. ICMP targets and NTP servers also use
-    // managed Firewall Groups so rule count stays constant regardless of VLAN/target count and
-    // LAN/VLAN/VPN clients keep normal WAN masquerade.
     let mut excludes = Vec::new();
     let mut max_exclude_index: i64 = 0;
 
@@ -539,20 +540,23 @@ pub fn plan_unifi_nat_rules(
     for (wan_idx, wan) in selected.wans.iter().enumerate() {
         let wan_id = wan.id.as_str();
         let wtag = wan_tag(wan_idx, total_wans);
-        catch_alls.push(json!({
-            "type": "SNAT",
-            "enabled": true,
-            "description": format_unifi_name(prefix, &format!("Block GW{wtag}")),
-            "rule_index": next_free_index(&mut used_indices, catch_all_start),
-            "ip_address": bh_v4,
-            "protocol": "all",
-            "logging": false,
-            "exclude": false,
-            "ip_version": "IPV4",
-            "out_interface": wan_id,
-            "source_filter": gateway_group_src_filter(&groups.gateway_ips),
-            "destination_filter": none_filter,
-        }));
+        catch_alls.push(PlannedNatRule {
+            logical_key: format!("nat:block_gw:{wan_id}"),
+            body: json!({
+                "type": "SNAT",
+                "enabled": true,
+                "description": format_unifi_name(prefix, &format!("Block GW{wtag}")),
+                "rule_index": next_free_index(&mut used_indices, catch_all_start),
+                "ip_address": bh_v4,
+                "protocol": "all",
+                "logging": false,
+                "exclude": false,
+                "ip_version": "IPV4",
+                "out_interface": wan_id,
+                "source_filter": gateway_group_src_filter(&groups.gateway_ips),
+                "destination_filter": none_filter,
+            }),
+        });
     }
 
     let mut planned = excludes;
@@ -670,29 +674,57 @@ fn normalize_nat_rule(rule: &Value) -> BTreeMap<String, Value> {
     out
 }
 
-fn detach_and_delete_managed_sla(
-    cfg: &GuardConfig,
+fn delete_nat_rule_by_id(client: &mut dyn UnifiTransport, site: &str, id: &str) -> Result<bool> {
+    match client.request("DELETE", &nat_path(site, Some(id)), None) {
+        Ok(_) => Ok(true),
+        Err(err) if is_already_absent(&err, ResourceKind::NatRule) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+fn delete_firewall_group_by_id(client: &mut dyn UnifiTransport, site: &str, id: &str) -> Result<bool> {
+    match client.request("DELETE", &firewall_groups_path(site, Some(id)), None) {
+        Ok(_) => Ok(true),
+        Err(err) if is_already_absent(&err, ResourceKind::FirewallGroup) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+fn delete_wan_sla_by_id(client: &mut dyn UnifiTransport, site: &str, id: &str) -> Result<bool> {
+    match client.request("DELETE", &wan_slas_path(site, Some(id)), None) {
+        Ok(_) => Ok(true),
+        Err(err) if is_already_absent(&err, ResourceKind::WanSla) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "detach+delete needs site, SLA id/label, controller lists, optional prior map, client, and dry-run flag"
+)]
+fn detach_and_delete_wan_sla(
+    site: &str,
     sla_id: &str,
+    label: &str,
     all_slas: &[WanSla],
     networkconfs: &[WNetwork],
-    prior_state: &mut PriorUnifiState,
+    prior_wan_slas: Option<&mut BTreeMap<String, String>>,
     client: &mut dyn UnifiTransport,
     dry_run: bool,
 ) -> Result<()> {
-    let site = &cfg.backstop.site;
-    let sla_name = &cfg.backstop.wan_sla_name;
     let valid_sla_ids: BTreeSet<&str> = all_slas
         .iter()
         .map(|s| s.id.as_str())
         .filter(|id| *id != sla_id)
         .collect();
 
+    let mut prior_wan_slas = prior_wan_slas;
     for wan in networkconfs {
         if !wan.id.is_empty() && wan.wan_sla.as_deref() == Some(sla_id) {
             let wan_id = wan.id.as_str();
-            let restore_id = prior_state
-                .wan_slas
-                .get(wan_id)
+            let restore_id = prior_wan_slas
+                .as_deref()
+                .and_then(|m| m.get(wan_id))
                 .filter(|prev| !prev.is_empty() && valid_sla_ids.contains(prev.as_str()))
                 .cloned()
                 .unwrap_or_default();
@@ -701,7 +733,9 @@ fn detach_and_delete_managed_sla(
             } else {
                 let body = json!({ "wan_sla": restore_id });
                 let _ = client.request("PUT", &networks_path(site, Some(wan_id)), Some(&body))?;
-                let _ = prior_state.wan_slas.remove(wan_id);
+                if let Some(map) = prior_wan_slas.as_deref_mut() {
+                    let _ = map.remove(wan_id);
+                }
                 let name = wan.name.as_str();
                 if restore_id.is_empty() {
                     println!("Detached Custom WAN SLA from WAN '{name}' (restored default).");
@@ -713,10 +747,9 @@ fn detach_and_delete_managed_sla(
     }
 
     if dry_run {
-        println!("[dry-run] DELETE wan-slas/{sla_id}");
-    } else {
-        let _ = client.request("DELETE", &wan_slas_path(site, Some(sla_id)), None)?;
-        println!("Deleted Custom WAN SLA '{sla_name}' ({sla_id}).");
+        println!("[dry-run] DELETE wan-slas/{sla_id} ('{label}')");
+    } else if delete_wan_sla_by_id(client, site, sla_id)? {
+        println!("Deleted Custom WAN SLA '{label}' ({sla_id}).");
     }
     Ok(())
 }
@@ -773,8 +806,8 @@ fn attach_wan_sla_to_wans(
     wans: &[WNetwork],
     sla_id: &str,
     dry_run: bool,
-    prior_state: &mut PriorUnifiState,
-    prior_state_path: Option<&Path>,
+    ledger: &mut StateLedger,
+    state_path: Option<&Path>,
 ) -> Result<()> {
     for wan in wans {
         let wan_id = wan.id.as_str();
@@ -788,13 +821,12 @@ fn attach_wan_sla_to_wans(
             continue;
         }
         println!("Prior WAN '{name}' ({wan_id}) wan_sla: {prev_sla:?}");
-        if !prior_state.wan_slas.contains_key(wan_id) {
-            prior_state
+        if !ledger.prior.wan_slas.contains_key(wan_id) {
+            ledger
+                .prior
                 .wan_slas
                 .insert(wan_id.to_string(), prev_sla.to_string());
-            if let Some(p) = prior_state_path {
-                save_prior_state(p, prior_state)?;
-            }
+            save_unifi_ledger(state_path, ledger)?;
         }
         let body = json!({ "wan_sla": sla_id });
         let _ = client.request("PUT", &networks_path(site, Some(wan_id)), Some(&body))?;
@@ -814,45 +846,207 @@ fn list_wan_slas(site: &str, client: &mut dyn UnifiTransport) -> Result<Vec<WanS
     Ok(slas)
 }
 
+/// Refuses to act on a different UniFi controller URL or site while the ledger still holds
+/// tracked resources or prior settings from another controller/site.
+fn ensure_ledger_controller_matches(ledger: &StateLedger, cfg: &GuardConfig) -> Result<()> {
+    if ledger.resources.is_empty() && ledger.prior.is_empty() {
+        return Ok(());
+    }
+    if let Some(prev_url) = ledger.controller_url.as_deref()
+        && prev_url != cfg.backstop.controller_url
+    {
+        bail!(
+            "unifi-state.json belongs to controller {prev_url:?}, not configured {:?}; \
+             unprovision against the previous controller or clear unifi-state.json after verifying it",
+            cfg.backstop.controller_url
+        );
+    }
+    if let Some(prev_site) = ledger.site.as_deref()
+        && prev_site != cfg.backstop.site
+    {
+        bail!(
+            "unifi-state.json belongs to site {prev_site:?}, not configured {:?}; \
+             unprovision against the previous site or clear unifi-state.json after verifying it",
+            cfg.backstop.site
+        );
+    }
+    Ok(())
+}
+
+/// Checks whether a live UniFi object's name still looks guard-owned (never deleting an object an
+/// administrator explicitly renamed outside the guard prefix).
+fn is_guard_owned_name(live_name: &str, tracked_name: Option<&str>, cfg: &GuardConfig) -> bool {
+    if ManagedOwner::Guard.matches_name(live_name) {
+        return true;
+    }
+    let custom_prefix = normalized_prefix_delimiter(&cfg.backstop.rule_prefix);
+    if live_name
+        .get(..custom_prefix.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(&custom_prefix))
+    {
+        return true;
+    }
+    if live_name.eq_ignore_ascii_case(&cfg.backstop.wan_sla_name) {
+        return true;
+    }
+    tracked_name.is_some_and(|n| live_name == n)
+}
+
+struct WanSlaLedger<'a> {
+    ledger: &'a mut StateLedger,
+    state_path: Option<&'a Path>,
+    dry_run: bool,
+}
+
+fn record_managed_wan_sla(
+    site: &str,
+    sla_id: &str,
+    sla_name: &str,
+    live_sla_ids: &BTreeSet<&str>,
+    ctx: &mut WanSlaLedger<'_>,
+) -> Result<()> {
+    if ctx.dry_run {
+        return Ok(());
+    }
+    // Drop any stale missing IDs for KEY_WAN_SLA so a dead ID never sorts ahead of the
+    // live one on a subsequent retry.
+    let stale_ids: Vec<String> = ctx
+        .ledger
+        .resources_for_key(KEY_WAN_SLA, ResourceKind::WanSla)
+        .into_iter()
+        .filter(|r| r.unifi_id != sla_id && !live_sla_ids.contains(r.unifi_id.as_str()))
+        .map(|r| r.unifi_id.clone())
+        .collect();
+    for stale in stale_ids {
+        let _ = ctx.ledger.remove_resource(ResourceKind::WanSla, &stale);
+    }
+    ctx.ledger.record_resource(TrackedResource {
+        logical_key: KEY_WAN_SLA.to_string(),
+        kind: ResourceKind::WanSla,
+        unifi_id: sla_id.to_string(),
+        name: Some(sla_name.to_string()),
+        site: Some(site.to_string()),
+        marker: None,
+        released: false,
+        extra: BTreeMap::new(),
+    });
+    save_unifi_ledger(ctx.state_path, ctx.ledger)
+}
+
+fn resolve_networks_after_sla_attach(
+    site: &str,
+    wans: &[WNetwork],
+    networkconfs: &[WNetwork],
+    sla_id: &str,
+    client: &mut dyn UnifiTransport,
+    dry_run: bool,
+) -> Result<Vec<WNetwork>> {
+    if !dry_run {
+        return list::<WNetwork>(client, &networks_path(site, None));
+    }
+    let attached_ids: BTreeSet<&str> = wans.iter().map(|w| w.id.as_str()).collect();
+    Ok(networkconfs
+        .iter()
+        .cloned()
+        .map(|mut n| {
+            if attached_ids.contains(n.id.as_str()) {
+                n.wan_sla = Some(sla_id.to_string());
+            }
+            n
+        })
+        .collect())
+}
+
+fn remove_tracked_wan_slas(
+    site: &str,
+    slas: &[WanSla],
+    networks: &[WNetwork],
+    targets: &[TrackedResource],
+    client: &mut dyn UnifiTransport,
+    ctx: &mut WanSlaLedger<'_>,
+) -> Result<()> {
+    for old in targets {
+        detach_and_delete_wan_sla(
+            site,
+            &old.unifi_id,
+            old.name.as_deref().unwrap_or(&old.logical_key),
+            slas,
+            networks,
+            Some(&mut ctx.ledger.prior.wan_slas),
+            client,
+            ctx.dry_run,
+        )?;
+        if !ctx.dry_run {
+            let _ = ctx.ledger.remove_resource(ResourceKind::WanSla, &old.unifi_id);
+            save_unifi_ledger(ctx.state_path, ctx.ledger)?;
+        }
+    }
+    Ok(())
+}
+
 fn reconcile_wan_sla(
     cfg: &GuardConfig,
     client: &mut dyn UnifiTransport,
     wans: &[WNetwork],
     networkconfs: &[WNetwork],
     dry_run: bool,
-    prior_state: &mut PriorUnifiState,
-    prior_state_path: Option<&Path>,
+    ledger: &mut StateLedger,
+    state_path: Option<&Path>,
 ) -> Result<()> {
     let site = &cfg.backstop.site;
     let slas = list_wan_slas(site, client)?;
-    let existing_sla = slas.iter().find(|s| s.name == cfg.backstop.wan_sla_name);
+    let live_sla_ids: BTreeSet<&str> = slas.iter().map(|s| s.id.as_str()).collect();
+    let existing_sla = ledger
+        .resources_for_key(KEY_WAN_SLA, ResourceKind::WanSla)
+        .into_iter()
+        .find_map(|t| slas.iter().find(|s| s.id == t.unifi_id));
+
+    let mut ctx = WanSlaLedger {
+        ledger,
+        state_path,
+        dry_run,
+    };
 
     if let Some(desired) = plan_wan_sla(cfg) {
         let sla_id = ensure_managed_wan_sla(cfg, client, existing_sla, &desired, dry_run)?;
-        return attach_wan_sla_to_wans(
-            site,
-            client,
-            wans,
-            &sla_id,
-            dry_run,
-            prior_state,
-            prior_state_path,
-        );
+        record_managed_wan_sla(site, &sla_id, &desired.name, &live_sla_ids, &mut ctx)?;
+        attach_wan_sla_to_wans(site, client, wans, &sla_id, dry_run, ctx.ledger, state_path)?;
+
+        // Clean up any other superseded tracked WAN SLAs using fresh networkconfs so WANs just
+        // switched to `sla_id` are never reverted back to their prior SLA.
+        let obsolete_slas: Vec<TrackedResource> = ctx
+            .ledger
+            .resources
+            .iter()
+            .filter(|r| r.kind == ResourceKind::WanSla && r.unifi_id != sla_id)
+            .cloned()
+            .collect();
+        if !obsolete_slas.is_empty() {
+            let current_networks =
+                resolve_networks_after_sla_attach(site, wans, networkconfs, &sla_id, client, dry_run)?;
+            remove_tracked_wan_slas(site, &slas, &current_networks, &obsolete_slas, client, &mut ctx)?;
+        }
+        return Ok(());
     }
 
-    if let Some(existing) = existing_sla {
-        detach_and_delete_managed_sla(
-            cfg,
-            &existing.id,
-            &slas,
-            networkconfs,
-            prior_state,
-            client,
-            dry_run,
-        )?;
-        if !dry_run && let Some(p) = prior_state_path {
-            save_prior_state(p, prior_state)?;
-        }
+    let tracked_slas: Vec<TrackedResource> = ctx
+        .ledger
+        .resources
+        .iter()
+        .filter(|r| r.kind == ResourceKind::WanSla)
+        .cloned()
+        .collect();
+    remove_tracked_wan_slas(site, &slas, networkconfs, &tracked_slas, client, &mut ctx)?;
+    if !dry_run
+        && !ctx
+            .ledger
+            .resources
+            .iter()
+            .any(|r| r.kind == ResourceKind::WanSla)
+        && !ctx.ledger.prior.wan_slas.is_empty()
+    {
+        ctx.ledger.prior.wan_slas.clear();
+        save_unifi_ledger(state_path, ctx.ledger)?;
     }
     Ok(())
 }
@@ -861,8 +1055,8 @@ fn reconcile_ntp(
     cfg: &GuardConfig,
     client: &mut dyn UnifiTransport,
     dry_run: bool,
-    prior_state: &mut PriorUnifiState,
-    prior_state_path: Option<&Path>,
+    ledger: &mut StateLedger,
+    state_path: Option<&Path>,
 ) -> Result<()> {
     if !cfg.backstop.manage_ntp || cfg.unifi.ntp_servers.is_empty() {
         return Ok(());
@@ -895,26 +1089,13 @@ fn reconcile_ntp(
     }
     if let Some(snapshot) = current {
         println!("Prior UniFi NTP setting: {}", json!(snapshot));
-        if prior_state.ntp.is_none() {
-            prior_state.ntp = Some(snapshot);
-            if let Some(p) = prior_state_path {
-                save_prior_state(p, prior_state)?;
-            }
+        if ledger.prior.ntp.is_none() {
+            ledger.prior.ntp = Some(snapshot);
+            save_unifi_ledger(state_path, ledger)?;
         }
     }
     let _ = client.request("PUT", &settings_path(site, Some("ntp")), Some(&desired_ntp))?;
     println!("Configured manual UniFi NTP servers: {servers:?}.");
-    Ok(())
-}
-
-fn delete_managed_nat_rules(client: &mut dyn UnifiTransport, site: &str, managed: &[&Value]) -> Result<()> {
-    for old in managed {
-        let id = old
-            .get("_id")
-            .and_then(Value::as_str)
-            .context("managed NAT rule missing _id")?;
-        let _ = client.request("DELETE", &nat_path(site, Some(id)), None)?;
-    }
     Ok(())
 }
 
@@ -925,16 +1106,6 @@ fn list_firewall_groups(site: &str, client: &mut dyn UnifiTransport) -> Result<V
         bail!("{path}: a firewall group without an _id");
     }
     Ok(groups)
-}
-
-fn find_firewall_group<'a>(
-    groups: &'a [FirewallGroup],
-    group_name: &str,
-    group_type: &str,
-) -> Option<&'a FirewallGroup> {
-    groups
-        .iter()
-        .find(|g| g.name == group_name && g.group_type == group_type)
 }
 
 fn same_members(a: &[String], b: &[String]) -> bool {
@@ -953,15 +1124,25 @@ fn collect_ipv4_strings(ips: &[IpAddr]) -> Vec<String> {
         .collect()
 }
 
-/// Creates or updates one managed UniFi Firewall Group (`address-group` or `port-group`).
-/// Returns `(group_id, changed)`.
+/// Pass 1: creates or updates one managed UniFi Firewall Group by exact tracked `_id`.
+///
+/// Never silently adopts an untracked group by name; if a name collision occurs against an
+/// untracked object (for example after `unifi-state.json` was wiped), returns an actionable error
+/// pointing to `cleanup-orphans`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "group reconciliation needs site, logical key, desired spec, ledger, and transport"
+)]
 fn reconcile_firewall_group(
     site: &str,
+    logical_key: &str,
     existing_groups: &[FirewallGroup],
     group_name: &str,
     group_type: &str,
     desired_members: &[String],
     dry_run: bool,
+    ledger: &mut StateLedger,
+    state_path: Option<&Path>,
     client: &mut dyn UnifiTransport,
 ) -> Result<(String, bool)> {
     let payload = json!(FirewallGroup {
@@ -971,19 +1152,50 @@ fn reconcile_firewall_group(
         group_members: desired_members.to_vec(),
     });
 
-    if let Some(cur) = find_firewall_group(existing_groups, group_name, group_type) {
+    let live_ids: BTreeSet<&str> = existing_groups.iter().map(|g| g.id.as_str()).collect();
+    let tracked = ledger
+        .resources_for_key(logical_key, ResourceKind::FirewallGroup)
+        .into_iter()
+        .find_map(|t| {
+            existing_groups
+                .iter()
+                .find(|g| g.id == t.unifi_id && g.group_type == group_type)
+        });
+
+    if let Some(cur) = tracked {
         let id = cur.id.clone();
-        if same_members(&cur.group_members, desired_members) {
+        let in_sync = cur.name == group_name && same_members(&cur.group_members, desired_members);
+        if in_sync {
             println!("UniFi Firewall Group '{group_name}' ({id}) already matches config.");
-            return Ok((id, false));
-        }
-        if dry_run {
+        } else if dry_run {
             println!("[dry-run] PUT firewallgroup/{id}: {payload}");
         } else {
             let _ = client.request("PUT", &firewall_groups_path(site, Some(&id)), Some(&payload))?;
             println!("Updated UniFi Firewall Group '{group_name}' ({id}) with {desired_members:?}.");
         }
-        return Ok((id, true));
+        if !dry_run {
+            let stale_ids: Vec<String> = ledger
+                .resources_for_key(logical_key, ResourceKind::FirewallGroup)
+                .into_iter()
+                .filter(|r| r.unifi_id != id && !live_ids.contains(r.unifi_id.as_str()))
+                .map(|r| r.unifi_id.clone())
+                .collect();
+            for stale in stale_ids {
+                let _ = ledger.remove_resource(ResourceKind::FirewallGroup, &stale);
+            }
+            ledger.record_resource(TrackedResource {
+                logical_key: logical_key.to_string(),
+                kind: ResourceKind::FirewallGroup,
+                unifi_id: id.clone(),
+                name: Some(group_name.to_string()),
+                site: Some(site.to_string()),
+                marker: None,
+                released: false,
+                extra: BTreeMap::new(),
+            });
+            save_unifi_ledger(state_path, ledger)?;
+        }
+        return Ok((id, !in_sync));
     }
 
     if dry_run {
@@ -991,54 +1203,44 @@ fn reconcile_firewall_group(
         return Ok((format!("<new-group:{group_name}>"), true));
     }
     let path = firewall_groups_path(site, None);
-    let created = client.request("POST", &path, Some(&payload))?;
+    let created = match client.request("POST", &path, Some(&payload)) {
+        Ok(val) => val,
+        Err(err) if is_firewall_group_exists(&err) => {
+            bail!(
+                "untracked UniFi Firewall Group named '{group_name}' already exists on the controller \
+                 (not tracked in unifi-state.json); inspect and run \
+                 'picket-unifi-guard cleanup-orphans --yes' before re-running 'provision-unifi'"
+            );
+        }
+        Err(err) => return Err(err),
+    };
     let id = entries::<FirewallGroup>(created, &path)?
         .into_iter()
         .map(|g| g.id)
         .find(|id| !id.is_empty())
         .context("created firewallgroup missing _id")?;
+    let stale_ids: Vec<String> = ledger
+        .resources_for_key(logical_key, ResourceKind::FirewallGroup)
+        .into_iter()
+        .filter(|r| r.unifi_id != id && !live_ids.contains(r.unifi_id.as_str()))
+        .map(|r| r.unifi_id.clone())
+        .collect();
+    for stale in stale_ids {
+        let _ = ledger.remove_resource(ResourceKind::FirewallGroup, &stale);
+    }
+    ledger.record_resource(TrackedResource {
+        logical_key: logical_key.to_string(),
+        kind: ResourceKind::FirewallGroup,
+        unifi_id: id.clone(),
+        name: Some(group_name.to_string()),
+        site: Some(site.to_string()),
+        marker: None,
+        released: false,
+        extra: BTreeMap::new(),
+    });
+    save_unifi_ledger(state_path, ledger)?;
     println!("Created UniFi Firewall Group '{group_name}' ({id}) with {desired_members:?}.");
     Ok((id, true))
-}
-
-fn delete_firewall_group_if_present(
-    site: &str,
-    existing_groups: &[FirewallGroup],
-    group_name: &str,
-    group_type: &str,
-    dry_run: bool,
-    client: &mut dyn UnifiTransport,
-) -> Result<()> {
-    let Some(group) = find_firewall_group(existing_groups, group_name, group_type) else {
-        return Ok(());
-    };
-    let id = &group.id;
-    if dry_run {
-        println!("[dry-run] DELETE firewallgroup/{id} ('{group_name}')");
-    } else {
-        let _ = client.request("DELETE", &firewall_groups_path(site, Some(id)), None)?;
-        println!("Deleted UniFi Firewall Group '{group_name}' ({id}).");
-    }
-    Ok(())
-}
-
-fn delete_all_managed_groups(
-    cfg: &GuardConfig,
-    client: &mut dyn UnifiTransport,
-    dry_run: bool,
-) -> Result<()> {
-    let site = &cfg.backstop.site;
-    let prefix = &cfg.backstop.rule_prefix;
-    let existing = list_firewall_groups(site, client)?;
-    for (name, gtype) in [
-        (gateway_ip_group_name(prefix), ADDRESS_GROUP),
-        (icmp_targets_group_name(prefix), ADDRESS_GROUP),
-        (ntp_servers_group_name(prefix), ADDRESS_GROUP),
-        (ntp_port_group_name(prefix), PORT_GROUP),
-    ] {
-        delete_firewall_group_if_present(site, &existing, &name, gtype, dry_run, client)?;
-    }
-    Ok(())
 }
 
 fn reconcile_managed_groups(
@@ -1046,6 +1248,8 @@ fn reconcile_managed_groups(
     selected: &SelectedGateway,
     existing_groups: &[FirewallGroup],
     dry_run: bool,
+    ledger: &mut StateLedger,
+    state_path: Option<&Path>,
     client: &mut dyn UnifiTransport,
 ) -> Result<(ManagedGroupIds, bool)> {
     let site = &cfg.backstop.site;
@@ -1054,11 +1258,14 @@ fn reconcile_managed_groups(
     let gw_members: Vec<String> = selected.gateway_ips.iter().map(ToString::to_string).collect();
     let (gateway_ips, mut any_changed) = reconcile_firewall_group(
         site,
+        KEY_GROUP_GATEWAY_IPS,
         existing_groups,
         &gateway_ip_group_name(prefix),
         ADDRESS_GROUP,
         &gw_members,
         dry_run,
+        ledger,
+        state_path,
         client,
     )?;
 
@@ -1068,11 +1275,14 @@ fn reconcile_managed_groups(
     } else {
         let (id, changed) = reconcile_firewall_group(
             site,
+            KEY_GROUP_WAN_SLA_IPS,
             existing_groups,
             &icmp_targets_group_name(prefix),
             ADDRESS_GROUP,
             &icmp_members,
             dry_run,
+            ledger,
+            state_path,
             client,
         )?;
         any_changed |= changed;
@@ -1085,21 +1295,27 @@ fn reconcile_managed_groups(
     } else {
         let (srv_id, srv_changed) = reconcile_firewall_group(
             site,
+            KEY_GROUP_NTP_SERVERS,
             existing_groups,
             &ntp_servers_group_name(prefix),
             ADDRESS_GROUP,
             &ntp_members,
             dry_run,
+            ledger,
+            state_path,
             client,
         )?;
         let port_members = vec!["123".to_string()];
         let (port_id, port_changed) = reconcile_firewall_group(
             site,
+            KEY_GROUP_NTP_PORT,
             existing_groups,
             &ntp_port_group_name(prefix),
             PORT_GROUP,
             &port_members,
             dry_run,
+            ledger,
+            state_path,
             client,
         )?;
         any_changed |= srv_changed || port_changed;
@@ -1117,42 +1333,63 @@ fn reconcile_managed_groups(
     ))
 }
 
-fn cleanup_unused_optional_groups(
-    cfg: &GuardConfig,
-    groups: &ManagedGroupIds,
-    existing_groups: &[FirewallGroup],
+fn active_group_resources(site: &str, groups: &ManagedGroupIds) -> Vec<TrackedResource> {
+    let make = |key: &str, id: &str| TrackedResource {
+        logical_key: key.to_string(),
+        kind: ResourceKind::FirewallGroup,
+        unifi_id: id.to_string(),
+        name: None,
+        site: Some(site.to_string()),
+        marker: None,
+        released: false,
+        extra: BTreeMap::new(),
+    };
+    let mut active = vec![make(KEY_GROUP_GATEWAY_IPS, &groups.gateway_ips)];
+    if let Some(id) = &groups.icmp_targets {
+        active.push(make(KEY_GROUP_WAN_SLA_IPS, id));
+    }
+    if let Some(id) = &groups.ntp_servers {
+        active.push(make(KEY_GROUP_NTP_SERVERS, id));
+    }
+    if let Some(id) = &groups.ntp_port {
+        active.push(make(KEY_GROUP_NTP_PORT, id));
+    }
+    active
+}
+
+fn delete_obsolete_nat_and_groups(
+    site: &str,
+    obsolete: &[TrackedResource],
     dry_run: bool,
+    ledger: &mut StateLedger,
+    state_path: Option<&Path>,
     client: &mut dyn UnifiTransport,
 ) -> Result<()> {
-    let site = &cfg.backstop.site;
-    let prefix = &cfg.backstop.rule_prefix;
-    if groups.icmp_targets.is_none() {
-        delete_firewall_group_if_present(
-            site,
-            existing_groups,
-            &icmp_targets_group_name(prefix),
-            ADDRESS_GROUP,
-            dry_run,
-            client,
-        )?;
-    }
-    if groups.ntp_servers.is_none() {
-        delete_firewall_group_if_present(
-            site,
-            existing_groups,
-            &ntp_servers_group_name(prefix),
-            ADDRESS_GROUP,
-            dry_run,
-            client,
-        )?;
-        delete_firewall_group_if_present(
-            site,
-            existing_groups,
-            &ntp_port_group_name(prefix),
-            PORT_GROUP,
-            dry_run,
-            client,
-        )?;
+    for res in obsolete {
+        match res.kind {
+            ResourceKind::NatRule => {
+                if dry_run {
+                    println!("[dry-run] DELETE nat/{}", res.unifi_id);
+                } else {
+                    let _ = delete_nat_rule_by_id(client, site, &res.unifi_id)?;
+                    let _ = ledger.remove_resource(ResourceKind::NatRule, &res.unifi_id);
+                    save_unifi_ledger(state_path, ledger)?;
+                }
+            }
+            ResourceKind::FirewallGroup => {
+                let label = res.name.as_deref().unwrap_or(&res.logical_key);
+                if dry_run {
+                    println!("[dry-run] DELETE firewallgroup/{} ('{label}')", res.unifi_id);
+                } else {
+                    if delete_firewall_group_by_id(client, site, &res.unifi_id)? {
+                        println!("Deleted UniFi Firewall Group '{label}' ({}).", res.unifi_id);
+                    }
+                    let _ = ledger.remove_resource(ResourceKind::FirewallGroup, &res.unifi_id);
+                    save_unifi_ledger(state_path, ledger)?;
+                }
+            }
+            _ => {}
+        }
     }
     Ok(())
 }
@@ -1162,34 +1399,52 @@ fn reconcile_nat_backstop(
     client: &mut dyn UnifiTransport,
     opts: ProvisionOptions,
     selected: &SelectedGateway,
+    ledger: &mut StateLedger,
+    state_path: Option<&Path>,
 ) -> Result<()> {
     let site = &cfg.backstop.site;
     let nat_endpoint = nat_path(site, None);
     let nat_resp = client.request("GET", &nat_endpoint, None)?;
     let nat_list = expect_json_array(&nat_resp, &nat_endpoint)?;
-    let prefix = &cfg.backstop.rule_prefix;
+
+    let tracked_nat_ids: BTreeSet<String> = ledger
+        .resources
+        .iter()
+        .filter(|r| r.kind == ResourceKind::NatRule)
+        .map(|r| r.unifi_id.clone())
+        .collect();
+
     let mut managed: Vec<&Value> = nat_list
         .iter()
-        .filter(|r| is_managed_nat_rule(r, prefix))
+        .filter(|r| {
+            r.get("_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| tracked_nat_ids.contains(id))
+        })
         .collect();
     managed.sort_by_key(|r| r.get("rule_index").and_then(Value::as_i64).unwrap_or(0));
 
     if !cfg.backstop.enabled {
-        if managed.is_empty() {
-            println!("Backstop disabled; no managed UniFi SNAT rules present.");
+        let keep_slas: Vec<TrackedResource> = ledger
+            .resources
+            .iter()
+            .filter(|r| r.kind == ResourceKind::WanSla)
+            .cloned()
+            .collect();
+        let obsolete = ledger.obsolete_resources(&keep_slas);
+        let nat_count = obsolete
+            .iter()
+            .filter(|r| r.kind == ResourceKind::NatRule)
+            .count();
+        if nat_count == 0 {
+            println!("Backstop disabled; no tracked UniFi SNAT rules present.");
         } else if opts.dry_run {
-            println!(
-                "[dry-run] Backstop disabled; would delete {} managed UniFi SNAT rules.",
-                managed.len()
-            );
-        } else {
-            delete_managed_nat_rules(client, site, &managed)?;
-            println!(
-                "Backstop disabled; deleted {} managed UniFi SNAT rules.",
-                managed.len()
-            );
+            println!("[dry-run] Backstop disabled; would delete {nat_count} tracked UniFi SNAT rule(s).");
         }
-        delete_all_managed_groups(cfg, client, opts.dry_run)?;
+        delete_obsolete_nat_and_groups(site, &obsolete, opts.dry_run, ledger, state_path, client)?;
+        if !opts.dry_run && nat_count > 0 {
+            println!("Backstop disabled; deleted {nat_count} tracked UniFi SNAT rule(s).");
+        }
         return Ok(());
     }
 
@@ -1203,54 +1458,283 @@ fn reconcile_nat_backstop(
     }
 
     let existing_groups = list_firewall_groups(site, client)?;
-    let (groups, groups_changed) =
-        reconcile_managed_groups(cfg, selected, &existing_groups, opts.dry_run, client)?;
+    let (groups, groups_changed) = reconcile_managed_groups(
+        cfg,
+        selected,
+        &existing_groups,
+        opts.dry_run,
+        ledger,
+        state_path,
+        client,
+    )?;
 
-    let mut desired_for_cmp = plan_unifi_nat_rules(cfg, selected, &groups, nat_list, false)?;
-    desired_for_cmp.sort_by_key(|r| r.get("rule_index").and_then(Value::as_i64).unwrap_or(0));
+    let mut desired_for_cmp =
+        plan_unifi_nat_rules(cfg, selected, &groups, nat_list, &tracked_nat_ids, false)?;
+    desired_for_cmp.sort_by_key(|r| r.body.get("rule_index").and_then(Value::as_i64).unwrap_or(0));
 
     let cur_norm: Vec<_> = managed.iter().map(|r| normalize_nat_rule(r)).collect();
-    let des_norm: Vec<_> = desired_for_cmp.iter().map(normalize_nat_rule).collect();
+    let des_norm: Vec<_> = desired_for_cmp
+        .iter()
+        .map(|r| normalize_nat_rule(&r.body))
+        .collect();
+    let all_tracked_live = managed.len() == tracked_nat_ids.len();
+
+    // Build the set of non-NAT resources that stay active (active groups + tracked WAN SLAs).
+    let mut keep_non_nat = active_group_resources(site, &groups);
+    keep_non_nat.extend(
+        ledger
+            .resources
+            .iter()
+            .filter(|r| r.kind == ResourceKind::WanSla)
+            .cloned(),
+    );
+
     // If a firewall group was just updated in place, udapi-server automatically reloads the ipset;
     // only force-recreate NAT rules when kernel rules were missing despite unchanged groups.
-    if (!opts.force_recreate || groups_changed) && cur_norm == des_norm {
+    if (!opts.force_recreate || groups_changed) && all_tracked_live && cur_norm == des_norm {
         println!(
             "UniFi SNAT backstop already up to date ({} rules).",
             managed.len()
         );
-        cleanup_unused_optional_groups(cfg, &groups, &existing_groups, opts.dry_run, client)?;
+        let mut keep = keep_non_nat;
+        keep.extend(
+            ledger
+                .resources
+                .iter()
+                .filter(|r| r.kind == ResourceKind::NatRule)
+                .cloned(),
+        );
+        let obsolete = ledger.obsolete_resources(&keep);
+        delete_obsolete_nat_and_groups(site, &obsolete, opts.dry_run, ledger, state_path, client)?;
         return Ok(());
     }
 
-    // Plan non-colliding indices against BOTH unmanaged and old managed rules so we can create
+    // Plan non-colliding indices against BOTH unmanaged and old tracked rules so we can create
     // the new backstop rules BEFORE deleting the old ones (no unguarded gap on mid-way error).
-    let mut desired_create = plan_unifi_nat_rules(cfg, selected, &groups, nat_list, true)?;
-    desired_create.sort_by_key(|r| r.get("rule_index").and_then(Value::as_i64).unwrap_or(0));
+    let mut desired_create = plan_unifi_nat_rules(cfg, selected, &groups, nat_list, &tracked_nat_ids, true)?;
+    desired_create.sort_by_key(|r| r.body.get("rule_index").and_then(Value::as_i64).unwrap_or(0));
 
     if opts.dry_run {
         println!(
             "[dry-run] Would create {} new managed NAT rules and then delete {} previous rules:",
             desired_create.len(),
-            managed.len()
+            tracked_nat_ids.len()
         );
         for r in &desired_create {
-            println!("  {r}");
+            println!("  {}", r.body);
         }
-        cleanup_unused_optional_groups(cfg, &groups, &existing_groups, true, client)?;
+        let obsolete = ledger.obsolete_resources(&keep_non_nat);
+        delete_obsolete_nat_and_groups(site, &obsolete, true, ledger, state_path, client)?;
         return Ok(());
     }
 
+    let mut new_active = keep_non_nat;
     for rule in &desired_create {
-        let _ = client.request("POST", &nat_endpoint, Some(rule))?;
+        let created = client.request("POST", &nat_endpoint, Some(&rule.body))?;
+        let new_id = created
+            .get("_id")
+            .and_then(Value::as_str)
+            .context("created NAT rule missing _id")?
+            .to_string();
+        let desc = rule
+            .body
+            .get("description")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let tracked = TrackedResource {
+            logical_key: rule.logical_key.clone(),
+            kind: ResourceKind::NatRule,
+            unifi_id: new_id,
+            name: desc,
+            site: Some(site.clone()),
+            marker: None,
+            released: false,
+            extra: BTreeMap::new(),
+        };
+        // Persist each newly created _id immediately before deleting any superseded _id so a crash
+        // mid-pass never leaves an untracked rule behind.
+        ledger.record_resource(tracked.clone());
+        save_unifi_ledger(state_path, ledger)?;
+        new_active.push(tracked);
     }
-    delete_managed_nat_rules(client, site, &managed)?;
+
+    // Dependency-safe deletion order: obsolete NAT rules are deleted before obsolete firewall groups.
+    let obsolete = ledger.obsolete_resources(&new_active);
+    let old_nat_count = obsolete
+        .iter()
+        .filter(|r| r.kind == ResourceKind::NatRule)
+        .count();
+    delete_obsolete_nat_and_groups(site, &obsolete, false, ledger, state_path, client)?;
     println!(
         "Provisioned {} UniFi SNAT backstop rules (replaced {} previous).",
         desired_create.len(),
-        managed.len()
+        old_nat_count
     );
-    cleanup_unused_optional_groups(cfg, &groups, &existing_groups, false, client)?;
     Ok(())
+}
+
+/// Pass 2: read-only scan for live UniFi resources matching this guard's prefix that are absent
+/// from `ledger`. Never modifies controller state.
+pub fn scan_untracked_unifi_resources(
+    cfg: &GuardConfig,
+    client: &mut dyn UnifiTransport,
+    ledger: &StateLedger,
+) -> Result<Vec<UntrackedResource>> {
+    ensure_ledger_controller_matches(ledger, cfg)?;
+    let site = &cfg.backstop.site;
+    let nat_endpoint = nat_path(site, None);
+    let nat_resp = client.request("GET", &nat_endpoint, None)?;
+    let nat_list = expect_json_array(&nat_resp, &nat_endpoint)?;
+    let groups = list_firewall_groups(site, client)?;
+    let slas = list_wan_slas(site, client)?;
+
+    let mut live = Vec::with_capacity(nat_list.len() + groups.len() + slas.len());
+    for rule in nat_list {
+        let Some(id) = rule.get("_id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(desc) = rule.get("description").and_then(Value::as_str) else {
+            continue;
+        };
+        live.push(LiveResource {
+            kind: ResourceKind::NatRule,
+            unifi_id: id.to_string(),
+            name: desc.to_string(),
+            site: Some(site.clone()),
+        });
+    }
+    for group in groups {
+        live.push(LiveResource {
+            kind: ResourceKind::FirewallGroup,
+            unifi_id: group.id,
+            name: group.name,
+            site: Some(site.clone()),
+        });
+    }
+    for sla in &slas {
+        live.push(LiveResource {
+            kind: ResourceKind::WanSla,
+            unifi_id: sla.id.clone(),
+            name: sla.name.clone(),
+            site: Some(site.clone()),
+        });
+    }
+
+    let custom_prefix = normalized_prefix_delimiter(&cfg.backstop.rule_prefix);
+    let mut extra_prefixes: Vec<&str> = Vec::new();
+    if !custom_prefix.eq_ignore_ascii_case(ManagedOwner::Guard.prefix()) {
+        extra_prefixes.push(custom_prefix.as_str());
+    }
+
+    let mut untracked =
+        find_untracked_resources(ManagedOwner::Guard, &extra_prefixes, &live, &ledger.resources);
+
+    // Also detect an untracked WAN SLA matching a customized wan_sla_name that doesn't start with
+    // PicketGuard: or custom_prefix.
+    let already_found: BTreeSet<(ResourceKind, String)> =
+        untracked.iter().map(|u| (u.kind, u.unifi_id.clone())).collect();
+    for sla in slas {
+        if sla.name.eq_ignore_ascii_case(&cfg.backstop.wan_sla_name)
+            && ledger
+                .find_resource_by_id(ResourceKind::WanSla, &sla.id)
+                .is_none()
+            && !already_found.contains(&(ResourceKind::WanSla, sla.id.clone()))
+        {
+            untracked.push(UntrackedResource {
+                kind: ResourceKind::WanSla,
+                unifi_id: sla.id,
+                name: sla.name,
+                site: Some(site.clone()),
+            });
+        }
+    }
+    untracked.sort_by(|a, b| {
+        a.kind
+            .delete_priority()
+            .cmp(&b.kind.delete_priority())
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.unifi_id.cmp(&b.unifi_id))
+    });
+    Ok(untracked)
+}
+
+fn warn_untracked_unifi_resources(untracked: &[UntrackedResource]) {
+    if untracked.is_empty() {
+        return;
+    }
+    eprintln!(
+        "WARNING: detected {} untracked UniFi resource(s) matching PicketGuard prefix (not auto-deleted):",
+        untracked.len()
+    );
+    for item in untracked {
+        eprintln!(
+            "  untracked {}: _id={} name={:?}",
+            item.kind, item.unifi_id, item.name
+        );
+    }
+    eprintln!("  Inspect these objects and run 'picket-unifi-guard cleanup-orphans --yes' to remove them.");
+}
+
+/// Explicit opt-in cleanup for untracked UniFi resources reported by Pass 2.
+///
+/// Never touches any resource present in `ledger`. Deletes NAT rules before firewall groups before
+/// custom WAN SLAs (detaching WAN SLAs first).
+pub fn cleanup_untracked_unifi_resources(
+    cfg: &GuardConfig,
+    client: &mut dyn UnifiTransport,
+    ledger: &StateLedger,
+    dry_run: bool,
+) -> Result<Vec<UntrackedResource>> {
+    let site = &cfg.backstop.site;
+    let untracked = scan_untracked_unifi_resources(cfg, client, ledger)?;
+    if untracked.is_empty() || dry_run {
+        return Ok(untracked);
+    }
+
+    let has_slas = untracked.iter().any(|u| u.kind == ResourceKind::WanSla);
+    let (all_slas, networkconfs) = if has_slas {
+        (
+            list_wan_slas(site, client)?,
+            list::<WNetwork>(client, &networks_path(site, None))?,
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    for item in &untracked {
+        match item.kind {
+            ResourceKind::NatRule => {
+                if delete_nat_rule_by_id(client, site, &item.unifi_id)? {
+                    println!(
+                        "Deleted untracked UniFi NAT rule {:?} ({}).",
+                        item.name, item.unifi_id
+                    );
+                }
+            }
+            ResourceKind::FirewallGroup => {
+                if delete_firewall_group_by_id(client, site, &item.unifi_id)? {
+                    println!(
+                        "Deleted untracked UniFi Firewall Group {:?} ({}).",
+                        item.name, item.unifi_id
+                    );
+                }
+            }
+            ResourceKind::WanSla => {
+                detach_and_delete_wan_sla(
+                    site,
+                    &item.unifi_id,
+                    &item.name,
+                    &all_slas,
+                    &networkconfs,
+                    None,
+                    client,
+                    false,
+                )?;
+            }
+            _ => {}
+        }
+    }
+    Ok(untracked)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1260,27 +1744,40 @@ pub enum GroupSyncOutcome {
     GroupMissing,
 }
 
-/// Refreshes only the managed `Gateway IPs` UniFi Address Group in place when it already exists.
-/// Unlike `provision_unifi`, this never creates missing NAT rules, WAN SLAs, or NTP settings, so
-/// an event-driven watcher can safely sync DHCP WAN / VLAN IP changes without undoing
-/// `unprovision-unifi` or touching unrelated controller state.
+/// Refreshes only the tracked `Gateway IPs` UniFi Address Group in place by exact `_id` from
+/// `unifi-state.json`. Never adopts an untracked group or creates missing resources.
 pub fn sync_gateway_ip_group(
     cfg: &GuardConfig,
     client: &mut dyn UnifiTransport,
     local_gateway_ips: &[Ipv4Addr],
+    state_path: Option<&Path>,
 ) -> Result<GroupSyncOutcome> {
+    let mut ledger = load_unifi_ledger(state_path)?;
+    ensure_ledger_controller_matches(&ledger, cfg)?;
+    let tracked_ids: Vec<String> = ledger
+        .resources_for_key(KEY_GROUP_GATEWAY_IPS, ResourceKind::FirewallGroup)
+        .into_iter()
+        .map(|r| r.unifi_id.clone())
+        .collect();
+    if tracked_ids.is_empty() {
+        return Ok(GroupSyncOutcome::GroupMissing);
+    }
+
     let site = &cfg.backstop.site;
     let networkconfs: Vec<WNetwork> = list(client, &networks_path(site, None))?;
     let selected = select_wans_and_gateway_ips(cfg, &networkconfs, local_gateway_ips)?;
 
     let existing_groups = list_firewall_groups(site, client)?;
-    let group_name = gateway_ip_group_name(&cfg.backstop.rule_prefix);
-    let Some(cur) = find_firewall_group(&existing_groups, &group_name, ADDRESS_GROUP) else {
+    let Some(cur) = tracked_ids.iter().find_map(|id| {
+        existing_groups
+            .iter()
+            .find(|g| g.id == *id && g.group_type == ADDRESS_GROUP)
+    }) else {
         return Ok(GroupSyncOutcome::GroupMissing);
     };
-    let id = &cur.id;
+    let group_name = gateway_ip_group_name(&cfg.backstop.rule_prefix);
     let desired_members: Vec<String> = selected.gateway_ips.iter().map(ToString::to_string).collect();
-    if same_members(&cur.group_members, &desired_members) {
+    if cur.name == group_name && same_members(&cur.group_members, &desired_members) {
         return Ok(GroupSyncOutcome::UpToDate);
     }
 
@@ -1290,8 +1787,22 @@ pub fn sync_gateway_ip_group(
         group_type: ADDRESS_GROUP.to_string(),
         group_members: desired_members.clone(),
     });
-    let _ = client.request("PUT", &firewall_groups_path(site, Some(id)), Some(&payload))?;
-    println!("Updated UniFi Firewall Group '{group_name}' ({id}) with {desired_members:?}.");
+    let _ = client.request("PUT", &firewall_groups_path(site, Some(&cur.id)), Some(&payload))?;
+    ledger.record_resource(TrackedResource {
+        logical_key: KEY_GROUP_GATEWAY_IPS.to_string(),
+        kind: ResourceKind::FirewallGroup,
+        unifi_id: cur.id.clone(),
+        name: Some(group_name.clone()),
+        site: Some(site.clone()),
+        marker: None,
+        released: false,
+        extra: BTreeMap::new(),
+    });
+    save_unifi_ledger(state_path, &ledger)?;
+    println!(
+        "Updated UniFi Firewall Group '{group_name}' ({}) with {desired_members:?}.",
+        cur.id
+    );
     Ok(GroupSyncOutcome::Updated)
 }
 
@@ -1300,7 +1811,7 @@ pub fn provision_unifi(
     client: &mut dyn UnifiTransport,
     opts: ProvisionOptions,
     local_gateway_ips: &[Ipv4Addr],
-    prior_state_path: Option<&Path>,
+    state_path: Option<&Path>,
 ) -> Result<()> {
     let site = &cfg.backstop.site;
     let networkconfs: Vec<WNetwork> = list(client, &networks_path(site, None))?;
@@ -1314,10 +1825,10 @@ pub fn provision_unifi(
         }
     };
 
-    let mut prior_state = match prior_state_path {
-        Some(p) => load_prior_state(p)?,
-        None => PriorUnifiState::default(),
-    };
+    let mut ledger = load_unifi_ledger(state_path)?;
+    ensure_ledger_controller_matches(&ledger, cfg)?;
+    ledger.controller_url = Some(cfg.backstop.controller_url.clone());
+    ledger.site = Some(site.clone());
 
     reconcile_wan_sla(
         cfg,
@@ -1325,68 +1836,186 @@ pub fn provision_unifi(
         &selected.wans,
         &networkconfs,
         opts.dry_run,
-        &mut prior_state,
-        prior_state_path,
+        &mut ledger,
+        state_path,
     )?;
-    reconcile_ntp(cfg, client, opts.dry_run, &mut prior_state, prior_state_path)?;
+    reconcile_ntp(cfg, client, opts.dry_run, &mut ledger, state_path)?;
 
     if opts.prep_only {
         println!("Prep-only complete (WAN SLA + NTP provisioned; SNAT backstop skipped).");
         return Ok(());
     }
 
-    reconcile_nat_backstop(cfg, client, opts, &selected)
+    reconcile_nat_backstop(cfg, client, opts, &selected, &mut ledger, state_path)?;
+
+    match scan_untracked_unifi_resources(cfg, client, &ledger) {
+        Ok(untracked) => warn_untracked_unifi_resources(&untracked),
+        Err(err) => eprintln!("WARNING: Pass 2 untracked UniFi resource scan failed: {err:#}"),
+    }
+    Ok(())
+}
+
+struct UnprovisionSnapshot {
+    nat_names: BTreeMap<String, Option<String>>,
+    group_names: BTreeMap<String, String>,
+    slas: Vec<WanSla>,
+    networks: Vec<WNetwork>,
+}
+
+fn unprovision_one_resource(
+    cfg: &GuardConfig,
+    res: &TrackedResource,
+    snap: &UnprovisionSnapshot,
+    client: &mut dyn UnifiTransport,
+    ledger: &mut StateLedger,
+    skipped_sla_ids: &mut BTreeSet<String>,
+) -> Result<usize> {
+    let site = &cfg.backstop.site;
+    let mut deleted_nat = 0_usize;
+    match res.kind {
+        ResourceKind::NatRule => {
+            if let Some(Some(live_name)) = snap.nat_names.get(&res.unifi_id)
+                && !is_guard_owned_name(live_name, res.name.as_deref(), cfg)
+            {
+                eprintln!(
+                    "WARNING: skipping tracked NAT rule {} because it was renamed externally to {live_name:?}",
+                    res.unifi_id
+                );
+            } else if delete_nat_rule_by_id(client, site, &res.unifi_id)? {
+                deleted_nat = 1;
+            }
+            let _ = ledger.remove_resource(ResourceKind::NatRule, &res.unifi_id);
+        }
+        ResourceKind::FirewallGroup => {
+            let label = res.name.as_deref().unwrap_or(&res.logical_key);
+            if let Some(live_name) = snap.group_names.get(&res.unifi_id)
+                && !live_name.is_empty()
+                && !is_guard_owned_name(live_name, res.name.as_deref(), cfg)
+            {
+                eprintln!(
+                    "WARNING: skipping tracked Firewall Group {} because it was renamed externally to {live_name:?}",
+                    res.unifi_id
+                );
+            } else if delete_firewall_group_by_id(client, site, &res.unifi_id)? {
+                println!("Deleted UniFi Firewall Group '{label}' ({}).", res.unifi_id);
+            }
+            let _ = ledger.remove_resource(ResourceKind::FirewallGroup, &res.unifi_id);
+        }
+        ResourceKind::WanSla => {
+            let label = res.name.as_deref().unwrap_or(&res.logical_key);
+            if let Some(live) = snap.slas.iter().find(|s| s.id == res.unifi_id)
+                && !live.name.is_empty()
+                && !is_guard_owned_name(&live.name, res.name.as_deref(), cfg)
+            {
+                eprintln!(
+                    "WARNING: skipping tracked WAN SLA {} because it was renamed externally to {:?}",
+                    res.unifi_id, live.name
+                );
+                skipped_sla_ids.insert(res.unifi_id.clone());
+            } else {
+                detach_and_delete_wan_sla(
+                    site,
+                    &res.unifi_id,
+                    label,
+                    &snap.slas,
+                    &snap.networks,
+                    Some(&mut ledger.prior.wan_slas),
+                    client,
+                    false,
+                )?;
+            }
+            let _ = ledger.remove_resource(ResourceKind::WanSla, &res.unifi_id);
+        }
+        _ => {}
+    }
+    Ok(deleted_nat)
 }
 
 pub fn unprovision_unifi(
     cfg: &GuardConfig,
     client: &mut dyn UnifiTransport,
     restore_ntp: bool,
-    prior_state_path: Option<&Path>,
+    state_path: Option<&Path>,
 ) -> Result<()> {
     let site = &cfg.backstop.site;
-    let prefix = &cfg.backstop.rule_prefix;
+    let mut ledger = load_unifi_ledger(state_path)?;
+    ensure_ledger_controller_matches(&ledger, cfg)?;
+    let to_delete = ledger.resources_in_delete_order();
 
-    let mut prior_state = match prior_state_path {
-        Some(p) => load_prior_state(p)?,
-        None => PriorUnifiState::default(),
+    let has_nat = to_delete.iter().any(|r| r.kind == ResourceKind::NatRule);
+    let has_groups = to_delete.iter().any(|r| r.kind == ResourceKind::FirewallGroup);
+    let has_slas = to_delete.iter().any(|r| r.kind == ResourceKind::WanSla);
+
+    let nat_names: BTreeMap<String, Option<String>> = if has_nat {
+        let ep = nat_path(site, None);
+        let resp = client.request("GET", &ep, None)?;
+        expect_json_array(&resp, &ep)?
+            .iter()
+            .filter_map(|r| {
+                Some((
+                    r.get("_id")?.as_str()?.to_string(),
+                    r.get("description")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string),
+                ))
+            })
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
+    let group_names: BTreeMap<String, String> = if has_groups {
+        list_firewall_groups(site, client)?
+            .into_iter()
+            .map(|g| (g.id, g.name))
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
+    let (slas, networks) = if has_slas {
+        (
+            list_wan_slas(site, client)?,
+            list::<WNetwork>(client, &networks_path(site, None))?,
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let snap = UnprovisionSnapshot {
+        nat_names,
+        group_names,
+        slas,
+        networks,
     };
 
-    let nat_endpoint = nat_path(site, None);
-    let nat_resp = client.request("GET", &nat_endpoint, None)?;
-    let nat_list = expect_json_array(&nat_resp, &nat_endpoint)?;
-    let mut deleted = 0_usize;
-    for old in nat_list {
-        if is_managed_nat_rule(old, prefix) {
-            let id = old
-                .get("_id")
-                .and_then(Value::as_str)
-                .context("managed NAT rule missing _id")?;
-            let _ = client.request("DELETE", &nat_path(site, Some(id)), None)?;
-            deleted += 1;
-        }
+    let mut deleted_nat = 0_usize;
+    let mut skipped_sla_ids: BTreeSet<String> = BTreeSet::new();
+    for res in &to_delete {
+        deleted_nat += unprovision_one_resource(cfg, res, &snap, client, &mut ledger, &mut skipped_sla_ids)?;
+        save_unifi_ledger(state_path, &ledger)?;
     }
-    println!("Deleted {deleted} managed UniFi SNAT rules.");
+    println!("Deleted {deleted_nat} tracked UniFi SNAT rules.");
 
-    // Delete managed Firewall Groups AFTER deleting NAT rules that reference them.
-    delete_all_managed_groups(cfg, client, false)?;
-
-    let slas = list_wan_slas(site, client)?;
-    if let Some(found) = slas.iter().find(|s| s.name == cfg.backstop.wan_sla_name) {
-        let networkconfs: Vec<WNetwork> = list(client, &networks_path(site, None))?;
-        detach_and_delete_managed_sla(
-            cfg,
-            &found.id,
-            &slas,
-            &networkconfs,
-            &mut prior_state,
-            client,
-            false,
-        )?;
+    // Clear prior.wan_slas entries once no tracked WAN SLAs exist, EXCEPT for WANs still attached
+    // to an externally renamed WAN SLA that we skipped detaching.
+    if !ledger.resources.iter().any(|r| r.kind == ResourceKind::WanSla) {
+        let still_attached_wans: BTreeSet<&str> = snap
+            .networks
+            .iter()
+            .filter(|w| {
+                w.wan_sla
+                    .as_deref()
+                    .is_some_and(|id| skipped_sla_ids.contains(id))
+            })
+            .map(|w| w.id.as_str())
+            .collect();
+        ledger
+            .prior
+            .wan_slas
+            .retain(|wan_id, _| still_attached_wans.contains(wan_id.as_str()));
     }
 
     if restore_ntp {
-        if let Some(prior) = prior_state.ntp.take() {
+        if let Some(prior) = ledger.prior.ntp.take() {
             let body = json!(prior);
             let _ = client.request("PUT", &settings_path(site, Some("ntp")), Some(&body))?;
             println!("Restored UniFi NTP setting: {body}.");
@@ -1395,8 +2024,12 @@ pub fn unprovision_unifi(
         }
     }
 
-    if let Some(p) = prior_state_path {
-        save_prior_state(p, &prior_state)?;
+    save_unifi_ledger(state_path, &ledger)?;
+
+    // Pass 2: warn about any untracked PicketGuard resources left on the controller (never auto-delete).
+    match scan_untracked_unifi_resources(cfg, client, &ledger) {
+        Ok(untracked) => warn_untracked_unifi_resources(&untracked),
+        Err(err) => eprintln!("WARNING: Pass 2 untracked UniFi resource scan failed: {err:#}"),
     }
 
     Ok(())
@@ -1408,6 +2041,7 @@ mod tests {
 
     use super::*;
     use crate::config::parse_config_str;
+    use crate::state::acquire_controller_lock;
 
     /// The shared fake controller, with the one site the guard manages.
     struct FakeUnifi(State);
@@ -1460,7 +2094,13 @@ mod tests {
         fn request(&mut self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
             let (status, reply) = self.0.call(&method.parse()?, path, body);
             if !(200..300).contains(&status) {
-                bail!("{method} {path} failed ({status}): {reply:?}");
+                return Err(UnifiHttpError {
+                    method: method.to_string(),
+                    path: path.to_string(),
+                    status,
+                    body: reply.map_or_else(String::new, |v| v.to_string()),
+                }
+                .into());
             }
             Ok(reply.unwrap_or_default())
         }
@@ -1479,7 +2119,7 @@ mod tests {
     #[test]
     fn provision_is_idempotent_preserves_user_rules_and_restores_prior_state() {
         let tmp = tempfile::tempdir().unwrap();
-        let state_path = tmp.path().join("prior-unifi-state.json");
+        let state_path = tmp.path().join("unifi-state.json");
 
         let cfg = parse_config_str("{}").unwrap();
         let ncs = vec![
@@ -1535,8 +2175,7 @@ mod tests {
         assert_eq!(fake.ntp()["ntp_server_1"], "162.159.200.1");
 
         // Full provision succeeds once PICKET-EGRESS-NAT is armed:
-        // 4 managed firewall groups (Gateway IPs, ICMP Targets, NTP Servers, NTP Port) and
-        // 1 WAN * (1 ICMP exclude + 1 NTP exclude + 1 blackhole) = 3 managed + 1 user = 4
+        // 4 managed firewall groups and 3 managed NAT rules + 1 user rule = 4.
         provision_unifi(&cfg, &mut fake, ready_opts(), &local_ips, Some(&state_path)).unwrap();
         assert_eq!(fake.firewall_groups.len(), 4);
         assert!(
@@ -1546,26 +2185,32 @@ mod tests {
         );
         assert_eq!(fake.nat_rules().len(), 4);
         assert_eq!(fake.nat_rules()[0]["_id"], "user-nat-1");
+        let ledger = load_ledger(&state_path).unwrap();
+        assert_eq!(ledger.resources.len(), 8); // 4 groups + 1 SLA + 3 NAT rules
+        let tracked_nat_ids: BTreeSet<&str> = ledger
+            .resources
+            .iter()
+            .filter(|r| r.kind == ResourceKind::NatRule)
+            .map(|r| r.unifi_id.as_str())
+            .collect();
         let managed: Vec<&Value> = fake
             .nat_rules()
             .iter()
-            .filter(|r| is_managed_nat_rule(r, &cfg.backstop.rule_prefix))
+            .filter(|r| tracked_nat_ids.contains(r["_id"].as_str().unwrap()))
             .collect();
         assert_eq!(managed.len(), 3);
         assert!(managed.iter().all(|r| r["rule_index"].as_i64() != Some(1)));
-        // Every managed rule name must fit UniFi's 32-char UI limit, every managed rule
-        // (both excludes and blackholes) must reference the positive gateway IP group,
-        // Allow rules must use MASQUERADE+exclude with no dummy ip_address, and Block rules
-        // must use SNAT with the blackhole IPv4.
         let gw_group_id = fake
             .firewall_groups
             .iter()
-            .find(|g| g["name"] == "Picket Guard - Gateway IPs")
+            .find(|g| g["name"] == "PicketGuard:Gateway IPs")
             .unwrap()["_id"]
             .as_str()
             .unwrap();
         assert!(managed.iter().all(|r| {
-            r["description"].as_str().unwrap().chars().count() <= MAX_UNIFI_NAME_LEN
+            let desc = r["description"].as_str().unwrap();
+            desc.starts_with("PicketGuard:")
+                && desc.chars().count() <= MAX_UNIFI_NAME_LEN
                 && r["source_filter"]["filter_type"] == "FIREWALL_GROUPS"
                 && r["source_filter"]["invert_address"].as_bool() == Some(false)
                 && r["source_filter"]["firewall_group_ids"] == json!([gw_group_id])
@@ -1654,7 +2299,7 @@ mod tests {
         let wg_rule = fake
             .nat_rules()
             .iter()
-            .find(|r| r["description"] == "Picket Guard - wg-peer")
+            .find(|r| r["description"] == "PicketGuard:wg-peer")
             .unwrap();
         assert_eq!(wg_rule["type"], "MASQUERADE");
         assert_eq!(wg_rule["exclude"], true);
@@ -1663,7 +2308,6 @@ mod tests {
         // Unprovision removes managed NAT rules, then all managed firewall groups, then restores SLA + NTP
         fake.0.requests.clear();
         unprovision_unifi(&extra_cfg, &mut fake, true, Some(&state_path)).unwrap();
-        // The controller deletes a group whether or not a rule still names it.
         let deleted = |what: &str| {
             let of = |(m, p): &(_, String)| *m == "DELETE" && p.contains(what);
             let all = &fake.0.requests;
@@ -1680,6 +2324,8 @@ mod tests {
         assert_eq!(fake.networks[0]["wan_sla"], "prior-sla");
         assert_eq!(fake.ntp()["setting_preference"], "manual");
         assert_eq!(fake.ntp()["ntp_server_1"], "203.0.113.123");
+        // Ledger file is removed cleanly when empty.
+        assert!(!state_path.try_exists().unwrap());
 
         // Second unprovision --restore-ntp with no remaining snapshot must NOT overwrite NTP
         fake.0.requests.clear();
@@ -1695,12 +2341,13 @@ mod tests {
         assert_eq!(fake.ntp()["setting_preference"], "manual");
         assert_eq!(fake.ntp()["ntp_server_1"], "203.0.113.123");
 
-        // Ownership boundary: an unrelated rule starting with the same prefix (without ` - `) must never be touched
+        // Ownership boundary: an unrelated rule starting with "PicketGuard " (without ':') must
+        // never be touched or reported as untracked.
         let lookalike = json!({
             "_id": "user-lookalike",
             "type": "SNAT",
             "enabled": true,
-            "description": "Picket Guard for lab",
+            "description": "PicketGuard for lab",
             "rule_index": 2,
             "ip_address": "198.51.100.51",
             "protocol": "all",
@@ -1720,6 +2367,12 @@ mod tests {
             Some(&state_path),
         )
         .unwrap();
+        let ledger = load_ledger(&state_path).unwrap();
+        assert!(
+            scan_untracked_unifi_resources(&updated_cfg, &mut fake, &ledger)
+                .unwrap()
+                .is_empty()
+        );
         unprovision_unifi(&updated_cfg, &mut fake, false, Some(&state_path)).unwrap();
         assert!(fake.nat_rules().iter().any(|r| r["_id"] == "user-lookalike"));
 
@@ -1760,7 +2413,65 @@ mod tests {
     }
 
     #[test]
-    fn disabling_backstop_or_emptying_wan_sla_cleans_up_controller() {
+    fn upgrade_rename_reconciles_by_id_without_leaving_orphans() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = tmp.path().join("unifi-state.json");
+        let ncs = vec![
+            json!({"_id": "wan-1", "name": "WAN1", "purpose": "wan", "enabled": true, "wan_sla": ""}),
+            json!({"_id": "lan-1", "name": "Default", "purpose": "corporate", "ip_subnet": "198.51.100.1/24"}),
+        ];
+        let local_ips = [Ipv4Addr::new(198, 51, 100, 10), Ipv4Addr::new(198, 51, 100, 1)];
+        let mut fake = FakeUnifi::new(ncs, vec![]);
+
+        let v1_cfg =
+            parse_config_str(r#"{"backstop":{"rule_prefix":"OldGuard:","wan_sla_name":"OldGuard:Old SLA"}}"#)
+                .unwrap();
+        provision_unifi(&v1_cfg, &mut fake, ready_opts(), &local_ips, Some(&state_path)).unwrap();
+        let orig_gw_id = fake
+            .firewall_groups
+            .iter()
+            .find(|g| g["name"] == "OldGuard:Gateway IPs")
+            .unwrap()["_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let orig_sla_id = fake.wan_slas[0]["_id"].as_str().unwrap().to_string();
+
+        // Simulate upgrade changing prefixes & WAN SLA name.
+        let v2_cfg = parse_config_str("{}").unwrap();
+        provision_unifi(&v2_cfg, &mut fake, ready_opts(), &local_ips, Some(&state_path)).unwrap();
+
+        // Firewall group and WAN SLA were renamed in place by exact _id (no duplicates).
+        assert_eq!(fake.firewall_groups.len(), 4);
+        let renamed_gw = fake
+            .firewall_groups
+            .iter()
+            .find(|g| g["_id"] == orig_gw_id)
+            .unwrap();
+        assert_eq!(renamed_gw["name"], "PicketGuard:Gateway IPs");
+        assert_eq!(fake.wan_slas.len(), 1);
+        assert_eq!(fake.wan_slas[0]["_id"], orig_sla_id);
+        assert_eq!(fake.wan_slas[0]["name"], "PicketGuard:WAN SLA (ICMP)");
+
+        // Old NAT rules were replaced by new PicketGuard: rules with zero orphans left behind.
+        assert_eq!(fake.nat_rules().len(), 3);
+        assert!(
+            fake.nat_rules()
+                .iter()
+                .all(|r| r["description"].as_str().unwrap().starts_with("PicketGuard:"))
+        );
+        let ledger = load_ledger(&state_path).unwrap();
+        assert!(
+            scan_untracked_unifi_resources(&v2_cfg, &mut fake, &ledger)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn wiped_state_alerts_on_untracked_prefix_never_auto_deletes_and_supports_opt_in_cleanup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = tmp.path().join("unifi-state.json");
         let cfg = parse_config_str("{}").unwrap();
         let ncs = vec![
             json!({"_id": "wan-1", "name": "WAN1", "purpose": "wan", "enabled": true, "wan_sla": ""}),
@@ -1768,7 +2479,91 @@ mod tests {
         ];
         let local_ips = [Ipv4Addr::new(198, 51, 100, 10), Ipv4Addr::new(198, 51, 100, 1)];
         let mut fake = FakeUnifi::new(ncs, vec![]);
-        provision_unifi(&cfg, &mut fake, ready_opts(), &local_ips, None).unwrap();
+
+        // Also seed an Edge-owned rule and an admin rule that Guard must never touch.
+        fake.nat.as_mut().unwrap().push(json!({
+            "_id": "edge-nat-1",
+            "type": "DNAT",
+            "enabled": true,
+            "description": "PicketEdge:DNS[0123456789abcdef]",
+            "rule_index": 20001,
+            "ip_address": "198.51.100.53",
+            "protocol": "all",
+            "logging": false,
+            "exclude": false,
+            "ip_version": "IPV4",
+            "source_filter": {"filter_type": "NONE"},
+            "destination_filter": {"filter_type": "ADDRESS_AND_PORT", "port": "53"},
+        }));
+
+        provision_unifi(&cfg, &mut fake, ready_opts(), &local_ips, Some(&state_path)).unwrap();
+        assert_eq!(fake.nat_rules().len(), 4);
+        assert_eq!(fake.firewall_groups.len(), 4);
+        assert_eq!(fake.wan_slas.len(), 1);
+
+        // Simulate wiped state file.
+        fs::remove_file(&state_path).unwrap();
+
+        // unprovision_unifi must NOT auto-delete untracked objects when ledger is empty.
+        unprovision_unifi(&cfg, &mut fake, false, Some(&state_path)).unwrap();
+        assert_eq!(fake.nat_rules().len(), 4);
+        assert_eq!(fake.firewall_groups.len(), 4);
+        assert_eq!(fake.wan_slas.len(), 1);
+
+        // Pass 2 reports all 8 untracked PicketGuard objects (and ignores PicketEdge:).
+        let empty_ledger = load_ledger(&state_path).unwrap();
+        let untracked = scan_untracked_unifi_resources(&cfg, &mut fake, &empty_ledger).unwrap();
+        assert_eq!(untracked.len(), 8);
+        assert!(untracked.iter().all(|u| u.unifi_id != "edge-nat-1"));
+
+        // Dry-run cleanup deletes nothing.
+        let preview = cleanup_untracked_unifi_resources(&cfg, &mut fake, &empty_ledger, true).unwrap();
+        assert_eq!(preview.len(), 8);
+        assert_eq!(fake.nat_rules().len(), 4);
+        assert_eq!(fake.firewall_groups.len(), 4);
+
+        // Explicit opt-in cleanup deletes in safe order (NAT -> groups -> SLA) and preserves Edge rule.
+        fake.0.requests.clear();
+        let cleaned = cleanup_untracked_unifi_resources(&cfg, &mut fake, &empty_ledger, false).unwrap();
+        assert_eq!(cleaned.len(), 8);
+        assert_eq!(fake.nat_rules().len(), 1);
+        assert_eq!(fake.nat_rules()[0]["_id"], "edge-nat-1");
+        assert!(fake.firewall_groups.is_empty());
+        assert!(fake.wan_slas.is_empty());
+        let last_nat_del = fake
+            .0
+            .requests
+            .iter()
+            .rposition(|(m, p)| m == "DELETE" && p.contains("/nat/"))
+            .unwrap();
+        let first_fg_del = fake
+            .0
+            .requests
+            .iter()
+            .position(|(m, p)| m == "DELETE" && p.contains("/firewallgroup/"))
+            .unwrap();
+        let first_sla_del = fake
+            .0
+            .requests
+            .iter()
+            .position(|(m, p)| m == "DELETE" && p.contains("/wan-slas/"))
+            .unwrap();
+        assert!(last_nat_del < first_fg_del);
+        assert!(first_fg_del < first_sla_del);
+    }
+
+    #[test]
+    fn disabling_backstop_or_emptying_wan_sla_cleans_up_controller() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = tmp.path().join("unifi-state.json");
+        let cfg = parse_config_str("{}").unwrap();
+        let ncs = vec![
+            json!({"_id": "wan-1", "name": "WAN1", "purpose": "wan", "enabled": true, "wan_sla": ""}),
+            json!({"_id": "lan-1", "name": "Default", "purpose": "corporate", "ip_subnet": "198.51.100.1/24"}),
+        ];
+        let local_ips = [Ipv4Addr::new(198, 51, 100, 10), Ipv4Addr::new(198, 51, 100, 1)];
+        let mut fake = FakeUnifi::new(ncs, vec![]);
+        provision_unifi(&cfg, &mut fake, ready_opts(), &local_ips, Some(&state_path)).unwrap();
         assert_eq!(fake.nat_rules().len(), 3);
         assert_eq!(fake.firewall_groups.len(), 4);
         assert_eq!(fake.wan_slas.len(), 1);
@@ -1777,16 +2572,30 @@ mod tests {
         // rules and delete the unused ICMP/NTP firewall groups while keeping Gateway IPs + Block.
         let empty_targets_cfg =
             parse_config_str(r#"{"unifi":{"wan_sla_icmp":[],"ntp_servers":[]}}"#).unwrap();
-        provision_unifi(&empty_targets_cfg, &mut fake, ready_opts(), &local_ips, None).unwrap();
+        provision_unifi(
+            &empty_targets_cfg,
+            &mut fake,
+            ready_opts(),
+            &local_ips,
+            Some(&state_path),
+        )
+        .unwrap();
         assert_eq!(fake.nat_rules().len(), 1);
         assert_eq!(fake.firewall_groups.len(), 1);
-        assert_eq!(fake.firewall_groups[0]["name"], "Picket Guard - Gateway IPs");
+        assert_eq!(fake.firewall_groups[0]["name"], "PicketGuard:Gateway IPs");
         assert!(fake.wan_slas.is_empty());
         assert_eq!(fake.networks[0]["wan_sla"], "");
 
         let disabled_cfg =
             parse_config_str(r#"{"backstop":{"enabled":false},"unifi":{"wan_sla_icmp":[]}}"#).unwrap();
-        provision_unifi(&disabled_cfg, &mut fake, ready_opts(), &local_ips, None).unwrap();
+        provision_unifi(
+            &disabled_cfg,
+            &mut fake,
+            ready_opts(),
+            &local_ips,
+            Some(&state_path),
+        )
+        .unwrap();
         assert!(fake.nat_rules().is_empty());
         assert!(fake.firewall_groups.is_empty());
         assert!(fake.wan_slas.is_empty());
@@ -1795,6 +2604,8 @@ mod tests {
 
     #[test]
     fn multi_vlan_vpn_and_dhcp_wan_rotation_update_single_group_without_nat_churn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = tmp.path().join("unifi-state.json");
         let cfg = parse_config_str(
             r#"{"unifi":{"wan_sla_icmp":["1.1.1.1","8.8.8.8"],"ntp_servers":["162.159.200.1","162.159.200.123"]}}"#,
         )
@@ -1811,7 +2622,7 @@ mod tests {
             Ipv4Addr::new(203, 0, 113, 1),
         ];
         let mut fake = FakeUnifi::new(ncs, vec![]);
-        provision_unifi(&cfg, &mut fake, ready_opts(), &local_ips_v1, None).unwrap();
+        provision_unifi(&cfg, &mut fake, ready_opts(), &local_ips_v1, Some(&state_path)).unwrap();
 
         // Rule count stays constant (3 per WAN) even with 4 gateway IPs, 2 ICMP targets, and 2 NTP servers.
         assert_eq!(fake.nat_rules().len(), 3);
@@ -1819,7 +2630,7 @@ mod tests {
         let gw_group = fake
             .firewall_groups
             .iter()
-            .find(|g| g["name"] == "Picket Guard - Gateway IPs")
+            .find(|g| g["name"] == "PicketGuard:Gateway IPs")
             .unwrap();
         let group_id = gw_group["_id"].as_str().unwrap().to_string();
         assert!(fake.nat_rules().iter().all(|r| {
@@ -1836,9 +2647,8 @@ mod tests {
             .collect();
         assert_eq!(
             members,
-            BTreeSet::from(["203.0.113.200", "198.51.100.1", "203.0.113.1", "198.51.100.129",])
+            BTreeSet::from(["203.0.113.200", "198.51.100.1", "203.0.113.1", "198.51.100.129"])
         );
-        // A client on VLAN99 (203.0.113.50) is never in the gateway IP group
         assert!(!members.contains("203.0.113.50"));
 
         // Simulate DHCP WAN IP rotation: updates ONLY the gateway address group in place with zero NAT churn
@@ -1852,7 +2662,7 @@ mod tests {
             force_recreate: true,
             ..ready_opts()
         };
-        provision_unifi(&cfg, &mut fake, repair_opts, &local_ips_v2, None).unwrap();
+        provision_unifi(&cfg, &mut fake, repair_opts, &local_ips_v2, Some(&state_path)).unwrap();
         assert!(
             fake.0
                 .requests
@@ -1876,7 +2686,7 @@ mod tests {
         let after_members: BTreeSet<&str> = fake
             .firewall_groups
             .iter()
-            .find(|g| g["name"] == "Picket Guard - Gateway IPs")
+            .find(|g| g["name"] == "PicketGuard:Gateway IPs")
             .unwrap()["group_members"]
             .as_array()
             .unwrap()
@@ -1889,6 +2699,8 @@ mod tests {
 
     #[test]
     fn multi_wan_ordering_and_error_handling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = tmp.path().join("unifi-state.json");
         let cfg = parse_config_str("{}").unwrap();
         let ncs = vec![
             json!({"_id": "wan-1", "name": "WAN1", "purpose": "wan", "enabled": true, "wan_sla": ""}),
@@ -1897,7 +2709,7 @@ mod tests {
         ];
         let local_ips = [Ipv4Addr::new(203, 0, 113, 10), Ipv4Addr::new(198, 51, 100, 1)];
         let mut fake = FakeUnifi::new(ncs, vec![]);
-        provision_unifi(&cfg, &mut fake, ready_opts(), &local_ips, None).unwrap();
+        provision_unifi(&cfg, &mut fake, ready_opts(), &local_ips, Some(&state_path)).unwrap();
         // 2 WANs * 3 rules (ICMP exclude, NTP exclude, blackhole) = 6 rules total
         assert_eq!(fake.nat_rules().len(), 6);
         assert!(
@@ -1927,16 +2739,18 @@ mod tests {
         )
         .unwrap();
         fake.0.refuse_nat_create = true;
-        assert!(provision_unifi(&updated, &mut fake, ready_opts(), &local_ips, None).is_err());
+        assert!(provision_unifi(&updated, &mut fake, ready_opts(), &local_ips, Some(&state_path)).is_err());
         assert_eq!(fake.nat_rules().len(), 6);
 
         // Unexpected API JSON shape must fail loudly instead of reporting 0 deleted
         fake.0.nat_list_reply = Some(json!({ "unexpected": true }));
-        assert!(unprovision_unifi(&cfg, &mut fake, false, None).is_err());
+        assert!(unprovision_unifi(&cfg, &mut fake, false, Some(&state_path)).is_err());
     }
 
     #[test]
     fn sync_gateway_ip_group_updates_in_place_and_never_provisions_when_absent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = tmp.path().join("unifi-state.json");
         let cfg = parse_config_str("{}").unwrap();
         let ncs = vec![
             json!({"_id": "wan-1", "name": "WAN1", "purpose": "wan", "enabled": true, "wan_sla": ""}),
@@ -1947,7 +2761,7 @@ mod tests {
 
         // Before provisioning (or after unprovision-unifi), sync must return GroupMissing with zero writes.
         assert_eq!(
-            sync_gateway_ip_group(&cfg, &mut fake, &local_v1).unwrap(),
+            sync_gateway_ip_group(&cfg, &mut fake, &local_v1, Some(&state_path)).unwrap(),
             GroupSyncOutcome::GroupMissing
         );
         assert!(fake.0.requests.iter().all(|(m, _)| m == "GET"));
@@ -1955,10 +2769,10 @@ mod tests {
         assert!(fake.firewall_groups.is_empty());
 
         // After provisioning, unchanged IPs return UpToDate with zero writes.
-        provision_unifi(&cfg, &mut fake, ready_opts(), &local_v1, None).unwrap();
+        provision_unifi(&cfg, &mut fake, ready_opts(), &local_v1, Some(&state_path)).unwrap();
         fake.0.requests.clear();
         assert_eq!(
-            sync_gateway_ip_group(&cfg, &mut fake, &local_v1).unwrap(),
+            sync_gateway_ip_group(&cfg, &mut fake, &local_v1, Some(&state_path)).unwrap(),
             GroupSyncOutcome::UpToDate
         );
         assert!(fake.0.requests.iter().all(|(m, _)| m == "GET"));
@@ -1971,7 +2785,7 @@ mod tests {
         ];
         fake.0.requests.clear();
         assert_eq!(
-            sync_gateway_ip_group(&cfg, &mut fake, &local_v2).unwrap(),
+            sync_gateway_ip_group(&cfg, &mut fake, &local_v2, Some(&state_path)).unwrap(),
             GroupSyncOutcome::Updated
         );
         assert_eq!(
@@ -1986,7 +2800,7 @@ mod tests {
         let gw_members: BTreeSet<&str> = fake
             .firewall_groups
             .iter()
-            .find(|g| g["name"] == "Picket Guard - Gateway IPs")
+            .find(|g| g["name"] == "PicketGuard:Gateway IPs")
             .unwrap()["group_members"]
             .as_array()
             .unwrap()
@@ -1999,8 +2813,6 @@ mod tests {
         );
 
         // Advisory lock helper acquires and drops cleanly
-        let tmp = tempfile::tempdir().unwrap();
-        let state_path = tmp.path().join("prior-unifi-state.json");
         let lock = acquire_controller_lock(&state_path).unwrap();
         drop(lock);
         let _lock2 = acquire_controller_lock(&state_path).unwrap();
@@ -2063,5 +2875,230 @@ mod tests {
         assert!(bad_json.contains("invalid JSON"), "{bad_json}");
 
         assert_eq!(parse_response_body("GET", path, b"[]").unwrap(), json!([]));
+    }
+
+    #[test]
+    fn guard_refuses_ledger_controller_or_site_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("unifi-state.json");
+        let cfg =
+            parse_config_str(r#"{"backstop":{"controller_url":"https://127.0.0.1:8443","site":"default"}}"#)
+                .unwrap();
+        let mut client = FakeUnifi::new(
+            vec![json!({
+                "_id": "wan1", "name": "WAN1", "purpose": "wan", "enabled": true, "wan_sla": "default-sla"
+            })],
+            vec![],
+        );
+        provision_unifi(
+            &cfg,
+            &mut client,
+            ready_opts(),
+            &["198.51.100.10".parse().unwrap()],
+            Some(&state_path),
+        )
+        .unwrap();
+
+        let other_url =
+            parse_config_str(r#"{"backstop":{"controller_url":"https://127.0.0.1:8444","site":"default"}}"#)
+                .unwrap();
+        let err = unprovision_unifi(&other_url, &mut client, true, Some(&state_path))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("belongs to controller"), "{err}");
+
+        let other_site =
+            parse_config_str(r#"{"backstop":{"controller_url":"https://127.0.0.1:8443","site":"branch"}}"#)
+                .unwrap();
+        let err = unprovision_unifi(&other_site, &mut client, true, Some(&state_path))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("belongs to site"), "{err}");
+    }
+
+    #[test]
+    fn interrupted_group_replacement_recovers_when_stale_id_sorts_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("unifi-state.json");
+        let cfg = parse_config_str("{}").unwrap();
+        let mut client = FakeUnifi::new(
+            vec![json!({
+                "_id": "wan1", "name": "WAN1", "purpose": "wan", "enabled": true, "wan_sla": "default-sla"
+            })],
+            vec![],
+        );
+        let ips = vec!["198.51.100.10".parse().unwrap()];
+        provision_unifi(&cfg, &mut client, ready_opts(), &ips, Some(&state_path)).unwrap();
+
+        // Inject a dead/stale ID sorting lexicographically BEFORE the real live gateway IP group ID.
+        crate::state::update_ledger(&state_path, |ledger| {
+            ledger.record_resource(TrackedResource {
+                logical_key: KEY_GROUP_GATEWAY_IPS.to_string(),
+                kind: ResourceKind::FirewallGroup,
+                unifi_id: "0000-stale-deleted-id".to_string(),
+                name: Some("PicketGuard:Gateway IPs".to_string()),
+                site: Some("default".to_string()),
+                marker: None,
+                released: false,
+                extra: BTreeMap::new(),
+            });
+            Ok(())
+        })
+        .unwrap();
+
+        // Both sync_gateway_ip_group and provision_unifi must find the live group instead of
+        // colliding with FirewallGroupExisted, and provision_unifi prunes the dead ID.
+        let outcome = sync_gateway_ip_group(
+            &cfg,
+            &mut client,
+            &["198.51.100.11".parse().unwrap()],
+            Some(&state_path),
+        )
+        .unwrap();
+        assert_eq!(outcome, GroupSyncOutcome::Updated);
+
+        provision_unifi(
+            &cfg,
+            &mut client,
+            ready_opts(),
+            &["198.51.100.11".parse().unwrap()],
+            Some(&state_path),
+        )
+        .unwrap();
+        let ledger = crate::state::load_ledger(&state_path).unwrap();
+        assert!(
+            ledger
+                .find_resource_by_id(ResourceKind::FirewallGroup, "0000-stale-deleted-id")
+                .is_none(),
+            "stale dead group ID should be pruned"
+        );
+    }
+
+    #[test]
+    fn wan_sla_replacement_preserves_prior_sla_and_unprovision_removes_empty_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("unifi-state.json");
+        let cfg = parse_config_str("{}").unwrap();
+        let mut client = FakeUnifi::new(
+            vec![json!({
+                "_id": "wan1", "name": "WAN1", "purpose": "wan", "enabled": true, "wan_sla": "isp-original-sla"
+            })],
+            vec![],
+        );
+        client.0.sites[0].wan_slas.push(json!({
+            "_id": "isp-original-sla",
+            "name": "ISP Original SLA",
+            "type": "CUSTOM",
+            "target_server": "9.9.9.9"
+        }));
+        let ips = vec!["198.51.100.10".parse().unwrap()];
+        provision_unifi(&cfg, &mut client, ready_opts(), &ips, Some(&state_path)).unwrap();
+
+        // Simulate a second tracked WAN SLA (e.g. from an interrupted upgrade) still attached to wan1
+        // in the initial snapshot, while a newer SLA replaces it.
+        let current_sla = crate::state::load_ledger(&state_path)
+            .unwrap()
+            .find_resource(KEY_WAN_SLA, ResourceKind::WanSla)
+            .unwrap()
+            .unifi_id
+            .clone();
+        client.0.sites[0].wan_slas.push(json!({
+            "_id": "zzz-old-sla",
+            "name": "PicketGuard:Old SLA",
+            "type": "CUSTOM",
+            "target_server": "1.1.1.1"
+        }));
+        client.0.sites[0].networks[0]["wan_sla"] = json!("zzz-old-sla");
+        crate::state::update_ledger(&state_path, |ledger| {
+            ledger.record_resource(TrackedResource {
+                logical_key: "wan_sla:legacy".to_string(),
+                kind: ResourceKind::WanSla,
+                unifi_id: "zzz-old-sla".to_string(),
+                name: Some("PicketGuard:Old SLA".to_string()),
+                site: Some("default".to_string()),
+                marker: None,
+                released: false,
+                extra: BTreeMap::new(),
+            });
+            Ok(())
+        })
+        .unwrap();
+
+        provision_unifi(&cfg, &mut client, ready_opts(), &ips, Some(&state_path)).unwrap();
+
+        // WAN1 must stay attached to `current_sla` (NOT reverted by stale networkconfs) and retain
+        // its original pre-Picket prior SLA!
+        assert_eq!(client.0.sites[0].networks[0]["wan_sla"], json!(current_sla));
+        let ledger = crate::state::load_ledger(&state_path).unwrap();
+        assert_eq!(
+            ledger.prior.wan_slas.get("wan1").map(String::as_str),
+            Some("isp-original-sla")
+        );
+        assert!(
+            ledger
+                .find_resource_by_id(ResourceKind::WanSla, "zzz-old-sla")
+                .is_none()
+        );
+
+        // Full unprovision restores WAN1 to `isp-original-sla` and removes the now-empty ledger file.
+        unprovision_unifi(&cfg, &mut client, true, Some(&state_path)).unwrap();
+        assert_eq!(
+            client.0.sites[0].networks[0]["wan_sla"],
+            json!("isp-original-sla")
+        );
+        assert!(!state_path.try_exists().unwrap_or(false));
+    }
+
+    #[test]
+    fn unprovision_deletes_unnamed_tracked_nat_and_preserves_prior_for_renamed_attached_sla() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("unifi-state.json");
+        let cfg = parse_config_str("{}").unwrap();
+        let mut client = FakeUnifi::new(
+            vec![json!({
+                "_id": "wan1", "name": "WAN1", "purpose": "wan", "enabled": true, "wan_sla": "isp-original-sla"
+            })],
+            vec![],
+        );
+        client.0.sites[0].wan_slas.push(json!({
+            "_id": "isp-original-sla",
+            "name": "ISP Original SLA",
+            "type": "CUSTOM",
+            "target_server": "9.9.9.9"
+        }));
+        let ips = vec!["198.51.100.10".parse().unwrap()];
+        provision_unifi(&cfg, &mut client, ready_opts(), &ips, Some(&state_path)).unwrap();
+
+        // Strip `description` from the first tracked NAT rule (absent description != explicit rename)
+        // and externally rename the tracked WAN SLA while wan1 is still attached to it.
+        if let Some(first_nat) = client.0.sites[0].nat.as_mut().unwrap().first_mut() {
+            first_nat.as_object_mut().unwrap().remove("description");
+        }
+        let tracked_sla_id = crate::state::load_ledger(&state_path)
+            .unwrap()
+            .find_resource(KEY_WAN_SLA, ResourceKind::WanSla)
+            .unwrap()
+            .unifi_id
+            .clone();
+        for sla in &mut client.0.sites[0].wan_slas {
+            if sla["_id"] == tracked_sla_id {
+                sla["name"] = json!("Admin Repurposed SLA");
+            }
+        }
+
+        unprovision_unifi(&cfg, &mut client, false, Some(&state_path)).unwrap();
+
+        // Unnamed tracked NAT rule must have been deleted by exact _id.
+        assert!(
+            client.0.sites[0].nat.as_ref().unwrap().is_empty(),
+            "unnamed tracked NAT rule must be deleted by exact _id"
+        );
+        // Externally renamed WAN SLA must stay untouched AND its prior mapping must be preserved!
+        assert_eq!(client.0.sites[0].networks[0]["wan_sla"], json!(tracked_sla_id));
+        let after = crate::state::load_ledger(&state_path).unwrap();
+        assert_eq!(
+            after.prior.wan_slas.get("wan1").map(String::as_str),
+            Some("isp-original-sla")
+        );
     }
 }

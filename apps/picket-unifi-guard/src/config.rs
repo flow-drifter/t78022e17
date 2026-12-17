@@ -6,6 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use picket_unifi::client::Origin;
+use picket_unifi::ledger::{ManagedOwner, prefixes_overlap};
 use serde::Deserialize;
 
 use crate::csp::DEFAULT_CONSOLE_CSP;
@@ -733,7 +734,7 @@ fn parse_backstop_config(raw: RawBackstopConfig, ntp_server_count: usize) -> Res
         .with_context(|| format!("invalid IPv4 in backstop.blackhole_ipv4: {bh_v4_str:?}"))?;
     let rule_prefix = raw
         .rule_prefix
-        .unwrap_or_else(|| "Picket Guard".to_string())
+        .unwrap_or_else(|| ManagedOwner::Guard.prefix().to_string())
         .trim()
         .to_string();
     if rule_prefix.is_empty() || rule_prefix.chars().count() > MAX_UNIFI_RULE_PREFIX_LEN {
@@ -741,13 +742,29 @@ fn parse_backstop_config(raw: RawBackstopConfig, ntp_server_count: usize) -> Res
             "backstop.rule_prefix must be 1..={MAX_UNIFI_RULE_PREFIX_LEN} characters (UniFi UI limits names to {MAX_UNIFI_NAME_LEN} chars)"
         );
     }
+    for owner in ManagedOwner::ALL {
+        if owner != ManagedOwner::Guard && prefixes_overlap(&rule_prefix, owner.prefix()) {
+            bail!(
+                "backstop.rule_prefix {rule_prefix:?} overlaps with reserved owner prefix {:?}",
+                owner.prefix()
+            );
+        }
+    }
     let wan_sla_name = raw
         .wan_sla_name
-        .unwrap_or_else(|| "Picket Guard SLA (ICMP)".to_string())
+        .unwrap_or_else(|| ManagedOwner::Guard.format_name("WAN SLA (ICMP)"))
         .trim()
         .to_string();
     if wan_sla_name.is_empty() || wan_sla_name.chars().count() > MAX_UNIFI_NAME_LEN {
         bail!("backstop.wan_sla_name must be 1..={MAX_UNIFI_NAME_LEN} characters");
+    }
+    for owner in ManagedOwner::ALL {
+        if owner != ManagedOwner::Guard && prefixes_overlap(&wan_sla_name, owner.prefix()) {
+            bail!(
+                "backstop.wan_sla_name {wan_sla_name:?} overlaps with reserved owner prefix {:?}",
+                owner.prefix()
+            );
+        }
     }
     let insecure_tls = raw.insecure_tls.unwrap_or(true);
     let raw_controller_url = raw
@@ -905,6 +922,9 @@ fn validate_status_file_path(raw: &str) -> Result<String> {
         bail!(
             "check.status_file must not be the reserved public console status path ({DEFAULT_PUBLIC_STATUS_FILE})"
         );
+    }
+    if crate::check::is_reserved_state_or_lock_path(&normalized, None) {
+        bail!("check.status_file must not target the state ledger or its lock files ({normalized_str})");
     }
     Ok(normalized_str.to_string())
 }
@@ -1110,7 +1130,17 @@ pub fn parse_config_str(json_text: &str) -> Result<GuardConfig> {
 pub fn load_config(path: &Path) -> Result<GuardConfig> {
     let text =
         fs::read_to_string(path).with_context(|| format!("cannot read config file {}", path.display()))?;
-    parse_config_str(&text)
+    let cfg = parse_config_str(&text)?;
+    if let Some(status_file) = cfg.check.status_file.as_deref() {
+        let state_path = crate::state::state_path_for(path);
+        if crate::check::is_reserved_state_or_lock_path(Path::new(status_file), Some(&state_path)) {
+            bail!(
+                "check.status_file ({status_file}) must not alias state ledger or lock files next to {}",
+                path.display()
+            );
+        }
+    }
+    Ok(cfg)
 }
 
 pub fn lookup_system_user(name: &str) -> Result<Option<(u32, u32)>> {
@@ -1317,6 +1347,13 @@ mod tests {
         assert!(parse_config_str(r#"{"backstop":{"gateway_ips":["192.0.2.1"]}}"#).is_err());
         assert!(parse_config_str(r#"{"backstop":{"gateway_ips":["127.0.0.1"]}}"#).is_err());
         assert!(parse_config_str(r#"{"backstop":{"gateway_ips":["198.51.100.1"]}}"#).is_ok());
+        assert!(parse_config_str(r#"{"backstop":{"rule_prefix":"PicketEdge:"}}"#).is_err());
+        assert!(parse_config_str(r#"{"backstop":{"rule_prefix":"Picket:Profile:"}}"#).is_err());
+        assert!(parse_config_str(r#"{"backstop":{"rule_prefix":"Picket:Allow:"}}"#).is_err());
+        assert!(parse_config_str(r#"{"backstop":{"rule_prefix":"Picket"}}"#).is_err());
+        assert!(parse_config_str(r#"{"backstop":{"wan_sla_name":"PicketEdge:SLA"}}"#).is_err());
+        assert!(parse_config_str(r#"{"backstop":{"rule_prefix":"PicketGuard:"}}"#).is_ok());
+        assert!(parse_config_str(r#"{"backstop":{"rule_prefix":"MyGuard:"}}"#).is_ok());
         assert!(parse_config_str(r#"{"check":{"status_file":"relative/status.json"}}"#).is_err());
         assert!(parse_config_str(r#"{"check":{"status_file":"/run/../etc/passwd"}}"#).is_err());
         assert!(parse_config_str(r#"{"check":{"status_file":"/run/status.json; return 200;"}}"#).is_err());
@@ -1337,6 +1374,18 @@ mod tests {
         );
         assert!(
             parse_config_str(r#"{"check":{"status_file":"/run/picket-unifi-guard/status.json"}}"#).is_ok()
+        );
+        assert!(
+            parse_config_str(r#"{"check":{"status_file":"/data/picket-unifi-guard/unifi-state.json"}}"#)
+                .is_err()
+        );
+        assert!(
+            parse_config_str(r#"{"check":{"status_file":"/data/picket-unifi-guard/unifi-controller.lock"}}"#)
+                .is_err()
+        );
+        assert!(
+            parse_config_str(r#"{"check":{"status_file":"/data/picket-unifi-guard/unifi-state.lock"}}"#)
+                .is_err()
         );
         assert!(parse_config_str(r#"{"console_badge":{"enabled":false}}"#).is_ok());
         assert!(

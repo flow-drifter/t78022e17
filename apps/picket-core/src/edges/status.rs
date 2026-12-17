@@ -184,6 +184,10 @@ fn condition_title(c: &Condition, name: &str) -> String {
             }
             "missing" => "a UniFi DNS redirect rule a network needs isn't created yet".into(),
             "unsupported" => "this UniFi controller has no NAT rule endpoint Picket can read".into(),
+            "untracked" => {
+                "untracked UniFi NAT rules carry the PicketEdge: prefix without being tracked in Picket; inspect and remove them in UniFi or run `picket-edge cleanup-unifi --include-untracked`"
+                    .into()
+            }
             _ => format!("a UniFi DNS redirect rule isn't confirmed ({key})"),
         },
         "listener_failed" => {
@@ -2486,6 +2490,18 @@ mod tests {
         }
         assert!(condition_alert("future_kind").is_none());
         assert_eq!(CONDITION_ALERT_KINDS.len(), 26);
+
+        let title = condition_title(
+            &Condition {
+                kind: "unifi_nat".into(),
+                key: Some("untracked".into()),
+                since: Timestamp::UNIX_EPOCH,
+                detail: Some(json!({"count": 1})),
+            },
+            "edge-1",
+        );
+        assert!(title.contains("PicketEdge:"), "{title}");
+        assert!(title.contains("cleanup-unifi --include-untracked"), "{title}");
     }
 
     #[test]
