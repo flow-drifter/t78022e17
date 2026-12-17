@@ -673,8 +673,9 @@ async fn handle(edge: &Edge, inb: Inbound<'_>, buf: Vec<u8>, delivery: Option<&m
     let dns = &edge.dns;
     let src = inb.client.ip().to_canonical();
     let origin = origin_of(edge, &inb).await;
-    let resolved = super::assigned::resolve_arrived(
+    let resolved = super::assigned::resolve_arrived_in(
         edge,
+        &active,
         &rt,
         active.config_version.as_deref(),
         src,

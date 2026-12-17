@@ -189,6 +189,7 @@ fn lost_capability(had: &picket_api::unifi::Capabilities, now: &picket_api::unif
 /// Stores a checked read (module docs).
 pub async fn store(state: &SharedState, edge: &str, inv: Inventory) -> Result<InventoryAck, CoreError> {
     let now = state.clock.now();
+    let edge_name = state.edges.hub.name_of(edge).unwrap_or_else(|| edge.to_owned());
     let edge = edge.to_owned();
     let alerts = state.alerts.clone();
     let (ack, ch) = state
@@ -286,7 +287,7 @@ pub async fn store(state: &SharedState, edge: &str, inv: Inventory) -> Result<In
                         READ_FAILED,
                         Severity::Warning,
                         key.clone(),
-                        format!("Edge {edge}: the UniFi controller read failed ({code}); the last complete snapshot stays in force"),
+                        format!("Edge {edge_name}: the UniFi controller read failed ({code}); the last complete snapshot stays in force"),
                         json!({"read_id": inv.read_id, "code": code, "detail": detail, "edge": edge}),
                     )
                     .edge(&edge);

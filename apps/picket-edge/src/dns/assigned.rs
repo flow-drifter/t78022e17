@@ -505,6 +505,51 @@ pub fn resolve_arrived(
     named: Option<&str>,
     origin: Option<Verdict>,
 ) -> Resolved {
+    resolve_arrived_with_slot(edge, None, rt, config, ip, ingress, named, origin)
+}
+
+/// Like [`resolve_arrived`], reading the assignment from `active`'s config-local slot so a
+/// query or policy check captured against `active` cannot observe a newer config's assignment.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors resolve_arrived with the captured ActiveState for snapshot-consistent assignment lookup"
+)]
+pub fn resolve_arrived_in(
+    edge: &Edge,
+    active: &crate::edge::ActiveState,
+    rt: &DnsRuntime,
+    config: Option<&str>,
+    ip: IpAddr,
+    ingress: Option<u32>,
+    named: Option<&str>,
+    origin: Option<Verdict>,
+) -> Resolved {
+    resolve_arrived_with_slot(
+        edge,
+        active.assignment.as_deref(),
+        rt,
+        config,
+        ip,
+        ingress,
+        named,
+        origin,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared implementation for resolve_arrived and resolve_arrived_in"
+)]
+fn resolve_arrived_with_slot(
+    edge: &Edge,
+    slot: Option<&crate::assignment::Slot>,
+    rt: &DnsRuntime,
+    config: Option<&str>,
+    ip: IpAddr,
+    ingress: Option<u32>,
+    named: Option<&str>,
+    origin: Option<Verdict>,
+) -> Resolved {
     let snap = edge.dns.interfaces.snapshot();
     let (mut s, device, key) = identity_in(edge, &snap, ip, ingress);
     if s.local {
@@ -525,7 +570,8 @@ pub fn resolve_arrived(
         network: None,
     };
     let generation = rt.config.unifi.generation();
-    let held = match edge.assignment.checked(
+    let held = match edge.assignment.checked_in(
+        slot,
         generation,
         config,
         edge.clock.synced(),
@@ -700,10 +746,24 @@ pub fn ordinary_profile(
     link: Option<u32>,
     mac: Mac,
 ) -> Option<Arc<str>> {
-    let r = resolve_arrived(
+    let active = edge.active();
+    ordinary_profile_in(edge, &active, rt, ip, link, mac)
+}
+
+/// Snapshot-consistent [`ordinary_profile`] evaluated against `active`'s config and assignment slot.
+pub fn ordinary_profile_in(
+    edge: &Edge,
+    active: &crate::edge::ActiveState,
+    rt: &DnsRuntime,
+    ip: IpAddr,
+    link: Option<u32>,
+    mac: Mac,
+) -> Option<Arc<str>> {
+    let r = resolve_arrived_in(
         edge,
+        active,
         rt,
-        edge.active().config_version.as_deref(),
+        active.config_version.as_deref(),
         ip,
         link,
         None,
@@ -729,11 +789,26 @@ pub fn authorised(
     mac: Mac,
     profile: &str,
 ) -> bool {
+    let active = edge.active();
+    authorised_in(edge, &active, rt, ip, link, mac, profile)
+}
+
+/// Snapshot-consistent [`authorised`] evaluated against `active`'s config and assignment slot.
+pub fn authorised_in(
+    edge: &Edge,
+    active: &crate::edge::ActiveState,
+    rt: &DnsRuntime,
+    ip: IpAddr,
+    link: Option<u32>,
+    mac: Mac,
+    profile: &str,
+) -> bool {
     let ok = |named| {
-        let r = resolve_arrived(
+        let r = resolve_arrived_in(
             edge,
+            active,
             rt,
-            edge.active().config_version.as_deref(),
+            active.config_version.as_deref(),
             ip,
             link,
             named,

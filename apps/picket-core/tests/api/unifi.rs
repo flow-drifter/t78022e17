@@ -557,6 +557,12 @@ async fn complete_reads_lease_each_edge_its_own_assignment() {
         alerts["items"][0]["dedupe_key"],
         format!("unifi_read_failed:{}", e1.id)
     );
+    assert!(
+        alerts["items"][0]["title"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("Edge e1:") && !t.contains(&e1.id)),
+        "unifi_read_failed title must use edge display name: {alerts}"
+    );
     let (_, v) = post_read(&c, &e1, &read("r1", Timestamp::now(), true, "Emma")).await;
     assert_eq!(v["stored"], false, "a read core has is stored once");
     let older = now - jiff::SignedDuration::from_secs(60);
@@ -598,6 +604,19 @@ async fn an_old_snapshot_expires() {
     assert_eq!(st, StatusCode::OK, "{v}");
     let initial = lease(&e1, None).await;
     assert!(initial["expires_at"].as_i64().unwrap() > Timestamp::now().as_second());
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    let (_, stale_alerts) = get(&c, "/alerts?kind=unifi_snapshot_stale&state=open").await;
+    assert_eq!(
+        stale_alerts["items"][0]["dedupe_key"],
+        format!("unifi_snapshot_stale:{}", e1.id),
+        "{stale_alerts}"
+    );
+    assert!(
+        stale_alerts["items"][0]["title"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("Edge e1:") && !t.contains(&e1.id)),
+        "unifi_snapshot_stale title must use edge display name: {stale_alerts}"
+    );
     for age in [900, 86400] {
         connect(&c, &e1, json!({"refresh_s": 60, "max_age_s": age})).await;
         let status = edge_status(&c, &e1).await;
@@ -625,6 +644,12 @@ async fn an_old_snapshot_expires() {
         alerts["items"][0]["dedupe_key"],
         format!("unifi_snapshot_expired:{}", e1.id),
         "{alerts}"
+    );
+    assert!(
+        alerts["items"][0]["title"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("Edge e1:") && !t.contains(&e1.id)),
+        "unifi_snapshot_expired title must use edge display name: {alerts}"
     );
 
     post_read(&c, &e1, &read("r2", Timestamp::now(), true, "Emma")).await;
@@ -1239,6 +1264,12 @@ async fn groups_made_as_their_profile_is_deleted_are_deleted() {
         .map(|a| &a["details"]["name"])
         .collect();
     assert_eq!(names, [&json!("Picket:Profile:kidz")], "{alerts}");
+    assert!(
+        alerts["items"][0]["title"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("Edge e1:") && !t.contains(&e1.id)),
+        "unifi_profile_object title must use edge display name: {alerts}"
+    );
 }
 
 /// UniFi keeps the client record of a device adopted later: its row shows what its tags give it,

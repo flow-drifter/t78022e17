@@ -1502,11 +1502,11 @@ impl BundleManager {
         let state = Arc::new(state);
         #[cfg(feature = "testkit")]
         if let Some(observer) = &self.tuning.observe {
-            edge.active.store(Arc::clone(&state));
+            edge.publish_active(Arc::clone(&state));
             observer.published(edge, &state);
             return;
         }
-        edge.active.store(state);
+        edge.publish_active(state);
     }
 
     /// Republishes `versions` (verdict sets loaded or unloaded).
@@ -3184,6 +3184,7 @@ impl BundleManager {
             .unwrap_or_else(|p| p.into_inner())
             .ran
             .push(ran);
+        let assignment = crate::assignment::commit_for_activation(edge, t, &prev).await;
         self.store_active(
             edge,
             ActiveState {
@@ -3197,6 +3198,7 @@ impl BundleManager {
                 services: Arc::default(),
                 attempt_id: disk_window,
                 publication_id: Some(edge.next_publication_id()),
+                assignment: Some(assignment),
             },
         );
         sync_cold(edge, &ab);
@@ -7858,6 +7860,7 @@ mod tests {
             from_disk: false,
             attempt_id: None,
             cautious: false,
+            assignment: None,
         };
         let heads = HashMap::from([(c_id, c_built.head.clone())]);
 

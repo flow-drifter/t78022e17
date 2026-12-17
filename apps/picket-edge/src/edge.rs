@@ -59,6 +59,9 @@ pub struct ActiveState {
     pub attempt_id: Option<String>,
     /// Monotonic publication sequence within this boot for this snapshot (#153 §4).
     pub publication_id: Option<u64>,
+    /// Config-local UniFi assignment slot bound to this publication (`None` in synthetic
+    /// `ActiveState::default()` values used by unit tests, which fall back to `edge.assignment`).
+    pub assignment: Option<Arc<crate::assignment::Slot>>,
 }
 
 /// The core session's state for `status` and reports.
@@ -188,6 +191,16 @@ impl Edge {
 
     pub fn active(&self) -> Arc<ActiveState> {
         self.active.load_full()
+    }
+
+    /// Publishes `state` as the active snapshot and adopts its config-local UniFi assignment slot
+    /// so subsequent lookups stay consistent with the published configuration.
+    pub fn publish_active(&self, state: Arc<ActiveState>) {
+        let slot = state.assignment.clone();
+        self.active.store(state);
+        if let Some(slot) = slot {
+            self.assignment.adopt_slot_if_changed(slot);
+        }
     }
 
     /// Allocates the next snapshot publication id for this boot (#153 §4).

@@ -99,8 +99,9 @@ pub async fn explain(edge: Arc<Edge>, args: Value) -> Result<Value, AdminError> 
     };
     let src = client.to_canonical();
     // As a stream query would get it (no ingress interface).
-    let r = super::assigned::resolve_arrived(
+    let r = super::assigned::resolve_arrived_in(
         &edge,
+        &active,
         &rt,
         active.config_version.as_deref(),
         src,

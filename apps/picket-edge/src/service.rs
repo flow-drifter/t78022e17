@@ -360,6 +360,7 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
     let core_ready = local.core_url.is_some() && local.core_key.is_some();
     // The UniFi assignment the last run stored applies from the start, under its own lease.
     let assignment = crate::assignment::Assignments::load(&layout, &state.get());
+    let initial_assignment_slot = assignment.slot();
     let local_core_url = local.core_url.as_ref().map(|u| u.text.clone());
     let origins = Arc::new(crate::gateway::origin::Origins::new(local.gateway_origin.clone()));
     let edge = Arc::new(Edge {
@@ -392,7 +393,10 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
         dns,
         watchdog: Watchdog::new(),
         supervisor: sup,
-        active: ArcSwap::from_pointee(ActiveState::default()),
+        active: ArcSwap::from_pointee(ActiveState {
+            assignment: Some(initial_assignment_slot),
+            ..ActiveState::default()
+        }),
         publication_seq: std::sync::atomic::AtomicU64::new(1),
         session: ArcSwap::from_pointee(SessionStatus::new(
             if core_ready {

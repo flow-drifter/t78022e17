@@ -731,6 +731,7 @@ pub async fn watch(state: &AppState, model: &Model) -> CoreResult<()> {
     let mut want: BTreeSet<String> = BTreeSet::new();
     for c in controllers.iter().filter(|c| model.edges.contains_key(&c.edge)) {
         let edge = &c.edge;
+        let edge_name = model.edges.get(edge).map_or(edge.as_str(), |e| e.name.as_str());
         // A snapshot dated ahead of core can't be aged: expired alike.
         let time = times
             .get(edge)
@@ -752,14 +753,14 @@ pub async fn watch(state: &AppState, model: &Model) -> CoreResult<()> {
                 "unifi_snapshot_expired",
                 Severity::Critical,
                 format!(
-                    "Edge {edge}: no complete UniFi controller read within the maximum age; it refuses DNS"
+                    "Edge {edge_name}: no complete UniFi controller read within the maximum age; it refuses DNS"
                 ),
             )
         } else if stale {
             raise(
                 "unifi_snapshot_stale",
                 Severity::Warning,
-                format!("Edge {edge}: UniFi controller reconciliation has stopped"),
+                format!("Edge {edge_name}: UniFi controller reconciliation has stopped"),
             )
         } else {
             None
