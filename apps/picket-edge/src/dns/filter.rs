@@ -132,6 +132,9 @@ impl BundleHit {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TempAllowHit {
     pub allow_id: String,
+    /// Remaining lifetime of the matching temporary allow in whole seconds when the clock is
+    /// synchronised (`None` when unsynced), used to cap served DNS TTLs and firewall grants.
+    pub remaining_s: Option<u32>,
 }
 
 /// The ladder's result for a name or an address.
@@ -247,19 +250,32 @@ impl TempAllows for AllowIndex {
             .as_ref()
             .filter(|c| c.synced())
             .map(|_| Timestamp::now());
-        list.iter().find_map(|(t, subs, exp, id, p)| {
+        let mut best: Option<(Timestamp, &String)> = None;
+        for (t, subs, exp, id, p) in list {
             if now.is_some_and(|n| *exp <= n) {
-                return None;
+                continue;
             }
             if p.as_deref() != Some(profile) {
-                return None;
+                continue;
             }
             let hit = if *subs {
                 name.is_at_or_below(t.as_name())
             } else {
                 name == t.as_name()
             };
-            hit.then(|| TempAllowHit { allow_id: id.clone() })
+            if hit && best.is_none_or(|(bexp, _)| *exp > bexp) {
+                best = Some((*exp, id));
+            }
+        }
+        best.map(|(exp, id)| {
+            let remaining_s = now.map(|n| {
+                let secs = (exp - n).as_secs().max(1);
+                u32::try_from(secs).unwrap_or(u32::MAX)
+            });
+            TempAllowHit {
+                allow_id: id.clone(),
+                remaining_s,
+            }
         })
     }
 }
@@ -615,12 +631,38 @@ mod tests {
         assert!(!find(&dev, "kids", "expired.example.com"));
         // An allow holds only under the profile of its block (kids).
         assert!(!find(&dev, "adults", "ads.example.com"));
-        // Without a synchronised clock nothing counts as expired.
+        // Without a synchronised clock nothing counts as expired and remaining_s is None.
         let idx = AllowIndex::build(&f, Some(crate::clock::Clock::fixed(false)));
-        assert!(
-            idx.find(&dev, "kids", q("expired.example.com").as_name())
-                .is_some()
-        );
+        let hit = idx
+            .find(&dev, "kids", q("expired.example.com").as_name())
+            .expect("unsynced hit");
+        assert_eq!(hit.remaining_s, None);
+    }
+
+    #[test]
+    fn allow_index_picks_longest_remaining_lifetime() {
+        let mut f = crate::allows::AllowsFile::default();
+        let mut short = crate::allows::tests::allow("short", picket_api::logs::AllowKind::Dns, 30);
+        short.device = "aa:bb:cc:dd:ee:01".into();
+        short.target = "sub.example.com".into();
+        let mut long = crate::allows::tests::allow("long", picket_api::logs::AllowKind::Dns, 600);
+        long.device = "aa:bb:cc:dd:ee:01".into();
+        long.target = "example.com".into();
+        long.subdomains = Some(true);
+        f.allows.push(short);
+        f.allows.push(long);
+        let dev = DeviceKey::Mac([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01]);
+        let idx = AllowIndex::build(&f, Some(crate::clock::Clock::fixed(true)));
+        let hit = idx
+            .find(
+                &dev,
+                "kids",
+                QName::from_text("sub.example.com").unwrap().as_name(),
+            )
+            .expect("matching allow");
+        assert_eq!(hit.allow_id, "long");
+        let rem = hit.remaining_s.expect("synced remaining_s");
+        assert!((590..=600).contains(&rem), "unexpected remaining_s={rem}");
     }
 
     /// Issue #601: the index is built once per `allows.json` snapshot and shared, so the data

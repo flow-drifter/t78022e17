@@ -134,6 +134,7 @@ const PUBLIC_SUFFIX_PAGE = 50;
 export function PublicSuffixes({ details: d }: { details: Record<string, unknown> }) {
   const bundle = text(d.bundle);
   const feed = text(d.feed);
+  const section = d.section === "icann" || d.section === "private" ? d.section : undefined;
   const suffixes = num(d.suffixes);
   const rules = num(d.rules);
   const preview = names(d.preview);
@@ -142,11 +143,14 @@ export function PublicSuffixes({ details: d }: { details: Record<string, unknown
   const addedCount = num(d.added_count) ?? added.length;
   const [open, setOpen] = React.useState(false);
   const pages = useInfiniteQuery({
-    queryKey: ["bundlePublicSuffixes", bundle, feed],
+    queryKey: ["bundlePublicSuffixes", bundle, feed, section],
     queryFn: ({ pageParam, signal }) =>
       unwrap(
         client.GET("/api/ui/v1/bundles/{id}/public-suffixes", {
-          params: { path: { id: bundle ?? "" }, query: { feed: feed ?? undefined, cursor: pageParam, limit: PUBLIC_SUFFIX_PAGE } },
+          params: {
+            path: { id: bundle ?? "" },
+            query: { feed: feed ?? undefined, section, cursor: pageParam, limit: PUBLIC_SUFFIX_PAGE },
+          },
           signal,
         }),
       ),
@@ -156,10 +160,15 @@ export function PublicSuffixes({ details: d }: { details: Record<string, unknown
   });
   const items = pages.data?.pages.flatMap((p) => p.items) ?? [];
   const total = pages.data?.pages[pages.data.pages.length - 1]?.total;
+  const isPrivate = section === "private";
   return (
     <Panel
-      title="Public suffixes blocked"
-      description="A public suffix is a name sites are registered under, like co.uk. Blocking one blocks every site under it. Each is listed once, with every rule of the feed that blocks it."
+      title={isPrivate ? "Private public suffixes blocked" : "Public suffixes blocked"}
+      description={
+        isPrivate
+          ? "A private public suffix is a shared hosting or dynamic-DNS domain listed in the Public Suffix List's private section. Blocking one blocks every subdomain under it. Each is listed once, with every rule of the feed that blocks it."
+          : "A public suffix is a name sites are registered under, like co.uk. Blocking one blocks every site under it. Each is listed once, with every rule of the feed that blocks it."
+      }
       actions={
         bundle && (
           <Link to="/bundles/$bundleId" params={{ bundleId: bundle }} className={`text-small ${link}`}>

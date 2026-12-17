@@ -143,13 +143,15 @@ pub async fn inventory(
         Ok(Err((status, code, message))) => return error(status, code, message),
         Err(_) => return retry(error(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "try again")),
     };
-    let ahead = state.clock.now().as_second().saturating_add(super::MAX_SKEW_S);
-    if inv.observed_at.as_second() > ahead || inv.started_at.as_second() > ahead {
-        return error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "future",
-            "the read is dated ahead of core's clock",
-        );
+    if inv.clock_synced {
+        let ahead = state.clock.now().as_second().saturating_add(super::MAX_SKEW_S);
+        if inv.observed_at.as_second() > ahead || inv.started_at.as_second() > ahead {
+            return error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "future",
+                "the read is dated ahead of core's clock",
+            );
+        }
     }
     match store(&state, &peer.edge_id, inv).await {
         Ok(ack) => {
@@ -228,9 +230,22 @@ pub async fn store(state: &SharedState, edge: &str, inv: Inventory) -> Result<In
             if super::store::read_known(&tx, &inv.read_id)? {
                 return Ok::<_, CoreError>((ack, crate::alerts::Changes::default()));
             }
-            let observed = picket_api::time::clamp_to_now(inv.observed_at, now);
-            let (observed_s, now_s) = (crate::util::ts(&observed), crate::util::ts(&now));
-            super::store::insert_read(&tx, &edge, &inv, &observed_s, &now_s)?;
+            let observed = if inv.clock_synced {
+                picket_api::time::clamp_to_now(inv.observed_at, now)
+            } else {
+                now
+            };
+            let started = if inv.clock_synced {
+                picket_api::time::clamp_to_now(inv.started_at, observed)
+            } else {
+                observed
+            };
+            let (started_s, observed_s, now_s) = (
+                crate::util::ts(&started),
+                crate::util::ts(&observed),
+                crate::util::ts(&now),
+            );
+            super::store::insert_read(&tx, &edge, &inv, &started_s, &observed_s, &now_s)?;
             let ahead = now.as_second().saturating_add(super::MAX_SKEW_S);
             let mut lost = false;
             let mut ch = crate::alerts::Changes::default();
@@ -256,15 +271,19 @@ pub async fn store(state: &SharedState, edge: &str, inv: Inventory) -> Result<In
                         &inv.read_id,
                         observed.as_millisecond(),
                     )?;
-                    super::store::verify_writes(
-                        &tx,
-                        &edge,
-                        s,
-                        &controller.generation,
-                        &inv.read_id,
-                        &observed_s,
-                        inv.started_at,
-                    )?;
+                    // Never verify controller writes from an unsynced read: its timestamps are not
+                    // in the same clock domain as the edge's `WriteResult.at`.
+                    if inv.clock_synced {
+                        super::store::verify_writes(
+                            &tx,
+                            &edge,
+                            s,
+                            &controller.generation,
+                            &inv.read_id,
+                            &observed_s,
+                            inv.started_at,
+                        )?;
+                    }
                     ack.stored = true;
                 }
             }

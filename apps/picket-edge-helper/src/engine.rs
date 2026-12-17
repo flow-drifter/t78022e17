@@ -23,7 +23,7 @@ use tokio::sync::oneshot;
 
 use crate::backend::{Backend, kernel_set};
 use crate::ipset::{CreateSpec, SetFamily, SetHeader, SetType};
-use crate::iptables::layout::{self, CatchAll, DNS6, FWD, Found, MON, Scopes};
+use crate::iptables::layout::{self, CatchAll, DNS6, FWD, MON, Scopes};
 use crate::iptables::model::{Rule, Table};
 use crate::iptables::nat::{IfAddr, redirect_coverage};
 use crate::iptables::plan::{self, IfFinding, Obj, ObjState, Want};
@@ -141,6 +141,10 @@ pub enum Mode {
     Reassert,
 }
 
+/// How long to keep watching a network whose redirect left `desired.redirect` so we flush
+/// port-53 conntrack as soon as UniFi removes its DNAT rule.
+const REMOVED_REDIRECT_WATCH: Duration = Duration::from_secs(300);
+
 /// What one pass did.
 #[derive(Clone, Debug, Default)]
 pub struct PassReport {
@@ -193,6 +197,16 @@ pub struct Engine<B: Backend> {
     /// nothing can be proven (its nat table or the gateway's addresses can't be read). A failed
     /// read never keeps an earlier result: the redirect or its listener may have changed since.
     redirect_cov: BTreeMap<Family, Result<BTreeMap<String, bool>, String>>,
+    /// Last verified redirect port per `(family, interface)` (`Some(port)` when redirecting,
+    /// `None` when missing), used to detect bind/unbind/port-move transitions for conntrack flush.
+    redirect_seen: BTreeMap<(Family, String), Option<u16>>,
+    /// Recently-unbound interfaces that were previously redirected to `port`, watched in `nat`
+    /// until UniFi removes the DNAT rule (or `REMOVED_REDIRECT_WATCH` elapses) so conntrack is
+    /// flushed after rule removal rather than before.
+    removed_redirects: BTreeMap<(Family, String), (u16, Duration)>,
+    /// Interfaces verified on the latest IPv6 filter pass to have no non-link-local IPv6 subnets
+    /// (empty when addresses could not be verified, failing closed).
+    v6_unrouted: BTreeSet<String>,
     /// IPv6 DNS reject interfaces: whether the reject is in place and every query meets it
     /// (`plan::Plan::dns6_reached`), from the last IPv6 filter table read, or why it can't be
     /// verified.
@@ -261,6 +275,9 @@ impl<B: Backend> Engine<B> {
             last_chain_rules: HashMap::new(),
             counter_last: HashMap::new(),
             redirect_cov: BTreeMap::new(),
+            redirect_seen: BTreeMap::new(),
+            removed_redirects: BTreeMap::new(),
+            v6_unrouted: BTreeSet::new(),
             dns6_reached: Ok(BTreeMap::new()),
             addrs: None,
             dnsfilter_nat: BTreeMap::new(),
@@ -740,6 +757,8 @@ impl<B: Backend> Engine<B> {
         let checks = self.desired.redirect.clone();
         if !force
             && checks.is_empty()
+            && self.removed_redirects.is_empty()
+            && self.redirect_seen.is_empty()
             && !self.dns_bypass
             && !self.bypass_unsettled
             && self
@@ -755,10 +774,12 @@ impl<B: Backend> Engine<B> {
         // pass checks again rather than waiting for [`NAT_CHECK`].
         let mut unsettled = false;
         let mut restored = false;
+        let mut bypass_changed = BTreeSet::new();
         for f in Family::BOTH {
             let read = match self.read(f, TableName::Nat) {
                 Ok(t) if self.sync_bypass(f, &t, pending) => {
                     restored = true;
+                    bypass_changed.insert(f);
                     let again = self.read(f, TableName::Nat);
                     if again.as_ref().is_ok_and(|t| self.bypass_fix(t).is_some()) {
                         unsettled = true;
@@ -786,8 +807,53 @@ impl<B: Backend> Engine<B> {
             }
         }
         self.bypass_unsettled = unsettled;
+        // Move any previously-redirected interface that left `desired.redirect` into
+        // `removed_redirects` so we flush conntrack once UniFi actually removes its DNAT rule.
+        let desired_keys: BTreeMap<(Family, String), u16> = checks
+            .iter()
+            .flat_map(|r| {
+                Family::BOTH
+                    .into_iter()
+                    .filter(move |f| *f == Family::V4 || r.ipv6)
+                    .flat_map(move |f| r.interfaces.iter().map(move |i| ((f, i.clone()), r.port)))
+            })
+            .collect();
+        let gone: Vec<((Family, String), Option<u16>)> = self
+            .redirect_seen
+            .iter()
+            .filter(|(k, _)| !desired_keys.contains_key(*k))
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        for (key, prev) in gone {
+            self.redirect_seen.remove(&key);
+            if let Some(port) = prev {
+                self.removed_redirects.entry(key).or_insert((port, now));
+            }
+        }
+        for key in desired_keys.keys() {
+            self.removed_redirects.remove(key);
+        }
+        let mut flush_targets: BTreeSet<(Family, String)> = BTreeSet::new();
+        for f in bypass_changed {
+            for (kf, iface) in desired_keys
+                .keys()
+                .chain(self.redirect_seen.keys())
+                .chain(self.removed_redirects.keys())
+            {
+                if *kf == f {
+                    flush_targets.insert((f, iface.clone()));
+                }
+            }
+            for (iface, _) in &self.desired.interfaces {
+                flush_targets.insert((f, iface.clone()));
+            }
+        }
+        if addresses_read {
+            self.check_removed_redirects(&tables, now, &mut flush_targets);
+        }
         if checks.is_empty() {
             self.redirect_cov.clear();
+            self.flush_conntrack_for(&flush_targets, now);
             return restored;
         }
         // A positive result can retire a working listener. Never use the
@@ -807,7 +873,17 @@ impl<B: Backend> Engine<B> {
             // never its last result (the redirect or the listener it must reach may have changed).
             let v = match (failed.remove(&f), cov.remove(&f)) {
                 (Some(e), _) => Err(e),
-                (None, Some(m)) => Ok(m),
+                (None, Some(m)) => {
+                    for (iface, &proven) in &m {
+                        let key = (f, iface.clone());
+                        let next = proven.then(|| desired_keys.get(&key).copied()).flatten();
+                        let prev = self.redirect_seen.insert(key.clone(), next);
+                        if prev != Some(next) && (next.is_some() || matches!(prev, Some(Some(_)))) {
+                            flush_targets.insert(key);
+                        }
+                    }
+                    Ok(m)
+                }
                 (None, None) => Err(match &self.addrs {
                     None => "the gateway's addresses can't be read".to_string(),
                     Some((t, _)) => format!(
@@ -818,7 +894,66 @@ impl<B: Backend> Engine<B> {
             };
             self.redirect_cov.insert(f, v);
         }
+        self.flush_conntrack_for(&flush_targets, now);
         restored
+    }
+
+    fn check_removed_redirects(
+        &mut self,
+        tables: &[(Family, Table)],
+        now: Duration,
+        flush_targets: &mut BTreeSet<(Family, String)>,
+    ) {
+        if self.removed_redirects.is_empty() {
+            return;
+        }
+        let Some((_, addrs)) = self.addrs.as_ref().filter(|(at, _)| *at == now) else {
+            return;
+        };
+        let mut done = Vec::new();
+        for ((f, iface), &(port, since)) in &self.removed_redirects {
+            if now.saturating_sub(since) >= REMOVED_REDIRECT_WATCH {
+                done.push((*f, iface.clone()));
+                continue;
+            }
+            let Some((_, table)) = tables.iter().find(|(tf, _)| tf == f) else {
+                continue;
+            };
+            let cov = redirect_coverage(table, *f, std::slice::from_ref(iface), port, addrs);
+            if !cov.iter().any(|(i, ok)| i == iface && *ok) {
+                flush_targets.insert((*f, iface.clone()));
+                done.push((*f, iface.clone()));
+            }
+        }
+        for key in done {
+            self.removed_redirects.remove(&key);
+        }
+    }
+
+    fn flush_conntrack_for(&self, targets: &BTreeSet<(Family, String)>, now: Duration) {
+        if targets.is_empty() {
+            return;
+        }
+        let Some(addrs) = self.fresh_addrs(now) else {
+            return;
+        };
+        for (f, iface) in targets {
+            let nets: Vec<IpNet> = crate::iptables::nat::client_subnets(addrs, *f, iface)
+                .into_iter()
+                .filter(|n| !is_link_local(n))
+                .collect();
+            if nets.is_empty() {
+                continue;
+            }
+            if let Err(e) = self.b.flush_dns_conntrack(*f, &nets) {
+                tracing::warn!(
+                    interface = %iface,
+                    family = f.label(),
+                    error = %e,
+                    "failed to flush port-53 conntrack entries after DNS redirect change"
+                );
+            }
+        }
     }
 
     fn read_addrs(&mut self, now: Duration, pending: &mut Vec<String>) -> bool {
@@ -999,21 +1134,20 @@ impl<B: Backend> Engine<B> {
             c.unifi_conflict.push("shadowed_rules".into());
         }
         let mut unknown = BTreeSet::new();
-        let mut found: BTreeMap<String, Found> = BTreeMap::new();
-        for fs in self.findings.values() {
-            for f in fs {
-                if f.layout_unknown() {
-                    unknown.insert(f.iface.clone());
-                }
-                if let Some(x) = f.found() {
-                    let e = found.entry(f.iface.clone()).or_insert(x);
-                    *e = (*e).min(x);
-                }
-            }
-        }
-        c.fw_layout_unknown = unknown.into_iter().collect();
         for (fam, fs) in &self.findings {
             for x in fs {
+                if x.layout_unknown() {
+                    unknown.insert(x.iface.clone());
+                }
+                if let Some(found) = x.found()
+                    && !(*fam == Family::V6 && self.v6_unrouted.contains(&x.iface))
+                {
+                    c.fw_catch_all.push(CatchAllFinding {
+                        interface: x.iface.clone(),
+                        family: fam.label().into(),
+                        found: found.as_str().into(),
+                    });
+                }
                 let chain = match &x.catch_all {
                     CatchAll::At { chain, .. } | CatchAll::Partial { chain } => Some(chain.clone()),
                     CatchAll::Unknown(_) => None,
@@ -1034,13 +1168,7 @@ impl<B: Backend> Engine<B> {
                 });
             }
         }
-        c.fw_catch_all = found
-            .into_iter()
-            .map(|(interface, f)| CatchAllFinding {
-                interface,
-                found: f.as_str().into(),
-            })
-            .collect();
+        c.fw_layout_unknown = unknown.into_iter().collect();
         c.local_dst = self.local_dst.values().flatten().cloned().collect();
         c
     }
@@ -1309,8 +1437,11 @@ impl<B: Backend> Engine<B> {
         self.last_pass_restored = restored;
         // An incomplete `disable` (jumps still seen on read-back) clears `tables_ok` even when
         // `pending` is empty, keeping the 2 s retry interval until removal is confirmed.
-        self.last_settled =
-            tables_ok && rep.pending.is_empty() && !self.persist_due && !self.bypass_unsettled;
+        self.last_settled = tables_ok
+            && rep.pending.is_empty()
+            && !self.persist_due
+            && !self.bypass_unsettled
+            && self.removed_redirects.is_empty();
         let cond = self.conditions();
         rep.conditions = cond.clone();
         self.publish_pass(mode, &rep, cond, timed_status);
@@ -1402,7 +1533,10 @@ impl<B: Backend> Engine<B> {
     ) -> bool {
         // A failed read must withhold redirect proof even if the clock has
         // not advanced. The filter can still use its bounded subnet cache.
-        if self.desired.redirect.is_empty() {
+        if self.desired.redirect.is_empty()
+            && self.removed_redirects.is_empty()
+            && self.redirect_seen.is_empty()
+        {
             if interfaces.iter().any(|(_, m)| *m != FwMode::Off) || !dns6.is_empty() {
                 self.ensure_addrs(now, mode != Mode::Reassert, pending);
             }
@@ -1464,6 +1598,16 @@ impl<B: Backend> Engine<B> {
         self.shadowed.insert(f, last.shadowed);
         if f == Family::V6 {
             self.dns6_reached = Ok(last.dns6_reached.iter().cloned().collect());
+            self.v6_unrouted = if scopes.unverified.is_none() {
+                scopes
+                    .subnets
+                    .iter()
+                    .filter(|(_, nets)| nets.is_empty())
+                    .map(|(iface, _)| iface.clone())
+                    .collect()
+            } else {
+                BTreeSet::new()
+            };
         }
         restored
     }
@@ -1600,10 +1744,15 @@ impl<B: Backend> Engine<B> {
         if repaired {
             let ev = RulesRepaired {
                 missing: rep.repaired.clone(),
-                gap_ms: u64::try_from(rep.gap.as_millis()).unwrap_or(u64::MAX),
+                since_verified_ms: u64::try_from(rep.gap.as_millis()).unwrap_or(u64::MAX),
                 recreated_sets: rep.recreated.clone(),
             };
-            tracing::warn!(missing = ?ev.missing, recreated = ?ev.recreated_sets, gap_ms = ev.gap_ms, "rules repaired");
+            tracing::warn!(
+                missing = ?ev.missing,
+                recreated = ?ev.recreated_sets,
+                since_verified_ms = ev.since_verified_ms,
+                "rules repaired"
+            );
             self.shared.publish_repaired(&ev);
         }
         if self.last_emitted.as_ref() != Some(&cond) {

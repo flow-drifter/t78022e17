@@ -1153,7 +1153,13 @@ impl Publisher {
                     }
                     for (p, decision) in out {
                         hub.notify_changed(&p.edge, &p.id);
-                        names.push((p.edge.clone(), p.config_id.clone(), p.envelope.as_ref().map(|e| e.id.clone())));
+                        names.push((
+                            p.edge.clone(),
+                            p.id.clone(),
+                            p.config_id.clone(),
+                            p.envelope.as_ref().map(|e| e.id.clone()),
+                            p.manifest.assignment.as_ref().map(|a| a.id.clone()),
+                        ));
                         cur.decisions.insert(p.edge.clone(), decision);
                         cur.objects.insert(p.edge.clone(), Arc::new(p));
                     }
@@ -1161,11 +1167,13 @@ impl Publisher {
                 Ok::<_, CoreError>(names)
             })
             .await?;
-        for (edge, config, envelope) in published {
+        for (edge, manifest, config, envelope, assignment) in published {
             tracing::info!(
                 edge = %edge,
+                manifest = %picket_api::ids::short_id(&manifest),
                 config = %picket_api::ids::short_id(&config),
                 secrets = %envelope.as_deref().map(picket_api::ids::short_id).unwrap_or_default(),
+                assignment = %assignment.as_deref().map(picket_api::ids::short_id).unwrap_or_default(),
                 "edge manifest published"
             );
         }

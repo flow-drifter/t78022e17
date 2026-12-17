@@ -1879,6 +1879,7 @@ fn raise_category_blocked_in(
     new: &mut Vec<(i64, EvidenceRule)>,
 ) -> rusqlite::Result<()> {
     let device = evidence::device_of(r);
+    let title_device = crate::unifi::topology::device_display_name(tx, r)?.unwrap_or_else(|| device.clone());
     let group = evidence::group_of(r);
     let domain = crate::psl::grouping_key(&r.qname);
     let mut details = json!({
@@ -1898,7 +1899,7 @@ fn raise_category_blocked_in(
         alerts_mod::category_blocked_key(&group, &r.qname),
         format!(
             "{} was blocked from {} by {by} its profile alerts on",
-            crate::util::sanitize_for_message(&device, 128),
+            crate::util::sanitize_for_message(&title_device, 128),
             crate::util::sanitize_for_message(&domain, 256)
         ),
         details,

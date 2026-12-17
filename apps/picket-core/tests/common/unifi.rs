@@ -136,7 +136,7 @@ pub async fn list_clients(c: &Core, edges: &[(&FakeEdge, &[(&str, &str)])]) {
             .map(|(id, mac)| json!({"id": id, "mac": mac, "name": format!("name of {id}")}))
             .collect();
         let read = json!({
-            "read_id": format!("listed-{}", edge.id), "started_at": at, "observed_at": at, "complete": true,
+            "read_id": format!("listed-{}", edge.id), "started_at": at, "observed_at": at, "clock_synced": true, "complete": true,
             "capabilities": {"groups": true, "tags": true, "adoption": true},
             "site": {"id": "s1", "name": "default", "desc": "Home", "networks": [], "clients": clients,
                      "devices": [], "groups": [], "tags": []}
@@ -159,7 +159,7 @@ pub async fn assign(c: &Core, edge: &FakeEdge, profile: &str, additional: &[&str
     let net = |id: &str, purpose: &str, subnet: &str| json!({"id": id, "name": id, "purpose": purpose, "subnets": [subnet], "enabled": true});
     let at = picket_api::time::format_micros(&c.state.clock.now());
     let read = json!({
-        "read_id": "assigned", "started_at": at, "observed_at": at, "complete": true,
+        "read_id": "assigned", "started_at": at, "observed_at": at, "clock_synced": true, "complete": true,
         "capabilities": {"groups": true, "tags": true, "adoption": true},
         "site": {
             "id": "s1", "name": "default", "desc": "Home",

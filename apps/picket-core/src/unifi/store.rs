@@ -455,7 +455,7 @@ pub fn prune_deletions(c: &mut Connection) -> CoreResult<()> {
         let snap: Option<(String, String)> = tx
             .query_row(
                 "SELECT s.body_json, r.started_at FROM unifi_sites s JOIN unifi_reads r ON r.read_id = s.read_id
-                 WHERE s.edge_id = ?1",
+                 WHERE s.edge_id = ?1 AND r.clock_synced = 1",
                 [&c.edge],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -698,16 +698,17 @@ pub fn insert_read(
     tx: &Transaction<'_>,
     edge: &str,
     inv: &Inventory,
+    started_at: &str,
     observed_at: &str,
     received_at: &str,
 ) -> rusqlite::Result<()> {
     let caps = &inv.capabilities;
     tx.execute(
-        &format!("INSERT INTO unifi_reads({READ_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"),
+        &format!("INSERT INTO unifi_reads({READ_COLUMNS}, clock_synced) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"),
         params![
             inv.read_id,
             edge,
-            crate::util::ts(&inv.started_at),
+            started_at,
             observed_at,
             received_at,
             inv.complete,
@@ -719,6 +720,7 @@ pub fn insert_read(
             caps.nat,
             inv.error.as_ref().map(|e| e.code.clone()),
             inv.error.as_ref().map(|e| e.detail.clone()),
+            inv.clock_synced,
         ],
     )?;
     Ok(())
@@ -1141,7 +1143,8 @@ fn verify_by_snapshot(tx: &Transaction<'_>, id: &str) -> rusqlite::Result<()> {
     let snap: Option<(String, String, String, String)> = tx
         .query_row(
             "SELECT s.read_id, s.observed_at, r.started_at, s.body_json FROM unifi_sites s
-               JOIN unifi_reads r ON r.read_id = s.read_id WHERE s.edge_id = ?1",
+               JOIN unifi_reads r ON r.read_id = s.read_id
+              WHERE s.edge_id = ?1 AND r.clock_synced = 1",
             [&w.edge],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )

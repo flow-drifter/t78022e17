@@ -623,7 +623,7 @@ fn reprovisioning_is_repaired_and_reported() {
     missing.sort();
     assert_eq!(missing, vec!["jump4:br0", "jump4:br10"]);
     assert!(ev.recreated_sets.is_empty());
-    assert_eq!(ev.gap_ms, 1500);
+    assert_eq!(ev.since_verified_ms, 1500);
     assert!(g.shared.snapshot().last_repair.is_some());
 }
 

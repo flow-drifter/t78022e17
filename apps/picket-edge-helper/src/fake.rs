@@ -21,6 +21,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
+use ipnet::IpNet;
+
 use crate::backend::{Backend, SetOp};
 use crate::ipset::proto::{IPSET_ERR_HASH_FULL, IPSET_ERR_INVALID_FAMILY, IPSET_ERR_REFERENCED};
 use crate::ipset::{CreateSpec, Elem, IpsetError, Member, SetFamily, SetHeader, SetMember, SetType};
@@ -294,6 +296,8 @@ pub struct FakeState {
     /// The next control-path add batches, one per call: each adds only its first `n` entries and
     /// the rest end in a netlink timeout (the socket broke mid-batch).
     pub add_ctl_cuts: VecDeque<usize>,
+    /// Recorded `flush_dns_conntrack` calls, in order.
+    pub conntrack_flushes: Vec<(Family, Vec<IpNet>)>,
 }
 
 pub struct FakeBackend {
@@ -348,6 +352,7 @@ impl FakeBackend {
                 list_header_override: BTreeMap::new(),
                 ctl_write_fail: Vec::new(),
                 add_ctl_cuts: VecDeque::new(),
+                conntrack_flushes: Vec::new(),
             }),
             gate: Arc::new((Mutex::new(None), Condvar::new())),
             probe_hang: AtomicBool::new(false),
@@ -790,6 +795,13 @@ impl Backend for FakeBackend {
             return Err(ExecError::Timeout);
         }
         Ok(st.addrs.clone())
+    }
+
+    fn flush_dns_conntrack(&self, family: Family, src_nets: &[IpNet]) -> Result<(), ExecError> {
+        if !src_nets.is_empty() {
+            self.st().conntrack_flushes.push((family, src_nets.to_vec()));
+        }
+        Ok(())
     }
 
     fn wall_ms(&self) -> i64 {

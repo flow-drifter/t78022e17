@@ -229,7 +229,10 @@ fn condition_title(c: &Condition, name: &str) -> String {
                 format!("no place for the firewall check on {key} ({})", why.join("; "))
             }
         }
-        "fw_catch_all" => format!("{key}'s catch-all isn't a Block All policy with action Reject"),
+        "fw_catch_all" => format!(
+            "{}'s catch-all isn't a Block All policy with action Reject",
+            format_catch_all_subject(c.key.as_deref())
+        ),
         "fw_drift" => "kernel firewall entries differ from the edge's own".into(),
         "firmware_check_failed" => "the self-check after a firmware change failed".into(),
         "cold_unchecked" => format!(
@@ -294,6 +297,23 @@ fn condition_title(c: &Condition, name: &str) -> String {
         other => other.to_string(),
     };
     format!("Edge {name}: {what}")
+}
+
+/// Formats a `fw_catch_all` condition key (`<interface>:<family>`, or `<interface>`) for titles
+/// and remediation steps so the affected address family is explicit.
+fn format_catch_all_subject(key: Option<&str>) -> String {
+    let Some(raw) = key else {
+        return "the network".into();
+    };
+    match raw.rsplit_once(':') {
+        Some((iface, "ipv4")) if !iface.is_empty() => {
+            format!("{} (IPv4)", crate::util::sanitize_for_message(iface, 32))
+        }
+        Some((iface, "ipv6")) if !iface.is_empty() => {
+            format!("{} (IPv6)", crate::util::sanitize_for_message(iface, 32))
+        }
+        _ => crate::util::sanitize_for_message(raw, 40),
+    }
 }
 
 fn reported_links(c: &Condition, field: &str) -> Vec<String> {
@@ -378,7 +398,7 @@ fn condition_steps(c: &Condition, dns: &crate::settings::EdgeDnsSettings) -> Opt
         "fw_catch_all" => Some(format!(
             "Add a Block All policy with action Reject for every connection state as the catch-all of \
              {}'s zone → External chain in the UniFi Network app.",
-            c.key.as_deref().unwrap_or("the network")
+            format_catch_all_subject(c.key.as_deref())
         )),
         _ => None,
     }
@@ -2511,5 +2531,31 @@ mod tests {
             !controller_writes_changed(Some(&w1_ver), &empty),
             "pruning all finished writes must not trigger an early store"
         );
+    }
+
+    #[test]
+    fn fw_catch_all_title_and_steps_name_the_family() {
+        let mk = |key: &str, found: &str| Condition {
+            kind: "fw_catch_all".into(),
+            key: Some(key.into()),
+            since: Timestamp::UNIX_EPOCH,
+            detail: Some(json!(found)),
+        };
+        assert_eq!(
+            condition_title(&mk("br0:ipv4", "allow"), "gw"),
+            "Edge gw: br0 (IPv4)'s catch-all isn't a Block All policy with action Reject"
+        );
+        assert_eq!(
+            condition_title(&mk("br0:ipv6", "drop"), "gw"),
+            "Edge gw: br0 (IPv6)'s catch-all isn't a Block All policy with action Reject"
+        );
+        assert_eq!(
+            condition_title(&mk("br0", "allow"), "gw"),
+            "Edge gw: br0's catch-all isn't a Block All policy with action Reject"
+        );
+        let steps_v4 = condition_steps(&mk("br0:ipv4", "allow"), &dns(5335)).unwrap();
+        assert!(steps_v4.contains("br0 (IPv4)"), "{steps_v4}");
+        let steps_v6 = condition_steps(&mk("br0:ipv6", "drop"), &dns(5335)).unwrap();
+        assert!(steps_v6.contains("br0 (IPv6)"), "{steps_v6}");
     }
 }

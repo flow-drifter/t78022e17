@@ -968,6 +968,8 @@ impl Worker {
         let pending: Vec<String> = std::mem::take(&mut self.pending_macs).into_iter().collect();
         self.last_read = Some(Instant::now());
         let read_id = format!("{:016x}", rand::random::<u64>());
+        let started_boot = crate::assignment::Now::read().boot;
+        let clock_synced = self.edge.clock.synced();
         let started_at = Timestamp::now();
         let mut inv = match tokio::time::timeout(
             self.t.read_deadline,
@@ -985,6 +987,7 @@ impl Worker {
                 ..Default::default()
             },
         };
+        inv.clock_synced = clock_synced;
         let mut batches = if inv.complete {
             let (batches, history) = self.topology_batches(&client, &inv).await;
             inv.capabilities.port_history = history;
@@ -999,6 +1002,7 @@ impl Worker {
         }
         self.set_condition(inv.error.as_ref());
         if inv.complete {
+            self.edge.assignment.record_boot_read(&inv.read_id, started_boot);
             self.remember_devices(&inv);
             self.reverify(&inv).await;
             self.last = Some(Arc::new(inv.clone()));

@@ -675,7 +675,7 @@ async fn a_recreated_set_makes_confirmed_answers_wait_for_an_ensure() {
     f.st().pause_ensure = Some(Arc::clone(&pause));
     f.event(
         kind::RULES_REPAIRED,
-        serde_json::json!({"missing": ["set picket4"], "gap_ms": 5, "recreated_sets": ["picket4"]}),
+        serde_json::json!({"missing": ["set picket4"], "since_verified_ms": 5, "recreated_sets": ["picket4"]}),
     );
     assert!(until(T, || c.shadow().get(&k).is_some_and(|e| e.unconfirmed)).await);
     let ans = spawn_ensure(&c, strict(), "4.4.5.2", 300);
@@ -875,6 +875,7 @@ fn matrix_assignments() -> Assignments {
             ..Default::default()
         }),
         paired: Default::default(),
+        boot_expires: None,
     }));
     all
 }
@@ -1245,7 +1246,7 @@ async fn an_ack_from_before_a_set_was_recreated_doesnt_confirm_the_key() {
     c.handle_event(Frame {
         kind: kind::RULES_REPAIRED.into(),
         id: None,
-        data: serde_json::json!({"missing": ["set picket4"], "gap_ms": 5, "recreated_sets": ["picket4"]}),
+        data: serde_json::json!({"missing": ["set picket4"], "since_verified_ms": 5, "recreated_sets": ["picket4"]}),
     });
     c.complete(op1, &OpResult::Ok);
     // The entry is recorded, unconfirmed, and sent again. The answer isn't confirmed by that

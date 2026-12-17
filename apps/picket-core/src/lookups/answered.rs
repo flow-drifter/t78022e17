@@ -202,6 +202,16 @@ pub fn by_device<'a>(answers: impl IntoIterator<Item = &'a AnswerRef>) -> Vec<Ve
 /// query record (module docs): it stands for that many occurrences (the count goes up by them,
 /// as the grouped raises of retro-match do).
 pub fn spec(model: &Model, b: &BlockInfo, answers: usize, who: Answered<'_>) -> RaiseSpec {
+    spec_named(model, b, answers, who, None)
+}
+
+fn spec_named(
+    model: &Model,
+    b: &BlockInfo,
+    answers: usize,
+    who: Answered<'_>,
+    device_name: Option<&str>,
+) -> RaiseSpec {
     let p = model.lookup_providers.get(&b.provider);
     let security = p.is_some_and(|p| p.category == crate::config::model::Category::Security);
     let domain = crate::psl::grouping_key(&b.name);
@@ -225,6 +235,7 @@ pub fn spec(model: &Model, b: &BlockInfo, answers: usize, who: Answered<'_>) -> 
         Answered::Device(a) => {
             let r = a.rec();
             let device = crate::logs::evidence::device_of(&r);
+            let title_device = device_name.unwrap_or(&device);
             let group = crate::logs::evidence::group_of(&r);
             details["evidence_retained"] = json!(keeps_answers(model, &b.provider, a.profile.as_deref()));
             details["device"] = json!(device);
@@ -241,7 +252,7 @@ pub fn spec(model: &Model, b: &BlockInfo, answers: usize, who: Answered<'_>) -> 
                 ),
                 format!(
                     "{} got an answer for {} that lookup provider {} blocks",
-                    crate::util::sanitize_for_message(&device, 128),
+                    crate::util::sanitize_for_message(title_device, 128),
                     b.name,
                     b.provider
                 ),
@@ -282,7 +293,11 @@ pub fn raise_in(
     who: Answered<'_>,
     ch: &mut Changes,
 ) -> rusqlite::Result<Option<bool>> {
-    let mut spec = spec(model, b, answers, who);
+    let device_name = match who {
+        Answered::Device(a) => crate::unifi::topology::device_display_name(tx, &a.rec())?,
+        Answered::Unrecorded(_) => None,
+    };
+    let mut spec = spec_named(model, b, answers, who, device_name.as_deref());
     let a = match who {
         Answered::Device(a) => a,
         Answered::Unrecorded(edge) => {

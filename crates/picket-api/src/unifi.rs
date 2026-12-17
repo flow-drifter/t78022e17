@@ -215,6 +215,10 @@ pub struct Inventory {
     #[serde(with = "crate::time::micros")]
     #[schemars(with = "String")]
     pub observed_at: Timestamp,
+    /// Whether the reporting edge's wall clock was NTP-synchronised when the read started.
+    /// When `false`, core timestamps the read with its own clock rather than trusting the edge's
+    /// unsynchronised wall clock.
+    pub clock_synced: bool,
     /// Every required list of the controller's site was read in full. Core builds assignments
     /// only from complete reads; an incomplete one updates status alone.
     pub complete: bool,
@@ -477,6 +481,10 @@ pub struct AssignmentLease {
     pub observed_at: i64,
     /// When it may no longer grant access, Unix seconds.
     pub expires_at: i64,
+    /// The complete controller read this assignment was built from, so an edge in the same boot
+    /// can verify freshness with `CLOCK_BOOTTIME` before NTP sync completes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_id: Option<String>,
 }
 
 // ---------------------------------------------------------------------------------------------

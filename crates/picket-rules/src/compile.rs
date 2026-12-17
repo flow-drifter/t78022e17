@@ -281,17 +281,25 @@ pub fn probe_matches(rule: &Rule) -> Option<usize> {
     Some(n)
 }
 
-/// The public-suffix guardrail (bundles.md §2): a block of a public suffix below the top level,
+/// The public-suffix guardrail: returns `Some(true)` if `rule` blocks an ICANN public suffix below
+/// the top level, `Some(false)` for a private-section public suffix, or `None` otherwise.
+/// Not a broad block.
+pub fn public_suffix_below_tld_section<F: Fn(&RuleName) -> Option<bool>>(
+    rule: &Rule,
+    suffix_section: F,
+) -> Option<bool> {
+    if rule.kind != Kind::Name || rule.is_exception() || !rule.flags.intersects(Flags::ALL_BLOCK) {
+        return None;
+    }
+    let name = rule.name()?;
+    (name.label_count() >= 2).then(|| suffix_section(&name)).flatten()
+}
+
+/// The public-suffix guardrail: a block of a public suffix below the top level,
 /// such as `duckdns.org`. `is_public_suffix` is core's PSL lookup (private-section wildcards
 /// excluded there). Not a broad block.
 pub fn blocks_public_suffix_below_tld<F: Fn(&RuleName) -> bool>(rule: &Rule, is_public_suffix: F) -> bool {
-    if rule.kind != Kind::Name || rule.is_exception() || !rule.flags.intersects(Flags::ALL_BLOCK) {
-        return false;
-    }
-    match rule.name() {
-        Some(name) => name.label_count() >= 2 && is_public_suffix(&name),
-        None => false,
-    }
+    public_suffix_below_tld_section(rule, |n| is_public_suffix(n).then_some(true)).is_some()
 }
 
 /// True when a rule other than an IP rule can match an address's text: an IP-text pattern
@@ -489,6 +497,25 @@ mod tests {
         assert!(!blocks_public_suffix_below_tld(&rule("||x.duckdns.org^"), psl));
         assert!(!blocks_public_suffix_below_tld(&rule("@@||duckdns.org^"), psl));
         assert!(!blocks_public_suffix_below_tld(&rule("||org^"), psl));
+
+        let section = |n: &RuleName| match n.as_str() {
+            "com.au" | "co.uk" => Some(true),
+            "duckdns.org" => Some(false),
+            _ => None,
+        };
+        assert_eq!(
+            public_suffix_below_tld_section(&rule("||com.au^"), section),
+            Some(true)
+        );
+        assert_eq!(
+            public_suffix_below_tld_section(&rule("||duckdns.org^"), section),
+            Some(false)
+        );
+        assert_eq!(public_suffix_below_tld_section(&rule("||au^"), section), None);
+        assert_eq!(
+            public_suffix_below_tld_section(&rule("@@||com.au^"), section),
+            None
+        );
     }
 
     #[test]

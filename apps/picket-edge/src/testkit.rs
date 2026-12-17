@@ -120,9 +120,11 @@ fn held(a: Assignment, paired: Paired) -> Held {
             id: "simulated".into(),
             observed_at: now,
             expires_at: now.saturating_add(86_400),
+            read_id: None,
         },
         assignment: std::sync::Arc::new(a),
         paired,
+        boot_expires: None,
     }
 }
 

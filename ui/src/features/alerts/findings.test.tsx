@@ -95,6 +95,58 @@ describe("a bundle's public suffixes", () => {
       expect(await within(box).findByText("12 of 12 shown.", undefined, T)).toBeInTheDocument();
       expect(within(box).queryByRole("button", { name: "Load more suffixes" })).toBeNull();
     });
+
+    it("passes section=private and tailors copy for PSL private-section alerts", async () => {
+      const base = W5["/alerts/{category_blocked}"] as { alert: Record<string, unknown> };
+      const alert = {
+        ...base.alert,
+        id: 402,
+        type: "operational",
+        severity: "info",
+        kind: "bundle_guardrail",
+        area: "lists",
+        dedupe_key: "bundle_guardrail:b1:public_suffix_private:f1",
+        title: "Bundle b1 blocks 2 private public suffixes (feed f1)",
+        edge: null,
+        feed: "f1",
+        bundle: "b1",
+        details: {
+          warning: "public_suffix",
+          section: "private",
+          bundle: "b1",
+          feed: "f1",
+          suffixes: 2,
+          rules: 2,
+          preview: ["blogspot.com", "duckdns.org"],
+          more: 0,
+          suffix_digest: "fedcba9876543210",
+        },
+      };
+      const { calls } = mockApi([
+        { method: "GET", path: "/alerts/402", body: { alert, history: [] } },
+        {
+          method: "GET",
+          path: "/bundles/b1/public-suffixes",
+          body: {
+            total: 2,
+            items: [
+              { feed: "f1", suffix: "blogspot.com", section: "private", rules: [{ rule: "||blogspot.com^", line: 1 }], rule_count: 1, rules_cursor: null },
+              { feed: "f1", suffix: "duckdns.org", section: "private", rules: [{ rule: "||duckdns.org^", line: 2 }], rule_count: 1, rules_cursor: null },
+            ],
+            next_cursor: null,
+          },
+        },
+      ]);
+      renderApp("/alerts/402");
+      const box = await screen.findByTestId("public-suffixes", undefined, T);
+      expect(screen.getByText("Private public suffixes blocked")).toBeInTheDocument();
+      expect(box).toHaveTextContent("2 public suffixes through 2 rules from feed f1.");
+      await userEvent.click(within(box).getByRole("button", { name: "Show every suffix and its rules" }));
+      expect(await within(box).findByText("||duckdns.org^", undefined, T)).toBeInTheDocument();
+      const call = calls.find((c) => c.path.endsWith("/public-suffixes"))!;
+      expect(call.query.get("feed")).toBe("f1");
+      expect(call.query.get("section")).toBe("private");
+    });
   });
 });
 
