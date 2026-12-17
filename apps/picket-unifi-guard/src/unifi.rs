@@ -106,16 +106,14 @@ fn parse_response_body(method: &str, path: &str, bytes: &[u8]) -> Result<Value> 
         }
         return Ok(Value::Null);
     }
-    serde_json::from_slice(trimmed).map_err(|err| {
-        if is_html_document(trimmed) {
-            anyhow::anyhow!(
-                "UniFi API {method} {path} returned an HTML response instead of JSON \
-                 (the Network application may be starting or unavailable)"
-            )
-        } else {
-            anyhow::Error::new(err).context(format!("invalid JSON from {method} {path}"))
-        }
-    })
+    match serde_json::from_slice(trimmed) {
+        Ok(val) => Ok(val),
+        Err(_) if is_html_document(trimmed) => bail!(
+            "UniFi API {method} {path} returned an HTML response instead of JSON \
+             (the Network application may be starting or unavailable)"
+        ),
+        Err(err) => Err(err).with_context(|| format!("invalid JSON from {method} {path}")),
+    }
 }
 
 pub fn read_api_key(path: &Path) -> Result<String> {
