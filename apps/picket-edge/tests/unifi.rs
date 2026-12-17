@@ -618,6 +618,19 @@ async fn duplicates_are_merged_without_losing_a_member() {
         assert!(write::apply(&c, "default", op, &open).await.unwrap().verified);
         assert_eq!(f.writes_seen().len(), sent);
     }
+    let deletes: Vec<String> = f
+        .writes_seen()
+        .into_iter()
+        .filter(|(m, _)| *m == Method::DELETE)
+        .map(|(_, p)| p)
+        .collect();
+    assert_eq!(
+        deletes,
+        [
+            "/proxy/network/v2/api/site/default/network-members-group/g2",
+            "/proxy/network/v2/api/device-tags/t2",
+        ]
+    );
     assert_eq!(
         f.with(|s| (s.sites[0].groups.clone(), s.sites[0].tags.clone().unwrap())),
         (
@@ -666,44 +679,74 @@ async fn duplicates_are_merged_without_losing_a_member() {
     }
 }
 
-/// A deleted profile's group goes by its id, members or not, while it still has its name.
+/// A deleted profile's group or device tag goes by its id, members or not, while it still has its
+/// name.
 #[tokio::test]
 async fn a_group_is_deleted_by_id_while_it_has_its_name() {
-    let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
+    let mut s = site("s1", "default", "admin");
+    s.tags = Some(vec![
+        json!({"_id": "t1", "name": "Picket:Profile:kids", "member_device_macs": ["f0:00:00:00:00:02"]}),
+        json!({"_id": "t2", "name": "Switches", "member_device_macs": []}),
+    ]);
+    let f = Fixture::start(vec![s], Duration::ZERO).await;
     let cfg = f.config();
     let c = client(&cfg);
-    let delete = |id: &str| {
+    let delete = |kind, id: &str| {
         w(
             "d",
             WriteOp::DeleteGroup {
-                kind: GroupKind::ClientGroup,
+                kind,
                 id: id.into(),
                 name: "Picket:Profile:kids".into(),
             },
         )
     };
-    // `g2` is the administrator's own.
-    let e = write::apply(&c, "default", &delete("g2"), &open)
-        .await
-        .unwrap_err();
-    assert_eq!(e.code, code::MISMATCH);
+    // `g2` and `t2` are the administrator's own.
+    for (kind, id) in [(GroupKind::ClientGroup, "g2"), (GroupKind::DeviceTag, "t2")] {
+        let e = write::apply(&c, "default", &delete(kind, id), &open)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, code::MISMATCH);
+    }
     assert!(f.writes_seen().is_empty());
-    let op = delete("g1");
-    assert!(write::apply(&c, "default", &op, &open).await.unwrap().verified);
+
+    let group_op = delete(GroupKind::ClientGroup, "g1");
+    assert!(
+        write::apply(&c, "default", &group_op, &open)
+            .await
+            .unwrap()
+            .verified
+    );
+    let tag_op = delete(GroupKind::DeviceTag, "t1");
+    assert!(
+        write::apply(&c, "default", &tag_op, &open)
+            .await
+            .unwrap()
+            .verified
+    );
+    assert_eq!(
+        f.writes_seen(),
+        [
+            (
+                Method::DELETE,
+                "/proxy/network/v2/api/site/default/network-members-group/g1".into(),
+            ),
+            (Method::DELETE, "/proxy/network/v2/api/device-tags/t1".into()),
+        ]
+    );
     let inv = read::read(&c, &cfg, "r1".into()).await;
-    let left: Vec<&str> = inv
-        .site
-        .as_ref()
-        .unwrap()
-        .groups
-        .iter()
-        .map(|g| g.id.as_str())
-        .collect();
-    assert_eq!(left, ["g2"]);
-    assert!(write::confirms(&op.op, inv.site.as_ref().unwrap()));
-    // Gone already: done.
+    let inv_site = inv.site.as_ref().unwrap();
+    let left_groups: Vec<&str> = inv_site.groups.iter().map(|g| g.id.as_str()).collect();
+    assert_eq!(left_groups, ["g2"]);
+    let left_tags: Vec<&str> = inv_site.tags.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(left_tags, ["t2"]);
+    assert!(write::confirms(&group_op.op, inv_site));
+    assert!(write::confirms(&tag_op.op, inv_site));
+    // Gone already: done without another write.
     let sent = f.writes_seen().len();
-    assert!(write::apply(&c, "default", &op, &open).await.unwrap().verified);
+    for op in [&group_op, &tag_op] {
+        assert!(write::apply(&c, "default", op, &open).await.unwrap().verified);
+    }
     assert_eq!(f.writes_seen().len(), sent);
 }
 
@@ -2118,6 +2161,83 @@ mod nat_rules {
         assert!(wait_until(T, || state().is_some_and(|v| v.state == RuleState::Owned)).await);
         assert_eq!(state().unwrap().marker, rec.marker);
         assert_eq!(count(&f, Method::POST), 1);
+        r.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn nat_transitions_wake_heartbeat_immediately() {
+        let core = MockCore::start().await;
+        let d = dirs();
+        let f = with_nat(vec![]).await;
+        let mut t = tuning(&d);
+        // Long periodic interval so only explicit `heartbeat_now` wakeups arrive during the test.
+        t.session.heartbeat = Duration::from_secs(600);
+        let (r, env) = integrated(&core, &d, &f, t).await;
+        let mut intent = managed("k4", "192.0.2.1:5353");
+        intent.generation = "gen1".into();
+        let serve = |known: &[NatRule]| {
+            let m = core.set_config(&doc(json!({
+                "secrets": {"id": env},
+                "unifi": {"controller": f.config()},
+                "controller_authority": grant("gen1"),
+                "controller_nat": [intent],
+                "controller_nat_rules": known,
+            })));
+            core.changed(&m);
+        };
+        let before_reserve = core.with(|s| s.heartbeats.len());
+        serve(&[]);
+        assert!(
+            wait_until(T, || {
+                core.with(|s| {
+                    s.heartbeats.iter().skip(before_reserve).any(|h| {
+                        h.applied
+                            .controller_nat
+                            .get("k4")
+                            .is_some_and(|res| res.state == NatState::Missing)
+                            && h.applied
+                                .controller_nat_rules
+                                .values()
+                                .any(|rule| rule.state == RuleState::Creating)
+                    })
+                })
+            })
+            .await,
+            "reservation transition must wake heartbeat immediately"
+        );
+        let rec = core
+            .with(|s| {
+                s.heartbeats.iter().rev().find_map(|h| {
+                    h.applied
+                        .controller_nat_rules
+                        .values()
+                        .find(|rule| rule.state == RuleState::Creating)
+                        .cloned()
+                })
+            })
+            .unwrap();
+        let before_verify = core.with(|s| s.heartbeats.len());
+        serve(std::slice::from_ref(&rec));
+        assert!(
+            wait_until(T, || {
+                core.with(|s| {
+                    s.heartbeats.len() > before_verify
+                        && s.heartbeats.last().is_some_and(|h| {
+                            h.applied
+                                .controller_nat
+                                .get("k4")
+                                .is_some_and(|res| res.state == NatState::Verified)
+                                && h.applied
+                                    .controller_nat_rules
+                                    .get(&rec.marker)
+                                    .is_some_and(|rule| rule.state == RuleState::Owned)
+                                && !h.conditions.iter().any(|c| c.kind == "unifi_nat")
+                        })
+                })
+            })
+            .await,
+            "verification and condition clearance must wake heartbeat immediately"
+        );
         r.shutdown().await;
     }
 

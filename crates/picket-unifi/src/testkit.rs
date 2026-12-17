@@ -494,6 +494,9 @@ impl State {
         if *method == Method::GET && after_create && std::mem::take(&mut self.fail_read_after_create) {
             return Some(status(500));
         }
+        if let Some(a) = self.delete_device_tag(method, path) {
+            return Some(a);
+        }
         (path.strip_prefix(NETWORK) == Some("/api/self/sites")).then(|| {
             let data: Vec<Value> = self
                 .sites
@@ -502,6 +505,28 @@ impl State {
                 .collect();
             legacy(&data)
         })
+    }
+
+    fn delete_device_tag(&mut self, method: &Method, path: &str) -> Option<Answer> {
+        if *method != Method::DELETE {
+            return None;
+        }
+        let id = path
+            .strip_prefix(NETWORK)
+            .and_then(|p| p.strip_prefix("/v2/api/device-tags/"))?;
+        if id.is_empty() || id.contains('/') {
+            return None;
+        }
+        let gone = self
+            .sites
+            .iter_mut()
+            .filter_map(|site| site.tags.as_mut())
+            .any(|tags| {
+                let n = tags.len();
+                tags.retain(|x| x["_id"] != id);
+                tags.len() < n
+            });
+        Some(if gone { (200, None) } else { status(404) })
     }
 
     fn answer(&mut self, method: &Method, path: &str, query: &str, authorised: bool, body: Value) -> Answer {
@@ -572,14 +597,9 @@ impl State {
                 ok(body)
             }
             ("PUT", "device-tags", Some(id)) => site.update_tag(id, &body),
-            ("DELETE", "device-tags", Some(id)) => {
-                let tags = site.tags.as_mut().map(|t| (t.len(), t));
-                let gone = tags.is_some_and(|(n, t)| {
-                    t.retain(|x| x["_id"] != id);
-                    t.len() < n
-                });
-                if gone { (204, None) } else { status(404) }
-            }
+            // Network 11.1.61 serves device-tag deletion at `/v2/api/device-tags/<id>` and
+            // rejects the site-prefixed DELETE route with 405.
+            ("DELETE", "device-tags", Some(_)) => status(405),
             ("DELETE", "network-members-group", Some(id)) => {
                 let n = site.groups.len();
                 site.groups.retain(|g| g["id"] != id);

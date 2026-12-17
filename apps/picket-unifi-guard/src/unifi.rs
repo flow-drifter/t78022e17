@@ -12,7 +12,7 @@ use picket_unifi::api::{
     ADDRESS_GROUP, FirewallGroup, Legacy, NtpSetting, PORT_GROUP, SlaAlert, SlaMonitor, WNetwork, WanSla,
     firewall_groups_path, nat_path, networks_path, settings_path, wan_slas_path,
 };
-use picket_unifi::client::{Client, Origin, Trust};
+use picket_unifi::client::{Client, Origin, Trust, is_html_document};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -88,10 +88,31 @@ impl UnifiTransport for HttpUnifiClient {
             let text = String::from_utf8_lossy(&bytes);
             bail!("UniFi API {method} {path} failed ({status}): {text}");
         }
-        if bytes.trim_ascii().is_empty() {
-            return Ok(Value::Null);
+        parse_response_body(method, path, &bytes)
+    }
+}
+
+fn parse_response_body(method: &str, path: &str, bytes: &[u8]) -> Result<Value> {
+    let trimmed = bytes
+        .strip_prefix(&[0xEF, 0xBB, 0xBF])
+        .unwrap_or(bytes)
+        .trim_ascii();
+    if trimmed.is_empty() {
+        if method.eq_ignore_ascii_case("GET") {
+            bail!(
+                "UniFi API {method} {path} returned an empty response body \
+                 (the Network application may be starting or unavailable)"
+            );
         }
-        serde_json::from_slice(&bytes).with_context(|| format!("invalid JSON from {method} {path}"))
+        return Ok(Value::Null);
+    }
+    match serde_json::from_slice(trimmed) {
+        Ok(val) => Ok(val),
+        Err(_) if is_html_document(trimmed) => bail!(
+            "UniFi API {method} {path} returned an HTML response instead of JSON \
+             (the Network application may be starting or unavailable)"
+        ),
+        Err(err) => Err(err).with_context(|| format!("invalid JSON from {method} {path}")),
     }
 }
 
@@ -2021,5 +2042,26 @@ mod tests {
         assert!(req_text.starts_with("POST /proxy/network/api/s/default/rest/firewallgroup HTTP/1.1\r\n"));
         assert!(req_text.to_ascii_lowercase().contains("x-api-key: test-key\r\n"));
         assert_eq!(reply["data"][0]["_id"], "grp-1");
+    }
+
+    #[test]
+    fn parse_response_body_explains_html_and_empty_get_responses() {
+        let path = "/proxy/network/v2/api/site/default/nat";
+
+        let html_err = parse_response_body("GET", path, b"<!DOCTYPE html><html><body>Booting</body></html>")
+            .unwrap_err()
+            .to_string();
+        assert!(html_err.contains("HTML response instead of JSON"), "{html_err}");
+        assert!(!html_err.contains("Booting"), "{html_err}");
+
+        let empty_get_err = parse_response_body("GET", path, b"  \n").unwrap_err().to_string();
+        assert!(empty_get_err.contains("empty response body"), "{empty_get_err}");
+
+        assert_eq!(parse_response_body("DELETE", path, b"").unwrap(), Value::Null);
+
+        let bad_json = parse_response_body("GET", path, b"{bad").unwrap_err().to_string();
+        assert!(bad_json.contains("invalid JSON"), "{bad_json}");
+
+        assert_eq!(parse_response_body("GET", path, b"[]").unwrap(), json!([]));
     }
 }

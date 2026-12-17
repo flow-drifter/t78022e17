@@ -5718,8 +5718,8 @@ export type NatResult = {
      */
     conflicts?: Array<string>;
     /**
-     * Picket's own rule was changed or removed outside Picket since the last pass, and was put
-     * back.
+     * Picket's own rule differed from what is wanted (edited outside Picket, or a new listener
+     * target) and needed an update in place on this pass; `error` says if the write failed.
      */
     drift?: boolean;
     error?: ControllerError | null;

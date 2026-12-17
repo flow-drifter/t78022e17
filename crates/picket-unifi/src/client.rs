@@ -541,18 +541,61 @@ pub fn status_error(path: &str, s: StatusCode) -> Error {
     }
 }
 
-/// Decodes a 2xx reply as `T`; anything else is its status's error, and a body that isn't `T`
-/// is `incompatible`.
+/// Whether `body` begins with an unmistakable HTML document tag (ignoring leading UTF-8 BOM and
+/// ASCII whitespace), as the UniFi OS console proxy can return while the Network application is
+/// starting.
+pub fn is_html_document(body: &[u8]) -> bool {
+    let trimmed = body
+        .strip_prefix(&[0xEF, 0xBB, 0xBF])
+        .unwrap_or(body)
+        .trim_ascii_start();
+    let has_tag = |prefix: &[u8]| {
+        trimmed
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+            && trimmed
+                .get(prefix.len())
+                .is_some_and(|b| *b == b'>' || b.is_ascii_whitespace())
+    };
+    has_tag(b"<!doctype html") || has_tag(b"<html")
+}
+
+/// Decodes a 2xx reply as `T`; anything else is its status's error, an empty body or HTML page is
+/// `unreachable` (the Network application may be starting or unavailable), and any other body that
+/// isn't `T` is `incompatible`.
 pub fn decode<T: DeserializeOwned>(path: &str, r: &Reply) -> Result<T, Error> {
     if !r.status.is_success() {
         return Err(status_error(path, r.status));
     }
-    serde_json::from_slice(r.body.as_ref().map_err(Clone::clone)?).map_err(|e| {
-        Error::new(
-            code::INCOMPATIBLE,
-            format!("{}: {}", endpoint(path), json_error(&e)),
-        )
-    })
+    let body = r.body.as_ref().map_err(Clone::clone)?;
+    serde_json::from_slice(body).map_err(|e| decode_error(path, body, &e))
+}
+
+fn decode_error(path: &str, body: &[u8], e: &serde_json::Error) -> Error {
+    let what = endpoint(path);
+    let trimmed = body
+        .strip_prefix(&[0xEF, 0xBB, 0xBF])
+        .unwrap_or(body)
+        .trim_ascii();
+    if trimmed.is_empty() {
+        return Error::new(
+            code::UNREACHABLE,
+            format!(
+                "{what}: empty response body \
+                 (the Network application may be starting or unavailable)"
+            ),
+        );
+    }
+    if is_html_document(trimmed) {
+        return Error::new(
+            code::UNREACHABLE,
+            format!(
+                "{what}: unexpected HTML response instead of JSON \
+                 (the Network application may be starting or unavailable)"
+            ),
+        );
+    }
+    Error::new(code::INCOMPATIBLE, format!("{what}: {}", json_error(e)))
 }
 
 /// What is wrong with a reply, without quoting it: serde's own messages carry the values.
@@ -638,5 +681,48 @@ mod tests {
             endpoint("/proxy/network/v2/api/site/default/network-members-groups"),
             "/proxy/network/v2/api/site/<site>/network-members-groups"
         );
+    }
+
+    #[test]
+    fn decode_classifies_empty_and_html_replies_as_unavailable_and_bad_json_as_incompatible() {
+        let reply = |body: &'static [u8]| Reply {
+            status: StatusCode::OK,
+            body: Ok(Bytes::from_static(body)),
+        };
+        let path = "/proxy/network/api/s/default/stat/sta";
+
+        for body in [
+            b"".as_slice(),
+            b"   \r\n\t ",
+            b"\xEF\xBB\xBF\n",
+            b"<!DOCTYPE html><html><body>Starting</body></html>",
+            b"  <!doctype html >\n<html></html>",
+            b"\xEF\xBB\xBF<html lang=\"en\"><body>UniFi OS</body></html>",
+            b"<html><body>Starting</body></html>",
+        ] {
+            let err = decode::<serde_json::Value>(path, &reply(body)).unwrap_err();
+            assert_eq!(err.code, code::UNREACHABLE, "{body:?}: {err}");
+            assert!(err.detail.contains("Network application"), "{body:?}: {err}");
+            assert!(!err.detail.contains("Starting"), "body must not leak: {err}");
+        }
+
+        // Malformed or truncated JSON and wrong schemas stay `incompatible`.
+        for body in [
+            b"{".as_slice(),
+            b"not json",
+            b"<xml><ok/></xml>",
+            b"<htmlish>not html</htmlish>",
+        ] {
+            let err = decode::<serde_json::Value>(path, &reply(body)).unwrap_err();
+            assert_eq!(err.code, code::INCOMPATIBLE, "{body:?}: {err}");
+        }
+
+        #[derive(Debug, serde::Deserialize)]
+        struct Want {
+            #[expect(dead_code, reason = "deserialization target in schema-mismatch test")]
+            count: u32,
+        }
+        let err = decode::<Want>(path, &reply(br#"{"count":"nope"}"#)).unwrap_err();
+        assert_eq!(err.code, code::INCOMPATIBLE, "{err}");
     }
 }

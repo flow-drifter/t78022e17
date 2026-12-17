@@ -95,13 +95,10 @@ pub fn install(root: &Root, sys: &dyn System, opts: &InstallOptions) -> Result<I
     }
     // Read bin/current again now that the lock is held.
     let current = read_current(&bin);
-    // Temporary files a run cut short left behind (README §2, Restarts).
+    // Temporary files a run cut short left behind.
     fsx::remove_temp_files(&bin, ".");
     if let Ok(d) = bin.subdir(&opts.version) {
         fsx::remove_temp_files(&d, ".");
-    }
-    if let Ok(d) = units::open_unit_dir(root) {
-        fsx::remove_temp_files(&d, ".picket-");
     }
     if let Some(cur) = &current
         && compare_versions(cur, &opts.version) == Some(std::cmp::Ordering::Greater)
@@ -115,16 +112,13 @@ pub fn install(root: &Root, sys: &dyn System, opts: &InstallOptions) -> Result<I
 
     // The parents of the directories created below are checked before a release is selected,
     // so a refusal leaves bin/current, which the running units start from, as it was.
-    for dir in [
-        layout.config_dir,
-        settings.data_dir.as_str(),
-        layout.helper_dir,
-        UNIT_DIR,
-    ] {
+    for dir in [layout.config_dir, settings.data_dir.as_str(), layout.helper_dir] {
         if let Some(parent) = Path::new(dir).parent() {
             open_root_only(root, sys, parent)?;
         }
     }
+    let unit_dir = open_unit_dir_for_install(root, sys)?;
+    fsx::remove_temp_files(&unit_dir, ".picket-");
 
     // Confirm the service group before granting it access or switching bin/current.
     let config = ensure_path(root, sys, layout.config_dir, (0, 0), 0o750, false)?;
@@ -213,7 +207,7 @@ pub fn install(root: &Root, sys: &dyn System, opts: &InstallOptions) -> Result<I
     settings.ssd_mount = ssd(root, sys, &layout, &settings, &data, &mut rep);
 
     // Step 5: units.
-    let changed_units = write_units(root, sys, &settings, &bin, &mut owed, &mut rep)?;
+    let changed_units = write_units(root, sys, &settings, &bin, &unit_dir, &mut owed, &mut rep)?;
 
     // Step 6: start and restart, including what a run cut short owed.
     let owed_bins: BTreeSet<&'static str> = BINARIES
@@ -449,13 +443,13 @@ fn write_units(
     sys: &dyn System,
     settings: &Settings,
     bin: &Dir,
+    unit_dir: &Dir,
     owed: &mut Owed,
     rep: &mut InstallReport,
 ) -> Result<BTreeSet<String>> {
     let sd = Systemd { sys };
-    let unit_dir = ensure_path(root, sys, UNIT_DIR, (0, 0), 0o755, false)?;
     let new_units = units::render(settings);
-    let installed = units::scan_installed(&unit_dir)?;
+    let installed = units::scan_installed(unit_dir)?;
     let mut enabled_state = BTreeMap::new();
     let mut masked = BTreeSet::new();
     for name in new_units.keys() {
@@ -505,7 +499,7 @@ fn write_units(
             continue;
         }
         if !to_write.contains(name) {
-            fix_file(&unit_dir, sys, name, (0, 0), 0o644, rep)?;
+            fix_file(unit_dir, sys, name, (0, 0), 0o644, rep)?;
             continue;
         }
         unit_dir
@@ -646,6 +640,76 @@ fn ensure_path(
     )
     .with_context(|| logical.to_string())?;
     Ok(dir)
+}
+
+/// Opens [`UNIT_DIR`] (`/etc/systemd/system`) for `install`, validating each existing component
+/// without following symlinks. Unlike general configurable paths ([`open_root_only`]), stock
+/// UniFi OS ships `/etc` and `/etc/systemd` as `0775 root:root`; existing intermediate parents
+/// of [`UNIT_DIR`] are accepted when owned by `root`, not world-writable, and group-writable only
+/// for `gid == 0`. `/` and [`UNIT_DIR`] itself still require strict root-only permissions
+/// (`uid == 0`, no group or world write). If any component is missing, falls back to strict
+/// [`ensure_path`].
+fn open_unit_dir_for_install(root: &Root, sys: &dyn System) -> Result<Dir> {
+    let mut cur = Dir::open_follow(root, "/").context("can't open /")?;
+    check_unit_component(&cur, sys, false)?;
+    let parts: Vec<&str> = Path::new(UNIT_DIR)
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect();
+    for (idx, name) in parts.iter().enumerate() {
+        let is_parent = idx + 1 < parts.len();
+        cur = match cur.subdir(name) {
+            Ok(d) => {
+                check_unit_component(&d, sys, is_parent)?;
+                d
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return ensure_path(root, sys, UNIT_DIR, (0, 0), 0o755, false);
+            }
+            Err(e) if is_link_or_not_dir(&e) => {
+                crate::bail!("{} is a link or not a directory", cur.logical_at(name).display());
+            }
+            Err(e) => {
+                crate::bail!("can't open {}: {e}", cur.logical_at(name).display());
+            }
+        };
+    }
+    Ok(cur)
+}
+
+fn check_unit_component(dir: &Dir, sys: &dyn System, allow_root_group_write: bool) -> Result<()> {
+    let md = dir
+        .metadata()
+        .with_context(|| format!("can't stat {}", dir.logical().display()))?;
+    let (uid, gid) = sys.owner(&md, dir.logical());
+    let mode = md.permissions().mode();
+    let bad_mode = if allow_root_group_write && gid == 0 {
+        mode & 0o002 != 0
+    } else {
+        mode & 0o022 != 0
+    };
+    if uid != 0 || bad_mode {
+        crate::bail!(
+            "{} can be changed by a user other than root (owner uid {uid} gid {gid}, mode {:o}); \
+             the systemd unit directory must be under root-owned directories",
+            dir.logical().display(),
+            mode & 0o7777
+        );
+    }
+    if is_unfinished(dir, &md) {
+        fix_meta(
+            sys,
+            dir.file(),
+            dir.logical(),
+            (0, 0),
+            0o755,
+            &mut InstallReport::default(),
+        )?;
+    }
+    Ok(())
 }
 
 /// Opens the directory `logical`, creating it and any missing parents (root-owned, 0755), once

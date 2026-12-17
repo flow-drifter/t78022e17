@@ -2615,3 +2615,146 @@ async fn known_devices_follow_the_snapshot_in_force() {
     assert_eq!(mac_of("c-again").await.as_deref(), Some(MAC1));
     assert_eq!((mac_of("c-1").await, mac_of("c-gateway").await), (None, None));
 }
+
+/// Consecutive redirect-target, NAT-reservation, and NAT-verification heartbeats all persist
+/// within one heartbeat storage interval, while a repeated equivalent heartbeat that bumps only
+/// `at` updates live state without forcing another database write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nat_target_reservation_and_verification_persist_within_one_heartbeat_interval() {
+    let (c, e1, _e2) = setup(json!({})).await;
+    let id1 = e1.id.clone();
+    let mut r = read("nat-r1", Timestamp::now(), true, "Emma");
+    r["capabilities"]["nat"] = json!(true);
+    post_read(&c, &e1, &r).await;
+    let g = generation(&c, &e1).await;
+    let _lan = bind(&c, &e1, json!({"object": "lan", "profile": "home"})).await;
+
+    let nat_requests = async || {
+        let (_, _, m) = e1.manifest(None).await;
+        (
+            m["requests"]["controller_nat"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default(),
+            m["requests"]["controller_nat_rules"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default(),
+        )
+    };
+    until("the intent in e1's manifest", || async {
+        nat_requests().await.0.len() == 1
+    })
+    .await;
+    let key = picket_api::unifi_nat::nat_key(&id1, "lan", picket_api::unifi_nat::Family::Ipv4);
+
+    let (mut ws1, _) = e1.session(hello("b1")).await;
+    // Baseline stored heartbeat opens the storage interval.
+    stored_heartbeat(
+        &c,
+        &e1,
+        &mut ws1,
+        json!({"type": "heartbeat", "data": heartbeat("b1", Timestamp::now(), 1000, 0)}),
+    )
+    .await;
+
+    let hub = &c.state.edges.hub;
+    hub.set_heartbeat_interval(Duration::from_secs(600));
+
+    let nets = json!([{
+        "network": "lan", "generation": g, "redirect": true, "destination": "off",
+        "interface": "br0",
+        "families": [{"family": "ipv4", "dns": "redirect", "target": "192.168.1.1:5353", "destination": "off"}]
+    }]);
+
+    // 1) New redirect target persists immediately.
+    let mut hb1 = heartbeat("b1", Timestamp::now(), 1000, 0);
+    hb1["unifi_networks"] = nets.clone();
+    send(&mut ws1, json!({"type": "heartbeat", "data": hb1})).await;
+    until("target persisted immediately", || async {
+        nat_requests().await.0[0]["target"] == "192.168.1.1:5353"
+    })
+    .await;
+
+    // 2) NAT marker reservation persists immediately within the same interval.
+    let now = Timestamp::now().as_second();
+    let marker = "0123456789abcdef";
+    let mut hb2 = heartbeat("b1", Timestamp::now(), 1000, 0);
+    hb2["unifi_networks"] = nets.clone();
+    hb2["applied"] = json!({
+        "controller_nat": {
+            key.clone(): {
+                "state": "missing", "key": key, "generation": g, "family": "ipv4",
+                "target": "192.168.1.1:5353", "marker": marker, "at": now
+            }
+        },
+        "controller_nat_rules": {
+            marker: {
+                "marker": marker, "key": key, "generation": g, "edge": id1,
+                "network": "lan", "family": "ipv4", "state": "creating", "at": now
+            }
+        }
+    });
+    send(&mut ws1, json!({"type": "heartbeat", "data": hb2})).await;
+    until("reservation persisted immediately", || async {
+        nat_requests().await.1.iter().any(|rule| rule["marker"] == marker)
+    })
+    .await;
+
+    // 3) Verification persists immediately within the same interval.
+    let mut hb3 = heartbeat("b1", Timestamp::now(), 1000, 0);
+    hb3["unifi_networks"] = nets.clone();
+    hb3["applied"] = json!({
+        "controller_nat": {
+            key.clone(): {
+                "state": "verified", "key": key, "generation": g, "family": "ipv4",
+                "target": "192.168.1.1:5353", "rule_id": "aaaaaaaaaaaaaaaaaaaaaaaa",
+                "marker": marker, "at": now
+            }
+        },
+        "controller_nat_rules": {
+            marker: {
+                "marker": marker, "key": key, "generation": g, "edge": id1,
+                "network": "lan", "family": "ipv4", "rule_id": "aaaaaaaaaaaaaaaaaaaaaaaa",
+                "state": "owned", "at": now
+            }
+        }
+    });
+    send(&mut ws1, json!({"type": "heartbeat", "data": hb3})).await;
+    let policies = async || {
+        let (st, v) = get(&c, &format!("/unifi/network-policies?edge={id1}")).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        v.as_array().unwrap().clone()
+    };
+    until("verification persisted immediately", || async {
+        policies()
+            .await
+            .iter()
+            .find(|r| r["network"] == "lan")
+            .and_then(|r| r["nat"].as_array())
+            .is_some_and(|n| n.len() == 1 && n[0]["state"] == "verified")
+    })
+    .await;
+
+    // 4) Equivalent heartbeat bumping only `at` updates live state without forcing DB storage.
+    let mut hb4 = hb3.clone();
+    hb4["applied"]["controller_nat"][&key]["at"] = json!(now + 5);
+    hb4["applied"]["controller_nat_rules"][marker]["at"] = json!(now + 5);
+    send(&mut ws1, json!({"type": "heartbeat", "data": hb4})).await;
+    until("timestamp-only heartbeat reached live state", || async {
+        hub.live(&id1)
+            .heartbeat
+            .as_ref()
+            .and_then(|h| h.applied.controller_nat.get(&key))
+            .is_some_and(|res| res.at == now + 5)
+    })
+    .await;
+    common::wait::settled(&c).await;
+    let rows = policies().await;
+    let lan = rows.iter().find(|r| r["network"] == "lan").unwrap();
+    assert_eq!(
+        lan["nat"][0]["at"],
+        json!(now),
+        "timestamp-only update must not bypass heartbeat storage interval"
+    );
+}

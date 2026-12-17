@@ -20,8 +20,8 @@ use crate::check::{
 };
 use crate::config::{
     DEFAULT_BLACKHOLE_IPV4, DEFAULT_CONFIG_PATH, DEFAULT_INSTALL_DIR, DEFAULT_PUBLIC_STATUS_FILE,
-    DEFAULT_STATUS_FILE, DEFAULT_SYSTEMD_DIR, Mode, load_config, parse_probe_target, resolve_uids,
-    set_console_ui_enabled,
+    DEFAULT_STATUS_FILE, DEFAULT_SYSTEMD_DIR, GuardConfig, Mode, ResolvedUids, load_config,
+    parse_probe_target, resolve_uids, set_console_ui_enabled,
 };
 use crate::files::{
     ApplyFilesOptions, apply_managed_files, print_managed_files_status, remove_managed_files,
@@ -417,17 +417,38 @@ fn cmd_check(config_path: &Path, repair: bool) -> Result<bool> {
     run_check(&cfg, &uids, repair, &prior_path)
 }
 
-fn cmd_status(config_path: &Path) -> Result<bool> {
-    let cfg = load_config(config_path)?;
-    let uids = resolve_uids(&cfg)?;
-    print_status(&cfg, &uids);
-    print_managed_files_status(&cfg);
+fn write_status(
+    cfg: &GuardConfig,
+    uids: &ResolvedUids,
+    out: &mut impl std::io::Write,
+) -> std::io::Result<()> {
+    print_status(cfg, uids, out)?;
+    print_managed_files_status(cfg, out)?;
     if let Some(status_path) = &cfg.check.status_file
         && let Ok(text) = std::fs::read_to_string(status_path)
     {
-        println!("\n=== Last Health Status ({status_path}) ===\n{}", text.trim());
+        writeln!(
+            out,
+            "\n=== Last Health Status ({status_path}) ===\n{}",
+            text.trim()
+        )?;
     }
-    Ok(true)
+    out.flush()
+}
+
+fn finish_status_output(res: std::io::Result<()>) -> Result<bool> {
+    match res {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(true),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn cmd_status(config_path: &Path) -> Result<bool> {
+    let cfg = load_config(config_path)?;
+    let uids = resolve_uids(&cfg)?;
+    let mut out = std::io::stdout().lock();
+    finish_status_output(write_status(&cfg, &uids, &mut out))
 }
 
 fn cmd_provision_unifi(
@@ -595,5 +616,66 @@ fn main() -> ExitCode {
             eprintln!("ERROR: {err:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, ErrorKind, Write};
+
+    use super::*;
+    use crate::config::parse_config_str;
+
+    struct FailingWriter {
+        kind: ErrorKind,
+        fail_on_flush: bool,
+    }
+
+    impl Write for FailingWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.fail_on_flush {
+                Ok(buf.len())
+            } else {
+                Err(io::Error::new(self.kind, "boom"))
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.fail_on_flush {
+                Err(io::Error::new(self.kind, "flush boom"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn status_treats_broken_pipe_as_clean_exit_and_propagates_other_io_errors() {
+        let cfg = parse_config_str("{}").unwrap();
+        let uids = ResolvedUids {
+            picket_uid: 880,
+            ntp_uid: None,
+            extra_uids: Default::default(),
+        };
+
+        let mut broken = FailingWriter {
+            kind: ErrorKind::BrokenPipe,
+            fail_on_flush: false,
+        };
+        assert!(finish_status_output(write_status(&cfg, &uids, &mut broken)).unwrap());
+
+        let mut denied = FailingWriter {
+            kind: ErrorKind::PermissionDenied,
+            fail_on_flush: false,
+        };
+        let err = finish_status_output(write_status(&cfg, &uids, &mut denied)).unwrap_err();
+        let io_err = err.downcast_ref::<io::Error>().expect("io error preserved");
+        assert_eq!(io_err.kind(), ErrorKind::PermissionDenied);
+
+        let mut flush_broken = FailingWriter {
+            kind: ErrorKind::BrokenPipe,
+            fail_on_flush: true,
+        };
+        assert!(finish_status_output(flush_broken.flush()).unwrap());
     }
 }

@@ -988,6 +988,22 @@ fn names_new_target(last: Option<&Heartbeat>, hb: &Heartbeat) -> bool {
     !targets(hb).is_subset(&last.map(targets).unwrap_or_default())
 }
 
+/// Whether `hb` reports a NAT state change (ignoring pass timestamps) relative to `last`.
+fn nat_state_changed(last: Option<&Heartbeat>, hb: &Heartbeat) -> bool {
+    match last {
+        Some(prev) => {
+            picket_api::unifi_nat::nat_results_changed(
+                &prev.applied.controller_nat,
+                &hb.applied.controller_nat,
+            ) || picket_api::unifi_nat::nat_rules_changed(
+                &prev.applied.controller_nat_rules,
+                &hb.applied.controller_nat_rules,
+            )
+        }
+        None => !hb.applied.controller_nat.is_empty() || !hb.applied.controller_nat_rules.is_empty(),
+    }
+}
+
 /// Processes a heartbeat from session `sid`, whose hello reported `boot`. Returns false when
 /// the session is no longer the edge's (replaced, or its key no longer registered).
 pub async fn on_heartbeat(
@@ -1020,8 +1036,10 @@ pub async fn on_heartbeat(
     let interfaces = take_interfaces(&mut hb.interfaces, now);
     let hub = state.edges.hub.clone();
     let hb = Arc::new(hb);
-    let new_target = names_new_target(hub.live(&edge.id).heartbeat.as_deref(), &hb);
-    if !hub.heartbeat_due(&edge.id, arrived, new_target) {
+    let prev_hb = hub.live(&edge.id).heartbeat;
+    let new_target = names_new_target(prev_hb.as_deref(), &hb);
+    let nat_changed = nat_state_changed(prev_hb.as_deref(), &hb);
+    if !hub.heartbeat_due(&edge.id, arrived, new_target, nat_changed) {
         // README §2, Bounded: sooner than the interval after the last stored one, a heartbeat
         // only updates the live copy; the next one after the interval is stored (its running
         // totals cover this one's time, api.md §3).
@@ -1174,7 +1192,7 @@ pub async fn on_heartbeat(
                     l.update = update;
                 }
             });
-            hub.heartbeat_stored(&edge_id, arrived);
+            hub.heartbeat_stored(&edge_id, arrived, new_target, nat_changed);
             Ok(Some((fx, ch)))
         })
         .await;

@@ -40,6 +40,9 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 const TIMESYNCD_FLAG: &str = "/run/systemd/timesync/synchronized";
+const SYNCED_POLL: Duration = Duration::from_secs(600);
+const UNSYNCED_FLAG_POLL: Duration = Duration::from_secs(2);
+const UNSYNCED_FULL_POLL_TICKS: u32 = 30;
 /// The environment override (`1`: synchronised).
 pub const ENV_SYNCED: &str = "PICKET_CLOCK_SYNCED";
 
@@ -134,7 +137,8 @@ impl Clock {
         s
     }
 
-    /// Probes at once, then every minute until synchronised and every 10 minutes after.
+    /// Probes at once, then checks the timesyncd flag every 2 s (running the full `timedatectl`
+    /// probe every 60 s) until synchronised, and every 10 minutes after.
     pub fn spawn(self: Arc<Self>, shutdown: CancellationToken) {
         tokio::spawn(async move {
             loop {
@@ -142,18 +146,52 @@ impl Clock {
                 let s = tokio::task::spawn_blocking(move || me.probe_now())
                     .await
                     .unwrap_or(false);
-                let wait = if s {
-                    Duration::from_secs(600)
-                } else {
-                    Duration::from_secs(60)
-                };
-                tokio::select! {
-                    _ = shutdown.cancelled() => return,
-                    _ = tokio::time::sleep(wait) => {}
+                if s {
+                    tokio::select! {
+                        _ = shutdown.cancelled() => return,
+                        _ = tokio::time::sleep(SYNCED_POLL) => continue,
+                    }
+                }
+                match wait_for_flag(
+                    std::path::Path::new(TIMESYNCD_FLAG),
+                    UNSYNCED_FLAG_POLL,
+                    UNSYNCED_FULL_POLL_TICKS,
+                    &shutdown,
+                )
+                .await
+                {
+                    None => return,
+                    Some(true) => {
+                        if !self.pinned.load(Relaxed) {
+                            self.set_synced(true);
+                        }
+                    }
+                    Some(false) => {}
                 }
             }
         });
     }
+}
+
+/// Polls `path` up to `ticks` times, sleeping `interval` before each check. Returns `None` if
+/// `shutdown` cancels during the wait, `Some(true)` as soon as the flag appears, or `Some(false)`
+/// once the full wait expires without it.
+async fn wait_for_flag(
+    path: &std::path::Path,
+    interval: Duration,
+    ticks: u32,
+    shutdown: &CancellationToken,
+) -> Option<bool> {
+    for _ in 0..ticks {
+        tokio::select! {
+            _ = shutdown.cancelled() => return None,
+            _ = tokio::time::sleep(interval) => {}
+        }
+        if matches!(tokio::fs::try_exists(path).await, Ok(true)) {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 fn probe() -> bool {
@@ -474,5 +512,42 @@ mod tests {
         assert_eq!(c.now(), wall + SignedDuration::from_secs(300 - 3600));
         // A deadline already passed doesn't wait.
         c.sleep_until(t0).await;
+    }
+
+    #[tokio::test]
+    async fn wait_for_flag_detects_flag_timeout_and_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let flag = dir.path().join("synchronized");
+        let shutdown = CancellationToken::new();
+
+        assert_eq!(
+            wait_for_flag(&flag, Duration::from_millis(5), 3, &shutdown).await,
+            Some(false)
+        );
+
+        let cancel_me = shutdown.clone();
+        let canceller = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            cancel_me.cancel();
+        });
+        assert_eq!(
+            wait_for_flag(&flag, Duration::from_millis(10), 200, &shutdown).await,
+            None
+        );
+        canceller.await.unwrap();
+
+        let fresh = CancellationToken::new();
+        let writer_path = flag.clone();
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            tokio::fs::write(&writer_path, b"").await.unwrap();
+        });
+        let started = tokio::time::Instant::now();
+        assert_eq!(
+            wait_for_flag(&flag, Duration::from_millis(10), 200, &fresh).await,
+            Some(true)
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        writer.await.unwrap();
     }
 }
