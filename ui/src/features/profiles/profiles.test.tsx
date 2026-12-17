@@ -139,6 +139,22 @@ describe("creating a profile", () => {
     expect(await screen.findByRole("region", { name: "This profile's way to the edges" }, T)).toHaveTextContent("Profile created");
   });
 
+  it("resets id and DNS-name derivation when a new profile draft is discarded", async () => {
+    const user = userEvent.setup();
+    core();
+    renderApp("/new/profile");
+    const name = await screen.findByLabelText("Name", undefined, T);
+    const id = screen.getByLabelText("Id");
+    const dnsName = screen.getByLabelText("DNS name");
+    await user.type(dnsName, "custom-dns");
+    await user.click(screen.getByRole("button", { name: "Discard changes" }));
+    expect(id).toHaveValue("");
+    expect(dnsName).toHaveValue("");
+    await user.type(name, "Guests");
+    expect(id).toHaveValue("guests");
+    expect(dnsName).toHaveValue("guests");
+  });
+
   it("starts as a copy of another profile, without its identity", async () => {
     core();
     renderApp("/new/profile?from=kids");

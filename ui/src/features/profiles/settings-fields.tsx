@@ -24,7 +24,7 @@ import { dohUrl, dotName, encryptedDns } from "@/features/network/edge-dns";
 import { forwardingGroupProblem } from "@/features/network/references";
 import { GroupPicker } from "@/features/upstreams/group-picker";
 import { ColourPicker } from "./colour-picker";
-import { useReach } from "./data";
+import { useReach, type Reach } from "./data";
 import { FIELDS, profileWarnings } from "./model";
 import { OrderedIdList } from "./ordered-list";
 import type { ProfileFormApi } from "./profile-form";
@@ -89,108 +89,130 @@ function valueAtPath(api: ProfileFormApi, path: string): unknown {
   return cur;
 }
 
-/** Name, id, DNS name, upstream group and query log setting: what every profile needs decided. */
-export function BasicsFields({ api }: { api: ProfileFormApi }) {
-  const { v, creating, savedValues } = api;
-  const settings = useSettings();
-  const dns = encryptedDns(settings.data?.settings);
-  const dnsNameChanged = !creating && savedValues.dns_name !== "" && v.dns_name !== savedValues.dns_name;
-  const reach = useReach(dnsNameChanged ? v.id : "");
+type DeriveMode = "follows" | "emptied" | "typed";
+type IdentityModes = { id: DeriveMode; dns: DeriveMode };
+type IdentityField = "name" | "id" | "dns_name";
+type IdentityPatch = [IdentityField, string][];
+
+function dnsRenameAddresses(dns: ReturnType<typeof encryptedDns>, oldName: string, newName: string): string {
+  if (dns && isDnsLabel(newName)) {
+    return `Once edges apply this change, requests for ${dohUrl(dns, oldName)} and ${dotName(dns, oldName)} are refused. Update those clients to ${dohUrl(dns, newName)} or ${dotName(dns, newName)}.`;
+  }
+  const target = isDnsLabel(newName) ? ` to ${escapeControl(newName)}` : "";
+  return `Once edges apply this change, DoH and DoT requests naming ${escapeControl(oldName)} are refused. Update any client still configured with the old DoH URL or DoT name${target}.`;
+}
+
+function dnsRenameClients(reach: Reach | null | undefined): string {
+  if (reach && reach.named > 0) {
+    const prefix = reach.complete ? "" : "At least ";
+    const noun = reach.named === 1 ? "device" : "devices";
+    return ` ${prefix}${formatNumber(reach.named)} ${noun} used it by name in the last 24 hours of logged queries; offline devices or unlogged queries are not counted.`;
+  }
+  if (reach?.complete) {
+    return " No device used it by name in the last 24 hours of logged queries; offline devices or unlogged queries are not counted.";
+  }
+  return " Which devices have the old address configured is not known here.";
+}
+
+function dnsRenameEffect(
+  dns: ReturnType<typeof encryptedDns>,
+  oldName: string,
+  newName: string,
+  id: string,
+  reach: Reach | null | undefined,
+): string {
+  const addresses = dnsRenameAddresses(dns, oldName, newName);
+  const clients = dnsRenameClients(reach);
+  return `${addresses} Plain DNS and UniFi groups and tags use the internal id (${escapeControl(id)}) and do not change.${clients}`;
+}
+
+function nextNewProfileIdentity(
+  modes: IdentityModes,
+  field: IdentityField,
+  raw: string,
+  v: { name: string; id: string },
+): { modes: IdentityModes; patch: IdentityPatch } {
+  switch (field) {
+    case "name": {
+      const patch: IdentityPatch = [["name", raw]];
+      if (modes.id === "typed") return { modes, patch };
+      const derived = profileIdFromName(raw);
+      patch.push(["id", derived]);
+      if (modes.dns === "typed") return { modes: { ...modes, id: "follows" }, patch };
+      patch.push(["dns_name", derived]);
+      return { modes: { id: "follows", dns: "follows" }, patch };
+    }
+    case "id": {
+      const next = raw || profileIdFromName(v.name);
+      const idMode: DeriveMode = raw ? "typed" : "emptied";
+      if (modes.dns === "typed") return { modes: { ...modes, id: idMode }, patch: [["id", next]] };
+      return { modes: { id: idMode, dns: "follows" }, patch: [["id", next], ["dns_name", next]] };
+    }
+    case "dns_name": {
+      const fallback = v.id || profileIdFromName(v.name);
+      return {
+        modes: { ...modes, dns: raw ? "typed" : "emptied" },
+        patch: [["dns_name", raw || fallback]],
+      };
+    }
+  }
+}
+
+function NewProfileIdentityFields({ api, dnsPreview }: { api: ProfileFormApi; dnsPreview: string | null }) {
+  const { v } = api;
   // A new profile's id follows its name until the id is edited, and its DNS name follows its id
   // until edited. Emptied, each field shows the derived value as its placeholder (that value is
   // what a save sends), and the next change upstream fills it in again.
-  const [idMode, setIdMode] = React.useState<"follows" | "emptied" | "typed">("follows");
-  const [dnsNameMode, setDnsNameMode] = React.useState<"follows" | "emptied" | "typed">("follows");
-  const setName = (name: string) => {
-    api.form.set("name", name);
-    if (!creating || idMode === "typed") return;
-    const derived = profileIdFromName(name);
-    api.form.set("id", derived);
-    setIdMode("follows");
-    if (dnsNameMode !== "typed") {
-      api.form.set("dns_name", derived);
-      setDnsNameMode("follows");
-    }
-  };
-  const oldDns = escapeControl(savedValues.dns_name);
-  const newDns = escapeControl(v.dns_name);
-  const idText = escapeControl(savedValues.id || v.id);
-  const dnsPreview = dns && isDnsLabel(v.dns_name) ? `DoH: ${dohUrl(dns, v.dns_name)} · DoT: ${dotName(dns, v.dns_name)}` : null;
-  let renameEffect = "";
-  if (dnsNameChanged) {
-    const addresses =
-      dns && isDnsLabel(v.dns_name)
-        ? `Once edges apply this change, requests for ${dohUrl(dns, savedValues.dns_name)} and ${dotName(dns, savedValues.dns_name)} are refused. Update those clients to ${dohUrl(dns, v.dns_name)} or ${dotName(dns, v.dns_name)}.`
-        : `Once edges apply this change, DoH and DoT requests naming ${oldDns} are refused. Update any client still configured with the old DoH URL or DoT name${isDnsLabel(v.dns_name) ? ` to ${newDns}` : ""}.`;
-    const clients =
-      reach && reach.named > 0
-        ? ` ${reach.complete ? "" : "At least "}${formatNumber(reach.named)} ${reach.named === 1 ? "device" : "devices"} used it by name in the last 24 hours of logged queries; offline devices or unlogged queries are not counted.`
-        : reach
-          ? " No device used it by name in the last 24 hours of logged queries; offline devices or unlogged queries are not counted."
-          : " Which devices have the old address configured is not known here.";
-    renameEffect = `${addresses} Plain DNS and UniFi groups and tags use the internal id (${idText}) and do not change.${clients}`;
+  const [modes, setModes] = React.useState<IdentityModes>({ id: "follows", dns: "follows" });
+  const [prevDirty, setPrevDirty] = React.useState(api.form.dirty);
+  if (prevDirty !== api.form.dirty) {
+    setPrevDirty(api.form.dirty);
+    if (!api.form.dirty) setModes({ id: "follows", dns: "follows" });
   }
+
+  const onField = (field: IdentityField, raw: string) => {
+    const next = nextNewProfileIdentity(modes, field, raw, v);
+    setModes(next.modes);
+    for (const [k, val] of next.patch) api.form.set(k, val);
+  };
+  const idPlaceholder = profileIdFromName(v.name) || "kids";
+  const dnsPlaceholder = v.id || idPlaceholder;
   return (
-    <FormSection title="Basics" step="basics" errors={api.errorsIn("basics")}>
+    <>
       <Field label="Name" required help="How the profile appears in lists and on the devices that get it." {...api.field("name")}>
-        {(control) => <Input {...control} value={v.name} onChange={(e) => setName(e.target.value)} autoComplete="off" className="max-w-md" />}
+        {(control) => <Input {...control} value={v.name} onChange={(e) => onField("name", e.target.value)} autoComplete="off" className="max-w-md" />}
       </Field>
-      {creating ? (
-        <Field
-          label="Id"
-          required
-          help="An internal identifier that never changes: lowercase letters, digits and hyphens, not ending in -all. Used for UniFi groups and tags, policy tags ($ctag) and browser lists. It follows the name until you edit it."
-          {...api.field("id")}
-        >
-          {(control) => (
-            <Input
-              {...control}
-              value={idMode === "emptied" ? "" : v.id}
-              placeholder={profileIdFromName(v.name) || "kids"}
-              onChange={(e) => {
-                const raw = e.target.value;
-                const next = raw === "" ? profileIdFromName(v.name) : raw;
-                setIdMode(raw === "" ? "emptied" : "typed");
-                api.form.set("id", next);
-                if (dnsNameMode !== "typed") {
-                  api.form.set("dns_name", next);
-                  setDnsNameMode("follows");
-                }
-              }}
-              autoComplete="off"
-              spellCheck={false}
-              className="max-w-md font-mono"
-            />
-          )}
-        </Field>
-      ) : (
-        <SettingField label="Id" id={api.field("id").id} provenance={{ source: "managed", reason: "A profile's internal id never changes: UniFi groups and tags, policy tags ($ctag) and browser lists use it." }} effective={<span className="font-mono">{escapeControl(v.id)}</span>} />
-      )}
+      <Field
+        label="Id"
+        required
+        help="An internal identifier that never changes: lowercase letters, digits and hyphens, not ending in -all. Used for UniFi groups and tags, policy tags ($ctag) and browser lists. It follows the name until you edit it."
+        {...api.field("id")}
+      >
+        {(control) => (
+          <Input
+            {...control}
+            value={modes.id === "emptied" ? "" : v.id}
+            placeholder={idPlaceholder}
+            onChange={(e) => onField("id", e.target.value)}
+            autoComplete="off"
+            spellCheck={false}
+            className="max-w-md font-mono"
+          />
+        )}
+      </Field>
       <Field
         label="DNS name"
         required
-        help={
-          creating
-            ? "A DNS label: lowercase letters, digits and hyphens. Used in this profile's DoH URL and DoT name, and can be changed later. It follows the id until you edit it."
-            : "A DNS label: lowercase letters, digits and hyphens. Used in this profile's DoH URL and DoT name. Changing it leaves the internal id and UniFi groups and tags untouched."
-        }
+        help="A DNS label: lowercase letters, digits and hyphens. Used in this profile's DoH URL and DoT name, and can be changed later. It follows the id until you edit it."
         {...api.field("dns_name")}
       >
         {(control) => (
           <div className="space-y-1.5">
             <Input
               {...control}
-              value={creating && dnsNameMode === "emptied" ? "" : v.dns_name}
-              placeholder={creating ? (v.id || profileIdFromName(v.name) || "kids") : undefined}
-              onChange={(e) => {
-                const raw = e.target.value;
-                if (creating) {
-                  setDnsNameMode(raw === "" ? "emptied" : "typed");
-                  api.form.set("dns_name", raw === "" ? (v.id || profileIdFromName(v.name)) : raw);
-                } else {
-                  api.form.set("dns_name", raw);
-                }
-              }}
+              value={modes.dns === "emptied" ? "" : v.dns_name}
+              placeholder={dnsPlaceholder}
+              onChange={(e) => onField("dns_name", e.target.value)}
               autoComplete="off"
               spellCheck={false}
               className="max-w-md font-mono"
@@ -199,6 +221,59 @@ export function BasicsFields({ api }: { api: ProfileFormApi }) {
           </div>
         )}
       </Field>
+    </>
+  );
+}
+
+function ExistingProfileIdentityFields({ api, dnsPreview }: { api: ProfileFormApi; dnsPreview: string | null }) {
+  const { v } = api;
+  return (
+    <>
+      <Field label="Name" required help="How the profile appears in lists and on the devices that get it." {...api.field("name")}>
+        {(control) => <Input {...control} value={v.name} onChange={(e) => api.form.set("name", e.target.value)} autoComplete="off" className="max-w-md" />}
+      </Field>
+      <SettingField
+        label="Id"
+        id={api.field("id").id}
+        provenance={{ source: "managed", reason: "A profile's internal id never changes: UniFi groups and tags, policy tags ($ctag) and browser lists use it." }}
+        effective={<span className="font-mono">{escapeControl(v.id)}</span>}
+      />
+      <Field
+        label="DNS name"
+        required
+        help="A DNS label: lowercase letters, digits and hyphens. Used in this profile's DoH URL and DoT name. Changing it leaves the internal id and UniFi groups and tags untouched."
+        {...api.field("dns_name")}
+      >
+        {(control) => (
+          <div className="space-y-1.5">
+            <Input
+              {...control}
+              value={v.dns_name}
+              onChange={(e) => api.form.set("dns_name", e.target.value)}
+              autoComplete="off"
+              spellCheck={false}
+              className="max-w-md font-mono"
+            />
+            {dnsPreview && <p className="font-mono text-caption text-muted-foreground">{dnsPreview}</p>}
+          </div>
+        )}
+      </Field>
+    </>
+  );
+}
+
+/** Name, id, DNS name, upstream group and query log setting: what every profile needs decided. */
+export function BasicsFields({ api }: { api: ProfileFormApi }) {
+  const { v, creating, savedValues } = api;
+  const settings = useSettings();
+  const dns = encryptedDns(settings.data?.settings);
+  const dnsNameChanged = !creating && savedValues.dns_name !== "" && v.dns_name !== savedValues.dns_name;
+  const reach = useReach(dnsNameChanged ? v.id : "");
+  const dnsPreview = dns && isDnsLabel(v.dns_name) ? `DoH: ${dohUrl(dns, v.dns_name)} · DoT: ${dotName(dns, v.dns_name)}` : null;
+  const renameEffect = dnsNameChanged ? dnsRenameEffect(dns, savedValues.dns_name, v.dns_name, savedValues.id || v.id, reach) : "";
+  return (
+    <FormSection title="Basics" step="basics" errors={api.errorsIn("basics")}>
+      {creating ? <NewProfileIdentityFields api={api} dnsPreview={dnsPreview} /> : <ExistingProfileIdentityFields api={api} dnsPreview={dnsPreview} />}
       {dnsNameChanged && (
         <AttentionCallout
           item={{

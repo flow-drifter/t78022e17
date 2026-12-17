@@ -155,6 +155,27 @@ describe("a bundle's settings", () => {
     expect(screen.getByLabelText("Where manual-block's entries live on an edge")).toBeInTheDocument();
   });
 
+  it("submits the consuming profile's DNS name in the bundle query preview", async () => {
+    const user = userEvent.setup();
+    const { calls, profiles } = core([
+      { method: "POST", path: "/preview", body: { name: "ads.example", qtype: "A", source: { address: "192.0.2.20", address_from: "input", mac: null, mac_from: "unknown", last_seen_at: null }, before: { outcome: "allow", policy: { kind: "serving", confirmation: "confirmed", online: true, serving_configuration: "c1", applied_configuration: "c1", evaluated_heads: {}, applied_heads: {}, proposed_feed_runs: {} }, selection: { profile: "default", reason: "named_network" }, winning_rule: null, stages: [], providers: [], response: {}, sample_returned: null, host_mapping_rewrites: false, grants: [], notes: [], unknowns: [] }, after: null } },
+    ]);
+    profiles.elsewhere("default", (p) => ({ ...p, dns_name: "home-dns" }));
+    renderApp("/bundles/block-common/settings");
+    await screen.findByRole("form", { name: "Edit bundle" }, T);
+    await user.type(screen.getByLabelText("Description"), " updated");
+    await user.click(await screen.findByRole("button", { name: "Preview a query" }, T));
+    const dialog = await screen.findByRole("dialog", { name: "Preview a query" }, T);
+    expect(dialog).toHaveTextContent("Through profile home-dns's own DoH or DoT address");
+    const edgeList = await optionsOf(user, "Edge");
+    await user.click(within(edgeList).getAllByRole("option")[1]!);
+    await user.type(within(dialog).getByLabelText("Device"), "192.0.2.20");
+    await user.type(within(dialog).getByLabelText("Name"), "ads.example");
+    await user.click(within(dialog).getByRole("button", { name: "Preview query" }));
+    await waitFor(() => expect(calls.filter((c) => c.path === "/preview")).toHaveLength(1), T);
+    expect(calls.find((c) => c.path === "/preview")?.body).toMatchObject({ profile: "home-dns" });
+  });
+
   it("saves where a feed's entries live, saying who the change reaches first, and marks the tab while unsaved", async () => {
     const user = userEvent.setup();
     const { calls, bundles } = core();

@@ -50,23 +50,26 @@ function useConsumers(id: string): Consumers {
 
 function BundleImpact({ bundle }: { bundle: BundleDef }) {
   const consumers = useConsumers(bundle.id ?? "");
+  const profiles = useEntities("profiles");
   const purpose = bundle.purpose ?? "block";
   if (purpose === "reference" || purpose === "lookup_scope" || purpose === "ids")
     return <ImpactNote title="What saving changes" lines={[`A ${label(BUNDLE_PURPOSE, purpose).toLowerCase()} bundle changes no reply by itself.`, "The bundle is rebuilt with the saved settings."]} />;
-  const firstProfile = consumers.state === "known" ? consumers.items[0]?.params?.profileId : undefined;
+  const firstProfile = profiles.data ? profilesUsing(bundle.id ?? "", profiles.data)[0]?.profile : undefined;
+  const firstProfileId = firstProfile?.id;
+  const firstProfileDnsName = firstProfile?.dns_name || firstProfileId;
   return (
     <ImpactNote
       title="What saving changes"
       unknown={consumers.state === "known" ? null : consumers.state === "loading" ? "Which profiles use this bundle is still being read." : `Which profiles use this bundle is not known: ${consumers.why}.`}
       lines={[
         consumers.state === "known" && (consumers.items.length === 0 ? "No profile uses this bundle, so no reply changes." : `Used by ${consumers.items.map((c) => c.label).join(", ")}: their devices get the change.`),
-        firstProfile && `The query preview uses profile ${firstProfile}.`,
+        firstProfileId && `The query preview uses profile ${firstProfileId}.`,
         "The bundle is rebuilt. Edges keep the current version until the new one is built, published and applied; an offline edge follows when it reconnects.",
       ]}
       action={
         bundle.id ? (
           <QueryPreviewTrigger
-            profile={firstProfile}
+            profile={firstProfileDnsName}
             proposedChange={{ kind: "bundle", op: "put", id: bundle.id, body: bundle }}
           />
         ) : undefined

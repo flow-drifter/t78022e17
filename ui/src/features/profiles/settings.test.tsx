@@ -232,6 +232,31 @@ describe("a profile's settings", () => {
     await waitFor(() => expect(puts(calls)).toHaveLength(1), T);
     expect(puts(calls)[0]!.body).toMatchObject({ id: "kids", dns_name: "children" });
   });
+
+  it("does not report zero named devices when the 24h reach response is incomplete", async () => {
+    const user = userEvent.setup();
+    core(undefined, [
+      {
+        method: "GET",
+        path: "/profiles/kids/reach",
+        body: {
+          profile: "kids",
+          window: "24h",
+          complete: false,
+          devices_total: 1000,
+          devices: [{ device: "mac:02:00:00:00:00:01", selected: "group_profile", queries: 12 }],
+        },
+      },
+    ]);
+    renderApp("/profiles/kids/settings");
+    const dnsInput = await screen.findByLabelText("DNS name", undefined, T);
+    await user.clear(dnsInput);
+    await user.type(dnsInput, "children");
+    const warning = await screen.findByText("Clients still using the old DNS name will be refused", undefined, T);
+    const callout = warning.closest("div")!.parentElement!;
+    await waitFor(() => expect(callout).toHaveTextContent("Which devices have the old address configured is not known here."), T);
+    expect(callout).not.toHaveTextContent("No device used it by name");
+  });
 });
 
 describe("the limits core checks on every save", () => {
