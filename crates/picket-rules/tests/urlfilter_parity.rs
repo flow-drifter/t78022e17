@@ -74,11 +74,14 @@ const EXPECTED_DEVIATIONS: &[(&str, &str, &str, u16)] = &[
     (NORMALISATION, "c116", "prefixxn--9ca.com", 1),
     (NORMALISATION, "c117", "xn--999999999999.com", 1),
     (NORMALISATION, "c117", "child.xn--999999999999.com", 1),
-    // A network rule may end with a ` #` comment. urlfilter drops `||comment.example^$badfilter
-    // # note` (unknown modifier) and reads the other two lines as patterns holding the comment.
+    // A network rule may end with a ` #` comment. urlfilter drops `$badfilter # note` and the
+    // `$`-bearing regex with `# see a/b` (unknown modifier) and reads the remaining lines as
+    // patterns holding the comment.
     (NORMALISATION, "c118", "comment.example", 1),
     (NORMALISATION, "c118", "ads.comment.test", 1),
     (NORMALISATION, "c118", "ok.ads.comment.test", 1),
+    (NORMALISATION, "c118", "ad1.comment.test", 1),
+    (NORMALISATION, "c118", "banner.comment.test", 1),
     // urlfilter's filterNegatedRules keeps a rule unless every $badfilter matching the request
     // negates it; Picket resolves each $badfilter on its own (rules.md §4).
     (MULTI_BADFILTER, "b0", "www.example.com", 1),
