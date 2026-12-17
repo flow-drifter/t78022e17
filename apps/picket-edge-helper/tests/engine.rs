@@ -2049,7 +2049,8 @@ fn intentional_policy_change_does_not_emit_rules_repaired() {
         "enforce -> off policy change must not emit rules_repaired"
     );
 
-    // External tampering on a chain whose desired body did not change is still reported on apply.
+    // External tampering on a chain whose desired body did not change is still reported on apply,
+    // including across a Monitor -> Enforce switch that adds no guard rules.
     let mon = req(&[("br0", FwMode::Monitor)]);
     g.apply(&mon);
     let _ = g.take_events();
@@ -2065,4 +2066,16 @@ fn intentional_policy_change_does_not_emit_rules_repaired() {
         .repaired
         .expect("genuine external chain wipe must still report rules_repaired on apply");
     assert!(ev.missing.iter().any(|m| m == "chain4:PICKET-MON"), "{ev:?}");
+
+    let mut t = g.b.table(Family::V4, TableName::Filter);
+    if let Some(c) = t.chains.iter_mut().find(|c| c.name == "PICKET-FWD") {
+        c.rules.clear();
+    }
+    g.b.st().tables.insert((Family::V4, TableName::Filter), t);
+    g.b.advance(Duration::from_secs(2));
+    g.apply(&req(&[("br0", FwMode::Enforce)]));
+    let ev = g.take_events().repaired.expect(
+        "external PICKET-FWD wipe must still report rules_repaired when Monitor -> Enforce adds no guards",
+    );
+    assert!(ev.missing.iter().any(|m| m == "chain4:PICKET-FWD"), "{ev:?}");
 }

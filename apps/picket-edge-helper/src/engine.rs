@@ -185,6 +185,9 @@ pub struct Engine<B: Backend> {
     dns_bypass: bool,
     /// When each object (internal key) was last seen in place.
     last_ok: HashMap<String, Duration>,
+    /// The desired rule body of each Picket chain when it was last verified in place, so an
+    /// intentional policy or guard rewrite is distinguished from external chain tampering.
+    last_chain_rules: HashMap<(Family, &'static str), Vec<String>>,
     counter_last: HashMap<(Family, &'static str), u64>,
     /// Per family checked: each redirect interface and whether its redirect is proven, or why
     /// nothing can be proven (its nat table or the gateway's addresses can't be read). A failed
@@ -255,6 +258,7 @@ impl<B: Backend> Engine<B> {
             disabled: false,
             dns_bypass: false,
             last_ok: HashMap::new(),
+            last_chain_rules: HashMap::new(),
             counter_last: HashMap::new(),
             redirect_cov: BTreeMap::new(),
             dns6_reached: Ok(BTreeMap::new()),
@@ -413,8 +417,7 @@ impl<B: Backend> Engine<B> {
         // Clear them before persisting the new policy so a restart retries this
         // step. Leave grants on continuously protected interfaces alone.
         let previous = self.desired.pair_interfaces();
-        let next_pairs = d.pair_interfaces();
-        for link in next_pairs.iter().filter(|link| !previous.contains(link)) {
+        for link in d.pair_interfaces().iter().filter(|link| !previous.contains(link)) {
             for v4 in [true, false] {
                 let name = sets::pair_set(v4, link);
                 if let Err(e) = self.b.ipset_destroy(&name)
@@ -428,31 +431,6 @@ impl<B: Backend> Engine<B> {
                         false,
                     );
                 }
-            }
-        }
-        // Intentional policy changes rewrite PICKET-FWD/PICKET-MON when the protected
-        // interface set changes, and rewrite PICKET-FWD when enforce membership changes its
-        // guard rules. Forget prior chain history for chains whose desired body changed so
-        // the planned rewrite is not reported as an external tamper repair.
-        let enforce_changed = self
-            .desired
-            .interfaces
-            .iter()
-            .filter(|(_, m)| *m == FwMode::Enforce)
-            .map(|(n, _)| n.as_str())
-            .ne(d
-                .interfaces
-                .iter()
-                .filter(|(_, m)| *m == FwMode::Enforce)
-                .map(|(n, _)| n.as_str()));
-        if next_pairs != previous {
-            for f in Family::BOTH {
-                self.last_ok.remove(&internal_key(f, &Obj::Chain(FWD), None));
-                self.last_ok.remove(&internal_key(f, &Obj::Chain(MON), None));
-            }
-        } else if enforce_changed {
-            for f in Family::BOTH {
-                self.last_ok.remove(&internal_key(f, &Obj::Chain(FWD), None));
             }
         }
         self.desired = d;
@@ -643,6 +621,8 @@ impl<B: Backend> Engine<B> {
     fn prune(&mut self) {
         let keep = self.desired_keys();
         self.last_ok.retain(|k, _| keep.contains(k));
+        self.last_chain_rules
+            .retain(|(f, c), _| keep.contains(&internal_key(*f, &Obj::Chain(c), None)));
     }
 
     /// Checks (and creates or replaces) `d`'s kernel set for `ingress`.
@@ -1556,7 +1536,11 @@ impl<B: Backend> Engine<B> {
                 Obj::Jump(i) => self.mode_target(i),
                 _ => None,
             };
-            if let Some(t) = self.last_ok.get(&internal_key(f, o, target)) {
+            let chain_body_changed = matches!(
+                o,
+                Obj::Chain(c) if self.last_chain_rules.get(&(f, *c)) != last.chain_rules.get(c)
+            );
+            if !chain_body_changed && let Some(t) = self.last_ok.get(&internal_key(f, o, target)) {
                 rep.repaired.push(label(f, o, *st));
                 rep.gap = rep.gap.max(now.saturating_sub(*t));
             }
@@ -1568,6 +1552,11 @@ impl<B: Backend> Engine<B> {
                     _ => None,
                 };
                 self.last_ok.insert(internal_key(f, o, target), now);
+                if let Obj::Chain(c) = o
+                    && let Some(rules) = last.chain_rules.get(c)
+                {
+                    self.last_chain_rules.insert((f, *c), rules.clone());
+                }
             }
         }
     }

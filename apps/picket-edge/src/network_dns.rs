@@ -443,11 +443,12 @@ const EVERY: Duration = Duration::from_secs(10);
 pub async fn run(edge: Arc<Edge>) -> anyhow::Result<()> {
     let mut inventory = edge.dns.interfaces.subscribe_complete_inventory();
     let mut last_reported = report(&edge);
+    let mut next_probe = tokio::time::Instant::now() + EVERY;
     loop {
         let mut probed = false;
         tokio::select! {
             // Not `assignment.changed`: that wakes one waiter, the assignment's own task.
-            () = tokio::time::sleep(EVERY) => { probed = true; }
+            () = tokio::time::sleep_until(next_probe) => { probed = true; }
             () = edge.dns.listeners.probe.notified() => { probed = true; }
             () = edge.fw.status_changed.notified() => {}
             r = inventory.changed() => {
@@ -457,7 +458,13 @@ pub async fn run(edge: Arc<Edge>) -> anyhow::Result<()> {
                 probed = true;
             }
         }
-        let notified = if probed { step_inner(&edge).await } else { false };
+        let notified = if probed {
+            let n = step_inner(&edge).await;
+            next_probe = tokio::time::Instant::now() + EVERY;
+            n
+        } else {
+            false
+        };
         let current = report(&edge);
         if current != last_reported {
             last_reported = current;

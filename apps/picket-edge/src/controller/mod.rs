@@ -762,6 +762,7 @@ impl Worker {
         match r {
             Ok(()) => {
                 self.unsaved.clear();
+                self.edge.heartbeat_now.notify_one();
                 true
             }
             Err(e) => {
@@ -773,21 +774,12 @@ impl Worker {
 
     /// Makes the manifest's writes not yet acted on.
     async fn writes(&mut self, req: &ControllerRequests) {
-        let mut saved_any = !self.unsaved.is_empty();
         // A result the controller gave is kept until it is saved, and is never made again.
         if !self.save_results().await {
             return;
         }
-        let Some(client) = self.client.clone() else {
-            if saved_any {
-                self.edge.heartbeat_now.notify_one();
-            }
-            return;
-        };
+        let Some(client) = self.client.clone() else { return };
         let Some((cfg, _)) = self.built.clone() else {
-            if saved_any {
-                self.edge.heartbeat_now.notify_one();
-            }
             return;
         };
         let mut wrote = false;
@@ -882,14 +874,10 @@ impl Worker {
             if !self.save_results().await {
                 break;
             }
-            saved_any = true;
         }
         if wrote {
             // Core sees the change in the next inventory, not only in `applied`.
             self.soon();
-        }
-        if saved_any {
-            self.edge.heartbeat_now.notify_one();
         }
     }
 
