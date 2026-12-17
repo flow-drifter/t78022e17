@@ -303,9 +303,7 @@ pub fn encode(inv: &mut Inventory) -> std::io::Result<Bytes> {
         ));
         json = serde_json::to_vec(&*inv).map_err(std::io::Error::other)?;
     }
-    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    gz.write_all(&json)?;
-    Ok(Bytes::from(gz.finish()?))
+    gzip(&json)
 }
 
 /// The worker.
@@ -414,29 +412,34 @@ impl Worker {
         }
     }
 
+    /// Updates `state.json`, logging a warning on failure. Returns whether the save succeeded.
+    async fn save_state(&self, f: impl FnOnce(&mut crate::state::State) + Send + 'static) -> bool {
+        match self.edge.state.update_async(f).await {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
+                false
+            }
+        }
+    }
+
     /// Writes marked started that have no result: the edge stopped during them.
     async fn recover_interrupted(&self) {
         let st = self.edge.state.get();
         if st.unifi_writes_started.is_empty() {
             return;
         }
-        let r = self
-            .edge
-            .state
-            .update_async(|s| {
-                for id in std::mem::take(&mut s.unifi_writes_started) {
-                    s.applied.controller_writes.entry(id).or_insert_with(|| {
-                        failed(ControllerError::new(
-                            code::INTERRUPTED,
-                            "the edge stopped during the write; read the controller before retrying",
-                        ))
-                    });
-                }
-            })
-            .await;
-        if let Err(e) = r {
-            tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
-        }
+        self.save_state(|s| {
+            for id in std::mem::take(&mut s.unifi_writes_started) {
+                s.applied.controller_writes.entry(id).or_insert_with(|| {
+                    failed(ControllerError::new(
+                        code::INTERRUPTED,
+                        "the edge stopped during the write; read the controller before retrying",
+                    ))
+                });
+            }
+        })
+        .await;
     }
 
     fn on_neighbour(&mut self, ev: Result<NeighbourEvent, broadcast::error::RecvError>) {
@@ -461,7 +464,7 @@ impl Worker {
                         ),
                         std::net::IpAddr::V6(v6) => (
                             false,
-                            !is_link_local(v6)
+                            !v6.is_unicast_link_local()
                                 && self.known_v6.get(&m).is_none_or(|known| !known.contains(&v6)),
                         ),
                     }
@@ -591,17 +594,11 @@ impl Worker {
             let st = self.edge.state.get();
             if !st.applied.controller_nat.is_empty() || st.applied.controller_nat_rules != st.unifi_nat {
                 let wal = st.unifi_nat.clone();
-                if let Err(e) = self
-                    .edge
-                    .state
-                    .update_async(move |s| {
-                        s.applied.controller_nat.clear();
-                        s.applied.controller_nat_rules = wal;
-                    })
-                    .await
-                {
-                    tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
-                }
+                self.save_state(move |s| {
+                    s.applied.controller_nat.clear();
+                    s.applied.controller_nat_rules = wal;
+                })
+                .await;
             }
             self.nat_seen = None;
             return;
@@ -681,21 +678,12 @@ impl Worker {
             picket_api::unifi_nat::nat_results_changed(&st.applied.controller_nat, &out.results)
                 || picket_api::unifi_nat::nat_rules_changed(&st.applied.controller_nat_rules, &out.rules);
         let (results, rules) = (out.results, out.rules);
-        let saved = match self
-            .edge
-            .state
-            .update_async(move |s| {
+        let saved = self
+            .save_state(move |s| {
                 s.applied.controller_nat = results;
                 s.applied.controller_nat_rules = rules;
             })
-            .await
-        {
-            Ok(()) => true,
-            Err(e) => {
-                tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
-                false
-            }
-        };
+            .await;
         if saved && nat_changed {
             self.edge.heartbeat_now.notify_one();
         }
@@ -764,27 +752,20 @@ impl Worker {
             return true;
         }
         let results = self.unsaved.clone();
-        let r = self
-            .edge
-            .state
-            .update_async(move |s| {
+        if !self
+            .save_state(move |s| {
                 for (id, res) in results {
                     s.unifi_writes_started.retain(|x| *x != id);
                     s.applied.controller_writes.insert(id, res);
                 }
             })
-            .await;
-        match r {
-            Ok(()) => {
-                self.unsaved.clear();
-                *saved_any = true;
-                true
-            }
-            Err(e) => {
-                tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
-                false
-            }
+            .await
+        {
+            return false;
         }
+        self.unsaved.clear();
+        *saved_any = true;
+        true
     }
 
     /// Makes the manifest's writes not yet acted on, coalescing the heartbeat wake to at most one
@@ -862,13 +843,7 @@ impl Worker {
                         break;
                     }
                     let id = w.id.clone();
-                    if let Err(e) = self
-                        .edge
-                        .state
-                        .update_async(move |s| s.unifi_writes_started.push(id))
-                        .await
-                    {
-                        tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
+                    if !self.save_state(move |s| s.unifi_writes_started.push(id)).await {
                         continue;
                     }
                     wrote = true;
@@ -921,14 +896,8 @@ impl Worker {
             return;
         }
         let keep: HashSet<String> = ids.iter().map(|s| (*s).to_owned()).collect();
-        if let Err(e) = self
-            .edge
-            .state
-            .update_async(move |s| s.applied.controller_writes.retain(|k, _| keep.contains(k)))
-            .await
-        {
-            tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
-        }
+        self.save_state(move |s| s.applied.controller_writes.retain(|k, _| keep.contains(k)))
+            .await;
     }
 
     /// Writes the controller accepted that this complete read shows done.
@@ -948,7 +917,7 @@ impl Worker {
                 .site
                 .as_ref()
                 .filter(|s| s.id == w.site)
-                .is_some_and(|s| write::confirms(&w.op, s))
+                .is_some_and(|s| w.op.confirmed_by(s))
             {
                 verified.push(w.id.clone());
             }
@@ -956,23 +925,17 @@ impl Worker {
         if verified.is_empty() {
             return;
         }
-        if let Err(e) = self
-            .edge
-            .state
-            .update_async(move |s| {
-                for id in verified {
-                    if let Some(r) = s.applied.controller_writes.get_mut(&id)
-                        && r.state == WriteState::Accepted
-                    {
-                        r.state = WriteState::Verified;
-                        r.error = None;
-                    }
+        self.save_state(move |s| {
+            for id in verified {
+                if let Some(r) = s.applied.controller_writes.get_mut(&id)
+                    && r.state == WriteState::Accepted
+                {
+                    r.state = WriteState::Verified;
+                    r.error = None;
                 }
-            })
-            .await
-        {
-            tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
-        }
+            }
+        })
+        .await;
     }
 
     async fn read_and_send(&mut self) {
@@ -988,7 +951,7 @@ impl Worker {
         let refresh = self.refresh.clone();
         let pending: Vec<String> = std::mem::take(&mut self.pending_macs).into_iter().collect();
         self.last_read = Some(Instant::now());
-        let read_id = format!("{:016x}", rand::random::<u64>());
+        let read_id = picket_api::ids::new_id64();
         let started_boot = crate::assignment::Now::read().boot;
         let clock_synced = self.edge.clock.synced();
         let started_at = Timestamp::now();
@@ -1056,14 +1019,8 @@ impl Worker {
                 if self.refresh.as_ref() == Some(&r) {
                     self.refresh = None;
                 }
-                if let Err(e) = self
-                    .edge
-                    .state
-                    .update_async(move |s| s.applied.controller_refresh = Some(r))
-                    .await
-                {
-                    tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
-                }
+                self.save_state(move |s| s.applied.controller_refresh = Some(r))
+                    .await;
             }
             // MACs the neighbour table showed that this read still doesn't know: once more,
             // shortly, in case the controller hadn't seen them yet.
@@ -1174,7 +1131,7 @@ impl Worker {
             let base = self.topology.base(generation, &site.id, at_ms);
             let (snapshot, macs) = topology::snapshot(base, &places, &inv.read_id, at_ms);
             let mut b = topology::batch(
-                format!("{:016x}", rand::random::<u64>()),
+                picket_api::ids::new_id64(),
                 generation,
                 &site.id,
                 Some((&inv.read_id, at_ms, snapshot)),
@@ -1213,7 +1170,10 @@ impl Worker {
             cursor,
         } in batches
         {
-            let body = match encode_json(&b) {
+            let body = match serde_json::to_vec(&b)
+                .map_err(std::io::Error::other)
+                .and_then(|j| gzip(&j))
+            {
                 Ok(b) => b,
                 Err(e) => {
                     tracing::warn!("encoding the topology: {}", crate::diag::cap(e));
@@ -1228,21 +1188,15 @@ impl Worker {
                     }
                     if let Some(to) = cursor {
                         let (generation, site) = (b.generation.clone(), b.site.clone());
-                        if let Err(e) = self
-                            .edge
-                            .state
-                            .update_async(move |s| {
-                                crate::state::TopologyCursor::advance(
-                                    &mut s.unifi_topology_cursor,
-                                    &generation,
-                                    &site,
-                                    to,
-                                );
-                            })
-                            .await
-                        {
-                            tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
-                        }
+                        self.save_state(move |s| {
+                            crate::state::TopologyCursor::advance(
+                                &mut s.unifi_topology_cursor,
+                                &generation,
+                                &site,
+                                to,
+                            );
+                        })
+                        .await;
                     }
                 }
                 Ok(_) => tracing::warn!("core acknowledged another topology batch; sending again later"),
@@ -1262,16 +1216,10 @@ struct Batch {
     cursor: Option<crate::state::HistoryCursor>,
 }
 
-/// `fe80::/10`: a link's own, never one a read lists.
-fn is_link_local(a: std::net::Ipv6Addr) -> bool {
-    a.segments()[0] & 0xffc0 == 0xfe80
-}
-
-/// Gzip JSON of `v`.
-fn encode_json<T: serde::Serialize>(v: &T) -> std::io::Result<Bytes> {
-    let json = serde_json::to_vec(v).map_err(std::io::Error::other)?;
+/// Gzip `bytes`.
+fn gzip(bytes: &[u8]) -> std::io::Result<Bytes> {
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    gz.write_all(&json)?;
+    gz.write_all(bytes)?;
     Ok(Bytes::from(gz.finish()?))
 }
 

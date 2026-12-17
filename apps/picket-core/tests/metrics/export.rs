@@ -302,8 +302,7 @@ const NOT_METRICS: &[&str] = &[
     "diag_log",
     // A read hint for the UniFi controller (#729): an opaque id core acts on, not a series.
     "unifi_hint",
-    // UniFi network policies as applied (#729 §5): stored per network and family
-    // (`unifi_network_status`), not a series.
+    // UniFi network policies as applied: read directly from the edge's heartbeat, not a series.
     "unifi_networks",
 ];
 

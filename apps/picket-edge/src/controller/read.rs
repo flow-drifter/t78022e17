@@ -136,10 +136,7 @@ fn addr(s: Option<&str>) -> Option<IpAddr> {
 
 /// A subnet as the contract carries it (`192.168.1.1/24`), when it parses.
 fn subnet(s: &str) -> Option<String> {
-    let (a, l) = s.trim().split_once('/')?;
-    let a: IpAddr = a.parse().ok()?;
-    let l: u8 = l.parse().ok()?;
-    (l <= if a.is_ipv4() { 32 } else { 128 }).then(|| format!("{a}/{l}"))
+    picket_api::unifi::parse_subnet(s.trim()).map(|(a, l)| format!("{a}/{l}"))
 }
 
 /// The gateway types: USG, UDM/UCG family, UXG.
@@ -284,19 +281,24 @@ fn site_devices(l: &SiteLists) -> Result<(Vec<DeviceInfo>, bool), ControllerErro
     Ok((devices, adoption_reported))
 }
 
+fn group_members(what: &str, listed: Option<&[String]>) -> Result<Vec<String>, ControllerError> {
+    let listed = listed.ok_or_else(|| no_members(what))?;
+    bound(&format!("{what} members"), listed.len(), MAX_GROUP_MEMBERS)?;
+    let mut members = BTreeSet::new();
+    for m in listed {
+        if !members.insert(need_mac(&format!("{what} member"), m)?) {
+            return Err(twice(&format!("{what} members")));
+        }
+    }
+    Ok(members.into_iter().collect())
+}
+
 fn site_groups(l: &SiteLists) -> Result<(BTreeMap<String, Group>, Vec<Group>), ControllerError> {
     // Groups and tags: only client groups (`CLIENTS`); members by MAC.
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
     for g in l.groups.iter().flatten().filter(|g| g.kind == CLIENTS) {
         let id = object_id("group", &g.id)?;
-        let listed = g.members.as_deref().ok_or_else(|| no_members("group"))?;
-        bound("group members", listed.len(), MAX_GROUP_MEMBERS)?;
-        let mut members = BTreeSet::new();
-        for m in listed {
-            if !members.insert(need_mac("group member", m)?) {
-                return Err(twice("group members"));
-            }
-        }
+        let members = group_members("group", g.members.as_deref())?;
         if groups.contains_key(&id) {
             return Err(twice("groups"));
         }
@@ -305,21 +307,14 @@ fn site_groups(l: &SiteLists) -> Result<(BTreeMap<String, Group>, Vec<Group>), C
             Group {
                 id,
                 name: clean(&g.name),
-                members: members.into_iter().collect(),
+                members,
             },
         );
     }
     let mut tags = Vec::new();
     let mut tag_ids = BTreeSet::new();
     for t in l.tags.iter().flatten() {
-        let listed = t.member_device_macs.as_deref().ok_or_else(|| no_members("tag"))?;
-        bound("tag members", listed.len(), MAX_GROUP_MEMBERS)?;
-        let mut members = BTreeSet::new();
-        for m in listed {
-            if !members.insert(need_mac("tag member", m)?) {
-                return Err(twice("tag members"));
-            }
-        }
+        let members = group_members("tag", t.member_device_macs.as_deref())?;
         let id = object_id("tag", &t.id)?;
         if !tag_ids.insert(id.clone()) {
             return Err(twice("tags"));
@@ -327,7 +322,7 @@ fn site_groups(l: &SiteLists) -> Result<(BTreeMap<String, Group>, Vec<Group>), C
         tags.push(Group {
             id,
             name: clean(&t.name),
-            members: members.into_iter().collect(),
+            members,
         });
     }
     tags.sort_by(|a, b| a.id.cmp(&b.id));

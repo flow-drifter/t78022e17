@@ -750,9 +750,9 @@ fn reads_show_writes() {
         mac: mac(2),
         name: "Printer".into(),
     };
-    assert!(!store::shows(&inv, &rename));
+    assert!(!rename.confirmed_by(&inv));
     inv.clients[1].name = Some("Printer".into());
-    assert!(store::shows(&inv, &rename));
+    assert!(rename.confirmed_by(&inv));
     let name_device = |name: &str| WriteOp::RenameDevice {
         mac: inv.devices[0].mac.clone(),
         name: name.into(),
@@ -762,8 +762,8 @@ fn reads_show_writes() {
         name_device("Attic"),
         name_device(""),
     );
-    assert!(store::shows(&inv, &known) && !store::shows(&inv, &other));
-    assert!(store::shows(&inv, &cleared), "listed with its model's name");
+    assert!(known.confirmed_by(&inv) && !other.confirmed_by(&inv));
+    assert!(cleared.confirmed_by(&inv), "listed with its model's name");
     // In the profile's group and in no other of Picket's; someone else's group is no matter.
     let join = WriteOp::SetProfiles {
         kind: GroupKind::ClientGroup,
@@ -776,22 +776,22 @@ fn reads_show_writes() {
         group("g2", "Picket:Allow:home", &[2]),
         group("g3", "Printers", &[2]),
     ];
-    assert!(!store::shows(&inv, &join));
+    assert!(!join.confirmed_by(&inv));
     inv.groups[0].members.push(mac(2));
-    assert!(!store::shows(&inv, &join), "still in another of Picket's");
+    assert!(!join.confirmed_by(&inv), "still in another of Picket's");
     inv.groups[1].members.clear();
-    assert!(store::shows(&inv, &join));
+    assert!(join.confirmed_by(&inv));
     let create = WriteOp::CreateGroup {
         kind: picket_api::unifi::GroupKind::DeviceTag,
         name: "Picket:Profile:kids".into(),
     };
-    assert!(!store::shows(&inv, &create));
+    assert!(!create.confirmed_by(&inv));
     inv.tags.push(Group {
         id: "t-new".into(),
         name: "Picket:Profile:kids".into(),
         members: vec![],
     });
-    assert!(store::shows(&inv, &create));
+    assert!(create.confirmed_by(&inv));
     let (kind, name) = (picket_api::unifi::GroupKind::DeviceTag, "Picket:Profile:kids");
     let merge = WriteOp::MergeGroups {
         kind,
@@ -804,9 +804,9 @@ fn reads_show_writes() {
         id: "t-new".into(),
         name: name.into(),
     };
-    assert!(!store::shows(&inv, &merge) && !store::shows(&inv, &delete));
+    assert!(!merge.confirmed_by(&inv) && !delete.confirmed_by(&inv));
     inv.tags.retain(|t| t.id != "t-new");
-    assert!(store::shows(&inv, &merge) && store::shows(&inv, &delete));
+    assert!(merge.confirmed_by(&inv) && delete.confirmed_by(&inv));
 }
 
 #[test]

@@ -539,6 +539,41 @@ pub enum WriteOp {
     },
 }
 
+impl WriteOp {
+    /// Whether `site` as read shows the effect of this write.
+    pub fn confirmed_by(&self, site: &SiteInventory) -> bool {
+        let list = |kind: GroupKind| match kind {
+            GroupKind::ClientGroup => &site.groups,
+            GroupKind::DeviceTag => &site.tags,
+        };
+        match self {
+            Self::RenameClient { mac, name } => site
+                .clients
+                .iter()
+                .any(|c| c.mac == *mac && c.name.as_deref().unwrap_or("") == name),
+            // Without a name the controller lists its model's, so any name shows one cleared.
+            Self::RenameDevice { mac, name } => site
+                .devices
+                .iter()
+                .any(|d| d.mac == *mac && (name.is_empty() || d.name == *name)),
+            Self::SetProfiles {
+                kind,
+                mac,
+                profile,
+                allowed,
+            } => gives_access(list(*kind), mac, &access_names(profile.as_deref(), allowed)),
+            Self::RemoveMember { mac, group } => !site
+                .groups
+                .iter()
+                .any(|g| g.id == *group && g.members.contains(mac)),
+            Self::CreateGroup { kind, name } => list(*kind).iter().any(|g| g.name == *name),
+            Self::MergeGroups { kind, from: id, .. } | Self::DeleteGroup { kind, id, .. } => {
+                !list(*kind).iter().any(|g| g.id == *id)
+            }
+        }
+    }
+}
+
 /// What core lets an edge do to its controller now (`requests.controller_authority`).
 /// It travels with the requests, apart from the config: a config core holds back, or one the
 /// edge fails to activate, keeps the controller it names, but never the right to write to it.

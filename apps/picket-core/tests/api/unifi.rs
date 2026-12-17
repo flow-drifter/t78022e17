@@ -2864,12 +2864,12 @@ async fn live_network_status_updates_policy_ui_without_extra_db_write() {
     .await;
 
     // Confirm SQLite was NOT written by the early heartbeat.
-    let db_dns: String = c
+    let stored_hb: String = c
         .state
         .db
         .read(move |conn| {
             conn.query_row(
-                "SELECT dns_state FROM unifi_network_status WHERE edge_id = ?1 AND network_id = 'lan' AND family = 'ipv4'",
+                "SELECT heartbeat_json FROM edge_status WHERE edge_id = ?1",
                 [id1],
                 |row| row.get(0),
             )
@@ -2877,9 +2877,155 @@ async fn live_network_status_updates_policy_ui_without_extra_db_write() {
         })
         .await
         .unwrap();
+    let stored_hb: Value = serde_json::from_str(&stored_hb).unwrap();
     assert_eq!(
-        db_dns, "missing",
-        "live status overlay must not trigger an extra database write"
+        stored_hb["unifi_networks"][0]["families"][0]["dns"],
+        json!("missing"),
+        "live status read must not trigger an extra database write"
+    );
+}
+
+/// Core restarts reload `edge_status` into `EdgeHub`: `status_at` must stay core's receipt time
+/// (not the edge's skewed `hb.ts`), and a reconnecting `hello` that clears or changes
+/// `controller_nat` must not revert to an older stored heartbeat after restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nat_results_and_status_at_survive_core_restart() {
+    let (c, e1, _e2) = setup(json!({})).await;
+    let id1 = e1.id.clone();
+    let mut r = read("restart-r1", Timestamp::now(), true, "Emma");
+    r["capabilities"]["nat"] = json!(true);
+    post_read(&c, &e1, &r).await;
+    let g = generation(&c, &e1).await;
+    let _lan = bind(&c, &e1, json!({"object": "lan", "profile": "home"})).await;
+
+    let (mut ws1, _) = e1.session(hello("b1")).await;
+    let key = picket_api::unifi_nat::nat_key(&id1, "lan", picket_api::unifi_nat::Family::Ipv4);
+    let marker = "1122334455667788";
+    let now = Timestamp::now().as_second();
+    // Deliberately skewed edge clock (1 hour behind core).
+    let skewed_ts = Timestamp::from_second(now - 3600).unwrap();
+    let mut hb = heartbeat("b1", skewed_ts, 1000, 0);
+    hb["unifi_networks"] = json!([{
+        "network": "lan", "generation": g, "redirect": true, "ipv6": "reject", "destination": "off",
+        "interface": "br0",
+        "families": [{"family": "ipv4", "dns": "redirect", "target": "192.168.1.1:5353", "destination": "off"}]
+    }]);
+    hb["applied"] = json!({
+        "controller_nat": {
+            key.clone(): {
+                "state": "verified", "key": key, "generation": g, "family": "ipv4",
+                "target": "192.168.1.1:5353", "rule_id": "aaaaaaaaaaaaaaaaaaaaaaaa",
+                "marker": marker, "at": now
+            }
+        },
+        "controller_nat_rules": {
+            marker: {
+                "marker": marker, "key": key, "generation": g, "edge": id1,
+                "network": "lan", "family": "ipv4", "rule_id": "aaaaaaaaaaaaaaaaaaaaaaaa",
+                "state": "owned", "at": now
+            }
+        }
+    });
+    stored_heartbeat(&c, &e1, &mut ws1, json!({"type": "heartbeat", "data": hb})).await;
+
+    let policies = async || {
+        let (st, v) = get(&c, &format!("/unifi/network-policies?edge={id1}")).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        v.as_array().unwrap().clone()
+    };
+    let before = policies()
+        .await
+        .into_iter()
+        .find(|r| r["network"] == "lan")
+        .unwrap();
+    let receipt_at = before["status_at"].as_str().unwrap().to_owned();
+    assert_ne!(
+        receipt_at,
+        skewed_ts.to_string(),
+        "status_at must be core's receipt time, not the edge's skewed clock"
+    );
+    assert_eq!(before["nat"][0]["state"], json!("verified"));
+
+    // Edge reconnects with a hello reporting failed NAT (no heartbeat yet).
+    drop(ws1);
+    let mut h2 = hello("b2");
+    h2["applied"] = json!({
+        "controller_nat": {
+            key.clone(): {
+                "state": "failed", "key": key, "generation": g, "family": "ipv4",
+                "target": "192.168.1.1:5353", "marker": marker, "at": now + 10,
+                "error": {"code": "rejected", "detail": "controller refused"}
+            }
+        },
+        "controller_nat_rules": {
+            marker: {
+                "marker": marker, "key": key, "generation": g, "edge": id1,
+                "network": "lan", "family": "ipv4", "rule_id": "aaaaaaaaaaaaaaaaaaaaaaaa",
+                "state": "owned", "at": now + 10
+            }
+        }
+    });
+    let (_ws2, _) = e1.session(h2).await;
+
+    // Simulate a core restart by reloading EdgeHub's live state from SQLite.
+    let hub = c.state.edges.hub.clone();
+    c.state
+        .db
+        .read(move |conn| {
+            hub.load_live(conn)?;
+            Ok::<_, picket_core::error::CoreError>(())
+        })
+        .await
+        .unwrap();
+
+    let after = policies()
+        .await
+        .into_iter()
+        .find(|r| r["network"] == "lan")
+        .unwrap();
+    assert_eq!(
+        after["status_at"],
+        json!(receipt_at),
+        "status_at after restart must remain core's receipt time"
+    );
+    assert_eq!(
+        after["nat"][0]["state"],
+        json!("failed"),
+        "hello's NAT result must survive restart without reverting to older heartbeat"
+    );
+
+    // A hello that clears controller_nat also survives restart without resurrecting older results.
+    drop(_ws2);
+    let mut h3 = hello("b3");
+    h3["applied"] = json!({
+        "controller_nat": {},
+        "controller_nat_rules": {
+            marker: {
+                "marker": marker, "key": key, "generation": g, "edge": id1,
+                "network": "lan", "family": "ipv4", "rule_id": "aaaaaaaaaaaaaaaaaaaaaaaa",
+                "state": "owned", "at": now + 20
+            }
+        }
+    });
+    let (_ws3, _) = e1.session(h3).await;
+    let hub = c.state.edges.hub.clone();
+    c.state
+        .db
+        .read(move |conn| {
+            hub.load_live(conn)?;
+            Ok::<_, picket_core::error::CoreError>(())
+        })
+        .await
+        .unwrap();
+    let cleared = policies()
+        .await
+        .into_iter()
+        .find(|r| r["network"] == "lan")
+        .unwrap();
+    assert_eq!(
+        cleared["nat"],
+        json!([]),
+        "hello clearing NAT results must survive restart without resurrecting older heartbeat"
     );
 }
 

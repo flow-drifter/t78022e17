@@ -37,11 +37,7 @@ pub fn error(e: picket_unifi::Error) -> ControllerError {
 
 /// 64 lowercase hex digits as bytes.
 fn parse_hex32(s: &str) -> Option<[u8; 32]> {
-    if s.len() != 64
-        || !s
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
+    if !picket_api::ids::is_object_id(s) {
         return None;
     }
     let mut out = [0u8; 32];

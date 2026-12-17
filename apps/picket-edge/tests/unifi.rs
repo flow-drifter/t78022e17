@@ -441,7 +441,7 @@ async fn writes_change_only_what_they_name_and_are_read_back() {
 
     // A later read confirms what a write did.
     let inv = read::read(&c, &cfg, "r1".into()).await;
-    assert!(write::confirms(&create.op, inv.site.as_ref().unwrap()));
+    assert!(create.op.confirmed_by(inv.site.as_ref().unwrap()));
 
     // A creation the controller answers without the new id is verified by its name.
     f.with(|s| s.anonymous_creates = true);
@@ -499,7 +499,7 @@ async fn a_unifi_device_is_renamed_and_its_name_cleared() {
         assert!(done.verified, "{to:?}: {done:?}");
         assert_eq!(name(), shown);
         let inv = read::read(&c, &f.config(), "r1".into()).await;
-        assert!(write::confirms(&op.op, inv.site.as_ref().unwrap()), "{to:?}");
+        assert!(op.op.confirmed_by(inv.site.as_ref().unwrap()), "{to:?}");
     }
     let path = format!("/proxy/network/api/s/default/rest/device/{ID}");
     let sent = f.writes_seen();
@@ -575,7 +575,7 @@ async fn the_last_profile_set_is_the_only_one() {
         assert!(write::apply(&c, "default", &op, &open).await.unwrap().verified);
         assert_eq!(holds(), want);
         let inv = read::read(&c, &f.config(), "r1".into()).await;
-        assert!(write::confirms(&op.op, inv.site.as_ref().unwrap()));
+        assert!(op.op.confirmed_by(inv.site.as_ref().unwrap()));
     }
 }
 
@@ -740,8 +740,8 @@ async fn a_group_is_deleted_by_id_while_it_has_its_name() {
     assert_eq!(left_groups, ["g2"]);
     let left_tags: Vec<&str> = inv_site.tags.iter().map(|t| t.id.as_str()).collect();
     assert_eq!(left_tags, ["t2"]);
-    assert!(write::confirms(&group_op.op, inv_site));
-    assert!(write::confirms(&tag_op.op, inv_site));
+    assert!(group_op.op.confirmed_by(inv_site));
+    assert!(tag_op.op.confirmed_by(inv_site));
     // Gone already: done without another write.
     let sent = f.writes_seen().len();
     for op in [&group_op, &tag_op] {
@@ -1755,7 +1755,7 @@ async fn a_later_read_verifies_a_creation_whose_read_back_failed() {
     assert!(!done.verified);
     assert!(done.error.is_some());
     let inv = read::read(&c, &cfg, "r1".into()).await;
-    assert!(write::confirms(&create.op, inv.site.as_ref().unwrap()));
+    assert!(create.op.confirmed_by(inv.site.as_ref().unwrap()));
 }
 
 #[tokio::test]
