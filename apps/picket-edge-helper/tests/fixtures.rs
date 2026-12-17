@@ -476,7 +476,13 @@ fn ambiguous_zone_dispatch_is_an_unknown_layout() {
             .any(|x| x == "-i br10 -j PICKET-MON")
     );
     // A zone chain that sends some of its traffic to a second zone→External chain.
+    // Give br10 a routed IPv6 prefix so IPv6 layout findings apply to both interfaces in the zone.
     let mut g = ids("filter-default-allow.rules");
+    g.b.st().addrs.push(picket_edge_helper::iptables::nat::IfAddr {
+        ifname: "br10".into(),
+        addr: "2001:db8:10::1".parse().expect("valid v6 addr"),
+        prefix: 64,
+    });
     let mut t = g.b.table(Family::V6, TableName::Filter);
     t.chains
         .iter_mut()
