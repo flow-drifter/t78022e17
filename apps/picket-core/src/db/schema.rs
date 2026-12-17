@@ -155,9 +155,12 @@ pub struct Schema {
 /// their immutable internal `id`.
 /// Version 58: `bundle_psl_hits.icann` records whether each blocked public suffix belongs to the
 /// ICANN section (warning) or the PSL private section (info).
+/// Version 59: `unifi_network_status` and `unifi_nat_results` are replaced by `unifi_nat_targets`,
+/// keeping only each network family's proven redirect target while status and NAT results are read
+/// straight from `edge_status` (`heartbeat_json`, `heartbeat_at`, `applied_json`) (#742).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 58,
+    version: 59,
     sql: CORE_SQL,
 };
 
@@ -1118,6 +1121,8 @@ CREATE TABLE edge_status (
     previous_versions_json TEXT,
     conditions_json TEXT,
     heartbeat_json TEXT,
+    heartbeat_at TEXT,
+    applied_json TEXT,
     session_addr TEXT,
     update_result_json TEXT,
     -- hello_json: the last hello's release, architecture, firmware (and when it last changed),
@@ -2282,30 +2287,17 @@ CREATE TABLE unifi_edge_state (
     gateway_id TEXT
 ) STRICT;
 
--- Per edge, network and family, what the edge last reported of its network policy
--- (#729). generation: the controller generation of the assignment the edge resolved the network
--- from. target: the listener a redirect must reach (`ip:port`), proven answering by the edge, kept
--- from the last report that named one, so an edge's outage keeps its NAT intent's target (queries
--- fail closed); core uses it only under the generation in force.
-CREATE TABLE unifi_network_status (
+-- Per edge, network and family, the redirect listener (`ip:port`) the edge last proved answering
+-- under the controller generation in force (#742). Kept separately from `edge_status.heartbeat_json`
+-- because a proven target outlives a report without one (so an edge's outage keeps the redirect
+-- and queries fail closed); core uses it only under the generation in force.
+CREATE TABLE unifi_nat_targets (
     edge_id TEXT NOT NULL,
     network_id TEXT NOT NULL,
     family TEXT NOT NULL,
     generation TEXT NOT NULL,
-    interface TEXT,
-    ingress_reason TEXT,
-    dns_state TEXT NOT NULL,
-    dns_reason TEXT,
-    destination_state TEXT NOT NULL,
-    destination_reason TEXT,
-    target TEXT,
-    target_at TEXT,
-    reported_at TEXT NOT NULL,
-    -- What the edge applied when it reported this (`unifi_nat::AppliedNetwork`; `Ipv6Dns` and
-    -- `FwMode` as text): a report of anything else is never shown as the current one's.
-    redirect INTEGER NOT NULL,
-    ipv6 TEXT NOT NULL,
-    destination TEXT NOT NULL,
+    target TEXT NOT NULL,
+    target_at TEXT NOT NULL,
     PRIMARY KEY (edge_id, network_id, family)
 ) STRICT, WITHOUT ROWID;
 
@@ -2324,28 +2316,6 @@ CREATE TABLE unifi_network_approvals (
     approved_at TEXT NOT NULL,
     PRIMARY KEY (edge_id, network_id)
 ) STRICT, WITHOUT ROWID;
-
--- Each edge's result for each of its port-53 NAT intents (`applied.controller_nat`), by the
--- reporting edge and the intent's key (`unifi_nat::nat_key`), with the generation it was answered
--- under: one edge's report never replaces another's. conflicts: administrators' rule ids,
--- space-separated.
-CREATE TABLE unifi_nat_results (
-    target TEXT,
-    intent_key TEXT NOT NULL,
-    edge_id TEXT NOT NULL,
-    generation TEXT NOT NULL,
-    family TEXT NOT NULL,
-    state TEXT NOT NULL,
-    rule_id TEXT,
-    marker TEXT,
-    conflicts TEXT NOT NULL,
-    drift INTEGER NOT NULL,
-    error_code TEXT,
-    error_detail TEXT,
-    checked_at INTEGER NOT NULL,
-    reported_at TEXT NOT NULL,
-    PRIMARY KEY (edge_id, intent_key)
-) STRICT;
 
 -- Every port-53 NAT rule Picket created (#729), by the random marker in its description, until
 -- its edge reads it back as gone (`state` removed) or a person dismisses one it can't prove gone.
@@ -2714,10 +2684,9 @@ mod tests {
         "unifi_deletions",
         "unifi_edge_state",
         "unifi_membership",
-        "unifi_nat_results",
         "unifi_nat_rules",
+        "unifi_nat_targets",
         "unifi_network_approvals",
-        "unifi_network_status",
         "unifi_reads",
         "unifi_sites",
         "unifi_topology",

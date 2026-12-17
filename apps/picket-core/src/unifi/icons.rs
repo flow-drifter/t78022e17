@@ -29,13 +29,6 @@ fn bounded(path: &Path, limit: u64) -> Option<Vec<u8>> {
     (bytes.len() as u64 <= limit).then_some(bytes)
 }
 
-fn valid_hash(hash: &str) -> bool {
-    hash.len() == 64
-        && hash
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 /// Most uploaded icons listed for the importer.
 const MAX_UPLOADS: usize = 10_000;
 
@@ -56,7 +49,7 @@ pub(super) fn resolve(dir: &Path, inv: &mut Inventory) -> Catalogue {
         }
         art.keys
             .iter()
-            .find_map(|k| index.get(k).filter(|v| valid_hash(v)).cloned())
+            .find_map(|k| index.get(k).filter(|v| picket_api::ids::is_object_id(v)).cloned())
     };
     if let Some(site) = &mut inv.site {
         for c in &mut site.clients {
@@ -97,7 +90,7 @@ pub(super) fn list_uploads(dir: &Path, edge: &str, uploads: &Catalogue) -> anyho
 
 /// Only a verified, locally imported thumbnail can leave the authenticated UI API.
 fn thumbnail(dir: &Path, hash: &str) -> Option<Vec<u8>> {
-    if !valid_hash(hash) {
+    if !picket_api::ids::is_object_id(hash) {
         return None;
     }
     let data = bounded(&dir.join(format!("{hash}.png")), 96 << 10)?;

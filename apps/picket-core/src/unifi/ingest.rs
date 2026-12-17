@@ -50,40 +50,48 @@ pub(super) fn no_controller() -> Response {
     )
 }
 
-fn retry(mut r: Response) -> Response {
+pub(super) fn retry(mut r: Response) -> Response {
     r.headers_mut()
         .insert(header::RETRY_AFTER, HeaderValue::from_static("10"));
     r
 }
 
-pub async fn inventory(
-    State(state): State<SharedState>,
-    Extension(peer): Extension<EdgePeer>,
-    headers: HeaderMap,
+/// Shared preamble for `POST /v1/unifi/inventory` and `POST /v1/unifi/topology`: verifies the edge
+/// has a controller and core's clock is synchronised, reads the bounded (optionally gzip) body,
+/// checks `refused_since`, decodes JSON as `T`, and runs `finish` on a blocking thread.
+pub(super) async fn decode_upload<T, F, O>(
+    state: &SharedState,
+    peer: &EdgePeer,
+    headers: &HeaderMap,
     body: Body,
-) -> Response {
+    what: &'static str,
+    kind: &'static str,
+    finish: F,
+) -> Result<O, Response>
+where
+    T: serde::de::DeserializeOwned,
+    F: FnOnce(T) -> Result<O, (StatusCode, &'static str, String)> + Send + 'static,
+    O: Send + 'static,
+{
     let edge = peer.edge_id.clone();
-    let controller = match state
+    let controller = state
         .db
         .read(move |c| super::store::controller(c, &edge).map_err(CoreError::from))
         .await
-    {
-        Ok(c) => c,
-        Err(e) => {
+        .map_err(|e| {
             tracing::warn!(error = %e, "reading the UniFi controller failed");
-            return retry(error(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "try again"));
-        }
-    };
-    // Checked again when the read is stored.
+            retry(error(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "try again"))
+        })?;
+    // Checked again when the payload is stored.
     if controller.is_none() {
-        return no_controller();
+        return Err(no_controller());
     }
     if !state.clock.synced() {
-        return retry(error(
+        return Err(retry(error(
             StatusCode::SERVICE_UNAVAILABLE,
             "clock_unsynced",
-            "core's clock isn't synchronised, so it can't date the read",
-        ));
+            format!("core's clock isn't synchronised, so it can't date the {what}"),
+        )));
     }
     let gzip = headers
         .get(header::CONTENT_ENCODING)
@@ -91,29 +99,32 @@ pub async fn inventory(
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("gzip"));
     let bytes = match tokio::time::timeout(BODY_DEADLINE, read_capped(body, MAX_INVENTORY_BYTES)).await {
         Err(_) => {
-            return error(
+            return Err(error(
                 StatusCode::REQUEST_TIMEOUT,
                 "timeout",
-                "the read arrived too slowly",
-            );
+                format!("the {what} arrived too slowly"),
+            ));
         }
         Ok(Err(BodyError::TooLarge)) => {
-            return error(
+            return Err(error(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "too_large",
-                "the read is too large",
-            );
+                format!("the {what} is too large"),
+            ));
         }
         Ok(Err(BodyError::Unreadable)) => {
-            return error(StatusCode::BAD_REQUEST, "bad_body", "the body couldn't be read");
+            return Err(error(
+                StatusCode::BAD_REQUEST,
+                "bad_body",
+                "the body couldn't be read",
+            ));
         }
         Ok(Ok(b)) => b,
     };
-    if let Some(r) = refused_since(&state, &peer).await {
-        return r;
+    if let Some(r) = refused_since(state, peer).await {
+        return Err(r);
     }
-    let dir = state.data_dir.join("unifi-icons");
-    let parsed = tokio::task::spawn_blocking(move || -> Result<_, (StatusCode, &'static str, String)> {
+    let parsed = tokio::task::spawn_blocking(move || -> Result<O, (StatusCode, &'static str, String)> {
         let raw = if gzip {
             crate::logs::decode::gunzip(&bytes, MAX_INVENTORY_BYTES).map_err(|e| {
                 (
@@ -125,23 +136,47 @@ pub async fn inventory(
         } else {
             bytes.to_vec()
         };
-        let mut inv: Inventory = serde_json::from_slice(&raw).map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                "bad_body",
-                format!("not an inventory: {e}"),
-            )
-        })?;
-        inv.check()
-            .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, "invalid", e))?;
-        let uploads = super::icons::resolve(&dir, &mut inv);
-        Ok((inv, uploads))
+        let val: T = serde_json::from_slice(&raw)
+            .map_err(|e| (StatusCode::BAD_REQUEST, "bad_body", format!("not {kind}: {e}")))?;
+        finish(val)
     })
     .await;
-    let (inv, uploads) = match parsed {
-        Ok(Ok(i)) => i,
-        Ok(Err((status, code, message))) => return error(status, code, message),
-        Err(_) => return retry(error(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "try again")),
+    match parsed {
+        Ok(Ok(out)) => Ok(out),
+        Ok(Err((status, code, message))) => Err(error(status, code, message)),
+        Err(_) => Err(retry(error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "try again",
+        ))),
+    }
+}
+
+pub async fn inventory(
+    State(state): State<SharedState>,
+    Extension(peer): Extension<EdgePeer>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let dir = state.data_dir.join("unifi-icons");
+    let (inv, uploads) = match decode_upload(
+        &state,
+        &peer,
+        &headers,
+        body,
+        "read",
+        "an inventory",
+        move |mut inv: Inventory| {
+            inv.check()
+                .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, "invalid", e))?;
+            let uploads = super::icons::resolve(&dir, &mut inv);
+            Ok((inv, uploads))
+        },
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(r) => return r,
     };
     if inv.clock_synced {
         let ahead = state.clock.now().as_second().saturating_add(super::MAX_SKEW_S);

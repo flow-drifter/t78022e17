@@ -48,18 +48,18 @@ use axum::Extension;
 use axum::Json;
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use picket_api::unifi::{
-    CLOCK_TOLERANCE_MS, MAX_INVENTORY_BYTES, MAX_NEIGHBOURS, MAX_PARENTS, PORT_LAG_MS, SNAPSHOT_GAP_MS,
-    Topology, TopologyAck, TopologyEvent, TopologyKind, TopologySource,
+    CLOCK_TOLERANCE_MS, MAX_NEIGHBOURS, MAX_PARENTS, PORT_LAG_MS, SNAPSHOT_GAP_MS, Topology, TopologyAck,
+    TopologyEvent, TopologyKind, TopologySource,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::edge_api::EdgePeer;
-use crate::edge_api::api::{BODY_DEADLINE, BodyError, error, read_capped, refused_since};
+use crate::edge_api::api::error;
 use crate::error::CoreError;
 use crate::logs::record::Rec;
 use crate::state::SharedState;
@@ -80,84 +80,23 @@ pub async fn ingest(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let edge = peer.edge_id.clone();
-    let controller = match state
-        .db
-        .read(move |c| super::store::controller(c, &edge).map_err(CoreError::from))
-        .await
-    {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!(error = %e, "reading the UniFi controller failed");
-            return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "try again");
-        }
-    };
-    if controller.is_none() {
-        return super::ingest::no_controller();
-    }
-    if !state.clock.synced() {
-        return error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "clock_unsynced",
-            "core's clock isn't synchronised, so it can't date the topology",
-        );
-    }
-    let gzip = headers
-        .get(header::CONTENT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("gzip"));
-    let bytes = match tokio::time::timeout(BODY_DEADLINE, read_capped(body, MAX_INVENTORY_BYTES)).await {
-        Err(_) => {
-            return error(
-                StatusCode::REQUEST_TIMEOUT,
-                "timeout",
-                "the topology arrived too slowly",
-            );
-        }
-        Ok(Err(BodyError::TooLarge)) => {
-            return error(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "too_large",
-                "the topology is too large",
-            );
-        }
-        Ok(Err(BodyError::Unreadable)) => {
-            return error(StatusCode::BAD_REQUEST, "bad_body", "the body couldn't be read");
-        }
-        Ok(Ok(b)) => b,
-    };
-    if let Some(r) = refused_since(&state, &peer).await {
-        return r;
-    }
-    let parsed =
-        tokio::task::spawn_blocking(move || -> Result<Topology, (StatusCode, &'static str, String)> {
-            let raw = if gzip {
-                crate::logs::decode::gunzip(&bytes, MAX_INVENTORY_BYTES).map_err(|e| {
-                    (
-                        StatusCode::BAD_REQUEST,
-                        "bad_body",
-                        format!("the body isn't gzip within bounds: {e}"),
-                    )
-                })?
-            } else {
-                bytes.to_vec()
-            };
-            let t: Topology = serde_json::from_slice(&raw).map_err(|e| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    "bad_body",
-                    format!("not a topology: {e}"),
-                )
-            })?;
+    let t = match super::ingest::decode_upload(
+        &state,
+        &peer,
+        &headers,
+        body,
+        "topology",
+        "a topology",
+        |t: Topology| {
             t.check()
                 .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, "invalid", e))?;
             Ok(t)
-        })
-        .await;
-    let t = match parsed {
-        Ok(Ok(t)) => t,
-        Ok(Err((status, code, message))) => return error(status, code, message),
-        Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "try again"),
+        },
+    )
+    .await
+    {
+        Ok(t) => t,
+        Err(r) => return r,
     };
     let now = state.clock.now();
     let edge = peer.edge_id.clone();
@@ -193,7 +132,11 @@ pub async fn ingest(
         ),
         Err(e) => {
             tracing::warn!(edge = %peer.edge_id, error = %e, "a UniFi topology batch wasn't stored; the edge sends it again");
-            error(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string())
+            super::ingest::retry(error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                e.to_string(),
+            ))
         }
     }
 }

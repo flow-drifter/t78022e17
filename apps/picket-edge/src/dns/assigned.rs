@@ -173,25 +173,31 @@ pub fn peer_ingress(peer: &SocketAddr) -> Option<u32> {
     }
 }
 
-/// The link the route back to `ip` leaves by: the connected subnet of `t` holding it most
-/// specifically. `Err` when two links hold it equally.
-pub(crate) fn route_link(t: &Table, ip: IpAddr) -> Result<Option<u32>, ()> {
-    let mut best: Option<(u8, u32)> = None;
+/// The value of `nets` whose subnet holds `ip` most specifically: `Ok(None)` for none, `Err(())`
+/// when two different values hold it equally.
+fn longest_prefix<T: Copy + Eq>(nets: &[(IpNet, T)], ip: IpAddr) -> Result<Option<T>, ()> {
+    let mut best: Option<(u8, T)> = None;
     let mut tied = false;
-    for (n, l) in &t.nets {
+    for &(n, v) in nets {
         if !n.contains(&ip) {
             continue;
         }
         match best {
             Some((len, _)) if n.prefix_len() < len => {}
-            Some((len, bl)) if n.prefix_len() == len => tied |= bl != *l,
+            Some((len, bv)) if n.prefix_len() == len => tied |= bv != v,
             _ => {
-                best = Some((n.prefix_len(), *l));
+                best = Some((n.prefix_len(), v));
                 tied = false;
             }
         }
     }
-    if tied { Err(()) } else { Ok(best.map(|(_, l)| l)) }
+    if tied { Err(()) } else { Ok(best.map(|(_, v)| v)) }
+}
+
+/// The link the route back to `ip` leaves by: the connected subnet of `t` holding it most
+/// specifically. `Err` when two links hold it equally.
+pub(crate) fn route_link(t: &Table, ip: IpAddr) -> Result<Option<u32>, ()> {
+    longest_prefix(&t.nets, ip)
 }
 
 /// The source of a query from `ip`, arrived on `ingress` when the transport knows it, under the
@@ -246,27 +252,6 @@ fn is_link_local(ip: IpAddr) -> bool {
     }
 }
 
-/// The network of `nets` whose subnet holds `ip` most specifically: `Ok(None)` for none, `Err`
-/// when two networks' subnets hold it equally.
-fn best(nets: &[(IpNet, u16)], ip: IpAddr) -> Result<Option<u16>, ()> {
-    let mut found: Option<(u8, u16)> = None;
-    let mut tied = false;
-    for (n, i) in nets {
-        if !n.contains(&ip) {
-            continue;
-        }
-        match found {
-            Some((len, _)) if n.prefix_len() < len => {}
-            Some((len, f)) if n.prefix_len() == len => tied |= f != *i,
-            _ => {
-                found = Some((n.prefix_len(), *i));
-                tied = false;
-            }
-        }
-    }
-    if tied { Err(()) } else { Ok(found.map(|(_, i)| i)) }
-}
-
 /// The one network of `nets` holding `ip`; `None` for none or several.
 fn only(nets: &[(IpNet, u16)], ip: IpAddr) -> Option<u16> {
     let mut found = None;
@@ -287,7 +272,7 @@ fn network(c: &Compiled, s: &Source) -> Result<u16, Refusal> {
     if let Some(l) = s.link
         && let Some(nets) = c.links.get(&l).filter(|v| !v.is_empty())
     {
-        match best(nets, s.ip) {
+        match longest_prefix(nets, s.ip) {
             Ok(Some(i)) => return Ok(i),
             Err(()) => return Err(Refusal::UnknownNetwork),
             Ok(None) => {}

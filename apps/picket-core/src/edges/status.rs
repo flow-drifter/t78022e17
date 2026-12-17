@@ -845,6 +845,7 @@ pub async fn on_hello(
             stored["reported_key"] = serde_json::Value::String(fp.clone());
             let hello_json = stored.to_string();
             let conditions = serde_json::to_string(&h.conditions).unwrap_or_default();
+            let applied_json = serde_json::to_string(&h.applied).unwrap_or_default();
             let addr = inf.addr.clone();
             let interfaces_json = interfaces.as_deref().and_then(|r| serde_json::to_string(r).ok());
             upsert_status(
@@ -854,6 +855,7 @@ pub async fn on_hello(
                     ("last_seen", &now_s),
                     ("hello_json", &hello_json),
                     ("conditions_json", &conditions),
+                    ("applied_json", &applied_json),
                     ("session_addr", &addr),
                     ("interfaces_json", &interfaces_json),
                 ],
@@ -868,13 +870,8 @@ pub async fn on_hello(
             fx.rerender = fx.acked.changed || fx.grants;
             fx.rerender |= crate::unifi::store::ack_writes(&tx, &edge_id, &h.applied.controller_writes, &acked_at)?;
             // A rule Picket created changed (#729): the edge's NAT requests follow.
-            fx.rerender |= crate::unifi::nat::note_reports(
-                &tx,
-                &edge_id,
-                &h.applied.controller_nat,
-                &h.applied.controller_nat_rules,
-                &now_s,
-            )?;
+            fx.rerender |=
+                crate::unifi::nat::note_rules(&tx, &edge_id, &h.applied.controller_nat_rules, &now_s)?;
             crate::unifi::store::applied(&tx, &edge_id, h.have.assignment.as_deref(), &now_s)?;
             // The edge's secrets key, reported over this authenticated session: a new one has
             // its envelope sealed to it (decision record 0131).
@@ -929,6 +926,7 @@ pub async fn on_hello(
                 l.last_seen_mono = Some(tokio::time::Instant::now());
                 l.conditions = h.conditions.clone();
                 l.applied = h.applied.clone();
+                l.stored_controller_nat = h.applied.controller_nat.clone();
                 l.have = h.have.clone();
                 l.interfaces = interfaces;
                 l.interfaces_unsaved = false;
@@ -1008,20 +1006,13 @@ fn names_new_target(last: Option<&Heartbeat>, hb: &Heartbeat) -> bool {
     !targets(hb).is_subset(&last.map(targets).unwrap_or_default())
 }
 
-/// Whether `hb` reports a NAT state change (ignoring pass timestamps) relative to `last`.
-fn nat_state_changed(last: Option<&Heartbeat>, hb: &Heartbeat) -> bool {
-    match last {
-        Some(prev) => {
-            picket_api::unifi_nat::nat_results_changed(
-                &prev.applied.controller_nat,
-                &hb.applied.controller_nat,
-            ) || picket_api::unifi_nat::nat_rules_changed(
-                &prev.applied.controller_nat_rules,
-                &hb.applied.controller_nat_rules,
-            )
-        }
-        None => !hb.applied.controller_nat.is_empty() || !hb.applied.controller_nat_rules.is_empty(),
-    }
+/// Whether `hb` reports a NAT state change (ignoring pass timestamps) relative to `prev`.
+fn nat_state_changed(prev: &super::hub::EdgeLive, hb: &Heartbeat) -> bool {
+    picket_api::unifi_nat::nat_results_changed(&prev.stored_controller_nat, &hb.applied.controller_nat)
+        || picket_api::unifi_nat::nat_rules_changed(
+            &prev.applied.controller_nat_rules,
+            &hb.applied.controller_nat_rules,
+        )
 }
 
 /// Whether two controller write results agree on every meaningful field (ignoring `at`).
@@ -1095,12 +1086,12 @@ pub async fn on_heartbeat(
     let interfaces = take_interfaces(&mut hb.interfaces, now);
     let hub = state.edges.hub.clone();
     let hb = Arc::new(hb);
-    let prev_hb = hub.live(&edge.id).heartbeat;
+    let prev = hub.live(&edge.id);
+    let prev_hb = prev.heartbeat.as_deref();
     let early = super::hub::HeartbeatEarly {
-        new_target: names_new_target(prev_hb.as_deref(), &hb),
-        controller_changed: nat_state_changed(prev_hb.as_deref(), &hb)
-            || controller_writes_changed(prev_hb.as_deref(), &hb),
-        assignment_changed: assignment_changed(prev_hb.as_deref(), &hb),
+        new_target: names_new_target(prev_hb, &hb),
+        controller_changed: nat_state_changed(&prev, &hb) || controller_writes_changed(prev_hb, &hb),
+        assignment_changed: assignment_changed(prev_hb, &hb),
     };
     if !hub.heartbeat_due(&edge.id, arrived, early) {
         // README §2, Bounded: sooner than the interval after the last stored one, a heartbeat
@@ -1126,7 +1117,6 @@ pub async fn on_heartbeat(
         crate::lanca::rotation::note_cert_roots(state, &edge.id, sid, &hb.cert_roots, false);
         return Ok(true);
     }
-    let prev = hub.live(&edge.id);
     // What to save with this heartbeat: its own report, else one an unstored heartbeat brought.
     let save = interfaces
         .clone()
@@ -1160,12 +1150,15 @@ pub async fn on_heartbeat(
             let versions = hb2.versions.as_ref().and_then(|v| serde_json::to_string(v).ok());
             let conditions = serde_json::to_string(&hb2.conditions).unwrap_or_default();
             let heartbeat = serde_json::to_string(&*hb2).unwrap_or_default();
+            let applied_json = serde_json::to_string(&hb2.applied).unwrap_or_default();
             let interfaces_json = save.as_deref().and_then(|r| serde_json::to_string(r).ok());
             let mut cols: Vec<(&str, &dyn rusqlite::ToSql)> = vec![
                 ("last_seen", &now_s),
                 ("versions_json", &versions),
                 ("conditions_json", &conditions),
                 ("heartbeat_json", &heartbeat),
+                ("heartbeat_at", &now_s),
+                ("applied_json", &applied_json),
             ];
             if interfaces_json.is_some() {
                 cols.push(("interfaces_json", &interfaces_json));
@@ -1194,17 +1187,12 @@ pub async fn on_heartbeat(
             fx.rerender = fx.acked.changed || fx.grants;
             fx.rerender |=
                 crate::unifi::store::ack_writes(&tx, &edge_id, &hb2.applied.controller_writes, &acked_at)?;
-            let rules = crate::unifi::nat::note_reports(
-                &tx,
-                &edge_id,
-                &hb2.applied.controller_nat,
-                &hb2.applied.controller_nat_rules,
-                &now_s,
-            )?;
+            let rules =
+                crate::unifi::nat::note_rules(&tx, &edge_id, &hb2.applied.controller_nat_rules, &now_s)?;
             // A redirect target or a rule Picket created changed (#729): the edge's NAT requests
             // follow.
             fx.rerender |=
-                crate::unifi::nat::note_networks(&tx, &edge_id, &hb2.unifi_networks, &now_s)? || rules;
+                crate::unifi::nat::note_targets(&tx, &edge_id, &hb2.unifi_networks, &now_s)? || rules;
             crate::unifi::store::applied(&tx, &edge_id, hb2.have.assignment.as_deref(), &now_s)?;
             fx.rerender |= enroll_key(&tx, &edge_id, hb2.have.secrets_key.as_ref(), &now_s)?;
             crate::edges::publish::end_pins(&tx, &edge_id, &hb2.have, &now_s)?;
@@ -1237,10 +1225,12 @@ pub async fn on_heartbeat(
             hub.update_live(&edge_id, move |l| {
                 l.heartbeat = Some(hb2.clone());
                 l.heartbeat_at = Some(now);
+                l.stored_heartbeat_at = Some(now);
                 l.last_seen = Some(now);
                 l.last_seen_mono = Some(tokio::time::Instant::now());
                 l.conditions = hb2.conditions.clone();
                 l.applied = hb2.applied.clone();
+                l.stored_controller_nat = hb2.applied.controller_nat.clone();
                 l.have = hb2.have.clone();
                 l.versions = hb2.versions.clone();
                 if let Some(r) = &interfaces {

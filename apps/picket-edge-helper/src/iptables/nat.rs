@@ -374,8 +374,17 @@ impl Class<'_> {
         }
     }
 
-    /// The outcome of `chain` for this class, walked once and then reused.
-    fn walk<'t>(&self, t: &'t Table, chain: &'t str, w: &mut Walk<'t>) -> Outcome {
+    fn goal_met(&self, goal: Goal<'_>, target: &str, s: &Spec) -> bool {
+        match goal {
+            Goal::Redirect => {
+                (target == "DNAT" && self.dnat_ok(s)) || (target == "REDIRECT" && self.redirect_ok(s))
+            }
+            Goal::Hook(hook) => target == hook || matches!(target, "DROP" | "REJECT"),
+        }
+    }
+
+    /// The outcome of `chain` for this class and `goal`, walked once and then reused.
+    fn walk<'t>(&self, t: &'t Table, chain: &'t str, goal: Goal<'_>, w: &mut Walk<'t>) -> Outcome {
         if let Some(&o) = w.memo.get(chain) {
             return o;
         }
@@ -386,13 +395,13 @@ impl Class<'_> {
             return Outcome::NotCovered;
         };
         w.stack.push(chain);
-        let out = self.walk_rules(t, &c.rules, w);
+        let out = self.walk_rules(t, &c.rules, goal, w);
         w.stack.pop();
         w.memo.insert(chain, out);
         out
     }
 
-    fn walk_rules<'t>(&self, t: &'t Table, rules: &'t [Rule], w: &mut Walk<'t>) -> Outcome {
+    fn walk_rules<'t>(&self, t: &'t Table, rules: &'t [Rule], goal: Goal<'_>, w: &mut Walk<'t>) -> Outcome {
         // Some packets already left this chain undecided (a RETURN or a goto that only maybe
         // matched): the rest can at best be covered, so the chain as a whole falls.
         let mut some_fell = false;
@@ -413,86 +422,7 @@ impl Class<'_> {
                 return Outcome::NotCovered;
             };
             let m = self.rule_match(s);
-            if m == Tri::Never {
-                continue;
-            }
-            let Some(target) = s.target_name() else { continue };
-            match target {
-                "DNAT" if self.dnat_ok(s) => {
-                    if m == Tri::Always {
-                        return covered(some_fell);
-                    }
-                }
-                "REDIRECT" if self.redirect_ok(s) => {
-                    if m == Tri::Always {
-                        return covered(some_fell);
-                    }
-                }
-                "LOG" | "NFLOG" | "MARK" | "CONNMARK" | "TRACE" | "AUDIT" => {}
-                "RETURN" => {
-                    if m == Tri::Always {
-                        return Outcome::Falls;
-                    }
-                    // Some packets return, the rest go on here.
-                    some_fell = true;
-                }
-                name if t.has_chain(name) => {
-                    let sub = self.walk(t, name, w);
-                    let goto = s.target.as_ref().is_some_and(|tg| tg.goto);
-                    match (sub, m) {
-                        (Outcome::NotCovered, _) => return Outcome::NotCovered,
-                        (Outcome::Covered, Tri::Always) => return covered(some_fell),
-                        // A goto doesn't come back here: falling out of it returns from this
-                        // chain.
-                        (Outcome::Falls, Tri::Always) if goto => return Outcome::Falls,
-                        (Outcome::Falls, _) if goto => some_fell = true,
-                        _ => {} // the rest continue here
-                    }
-                }
-                // DNAT elsewhere, ACCEPT, DROP, an unknown target: wrong for whatever matches.
-                _ => return Outcome::NotCovered,
-            }
-        }
-        Outcome::Falls
-    }
-
-    /// [`hook_reached`]'s walk of `chain`, walked once and then reused.
-    fn reach<'t>(&self, t: &'t Table, chain: &'t str, hook: &str, w: &mut Walk<'t>) -> Outcome {
-        if let Some(&o) = w.memo.get(chain) {
-            return o;
-        }
-        if w.stack.len() > MAX_DEPTH || w.stack.contains(&chain) {
-            return Outcome::NotCovered;
-        }
-        let Some(c) = t.chain(chain) else {
-            return Outcome::NotCovered;
-        };
-        w.stack.push(chain);
-        let out = self.reach_rules(t, &c.rules, hook, w);
-        w.stack.pop();
-        w.memo.insert(chain, out);
-        out
-    }
-
-    fn reach_rules<'t>(&self, t: &'t Table, rules: &'t [Rule], hook: &str, w: &mut Walk<'t>) -> Outcome {
-        let mut some_fell = false;
-        let covered = |some_fell: bool| {
-            if some_fell {
-                Outcome::Falls
-            } else {
-                Outcome::Covered
-            }
-        };
-        for r in rules {
-            if w.steps == 0 {
-                return Outcome::NotCovered;
-            }
-            w.steps -= 1;
-            let Some(s) = r.spec() else {
-                return Outcome::NotCovered;
-            };
-            let m = self.rule_match(s);
-            if super::layout::is_ours(r) {
+            if matches!(goal, Goal::Hook(_)) && super::layout::is_ours(r) {
                 // `PICKET-FWD` accepts granted destinations, a query to one among them: ahead
                 // of the hook, it may let the query skip it. The other chains only return or
                 // reject.
@@ -506,13 +436,7 @@ impl Class<'_> {
             }
             let Some(target) = s.target_name() else { continue };
             match target {
-                // The packets it matches meet the hook (or are refused anyway); the rest go on.
-                name if name == hook => {
-                    if m == Tri::Always {
-                        return covered(some_fell);
-                    }
-                }
-                "DROP" | "REJECT" => {
+                _ if self.goal_met(goal, target, s) => {
                     if m == Tri::Always {
                         return covered(some_fell);
                     }
@@ -522,25 +446,38 @@ impl Class<'_> {
                     if m == Tri::Always {
                         return Outcome::Falls;
                     }
+                    // Some packets return, the rest go on here.
                     some_fell = true;
                 }
                 name if t.has_chain(name) => {
-                    let sub = self.reach(t, name, hook, w);
+                    let sub = self.walk(t, name, goal, w);
                     let goto = s.target.as_ref().is_some_and(|tg| tg.goto);
                     match (sub, m) {
                         (Outcome::NotCovered, _) => return Outcome::NotCovered,
                         (Outcome::Covered, Tri::Always) => return covered(some_fell),
+                        // A goto doesn't come back here: falling out of it returns from this
+                        // chain.
                         (Outcome::Falls, Tri::Always) if goto => return Outcome::Falls,
                         (Outcome::Falls, _) if goto => some_fell = true,
-                        _ => {}
+                        _ => {} // the rest continue here
                     }
                 }
-                // ACCEPT, or a target whose effect is unknown: the query may skip the hook.
+                // Any other target (DNAT elsewhere, ACCEPT, DROP in redirect mode, or an unknown
+                // target) may let matching packets miss the goal.
                 _ => return Outcome::NotCovered,
             }
         }
         Outcome::Falls
     }
+}
+
+/// What a [`Class::walk`] proves every packet in the class reaches.
+#[derive(Clone, Copy)]
+enum Goal<'a> {
+    /// A DNAT or REDIRECT to Picket's listener.
+    Redirect,
+    /// `hook` (or a DROP/REJECT ahead of it) in a filter table, skipping Picket's own jumps.
+    Hook(&'a str),
 }
 
 /// One class's walk: outcomes of the chains walked so far, the chains being walked, and the
@@ -644,7 +581,7 @@ fn redirect_coverage_within(
                 stack: Vec::new(),
                 steps,
             };
-            if class.walk(nat, "PREROUTING", &mut w) != Outcome::Covered {
+            if class.walk(nat, "PREROUTING", Goal::Redirect, &mut w) != Outcome::Covered {
                 ok = false;
                 break;
             }
@@ -689,7 +626,7 @@ pub fn hook_reached(
             stack: Vec::new(),
             steps: MAX_WALK_STEPS,
         };
-        if class.reach(t, from, hook, &mut w) != Outcome::Covered {
+        if class.walk(t, from, Goal::Hook(hook), &mut w) != Outcome::Covered {
             return false;
         }
     }

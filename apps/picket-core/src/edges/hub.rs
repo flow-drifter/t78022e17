@@ -212,8 +212,15 @@ pub struct EdgeLive {
     /// Registered key of the session that supplied the hello (core-local evidence).
     pub hello_key: Option<String>,
     pub heartbeat: Option<Arc<Heartbeat>>,
-    /// When core received the last heartbeat.
+    /// When core received the last heartbeat in this process (`None` after a restart until one
+    /// arrives).
     pub heartbeat_at: Option<Timestamp>,
+    /// When core received the last stored heartbeat (`edge_status.heartbeat_at`).
+    pub stored_heartbeat_at: Option<Timestamp>,
+    /// Controller NAT results as last stored (`on_hello` or a stored heartbeat; persisted in
+    /// `edge_status.applied_json`), so unstored timestamp-only heartbeats do not shift `nat[].at`
+    /// and a restart after a hello does not resurrect older heartbeat results.
+    pub stored_controller_nat: std::collections::BTreeMap<String, picket_api::unifi_nat::NatResult>,
     /// The last hello or heartbeat (wall clock, for display and after a restart).
     pub last_seen: Option<Timestamp>,
     /// The last heartbeat on the monotonic clock (README §2 Clocks); `None` after a restart
@@ -1197,7 +1204,8 @@ impl Hub {
     pub fn load_live(&self, c: &Connection) -> rusqlite::Result<()> {
         let mut st = c.prepare(
             "SELECT s.edge_id, s.last_seen, s.versions_json, s.conditions_json, s.heartbeat_json,
-                    s.update_result_json, s.hello_json, s.interfaces_json, json_extract(s.hello_json, '$.reported_key')
+                    s.heartbeat_at, s.applied_json, s.update_result_json, s.hello_json, s.interfaces_json,
+                    json_extract(s.hello_json, '$.reported_key')
              FROM edge_status s JOIN edges e ON e.id = s.edge_id",
         )?;
         let rows = st.query_map([], |r| {
@@ -1211,23 +1219,40 @@ impl Hub {
                 r.get::<_, Option<String>>(6)?,
                 r.get::<_, Option<String>>(7)?,
                 r.get::<_, Option<String>>(8)?,
+                r.get::<_, Option<String>>(9)?,
+                r.get::<_, Option<String>>(10)?,
             ))
         })?;
         let mut map = HashMap::new();
         for row in rows.filter_map(Result::ok) {
-            let (edge, last_seen, versions, conditions, heartbeat, update, hello, interfaces, hello_key) =
-                row;
+            let (
+                edge,
+                last_seen,
+                versions,
+                conditions,
+                heartbeat,
+                heartbeat_at,
+                applied,
+                update,
+                hello,
+                interfaces,
+                hello_key,
+            ) = row;
             fn parse<T: for<'de> Deserialize<'de>>(s: Option<String>) -> Option<T> {
                 s.and_then(|s| serde_json::from_str(&s).ok())
             }
             let heartbeat: Option<Heartbeat> = parse(heartbeat);
+            let applied: Applied = parse(applied).unwrap_or_default();
+            let stored_controller_nat = applied.controller_nat.clone();
             let live = EdgeLive {
                 hello: parse(hello),
                 hello_key,
-                applied: heartbeat.as_ref().map(|h| h.applied.clone()).unwrap_or_default(),
+                applied,
                 have: heartbeat.as_ref().map(|h| h.have.clone()).unwrap_or_default(),
                 heartbeat: heartbeat.map(Arc::new),
                 heartbeat_at: None,
+                stored_heartbeat_at: heartbeat_at.as_deref().and_then(crate::util::parse_ts),
+                stored_controller_nat,
                 last_seen: last_seen.as_deref().and_then(crate::util::parse_ts),
                 last_seen_mono: None,
                 conditions: parse(conditions).unwrap_or_default(),

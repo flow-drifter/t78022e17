@@ -291,9 +291,7 @@ pub fn nat_key(edge: &str, network: &str, family: Family) -> String {
 
 /// Whether `s` is a rule marker: 16 lowercase hex digits.
 pub fn is_marker(s: &str) -> bool {
-    s.len() == 16
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    crate::ids::is_id64(s)
 }
 
 /// Where a rule Picket created stands, as its edge last found it.

@@ -203,7 +203,7 @@ pub struct Inputs {
     /// Each edge's snapshot, by edge.
     pub snapshots: BTreeMap<String, Snapshot>,
     pub bindings: Vec<Binding>,
-    /// The listeners edges reported for their redirects ([`nat::note_networks`]).
+    /// The listeners edges reported for their redirects ([`nat::note_targets`]).
     pub nat_targets: nat::Targets,
     /// Every NAT rule Picket created that isn't gone ([`nat::load_rules`]).
     pub nat_rules: Vec<nat::RuleRow>,

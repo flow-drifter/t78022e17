@@ -333,10 +333,6 @@ async fn send(
     decode(path, &r)
 }
 
-fn new_marker() -> String {
-    format!("{:016x}", rand::random::<u64>())
-}
-
 fn tag(marker: &str) -> String {
     format!("[{marker}]")
 }
@@ -735,7 +731,7 @@ fn reservation(out: &Outcome, intent: &NatIntent, now: i64) -> NatRule {
                 && r.rule_id.is_none()
                 && r.state == RuleState::Removed
         })
-        .map_or_else(new_marker, |r| r.marker.clone());
+        .map_or_else(picket_api::ids::new_id64, |r| r.marker.clone());
     NatRule {
         marker,
         key: intent.key.clone(),
