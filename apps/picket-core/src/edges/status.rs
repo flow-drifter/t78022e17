@@ -1055,6 +1055,14 @@ fn controller_writes_changed(last: Option<&Heartbeat>, hb: &Heartbeat) -> bool {
     }
 }
 
+/// Whether `hb` reports a different active UniFi assignment than `last`.
+fn assignment_changed(last: Option<&Heartbeat>, hb: &Heartbeat) -> bool {
+    match last {
+        Some(prev) => prev.have.assignment != hb.have.assignment,
+        None => hb.have.assignment.is_some(),
+    }
+}
+
 /// Processes a heartbeat from session `sid`, whose hello reported `boot`. Returns false when
 /// the session is no longer the edge's (replaced, or its key no longer registered).
 pub async fn on_heartbeat(
@@ -1088,10 +1096,13 @@ pub async fn on_heartbeat(
     let hub = state.edges.hub.clone();
     let hb = Arc::new(hb);
     let prev_hb = hub.live(&edge.id).heartbeat;
-    let new_target = names_new_target(prev_hb.as_deref(), &hb);
-    let controller_changed =
-        nat_state_changed(prev_hb.as_deref(), &hb) || controller_writes_changed(prev_hb.as_deref(), &hb);
-    if !hub.heartbeat_due(&edge.id, arrived, new_target, controller_changed) {
+    let early = super::hub::HeartbeatEarly {
+        new_target: names_new_target(prev_hb.as_deref(), &hb),
+        controller_changed: nat_state_changed(prev_hb.as_deref(), &hb)
+            || controller_writes_changed(prev_hb.as_deref(), &hb),
+        assignment_changed: assignment_changed(prev_hb.as_deref(), &hb),
+    };
+    if !hub.heartbeat_due(&edge.id, arrived, early) {
         // README §2, Bounded: sooner than the interval after the last stored one, a heartbeat
         // only updates the live copy; the next one after the interval is stored (its running
         // totals cover this one's time, api.md §3).
@@ -1244,7 +1255,7 @@ pub async fn on_heartbeat(
                     l.update = update;
                 }
             });
-            hub.heartbeat_stored(&edge_id, arrived, new_target, controller_changed);
+            hub.heartbeat_stored(&edge_id, arrived, early);
             Ok(Some((fx, ch)))
         })
         .await;
@@ -2557,5 +2568,23 @@ mod tests {
         assert!(steps_v4.contains("br0 (IPv4)"), "{steps_v4}");
         let steps_v6 = condition_steps(&mk("br0:ipv6", "drop"), &dns(5335)).unwrap();
         assert!(steps_v6.contains("br0 (IPv6)"), "{steps_v6}");
+    }
+
+    #[test]
+    fn assignment_changed_detects_new_and_cleared_assignments() {
+        let with = |id: Option<&str>| {
+            let mut hb = Heartbeat::default();
+            hb.have.assignment = id.map(str::to_owned);
+            hb
+        };
+        let none = with(None);
+        let a1 = with(Some("a1"));
+        let a2 = with(Some("a2"));
+        assert!(!assignment_changed(None, &none));
+        assert!(assignment_changed(None, &a1));
+        assert!(assignment_changed(Some(&none), &a1));
+        assert!(!assignment_changed(Some(&a1), &a1));
+        assert!(assignment_changed(Some(&a1), &a2));
+        assert!(assignment_changed(Some(&a1), &none));
     }
 }

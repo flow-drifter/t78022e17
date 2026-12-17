@@ -3115,3 +3115,84 @@ async fn unsynced_inventory_is_stamped_with_core_clock_and_lease_carries_read_id
         "unsynced read must not mark controller write verified: {row}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn assignment_change_heartbeat_persists_immediately_within_storage_interval() {
+    let (c, e1, _e2) = setup(json!({"refresh_s": 60, "max_age_s": 900})).await;
+    let (st, v) = post_read(&c, &e1, &read("r-asgn", Timestamp::now(), true, "Emma")).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let l = lease(&e1, None).await;
+    let asgn_id = l["id"].as_str().unwrap().to_owned();
+
+    let (mut ws1, _) = e1.session(hello("b1")).await;
+    stored_heartbeat(
+        &c,
+        &e1,
+        &mut ws1,
+        json!({"type": "heartbeat", "data": heartbeat("b1", Timestamp::now(), 1000, 0)}),
+    )
+    .await;
+    assert_eq!(edge_status(&c, &e1).await["state"], "pending");
+
+    let hub = &c.state.edges.hub;
+    hub.set_heartbeat_interval(Duration::from_secs(600));
+
+    let mut hb1 = heartbeat("b1", Timestamp::now(), 1000, 0);
+    hb1["have"]["assignment"] = json!(asgn_id);
+    send(&mut ws1, json!({"type": "heartbeat", "data": hb1})).await;
+
+    until("unifi status transitions to active immediately", || async {
+        let s = edge_status(&c, &e1).await;
+        s["state"] == "active" && s["applied"] == asgn_id
+    })
+    .await;
+
+    // A follow-up heartbeat carrying the same assignment ID must not bypass the storage interval.
+    let stored_before: String = c
+        .state
+        .db
+        .read({
+            let id1 = e1.id.clone();
+            move |conn| {
+                conn.query_row(
+                    "SELECT last_seen FROM edge_status WHERE edge_id = ?1",
+                    [id1],
+                    |row| row.get(0),
+                )
+                .map_err(picket_core::error::CoreError::from)
+            }
+        })
+        .await
+        .unwrap();
+    let mut hb2 = heartbeat("b1", Timestamp::now(), 1001, 1);
+    hb2["have"]["assignment"] = json!(asgn_id);
+    send(&mut ws1, json!({"type": "heartbeat", "data": hb2})).await;
+    until("unchanged assignment heartbeat reached live state", || async {
+        hub.live(&e1.id)
+            .heartbeat
+            .as_ref()
+            .is_some_and(|h| h.metrics.queries == 1)
+    })
+    .await;
+    common::wait::settled(&c).await;
+    let stored_after: String = c
+        .state
+        .db
+        .read({
+            let id1 = e1.id.clone();
+            move |conn| {
+                conn.query_row(
+                    "SELECT last_seen FROM edge_status WHERE edge_id = ?1",
+                    [id1],
+                    |row| row.get(0),
+                )
+                .map_err(picket_core::error::CoreError::from)
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        stored_after, stored_before,
+        "unchanged have.assignment must not bypass heartbeat storage interval"
+    );
+}

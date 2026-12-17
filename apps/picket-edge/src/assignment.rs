@@ -350,7 +350,10 @@ impl Assignments {
     /// `started_boot` seconds. Leases built from this read can be aged monotonically before NTP
     /// sync finishes.
     pub fn record_boot_read(&self, read_id: &str, started_boot: i64) {
-        let mut g = self.boot_reads.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self
+            .boot_reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if g.len() >= MAX_BOOT_READS {
             g.pop_front();
         }
@@ -364,7 +367,7 @@ impl Assignments {
         let started_boot = self
             .boot_reads
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .rev()
             .find(|(id, _)| id == read_id)

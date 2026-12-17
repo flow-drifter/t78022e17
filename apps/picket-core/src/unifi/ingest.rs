@@ -246,73 +246,20 @@ pub async fn store(state: &SharedState, edge: &str, inv: Inventory) -> Result<In
                 crate::util::ts(&now),
             );
             super::store::insert_read(&tx, &edge, &inv, &started_s, &observed_s, &now_s)?;
-            let ahead = now.as_second().saturating_add(super::MAX_SKEW_S);
-            let mut lost = false;
             let mut ch = crate::alerts::Changes::default();
-            if inv.complete
-                && let Some(s) = &inv.site
-            {
-                let newer = super::store::snapshot_observed(&tx, &edge)?
-                    .and_then(|o| crate::util::parse_ts(&o))
-                    .is_none_or(|o| o < observed || o.as_second() > ahead);
-                lost = newer
-                    && super::store::site_capabilities(&tx, &edge)?
-                        .is_some_and(|had| lost_capability(&had, &inv.capabilities));
-                if newer && !lost {
-                    // A read that found no client groups on the controller says nothing of them.
-                    if inv.capabilities.groups {
-                        super::orphans::follow(&tx, &alerts, &controller, s, &mut ch)?;
-                    }
-                    super::store::put_site(&tx, &edge, s, &inv.read_id, &observed_s, controller.max_age_s)?;
-                    super::topology::store_membership(
-                        &tx,
-                        &controller.generation,
-                        s,
-                        &inv.read_id,
-                        observed.as_millisecond(),
-                    )?;
-                    // Never verify controller writes from an unsynced read: its timestamps are not
-                    // in the same clock domain as the edge's `WriteResult.at`.
-                    if inv.clock_synced {
-                        super::store::verify_writes(
-                            &tx,
-                            &edge,
-                            s,
-                            &controller.generation,
-                            &inv.read_id,
-                            &observed_s,
-                            inv.started_at,
-                        )?;
-                    }
-                    ack.stored = true;
-                }
-            }
-            super::store::prune_reads(&tx, &edge)?;
-            let key = format!("{READ_FAILED}:{edge}");
-            let error = match (&inv.error, inv.complete) {
-                (None, true) if !lost => None,
-                (None, true) => Some((
-                    CAPABILITY_LOST,
-                    "the read lacks client groups, device tags or adoption state that the last snapshot had; that snapshot stays in force".to_owned(),
-                )),
-                (e, _) => Some(e.as_ref().map_or(("incomplete", String::new()), |e| (e.code.as_str(), e.detail.clone()))),
+            let ctx = IngestCtx {
+                alerts: &alerts,
+                controller: &controller,
+                edge: &edge,
+                edge_name: &edge_name,
+                observed,
+                observed_s: &observed_s,
+                now,
             };
-            match error {
-                None => {
-                    alerts.resolve_in(&tx, &key, Some(&json!({"by": "complete_read", "read_id": inv.read_id})), &mut ch)?;
-                }
-                Some((code, detail)) => {
-                    let spec = RaiseSpec::new(
-                        READ_FAILED,
-                        Severity::Warning,
-                        key.clone(),
-                        format!("Edge {edge_name}: the UniFi controller read failed ({code}); the last complete snapshot stays in force"),
-                        json!({"read_id": inv.read_id, "code": code, "detail": detail, "edge": edge}),
-                    )
-                    .edge(&edge);
-                    alerts.raise_in(&tx, &spec, &mut ch)?;
-                }
-            }
+            let (stored, lost) = store_complete_site(&tx, &ctx, &inv, &mut ch)?;
+            ack.stored = stored;
+            super::store::prune_reads(&tx, &edge)?;
+            record_read_alert(&tx, &ctx, &inv, lost, &mut ch)?;
             tx.commit()?;
             alerts.committed(&ch);
             Ok((ack, ch))
@@ -320,4 +267,113 @@ pub async fn store(state: &SharedState, edge: &str, inv: Inventory) -> Result<In
         .await?;
     state.alerts.announce(ch);
     Ok(ack)
+}
+
+struct IngestCtx<'a> {
+    alerts: &'a crate::alerts::Alerts,
+    controller: &'a super::Controller,
+    edge: &'a str,
+    edge_name: &'a str,
+    observed: jiff::Timestamp,
+    observed_s: &'a str,
+    now: jiff::Timestamp,
+}
+
+fn store_complete_site(
+    tx: &rusqlite::Transaction<'_>,
+    ctx: &IngestCtx<'_>,
+    inv: &Inventory,
+    ch: &mut crate::alerts::Changes,
+) -> Result<(bool, bool), CoreError> {
+    let Some(s) = inv.site.as_ref().filter(|_| inv.complete) else {
+        return Ok((false, false));
+    };
+    let ahead = ctx.now.as_second().saturating_add(super::MAX_SKEW_S);
+    let newer = super::store::snapshot_observed(tx, ctx.edge)?
+        .and_then(|o| crate::util::parse_ts(&o))
+        .is_none_or(|o| o < ctx.observed || o.as_second() > ahead);
+    let lost = newer
+        && super::store::site_capabilities(tx, ctx.edge)?
+            .is_some_and(|had| lost_capability(&had, &inv.capabilities));
+    if !newer || lost {
+        return Ok((false, lost));
+    }
+    // A read that found no client groups on the controller says nothing of them.
+    if inv.capabilities.groups {
+        super::orphans::follow(tx, ctx.alerts, ctx.controller, s, ch)?;
+    }
+    super::store::put_site(
+        tx,
+        ctx.edge,
+        s,
+        &inv.read_id,
+        ctx.observed_s,
+        ctx.controller.max_age_s,
+    )?;
+    super::topology::store_membership(
+        tx,
+        &ctx.controller.generation,
+        s,
+        &inv.read_id,
+        ctx.observed.as_millisecond(),
+    )?;
+    // Never verify controller writes from an unsynced read: its timestamps are not
+    // in the same clock domain as the edge's `WriteResult.at`.
+    if inv.clock_synced {
+        super::store::verify_writes(
+            tx,
+            ctx.edge,
+            s,
+            &ctx.controller.generation,
+            &inv.read_id,
+            ctx.observed_s,
+            inv.started_at,
+        )?;
+    }
+    Ok((true, false))
+}
+
+fn record_read_alert(
+    tx: &rusqlite::Transaction<'_>,
+    ctx: &IngestCtx<'_>,
+    inv: &Inventory,
+    lost: bool,
+    ch: &mut crate::alerts::Changes,
+) -> Result<(), CoreError> {
+    let key = format!("{READ_FAILED}:{}", ctx.edge);
+    let error = match (&inv.error, inv.complete) {
+        (None, true) if !lost => None,
+        (None, true) => Some((
+            CAPABILITY_LOST,
+            "the read lacks client groups, device tags or adoption state that the last snapshot had; that snapshot stays in force".to_owned(),
+        )),
+        (e, _) => Some(e.as_ref().map_or(("incomplete", String::new()), |e| {
+            (e.code.as_str(), e.detail.clone())
+        })),
+    };
+    match error {
+        None => {
+            ctx.alerts.resolve_in(
+                tx,
+                &key,
+                Some(&json!({"by": "complete_read", "read_id": inv.read_id})),
+                ch,
+            )?;
+        }
+        Some((code, detail)) => {
+            let spec = RaiseSpec::new(
+                READ_FAILED,
+                Severity::Warning,
+                key,
+                format!(
+                    "Edge {}: the UniFi controller read failed ({code}); the last complete snapshot stays in force",
+                    ctx.edge_name
+                ),
+                json!({"read_id": inv.read_id, "code": code, "detail": detail, "edge": ctx.edge}),
+            )
+            .edge(ctx.edge);
+            ctx.alerts.raise_in(tx, &spec, ch)?;
+        }
+    }
+    Ok(())
 }

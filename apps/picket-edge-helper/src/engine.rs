@@ -768,6 +768,48 @@ impl<B: Backend> Engine<B> {
             return false;
         }
         self.last_nat_check = Some(now);
+        let mut nat = self.read_nat_tables(pending);
+        let desired_keys = desired_redirect_keys(&checks);
+        self.track_removed_redirects(&desired_keys, now);
+        let mut flush_targets = self.bypass_flush_targets(&nat.bypass_changed, &desired_keys);
+        if addresses_read {
+            self.check_removed_redirects(&nat.tables, now, &mut flush_targets);
+        }
+        if checks.is_empty() {
+            self.redirect_cov.clear();
+            self.flush_conntrack_for(&flush_targets, now);
+            return nat.restored;
+        }
+        // A positive result can retire a working listener. Never use the
+        // filter cache to prove a wildcard DNAT target is still local.
+        let mut cov = if addresses_read {
+            self.redirect_check(&nat.tables, &checks, now)
+        } else {
+            BTreeMap::new()
+        };
+        let any_v6 = checks.iter().any(|r| r.ipv6);
+        for f in Family::BOTH {
+            if f == Family::V6 && !any_v6 {
+                self.redirect_cov.remove(&f);
+                continue;
+            }
+            // Only this pass's read proves anything: a failed one reports the family unverified,
+            // never its last result (the redirect or the listener it must reach may have changed).
+            let v = match (nat.failed.remove(&f), cov.remove(&f)) {
+                (Some(e), _) => Err(e),
+                (None, Some(m)) => {
+                    self.note_redirect_coverage(f, &m, &desired_keys, &mut flush_targets);
+                    Ok(m)
+                }
+                (None, None) => Err(self.missing_addrs_reason(now)),
+            };
+            self.redirect_cov.insert(f, v);
+        }
+        self.flush_conntrack_for(&flush_targets, now);
+        nat.restored
+    }
+
+    fn read_nat_tables(&mut self, pending: &mut Vec<String>) -> NatRead {
         let mut tables = Vec::with_capacity(2);
         let mut failed = BTreeMap::new();
         // Until both tables read back the bypass as wanted (its removal included), the next
@@ -807,17 +849,17 @@ impl<B: Backend> Engine<B> {
             }
         }
         self.bypass_unsettled = unsettled;
-        // Move any previously-redirected interface that left `desired.redirect` into
-        // `removed_redirects` so we flush conntrack once UniFi actually removes its DNAT rule.
-        let desired_keys: BTreeMap<(Family, String), u16> = checks
-            .iter()
-            .flat_map(|r| {
-                Family::BOTH
-                    .into_iter()
-                    .filter(move |f| *f == Family::V4 || r.ipv6)
-                    .flat_map(move |f| r.interfaces.iter().map(move |i| ((f, i.clone()), r.port)))
-            })
-            .collect();
+        NatRead {
+            tables,
+            failed,
+            restored,
+            bypass_changed,
+        }
+    }
+
+    /// Moves any previously-redirected interface that left `desired.redirect` into
+    /// `removed_redirects` so we flush conntrack once UniFi actually removes its DNAT rule.
+    fn track_removed_redirects(&mut self, desired_keys: &BTreeMap<(Family, String), u16>, now: Duration) {
         let gone: Vec<((Family, String), Option<u16>)> = self
             .redirect_seen
             .iter()
@@ -833,8 +875,15 @@ impl<B: Backend> Engine<B> {
         for key in desired_keys.keys() {
             self.removed_redirects.remove(key);
         }
-        let mut flush_targets: BTreeSet<(Family, String)> = BTreeSet::new();
-        for f in bypass_changed {
+    }
+
+    fn bypass_flush_targets(
+        &self,
+        bypass_changed: &BTreeSet<Family>,
+        desired_keys: &BTreeMap<(Family, String), u16>,
+    ) -> BTreeSet<(Family, String)> {
+        let mut flush_targets = BTreeSet::new();
+        for &f in bypass_changed {
             for (kf, iface) in desired_keys
                 .keys()
                 .chain(self.redirect_seen.keys())
@@ -848,56 +897,57 @@ impl<B: Backend> Engine<B> {
                 flush_targets.insert((f, iface.clone()));
             }
         }
-        if addresses_read {
-            self.check_removed_redirects(&tables, now, &mut flush_targets);
-        }
-        if checks.is_empty() {
-            self.redirect_cov.clear();
-            self.flush_conntrack_for(&flush_targets, now);
-            return restored;
-        }
-        // A positive result can retire a working listener. Never use the
-        // filter cache to prove a wildcard DNAT target is still local.
-        let mut cov = if addresses_read {
-            self.redirect_check(&tables, &checks, now)
-        } else {
-            BTreeMap::new()
-        };
-        let any_v6 = checks.iter().any(|r| r.ipv6);
-        for f in Family::BOTH {
-            if f == Family::V6 && !any_v6 {
-                self.redirect_cov.remove(&f);
-                continue;
-            }
-            // Only this pass's read proves anything: a failed one reports the family unverified,
-            // never its last result (the redirect or the listener it must reach may have changed).
-            let v = match (failed.remove(&f), cov.remove(&f)) {
-                (Some(e), _) => Err(e),
-                (None, Some(m)) => {
-                    for (iface, &proven) in &m {
-                        let key = (f, iface.clone());
-                        let next = proven.then(|| desired_keys.get(&key).copied()).flatten();
-                        let prev = self.redirect_seen.insert(key.clone(), next);
-                        if prev != Some(next) && (next.is_some() || matches!(prev, Some(Some(_)))) {
-                            flush_targets.insert(key);
-                        }
-                    }
-                    Ok(m)
-                }
-                (None, None) => Err(match &self.addrs {
-                    None => "the gateway's addresses can't be read".to_string(),
-                    Some((t, _)) => format!(
-                        "the gateway's addresses can't be read (the last read is {} s old)",
-                        now.saturating_sub(*t).as_secs()
-                    ),
-                }),
-            };
-            self.redirect_cov.insert(f, v);
-        }
-        self.flush_conntrack_for(&flush_targets, now);
-        restored
+        flush_targets
     }
 
+    fn note_redirect_coverage(
+        &mut self,
+        f: Family,
+        m: &BTreeMap<String, bool>,
+        desired_keys: &BTreeMap<(Family, String), u16>,
+        flush_targets: &mut BTreeSet<(Family, String)>,
+    ) {
+        for (iface, &proven) in m {
+            let key = (f, iface.clone());
+            let next = proven.then(|| desired_keys.get(&key).copied()).flatten();
+            let prev = self.redirect_seen.insert(key.clone(), next);
+            if prev != Some(next) && (next.is_some() || matches!(prev, Some(Some(_)))) {
+                flush_targets.insert(key);
+            }
+        }
+    }
+
+    fn missing_addrs_reason(&self, now: Duration) -> String {
+        match &self.addrs {
+            None => "the gateway's addresses can't be read".to_string(),
+            Some((t, _)) => format!(
+                "the gateway's addresses can't be read (the last read is {} s old)",
+                now.saturating_sub(*t).as_secs()
+            ),
+        }
+    }
+}
+
+struct NatRead {
+    tables: Vec<(Family, Table)>,
+    failed: BTreeMap<Family, String>,
+    restored: bool,
+    bypass_changed: BTreeSet<Family>,
+}
+
+fn desired_redirect_keys(checks: &[RedirectCheck]) -> BTreeMap<(Family, String), u16> {
+    checks
+        .iter()
+        .flat_map(|r| {
+            Family::BOTH
+                .into_iter()
+                .filter(move |f| *f == Family::V4 || r.ipv6)
+                .flat_map(move |f| r.interfaces.iter().map(move |i| ((f, i.clone()), r.port)))
+        })
+        .collect()
+}
+
+impl<B: Backend> Engine<B> {
     fn check_removed_redirects(
         &mut self,
         tables: &[(Family, Table)],
