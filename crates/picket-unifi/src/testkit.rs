@@ -494,25 +494,8 @@ impl State {
         if *method == Method::GET && after_create && std::mem::take(&mut self.fail_read_after_create) {
             return Some(status(500));
         }
-        if *method == Method::DELETE
-            && let Some(id) = path
-                .strip_prefix(NETWORK)
-                .and_then(|p| p.strip_prefix("/v2/api/device-tags/"))
-            && !id.is_empty()
-            && !id.contains('/')
-        {
-            let mut gone = false;
-            for site in &mut self.sites {
-                if let Some(tags) = site.tags.as_mut() {
-                    let n = tags.len();
-                    tags.retain(|x| x["_id"] != id);
-                    if tags.len() < n {
-                        gone = true;
-                        break;
-                    }
-                }
-            }
-            return Some(if gone { (200, None) } else { status(404) });
+        if let Some(a) = self.delete_device_tag(method, path) {
+            return Some(a);
         }
         (path.strip_prefix(NETWORK) == Some("/api/self/sites")).then(|| {
             let data: Vec<Value> = self
@@ -522,6 +505,28 @@ impl State {
                 .collect();
             legacy(&data)
         })
+    }
+
+    fn delete_device_tag(&mut self, method: &Method, path: &str) -> Option<Answer> {
+        if *method != Method::DELETE {
+            return None;
+        }
+        let id = path
+            .strip_prefix(NETWORK)
+            .and_then(|p| p.strip_prefix("/v2/api/device-tags/"))?;
+        if id.is_empty() || id.contains('/') {
+            return None;
+        }
+        let gone = self
+            .sites
+            .iter_mut()
+            .filter_map(|site| site.tags.as_mut())
+            .any(|tags| {
+                let n = tags.len();
+                tags.retain(|x| x["_id"] != id);
+                tags.len() < n
+            });
+        Some(if gone { (200, None) } else { status(404) })
     }
 
     fn answer(&mut self, method: &Method, path: &str, query: &str, authorised: bool, body: Value) -> Answer {
