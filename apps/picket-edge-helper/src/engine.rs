@@ -1186,11 +1186,12 @@ impl<B: Backend> Engine<B> {
         let mut unknown = BTreeSet::new();
         for (fam, fs) in &self.findings {
             for x in fs {
-                if x.layout_unknown() {
+                let skip_v6 = *fam == Family::V6 && self.v6_unrouted.contains(&x.iface);
+                if x.layout_unknown() && !skip_v6 {
                     unknown.insert(x.iface.clone());
                 }
                 if let Some(found) = x.found()
-                    && !(*fam == Family::V6 && self.v6_unrouted.contains(&x.iface))
+                    && !skip_v6
                 {
                     c.fw_catch_all.push(CatchAllFinding {
                         interface: x.iface.clone(),

@@ -1013,7 +1013,7 @@ impl<'a> Ctx<'a> {
                     };
                     let ttl = self.ttl(LOCAL_TTL);
                     let addrs = served_addrs(out.as_ref(), ips.iter().filter(asked).map(|ip| (*ip, ttl)));
-                    if let Some(why) = self.firewall(log, &addrs).await {
+                    if let Some(why) = self.firewall(log, &addrs, None).await {
                         return self.fw_servfail(log, why);
                     }
                 }
@@ -1388,7 +1388,7 @@ impl<'a> Ctx<'a> {
                         out.as_ref(),
                         facts.addrs.iter().map(|a| (a.ip, params.served_ttl(a.ttl))),
                     );
-                    self.firewall(log, &addrs).await
+                    self.firewall(log, &addrs, temp_allow_cap).await
                 } else {
                     None
                 };
@@ -1423,7 +1423,12 @@ impl<'a> Ctx<'a> {
     /// (#133). Cached, upstream, rewritten and mapped answers all come through here. The
     /// record's `fw` says what happened; a refused answer's record is kept at
     /// `query_log: blocked_and_problems` too.
-    async fn firewall(&self, log: &mut QLog<'_>, addrs: &[FwAddr]) -> Option<FwRefusal> {
+    async fn firewall(
+        &self,
+        log: &mut QLog<'_>,
+        addrs: &[FwAddr],
+        ttl_cap: Option<u32>,
+    ) -> Option<FwRefusal> {
         if self.gateway || addrs.is_empty() || !self.profile.cfg.firewall.add_entries {
             return None;
         }
@@ -1438,6 +1443,7 @@ impl<'a> Ctx<'a> {
             profile: &self.profile.id,
             firewall: &self.profile.cfg.firewall,
             addrs,
+            ttl_cap,
         };
         let span = self.trace.begin("firewall", None);
         let out = fw.ensure(&req).await;
@@ -1561,7 +1567,7 @@ impl<'a> Ctx<'a> {
                 log.rewrote = made;
                 if self.wants_firewall() {
                     let addrs = served_addrs(out.as_ref(), ips.iter().map(|ip| (*ip, ttl)));
-                    if let Some(why) = self.firewall(log, &addrs).await {
+                    if let Some(why) = self.firewall(log, &addrs, None).await {
                         return self.fw_servfail(log, why);
                     }
                 }
@@ -1658,7 +1664,7 @@ impl<'a> Ctx<'a> {
                             .iter()
                             .map(|a| (a.ip, params.served_ttl(a.ttl))),
                     );
-                    if let Some(why) = self.firewall(log, &addrs).await {
+                    if let Some(why) = self.firewall(log, &addrs, None).await {
                         return self.fw_servfail(log, why);
                     }
                 }
@@ -1723,7 +1729,7 @@ impl<'a> Ctx<'a> {
         log.rewrote = true;
         if self.wants_firewall() {
             let addrs = served_addrs(out.as_ref(), addresses.into_iter().map(|ip| (ip, local_ttl)));
-            if let Some(why) = self.firewall(log, &addrs).await {
+            if let Some(why) = self.firewall(log, &addrs, None).await {
                 return self.fw_servfail(log, why);
             }
         }
@@ -1757,7 +1763,7 @@ impl<'a> Ctx<'a> {
         // Mapped addresses go to the firewall like a rewrite's (edge.md §4).
         if self.wants_firewall() {
             let addrs = served_addrs(out.as_ref(), shown().map(|ip| (ip, ttl)));
-            if let Some(why) = self.firewall(log, &addrs).await {
+            if let Some(why) = self.firewall(log, &addrs, None).await {
                 return self.fw_servfail(log, why);
             }
         }

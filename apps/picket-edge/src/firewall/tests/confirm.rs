@@ -97,6 +97,7 @@ async fn ensure_from(c: &FwClient, client: &str, fw: &ProfileFirewall, dst: &str
         profile: "p",
         firewall: fw,
         addrs: &addrs,
+        ttl_cap: None,
     })
     .await
 }
@@ -316,6 +317,7 @@ async fn one_address_of_several_that_isnt_confirmed_refuses_the_answer() {
                 profile: "p",
                 firewall: &fw,
                 addrs: &addrs,
+                ttl_cap: None,
             })
             .await
         }
@@ -644,6 +646,7 @@ async fn an_address_that_moves_mid_wait_refuses_the_confirmed_answer() {
         profile: "p",
         firewall: &fw,
         addrs: &addrs,
+        ttl_cap: None,
     };
     let (out, ()) = tokio::join!(c.ensure(&req), async {
         assert!(until(T, || !ops_on(&f, &k).is_empty()).await);

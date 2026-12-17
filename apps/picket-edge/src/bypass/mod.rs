@@ -9058,6 +9058,7 @@ pub(crate) mod tests {
                         ip: dst_dns,
                         client_ttl: 60,
                     }],
+                    ttl_cap: None,
                 })
                 .await
             }

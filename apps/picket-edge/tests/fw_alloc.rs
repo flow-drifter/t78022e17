@@ -178,6 +178,7 @@ impl Held {
             profile: "p",
             firewall,
             addrs: &self.addrs,
+            ttl_cap: None,
         }
     }
 

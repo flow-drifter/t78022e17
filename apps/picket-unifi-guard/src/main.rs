@@ -7,6 +7,8 @@ mod iptables;
 mod unifi;
 mod watch;
 
+use std::collections::BTreeSet;
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -15,8 +17,9 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use crate::check::{
-    clear_stale_default_status, format_probe_outcome_line, remove_public_status_file, run_check,
-    run_probe_connect, write_startup_failure_status,
+    BACKSTOP_SNAT_WAIT_ATTEMPTS, clear_stale_default_status, format_ip_list, format_probe_outcome_line,
+    remove_public_status_file, run_check, run_probe_connect, wait_backstop_snat,
+    write_startup_failure_status,
 };
 use crate::config::{
     DEFAULT_BLACKHOLE_IPV4, DEFAULT_CONFIG_PATH, DEFAULT_INSTALL_DIR, DEFAULT_PUBLIC_STATUS_FILE,
@@ -482,12 +485,31 @@ fn cmd_provision_unifi(
         force_recreate: false,
     };
     let prior_path = prior_state_path_for(config_path);
-    let _lock = if dry_run {
+    let lock = if dry_run {
         None
     } else {
         Some(acquire_controller_lock(&prior_path)?)
     };
     provision_unifi(&cfg, &mut client, opts, &local_gateway_ips, Some(&prior_path))?;
+    drop(lock);
+
+    if !dry_run && !prep_only && cfg.backstop.enabled {
+        let desired_ips = if !cfg.backstop.gateway_ips.is_empty() {
+            &cfg.backstop.gateway_ips
+        } else {
+            &local_gateway_ips
+        };
+        let desired_set: BTreeSet<Ipv4Addr> = desired_ips.iter().copied().collect();
+        let still_missing = wait_backstop_snat(cfg.backstop.blackhole_ipv4, &desired_set);
+        if !still_missing.is_empty() {
+            eprintln!(
+                "FAIL: Layer 2 SNAT backstop rules did not appear in kernel iptables within {}s for gateway IP(s): {}",
+                BACKSTOP_SNAT_WAIT_ATTEMPTS,
+                format_ip_list(&still_missing),
+            );
+            return Ok(false);
+        }
+    }
     Ok(true)
 }
 

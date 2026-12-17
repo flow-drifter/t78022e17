@@ -351,6 +351,20 @@ pub struct Worker {
     unsaved: BTreeMap<String, WriteResult>,
 }
 
+/// Wakes `heartbeat_now` once when dropped if any controller write result was persisted.
+struct HeartbeatWakeGuard {
+    edge: Arc<Edge>,
+    armed: bool,
+}
+
+impl Drop for HeartbeatWakeGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.edge.heartbeat_now.notify_one();
+        }
+    }
+}
+
 impl Worker {
     pub fn new(edge: Arc<Edge>, t: Timing) -> Self {
         let neighbours = edge.neighbours.subscribe();
@@ -743,8 +757,9 @@ impl Worker {
         }
     }
 
-    /// Saves the write results a failed save left over. True when none is left.
-    async fn save_results(&mut self) -> bool {
+    /// Saves the write results a failed save left over. True when none is left; sets `saved_any`
+    /// when a non-empty batch was persisted.
+    async fn save_results(&mut self, saved_any: &mut bool) -> bool {
         if self.unsaved.is_empty() {
             return true;
         }
@@ -762,7 +777,7 @@ impl Worker {
         match r {
             Ok(()) => {
                 self.unsaved.clear();
-                self.edge.heartbeat_now.notify_one();
+                *saved_any = true;
                 true
             }
             Err(e) => {
@@ -772,10 +787,16 @@ impl Worker {
         }
     }
 
-    /// Makes the manifest's writes not yet acted on.
+    /// Makes the manifest's writes not yet acted on, coalescing the heartbeat wake to at most one
+    /// notification when the pass finishes so a multi-write batch does not exhaust Core's
+    /// early-heartbeat budget.
     async fn writes(&mut self, req: &ControllerRequests) {
+        let mut wake = HeartbeatWakeGuard {
+            edge: Arc::clone(&self.edge),
+            armed: false,
+        };
         // A result the controller gave is kept until it is saved, and is never made again.
-        if !self.save_results().await {
+        if !self.save_results(&mut wake.armed).await {
             return;
         }
         let Some(client) = self.client.clone() else { return };
@@ -871,7 +892,7 @@ impl Worker {
                 }
             };
             self.unsaved.insert(w.id.clone(), res);
-            if !self.save_results().await {
+            if !self.save_results(&mut wake.armed).await {
                 break;
             }
         }

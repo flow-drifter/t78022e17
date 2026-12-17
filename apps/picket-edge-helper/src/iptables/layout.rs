@@ -649,25 +649,26 @@ pub fn unifi_external_chain(t: &Table, iface: &str) -> Result<String, String> {
     };
     // Rules after the first jump for all of it to a user chain never see external traffic.
     let specs: Vec<&Spec> = zc.rules.iter().filter_map(Rule::spec).collect();
-    let seen = specs
-        .iter()
-        .position(|s| {
-            whole(s)
-                && s.target_name()
-                    .is_some_and(|n| t.has_chain(n) && !OUR_CHAINS.contains(&n))
-        })
-        .map_or(specs.len(), |i| i + 1);
-    // The second stage likewise: an `ACCEPT` or `RETURN` that can see external destinations above
-    // the zone→External dispatch takes those connections past Picket's jump.
-    let ext_at = seen.saturating_sub(1);
-    if specs[..ext_at.min(specs.len())]
-        .iter()
-        .any(|s| !local_dst_only(s) && skips_dispatch(s))
-    {
-        return Err(format!(
-            "an ACCEPT or RETURN rule above the zone→External dispatch in {zone}"
-        ));
-    }
+    let ext_pos = specs.iter().position(|s| {
+        whole(s)
+            && s.target_name()
+                .is_some_and(|n| t.has_chain(n) && !OUR_CHAINS.contains(&n))
+    });
+    let seen = if let Some(ext_at) = ext_pos {
+        // The second stage likewise: an `ACCEPT` or `RETURN` that can see external destinations
+        // above the zone→External dispatch takes those connections past Picket's jump.
+        if specs[..ext_at]
+            .iter()
+            .any(|s| !local_dst_only(s) && skips_dispatch(s))
+        {
+            return Err(format!(
+                "an ACCEPT or RETURN rule above the zone→External dispatch in {zone}"
+            ));
+        }
+        ext_at + 1
+    } else {
+        specs.len()
+    };
     one_chain(
         t,
         specs[..seen]
@@ -1712,6 +1713,21 @@ mod tests {
         // Below the dispatch for all external traffic, a rule never sees any of it.
         let t = chain(&format!("{DISPATCH}-A Z -j G\n"));
         assert_eq!(unifi_external_chain(&t, "br0"), Ok("ZW".into()));
+    }
+
+    #[test]
+    fn legacy_non_zbf_zone_chain_reports_no_external_jump() {
+        // Legacy (pre-ZBF) UniFi firewall: UBIOS_LAN_IN_USER has RETURN rules and no zone->External
+        // jump at all. Must report "no zone→External jump", not "ACCEPT or RETURN above dispatch".
+        let legacy = chain(
+            "-N UBIOS_FORWARD_IN_USER\n\
+-A UBIOS_FORWARD_IN_USER -i br0 -j UBIOS_LAN_IN_USER\n\
+-N UBIOS_LAN_IN_USER\n\
+-A UBIOS_LAN_IN_USER -s 192.0.2.0/24 -m comment --comment 00000001095216720481 -j RETURN\n\
+-A UBIOS_LAN_IN_USER -m comment --comment 00000001097364144127 -j RETURN\n",
+        );
+        let err = unifi_external_chain(&legacy, "br0").unwrap_err();
+        assert_eq!(err, "no zone→External jump in UBIOS_LAN_IN_USER");
     }
 
     #[test]

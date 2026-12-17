@@ -624,6 +624,7 @@ pub async fn reconcile(edge: &Arc<Edge>, required_listeners: u64) -> bool {
         // `ready_version` says so (anything seeing it ready sees the pipeline watched).
         if !edge.watchdog.in_pipeline_mode() {
             edge.watchdog.use_pipeline();
+            crate::systemd::notify_status("serving DNS");
         }
         if edge.fw.incompatible().is_none()
             && can_confirm_dns(edge, required_listeners).await
@@ -639,6 +640,7 @@ pub async fn reconcile(edge: &Arc<Edge>, required_listeners: u64) -> bool {
         }
     } else if edge.watchdog.in_pipeline_mode() {
         edge.watchdog.use_tick();
+        crate::systemd::notify_status("no DNS listener bound; waiting for a config, core or the SSD");
     }
     retry
 }
