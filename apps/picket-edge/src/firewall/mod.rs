@@ -1539,6 +1539,29 @@ impl FwClient {
         removed > 0 || revoked_flights
     }
 
+    /// Updates shadow and reconcile/replay triggers after the helper acknowledges an `APPLY`.
+    fn finish_applied_policy(&self, v: &View, protected: &mut BTreeSet<String>) {
+        let now: BTreeSet<String> = v
+            .modes
+            .iter()
+            .filter(|(_, m)| **m != FwMode::Off)
+            .map(|(name, _)| name.clone())
+            .collect();
+        let retired = self.retire_unprotected_interfaces(&now);
+        let shrank = !protected.is_subset(&now);
+        // The helper starts a newly protected interface with an empty set: what the
+        // stored allows opened there goes in again. When protection shrinks (or stale
+        // entries are retired after reconnect), reconcile promptly so any prior
+        // `fw_drift` clears without waiting for the periodic reconcile interval.
+        if !now.is_subset(protected) {
+            self.request_replay();
+        }
+        if shrank || retired {
+            self.reconcile_soon();
+        }
+        *protected = now;
+    }
+
     fn set_needed(&self, on: bool) {
         if self.needed.swap(on, Relaxed) != on {
             if !on {
@@ -4602,25 +4625,7 @@ impl FwClient {
                 self.apply_conditions(&r.conditions);
                 self.status_changed.notify_one();
                 if applied {
-                    let now: BTreeSet<String> = v
-                        .modes
-                        .iter()
-                        .filter(|(_, m)| **m != FwMode::Off)
-                        .map(|(name, _)| name.clone())
-                        .collect();
-                    let retired = self.retire_unprotected_interfaces(&now);
-                    let shrank = !protected.is_subset(&now);
-                    // The helper starts a newly protected interface with an empty set: what the
-                    // stored allows opened there goes in again. When protection shrinks (or stale
-                    // entries are retired after reconnect), reconcile promptly so any prior
-                    // `fw_drift` clears without waiting for the periodic reconcile interval.
-                    if !now.is_subset(&protected) {
-                        self.request_replay();
-                    }
-                    if shrank || retired {
-                        self.reconcile_soon();
-                    }
-                    protected = now;
+                    self.finish_applied_policy(&v, &mut protected);
                 }
             }
             tokio::select! {
