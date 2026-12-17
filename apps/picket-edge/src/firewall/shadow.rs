@@ -27,7 +27,7 @@
 //! One mutex guards it: every operation is a handful of hash lookups, never held across an
 //! await, and a poisoned lock is recovered (the map stays usable).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
 
 use picket_api::helper::{IfName, sets};
@@ -501,6 +501,22 @@ impl Shadow {
     /// Removes `k`.
     pub fn remove(&mut self, k: &FwKey) -> Option<Entry> {
         self.remove_inner(k, true)
+    }
+
+    /// Removes pair-set entries scoped to interfaces not in `protected`, returning how many
+    /// entries were removed. Global sets, continuously protected interfaces, and device grants
+    /// are left untouched.
+    pub fn retire_unprotected(&mut self, protected: &BTreeSet<String>) -> usize {
+        let stale: Vec<FwKey> = self
+            .map
+            .keys()
+            .filter(|k| k.set.is_pair() && k.ingress.is_some_and(|iface| !protected.contains(iface.as_str())))
+            .copied()
+            .collect();
+        for k in &stale {
+            self.remove(k);
+        }
+        stale.len()
     }
 
     fn remove_inner(&mut self, k: &FwKey, bump_seq: bool) -> Option<Entry> {

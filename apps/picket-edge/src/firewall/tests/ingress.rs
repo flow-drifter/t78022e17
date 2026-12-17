@@ -767,3 +767,216 @@ async fn the_reconcile_after_a_replay_compares_an_allow_it_did_not_send() {
     let d = reconcile_diff(&c.shadow(), &empty, c.now_s(), start, &Default::default());
     assert_eq!(d.short, vec![k]);
 }
+
+/// Turning destination protection off retires that interface's pair entries from the shadow map
+/// (only once the helper acknowledges `apply`), leaves continuously protected interfaces and global
+/// sets intact, reconciles promptly to clear prior `fw_drift`, and re-enabling replays stored
+/// allows without raising spurious drift.
+#[tokio::test]
+async fn disabling_and_reenabling_protection_retires_stale_entries_and_clears_fw_drift() {
+    let redirect_cfg = |lan: &str, iot: &str| -> EdgeConfig {
+        serde_json::from_value(serde_json::json!({
+            "unifi": {"networks": [
+                {"network": "lan", "redirect": true, "destination": lan},
+                {"network": "iot", "destination": iot},
+            ]},
+            "firewall": {"ack_wait_ms": 3000},
+        }))
+        .unwrap()
+    };
+
+    let f = fake(Duration::ZERO);
+    let (c, _ctl) = client_t(&f.path, |t| {
+        // Long enough that periodic reconciliation can never mask a missing immediate reconcile.
+        t.reconcile_every = Duration::from_secs(600);
+    });
+    let mut table = links();
+    table.nets = vec![
+        ("192.168.1.0/24".parse().unwrap(), BR0),
+        ("192.168.10.0/24".parse().unwrap(), BR10),
+    ];
+    c.interfaces.set(table);
+    let ip_br10: IpAddr = "192.168.10.10".parse().unwrap();
+    let ip_br0: IpAddr = "192.168.1.10".parse().unwrap();
+    c.neighbours.replace_on(&[(ip_br10, B, BR10), (ip_br0, A, BR0)]);
+    c.allows.upsert(ip_allow(ip_br10)).unwrap();
+    let a = site();
+
+    let cfg = redirect_cfg("monitor", "monitor");
+    c.prepare(&cfg).await.unwrap();
+    c.config_active(&cfg, &a);
+    assert!(
+        until(T, || applied(&f)
+            == vec![vec!["br0".to_string(), "br10".to_string()]]
+            && c.seeded.load(Relaxed)
+            && c.reconcile_served.load(Relaxed) >= 2)
+        .await
+    );
+    c.replay_due.store(false, Relaxed);
+
+    // Populate pair entries on both interfaces plus a global entry, mirroring them in the helper dump.
+    let k_br10 = key("192.168.10.10", "198.51.100.10", "br10");
+    let k_br0 = key("192.168.1.10", "198.51.100.20", "br0");
+    let k_g4 = FwKey {
+        set: SetId::G4,
+        src: None,
+        dst: "203.0.113.10".parse().unwrap(),
+        ingress: None,
+    };
+    let now = c.now_s();
+    {
+        let mut sh = c.shadow();
+        sh.upsert_dns(k_br10, now + 300, owner_of_mac(&B), Some(owner_of_mac(&B)), now);
+        sh.upsert_dns(k_br0, now + 300, owner_of_mac(&A), Some(owner_of_mac(&A)), now);
+        sh.upsert_dns(k_g4, now + 300, owner_of("global"), None, now);
+    }
+    {
+        let mut st = f.st();
+        st.dump.insert(
+            picket_api::helper::sets::PICKET4.into(),
+            vec![k_br10.entry(300), k_br0.entry(300)],
+        );
+        st.dump
+            .insert(picket_api::helper::sets::PICKET_G4.into(), vec![k_g4.entry(300)]);
+    }
+
+    // A rejected `apply` must not retire shadow entries before the helper actually updates rules.
+    let prev_applies = f.st().applies.len();
+    f.st().refuse_policy = true;
+    let br10_off = redirect_cfg("off", "monitor");
+    c.config_active(&br10_off, &a);
+    assert!(until(T, || f.st().applies.len() > prev_applies).await);
+    c.snapshot().await;
+    assert!(c.live_exp(&k_br10).is_some(), "failed apply kept br10 entry");
+    assert!(c.live_exp(&k_br0).is_some());
+    assert!(c.live_exp(&k_g4).is_some());
+
+    // Once the helper accepts `apply` disabling br10 (and clears br10's entries from its sets),
+    // br10 retires from shadow while br0 and G4 stay, no replay is asked for, and an immediate
+    // reconcile clears any prior `fw_drift`.
+    c.conditions.set(
+        condition_kind::FW_DRIFT,
+        None,
+        Some(serde_json::json!({"missing": 1})),
+    );
+    let served = c.reconcile_served.load(Relaxed);
+    {
+        let mut st = f.st();
+        st.refuse_policy = false;
+        st.dump
+            .insert(picket_api::helper::sets::PICKET4.into(), vec![k_br0.entry(300)]);
+    }
+    c.apply_now.notify_one();
+    assert!(
+        until(T, || c.reconcile_served.load(Relaxed) > served).await,
+        "reconcile ran promptly after shrinking protection"
+    );
+    assert!(c.live_exp(&k_br10).is_none(), "br10 entry retired");
+    assert!(c.live_exp(&k_br0).is_some(), "br0 entry kept");
+    assert!(c.live_exp(&k_g4).is_some(), "global entry kept");
+    assert!(
+        !c.replay_due.load(Relaxed),
+        "shrinking does not ask for allow replay"
+    );
+    assert!(
+        !c.conditions.is_set(condition_kind::FW_DRIFT, None),
+        "prior fw_drift cleared promptly"
+    );
+
+    // Turning br0 off too leaves redirect keeping the helper needed, retires br0, and raises no drift.
+    let served = c.reconcile_served.load(Relaxed);
+    f.st()
+        .dump
+        .insert(picket_api::helper::sets::PICKET4.into(), vec![]);
+    c.config_active(&redirect_cfg("off", "off"), &a);
+    assert!(until(T, || c.reconcile_served.load(Relaxed) > served).await);
+    assert!(c.needed());
+    assert!(c.live_exp(&k_br0).is_none(), "br0 entry retired");
+    assert!(c.live_exp(&k_g4).is_some(), "global entry still kept");
+    assert!(!c.conditions.is_set(condition_kind::FW_DRIFT, None));
+
+    // Re-enabling br10 replays stored allows without resurrecting stale DNS entries or raising drift.
+    let ensured_before = f.st().ensured.len();
+    c.config_active(&redirect_cfg("monitor", "off"), &a);
+    assert!(
+        until(T, || applied(&f).last() == Some(&vec!["br10".to_string()])
+            && c.replay_due.load(Relaxed))
+        .await
+    );
+    let allow_k = key("192.168.10.10", "8.8.4.4", "br10");
+    let served = c.reconcile_served.load(Relaxed);
+    f.st().dump.insert(
+        picket_api::helper::sets::PICKET4.into(),
+        vec![allow_k.entry(3600)],
+    );
+    assert!(c.replay());
+    assert!(
+        until(T, || {
+            f.st()
+                .ensured
+                .iter()
+                .skip(ensured_before)
+                .any(|e| e.dst == allow_k.dst && e.ingress == br("br10"))
+                && c.reconcile_served.load(Relaxed) > served
+        })
+        .await
+    );
+    assert!(c.live_exp(&k_br10).is_none(), "retired DNS entry stays absent");
+    assert!(c.live_exp(&allow_k).is_some(), "stored allow replayed");
+    assert!(!c.conditions.is_set(condition_kind::FW_DRIFT, None));
+
+    // Releasing the helper altogether retires remaining pair entries too.
+    let no_helper: EdgeConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+    c.prepare(&no_helper).await.unwrap();
+    assert!(!c.needed());
+    assert!(c.live_exp(&allow_k).is_none());
+}
+
+/// An in-flight answer `ensure` whose interface stops being protected before its ack arrives
+/// does not re-populate the shadow map; its late ack is revoked and cleaned up with a delete.
+#[tokio::test]
+async fn a_delayed_answer_ack_after_disabling_protection_does_not_repopulate_shadow() {
+    let (c, mut rx, _d) = two_networks();
+    let ip_br0: IpAddr = "192.168.1.10".parse().unwrap();
+    let ip_br10: IpAddr = "192.168.10.10".parse().unwrap();
+    c.neighbours.replace_on(&[(ip_br0, A, BR0), (ip_br10, B, BR10)]);
+
+    let (o, _) = answer(&c, &mut rx, "192.168.1.10", Some(A), Some(BR0), "198.51.100.1").await;
+    assert_eq!(o.refusal, None);
+    let k_br0 = key("192.168.1.10", "198.51.100.1", "br0");
+    let k_br10 = key("192.168.10.10", "198.51.100.2", "br10");
+
+    let c2 = Arc::clone(&c);
+    let task = tokio::spawn(async move {
+        let device = DeviceKey::Mac(B);
+        let addrs = [FwAddr {
+            ip: "198.51.100.2".parse().unwrap(),
+            client_ttl: 300,
+        }];
+        c2.ensure(&FwRequest {
+            client: ip_br10,
+            ingress: Some(BR10),
+            device: &device,
+            profile: "p",
+            firewall: &strict(),
+            addrs: &addrs,
+        })
+        .await
+    });
+    let op = rx.recv().await.unwrap();
+    assert_eq!((op.kind, op.key), (OpKind::Ensure, k_br10));
+
+    // Protection on br10 ends while the ensure is still in flight.
+    let retired = c.retire_unprotected_interfaces(&BTreeSet::from(["br0".to_string()]));
+    assert!(retired);
+    assert!(c.live_exp(&k_br0).is_some());
+
+    // The delayed ack arrives: the answer is refused, shadow stays empty for br10, and a cleanup
+    // delete is queued.
+    c.complete(op, &OpResult::Ok);
+    let out = task.await.unwrap();
+    assert_eq!(out.refusal, Some(FwRefusal::AddressChanged));
+    assert!(c.live_exp(&k_br10).is_none());
+    assert!(c.live_exp(&k_br0).is_some());
+    assert_eq!(drain(&c, &mut rx), vec![(OpKind::Delete, k_br10)]);
+}

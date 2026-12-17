@@ -79,7 +79,7 @@ use crate::dns::interfaces::{Interfaces, LocalMembership};
 use crate::dns::profiles::DeviceKey;
 use crate::dns::runtime::{DnsRuntime, ProfileRt, bounds};
 use crate::dns::{BlockNote, RecentBlocks};
-use crate::edge::Edge;
+use crate::edge::{ActiveState, Edge};
 use crate::firewall::FwClient;
 use crate::firewall::shadow::{FwKey, SetId};
 use crate::neighbours::Neighbours;
@@ -538,14 +538,20 @@ fn policy_addrs(snap: &crate::neighbours::NeighbourMap, key: &DeviceKey, src: Op
 /// Only a device with a
 /// MAC verified at each address (on its link) has any: an address alone never carries an allow, so none
 /// passes to the next device to hold it.
-fn governing(edge: &Edge, rt: &DnsRuntime, key: &DeviceKey, addrs: &[Scoped]) -> Option<Vec<Arc<ProfileRt>>> {
+fn governing(
+    edge: &Edge,
+    active: &crate::edge::ActiveState,
+    rt: &DnsRuntime,
+    key: &DeviceKey,
+    addrs: &[Scoped],
+) -> Option<Vec<Arc<ProfileRt>>> {
     let mac = match key {
         DeviceKey::Mac(m) => Some(*m),
         _ => None,
     };
     let mut out: Vec<Arc<ProfileRt>> = Vec::new();
     for &(a, link) in addrs {
-        let p = crate::dns::assigned::ordinary_profile(edge, rt, a, link, mac?)?;
+        let p = crate::dns::assigned::ordinary_profile_in(edge, active, rt, a, link, mac?)?;
         let pr = rt.profile(&p)?;
         if !out.iter().any(|x| x.id == pr.id) {
             out.push(Arc::clone(pr));
@@ -559,8 +565,13 @@ fn governing(edge: &Edge, rt: &DnsRuntime, key: &DeviceKey, addrs: &[Scoped]) ->
 /// allow needs its device (its MAC, at one of `addrs` on its link) authorised for that profile
 /// now, as its ordinary profile or by name; one the device may only name (its groups conflict,
 /// so ordinary DNS is refused) is governed by that profile alone. `Err`: why none governs.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "evaluates governing allow profiles against one captured ActiveState snapshot"
+)]
 fn allow_profiles(
     edge: &Edge,
+    active: &crate::edge::ActiveState,
     rt: &DnsRuntime,
     key: &DeviceKey,
     addrs: &[Scoped],
@@ -575,7 +586,7 @@ fn allow_profiles(
     };
     if let Some(p) = profile {
         let ok = matches!(key, DeviceKey::Mac(m)
-            if addrs.iter().any(|&(ip, l)| crate::dns::assigned::authorised(edge, rt, ip, l, *m, p)));
+            if addrs.iter().any(|&(ip, l)| crate::dns::assigned::authorised_in(edge, active, rt, ip, l, *m, p)));
         if !ok {
             return Err("this device may not use the block's profile");
         }
@@ -642,8 +653,13 @@ fn secs_left(end: Timestamp, now: Timestamp) -> Option<u64> {
 
 /// Evaluates the current governing profiles and limits for `a` against a live runtime and
 /// neighbour snapshot, returning `(current_device_addrs, governing_limits)`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "evaluates temporary allow policy against one captured ActiveState snapshot"
+)]
 fn evaluate_allow_policy(
     edge: &Edge,
+    active: &crate::edge::ActiveState,
     rt: &DnsRuntime,
     a: &StoredAllow,
     key: &DeviceKey,
@@ -677,11 +693,12 @@ fn evaluate_allow_policy(
     } else {
         src.map(|ip| (ip, None)).into_iter().collect()
     };
-    let gov = governing(edge, rt, key, &gov_addrs);
+    let gov = governing(edge, active, rt, key, &gov_addrs);
     // A DNS allow holds only while its device may still use the profile
     // it was made under, at one of its addresses (#729).
     let lim = allow_profiles(
         edge,
+        active,
         rt,
         key,
         &gov_addrs,
@@ -984,8 +1001,13 @@ impl Bypass {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "resolves one allow plan's limits against the captured active state and device addresses"
+    )]
     fn resolve_plan_limits(
         edge: &Edge,
+        live_active: &ActiveState,
         live_rt: &DnsRuntime,
         key: &DeviceKey,
         live_addrs: &[Scoped],
@@ -995,6 +1017,7 @@ impl Bypass {
     ) -> Result<Limits, Refusal> {
         let profs = allow_profiles(
             edge,
+            live_active,
             live_rt,
             key,
             live_addrs,
@@ -1167,7 +1190,8 @@ impl Bypass {
                 fallback_entry,
             ));
         }
-        let Some(live_rt) = edge.active().dns.clone() else {
+        let live_active = edge.active();
+        let Some(live_rt) = live_active.dns.clone() else {
             return Err(Refusal::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "unavailable",
@@ -1177,7 +1201,7 @@ impl Bypass {
         };
         let check_now = self.now();
         let live_addrs = policy_addrs(&edge.neighbours.snapshot(), key, Some(src));
-        let live_gov = governing(edge, &live_rt, key, &live_addrs);
+        let live_gov = governing(edge, &live_active, &live_rt, key, &live_addrs);
         let mut live_lim_all: Option<Limits> = None;
         for (p, &entry) in plans.iter_mut().zip(plan_entries) {
             let (a, prev): (&mut StoredAllow, Option<&StoredAllow>) = match p {
@@ -1185,8 +1209,16 @@ impl Bypass {
                 Plan::Retime { old, new } => (new, Some(old)),
                 Plan::Revoke(_) => continue,
             };
-            let lim =
-                Self::resolve_plan_limits(edge, &live_rt, key, &live_addrs, live_gov.as_deref(), a, entry)?;
+            let lim = Self::resolve_plan_limits(
+                edge,
+                &live_active,
+                &live_rt,
+                key,
+                &live_addrs,
+                live_gov.as_deref(),
+                a,
+                entry,
+            )?;
             live_lim_all = Some(match live_lim_all {
                 None => lim,
                 Some(l) => Limits {
@@ -1236,7 +1268,8 @@ impl Bypass {
         }
         // Read active policy and wall clock once this change holds `ops`, never reusing a
         // pre-lock policy snapshot from before queuing behind an earlier change/ack.
-        let Some(active_rt) = edge.active().dns.clone() else {
+        let active_state = edge.active();
+        let Some(active_rt) = active_state.dns.clone() else {
             return Err(Refusal::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "unavailable",
@@ -1264,7 +1297,7 @@ impl Bypass {
             .filter(|a| a.device == text && a.expires_at > now)
             .collect();
         let gov_addrs = policy_addrs(&edge.neighbours.snapshot(), key, Some((src, ingress)));
-        let gov = governing(edge, rt, key, &gov_addrs);
+        let gov = governing(edge, &active_state, rt, key, &gov_addrs);
         let device_name = device.log_name();
         let mut plans: Vec<Plan> = Vec::new();
         let mut plan_entries: Vec<Option<usize>> = Vec::new();
@@ -1382,6 +1415,7 @@ impl Bypass {
                 .or_else(|| existing.and_then(|x| x.profile.clone()));
             let profs = allow_profiles(
                 edge,
+                &active_state,
                 rt,
                 key,
                 &gov_addrs,
@@ -1564,6 +1598,9 @@ impl Bypass {
                 }
             }
         }
+        // Release the ActiveState snapshot before awaiting firewall or disk I/O so replaced
+        // bundles are never pinned across awaits.
+        drop(active_state);
         if put {
             for a in &mine {
                 if !touched.contains(&a.allow_id) {
@@ -1869,7 +1906,8 @@ impl Bypass {
         if !edge.clock.synced() {
             anyhow::bail!("the edge's clock isn't synchronised yet");
         }
-        let Some(rt) = edge.active().dns.clone() else {
+        let active_state = edge.active();
+        let Some(rt) = active_state.dns.clone() else {
             anyhow::bail!("no config is active");
         };
         let now = Timestamp::now();
@@ -1902,9 +1940,10 @@ impl Bypass {
             }
             let text = key.text();
             let addrs = policy_addrs(&edge.neighbours.snapshot(), &key, Some((src, None)));
-            let gov = governing(edge, &rt, &key, &addrs);
+            let gov = governing(edge, &active_state, &rt, &key, &addrs);
             let Ok(profs) = allow_profiles(
                 edge,
+                &active_state,
                 &rt,
                 &key,
                 &addrs,
@@ -1952,6 +1991,7 @@ impl Bypass {
             });
             out.push((g.id.clone(), GRANT_MADE.into()));
         }
+        drop(active_state);
         if !made.is_empty() {
             let allows = Arc::clone(&edge.allows);
             let ups: Vec<(StoredAllow, AllowAction)> =
@@ -2259,7 +2299,8 @@ impl Bypass {
         if !self.ensure_clock_synced_or_mark_skipped(edge) {
             return SourceGrantOutcome::SkippedClock;
         }
-        let Some(live_rt) = edge.active().dns.clone() else {
+        let live_active = edge.active();
+        let Some(live_rt) = live_active.dns.clone() else {
             return SourceGrantOutcome::DeferredPolicy;
         };
         let live_snap = edge.neighbours.snapshot();
@@ -2268,17 +2309,27 @@ impl Bypass {
         }
         let live_lim = if Arc::ptr_eq(&live_rt, cached.rt)
             && Arc::ptr_eq(&live_snap, cached.snap)
-            && same_held(edge.assignment.held().as_ref(), cached.held.as_ref())
-        {
+            && same_held(
+                edge.assignment.held_in(&live_active).as_ref(),
+                cached.held.as_ref(),
+            ) {
             cached.lim
         } else {
-            let (_, Some(lim)) =
-                evaluate_allow_policy(edge, &live_rt, allow, key, Some(mac), src, &live_snap)
-            else {
+            let (_, Some(lim)) = evaluate_allow_policy(
+                edge,
+                &live_active,
+                &live_rt,
+                allow,
+                key,
+                Some(mac),
+                src,
+                &live_snap,
+            ) else {
                 return SourceGrantOutcome::PolicyDisabled;
             };
             lim
         };
+        drop(live_active);
         let live_now = self.now();
         let live_end = allow.expires_at.min(ends_by(live_now, live_lim.max_duration));
         let Some(secs) = secs_left(live_end, live_now) else {
@@ -2446,14 +2497,16 @@ impl Bypass {
             }
             self.deferred_retry.notify_one();
         }
-        let Some(post_rt) = edge.active().dns.clone() else {
+        let post_active = edge.active();
+        let Some(post_rt) = post_active.dns.clone() else {
             revoke_each(edge, &Self::device_keys_of(&n.device, &outcomes.newly_granted));
             self.record_deferred_expansion(edge);
             return SettlementAction::Break;
         };
         let post_snap = edge.neighbours.snapshot();
         let revoked = outcomes.policy_disabled
-            || match evaluate_allow_policy(edge, &post_rt, n, key, Some(mac), src, &post_snap).1 {
+            || match evaluate_allow_policy(edge, &post_active, &post_rt, n, key, Some(mac), src, &post_snap).1
+            {
                 None => true,
                 Some(post_lim) => {
                     let post_max_end = ends_by(self.now(), post_lim.max_duration);
@@ -2629,6 +2682,7 @@ impl Bypass {
     fn revalidate_one_provisional_expansion(
         &self,
         edge: &Edge,
+        live_active: &crate::edge::ActiveState,
         live_rt: &DnsRuntime,
         snap: &crate::neighbours::NeighbourMap,
         now: Timestamp,
@@ -2642,7 +2696,7 @@ impl Bypass {
         };
         let src = changes[pos].0.source_addr.parse::<IpAddr>().ok();
         let lim = Self::device_key_and_mac(&changes[pos].0.device).and_then(|(key, mac)| {
-            evaluate_allow_policy(edge, live_rt, &changes[pos].0, &key, mac, src, snap).1
+            evaluate_allow_policy(edge, live_active, live_rt, &changes[pos].0, &key, mac, src, snap).1
         });
         let Some(lim) = lim else {
             Self::drop_invalidated_provisional(edge, p, changes, granted);
@@ -2692,7 +2746,8 @@ impl Bypass {
             }
             return;
         }
-        let Some(live_rt) = edge.active().dns.clone() else {
+        let live_active = edge.active();
+        let Some(live_rt) = live_active.dns.clone() else {
             for p in &provisional {
                 Self::drop_invalidated_provisional(edge, p, changes, granted);
             }
@@ -2703,7 +2758,15 @@ impl Bypass {
         let snap = edge.neighbours.snapshot();
         for p in &provisional {
             self.revalidate_one_provisional_expansion(
-                edge, &live_rt, &snap, now, p, revoke, changes, granted,
+                edge,
+                &live_active,
+                &live_rt,
+                &snap,
+                now,
+                p,
+                revoke,
+                changes,
+                granted,
             );
         }
     }
@@ -2794,7 +2857,8 @@ impl Bypass {
         if !self.ensure_clock_synced_or_mark_skipped(edge) {
             return false;
         }
-        let Some(rt) = edge.active().dns.clone() else {
+        let active = edge.active();
+        let Some(rt) = active.dns.clone() else {
             if scope != Scope::All {
                 self.record_deferred_expansion(edge);
             }
@@ -2810,10 +2874,11 @@ impl Bypass {
         };
         let src = a.source_addr.parse::<IpAddr>().ok();
         let snap = edge.neighbours.snapshot();
-        let held = edge.assignment.held();
+        let held = edge.assignment.held_in(&active);
         // Looked up before the allow is judged: the first interface read can land meanwhile.
         let no_links = edge.dns.interfaces.snapshot().last_table().addrs.is_empty();
-        let (current, lim) = evaluate_allow_policy(edge, &rt, &a, &key, mac, src, &snap);
+        let (current, lim) = evaluate_allow_policy(edge, &active, &rt, &a, &key, mac, src, &snap);
+        drop(active);
         let Some(l) = lim else {
             // A device is judged by its MAC on its link. With no neighbour entry of its own (it is
             // asleep or away, or the table isn't read yet) or no interface known at all (a restart)
@@ -2949,18 +3014,21 @@ impl Bypass {
         if !self.ensure_clock_synced_or_mark_skipped(edge) {
             return false;
         }
-        let Some(rt) = edge.active().dns.clone() else {
+        let active = edge.active();
+        let Some(rt) = active.dns.clone() else {
             self.record_deferred_expansion(edge);
             return false;
         };
         let key = DeviceKey::Mac(mac);
         let src = a.source_addr.parse::<IpAddr>().ok();
         let snap = edge.neighbours.snapshot();
-        let held = edge.assignment.held();
+        let held = edge.assignment.held_in(&active);
         // An allow the policy no longer permits is left to the re-check that follows the change.
-        let (current, Some(lim)) = evaluate_allow_policy(edge, &rt, &a, &key, Some(mac), src, &snap) else {
+        let (current, Some(lim)) = evaluate_allow_policy(edge, &active, &rt, &a, &key, Some(mac), src, &snap)
+        else {
             return true;
         };
+        drop(active);
         let ip = match expand_ip_allow_eligibility(&a.target, &edge.dns.interfaces) {
             ExpandEligibility::Allowed(ip) => ip,
             ExpandEligibility::DeferredUncertain(_) => {

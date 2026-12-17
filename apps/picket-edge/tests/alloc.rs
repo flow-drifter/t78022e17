@@ -104,6 +104,7 @@ async fn activate_with(edge: &Edge, log: &str, n: u8, limits: serde_json::Value,
         from_disk: false,
         attempt_id: None,
         cautious: false,
+        assignment: None,
     };
     assert_eq!(
         picket_edge::dns::activation::DnsActivator
@@ -684,6 +685,7 @@ fn the_profile_choice_allocates_nothing_after_decoding() {
             from_disk: false,
             attempt_id: None,
             cautious: false,
+            assignment: None,
         };
         assert_eq!(
             picket_edge::dns::activation::DnsActivator

@@ -13,11 +13,14 @@
 //!   failed fetch stops it, so neither a restart nor an error brings back what core superseded.
 //!   A manifest with none, or a config without a controller, drops it at once.
 //! - **Pairing:** a lease grants only under a config a manifest named with it ([`Paired`]),
-//!   stored with the lease. An assignment whose config doesn't run yet (downloading, held back
-//!   or failed) is fetched only once that config runs, so it never grants under another; the
-//!   one held keeps granting under the config it was paired with until then, and stops once
-//!   that newer config fails to activate. The same assignment named with a newer config also
-//!   grants under that one as soon as it runs.
+//!   stored with the lease. When a manifest advances both the config and the assignment, the new
+//!   assignment is fetched and verified only once the new config is verified and ready to activate,
+//!   and the two publish together in a config-local slot so there is no refusal gap and the old
+//!   assignment never grants under the new config. If the config can't be fetched, verified or
+//!   activated (downloading, held back or failed), the new assignment isn't fetched and the held
+//!   one keeps granting under the config it was paired with. If staging the new assignment fails,
+//!   the superseded assignment stops granting and the new config activates fail-closed. The same
+//!   assignment named with a newer config also grants under that one as soon as it runs.
 //! - **Use:** only under the active config's controller generation, while that config is one it is paired with
 //!   and the clock is synchronised, no earlier than the read the lease rests on
 //!   ([`MAX_SKEW_S`] aside) and before the lease's `expires_at`. Time only moves forward for
@@ -46,7 +49,7 @@ use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
-use arc_swap::ArcSwapOption;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use tokio::sync::Notify;
 
 use picket_api::edge_api::keys;
@@ -54,8 +57,9 @@ use picket_api::session::condition_kind::UNIFI_ASSIGNMENT;
 use picket_api::unifi::{Assignment, AssignmentLease, MAX_MAX_AGE_S};
 
 use crate::core_client::{CoreClient, ObjectReply};
-use crate::edge::Edge;
+use crate::edge::{ActiveState, Edge};
 use crate::fsutil::{self, WriteOpts};
+use crate::hooks::ActivationTarget;
 use crate::paths::DataLayout;
 use crate::state::State;
 
@@ -85,6 +89,37 @@ pub struct Held {
     pub assignment: Arc<Assignment>,
     /// The configs it may grant under.
     pub paired: Paired,
+}
+
+/// Config-local UniFi assignment holder published inside [`ActiveState`].
+///
+/// Same-config renewals and replacements update this cell in place; a configuration change
+/// publishes a fresh `Arc<Slot>` inside the new `ActiveState` so in-flight queries holding the
+/// previous snapshot keep seeing its paired assignment without a refusal gap.
+#[derive(Debug, Default)]
+pub struct Slot(ArcSwapOption<Held>);
+
+impl Slot {
+    pub fn new(held: Option<Arc<Held>>) -> Self {
+        Self(ArcSwapOption::new(held))
+    }
+
+    pub fn load(&self) -> Option<Arc<Held>> {
+        self.0.load_full()
+    }
+
+    pub(crate) fn store(&self, held: Option<Arc<Held>>) {
+        self.0.store(held);
+    }
+}
+
+/// A verified replacement assignment written to `assignments/<id>.json` and waiting for its
+/// configuration to commit at activation alongside the incoming config's canonical bytes.
+#[derive(Clone, Debug)]
+pub struct Staged {
+    pub lease: AssignmentLease,
+    pub assignment: Arc<Assignment>,
+    pub config_canonical: Arc<Vec<u8>>,
 }
 
 /// The configs (by id, `config_version`) a held lease may grant under: the one a manifest
@@ -167,7 +202,9 @@ pub struct ClockFloor {
 
 /// The assignment held now.
 pub struct Assignments {
-    held: ArcSwapOption<Held>,
+    /// Active configuration's assignment slot (or the startup slot loaded from `state.json`
+    /// before the first configuration activates).
+    slot: ArcSwap<Slot>,
     /// Wakes the lease check.
     pub changed: Notify,
     /// The latest synchronised time a lease was judged at (here or by an earlier run) less the
@@ -181,7 +218,7 @@ pub struct Assignments {
 impl Default for Assignments {
     fn default() -> Self {
         Self {
-            held: ArcSwapOption::empty(),
+            slot: ArcSwap::from_pointee(Slot::default()),
             changed: Notify::new(),
             base: AtomicI64::new(i64::MIN),
             boot_id: None,
@@ -217,7 +254,7 @@ impl Assignments {
             && let Some(bytes) = load_file(layout, &lease.id)
         {
             match serde_json::from_slice::<Assignment>(&bytes) {
-                Ok(a) => s.held.store(Some(Arc::new(Held {
+                Ok(a) => s.slot.load().store(Some(Arc::new(Held {
                     lease: lease.clone(),
                     assignment: Arc::new(a),
                     paired: state.unifi_assignment_paired.clone().unwrap_or_default(),
@@ -231,8 +268,30 @@ impl Assignments {
         s
     }
 
+    /// Returns the active configuration's assignment slot.
+    pub fn slot(&self) -> Arc<Slot> {
+        self.slot.load_full()
+    }
+
     pub fn held(&self) -> Option<Arc<Held>> {
-        self.held.load_full()
+        self.slot.load().load()
+    }
+
+    /// Returns the assignment held by `active`'s own slot (falling back to the current slot for
+    /// synthetic `ActiveState::default()` values without a bound slot).
+    pub fn held_in(&self, active: &ActiveState) -> Option<Arc<Held>> {
+        active
+            .assignment
+            .as_deref()
+            .map_or_else(|| self.held(), Slot::load)
+    }
+
+    /// Adopts `slot` as the active configuration's slot and wakes lease checks if it changed.
+    pub(crate) fn adopt_slot_if_changed(&self, slot: Arc<Slot>) {
+        if !Arc::ptr_eq(&self.slot.load(), &slot) {
+            self.slot.store(slot);
+            self.changed.notify_one();
+        }
     }
 
     /// The assignment if it may grant access now: one for `generation` paired with `config` (the
@@ -250,6 +309,20 @@ impl Assignments {
             .map_err(|(why, _)| why)
     }
 
+    /// Evaluates [`Self::usable`] against `active`'s captured config, controller generation, and
+    /// config-local assignment slot together.
+    pub fn usable_in(&self, active: &ActiveState, synced: bool, now: Now) -> Result<Arc<Held>, &'static str> {
+        let generation = active.config.as_ref().and_then(|c| c.policy.unifi.generation());
+        self.checked_in(
+            active.assignment.as_deref(),
+            generation,
+            active.config_version.as_deref(),
+            synced,
+            now,
+        )
+        .map_err(|(why, _)| why)
+    }
+
     /// Keep the exact expired lease with the refusal for query evidence.
     pub(crate) fn checked(
         &self,
@@ -258,7 +331,21 @@ impl Assignments {
         synced: bool,
         now: Now,
     ) -> Result<Arc<Held>, (&'static str, Option<Arc<Held>>)> {
-        let h = self.held().ok_or((refusal::MISSING, None))?;
+        self.checked_in(None, generation, config, synced, now)
+    }
+
+    /// Evaluates `slot` (or the current slot if `None`) against `generation` and `config`.
+    pub(crate) fn checked_in(
+        &self,
+        slot: Option<&Slot>,
+        generation: Option<&str>,
+        config: Option<&str>,
+        synced: bool,
+        now: Now,
+    ) -> Result<Arc<Held>, (&'static str, Option<Arc<Held>>)> {
+        let h = slot
+            .map_or_else(|| self.held(), Slot::load)
+            .ok_or((refusal::MISSING, None))?;
         if generation != Some(h.assignment.generation.as_str()) || !h.paired.grants_under(config) {
             return Err((refusal::MISSING, None));
         }
@@ -304,7 +391,7 @@ impl Assignments {
     }
 
     pub(crate) fn store(&self, h: Option<Held>) {
-        self.held.store(h.map(Arc::new));
+        self.slot.load().store(h.map(Arc::new));
         self.changed.notify_one();
     }
 }
@@ -426,7 +513,9 @@ pub async fn converge(
         }
         let paired = h.paired.offered(offer.config, active.as_deref());
         // Against what is stored too: a save that failed is made again.
-        let stored = edge.state.get().unifi_assignment.as_ref() == Some(lease);
+        let st = edge.state.get();
+        let stored = st.unifi_assignment.as_ref() == Some(lease)
+            && st.unifi_assignment_paired.as_ref() == Some(&paired);
         if !stored || h.lease != *lease || h.paired != paired {
             let (l, p) = (lease.clone(), paired.clone());
             let floor = edge.assignment.floor_mark(Now::read());
@@ -512,15 +601,14 @@ fn keep_floor(s: &mut State, floor: Option<ClockFloor>) {
     }
 }
 
-/// Fetches and verifies assignment `lease.id` for `generation`, then stores it with its lease: what a
-/// restart applies from then on.
-async fn stage(
+/// Fetches and verifies assignment `lease.id` for `generation`, returning the verified
+/// assignment and its raw canonical bytes.
+async fn fetch_and_verify(
     edge: &Edge,
     client: &CoreClient,
     lease: &AssignmentLease,
     generation: &str,
-    config: &str,
-) -> Result<Assignment> {
+) -> Result<(Assignment, bytes::Bytes)> {
     let key = keys::assignment(&edge.identity.fp_path(), &lease.id);
     let bytes = match client.get_object(&key, None, MAX_ASSIGNMENT).await {
         Ok(ObjectReply::Body { bytes, .. }) => bytes,
@@ -528,11 +616,11 @@ async fn stage(
         Err(e) => return Err(anyhow!("fetching the assignment: {e}")),
     };
     let a = verify(&bytes, &lease.id, generation)?;
-    if edge.active().config_version.as_deref() != Some(config) {
-        return Err(anyhow!("the assignment's configuration is no longer active"));
-    }
+    Ok((a, bytes))
+}
+
+async fn write_file(edge: &Edge, id: String, bytes: bytes::Bytes) -> Result<()> {
     let layout = edge.layout.clone();
-    let id = lease.id.clone();
     tokio::task::spawn_blocking(move || -> Result<()> {
         let d = dir(&layout);
         fsutil::create_dir_all_mode(&d, 0o700)?;
@@ -540,6 +628,10 @@ async fn stage(
         Ok(())
     })
     .await??;
+    Ok(())
+}
+
+async fn persist_lease(edge: &Edge, lease: &AssignmentLease, config: &str) -> Result<()> {
     let l = lease.clone();
     let p = Paired::with(config);
     let floor = edge.assignment.floor_mark(Now::read());
@@ -553,7 +645,181 @@ async fn stage(
     let layout = edge.layout.clone();
     let keep = lease.id.clone();
     tokio::task::spawn_blocking(move || prune(&layout, Some(&keep))).await?;
+    Ok(())
+}
+
+async fn persist_lease_with_config(
+    edge: &Edge,
+    lease: &AssignmentLease,
+    config: &str,
+    config_hash: &str,
+    config_canonical: &Arc<Vec<u8>>,
+) -> Result<()> {
+    let layout = edge.layout.clone();
+    let hash = config_hash.to_owned();
+    let canonical = Arc::clone(config_canonical);
+    tokio::task::spawn_blocking(move || crate::convergence::store_config_file(&layout, &hash, &canonical))
+        .await??;
+    let l = lease.clone();
+    let p = Paired::with(config);
+    let floor = edge.assignment.floor_mark(Now::read());
+    let hash = config_hash.to_owned();
+    edge.state
+        .update_async(move |s| {
+            crate::convergence::push_config(s, &hash);
+            s.unifi_assignment = Some(l);
+            s.unifi_assignment_paired = Some(p);
+            keep_floor(s, floor);
+        })
+        .await?;
+    let layout = edge.layout.clone();
+    let state = edge.state.get();
+    let keep = lease.id.clone();
+    tokio::task::spawn_blocking(move || {
+        prune(&layout, Some(&keep));
+        crate::convergence::delete_unreferenced_configs(&layout, &state);
+    })
+    .await?;
+    Ok(())
+}
+
+async fn clear_persisted_lease(edge: &Edge) -> Result<()> {
+    if edge.state.get().unifi_assignment.is_some() {
+        edge.state
+            .update_async(|s| {
+                s.unifi_assignment = None;
+                s.unifi_assignment_paired = None;
+            })
+            .await?;
+    }
+    Ok(())
+}
+
+async fn recheck_if_changed(edge: &Edge, before: Option<String>) {
+    if in_use(edge) != before {
+        crate::network_dns::refresh_ingress(edge);
+        edge.dns.listeners.probe.notify_one();
+        edge.bypass.recheck_all(edge).await;
+    }
+}
+
+/// Fetches and verifies assignment `lease.id` for `generation`, then stores it with its lease: what a
+/// restart applies from then on.
+async fn stage(
+    edge: &Edge,
+    client: &CoreClient,
+    lease: &AssignmentLease,
+    generation: &str,
+    config: &str,
+) -> Result<Assignment> {
+    let (a, bytes) = fetch_and_verify(edge, client, lease, generation).await?;
+    if edge.active().config_version.as_deref() != Some(config) {
+        return Err(anyhow!("the assignment's configuration is no longer active"));
+    }
+    write_file(edge, lease.id.clone(), bytes).await?;
+    persist_lease(edge, lease, config).await?;
     Ok(a)
+}
+
+/// Pre-stages a replacement UniFi assignment before its configuration activates, so the active
+/// configuration keeps serving its paired assignment during the fetch and both publish together.
+///
+/// Clears any persisted lease from `state.json` before fetching so a crash cannot resurrect the
+/// superseded assignment, and stops granting in memory (rechecking allows) if staging fails.
+pub(crate) async fn prepare_for_activation(
+    edge: &Edge,
+    client: &CoreClient,
+    lease: &AssignmentLease,
+    generation: &str,
+    config_canonical: Arc<Vec<u8>>,
+) -> Result<Option<Staged>> {
+    let before = in_use(edge);
+    if !lease_ok(lease) {
+        let r = drop_held(edge).await;
+        recheck_if_changed(edge, before).await;
+        r?;
+        return Err(anyhow!(
+            "the manifest's assignment lease isn't one the edge can hold"
+        ));
+    }
+    if edge
+        .assignment
+        .held()
+        .is_some_and(|h| h.lease.id == lease.id && h.assignment.generation == generation)
+    {
+        return Ok(None);
+    }
+    if let Err(e) = clear_persisted_lease(edge).await {
+        edge.assignment.store(None);
+        recheck_if_changed(edge, before).await;
+        return Err(e);
+    }
+    match fetch_and_verify(edge, client, lease, generation).await {
+        Ok((a, bytes)) => match write_file(edge, lease.id.clone(), bytes).await {
+            Ok(()) => Ok(Some(Staged {
+                lease: lease.clone(),
+                assignment: Arc::new(a),
+                config_canonical,
+            })),
+            Err(e) => {
+                edge.assignment.store(None);
+                recheck_if_changed(edge, before).await;
+                Err(e)
+            }
+        },
+        Err(e) => {
+            edge.assignment.store(None);
+            recheck_if_changed(edge, before).await;
+            Err(e)
+        }
+    }
+}
+
+/// Commits the assignment slot for an activating target right before publishing `ActiveState`.
+///
+/// Persists a pre-staged replacement's lease and pairing together with the incoming config in one
+/// `state.json` update before returning a new config-local [`Slot`]; fails closed (`Slot(None)`)
+/// if durable persistence fails or no compatible assignment grants under the target configuration.
+pub(crate) async fn commit_for_activation(
+    edge: &Edge,
+    t: &ActivationTarget,
+    prev: &ActiveState,
+) -> Arc<Slot> {
+    if let Some(staged) = &t.assignment {
+        return match persist_lease_with_config(
+            edge,
+            &staged.lease,
+            &t.config_version,
+            &t.config_hash,
+            &staged.config_canonical,
+        )
+        .await
+        {
+            Ok(()) => Arc::new(Slot::new(Some(Arc::new(Held {
+                lease: staged.lease.clone(),
+                assignment: Arc::clone(&staged.assignment),
+                paired: Paired::with(&t.config_version),
+            })))),
+            Err(e) => {
+                tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
+                Arc::new(Slot::new(None))
+            }
+        };
+    }
+    if !t.config_changed {
+        return prev.assignment.clone().unwrap_or_else(|| edge.assignment.slot());
+    }
+    let target_gen = t.config.policy.unifi.generation();
+    if let Some(h) = edge.assignment.held_in(prev)
+        && target_gen == Some(h.assignment.generation.as_str())
+        && h.paired.grants_under(Some(&t.config_version))
+    {
+        if prev.config.is_none() {
+            return prev.assignment.clone().unwrap_or_else(|| edge.assignment.slot());
+        }
+        return Arc::new(Slot::new(Some(h)));
+    }
+    Arc::new(Slot::new(None))
 }
 
 /// [`converge`], then the temporary allows again when the assignment in use changed: another
@@ -567,11 +833,7 @@ pub async fn converge_and_recheck(
 ) -> Result<()> {
     let before = in_use(edge);
     let r = converge(edge, client, offer, generation).await;
-    if in_use(edge) != before {
-        crate::network_dns::refresh_ingress(edge);
-        edge.dns.listeners.probe.notify_one();
-        edge.bypass.recheck_all(edge).await;
-    }
+    recheck_if_changed(edge, before).await;
     r
 }
 
@@ -579,12 +841,7 @@ pub async fn converge_and_recheck(
 pub(crate) fn in_use(edge: &Edge) -> Option<String> {
     let active = edge.active();
     edge.assignment
-        .usable(
-            active_generation(edge).as_deref(),
-            active.config_version.as_deref(),
-            edge.clock.synced(),
-            Now::read(),
-        )
+        .usable_in(&active, edge.clock.synced(), Now::read())
         .ok()
         .map(|h| h.lease.id.clone())
 }
@@ -597,16 +854,20 @@ pub fn active_generation(edge: &Edge) -> Option<String> {
         .and_then(|c| c.policy.unifi.generation().map(str::to_owned))
 }
 
-/// Holds or clears `unifi_assignment` for the state now; true while the assignment grants.
-pub fn check(edge: &Edge) -> bool {
+/// Holds or clears `unifi_assignment` for `active`; true while the assignment grants.
+fn check_active(edge: &Edge, active: &ActiveState) -> bool {
     let keys = [refusal::MISSING, refusal::EXPIRED, refusal::UNVERIFIABLE];
-    let generation = active_generation(edge);
-    let config = edge.active().config_version.clone();
-    let state = generation.as_deref().map(|s| {
-        edge.assignment
-            .usable(Some(s), config.as_deref(), edge.clock.synced(), Now::read())
+    let generation = active.config.as_ref().and_then(|c| c.policy.unifi.generation());
+    let state = generation.map(|s| {
+        edge.assignment.checked_in(
+            active.assignment.as_deref(),
+            Some(s),
+            active.config_version.as_deref(),
+            edge.clock.synced(),
+            Now::read(),
+        )
     });
-    let why = state.as_ref().and_then(|r| r.as_ref().err().copied());
+    let why = state.as_ref().and_then(|r| r.as_ref().err().map(|(w, _)| *w));
     // Conflicts the assignment in use no longer has (or all, with none in use) clear.
     crate::dns::assigned::sweep_conflicts(
         edge,
@@ -621,7 +882,7 @@ pub fn check(edge: &Edge) -> bool {
         }
     }
     if let Some(k) = why {
-        let h = edge.assignment.held();
+        let h = edge.assignment.held_in(active);
         edge.conditions.set(
             UNIFI_ASSIGNMENT,
             Some(k),
@@ -634,21 +895,21 @@ pub fn check(edge: &Edge) -> bool {
     matches!(state, Some(Ok(_)))
 }
 
+/// Holds or clears `unifi_assignment` for the state now; true while the assignment grants.
+pub fn check(edge: &Edge) -> bool {
+    let active = edge.active();
+    check_active(edge, &active)
+}
+
 /// `have.assignment`: the assignment the edge applies now. Only one that grants under the
 /// active config, and only once that config serves every profile it names: an assignment that
 /// waits for its config isn't applied yet.
 pub fn have(edge: &Edge) -> Option<String> {
     let active = edge.active();
-    let generation = active.config.as_ref()?.policy.unifi.generation()?;
     let rt = active.dns.as_ref()?;
     let h = edge
         .assignment
-        .usable(
-            Some(generation),
-            active.config_version.as_deref(),
-            edge.clock.synced(),
-            Now::read(),
-        )
+        .usable_in(&active, edge.clock.synced(), Now::read())
         .ok()?;
     let served = h.assignment.profiles().all(|p| rt.profile(p).is_some());
     served.then(|| h.lease.id.clone())
@@ -669,8 +930,11 @@ pub async fn run(edge: Arc<Edge>) -> Result<()> {
         .as_ref()
         .map_or(i64::MIN, |f| f.at);
     loop {
-        let grants = check(&edge);
-        let held = edge.assignment.held();
+        // Release the ActiveState snapshot before awaiting so replaced bundles can free promptly.
+        let (grants, held) = {
+            let active = edge.active();
+            (check_active(&edge, &active), edge.assignment.held_in(&active))
+        };
         let now_seen = held.as_ref().map(|h| (h.lease.id.clone(), grants));
         if let (Some((was, true)), Some((id, false))) = (&seen, &now_seen)
             && was == id

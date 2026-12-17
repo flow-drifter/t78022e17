@@ -1516,6 +1516,29 @@ impl FwClient {
         self.shadow().live(key, now).map(|e| e.allow_exp)
     }
 
+    /// Retires interface-scoped pair entries from `shadow` for interfaces not in `protected`, and
+    /// revokes any in-flight answer ensures for those interfaces so delayed acks cannot
+    /// re-populate removed sets. Returns whether any shadow entries or flights were retired.
+    fn retire_unprotected_interfaces(&self, protected: &BTreeSet<String>) -> bool {
+        let mut sh = self.shadow();
+        let removed = sh.retire_unprotected(protected);
+        let mut fl = self.inflight();
+        let mut revoked_flights = false;
+        for (k, flight) in fl.iter_mut() {
+            if k.set.is_pair() && k.ingress.is_some_and(|iface| !protected.contains(iface.as_str())) {
+                flight.revoked = true;
+                flight.correct = true;
+                revoked_flights = true;
+            }
+        }
+        drop(fl);
+        drop(sh);
+        if removed > 0 {
+            self.check_share_recovery();
+        }
+        removed > 0 || revoked_flights
+    }
+
     fn set_needed(&self, on: bool) {
         if self.needed.swap(on, Relaxed) != on {
             if !on {
@@ -1589,6 +1612,7 @@ impl FwClient {
                     self.view.store(Arc::new(View::with(cfg, &self.ingress.load())));
                     self.live_cfg.store(Some(Arc::new(cfg.clone())));
                 }
+                self.retire_unprotected_interfaces(&BTreeSet::new());
                 self.set_needed(false);
                 hold.done();
                 Ok(())
@@ -4584,10 +4608,17 @@ impl FwClient {
                         .filter(|(_, m)| **m != FwMode::Off)
                         .map(|(name, _)| name.clone())
                         .collect();
+                    let retired = self.retire_unprotected_interfaces(&now);
+                    let shrank = !protected.is_subset(&now);
                     // The helper starts a newly protected interface with an empty set: what the
-                    // stored allows and earlier answers opened there goes in again.
+                    // stored allows opened there goes in again. When protection shrinks (or stale
+                    // entries are retired after reconnect), reconcile promptly so any prior
+                    // `fw_drift` clears without waiting for the periodic reconcile interval.
                     if !now.is_subset(&protected) {
                         self.request_replay();
+                    }
+                    if shrank || retired {
+                        self.reconcile_soon();
                     }
                     protected = now;
                 }

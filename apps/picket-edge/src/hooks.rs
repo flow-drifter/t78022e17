@@ -42,6 +42,9 @@ pub struct ActivationTarget {
     /// plan is its own batch, and its revert undoes one publication at a time, for the smallest
     /// peaks the plan has.
     pub cautious: bool,
+    /// Replacement UniFi assignment fetched, verified, and written to disk for this configuration,
+    /// committed atomically when the configuration goes live.
+    pub assignment: Option<crate::assignment::Staged>,
 }
 
 /// What an activation failed on (#119).
