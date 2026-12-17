@@ -391,7 +391,7 @@ pub fn normalize_zones(zones: &[String]) -> Result<Vec<String>> {
 }
 
 /// True when `name` is a zone or under one; a leading `*.` is allowed (listener SANs carry
-/// `*.name` for profile ids, edge.md §5).
+/// `*.name` for profile DNS names).
 pub fn name_under_zones(name: &str, zones: &[String]) -> bool {
     let n = name.trim_end_matches('.').to_ascii_lowercase();
     let base = n.strip_prefix("*.").unwrap_or(&n);
@@ -431,12 +431,7 @@ pub fn is_dns_name(s: &str) -> bool {
 
 /// One LDH label: 1–63 of `a-z0-9-`, not starting or ending with `-`.
 pub fn is_ldh_label(l: &str) -> bool {
-    !l.is_empty()
-        && l.len() <= 63
-        && !l.starts_with('-')
-        && !l.ends_with('-')
-        && l.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    picket_api::edge_config::is_dns_label(l)
 }
 
 fn random_serial() -> SerialNumber {

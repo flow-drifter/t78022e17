@@ -994,6 +994,7 @@ fn full_profiles(n: usize) -> Vec<picket_core::config::model::ProfileDef> {
     (0..n)
         .map(|i| {
             serde_json::from_value(json!({"id": format!("p{i:03}"), "name": format!("p{i}"),
+                "dns_name": format!("p{i:03}"),
                 "upstream_group": "default", "forward_zones": zones}))
             .unwrap()
         })

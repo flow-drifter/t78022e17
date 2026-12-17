@@ -798,7 +798,7 @@ pub fn listeners(dns: &crate::settings::EdgeDnsSettings) -> Vec<Listener> {
 }
 
 /// Whether the edge answers `name` itself: it is the name of one of its `listeners`, or a direct
-/// child of one (a profile id under it).
+/// child of one (a profile's DNS name under it).
 pub fn is_edge_name(listeners: &[Listener], name: picket_wire::NameRef<'_>) -> bool {
     listeners
         .iter()
@@ -1214,6 +1214,7 @@ mod tests {
             name: "Adults".into(),
             ..Default::default()
         };
+        adults.edge.dns_name = "adults".into();
         adults.edge.allow = vec!["allow-common".into()];
         adults.edge.block = vec!["block-common".into()];
         adults.edge.forward_zones = vec!["localdomain".into()];
@@ -1237,6 +1238,7 @@ mod tests {
             name: "Kids".into(),
             ..Default::default()
         };
+        kids.edge.dns_name = "kids".into();
         kids.edge.block = vec!["block-common".into(), "adult".into()];
         m.profiles.insert("kids".into(), kids);
         let edge = EdgeDef {

@@ -198,6 +198,11 @@ export function ProfilePage() {
             <PairBadge k="Profile id" mono>
               {profileId}
             </PairBadge>
+            {p?.dns_name && p.dns_name !== profileId && (
+              <PairBadge k="DNS name" mono>
+                {p.dns_name}
+              </PairBadge>
+            )}
             {p?.system && <StatusBadge title="Picket made this profile and needs it. It can be edited in part, not deleted.">System</StatusBadge>}
           </PairBadges>
         }
@@ -290,7 +295,7 @@ export function NewProfilePage() {
             return (
               <>
                 <Explain>
-                  Started as a copy of <SafeText>{profile.name || profile.id}</SafeText>: everything but its name and id. The two profiles are separate from here on.
+                  Started as a copy of <SafeText>{profile.name || profile.id}</SafeText>: everything but its name, id and DNS name. The two profiles are separate from here on.
                 </Explain>
                 <NewProfileForm key={profile.id} initial={initial} initialOverrides={initialOverrides} />
               </>

@@ -106,8 +106,10 @@ export function checkSchema(s0: Schema | boolean | undefined, v: unknown, path =
 
 /** config/validate.rs `is_slug`. */
 const isSlug = (s: string) => /^[a-z0-9][a-z0-9_-]{0,63}$/.test(s);
-/** config/validate.rs `is_profile_id` (core.md §2). */
-const isProfileId = (s: string) => /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(s) && !s.endsWith("-all");
+/** config/validate.rs `is_ldh_label` (`picket_api::edge_config::is_dns_label`). */
+const isDnsLabel = (s: string) => /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(s);
+/** config/validate.rs `is_profile_id`. */
+const isProfileId = (s: string) => isDnsLabel(s) && !s.endsWith("-all");
 
 /** The definitions an upstream's or a group's body (an intent, or a draft's) takes its fields from. */
 const NET_BODIES: Record<string, string | undefined> = {
@@ -782,6 +784,12 @@ export function contractViolations(method: string, path: string, query: URLSearc
     const id = (body as { id?: unknown } | null)?.id;
     if (typeof id !== "string" || id === "") out.push(`POST ${found.template}: a new entity needs an id (core derives none)`);
     else if (!create(id)) out.push(`POST ${found.template}: ${JSON.stringify(id)} isn't a valid id`);
+  }
+  if ((method === "POST" && found.template === "/profiles") || (method === "PUT" && found.template === "/profiles/{id}")) {
+    const b = body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>) : null;
+    if (b && Object.hasOwn(b, "dns_name") && (typeof b.dns_name !== "string" || !isDnsLabel(b.dns_name))) {
+      out.push(`${method} ${found.template}: ${JSON.stringify(b.dns_name)} isn't a valid dns_name`);
+    }
   }
   return out;
 }

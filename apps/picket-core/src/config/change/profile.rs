@@ -28,9 +28,24 @@ impl Handler for Profile {
     type Def = ProfileDef;
     const EDGE_MODULES: bool = true;
 
-    fn decode(_m: &Model, body: Value, _cx: &mut Decode) -> CoreResult<ProfileDef> {
+    fn decode(m: &Model, body: Value, cx: &mut Decode) -> CoreResult<ProfileDef> {
         object(Self::KIND, &body)?;
-        let (managed, stored) = profile_live::split(&body);
+        let (mut managed, stored) = profile_live::split(&body);
+        if !managed.contains_key("dns_name") {
+            let fallback = match cx.path_id() {
+                Some(id) => m
+                    .profiles
+                    .get(id)
+                    .map(|p| p.edge.dns_name.clone())
+                    .unwrap_or_else(|| id.to_owned()),
+                None => managed
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+            };
+            managed.insert("dns_name".into(), Value::String(fallback));
+        }
         Ok(profile_live::resolve(&managed, &stored)
             .map_err(|e| unresolved(&e))?
             .0)

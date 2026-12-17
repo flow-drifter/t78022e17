@@ -6471,7 +6471,7 @@ export type PreviewBody = {
     name: string;
     policy?: PreviewPolicy;
     /**
-     * The profile a DoH path or DoT name asks for; the source must be allowed it.
+     * The profile DNS name a DoH path or DoT name asks for; the source must be allowed the profile it names.
      */
     profile?: string | null;
     proposed_change?: ImpactBody | null;
@@ -6697,10 +6697,18 @@ export type ProfileDef = {
      * What it is shown in on every page. Nothing but the UI reads it.
      */
     colour?: ProfileColour;
+    /**
+     * The DNS label that names this profile in DoH URLs (`/dns-query/<dns_name>`) and DoT names
+     * (`<dns_name>.<edge_dns.name>`). Defaults to the profile's id when omitted on creation,
+     * preserves the stored value when omitted on update, and can be edited separately from the
+     * immutable internal id.
+     */
+    dns_name?: string;
     firewall?: ProfileFirewall;
     forward_zones?: Array<string>;
     /**
-     * A DNS label that never changes; it appears in DoH URLs and DoT names.
+     * Internal identifier that never changes; UniFi groups and tags, policy tags (`$ctag`),
+     * browser lists and URLs key on it. Use `dns_name` to change the DoH URL and DoT name.
      */
     id?: string;
     /**

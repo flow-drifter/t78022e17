@@ -135,6 +135,7 @@ pub fn default_profile() -> ProfileDef {
         id: DEFAULT_PROFILE.into(),
         name: "Default".into(),
         edge: Profile {
+            dns_name: DEFAULT_PROFILE.into(),
             allow: vec!["allow-common".into()],
             block: vec!["block-common".into()],
             upstream_group: CLOUDFLARE_GROUP.into(),

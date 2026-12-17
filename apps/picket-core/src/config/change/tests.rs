@@ -698,3 +698,72 @@ fn a_profile_or_edge_intent_that_isn_t_an_object_keeps_the_last_definition() {
         json!("none")
     );
 }
+
+#[test]
+fn profile_dns_name_defaults_updates_and_rejects_bad_or_duplicate() {
+    let (_d, mut c) = db();
+    // Creating without dns_name defaults it to id.
+    let out = ok(
+        &mut c,
+        EntityKind::Profile,
+        Op::Create(json!({"id": "kids", "name": "Kids"})),
+    );
+    assert_eq!(out.entity.as_ref().unwrap()["dns_name"], "kids");
+    // Creating with an explicit dns_name keeps it separate from id.
+    let out = ok(
+        &mut c,
+        EntityKind::Profile,
+        Op::Create(json!({"id": "teens", "name": "Teens", "dns_name": "youth"})),
+    );
+    assert_eq!(out.entity.as_ref().unwrap()["id"], "teens");
+    assert_eq!(out.entity.as_ref().unwrap()["dns_name"], "youth");
+    // Updating without dns_name preserves the stored dns_name.
+    let out = ok(
+        &mut c,
+        EntityKind::Profile,
+        Op::Update("teens".into(), json!({"id": "teens", "name": "Teenagers"})),
+    );
+    assert_eq!(out.entity.as_ref().unwrap()["dns_name"], "youth");
+    // Updating dns_name changes it while keeping id and persists across reload.
+    let out = ok(
+        &mut c,
+        EntityKind::Profile,
+        Op::Update(
+            "kids".into(),
+            json!({"id": "kids", "name": "Kids", "dns_name": "children"}),
+        ),
+    );
+    assert_eq!(out.entity.as_ref().unwrap()["dns_name"], "children");
+    let m = crate::config::store::load_model(&c).unwrap();
+    assert_eq!(m.profiles["kids"].edge.dns_name, "children");
+    assert_eq!(m.profiles["teens"].edge.dns_name, "youth");
+    // Invalid or duplicate dns_name is refused.
+    let bad = run(
+        &mut c,
+        EntityKind::Profile,
+        Op::Update(
+            "kids".into(),
+            json!({"id": "kids", "name": "Kids", "dns_name": "Bad_Label"}),
+        ),
+        SaveOpts::default(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(bad, CoreError::Validation(ref issues) if issues.iter().any(|i| i.code == "bad_dns_name")),
+        "{bad}"
+    );
+    let dup = run(
+        &mut c,
+        EntityKind::Profile,
+        Op::Update(
+            "kids".into(),
+            json!({"id": "kids", "name": "Kids", "dns_name": "youth"}),
+        ),
+        SaveOpts::default(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(dup, CoreError::Validation(ref issues) if issues.iter().any(|i| i.code == "duplicate_dns_name")),
+        "{dup}"
+    );
+}

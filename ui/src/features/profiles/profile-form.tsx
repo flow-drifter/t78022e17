@@ -150,6 +150,10 @@ export function useProfileForm({
   // What the profile inherits: Inherit brings it back, and says it beside an override.
   const inherited = React.useMemo(() => inheritedValues(view), [view]);
   const existingIds = React.useMemo(() => (profiles.data ?? []).map((p) => p.id ?? ""), [profiles.data]);
+  const existingDnsNames = React.useMemo(
+    () => (profiles.data ?? []).filter((p) => p.id !== saved?.id).map((p) => p.dns_name || p.id || ""),
+    [profiles.data, saved?.id],
+  );
   const [asking, setAsking] = React.useState<{ lines: string[]; coupled: boolean; answer: (ok: boolean) => void } | null>(null);
   // The question a "Save mine over it" waits on; leaving the page answers no, so no save waits on
   // a dialog nobody sees.
@@ -181,7 +185,7 @@ export function useProfileForm({
     initial: start,
     // The snapshot the form's draft was edited from (`base` below) is what a save checks core still has.
     source: snapshot,
-    validate: (x) => validateProfile(x, { creating, existingIds }),
+    validate: (x) => validateProfile(x, { creating, existingIds, existingDnsNames }),
     save: async (values, { overwrite, base }) => {
       const key = profileFollowKey(values.id);
       const write = async (args: Parameters<typeof save.mutateAsync>[0], what: string) => {

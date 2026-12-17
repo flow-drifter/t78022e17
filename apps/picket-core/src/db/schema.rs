@@ -151,9 +151,11 @@ pub struct Schema {
 /// Version 55: every edge listens alike, by the `edge_dns` settings, so `listeners` and
 /// `listener_edges` are gone.
 /// Version 56: an edge's gateway is kept (`unifi_edge_state.gateway_id`).
+/// Version 57: profiles carry their own editable DNS label (`profiles.dns_name`), separate from
+/// their immutable internal `id`.
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 56,
+    version: 57,
     sql: CORE_SQL,
 };
 
@@ -583,6 +585,7 @@ CREATE INDEX edge_pending_last_seen ON edge_pending(last_seen);
 CREATE TABLE profiles (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
+    dns_name TEXT NOT NULL UNIQUE,
     system INTEGER NOT NULL DEFAULT 0,
     body_json TEXT NOT NULL,
     intent_json TEXT

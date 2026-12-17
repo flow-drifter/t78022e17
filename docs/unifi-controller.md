@@ -89,8 +89,9 @@ until the active configuration and the secret refer to the same key revision.
 Within a few minutes of a connection, Picket creates four objects for each profile on the
 controller: a client group and a device tag named `Picket:Profile:` and the profile's ID, and one of
 each named `Picket:Allow:` and the ID. `Profile` gives its members the profile. `Allow` lets them ask
-for it by name over DoH or DoT besides. Change them on a client's or UniFi device's page in Picket,
-or add and remove members in UniFi.
+for it by name over DoH or DoT besides (using the profile's editable DNS name, which starts equal to
+its ID; changing the DNS name does not rename these UniFi objects). Change them on a client's or
+UniFi device's page in Picket, or add and remove members in UniFi.
 
 Leave the names as they are. Picket reads the profile from the name, so renaming
 `Picket:Profile:kids` takes that profile from its members, and Picket creates a new, empty group.

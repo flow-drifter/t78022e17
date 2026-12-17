@@ -14096,7 +14096,7 @@
             "default": "serving"
           },
           "profile": {
-            "description": "The profile a DoH path or DoT name asks for; the source must be allowed it.",
+            "description": "The profile DNS name a DoH path or DoT name asks for; the source must be allowed the profile it names.",
             "type": [
               "string",
               "null"
@@ -14861,6 +14861,11 @@
             "default": "teal",
             "description": "What it is shown in on every page. Nothing but the UI reads it."
           },
+          "dns_name": {
+            "default": "",
+            "description": "The DNS label that names this profile in DoH URLs (`/dns-query/<dns_name>`) and DoT names\n(`<dns_name>.<edge_dns.name>`). Defaults to the profile's id when omitted on creation,\npreserves the stored value when omitted on update, and can be edited separately from the\nimmutable internal id.",
+            "type": "string"
+          },
           "firewall": {
             "$ref": "#/components/schemas/ProfileFirewall",
             "default": {
@@ -14880,7 +14885,7 @@
           },
           "id": {
             "default": "",
-            "description": "A DNS label that never changes; it appears in DoH URLs and DoT names.",
+            "description": "Internal identifier that never changes; UniFi groups and tags, policy tags (`$ctag`),\nbrowser lists and URLs key on it. Use `dns_name` to change the DoH URL and DoT name.",
             "type": "string"
           },
           "lookup_providers": {

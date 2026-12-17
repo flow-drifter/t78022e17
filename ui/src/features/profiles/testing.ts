@@ -15,7 +15,7 @@ const profileItems = fx["/profiles"]?.items ?? [];
 const bundleItems = fx["/bundles"]?.items ?? [];
 export const DEFAULT: Rec = profileItems[0] ?? {};
 export const VALIDATOR: Rec = profileItems[1] ?? {};
-export const KIDS: Rec = { ...DEFAULT, id: "kids", name: "Kids", block: ["block-common"], trial_bundles: ["block-new"], allow: ["allow-common"], query_log: "all" };
+export const KIDS: Rec = { ...DEFAULT, id: "kids", name: "Kids", dns_name: "kids", block: ["block-common"], trial_bundles: ["block-new"], allow: ["allow-common"], query_log: "all" };
 export const BUNDLES: Rec[] = [...bundleItems, { ...bundleItems[1], id: "block-new", name: "New list" }, { ...bundleItems[1], id: "block-extra", name: "Extra" }];
 /** The lookup provider core's captures hold: security, its scope skips two bundles. */
 export const Q9 = (w5 as unknown as Record<string, Rec>)["/lookup-providers/q9"];

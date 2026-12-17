@@ -1,4 +1,4 @@
-//! `picket-edge explain <name> [--type A] [--client IP] [--profile ID]` (edge.md §15): the full
+//! `picket-edge explain <name> [--type A] [--client IP] [--profile DNS_NAME]`: the full
 //! ladder trace for a name with the bundle versions and the deciding rule, from the active state,
 //! offline (no upstream or provider is called).
 

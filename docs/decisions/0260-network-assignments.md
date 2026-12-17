@@ -52,6 +52,11 @@ Infrastructure never takes its network's profile: a gateway is on every network,
 use should be a deliberate choice. `$ctag` in a filter rule is the profile that answers
 (`picket_<profile ID>`), however it was chosen.
 
+Named DoH and DoT requests identify a profile by its editable `dns_name` label (which defaults to
+its ID), while UniFi groups and tags, network bindings, `$ctag` and browser lists keep using the
+immutable internal ID. Changing `dns_name` therefore does not rename UniFi groups or tags, and
+clients still using the previous DoH URL or DoT name are refused once edges apply the change.
+
 Additional network profiles require
 an ordinary network profile. A named request must never fall back to an ordinary
 profile. Selection refusal returns REFUSED on DNS and DoT and HTTP 403 on named DoH.

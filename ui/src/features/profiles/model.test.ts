@@ -47,13 +47,13 @@ describe("a profile's values", () => {
     const v = valuesOf({ id: "kids", name: "Kids" });
     expect(v).toMatchObject({ upstream_group: "cloudflare", query_log: "all", before_answer_budget_ms: 150, block_response: { type: "null_ip", ttl: 10, ipv4: null, ipv6: null }, ttl: { min: 0, max: 300 }, traffic_alerts: { lookup_providers: null } });
     // A save sends the profile's intent (#71): its identity and relationships, nothing it inherits.
-    expect(bodyOf({ ...v, name: " Kids " }, { id: "kids", system: true })).toEqual({ id: "kids", name: "Kids", colour: "teal", allow: [], block: [], upstream_group: "cloudflare", forward_zones: [], lookup_providers: [], trial_bundles: [] });
+    expect(bodyOf({ ...v, name: " Kids " }, { id: "kids", system: true })).toEqual({ id: "kids", name: "Kids", dns_name: "kids", colour: "teal", allow: [], block: [], upstream_group: "cloudflare", forward_zones: [], lookup_providers: [], trial_bundles: [] });
     // A list set to empty stays empty: it is a choice, not a missing value.
     expect(valuesOf({ traffic_alerts: { lookup_providers: [] } })).toMatchObject({ traffic_alerts: { lookup_providers: [] } });
   });
 
   it("copies a profile as a new one: everything but what identifies it, with an id from its new name", () => {
-    expect(copyOf({ id: "kids", name: "Kids", system: true, block: ["block-common"], query_log: "blocked_and_problems" })).toEqual({ id: "kids-copy", name: "Kids copy", block: ["block-common"], query_log: "blocked_and_problems" });
+    expect(copyOf({ id: "kids", dns_name: "children", name: "Kids", system: true, block: ["block-common"], query_log: "blocked_and_problems" })).toEqual({ id: "kids-copy", dns_name: "kids-copy", name: "Kids copy", block: ["block-common"], query_log: "blocked_and_problems" });
   });
 
   it("finds the field a problem path belongs to", () => {
@@ -103,7 +103,7 @@ describe("where a setting's value comes from", () => {
 
   it("gives no provenance to a name, a reference to another object, or a list of objects", () => {
     // The upstream group "cloudflare" is a reference to a system object, not a setting's default.
-    for (const f of ["name", "id", "upstream_group", "block", "allow", "trial_bundles", "lookup_providers", "forward_zones"]) expect(provenanceOf(f, base())).toBeUndefined();
+    for (const f of ["name", "id", "dns_name", "upstream_group", "block", "allow", "trial_bundles", "lookup_providers", "forward_zones"]) expect(provenanceOf(f, base())).toBeUndefined();
   });
 });
 
@@ -117,6 +117,18 @@ describe("the form's own checks", () => {
     expect(check("kids-tablet")).toBeUndefined();
     // An existing profile's id is never checked: it cannot change.
     expect(validateProfile({ ...base(), id: "Odd" }, ctx).id).toBeUndefined();
+  });
+
+  it("checks a profile's DNS name on create and edit", () => {
+    const check = (dns_name: string, creating = false) =>
+      validateProfile({ ...base(), dns_name }, { creating, existingIds: ["default"], existingDnsNames: ["default", "family"] }).dns_name;
+    expect(check("")).toMatch(/Give the profile a DNS name/);
+    expect(check("Kids")).toMatch(/DNS label/);
+    expect(check("-kids")).toMatch(/DNS label/);
+    expect(check("family")).toBe("Another profile uses this DNS name.");
+    // Unlike internal id, a DNS name may end in -all.
+    expect(check("kids-all")).toBeUndefined();
+    expect(check("children", true)).toBeUndefined();
   });
 
   it("refuses a bundle listed twice, or both blocked with and on trial", () => {
@@ -293,6 +305,14 @@ describe("what a change does", () => {
     const lp = (ids: string[]) => ids.map((provider) => ({ provider, timing: "after_answer" as const, include_bundles: [], exclude_bundles: [] }));
     const asked = base({ lookup_providers: lp(["a", "b", "c"]) });
     expect(changeLines(asked, { ...asked, lookup_providers: lp(["c", "a", "b"]) })).toEqual(["Lookup providers are asked in a new order: c, a, b."]);
+    // Changing DNS name warns about clients using the old DoH/DoT address while keeping id and UniFi objects.
+    const renamed = { ...saved, dns_name: "children" };
+    expect(changeLines(saved, renamed)).toEqual([
+      "DNS name changes from kids to children. Clients still set up with the old DoH URL or DoT name will be refused once edges apply this change. Its internal id and UniFi groups and tags stay.",
+    ]);
+    expect(profileWarnings(renamed, saved).basics).toMatch(/old DoH URL or DoT name will be refused/);
+    expect(profileWarnings(saved, saved).basics).toBeUndefined();
+    expect(profileWarnings(renamed).basics).toBeUndefined();
   });
 
   it("keeps the same words while a list is reordered further, and says what the order decides", () => {

@@ -14,7 +14,7 @@ use super::*;
 use crate::error::CoreError;
 
 fn profile(id: &str) -> crate::config::model::ProfileDef {
-    serde_json::from_value(serde_json::json!({"id": id, "name": id})).unwrap()
+    serde_json::from_value(serde_json::json!({"id": id, "name": id, "dns_name": id})).unwrap()
 }
 
 fn model() -> Model {
