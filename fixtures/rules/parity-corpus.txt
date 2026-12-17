@@ -622,6 +622,10 @@ r ||comment.example^
 r ||comment.example^$badfilter  # note
 r ||ads.comment.test^ # note
 r @@||ok.ads.comment.test^	# note
+r /^ad[0-9]+\.comment\.test$/ # see a/b
+r /banner.comment. # https://example.com/help
 e comment.example none
 e ads.comment.test block
 e ok.ads.comment.test exception
+e ad1.comment.test block
+e banner.comment.test block

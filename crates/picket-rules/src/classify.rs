@@ -251,19 +251,88 @@ pub(crate) fn classify_adblock_with(line: &str, in_conditional: bool, strict: bo
 /// (`||x^#y`). urlfilter rejects such lines; Picket reads them as uBlock Origin does
 /// (`crates/picket-rules/PARITY.md`).
 fn strip_end_comment(line: &str) -> &str {
-    // A regex pattern may hold ` #`: only text after its last `/` can be a comment, so a regex
-    // rule whose comment holds a `/` keeps it (and is dropped, as before).
-    let rule = line.strip_prefix("@@").unwrap_or(line);
-    let after = if rule.starts_with('/') {
-        line.rfind('/').unwrap_or(0)
-    } else {
-        0
+    // A `/…/` regex pattern may hold ` #`: search for a comment only after its closing `/`.
+    let (prefix_len, rule) = match line.strip_prefix("@@") {
+        Some(rest) => (2usize, rest),
+        None => (0usize, line),
     };
+    let after = regex_close(rule).map_or(0, |close| prefix_len.saturating_add(close));
     line.match_indices('#')
         .filter(|(i, _)| *i > after)
         .map(|(i, _)| line.get(..i).unwrap_or(line))
         .find(|before| before.ends_with([' ', '\t']))
         .map_or(line, str::trim_end)
+}
+
+/// Byte index in `rule` of the closing `/` of a `/…/` regex pattern, or `None` when `rule` is
+/// not a regex rule.
+///
+/// Tracks `\` escapes and `[…]` character classes (including a leading `]` or `^]` and POSIX
+/// `[:…:]` groups). The first unescaped `/` outside `[…]` closes a regex only when it is
+/// followed by end of line, `$` (options), or whitespace and `#` (an end-of-line comment).
+fn regex_close(rule: &str) -> Option<usize> {
+    let body = rule.strip_prefix('/')?;
+    let mut chars = body.char_indices().peekable();
+    let mut in_class = false;
+    let mut first_in_class = false;
+    while let Some((offset, ch)) = chars.next() {
+        if ch == '\\' {
+            chars.next();
+            first_in_class = false;
+            continue;
+        }
+        if in_class {
+            if ch == ']' && !first_in_class {
+                in_class = false;
+                continue;
+            }
+            first_in_class = false;
+            if ch == '['
+                && let Some(skip) = posix_class_len(body.get(offset..).unwrap_or(""))
+            {
+                let end = offset.saturating_add(skip);
+                while chars.peek().is_some_and(|&(next, _)| next < end) {
+                    chars.next();
+                }
+            }
+            continue;
+        }
+        match ch {
+            '[' => {
+                in_class = true;
+                if chars.peek().is_some_and(|&(_, next)| next == '^') {
+                    chars.next();
+                }
+                first_in_class = true;
+            }
+            '/' => {
+                let close = offset.saturating_add(1);
+                let tail = rule.get(close.saturating_add(1)..).unwrap_or("");
+                let is_closing = tail.is_empty()
+                    || tail.starts_with('$')
+                    || (tail.starts_with([' ', '\t'])
+                        && tail.trim_start_matches([' ', '\t']).starts_with('#'));
+                return is_closing.then_some(close);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Byte length of a leading POSIX character class (`[:alpha:]`, `[:^space:]`, …) inside `[…]`.
+fn posix_class_len(s: &str) -> Option<usize> {
+    let after_open = s.strip_prefix("[:")?;
+    let name = after_open.strip_prefix('^').unwrap_or(after_open);
+    let alpha_len = name.bytes().take_while(u8::is_ascii_alphabetic).count();
+    if alpha_len == 0 {
+        return None;
+    }
+    let after_name = name.get(alpha_len..)?;
+    after_name.starts_with(":]").then(|| {
+        let prefix_len = s.len().saturating_sub(name.len());
+        prefix_len.saturating_add(alpha_len).saturating_add(2)
+    })
 }
 
 /// urlfilter `isComment`: `!…`, or `#…` that isn't a cosmetic rule without domains.
@@ -1130,6 +1199,61 @@ mod tests {
             ("||ads*.example^ # note", "||ads*.example^"),
             ("/^ad[0-9]+\\./ # note", "/^ad[0-9]+\\./"),
             ("@@/^ad[0-9]+\\./$important # note", "@@/^ad[0-9]+\\./$important"),
+            // Regex rules whose comments hold `/`.
+            ("/^ad[0-9]+\\./ # see a/b", "/^ad[0-9]+\\./"),
+            ("/^ad[0-9]+\\./ # https://example.com/", "/^ad[0-9]+\\./"),
+            ("/^ad[0-9]+\\./\t# see a/b", "/^ad[0-9]+\\./"),
+            ("/^ad[0-9]+\\./$important # see a/b", "/^ad[0-9]+\\./$important"),
+            (
+                "@@/^ad[0-9]+\\./$important # see a/b",
+                "@@/^ad[0-9]+\\./$important",
+            ),
+            (
+                "/^https?:\\/\\/[a-z]+\\.example\\.com\\/ads/ # see a/b",
+                "/^https?:\\/\\/[a-z]+\\.example\\.com\\/ads/",
+            ),
+            ("/foo\\\\/ # see a/b", "/foo\\\\/"),
+            ("/foo\\\\\\/bar/ # see a/b", "/foo\\\\\\/bar/"),
+            ("/^[ #a-z]+\\.example$/ # see a/b", "/^[ #a-z]+\\.example$/"),
+            (
+                "/^[ #a-z]+\\.example$/$important # see a/b",
+                "/^[ #a-z]+\\.example$/$important",
+            ),
+            ("/^[a/b #]+\\.example$/ # see a/b", "/^[a/b #]+\\.example$/"),
+            ("/^[[:space:]/]+ #foo/ # see a/b", "/^[[:space:]/]+ #foo/"),
+            ("/^[]/] #foo/ # see a/b", "/^[]/] #foo/"),
+            ("/^[^]/] #foo/ # see a/b", "/^[^]/] #foo/"),
+            ("/^[^^]/ # see a/b", "/^[^^]/"),
+            ("/^[\\\\]/ # see a/b", "/^[\\\\]/"),
+            ("/^[\\]/]/ # see a/b", "/^[\\]/]/"),
+            ("/^foo\\[/ # see a/b", "/^foo\\[/"),
+            ("/a # bar/ # see c/d", "/a # bar/"),
+            // Slash-leading non-regex rules whose comments hold `/`.
+            ("/ads$script # https://example.com/help", "/ads$script"),
+            ("/ads$script # https://example.com/", "/ads$script"),
+            ("/ads$script # see a/b", "/ads$script"),
+            ("@@/ads$script # https://example.com/help", "@@/ads$script"),
+            ("/ads/banner.gif # https://example.com/help", "/ads/banner.gif"),
+            ("/ads/banner.gif # https://example.com/", "/ads/banner.gif"),
+            (
+                "/ads/banner.gif$image # https://example.com/help",
+                "/ads/banner.gif$image",
+            ),
+            ("/banner. # https://example.com/help", "/banner."),
+            (
+                "//ads.example.com$script # https://example.com/help",
+                "//ads.example.com$script",
+            ),
+            (
+                "/ads$replace=/a/b/ # https://example.com/help",
+                "/ads$replace=/a/b/",
+            ),
+            ("/ads/foo#bar # see a/b", "/ads/foo#bar"),
+            ("/ads[0-9]$script # https://example.com/help", "/ads[0-9]$script"),
+            (
+                "/ads[unclosed$script # https://example.com/help",
+                "/ads[unclosed$script",
+            ),
         ] {
             assert_eq!(
                 classify_adblock_line(with, false),
@@ -1137,11 +1261,35 @@ mod tests {
                 "{with}"
             );
         }
+        // Check concrete classifications of both issue examples.
+        let r = rule("/^ad[0-9]+\\./ # see a/b");
+        assert_eq!(
+            (r.rule_type, r.kind, r.key.as_str()),
+            (RuleType::Dns, Kind::Regex, "/^ad[0-9]+\\./")
+        );
+        let r = rule("/ads$script # https://example.com/help");
+        assert_eq!(
+            (r.rule_type, r.kind, r.key.as_str()),
+            (RuleType::Browser, Kind::Network, "/ads$script")
+        );
         // A `#` without whitespace before it stays rule text.
         assert_eq!(rule("||x.example^#y").key, "||x.example^#y");
         // So does a ` #` inside a regex (Suricata `pcre` bodies arrive as `/…/`).
-        let r = rule("/^[ #a-z]+\\.example$/");
-        assert_eq!((r.kind, r.key.as_str()), (Kind::Regex, "/^[ #a-z]+\\.example$/"));
+        for (line, expected_key) in [
+            ("/^[ #a-z]+\\.example$/", "/^[ #a-z]+\\.example$/"),
+            ("@@/^[ #a-z]+\\.example$/", "/^[ #a-z]+\\.example$/"),
+            ("@@/a #/", "/a #/"),
+            ("/^[ #a-z]+\\.example$/$important", "/^[ #a-z]+\\.example$/"),
+            ("/^foo\\/ #bar/", "/^foo\\/ #bar/"),
+            ("/^[a/b] #bar/", "/^[a/b] #bar/"),
+            ("/^[[:space:]/] #bar/", "/^[[:space:]/] #bar/"),
+            // Ambiguous case: a comment whose first `/` ends the line is indistinguishable from a
+            // `/…/` regex holding ` #`, and urlfilter itself reads it as a regex.
+            ("/ads$script # see a/", "/ads$script # see a/"),
+        ] {
+            let r = rule(line);
+            assert_eq!((r.kind, r.key.as_str()), (Kind::Regex, expected_key), "{line}");
+        }
     }
 
     #[test]
