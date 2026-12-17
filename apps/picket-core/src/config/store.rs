@@ -367,18 +367,20 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
     }
 
     if want(EntityKind::Profile) {
-        let mut st = conn.prepare("SELECT id, name, system, body_json, intent_json FROM profiles")?;
+        let mut st =
+            conn.prepare("SELECT id, name, dns_name, system, body_json, intent_json FROM profiles")?;
         let rows = st.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, Option<String>>(4)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<String>>(5)?,
             ))
         })?;
         for row in rows {
-            let (id, name, system, body, intent) = row?;
+            let (id, name, dns_name, system, body, intent) = row?;
             // A row with no recorded intent adopts what its body holds, as written there.
             let adopted = intent
                 .is_none()
@@ -388,6 +390,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
             let mut p: ProfileDef = json("profile body", Some(body));
             p.id = id;
             p.name = name;
+            p.edge.dns_name = dns_name;
             p.system = system != 0;
             p.stored = object_intent(intent).or(adopted);
             // Live defaults (#71): resolved again from its intent with this release's defaults.
@@ -729,10 +732,10 @@ fn intent_text(stored: &Option<Value>, of: impl FnOnce() -> Value) -> Result<Str
 pub fn write_profile(tx: &Transaction<'_>, p: &ProfileDef) -> Result<()> {
     let (body, intent) = profile_row(p)?;
     tx.execute(
-        "INSERT INTO profiles(id, name, system, body_json, intent_json) VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(id) DO UPDATE SET name = excluded.name, body_json = excluded.body_json,
-            intent_json = excluded.intent_json",
-        params![p.id, p.name, p.system as i64, body, intent],
+        "INSERT INTO profiles(id, name, dns_name, system, body_json, intent_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(id) DO UPDATE SET name = excluded.name, dns_name = excluded.dns_name,
+            body_json = excluded.body_json, intent_json = excluded.intent_json",
+        params![p.id, p.name, p.edge.dns_name, p.system as i64, body, intent],
     )?;
     Ok(())
 }
@@ -743,6 +746,7 @@ fn profile_row(p: &ProfileDef) -> Result<(String, String)> {
     if let Value::Object(m) = &mut body {
         m.remove("id");
         m.remove("name");
+        m.remove("dns_name");
         m.remove("system");
     }
     Ok((

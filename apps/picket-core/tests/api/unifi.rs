@@ -1422,6 +1422,20 @@ async fn every_profile_gets_its_groups_and_tags_and_a_deleted_one_loses_them() {
         json!([{"edge": e1.id, "kind": "client_group", "role": "profile", "mac": MAC1, "name": "Emma"}])
     );
 
+    // Editing a profile's DNS name keeps its UniFi objects and members on its internal id and
+    // schedules no controller writes.
+    put_entity(
+        &c,
+        "profiles",
+        "kids",
+        json!({"id": "kids", "dns_name": "children", "name": "kids"}),
+    )
+    .await;
+    check(&c).await;
+    assert_eq!(asked(&c, &e1).await, []);
+    let (_, usage_after) = get(&c, "/unifi/profile-usage?profile=kids").await;
+    assert_eq!(usage_after, usage);
+
     // Deleted with a member: its four objects go, by id.
     let (st, v) = send_ui(&c, Method::DELETE, "/profiles/kids", None).await;
     assert!(st.is_success(), "{v}");

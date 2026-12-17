@@ -601,7 +601,8 @@ fn resolve_arrived_with_slot(
     };
     let c = edge.dns.assigned.get(&held.assignment, table);
     let a = &held.assignment;
-    let sel = select(&c, a, &s, named);
+    let resolved = named.map(|label| rt.profile_by_dns_name(label).unwrap_or(""));
+    let sel = select(&c, a, &s, resolved);
     out.network = sel.network;
     // Only a proven local sender can use the gateway's stable identity.
     if s.local
@@ -816,7 +817,8 @@ pub fn authorised_in(
         );
         r.device.mac == Some(mac) && matches!(&r.choice, Choice::Profile(p) if &**p == profile)
     };
-    ok(None) || ok(Some(profile))
+    let dns_name = rt.profile(profile).map(|p| p.dns_name.as_ref());
+    ok(None) || dns_name.is_some_and(|n| ok(Some(n)))
 }
 
 /// `aa:bb:cc:dd:ee:ff` on the stack, for `$client` (nothing allocated on the query path).

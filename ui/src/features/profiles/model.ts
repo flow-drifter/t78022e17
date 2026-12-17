@@ -7,7 +7,7 @@ import type { Provenance } from "@/components/patterns/setting-field";
 import type { DataValue } from "@/components/patterns/data-state";
 import type { BundleDef, BundleStatus, ConfigChange, LookupProviderDef, ProfileDef, ResolvedView } from "@/api/types";
 import { formatNumber, parseDuration } from "@/lib/format";
-import { isProfileId, profileIdFromName } from "@/lib/ids";
+import { isDnsLabel, isProfileId, profileIdFromName } from "@/lib/ids";
 import { deepEqual } from "@/lib/merge";
 import { schemaDefault } from "@/lib/provenance";
 import { BLOCK_RESPONSE, CATEGORY, FW_GRANULARITY, FW_CONFIRM, FW_ON_FULL, LOOKUP_TIMING, PRIVATE_REVERSE, PROFILE_COLOUR, QUERY_LOG, RESPONSE_CHECKS, label } from "@/lib/terms";
@@ -29,6 +29,7 @@ export interface Attachment {
 export interface ProfileValues {
   id: string;
   name: string;
+  dns_name: string;
   colour: ProfileColour;
   upstream_group: string;
   query_log: string;
@@ -59,7 +60,7 @@ export interface ProfileValues {
 // Live defaults (#71, decision record 0220): a profile stores its intent.
 
 /** A profile's identity and relationships: never inherited, always sent. */
-export const PROFILE_MANAGED = ["id", "name", "colour", "allow", "block", "upstream_group", "forward_zones", "lookup_providers", "trial_bundles"] as const;
+export const PROFILE_MANAGED = ["id", "name", "dns_name", "colour", "allow", "block", "upstream_group", "forward_zones", "lookup_providers", "trial_bundles"] as const;
 
 /** A profile's intent as "Save mine over it" merges it (features/lists/inherit.ts `mergeIntents`). */
 export const PROFILE_LAYERS = {
@@ -164,6 +165,7 @@ export function valuesOf(p: Partial<ProfileDef> | undefined, overrides: readonly
   return {
     id: p?.id ?? "",
     name: p?.name ?? "",
+    dns_name: p?.dns_name ?? p?.id ?? "",
     colour: p?.colour ?? COLOURS[0],
     upstream_group: p?.upstream_group ?? d.upstream_group,
     query_log: p?.query_log ?? d.query_log,
@@ -240,9 +242,10 @@ export function nextColour(profiles: readonly ProfileDef[]): ProfileColour {
 
 /** A copy to start a new profile from: everything but what identifies the original. Its intent comes with it (`overridesOf` the original's `stored`): what the original inherits, the copy inherits. */
 export function copyOf(p: ProfileDef): Partial<ProfileDef> {
-  const { id: _id, system: _system, colour: _colour, ...rest } = p;
+  const { id: _id, dns_name: _dnsName, system: _system, colour: _colour, ...rest } = p;
   const name = p.name ? `${p.name} copy` : "";
-  return { ...rest, name, id: profileIdFromName(name) };
+  const id = profileIdFromName(name);
+  return { ...rest, name, id, dns_name: id };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -252,6 +255,7 @@ export function copyOf(p: ProfileDef): Partial<ProfileDef> {
 export const FIELDS = {
   name: { label: "Name", section: "basics" },
   id: { label: "Id", section: "basics" },
+  dns_name: { label: "DNS name", section: "basics" },
   colour: { label: "Colour", section: "basics" },
   upstream_group: { label: "Upstream group", section: "basics" },
   query_log: { label: "Query log", section: "basics" },
@@ -433,6 +437,8 @@ export interface CheckContext {
   /** True for a profile being created: its id is checked. */
   creating: boolean;
   existingIds: string[];
+  /** DNS names already used by other profiles. */
+  existingDnsNames?: string[];
 }
 
 const wholeIn = (n: unknown, min: number, max: number) => typeof n === "number" && Number.isInteger(n) && n >= min && n <= max;
@@ -534,10 +540,13 @@ export function validateProfile(v: ProfileValues, ctx: CheckContext): Record<str
   if (name === "") out.name = "Give the profile a name.";
   else if (name.length > 128) out.name = "A name has at most 128 characters.";
   if (ctx.creating) {
-    if (v.id === "") out.id = "Give the profile an id: it is part of its DoH URL and DoT name, and never changes.";
+    if (v.id === "") out.id = "Give the profile an id: UniFi groups and tags, policy tags and browser lists use it, and it never changes.";
     else if (!isProfileId(v.id)) out.id = "An id is a DNS label: lowercase letters, digits and hyphens, at most 63, no hyphen at either end, and not ending in -all.";
     else if (ctx.existingIds.includes(v.id)) out.id = "Another profile has this id.";
   }
+  if (v.dns_name === "") out.dns_name = "Give the profile a DNS name: it is part of its DoH URL and DoT name.";
+  else if (!isDnsLabel(v.dns_name)) out.dns_name = "A DNS name is a DNS label: lowercase letters, digits and hyphens, at most 63, no hyphen at either end.";
+  else if ((ctx.existingDnsNames ?? []).includes(v.dns_name)) out.dns_name = "Another profile uses this DNS name.";
   const twice = (list: string[]) => list.find((b, i) => list.indexOf(b) !== i);
   for (const f of ["block", "allow", "trial_bundles"] as const) {
     const d = twice(v[f]);
@@ -564,8 +573,10 @@ export function validateProfile(v: ProfileValues, ctx: CheckContext): Record<str
 }
 
 /** What is worth a warning in each section (a field's `section`), said there and marked on its card. */
-export function profileWarnings(v: ProfileValues): Record<string, string> {
+export function profileWarnings(v: ProfileValues, saved?: ProfileValues): Record<string, string> {
   const out: Record<string, string> = {};
+  if (saved && saved.dns_name !== "" && v.dns_name !== saved.dns_name)
+    out.basics = "Clients still configured with the old DoH URL or DoT name will be refused once edges apply this change.";
   if (v.block.length === 0 && !v.lookup_providers.some((a) => a.timing === "before_answer")) out.block = "With no block bundle and no lookup asked before answering, this profile blocks nothing.";
   if (v.trial_bundles.length > 0 && v.query_log !== "all") out.trial = trialCoverage(v.query_log).text;
   if (v.block_response.type === "custom_ip" && v.firewall.add_entries)
@@ -713,10 +724,13 @@ export function changeLines(saved: ProfileValues, draft: ProfileValues): string[
   if (sameSet(order(saved), order(draft)) && !deepEqual(order(saved), order(draft))) out.push(`Lookup providers are asked in a new order: ${order(draft).map((id) => escapeControl(id)).join(", ")}.`);
   if (saved.query_log !== draft.query_log) out.push(`Query log goes from ${label(QUERY_LOG, saved.query_log)} to ${label(QUERY_LOG, draft.query_log)}: this decides which of this profile's queries the query log, device views, traffic alerts and trials can see from now on. Lookups and the check of rule updates take its queries either way.`);
   if (saved.upstream_group !== draft.upstream_group) out.push(`Queries are resolved by the upstream group ${escapeControl(draft.upstream_group)} instead of ${escapeControl(saved.upstream_group)}.`);
-  const covered = new Set(["name", "id", "block", "allow", "trial_bundles", "lookup_providers", "query_log", "upstream_group"]);
+  const covered = new Set(["name", "id", "dns_name", "block", "allow", "trial_bundles", "lookup_providers", "query_log", "upstream_group"]);
   const rest = changedFields(saved, draft).filter((f) => !covered.has(f));
   if (rest.length) out.push(`Changes ${rest.map((f) => FIELDS[f].label.toLowerCase()).join(", ")}.`);
-  if (saved.name.trim() !== draft.name.trim() && saved.name !== "") out.push("The name changes. The id, and with it the DoH URL and DoT name, stays.");
+  if (saved.dns_name !== draft.dns_name && saved.dns_name !== "")
+    out.push(`DNS name changes from ${escapeControl(saved.dns_name)} to ${escapeControl(draft.dns_name)}. Clients still set up with the old DoH URL or DoT name will be refused once edges apply this change. Its internal id and UniFi groups and tags stay.`);
+  if (saved.name.trim() !== draft.name.trim() && saved.name !== "")
+    out.push(saved.dns_name !== draft.dns_name ? "The name changes." : "The name changes. The id and DNS name stay.");
   return out;
 }
 

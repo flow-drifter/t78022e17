@@ -17,8 +17,8 @@ export function slugFromName(name: string, max = 64): string {
 }
 
 /**
- * A profile id (core.md §2): a DNS label (lowercase letters, digits, hyphens; at most 63; no
- * hyphen at either end) that never ends in `-all`, since that names the full browser list.
+ * A profile id: a DNS label (lowercase letters, digits, hyphens; at most 63; no hyphen at either
+ * end) that never ends in `-all`, since that names the full browser list.
  */
 export function profileIdFromName(name: string): string {
   let id = slugFromName(name, 63);
@@ -36,7 +36,12 @@ export function isSlug(id: string): boolean {
   return /^[a-z0-9][a-z0-9_-]{0,63}$/.test(id);
 }
 
-/** core's check for profile ids (core.md §2). */
+/** core's check for a lowercase DNS label (`picket_api::edge_config::is_dns_label`). */
+export function isDnsLabel(label: string): boolean {
+  return /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(label);
+}
+
+/** core's check for profile ids (config/validate.rs `is_profile_id`). */
 export function isProfileId(id: string): boolean {
-  return /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(id) && !id.endsWith("-all");
+  return isDnsLabel(id) && !id.endsWith("-all");
 }

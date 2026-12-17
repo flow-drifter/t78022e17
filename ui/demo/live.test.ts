@@ -36,6 +36,14 @@ describe("the demo's profiles and edges (#71)", () => {
     const refused = request("PUT", `/profiles/${id}`, { id, name: p.name, block: ["x"], trial_bundles: ["x"], query_log: "none" });
     expect(refused.status).toBe(422);
     expect((request("GET", `/profiles/${id}/resolved`).body as View).stored.query_log).toBe("all");
+    // DNS name can change separately from id, while invalid or colliding DNS names are refused.
+    expect(request("PUT", `/profiles/${id}`, { id, name: p.name, dns_name: "Bad_Label" }).status).toBe(422);
+    const other = state.profiles.find((x) => x.id !== id)!;
+    expect(request("PUT", `/profiles/${id}`, { id, name: p.name, dns_name: other.dns_name ?? other.id }).status).toBe(422);
+    const renamed = request("PUT", `/profiles/${id}`, { id, name: p.name, dns_name: "custom-dns" });
+    expect(renamed.status).toBe(200);
+    expect((request("GET", `/profiles/${id}`).body as Rec).dns_name).toBe("custom-dns");
+    expect((request("GET", `/profiles/${id}/resolved`).body as View).stored.dns_name).toBe("custom-dns");
   });
 
   it("merge an edge's nested settings, keep its log retention core's after a settings save, and refuse a section reset but the cross-check's", () => {

@@ -170,6 +170,8 @@ pub struct SyncAttachment {
 #[derive(Debug)]
 pub struct ProfileRt {
     pub id: Arc<str>,
+    /// The DNS label that names this profile in DoH paths and DoT server names.
+    pub dns_name: Arc<str>,
     /// `$ctag` for the queries it answers ([`picket_api::unifi::profile_ctag`]).
     pub ctag: Box<str>,
     pub cfg: Profile,
@@ -207,6 +209,8 @@ impl ListenerSpec {
 pub struct DnsRuntime {
     pub config: Arc<EdgeConfig>,
     pub profiles: HashMap<String, Arc<ProfileRt>>,
+    /// Lowercase profile DNS label → profile id (excludes invalid or colliding DNS names).
+    dns_names: HashMap<String, Arc<str>>,
     pub listeners: Vec<Arc<ListenerSpec>>,
     /// The edge's own names, which it answers itself: its DoT and DoH listeners'.
     pub names: Vec<WireName>,
@@ -372,7 +376,33 @@ impl DnsRuntime {
             ));
         }
         let mut profiles = HashMap::new();
+        let mut dns_names: HashMap<String, Option<Arc<str>>> = HashMap::new();
         for (id, p) in &cfg.profiles {
+            let pid: Arc<str> = id.as_str().into();
+            let raw_dns = p.effective_dns_name(id);
+            let dns_name: Arc<str> = raw_dns.into();
+            if !picket_api::edge_config::is_dns_label(raw_dns) {
+                warnings.push(format!(
+                    "profile {id:?}: invalid dns_name {raw_dns:?}; skipping named lookup"
+                ));
+            } else {
+                match dns_names.get_mut(raw_dns) {
+                    None => {
+                        dns_names.insert(raw_dns.to_owned(), Some(Arc::clone(&pid)));
+                    }
+                    Some(slot) => {
+                        if let Some(other) = slot.take() {
+                            warnings.push(format!(
+                                "profile {id:?}: dns_name {raw_dns:?} collides with profile {other:?}; refusing named lookup for both"
+                            ));
+                        } else {
+                            warnings.push(format!(
+                                "profile {id:?}: dns_name {raw_dns:?} collides with another profile; refusing named lookup"
+                            ));
+                        }
+                    }
+                }
+            }
             let mut zones = ZoneTrie::default();
             for z in p.forward_zones.iter().take(bounds::MAX_ZONES_PER_PROFILE) {
                 let Some(fz) = cfg.forward_zones.get(z) else {
@@ -404,7 +434,8 @@ impl DnsRuntime {
             profiles.insert(
                 id.clone(),
                 Arc::new(ProfileRt {
-                    id: id.as_str().into(),
+                    id: pid,
+                    dns_name,
                     ctag: picket_api::unifi::profile_ctag(id).into(),
                     cfg: sane_profile(p),
                     zones,
@@ -418,6 +449,10 @@ impl DnsRuntime {
                 }),
             );
         }
+        let dns_names: HashMap<String, Arc<str>> = dns_names
+            .into_iter()
+            .filter_map(|(k, v)| v.map(|id| (k, id)))
+            .collect();
 
         let mut listeners = vec![];
         let mut names: Vec<WireName> = vec![];
@@ -461,6 +496,7 @@ impl DnsRuntime {
         };
         Ok(DnsRuntime {
             profiles,
+            dns_names,
             listeners,
             names,
             core_names,
@@ -480,6 +516,11 @@ impl DnsRuntime {
 
     pub fn profile(&self, id: &str) -> Option<&Arc<ProfileRt>> {
         self.profiles.get(id)
+    }
+
+    /// The profile id whose DNS name (DoH path segment / DoT label) is `dns_name`.
+    pub fn profile_by_dns_name(&self, dns_name: &str) -> Option<&str> {
+        self.dns_names.get(dns_name).map(AsRef::as_ref)
     }
 
     /// Select the same local or private route for a question and a rewrite target.
@@ -516,8 +557,8 @@ impl DnsRuntime {
         NameRoute::Default
     }
 
-    /// Whether `name` is one of the edge's own, or a direct child of one (`*.name`: a profile id
-    /// under it).
+    /// Whether `name` is one of the edge's own, or a direct child of one (`*.name`: a profile's
+    /// DNS name under it).
     pub fn is_own_name(&self, name: NameRef<'_>) -> bool {
         self.names.iter().any(|n| {
             let own = n.as_name();
@@ -701,5 +742,29 @@ mod tests {
         assert!(!rt.profiles.contains_key("guest"));
         assert!(transitional_allows(&target, &running).contains_key("kids"));
         assert!(transitional_allows(&running, &running).is_empty());
+    }
+
+    #[test]
+    fn profile_dns_name_lookup_and_collision_handling() {
+        let cfg: EdgeConfig = serde_json::from_value(serde_json::json!({
+            "profiles": {
+                "kids": {"dns_name": "children"},
+                "home": {},
+                "bad": {"dns_name": "Not_Valid"},
+                "a": {"dns_name": "clash"},
+                "b": {"dns_name": "clash"},
+            }
+        }))
+        .unwrap();
+        let rt = DnsRuntime::build(Arc::new(cfg)).unwrap();
+        assert_eq!(rt.profile_by_dns_name("children"), Some("kids"));
+        assert_eq!(rt.profile_by_dns_name("kids"), None);
+        assert_eq!(rt.profile("kids").unwrap().dns_name.as_ref(), "children");
+        assert_eq!(rt.profile_by_dns_name("home"), Some("home"));
+        assert_eq!(rt.profile_by_dns_name("Not_Valid"), None);
+        assert_eq!(rt.profile_by_dns_name("bad"), None);
+        assert_eq!(rt.profile_by_dns_name("clash"), None);
+        assert!(rt.warnings.iter().any(|w| w.contains("invalid dns_name")));
+        assert!(rt.warnings.iter().any(|w| w.contains("collides")));
     }
 }

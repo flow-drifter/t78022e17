@@ -1561,3 +1561,104 @@ async fn firewall_set_series_split_by_set_and_bound_per_set() {
         "{mixed_limits:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn profile_dns_name_can_be_edited_independently_of_id() {
+    let c = core().await;
+    let edge = FakeEdge::registered(&c, "gateway").await;
+    // Omitting dns_name on creation defaults it to id.
+    let (st, out) = send(
+        &c,
+        Method::POST,
+        "/profiles",
+        json!({"id": "kids", "name": "Kids"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{out}");
+    assert_eq!(out["entity"]["id"], "kids");
+    assert_eq!(out["entity"]["dns_name"], "kids");
+
+    let (st, resolved) = get(&c, "/profiles/kids/resolved").await;
+    assert_eq!(st, StatusCode::OK, "{resolved}");
+    assert_eq!(resolved["stored"]["dns_name"], "kids");
+    assert_eq!(resolved["effective"]["dns_name"], "kids");
+    assert!(resolved["inherited"].get("dns_name").is_none());
+    assert!(resolved["provenance"].get("dns_name").is_none());
+
+    // Edit dns_name separately from id: id stays, effects target the edge, and the edge config
+    // carries the updated dns_name under the unchanged profile id.
+    let mut stored = resolved["stored"].clone();
+    stored["dns_name"] = json!("children");
+    let (st, out) = send(&c, Method::PUT, "/profiles/kids", stored).await;
+    assert_eq!(st, StatusCode::OK, "{out}");
+    assert_eq!(out["entity"]["id"], "kids");
+    assert_eq!(out["entity"]["dns_name"], "children");
+    assert_eq!(out["effects"]["edges"], json!([edge.id]), "{out}");
+
+    let target = out["effects"]["edge_configs"][&edge.id]
+        .as_str()
+        .expect("edge config id")
+        .to_string();
+    let cfg_path = format!("/objects/configs/{}/{target}.json", edge.fp_path);
+    common::bundles::wait("edge config published with updated dns_name", || async {
+        let r = edge.get(&cfg_path).await;
+        if !r.status().is_success() {
+            return false;
+        }
+        let body: Value = r.json().await.unwrap();
+        body["profiles"]["kids"]["dns_name"] == "children"
+    })
+    .await;
+
+    // Another profile cannot take a duplicate or invalid dns_name, regardless of id sort order,
+    // but may take the old one.
+    let (st, out) = send(
+        &c,
+        Method::POST,
+        "/profiles",
+        json!({"id": "adults", "name": "Adults", "dns_name": "children"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{out}");
+    assert!(
+        out["error"]["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["id"] == "adults" && i["code"] == "duplicate_dns_name"),
+        "{out}"
+    );
+
+    let (st, out) = send(
+        &c,
+        Method::POST,
+        "/profiles",
+        json!({"id": "teens", "name": "Teens", "dns_name": "Bad_Name"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{out}");
+    assert_eq!(out["error"]["issues"][0]["code"], "bad_dns_name");
+
+    let (st, out) = send(
+        &c,
+        Method::POST,
+        "/profiles",
+        json!({"id": "teens", "name": "Teens", "dns_name": "kids"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{out}");
+    assert_eq!(out["entity"]["id"], "teens");
+    assert_eq!(out["entity"]["dns_name"], "kids");
+
+    // Journal records the dns_name change.
+    let (st, changes) = get(&c, "/config-changes?entity=profile&entity_id=kids&limit=5").await;
+    assert_eq!(st, StatusCode::OK, "{changes}");
+    assert!(
+        changes["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["diff"]["changes"]["dns_name"] == json!({"before": "kids", "after": "children"})),
+        "{changes}"
+    );
+}

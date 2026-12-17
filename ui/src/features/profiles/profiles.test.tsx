@@ -107,19 +107,25 @@ describe("creating a profile", () => {
     const { router } = renderApp("/new/profile");
     const name = await screen.findByLabelText("Name", undefined, T);
     const id = screen.getByLabelText("Id");
+    const dnsName = screen.getByLabelText("DNS name");
     await user.type(name, "Kids' Tablet");
     expect(id).toHaveValue("kids-tablet");
+    expect(dnsName).toHaveValue("kids-tablet");
     // Emptied, the field shows the derived id as its placeholder; the next change to the name fills it in again.
     await user.clear(id);
     expect(id).toHaveValue("");
     expect(id).toHaveAttribute("placeholder", "kids-tablet");
     await user.type(name, "s");
     expect(id).toHaveValue("kids-tablets");
-    // Typed, it stays.
+    expect(dnsName).toHaveValue("kids-tablets");
+    // Typed, it stays; DNS name follows id until edited independently.
     await user.clear(id);
     await user.type(id, "tablets");
     await user.type(name, "!");
     expect(id).toHaveValue("tablets");
+    expect(dnsName).toHaveValue("tablets");
+    await user.clear(dnsName);
+    await user.type(dnsName, "kids-all");
     expect(document.querySelector("[data-slot=impact]")).toHaveTextContent("Give it to a network, client or UniFi device to use it");
     await user.click(screen.getByRole("button", { name: "Create profile" }));
     await waitFor(() => expect(router.state.location.pathname).toBe("/profiles/tablets"), T);
@@ -127,7 +133,7 @@ describe("creating a profile", () => {
     expect(post.headers.get("x-picket-ui")).toBe("1");
     expect(post.headers.get("content-type")).toMatch(/application\/json/);
     // Its intent (#71): what it is and uses, the common bundles as the starter profile; every behaviour it does not set inherits.
-    expect(post.body).toMatchObject({ id: "tablets", name: "Kids' Tablets!", upstream_group: "cloudflare", allow: ["allow-common"], block: ["block-common"], trial_bundles: [] });
+    expect(post.body).toMatchObject({ id: "tablets", dns_name: "kids-all", name: "Kids' Tablets!", upstream_group: "cloudflare", allow: ["allow-common"], block: ["block-common"], trial_bundles: [] });
     expect(post.body).not.toHaveProperty("query_log");
     // The new profile's page follows the change to the edges.
     expect(await screen.findByRole("region", { name: "This profile's way to the edges" }, T)).toHaveTextContent("Profile created");
@@ -308,6 +314,26 @@ describe("a profile's page: one draft across its tabs", () => {
     expect(screen.getByRole("link", { name: /block-new/ })).toHaveAttribute("href", "/profiles/kids/trials/block-new");
     // A tab that only reads, with nothing unsaved, has no Save button under it.
     expect(screen.queryByRole("button", { name: "Save profile" })).toBeNull();
+  });
+
+  it("shows a separate DNS name in the header, overview addresses, and profiles list", async () => {
+    core([DEFAULT, VALIDATOR, { ...KIDS, dns_name: "children" }]);
+    const first = renderApp("/profiles/kids");
+    expect(await screen.findByRole("heading", { name: "Kids", level: 1 }, T)).toBeInTheDocument();
+    expect(screen.getByText(/DNS name/).closest("[data-slot=pair-badge]")).toHaveTextContent("DNS name: children");
+    const addresses = await screen.findByRole("list", { name: "Addresses that select this profile" }, T);
+    expect(addresses).toHaveTextContent("https://dns.home.arpa:9853/dns-query/children");
+    expect(addresses).toHaveTextContent("children.dns.home.arpa");
+    expect(addresses).not.toHaveTextContent("https://dns.home.arpa:9853/dns-query/kids");
+    first.unmount();
+
+    renderApp("/profiles");
+    const table = await screen.findByRole("table", { name: "Profiles" }, T);
+    const kids = within(table).getByRole("link", { name: "Kids" }).closest("tr")!;
+    await userEvent.setup().click(within(kids).getByRole("button", { name: "More about Kids" }));
+    const detail = kids.nextElementSibling as HTMLElement;
+    expect(detail).toHaveTextContent("DNS name");
+    expect(detail).toHaveTextContent("children");
   });
 
   it("warns on the overview when the profile blocks nothing and no device gets it", async () => {

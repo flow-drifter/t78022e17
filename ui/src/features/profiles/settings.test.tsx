@@ -30,7 +30,7 @@ describe("a profile's settings", () => {
     // The id is shown, not offered for editing.
     expect(fieldOf("Id")).toHaveTextContent("kids");
     expect(fieldOf("Id")).toHaveTextContent("Managed by Picket");
-    expect(fieldOf("Id")).toHaveTextContent("A profile's id never changes");
+    expect(fieldOf("Id")).toHaveTextContent("A profile's internal id never changes");
     expect(screen.queryByRole("textbox", { name: "Id" })).toBeNull();
 
     expect(card(/^Blocked replies/)).not.toHaveTextContent("overridden");
@@ -179,6 +179,58 @@ describe("a profile's settings", () => {
     await user.click(screen.getByRole("button", { name: "Save profile" }));
     expect(await screen.findByText("Saved, with a warning from core", undefined, T)).toBeInTheDocument();
     expect(screen.getByText("Block bundles: block-common has no feeds")).toBeInTheDocument();
+  });
+
+  it("edits a profile's DNS name separately from its id and warns about clients using the old address", async () => {
+    const user = userEvent.setup();
+    const { calls } = core(undefined, [
+      {
+        method: "GET",
+        path: "/profiles/kids/reach",
+        body: {
+          profile: "kids",
+          window: "24h",
+          complete: true,
+          devices_total: 2,
+          devices: [
+            { device: "mac:02:00:00:00:00:01", selected: "named_group", queries: 12 },
+            { device: "mac:02:00:00:00:00:02", selected: "group_profile", queries: 8 },
+          ],
+        },
+      },
+    ]);
+    renderApp("/profiles/kids/settings");
+    const dnsInput = await screen.findByLabelText("DNS name", undefined, T);
+    expect(dnsInput).toHaveValue("kids");
+    expect(screen.queryByText("Clients still using the old DNS name will be refused")).toBeNull();
+    expect(card(/^Basics/)).not.toHaveTextContent("Warning");
+
+    await user.clear(dnsInput);
+    await user.type(dnsInput, "children");
+    expect(card(/^Basics/)).toHaveTextContent("Warning");
+    const warning = await screen.findByText("Clients still using the old DNS name will be refused", undefined, T);
+    const callout = warning.closest("div")!.parentElement!;
+    expect(callout).toHaveTextContent("https://dns.home.arpa:9853/dns-query/kids");
+    expect(callout).toHaveTextContent("kids.dns.home.arpa");
+    expect(callout).toHaveTextContent("https://dns.home.arpa:9853/dns-query/children");
+    expect(callout).toHaveTextContent("children.dns.home.arpa");
+    expect(callout).toHaveTextContent("Plain DNS and UniFi groups and tags use the internal id (kids) and do not change.");
+    await waitFor(() => expect(callout).toHaveTextContent("1 device used it by name in the last 24 hours of logged queries"), T);
+    expect(screen.getByText(/DNS name changes from kids to children/)).toBeInTheDocument();
+
+    // Colliding with another profile's DNS name is refused before sending.
+    await user.clear(dnsInput);
+    await user.type(dnsInput, "default");
+    await user.click(screen.getByRole("button", { name: "Save profile" }));
+    expect(await screen.findByText("Another profile uses this DNS name.", { selector: "p" }, T)).toBeInTheDocument();
+    expect(puts(calls)).toHaveLength(0);
+
+    // A unique label saves while leaving internal id untouched.
+    await user.clear(dnsInput);
+    await user.type(dnsInput, "children");
+    await user.click(screen.getByRole("button", { name: "Save profile" }));
+    await waitFor(() => expect(puts(calls)).toHaveLength(1), T);
+    expect(puts(calls)[0]!.body).toMatchObject({ id: "kids", dns_name: "children" });
   });
 });
 
@@ -646,7 +698,7 @@ describe("a profile's history", () => {
     const rows = [
       // Set here at what it inherits: nothing that runs changed, the journal still says so (#71).
       profileChange(34, "2026-11-22T09:00:00Z", "kids", { intent: { before: {}, after: { query_log: "all" } } }),
-      profileChange(33, "2026-11-21T09:00:00Z", "kids", { block_response: { before: { type: "null_ip", ttl: 10 }, after: { type: "null_ip", ttl: 60 } }, name: { before: "Kid", after: "Kids" } }),
+      profileChange(33, "2026-11-21T09:00:00Z", "kids", { block_response: { before: { type: "null_ip", ttl: 10 }, after: { type: "null_ip", ttl: 60 } }, dns_name: { before: "kids", after: "children" }, name: { before: "Kid", after: "Kids" } }),
       profileChange(32, "2026-11-20T09:00:00Z", "default", { query_log: { before: "all", after: "blocked_and_problems" } }),
       profileChange(31, "2026-11-20T08:15:00Z", "kids", { trial_bundles: { before: [], after: ["block-new"] } }),
     ];
@@ -666,7 +718,7 @@ describe("a profile's history", () => {
     const shown = within(table).getAllByRole("row").slice(1);
     expect(shown).toHaveLength(3);
     expect(shown[0]).toHaveTextContent("Changed which settings follow the defaults");
-    expect(shown[1]).toHaveTextContent("Changed blocked replies, name");
+    expect(shown[1]).toHaveTextContent("Changed blocked replies, DNS name, name");
     expect(shown[2]).toHaveTextContent("Changed bundles on trial");
     expect(Object.fromEntries(sent[0]!.query)).toMatchObject({ entity: "profile", entity_id: "kids" });
     expect(screen.getByText(/These are all the changes to this profile the journal holds\./)).toBeInTheDocument();

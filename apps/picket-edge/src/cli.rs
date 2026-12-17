@@ -110,6 +110,7 @@ pub enum Cmd {
         /// The client address to explain the name for.
         #[arg(long, value_name = "IP")]
         client: Option<std::net::IpAddr>,
+        /// Named profile DNS name (as in a DoH path or DoT name).
         #[arg(long)]
         profile: Option<String>,
     },

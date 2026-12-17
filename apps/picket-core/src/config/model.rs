@@ -178,7 +178,8 @@ pub enum ProfileColour {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct ProfileDef {
-    /// A DNS label that never changes; it appears in DoH URLs and DoT names.
+    /// Internal identifier that never changes; UniFi groups and tags, policy tags (`$ctag`),
+    /// browser lists and URLs key on it. Use `dns_name` to change the DoH URL and DoT name.
     pub id: String,
     pub name: String,
     /// What it is shown in on every page. Nothing but the UI reads it.

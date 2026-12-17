@@ -13,7 +13,7 @@ import { isPlain } from "./layers";
 
 type Rec = Record<string, unknown>;
 
-const PROFILE_MANAGED = ["id", "name", "colour", "system", "allow", "block", "upstream_group", "forward_zones", "lookup_providers", "trial_bundles"];
+const PROFILE_MANAGED = ["id", "name", "dns_name", "colour", "system", "allow", "block", "upstream_group", "forward_zones", "lookup_providers", "trial_bundles"];
 const PROFILE_LEAVES = ["block_response", "ttl"];
 const EDGE_MANAGED = ["id", "name", "key", "created_at", "unifi"];
 const EDGE_MANAGED_PATHS = [["logging", "retention_h"]];

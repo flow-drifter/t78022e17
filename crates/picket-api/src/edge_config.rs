@@ -83,6 +83,32 @@ impl EdgeConfig {
             .iter()
             .any(crate::unifi_nat::AppliedNetwork::needs_helper)
     }
+
+    /// The unique profile id whose DNS name (DoH path segment / DoT label) is `label`; `None`
+    /// when none or several profiles share that DNS name.
+    pub fn profile_id_for_dns_name(&self, label: &str) -> Option<&str> {
+        let mut found = None;
+        for (id, p) in &self.profiles {
+            if p.effective_dns_name(id) == label {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(id.as_str());
+            }
+        }
+        found
+    }
+}
+
+/// One lowercase DNS label (RFC 1035 / 1123): 1–63 ASCII bytes of `a-z`, `0-9` and `-`, not
+/// starting or ending with `-`.
+pub fn is_dns_label(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 63
+        && !s.starts_with('-')
+        && !s.ends_with('-')
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 /// `configs/<fp>.json` (decision record 0131): what core asks one edge to run now, by
@@ -240,6 +266,11 @@ pub struct Listener {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct Profile {
+    /// The DNS label that names this profile in DoH URLs (`/dns-query/<dns_name>`) and DoT names
+    /// (`<dns_name>.<edge_dns.name>`). Defaults to the profile's id when omitted on creation,
+    /// preserves the stored value when omitted on update, and can be edited separately from the
+    /// immutable internal id.
+    pub dns_name: String,
     /// Allow bundles, in order (ladder step 2).
     pub allow: Vec<String>,
     /// Block bundles, in order (ladder step 3).
@@ -268,9 +299,22 @@ pub struct Profile {
     pub temporary_allows: TemporaryAllows,
 }
 
+impl Profile {
+    /// The DNS label that names this profile in DoH paths and DoT server names: `dns_name` when
+    /// set, else the profile's `id`.
+    pub fn effective_dns_name<'a>(&'a self, id: &'a str) -> &'a str {
+        if self.dns_name.is_empty() {
+            id
+        } else {
+            &self.dns_name
+        }
+    }
+}
+
 impl Default for Profile {
     fn default() -> Self {
         Self {
+            dns_name: String::new(),
             allow: vec![],
             block: vec![],
             forward_zones: vec![],
@@ -1244,5 +1288,36 @@ mod tests {
         ] {
             assert!(cfg.get(runtime).is_none(), "{runtime} in {cfg}");
         }
+    }
+
+    #[test]
+    fn dns_label_and_profile_lookup_by_dns_name() {
+        for ok in ["a", "kids", "kids-1", "kids-all", &"a".repeat(63)] {
+            assert!(is_dns_label(ok), "{ok:?}");
+        }
+        for bad in ["", "-a", "a-", "Kids", "a_b", "a.b", &"a".repeat(64)] {
+            assert!(!is_dns_label(bad), "{bad:?}");
+        }
+        let mut cfg = EdgeConfig::default();
+        cfg.profiles.insert(
+            "kids".into(),
+            Profile {
+                dns_name: "children".into(),
+                ..Default::default()
+            },
+        );
+        cfg.profiles.insert("adults".into(), Profile::default());
+        assert_eq!(cfg.profile_id_for_dns_name("children"), Some("kids"));
+        assert_eq!(cfg.profile_id_for_dns_name("kids"), None);
+        assert_eq!(cfg.profile_id_for_dns_name("adults"), Some("adults"));
+        // Colliding dns_name refuses both rather than picking arbitrarily.
+        cfg.profiles.insert(
+            "other".into(),
+            Profile {
+                dns_name: "children".into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(cfg.profile_id_for_dns_name("children"), None);
     }
 }

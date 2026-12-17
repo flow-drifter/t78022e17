@@ -211,7 +211,12 @@ impl Env {
     /// Publishes `a` under a lease ending `ttl` seconds from now and waits until the edge holds
     /// it (or, for an ended lease, holds it unusable).
     async fn assign(&self, a: &Assignment, ttl: i64) -> String {
-        let (id, now, m) = self.publish(a, ttl, config(&self.up, None), None);
+        self.assign_with(a, ttl, config(&self.up, None)).await
+    }
+
+    /// [`Self::assign`] with a custom edge config.
+    async fn assign_with(&self, a: &Assignment, ttl: i64, cfg: Value) -> String {
+        let (id, now, m) = self.publish(a, ttl, cfg, None);
         let edge = Arc::clone(self.edge());
         assert!(
             wait_until(T, || edge
@@ -930,6 +935,102 @@ async fn temporary_allows_hold_per_device_and_authorised_profile() {
         .await,
         "{:?}",
         edge.allows.list().iter().map(|a| &a.allow_id).collect::<Vec<_>>()
+    );
+    env.r.shutdown().await;
+}
+
+/// Renaming a profile's `dns_name` switches DoH/DoT named requests to the new DNS label and
+/// refuses the old one while keeping internal-ID plain DNS, `$ctag` matching, and active
+/// temporary allows for devices still authorised for that profile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn renaming_a_profile_dns_name_switches_named_queries_and_keeps_allows() {
+    use Heard::*;
+    let env = start().await;
+    let edge = Arc::clone(env.edge());
+    let base = assignment();
+    env.assign(&base, 3600).await;
+
+    // Client 2 (192.168.10.6) has ordinary profile `home` and may name `kids`.
+    assert_eq!(
+        env.ask("192.168.10.6", None, Proto::Doh, Some("kids"), "blocked.example")
+            .await,
+        Blocked
+    );
+    edge.allows
+        .upsert(allow("named-kids", 2, "kids", "192.168.10.6"))
+        .unwrap();
+    assert_eq!(
+        env.ask("192.168.10.6", None, Proto::Doh, Some("kids"), "blocked.example")
+            .await,
+        Answered
+    );
+
+    // Rename `kids`'s DNS name to `children` while keeping its internal ID `kids`.
+    let mut cfg = config(&env.up, None);
+    cfg["profiles"]["kids"]["dns_name"] = json!("children");
+    env.assign_with(&base, 3600, cfg.clone()).await;
+    // Wait for the allow re-check to finish synchronously rather than racing it.
+    edge.bypass.recheck_all(&edge).await;
+
+    // Old DNS name is refused over DoH and DoT; the new DNS name routes to `kids` and keeps the
+    // existing temporary allow active.
+    assert_eq!(
+        env.ask("192.168.10.6", None, Proto::Doh, Some("kids"), "old.example")
+            .await,
+        Forbidden
+    );
+    assert_eq!(
+        env.ask("192.168.10.6", None, Proto::Dot, Some("kids"), "old-dot.example")
+            .await,
+        Refused
+    );
+    assert_eq!(
+        env.ask(
+            "192.168.10.6",
+            None,
+            Proto::Doh,
+            Some("children"),
+            "blocked.example"
+        )
+        .await,
+        Answered,
+        "temporary allow for internal profile id stays authorised after dns_name rename"
+    );
+    assert!(
+        edge.allows.list().iter().any(|a| a.allow_id == "named-kids"),
+        "config recheck kept the allow"
+    );
+    // `$ctag` and plain DNS group assignment continue to use the immutable internal ID `kids`.
+    assert_eq!(
+        env.ask(
+            "192.168.10.6",
+            None,
+            Proto::Doh,
+            Some("children"),
+            "tagged.example"
+        )
+        .await,
+        Blocked
+    );
+    assert_eq!(
+        env.ask("192.168.10.5", Some(LAN), Proto::Udp, None, "blocked.example")
+            .await,
+        Blocked
+    );
+
+    // Taking `kids` away from client 2 revokes its temporary allow even under the renamed dns_name.
+    let mut revoked = base;
+    let c2 = revoked.clients.iter_mut().find(|c| c.mac == mac_text(2)).unwrap();
+    c2.allowed.clear();
+    env.assign_with(&revoked, 3600, cfg).await;
+    assert!(
+        wait_until(T, || !edge
+            .allows
+            .list()
+            .iter()
+            .any(|a| a.allow_id == "named-kids"))
+        .await,
+        "loss of authorisation revokes the allow"
     );
     env.r.shutdown().await;
 }

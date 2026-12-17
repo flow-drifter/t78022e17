@@ -82,6 +82,7 @@ function columns(usage: ReturnType<typeof useProfileUsage>["data"]): Column<Prof
       },
     },
     { id: "key", header: "Profile ID", priority: "detail", from: "more", cell: p => <SafeText mono>{p.id}</SafeText> },
+    { id: "dns_name", header: "DNS name", priority: "detail", from: "more", cell: p => <SafeText mono>{p.dns_name || p.id}</SafeText> },
     {
       id: "blocks",
       header: "Blocks with",

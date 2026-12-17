@@ -238,7 +238,7 @@ function edge(template: EdgeView, id: string, name: string, online: boolean, las
 }
 
 function profile(template: ProfileDef, over: Partial<ProfileDef>): ProfileDef {
-  return { ...template, ...over };
+  return { ...template, ...over, dns_name: over.dns_name ?? over.id ?? template.dns_name };
 }
 
 /** When core last heard from an edge: null for one that never connected. */

@@ -1291,7 +1291,12 @@ mod tests {
         for old in ["lookups", "lookup_budget_ms", "alert_providers"] {
             assert!(!profile_props.contains_key(old), "ProfileDef still has {old}");
         }
-        for field in ["lookup_providers", "before_answer_budget_ms", "traffic_alerts"] {
+        for field in [
+            "dns_name",
+            "lookup_providers",
+            "before_answer_budget_ms",
+            "traffic_alerts",
+        ] {
             let desc = profile_props[field]["description"].as_str().unwrap_or_default();
             assert!(!desc.is_empty(), "ProfileDef.{field} missing description");
         }

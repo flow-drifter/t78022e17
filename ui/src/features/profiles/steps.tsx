@@ -51,7 +51,7 @@ const SAYS: Record<keyof typeof PROFILE_PARTS, (v: ProfileValues) => string> = {
 };
 
 export function ProfileSteps({ api, children }: Readonly<{ api: ProfileFormApi; children: React.ReactNode }>) {
-  const warn = profileWarnings(api.v);
+  const warn = profileWarnings(api.v, api.creating ? undefined : api.savedValues);
   const card = (id: keyof typeof PROFILE_PARTS): StepCard => ({ id, ...PROFILE_PARTS[id], says: SAYS[id](api.v), warned: warn[id] !== undefined, ...api.marksIn(id) });
   const lanes: StepLane[] = [
     { cards: [card("basics")] },
