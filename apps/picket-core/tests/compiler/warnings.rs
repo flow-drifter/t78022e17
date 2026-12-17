@@ -388,6 +388,9 @@ async fn a_decision_changes_with_the_object_it_explains() {
 async fn the_configuration_view_says_why_a_new_object_waits() {
     let c = core().await;
     let e = common::edge::FakeEdge::registered(&c, "e1").await;
+    // The system bundles' first builds publish new manifests: one that landed after `before` was
+    // read would replace it.
+    common::settled(&c).await;
     c.state.edges.publisher.render(&c.state, None).await.unwrap();
     let before = c.state.edges.publisher.current(&e.id).unwrap();
     let key = c.state.config.model().await.unwrap().edges[&e.id].key.clone();
