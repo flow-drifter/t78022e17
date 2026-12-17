@@ -18,7 +18,7 @@ mod dnsh;
 mod helperkit;
 mod support;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12350,10 +12350,11 @@ fn seed_killed(d: &Dirs, core: &MockCore, kills: u32, died: bool, served: bool) 
     }
 }
 
-/// Stops `r` once it has nothing more to write to `state.json`: the running config stored, no
-/// attempt marked, a kill for memory delivered. A test edge's tasks outlive its stop, and a late
-/// write of theirs would undo what the test writes there next.
-async fn settle_and_stop(r: Running) {
+/// Stops `r` once `state.json` holds what the next start is to find (the running config, no
+/// attempt, a kill for memory delivered), and moves `d` to a copy of its data directory. A test
+/// edge's tasks outlive its stop, and each write of `state.json` saves the whole state: a late one
+/// in the same directory would undo what the test writes there next.
+async fn settle_and_stop(r: Running, d: &mut Dirs) {
     let edge = Arc::clone(&r.edge);
     assert!(
         wait_until(T, || {
@@ -12372,6 +12373,24 @@ async fn settle_and_stop(r: Running) {
         None,
         "a clean stop leaves no attempt marked"
     );
+    let copy = tempfile::tempdir_in(d.data.parent().unwrap()).unwrap().keep();
+    copy_tree(&d.data, &copy);
+    d.data = copy;
+}
+
+/// Copies the files under `from`, which a stopped edge's last tasks may still write, into `to`.
+fn copy_tree(from: &Path, to: &Path) {
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let t = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            std::fs::create_dir(&t).unwrap();
+            copy_tree(&e.path(), &t);
+        } else if let Err(err) = std::fs::copy(e.path(), &t) {
+            // A temporary file renamed, or a file deleted, since the listing named it.
+            assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{}", e.path().display());
+        }
+    }
 }
 
 /// An edge the kernel killed during an activation attempt (#56): the start after reports the
@@ -12388,7 +12407,7 @@ async fn attempts_the_edge_dies_in_wait_run_step_by_step_and_are_refused_after_t
     let t = excepted("b", 2, 4_000, 4, 1_000);
     let up = FakeUpstream::plain(ok_upstream()).await;
     let core = MockCore::start().await;
-    let d = dirs();
+    let mut d = dirs();
     write_edge_json(&d.config, Some(&core), json!({}));
     let wait = Duration::from_millis(1500);
     let tune = |d: &Dirs| {
@@ -12401,7 +12420,7 @@ async fn attempts_the_edge_dies_in_wait_run_step_by_step_and_are_refused_after_t
     let c1 = core.set_config(&cfg(&up, &[("b", o_id.clone())]));
     let r = start(&d, tune(&d)).await;
     wait_live(&r, &c1).await;
-    settle_and_stop(r).await;
+    settle_and_stop(r, &mut d).await;
 
     // Killed during the attempt on v2: its config is v1's, only bundle b's head changes.
     let t_id = publish(&core, &t.head, &t.blobs);
@@ -12480,7 +12499,7 @@ async fn attempts_the_edge_dies_in_wait_run_step_by_step_and_are_refused_after_t
         wait_until(T, || edge.state.get().killed.is_none()).await,
         "the targets run: the count ends"
     );
-    settle_and_stop(r).await;
+    settle_and_stop(r, &mut d).await;
 
     // A third death on v3's targets: refused, and v2's head keeps serving.
     let t3 = excepted("b", 3, 4_000, 4, 1_000);
@@ -12547,7 +12566,7 @@ async fn attempts_the_edge_dies_in_wait_run_step_by_step_and_are_refused_after_t
     wait_live(&r, &c4).await;
     wait_head(&r, "b", &o_id).await;
     assert!(wait_until(T, || edge.state.get().killed.is_none()).await);
-    settle_and_stop(r).await;
+    settle_and_stop(r, &mut d).await;
 
     // A count for targets the edge serves already (a kill after their config swap, or an older
     // release that ran them meanwhile): nothing is held, and the count ends. The kill for memory
@@ -12573,7 +12592,7 @@ async fn attempts_the_edge_dies_in_wait_run_step_by_step_and_are_refused_after_t
         "{:?}",
         edge.conditions.snapshot()
     );
-    settle_and_stop(r).await;
+    settle_and_stop(r, &mut d).await;
 
     // Killed in an attempt that began with the targets served already (nothing was to change):
     // serving them says nothing about what kills it, so the death is counted and held as any.
