@@ -39,6 +39,7 @@
 //! - **Conditions:** `unifi_controller`, keyed by the last read's error code, until a complete
 //!   read; `unifi_nat`, keyed by each NAT state that needs attention.
 
+pub mod cleanup;
 pub mod client;
 pub mod hints;
 pub mod nat;
@@ -66,7 +67,8 @@ use picket_api::unifi::{
     MAX_CONTROLLER_WRITES, MAX_INVENTORY_BYTES, RETRY_S, WriteResult, WriteState,
 };
 use picket_api::unifi::{Topology, TopologyAck};
-use picket_api::unifi_nat::{NatIntent, NatResult, NatRule, NatState, RuleState};
+use picket_api::unifi_nat::{NAT_DESCRIPTION_PREFIX, NatIntent, NatResult, NatRule, NatState, RuleState};
+use picket_unifi::ledger::{ManagedOwner, ResourceKind, StateLedger, TrackedResource, UntrackedResource};
 
 use crate::core_client::ClientError;
 use crate::edge::{CoreState, Edge};
@@ -137,6 +139,11 @@ impl Controller {
     /// A hint that the controller changed (a webhook): read soon.
     pub fn hint(&self) {
         self.hinted.store(true, SeqCst);
+        self.wake.notify_one();
+    }
+
+    /// Wakes the worker (for example after an update trial is confirmed so deferred writes run).
+    pub fn wake(&self) {
         self.wake.notify_one();
     }
 
@@ -228,6 +235,9 @@ async fn confirmed_requests(
     write: Option<&ControllerWrite>,
 ) -> Result<ControllerRequests, ControllerError> {
     let refused = |m: &str| ControllerError::new(code::NOT_GRANTED, m);
+    if edge.state.is_trial() {
+        return Err(refused("writes are paused during an unconfirmed update trial"));
+    }
     let now = current_requests(edge).await?;
     let active = edge.active();
     let same = active
@@ -345,6 +355,8 @@ pub struct Worker {
     nat_backoff: Duration,
     /// The `unifi_nat` keys held.
     nat_held: BTreeSet<String>,
+    /// Untracked `PicketEdge:` NAT rules found on the last live controller read (alert-only).
+    nat_untracked: Vec<UntrackedResource>,
     /// Write results not yet in `state.json` (a save failed): saved before any other write.
     unsaved: BTreeMap<String, WriteResult>,
 }
@@ -392,6 +404,7 @@ impl Worker {
             nat_seen: None,
             nat_backoff: t.retry,
             nat_held: BTreeSet::new(),
+            nat_untracked: Vec::new(),
             unsaved: BTreeMap::new(),
         }
     }
@@ -590,6 +603,7 @@ impl Worker {
             self.edge.controller.unresolved.store(false, Relaxed);
             // Core keeps every rule Picket created and shows what is left to clean up; this
             // edge only reports, with every heartbeat, the creates core may not have heard of.
+            self.nat_untracked.clear();
             self.set_nat_condition(&BTreeMap::new(), &BTreeMap::new());
             let st = self.edge.state.get();
             if !st.applied.controller_nat.is_empty() || st.applied.controller_nat_rules != st.unifi_nat {
@@ -624,19 +638,26 @@ impl Worker {
             self.refresh = Some(r.clone());
             self.soon();
         }
-        self.writes(&req).await;
+        // Never mutate UniFi or sweep previous-release tracked IDs during an unconfirmed edge
+        // update trial (see docs/decisions/0250-production-upgrades.md).
+        let in_trial = self.edge.state.is_trial();
+        if !in_trial {
+            self.writes(&req).await;
+        }
         if self.next_read.is_some_and(|n| Instant::now() >= n) {
             self.read_and_send().await;
         }
-        if self
-            .nat_seen
-            .as_ref()
-            .is_none_or(|(i, r, a)| *i != req.nat || *r != req.nat_rules || *a != req.authority)
-        {
-            self.nat_due = Some(Instant::now());
-        }
-        if self.nat_due.is_some_and(|n| Instant::now() >= n) {
-            self.nat_pass(&req).await;
+        if !in_trial {
+            if self
+                .nat_seen
+                .as_ref()
+                .is_none_or(|(i, r, a)| *i != req.nat || *r != req.nat_rules || *a != req.authority)
+            {
+                self.nat_due = Some(Instant::now());
+            }
+            if self.nat_due.is_some_and(|n| Instant::now() >= n) {
+                self.nat_pass(&req).await;
+            }
         }
         self.prune().await;
     }
@@ -673,6 +694,19 @@ impl Worker {
         };
         let store = StateStore(Arc::clone(&self.edge), cfg.clone(), req);
         let out = nat::reconcile(&client, &ctx, &req.nat, &req.nat_rules, &st.unifi_nat, &store).await;
+        if out.read_ok {
+            self.nat_untracked = out.untracked;
+            if !self.edge.state.is_trial() {
+                self.sync_unifi_state_ledger(
+                    &cfg,
+                    ctx.site.as_deref(),
+                    &out.rules,
+                    &out.live_descriptions,
+                    None,
+                )
+                .await;
+            }
+        }
         self.set_nat_condition(&out.results, &out.rules);
         let nat_changed =
             picket_api::unifi_nat::nat_results_changed(&st.applied.controller_nat, &out.results)
@@ -699,8 +733,115 @@ impl Worker {
         }
     }
 
+    /// Persists the edge's owned UniFi NAT rules to `data_dir/unifi-state.json` atomically.
+    ///
+    /// Called only after a live controller NAT read succeeded and outside an unconfirmed update
+    /// trial, so transient outages or rollbacks never wipe tracked IDs needed for cleanup.
+    /// Preserves non-`NatRule` resources, per-entry additive `extra` fields, and refuses to
+    /// overwrite an unreadable or newer-format ledger.
+    async fn sync_unifi_state_ledger(
+        &self,
+        cfg: &ControllerConfig,
+        site: Option<&str>,
+        rules: &BTreeMap<String, NatRule>,
+        live_descriptions: &BTreeMap<String, String>,
+        preserve_live_nat_ids: Option<HashSet<String>>,
+    ) {
+        let path = self.edge.layout.unifi_state_json();
+        let url = cfg.url.clone();
+        let generation = cfg.generation.clone();
+        let site = site.map(str::to_owned);
+        let desired_nat: Vec<TrackedResource> = rules
+            .values()
+            .filter(|r| {
+                matches!(
+                    r.state,
+                    RuleState::Owned | RuleState::Unproven | RuleState::Unknown
+                )
+            })
+            .filter_map(|r| {
+                let id = r.rule_id.as_ref()?;
+                let name = live_descriptions
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("{NAT_DESCRIPTION_PREFIX}[{}]", r.marker));
+                Some(TrackedResource {
+                    logical_key: format!("nat:{}:{}", r.network, r.family.as_str()),
+                    kind: ResourceKind::NatRule,
+                    unifi_id: id.clone(),
+                    name: Some(name),
+                    site: site.clone(),
+                    marker: Some(r.marker.clone()),
+                    extra: BTreeMap::new(),
+                })
+            })
+            .collect();
+
+        let res = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let mut ledger = match StateLedger::load(&path, ManagedOwner::Edge) {
+                Ok(l) => l,
+                Err(e) => {
+                    // Never clobber a newer-format or damaged ledger (e.g. after rollback to an
+                    // older release). Keep the on-disk file intact for inspection or re-upgrade.
+                    tracing::warn!(
+                        "preserving {}: refusing to overwrite unreadable/unsupported ledger ({e})",
+                        path.display()
+                    );
+                    return Ok(());
+                }
+            };
+            let existing_nat_extras: HashMap<(String, Option<String>), BTreeMap<String, serde_json::Value>> =
+                ledger
+                    .resources
+                    .iter()
+                    .filter(|r| r.kind == ResourceKind::NatRule)
+                    .map(|r| ((r.unifi_id.clone(), r.site.clone()), r.extra.clone()))
+                    .collect();
+            let desired_ids: HashSet<String> = desired_nat.iter().map(|r| r.unifi_id.clone()).collect();
+            // Preserve all non-NAT resources (e.g. additive kinds from newer releases). When
+            // reconciling with an empty manifest (`preserve_live_nat_ids = Some(...)`), also keep
+            // any previously tracked NAT rule whose `_id` is still live on the controller so a
+            // wiped Core DB never strips IDs needed for cleanup.
+            let mut merged: Vec<TrackedResource> = ledger
+                .resources
+                .into_iter()
+                .filter(|r| {
+                    if r.kind != ResourceKind::NatRule {
+                        return true;
+                    }
+                    preserve_live_nat_ids
+                        .as_ref()
+                        .is_some_and(|live| live.contains(&r.unifi_id) && !desired_ids.contains(&r.unifi_id))
+                })
+                .collect();
+            for mut entry in desired_nat {
+                if let Some(extra) = existing_nat_extras.get(&(entry.unifi_id.clone(), entry.site.clone())) {
+                    entry.extra = extra.clone();
+                }
+                merged.push(entry);
+            }
+            ledger.controller_url = Some(url);
+            ledger.controller_generation = Some(generation);
+            ledger.site = site;
+            ledger.resources = merged;
+            ledger.sort_entries();
+            ledger.save_atomic(&path, 0o640)?;
+            Ok(())
+        })
+        .await;
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::warn!("writing unifi-state.json: {}", crate::diag::cap_chain(&e));
+            }
+            Err(e) => {
+                tracing::warn!("unifi-state.json task failed: {e}");
+            }
+        }
+    }
+
     /// `unifi_nat`, keyed by each state that needs attention, naming its intent keys or rule
-    /// markers.
+    /// markers (and `untracked` for Pass 2 alert-only untracked `PicketEdge:` NAT rules).
     fn set_nat_condition(
         &mut self,
         results: &BTreeMap<String, NatResult>,
@@ -730,8 +871,10 @@ impl Worker {
                 by.entry("cleanup_pending").or_default().push(m.as_str());
             }
         }
+        let has_untracked = !self.nat_untracked.is_empty();
         for k in std::mem::take(&mut self.nat_held) {
-            if !by.contains_key(k.as_str()) {
+            let still_held = (k == "untracked" && has_untracked) || by.contains_key(k.as_str());
+            if !still_held {
                 self.edge.conditions.clear(UNIFI_NAT, Some(&k));
             }
         }
@@ -742,6 +885,29 @@ impl Worker {
                 Some(serde_json::json!({ "keys": keys.iter().take(16).collect::<Vec<_>>() })),
             );
             self.nat_held.insert(k.to_owned());
+        }
+        if has_untracked {
+            let resources: Vec<_> = self
+                .nat_untracked
+                .iter()
+                .take(16)
+                .map(|u| {
+                    serde_json::json!({
+                        "kind": u.kind.as_str(),
+                        "unifi_id": crate::diag::cap(&u.unifi_id),
+                        "name": crate::diag::truncate(&u.name, 64),
+                    })
+                })
+                .collect();
+            self.edge.conditions.set(
+                UNIFI_NAT,
+                Some("untracked"),
+                Some(serde_json::json!({
+                    "count": self.nat_untracked.len(),
+                    "resources": resources,
+                })),
+            );
+            self.nat_held.insert("untracked".to_owned());
         }
     }
 
@@ -955,21 +1121,24 @@ impl Worker {
         let started_boot = crate::assignment::Now::read().boot;
         let clock_synced = self.edge.clock.synced();
         let started_at = Timestamp::now();
-        let mut inv = match tokio::time::timeout(
+        let (mut inv, live_nat) = match tokio::time::timeout(
             self.t.read_deadline,
-            read::read(&client, &cfg, read_id.clone()),
+            read::read_with_nat(&client, &cfg, read_id.clone()),
         )
         .await
         {
-            Ok(inv) => inv,
-            Err(_) => Inventory {
-                read_id,
-                generation: cfg.generation.clone(),
-                started_at,
-                observed_at: Timestamp::now().max(started_at),
-                error: Some(ControllerError::new(code::TIMEOUT, "the read took too long")),
-                ..Default::default()
-            },
+            Ok(pair) => pair,
+            Err(_) => (
+                Inventory {
+                    read_id,
+                    generation: cfg.generation.clone(),
+                    started_at,
+                    observed_at: Timestamp::now().max(started_at),
+                    error: Some(ControllerError::new(code::TIMEOUT, "the read took too long")),
+                    ..Default::default()
+                },
+                None,
+            ),
         };
         inv.clock_synced = clock_synced;
         let mut batches = if inv.complete {
@@ -991,6 +1160,38 @@ impl Worker {
             self.reverify(&inv).await;
             self.last = Some(Arc::new(inv.clone()));
             self.last_at = Some(Instant::now());
+            // Pass 2: surface untracked `PicketEdge:` NAT rules even when no NAT intents are active.
+            if let Some(ref nat_rules) = live_nat {
+                let st = self.edge.state.get();
+                let req = self.edge.controller.requests();
+                let mut known = st.applied.controller_nat_rules.clone();
+                for (m, r) in &st.unifi_nat {
+                    known.entry(m.clone()).or_insert_with(|| r.clone());
+                }
+                for r in &req.nat_rules {
+                    known.entry(r.marker.clone()).or_insert_with(|| r.clone());
+                }
+                let site_name = inv.site.as_ref().map(|s| s.name.as_str());
+                self.nat_untracked = nat::find_untracked(nat_rules, &known, site_name);
+                self.set_nat_condition(&st.applied.controller_nat, &st.applied.controller_nat_rules);
+                if !self.edge.state.is_trial()
+                    && self.edge.controller.requests_known.load(SeqCst)
+                    && req.nat.is_empty()
+                    && req.nat_rules.is_empty()
+                    && st.unifi_nat.is_empty()
+                    && st.applied.controller_nat_rules.is_empty()
+                {
+                    let live_ids: HashSet<String> = nat_rules.iter().map(|r| r.id.clone()).collect();
+                    self.sync_unifi_state_ledger(
+                        &cfg,
+                        site_name,
+                        &BTreeMap::new(),
+                        &BTreeMap::new(),
+                        Some(live_ids),
+                    )
+                    .await;
+                }
+            }
         }
         let sent = match body {
             Ok(body) => match core.post_unifi_inventory(body).await {

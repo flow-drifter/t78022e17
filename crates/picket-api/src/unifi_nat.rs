@@ -43,9 +43,10 @@ pub const MAX_NAT_INTENTS: usize = 2 * MAX_REDIRECTED_NETWORKS;
 pub const MAX_NAT_RULES: usize = 512;
 /// The port DNS clients send to; the only destination port the managed rule matches.
 pub const DNS_PORT: u16 = 53;
-/// The description prefix of a NAT rule Picket creates. A label only: Picket owns a rule by the
-/// id it recorded when it created it, never by its name.
-pub const NAT_DESCRIPTION_PREFIX: &str = "Picket DNS redirect";
+/// The description prefix of a NAT rule Picket creates (`PicketEdge:DNS[<16-hex-marker>]` = 32
+/// chars, fitting UniFi's 32-character UI limit). A label only: Picket owns a rule by the id it
+/// recorded when it created it, never by its name.
+pub const NAT_DESCRIPTION_PREFIX: &str = "PicketEdge:DNS";
 
 /// What happens to a network's IPv6 DNS while its IPv4 DNS is redirected.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]

@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::io;
@@ -7,11 +8,21 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
+use picket_unifi::ledger::{
+    FileLifecycle, ManagedOwner, StateLedger, TrackedFileStatus, TrackedHostFile, check_tracked_host_file,
+    sha256_hex,
+};
 
 use crate::check::remove_public_status_file;
 use crate::config::DEFAULT_PUBLIC_STATUS_FILE;
-use crate::files::remove_managed_files;
+use crate::files::{
+    ManagedFilePaths, TrackedRemoveAction, check_remove_tracked_file, remove_managed_files,
+    scan_untracked_host_files,
+};
 use crate::iptables::{ensure_safe_to_remove_nat, remove_rules};
+use crate::state::{
+    acquire_state_file_lock, load_ledger, load_ledger_unlocked, save_ledger_unlocked, state_path_for,
+};
 
 const EXAMPLE_CONFIG: &str = include_str!("../egress.example.json");
 const BIN_NAME: &str = "picket-unifi-guard";
@@ -298,14 +309,118 @@ pub fn run_install(install_dir: &Path, config_path: &Path, systemd_dir: &Path, e
     }
 
     fs::create_dir_all(&abs_systemd).with_context(|| format!("cannot create {}", abs_systemd.display()))?;
-    fs::write(abs_systemd.join(GUARD_UNIT), guard_unit)?;
-    fs::write(abs_systemd.join(FILES_UNIT), files_unit)?;
-    fs::write(abs_systemd.join(CHECK_UNIT), check_unit)?;
-    fs::write(abs_systemd.join(CHECK_TIMER), render_unit_check_timer())?;
-    fs::write(abs_systemd.join(WATCH_UNIT), watch_unit)?;
+    let check_timer = render_unit_check_timer();
     let dropin_dir = abs_systemd.join(UNIFI_CORE_DROPIN_DIR);
     fs::create_dir_all(&dropin_dir).with_context(|| format!("cannot create {}", dropin_dir.display()))?;
-    fs::write(dropin_dir.join(UNIFI_CORE_FILES_DROPIN), files_dropin)?;
+
+    let managed_units: [(&str, PathBuf, &str); 6] = [
+        ("systemd_unit:guard", abs_systemd.join(GUARD_UNIT), &guard_unit),
+        ("systemd_unit:files", abs_systemd.join(FILES_UNIT), &files_unit),
+        (
+            "systemd_unit:check_service",
+            abs_systemd.join(CHECK_UNIT),
+            &check_unit,
+        ),
+        (
+            "systemd_unit:check_timer",
+            abs_systemd.join(CHECK_TIMER),
+            check_timer,
+        ),
+        ("systemd_unit:watch", abs_systemd.join(WATCH_UNIT), &watch_unit),
+        (
+            "systemd_dropin:unifi_core_files",
+            dropin_dir.join(UNIFI_CORE_FILES_DROPIN),
+            &files_dropin,
+        ),
+    ];
+    let state_path = state_path_for(&abs_config);
+    let mut retired_errors = Vec::new();
+    {
+        let _lock = acquire_state_file_lock(&state_path)?;
+        let mut ledger = load_ledger_unlocked(&state_path)?;
+        let mut active_paths = BTreeSet::new();
+
+        // Check existing untracked files before writing so install never silently clobbers an
+        // unrelated admin-authored file.
+        for (_, path, content) in &managed_units {
+            let path_str = path.to_string_lossy();
+            let is_tracked = ledger.host_files.iter().any(|f| f.path == path_str);
+            if !is_tracked {
+                match fs::read_to_string(path) {
+                    Ok(existing) if existing != *content && !existing.contains("picket-unifi-guard") => {
+                        bail!(
+                            "refusing to overwrite unmanaged systemd file {} \
+                             (not tracked in unifi-state.json and does not reference picket-unifi-guard)",
+                            path.display()
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(err).with_context(|| format!("cannot read {}", path.display()));
+                    }
+                }
+            }
+        }
+
+        // Persist each unit entry into the ledger right alongside writing it so a crash mid-install
+        // cannot leave written units untracked.
+        for (logical_key, path, content) in &managed_units {
+            let path_str = path.to_string_lossy().into_owned();
+            active_paths.insert(path_str.clone());
+            ledger.record_host_file(TrackedHostFile {
+                logical_key: (*logical_key).to_string(),
+                path: path_str,
+                sha256: sha256_hex(content.as_bytes()),
+                lifecycle: FileLifecycle::Persistent,
+                extra: BTreeMap::new(),
+            });
+            save_ledger_unlocked(&state_path, &ledger)?;
+            fs::write(path, content).with_context(|| format!("cannot write {}", path.display()))?;
+        }
+
+        for obsolete in ledger.obsolete_host_files(&["systemd_unit:", "systemd_dropin:"], &active_paths) {
+            let p = Path::new(&obsolete.path);
+            match check_tracked_host_file(&obsolete) {
+                Ok(TrackedFileStatus::Matches) => {
+                    if let Err(err) = fs::remove_file(p)
+                        && err.kind() != io::ErrorKind::NotFound
+                    {
+                        retired_errors.push(format!("failed removing retired {}: {err}", p.display()));
+                        continue;
+                    }
+                    if let Some(parent) = p.parent()
+                        && parent
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.ends_with(".service.d"))
+                    {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "best-effort cleanup of drop-in dir if now empty"
+                        )]
+                        let _ = fs::remove_dir(parent);
+                    }
+                    let _ = ledger.remove_host_file(&obsolete.path);
+                }
+                Ok(TrackedFileStatus::Missing) => {
+                    let _ = ledger.remove_host_file(&obsolete.path);
+                }
+                Ok(TrackedFileStatus::ModifiedExternally { .. }) => {
+                    retired_errors.push(format!(
+                        "refusing to delete externally modified retired systemd file {} \
+                         (SHA-256 differs from state ledger)",
+                        p.display()
+                    ));
+                }
+                Err(err) => {
+                    retired_errors.push(format!("cannot verify retired {}: {err}", p.display()));
+                }
+            }
+        }
+        save_ledger_unlocked(&state_path, &ledger)?;
+    }
+
     println!(
         "Installed binary, systemd units, and unifi-core integration drop-in into {}",
         abs_systemd.display()
@@ -315,7 +430,98 @@ pub fn run_install(install_dir: &Path, config_path: &Path, systemd_dir: &Path, e
         enable_and_refresh_units_with(&mut run_systemctl_status)?;
     }
 
+    if !retired_errors.is_empty() {
+        bail!(
+            "install updated current units, but retiring previous systemd files failed:\n- {}",
+            retired_errors.join("\n- ")
+        );
+    }
+
     Ok(())
+}
+
+fn remove_tracked_systemd_files(systemd_dir: &Path, state_path: &Path) -> Result<Vec<String>> {
+    let mut errors = Vec::new();
+    let _lock = acquire_state_file_lock(state_path)?;
+    let mut ledger = load_ledger_unlocked(state_path)?;
+
+    let mut candidate_paths: BTreeSet<PathBuf> = [
+        systemd_dir.join(GUARD_UNIT),
+        systemd_dir.join(FILES_UNIT),
+        systemd_dir.join(CHECK_UNIT),
+        systemd_dir.join(CHECK_TIMER),
+        systemd_dir.join(WATCH_UNIT),
+        systemd_dir
+            .join(UNIFI_CORE_DROPIN_DIR)
+            .join(UNIFI_CORE_FILES_DROPIN),
+    ]
+    .into_iter()
+    .collect();
+    for entry in &ledger.host_files {
+        if entry.logical_key.starts_with("systemd_unit:") || entry.logical_key.starts_with("systemd_dropin:")
+        {
+            candidate_paths.insert(PathBuf::from(&entry.path));
+        }
+    }
+
+    let mut removals = Vec::new();
+    for path in candidate_paths {
+        match check_remove_tracked_file(&path, Some(&ledger)) {
+            Ok(TrackedRemoveAction::Delete) => {
+                match fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        errors.push(format!("failed removing {}: {err}", path.display()));
+                        continue;
+                    }
+                }
+                if let Some(parent) = path.parent()
+                    && parent
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.ends_with(".service.d"))
+                    && let Err(err) = fs::remove_dir(parent)
+                    && !matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+                    )
+                {
+                    errors.push(format!("failed removing empty {}: {err}", parent.display()));
+                }
+                removals.push(path.to_string_lossy().into_owned());
+            }
+            Ok(TrackedRemoveAction::DropMissing) => {
+                removals.push(path.to_string_lossy().into_owned());
+            }
+            Ok(TrackedRemoveAction::RefuseModified) => {
+                errors.push(format!(
+                    "refusing to delete externally modified tracked systemd file {} \
+                     (SHA-256 differs from state ledger)",
+                    path.display()
+                ));
+            }
+            Ok(TrackedRemoveAction::Untracked) => {
+                if fs::symlink_metadata(&path).is_ok() {
+                    errors.push(format!(
+                        "untracked systemd file {} remains on disk (not in unifi-state.json; \
+                         inspect and run 'picket-unifi-guard cleanup-orphans --files --yes')",
+                        path.display()
+                    ));
+                }
+            }
+            Err(err) => errors.push(format!("{err:#}")),
+        }
+    }
+
+    if !removals.is_empty() {
+        for p in &removals {
+            let _ = ledger.remove_host_file(p);
+        }
+        save_ledger_unlocked(state_path, &ledger)?;
+    }
+
+    Ok(errors)
 }
 
 pub fn run_uninstall(
@@ -323,6 +529,7 @@ pub fn run_uninstall(
     status_file: Option<&Path>,
     blackhole_ipv4: Ipv4Addr,
     force: bool,
+    state_path: &Path,
 ) -> Result<()> {
     // Check before touching systemd units so a refused uninstall leaves the boot unit intact
     // rather than dropping PICKET-EGRESS-NAT on the next reboot while UniFi SNAT stays loaded.
@@ -367,14 +574,9 @@ pub fn run_uninstall(
         }
     }
 
-    for unit in [GUARD_UNIT, FILES_UNIT, CHECK_UNIT, CHECK_TIMER, WATCH_UNIT] {
-        let path = systemd_dir.join(unit);
-        if path.try_exists()? {
-            fs::remove_file(&path).with_context(|| format!("failed removing {}", path.display()))?;
-        }
-    }
-    if let Err(err) = remove_unifi_core_files_dropin(systemd_dir) {
-        errors.push(format!("{err:#}"));
+    match remove_tracked_systemd_files(systemd_dir, state_path) {
+        Ok(unit_errors) => errors.extend(unit_errors),
+        Err(err) => errors.push(format!("{err:#}")),
     }
 
     match Command::new("systemctl").arg("daemon-reload").output() {
@@ -410,10 +612,35 @@ pub fn run_uninstall(
         errors.push(format!("{err:#}"));
     }
 
-    if let Err(err) = remove_managed_files() {
+    if let Err(err) = remove_managed_files(state_path) {
         errors.push(format!(
             "failed removing managed UniFi OS integration files: {err:#}"
         ));
+    }
+
+    let scan_ledger = match load_ledger(state_path) {
+        Ok(l) => l,
+        Err(err) => {
+            eprintln!("WARNING: {err:#}; scanning host directories against an empty ledger");
+            StateLedger::new(ManagedOwner::Guard)
+        }
+    };
+    let scan_paths = ManagedFilePaths {
+        systemd_dir: Some(systemd_dir),
+        state_path: Some(state_path),
+        ..ManagedFilePaths::default()
+    };
+    if let Ok(untracked) = scan_untracked_host_files(scan_paths, &scan_ledger)
+        && !untracked.is_empty()
+    {
+        eprintln!(
+            "WARNING: {} untracked host file(s) matching picket-unifi-guard prefix remain (not auto-deleted):",
+            untracked.len()
+        );
+        for item in untracked {
+            eprintln!("  {}", item.path);
+        }
+        eprintln!("  Run 'picket-unifi-guard cleanup-orphans --files --yes' to remove them.");
     }
 
     if !errors.is_empty() {
@@ -424,25 +651,6 @@ pub fn run_uninstall(
         "Uninstalled systemd units from {} (config files preserved).",
         systemd_dir.display()
     );
-    Ok(())
-}
-
-fn remove_unifi_core_files_dropin(systemd_dir: &Path) -> Result<()> {
-    let dropin_dir = systemd_dir.join(UNIFI_CORE_DROPIN_DIR);
-    let dropin_path = dropin_dir.join(UNIFI_CORE_FILES_DROPIN);
-    if dropin_path.try_exists()? {
-        fs::remove_file(&dropin_path)
-            .with_context(|| format!("failed removing {}", dropin_path.display()))?;
-    }
-    // Remove the drop-in directory only if it is now empty; leave sibling drop-ins untouched.
-    if let Err(err) = fs::remove_dir(&dropin_dir)
-        && !matches!(
-            err.kind(),
-            io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
-        )
-    {
-        return Err(err).with_context(|| format!("failed removing empty {}", dropin_dir.display()));
-    }
     Ok(())
 }
 
@@ -576,21 +784,47 @@ mod tests {
     #[test]
     fn remove_files_dropin_cleans_empty_dir_and_preserves_siblings() {
         let tmp = tempfile::tempdir().unwrap();
-        let sysd = tmp.path();
+        let sysd = tmp.path().join("systemd");
+        let state_path = tmp.path().join("unifi-state.json");
         let dir = sysd.join(UNIFI_CORE_DROPIN_DIR);
+        let dropin_path = dir.join(UNIFI_CORE_FILES_DROPIN);
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join(UNIFI_CORE_FILES_DROPIN), "[Service]\n").unwrap();
+        fs::write(&dropin_path, "[Service]\n").unwrap();
+        crate::state::update_ledger(&state_path, |l| {
+            l.record_host_file(TrackedHostFile {
+                logical_key: "systemd_dropin:unifi_core_files".into(),
+                path: dropin_path.to_string_lossy().into_owned(),
+                sha256: sha256_hex(b"[Service]\n"),
+                lifecycle: FileLifecycle::Persistent,
+                extra: BTreeMap::new(),
+            });
+            Ok(())
+        })
+        .unwrap();
 
-        remove_unifi_core_files_dropin(sysd).unwrap();
+        let errs = remove_tracked_systemd_files(&sysd, &state_path).unwrap();
+        assert!(errs.is_empty(), "{errs:?}");
         assert!(!dir.try_exists().unwrap());
 
         // When another drop-in exists in the same directory, only ours is removed.
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join(UNIFI_CORE_FILES_DROPIN), "[Service]\n").unwrap();
+        fs::write(&dropin_path, "[Service]\n").unwrap();
         fs::write(dir.join("other.conf"), "[Service]\n").unwrap();
+        crate::state::update_ledger(&state_path, |l| {
+            l.record_host_file(TrackedHostFile {
+                logical_key: "systemd_dropin:unifi_core_files".into(),
+                path: dropin_path.to_string_lossy().into_owned(),
+                sha256: sha256_hex(b"[Service]\n"),
+                lifecycle: FileLifecycle::Persistent,
+                extra: BTreeMap::new(),
+            });
+            Ok(())
+        })
+        .unwrap();
 
-        remove_unifi_core_files_dropin(sysd).unwrap();
-        assert!(!dir.join(UNIFI_CORE_FILES_DROPIN).try_exists().unwrap());
+        let errs = remove_tracked_systemd_files(&sysd, &state_path).unwrap();
+        assert!(errs.is_empty(), "{errs:?}");
+        assert!(!dropin_path.try_exists().unwrap());
         assert!(dir.join("other.conf").try_exists().unwrap());
     }
 
@@ -621,5 +855,58 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(msg.contains("installed binary and units"));
         assert!(msg.contains(WATCH_UNIT));
+    }
+
+    #[test]
+    fn install_tracks_units_retires_obsolete_and_refuses_modified_on_remove() {
+        let tmp = tempfile::tempdir().unwrap();
+        let inst_dir = tmp.path().join("install");
+        let sysd_dir = tmp.path().join("systemd");
+        let cfg_path = inst_dir.join("egress.json");
+        let state_path = state_path_for(&cfg_path);
+
+        run_install(&inst_dir, &cfg_path, &sysd_dir, false).unwrap();
+        let ledger = load_ledger(&state_path).unwrap();
+        assert_eq!(ledger.host_files.len(), 6);
+
+        // Simulate an obsolete unit tracked by an earlier release; re-running install cleans it.
+        let legacy_unit = sysd_dir.join("picket-unifi-guard-legacy.service");
+        fs::write(&legacy_unit, "[Unit]\nDescription=Legacy\n").unwrap();
+        crate::state::update_ledger(&state_path, |l| {
+            l.record_host_file(TrackedHostFile {
+                logical_key: "systemd_unit:legacy".into(),
+                path: legacy_unit.to_string_lossy().into_owned(),
+                sha256: sha256_hex(b"[Unit]\nDescription=Legacy\n"),
+                lifecycle: FileLifecycle::Persistent,
+                extra: BTreeMap::new(),
+            });
+            Ok(())
+        })
+        .unwrap();
+
+        run_install(&inst_dir, &cfg_path, &sysd_dir, false).unwrap();
+        assert!(!legacy_unit.try_exists().unwrap());
+        assert_eq!(load_ledger(&state_path).unwrap().host_files.len(), 6);
+
+        // Externally modifying one unit prevents blind deletion while untouched units are removed.
+        let modified_unit = sysd_dir.join(GUARD_UNIT);
+        fs::write(&modified_unit, "[Unit]\nDescription=Admin customized\n").unwrap();
+        let errs = remove_tracked_systemd_files(&sysd_dir, &state_path).unwrap();
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].contains("externally modified"));
+        assert!(modified_unit.try_exists().unwrap());
+        assert!(!sysd_dir.join(FILES_UNIT).try_exists().unwrap());
+        assert!(!sysd_dir.join(UNIFI_CORE_DROPIN_DIR).try_exists().unwrap());
+        assert_eq!(load_ledger(&state_path).unwrap().host_files.len(), 1);
+
+        // If the ledger is wiped while a fixed guard unit still sits on disk, removal reports an
+        // explicit error instead of silently claiming clean uninstall.
+        fs::remove_file(&state_path).unwrap();
+        let untracked_errs = remove_tracked_systemd_files(&sysd_dir, &state_path).unwrap();
+        assert_eq!(untracked_errs.len(), 1);
+        assert!(
+            untracked_errs[0].contains("untracked systemd file"),
+            "{untracked_errs:?}"
+        );
     }
 }

@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -5,15 +6,22 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
+use picket_unifi::ledger::{
+    FileLifecycle, StateLedger, TrackedFileStatus, TrackedHostFile, UntrackedHostFile, WatchedDir,
+    check_tracked_host_file, find_untracked_host_files, sha256_hex,
+};
 
 use crate::config::{
     ConsoleBadgeConfig, ConsoleCspConfig, DEFAULT_CONSOLE_BADGE_JS_PATH, DEFAULT_PUBLIC_STATUS_FILE,
-    DEFAULT_UNIFI_UIDB_SEED_PATH, GuardConfig, UidbLoopbackConfig,
+    DEFAULT_SYSTEMD_DIR, DEFAULT_UNIFI_UIDB_SEED_PATH, GuardConfig, UidbLoopbackConfig,
 };
 use crate::csp::{
     CspPaths, MANAGED_HEADER, MIN_NGINX_VERSION, NginxControl, SystemNginx, atomic_write_0644,
     atomic_write_bytes_0644, csp_config_path, read_existing_file, render_csp_nginx_conf, rollback_file,
     supports_add_header_inherit,
+};
+use crate::state::{
+    StateFileLock, acquire_state_file_lock, load_ledger, load_ledger_unlocked, save_ledger_unlocked,
 };
 
 pub const UI_NGINX_FILENAME: &str = "shared-runnable-picket-ui.conf";
@@ -34,6 +42,17 @@ pub const MIN_SYSTEMD_LOG_FILTER_VERSION: u32 = 253;
 
 pub const DEFAULT_SYSLOG_NG_CONF_D: &str = "/etc/syslog-ng/conf.d";
 pub const SYSLOG_NG_FILTER_FILENAME: &str = "00-picket-unifi-guard-filter.conf";
+
+const KEY_NGINX_CSP: &str = "nginx:csp";
+const KEY_NGINX_CONSOLE_UI: &str = "nginx:console_ui";
+const KEY_SCRIPT_CONSOLE_BADGE: &str = "script:console_badge";
+const KEY_NGINX_UIDB: &str = "nginx:uidb_loopback";
+const KEY_UNIFI_CORE_OVERRIDE: &str = "unifi_core:override";
+const KEY_SYSLOG_NG_FILTER: &str = "syslog_ng:filter";
+
+fn systemd_logfilter_key(unit: &str) -> String {
+    format!("systemd_logfilter:{unit}")
+}
 
 const MAX_UIDB_SEED_BYTES: u64 = 32 * 1024 * 1024;
 
@@ -216,6 +235,8 @@ pub struct ManagedFilePaths<'a> {
     pub uidb_seed_path: &'a Path,
     pub systemd_runtime_dir: &'a Path,
     pub syslog_ng_conf_d: &'a Path,
+    pub systemd_dir: Option<&'a Path>,
+    pub state_path: Option<&'a Path>,
 }
 
 impl Default for ManagedFilePaths<'static> {
@@ -228,6 +249,18 @@ impl Default for ManagedFilePaths<'static> {
             uidb_seed_path: Path::new(DEFAULT_UNIFI_UIDB_SEED_PATH),
             systemd_runtime_dir: Path::new(DEFAULT_SYSTEMD_RUNTIME_DIR),
             syslog_ng_conf_d: Path::new(DEFAULT_SYSLOG_NG_CONF_D),
+            systemd_dir: None,
+            state_path: None,
+        }
+    }
+}
+
+impl<'a> ManagedFilePaths<'a> {
+    pub fn for_state(state_path: &'a Path) -> Self {
+        Self {
+            systemd_dir: Some(Path::new(DEFAULT_SYSTEMD_DIR)),
+            state_path: Some(state_path),
+            ..ManagedFilePaths::default()
         }
     }
 }
@@ -329,8 +362,36 @@ pub fn render_syslog_ng_filter_conf() -> &'static str {
     SYSLOG_NG_FILTER_CONF
 }
 
+const JS_MANAGED_HEADER: &str = "// Managed by picket-unifi-guard; do not edit manually.";
+
 fn is_managed_content(text: &str) -> bool {
     text.lines().next() == Some(MANAGED_HEADER)
+}
+
+fn is_managed_host_content(text: &str) -> bool {
+    matches!(text.lines().next(), Some(MANAGED_HEADER | JS_MANAGED_HEADER))
+}
+
+/// Refuses to overwrite an existing untracked file on disk that lacks our managed header,
+/// preventing automatic reconcile/repair from adopting and later deleting an admin's custom file.
+fn ensure_safe_to_overwrite(
+    target: &Path,
+    prev: Option<&str>,
+    label: &str,
+    ledger: Option<&StateLedger>,
+) -> Result<()> {
+    let Some(existing) = prev else {
+        return Ok(());
+    };
+    let path_str = target.to_string_lossy();
+    let is_tracked = ledger.is_some_and(|l| l.host_files.iter().any(|f| f.path == path_str));
+    if is_tracked || is_managed_host_content(existing) {
+        return Ok(());
+    }
+    bail!(
+        "refusing to overwrite unmanaged {label} {} (not tracked in unifi-state.json and missing managed header)",
+        target.display()
+    );
 }
 
 fn path_is_dir(path: &Path) -> bool {
@@ -433,18 +494,164 @@ fn rollback_all(backups: &[FileBackup]) {
     }
 }
 
-fn ensure_nginx_csp_version(nginx: &dyn NginxControl, csp_path: &Path) -> Result<()> {
+pub(crate) enum TrackedRemoveAction {
+    Delete,
+    DropMissing,
+    RefuseModified,
+    Untracked,
+}
+
+pub(crate) fn check_remove_tracked_file(
+    path: &Path,
+    ledger: Option<&StateLedger>,
+) -> Result<TrackedRemoveAction> {
+    let Some(ledger) = ledger else {
+        return Ok(TrackedRemoveAction::Delete);
+    };
+    let path_str = path.to_string_lossy();
+    let Some(entry) = ledger.host_files.iter().find(|f| f.path == path_str) else {
+        return Ok(TrackedRemoveAction::Untracked);
+    };
+    match check_tracked_host_file(entry)
+        .with_context(|| format!("cannot verify tracked host file {}", path.display()))?
+    {
+        TrackedFileStatus::Matches => Ok(TrackedRemoveAction::Delete),
+        TrackedFileStatus::Missing => Ok(TrackedRemoveAction::DropMissing),
+        TrackedFileStatus::ModifiedExternally { .. } => Ok(TrackedRemoveAction::RefuseModified),
+    }
+}
+
+struct LockedLedger {
+    _lock: Option<StateFileLock>,
+    ledger: Option<StateLedger>,
+    writable: bool,
+}
+
+/// Acquires [`StateFileLock`] (when `state_path` is configured) and loads the state ledger
+/// best-effort.
+///
+/// If the ledger is corrupt, unreadable, or a newer unsupported format, logs a warning and
+/// returns `(lock, None, false)` so desired host files (such as Console CSP after a `unifi-core`
+/// pre-start wipe) are still written while removals refuse to delete untracked files and the
+/// unreadable ledger file is never clobbered.
+fn lock_and_load_ledger_best_effort(state_path: Option<&Path>) -> Result<LockedLedger> {
+    let Some(p) = state_path else {
+        return Ok(LockedLedger {
+            _lock: None,
+            ledger: None,
+            writable: false,
+        });
+    };
+    let lock = acquire_state_file_lock(p)?;
+    match load_ledger_unlocked(p) {
+        Ok(l) => Ok(LockedLedger {
+            _lock: Some(lock),
+            ledger: Some(l),
+            writable: true,
+        }),
+        Err(err) => {
+            eprintln!(
+                "WARNING: {err:#}; continuing to apply desired host files without deleting untracked files or overwriting state ledger"
+            );
+            Ok(LockedLedger {
+                _lock: Some(lock),
+                ledger: None,
+                writable: false,
+            })
+        }
+    }
+}
+
+fn commit_host_file_updates_locked(
+    state_path: Option<&Path>,
+    locked: &mut LockedLedger,
+    upserts: &[TrackedHostFile],
+    removals: &[String],
+) -> Result<()> {
+    let Some(p) = state_path else {
+        return Ok(());
+    };
+    if !locked.writable || (upserts.is_empty() && removals.is_empty()) {
+        return Ok(());
+    }
+    let Some(ledger) = locked.ledger.as_mut() else {
+        return Ok(());
+    };
+    for entry in upserts {
+        ledger.record_host_file(entry.clone());
+    }
+    for path in removals {
+        let _ = ledger.remove_host_file(path);
+    }
+    save_ledger_unlocked(p, ledger)
+}
+
+fn make_tracked_host_file(
+    logical_key: impl Into<String>,
+    path: &Path,
+    content: &str,
+    lifecycle: FileLifecycle,
+) -> TrackedHostFile {
+    TrackedHostFile {
+        logical_key: logical_key.into(),
+        path: path.to_string_lossy().into_owned(),
+        sha256: sha256_hex(content.as_bytes()),
+        lifecycle,
+        extra: BTreeMap::new(),
+    }
+}
+
+fn ensure_nginx_csp_version(
+    nginx: &dyn NginxControl,
+    csp_path: &Path,
+    locked: &mut LockedLedger,
+    state_path: Option<&Path>,
+) -> Result<()> {
     let version = nginx.version()?;
     if supports_add_header_inherit(version) {
         return Ok(());
     }
-    if let Err(err) = fs::remove_file(csp_path)
-        && err.kind() != ErrorKind::NotFound
-    {
-        eprintln!(
-            "WARNING: failed removing stale CSP config {}: {err}",
-            csp_path.display()
-        );
+    match check_remove_tracked_file(csp_path, locked.ledger.as_ref()) {
+        Ok(TrackedRemoveAction::Delete) => {
+            if let Err(err) = fs::remove_file(csp_path)
+                && err.kind() != ErrorKind::NotFound
+            {
+                eprintln!(
+                    "WARNING: failed removing stale CSP config {}: {err}",
+                    csp_path.display()
+                );
+            } else if let Err(err) = commit_host_file_updates_locked(
+                state_path,
+                locked,
+                &[],
+                &[csp_path.to_string_lossy().into_owned()],
+            ) {
+                eprintln!("WARNING: failed updating state ledger after removing stale CSP config: {err:#}");
+            }
+        }
+        Ok(TrackedRemoveAction::DropMissing) => {
+            if let Err(err) = commit_host_file_updates_locked(
+                state_path,
+                locked,
+                &[],
+                &[csp_path.to_string_lossy().into_owned()],
+            ) {
+                eprintln!("WARNING: failed updating state ledger after dropping missing CSP config: {err:#}");
+            }
+        }
+        Ok(TrackedRemoveAction::RefuseModified) => {
+            eprintln!(
+                "WARNING: refusing to remove externally modified stale CSP config {}",
+                csp_path.display()
+            );
+        }
+        Ok(TrackedRemoveAction::Untracked) => {}
+        Err(err) => {
+            eprintln!(
+                "WARNING: cannot verify stale CSP config {}: {err:#}",
+                csp_path.display()
+            );
+        }
     }
     bail!(
         "console_csp requires nginx >= {}.{}.{} for `add_header_inherit merge`, found {}.{}.{} \
@@ -462,6 +669,9 @@ struct ReconcileBatch {
     backups: Vec<FileBackup>,
     written: Vec<PathBuf>,
     removed: Vec<PathBuf>,
+    upserts: Vec<TrackedHostFile>,
+    removed_ledger_paths: Vec<String>,
+    refused_errors: Vec<String>,
     nginx_config_changed: bool,
 }
 
@@ -471,12 +681,16 @@ impl ReconcileBatch {
             backups: Vec::new(),
             written: Vec::new(),
             removed: Vec::new(),
+            upserts: Vec::new(),
+            removed_ledger_paths: Vec::new(),
+            refused_errors: Vec::new(),
             nginx_config_changed: false,
         }
     }
 }
 
 struct NginxFileSpec<'a> {
+    logical_key: &'static str,
     target: &'a Path,
     desired: Option<&'a str>,
     label: &'static str,
@@ -487,14 +701,25 @@ fn apply_nginx_file(
     http_config_dir: &Path,
     spec: &NginxFileSpec<'_>,
     skip_writes_not_running: bool,
+    ledger: Option<&StateLedger>,
     batch: &mut ReconcileBatch,
 ) -> Result<()> {
     let prev = read_existing_file(spec.target)?;
     match spec.desired {
         Some(content) => {
-            if skip_writes_not_running || prev.as_deref() == Some(content) {
+            if skip_writes_not_running {
                 return Ok(());
             }
+            if prev.as_deref() == Some(content) {
+                batch.upserts.push(make_tracked_host_file(
+                    spec.logical_key,
+                    spec.target,
+                    content,
+                    FileLifecycle::Persistent,
+                ));
+                return Ok(());
+            }
+            ensure_safe_to_overwrite(spec.target, prev.as_deref(), spec.label, ledger)?;
             if !path_is_dir(http_config_dir) {
                 bail!(
                     "UniFi nginx HTTP config directory does not exist: {} \
@@ -515,24 +740,96 @@ fn apply_nginx_file(
                 label: spec.label,
             });
             batch.written.push(spec.target.to_path_buf());
+            batch.upserts.push(make_tracked_host_file(
+                spec.logical_key,
+                spec.target,
+                content,
+                FileLifecycle::Persistent,
+            ));
             if spec.is_nginx_config {
                 batch.nginx_config_changed = true;
             }
         }
-        None => {
-            let Some(old) = prev else {
-                return Ok(());
-            };
-            fs::remove_file(spec.target)
-                .with_context(|| format!("failed removing {} {}", spec.label, spec.target.display()))?;
-            batch.backups.push(FileBackup {
-                path: spec.target.to_path_buf(),
-                prev: Some(old),
-                label: spec.label,
-            });
-            batch.removed.push(spec.target.to_path_buf());
-            if spec.is_nginx_config {
-                batch.nginx_config_changed = true;
+        None => match check_remove_tracked_file(spec.target, ledger)? {
+            TrackedRemoveAction::Delete => {
+                let Some(old) = prev else {
+                    batch
+                        .removed_ledger_paths
+                        .push(spec.target.to_string_lossy().into_owned());
+                    return Ok(());
+                };
+                fs::remove_file(spec.target)
+                    .with_context(|| format!("failed removing {} {}", spec.label, spec.target.display()))?;
+                batch.backups.push(FileBackup {
+                    path: spec.target.to_path_buf(),
+                    prev: Some(old),
+                    label: spec.label,
+                });
+                batch.removed.push(spec.target.to_path_buf());
+                batch
+                    .removed_ledger_paths
+                    .push(spec.target.to_string_lossy().into_owned());
+                if spec.is_nginx_config {
+                    batch.nginx_config_changed = true;
+                }
+            }
+            TrackedRemoveAction::DropMissing => {
+                batch
+                    .removed_ledger_paths
+                    .push(spec.target.to_string_lossy().into_owned());
+            }
+            TrackedRemoveAction::RefuseModified => {
+                batch.refused_errors.push(format!(
+                    "refusing to delete externally modified tracked {} {} (SHA-256 differs from state ledger)",
+                    spec.label,
+                    spec.target.display()
+                ));
+            }
+            TrackedRemoveAction::Untracked => {}
+        },
+    }
+    Ok(())
+}
+
+fn retire_obsolete_nginx_files(
+    http_config_dir: &Path,
+    known_paths: &BTreeSet<String>,
+    ledger: Option<&StateLedger>,
+    batch: &mut ReconcileBatch,
+) -> Result<()> {
+    let Some(ledger) = ledger else {
+        return Ok(());
+    };
+    for entry in ledger.obsolete_host_files(&["nginx:", "script:"], known_paths) {
+        let target = Path::new(&entry.path);
+        match check_tracked_host_file(&entry)
+            .with_context(|| format!("cannot verify retired host file {}", target.display()))?
+        {
+            TrackedFileStatus::Matches => {
+                let old = read_existing_file(target)?;
+                fs::remove_file(target)
+                    .with_context(|| format!("failed removing retired host file {}", target.display()))?;
+                if let Some(old_content) = old {
+                    batch.backups.push(FileBackup {
+                        path: target.to_path_buf(),
+                        prev: Some(old_content),
+                        label: "retired managed file",
+                    });
+                }
+                batch.removed.push(target.to_path_buf());
+                batch.removed_ledger_paths.push(entry.path.clone());
+                if target.starts_with(http_config_dir) {
+                    batch.nginx_config_changed = true;
+                }
+            }
+            TrackedFileStatus::Missing => {
+                batch.removed_ledger_paths.push(entry.path.clone());
+            }
+            TrackedFileStatus::ModifiedExternally { .. } => {
+                batch.refused_errors.push(format!(
+                    "refusing to delete externally modified retired file {} (SHA-256 differs from state ledger)",
+                    target.display()
+                ));
             }
         }
     }
@@ -567,9 +864,11 @@ fn reconcile_badge_script(
     paths: ManagedFilePaths<'_>,
     desired_badge_js: Option<&str>,
     skip_writes_not_running: bool,
+    ledger: Option<&StateLedger>,
     batch: &mut ReconcileBatch,
 ) -> Result<bool> {
     let badge_js_spec = NginxFileSpec {
+        logical_key: KEY_SCRIPT_CONSOLE_BADGE,
         target: paths.badge_js_path,
         desired: desired_badge_js,
         label: "console badge script",
@@ -579,6 +878,7 @@ fn reconcile_badge_script(
         paths.csp.http_config_dir,
         &badge_js_spec,
         skip_writes_not_running,
+        ledger,
         batch,
     ) {
         Ok(()) => Ok(true),
@@ -602,6 +902,7 @@ fn reconcile_nginx_files(
     reload: bool,
     summary: &mut ApplyFilesSummary,
 ) -> Result<()> {
+    let mut locked = lock_and_load_ledger_best_effort(paths.state_path)?;
     let csp_path = csp_config_path(paths.csp.http_config_dir);
     let ui_nginx_path = ui_nginx_config_path(paths.csp.http_config_dir);
     let uidb_path = uidb_nginx_config_path(paths.csp.http_config_dir);
@@ -610,8 +911,9 @@ fn reconcile_nginx_files(
     let skip_writes_not_running = reload && !nginx_running;
 
     if csp_cfg.is_some() && !skip_writes_not_running {
-        ensure_nginx_csp_version(nginx, &csp_path)?;
+        ensure_nginx_csp_version(nginx, &csp_path, &mut locked, paths.state_path)?;
     }
+    let ledger_ref = locked.ledger.as_ref();
 
     let badge_active = resolve_badge_active(badge_cfg, nginx, skip_writes_not_running, summary);
 
@@ -625,6 +927,7 @@ fn reconcile_nginx_files(
         paths,
         desired_badge_js.as_deref(),
         skip_writes_not_running,
+        ledger_ref,
         &mut batch,
     )? {
         desired_ui_nginx = None;
@@ -638,18 +941,21 @@ fn reconcile_nginx_files(
 
     let specs = [
         NginxFileSpec {
+            logical_key: KEY_NGINX_CSP,
             target: &csp_path,
             desired: desired_csp.as_deref(),
             label: "console CSP nginx config",
             is_nginx_config: true,
         },
         NginxFileSpec {
+            logical_key: KEY_NGINX_CONSOLE_UI,
             target: &ui_nginx_path,
             desired: desired_ui_nginx.as_deref(),
             label: "console badge nginx config",
             is_nginx_config: true,
         },
         NginxFileSpec {
+            logical_key: KEY_NGINX_UIDB,
             target: &uidb_path,
             desired: desired_uidb.as_deref(),
             label: "uidb loopback nginx config",
@@ -662,11 +968,31 @@ fn reconcile_nginx_files(
             paths.csp.http_config_dir,
             spec,
             skip_writes_not_running,
+            ledger_ref,
             &mut batch,
         ) {
             rollback_all(&batch.backups);
             return Err(err);
         }
+    }
+
+    // Retire any obsolete tracked nginx/script files left by an earlier release.
+    let known_http_paths: BTreeSet<String> = [
+        csp_path.to_string_lossy().into_owned(),
+        ui_nginx_path.to_string_lossy().into_owned(),
+        uidb_path.to_string_lossy().into_owned(),
+        paths.badge_js_path.to_string_lossy().into_owned(),
+    ]
+    .into_iter()
+    .collect();
+    if let Err(err) = retire_obsolete_nginx_files(
+        paths.csp.http_config_dir,
+        &known_http_paths,
+        ledger_ref,
+        &mut batch,
+    ) {
+        rollback_all(&batch.backups);
+        return Err(err);
     }
 
     if batch.nginx_config_changed && reload && nginx_running {
@@ -681,18 +1007,33 @@ fn reconcile_nginx_files(
         summary.nginx_reloaded = true;
     }
 
+    commit_host_file_updates_locked(
+        paths.state_path,
+        &mut locked,
+        &batch.upserts,
+        &batch.removed_ledger_paths,
+    )?;
     summary.changed_paths.extend(batch.written);
     summary.removed_paths.extend(batch.removed);
+    if !batch.refused_errors.is_empty() {
+        bail!("{}", batch.refused_errors.join("; "));
+    }
     Ok(())
 }
 
 fn reconcile_uidb_override(
     uidb_cfg: Option<&UidbLoopbackConfig>,
     overrides_dir: &Path,
+    state_path: Option<&Path>,
     summary: &mut ApplyFilesSummary,
 ) -> Result<()> {
+    let mut locked = lock_and_load_ledger_best_effort(state_path)?;
     let target = uidb_override_path(overrides_dir);
     let prev = read_existing_file(&target)?;
+    let mut upserts = Vec::new();
+    let mut removals = Vec::new();
+    let mut refused = Vec::new();
+
     if let Some(cfg) = uidb_cfg {
         if let Some(existing) = prev.as_deref()
             && !is_managed_content(existing)
@@ -704,21 +1045,74 @@ fn reconcile_uidb_override(
             );
         }
         let desired = render_uidb_override_yaml(cfg);
-        if prev.as_deref() == Some(desired.as_str()) {
-            return Ok(());
+        if prev.as_deref() != Some(desired.as_str()) {
+            ensure_dir_0755(overrides_dir)?;
+            atomic_write_0644(&target, &desired)?;
+            summary.changed_paths.push(target.clone());
+            summary.override_changed = true;
         }
-        ensure_dir_0755(overrides_dir)?;
-        atomic_write_0644(&target, &desired)?;
-        summary.changed_paths.push(target);
-        summary.override_changed = true;
-    } else if let Some(existing) = prev.as_deref()
-        && is_managed_content(existing)
-    {
-        fs::remove_file(&target)
-            .with_context(|| format!("failed removing UniFi Core override {}", target.display()))?;
-        remove_empty_dir_best_effort(overrides_dir)?;
-        summary.removed_paths.push(target);
-        summary.override_changed = true;
+        upserts.push(make_tracked_host_file(
+            KEY_UNIFI_CORE_OVERRIDE,
+            &target,
+            &desired,
+            FileLifecycle::Persistent,
+        ));
+    } else {
+        match check_remove_tracked_file(&target, locked.ledger.as_ref())? {
+            TrackedRemoveAction::Delete => {
+                if let Some(existing) = prev.as_deref()
+                    && is_managed_content(existing)
+                {
+                    fs::remove_file(&target).with_context(|| {
+                        format!("failed removing UniFi Core override {}", target.display())
+                    })?;
+                    remove_empty_dir_best_effort(overrides_dir)?;
+                    summary.removed_paths.push(target.clone());
+                    summary.override_changed = true;
+                }
+                removals.push(target.to_string_lossy().into_owned());
+            }
+            TrackedRemoveAction::DropMissing => {
+                removals.push(target.to_string_lossy().into_owned());
+            }
+            TrackedRemoveAction::RefuseModified => {
+                refused.push(format!(
+                    "refusing to delete externally modified tracked UniFi Core override {} \
+                     (SHA-256 differs from state ledger)",
+                    target.display()
+                ));
+            }
+            TrackedRemoveAction::Untracked => {}
+        }
+    }
+
+    if let Some(ledger) = locked.ledger.as_ref() {
+        let known = BTreeSet::from([target.to_string_lossy().into_owned()]);
+        for entry in ledger.obsolete_host_files(&["unifi_core:"], &known) {
+            let p = Path::new(&entry.path);
+            match check_tracked_host_file(&entry)? {
+                TrackedFileStatus::Matches => {
+                    fs::remove_file(p)
+                        .with_context(|| format!("failed removing retired override {}", p.display()))?;
+                    if let Some(parent) = p.parent() {
+                        remove_empty_dir_best_effort(parent)?;
+                    }
+                    summary.removed_paths.push(p.to_path_buf());
+                    summary.override_changed = true;
+                    removals.push(entry.path.clone());
+                }
+                TrackedFileStatus::Missing => removals.push(entry.path.clone()),
+                TrackedFileStatus::ModifiedExternally { .. } => refused.push(format!(
+                    "refusing to delete externally modified retired file {} (SHA-256 differs from state ledger)",
+                    p.display()
+                )),
+            }
+        }
+    }
+
+    commit_host_file_updates_locked(state_path, &mut locked, &upserts, &removals)?;
+    if !refused.is_empty() {
+        bail!("{}", refused.join("; "));
     }
     Ok(())
 }
@@ -742,6 +1136,7 @@ fn apply_systemd_dropin(
     unit: &str,
     template: &str,
     should_install: bool,
+    ledger: Option<&StateLedger>,
     batch: &mut ReconcileBatch,
     created_dirs: &mut Vec<PathBuf>,
 ) -> Result<()> {
@@ -751,8 +1146,15 @@ fn apply_systemd_dropin(
 
     if should_install {
         if prev.as_deref() == Some(template) {
+            batch.upserts.push(make_tracked_host_file(
+                systemd_logfilter_key(unit),
+                &target,
+                template,
+                FileLifecycle::Runtime,
+            ));
             return Ok(());
         }
+        ensure_safe_to_overwrite(&target, prev.as_deref(), "systemd log-filter drop-in", ledger)?;
         let dir_existed = dropin_dir
             .try_exists()
             .with_context(|| format!("cannot stat {}", dropin_dir.display()))?;
@@ -766,17 +1168,49 @@ fn apply_systemd_dropin(
             prev,
             label: "systemd log-filter drop-in",
         });
+        batch.upserts.push(make_tracked_host_file(
+            systemd_logfilter_key(unit),
+            &target,
+            template,
+            FileLifecycle::Runtime,
+        ));
         batch.written.push(target);
-    } else if let Some(old) = prev {
-        fs::remove_file(&target)
-            .with_context(|| format!("failed removing systemd log-filter {}", target.display()))?;
-        batch.backups.push(FileBackup {
-            path: target.clone(),
-            prev: Some(old),
-            label: "systemd log-filter drop-in",
-        });
-        remove_empty_dir_best_effort(&dropin_dir)?;
-        batch.removed.push(target);
+    } else {
+        match check_remove_tracked_file(&target, ledger)? {
+            TrackedRemoveAction::Delete => {
+                let Some(old) = prev else {
+                    batch
+                        .removed_ledger_paths
+                        .push(target.to_string_lossy().into_owned());
+                    return Ok(());
+                };
+                fs::remove_file(&target)
+                    .with_context(|| format!("failed removing systemd log-filter {}", target.display()))?;
+                batch.backups.push(FileBackup {
+                    path: target.clone(),
+                    prev: Some(old),
+                    label: "systemd log-filter drop-in",
+                });
+                remove_empty_dir_best_effort(&dropin_dir)?;
+                batch
+                    .removed_ledger_paths
+                    .push(target.to_string_lossy().into_owned());
+                batch.removed.push(target);
+            }
+            TrackedRemoveAction::DropMissing => {
+                batch
+                    .removed_ledger_paths
+                    .push(target.to_string_lossy().into_owned());
+            }
+            TrackedRemoveAction::RefuseModified => {
+                batch.refused_errors.push(format!(
+                    "refusing to delete externally modified tracked systemd log-filter {} \
+                     (SHA-256 differs from state ledger)",
+                    target.display()
+                ));
+            }
+            TrackedRemoveAction::Untracked => {}
+        }
     }
     Ok(())
 }
@@ -786,11 +1220,13 @@ fn reconcile_systemd_log_filters(
     runtime_dir: &Path,
     systemd: &dyn SystemdControl,
     reload: bool,
+    state_path: Option<&Path>,
     summary: &mut ApplyFilesSummary,
 ) -> Result<()> {
     if !path_is_dir(runtime_dir) {
         return Ok(());
     }
+    let mut locked = lock_and_load_ledger_best_effort(state_path)?;
 
     let should_install = if enabled {
         let ver = systemd.version()?;
@@ -806,18 +1242,68 @@ fn reconcile_systemd_log_filters(
 
     let mut batch = ReconcileBatch::new();
     let mut created_dirs: Vec<PathBuf> = Vec::new();
+    let mut known_paths = BTreeSet::new();
 
     for (unit, template) in SYSTEMD_LOGFILTER_UNITS {
+        known_paths.insert(
+            systemd_logfilter_path(runtime_dir, unit)
+                .to_string_lossy()
+                .into_owned(),
+        );
         if let Err(err) = apply_systemd_dropin(
             runtime_dir,
             unit,
             template,
             should_install,
+            locked.ledger.as_ref(),
             &mut batch,
             &mut created_dirs,
         ) {
             rollback_systemd_dropins(&batch.backups, &created_dirs);
             return Err(err);
+        }
+    }
+
+    if let Some(ledger) = locked.ledger.as_ref() {
+        for entry in ledger.obsolete_host_files(&["systemd_logfilter:"], &known_paths) {
+            let target = Path::new(&entry.path);
+            match check_tracked_host_file(&entry) {
+                Ok(TrackedFileStatus::Matches) => {
+                    let old = read_existing_file(target).ok().flatten();
+                    if let Err(err) = fs::remove_file(target) {
+                        rollback_systemd_dropins(&batch.backups, &created_dirs);
+                        return Err(err).with_context(|| {
+                            format!("failed removing retired systemd drop-in {}", target.display())
+                        });
+                    }
+                    if let Some(old_content) = old {
+                        batch.backups.push(FileBackup {
+                            path: target.to_path_buf(),
+                            prev: Some(old_content),
+                            label: "retired systemd log-filter drop-in",
+                        });
+                    }
+                    if let Some(parent) = target.parent() {
+                        drop(remove_empty_dir_best_effort(parent));
+                    }
+                    batch.removed.push(target.to_path_buf());
+                    batch.removed_ledger_paths.push(entry.path.clone());
+                }
+                Ok(TrackedFileStatus::Missing) => {
+                    batch.removed_ledger_paths.push(entry.path.clone());
+                }
+                Ok(TrackedFileStatus::ModifiedExternally { .. }) => {
+                    batch.refused_errors.push(format!(
+                        "refusing to delete externally modified retired file {} \
+                         (SHA-256 differs from state ledger)",
+                        target.display()
+                    ));
+                }
+                Err(err) => {
+                    rollback_systemd_dropins(&batch.backups, &created_dirs);
+                    return Err(err.into());
+                }
+            }
         }
     }
 
@@ -831,8 +1317,17 @@ fn reconcile_systemd_log_filters(
         summary.systemd_reloaded = true;
     }
 
+    commit_host_file_updates_locked(
+        state_path,
+        &mut locked,
+        &batch.upserts,
+        &batch.removed_ledger_paths,
+    )?;
     summary.changed_paths.extend(batch.written);
     summary.removed_paths.extend(batch.removed);
+    if !batch.refused_errors.is_empty() {
+        bail!("{}", batch.refused_errors.join("; "));
+    }
     Ok(())
 }
 
@@ -841,58 +1336,140 @@ fn reconcile_syslog_ng_filter(
     conf_d: &Path,
     syslog_ng: &dyn SyslogNgControl,
     reload: bool,
+    state_path: Option<&Path>,
     summary: &mut ApplyFilesSummary,
 ) -> Result<()> {
     if !path_is_dir(conf_d) {
         return Ok(());
     }
-
+    let mut locked = lock_and_load_ledger_best_effort(state_path)?;
     let target = syslog_ng_filter_path(conf_d);
     let prev = read_existing_file(&target)?;
     let desired = enabled.then(render_syslog_ng_filter_conf);
 
+    let mut batch = ReconcileBatch::new();
     match desired {
         Some(content) => {
             if prev.as_deref() == Some(content) {
-                return Ok(());
+                batch.upserts.push(make_tracked_host_file(
+                    KEY_SYSLOG_NG_FILTER,
+                    &target,
+                    content,
+                    FileLifecycle::Persistent,
+                ));
+            } else {
+                ensure_safe_to_overwrite(
+                    &target,
+                    prev.as_deref(),
+                    "syslog-ng filter",
+                    locked.ledger.as_ref(),
+                )?;
+                atomic_write_0644(&target, content)?;
+                batch.backups.push(FileBackup {
+                    path: target.clone(),
+                    prev,
+                    label: "syslog-ng filter",
+                });
+                batch.written.push(target.clone());
+                batch.upserts.push(make_tracked_host_file(
+                    KEY_SYSLOG_NG_FILTER,
+                    &target,
+                    content,
+                    FileLifecycle::Persistent,
+                ));
             }
-            atomic_write_0644(&target, content)?;
-            if let Err(err) = syslog_ng.test_config() {
-                rollback_file(&target, prev.as_deref(), "syslog-ng filter");
-                return Err(err.context("syslog-ng rejected filter config; rolled back"));
-            }
-            if reload && syslog_ng.is_running() {
-                if let Err(err) = syslog_ng.reload() {
-                    rollback_file(&target, prev.as_deref(), "syslog-ng filter");
-                    return Err(err.context("syslog-ng reload failed after writing filter; rolled back"));
-                }
-                summary.syslog_ng_reloaded = true;
-            }
-            summary.changed_paths.push(target);
         }
-        None => {
-            let Some(old) = prev else {
-                return Ok(());
-            };
-            fs::remove_file(&target)
-                .with_context(|| format!("failed removing syslog-ng filter {}", target.display()))?;
-            if reload && syslog_ng.is_running() {
-                if let Err(err) = syslog_ng.test_config() {
-                    rollback_file(&target, Some(&old), "syslog-ng filter");
-                    return Err(
-                        err.context("syslog-ng rejected config after removing filter; restored prior file")
-                    );
+        None => match check_remove_tracked_file(&target, locked.ledger.as_ref())? {
+            TrackedRemoveAction::Delete => {
+                if let Some(old) = prev {
+                    fs::remove_file(&target)
+                        .with_context(|| format!("failed removing syslog-ng filter {}", target.display()))?;
+                    batch.backups.push(FileBackup {
+                        path: target.clone(),
+                        prev: Some(old),
+                        label: "syslog-ng filter",
+                    });
+                    batch.removed.push(target.clone());
                 }
-                if let Err(err) = syslog_ng.reload() {
-                    rollback_file(&target, Some(&old), "syslog-ng filter");
-                    return Err(
-                        err.context("syslog-ng reload failed after removing filter; restored prior file")
-                    );
-                }
-                summary.syslog_ng_reloaded = true;
+                batch
+                    .removed_ledger_paths
+                    .push(target.to_string_lossy().into_owned());
             }
-            summary.removed_paths.push(target);
+            TrackedRemoveAction::DropMissing => {
+                batch
+                    .removed_ledger_paths
+                    .push(target.to_string_lossy().into_owned());
+            }
+            TrackedRemoveAction::RefuseModified => {
+                batch.refused_errors.push(format!(
+                    "refusing to delete externally modified tracked syslog-ng filter {} \
+                     (SHA-256 differs from state ledger)",
+                    target.display()
+                ));
+            }
+            TrackedRemoveAction::Untracked => {}
+        },
+    }
+
+    if let Some(ledger) = locked.ledger.as_ref() {
+        let known = BTreeSet::from([target.to_string_lossy().into_owned()]);
+        for entry in ledger.obsolete_host_files(&["syslog_ng:"], &known) {
+            let p = Path::new(&entry.path);
+            match check_tracked_host_file(&entry)? {
+                TrackedFileStatus::Matches => {
+                    let old = read_existing_file(p)?;
+                    if let Err(err) = fs::remove_file(p) {
+                        rollback_all(&batch.backups);
+                        return Err(err).with_context(|| {
+                            format!("failed removing retired syslog-ng file {}", p.display())
+                        });
+                    }
+                    if let Some(old_content) = old {
+                        batch.backups.push(FileBackup {
+                            path: p.to_path_buf(),
+                            prev: Some(old_content),
+                            label: "retired syslog-ng filter",
+                        });
+                    }
+                    batch.removed.push(p.to_path_buf());
+                    batch.removed_ledger_paths.push(entry.path.clone());
+                }
+                TrackedFileStatus::Missing => batch.removed_ledger_paths.push(entry.path.clone()),
+                TrackedFileStatus::ModifiedExternally { .. } => batch.refused_errors.push(format!(
+                    "refusing to delete externally modified retired file {} \
+                     (SHA-256 differs from state ledger)",
+                    p.display()
+                )),
+            }
         }
+    }
+
+    let disk_changed = !batch.written.is_empty() || !batch.removed.is_empty();
+    if disk_changed {
+        let need_test = !batch.written.is_empty() || (reload && syslog_ng.is_running());
+        if need_test && let Err(err) = syslog_ng.test_config() {
+            rollback_all(&batch.backups);
+            return Err(err.context("syslog-ng rejected filter config; rolled back"));
+        }
+        if reload && syslog_ng.is_running() {
+            if let Err(err) = syslog_ng.reload() {
+                rollback_all(&batch.backups);
+                return Err(err.context("syslog-ng reload failed after updating filter; rolled back"));
+            }
+            summary.syslog_ng_reloaded = true;
+        }
+    }
+
+    commit_host_file_updates_locked(
+        state_path,
+        &mut locked,
+        &batch.upserts,
+        &batch.removed_ledger_paths,
+    )?;
+    summary.changed_paths.extend(batch.written);
+    summary.removed_paths.extend(batch.removed);
+    if !batch.refused_errors.is_empty() {
+        bail!("{}", batch.refused_errors.join("; "));
     }
     Ok(())
 }
@@ -1080,7 +1657,12 @@ pub fn apply_managed_files_with(
     if !opts.http_only {
         // Avoid writing production.yaml pointing at loopback if nginx rejected site-picket-uidb.conf.
         if !(nginx_failed && uidb_active)
-            && let Err(err) = reconcile_uidb_override(uidb_cfg, paths.unifi_core_overrides_dir, &mut summary)
+            && let Err(err) = reconcile_uidb_override(
+                uidb_cfg,
+                paths.unifi_core_overrides_dir,
+                paths.state_path,
+                &mut summary,
+            )
         {
             errors.push(format!("{err:#}"));
         }
@@ -1090,6 +1672,7 @@ pub fn apply_managed_files_with(
             paths.systemd_runtime_dir,
             controls.systemd,
             opts.reload,
+            paths.state_path,
             &mut summary,
         ) {
             errors.push(format!("{err:#}"));
@@ -1100,6 +1683,7 @@ pub fn apply_managed_files_with(
             paths.syslog_ng_conf_d,
             controls.syslog_ng,
             opts.reload,
+            paths.state_path,
             &mut summary,
         ) {
             errors.push(format!("{err:#}"));
@@ -1128,9 +1712,13 @@ pub fn with_system_controls<T>(f: impl FnOnce(&ManagedFileControls<'_>) -> T) ->
     f(&controls)
 }
 
-pub fn apply_managed_files(cfg: &GuardConfig, opts: ApplyFilesOptions) -> Result<ApplyFilesSummary> {
+pub fn apply_managed_files(
+    cfg: &GuardConfig,
+    state_path: &Path,
+    opts: ApplyFilesOptions,
+) -> Result<ApplyFilesSummary> {
     with_system_controls(|controls| {
-        apply_managed_files_with(cfg, ManagedFilePaths::default(), controls, opts)
+        apply_managed_files_with(cfg, ManagedFilePaths::for_state(state_path), controls, opts)
     })
 }
 
@@ -1143,7 +1731,12 @@ pub fn remove_managed_files_with(
     if let Err(err) = reconcile_nginx_files(None, None, None, paths, controls.nginx, true, &mut summary) {
         errors.push(format!("{err:#}"));
     }
-    if let Err(err) = reconcile_uidb_override(None, paths.unifi_core_overrides_dir, &mut summary) {
+    if let Err(err) = reconcile_uidb_override(
+        None,
+        paths.unifi_core_overrides_dir,
+        paths.state_path,
+        &mut summary,
+    ) {
         errors.push(format!("{err:#}"));
     }
     if let Err(err) = reconcile_systemd_log_filters(
@@ -1151,6 +1744,7 @@ pub fn remove_managed_files_with(
         paths.systemd_runtime_dir,
         controls.systemd,
         true,
+        paths.state_path,
         &mut summary,
     ) {
         errors.push(format!("{err:#}"));
@@ -1160,6 +1754,7 @@ pub fn remove_managed_files_with(
         paths.syslog_ng_conf_d,
         controls.syslog_ng,
         true,
+        paths.state_path,
         &mut summary,
     ) {
         errors.push(format!("{err:#}"));
@@ -1173,8 +1768,198 @@ pub fn remove_managed_files_with(
     Ok(summary)
 }
 
-pub fn remove_managed_files() -> Result<ApplyFilesSummary> {
-    with_system_controls(|controls| remove_managed_files_with(ManagedFilePaths::default(), controls))
+pub fn remove_managed_files(state_path: &Path) -> Result<ApplyFilesSummary> {
+    with_system_controls(|controls| {
+        remove_managed_files_with(ManagedFilePaths::for_state(state_path), controls)
+    })
+}
+
+/// Pass 2: scans watched host directories for untracked prefixed files absent from `ledger`.
+/// Never deletes anything.
+pub fn scan_untracked_host_files(
+    paths: ManagedFilePaths<'_>,
+    ledger: &StateLedger,
+) -> Result<Vec<UntrackedHostFile>> {
+    let mut watched = vec![
+        WatchedDir {
+            dir: paths.csp.http_config_dir,
+            filename_prefixes: &["shared-runnable-picket-", "site-picket-", "picket-unifi-guard"],
+            scan_service_dropin_dirs: false,
+        },
+        WatchedDir {
+            dir: paths.systemd_runtime_dir,
+            filename_prefixes: &["picket-unifi-guard"],
+            scan_service_dropin_dirs: true,
+        },
+        WatchedDir {
+            dir: paths.syslog_ng_conf_d,
+            filename_prefixes: &["00-picket-unifi-guard", "picket-unifi-guard"],
+            scan_service_dropin_dirs: false,
+        },
+    ];
+    if let Some(systemd_dir) = paths.systemd_dir {
+        watched.push(WatchedDir {
+            dir: systemd_dir,
+            filename_prefixes: &["picket-unifi-guard"],
+            scan_service_dropin_dirs: true,
+        });
+    }
+
+    let mut found: BTreeSet<String> = find_untracked_host_files(&watched, &ledger.host_files)
+        .context("failed scanning watched host directories for untracked files")?
+        .into_iter()
+        .map(|u| u.path)
+        .collect();
+
+    let tracked_paths: BTreeSet<&str> = ledger.host_files.iter().map(|f| f.path.as_str()).collect();
+
+    // Check console-badge.js explicitly without scanning the guard data directory (which holds the
+    // binary, config, API key, and state file).
+    let badge_str = paths.badge_js_path.to_string_lossy();
+    if !tracked_paths.contains(badge_str.as_ref())
+        && fs::symlink_metadata(paths.badge_js_path).is_ok_and(|m| !m.file_type().is_dir())
+    {
+        found.insert(badge_str.into_owned());
+    }
+
+    // Check production.yaml only when it carries our managed header (never flag operator-owned files).
+    let override_path = uidb_override_path(paths.unifi_core_overrides_dir);
+    let override_str = override_path.to_string_lossy();
+    if !tracked_paths.contains(override_str.as_ref())
+        && let Ok(Some(content)) = read_existing_file(&override_path)
+        && is_managed_content(&content)
+    {
+        found.insert(override_str.into_owned());
+    }
+
+    Ok(found.into_iter().map(|path| UntrackedHostFile { path }).collect())
+}
+
+/// Explicit opt-in cleanup for untracked host files reported by [`scan_untracked_host_files`].
+///
+/// Acquires [`StateFileLock`] across scan and deletion so concurrent `apply-files` runs cannot
+/// create and register a file between scanning and unlinking. Never removes tracked files or
+/// symlinks. Reloads nginx, systemd, or syslog-ng when files in their directories are removed.
+pub fn cleanup_untracked_host_files_with(
+    paths: ManagedFilePaths<'_>,
+    controls: &ManagedFileControls<'_>,
+    dry_run: bool,
+) -> Result<Vec<UntrackedHostFile>> {
+    let (_lock, ledger) = match paths.state_path {
+        Some(p) => {
+            let lock = acquire_state_file_lock(p)?;
+            let ledger = load_ledger_unlocked(p)?;
+            (Some(lock), ledger)
+        }
+        None => (None, StateLedger::new(picket_unifi::ledger::ManagedOwner::Guard)),
+    };
+    let untracked = scan_untracked_host_files(paths, &ledger)?;
+    if untracked.is_empty() || dry_run {
+        return Ok(untracked);
+    }
+
+    let mut nginx_touched = false;
+    let mut systemd_touched = false;
+    let mut syslog_touched = false;
+    let mut removed = Vec::new();
+    let mut errors = Vec::new();
+
+    for item in untracked {
+        let p = Path::new(&item.path);
+        let meta = match fs::symlink_metadata(p) {
+            Ok(m) => m,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => {
+                errors.push(format!("cannot stat untracked file {}: {err}", p.display()));
+                continue;
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            errors.push(format!(
+                "refusing to remove non-regular untracked path {}",
+                p.display()
+            ));
+            continue;
+        }
+        if let Err(err) = fs::remove_file(p) {
+            errors.push(format!("failed removing untracked file {}: {err}", p.display()));
+            continue;
+        }
+        println!("Deleted untracked host file {}.", p.display());
+        if p.starts_with(paths.csp.http_config_dir) {
+            nginx_touched = true;
+        }
+        if p.starts_with(paths.systemd_runtime_dir) || paths.systemd_dir.is_some_and(|sd| p.starts_with(sd)) {
+            systemd_touched = true;
+            if let Some(parent) = p.parent()
+                && parent
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".service.d"))
+            {
+                drop(remove_empty_dir_best_effort(parent));
+            }
+        }
+        if p.starts_with(paths.unifi_core_overrides_dir) {
+            drop(remove_empty_dir_best_effort(paths.unifi_core_overrides_dir));
+        }
+        if p.starts_with(paths.syslog_ng_conf_d) {
+            syslog_touched = true;
+        }
+        removed.push(item);
+    }
+    drop(_lock);
+
+    if nginx_touched
+        && controls.nginx.is_running()
+        && let Err(err) = controls
+            .nginx
+            .test_config()
+            .and_then(|()| controls.nginx.reload())
+    {
+        errors.push(format!("nginx reload after orphan cleanup failed: {err:#}"));
+    }
+    if systemd_touched && let Err(err) = controls.systemd.daemon_reload() {
+        errors.push(format!(
+            "systemd daemon-reload after orphan cleanup failed: {err:#}"
+        ));
+    }
+    if syslog_touched
+        && controls.syslog_ng.is_running()
+        && let Err(err) = controls
+            .syslog_ng
+            .test_config()
+            .and_then(|()| controls.syslog_ng.reload())
+    {
+        errors.push(format!("syslog-ng reload after orphan cleanup failed: {err:#}"));
+    }
+
+    if !errors.is_empty() {
+        bail!(
+            "orphan host file cleanup encountered errors:\n- {}",
+            errors.join("\n- ")
+        );
+    }
+    Ok(removed)
+}
+
+/// Structured verification output for managed UniFi OS host files.
+///
+/// - `failures`: actionable missing/drifted/unmodified-stale files that `check --repair` can fix
+///   (or hard conflicts on enabled managed files).
+/// - `warnings`: alert-only Pass 2 findings (untracked prefixed files, externally modified retired
+///   files, unreadable ledger) that are never auto-deleted and do not fail Layer 1 guard health.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ManagedFilesVerification {
+    pub failures: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+impl ManagedFilesVerification {
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.failures.is_empty() && self.warnings.is_empty()
+    }
 }
 
 fn verify_managed_file(
@@ -1182,38 +1967,69 @@ fn verify_managed_file(
     expected: Option<&str>,
     label: &str,
     check_managed_header: bool,
-    failures: &mut Vec<String>,
+    ledger: Option<&StateLedger>,
+    out: &mut ManagedFilesVerification,
 ) {
     match (read_existing_file(target), expected) {
         (Ok(Some(actual)), Some(want)) => {
             if check_managed_header && !is_managed_content(&actual) {
-                failures.push(format!(
+                out.failures.push(format!(
                     "unmanaged {label} present at {} \
                      (disable the corresponding option to manage this file manually)",
                     target.display()
                 ));
             } else if actual != want {
-                failures.push(format!(
+                out.failures.push(format!(
                     "{label} drifted at {} (run 'apply-files' or 'check --repair')",
                     target.display()
                 ));
             }
         }
         (Ok(None), Some(_)) => {
-            failures.push(format!(
+            out.failures.push(format!(
                 "{label} missing at {} (run 'apply-files' or 'check --repair')",
                 target.display()
             ));
         }
         (Ok(Some(actual)), None) if !check_managed_header || is_managed_content(&actual) => {
-            failures.push(format!(
-                "stale {label} present at {} (run 'apply-files' or 'check --repair')",
-                target.display()
-            ));
+            if let Some(ledger) = ledger {
+                let path_str = target.to_string_lossy();
+                if let Some(entry) = ledger.host_files.iter().find(|f| f.path == path_str) {
+                    match check_tracked_host_file(entry) {
+                        Ok(TrackedFileStatus::Matches) => {
+                            out.failures.push(format!(
+                                "stale {label} present at {} (run 'apply-files' or 'check --repair')",
+                                target.display()
+                            ));
+                        }
+                        Ok(TrackedFileStatus::ModifiedExternally { .. }) => {
+                            out.warnings.push(format!(
+                                "stale {label} at {} was modified externally \
+                                 (SHA-256 differs from state ledger; refusing to auto-delete)",
+                                target.display()
+                            ));
+                        }
+                        Ok(TrackedFileStatus::Missing) => {}
+                        Err(err) => {
+                            out.warnings.push(format!(
+                                "cannot verify stale {label} {}: {err:#}",
+                                target.display()
+                            ));
+                        }
+                    }
+                }
+                // Untracked disabled files are surfaced once by Pass 2 scan below.
+            } else {
+                out.failures.push(format!(
+                    "stale {label} present at {} (run 'apply-files' or 'check --repair')",
+                    target.display()
+                ));
+            }
         }
         (Ok(Some(_) | None), None) => {}
         (Err(err), _) => {
-            failures.push(format!("cannot read {label} {}: {err:#}", target.display()));
+            out.failures
+                .push(format!("cannot read {label} {}: {err:#}", target.display()));
         }
     }
 }
@@ -1222,20 +2038,38 @@ pub fn verify_managed_files_with(
     cfg: &GuardConfig,
     paths: ManagedFilePaths<'_>,
     controls: &ManagedFileControls<'_>,
-) -> Vec<String> {
-    let mut failures = Vec::new();
+) -> ManagedFilesVerification {
+    let mut out = ManagedFilesVerification::default();
+    let ledger = match paths.state_path {
+        Some(p) => match load_ledger(p) {
+            Ok(l) => Some(l),
+            Err(err) => {
+                out.warnings.push(format!("{err:#}"));
+                None
+            }
+        },
+        None => None,
+    };
+    let mut active_expected_paths: BTreeSet<String> = BTreeSet::new();
+    let mut known_paths: BTreeSet<String> = BTreeSet::new();
 
     // 1. Console CSP nginx drop-in
+    let csp_path = csp_config_path(paths.csp.http_config_dir);
+    known_paths.insert(csp_path.to_string_lossy().into_owned());
     let csp_expected = cfg
         .console_csp
         .enabled
         .then(|| render_csp_nginx_conf(&cfg.console_csp, paths.csp));
+    if csp_expected.is_some() {
+        active_expected_paths.insert(csp_path.to_string_lossy().into_owned());
+    }
     verify_managed_file(
-        &csp_config_path(paths.csp.http_config_dir),
+        &csp_path,
         csp_expected.as_deref(),
         "console CSP config",
         false,
-        &mut failures,
+        ledger.as_ref(),
+        &mut out,
     );
 
     // 2. Console status badge nginx drop-in + script
@@ -1252,21 +2086,32 @@ pub fn verify_managed_files_with(
     } else {
         false
     };
+    let ui_nginx_path = ui_nginx_config_path(paths.csp.http_config_dir);
+    known_paths.insert(ui_nginx_path.to_string_lossy().into_owned());
     let ui_nginx_expected = badge_active.then(|| render_console_ui_nginx_conf(cfg, paths));
+    if ui_nginx_expected.is_some() {
+        active_expected_paths.insert(ui_nginx_path.to_string_lossy().into_owned());
+    }
     verify_managed_file(
-        &ui_nginx_config_path(paths.csp.http_config_dir),
+        &ui_nginx_path,
         ui_nginx_expected.as_deref(),
         "console badge nginx config",
         false,
-        &mut failures,
+        ledger.as_ref(),
+        &mut out,
     );
+    known_paths.insert(paths.badge_js_path.to_string_lossy().into_owned());
     let badge_js_expected = badge_active.then(|| render_console_badge_js(&cfg.console_badge));
+    if badge_js_expected.is_some() {
+        active_expected_paths.insert(paths.badge_js_path.to_string_lossy().into_owned());
+    }
     verify_managed_file(
         paths.badge_js_path,
         badge_js_expected.as_deref(),
         "console badge script",
         false,
-        &mut failures,
+        ledger.as_ref(),
+        &mut out,
     );
 
     // 3. UIDB loopback mirror + nginx site + UniFi Core override
@@ -1276,42 +2121,56 @@ pub fn verify_managed_files_with(
     let uidb_active = cfg.uidb_loopback.enabled && (source_exists || seed_exists);
 
     if uidb_active && !source_exists {
-        failures.push(format!(
+        out.failures.push(format!(
             "uidb loopback mirror missing at {} (seed available at {}; run 'apply-files' or 'check --repair')",
             source_path.display(),
             paths.uidb_seed_path.display()
         ));
     }
 
+    let uidb_nginx_path = uidb_nginx_config_path(paths.csp.http_config_dir);
+    known_paths.insert(uidb_nginx_path.to_string_lossy().into_owned());
     let uidb_nginx_expected = uidb_active.then(|| render_uidb_nginx_conf(&cfg.uidb_loopback));
+    if uidb_nginx_expected.is_some() {
+        active_expected_paths.insert(uidb_nginx_path.to_string_lossy().into_owned());
+    }
     verify_managed_file(
-        &uidb_nginx_config_path(paths.csp.http_config_dir),
+        &uidb_nginx_path,
         uidb_nginx_expected.as_deref(),
         "uidb loopback nginx config",
         false,
-        &mut failures,
+        ledger.as_ref(),
+        &mut out,
     );
 
+    let uidb_yaml_path = uidb_override_path(paths.unifi_core_overrides_dir);
+    known_paths.insert(uidb_yaml_path.to_string_lossy().into_owned());
     let uidb_yaml_expected = uidb_active.then(|| render_uidb_override_yaml(&cfg.uidb_loopback));
+    if uidb_yaml_expected.is_some() {
+        active_expected_paths.insert(uidb_yaml_path.to_string_lossy().into_owned());
+    }
     verify_managed_file(
-        &uidb_override_path(paths.unifi_core_overrides_dir),
+        &uidb_yaml_path,
         uidb_yaml_expected.as_deref(),
         "UniFi Core override",
         true,
-        &mut failures,
+        ledger.as_ref(),
+        &mut out,
     );
 
     if (cfg.console_csp.enabled || badge_active || uidb_active) && !controls.nginx.is_running() {
-        failures.push("managed nginx integration enabled, but nginx is not running".to_string());
+        out.failures
+            .push("managed nginx integration enabled, but nginx is not running".to_string());
     }
 
-    // 3. Runtime systemd LogFilterPatterns= drop-ins
+    // 4. Runtime systemd LogFilterPatterns= drop-ins
     if path_is_dir(paths.systemd_runtime_dir) {
         let expect_systemd = if cfg.log_filters.systemd {
             match controls.systemd.version() {
                 Ok(ver) => Some(ver >= MIN_SYSTEMD_LOG_FILTER_VERSION),
                 Err(err) => {
-                    failures.push(format!("cannot check systemd version for log filters: {err:#}"));
+                    out.failures
+                        .push(format!("cannot check systemd version for log filters: {err:#}"));
                     None
                 }
             }
@@ -1321,29 +2180,93 @@ pub fn verify_managed_files_with(
 
         if let Some(expect_present) = expect_systemd {
             for (unit, template) in SYSTEMD_LOGFILTER_UNITS {
+                let p = systemd_logfilter_path(paths.systemd_runtime_dir, unit);
+                known_paths.insert(p.to_string_lossy().into_owned());
+                if expect_present {
+                    active_expected_paths.insert(p.to_string_lossy().into_owned());
+                }
                 verify_managed_file(
-                    &systemd_logfilter_path(paths.systemd_runtime_dir, unit),
+                    &p,
                     expect_present.then_some(template),
                     "systemd log filter",
                     false,
-                    &mut failures,
+                    ledger.as_ref(),
+                    &mut out,
                 );
             }
         }
     }
 
-    // 4. syslog-ng add-only drop filter
+    // 5. syslog-ng add-only drop filter
     if path_is_dir(paths.syslog_ng_conf_d) {
+        let p = syslog_ng_filter_path(paths.syslog_ng_conf_d);
+        known_paths.insert(p.to_string_lossy().into_owned());
+        if cfg.log_filters.syslog_ng {
+            active_expected_paths.insert(p.to_string_lossy().into_owned());
+        }
         verify_managed_file(
-            &syslog_ng_filter_path(paths.syslog_ng_conf_d),
+            &p,
             cfg.log_filters.syslog_ng.then(render_syslog_ng_filter_conf),
             "syslog-ng log filter",
             false,
-            &mut failures,
+            ledger.as_ref(),
+            &mut out,
         );
     }
 
-    failures
+    // 6. Check retired tracked files and Pass 2 untracked host files when ledger is configured.
+    if let Some(ledger) = ledger.as_ref() {
+        let file_scopes = [
+            "nginx:",
+            "script:",
+            "unifi_core:",
+            "systemd_logfilter:",
+            "syslog_ng:",
+        ];
+        for entry in ledger.obsolete_host_files(&file_scopes, &known_paths) {
+            match check_tracked_host_file(&entry) {
+                Ok(TrackedFileStatus::Matches) => {
+                    out.failures.push(format!(
+                        "stale tracked file present at {} (run 'apply-files' or 'check --repair')",
+                        entry.path
+                    ));
+                }
+                Ok(TrackedFileStatus::ModifiedExternally { .. }) => {
+                    out.warnings.push(format!(
+                        "stale tracked file at {} was modified externally \
+                         (SHA-256 differs from state ledger; refusing to auto-delete)",
+                        entry.path
+                    ));
+                }
+                Ok(TrackedFileStatus::Missing) => {}
+                Err(err) => {
+                    out.warnings
+                        .push(format!("cannot verify tracked file {}: {err:#}", entry.path));
+                }
+            }
+        }
+
+        match scan_untracked_host_files(paths, ledger) {
+            Ok(untracked) => {
+                for item in untracked {
+                    if active_expected_paths.contains(&item.path) {
+                        continue;
+                    }
+                    out.warnings.push(format!(
+                        "untracked host file matching picket-unifi-guard prefix: {} \
+                         (inspect and run 'picket-unifi-guard cleanup-orphans --yes' to remove)",
+                        item.path
+                    ));
+                }
+            }
+            Err(err) => {
+                out.warnings
+                    .push(format!("cannot scan watched host directories: {err:#}"));
+            }
+        }
+    }
+
+    out
 }
 
 fn describe_file_state(path: &Path, expected: Option<&str>, check_managed_header: bool) -> &'static str {
@@ -1545,12 +2468,49 @@ fn print_managed_files_status_with(
     print_console_badge_status(cfg, paths, controls.nginx, out)?;
     print_uidb_status(cfg, paths, controls.nginx, out)?;
     print_systemd_log_filters_status(cfg, paths, controls.systemd, out)?;
-    print_syslog_ng_status(cfg, paths, controls.syslog_ng, out)
+    print_syslog_ng_status(cfg, paths, controls.syslog_ng, out)?;
+    if let Some(state_path) = paths.state_path {
+        match load_ledger(state_path) {
+            Ok(ledger) => {
+                writeln!(
+                    out,
+                    "state ledger ({}): {} UniFi resource(s), {} host file(s)",
+                    state_path.display(),
+                    ledger.resources.len(),
+                    ledger.host_files.len()
+                )?;
+                if let Ok(untracked) = scan_untracked_host_files(paths, &ledger)
+                    && !untracked.is_empty()
+                {
+                    writeln!(
+                        out,
+                        "WARNING: {} untracked host file(s) matching picket-unifi-guard prefix:",
+                        untracked.len()
+                    )?;
+                    for item in untracked {
+                        writeln!(out, "  {}", item.path)?;
+                    }
+                }
+            }
+            Err(err) => {
+                writeln!(
+                    out,
+                    "state ledger ({}): unreadable ({err:#})",
+                    state_path.display()
+                )?;
+            }
+        }
+    }
+    Ok(())
 }
 
-pub fn print_managed_files_status(cfg: &GuardConfig, out: &mut impl Write) -> io::Result<()> {
+pub fn print_managed_files_status(
+    cfg: &GuardConfig,
+    state_path: &Path,
+    out: &mut impl Write,
+) -> io::Result<()> {
     with_system_controls(|controls| {
-        print_managed_files_status_with(cfg, ManagedFilePaths::default(), controls, out)
+        print_managed_files_status_with(cfg, ManagedFilePaths::for_state(state_path), controls, out)
     })
 }
 
@@ -1710,6 +2670,7 @@ mod tests {
         uidb_mirror: PathBuf,
         systemd_dir: PathBuf,
         syslog_dir: PathBuf,
+        state_path: PathBuf,
     }
 
     impl TestEnv {
@@ -1723,6 +2684,7 @@ mod tests {
             let uidb_mirror = tmp.path().join("guard/uidb.json");
             let systemd_dir = tmp.path().join("run/systemd/system");
             let syslog_dir = tmp.path().join("etc/syslog-ng/conf.d");
+            let state_path = tmp.path().join("guard/unifi-state.json");
             fs::create_dir_all(&http_dir).unwrap();
             fs::create_dir_all(&systemd_dir).unwrap();
             fs::create_dir_all(&syslog_dir).unwrap();
@@ -1736,6 +2698,7 @@ mod tests {
                 uidb_mirror,
                 systemd_dir,
                 syslog_dir,
+                state_path,
             }
         }
 
@@ -1756,6 +2719,8 @@ mod tests {
                 uidb_seed_path: &self.uidb_seed,
                 systemd_runtime_dir: &self.systemd_dir,
                 syslog_ng_conf_d: &self.syslog_dir,
+                systemd_dir: None,
+                state_path: Some(&self.state_path),
             }
         }
 
@@ -2036,8 +3001,8 @@ mod tests {
         assert!(!uidb_nginx_config_path(&env.http_dir).try_exists().unwrap());
 
         // Verify reports conflict while uidb_loopback.enabled=true
-        let fails = verify_managed_files_with(&cfg, env.paths(), &controls);
-        assert!(fails.iter().any(|f| f.contains("unmanaged")));
+        let res = verify_managed_files_with(&cfg, env.paths(), &controls);
+        assert!(res.failures.iter().any(|f| f.contains("unmanaged")));
 
         // Removing managed files must leave unmanaged production.yaml untouched
         remove_managed_files_with(env.paths(), &controls).unwrap();
@@ -2376,7 +3341,7 @@ mod tests {
         };
 
         // Before apply: reports every missing managed file + missing mirror
-        let missing = verify_managed_files_with(&cfg, env.paths(), &running_controls);
+        let missing = verify_managed_files_with(&cfg, env.paths(), &running_controls).failures;
         assert!(missing.iter().any(|f| f.contains("console CSP config missing")));
         assert!(
             missing
@@ -2409,7 +3374,7 @@ mod tests {
         assert!(verify_managed_files_with(&cfg, env.paths(), &running_controls).is_empty());
 
         // Stopped nginx triggers a single failure
-        let stopped_fails = verify_managed_files_with(&cfg, env.paths(), &stopped_controls);
+        let stopped_fails = verify_managed_files_with(&cfg, env.paths(), &stopped_controls).failures;
         assert_eq!(stopped_fails.len(), 1);
         assert!(stopped_fails[0].contains("nginx is not running"));
 
@@ -2420,12 +3385,13 @@ mod tests {
             "# edited\n",
         )
         .unwrap();
-        let drifted = verify_managed_files_with(&cfg, env.paths(), &running_controls);
+        let drifted = verify_managed_files_with(&cfg, env.paths(), &running_controls).failures;
         assert_eq!(drifted.len(), 2);
         assert!(drifted.iter().any(|f| f.contains("syslog-ng log filter drifted")));
         assert!(drifted.iter().any(|f| f.contains("systemd log filter drifted")));
 
-        // Disabling everything reports stale files
+        // Disabling everything reports 6 unmodified stale files as failures and 2 externally
+        // modified stale files as alert-only warnings.
         let mut disabled = cfg;
         disabled.console_csp.enabled = false;
         disabled.console_badge.enabled = false;
@@ -2433,8 +3399,10 @@ mod tests {
         disabled.log_filters.systemd = false;
         disabled.log_filters.syslog_ng = false;
         let stale = verify_managed_files_with(&disabled, env.paths(), &running_controls);
-        assert_eq!(stale.len(), 8);
-        assert!(stale.iter().all(|f| f.contains("stale")));
+        assert_eq!(stale.failures.len(), 6);
+        assert_eq!(stale.warnings.len(), 2);
+        assert!(stale.failures.iter().all(|f| f.contains("stale")));
+        assert!(stale.warnings.iter().all(|w| w.contains("modified externally")));
     }
 
     #[test]
@@ -2757,5 +3725,215 @@ mod tests {
         let mut denied = FailWriter(ErrorKind::PermissionDenied);
         let err = print_managed_files_status_with(&cfg, env.paths(), &controls, &mut denied).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn host_file_ledger_retires_renamed_files_refuses_modified_and_alerts_on_untracked() {
+        let env = TestEnv::new();
+        env.write_seed(r#"{"devices":[]}"#);
+        let cfg = env.default_cfg();
+        let nginx = FakeNginx::healthy(true);
+        let systemd = FakeSystemd::healthy(257);
+        let syslog_ng = FakeSyslogNg::healthy(true);
+        let controls = ManagedFileControls {
+            nginx: &nginx,
+            systemd: &systemd,
+            syslog_ng: &syslog_ng,
+        };
+
+        // 1. Apply records all 8 host files in unifi-state.json with persistent vs runtime lifecycle.
+        apply_managed_files_with(
+            &cfg,
+            env.paths(),
+            &controls,
+            ApplyFilesOptions {
+                dry_run: false,
+                reload: true,
+                http_only: false,
+            },
+        )
+        .unwrap();
+        let ledger = load_ledger(&env.state_path).unwrap();
+        assert_eq!(ledger.host_files.len(), 8);
+        assert_eq!(
+            ledger
+                .host_files
+                .iter()
+                .filter(|f| f.lifecycle == FileLifecycle::Runtime)
+                .count(),
+            2
+        );
+
+        // 2. Simulate an upgrade retiring an old tracked nginx snippet: matching hash is deleted
+        // automatically on reconcile; externally modified retired file is refused and alerted.
+        let retired_ok = env.http_dir.join("shared-runnable-picket-legacy.conf");
+        let retired_mod = env.http_dir.join("shared-runnable-picket-custom.conf");
+        fs::write(&retired_ok, "# old ok\n").unwrap();
+        fs::write(&retired_mod, "# admin edited\n").unwrap();
+        crate::state::update_ledger(&env.state_path, |l| {
+            l.record_host_file(make_tracked_host_file(
+                "nginx:legacy_ok",
+                &retired_ok,
+                "# old ok\n",
+                FileLifecycle::Persistent,
+            ));
+            l.record_host_file(make_tracked_host_file(
+                "nginx:legacy_mod",
+                &retired_mod,
+                "# original before admin edit\n",
+                FileLifecycle::Persistent,
+            ));
+            Ok(())
+        })
+        .unwrap();
+
+        let err = apply_managed_files_with(
+            &cfg,
+            env.paths(),
+            &controls,
+            ApplyFilesOptions {
+                dry_run: false,
+                reload: true,
+                http_only: true,
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("externally modified"));
+        assert!(
+            !retired_ok.try_exists().unwrap(),
+            "matching retired file must be removed"
+        );
+        assert!(
+            retired_mod.try_exists().unwrap(),
+            "externally modified retired file must stay"
+        );
+
+        // Remove the externally modified retired entry to continue testing normal removal.
+        fs::remove_file(&retired_mod).unwrap();
+        crate::state::update_ledger(&env.state_path, |l| {
+            let _ = l.remove_host_file(&retired_mod.to_string_lossy());
+            Ok(())
+        })
+        .unwrap();
+
+        // 3. Externally modifying a tracked CSP file prevents blind deletion on remove-files,
+        // while missing runtime drop-ins (e.g. after reboot) clear cleanly from the ledger.
+        let csp_path = csp_config_path(&env.http_dir);
+        fs::write(&csp_path, "# custom admin edit\n").unwrap();
+        fs::remove_file(systemd_logfilter_path(&env.systemd_dir, "mcagent.service")).unwrap();
+
+        let remove_err = remove_managed_files_with(env.paths(), &controls).unwrap_err();
+        assert!(format!("{remove_err:#}").contains("externally modified"));
+        assert!(
+            csp_path.try_exists().unwrap(),
+            "modified CSP file must not be blindly deleted"
+        );
+        assert!(!ui_nginx_config_path(&env.http_dir).try_exists().unwrap());
+        let after_remove = load_ledger(&env.state_path).unwrap();
+        assert_eq!(after_remove.host_files.len(), 1);
+        assert_eq!(after_remove.host_files[0].logical_key, KEY_NGINX_CSP);
+
+        // 4. Pass 2: untracked prefixed files (e.g. after wiped state) are detected without auto-delete,
+        // and removed only via explicit opt-in cleanup.
+        let orphan_nginx = env.http_dir.join("shared-runnable-picket-orphan.conf");
+        let orphan_syslog = env.syslog_dir.join("00-picket-unifi-guard-old.conf");
+        fs::write(&orphan_nginx, "# stale\n").unwrap();
+        fs::write(&orphan_syslog, "# stale\n").unwrap();
+
+        let mut disabled = cfg;
+        disabled.console_csp.enabled = false;
+        disabled.console_badge.enabled = false;
+        disabled.uidb_loopback.enabled = false;
+        disabled.log_filters.systemd = false;
+        disabled.log_filters.syslog_ng = false;
+
+        let verify = verify_managed_files_with(&disabled, env.paths(), &controls);
+        assert!(
+            verify.failures.is_empty(),
+            "alert-only findings must not fail check: {:?}",
+            verify.failures
+        );
+        assert!(
+            verify
+                .warnings
+                .iter()
+                .any(|f| f.contains("shared-runnable-picket-orphan.conf"))
+        );
+        assert!(
+            verify
+                .warnings
+                .iter()
+                .any(|f| f.contains("00-picket-unifi-guard-old.conf"))
+        );
+        assert!(verify.warnings.iter().any(|f| f.contains("modified externally")));
+
+        // Dry-run cleanup preserves untracked files; opt-in cleanup deletes only untracked files
+        // and leaves the tracked externally modified CSP file untouched.
+        let preview = cleanup_untracked_host_files_with(env.paths(), &controls, true).unwrap();
+        assert_eq!(preview.len(), 2);
+        assert!(orphan_nginx.try_exists().unwrap());
+
+        let deleted = cleanup_untracked_host_files_with(env.paths(), &controls, false).unwrap();
+        assert_eq!(deleted.len(), 2);
+        assert!(!orphan_nginx.try_exists().unwrap());
+        assert!(!orphan_syslog.try_exists().unwrap());
+        assert!(
+            csp_path.try_exists().unwrap(),
+            "tracked file must not be touched by orphan cleanup"
+        );
+    }
+
+    #[test]
+    fn corrupt_ledger_does_not_block_desired_host_files_and_untracked_custom_file_is_not_overwritten() {
+        let env = TestEnv::new();
+        env.write_seed(r#"{"devices":[]}"#);
+        let cfg = env.default_cfg();
+        let nginx = FakeNginx::healthy(true);
+        let systemd = FakeSystemd::healthy(257);
+        let syslog_ng = FakeSyslogNg::healthy(true);
+        let controls = ManagedFileControls {
+            nginx: &nginx,
+            systemd: &systemd,
+            syslog_ng: &syslog_ng,
+        };
+
+        // 1. Corrupt unifi-state.json must not prevent apply-files from writing Console CSP/badge
+        //    (e.g. after unifi-core pre-start wipes /data/unifi-core/config/http/) and must not
+        //    overwrite the unreadable ledger file.
+        let bad_ledger = "{corrupt json";
+        fs::create_dir_all(env.state_path.parent().unwrap()).unwrap();
+        fs::write(&env.state_path, bad_ledger).unwrap();
+        apply_managed_files_with(
+            &cfg,
+            env.paths(),
+            &controls,
+            ApplyFilesOptions {
+                dry_run: false,
+                reload: false,
+                http_only: true,
+            },
+        )
+        .unwrap();
+        assert!(csp_config_path(&env.http_dir).try_exists().unwrap());
+        assert_eq!(fs::read_to_string(&env.state_path).unwrap(), bad_ledger);
+
+        // 2. An untracked admin-authored file without our managed header must not be overwritten.
+        fs::remove_file(&env.state_path).unwrap();
+        let csp_path = csp_config_path(&env.http_dir);
+        let custom_csp = "# admin custom csp\nadd_header Content-Security-Policy \"default-src 'self'\";\n";
+        fs::write(&csp_path, custom_csp).unwrap();
+        let err = apply_managed_files_with(
+            &cfg,
+            env.paths(),
+            &controls,
+            ApplyFilesOptions {
+                dry_run: false,
+                reload: false,
+                http_only: true,
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("unmanaged"), "{err:#}");
+        assert_eq!(fs::read_to_string(&csp_path).unwrap(), custom_csp);
     }
 }
