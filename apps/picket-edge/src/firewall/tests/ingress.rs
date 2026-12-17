@@ -117,6 +117,7 @@ async fn answer_with(
             profile: "p",
             firewall: &strict(),
             addrs: &addrs,
+            ttl_cap: None,
         })
         .await
     });
@@ -961,6 +962,7 @@ async fn a_delayed_answer_ack_after_disabling_protection_does_not_repopulate_sha
             profile: "p",
             firewall: &strict(),
             addrs: &addrs,
+            ttl_cap: None,
         })
         .await
     });

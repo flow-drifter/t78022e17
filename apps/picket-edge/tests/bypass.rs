@@ -2246,8 +2246,8 @@ async fn temp_allow_caps_served_ttl_and_firewall_grant_to_remaining_lifetime() {
         json!({"self_service": true, "max_duration": "1h", "max_active": 10, "rate_per_hour": 10}),
         Some(1000),
     );
-    // Zero grace so the ipset timeout reflects the served answer TTL directly.
-    cfg["profiles"]["default"]["firewall"] = json!({"add_entries": true, "grace_s": 0});
+    // Non-zero grace (120 s default) must still be capped by the 90 s temporary allow.
+    cfg["profiles"]["default"]["firewall"] = json!({"add_entries": true, "grace_s": 120});
     let id = core.set_config(&cfg);
     let r = service::start(
         Options {

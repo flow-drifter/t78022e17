@@ -2291,6 +2291,80 @@ mod nat_rules {
         r.shutdown().await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn controller_write_batch_coalesces_heartbeat_wakeup() {
+        let core = MockCore::start().await;
+        let d = dirs();
+        let mut s = site("s1", "default", "admin");
+        for i in 1..=4 {
+            s.users.push(json!({
+                "_id": format!("ub{i}"),
+                "mac": format!("02:00:00:00:00:0{i}"),
+                "name": format!("initial-{i}"),
+                "network_members_group_ids": [],
+            }));
+        }
+        let f = Fixture::start(vec![s], Duration::ZERO).await;
+        let mut t = tuning(&d);
+        // Long periodic interval so only explicit `heartbeat_now` wakeups arrive during the test.
+        t.session.heartbeat = Duration::from_secs(600);
+        let (r, env) = integrated(&core, &d, &f, t).await;
+        let before = core.with(|s| s.heartbeats.len());
+        let writes: Vec<Value> = (1..=4)
+            .map(|i| {
+                json!({
+                    "id": format!("w-batch-{i}"),
+                    "generation": "gen1",
+                    "site": "s1",
+                    "op": {"rename_client": {"mac": format!("02:00:00:00:00:0{i}"), "name": format!("dev-{i}")}}
+                })
+            })
+            .collect();
+        let m = core.set_config(&doc(json!({
+            "secrets": {"id": env},
+            "unifi": {"controller": f.config()},
+            "controller_authority": grant("gen1"),
+            "controller_writes": writes,
+        })));
+        core.changed(&m);
+        assert!(
+            wait_until(T, || {
+                core.with(|s| {
+                    s.heartbeats.iter().skip(before).any(|h| {
+                        (1..=4).all(|i| {
+                            h.applied
+                                .controller_writes
+                                .get(&format!("w-batch-{i}"))
+                                .is_some_and(|res| res.state == WriteState::Verified)
+                        })
+                    })
+                })
+            })
+            .await,
+            "all four writes in a batch must be reported promptly"
+        );
+        // The very first heartbeat carrying any write result from this batch must carry all four,
+        // confirming writes() coalesced the four saves into one heartbeat wake.
+        let first_with_writes = core.with(|s| {
+            s.heartbeats
+                .iter()
+                .skip(before)
+                .find(|h| (1..=4).any(|i| h.applied.controller_writes.contains_key(&format!("w-batch-{i}"))))
+                .cloned()
+        });
+        let first = first_with_writes.expect("heartbeat with batch write results");
+        for i in 1..=4 {
+            let id = format!("w-batch-{i}");
+            assert_eq!(
+                first.applied.controller_writes.get(&id).map(|res| res.state),
+                Some(WriteState::Verified),
+                "first write heartbeat must already carry {id}, got {:?}",
+                first.applied.controller_writes.keys().collect::<Vec<_>>()
+            );
+        }
+        r.shutdown().await;
+    }
+
     fn rules(f: &Fixture) -> Vec<Value> {
         f.with(|s| s.sites[0].nat.clone().unwrap_or_default())
     }

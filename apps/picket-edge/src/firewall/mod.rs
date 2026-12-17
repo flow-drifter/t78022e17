@@ -382,7 +382,6 @@ struct Wait {
 struct Answer<'a> {
     req: &'a FwRequest<'a>,
     now: u64,
-    grace: u64,
     owner: u64,
     mac: Option<Mac>,
     confirm: Confirm,
@@ -474,6 +473,18 @@ impl Answer<'_> {
         *self
             .client_scope
             .get_or_insert_with(|| c.scope_of(v, self.req.client, self.mac, self.req.ingress))
+    }
+
+    /// Effective grace for an address served with `ttl`: the profile's `grace_s`, capped when
+    /// `req.ttl_cap` limits total lifetime (temporary allows), plus the extra second required by
+    /// `confirm_before_answer` ([`Self::until`]).
+    fn grace_for(&self, ttl: u32) -> u64 {
+        let base = u64::from(self.req.firewall.grace_s);
+        let capped = match self.req.ttl_cap {
+            Some(cap) => base.min(u64::from(cap.saturating_sub(ttl))),
+            None => base,
+        };
+        capped + u64::from(self.req.firewall.confirm_before_answer)
     }
 
     /// How long the kernel must be known to hold a key for an answer served with `ttl`: the
@@ -2320,9 +2331,10 @@ impl FwClient {
         ttl: u32,
     ) -> bool {
         let (now, owner) = (a.now, a.owner);
-        let fw_timeout = u64::from(ttl) + a.grace;
+        let grace = a.grace_for(ttl);
+        let fw_timeout = u64::from(ttl) + grace;
         let desired = now + fw_timeout;
-        let hyst = a.grace.min(60u64.max(fw_timeout / 4));
+        let hyst = grace.min(60u64.max(fw_timeout / 4));
         let dns_owner = a.mac.filter(|_| k.src.is_some()).map(|_| owner);
         let mut seen = None;
         // Without a MAC for `src` the requester can't be told from the address's last
@@ -2651,9 +2663,6 @@ impl FwClient {
         let mut a = Answer {
             req,
             now: self.now_s(),
-            // A confirmed entry must outlast the client's TTL by a second ([`Answer::until`]):
-            // such a profile's entries get that second on top of its grace.
-            grace: u64::from(req.firewall.grace_s) + u64::from(req.firewall.confirm_before_answer),
             owner: req.device.with_text(owner_of),
             mac: match req.device {
                 crate::dns::profiles::DeviceKey::Mac(m) => Some(*m),
@@ -2695,7 +2704,7 @@ impl FwClient {
                     granted |= self.key_step(&mut sh, &mut inf, &mut q, &mut a, k, ip, addr.client_ttl);
                 }
                 if granted && let (Some(m), FwGranularity::PerDevice) = (a.mac, req.firewall.granularity) {
-                    let desired = a.now + u64::from(addr.client_ttl) + a.grace;
+                    let desired = a.now + u64::from(addr.client_ttl) + a.grace_for(addr.client_ttl);
                     sh.grant(m, SetId::pair(ip.is_ipv4()), ip, desired);
                 }
             }
@@ -5721,6 +5730,7 @@ mod tests {
             profile: "p",
             firewall: fw,
             addrs: &addrs,
+            ttl_cap: None,
         })
         .await
     }
@@ -5739,6 +5749,7 @@ mod tests {
             profile: "p",
             firewall: &firewall,
             addrs: &addrs,
+            ttl_cap: None,
         })
         .await
     }
@@ -6078,6 +6089,7 @@ mod tests {
                 profile: "p",
                 firewall: &firewall,
                 addrs: &addrs,
+                ttl_cap: None,
             })
             .await
         };
@@ -6187,6 +6199,7 @@ mod tests {
                 profile: "p",
                 firewall: &firewall,
                 addrs: &addrs,
+                ttl_cap: None,
             };
             let (new, ()) = tokio::join!(c.ensure(&req), async {
                 let owner = Some(owner_of_mac(&b));
@@ -6344,6 +6357,7 @@ mod tests {
                     profile: "p",
                     firewall: &firewall,
                     addrs: &addrs,
+                    ttl_cap: None,
                 })
                 .await;
             assert!(denied.servfail());
@@ -6439,6 +6453,120 @@ mod tests {
         assert!(o.servfail());
         let o = ensure(&c, &fw, "9.9.9.9", 300).await;
         assert!(!o.servfail(), "reply_anyway");
+    }
+
+    #[tokio::test]
+    async fn temp_allow_ttl_cap_limits_grace_and_keeps_confirm_second() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        c.prepare(&cfg(1000)).await.unwrap();
+        activate_br0(&c, &cfg(1000));
+        let client_ip: IpAddr = "192.168.1.10".parse().unwrap();
+        let dev = DeviceKey::Mac([0x02, 0, 0, 0, 0, 0x10]);
+        let fw = ProfileFirewall::default(); // grace_s = 120, confirm_before_answer = false
+
+        // 1. 60 s temp allow (57 s remaining, served TTL 57 s): grace is clamped to 0 so the
+        //    ipset entry expires at ~57 s, not 57 + 120 = 177 s.
+        let dst1: IpAddr = "198.51.100.1".parse().unwrap();
+        let o = c
+            .ensure(&FwRequest {
+                client: client_ip,
+                ingress: None,
+                device: &dev,
+                profile: "p",
+                firewall: &fw,
+                addrs: &[FwAddr {
+                    ip: dst1,
+                    client_ttl: 57,
+                }],
+                ttl_cap: Some(57),
+            })
+            .await;
+        assert_eq!((o.added, o.late, o.servfail()), (1, false, false));
+        let k1 = pkey("192.168.1.10", "198.51.100.1");
+        let exp1 = c.live_exp(&k1).unwrap();
+        assert!(
+            (56..=58).contains(&(exp1 - c.now_s())),
+            "capped temp allow must not add uncapped grace_s; got {}",
+            exp1 - c.now_s()
+        );
+
+        // 2. Short upstream TTL (30 s) under a long temp allow (3600 s): keeps full 120 s grace.
+        let dst2: IpAddr = "198.51.100.2".parse().unwrap();
+        let o = c
+            .ensure(&FwRequest {
+                client: client_ip,
+                ingress: None,
+                device: &dev,
+                profile: "p",
+                firewall: &fw,
+                addrs: &[FwAddr {
+                    ip: dst2,
+                    client_ttl: 30,
+                }],
+                ttl_cap: Some(3600),
+            })
+            .await;
+        assert_eq!((o.added, o.late, o.servfail()), (1, false, false));
+        let k2 = pkey("192.168.1.10", "198.51.100.2");
+        let exp2 = c.live_exp(&k2).unwrap();
+        assert!(
+            (149..=151).contains(&(exp2 - c.now_s())),
+            "long temp allow keeps normal grace_s; got {}",
+            exp2 - c.now_s()
+        );
+
+        // 3. Partial remaining allow (80 s) with 30 s TTL: grace capped to 80 - 30 = 50 s.
+        let dst3: IpAddr = "198.51.100.3".parse().unwrap();
+        let o = c
+            .ensure(&FwRequest {
+                client: client_ip,
+                ingress: None,
+                device: &dev,
+                profile: "p",
+                firewall: &fw,
+                addrs: &[FwAddr {
+                    ip: dst3,
+                    client_ttl: 30,
+                }],
+                ttl_cap: Some(80),
+            })
+            .await;
+        assert_eq!((o.added, o.late, o.servfail()), (1, false, false));
+        let k3 = pkey("192.168.1.10", "198.51.100.3");
+        let exp3 = c.live_exp(&k3).unwrap();
+        assert!(
+            (79..=81).contains(&(exp3 - c.now_s())),
+            "partial temp allow caps grace to remaining - ttl; got {}",
+            exp3 - c.now_s()
+        );
+
+        // 4. confirm_before_answer keeps its +1 s outside the cap so ttl == cap confirms cleanly.
+        let mut fw_confirm = fw;
+        fw_confirm.confirm_before_answer = true;
+        let dst4: IpAddr = "198.51.100.4".parse().unwrap();
+        let o = c
+            .ensure(&FwRequest {
+                client: client_ip,
+                ingress: None,
+                device: &dev,
+                profile: "p",
+                firewall: &fw_confirm,
+                addrs: &[FwAddr {
+                    ip: dst4,
+                    client_ttl: 57,
+                }],
+                ttl_cap: Some(57),
+            })
+            .await;
+        assert_eq!((o.added, o.late, o.servfail()), (1, false, false));
+        let k4 = pkey("192.168.1.10", "198.51.100.4");
+        let exp4 = c.live_exp(&k4).unwrap();
+        assert!(
+            (57..=59).contains(&(exp4 - c.now_s())),
+            "confirm_before_answer adds +1 s outside cap; got {}",
+            exp4 - c.now_s()
+        );
     }
 
     #[tokio::test]
@@ -7354,6 +7482,7 @@ mod tests {
                     profile: "p",
                     firewall: &firewall,
                     addrs: &addrs,
+                    ttl_cap: None,
                 })
                 .await
             })
@@ -8458,6 +8587,7 @@ mod tests {
                         profile: "p",
                         firewall: &ProfileFirewall::default(),
                         addrs: &addrs,
+                        ttl_cap: None,
                     })
                     .await;
                 assert!(!outcome.late && !outcome.servfail());
@@ -8629,6 +8759,7 @@ mod tests {
             profile: "p",
             firewall: &fw,
             addrs: &addrs,
+            ttl_cap: None,
         })
         .await;
         let now = c.now_s();
@@ -9558,6 +9689,7 @@ mod tests {
                 profile: "p",
                 firewall: &fw,
                 addrs: &addrs,
+                ttl_cap: None,
             })
             .await;
         assert_eq!(o.added, 1, "{o:?}");
@@ -10652,6 +10784,7 @@ mod tests {
                 profile: "p",
                 firewall: &short_fw,
                 addrs: &addrs1,
+                ttl_cap: None,
             })
             .await;
         assert_eq!(out.refusal, None);
@@ -10697,6 +10830,7 @@ mod tests {
                 profile: "p",
                 firewall: &short_fw,
                 addrs: &addrs2,
+                ttl_cap: None,
             })
             .await;
         assert_eq!(out2.refusal, None);
@@ -10808,6 +10942,7 @@ mod tests {
                     profile: "p",
                     firewall: &fw_cfg,
                     addrs: &addrs,
+                    ttl_cap: None,
                 })
                 .await
             }
@@ -10829,6 +10964,7 @@ mod tests {
                     profile: "p",
                     firewall: &fw_cfg,
                     addrs: &addrs,
+                    ttl_cap: None,
                 })
                 .await
             }
@@ -10875,6 +11011,7 @@ mod tests {
                     profile: "p",
                     firewall: &fw_cfg,
                     addrs: &addrs,
+                    ttl_cap: None,
                 })
                 .await
             }
@@ -10912,6 +11049,7 @@ mod tests {
                     profile: "p",
                     firewall: &fw_cfg,
                     addrs: &addrs,
+                    ttl_cap: None,
                 })
                 .await
             }
@@ -11242,6 +11380,7 @@ mod tests {
                     ip: dst_covered,
                     client_ttl: 5,
                 }],
+                ttl_cap: None,
             })
             .await;
         assert_eq!(pre.refusal, None);
@@ -11270,6 +11409,7 @@ mod tests {
                     profile: "p",
                     firewall: &fw_cfg,
                     addrs: &addrs,
+                    ttl_cap: None,
                 })
                 .await
             }
@@ -11306,6 +11446,7 @@ mod tests {
                         ip: dst_early,
                         client_ttl: 5,
                     }],
+                    ttl_cap: None,
                 })
                 .await
             }
@@ -11335,6 +11476,7 @@ mod tests {
                     profile: "p",
                     firewall: &fw_cfg,
                     addrs: &addrs,
+                    ttl_cap: None,
                 })
                 .await
             }
@@ -11419,6 +11561,7 @@ mod tests {
                     ip: dst_req,
                     client_ttl: 5,
                 }],
+                ttl_cap: None,
             })
             .await;
         assert_eq!(pre.refusal, None);
@@ -11453,6 +11596,7 @@ mod tests {
                     profile: "p",
                     firewall: &fw_cfg,
                     addrs: &addrs,
+                    ttl_cap: None,
                 })
                 .await
             }
@@ -11514,6 +11658,7 @@ mod tests {
             profile: "p",
             firewall: &fw_cfg,
             addrs: &addrs,
+            ttl_cap: None,
         };
         let k = FwKey {
             set: SetId::P4,
@@ -11534,7 +11679,6 @@ mod tests {
         let mut a = Answer {
             req: &req,
             now,
-            grace: 1,
             owner,
             mac: Some(m),
             confirm: Confirm::Unknown,

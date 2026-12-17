@@ -997,6 +997,50 @@ fn ipv4_only_interface_omits_ipv6_catch_all_until_global_ipv6_present() {
 }
 
 #[test]
+fn ipv4_only_interface_omits_ipv6_layout_unknown_until_global_ipv6_present() {
+    // IPv4 has a valid zone-based layout, IPv6 has no zone->External jump: an interface with only
+    // IPv4 + IPv6 link-local addresses must not raise fw_layout_unknown solely for IPv6.
+    let mut g = ucgf(
+        "filter-block-all-reject-silent.rules",
+        "filter6-default-allow.rules",
+    );
+    let legacy_v6 = "*filter\n\
+:INPUT ACCEPT [0:0]\n\
+:FORWARD ACCEPT [0:0]\n\
+:OUTPUT ACCEPT [0:0]\n\
+:UBIOS_FORWARD_IN_USER - [0:0]\n\
+:UBIOS_LAN_IN_USER - [0:0]\n\
+-A UBIOS_FORWARD_IN_USER -i br0 -j UBIOS_LAN_IN_USER\n\
+-A UBIOS_LAN_IN_USER -j RETURN\n\
+COMMIT\n";
+    g.b.set_table(Family::V6, TableName::Filter, legacy_v6);
+    g.b.st().addrs.retain(|a| {
+        a.ifname != "br0"
+            || a.addr.is_ipv4()
+            || matches!(a.addr, std::net::IpAddr::V6(v6) if v6.is_unicast_link_local())
+    });
+    let monitor_br0 = req(&[("br0", FwMode::Monitor)]);
+    let r = g.apply(&monitor_br0);
+    assert!(r.ok, "{r:?}");
+    assert!(
+        r.conditions.fw_layout_unknown.is_empty(),
+        "IPv4-only interface must not report fw_layout_unknown for IPv6: {:?}",
+        r.conditions.fw_layout_unknown
+    );
+
+    // Once br0 gains a global IPv6 prefix, the unknown IPv6 layout is reported.
+    g.b.st().addrs.push(picket_edge_helper::iptables::nat::IfAddr {
+        ifname: "br0".into(),
+        addr: "2001:db8:1::1".parse().expect("valid v6 addr"),
+        prefix: 64,
+    });
+    g.b.advance(std::time::Duration::from_secs(1));
+    let r = g.apply(&monitor_br0);
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.conditions.fw_layout_unknown, vec!["br0".to_string()]);
+}
+
+#[test]
 fn redirect_transitions_and_dns_bypass_flush_conntrack() {
     let mut g = ucgf(
         "filter-block-all-reject-log-and-flow.rules",

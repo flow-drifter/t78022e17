@@ -1053,8 +1053,55 @@ fn check_and_repair_chains(cfg: &GuardConfig, uids: &ResolvedUids, repair: bool)
     }
 }
 
-fn format_ip_list(ips: &[Ipv4Addr]) -> String {
+/// Maximum 1-second polls waiting for UniFi's udapi-server to materialize Layer 2 SNAT rules and
+/// ipsets in the kernel after controller provisioning.
+pub const BACKSTOP_SNAT_WAIT_ATTEMPTS: usize = 15;
+
+pub fn format_ip_list(ips: &[Ipv4Addr]) -> String {
     ips.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+}
+
+/// Polls local kernel iptables/ipsets until every IP in `desired_set` is covered by an active
+/// Layer 2 SNAT backstop rule, returning any IPs still missing after the wait.
+pub fn wait_backstop_snat(blackhole_v4: Ipv4Addr, desired_set: &BTreeSet<Ipv4Addr>) -> Vec<Ipv4Addr> {
+    wait_backstop_snat_with(
+        desired_set,
+        BACKSTOP_SNAT_WAIT_ATTEMPTS,
+        || active_backstop_snat_sources(blackhole_v4),
+        || std::thread::sleep(Duration::from_secs(1)),
+    )
+}
+
+fn wait_backstop_snat_with<F, S>(
+    desired_set: &BTreeSet<Ipv4Addr>,
+    attempts: usize,
+    mut query: F,
+    mut sleep: S,
+) -> Vec<Ipv4Addr>
+where
+    F: FnMut() -> Result<BTreeSet<Ipv4Addr>>,
+    S: FnMut(),
+{
+    if desired_set.is_empty() {
+        return Vec::new();
+    }
+    let mut still_missing: Vec<Ipv4Addr> = match query() {
+        Ok(active) => desired_set.difference(&active).copied().collect(),
+        Err(_) => desired_set.iter().copied().collect(),
+    };
+    if still_missing.is_empty() {
+        return still_missing;
+    }
+    for _ in 0..attempts {
+        sleep();
+        if let Ok(updated) = query() {
+            still_missing = desired_set.difference(&updated).copied().collect();
+            if still_missing.is_empty() {
+                break;
+            }
+        }
+    }
+    still_missing
 }
 
 fn refresh_backstop_snat(
@@ -1077,18 +1124,7 @@ fn refresh_backstop_snat(
     provision_unifi(cfg, &mut client, opts, local_ips, Some(prior_state_path))?;
     drop(lock);
 
-    // UniFi's udapi-server reloads iptables/ipsets asynchronously (~4-10s).
-    let mut still_missing: Vec<Ipv4Addr> = desired_set.iter().copied().collect();
-    for _ in 0..15 {
-        std::thread::sleep(Duration::from_secs(1));
-        if let Ok(updated) = active_backstop_snat_sources(cfg.backstop.blackhole_ipv4) {
-            still_missing = desired_set.difference(&updated).copied().collect();
-            if still_missing.is_empty() {
-                break;
-            }
-        }
-    }
-    Ok(still_missing)
+    Ok(wait_backstop_snat(cfg.backstop.blackhole_ipv4, desired_set))
 }
 
 /// Layer 2 SNAT gateway-IP coverage check: on steady state this inspects only local kernel
@@ -2361,5 +2397,56 @@ default via fe80::1 dev eth4 table 201 proto ra metric 1024
             check_watch_service_with(&base_cfg, true, || Err("systemctl failed".to_string())),
             WatchCheckOutcome::Failed("systemctl failed".to_string())
         );
+    }
+
+    #[test]
+    fn wait_backstop_snat_with_polls_until_converged_or_times_out() {
+        let ip1: Ipv4Addr = "192.0.2.1".parse().unwrap();
+        let ip2: Ipv4Addr = "198.51.100.1".parse().unwrap();
+        let desired: BTreeSet<Ipv4Addr> = [ip1, ip2].into_iter().collect();
+
+        // Empty desired set returns immediately without polling or sleeping.
+        let mut sleeps = 0usize;
+        let missing = wait_backstop_snat_with(
+            &BTreeSet::new(),
+            5,
+            || panic!("must not query for empty desired set"),
+            || sleeps += 1,
+        );
+        assert!(missing.is_empty());
+        assert_eq!(sleeps, 0);
+
+        // Already present on initial check -> 0 sleeps.
+        let mut sleeps = 0usize;
+        let missing = wait_backstop_snat_with(&desired, 5, || Ok(desired.clone()), || sleeps += 1);
+        assert!(missing.is_empty());
+        assert_eq!(sleeps, 0);
+
+        // Transient error + partial set + full set -> converges on 2nd sleep.
+        let mut polls = 0usize;
+        let mut sleeps = 0usize;
+        let missing = wait_backstop_snat_with(
+            &desired,
+            5,
+            || {
+                polls += 1;
+                match polls {
+                    1 => Err(anyhow::anyhow!("transient iptables error")),
+                    2 => Ok([ip1].into_iter().collect()),
+                    _ => Ok(desired.clone()),
+                }
+            },
+            || sleeps += 1,
+        );
+        assert!(missing.is_empty());
+        assert_eq!(polls, 3);
+        assert_eq!(sleeps, 2);
+
+        // Never converges -> sleeps `attempts` times and reports remaining missing IPs.
+        let mut sleeps = 0usize;
+        let missing =
+            wait_backstop_snat_with(&desired, 3, || Ok([ip1].into_iter().collect()), || sleeps += 1);
+        assert_eq!(missing, vec![ip2]);
+        assert_eq!(sleeps, 3);
     }
 }
