@@ -44,8 +44,9 @@
 //!
 //! Profile selection from the assignment is the DNS path's ([`Assignments::usable`]).
 
-use std::sync::Arc;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
@@ -82,6 +83,9 @@ pub mod refusal {
     pub const UNVERIFIABLE: &str = "unverifiable";
 }
 
+/// Maximum recent current-boot complete controller reads kept in memory to bound pre-NTP leases.
+const MAX_BOOT_READS: usize = 16;
+
 /// An assignment with its lease.
 #[derive(Debug)]
 pub struct Held {
@@ -89,6 +93,10 @@ pub struct Held {
     pub assignment: Arc<Assignment>,
     /// The configs it may grant under.
     pub paired: Paired,
+    /// Monotonic `CLOCK_BOOTTIME` expiry (seconds) when this assignment rests on a complete
+    /// controller read started in the current boot. Never persisted to disk, so pre-reboot leases
+    /// stay fail-closed until NTP sync completes.
+    pub boot_expires: Option<i64>,
 }
 
 /// Config-local UniFi assignment holder published inside [`ActiveState`].
@@ -213,6 +221,8 @@ pub struct Assignments {
     base: AtomicI64,
     /// This boot's id, stored with the floor.
     boot_id: Option<String>,
+    /// Complete controller reads started in this boot (`(read_id, started_boot_s)`), in memory only.
+    boot_reads: Mutex<VecDeque<(String, i64)>>,
 }
 
 impl Default for Assignments {
@@ -222,6 +232,7 @@ impl Default for Assignments {
             changed: Notify::new(),
             base: AtomicI64::new(i64::MIN),
             boot_id: None,
+            boot_reads: Mutex::new(VecDeque::new()),
         }
     }
 }
@@ -258,6 +269,7 @@ impl Assignments {
                     lease: lease.clone(),
                     assignment: Arc::new(a),
                     paired: state.unifi_assignment_paired.clone().unwrap_or_default(),
+                    boot_expires: None,
                 }))),
                 Err(e) => tracing::warn!(
                     "the stored UniFi assignment doesn't parse: {}",
@@ -334,6 +346,39 @@ impl Assignments {
         self.checked_in(None, generation, config, synced, now)
     }
 
+    /// Records that this boot started a complete controller read `read_id` at `CLOCK_BOOTTIME`
+    /// `started_boot` seconds. Leases built from this read can be aged monotonically before NTP
+    /// sync finishes.
+    pub fn record_boot_read(&self, read_id: &str, started_boot: i64) {
+        let mut g = self
+            .boot_reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.len() >= MAX_BOOT_READS {
+            g.pop_front();
+        }
+        g.push_back((read_id.to_owned(), started_boot));
+    }
+
+    /// Computes a monotonic `CLOCK_BOOTTIME` expiry if `lease` comes from a complete controller
+    /// read started in the current boot.
+    pub(crate) fn boot_expires_for(&self, lease: &AssignmentLease) -> Option<i64> {
+        let read_id = lease.read_id.as_deref()?;
+        let started_boot = self
+            .boot_reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .rev()
+            .find(|(id, _)| id == read_id)
+            .map(|(_, b)| *b)?;
+        let duration = lease
+            .expires_at
+            .saturating_sub(lease.observed_at)
+            .clamp(0, i64::try_from(MAX_MAX_AGE_S).unwrap_or(i64::MAX));
+        Some(started_boot.saturating_add(duration))
+    }
+
     /// Evaluates `slot` (or the current slot if `None`) against `generation` and `config`.
     pub(crate) fn checked_in(
         &self,
@@ -349,7 +394,14 @@ impl Assignments {
         if generation != Some(h.assignment.generation.as_str()) || !h.paired.grants_under(config) {
             return Err((refusal::MISSING, None));
         }
-        if !synced || now.wall.saturating_add(MAX_SKEW_S) < h.lease.observed_at {
+        if !synced {
+            return match h.boot_expires {
+                Some(boot_exp) if now.boot >= boot_exp => Err((refusal::EXPIRED, Some(h))),
+                Some(_) => Ok(h),
+                None => Err((refusal::UNVERIFIABLE, None)),
+            };
+        }
+        if now.wall.saturating_add(MAX_SKEW_S) < h.lease.observed_at {
             return Err((refusal::UNVERIFIABLE, None));
         }
         if self.observe(now) >= h.lease.expires_at {
@@ -527,6 +579,7 @@ pub async fn converge(
                     keep_floor(s, floor);
                 })
                 .await;
+            let boot_expires = edge.assignment.boot_expires_for(lease).or(h.boot_expires);
             if let Err(e) = saved {
                 // An earlier end holds at once, under the pairing in use.
                 if lease.expires_at < h.lease.expires_at {
@@ -534,6 +587,7 @@ pub async fn converge(
                         lease: lease.clone(),
                         assignment: Arc::clone(&h.assignment),
                         paired: h.paired.clone(),
+                        boot_expires: edge.assignment.boot_expires_for(lease),
                     }));
                 }
                 return Err(e);
@@ -542,6 +596,7 @@ pub async fn converge(
                 lease: lease.clone(),
                 assignment: Arc::clone(&h.assignment),
                 paired,
+                boot_expires,
             }));
         }
         return Ok(());
@@ -576,10 +631,12 @@ pub async fn converge(
     }
     match stage(edge, client, lease, generation, offer.config).await {
         Ok(a) => {
+            let boot_expires = edge.assignment.boot_expires_for(lease);
             edge.assignment.store(Some(Held {
                 lease: lease.clone(),
                 assignment: Arc::new(a),
                 paired: Paired::with(offer.config),
+                boot_expires,
             }));
             Ok(())
         }
@@ -697,6 +754,7 @@ async fn clear_persisted_lease(edge: &Edge) -> Result<()> {
 
 async fn recheck_if_changed(edge: &Edge, before: Option<String>) {
     if in_use(edge) != before {
+        edge.heartbeat_now.notify_one();
         crate::network_dns::refresh_ingress(edge);
         edge.dns.listeners.probe.notify_one();
         edge.bypass.recheck_all(edge).await;
@@ -795,11 +853,15 @@ pub(crate) async fn commit_for_activation(
         )
         .await
         {
-            Ok(()) => Arc::new(Slot::new(Some(Arc::new(Held {
-                lease: staged.lease.clone(),
-                assignment: Arc::clone(&staged.assignment),
-                paired: Paired::with(&t.config_version),
-            })))),
+            Ok(()) => {
+                let boot_expires = edge.assignment.boot_expires_for(&staged.lease);
+                Arc::new(Slot::new(Some(Arc::new(Held {
+                    lease: staged.lease.clone(),
+                    assignment: Arc::clone(&staged.assignment),
+                    paired: Paired::with(&t.config_version),
+                    boot_expires,
+                }))))
+            }
             Err(e) => {
                 tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
                 Arc::new(Slot::new(None))
@@ -936,6 +998,9 @@ pub async fn run(edge: Arc<Edge>) -> Result<()> {
             (check_active(&edge, &active), edge.assignment.held_in(&active))
         };
         let now_seen = held.as_ref().map(|h| (h.lease.id.clone(), grants));
+        if seen != now_seen {
+            edge.heartbeat_now.notify_one();
+        }
         if let (Some((was, true)), Some((id, false))) = (&seen, &now_seen)
             && was == id
         {
@@ -955,9 +1020,17 @@ pub async fn run(edge: Arc<Edge>) -> Result<()> {
         }
         // Wake when the lease ends, not up to a check later.
         let judged = edge.assignment.time(now);
+        let synced = edge.clock.synced();
         let wait = held
             .filter(|_| grants)
-            .and_then(|h| u64::try_from(h.lease.expires_at.saturating_sub(judged)).ok())
+            .and_then(|h| {
+                let left = if synced {
+                    h.lease.expires_at.saturating_sub(judged)
+                } else {
+                    h.boot_expires?.saturating_sub(now.boot)
+                };
+                u64::try_from(left).ok()
+            })
             .map_or(CHECK_EVERY, |s| CHECK_EVERY.min(Duration::from_secs(s)));
         tokio::select! {
             () = edge.assignment.changed.notified() => {}
@@ -978,6 +1051,7 @@ mod tests {
             id: id.into(),
             observed_at: expires_at - 3600,
             expires_at,
+            read_id: None,
         }
     }
 
@@ -987,12 +1061,14 @@ mod tests {
                 id: id.into(),
                 observed_at,
                 expires_at,
+                read_id: None,
             },
             assignment: Arc::new(Assignment {
                 generation: generation.into(),
                 ..Default::default()
             }),
             paired: Paired::with(C1),
+            boot_expires: None,
         })
     }
 
@@ -1232,11 +1308,13 @@ mod tests {
             id: id.clone(),
             observed_at: 10,
             expires_at: 10,
+            read_id: None,
         }));
         assert!(!lease_ok(&AssignmentLease {
             id: id.clone(),
             observed_at: 0,
             expires_at: i64::try_from(MAX_MAX_AGE_S).unwrap() + 1,
+            read_id: None,
         }));
         assert!(!lease_ok(&lease("../x", 10_000)));
     }
@@ -1289,6 +1367,85 @@ mod tests {
         assert!(
             Assignments::load(&layout, &state).held().is_none(),
             "a changed file isn't used"
+        );
+    }
+
+    #[test]
+    fn unsynced_boot_read_ages_on_boottime_while_pre_reboot_stays_unverifiable() {
+        let a = Assignments::default();
+        let s1 = Some("s1");
+        let id = "c".repeat(64);
+
+        // Pre-reboot persisted lease (no boot_expires) stays strictly fail-closed while unsynced.
+        let mut pre_reboot = held(&id, "s1", 1_000, 1_300).unwrap();
+        pre_reboot.lease.read_id = Some("read-pre".into());
+        pre_reboot.boot_expires = None;
+        a.store(Some(pre_reboot));
+        assert_eq!(
+            a.usable(
+                s1,
+                Some(C1),
+                false,
+                Now {
+                    wall: 1_010,
+                    boot: 20
+                }
+            )
+            .unwrap_err(),
+            refusal::UNVERIFIABLE
+        );
+
+        // A complete read started in this boot at boot=10s with a 300s lease grants while unsynced
+        // until boot=310s, even if the unsynced wall clock is far in the past (e.g. 1970).
+        a.record_boot_read("read-boot", 10);
+        let l = AssignmentLease {
+            id: id.clone(),
+            observed_at: 1_700_000_000,
+            expires_at: 1_700_000_300,
+            read_id: Some("read-boot".into()),
+        };
+        let boot_exp = a.boot_expires_for(&l);
+        assert_eq!(boot_exp, Some(310));
+        a.store(Some(Held {
+            lease: l,
+            assignment: Arc::new(Assignment {
+                generation: "s1".into(),
+                ..Default::default()
+            }),
+            paired: Paired::with(C1),
+            boot_expires: boot_exp,
+        }));
+        assert!(a.usable(s1, Some(C1), false, Now { wall: 50, boot: 309 }).is_ok());
+        assert_eq!(
+            a.usable(s1, Some(C1), false, Now { wall: 50, boot: 310 })
+                .unwrap_err(),
+            refusal::EXPIRED
+        );
+        // Once NTP syncs, wall-clock validation takes over seamlessly.
+        assert!(
+            a.usable(
+                s1,
+                Some(C1),
+                true,
+                Now {
+                    wall: 1_700_000_100,
+                    boot: 110,
+                }
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            a.usable(
+                s1,
+                Some(C1),
+                true,
+                Now {
+                    wall: 1_700_000_300,
+                    boot: 110,
+                }
+            )
+            .unwrap_err(),
+            refusal::EXPIRED
         );
     }
 }

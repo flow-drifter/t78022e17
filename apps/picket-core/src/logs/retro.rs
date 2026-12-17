@@ -1205,6 +1205,8 @@ fn apply_hits_in(
     for (key, g) in &tally.groups {
         let domain = crate::psl::grouping_key(&g.bad_name);
         let device = super::evidence::device_of(&g.rec);
+        let title_device =
+            crate::unifi::topology::device_display_name(tx, &g.rec)?.unwrap_or_else(|| device.clone());
         let mut details = json!({
             "source": "feed", "feed": g.run.feed, "category": g.cat, "domain": domain,
             "name": g.rec.qname, "value": g.value, "rule": g.entry.raw, "line": g.entry.line,
@@ -1220,7 +1222,7 @@ fn apply_hits_in(
             key.clone(),
             format!(
                 "{} got an answer for {}, which feed {} now blocks",
-                crate::util::sanitize_for_message(&device, 128),
+                crate::util::sanitize_for_message(&title_device, 128),
                 crate::util::sanitize_for_message(&domain, 256),
                 crate::util::sanitize_for_message(&g.run.feed, 128)
             ),

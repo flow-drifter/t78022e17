@@ -1023,7 +1023,7 @@ impl<'a> Ctx<'a> {
             NameRoute::Zone(zone, fallback) => {
                 log.pass = Some(PassReason::Forward(Arc::clone(&zone.id)));
                 let got = self.fetch_zone(qn, zone, fallback).await;
-                return self.answer_out(log, got).await;
+                return self.answer_out(log, got, None).await;
             }
             NameRoute::Default => {}
         }
@@ -1058,24 +1058,25 @@ impl<'a> Ctx<'a> {
             Verdict::Pass { .. } => "pass",
         });
         self.note_cold(log, &lad);
-        let (allowed, temp_allowed, exception) = match lad.verdict {
+        let (allowed, temp_allowed, mut temp_allow_cap, exception) = match lad.verdict {
             Verdict::Block(h) => return self.bundle_block(log, &h, 3, Stage::Query, None, None),
             Verdict::Rewrite(h, ans) => return self.rewrite(log, &h, ans).await,
             Verdict::HostMapping(h, ips) => return self.host_mapping(log, &h, &ips).await,
             // edge.md §11: the reason is built only if the record is kept (QLog::fill).
             Verdict::TempAllow(h) => {
+                let cap = h.remaining_s;
                 log.pass = Some(PassReason::TempAllow(h));
-                (true, true, false)
+                (true, true, cap, false)
             }
             Verdict::Allow(h) => {
                 log.pass = Some(PassReason::Allow(h));
-                (true, false, false)
+                (true, false, None, false)
             }
             Verdict::Pass { exception, by } => {
                 if let Some(h) = by {
                     log.pass = Some(PassReason::Exception(h));
                 }
-                (false, false, exception)
+                (false, false, None, exception)
             }
         };
 
@@ -1114,11 +1115,13 @@ impl<'a> Ctx<'a> {
         };
         if check
             && let Got::Answer { entry, age, .. } = &got
-            && let Some(out) = self.response_checks(log, &who, entry, *age).await
+            && let Some(out) = self
+                .response_checks(log, &who, entry, *age, &mut temp_allow_cap)
+                .await
         {
             return out;
         }
-        self.answer_out(log, got).await
+        self.answer_out(log, got, temp_allow_cap).await
     }
 
     fn note_cold(&self, log: &mut QLog<'_>, lad: &LadderOut) {
@@ -1344,8 +1347,11 @@ impl<'a> Ctx<'a> {
     }
 
     /// The reply for what the cache or upstreams gave (allowed path, forward zones included):
-    /// its addresses go through the firewall ensure point first (edge.md §4, §9).
-    async fn answer_out(&self, log: &mut QLog<'_>, got: Got) -> Outbound {
+    /// its addresses go through the firewall ensure point first.
+    ///
+    /// When the answer depended on a temporary allow (`temp_allow_cap`), both the served DNS TTL
+    /// and the firewall ipset timeout are capped to that allow's remaining lifetime.
+    async fn answer_out(&self, log: &mut QLog<'_>, got: Got, temp_allow_cap: Option<u32>) -> Outbound {
         let to = &self.to;
         match got {
             Got::Fail { cause, group } => self.resolution_failed(log, cause, &group),
@@ -1357,8 +1363,14 @@ impl<'a> Ctx<'a> {
                 ms,
                 group,
             } => {
-                let clamp = self.profile.cfg.ttl;
-                let stale_ttl = self.rt.cache.stale_ttl_s;
+                let mut clamp = self.profile.cfg.ttl;
+                if let Some(cap) = temp_allow_cap {
+                    clamp.max = clamp.max.min(cap);
+                    clamp.min = clamp.min.min(clamp.max);
+                }
+                let stale_ttl = temp_allow_cap.map_or(self.rt.cache.stale_ttl_s, |cap| {
+                    self.rt.cache.stale_ttl_s.min(cap)
+                });
                 let params = ServeParams {
                     age_s: age,
                     clamp,
@@ -1891,12 +1903,18 @@ impl<'a> Ctx<'a> {
         who: &Who<'_>,
         entry: &Arc<Entry>,
         age: u32,
+        temp_allow_cap: &mut Option<u32>,
     ) -> Option<Outbound> {
         let span = self.trace.begin("response_checks", None);
         let facts = entry.value.facts();
         let allows = self.edge.dns.temp_allows(self.edge);
         let bundles = &self.active.bundles;
         let profile = self.profile;
+        let tighten = |dst: &mut Option<u32>, cap: Option<u32>| {
+            if let Some(c) = cap {
+                *dst = Some(dst.map_or(c, |cur| cur.min(c)));
+            }
+        };
         for name in &facts.chain {
             let Ok(qn) = QName::from_labels(name.as_name().labels()) else {
                 continue;
@@ -1925,8 +1943,9 @@ impl<'a> Ctx<'a> {
                         Some((entry, age, None, None)),
                     ));
                 }
-                Verdict::TempAllow(_) => {
+                Verdict::TempAllow(h) => {
                     log.rec.temp_allowed = true;
+                    tighten(temp_allow_cap, h.remaining_s);
                 }
                 Verdict::Allow(_) | Verdict::Rewrite(_, _) | Verdict::Pass { .. } => {}
             }
@@ -1962,8 +1981,9 @@ impl<'a> Ctx<'a> {
                         Some((entry, age, Some(a.ip), None)),
                     ));
                 }
-                Verdict::TempAllow(_) => {
+                Verdict::TempAllow(h) => {
                     log.rec.temp_allowed = true;
+                    tighten(temp_allow_cap, h.remaining_s);
                 }
                 Verdict::Allow(_) | Verdict::Rewrite(_, _) | Verdict::Pass { .. } => {}
             }
@@ -1996,8 +2016,9 @@ impl<'a> Ctx<'a> {
                         Some((entry, age, None, Some(t))),
                     ));
                 }
-                Verdict::TempAllow(_) => {
+                Verdict::TempAllow(h) => {
                     log.rec.temp_allowed = true;
+                    tighten(temp_allow_cap, h.remaining_s);
                 }
                 Verdict::Allow(_) | Verdict::Rewrite(_, _) | Verdict::Pass { .. } => {}
             }

@@ -84,7 +84,7 @@ impl Mailbox {
                             m.recreated_sets.push(s.clone());
                         }
                     }
-                    m.gap_ms = m.gap_ms.max(r.gap_ms);
+                    m.since_verified_ms = m.since_verified_ms.max(r.since_verified_ms);
                 }
             }
         }
@@ -263,7 +263,7 @@ mod tests {
         for i in 0..1000 {
             s.publish_repaired(&RulesRepaired {
                 missing: vec![format!("jump4:br{}", i % 3)],
-                gap_ms: i,
+                since_verified_ms: i,
                 recreated_sets: if i == 10 { vec!["picket4".into()] } else { vec![] },
             });
             s.publish_conditions(&Conditions {
@@ -275,7 +275,7 @@ mod tests {
         let r = p.repaired.unwrap();
         assert_eq!(r.missing.len(), 3);
         assert_eq!(r.recreated_sets, vec!["picket4".to_string()]);
-        assert_eq!(r.gap_ms, 999);
+        assert_eq!(r.since_verified_ms, 999);
         assert!(!p.conditions.unwrap().helper_disabled); // the latest
         assert!(m.take().is_empty());
     }

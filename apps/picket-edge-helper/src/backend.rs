@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ipnet::IpNet;
 use picket_api::helper::{IfName, sets};
 
 use crate::ipset::client::NetlinkIpset;
@@ -69,6 +70,9 @@ pub trait Backend: Send + Sync + 'static {
     /// Runs `iptables-restore --noflush` on `text`, escapes undone ([`exec::restore_bytes`]).
     fn restore(&self, family: Family, text: &str) -> Result<(), ExecError>;
     fn addresses(&self) -> Result<Vec<IfAddr>, ExecError>;
+    /// Flushes UDP/TCP port-53 conntrack flows originating from `src_nets` in `family` after a
+    /// DNS redirect rule is added, removed, moved, or bypassed.
+    fn flush_dns_conntrack(&self, family: Family, src_nets: &[IpNet]) -> Result<(), ExecError>;
 
     // clocks
     /// Wall clock, Unix milliseconds.
@@ -234,6 +238,10 @@ impl Backend for RealBackend {
     fn addresses(&self) -> Result<Vec<IfAddr>, ExecError> {
         let out = exec::run("ip", &["-j", "addr", "show"], None, IP_TIMEOUT, IP_MAX)?;
         exec::parse_ip_addr_json(&out.stdout)
+    }
+
+    fn flush_dns_conntrack(&self, family: Family, src_nets: &[IpNet]) -> Result<(), ExecError> {
+        exec::flush_dns_conntrack(family, src_nets)
     }
 
     #[expect(

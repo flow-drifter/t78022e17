@@ -196,10 +196,18 @@ impl Edge {
     /// Publishes `state` as the active snapshot and adopts its config-local UniFi assignment slot
     /// so subsequent lookups stay consistent with the published configuration.
     pub fn publish_active(&self, state: Arc<ActiveState>) {
+        let prev_id = self.assignment.held().map(|h| h.lease.id.clone());
         let slot = state.assignment.clone();
+        let next_id = slot
+            .as_deref()
+            .and_then(crate::assignment::Slot::load)
+            .map(|h| h.lease.id.clone());
         self.active.store(state);
         if let Some(slot) = slot {
             self.assignment.adopt_slot_if_changed(slot);
+        }
+        if next_id != prev_id {
+            self.heartbeat_now.notify_one();
         }
     }
 

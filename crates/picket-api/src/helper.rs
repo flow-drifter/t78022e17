@@ -456,6 +456,8 @@ pub struct LocalDst {
 #[serde(default)]
 pub struct CatchAllFinding {
     pub interface: String,
+    /// `ipv4` or `ipv6`.
+    pub family: String,
     /// `allow`, `drop` or `partial`.
     pub found: String,
 }
@@ -467,9 +469,9 @@ pub struct RulesRepaired {
     /// `jump6:<if>`, `dns6:<if>`, and `moved4:<if>` / `moved6:<if>` / `moved-dns6:<if>` for a
     /// jump moved back above its catch-all.
     pub missing: Vec<String>,
-    /// Upper bound of the repair gap: milliseconds since the repaired objects were last seen
-    /// in place (the largest among them).
-    pub gap_ms: u64,
+    /// Upper bound since the repaired objects were last verified in place (milliseconds; largest
+    /// among the repaired objects), not proven downtime.
+    pub since_verified_ms: u64,
     pub recreated_sets: Vec<String>,
 }
 

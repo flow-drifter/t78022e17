@@ -153,9 +153,11 @@ pub struct Schema {
 /// Version 56: an edge's gateway is kept (`unifi_edge_state.gateway_id`).
 /// Version 57: profiles carry their own editable DNS label (`profiles.dns_name`), separate from
 /// their immutable internal `id`.
+/// Version 58: `bundle_psl_hits.icann` records whether each blocked public suffix belongs to the
+/// ICANN section (warning) or the PSL private section (info).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 57,
+    version: 58,
     sql: CORE_SQL,
 };
 
@@ -2127,20 +2129,22 @@ CREATE TABLE cold_share_state (
 ) STRICT, WITHOUT ROWID;
 
 -- bundle_psl_hits (compiler::guard, #49): the rules of each (bundle, feed) that block a public
--- suffix below the top level, the durable affected set behind that pair's one grouped
--- `bundle_guardrail` (`bundle_guardrail:{bundle}:public_suffix:{feed}`). A row goes when its rule
--- leaves the bundle (or the feed, or the bundle, goes). alerted: the alert has shown this rule's
--- suffix; a suffix no row of which is alerted is newly affected and reopens a resolved alert.
+-- suffix below the top level, the durable affected set behind that pair's grouped
+-- `bundle_guardrail` alerts (ICANN as Warning under `public_suffix`, private-section entries as
+-- Info under `public_suffix_private`). A row goes when its rule leaves the bundle (or the feed,
+-- or the bundle, goes). alerted: the alert has shown this rule's suffix; a suffix no row of which
+-- is alerted is newly affected and reopens a resolved alert.
 CREATE TABLE bundle_psl_hits (
     bundle_id TEXT NOT NULL,
     feed_id TEXT NOT NULL,
     rule_hash TEXT NOT NULL,
     suffix TEXT NOT NULL,
+    icann INTEGER NOT NULL DEFAULT 1,
     identity_json TEXT NOT NULL,
     alerted INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (bundle_id, feed_id, rule_hash)
 ) STRICT, WITHOUT ROWID;
-CREATE INDEX bundle_psl_hits_suffix ON bundle_psl_hits(bundle_id, feed_id, suffix);
+CREATE INDEX bundle_psl_hits_suffix ON bundle_psl_hits(bundle_id, feed_id, icann, suffix);
 
 -- preset_pending (feeds::presets, #76): a preset install whose feeds a listing adds later (a
 -- GitHub provider's files exist only once it has listed them). One row per preset provider, so
@@ -2196,6 +2200,7 @@ CREATE TABLE unifi_reads (
     cap_adoption INTEGER NOT NULL,
     cap_port_history INTEGER NOT NULL,
     cap_nat INTEGER NOT NULL,
+    clock_synced INTEGER NOT NULL DEFAULT 1,
     error_code TEXT,
     error_detail TEXT
 ) STRICT;
@@ -2448,6 +2453,7 @@ CREATE TABLE unifi_membership (
     read_id TEXT NOT NULL,
     objects TEXT NOT NULL,
     icon TEXT,
+    name TEXT,
     listed INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX unifi_membership_mac ON unifi_membership(generation, site_id, mac, at_ms);

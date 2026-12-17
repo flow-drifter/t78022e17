@@ -53,9 +53,15 @@ pub mod tls;
 pub mod transport;
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::pin::Pin;
+use std::sync::atomic::{
+    AtomicBool, AtomicU32, AtomicU64,
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
+};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
@@ -282,6 +288,9 @@ pub struct Upstream {
     rtt: RttStats,
     breaker: Breaker,
     inflight: AtomicU32,
+    /// At most one hedged-out attempt runs to completion in the background per upstream so
+    /// silently blackholed upstreams time out and open their breaker without unbounded tasks.
+    monitor_active: AtomicBool,
     pub counters: Arc<UpstreamCounters>,
 }
 
@@ -315,6 +324,7 @@ impl Upstream {
             rtt: RttStats::new(),
             breaker: Breaker::new(),
             inflight: AtomicU32::new(0),
+            monitor_active: AtomicBool::new(false),
             counters,
         }))
     }
@@ -330,7 +340,7 @@ impl Upstream {
 
     fn score(&self) -> u64 {
         let rtt = match self.rtt.ewma_us.load(Relaxed) {
-            0 => 1_000,
+            0 => u64::try_from((HEDGE_MAX / 2).as_micros()).unwrap_or(125_000),
             v => v,
         };
         rtt.saturating_mul(u64::from(self.inflight.load(Relaxed)) + 1)
@@ -773,41 +783,141 @@ impl UpstreamPool {
             candidates.remove(i);
         }
     }
+}
 
-    async fn attempt(
+struct MonitorGuard(Arc<Upstream>);
+
+impl Drop for MonitorGuard {
+    fn drop(&mut self) {
+        self.0.monitor_active.store(false, Release);
+    }
+}
+
+type AttemptFut = Pin<Box<dyn Future<Output = Attempt> + Send + 'static>>;
+
+/// An in-flight upstream attempt paired with its query-local trace span. When a hedge wins, the
+/// query's span ends immediately while the owned `'static` attempt future can be detached to
+/// observe whether the losing primary was merely slow or silently blackholed.
+struct InFlight<'a> {
+    u: Arc<Upstream>,
+    span: Option<super::trace::Span<'a>>,
+    fut: Option<AttemptFut>,
+}
+
+impl Future for InFlight<'_> {
+    type Output = Attempt;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let Some(fut) = self.fut.as_mut() else {
+            return Poll::Pending;
+        };
+        match fut.as_mut().poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(r) => {
+                self.fut = None;
+                if let Some(span) = self.span.take() {
+                    span.end(match &r {
+                        Attempt::Ok(_) => "answer",
+                        Attempt::Fail(_, cause) | Attempt::Unjudged(_, cause) => cause.as_str(),
+                    });
+                }
+                Poll::Ready(r)
+            }
+        }
+    }
+}
+
+impl UpstreamPool {
+    fn start_attempt<'a>(
         &self,
-        mut guard: ProbeGuard,
+        guard: ProbeGuard,
         req: &ResolveRequest,
         kind: AttemptKind,
         limits: &AnswerLimits,
-        trace: Trace<'_>,
-    ) -> Attempt {
-        let span = trace.begin("upstream_attempt", Some(&guard.u.id));
+        trace: Trace<'a>,
+    ) -> InFlight<'a> {
+        let u = Arc::clone(&guard.u);
+        let span = trace.begin("upstream_attempt", Some(&u.id));
         span.attr(|s| s.role = Some(kind.as_str().into()));
-        let r = self
-            .attempt_inner(
-                Arc::clone(&guard.u),
-                req,
-                matches!(kind, AttemptKind::Hedge),
-                limits,
-            )
-            .await;
-        span.end(match &r {
-            Attempt::Ok(_) => "answer",
-            Attempt::Fail(_, cause) | Attempt::Unjudged(_, cause) => cause.as_str(),
-        });
+        let qname = req.qname.clone();
+        let qtype = req.qtype;
+        let qclass = req.qclass;
+        let do_up = req.do_up;
+        let cd = req.cd;
+        let reject_stale = req.reject_stale;
+        let limits = *limits;
+        let attempt_timeout = self.attempt_timeout;
+        let hedge = matches!(kind, AttemptKind::Hedge);
+        let fut: AttemptFut = Box::pin(Self::run_attempt(
+            guard,
+            qname,
+            qtype,
+            qclass,
+            do_up,
+            cd,
+            reject_stale,
+            hedge,
+            limits,
+            attempt_timeout,
+        ));
+        InFlight {
+            u,
+            span: Some(span),
+            fut: Some(fut),
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "owned query inputs for detachable attempt"
+    )]
+    async fn run_attempt(
+        mut guard: ProbeGuard,
+        qname: WireName,
+        qtype: u16,
+        qclass: u16,
+        do_up: bool,
+        cd: bool,
+        reject_stale: bool,
+        hedge: bool,
+        limits: AnswerLimits,
+        attempt_timeout: Duration,
+    ) -> Attempt {
+        let u = Arc::clone(&guard.u);
+        let r = Self::attempt_inner(
+            u,
+            &qname,
+            qtype,
+            qclass,
+            do_up,
+            cd,
+            reject_stale,
+            hedge,
+            &limits,
+            attempt_timeout,
+        )
+        .await;
         // An attempt that judged the upstream reset the breaker's probe (success or failure); an
         // unjudged one leaves the guard to give the slot back.
         guard.active = guard.active && matches!(r, Attempt::Unjudged(..));
         r
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "owned query inputs for detachable attempt"
+    )]
     async fn attempt_inner(
-        &self,
         u: Arc<Upstream>,
-        req: &ResolveRequest,
+        qname: &WireName,
+        qtype: u16,
+        qclass: u16,
+        do_up: bool,
+        cd: bool,
+        reject_stale: bool,
         hedge: bool,
         limits: &AnswerLimits,
+        attempt_timeout: Duration,
     ) -> Attempt {
         u.counters.queries.fetch_add(1, Relaxed);
         if hedge {
@@ -825,24 +935,18 @@ impl UpstreamPool {
         let mut buf = [0u8; 512];
         let params = picket_wire::upstream::QueryParams {
             id: 0,
-            cd: req.cd,
-            do_bit: req.do_up,
+            cd,
+            do_bit: do_up,
             pad,
         };
-        let n = match picket_wire::upstream::write_query(
-            &mut buf,
-            req.qname.as_name(),
-            req.qtype,
-            req.qclass,
-            &params,
-        ) {
+        let n = match picket_wire::upstream::write_query(&mut buf, qname.as_name(), qtype, qclass, &params) {
             Ok(n) => n,
             Err(_) => return Attempt::Unjudged(u, Cause::Invalid),
         };
         let start = Instant::now();
         let raw = u
             .transport
-            .query_leg(&buf[..n], self.attempt_timeout, u.rtt.p99())
+            .query_leg(&buf[..n], attempt_timeout, u.rtt.p99())
             .await;
         let rtt = start.elapsed();
         let (raw, stream_leg) = match raw {
@@ -877,9 +981,9 @@ impl UpstreamPool {
         }
         let sent = SentQuery {
             id: 0,
-            qname: req.qname.as_name(),
-            qtype: req.qtype,
-            qclass: req.qclass,
+            qname: qname.as_name(),
+            qtype,
+            qclass,
         };
         match picket_wire::check_answer(&raw, &sent, limits) {
             Ok(a) => {
@@ -893,7 +997,7 @@ impl UpstreamPool {
                     .rtt_ms
                     .record_ms_from_us(picket_api::duration::as_micros_u64(rtt));
                 u.breaker.success();
-                if req.reject_stale && a.facts.stale {
+                if reject_stale && a.facts.stale {
                     return Attempt::Fail(u, Cause::Stale);
                 }
                 Attempt::Ok(Box::new(Resolved {
@@ -940,28 +1044,45 @@ impl UpstreamPool {
         };
         tried.insert(Arc::clone(&first.u.id));
         let hedge_at = tokio::time::Instant::now() + first.u.hedge_after();
-        inflight.push(Box::pin(self.attempt(
-            first,
-            req,
-            AttemptKind::Primary,
-            &limits,
-            trace,
-        )));
+        inflight.push(self.start_attempt(first, req, AttemptKind::Primary, &limits, trace));
         loop {
             let can_hedge = !hedged && inflight.len() == 1;
             tokio::select! {
                 r = inflight.next() => {
                     match r {
-                        // The other attempts are dropped (cancelled) here; their guards give
-                        // back any probe slot they held.
-                        Some(Attempt::Ok(res)) => return Ok(*res),
+                        Some(Attempt::Ok(res)) => {
+                            // Detach at most one losing attempt per upstream so silently dropped
+                            // upstreams still hit ATTEMPT_TIMEOUT and open their circuit breaker,
+                            // while transiently slow upstreams finish and record their real RTT.
+                            for mut rem in inflight {
+                                drop(rem.span.take());
+                                let Some(fut) = rem.fut.take() else { continue };
+                                let u = rem.u;
+                                if u.monitor_active
+                                    .compare_exchange(false, true, AcqRel, Acquire)
+                                    .is_ok()
+                                {
+                                    tokio::spawn(async move {
+                                        let _guard = MonitorGuard(u);
+                                        let _ = fut.await;
+                                    });
+                                }
+                            }
+                            return Ok(*res);
+                        }
                         Some(Attempt::Fail(_u, cause) | Attempt::Unjudged(_u, cause)) => {
                             last = Some(cause);
                             if inflight.is_empty() {
                                 match self.pick(g, &tried, req.exclude.as_ref()) {
                                     Some(next) => {
                                         tried.insert(Arc::clone(&next.u.id));
-                                        inflight.push(Box::pin(self.attempt(next, req, AttemptKind::Retry, &limits, trace)));
+                                        inflight.push(self.start_attempt(
+                                            next,
+                                            req,
+                                            AttemptKind::Retry,
+                                            &limits,
+                                            trace,
+                                        ));
                                     }
                                     None => return Err(Failure { cause: last.unwrap_or(Cause::Down) }),
                                 }
@@ -974,7 +1095,7 @@ impl UpstreamPool {
                     hedged = true;
                     if let Some(next) = self.pick(g, &tried, req.exclude.as_ref()) {
                         tried.insert(Arc::clone(&next.u.id));
-                        inflight.push(Box::pin(self.attempt(next, req, AttemptKind::Hedge, &limits, trace)));
+                        inflight.push(self.start_attempt(next, req, AttemptKind::Hedge, &limits, trace));
                     }
                 }
                 _ = tokio::time::sleep_until(deadline) => {
@@ -1420,7 +1541,7 @@ mod tests {
         let tried = HashSet::new();
         let admitted = pool.pick(&req.group, &tried, None).expect("half-open probe");
         let limits = UpstreamPool::answer_limits(req.group.max_rrset);
-        let hedge = pool.attempt(admitted, &req, AttemptKind::Hedge, &limits, Trace::default());
+        let hedge = pool.start_attempt(admitted, &req, AttemptKind::Hedge, &limits, Trace::default());
         assert!(!u.breaker.selectable(Instant::now()));
         drop(hedge);
         assert!(pool.pick(&req.group, &tried, None).is_some());

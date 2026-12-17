@@ -4054,10 +4054,15 @@ impl FwClient {
                 (!families.is_empty()).then_some(serde_json::Value::Object(families)),
             ));
         }
-        for f in c.fw_catch_all.iter().take(64) {
+        for f in c.fw_catch_all.iter().take(128) {
+            let key = format!(
+                "{}:{}",
+                crate::diag::truncate(&f.interface, 32),
+                crate::diag::truncate(&f.family, 8)
+            );
             cur.push((
                 condition_kind::FW_CATCH_ALL.into(),
-                Some(crate::diag::truncate(&f.interface, 32)),
+                Some(key),
                 Some(serde_json::Value::String(crate::diag::truncate(&f.found, 16))),
             ));
         }
@@ -4180,7 +4185,7 @@ impl FwClient {
                             .collect::<Vec<_>>()
                             .into(),
                     ),
-                    ("gap_ms", r.gap_ms.into()),
+                    ("since_verified_ms", r.since_verified_ms.into()),
                 ]);
                 ff.insert(
                     "recreated_sets".into(),
@@ -5686,6 +5691,7 @@ mod tests {
                 ..Default::default()
             }),
             paired: Default::default(),
+            boot_expires: None,
         }));
         all
     }
@@ -6540,7 +6546,7 @@ mod tests {
         let before = f.st().ensured.len();
         f.event(
             kind::RULES_REPAIRED,
-            serde_json::json!({"missing": ["set picket4"], "gap_ms": 5, "recreated_sets": ["picket4"]}),
+            serde_json::json!({"missing": ["set picket4"], "since_verified_ms": 5, "recreated_sets": ["picket4"]}),
         );
         // Every key counts as absent until its own re-send is acked.
         assert!(until(Duration::from_secs(5), || c.unconfirmed_count() > 0).await);
@@ -9330,7 +9336,7 @@ mod tests {
         let last = c.shadow().live_keys(SetId::P4, now).last().unwrap().0;
         f.event(
             kind::RULES_REPAIRED,
-            serde_json::json!({"missing": ["set picket4"], "gap_ms": 5, "recreated_sets": ["picket4"]}),
+            serde_json::json!({"missing": ["set picket4"], "since_verified_ms": 5, "recreated_sets": ["picket4"]}),
         );
         assert!(until(Duration::from_secs(5), || c.unconfirmed_count() > 0).await);
         let fw = ProfileFirewall::default();
@@ -9411,7 +9417,7 @@ mod tests {
         let last = c.shadow().live_keys(SetId::P4, now).last().unwrap().0;
         f.event(
             kind::RULES_REPAIRED,
-            serde_json::json!({"missing": ["set picket4"], "gap_ms": 5, "recreated_sets": ["picket4"]}),
+            serde_json::json!({"missing": ["set picket4"], "since_verified_ms": 5, "recreated_sets": ["picket4"]}),
         );
         assert!(until(Duration::from_secs(5), || c.unconfirmed_count() > 0).await);
         c.set_allow(&[last], None);
@@ -11892,7 +11898,7 @@ mod tests {
             serde_json::json!({
                 "missing": ["set:picket4"],
                 "recreated_sets": ["picket4"],
-                "gap_ms": 5
+                "since_verified_ms": 5
             }),
         );
         assert!(

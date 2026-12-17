@@ -2218,3 +2218,114 @@ async fn response_stage_temp_allow_sets_temp_allowed_on_query_log() {
     assert!(q_clean.get("temp_allowed").is_none(), "{q_clean}");
     e.r.shutdown().await;
 }
+
+/// DNS replies permitted by a temporary allow cap both the wire TTL and the firewall ipset grant
+/// timeout to the temporary allow's remaining lifetime instead of serving the upstream's longer
+/// TTL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn temp_allow_caps_served_ttl_and_firewall_grant_to_remaining_lifetime() {
+    let h = helperkit::start();
+    let up = FakeUpstream::plain(|m: &Msg, _q: &[u8]| match m.qname.as_str() {
+        "alias.example" => Act::Answer(Ans::records(vec![
+            cname("alias.example", "blocked.example", 300),
+            a("blocked.example", "93.184.216.34", 300),
+        ])),
+        _ => Act::Answer(Ans::records(vec![a(&m.qname, "93.184.216.34", 300)])),
+    })
+    .await;
+    let core = MockCore::start().await;
+    let signer = CsrSigner::new(&[SNI, &format!("*.{SNI}")], (2026, 1, 1));
+    core.with(|s| s.csr_signer = Some(signer.clone()));
+    let b = build_bundle("b", &["||blocked.example^"], None);
+    let head = publish(&core, &b.head, &b.blobs);
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let mut cfg = config(
+        &up,
+        &head,
+        json!({"self_service": true, "max_duration": "1h", "max_active": 10, "rate_per_hour": 10}),
+        Some(1000),
+    );
+    // Zero grace so the ipset timeout reflects the served answer TTL directly.
+    cfg["profiles"]["default"]["firewall"] = json!({"add_entries": true, "grace_s": 0});
+    let id = core.set_config(&cfg);
+    let r = service::start(
+        Options {
+            config: Some(d.config.clone()),
+            data_dir: Some(d.data.clone()),
+            runtime_dir: d.run.clone(),
+        },
+        tuning(&d, h.path.clone()),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    let edge = Arc::clone(&r.edge);
+    assert!(
+        wait_until(T, || crate::support::live(&edge, id.as_str())
+            && !edge.dns.listeners.local_addrs("lan-dns").is_empty()
+            && edge.dns.certs.slot("lan-doh").is_some_and(|s| s.has_cert())
+            && !edge.dns.listeners.local_addrs("lan-doh").is_empty()
+            && edge.fw.view().modes.get("lo")
+                == Some(&picket_api::edge_config::FwMode::Enforce))
+        .await
+    );
+    helper_takes_allows(&edge).await;
+    let e = Env {
+        core,
+        up,
+        r,
+        ca: signer.ca_cert_pem.clone(),
+        head,
+        _d: d,
+    };
+
+    // 1. Trigger a block for blocked.example to obtain its block_id.
+    let m = udp_q(e.dns(), &Q::new("blocked.example", 1)).await;
+    assert!(m.ede_codes().contains(&15));
+    let bid = block_id(&m);
+
+    // 2. Create a short (90 s) temporary allow for blocked.example.
+    let (st, v) = e
+        .ext(
+            "PATCH",
+            Some(json!([{"block_id": bid, "expires_at": now() + 90}])),
+        )
+        .await;
+    assert_eq!(st, 200, "{v}");
+
+    // 3. Direct query-stage temp allow caps the 300 s upstream TTL to <= 90 s.
+    let m = udp_q(e.dns(), &Q::new("blocked.example", 1)).await;
+    assert_eq!(m.rcode, 0);
+    assert_eq!(m.answers.len(), 1, "{:?}", m.answers);
+    let ttl = m.answers[0].2;
+    assert!(
+        (1..=90).contains(&ttl),
+        "direct temp allow TTL should be <= 90, got {ttl}"
+    );
+
+    // The firewall grant timeout must also be capped to <= 90 s.
+    let fw_t = h
+        .members("picket4")
+        .into_iter()
+        .find(|(_, dst, _)| *dst == Some("93.184.216.34".parse().unwrap()))
+        .and_then(|(_, _, t)| t)
+        .expect("firewall grant for 93.184.216.34");
+    assert!(
+        (1..=90).contains(&fw_t),
+        "firewall grant timeout should be <= 90, got {fw_t}"
+    );
+
+    // 4. Response-stage (CNAME) temp allow also caps the 300 s upstream TTL to <= 90 s.
+    let m = udp_q(e.dns(), &Q::new("alias.example", 1)).await;
+    assert_eq!(m.rcode, 0);
+    assert!(!m.answers.is_empty());
+    for rr in &m.answers {
+        assert!(
+            (1..=90).contains(&rr.2),
+            "response-stage temp allow TTL should be <= 90, got {}",
+            rr.2
+        );
+    }
+    e.r.shutdown().await;
+}

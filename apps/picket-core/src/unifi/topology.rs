@@ -1007,7 +1007,13 @@ pub fn store_membership(
         let mut g: Vec<&str> = cl.groups.iter().map(String::as_str).collect();
         g.sort_unstable();
         g.dedup();
-        now.insert(cl.mac.clone(), (g.join(" "), cl.icon.clone(), true));
+        let name = cl
+            .name
+            .as_deref()
+            .filter(|n| !n.is_empty())
+            .or_else(|| cl.hostname.as_deref().filter(|n| !n.is_empty()))
+            .map(str::to_owned);
+        now.insert(cl.mac.clone(), (g.join(" "), cl.icon.clone(), name, true));
     }
     let mut tags: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for t in &site.tags {
@@ -1019,16 +1025,20 @@ pub fn store_membership(
         let mut t = tags.remove(d.mac.as_str()).unwrap_or_default();
         t.sort_unstable();
         t.dedup();
-        now.insert(d.mac.clone(), (t.join(" "), d.icon.clone(), true));
+        let name = (!d.name.is_empty()).then(|| d.name.clone());
+        now.insert(d.mac.clone(), (t.join(" "), d.icon.clone(), name, true));
     }
-    let last: BTreeMap<String, (String, Option<String>, bool)> = c
+    let last: BTreeMap<String, (String, Option<String>, Option<String>, bool)> = c
         .prepare_cached(
-            "SELECT mac, objects, icon, listed FROM (SELECT mac, objects, icon, listed, row_number() OVER (PARTITION BY mac
+            "SELECT mac, objects, icon, name, listed FROM (SELECT mac, objects, icon, name, listed, row_number() OVER (PARTITION BY mac
                  ORDER BY at_ms DESC, id DESC) AS n FROM unifi_membership WHERE generation = ?1 AND site_id = ?2)
              WHERE n = 1",
         )?
         .query_map(params![generation, site.id], |r| {
-            Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0)))
+            Ok((
+                r.get(0)?,
+                (r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, i64>(4)? != 0),
+            ))
         })?
         .collect::<rusqlite::Result<_>>()?;
     for mac in last.keys() {
@@ -1036,14 +1046,14 @@ pub fn store_membership(
     }
     let at = ts_ms(at_ms);
     let mut insert = c.prepare_cached(
-        "INSERT INTO unifi_membership(generation, site_id, mac, at_ms, at, read_id, objects, icon, listed)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT INTO unifi_membership(generation, site_id, mac, at_ms, at, read_id, objects, icon, name, listed)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
     )?;
     let mut changed = 0;
     for (mac, value) in now {
         if last.get(&mac) != Some(&value) {
             changed += insert.execute(params![
-                generation, site.id, mac, at_ms, at, read_id, value.0, value.1, value.2
+                generation, site.id, mac, at_ms, at, read_id, value.0, value.1, value.2, value.3
             ])?;
         }
     }
@@ -1164,6 +1174,71 @@ fn save(c: &Connection, alert_id: i64, f: &Facts, ctx: &DeviceContext) -> rusqli
         ])?;
     }
     Ok(())
+}
+
+/// Resolves a record's UniFi display name (alias or hostname) for alert titles, checking
+/// query-time topology first and falling back to the edge's current UniFi site inventory.
+/// Returns `None` when no non-empty UniFi name is known.
+pub fn device_display_name(c: &Connection, r: &Rec) -> rusqlite::Result<Option<String>> {
+    let f = Facts::of(r);
+    let key_mac = f
+        .device_key
+        .as_deref()
+        .and_then(|k| k.strip_prefix("mac:"))
+        .filter(|m| picket_api::unifi::is_mac(m));
+    let mut mac = f.mac.as_deref().or(key_mac).map(str::to_owned);
+    let scope = match scope_of(c, &f)? {
+        Ok(sc) => Some(sc),
+        Err(_) => c
+            .prepare_cached(
+                "SELECT c.generation, s.site_id FROM unifi_controllers c
+                   JOIN unifi_sites s ON s.edge_id = c.edge_id
+                  WHERE c.edge_id = ?1",
+            )?
+            .query_row([&f.edge], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .optional()?,
+    };
+    let Some((generation, site)) = scope else {
+        return Ok(None);
+    };
+    let sc = Scope {
+        generation: &generation,
+        site: &site,
+    };
+    if mac.is_none()
+        && let Ok(Some(m)) = mac_for_addr(c, sc, &f.source_addr, f.network.as_deref(), f.at_ms)?
+    {
+        mac = Some(m);
+    }
+    let Some(m) = mac.as_deref() else {
+        return Ok(None);
+    };
+    if let Some(name) = state_at(c, sc, m, f.at_ms)?
+        .and_then(|row| row.name)
+        .filter(|n| !n.is_empty())
+    {
+        return Ok(Some(name));
+    }
+    if let Some(name) = snapshot_at(c, sc, m, f.at_ms)?
+        .and_then(|row| row.name)
+        .filter(|n| !n.is_empty())
+    {
+        return Ok(Some(name));
+    }
+    // Indexed event-time lookup in `unifi_membership` (populated on every complete site read),
+    // falling back to the latest known row if the query arrived just before the first read.
+    let name: Option<String> = c
+        .prepare_cached(
+            "SELECT name FROM unifi_membership
+              WHERE generation = ?1 AND site_id = ?2 AND mac = ?3 AND name IS NOT NULL AND name != ''
+              ORDER BY (at_ms <= ?4) DESC, CASE WHEN at_ms <= ?4 THEN at_ms ELSE -at_ms END DESC, id DESC
+              LIMIT 1",
+        )?
+        .query_row(params![sc.generation, sc.site, m, f.at_ms], |r| r.get(0))
+        .optional()?;
+    Ok(name)
 }
 
 /// Keeps the context of record `r` with alert `alert_id`, unless the alert has one of a record

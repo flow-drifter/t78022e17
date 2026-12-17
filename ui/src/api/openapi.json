@@ -15663,6 +15663,14 @@
           }
         ]
       },
+      "PslSection": {
+        "description": "PSL section for a public-suffix finding.",
+        "enum": [
+          "icann",
+          "private"
+        ],
+        "type": "string"
+      },
       "PublicSuffixRule": {
         "description": "One rule behind a public-suffix block: its text and source line, as the feed lists it now.",
         "properties": {
@@ -15731,6 +15739,10 @@
               "null"
             ]
           },
+          "section": {
+            "$ref": "#/components/schemas/PslSection",
+            "description": "PSL section: `icann` or `private`."
+          },
           "suffix": {
             "type": "string"
           }
@@ -15738,6 +15750,7 @@
         "required": [
           "feed",
           "suffix",
+          "section",
           "rules",
           "rule_count"
         ],
@@ -24522,6 +24535,19 @@
               "maximum": 500,
               "minimum": 1,
               "type": "integer"
+            }
+          },
+          {
+            "description": "Optional PSL section filter: `icann` or `private`.",
+            "in": "query",
+            "name": "section",
+            "required": false,
+            "schema": {
+              "enum": [
+                "icann",
+                "private"
+              ],
+              "type": "string"
             }
           }
         ],

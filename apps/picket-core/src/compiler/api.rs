@@ -152,11 +152,21 @@ pub struct SafetyFindingsQuery {
     pub limit: Option<usize>,
 }
 
-/// `?feed=…&cursor=…&limit=…`
+/// PSL section for a public-suffix finding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum PslSection {
+    Icann,
+    Private,
+}
+
+/// `?feed=…&section=…&cursor=…&limit=…`
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 pub struct PublicSuffixQuery {
     /// Only this feed's suffixes.
     pub feed: Option<String>,
+    /// Optional PSL section filter: `icann` or `private`.
+    pub section: Option<PslSection>,
     /// The `next_cursor` of the previous page.
     #[schemars(length(min = 1))]
     pub cursor: Option<String>,
@@ -190,6 +200,8 @@ pub const PUBLIC_SUFFIX_RULES: usize = 10;
 pub struct PublicSuffixView {
     pub feed: String,
     pub suffix: String,
+    /// PSL section: `icann` or `private`.
+    pub section: PslSection,
     /// The feed's first rules blocking it (more than one when several rules name it), at most
     /// 10; `rules_cursor` pages through the rest.
     pub rules: Vec<PublicSuffixRule>,
@@ -605,37 +617,48 @@ async fn public_suffixes(
             .ok_or_else(|| ApiError::bad_request("bad cursor"))?,
         None => (String::new(), String::new()),
     };
+    let icann_filter: Option<i64> = q.section.map(|sec| match sec {
+        PslSection::Icann => 1,
+        PslSection::Private => 0,
+    });
     let feed = q.feed.clone();
     let entries = s.entries.clone();
     let (total, more, items) =
         s.db.read(move |c| {
             let total: i64 = c.query_row(
                 "SELECT count(*) FROM (SELECT DISTINCT feed_id, suffix FROM bundle_psl_hits
-                   WHERE bundle_id = ?1 AND (?2 IS NULL OR feed_id = ?2))",
-                rusqlite::params![id, feed],
+                   WHERE bundle_id = ?1 AND (?2 IS NULL OR feed_id = ?2)
+                     AND (?3 IS NULL OR icann = ?3))",
+                rusqlite::params![id, feed, icann_filter],
                 |r| r.get(0),
             )?;
             let mut st = c.prepare(
-                "SELECT feed_id, suffix, count(*) FROM bundle_psl_hits
-                  WHERE bundle_id = ?1 AND (?2 IS NULL OR feed_id = ?2) AND (feed_id, suffix) > (?3, ?4)
-                  GROUP BY feed_id, suffix ORDER BY feed_id, suffix LIMIT ?5",
+                "SELECT feed_id, suffix, max(icann), count(*) FROM bundle_psl_hits
+                  WHERE bundle_id = ?1 AND (?2 IS NULL OR feed_id = ?2)
+                    AND (?3 IS NULL OR icann = ?3) AND (feed_id, suffix) > (?4, ?5)
+                  GROUP BY feed_id, suffix ORDER BY feed_id, suffix LIMIT ?6",
             )?;
-            let mut groups: Vec<(String, String, i64)> = st
+            let mut groups: Vec<(String, String, i64, i64)> = st
                 .query_map(
-                    rusqlite::params![id, feed, after_feed, after_suffix, limit + 1],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    rusqlite::params![id, feed, icann_filter, after_feed, after_suffix, limit + 1],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )?
                 .collect::<rusqlite::Result<_>>()?;
             // The group past the page only says another page follows: its rules aren't read.
             let more = groups.len() > limit;
             groups.truncate(limit);
             let mut items = Vec::with_capacity(groups.len());
-            for (f, suffix, count) in groups {
+            for (f, suffix, icann, count) in groups {
                 let (rules, rules_cursor) =
                     psl_rules(c, &entries, &id, &f, &suffix, "", PUBLIC_SUFFIX_RULES)?;
                 items.push(PublicSuffixView {
                     feed: f,
                     suffix,
+                    section: if icann != 0 {
+                        PslSection::Icann
+                    } else {
+                        PslSection::Private
+                    },
                     rules,
                     rule_count: u64::try_from(count).unwrap_or(0),
                     rules_cursor,

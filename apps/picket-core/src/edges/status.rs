@@ -229,7 +229,10 @@ fn condition_title(c: &Condition, name: &str) -> String {
                 format!("no place for the firewall check on {key} ({})", why.join("; "))
             }
         }
-        "fw_catch_all" => format!("{key}'s catch-all isn't a Block All policy with action Reject"),
+        "fw_catch_all" => format!(
+            "{}'s catch-all isn't a Block All policy with action Reject",
+            format_catch_all_subject(c.key.as_deref())
+        ),
         "fw_drift" => "kernel firewall entries differ from the edge's own".into(),
         "firmware_check_failed" => "the self-check after a firmware change failed".into(),
         "cold_unchecked" => format!(
@@ -294,6 +297,23 @@ fn condition_title(c: &Condition, name: &str) -> String {
         other => other.to_string(),
     };
     format!("Edge {name}: {what}")
+}
+
+/// Formats a `fw_catch_all` condition key (`<interface>:<family>`, or `<interface>`) for titles
+/// and remediation steps so the affected address family is explicit.
+fn format_catch_all_subject(key: Option<&str>) -> String {
+    let Some(raw) = key else {
+        return "the network".into();
+    };
+    match raw.rsplit_once(':') {
+        Some((iface, "ipv4")) if !iface.is_empty() => {
+            format!("{} (IPv4)", crate::util::sanitize_for_message(iface, 32))
+        }
+        Some((iface, "ipv6")) if !iface.is_empty() => {
+            format!("{} (IPv6)", crate::util::sanitize_for_message(iface, 32))
+        }
+        _ => crate::util::sanitize_for_message(raw, 40),
+    }
 }
 
 fn reported_links(c: &Condition, field: &str) -> Vec<String> {
@@ -378,7 +398,7 @@ fn condition_steps(c: &Condition, dns: &crate::settings::EdgeDnsSettings) -> Opt
         "fw_catch_all" => Some(format!(
             "Add a Block All policy with action Reject for every connection state as the catch-all of \
              {}'s zone → External chain in the UniFi Network app.",
-            c.key.as_deref().unwrap_or("the network")
+            format_catch_all_subject(c.key.as_deref())
         )),
         _ => None,
     }
@@ -1035,6 +1055,14 @@ fn controller_writes_changed(last: Option<&Heartbeat>, hb: &Heartbeat) -> bool {
     }
 }
 
+/// Whether `hb` reports a different active UniFi assignment than `last`.
+fn assignment_changed(last: Option<&Heartbeat>, hb: &Heartbeat) -> bool {
+    match last {
+        Some(prev) => prev.have.assignment != hb.have.assignment,
+        None => hb.have.assignment.is_some(),
+    }
+}
+
 /// Processes a heartbeat from session `sid`, whose hello reported `boot`. Returns false when
 /// the session is no longer the edge's (replaced, or its key no longer registered).
 pub async fn on_heartbeat(
@@ -1068,10 +1096,13 @@ pub async fn on_heartbeat(
     let hub = state.edges.hub.clone();
     let hb = Arc::new(hb);
     let prev_hb = hub.live(&edge.id).heartbeat;
-    let new_target = names_new_target(prev_hb.as_deref(), &hb);
-    let controller_changed =
-        nat_state_changed(prev_hb.as_deref(), &hb) || controller_writes_changed(prev_hb.as_deref(), &hb);
-    if !hub.heartbeat_due(&edge.id, arrived, new_target, controller_changed) {
+    let early = super::hub::HeartbeatEarly {
+        new_target: names_new_target(prev_hb.as_deref(), &hb),
+        controller_changed: nat_state_changed(prev_hb.as_deref(), &hb)
+            || controller_writes_changed(prev_hb.as_deref(), &hb),
+        assignment_changed: assignment_changed(prev_hb.as_deref(), &hb),
+    };
+    if !hub.heartbeat_due(&edge.id, arrived, early) {
         // README §2, Bounded: sooner than the interval after the last stored one, a heartbeat
         // only updates the live copy; the next one after the interval is stored (its running
         // totals cover this one's time, api.md §3).
@@ -1224,7 +1255,7 @@ pub async fn on_heartbeat(
                     l.update = update;
                 }
             });
-            hub.heartbeat_stored(&edge_id, arrived, new_target, controller_changed);
+            hub.heartbeat_stored(&edge_id, arrived, early);
             Ok(Some((fx, ch)))
         })
         .await;
@@ -2511,5 +2542,49 @@ mod tests {
             !controller_writes_changed(Some(&w1_ver), &empty),
             "pruning all finished writes must not trigger an early store"
         );
+    }
+
+    #[test]
+    fn fw_catch_all_title_and_steps_name_the_family() {
+        let mk = |key: &str, found: &str| Condition {
+            kind: "fw_catch_all".into(),
+            key: Some(key.into()),
+            since: Timestamp::UNIX_EPOCH,
+            detail: Some(json!(found)),
+        };
+        assert_eq!(
+            condition_title(&mk("br0:ipv4", "allow"), "gw"),
+            "Edge gw: br0 (IPv4)'s catch-all isn't a Block All policy with action Reject"
+        );
+        assert_eq!(
+            condition_title(&mk("br0:ipv6", "drop"), "gw"),
+            "Edge gw: br0 (IPv6)'s catch-all isn't a Block All policy with action Reject"
+        );
+        assert_eq!(
+            condition_title(&mk("br0", "allow"), "gw"),
+            "Edge gw: br0's catch-all isn't a Block All policy with action Reject"
+        );
+        let steps_v4 = condition_steps(&mk("br0:ipv4", "allow"), &dns(5335)).unwrap();
+        assert!(steps_v4.contains("br0 (IPv4)"), "{steps_v4}");
+        let steps_v6 = condition_steps(&mk("br0:ipv6", "drop"), &dns(5335)).unwrap();
+        assert!(steps_v6.contains("br0 (IPv6)"), "{steps_v6}");
+    }
+
+    #[test]
+    fn assignment_changed_detects_new_and_cleared_assignments() {
+        let with = |id: Option<&str>| {
+            let mut hb = Heartbeat::default();
+            hb.have.assignment = id.map(str::to_owned);
+            hb
+        };
+        let none = with(None);
+        let a1 = with(Some("a1"));
+        let a2 = with(Some("a2"));
+        assert!(!assignment_changed(None, &none));
+        assert!(assignment_changed(None, &a1));
+        assert!(assignment_changed(Some(&none), &a1));
+        assert!(!assignment_changed(Some(&a1), &a1));
+        assert!(assignment_changed(Some(&a1), &a2));
+        assert!(assignment_changed(Some(&a1), &none));
     }
 }

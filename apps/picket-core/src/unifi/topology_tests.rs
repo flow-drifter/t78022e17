@@ -1220,3 +1220,60 @@ fn enrichment_takes_a_more_recent_stale_place() {
     assert_eq!(enrich_in(&c, GEN, SITE, T0 + 3 * H).unwrap(), 1);
     assert_eq!(place(), (Location::Stale, Some(7)));
 }
+
+#[test]
+fn device_display_name_prefers_topology_then_site_snapshot() {
+    let c = db();
+    // 1. Topology event with a client name wins at query time.
+    let mut named_ev = connected("h:named", T0, LAPTOP, port(SW1, 3));
+    named_ev.name = Some("Alice Laptop".into());
+    store(&c, &history("b1", T0, T0 + 2 * H, vec![named_ev]));
+    let r_laptop = rec(T0 + H, Some(LAPTOP), "192.168.1.10");
+    assert_eq!(
+        super::device_display_name(&c, &r_laptop).unwrap().as_deref(),
+        Some("Alice Laptop")
+    );
+
+    // 2. When topology has no name for a client, falls back to indexed `unifi_membership`
+    // populated by `store_membership` (preferring name over hostname, and supporting devices too).
+    let site: picket_api::unifi::SiteInventory = serde_json::from_value(serde_json::json!({
+        "id": SITE,
+        "name": "default",
+        "desc": "Home",
+        "networks": [],
+        "clients": [
+            {"mac": PHONE, "hostname": "bob-phone", "active": true},
+            {"mac": HOST, "name": "Living Room TV", "hostname": "tv-host", "active": true}
+        ],
+        "devices": [
+            {"mac": SW1, "name": "Office Switch", "type": "usw", "connected": true}
+        ],
+        "groups": [],
+        "tags": []
+    }))
+    .unwrap();
+    store_membership(&c, GEN, &site, "r1", T0).unwrap();
+    assert_eq!(
+        super::device_display_name(&c, &rec(T0 + H, Some(PHONE), "192.168.1.11"))
+            .unwrap()
+            .as_deref(),
+        Some("bob-phone")
+    );
+    assert_eq!(
+        super::device_display_name(&c, &rec(T0 + H, Some(HOST), "192.168.1.12"))
+            .unwrap()
+            .as_deref(),
+        Some("Living Room TV")
+    );
+    assert_eq!(
+        super::device_display_name(&c, &rec(T0 + H, Some(SW1), "192.168.1.2"))
+            .unwrap()
+            .as_deref(),
+        Some("Office Switch")
+    );
+    // 3. Unknown device returns None so callers fall back to raw device/MAC.
+    assert_eq!(
+        super::device_display_name(&c, &rec(T0 + H, Some(GUEST1), "192.168.1.99")).unwrap(),
+        None
+    );
+}

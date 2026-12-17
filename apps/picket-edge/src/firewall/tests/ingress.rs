@@ -590,6 +590,7 @@ fn site() -> Assignments {
             ..Default::default()
         }),
         paired: Default::default(),
+        boot_expires: None,
     }));
     all
 }

@@ -7104,6 +7104,11 @@ export type ProxyDefPage = {
 export type ProxyProtocol = 'socks5' | 'http' | 'https' | 'mtls_tunnel';
 
 /**
+ * PSL section for a public-suffix finding.
+ */
+export type PslSection = 'icann' | 'private';
+
+/**
  * One rule behind a public-suffix block: its text and source line, as the feed lists it now.
  */
 export type PublicSuffixRule = {
@@ -7141,6 +7146,10 @@ export type PublicSuffixView = {
      * `rules`; null when `rules` holds them all.
      */
     rules_cursor?: string | null;
+    /**
+     * PSL section: `icann` or `private`.
+     */
+    section: PslSection;
     suffix: string;
 };
 
@@ -11217,6 +11226,10 @@ export type ListBundlePublicSuffixesData = {
          * Items per page (default 100, 1 to 500; else 400).
          */
         limit?: number;
+        /**
+         * Optional PSL section filter: `icann` or `private`.
+         */
+        section?: 'icann' | 'private';
     };
     url: '/api/ui/v1/bundles/{id}/public-suffixes';
 };
@@ -19357,6 +19370,7 @@ export interface components {
     ProxyDef: ProxyDef;
     ProxyDefPage: ProxyDefPage;
     ProxyProtocol: ProxyProtocol;
+    PslSection: PslSection;
     PublicSuffixRule: PublicSuffixRule;
     PublicSuffixRulePage: PublicSuffixRulePage;
     PublicSuffixView: PublicSuffixView;

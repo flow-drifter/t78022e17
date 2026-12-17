@@ -11,7 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use super::route_tests::{UPSTREAM, acceptor, answer, ask, edge_config, identity, pool};
-use super::{ATTEMPT_TIMEOUT, HEDGE_MAX, RESOLVE_BUDGET, UpstreamPool};
+use super::{ATTEMPT_TIMEOUT, HEDGE_MAX, UpstreamPool};
 use crate::dns::trace::{Recorder, Trace};
 
 /// A DoT server on loopback: its address, its certificate (PEM) and how many connections it
@@ -104,13 +104,11 @@ fn attempt(upstream: &str, role: &str, outcome: &str) -> (String, String, String
 }
 
 /// (a) A `fastest` group of a cold upstream that never answers and a measured one that answers
-/// in 40 ms. Once the answering upstream has an RTT, the unmeasured one outscores it (an
-/// unmeasured upstream counts as 1 ms) and is the primary for every query; each query waits the
-/// default hedge delay before the hedge answers, and the hedge's answer cancels the silent
-/// attempt before it can time out, so its breaker never opens. Every query still succeeds within
-/// the budget: the cost is latency, not SERVFAIL, so #479 leaves scoring as it is.
+/// in 40 ms. Because an unsampled upstream starts at the neutral default hedge delay (`125 ms`)
+/// rather than `1 ms`, once `answering` has a 40 ms RTT it stays the primary for subsequent
+/// queries with no hedge delay.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_cold_silent_upstream_stays_primary_but_the_hedge_answers() {
+async fn a_measured_fast_upstream_stays_primary_over_a_cold_silent_one() {
     let answering = dot_server(|_| Some(Duration::from_millis(40))).await;
     let silent = dot_server(|_| None).await;
     let pool = pool();
@@ -133,30 +131,110 @@ async fn a_cold_silent_upstream_stays_primary_but_the_hedge_answers() {
         );
         assert_eq!(
             seen.attempts,
-            [
-                attempt("silent", "primary", "cancelled"),
-                attempt("answering", "hedge", "answer"),
-            ],
+            [attempt("answering", "primary", "answer")],
             "query {i}"
         );
         assert!(
-            seen.took >= HEDGE_MAX / 2,
-            "query {i} waits for the hedge: {:?}",
+            seen.took < HEDGE_MAX / 2,
+            "query {i} should not wait for a hedge: {:?}",
             seen.took
         );
-        assert!(seen.took < RESOLVE_BUDGET, "query {i}: {:?}", seen.took);
     }
-    let silent_member = &pool.upstreams.load()[&("silent".to_owned(), None)];
+}
+
+/// (c) A `failover` group whose primary silently drops queries while the backup answers in 20 ms.
+/// Even though the backup answers every query via the hedge, the detached losing primary attempt
+/// runs to `attempt_timeout` and records real failures until its circuit breaker opens; subsequent
+/// queries then go straight to the backup with no hedge wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_silent_failover_primary_opens_its_breaker_even_when_hedges_answer() {
+    let silent = dot_server(|_| None).await;
+    let backup = dot_server(|_| Some(Duration::from_millis(20))).await;
+    let mut pool = pool();
+    Arc::get_mut(&mut pool).unwrap().attempt_timeout = Duration::from_millis(250);
+    let cfg = edge_config(
+        serde_json::json!({"silent": dot_json(&silent), "backup": dot_json(&backup)}),
+        serde_json::json!({"g": {"upstreams": ["silent", "backup"], "strategy": "failover"}}),
+        serde_json::json!({}),
+    );
+    assert_eq!(pool.configure(&cfg), Vec::<String>::new());
+
+    let silent_member = Arc::clone(&pool.upstreams.load()[&("silent".to_owned(), None)]);
+    for i in 0..super::BREAKER_FAILURES {
+        let seen = query(&pool, "g").await;
+        assert_eq!(
+            seen.result.as_deref(),
+            Ok("backup"),
+            "query {i}: {:?}",
+            seen.attempts
+        );
+        assert_eq!(
+            seen.attempts,
+            [
+                attempt("silent", "primary", "cancelled"),
+                attempt("backup", "hedge", "answer"),
+            ],
+            "query {i}"
+        );
+        // Wait for the detached primary attempt to time out and record its failure.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while silent_member.counters.errors.load(SeqCst) <= u64::from(i) {
+            assert!(
+                Instant::now() < deadline,
+                "detached attempt {i} did not record timeout"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
     assert!(
-        silent_member.healthy(),
-        "cancelled attempts don't count against it"
+        !silent_member.healthy(),
+        "breaker must open after {} detached timeouts",
+        super::BREAKER_FAILURES
     );
-    assert_eq!(silent_member.counters.errors.load(SeqCst), 0);
+
+    // Next query skips the unhealthy primary completely and answers immediately via backup.
+    let fast = query(&pool, "g").await;
+    assert_eq!(fast.result.as_deref(), Ok("backup"), "{:?}", fast.attempts);
+    assert_eq!(fast.attempts, [attempt("backup", "primary", "answer")]);
+    assert!(
+        fast.took < HEDGE_MAX / 2,
+        "backup must answer directly without hedge wait: {:?}",
+        fast.took
+    );
+}
+
+/// (d) A transiently slow primary (answers after the 125 ms hedge delay, well before
+/// `attempt_timeout`) loses the race to a faster backup but finishes in its detached monitor,
+/// recording its real RTT without counting a failure or opening its breaker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_primary_does_not_open_its_breaker_when_hedged_out() {
+    let slow = dot_server(|_| Some(Duration::from_millis(190))).await;
+    let fast = dot_server(|_| Some(Duration::from_millis(15))).await;
+    let pool = pool();
+    let cfg = edge_config(
+        serde_json::json!({"slow": dot_json(&slow), "fast": dot_json(&fast)}),
+        serde_json::json!({"g": {"upstreams": ["slow", "fast"], "strategy": "failover"}}),
+        serde_json::json!({}),
+    );
+    assert_eq!(pool.configure(&cfg), Vec::<String>::new());
+
+    let slow_member = Arc::clone(&pool.upstreams.load()[&("slow".to_owned(), None)]);
+    let seen = query(&pool, "g").await;
+    assert_eq!(seen.result.as_deref(), Ok("fast"), "{:?}", seen.attempts);
     assert_eq!(
-        silent.accepts.load(SeqCst),
-        1,
-        "one connection, still within STALL_AFTER"
+        seen.attempts,
+        [
+            attempt("slow", "primary", "cancelled"),
+            attempt("fast", "hedge", "answer"),
+        ]
     );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while slow_member.rtt.ewma_us.load(SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "detached slow attempt never completed");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(slow_member.healthy(), "slow primary must stay healthy");
+    assert_eq!(slow_member.counters.errors.load(SeqCst), 0);
 }
 
 /// (b) A lone upstream whose first connection reads queries but never answers, while a fresh

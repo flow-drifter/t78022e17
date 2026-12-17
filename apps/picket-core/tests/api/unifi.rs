@@ -50,7 +50,7 @@ async fn connect(c: &common::Core, edge: &FakeEdge, extra: Value) -> Value {
 fn read(read_id: &str, at: Timestamp, complete: bool, alias: &str) -> Value {
     let t = picket_api::time::format_micros(&at);
     json!({
-        "read_id": read_id, "started_at": t, "observed_at": t, "complete": complete,
+        "read_id": read_id, "started_at": t, "observed_at": t, "clock_synced": true, "complete": complete,
         "capabilities": {"groups": true, "tags": true, "adoption": true},
         "error": if complete { Value::Null } else { json!({"code": "truncated", "detail": "clients over the bound"}) },
         "site": {
@@ -2989,5 +2989,210 @@ async fn controller_write_result_persists_within_one_heartbeat_interval() {
     assert_eq!(
         stored_after, stored_before,
         "pruning finished controller writes must not bypass heartbeat storage interval"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fresh_controller_has_initial_grace_before_snapshot_expired() {
+    let (c, e1, _e2) = setup(json!({"refresh_s": 60, "max_age_s": 900})).await;
+    // Immediately after connecting a brand-new controller (no snapshot yet), the initial grace
+    // window prevents a spurious Critical unifi_snapshot_expired alert.
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    let (_, alerts) = get(&c, "/alerts?kind=unifi_snapshot_expired&state=open").await;
+    assert_eq!(alerts["items"], json!([]), "grace window active: {alerts}");
+
+    // Once the controller has been waiting past the 60s initial grace without a snapshot,
+    // unifi_snapshot_expired opens.
+    let past = picket_api::time::format_micros(&(Timestamp::now() - jiff::SignedDuration::from_secs(120)));
+    c.state
+        .db
+        .write({
+            let edge = e1.id.clone();
+            move |conn| {
+                conn.execute(
+                    "UPDATE unifi_controllers SET updated_at = ?1 WHERE edge_id = ?2",
+                    rusqlite::params![past, edge],
+                )?;
+                Ok::<(), picket_core::error::CoreError>(())
+            }
+        })
+        .await
+        .unwrap();
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    let (_, alerts) = get(&c, "/alerts?kind=unifi_snapshot_expired&state=open").await;
+    assert_eq!(
+        alerts["items"][0]["dedupe_key"],
+        format!("unifi_snapshot_expired:{}", e1.id),
+        "{alerts}"
+    );
+
+    // Editing the failing controller bumps `updated_at` into a fresh grace window, which must
+    // NOT auto-resolve the already-open alert before a complete read actually succeeds.
+    connect(&c, &e1, json!({"refresh_s": 120, "max_age_s": 900})).await;
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    let (_, alerts) = get(&c, "/alerts?kind=unifi_snapshot_expired&state=open").await;
+    assert_eq!(
+        alerts["items"][0]["dedupe_key"],
+        format!("unifi_snapshot_expired:{}", e1.id),
+        "editing a failing controller must not clear an already-open expired alert: {alerts}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unsynced_inventory_is_stamped_with_core_clock_and_lease_carries_read_id() {
+    let (c, e1, _e2) = setup(json!({"refresh_s": 60, "max_age_s": 900})).await;
+    // Establish an initial complete read so a controller write can be queued.
+    let initial_at = Timestamp::now() - jiff::SignedDuration::from_secs(5);
+    let (st, v) = post_read(&c, &e1, &read("r-initial", initial_at, true, "Before")).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let g = generation(&c, &e1).await;
+    let (st, w) = send_ui(
+        &c,
+        Method::POST,
+        "/unifi/writes",
+        Some(json!({
+            "edge": e1.id,
+            "generation": g,
+            "op": {"rename_client": {"mac": MAC1, "name": "Emma"}}
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{w}");
+    let wid = w["id"].as_str().unwrap().to_owned();
+
+    // Simulate an edge reporting a write accepted with an unsynced RTC clock far in the past,
+    // followed by an unsynced controller read that carries a wildly skewed wall clock.
+    let (mut ws1, _) = e1.session(hello("b1")).await;
+    let mut hb = heartbeat("b1", Timestamp::now(), 1000, 0);
+    hb["applied"] = json!({
+        "controller_writes": {
+            wid.clone(): {"state": "accepted", "at": 100}
+        }
+    });
+    send(&mut ws1, json!({"type": "heartbeat", "data": hb})).await;
+    until("write accepted recorded", || async {
+        let (_, v) = get(&c, &format!("/unifi/writes?edge={}", e1.id)).await;
+        v.as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == wid && r["state"] == "accepted")
+    })
+    .await;
+
+    let skewed = Timestamp::now() + jiff::SignedDuration::from_secs(86_400);
+    let mut inv = read("r-unsynced", skewed, true, "Emma");
+    inv["clock_synced"] = json!(false);
+    let before = Timestamp::now().as_second();
+    let (st, v) = post_read(&c, &e1, &inv).await;
+    let after = Timestamp::now().as_second();
+    assert_eq!(st, StatusCode::OK, "{v}");
+
+    until("lease updated to unsynced read", || async {
+        lease(&e1, None).await["read_id"] == "r-unsynced"
+    })
+    .await;
+    let l = lease(&e1, None).await;
+    assert_eq!(l["read_id"], "r-unsynced", "{l}");
+    let observed = l["observed_at"].as_i64().unwrap();
+    assert!(
+        (before - 1..=after + 1).contains(&observed),
+        "unsynced read must be stamped with Core's clock ({before}..={after}), got {observed}"
+    );
+    let expires = l["expires_at"].as_i64().unwrap();
+    assert_eq!(expires - observed, 900, "lease length matches max_age_s: {l}");
+
+    // Neither ingest-time nor heartbeat-time verification may verify a write from an unsynced
+    // read across mismatched clock domains.
+    let (_, writes) = get(&c, &format!("/unifi/writes?edge={}", e1.id)).await;
+    let row = writes
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == wid)
+        .unwrap();
+    assert_eq!(
+        row["state"], "accepted",
+        "unsynced read must not mark controller write verified: {row}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn assignment_change_heartbeat_persists_immediately_within_storage_interval() {
+    let (c, e1, _e2) = setup(json!({"refresh_s": 60, "max_age_s": 900})).await;
+    let (st, v) = post_read(&c, &e1, &read("r-asgn", Timestamp::now(), true, "Emma")).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let l = lease(&e1, None).await;
+    let asgn_id = l["id"].as_str().unwrap().to_owned();
+
+    let (mut ws1, _) = e1.session(hello("b1")).await;
+    stored_heartbeat(
+        &c,
+        &e1,
+        &mut ws1,
+        json!({"type": "heartbeat", "data": heartbeat("b1", Timestamp::now(), 1000, 0)}),
+    )
+    .await;
+    assert_eq!(edge_status(&c, &e1).await["state"], "pending");
+
+    let hub = &c.state.edges.hub;
+    hub.set_heartbeat_interval(Duration::from_secs(600));
+
+    let mut hb1 = heartbeat("b1", Timestamp::now(), 1000, 0);
+    hb1["have"]["assignment"] = json!(asgn_id);
+    send(&mut ws1, json!({"type": "heartbeat", "data": hb1})).await;
+
+    until("unifi status transitions to active immediately", || async {
+        let s = edge_status(&c, &e1).await;
+        s["state"] == "active" && s["applied"] == asgn_id
+    })
+    .await;
+
+    // A follow-up heartbeat carrying the same assignment ID must not bypass the storage interval.
+    let stored_before: String = c
+        .state
+        .db
+        .read({
+            let id1 = e1.id.clone();
+            move |conn| {
+                conn.query_row(
+                    "SELECT last_seen FROM edge_status WHERE edge_id = ?1",
+                    [id1],
+                    |row| row.get(0),
+                )
+                .map_err(picket_core::error::CoreError::from)
+            }
+        })
+        .await
+        .unwrap();
+    let mut hb2 = heartbeat("b1", Timestamp::now(), 1001, 1);
+    hb2["have"]["assignment"] = json!(asgn_id);
+    send(&mut ws1, json!({"type": "heartbeat", "data": hb2})).await;
+    until("unchanged assignment heartbeat reached live state", || async {
+        hub.live(&e1.id)
+            .heartbeat
+            .as_ref()
+            .is_some_and(|h| h.metrics.queries == 1)
+    })
+    .await;
+    common::wait::settled(&c).await;
+    let stored_after: String = c
+        .state
+        .db
+        .read({
+            let id1 = e1.id.clone();
+            move |conn| {
+                conn.query_row(
+                    "SELECT last_seen FROM edge_status WHERE edge_id = ?1",
+                    [id1],
+                    |row| row.get(0),
+                )
+                .map_err(picket_core::error::CoreError::from)
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        stored_after, stored_before,
+        "unchanged have.assignment must not bypass heartbeat storage interval"
     );
 }

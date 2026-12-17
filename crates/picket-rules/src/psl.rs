@@ -968,20 +968,32 @@ impl PublicSuffixList {
         self.trie.public_suffix_labels(tail)
     }
 
-    /// True when `name` (normalised, dotted) is a public suffix by the ICANN or private rules,
-    /// private-section wildcards excluded: the compiler's guardrail (bundles.md §2).
-    pub fn is_public_suffix(&self, name: &str) -> bool {
-        let (ps, _) = self.trie.public_suffix(name);
+    /// Whether `name` (normalised, dotted) is itself a public suffix (excluding children matched
+    /// only by a private wildcard) and which PSL section owns it: `Some(true)` for ICANN,
+    /// `Some(false)` for an explicit private-section rule, `None` otherwise.
+    pub fn public_suffix_section(&self, name: &str) -> Option<bool> {
+        let (ps, icann) = self.trie.public_suffix(name);
         if ps != name {
-            return false;
+            return None;
+        }
+        if let Some(exact) = self.rules.iter().find(|r| r.rule == name) {
+            return Some(exact.icann);
         }
         // A private wildcard's children don't count.
         let parent = name.split_once('.').map(|(_, p)| p).unwrap_or("");
-        !self
+        if self
             .rules
             .iter()
             .any(|r| !r.icann && r.rule.strip_prefix("*.") == Some(parent))
-            || self.rules.iter().any(|r| r.rule == name)
+        {
+            return None;
+        }
+        Some(icann)
+    }
+
+    /// True when `name` is itself a public suffix (excluding private-section wildcard children).
+    pub fn is_public_suffix(&self, name: &str) -> bool {
+        self.public_suffix_section(name).is_some()
     }
 }
 
@@ -1010,6 +1022,16 @@ mod tests {
         // x/net: a node only implied by a longer rule counts as ICANN.
         assert_eq!(ps("t.r.blogspot.com"), ("blogspot.com", true));
         assert_eq!(ps("a.b.compute.example.com"), ("b.compute.example.com", false));
+        assert_eq!(l.public_suffix_section("co.uk"), Some(true));
+        assert_eq!(l.public_suffix_section("co.ck"), Some(true));
+        assert_eq!(l.public_suffix_section("blogspot.com"), Some(false));
+        assert_eq!(l.public_suffix_section("q.r.blogspot.com"), Some(false));
+        assert_eq!(l.public_suffix_section("example.com"), None);
+        assert_eq!(
+            l.public_suffix_section("b.compute.example.com"),
+            None,
+            "private wildcard child"
+        );
         assert!(l.is_public_suffix("co.uk"));
         assert!(l.is_public_suffix("blogspot.com"));
         assert!(!l.is_public_suffix("example.com"));
