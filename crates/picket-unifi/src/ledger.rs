@@ -434,6 +434,13 @@ impl StateLedger {
         let mut content = serde_json::to_string_pretty(&ordered)
             .map_err(|e| LedgerError::Invalid(format!("serialize ledger: {e}")))?;
         content.push('\n');
+        if content.len() as u64 > MAX_LEDGER_BYTES {
+            return Err(LedgerError::Invalid(format!(
+                "serialized {} exceeds maximum ledger size ({} bytes)",
+                path.display(),
+                MAX_LEDGER_BYTES
+            )));
+        }
 
         let file_name = path
             .file_name()
@@ -1365,6 +1372,28 @@ mod tests {
             fs::symlink_metadata(&path).unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_atomic_rejects_oversized_ledger_without_clobbering_existing() {
+        let dir = tmp_dir("oversized-save");
+        let path = dir.join("unifi-state.json");
+        let small = StateLedger::new(ManagedOwner::Guard);
+        small.save_atomic(&path, 0o600).unwrap();
+        let before = fs::read_to_string(&path).unwrap();
+
+        let mut big = StateLedger::new(ManagedOwner::Guard);
+        big.extra.insert(
+            "blob".into(),
+            serde_json::Value::String("x".repeat(MAX_LEDGER_BYTES as usize + 64)),
+        );
+        assert!(matches!(
+            big.save_atomic(&path, 0o600),
+            Err(LedgerError::Invalid(_))
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
 
         let _ = fs::remove_dir_all(&dir);
     }

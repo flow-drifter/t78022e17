@@ -923,6 +923,9 @@ fn validate_status_file_path(raw: &str) -> Result<String> {
             "check.status_file must not be the reserved public console status path ({DEFAULT_PUBLIC_STATUS_FILE})"
         );
     }
+    if crate::check::is_reserved_state_or_lock_path(&normalized, None) {
+        bail!("check.status_file must not target the state ledger or its lock files ({normalized_str})");
+    }
     Ok(normalized_str.to_string())
 }
 
@@ -1127,7 +1130,17 @@ pub fn parse_config_str(json_text: &str) -> Result<GuardConfig> {
 pub fn load_config(path: &Path) -> Result<GuardConfig> {
     let text =
         fs::read_to_string(path).with_context(|| format!("cannot read config file {}", path.display()))?;
-    parse_config_str(&text)
+    let cfg = parse_config_str(&text)?;
+    if let Some(status_file) = cfg.check.status_file.as_deref() {
+        let state_path = crate::state::state_path_for(path);
+        if crate::check::is_reserved_state_or_lock_path(Path::new(status_file), Some(&state_path)) {
+            bail!(
+                "check.status_file ({status_file}) must not alias state ledger or lock files next to {}",
+                path.display()
+            );
+        }
+    }
+    Ok(cfg)
 }
 
 pub fn lookup_system_user(name: &str) -> Result<Option<(u32, u32)>> {
@@ -1361,6 +1374,18 @@ mod tests {
         );
         assert!(
             parse_config_str(r#"{"check":{"status_file":"/run/picket-unifi-guard/status.json"}}"#).is_ok()
+        );
+        assert!(
+            parse_config_str(r#"{"check":{"status_file":"/data/picket-unifi-guard/unifi-state.json"}}"#)
+                .is_err()
+        );
+        assert!(
+            parse_config_str(r#"{"check":{"status_file":"/data/picket-unifi-guard/unifi-controller.lock"}}"#)
+                .is_err()
+        );
+        assert!(
+            parse_config_str(r#"{"check":{"status_file":"/data/picket-unifi-guard/unifi-state.lock"}}"#)
+                .is_err()
         );
         assert!(parse_config_str(r#"{"console_badge":{"enabled":false}}"#).is_ok());
         assert!(

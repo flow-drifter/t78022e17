@@ -14,12 +14,12 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
-    DEFAULT_PUBLIC_STATUS_FILE, DEFAULT_STATUS_FILE, GuardConfig, Mode, ProbeTarget, ResolvedUids,
-    iface_pattern_matches, lookup_system_user, validate_picket_ui_url,
+    DEFAULT_INSTALL_DIR, DEFAULT_PUBLIC_STATUS_FILE, DEFAULT_STATUS_FILE, GuardConfig, Mode, ProbeTarget,
+    ResolvedUids, iface_pattern_matches, lookup_system_user, validate_picket_ui_url,
 };
 use crate::files::{
     ApplyFilesOptions, DEFAULT_SYSTEMD_RUNTIME_DIR, ManagedFileControls, ManagedFilePaths,
-    apply_managed_files_with, verify_managed_files_with, with_system_controls,
+    repair_managed_files_with, verify_managed_files_with, with_system_controls,
 };
 use crate::install::WATCH_UNIT;
 use crate::iptables::{
@@ -467,7 +467,7 @@ fn canonicalize_existing_prefix(path: &Path) -> Option<PathBuf> {
     }
 }
 
-fn paths_share_destination(a: &Path, b: &Path) -> bool {
+pub(crate) fn paths_share_destination(a: &Path, b: &Path) -> bool {
     if a == b || paths_refer_to_same_file(a, b) {
         return true;
     }
@@ -475,6 +475,44 @@ fn paths_share_destination(a: &Path, b: &Path) -> bool {
         (canonicalize_existing_prefix(a), canonicalize_existing_prefix(b)),
         (Some(ca), Some(cb)) if ca == cb
     )
+}
+
+fn has_reserved_state_basename(path: &Path) -> bool {
+    path.file_name().and_then(OsStr::to_str).is_some_and(|name| {
+        matches!(
+            name,
+            crate::state::STATE_FILENAME
+                | crate::state::CONTROLLER_LOCK_FILENAME
+                | crate::state::STATE_LOCK_FILENAME
+        )
+    })
+}
+
+/// Returns `true` when `candidate` is (or aliases) `unifi-state.json` or either advisory lock file
+/// in the default install directory or next to `active_state_path`.
+pub(crate) fn is_reserved_state_or_lock_path(candidate: &Path, active_state_path: Option<&Path>) -> bool {
+    if has_reserved_state_basename(candidate)
+        || canonicalize_existing_prefix(candidate)
+            .as_deref()
+            .is_some_and(has_reserved_state_basename)
+    {
+        return true;
+    }
+    let default_state = Path::new(DEFAULT_INSTALL_DIR).join(crate::state::STATE_FILENAME);
+    if crate::state::reserved_state_paths(&default_state)
+        .iter()
+        .any(|reserved| paths_share_destination(candidate, reserved))
+    {
+        return true;
+    }
+    if let Some(state_path) = active_state_path
+        && crate::state::reserved_state_paths(state_path)
+            .iter()
+            .any(|reserved| paths_share_destination(candidate, reserved))
+    {
+        return true;
+    }
+    false
 }
 
 pub fn detect_picket_edge_status_with(
@@ -826,6 +864,14 @@ fn write_status_files_with_warnings(
     edge: Option<EdgeServiceStatus>,
     picket_ui_url: Option<String>,
 ) -> Result<()> {
+    if let Some(primary) = status_path
+        && is_reserved_state_or_lock_path(primary, None)
+    {
+        bail!(
+            "refusing to write health status to reserved state ledger or lock path ({})",
+            primary.display()
+        );
+    }
     if let (Some(primary), Some(public)) = (status_path, public_status_path)
         && paths_share_destination(primary, public)
     {
@@ -1276,7 +1322,7 @@ fn check_and_repair_managed_files_with(
     for issue in &report.failures {
         eprintln!("  drift: {issue}");
     }
-    match apply_managed_files_with(
+    match repair_managed_files_with(
         cfg,
         paths,
         controls,

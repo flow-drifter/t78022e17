@@ -13,10 +13,11 @@ use picket_unifi::ledger::{
     sha256_hex,
 };
 
-use crate::check::remove_public_status_file;
+use crate::check::{is_reserved_state_or_lock_path, remove_public_status_file};
 use crate::config::DEFAULT_PUBLIC_STATUS_FILE;
+use crate::csp::atomic_write_0644;
 use crate::files::{
-    ManagedFilePaths, TrackedRemoveAction, check_remove_tracked_file, remove_managed_files,
+    LedgerAccess, ManagedFilePaths, TrackedRemoveAction, check_remove_tracked_file, remove_managed_files,
     scan_untracked_host_files,
 };
 use crate::iptables::{ensure_safe_to_remove_nat, remove_rules};
@@ -34,7 +35,7 @@ pub const WATCH_UNIT: &str = "picket-unifi-guard-watch.service";
 const UNIFI_CORE_DROPIN_DIR: &str = "unifi-core.service.d";
 const UNIFI_CORE_FILES_DROPIN: &str = "picket-unifi-guard-files.conf";
 
-fn normalize_absolute(path: &Path) -> Result<PathBuf> {
+pub(crate) fn normalize_absolute(path: &Path) -> Result<PathBuf> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -363,11 +364,12 @@ pub fn run_install(install_dir: &Path, config_path: &Path, systemd_dir: &Path, e
             }
         }
 
-        // Persist each unit entry into the ledger right alongside writing it so a crash mid-install
-        // cannot leave written units untracked.
+        // Atomically install each unit BEFORE recording its new SHA-256 in the ledger so a failed
+        // write never corrupts the unit on disk or commits a hash for bytes that were not installed.
         for (logical_key, path, content) in &managed_units {
             let path_str = path.to_string_lossy().into_owned();
             active_paths.insert(path_str.clone());
+            atomic_write_0644(path, content).with_context(|| format!("cannot write {}", path.display()))?;
             ledger.record_host_file(TrackedHostFile {
                 logical_key: (*logical_key).to_string(),
                 path: path_str,
@@ -376,7 +378,6 @@ pub fn run_install(install_dir: &Path, config_path: &Path, systemd_dir: &Path, e
                 extra: BTreeMap::new(),
             });
             save_ledger_unlocked(&state_path, &ledger)?;
-            fs::write(path, content).with_context(|| format!("cannot write {}", path.display()))?;
         }
 
         for obsolete in ledger.obsolete_host_files(&["systemd_unit:", "systemd_dropin:"], &active_paths) {
@@ -442,16 +443,17 @@ pub fn run_install(install_dir: &Path, config_path: &Path, systemd_dir: &Path, e
 
 fn remove_tracked_systemd_files(systemd_dir: &Path, state_path: &Path) -> Result<Vec<String>> {
     let mut errors = Vec::new();
+    let abs_systemd = normalize_absolute(systemd_dir)?;
     let _lock = acquire_state_file_lock(state_path)?;
     let mut ledger = load_ledger_unlocked(state_path)?;
 
     let mut candidate_paths: BTreeSet<PathBuf> = [
-        systemd_dir.join(GUARD_UNIT),
-        systemd_dir.join(FILES_UNIT),
-        systemd_dir.join(CHECK_UNIT),
-        systemd_dir.join(CHECK_TIMER),
-        systemd_dir.join(WATCH_UNIT),
-        systemd_dir
+        abs_systemd.join(GUARD_UNIT),
+        abs_systemd.join(FILES_UNIT),
+        abs_systemd.join(CHECK_UNIT),
+        abs_systemd.join(CHECK_TIMER),
+        abs_systemd.join(WATCH_UNIT),
+        abs_systemd
             .join(UNIFI_CORE_DROPIN_DIR)
             .join(UNIFI_CORE_FILES_DROPIN),
     ]
@@ -466,7 +468,7 @@ fn remove_tracked_systemd_files(systemd_dir: &Path, state_path: &Path) -> Result
 
     let mut removals = Vec::new();
     for path in candidate_paths {
-        match check_remove_tracked_file(&path, Some(&ledger)) {
+        match check_remove_tracked_file(&path, LedgerAccess::Loaded(&ledger)) {
             Ok(TrackedRemoveAction::Delete) => {
                 match fs::remove_file(&path) {
                     Ok(()) => {}
@@ -594,13 +596,20 @@ pub fn run_uninstall(
     }
 
     if let Some(status_path) = status_file {
-        match fs::remove_file(status_path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => errors.push(format!(
-                "failed removing status file {}: {err}",
+        if is_reserved_state_or_lock_path(status_path, Some(state_path)) {
+            errors.push(format!(
+                "refusing to unlink status_file {} because it aliases the state ledger or its lock files",
                 status_path.display()
-            )),
+            ));
+        } else {
+            match fs::remove_file(status_path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => errors.push(format!(
+                    "failed removing status file {}: {err}",
+                    status_path.display()
+                )),
+            }
         }
     }
 

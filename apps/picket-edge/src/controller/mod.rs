@@ -695,17 +695,16 @@ impl Worker {
         let store = StateStore(Arc::clone(&self.edge), cfg.clone(), req);
         let out = nat::reconcile(&client, &ctx, &req.nat, &req.nat_rules, &st.unifi_nat, &store).await;
         if out.read_ok {
-            self.nat_untracked = out.untracked;
             if !self.edge.state.is_trial() {
-                self.sync_unifi_state_ledger(
-                    &cfg,
-                    ctx.site.as_deref(),
-                    &out.rules,
-                    &out.live_descriptions,
-                    None,
-                )
-                .await;
+                self.sync_unifi_state_ledger(&cfg, ctx.site.as_deref(), &out.rules, &out.live_descriptions)
+                    .await;
             }
+            let ledger_ids = self.load_matching_ledger_nat_ids(&cfg, ctx.site.as_deref()).await;
+            self.nat_untracked = out
+                .untracked
+                .into_iter()
+                .filter(|u| !ledger_ids.contains(&u.unifi_id))
+                .collect();
         }
         self.set_nat_condition(&out.results, &out.rules);
         let nat_changed =
@@ -733,19 +732,57 @@ impl Worker {
         }
     }
 
+    /// Loads tracked/released NAT rule `_id`s from `unifi-state.json` when the ledger belongs to
+    /// the same controller origin and site, so Pass 2 orphan detection never falsely flags entries
+    /// (such as released rules already dismissed by Core) that the ledger still accounts for.
+    async fn load_matching_ledger_nat_ids(
+        &self,
+        cfg: &ControllerConfig,
+        site: Option<&str>,
+    ) -> HashSet<String> {
+        let path = self.edge.layout.unifi_state_json();
+        let expected_origin = picket_unifi::client::Origin::parse(&cfg.url).ok();
+        let expected_site = site.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            let Ok(ledger) = StateLedger::load(&path, ManagedOwner::Edge) else {
+                return HashSet::new();
+            };
+            if let (Some(want), Some(have)) = (
+                expected_origin.as_ref(),
+                ledger
+                    .controller_url
+                    .as_deref()
+                    .and_then(|u| picket_unifi::client::Origin::parse(u).ok()),
+            ) && want != &have
+            {
+                return HashSet::new();
+            }
+            if expected_site.is_some() && ledger.site.is_some() && ledger.site != expected_site {
+                return HashSet::new();
+            }
+            ledger
+                .resources
+                .into_iter()
+                .filter(|r| r.kind == ResourceKind::NatRule)
+                .map(|r| r.unifi_id)
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
+    }
+
     /// Persists the edge's owned UniFi NAT rules to `data_dir/unifi-state.json` atomically.
     ///
     /// Called only after a live controller NAT read succeeded and outside an unconfirmed update
     /// trial, so transient outages or rollbacks never wipe tracked IDs needed for cleanup.
-    /// Preserves non-`NatRule` resources, per-entry additive `extra` fields, and refuses to
-    /// overwrite an unreadable or newer-format ledger.
+    /// Preserves non-`NatRule` resources, per-entry additive `extra` fields, live previously
+    /// tracked or released NAT rules, and refuses to overwrite an unreadable or newer-format ledger.
     async fn sync_unifi_state_ledger(
         &self,
         cfg: &ControllerConfig,
         site: Option<&str>,
         rules: &BTreeMap<String, NatRule>,
         live_descriptions: &BTreeMap<String, String>,
-        preserve_live_nat_ids: Option<HashSet<String>>,
     ) {
         let path = self.edge.layout.unifi_state_json();
         let url = cfg.url.clone();
@@ -756,7 +793,11 @@ impl Worker {
             .filter(|r| {
                 matches!(
                     r.state,
-                    RuleState::Owned | RuleState::Unproven | RuleState::Unknown | RuleState::Released
+                    RuleState::Owned
+                        | RuleState::Creating
+                        | RuleState::Unproven
+                        | RuleState::Unknown
+                        | RuleState::Released
                 )
             })
             .filter_map(|r| {
@@ -800,11 +841,10 @@ impl Worker {
                     .map(|r| ((r.unifi_id.clone(), r.site.clone()), r.extra.clone()))
                     .collect();
             let desired_ids: HashSet<String> = desired_nat.iter().map(|r| r.unifi_id.clone()).collect();
-            // Preserve all non-NAT resources (e.g. additive kinds from newer releases). Also keep
-            // any previously released NAT rule while it remains live on the controller so cleanup
-            // never classifies it as untracked, and when reconciling with an empty manifest
-            // (`preserve_live_nat_ids = Some(...)`), keep previously tracked live NAT rules so a
-            // wiped Core DB never strips IDs needed for cleanup.
+            // Preserve all non-NAT resources (e.g. additive kinds from newer releases) and any
+            // previously tracked or released NAT rule that is still live on the controller, so a
+            // wiped Core DB or dismissed released rule never drops IDs needed for cleanup/Pass 2.
+            // Rules confirmed absent from the live controller list are pruned automatically.
             let mut merged: Vec<TrackedResource> = ledger
                 .resources
                 .into_iter()
@@ -815,20 +855,9 @@ impl Worker {
                     if desired_ids.contains(&r.unifi_id) {
                         return None;
                     }
-                    let live_now = live_descriptions.contains_key(&r.unifi_id)
-                        || preserve_live_nat_ids
-                            .as_ref()
-                            .is_some_and(|live| live.contains(&r.unifi_id));
-                    if r.released && live_now {
-                        if let Some(desc) = live_descriptions.get(&r.unifi_id) {
-                            r.name = Some(desc.clone());
-                        }
-                        return Some(r);
-                    }
-                    preserve_live_nat_ids
-                        .as_ref()
-                        .is_some_and(|live| live.contains(&r.unifi_id))
-                        .then_some(r)
+                    let desc = live_descriptions.get(&r.unifi_id)?;
+                    r.name = Some(desc.clone());
+                    Some(r)
                 })
                 .collect();
             for mut entry in desired_nat {
@@ -1138,8 +1167,6 @@ impl Worker {
             known.entry(r.marker.clone()).or_insert_with(|| r.clone());
         }
         let site_name = inv.site.as_ref().map(|s| s.name.as_str());
-        self.nat_untracked = nat::find_untracked(nat_rules, &known, site_name);
-        self.set_nat_condition(&st.applied.controller_nat, &st.applied.controller_nat_rules);
         if !self.edge.state.is_trial()
             && self.edge.controller.requests_known.load(SeqCst)
             && req.nat.is_empty()
@@ -1147,10 +1174,19 @@ impl Worker {
             && st.unifi_nat.is_empty()
             && st.applied.controller_nat_rules.is_empty()
         {
-            let live_ids: HashSet<String> = nat_rules.iter().map(|r| r.id.clone()).collect();
-            self.sync_unifi_state_ledger(cfg, site_name, &BTreeMap::new(), &BTreeMap::new(), Some(live_ids))
+            let live_descriptions: BTreeMap<String, String> = nat_rules
+                .iter()
+                .map(|r| (r.id.clone(), r.description().to_owned()))
+                .collect();
+            self.sync_unifi_state_ledger(cfg, site_name, &BTreeMap::new(), &live_descriptions)
                 .await;
         }
+        let ledger_ids = self.load_matching_ledger_nat_ids(cfg, site_name).await;
+        self.nat_untracked = nat::find_untracked(nat_rules, &known, site_name)
+            .into_iter()
+            .filter(|u| !ledger_ids.contains(&u.unifi_id))
+            .collect();
+        self.set_nat_condition(&st.applied.controller_nat, &st.applied.controller_nat_rules);
     }
 
     async fn read_and_send(&mut self) {

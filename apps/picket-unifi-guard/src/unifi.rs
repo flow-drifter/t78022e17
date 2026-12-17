@@ -1848,9 +1848,87 @@ pub fn provision_unifi(
 
     reconcile_nat_backstop(cfg, client, opts, &selected, &mut ledger, state_path)?;
 
-    let untracked = scan_untracked_unifi_resources(cfg, client, &ledger)?;
-    warn_untracked_unifi_resources(&untracked);
+    match scan_untracked_unifi_resources(cfg, client, &ledger) {
+        Ok(untracked) => warn_untracked_unifi_resources(&untracked),
+        Err(err) => eprintln!("WARNING: Pass 2 untracked UniFi resource scan failed: {err:#}"),
+    }
     Ok(())
+}
+
+struct UnprovisionSnapshot {
+    nat_names: BTreeMap<String, Option<String>>,
+    group_names: BTreeMap<String, String>,
+    slas: Vec<WanSla>,
+    networks: Vec<WNetwork>,
+}
+
+fn unprovision_one_resource(
+    cfg: &GuardConfig,
+    res: &TrackedResource,
+    snap: &UnprovisionSnapshot,
+    client: &mut dyn UnifiTransport,
+    ledger: &mut StateLedger,
+    skipped_sla_ids: &mut BTreeSet<String>,
+) -> Result<usize> {
+    let site = &cfg.backstop.site;
+    let mut deleted_nat = 0_usize;
+    match res.kind {
+        ResourceKind::NatRule => {
+            if let Some(Some(live_name)) = snap.nat_names.get(&res.unifi_id)
+                && !is_guard_owned_name(live_name, res.name.as_deref(), cfg)
+            {
+                eprintln!(
+                    "WARNING: skipping tracked NAT rule {} because it was renamed externally to {live_name:?}",
+                    res.unifi_id
+                );
+            } else if delete_nat_rule_by_id(client, site, &res.unifi_id)? {
+                deleted_nat = 1;
+            }
+            let _ = ledger.remove_resource(ResourceKind::NatRule, &res.unifi_id);
+        }
+        ResourceKind::FirewallGroup => {
+            let label = res.name.as_deref().unwrap_or(&res.logical_key);
+            if let Some(live_name) = snap.group_names.get(&res.unifi_id)
+                && !live_name.is_empty()
+                && !is_guard_owned_name(live_name, res.name.as_deref(), cfg)
+            {
+                eprintln!(
+                    "WARNING: skipping tracked Firewall Group {} because it was renamed externally to {live_name:?}",
+                    res.unifi_id
+                );
+            } else if delete_firewall_group_by_id(client, site, &res.unifi_id)? {
+                println!("Deleted UniFi Firewall Group '{label}' ({}).", res.unifi_id);
+            }
+            let _ = ledger.remove_resource(ResourceKind::FirewallGroup, &res.unifi_id);
+        }
+        ResourceKind::WanSla => {
+            let label = res.name.as_deref().unwrap_or(&res.logical_key);
+            if let Some(live) = snap.slas.iter().find(|s| s.id == res.unifi_id)
+                && !live.name.is_empty()
+                && !is_guard_owned_name(&live.name, res.name.as_deref(), cfg)
+            {
+                eprintln!(
+                    "WARNING: skipping tracked WAN SLA {} because it was renamed externally to {:?}",
+                    res.unifi_id, live.name
+                );
+                skipped_sla_ids.insert(res.unifi_id.clone());
+            } else {
+                detach_and_delete_wan_sla(
+                    site,
+                    &res.unifi_id,
+                    label,
+                    &snap.slas,
+                    &snap.networks,
+                    Some(&mut ledger.prior.wan_slas),
+                    client,
+                    false,
+                )?;
+            }
+            let _ = ledger.remove_resource(ResourceKind::WanSla, &res.unifi_id);
+        }
+        _ => {}
+    }
+    Ok(deleted_nat)
 }
 
 pub fn unprovision_unifi(
@@ -1868,7 +1946,7 @@ pub fn unprovision_unifi(
     let has_groups = to_delete.iter().any(|r| r.kind == ResourceKind::FirewallGroup);
     let has_slas = to_delete.iter().any(|r| r.kind == ResourceKind::WanSla);
 
-    let live_nat_names: BTreeMap<String, String> = if has_nat {
+    let nat_names: BTreeMap<String, Option<String>> = if has_nat {
         let ep = nat_path(site, None);
         let resp = client.request("GET", &ep, None)?;
         expect_json_array(&resp, &ep)?
@@ -1878,15 +1956,15 @@ pub fn unprovision_unifi(
                     r.get("_id")?.as_str()?.to_string(),
                     r.get("description")
                         .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string),
                 ))
             })
             .collect()
     } else {
         BTreeMap::new()
     };
-    let live_group_names: BTreeMap<String, String> = if has_groups {
+    let group_names: BTreeMap<String, String> = if has_groups {
         list_firewall_groups(site, client)?
             .into_iter()
             .map(|g| (g.id, g.name))
@@ -1894,7 +1972,7 @@ pub fn unprovision_unifi(
     } else {
         BTreeMap::new()
     };
-    let (all_slas, networkconfs) = if has_slas {
+    let (slas, networks) = if has_slas {
         (
             list_wan_slas(site, client)?,
             list::<WNetwork>(client, &networks_path(site, None))?,
@@ -1902,72 +1980,38 @@ pub fn unprovision_unifi(
     } else {
         (Vec::new(), Vec::new())
     };
+    let snap = UnprovisionSnapshot {
+        nat_names,
+        group_names,
+        slas,
+        networks,
+    };
 
     let mut deleted_nat = 0_usize;
+    let mut skipped_sla_ids: BTreeSet<String> = BTreeSet::new();
     for res in &to_delete {
-        match res.kind {
-            ResourceKind::NatRule => {
-                if let Some(live_name) = live_nat_names.get(&res.unifi_id)
-                    && !is_guard_owned_name(live_name, res.name.as_deref(), cfg)
-                {
-                    eprintln!(
-                        "WARNING: skipping tracked NAT rule {} because it was renamed externally to {live_name:?}",
-                        res.unifi_id
-                    );
-                } else if delete_nat_rule_by_id(client, site, &res.unifi_id)? {
-                    deleted_nat += 1;
-                }
-                let _ = ledger.remove_resource(ResourceKind::NatRule, &res.unifi_id);
-                save_unifi_ledger(state_path, &ledger)?;
-            }
-            ResourceKind::FirewallGroup => {
-                let label = res.name.as_deref().unwrap_or(&res.logical_key);
-                if let Some(live_name) = live_group_names.get(&res.unifi_id)
-                    && !is_guard_owned_name(live_name, res.name.as_deref(), cfg)
-                {
-                    eprintln!(
-                        "WARNING: skipping tracked Firewall Group {} because it was renamed externally to {live_name:?}",
-                        res.unifi_id
-                    );
-                } else if delete_firewall_group_by_id(client, site, &res.unifi_id)? {
-                    println!("Deleted UniFi Firewall Group '{label}' ({}).", res.unifi_id);
-                }
-                let _ = ledger.remove_resource(ResourceKind::FirewallGroup, &res.unifi_id);
-                save_unifi_ledger(state_path, &ledger)?;
-            }
-            ResourceKind::WanSla => {
-                let label = res.name.as_deref().unwrap_or(&res.logical_key);
-                if let Some(live) = all_slas.iter().find(|s| s.id == res.unifi_id)
-                    && !is_guard_owned_name(&live.name, res.name.as_deref(), cfg)
-                {
-                    eprintln!(
-                        "WARNING: skipping tracked WAN SLA {} because it was renamed externally to {:?}",
-                        res.unifi_id, live.name
-                    );
-                } else {
-                    detach_and_delete_wan_sla(
-                        site,
-                        &res.unifi_id,
-                        label,
-                        &all_slas,
-                        &networkconfs,
-                        Some(&mut ledger.prior.wan_slas),
-                        client,
-                        false,
-                    )?;
-                }
-                let _ = ledger.remove_resource(ResourceKind::WanSla, &res.unifi_id);
-                save_unifi_ledger(state_path, &ledger)?;
-            }
-            _ => {}
-        }
+        deleted_nat += unprovision_one_resource(cfg, res, &snap, client, &mut ledger, &mut skipped_sla_ids)?;
+        save_unifi_ledger(state_path, &ledger)?;
     }
     println!("Deleted {deleted_nat} tracked UniFi SNAT rules.");
 
-    // Clear any remaining prior.wan_slas entries once no tracked WAN SLAs exist so the ledger can
-    // cleanly empty and remove itself when unprovisioned.
+    // Clear prior.wan_slas entries once no tracked WAN SLAs exist, EXCEPT for WANs still attached
+    // to an externally renamed WAN SLA that we skipped detaching.
     if !ledger.resources.iter().any(|r| r.kind == ResourceKind::WanSla) {
-        ledger.prior.wan_slas.clear();
+        let still_attached_wans: BTreeSet<&str> = snap
+            .networks
+            .iter()
+            .filter(|w| {
+                w.wan_sla
+                    .as_deref()
+                    .is_some_and(|id| skipped_sla_ids.contains(id))
+            })
+            .map(|w| w.id.as_str())
+            .collect();
+        ledger
+            .prior
+            .wan_slas
+            .retain(|wan_id, _| still_attached_wans.contains(wan_id.as_str()));
     }
 
     if restore_ntp {
@@ -1983,8 +2027,10 @@ pub fn unprovision_unifi(
     save_unifi_ledger(state_path, &ledger)?;
 
     // Pass 2: warn about any untracked PicketGuard resources left on the controller (never auto-delete).
-    let untracked = scan_untracked_unifi_resources(cfg, client, &ledger)?;
-    warn_untracked_unifi_resources(&untracked);
+    match scan_untracked_unifi_resources(cfg, client, &ledger) {
+        Ok(untracked) => warn_untracked_unifi_resources(&untracked),
+        Err(err) => eprintln!("WARNING: Pass 2 untracked UniFi resource scan failed: {err:#}"),
+    }
 
     Ok(())
 }
@@ -3001,5 +3047,58 @@ mod tests {
             json!("isp-original-sla")
         );
         assert!(!state_path.try_exists().unwrap_or(false));
+    }
+
+    #[test]
+    fn unprovision_deletes_unnamed_tracked_nat_and_preserves_prior_for_renamed_attached_sla() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("unifi-state.json");
+        let cfg = parse_config_str("{}").unwrap();
+        let mut client = FakeUnifi::new(
+            vec![json!({
+                "_id": "wan1", "name": "WAN1", "purpose": "wan", "enabled": true, "wan_sla": "isp-original-sla"
+            })],
+            vec![],
+        );
+        client.0.sites[0].wan_slas.push(json!({
+            "_id": "isp-original-sla",
+            "name": "ISP Original SLA",
+            "type": "CUSTOM",
+            "target_server": "9.9.9.9"
+        }));
+        let ips = vec!["198.51.100.10".parse().unwrap()];
+        provision_unifi(&cfg, &mut client, ready_opts(), &ips, Some(&state_path)).unwrap();
+
+        // Strip `description` from the first tracked NAT rule (absent description != explicit rename)
+        // and externally rename the tracked WAN SLA while wan1 is still attached to it.
+        if let Some(first_nat) = client.0.sites[0].nat.as_mut().unwrap().first_mut() {
+            first_nat.as_object_mut().unwrap().remove("description");
+        }
+        let tracked_sla_id = crate::state::load_ledger(&state_path)
+            .unwrap()
+            .find_resource(KEY_WAN_SLA, ResourceKind::WanSla)
+            .unwrap()
+            .unifi_id
+            .clone();
+        for sla in &mut client.0.sites[0].wan_slas {
+            if sla["_id"] == tracked_sla_id {
+                sla["name"] = json!("Admin Repurposed SLA");
+            }
+        }
+
+        unprovision_unifi(&cfg, &mut client, false, Some(&state_path)).unwrap();
+
+        // Unnamed tracked NAT rule must have been deleted by exact _id.
+        assert!(
+            client.0.sites[0].nat.as_ref().unwrap().is_empty(),
+            "unnamed tracked NAT rule must be deleted by exact _id"
+        );
+        // Externally renamed WAN SLA must stay untouched AND its prior mapping must be preserved!
+        assert_eq!(client.0.sites[0].networks[0]["wan_sla"], json!(tracked_sla_id));
+        let after = crate::state::load_ledger(&state_path).unwrap();
+        assert_eq!(
+            after.prior.wan_slas.get("wan1").map(String::as_str),
+            Some("isp-original-sla")
+        );
     }
 }

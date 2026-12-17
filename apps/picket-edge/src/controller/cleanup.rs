@@ -25,6 +25,7 @@ use picket_unifi::api::{
     CLIENTS, Legacy, WGroup, WSite, WTag, delete_tag_path, group_path, groups_path, nat_path, sites_path,
     tags_path,
 };
+use picket_unifi::client::Origin;
 use picket_unifi::ledger::{
     LiveResource, ManagedOwner, ResourceKind, StateLedger, TrackedResource, UntrackedResource,
     find_untracked_resources,
@@ -350,6 +351,47 @@ async fn scan_profile_objects(
     Ok(())
 }
 
+fn ensure_ledger_matches_target(
+    ledger: &StateLedger,
+    state_path: &Path,
+    client: &ControllerClient,
+    site: &str,
+) -> Result<()> {
+    if ledger.resources.is_empty() {
+        return Ok(());
+    }
+    if let Some(ref recorded_url) = ledger.controller_url {
+        let recorded_origin = Origin::parse(recorded_url).map_err(|e| {
+            anyhow!(
+                "{} records unparseable controller_url {:?} ({}); refusing cleanup",
+                state_path.display(),
+                recorded_url,
+                e.detail
+            )
+        })?;
+        if &recorded_origin != client.origin() {
+            bail!(
+                "{} belongs to controller {:?}, refusing cleanup against different controller ({}); \
+                 point cleanup at the original controller to preserve tracked IDs",
+                state_path.display(),
+                recorded_url,
+                client.origin().authority
+            );
+        }
+    }
+    if let Some(ref recorded_site) = ledger.site
+        && recorded_site != site
+    {
+        bail!(
+            "{} belongs to UniFi site {:?}, refusing cleanup against site {:?}",
+            state_path.display(),
+            recorded_site,
+            site
+        );
+    }
+    Ok(())
+}
+
 async fn apply_nat_cleanup(
     client: &ControllerClient,
     state_path: &Path,
@@ -363,7 +405,23 @@ async fn apply_nat_cleanup(
             let _ = ledger.remove_resource(ResourceKind::NatRule, &gone.unifi_id);
         }
         for res in &report.tracked_nat_to_delete {
-            if delete_ignoring_not_found(client, &nat_path(site, Some(&res.unifi_id))).await? {
+            let deleted = delete_ignoring_not_found(client, &nat_path(site, Some(&res.unifi_id))).await?;
+            if deleted {
+                // UniFi can return 2xx while leaving the rule listed; confirm absence via a fresh
+                // list before removing the tracked ID from the ledger (matching nat.rs).
+                let fresh = fetch_live_nat(client, site).await?.ok_or_else(|| {
+                    anyhow!(
+                        "NAT endpoint became unavailable while verifying deletion of rule {}; preserving ledger entry",
+                        res.unifi_id
+                    )
+                })?;
+                if fresh.iter().any(|r| r.id == res.unifi_id) {
+                    bail!(
+                        "controller returned success for DELETE of NAT rule {} but the rule is still listed; \
+                         preserving ledger entry",
+                        res.unifi_id
+                    );
+                }
                 report.deleted_tracked_nat += 1;
             }
             let _ = ledger.remove_resource(ResourceKind::NatRule, &res.unifi_id);
@@ -439,6 +497,7 @@ pub async fn run_cleanup(
     let mut ledger = StateLedger::load(state_path, ManagedOwner::Edge)
         .with_context(|| format!("loading {}", state_path.display()))?;
     let site = resolve_single_site(client).await?;
+    ensure_ledger_matches_target(&ledger, state_path, client, &site)?;
     let live_nat = fetch_live_nat(client, &site).await?;
 
     let mut report = CleanupReport {
@@ -783,5 +842,54 @@ mod tests {
         let after = StateLedger::load(&state_path, ManagedOwner::Edge).unwrap();
         assert_eq!(after.resources.len(), 1);
         assert!(after.resources[0].released);
+    }
+
+    #[tokio::test]
+    async fn cleanup_unifi_refuses_mismatched_controller_and_preserves_ledger() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = tmp.path().join("unifi-state.json");
+
+        let site = Site {
+            id: "site1".into(),
+            name: "default".into(),
+            role: "admin".into(),
+            nat: Some(vec![]),
+            ..Site::default()
+        };
+        let other_server = Server::start(vec![site], Duration::ZERO).await;
+        let client = ControllerClient::with_trust(&other_server.url(), KEY, Trust::Loopback).unwrap();
+
+        let mut ledger = StateLedger::new(ManagedOwner::Edge);
+        ledger.controller_url = Some("https://127.0.0.1:1".into());
+        ledger.site = Some("default".into());
+        ledger.record_resource(TrackedResource {
+            logical_key: "nat:lan1:ipv4".into(),
+            kind: ResourceKind::NatRule,
+            unifi_id: "nat_on_controller_a".into(),
+            name: Some("PicketEdge:DNS[0123456789abcdef]".into()),
+            site: Some("default".into()),
+            marker: Some("0123456789abcdef".into()),
+            released: false,
+            extra: BTreeMap::new(),
+        });
+        ledger.save_atomic(&state_path, 0o640).unwrap();
+
+        let err = run_cleanup(
+            &client,
+            &state_path,
+            &BTreeSet::new(),
+            CleanupOptions {
+                yes: true,
+                include_untracked: false,
+                include_profile_objects: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("belongs to controller"));
+
+        let after = StateLedger::load(&state_path, ManagedOwner::Edge).unwrap();
+        assert_eq!(after.resources.len(), 1);
+        assert_eq!(after.resources[0].unifi_id, "nat_on_controller_a");
     }
 }

@@ -81,6 +81,11 @@ impl ControllerClient {
             .map_err(error)
     }
 
+    /// The parsed controller origin (`scheme`, `host`, `port`).
+    pub fn origin(&self) -> &picket_unifi::client::Origin {
+        self.0.origin()
+    }
+
     /// [`picket_unifi::Client::call`].
     pub async fn call(
         &self,

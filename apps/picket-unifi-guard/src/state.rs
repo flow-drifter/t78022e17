@@ -2,12 +2,12 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use picket_unifi::ledger::{ManagedOwner, StateLedger};
 
 pub const STATE_FILENAME: &str = "unifi-state.json";
-const CONTROLLER_LOCK_FILENAME: &str = "unifi-controller.lock";
-const STATE_LOCK_FILENAME: &str = "unifi-state.lock";
+pub const CONTROLLER_LOCK_FILENAME: &str = "unifi-controller.lock";
+pub const STATE_LOCK_FILENAME: &str = "unifi-state.lock";
 pub const STATE_FILE_MODE: u32 = 0o600;
 
 /// Returns the state ledger path sibling to `config_path`.
@@ -23,6 +23,16 @@ pub fn state_path_for(config_path: &Path) -> PathBuf {
     dir.join(STATE_FILENAME)
 }
 
+/// Returns the ledger file and both advisory lock paths associated with `state_path`.
+pub fn reserved_state_paths(state_path: &Path) -> [PathBuf; 3] {
+    let dir = lock_dir_for(state_path);
+    [
+        state_path.to_path_buf(),
+        dir.join(CONTROLLER_LOCK_FILENAME),
+        dir.join(STATE_LOCK_FILENAME),
+    ]
+}
+
 fn lock_dir_for(state_path: &Path) -> &Path {
     match state_path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
@@ -36,13 +46,23 @@ fn open_lock_file(lock_path: &Path, label: &str) -> Result<fs::File> {
     {
         fs::create_dir_all(parent).with_context(|| format!("cannot create {}", parent.display()))?;
     }
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(lock_path)
-        .with_context(|| format!("cannot open {label} {}", lock_path.display()))?;
+    let fd = rustix::fs::open(
+        lock_path,
+        rustix::fs::OFlags::RDWR
+            | rustix::fs::OFlags::CREATE
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::from_raw_mode(0o600),
+    )
+    .map_err(std::io::Error::from)
+    .with_context(|| format!("cannot open {label} {} (refusing symlinks)", lock_path.display()))?;
+    let file = fs::File::from(fd);
+    let meta = file
+        .metadata()
+        .with_context(|| format!("cannot stat {label} {}", lock_path.display()))?;
+    if !meta.file_type().is_file() {
+        bail!("refusing to use non-regular {label} {}", lock_path.display());
+    }
     file.set_permissions(fs::Permissions::from_mode(0o600))
         .with_context(|| format!("cannot chmod {label} {}", lock_path.display()))?;
     Ok(file)
