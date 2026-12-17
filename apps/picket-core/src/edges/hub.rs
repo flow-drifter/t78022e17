@@ -18,10 +18,11 @@
 //!   [`HEARTBEAT_STORE_EVERY`], counted from the arrival of the last stored one; one arriving
 //!   sooner only updates the live copy, and the next one after the interval is stored (running
 //!   totals lose nothing). One naming a new redirect target gets a dedicated early store per
-//!   interval, and NAT state transitions get a separate bounded allowance of
-//!   [`HEARTBEAT_NAT_EARLY_MAX`] early stores per interval so NAT churn can never delay a new
-//!   listener target while keeping database writes bounded. Hellos are admitted per edge
-//!   by a token bucket ([`HELLO_BURST`], [`HELLO_REFILL`]), so a reconnect loop can't add boots
+//!   interval, and controller state transitions (NAT results/rules or controller write results)
+//!   share a separate bounded allowance of [`HEARTBEAT_NAT_EARLY_MAX`] early stores per interval
+//!   so controller churn can never delay a new listener target while keeping database writes
+//!   bounded.
+//!   Hellos are admitted per edge by a token bucket ([`HELLO_BURST`], [`HELLO_REFILL`]), so a reconnect loop can't add boots
 //!   or tie up the writer; a hello takes a token only once its key is checked
 //!   ([`Hub::register`]), so a replaced key can't spend the edge's share.
 //! - **Incarnations:** each registration (an edge registered with a key) has a number from a
@@ -60,10 +61,11 @@ use tokio_util::sync::CancellationToken;
 /// An edge's heartbeats are stored at most this often; the edge sends one every 30 s, so a
 /// slightly shorter interval leaves room for jitter.
 pub const HEARTBEAT_STORE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
-/// Most NAT-state-change heartbeats stored sooner than [`HEARTBEAT_STORE_EVERY`] before normal
-/// interval pacing resumes (separate from the dedicated early slot reserved for a new redirect
-/// target so NAT churn cannot delay a listener target update). Three covers marker reservation,
-/// controller acceptance, and final verification in one flow.
+/// Most controller-state-change heartbeats (NAT transitions or controller write results) stored
+/// sooner than [`HEARTBEAT_STORE_EVERY`] before normal interval pacing resumes (separate from the
+/// dedicated early slot reserved for a new redirect target so controller churn cannot delay a
+/// listener target update). Three covers marker reservation, controller acceptance, and final
+/// verification in one flow.
 pub const HEARTBEAT_NAT_EARLY_MAX: u8 = 3;
 
 #[derive(Clone, Copy, Debug)]
@@ -896,15 +898,16 @@ impl Hub {
 
     /// True when `edge`'s heartbeat that arrived at `arrived` should be stored: none stored yet,
     /// or the last stored one arrived at least the interval ago. A new redirect target
-    /// (`new_target`) gets one dedicated early store per interval, and meaningful NAT transitions
-    /// (`nat_changed`) get a separate bounded allowance of [`HEARTBEAT_NAT_EARLY_MAX`] early
-    /// stores per interval so NAT churn cannot starve a redirect target update.
+    /// (`new_target`) gets one dedicated early store per interval, and meaningful controller
+    /// transitions (`controller_changed`: NAT results/rules or controller write results) share a
+    /// separate bounded allowance of [`HEARTBEAT_NAT_EARLY_MAX`] early stores per interval so
+    /// controller churn cannot starve a redirect target update.
     pub fn heartbeat_due(
         &self,
         edge: &str,
         arrived: tokio::time::Instant,
         new_target: bool,
-        nat_changed: bool,
+        controller_changed: bool,
     ) -> bool {
         let every = self.heartbeat_interval();
         self.stored_heartbeat
@@ -913,7 +916,7 @@ impl Hub {
                 m.get(edge).is_none_or(|s| {
                     arrived.saturating_duration_since(s.last) >= every
                         || (new_target && !s.target_early)
-                        || (nat_changed && s.nat_early < HEARTBEAT_NAT_EARLY_MAX)
+                        || (controller_changed && s.nat_early < HEARTBEAT_NAT_EARLY_MAX)
                 })
             })
             .unwrap_or(true)
@@ -927,7 +930,7 @@ impl Hub {
         edge: &str,
         arrived: tokio::time::Instant,
         new_target: bool,
-        nat_changed: bool,
+        controller_changed: bool,
     ) {
         if let Ok(mut m) = self.stored_heartbeat.lock() {
             let every = self.heartbeat_interval();
@@ -938,7 +941,7 @@ impl Hub {
                         s.nat_early = 0;
                     } else if new_target && !s.target_early {
                         s.target_early = true;
-                    } else if nat_changed {
+                    } else if controller_changed {
                         s.nat_early = s.nat_early.saturating_add(1);
                     }
                     s.last = s.last.max(arrived);

@@ -929,6 +929,9 @@ pub struct FwClient {
     /// The fast queue refused ops since a reconcile was last asked for on their account.
     dropped: AtomicBool,
     seed_done: Notify,
+    /// Woken when helper state affecting `Heartbeat::unifi_networks` changes (control connect,
+    /// disconnect, policy apply, or helper `CONDITIONS` event).
+    pub(crate) status_changed: Notify,
     /// A replay of the stored allows is due ([`Self::request_replay`]), and its wake-up.
     replay_due: AtomicBool,
     replay_ready: Notify,
@@ -1164,6 +1167,7 @@ impl FwClient {
             fast_up: AtomicBool::new(false),
             dropped: AtomicBool::new(false),
             seed_done: Notify::new(),
+            status_changed: Notify::new(),
             replay_due: AtomicBool::new(false),
             replay_ready: Notify::new(),
             helper_ready: tokio::sync::watch::channel(0).0,
@@ -4094,6 +4098,7 @@ impl FwClient {
             kind::CONDITIONS => {
                 if let Ok(c) = f.parse_data::<HelperConditions>() {
                     self.apply_conditions(&c);
+                    self.status_changed.notify_one();
                 }
             }
             kind::SET_FULL => {
@@ -4448,6 +4453,7 @@ impl FwClient {
                         st.connected = false;
                         st
                     });
+                    self.status_changed.notify_one();
                     self.note_reachable(false);
                 }
             }
@@ -4508,6 +4514,7 @@ impl FwClient {
         }));
         self.note_reachable(true);
         self.apply_conditions(&hello.conditions);
+        self.status_changed.notify_one();
         self.note_fill(&hello.sets);
         if self.seeded.load(Relaxed) {
             // A reconnect: ops may have failed meanwhile, and a `rules_repaired` sent while
@@ -4569,6 +4576,7 @@ impl FwClient {
                     st
                 });
                 self.apply_conditions(&r.conditions);
+                self.status_changed.notify_one();
                 if applied {
                     let now: BTreeSet<String> = v
                         .modes
@@ -4593,6 +4601,7 @@ impl FwClient {
                     if let Ok(v) = &r && req.kind == kind::APPLY {
                         let a: ApplyResponse = serde_json::from_value(v.clone()).unwrap_or_default();
                         self.apply_conditions(&a.conditions);
+                        self.status_changed.notify_one();
                     }
                     #[expect(clippy::let_underscore_must_use, reason = "best-effort channel send; receiver may have dropped")]
                     let _ = req.reply.send(r.clone());

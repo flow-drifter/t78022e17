@@ -773,12 +773,21 @@ impl Worker {
 
     /// Makes the manifest's writes not yet acted on.
     async fn writes(&mut self, req: &ControllerRequests) {
+        let mut saved_any = !self.unsaved.is_empty();
         // A result the controller gave is kept until it is saved, and is never made again.
         if !self.save_results().await {
             return;
         }
-        let Some(client) = self.client.clone() else { return };
+        let Some(client) = self.client.clone() else {
+            if saved_any {
+                self.edge.heartbeat_now.notify_one();
+            }
+            return;
+        };
         let Some((cfg, _)) = self.built.clone() else {
+            if saved_any {
+                self.edge.heartbeat_now.notify_one();
+            }
             return;
         };
         let mut wrote = false;
@@ -808,11 +817,11 @@ impl Worker {
                     // Wait for a complete read (one is due on start).
                     None => {
                         self.soon();
-                        return;
+                        break;
                     }
                     // Reads have been failing for a while: what it found may be gone. Wait
                     // for the retries already due to succeed.
-                    Some(_) if !recent => return,
+                    Some(_) if !recent => break,
                     Some(l) if !write::supported(&w.op, &l.capabilities) => Some(ControllerError::new(
                         code::UNSUPPORTED,
                         "the controller has no client groups or device tags for this write",
@@ -873,10 +882,14 @@ impl Worker {
             if !self.save_results().await {
                 break;
             }
+            saved_any = true;
         }
         if wrote {
             // Core sees the change in the next inventory, not only in `applied`.
             self.soon();
+        }
+        if saved_any {
+            self.edge.heartbeat_now.notify_one();
         }
     }
 

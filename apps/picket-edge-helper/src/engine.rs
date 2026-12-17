@@ -413,7 +413,8 @@ impl<B: Backend> Engine<B> {
         // Clear them before persisting the new policy so a restart retries this
         // step. Leave grants on continuously protected interfaces alone.
         let previous = self.desired.pair_interfaces();
-        for link in d.pair_interfaces().iter().filter(|link| !previous.contains(link)) {
+        let next_pairs = d.pair_interfaces();
+        for link in next_pairs.iter().filter(|link| !previous.contains(link)) {
             for v4 in [true, false] {
                 let name = sets::pair_set(v4, link);
                 if let Err(e) = self.b.ipset_destroy(&name)
@@ -427,6 +428,31 @@ impl<B: Backend> Engine<B> {
                         false,
                     );
                 }
+            }
+        }
+        // Intentional policy changes rewrite PICKET-FWD/PICKET-MON when the protected
+        // interface set changes, and rewrite PICKET-FWD when enforce membership changes its
+        // guard rules. Forget prior chain history for chains whose desired body changed so
+        // the planned rewrite is not reported as an external tamper repair.
+        let enforce_changed = self
+            .desired
+            .interfaces
+            .iter()
+            .filter(|(_, m)| *m == FwMode::Enforce)
+            .map(|(n, _)| n.as_str())
+            .ne(d
+                .interfaces
+                .iter()
+                .filter(|(_, m)| *m == FwMode::Enforce)
+                .map(|(n, _)| n.as_str()));
+        if next_pairs != previous {
+            for f in Family::BOTH {
+                self.last_ok.remove(&internal_key(f, &Obj::Chain(FWD), None));
+                self.last_ok.remove(&internal_key(f, &Obj::Chain(MON), None));
+            }
+        } else if enforce_changed {
+            for f in Family::BOTH {
+                self.last_ok.remove(&internal_key(f, &Obj::Chain(FWD), None));
             }
         }
         self.desired = d;

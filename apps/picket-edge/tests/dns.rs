@@ -5179,3 +5179,99 @@ async fn a_moved_listener_closes_its_old_port_and_is_reported_at_once() {
     );
     env.shutdown().await;
 }
+
+/// A helper `CONDITIONS` transition that changes `Heartbeat::unifi_networks` (such as IPv4 DNS
+/// coverage switching from `missing` to `redirect`) wakes an immediate heartbeat instead of
+/// waiting for the next periodic tick.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn helper_network_status_change_wakes_heartbeat_immediately() {
+    let h = crate::helperkit::start();
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["listeners"] = json!([{"id": "lan-dns", "proto": "dns", "bind": "[::]:0"}]);
+    cfg["unifi"] = json!({"networks": [{"network": picket_edge::testkit::NETWORK, "redirect": true}]});
+    let env = start(cfg.clone(), |t| {
+        t.firewall.socket = h.path.clone();
+        // Long periodic interval so only explicit `heartbeat_now` wakeups arrive during the test.
+        t.session.heartbeat = Duration::from_secs(600);
+        t.dns.watchdog_every = Duration::from_secs(60);
+    })
+    .await;
+    let port = move_to_free_port(&env, &mut cfg).await;
+    let core = &env.core;
+    assert!(
+        wait_until(T, || {
+            core.with(|s| {
+                s.heartbeats.iter().any(|hb| {
+                    hb.unifi_networks.iter().any(|n| {
+                        n.interface.is_some()
+                            && n.families.iter().any(|f| {
+                                f.family == picket_api::unifi_nat::Family::Ipv4
+                                    && f.target.is_some_and(|t| t.port() == port)
+                                    && f.dns == picket_api::unifi_nat::DnsState::Missing
+                            })
+                    })
+                })
+            })
+        })
+        .await,
+        "initial heartbeat should report target with missing redirect"
+    );
+    let iface = core
+        .with(|s| {
+            s.heartbeats
+                .iter()
+                .rev()
+                .find_map(|hb| hb.unifi_networks.iter().find_map(|n| n.interface.clone()))
+        })
+        .unwrap();
+    let before = core.with(|s| s.heartbeats.len());
+    h.b.st().addrs.push(picket_edge_helper::iptables::nat::IfAddr {
+        ifname: iface.clone(),
+        addr: std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1)),
+        prefix: 24,
+    });
+    let nat_rules = format!(
+        "-P PREROUTING ACCEPT\n\
+         -P INPUT ACCEPT\n\
+         -P OUTPUT ACCEPT\n\
+         -P POSTROUTING ACCEPT\n\
+         -N UBIOS_PREROUTING_JUMP\n\
+         -N UBIOS_DNAT_USER\n\
+         -A PREROUTING -j UBIOS_PREROUTING_JUMP\n\
+         -A UBIOS_PREROUTING_JUMP -j UBIOS_DNAT_USER\n\
+         -A UBIOS_DNAT_USER -i {iface} -p udp -m udp --dport 53 -j DNAT --to-destination 192.0.2.1:{port}\n\
+         -A UBIOS_DNAT_USER -i {iface} -p tcp -m tcp --dport 53 -j DNAT --to-destination 192.0.2.1:{port}\n"
+    );
+    h.b.set_table(
+        picket_edge_helper::iptables::Family::V4,
+        picket_edge_helper::iptables::TableName::Nat,
+        &nat_rules,
+    );
+    let sent = std::time::Instant::now();
+    assert!(
+        wait_until(T, || {
+            core.with(|s| {
+                s.heartbeats.iter().skip(before).any(|hb| {
+                    hb.unifi_networks.iter().any(|n| {
+                        n.families.iter().any(|f| {
+                            f.family == picket_api::unifi_nat::Family::Ipv4
+                                && f.dns == picket_api::unifi_nat::DnsState::Redirect
+                        })
+                    })
+                })
+            })
+        })
+        .await,
+        "helper DNS coverage change must wake heartbeat immediately; helper={:?}; edge_fw={:?}; last_hb={:?}",
+        h.shared.snapshot().conditions,
+        env.edge().fw.state.load(),
+        core.with(|s| s.heartbeats.last().map(|h| h.unifi_networks.clone())),
+    );
+    assert!(
+        sent.elapsed() < Duration::from_secs(6),
+        "wakeup took {:?}",
+        sent.elapsed()
+    );
+    env.shutdown().await;
+}
