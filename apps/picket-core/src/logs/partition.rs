@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use jiff::tz::Offset;
 use jiff::{Timestamp, civil};
-use rusqlite::{Connection, ToSql};
+use rusqlite::{Connection, OpenFlags, ToSql};
 
 pub const LOGS_DIR: &str = "logs";
 
@@ -290,8 +290,8 @@ impl LogStore {
     /// set and it doesn't exist. `None` when it doesn't exist and `create` is off.
     pub fn open(&self, hour: &Timestamp, create: bool) -> Result<Option<Partition>> {
         let path = self.path_for(hour);
-        if !create && !path.try_exists()? {
-            return Ok(None);
+        if !create {
+            return Partition::open_if_exists(&path);
         }
         crate::util::ensure_dir(&self.dir)?;
         Partition::open(&path).map(Some)
@@ -344,15 +344,14 @@ pub struct Partition {
 
 impl Partition {
     /// Opens (or creates) a partition file: WAL, `synchronous=FULL` (a batch is durable before
-    /// it is acked, storage.md §2). A new file gets [`LOG_SCHEMA`].
+    /// it is acked). A new file gets [`LOG_SCHEMA`].
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        Self::configure(&conn)?;
         let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
         if !mode.eq_ignore_ascii_case("wal") {
             bail!("{} refused WAL mode", path.display());
         }
-        conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA cache_size = -4096;")?;
         let tables: i64 = conn.query_row(
             "SELECT count(*) FROM sqlite_master WHERE type = 'table'",
             [],
@@ -364,6 +363,40 @@ impl Partition {
             tx.pragma_update(None, "user_version", LOG_SCHEMA_VERSION)?;
             tx.commit()?;
         }
+        Self::load(conn)
+    }
+
+    /// Opens an existing partition file without creating it, changing its journal mode or
+    /// writing a schema. Returns `Ok(None)` when the file does not exist (including when
+    /// retention deletes it concurrently) or has no tables yet.
+    fn open_if_exists(path: &Path) -> Result<Option<Self>> {
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = match Connection::open_with_flags(path, flags) {
+            Ok(c) => c,
+            Err(_) if !path.try_exists()? => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("open {}", path.display())),
+        };
+        let loaded = (|| -> Result<Self> {
+            Self::configure(&conn)?;
+            Self::load(conn)
+        })();
+        match loaded {
+            Ok(p) if p.columns.is_empty() => Ok(None),
+            Ok(p) => Ok(Some(p)),
+            Err(_) if !path.try_exists()? => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("open {}", path.display())),
+        }
+    }
+
+    fn configure(conn: &Connection) -> rusqlite::Result<()> {
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA cache_size = -4096;")
+    }
+
+    fn load(conn: Connection) -> Result<Self> {
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         let mut p = Self {
             conn,
@@ -552,5 +585,133 @@ mod tests {
         assert_eq!(store.list().unwrap().len(), 1);
         store.delete(&hour).unwrap();
         assert!(store.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn open_without_create_handles_missing_empty_and_unopenable_paths() {
+        let d = tempfile::tempdir().unwrap();
+        let store = LogStore::new(d.path());
+        let base = hour_start(&Timestamp::now());
+        let hour = |offset: i64| base - jiff::SignedDuration::from_hours(offset);
+
+        // Missing partition (and missing logs dir): returns None without creating either.
+        assert!(store.open(&hour(0), false).unwrap().is_none());
+        assert!(!store.dir().exists());
+
+        // An empty 0-byte file (e.g. a partition being created or left by a crash) returns None
+        // without writing a schema to it.
+        std::fs::create_dir_all(store.dir()).unwrap();
+        let empty_path = store.path_for(&hour(1));
+        std::fs::write(&empty_path, b"").unwrap();
+        assert!(store.open(&hour(1), false).unwrap().is_none());
+        assert_eq!(std::fs::metadata(&empty_path).unwrap().len(), 0);
+
+        // A valid SQLite file with no tables also returns None without writing a schema.
+        let schemaless_path = store.path_for(&hour(2));
+        {
+            let c = Connection::open(&schemaless_path).unwrap();
+            c.pragma_update(None, "user_version", 0).unwrap();
+        }
+        assert!(store.open(&hour(2), false).unwrap().is_none());
+        let tables: i64 = Connection::open(&schemaless_path)
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 0);
+
+        // A directory or corrupt file at an existing path still reports an error.
+        std::fs::create_dir(store.path_for(&hour(3))).unwrap();
+        assert!(store.open(&hour(3), false).is_err());
+        std::fs::write(store.path_for(&hour(4)), b"not a sqlite database").unwrap();
+        assert!(store.open(&hour(4), false).is_err());
+
+        // An initialized partition opens normally.
+        let initialized = hour(5);
+        drop(store.open(&initialized, true).unwrap().unwrap());
+        let p = store.open(&initialized, false).unwrap().unwrap();
+        assert!(p.has_table("events"));
+    }
+
+    #[test]
+    fn open_without_create_never_recreates_a_deleted_partition() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let d = tempfile::tempdir().unwrap();
+        let store = LogStore::new(d.path());
+        let base = hour_start(&Timestamp::now());
+
+        const ROUNDS: i64 = 10;
+        let hours: Arc<Vec<Timestamp>> = Arc::new(
+            (0..ROUNDS)
+                .map(|i| base - jiff::SignedDuration::from_hours(i))
+                .collect(),
+        );
+        let current = Arc::new(AtomicUsize::new(usize::MAX));
+        let opened = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let readers: Vec<_> = (0..2)
+            .map(|_| {
+                let store = store.clone();
+                let hours = Arc::clone(&hours);
+                let current = Arc::clone(&current);
+                let opened = Arc::clone(&opened);
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let i = current.load(Ordering::Acquire);
+                        if i >= hours.len() {
+                            std::thread::yield_now();
+                            continue;
+                        }
+                        if store.open(&hours[i], false).unwrap().is_some() {
+                            opened.fetch_add(1, Ordering::Release);
+                        }
+                    }
+                })
+            })
+            .collect();
+
+        for (i, &hour) in hours.iter().enumerate() {
+            drop(store.open(&hour, true).unwrap().unwrap());
+            let before = opened.load(Ordering::Acquire);
+            current.store(i, Ordering::Release);
+            while opened.load(Ordering::Acquire) == before {
+                if readers.iter().any(|h| h.is_finished()) {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            if readers.iter().any(|h| h.is_finished()) {
+                break;
+            }
+            store.delete(&hour).unwrap();
+            for _ in 0..20 {
+                std::thread::yield_now();
+                assert!(
+                    !store.path_for(&hour).exists(),
+                    "store.open(_, false) recreated the deleted partition"
+                );
+            }
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        for h in readers {
+            h.join().unwrap();
+        }
+        for &hour in hours.iter() {
+            assert!(
+                !store.path_for(&hour).exists(),
+                "store.open(_, false) left a recreated partition behind"
+            );
+        }
+        assert!(
+            store.list().unwrap().is_empty(),
+            "deleted partition must not reappear in listing"
+        );
     }
 }
