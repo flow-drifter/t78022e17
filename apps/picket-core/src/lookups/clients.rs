@@ -370,7 +370,6 @@ fn build_http(opts: &HttpOptions) -> anyhow::Result<Transport> {
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(crate::modules::download::client::user_agent())
         .gzip(true)
-        .brotli(true)
         .no_proxy()
         .referer(false)
         // The resolver group's lookup comes on top of the TCP/TLS budget (`lookup_budget`).

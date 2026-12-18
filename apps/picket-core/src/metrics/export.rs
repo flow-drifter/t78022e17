@@ -360,18 +360,14 @@ pub fn render(state: &AppState, bundles: &[BundleRow]) -> String {
 }
 
 #[cfg(test)]
+#[allow(dead_code, reason = "shared with integration tests")]
+#[path = "../../tests/common/prom.rs"]
+mod prom;
+
+#[cfg(test)]
 mod tests {
-    use prometheus_scraper::owned::{BucketCount, MetricFamily, MetricType, MetricValue};
-    use prometheus_scraper::{Format, TextFormat, parse_payload};
-
+    use super::prom;
     use super::*;
-
-    /// The body read with a Prometheus text parser (build-and-test.md §5 Metrics).
-    fn parse(text: &str) -> Vec<MetricFamily> {
-        parse_payload(text.as_bytes(), Format::Text(TextFormat::Prometheus))
-            .map(|f| f.unwrap_or_else(|e| panic!("{e}\n{text}")).into_owned())
-            .collect()
-    }
 
     #[test]
     fn names_labels_and_histograms() {
@@ -387,64 +383,38 @@ mod tests {
         f.histogram("latency_us", &l, &h, false);
         f.gauge("rss", &Labels::new(), f64::INFINITY);
         f.gauge("mem_available", &Labels::new(), 1.5);
-        let fams = parse(&f.render());
-        let fam = |n: &str| fams.iter().find(|f| f.name == n).unwrap_or_else(|| panic!("{n}"));
-        let labels = |f: &MetricFamily| -> Vec<(String, String)> {
-            f.metric[0]
-                .label
-                .iter()
-                .map(|p| (p.name.clone(), p.value.clone()))
-                .collect()
-        };
+        let scrape = prom::parse(&f.render());
 
-        let q = fam("picket_upstream_queries_total");
-        assert_eq!(q.r#type, MetricType::Counter);
         assert_eq!(
-            labels(q),
-            [("edge".into(), "e-01".into()), ("upstream".into(), odd.into())]
+            scrape.kind("picket_upstream_queries_total"),
+            Some(prom::MetricType::Counter)
         );
-        let MetricValue::Counter(c) = &q.metric[0].value else {
-            panic!()
-        };
-        assert_eq!(c.value.as_f64(), 5.0);
+        assert_eq!(
+            scrape.value(
+                "picket_upstream_queries_total",
+                &[("edge", "e-01"), ("upstream", odd)]
+            ),
+            Some(5.0)
+        );
 
         // `le` in the field's unit: milliseconds for `_ms`, microseconds otherwise; cumulative
         // up to +Inf, which holds the overflow bucket.
         for (name, first) in [("picket_upstream_rtt_ms", 0.01), ("picket_latency_us", 10.0)] {
-            let r = fam(name);
-            assert_eq!(r.r#type, MetricType::Histogram);
-            assert_eq!(labels(r).len(), 2, "le is no label of the series");
-            let MetricValue::Histogram(h) = &r.metric[0].value else {
-                panic!()
-            };
-            let BucketCount::Int {
-                sample_count,
-                buckets,
-            } = &h.counts
-            else {
-                panic!()
-            };
-            assert_eq!(buckets.len(), BUCKETS);
-            assert_eq!((buckets[0].upper_bound, buckets[0].cumulative_count), (first, 1));
-            assert_eq!(buckets[BUCKETS - 2].cumulative_count, 1);
-            assert_eq!(
-                (
-                    buckets[BUCKETS - 1].upper_bound,
-                    buckets[BUCKETS - 1].cumulative_count
-                ),
-                (f64::INFINITY, 2)
-            );
-            assert_eq!(*sample_count, Some(2));
-            assert_eq!(h.sample_sum.map(|s| s.as_f64()), Some(105.0));
+            assert_eq!(scrape.kind(name), Some(prom::MetricType::Histogram));
+            let fam = scrape.family(name);
+            assert_eq!(fam.metric[0].labels.len(), 2, "le is no label of the series");
+            let hist = scrape
+                .histogram(name, &[("edge", "e-01"), ("upstream", odd)])
+                .unwrap();
+            assert_eq!(hist.buckets.len(), BUCKETS);
+            assert_eq!(hist.buckets[0], (first, 1));
+            assert_eq!(hist.buckets[BUCKETS - 2].1, 1);
+            assert_eq!(hist.buckets[BUCKETS - 1], (f64::INFINITY, 2));
+            assert_eq!(hist.count, 2);
+            assert_eq!(hist.sum, 105.0);
         }
 
-        let MetricValue::Gauge(g) = &fam("picket_rss").metric[0].value else {
-            panic!()
-        };
-        assert_eq!(g.as_f64(), f64::INFINITY);
-        let MetricValue::Gauge(g) = &fam("picket_mem_available").metric[0].value else {
-            panic!()
-        };
-        assert_eq!(g.as_f64(), 1.5);
+        assert_eq!(scrape.value("picket_rss", &[]), Some(f64::INFINITY));
+        assert_eq!(scrape.value("picket_mem_available", &[]), Some(1.5));
     }
 }

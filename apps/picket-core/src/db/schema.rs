@@ -158,9 +158,11 @@ pub struct Schema {
 /// Version 59: `unifi_network_status` and `unifi_nat_results` are replaced by `unifi_nat_targets`,
 /// keeping only each network family's proven redirect target while status and NAT results are read
 /// straight from `edge_status` (`heartbeat_json`, `heartbeat_at`, `applied_json`) (#742).
+/// Version 60: `secrets.value_enc` format byte `0x01` uses AES-256-GCM-SIV instead of
+/// XChaCha20-Poly1305 (#656).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 59,
+    version: 60,
     sql: CORE_SQL,
 };
 
@@ -781,7 +783,7 @@ CREATE TABLE lookup_providers (
     dns_group_id TEXT
 ) STRICT;
 
--- value_enc: XChaCha20-Poly1305 when secrets.key exists, else the plain value with a marker
+-- value_enc: AES-256-GCM-SIV when secrets.key exists, else the plain value with a marker
 -- byte (config::secrets). revision: a new random id each time the value is set, so a party can
 -- say which version of a secret it holds without the value (#169); updated_at: when it was set.
 CREATE TABLE secrets (

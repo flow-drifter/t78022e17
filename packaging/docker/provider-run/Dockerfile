@@ -16,7 +16,7 @@
 #   docker run -d -v provider-data:/data -e PICKET_SECRET_API_KEY=... picket-provider-run \
 #       collect --module http --config /data/cfg.json --db /data/example.sqlite --every 1h
 
-FROM docker.io/library/rust:1.100.1-slim-trixie AS build
+FROM docker.io/library/rust:1.100.1-slim-trixie@sha256:996ea1f6b13cbc7c6af06cca5e109a178aadc9717bfcd58ca64240f9bbc15e7c AS build
 WORKDIR /src
 COPY . .
 ARG MANIFEST=apps/picket-provider-run/Cargo.toml
@@ -25,7 +25,7 @@ ENV CARGO_TARGET_DIR=/target
 RUN cargo build --release --locked --manifest-path "${MANIFEST}" --bin "${BIN}" \
  && install -D -m 0755 "/target/release/${BIN}" /out/picket-provider-run
 
-FROM docker.io/library/debian:13-slim
+FROM docker.io/library/debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 # The security fixes released since the base image was built.
 RUN apt-get update \
  && apt-get upgrade -y \
@@ -38,7 +38,7 @@ RUN groupadd --system --gid "${GID}" picket \
         --shell /usr/sbin/nologin picket \
  && install -d -o picket -g picket -m 0750 /data
 COPY --from=build /out/picket-provider-run /usr/local/bin/picket-provider-run
-USER picket
+USER ${UID}:${GID}
 WORKDIR /data
 VOLUME ["/data"]
 ENTRYPOINT ["/usr/local/bin/picket-provider-run"]

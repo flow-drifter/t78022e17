@@ -15,7 +15,9 @@
 "c2h5oh/datasize" = "Indirect dependency of the urlfilter oracle, a test tool"
 "fornwall/allocation-counter" = "Used only in tests"
 "neoeinstein/stats_alloc" = "Used only in tests"
-"rushmorem/publicsuffix" = "Stable and widely used; on the latest release, no known advisories"
+
+# No crates.io release in two years, by crate name.
+[stale-release]
 
 # The project is archived, so also quiet and without maintenance, by repository.
 [archived]
@@ -28,7 +30,6 @@
 "git+https://code.haverbeke.berlin/codemirror/commands.git" = "CodeMirror moved to its author's own host"
 "git+https://code.haverbeke.berlin/codemirror/state.git" = "CodeMirror moved to its author's own host"
 "git+https://code.haverbeke.berlin/codemirror/view.git" = "CodeMirror moved to its author's own host"
-"https://pyrossh.dev/repos/rust-embed" = "Moved to its author's own host"
 
 # npm marks the locked version as deprecated, by package and version.
 [deprecated]

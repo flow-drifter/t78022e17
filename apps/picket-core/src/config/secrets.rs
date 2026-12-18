@@ -1,27 +1,26 @@
-//! Provider secrets at rest (security.md §4): stored in `core.db` `secrets(name, value_enc)`,
-//! encrypted with XChaCha20-Poly1305 under `secrets.key` (0600) when it exists, never returned
+//! Provider secrets at rest: stored in `core.db` `secrets(name, value_enc)`,
+//! encrypted with AES-256-GCM-SIV under `secrets.key` (0600) when it exists, never returned
 //! by the UI API (write-only), never in logs, exports or change diffs.
 //!
 //! `value_enc` layout: a format byte, then
-//! - `0x01`: 24-byte random nonce ‖ ciphertext+tag, with the secret's name as associated data
+//! - `0x01`: 12-byte random nonce ‖ ciphertext+tag, with the secret's name as associated data
 //!   (a row copied under another name doesn't decrypt);
 //! - `0x00`: the UTF-8 value (no `secrets.key`).
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use aws_lc_rs::aead::{AES_256_GCM_SIV, Aad, NONCE_LEN, Nonce, RandomizedNonceKey};
 
 pub const SECRETS_KEY_FILE: &str = "secrets.key";
 const FORMAT_PLAIN: u8 = 0x00;
-const FORMAT_XCHACHA: u8 = 0x01;
+const FORMAT_AES_GCM_SIV: u8 = 0x01;
 /// Secret values are small (API keys, tokens).
 pub const MAX_SECRET_LEN: usize = 16 * 1024;
 
 /// The key in `secrets.key`.
 pub struct SecretsKey {
-    cipher: XChaCha20Poly1305,
+    cipher: RandomizedNonceKey,
 }
 
 impl std::fmt::Debug for SecretsKey {
@@ -61,7 +60,8 @@ impl SecretsKey {
         if bytes.len() != 32 {
             bail!("secrets.key must hold 32 bytes");
         }
-        let cipher = XChaCha20Poly1305::new_from_slice(bytes).map_err(|_| anyhow!("bad secrets.key"))?;
+        let cipher =
+            RandomizedNonceKey::new(&AES_256_GCM_SIV, bytes).map_err(|_| anyhow!("bad secrets.key"))?;
         Ok(Self { cipher })
     }
 }
@@ -82,21 +82,15 @@ pub fn seal(key: Option<&SecretsKey>, name: &str, value: &str) -> Result<Vec<u8>
             Ok(out)
         }
         Some(k) => {
-            let nonce_bytes = crate::util::random_bytes::<24>();
-            let nonce = XNonce::try_from(&nonce_bytes[..]).map_err(|_| anyhow!("nonce size"))?;
-            let ct = k
+            let mut ct = Vec::with_capacity(value.len() + AES_256_GCM_SIV.tag_len());
+            ct.extend_from_slice(value.as_bytes());
+            let nonce = k
                 .cipher
-                .encrypt(
-                    &nonce,
-                    Payload {
-                        msg: value.as_bytes(),
-                        aad: &aad(name),
-                    },
-                )
+                .seal_in_place_append_tag(Aad::from(aad(name)), &mut ct)
                 .map_err(|_| anyhow!("secret encryption failed"))?;
-            let mut out = Vec::with_capacity(1 + 24 + ct.len());
-            out.push(FORMAT_XCHACHA);
-            out.extend_from_slice(&nonce_bytes);
+            let mut out = Vec::with_capacity(1 + NONCE_LEN + ct.len());
+            out.push(FORMAT_AES_GCM_SIV);
+            out.extend_from_slice(nonce.as_ref());
             out.extend_from_slice(&ct);
             Ok(out)
         }
@@ -107,24 +101,19 @@ pub fn seal(key: Option<&SecretsKey>, name: &str, value: &str) -> Result<Vec<u8>
 pub fn open(key: Option<&SecretsKey>, name: &str, stored: &[u8]) -> Result<String> {
     match stored.split_first() {
         Some((&FORMAT_PLAIN, rest)) => Ok(String::from_utf8(rest.to_vec())?),
-        Some((&FORMAT_XCHACHA, rest)) => {
+        Some((&FORMAT_AES_GCM_SIV, rest)) => {
             let k = key.ok_or_else(|| anyhow!("secret {name:?} is encrypted but secrets.key is missing"))?;
-            if rest.len() < 24 + 16 {
+            if rest.len() < NONCE_LEN + AES_256_GCM_SIV.tag_len() {
                 bail!("secret {name:?} is truncated");
             }
-            let (nonce, ct) = rest.split_at(24);
-            let nonce = XNonce::try_from(nonce).map_err(|_| anyhow!("nonce size"))?;
+            let (nonce_bytes, ct) = rest.split_at(NONCE_LEN);
+            let nonce = Nonce::try_assume_unique_for_key(nonce_bytes).map_err(|_| anyhow!("nonce size"))?;
+            let mut buf = ct.to_vec();
             let pt = k
                 .cipher
-                .decrypt(
-                    &nonce,
-                    Payload {
-                        msg: ct,
-                        aad: &aad(name),
-                    },
-                )
+                .open_in_place(nonce, Aad::from(aad(name)), &mut buf)
                 .map_err(|_| anyhow!("secret {name:?} doesn't decrypt with secrets.key"))?;
-            Ok(String::from_utf8(pt)?)
+            Ok(String::from_utf8(pt.to_vec())?)
         }
         _ => bail!("secret {name:?} has an unknown format"),
     }
@@ -139,7 +128,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let k = SecretsKey::create(d.path()).unwrap();
         let sealed = seal(Some(&k), "am_rt", "token-123").unwrap();
-        assert_eq!(sealed[0], FORMAT_XCHACHA);
+        assert_eq!(sealed[0], FORMAT_AES_GCM_SIV);
         assert!(!sealed.windows(9).any(|w| w == b"token-123"));
         assert_eq!(open(Some(&k), "am_rt", &sealed).unwrap(), "token-123");
         // Bound to the name.

@@ -1,5 +1,4 @@
-# cargo-fuzz targets for picket-edge-helper: every decoder of untrusted input (README "Untrusted
-# input"; build-and-test.md §4 "Fuzzing"). Run with `cargo +nightly fuzz run <target>` from here.
+# Fuzz targets for picket-edge-helper: every decoder of untrusted input. Run via `scripts/fuzz.sh`.
 [package]
 name = "picket-edge-helper-fuzz"
 version = "0.0.0"

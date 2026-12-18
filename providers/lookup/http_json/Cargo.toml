@@ -10,7 +10,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-picket-provider-sdk.workspace = true
+picket-provider-sdk = { path = "../../../crates/picket-provider-sdk", default-features = false, features = ["lookup"] }
 anyhow.workspace = true
 async-trait.workspace = true
 http.workspace = true
@@ -23,4 +23,3 @@ url.workspace = true
 
 [dev-dependencies]
 picket-provider-sdk = { workspace = true, features = ["testkit"] }
-tokio = { workspace = true, features = ["test-util"] }

@@ -263,7 +263,7 @@ async fn last_modified_is_the_change_time_and_gzip_is_decoded() {
         o => panic!("{o:?}"),
     }
     let ae = srv.seen()[0].header("accept-encoding").unwrap().replace(' ', "");
-    assert_eq!(ae, "gzip,br");
+    assert_eq!(ae, "gzip");
     assert!(srv.seen()[0].header("user-agent").unwrap().starts_with("picket/"));
 }
 

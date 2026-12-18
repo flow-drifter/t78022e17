@@ -17,27 +17,37 @@ workspace = true
 # picket-schedule use.
 [features]
 default = ["modules"]
-modules = [
+# Lookup module contract (`lookup`, `cron`, `json_match`, `secrets`), without download-only
+# staging/hashing/compression dependencies.
+lookup = [
     "dep:anyhow",
     "dep:async-trait",
-    "dep:blake3",
     "dep:bytes",
     "dep:croner",
-    "dep:flate2",
-    "dep:futures-util",
-    "dep:hex",
     "dep:http",
     "dep:percent-encoding",
-    "dep:rand",
     "dep:regex",
     "dep:serde_json",
     "dep:serde_json_path",
-    "dep:sha2",
     "dep:thiserror",
     "dep:tokio",
     "dep:tokio-util",
     "dep:url",
 ]
+# Download module contract (`download`), including staging, compression, and hashing helpers.
+download = [
+    "lookup",
+    "dep:blake3",
+    "dep:flate2",
+    "dep:futures-util",
+    "dep:hex",
+    "dep:rand",
+    "dep:sha2",
+    "tokio/fs",
+    "tokio/io-util",
+    "tokio/macros",
+]
+modules = ["lookup", "download"]
 # A scripted HTTPS server and a client for it, a manual clock, a temporary staging directory and
 # mock lookup clients, for a module's own tests.
 testkit = [
@@ -50,6 +60,9 @@ testkit = [
     "dep:rustls",
     "dep:rustls-pki-types",
     "dep:tokio-rustls",
+    "tokio/net",
+    "tokio/macros",
+    "tokio/rt-multi-thread",
 ]
 
 [dependencies]
@@ -79,8 +92,8 @@ tokio-util = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 
 http-body-util = { workspace = true, optional = true }
-hyper = { workspace = true, optional = true }
-hyper-util = { workspace = true, optional = true }
+hyper = { workspace = true, features = ["server", "http2"], optional = true }
+hyper-util = { workspace = true, features = ["server-auto", "http1", "http2"], optional = true }
 rcgen = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
@@ -88,5 +101,5 @@ rustls-pki-types = { workspace = true, optional = true }
 tokio-rustls = { workspace = true, optional = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
 tempfile.workspace = true

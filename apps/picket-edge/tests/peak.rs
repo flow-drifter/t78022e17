@@ -43,10 +43,12 @@ static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
 const T: Duration = Duration::from_secs(60);
 const MIB: usize = 1 << 20;
 
-/// Bytes allocated and not freed, process-wide.
+/// Bytes allocated and not freed, process-wide. `stats_alloc` already reflects
+/// reallocation deltas in `bytes_allocated` / `bytes_deallocated`, so
+/// `bytes_reallocated` must not be added on top.
 fn live() -> isize {
     let s = GLOBAL.stats();
-    s.bytes_allocated as isize - s.bytes_deallocated as isize + s.bytes_reallocated
+    s.bytes_allocated as isize - s.bytes_deallocated as isize
 }
 
 /// Samples [`live`] every millisecond until stopped; returns the highest.

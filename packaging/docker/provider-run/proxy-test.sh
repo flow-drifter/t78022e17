@@ -76,7 +76,7 @@ printf '%s\n' "$out"
 printf '%s\n' "$out" | grep -qxF 'route: direct'
 
 # The database on the /data volume, written as the image's user.
-[ "$(docker image inspect -f '{{.Config.User}}' "$image")" = picket ]
+[ "$(docker image inspect -f '{{.Config.User}}' "$image")" = 7444:7444 ]
 [ "$(compose run --rm --entrypoint id runner -u)" != 0 ]
 compose run --rm runner collect --module http --config /cfg/http.json --db /data/list.sqlite
 compose run --rm runner export --db /data/list.sqlite --file response | grep -qxF two.example

@@ -1,19 +1,17 @@
 #!/bin/sh
-# CI check (security.md §6, build-and-test.md §4): cargo deny over the whole workspace with every
-# feature: RustSec advisories, licences, bans (duplicates, wildcards, ring) and sources, as
-# configured in deny.toml at the repository root.
+# CI check: cargo deny over the workspace with every feature (RustSec advisories, licenses, bans,
+# sources) using deny.toml, and when called with no arguments also checks licenses and sources
+# across all secondary Rust workspaces (fuzz/*, tools/workload, fixtures/provider-workspace).
 #
 # Usage: scripts/check-deny.sh [advisories|bans|licenses|sources ...]
-# With no arguments it runs every check. Needs cargo-deny (CI pins the version it installs
-# in scripts/install-ci-tool.sh). The advisory check fetches the RustSec database
-# into $CARGO_HOME/advisory-dbs.
+# Needs cargo-deny (install the pinned version with scripts/install-ci-tool.sh cargo-deny).
+# The advisory check fetches the RustSec database into $CARGO_HOME/advisory-dbs.
 set -eu
 
 cd "$(dirname "$0")/.."
 
 if ! cargo deny --version >/dev/null 2>&1; then
-    echo "check-deny: cargo-deny is missing; install it with" >&2
-    echo "  cargo install cargo-deny --version 0.22.3 --locked" >&2
+    echo "check-deny: cargo-deny is missing; install the pinned version with scripts/install-ci-tool.sh cargo-deny" >&2
     exit 1
 fi
 if [ ! -f deny.toml ]; then
@@ -21,4 +19,18 @@ if [ ! -f deny.toml ]; then
     exit 1
 fi
 
-exec cargo deny --all-features --locked check "$@"
+if [ $# -gt 0 ]; then
+    exec cargo deny --all-features --locked check "$@"
+fi
+
+cargo deny --all-features --locked check
+
+for lockfile in $(git ls-files '*/Cargo.lock'); do
+    manifest="${lockfile%.lock}.toml"
+    case "$manifest" in
+        fuzz/*) config=fuzz/deny.toml ;;
+        *) config=deny.toml ;;
+    esac
+    echo "check-deny: $manifest (licenses, sources)"
+    cargo deny --manifest-path "$manifest" --config "$config" --all-features --locked check licenses sources
+done

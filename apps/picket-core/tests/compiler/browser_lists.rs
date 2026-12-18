@@ -88,12 +88,7 @@ async fn bundle_and_profile_lists() {
     let r = fetch(&c, "/lists/bl.txt", &[("If-None-Match", &etag)]).await;
     assert_eq!(r.status(), StatusCode::NOT_MODIFIED);
     // The gzip copy, as it goes over the wire (no client-side decoding).
-    let raw = reqwest::Client::builder()
-        .no_proxy()
-        .no_gzip()
-        .no_brotli()
-        .build()
-        .unwrap();
+    let raw = reqwest::Client::builder().no_proxy().no_gzip().build().unwrap();
     let r = raw
         .get(format!("{}/lists/bl.txt", c.downloads("http")))
         .header("Accept-Encoding", "gzip")

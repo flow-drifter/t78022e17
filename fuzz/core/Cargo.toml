@@ -1,5 +1,4 @@
-# cargo-fuzz targets for picket-core's untrusted input (README §2: every decoder of untrusted
-# input is fuzzed). Run with `cargo +nightly fuzz run <target>` from this directory.
+# Fuzz targets for picket-core's untrusted input. Run via `scripts/fuzz.sh`.
 [package]
 name = "picket-core-fuzz"
 version = "0.0.0"
@@ -20,7 +19,7 @@ picket-api = { path = "../../crates/picket-api" }
 picket-provider-sdk = { path = "../../crates/picket-provider-sdk" }
 http = "1.5"
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
-tokio = { version = "1", features = ["rt", "io-util", "time"] }
+tokio = { version = "1", default-features = false, features = ["rt", "time"] }
 hickory-proto = { version = "0.26", features = ["dnssec-aws-lc-rs"] }
 async-trait = "0.1"
 

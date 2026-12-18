@@ -4,15 +4,16 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 
-# cargo-fuzz targets for picket-wire (build-and-test.md §4 "Fuzzing"): the query check, the
-# upstream answer pipeline with `domain` as the differential oracle, lookup answer facts, names
-# from log text (core reads edge-supplied names with QName::from_text) and SVCB/HTTPS RDATA.
-# Run with `cargo +nightly fuzz run <target>` from this directory; seeds are in corpus/.
+# Fuzz targets for picket-wire: the query check, the upstream answer pipeline with `domain` as
+# the differential oracle, lookup answer facts, names from log text (core reads edge-supplied
+# names with QName::from_text) and SVCB/HTTPS RDATA. Run via `scripts/fuzz.sh`; seeds are in
+# corpus/.
 [package.metadata]
 cargo-fuzz = true
 
 # Its own workspace: fuzz/ is outside the main workspace.
 [workspace]
+members = ["."]
 
 [dependencies]
 libfuzzer-sys = "0.4"
@@ -62,6 +63,3 @@ path = "fuzz_targets/svcb_rdata.rs"
 test = false
 doc = false
 bench = false
-
-[profile.release]
-debug = 1

@@ -47,6 +47,8 @@ jobs:
       - name: Install pinned analysis tools and project dependencies
         run: |
           scripts/install-ci-tool.sh cargo-machete
+          # Pre-install the pinned Rust toolchain sequentially before parallel `cargo metadata` calls.
+          cargo --version
           for root in tools/dependency-health ui browser-extension; do
             npm ci --prefix "$root" --ignore-scripts --prefer-offline --no-audit --no-fund
           done
@@ -116,17 +118,43 @@ jobs:
           if [ "$SECURITY" = true ]; then
             body="A Node security release is available. $body"
           fi
-          number=$(gh issue list --state open --author "app/github-actions" \
+          raw_numbers=$(gh issue list --state open --author "app/github-actions" --limit 100 \
             --search "\"$title\" in:title" --json number,title \
-            --jq "map(select(.title == \"$title\")) | first | .number // empty")
+            --jq "map(select(.title == \"$title\")) | sort_by(.number) | reverse | .[].number")
+          numbers=()
+          if [ -n "$raw_numbers" ]; then
+            mapfile -t numbers <<< "$raw_numbers"
+          fi
+          number="${numbers[0]:-}"
+          dups=("${numbers[@]:1}")
+          reconcile_dups() {
+            local keep="$1"
+            [ "${#dups[@]}" -gt 0 ] || return 0
+            local dup_list
+            dup_list=$(printf '#%s, ' "${dups[@]}")
+            dup_list="${dup_list%, }"
+            # Record duplicate links in a comment so later body PATCHes cannot erase them.
+            gh issue comment "$keep" --body "Reconciled duplicate tracker(s) $dup_list in favor of this issue; review their comments for any open triage notes or unresolved warnings."
+            for dup in "${dups[@]}"; do
+              gh issue comment "$dup" --body "Superseded by #$keep. Carry over any open triage notes or unresolved warnings there."
+              gh issue close "$dup" --reason "not planned"
+            done
+          }
           if [ -n "$number" ] && [ "$complete" = false ] && [ "$SECURITY" != true ]; then
-            # A failed lookup cannot clear a previous security alert.
+            # A failed lookup cannot clear a previous security alert or safely supersede older trackers.
             gh issue comment "$number" --body "$body"
             exit 0
           fi
           if [ -n "$number" ]; then
             # The update itself tells us if the tracker was closed after selection.
             state=$(gh api -X PATCH "repos/$GH_REPO/issues/$number" -f body="$body" --jq .state)
-            if [ "$state" = open ]; then exit 0; fi
+            if [ "$state" = open ]; then
+              reconcile_dups "$number"
+              exit 0
+            fi
           fi
-          gh issue create --title "$title" --body "$body"
+          created=$(gh issue create --title "$title" --body "$body")
+          keep="${created##*/}"
+          if [[ "$keep" =~ ^[0-9]+$ ]]; then
+            reconcile_dups "$keep"
+          fi

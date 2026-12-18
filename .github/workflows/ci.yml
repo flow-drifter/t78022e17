@@ -150,17 +150,18 @@ jobs:
               - '!**/*.{md,rst,adoc}'
             deny:
               - '**/Cargo.toml'
-              - Cargo.lock
+              - '**/Cargo.lock'
               - deny.toml
+              - fuzz/deny.toml
               - scripts/check-deny.sh
-              # The updater's own allowlist (scripts/check-updater-deps.sh).
+              # Privileged binary dependency policies (scripts/check-updater-deps.sh).
               - apps/picket-edge-update/deny.toml
+              - apps/picket-edge-helper/deny.toml
+              - apps/picket-unifi-guard/deny.toml
               - scripts/check-updater-deps.sh
               - scripts/test_check_updater_deps.py
               - scripts/install-ci-tool.sh
               - .github/workflows/ci.yml
-              - '!fuzz/**'
-              - '!tools/workload/**'
             # The fuzz workspaces and the code they build (#159): the job builds and checks the
             # workspaces whose path dependencies a change touches (scripts/fuzz.sh affected).
             fuzz:
@@ -251,6 +252,13 @@ jobs:
               - .github/zizmor.yml
               # It installs zizmor.
               - scripts/install-ci-tool.sh
+            python_icons:
+              - pyproject.toml
+              - uv.lock
+              - scripts/unifi-icons.py
+              - scripts/test_unifi_icons.py
+              - scripts/install-ci-tool.sh
+              - .github/workflows/ci.yml
 
       - name: Selected jobs
         id: select
@@ -321,6 +329,16 @@ jobs:
           python3 -m unittest scripts/test_check_python_deps.py
           python3 scripts/check-python-deps.py
 
+      - name: Install uv (pinned prebuilt)
+        if: &test-python-icons github.event_name == 'push' || github.event_name == 'schedule' || inputs.jobs == 'all' || steps.filter.outputs.python_icons == 'true'
+        run: scripts/install-ci-tool.sh uv
+
+      - name: UniFi icon importer unit tests (locked Pillow)
+        if: *test-python-icons
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/uv-venv
+        run: uv run --locked --no-build -- python3 -m unittest scripts/test_unifi_icons.py -v
+
       - name: Install zizmor (pinned prebuilt)
         if: &lint-workflows github.event_name == 'push' || github.event_name == 'schedule' || inputs.jobs == 'all' || steps.filter.outputs.workflows == 'true'
         run: scripts/install-ci-tool.sh zizmor
@@ -369,10 +387,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install ShellCheck and actionlint (pinned prebuilts)
+      - name: Install ShellCheck, actionlint and hadolint (pinned prebuilts)
         run: |
           scripts/install-ci-tool.sh shellcheck
           scripts/install-ci-tool.sh actionlint
+          scripts/install-ci-tool.sh hadolint
 
       - name: ShellCheck (tracked shell scripts)
         shell: bash
@@ -386,6 +405,10 @@ jobs:
 
       - name: actionlint (workflows and embedded shell)
         run: actionlint
+
+      - name: hadolint (Dockerfiles)
+        shell: bash
+        run: git ls-files -z '*Dockerfile*' | xargs -0 -r hadolint
 
       # Last, so this job's own failure steps run first. On a PR, a failed job cancels the rest of
       # the run so its queued and running jobs free their runners for other runs; the `ci` gate
@@ -410,7 +433,7 @@ jobs:
     name: ${{ needs.changes.outputs.full == 'true' && 'Rust (x86_64)' || 'Rust formatting' }}
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     permissions: *cancel-run-permissions
     steps:
@@ -462,7 +485,7 @@ jobs:
     name: Rust (${{ matrix.check }})
     needs: changes
     if: needs.changes.outputs.full == 'true' && needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 45
     permissions: *cancel-run-permissions
     strategy:
@@ -515,7 +538,7 @@ jobs:
     name: Build x86_64 test binaries
     needs: changes
     if: needs.changes.outputs.full == 'true' && (needs.changes.outputs.rust == 'true' || needs.changes.outputs.workload_smoke == 'true')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 45
     permissions: *cancel-run-permissions
     outputs:
@@ -588,7 +611,7 @@ jobs:
     if: >-
       !cancelled() && needs.changes.outputs.rust == 'true' &&
       (needs.rust-test-build.result == 'success' || needs.rust-test-build.outputs.archive != '')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     permissions: *cancel-run-permissions
     strategy:
@@ -738,7 +761,7 @@ jobs:
     name: Edge aarch64 cross-build
     needs: changes
     if: needs.changes.outputs.edge == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 90
     permissions: *cancel-run-permissions
     env:
@@ -871,7 +894,7 @@ jobs:
     name: cargo deny
     needs: changes
     if: needs.changes.outputs.deny == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     permissions: *cancel-run-permissions
     steps:
@@ -1131,7 +1154,7 @@ jobs:
     if: needs.changes.outputs.workload == 'true' || needs.changes.outputs.workload_smoke == 'true'
     outputs:
       smoke-test: ${{ steps.harness.outputs.artifact-id }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     permissions: *cancel-run-permissions
     defaults:
@@ -1204,7 +1227,7 @@ jobs:
     if: >-
       !cancelled() && needs.changes.outputs.workload_smoke == 'true' &&
       needs.rust-test-build.result == 'success' && needs.workload.result == 'success'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions: *cancel-run-permissions
     steps:
@@ -1239,7 +1262,7 @@ jobs:
     name: UI (${{ matrix.check }})
     needs: changes
     if: needs.changes.outputs.ui == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     permissions: *cancel-run-permissions
     strategy:

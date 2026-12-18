@@ -60,6 +60,62 @@ def workflow_pins(versions):
                 yield f"{path} and installer disagree on {name}"
 
 
+DIGEST_RE = re.compile(r"@sha256:[0-9a-f]{64}$")
+FROM_RE = re.compile(r"^\s*FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+[Aa][Ss]\s+(\S+))?")
+COMPOSE_IMAGE_RE = re.compile(r"^\s*image:\s*(\S+)", re.M)
+
+
+def _dockerfile_digests(path):
+    stages = set()
+    for line in path.read_text().splitlines():
+        m = FROM_RE.match(line)
+        if not m:
+            continue
+        image, alias = m.group(1), m.group(2)
+        if image != "scratch" and image not in stages and not DIGEST_RE.search(image):
+            yield f"{path} base image should pin an @sha256 digest: {image}"
+        if alias:
+            stages.add(alias)
+
+
+def _compose_digests(path):
+    for m in COMPOSE_IMAGE_RE.finditer(path.read_text()):
+        image = m.group(1).strip("\"'")
+        if not image.startswith("${") and not DIGEST_RE.search(image):
+            yield f"{path} image should pin an @sha256 digest: {image}"
+
+
+def docker_digests():
+    for path in sorted(Path("packaging/docker").rglob("*")):
+        if not path.is_file():
+            continue
+        if "Dockerfile" in path.name:
+            yield from _dockerfile_digests(path)
+        elif path.name.startswith("compose") and path.suffix in (".yml", ".yaml"):
+            yield from _compose_digests(path)
+
+
+def cargo_lock_sync():
+    locks = sorted(f for f in files() if Path(f).name == CARGO_LOCK)
+    if CARGO_LOCK not in locks:
+        return
+
+    def versions_by_name(path):
+        by_name = {}
+        for name, ver in inventory(path, Path(path).read_text()):
+            by_name.setdefault(name, set()).add(ver)
+        return by_name
+
+    root = versions_by_name(CARGO_LOCK)
+    for lock in locks:
+        if lock == CARGO_LOCK:
+            continue
+        other = versions_by_name(lock)
+        for name in sorted(root.keys() & other.keys()):
+            if root[name].isdisjoint(other[name]):
+                yield f"{lock} and {CARGO_LOCK} disagree on {name}"
+
+
 def inconsistent(versions):
     yield from workflow_pins(versions)
     for directory in APPS:
@@ -73,9 +129,15 @@ def inconsistent(versions):
     images = re.findall(r"^FROM (?:\S+/)?rust:([^\s-]+)", docker, re.M)
     if images != [versions["Rust"]]:
         yield "Provider image and rust-toolchain.toml disagree"
+    pw_image = ci_versions()["PLAYWRIGHT_IMAGE"]
     playwright = read_json("browser-extension/package.json")["devDependencies"]["@playwright/test"]
-    if f"mcr.microsoft.com/playwright:v{playwright}-" not in ci_versions()["PLAYWRIGHT_IMAGE"]:
+    if f"mcr.microsoft.com/playwright:v{playwright}-" not in pw_image:
         yield "Playwright test and browser image versions disagree"
+    ui_pw = read_json("ui/package.json")["devDependencies"].get("playwright-core")
+    if ui_pw and f"mcr.microsoft.com/playwright:v{ui_pw}-" not in pw_image:
+        yield "UI playwright-core and browser image versions disagree"
+    yield from docker_digests()
+    yield from cargo_lock_sync()
 
 
 def npm_roots(packages):
@@ -180,7 +242,7 @@ def footprint():
 
 
 def unused_rust():
-    result = subprocess.run(["cargo-machete", "--json"], capture_output=True, text=True, env=public_env())
+    result = subprocess.run(["cargo-machete", "--with-metadata", "--json"], capture_output=True, text=True, env=public_env())
     # A skipped manifest is reported only on stderr, even when the exit code is zero.
     if "error when handling" in result.stderr:
         raise RuntimeError(result.stderr.strip())

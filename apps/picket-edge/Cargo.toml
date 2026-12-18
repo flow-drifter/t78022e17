@@ -92,14 +92,14 @@ anyhow.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true
 clap.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "fs", "signal"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 jiff.workspace = true
-hyper.workspace = true
-hyper-util.workspace = true
+hyper = { workspace = true, features = ["server", "http2"] }
+hyper-util = { workspace = true, features = ["server-auto", "http1", "http2"] }
 http-body-util.workspace = true
 http.workspace = true
 bytes.workspace = true
@@ -120,7 +120,7 @@ rtnetlink.workspace = true
 netlink-packet-route.workspace = true
 sd-notify.workspace = true
 # `param` adds clock_ticks_per_second() for /proc/<pid>/stat CPU times.
-rustix = { workspace = true, features = ["param", "time"] }
+rustix = { workspace = true, features = ["process", "system", "net", "param", "time"] }
 # the helper socket's length-delimited frames (edge-firewall.md §4)
 tokio-util.workspace = true
 # release signatures (edge.md §14)

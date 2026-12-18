@@ -53,7 +53,7 @@ class ChangeTests(unittest.TestCase):
         previous = npm_lock(["existing"], ["promoted"])
         data = npm_lock(["existing", "promoted"], [f"child{i}" for i in range(11)])
         additions = list(changes.compare_lock(self.result, report.NPM_LOCK, data, previous))
-        self.assertEqual(additions, [("npm", "promoted", "1", "MIT", "")])
+        self.assertEqual(additions, [("npm", "promoted", "1", "MIT", "", False)])
         self.assertTrue(any("grew" in w for w in self.result.warnings))
         self.assertFalse(self.result.blocks)
 
@@ -213,3 +213,59 @@ source = "{}"
         self.assertEqual(len(self.result.blocks), 1)
         self.assertEqual(len(self.result.warnings), 1)
         self.assertEqual(self.result.blocks | self.result.warnings, {"a", "b"})
+
+    @patch("changes.time.sleep")
+    @patch("upstream.fetch")
+    def test_upgraded_cargo_crate_warns_if_yanked(self, fetch, _sleep):
+        changes.cargo_crate.cache_clear()
+        lock_tpl = """
+[[package]]
+name = "local"
+version = "1"
+dependencies = ["lib"]
+[[package]]
+name = "lib"
+version = "{}"
+source = "{}"
+"""
+        old = lock_tpl.format("1.0.0", upstream.CRATES_IO)
+        new = lock_tpl.format("1.0.1", upstream.CRATES_IO)
+        fetch.return_value = {"versions": [{"num": "1.0.1", "yanked": True}]}
+        items = list(changes.compare_lock(self.result, report.CARGO_LOCK, new, old))
+        self.assertEqual(items, [("Cargo", "lib", "1.0.1", "", upstream.CRATES_IO, True)])
+        changes.inspect_dependency(self.result, *items[0])
+        self.assertIn("Cargo lib 1.0.1: yanked", self.result.warnings)
+
+    @patch("changes.time.sleep")
+    @patch("changes.subprocess.run")
+    @patch("upstream.fetch")
+    def test_new_cargo_crate_warns_on_missing_github_owner(self, fetch, run, _sleep):
+        changes.cargo_crate.cache_clear()
+        fetch.side_effect = [
+            {"crate": {"max_stable_version": "1.0.0", "repository": None, "trustpub_only": True},
+             "versions": [{"num": "1.0.0", "yanked": False, "license": "MIT"}]},
+            {"users": [{"kind": "user", "login": "ghost-user"}]},
+        ]
+        run.return_value = changes.subprocess.CompletedProcess([], 1, "", "gh: Not Found (HTTP 404)")
+        changes.inspect_dependency(self.result, "Cargo", "demo", "1.0.0", "", upstream.CRATES_IO)
+        self.assertIn("Cargo demo 1.0.0: crates.io owner 'ghost-user' missing on GitHub", self.result.warnings)
+        self.assertIn("Cargo demo 1.0.0: crates.io trusted publishing only", self.result.notes)
+
+    @patch("changes.time.sleep")
+    @patch("changes.subprocess.run")
+    @patch("upstream.fetch")
+    def test_owner_503_and_missing_upgrade_version_record_incomplete(self, fetch, run, _sleep):
+        changes.cargo_crate.cache_clear()
+        fetch.side_effect = [
+            {"crate": {"max_stable_version": "1.0.0", "repository": None},
+             "versions": [{"num": "1.0.0", "yanked": False, "license": "MIT"}]},
+            {"users": [{"kind": "user", "login": "alice"}]},
+        ]
+        run.return_value = changes.subprocess.CompletedProcess([], 1, "", "HTTP 503 Service Unavailable")
+        changes.inspect_dependency(self.result, "Cargo", "demo2", "1.0.0", "", upstream.CRATES_IO)
+        self.assertTrue(any("demo2 1.0.0 owners" in err for err in self.result.errors), self.result.errors)
+
+        changes.cargo_crate.cache_clear()
+        fetch.side_effect = [{"versions": [{"num": "1.0.0", "yanked": False}]}]
+        changes.inspect_dependency(self.result, "Cargo", "demo3", "9.9.9", "", upstream.CRATES_IO, is_upgrade=True)
+        self.assertTrue(any("demo3 9.9.9 upgrade" in err for err in self.result.errors), self.result.errors)

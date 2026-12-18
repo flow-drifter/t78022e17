@@ -599,6 +599,18 @@ fn labels_are_go_ip(tail: &[&[u8]]) -> bool {
     false
 }
 
+/// Result of matching a domain against a [`PublicSuffixTrie`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PublicSuffixMatch<'a> {
+    /// The matched public suffix (a suffix of the input domain).
+    pub suffix: &'a str,
+    /// True when the deciding rule is in the ICANN section.
+    pub icann: bool,
+    /// True when an explicit rule in the list matched (`false` for the implicit `*` fallback or
+    /// IP addresses).
+    pub known: bool,
+}
+
 /// Compact lookup-only public suffix trie (12 B/node + contiguous label arena).
 ///
 /// Used by edge `RichSegment` entity slots and `EntityCache` where serializable rule lists and
@@ -725,11 +737,24 @@ impl PublicSuffixTrie {
     /// passes the request host): the public suffix (a suffix of `domain`) and whether the deciding
     /// rule is in the ICANN section. An IP address is its own suffix, not ICANN.
     pub fn public_suffix<'a>(&self, domain: &'a str) -> (&'a str, bool) {
+        let m = self.public_suffix_match(domain);
+        (m.suffix, m.icann)
+    }
+
+    /// Like [`PublicSuffixTrie::public_suffix`], also reporting `known`: `true` when an explicit
+    /// rule in the list matched, `false` when the implicit `*` fallback prevailed or `domain` is
+    /// an IP address.
+    pub fn public_suffix_match<'a>(&self, domain: &'a str) -> PublicSuffixMatch<'a> {
         if crate::ip::parse_go_ip(domain).is_some() && !domain.contains('%') {
-            return (domain, false);
+            return PublicSuffixMatch {
+                suffix: domain,
+                icann: false,
+                known: false,
+            };
         }
         let mut s = domain;
         let mut suffix = domain.len();
+        let mut matched = false;
         let mut icann_node = false;
         let mut wildcard = false;
         let mut icann = false;
@@ -740,6 +765,7 @@ impl PublicSuffixTrie {
             if wildcard {
                 icann = icann_node;
                 suffix = after_dot;
+                matched = true;
             }
             let Some(&cur) = self.nodes.get(node) else { break };
             let child_count = cur.child_count();
@@ -754,9 +780,13 @@ impl PublicSuffixTrie {
             let Some(&found) = self.nodes.get(f) else { break };
             icann_node = found.icann();
             match found.node_type() {
-                NodeType::Normal => suffix = after_dot,
+                NodeType::Normal => {
+                    suffix = after_dot;
+                    matched = true;
+                }
                 NodeType::Exception => {
                     suffix = s.len().saturating_add(1);
+                    matched = true;
                     break;
                 }
                 NodeType::ParentOnly => {}
@@ -771,12 +801,20 @@ impl PublicSuffixTrie {
                 Some(d) => s = s.get(..d).unwrap_or(""),
             }
         }
-        if suffix == domain.len() {
+        if !matched {
             // No rule matched: the prevailing rule is "*".
             let start = domain.rfind('.').map_or(0, |d| d.saturating_add(1));
-            return (domain.get(start..).unwrap_or(""), icann);
+            return PublicSuffixMatch {
+                suffix: domain.get(start..).unwrap_or(""),
+                icann,
+                known: false,
+            };
         }
-        (domain.get(suffix.min(domain.len())..).unwrap_or(""), icann)
+        PublicSuffixMatch {
+            suffix: domain.get(suffix.min(domain.len())..).unwrap_or(""),
+            icann,
+            known: true,
+        }
     }
 
     /// Zero-allocation [`PublicSuffixTrie::public_suffix`] directly on wire labels that hold no

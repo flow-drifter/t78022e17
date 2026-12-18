@@ -31,6 +31,7 @@ on:
       - 'apps/picket-unifi-guard/systemd/**'
       - 'crates/picket-release/**'
       - scripts/ci-versions.env
+      - scripts/install-ci-tool.sh
       - scripts/check-packages.sh
       - scripts/bundle-edge-releases.sh
       - scripts/package-edge-stream.py
@@ -107,10 +108,25 @@ jobs:
           shared-key: packages
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Cache cargo-deb and cargo-auditable
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.local/cargo-deb-*
+            ~/.local/cargo-auditable-*
+          key: packages-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci-versions.env', 'scripts/install-ci-tool.sh') }}
+
       - name: cargo-deb
         run: |
           . scripts/ci-versions.env
-          cargo install cargo-deb --version "$CARGO_DEB_VERSION" --locked
+          dir="$HOME/.local/cargo-deb-$CARGO_DEB_VERSION"
+          if [ ! -x "$dir/bin/cargo-deb" ]; then
+            cargo install cargo-deb --version "$CARGO_DEB_VERSION" --locked --root "$dir"
+          fi
+          echo "$dir/bin" >> "$GITHUB_PATH"
+
+      - name: Install cargo-auditable (pinned prebuilt)
+        run: scripts/install-ci-tool.sh cargo-auditable
 
       - name: minisign (the run's release key for the adjacent pair)
         run: |
@@ -313,10 +329,25 @@ jobs:
           shared-key: packages-arm64
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Cache cargo-deb and cargo-auditable
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.local/cargo-deb-*
+            ~/.local/cargo-auditable-*
+          key: packages-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci-versions.env', 'scripts/install-ci-tool.sh') }}
+
       - name: cargo-deb
         run: |
           . scripts/ci-versions.env
-          cargo install cargo-deb --version "$CARGO_DEB_VERSION" --locked
+          dir="$HOME/.local/cargo-deb-$CARGO_DEB_VERSION"
+          if [ ! -x "$dir/bin/cargo-deb" ]; then
+            cargo install cargo-deb --version "$CARGO_DEB_VERSION" --locked --root "$dir"
+          fi
+          echo "$dir/bin" >> "$GITHUB_PATH"
+
+      - name: Install cargo-auditable (pinned prebuilt)
+        run: scripts/install-ci-tool.sh cargo-auditable
 
       - name: Tools (minisign, systemd-nspawn, mmdebstrap, Debian keyring)
         run: |
@@ -466,8 +497,8 @@ jobs:
         run: |
           title="Package checks failed"
           body="A package stage failed ($EVENT): $RUN_URL (evidence in the packages-evidence-* artifacts)"
-          number=$(gh issue list --state open --search "\"$title\" in:title" --json number,title \
-            --jq "map(select(.title == \"$title\")) | first | .number // empty")
+          number=$(gh issue list --state open --author "app/github-actions" --search "\"$title\" in:title" --json number,title \
+            --jq "map(select(.title == \"$title\")) | sort_by(.number) | reverse | first | .number // empty")
           if [ -n "$number" ]; then
             gh issue comment "$number" --body "$body"
           else

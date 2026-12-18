@@ -26,7 +26,7 @@ picket-api.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 clap.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "signal"] }
 tokio-util.workspace = true
 bytes.workspace = true
 tracing.workspace = true
@@ -38,7 +38,7 @@ netlink-sys.workspace = true
 netlink-packet-core.workspace = true
 notify.workspace = true
 sd-notify.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["process", "net"] }
 
 [dev-dependencies]
 picket-api = { workspace = true, features = ["testkit"] }
