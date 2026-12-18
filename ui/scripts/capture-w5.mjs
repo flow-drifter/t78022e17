@@ -34,7 +34,7 @@
 // 18963–18965 (the unsynchronised one on 18966–18968) and stops it at the end.
 //
 // Usage: node ui/scripts/capture-w5.mjs <picket-core binary> <empty work dir> <out.json>
-// out.json names the work dir as /tmp/picket-w5 (core_disk_low names it); save it as
+// out.json names the work dir as /srv/picket-w5 (core_disk_low names it); save it as
 // src/test/fixtures/w5.json.
 import { spawn, execFileSync } from "node:child_process";
 import https from "node:https";
@@ -91,7 +91,7 @@ check("abc", "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85")
 
 
 /**
- * The capture without this machine's own names: the work dir becomes /tmp/picket-w5, and each
+ * The capture without this machine's own names: the work dir becomes /srv/picket-w5, and each
  * address and MAC of its network interfaces (core reports its addresses in an edge's config)
  * one from the documentation ranges.
  */
@@ -106,7 +106,7 @@ function scrub(text) {
   }
   const used = { v4: 0, v6: 0, mac: 0 };
   const doc = { v4: (n) => `192.0.2.${200 + n}`, v6: (n) => `2001:db8::${n.toString(16)}`, mac: (n) => `00:00:5e:00:53:${n.toString(16).padStart(2, "0")}` };
-  let t = text.replaceAll(work, "/tmp/picket-w5");
+  let t = text.replaceAll(work, "/srv/picket-w5");
   for (const [mine, kind] of own) {
     const escaped = mine.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const found = new RegExp(`(?<![0-9A-Za-z.:])${escaped}(?![0-9A-Za-z.:])`, "gi");
@@ -492,7 +492,7 @@ const lines = [
     answers: ["192.0.2.7"],
     lookups: [{ provider: "q9", verdict: "clean", cached: false, gen: "0000000000000001", ms: 23, timed_out: false, retry: false, reason: "not listed", detail: { server: "9.9.9.9" } }],
   }),
-  { t: "allow", ts: ts(now + 8000), boot: "b-cap", seq: 10, action: "created", allow_id: "a-1", source_addr: "192.0.2.10", device: TABLET, profile: "p1", kind: "dns", target: "ads.example", expires_at: ts(Date.now() + 3600_000), via: "extension" },
+  { t: "allow", ts: ts(now + 8000), boot: "b-cap", seq: 10, action: "created", allow_id: "a-1", source_addr: "192.0.2.10", device: TABLET, profile: "p1", kind: "dns", target: "ads.example", expires_at: ts(Date.now() + 3_600_000), via: "extension" },
   { t: "allow", ts: ts(now + 9000), boot: "b-cap", seq: 11, action: "created", allow_id: "a-2", source_addr: "192.0.2.11", kind: "ip", target: "198.51.100.7", expires_at: ts(now + 9500), via: "extension" },
 ];
 const body = zlib.gzipSync(Buffer.from(lines.map((l) => JSON.stringify(l) + "\n").join("")));
