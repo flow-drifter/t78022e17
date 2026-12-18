@@ -23,25 +23,9 @@ use picket_edge::service::{self, Options, Running, Tuning};
 const T: Duration = Duration::from_secs(10);
 
 fn tuning(d: &Dirs) -> Tuning {
-    let mut t = Tuning {
-        clock: Some(picket_edge::clock::Clock::fixed(true)),
-        update_result: Some(d.result.clone()),
-        service: Some(false),
-        firmware_file: d.data.join("no-such-version-file"),
-        import_every: Duration::from_millis(200),
-        ..Default::default()
-    };
+    let mut t = crate::support::fast_tuning(d);
     picket_edge::testkit::simulate(&mut t);
-    t.session.heartbeat = Duration::from_millis(200);
-    t.session.backoff_min = Duration::from_millis(50);
-    t.session.backoff_max = Duration::from_millis(200);
-    t.convergence.retry_min = Duration::from_millis(50);
-    t.convergence.retry_max = Duration::from_millis(200);
-    t.shipper.tick = Duration::from_millis(50);
-    t.shipper.retry_min = Duration::from_millis(20);
-    t.shipper.retry_max = Duration::from_millis(100);
-    t.supervisor.min = Duration::from_millis(20);
-    // Tests that run as UniFi read no UniFi files of this host (edge-unifi.md §7).
+    // Tests that run as UniFi read no UniFi files of this host.
     t.unifi.dnsfilter = vec![];
     t.unifi.dnsmasq = vec![];
     t

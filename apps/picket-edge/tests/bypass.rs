@@ -34,23 +34,7 @@ fn on_lan(changes: &[picket_edge::neighbours::Change]) -> Vec<(picket_edge::neig
 }
 
 fn tuning(d: &Dirs, socket: PathBuf) -> Tuning {
-    let mut t = Tuning {
-        clock: Some(picket_edge::clock::Clock::fixed(true)),
-        update_result: Some(d.data.join("no-update-result.json")),
-        service: Some(false),
-        firmware_file: d.data.join("no-such-version-file"),
-        ..Default::default()
-    };
-    picket_edge::testkit::simulate(&mut t);
-    t.session.heartbeat = Duration::from_millis(300);
-    t.session.backoff_min = Duration::from_millis(50);
-    t.session.backoff_max = Duration::from_millis(300);
-    t.convergence.retry_min = Duration::from_millis(50);
-    t.convergence.retry_max = Duration::from_millis(300);
-    t.shipper.tick = Duration::from_millis(50);
-    t.shipper.retry_min = Duration::from_millis(20);
-    t.shipper.retry_max = Duration::from_millis(100);
-    t.supervisor.min = Duration::from_millis(20);
+    let mut t = crate::support::simulated_tuning(&d.data);
     t.firewall.socket = socket;
     t.firewall.reconnect = (Duration::from_millis(50), Duration::from_millis(300));
     t.firewall.seed_wait = Duration::from_millis(500);

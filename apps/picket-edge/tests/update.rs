@@ -14,18 +14,8 @@ const T: Duration = Duration::from_secs(30);
 const REQ: &str = "0123456789abcdef";
 
 fn tuning(d: &Dirs) -> Tuning {
-    let mut t = Tuning {
-        clock: Some(picket_edge::clock::Clock::fixed(true)),
-        update_result: Some(d.data.join("no-update-result.json")),
-        service: Some(false),
-        firmware_file: d.data.join("no-such-version-file"),
-        ..Default::default()
-    };
+    let mut t = crate::support::base_tuning(&d.data);
     picket_edge::testkit::simulate(&mut t);
-    t.session.backoff_min = Duration::from_millis(50);
-    t.session.backoff_max = Duration::from_millis(300);
-    t.convergence.retry_min = Duration::from_millis(50);
-    t.convergence.retry_max = Duration::from_millis(300);
     t.firewall.socket = d.run.join("no-helper.sock");
     t
 }
