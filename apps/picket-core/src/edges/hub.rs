@@ -1135,15 +1135,6 @@ impl Hub {
         self.sessions_replaced.load(Ordering::Relaxed)
     }
 
-    /// Closes every session (shutdown).
-    pub fn close_all(&self) {
-        if let Ok(s) = self.sessions.lock() {
-            for slot in s.values() {
-                slot.close.cancel();
-            }
-        }
-    }
-
     // -- live state --------------------------------------------------------------------------
 
     /// A copy of `edge`'s live state.

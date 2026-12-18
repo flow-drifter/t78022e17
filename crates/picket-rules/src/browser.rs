@@ -294,11 +294,6 @@ pub(crate) fn split_domain_list(s: &str, sep: u8) -> Vec<&str> {
 }
 
 impl CosmeticRule {
-    /// True when the rule names no domain it applies to (only negated ones, or none).
-    pub fn is_generic(&self) -> bool {
-        !self.domains.iter().any(|d| !d.negated)
-    }
-
     /// The marker text for this kind and exception-ness.
     pub fn marker(&self) -> &'static str {
         match (self.kind, self.exception) {

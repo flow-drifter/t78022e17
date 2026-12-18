@@ -252,14 +252,6 @@ pub(crate) fn is_mac_key(key: &str) -> bool {
             .all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-/// The scope's bounds as a range (for the answer).
-pub fn scope_range(scope: &Scope) -> crate::web::range::Range {
-    crate::web::range::Range {
-        from: scope.from,
-        to: scope.to,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

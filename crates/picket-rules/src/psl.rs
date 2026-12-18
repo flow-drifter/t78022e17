@@ -912,11 +912,6 @@ impl PublicSuffixList {
         &self.trie
     }
 
-    /// The shared compiled lookup trie.
-    pub fn trie_arc(&self) -> &Arc<PublicSuffixTrie> {
-        &self.trie
-    }
-
     /// The rules, in list order.
     pub fn rules(&self) -> &[SuffixRule] {
         &self.rules

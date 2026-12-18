@@ -94,15 +94,6 @@ impl Snapshot {
     pub fn write<W: std::io::Write>(&self, out: W) -> Result<u64> {
         archive::compress(&self.manifest, self.sources.clone(), out)
     }
-
-    /// The bytes the snapshot added to the data disk (its copy of `core.db`; the links share
-    /// their files).
-    pub fn copied_bytes(&self) -> u64 {
-        self.sources
-            .iter()
-            .find(|s| s.rel == "core.db")
-            .map_or(0, |s| s.size)
-    }
 }
 
 /// A file a snapshot row names went away before it was linked: take the snapshot again.

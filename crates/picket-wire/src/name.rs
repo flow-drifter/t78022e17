@@ -441,10 +441,6 @@ impl<'a> NameRef<'a> {
         WireName(SmallVec::from_slice(self.0))
     }
 
-    pub fn to_qname(self) -> QName {
-        QName::from_labels(self.labels()).unwrap_or_else(|_| QName::root())
-    }
-
     /// The name as hickory's type, for records this crate has hickory encode.
     pub(crate) fn to_hickory(self) -> Option<Name> {
         use hickory_proto::serialize::binary::{BinDecodable, BinDecoder};

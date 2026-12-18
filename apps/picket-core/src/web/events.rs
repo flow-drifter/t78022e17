@@ -50,7 +50,7 @@
 //! the socket is open; stored results come as `dnssec`.
 
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::extract::State;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
@@ -1049,6 +1049,7 @@ impl Taken {
 /// Coalesced UI events waiting to be sent (module docs): the counts since each type's previous
 /// event, merged, so what waits is bounded whatever the burst. Changes are noted on the core.db
 /// writer right after their commit, so each type's notes come in commit order.
+#[derive(Default)]
 pub struct Coalesced {
     alert: std::sync::Mutex<Option<AlertEvent>>,
     feed_run: std::sync::Mutex<Option<FeedRunEvent>>,
@@ -1063,26 +1064,6 @@ pub struct Coalesced {
     wake: tokio::sync::Notify,
     /// Allow records arrived: the expiry watch looks again (a new allow may expire first).
     allows_ingested: tokio::sync::Notify,
-    /// The shortest time between two events of a type, in milliseconds: [`COALESCE_GAP`] (tests
-    /// widen it, [`Coalesced::set_gap`]).
-    gap_ms: AtomicU64,
-}
-
-impl Default for Coalesced {
-    fn default() -> Self {
-        Self {
-            alert: Default::default(),
-            feed_run: Default::default(),
-            temp: Default::default(),
-            dnssec: Default::default(),
-            dnssec_queued: Default::default(),
-            lanca_served: Default::default(),
-            send_order: Default::default(),
-            wake: Default::default(),
-            allows_ingested: Default::default(),
-            gap_ms: AtomicU64::new(picket_api::duration::as_millis_u64(COALESCE_GAP)),
-        }
-    }
 }
 
 /// Takes the event waiting in `slot`, if any (holding the slot's lock only for the take), and
@@ -1235,21 +1216,6 @@ impl Coalesced {
         sent.contains(&true)
     }
 
-    /// The shortest time between two events of a type ([`COALESCE_GAP`]).
-    pub fn gap(&self) -> std::time::Duration {
-        std::time::Duration::from_millis(self.gap_ms.load(Ordering::Relaxed))
-    }
-
-    /// Changes [`Coalesced::gap`] (tests: a wide gap keeps a change waiting);
-    /// it applies from the forwarder's next wait.
-    #[doc(hidden)]
-    pub fn set_gap(&self, d: std::time::Duration) {
-        self.gap_ms.store(
-            u64::try_from(d.as_millis()).unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-        );
-    }
-
     /// The events waiting, taken (tests).
     #[cfg(test)]
     pub(crate) fn take(&self) -> Taken {
@@ -1284,7 +1250,7 @@ pub fn forward_coalesced(state: &SharedState) {
             while slot.send_waiting(&events) {
                 tokio::select! {
                     _ = shutdown.cancelled() => return,
-                    _ = tokio::time::sleep(slot.gap()) => {}
+                    _ = tokio::time::sleep(COALESCE_GAP) => {}
                 }
             }
         }
@@ -1365,6 +1331,8 @@ fn watch_allow_expiry(state: &SharedState) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicU64;
+
     use super::*;
     use crate::scheduler::JobRun;
 

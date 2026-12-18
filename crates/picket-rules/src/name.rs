@@ -306,7 +306,7 @@ impl OwnedName {
     }
 
     /// Splits ordinary dotted text at every `.` (one trailing dot ignored). Only for names
-    /// without `.` bytes inside labels; use [`OwnedName::from_log_text`] for escaped text.
+    /// without `.` bytes inside labels.
     pub fn from_dotted(text: &str) -> OwnedName {
         let text = text.strip_suffix('.').unwrap_or(text);
         if text.is_empty() {
@@ -315,11 +315,6 @@ impl OwnedName {
         OwnedName {
             labels: text.split('.').map(|l| l.as_bytes().to_vec()).collect(),
         }
-    }
-
-    /// Decodes the log-text form (`picket_api::names`, `\DDD` escapes).
-    pub fn from_log_text(text: &str) -> Option<OwnedName> {
-        picket_api::names::decode_labels(text).map(|labels| OwnedName { labels })
     }
 
     /// The labels as borrowed slices, for the matching APIs.

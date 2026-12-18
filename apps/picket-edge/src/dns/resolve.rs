@@ -178,18 +178,6 @@ impl Resolver {
         result
     }
 
-    /// Resolves on its own (not coalesced): a DO client retrying after a stale answer, away from
-    /// the upstream that gave it, with stale answers failing their upstream.
-    pub async fn fetch_fresh_only(
-        self: &Arc<Self>,
-        key: &KeyRef<'_>,
-        group: &Arc<Group>,
-        exclude: Arc<str>,
-    ) -> FetchResult {
-        self.fetch_fresh_traced(key, group, exclude, Trace::default())
-            .await
-    }
-
     pub(super) async fn fetch_fresh_traced(
         self: &Arc<Self>,
         key: &KeyRef<'_>,

@@ -126,7 +126,6 @@ pub struct Analysis {
     active_batches: Mutex<HashMap<Timestamp, (i64, i64)>>,
     pub(crate) claims: Arc<crate::queues::Claims<Timestamp>>,
     pub(crate) retro_claims: Arc<crate::queues::Claims<Timestamp>>,
-    pub(crate) progress: tokio::sync::watch::Sender<()>,
     pub caches: ReplayCaches,
     pub cold: ColdCache,
     pub capture: Capture,
@@ -186,7 +185,6 @@ impl Default for Analysis {
             retro_claims: Default::default(),
             scan_counts: Default::default(),
             active_batches: Default::default(),
-            progress: tokio::sync::watch::Sender::new(()),
             caches: ReplayCaches::default(),
             cold: ColdCache::default(),
             capture: Capture::default(),
@@ -749,25 +747,6 @@ impl crate::queues::scan::Scan for AnalysisScan {
         cursor: Timestamp,
     ) -> crate::scheduler::BoxFuture<'_, anyhow::Result<Self::Output>> {
         Box::pin(run_batch(state, cursor))
-    }
-}
-
-/// Wait for this partition's committed cursor, including a commit before subscription.
-pub async fn wait_for_record(state: &AppState, hour: Timestamp, rowid: i64) -> anyhow::Result<()> {
-    let mut signal = state.analysis.progress.subscribe();
-    loop {
-        let key = hour_key(&hour);
-        let cursor = state
-            .db
-            .read(move |c| Ok::<_, anyhow::Error>(progress_get(c, &key, PROGRESS)?))
-            .await?;
-        if cursor >= rowid {
-            return Ok(());
-        }
-        tokio::select! {
-            r = signal.changed() => r?,
-            _ = state.shutdown.cancelled() => anyhow::bail!("scan interrupted"),
-        }
     }
 }
 
@@ -1373,7 +1352,6 @@ pub async fn run_batch(state: &SharedState, hour: Timestamp) -> anyhow::Result<(
                 outbox::queue_in(&tx, &metrics, &clock)?;
                 progress_set(&tx, &hk, PROGRESS, upto)?;
                 tx.commit()?;
-                an.progress.send_replace(());
                 // What the copies evicted is gone for good only now (core.md §9).
                 an.capture.release(freed);
                 alerts.committed(&ch);

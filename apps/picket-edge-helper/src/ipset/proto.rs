@@ -531,13 +531,6 @@ impl Request {
         msg.serialize(&mut out);
         out
     }
-
-    pub fn wants_ack(&self) -> bool {
-        self.flags & NLM_F_ACK != 0
-    }
-    pub fn is_dump(&self) -> bool {
-        self.flags & NLM_F_DUMP == NLM_F_DUMP
-    }
 }
 
 fn base(protocol: u8, name: Option<&str>) -> AttrWriter {

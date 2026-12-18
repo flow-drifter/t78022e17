@@ -156,12 +156,6 @@ pub enum Verdict {
     Pass { exception: bool, by: Option<BundleHit> },
 }
 
-impl Verdict {
-    pub fn is_allowed(&self) -> bool {
-        matches!(self, Verdict::TempAllow(_) | Verdict::Allow(_))
-    }
-}
-
 /// The ladder's result plus the bundles whose cold check couldn't be made.
 #[derive(Clone, Debug)]
 pub struct LadderOut {

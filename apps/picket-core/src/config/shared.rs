@@ -198,12 +198,6 @@ pub fn group_route(m: &Model, group: &str) -> Option<picket_download::client::re
     })
 }
 
-/// An upstream as a server the cross-check, the DNSSEC audit or a `dns` provider asks, its trust
-/// store resolved to its certificates and flag.
-pub fn dns_server(m: &Model, u: &UpstreamDef) -> DnsServer {
-    dns_server_via(m, u, None)
-}
-
 /// An upstream as a server, reached through `proxy` when its group has a route (#66).
 pub fn dns_server_via(m: &Model, u: &UpstreamDef, proxy: Option<&str>) -> DnsServer {
     let encrypted = u.protocol.is_encrypted();

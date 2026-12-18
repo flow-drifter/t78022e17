@@ -18,7 +18,7 @@
 //! Rule order matters only where AdGuard's does (rewrites): pass rules in bundle order (feed
 //! order, then line order). Rewrites and `@@…$dnsrewrite` exceptions are taken in urlfilter's
 //! matched-rule order ([`crate::order`]), not list order; the compiler stores each rewrite rule's
-//! [`crate::order::MatchOrder`] (from [`BundleMatcher::match_orders`]) in `rich.json`.
+//! [`crate::order::MatchOrder`] in `rich.json`.
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
@@ -828,17 +828,6 @@ impl BundleMatcher {
     /// The rules the matcher was built from.
     pub fn rules(&self) -> &[Rule] {
         &self.rules
-    }
-
-    /// urlfilter's filing of each rule (index-aligned with [`BundleMatcher::rules`]): what the
-    /// compiler stores with each `$dnsrewrite` rich rule ([`crate::order`]).
-    pub fn match_orders(&self) -> &[Option<MatchOrder>] {
-        &self.orders
-    }
-
-    /// The `$badfilter` resolution of the bundle (index-aligned with [`BundleMatcher::rules`]).
-    pub fn badfilter_effects(&self) -> &[BadfilterEffect] {
-        &self.effects
     }
 
     /// Matches a query or response-target name given as wire labels, most specific first.

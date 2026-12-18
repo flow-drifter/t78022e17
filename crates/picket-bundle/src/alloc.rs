@@ -60,16 +60,6 @@ pub fn cold_dir_bytes(file_len: u64) -> u64 {
     file_len
 }
 
-/// The bytes a hot shard's base holds: filter and FST.
-pub fn hot_base_bytes(fst_len: u64, bf8_len: u64) -> u64 {
-    fst_bytes(fst_len).saturating_add(filter_bytes(bf8_len))
-}
-
-/// The bytes a cold shard's base holds in RAM: filter and directory.
-pub fn cold_base_bytes(bf8_len: u64, idx_len: u64) -> u64 {
-    filter_bytes(bf8_len).saturating_add(cold_dir_bytes(idx_len))
-}
-
 /// The bytes a key overlay of `entries` live entries holding `key_bytes` of keys takes.
 pub fn key_overlay_bytes(entries: u64, key_bytes: u64) -> u64 {
     let n = usize::try_from(entries).unwrap_or(usize::MAX);

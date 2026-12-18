@@ -1236,11 +1236,6 @@ pub fn parse_line(line: &str) -> Result<LogRecord, serde_json::Error> {
     serde_json::from_str(line)
 }
 
-/// Builds `versions` field keys for parts.
-pub fn part_key_shard(n: u32) -> String {
-    n.to_string()
-}
-
 /// Maps an event's extra fields; a small helper for building `EventRecord`s.
 pub fn event_fields(pairs: &[(&str, serde_json::Value)]) -> serde_json::Map<String, serde_json::Value> {
     pairs

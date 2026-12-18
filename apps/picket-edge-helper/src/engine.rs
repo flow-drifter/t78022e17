@@ -109,10 +109,6 @@ pub const SETS: [SetDef; 4] = [
     def(sets::PICKET_G6, SetType::HashIp, SetFamily::Inet6),
 ];
 
-pub fn set_def(name: &str) -> Option<&'static SetDef> {
-    SETS.iter().find(|d| d.name == name)
-}
-
 /// Whether `d` holds per-device entries: one kernel set per protected interface
 /// ([`sets::pair_set`]), never one for every interface.
 pub fn per_interface(d: &SetDef) -> bool {

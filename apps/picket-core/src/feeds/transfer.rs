@@ -92,7 +92,7 @@ pub struct ExportSettings {
 
 impl ExportSettings {
     /// The feed's settings, with the format its accepted entries were read in (#185): `run` is
-    /// the run behind them ([`super::store::accepted_run`]). After a `format` or
+    /// the run behind them ([`super::store::accepted_run_at`]). After a `format` or
     /// `format_options` edit and before the run that re-reads the feed in it is applied, the
     /// entries are still the previous format's lines, and an export says so; a `misp-warninglist`
     /// run's list `type` likewise.
