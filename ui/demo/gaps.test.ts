@@ -142,6 +142,19 @@ describe("a feed's updates", () => {
     }
   });
 
+  it("builds the kids’ bundles from the initial manual runs shown by Explain", () => {
+    const { request } = demo();
+    for (const [id, feeds] of [
+      ["block-kids", ["kids-video", "kids-social"]],
+      ["block-social-trial", ["kids-social"]],
+    ] as const) {
+      const built = request<Schemas["BundleDetail"]>("GET", `/bundles/${id}/status`).body.feed_runs;
+      expect(built).toEqual(Object.fromEntries(feeds.map((feed) => [feed, 1])));
+      expect(request("GET", `/bundles/${id}/explain?name=chat.example.social`).body).toMatchObject({ feed_runs: built });
+      for (const feed of feeds) expect(request("GET", `/feeds/${feed}/runs/1`).status).toBe(200);
+    }
+  });
+
   it("keeps each manual feed's latest edit consistent across status, runs, Explain and the next build", () => {
     const { request } = demo();
     const status = (id: string) => request<Schemas["FeedStatus"]>("GET", `/feeds/${id}/status`).body;

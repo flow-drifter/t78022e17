@@ -568,9 +568,9 @@ export function seed(fixtures: Fixtures, now = Date.now(), consoleIcon?: string)
   const state: DemoState = { startedAt: now, fixtures, unifi, edges, profiles, bundles, feeds, manualRuns: new Map(), ended: {}, devices, logs, alerts, config, configSeq: 1, extension: placeholderBuilds };
   attachLogWatcher(state);
   const { rules } = initInvestigate(state, now);
-  // The two kids' lists are generated here and have no captured runs.
+  // The first manual runs must predate both the kids’ bundle and the trial build.
   for (const id of ["kids-video", "kids-social"]) {
-    recordManualRun(state, id, now - 24 * HOUR, { dns: rules.filter((r) => r.feed === id).length });
+    recordManualRun(state, id, now - 36 * HOUR, { dns: rules.filter((r) => r.feed === id).length });
   }
   for (const b of bundles) b.built = bundleEntries(state, b);
   return state;

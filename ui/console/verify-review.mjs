@@ -229,6 +229,8 @@ try {
   await click("Import");
   assert.equal(await at(".inspector textarea:visible").inputValue(), rules);
   await click("Replace rules");
+  await tab("Overview");
+  assert.match(await at(".inspector").innerText(), /2 active records/);
   await tab("Records");
   assert.match(await at(".records").innerText(), /new.example/);
   for (const [term, expected] of [["review[.]example", "/review[.]example/"], ["new[.]example", "||new.example^"]]) {
