@@ -115,7 +115,7 @@ or of the admin's own upstreams. Plain DNS to a public resolver is therefore not
 group refuses udp and tcp members outside private and loopback addresses (`plain_public`, edge.md
 §6), because their answers cross the internet unencrypted and unauthenticated. A LAN resolver
 (the router, a Pi-hole) stays possible as a plain group. The module's own presets (`quad9`,
-`nextdns`) say what the service's answers mean (rules, query type, self-test) and leave the
+`cloudflare-security`, `nextdns`) say what the service's answers mean (rules, query type, self-test) and leave the
 servers to the group; the runtime config core expands still lists the servers, so the module and
 the edges are unchanged.
 
@@ -264,13 +264,14 @@ preset ← what the entity sets, with `GET upstreams/{id}/resolved`, `GET
 upstream-groups/{id}/resolved` and draft forms (`POST upstream-drafts/resolve`, `POST
 upstream-group-drafts/resolve`) for the UI's provenance. `id`, `name` and `preset` are managed.
 
-- **Upstream presets** (`GET upstream-presets`: `cloudflare`, `quad9`, `nextdns`) set one of the
+- **Upstream presets** (`GET upstream-presets`: `cloudflare`, `cloudflare-security`, `quad9`,
+  `nextdns`) set one of the
   service's resolver addresses by a stable slot (`v4a`, `v4b`, `v6a`, `v6b`) over DoT or DoH:
   `protocol`, `ip`, `port`, `tls_host`, `path` and `operator`. NextDNS takes the profile ID. A
   release that changes the service's address in a slot, its TLS name or its path changes every
   upstream that names it, where the upstream doesn't set the field itself.
-- **Group presets** (`GET upstream-group-presets`: `cloudflare`, `quad9 {transport}`, `nextdns
-  {profile, transport}`) set `strategy` and `optimistic`, and give the group its **members**:
+- **Group presets** (`GET upstream-group-presets`: `cloudflare`, `cloudflare-security`,
+  `quad9 {transport}`, `nextdns {profile, transport}`) set `strategy` and `optimistic`, and give the group its **members**:
   each an upstream preset under a stable slot. The group owns them: upstreams `<group>--<slot>`
   (`owner` names the group), built from their presets on every read and never stored, edited or
   deleted on their own, nor named by another group (`owned_member`). `--` is kept out of every
@@ -283,6 +284,10 @@ upstream-group-drafts/resolve`) for the UI's provenance. `id`, `name` and `prese
   removes its members; a consumer left without members is refused as before (`empty_group`).
 - **The system `cloudflare` group** names the `cloudflare` group preset: four DoT addresses and DoH
   to 1.1.1.1, as before, now as owned members `cloudflare--dot-v4a` … `cloudflare--doh-v4a`.
+  The system `cloudflare-security` group (#928) names the `cloudflare-security` group preset, the
+  same layout over Cloudflare's malware-blocking resolvers (1.1.1.2, 1.0.0.2 and their IPv6
+  addresses, TLS name `security.cloudflare-dns.com`). Its members' operator is `cloudflare`, so
+  the cross-check never counts one Cloudflare service as independent of the other.
 - **Export** keeps each upstream's and group's intent (`upstream_intents`,
   `upstream_group_intents`) beside the effective definitions, and leaves owned members out:
   restore resolves the intents with the restoring release's presets and builds the members again.

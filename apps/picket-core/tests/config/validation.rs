@@ -637,6 +637,7 @@ fn system_objects_and_journal() {
         (EntityKind::Feed, "lookup-exclude"),
         (EntityKind::Bundle, "warn-common"),
         (EntityKind::UpstreamGroup, "cloudflare"),
+        (EntityKind::UpstreamGroup, "cloudflare-security"),
     ] {
         assert!(
             matches!(c.apply(kind, Op::Delete(id.into())), Err(CoreError::Forbidden(_))),

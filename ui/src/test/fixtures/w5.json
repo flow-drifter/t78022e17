@@ -604,7 +604,19 @@
      "params_schema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "`quad9` preset parameters: none (the servers come from the provider's group).",
+      "description": "`quad9` and `cloudflare-security` preset parameters: none (the servers come from the\nprovider's group).",
+      "title": "Quad9PresetParams",
+      "type": "object"
+     }
+    },
+    {
+     "id": "cloudflare-security",
+     "description": "Asks Cloudflare's malware-blocking resolver (1.1.1.2) whether it blocks a name: known malware and phishing sites. Tests itself every hour.",
+     "title": "Cloudflare Security",
+     "params_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "`quad9` and `cloudflare-security` preset parameters: none (the servers come from the\nprovider's group).",
       "title": "Quad9PresetParams",
       "type": "object"
      }

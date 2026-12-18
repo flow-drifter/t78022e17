@@ -1,10 +1,11 @@
-//! The `dns` presets (providers.md §5 `dns` "Presets"): `quad9` and `nextdns`. Each builds what
-//! the service's answers mean (its rules, query type and self-test); the servers are a shared
-//! upstream group the provider names (`servers: {"group": …}`), which core's own `quad9` and
-//! `nextdns` group presets build (#11, #12). Sources: `README.md` beside this file.
+//! The `dns` presets: `quad9`, `cloudflare-security` and `nextdns`. Each builds what the
+//! service's answers mean (its rules, query type and self-test); the servers are a shared upstream
+//! group the provider names (`servers: {"group": …}`), which core's group presets of the same ids
+//! build (#11, #12). Sources: `README.md` beside this file.
 //!
-//! [`quad9_config`] and [`nextdns_config`] build the whole config as it runs, the servers
-//! listed, as core expands a provider's group (the module's examples and tests).
+//! [`quad9_config`], [`cloudflare_security_config`] and [`nextdns_config`] build the whole config
+//! as it runs, the servers listed, as core expands a provider's group (the module's examples and
+//! tests).
 
 use anyhow::{Context as _, bail};
 use schemars::JsonSchema;
@@ -19,6 +20,15 @@ pub const HOURLY: &str = "0 * * * *";
 /// Quad9's resolvers.
 pub const QUAD9_SERVERS: [&str; 4] = ["9.9.9.9", "149.112.112.112", "2620:fe::fe", "2620:fe::9"];
 pub const QUAD9_TLS_HOST: &str = "dns.quad9.net";
+/// Cloudflare's malware-blocking resolvers ("1.1.1.1 for Families", Block malware).
+pub const CLOUDFLARE_SECURITY_SERVERS: [&str; 4] = [
+    "1.1.1.2",
+    "1.0.0.2",
+    "2606:4700:4700::1112",
+    "2606:4700:4700::1002",
+];
+/// Their TLS name, for DoT and DoH alike (DoH path `/dns-query`).
+pub const CLOUDFLARE_SECURITY_TLS_HOST: &str = "security.cloudflare-dns.com";
 /// NextDNS's anycast resolvers.
 pub const NEXTDNS_SERVERS: [&str; 4] = ["45.90.28.0", "45.90.30.0", "2a07:a8c0::", "2a07:a8c1::"];
 
@@ -40,7 +50,8 @@ impl Encrypted {
     }
 }
 
-/// `quad9` preset parameters: none (the servers come from the provider's group).
+/// `quad9` and `cloudflare-security` preset parameters: none (the servers come from the
+/// provider's group).
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Quad9PresetParams {}
@@ -112,6 +123,44 @@ fn build_quad9(v: &Value) -> anyhow::Result<(Value, Option<Category>)> {
     Ok((quad9_preset(), Some(Category::Security)))
 }
 
+/// What the `cloudflare-security` preset builds: its rule, query type and self-test. A blocked
+/// name's A answer is NOERROR with `0.0.0.0` and EDE 16 *Censored*, which Cloudflare uses for
+/// malware and phishing rather than for legal blocks, so EDE 16 is a block here, never a rule of
+/// its own to turn off. EDE 15 and 17 are blocks too. An answer without one of these is Clean, as
+/// the unfiltered resolver's would be.
+pub fn cloudflare_security_preset() -> Value {
+    json!({
+        "qtype": "A",
+        "rules": [
+            {"id": "blocked", "when": {"ede": [15, 16, 17]}, "verdict": "block"}
+        ],
+        "self_test": {"name": "malware.testcategory.com", "expect": "block", "cron": HOURLY}
+    })
+}
+
+/// The whole `cloudflare-security` config as it runs: [`cloudflare_security_preset`] with
+/// Cloudflare's malware-blocking resolvers, as core expands a `cloudflare-security` group.
+pub fn cloudflare_security_config(t: Encrypted) -> Value {
+    let servers: Vec<Value> = CLOUDFLARE_SECURITY_SERVERS
+        .iter()
+        .map(|ip| match t {
+            Encrypted::Dot => json!({"ip": ip, "tls_host": CLOUDFLARE_SECURITY_TLS_HOST}),
+            Encrypted::Doh => {
+                json!({"ip": ip, "tls_host": CLOUDFLARE_SECURITY_TLS_HOST, "path": "/dns-query"})
+            }
+        })
+        .collect();
+    let mut cfg = cloudflare_security_preset();
+    cfg["transport"] = json!(t.as_str());
+    cfg["servers"] = Value::Array(servers);
+    cfg
+}
+
+fn build_cloudflare_security(v: &Value) -> anyhow::Result<(Value, Option<Category>)> {
+    let _: Quad9PresetParams = params(v)?;
+    Ok((cloudflare_security_preset(), Some(Category::Security)))
+}
+
 /// What the `nextdns` preset builds: NextDNS's rules and query type, and the self-test when a
 /// name is given.
 pub fn nextdns_preset(self_test: Option<&str>) -> anyhow::Result<Value> {
@@ -157,7 +206,7 @@ fn build_nextdns(v: &Value) -> anyhow::Result<(Value, Option<Category>)> {
     Ok((nextdns_preset(p.self_test.as_deref())?, Some(Category::Mixed)))
 }
 
-/// Both presets.
+/// The presets.
 pub fn presets() -> Vec<Preset> {
     vec![
         Preset {
@@ -166,6 +215,13 @@ pub fn presets() -> Vec<Preset> {
             description: "Asks Quad9 whether it blocks a name: known malware and phishing sites. Tests itself every hour.",
             params_schema: schemars::schema_for!(Quad9PresetParams),
             build: build_quad9,
+        },
+        Preset {
+            id: "cloudflare-security",
+            title: "Cloudflare Security",
+            description: "Asks Cloudflare's malware-blocking resolver (1.1.1.2) whether it blocks a name: known malware and phishing sites. Tests itself every hour.",
+            params_schema: schemars::schema_for!(Quad9PresetParams),
+            build: build_cloudflare_security,
         },
         Preset {
             id: "nextdns",

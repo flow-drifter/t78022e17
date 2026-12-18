@@ -5,7 +5,8 @@
 //! - the scope bundle `lookup-exclude`; bundles `allow-common`, `block-common`, the warn bundle
 //!   `warn-common` and the IDS bundle `ids-common` (no feeds until a preset adds some);
 //! - the upstream group `cloudflare` with its upstreams (edge.md §6), the DNSSEC audit's group by
-//!   default (`dnssec.group`, #72).
+//!   default (`dnssec.group`, #72), and `cloudflare-security`, Cloudflare's malware-blocking
+//!   resolvers, for profiles and lookup providers to choose.
 
 use std::path::Path;
 
@@ -17,6 +18,12 @@ use super::model::*;
 use super::store;
 
 pub const CLOUDFLARE_GROUP: &str = "cloudflare";
+pub const CLOUDFLARE_SECURITY_GROUP: &str = "cloudflare-security";
+/// The system groups by id and name; each names the group preset of its id.
+const SYSTEM_GROUPS: &[(&str, &str)] = &[
+    (CLOUDFLARE_GROUP, "Cloudflare"),
+    (CLOUDFLARE_SECURITY_GROUP, "Cloudflare Security"),
+];
 /// The starter profile `init` creates (not a system object: it may be deleted).
 pub const DEFAULT_PROFILE: &str = "default";
 
@@ -56,7 +63,7 @@ pub fn is_system(kind: EntityKind, id: &str) -> bool {
     match kind {
         EntityKind::Feed => SYSTEM_FEEDS.contains(&id),
         EntityKind::Bundle => system_bundle_action(id).is_some(),
-        EntityKind::UpstreamGroup => id == CLOUDFLARE_GROUP,
+        EntityKind::UpstreamGroup => SYSTEM_GROUPS.iter().any(|(g, _)| *g == id),
         _ => false,
     }
 }
@@ -152,10 +159,16 @@ pub fn default_profile() -> ProfileDef {
 /// 2606:4700:4700::1111 and 2606:4700:4700::1001, DoH to 1.1.1.1), all operated by `cloudflare`
 /// (edge.md §6). A release that changes Cloudflare's addresses changes them.
 pub fn cloudflare_group() -> UpstreamGroupDef {
+    system_group(CLOUDFLARE_GROUP, "Cloudflare")
+}
+
+/// A system group: the group preset of its own id, whose members it owns
+/// (`cloudflare-security--dot-v4a` … for `cloudflare-security`).
+fn system_group(id: &str, name: &str) -> UpstreamGroupDef {
     let mut managed = serde_json::Map::new();
-    managed.insert("id".into(), serde_json::json!(CLOUDFLARE_GROUP));
-    managed.insert("name".into(), serde_json::json!("Cloudflare"));
-    managed.insert("preset".into(), serde_json::json!({"id": "cloudflare"}));
+    managed.insert("id".into(), serde_json::json!(id));
+    managed.insert("name".into(), serde_json::json!(name));
+    managed.insert("preset".into(), serde_json::json!({"id": id}));
     super::net_live::resolve_group(&managed, &serde_json::json!({}))
         .map(|(g, _, _)| g)
         .unwrap_or_default()
@@ -201,9 +214,11 @@ pub fn ensure(
             created.push((EntityKind::Bundle, id.to_string()));
         }
     }
-    if !model.upstream_groups.contains_key(CLOUDFLARE_GROUP) {
-        store::write_group(tx, &cloudflare_group())?;
-        created.push((EntityKind::UpstreamGroup, CLOUDFLARE_GROUP.into()));
+    for (id, name) in SYSTEM_GROUPS {
+        if !model.upstream_groups.contains_key(*id) {
+            store::write_group(tx, &system_group(id, name))?;
+            created.push((EntityKind::UpstreamGroup, id.to_string()));
+        }
     }
     for (kind, id) in &created {
         super::journal::record(
@@ -255,6 +270,15 @@ mod tests {
             m.upstreams["cloudflare--doh-v4a"].path.as_deref(),
             Some("/dns-query")
         );
+        // Cloudflare's malware-blocking resolvers, from the `cloudflare-security` group preset.
+        let security = &m.upstream_groups[CLOUDFLARE_SECURITY_GROUP];
+        assert_eq!(security.name, "Cloudflare Security");
+        assert_eq!(security.upstreams.len(), 5);
+        let member = &m.upstreams["cloudflare-security--dot-v4a"];
+        assert_eq!(member.ip.to_string(), "1.1.1.2");
+        assert_eq!(member.tls_host.as_deref(), Some("security.cloudflare-dns.com"));
+        assert_eq!(member.operator.as_deref(), Some("cloudflare"));
+        assert!(is_system(EntityKind::UpstreamGroup, CLOUDFLARE_SECURITY_GROUP));
         let lookup_exclude = store::read_manual_file(&tx, d.path(), "lookup-exclude")
             .unwrap()
             .unwrap();

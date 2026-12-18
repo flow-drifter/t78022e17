@@ -11,10 +11,11 @@ type Rec = Record<string, unknown>;
 export const SLOTS = ["v4a", "v4b", "v6a", "v6b"] as const;
 const SEP = "--";
 
-const SERVICES: Record<string, { title: string; addrs: readonly [string, string, string, string] }> = {
-  cloudflare: { title: "Cloudflare", addrs: ["1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001"] },
-  quad9: { title: "Quad9", addrs: ["9.9.9.9", "149.112.112.112", "2620:fe::fe", "2620:fe::9"] },
-  nextdns: { title: "NextDNS", addrs: ["45.90.28.0", "45.90.30.0", "2a07:a8c0::", "2a07:a8c1::"] },
+const SERVICES: Record<string, { title: string; operator: string; addrs: readonly [string, string, string, string] }> = {
+  cloudflare: { title: "Cloudflare", operator: "cloudflare", addrs: ["1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001"] },
+  "cloudflare-security": { title: "Cloudflare Security", operator: "cloudflare", addrs: ["1.1.1.2", "1.0.0.2", "2606:4700:4700::1112", "2606:4700:4700::1002"] },
+  quad9: { title: "Quad9", operator: "quad9", addrs: ["9.9.9.9", "149.112.112.112", "2620:fe::fe", "2620:fe::9"] },
+  nextdns: { title: "NextDNS", operator: "nextdns", addrs: ["45.90.28.0", "45.90.30.0", "2a07:a8c0::", "2a07:a8c1::"] },
 };
 
 // The presets' list (`GET upstream-presets`, `GET upstream-group-presets`) is among core's captured
@@ -41,6 +42,7 @@ function profileOf(p: unknown): Built<string> {
 /** A service's TLS name and DoH path over DoT or DoH (`presets::build_upstream`); NextDNS's carry the profile. */
 const ENDPOINTS: Record<string, (t: string, prof: string | null) => [string, string | null]> = {
   cloudflare: (t) => (t === "dot" ? ["one.one.one.one", null] : ["cloudflare-dns.com", "/dns-query"]),
+  "cloudflare-security": (t) => ["security.cloudflare-dns.com", t === "doh" ? "/dns-query" : null],
   nextdns: (t, prof) => (t === "dot" ? [`${prof}.dns.nextdns.io`, null] : ["dns.nextdns.io", `/${prof}`]),
   quad9: (t) => ["dns.quad9.net", t === "doh" ? "/dns-query" : null],
 };
@@ -69,7 +71,7 @@ export function buildUpstream(id: string, params: unknown): Built<{ title: strin
     ok: {
       title: service.title,
       name: `${service.title} ${dot ? "DoT" : "DoH"} ${ip}`,
-      layer: { protocol: t, ip, port: dot ? 853 : 443, tls_host: tls, path, operator: id, block_page_ips: [] },
+      layer: { protocol: t, ip, port: dot ? 853 : 443, tls_host: tls, path, operator: service.operator, block_page_ips: [] },
     },
   };
 }
@@ -87,10 +89,10 @@ function membersOf(service: string, t: string, prof: string | null, prefix: bool
 /** A group preset built (`presets::build_group`). */
 export function buildGroup(id: string, params: unknown): Built<{ title: string; layer: Rec; members: Member[] }> {
   const layer = { strategy: "fastest", optimistic: true };
-  if (id === "cloudflare") {
+  if (id === "cloudflare" || id === "cloudflare-security") {
     const p = paramsOf(params, []);
     if ("error" in p) return p;
-    return { ok: { title: "Cloudflare", layer, members: [...membersOf("cloudflare", "dot", null, true), { slot: "doh-v4a", preset: { id: "cloudflare", params: { transport: "doh", address: "v4a" } } }] } };
+    return { ok: { title: SERVICES[id]!.title, layer, members: [...membersOf(id, "dot", null, true), { slot: "doh-v4a", preset: { id, params: { transport: "doh", address: "v4a" } } }] } };
   }
   if (id === "quad9") {
     const p = paramsOf(params, ["transport"]);
@@ -234,3 +236,5 @@ export class NetStore {
 
 /** The intents of the captured core's upstreams and groups: the system `cloudflare` group, named by its preset. */
 export const SYSTEM_GROUP = { id: "cloudflare", name: "Cloudflare", preset: { id: "cloudflare", params: {} } };
+/** Core's other system group, `cloudflare-security`: Cloudflare's malware-blocking resolvers. */
+export const SECURITY_GROUP = { id: "cloudflare-security", name: "Cloudflare Security", preset: { id: "cloudflare-security", params: {} } };

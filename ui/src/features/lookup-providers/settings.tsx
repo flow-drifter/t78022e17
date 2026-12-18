@@ -367,7 +367,7 @@ export function LookupConnection({ api, module }: { api: LookupForm; module?: Lo
       }
       errors={api.errorsIn(["config", "trust_store"])}
     >
-      <ConnectionForm module={module} value={api.v.config ?? {}} onChange={(c) => api.set("config", c)} origin={live ? origin : undefined} suggest={preset === "quad9" || preset === "nextdns" ? preset : null} />
+      <ConnectionForm module={module} value={api.v.config ?? {}} onChange={(c) => api.set("config", c)} origin={live ? origin : undefined} suggest={preset === "quad9" || preset === "cloudflare-security" || preset === "nextdns" ? preset : null} />
       {api.field("config").error && (
         <p role="alert" className="text-small text-critical-foreground">
           {api.field("config").error}

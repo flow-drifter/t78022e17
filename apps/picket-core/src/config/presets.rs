@@ -3,16 +3,18 @@
 //! it. A release that changes a service's addresses, TLS names or paths changes every upstream
 //! and group that names the preset, field by field, where they didn't set the field themselves.
 //!
-//! - **Upstream presets** (`cloudflare`, `quad9`, `nextdns`): one resolver address of the
+//! - **Upstream presets** (`cloudflare`, `cloudflare-security`, `quad9`, `nextdns`): one resolver
+//!   address of the
 //!   service, by its stable slot (`v4a`, `v4b`, `v6a`, `v6b`), over DoT or DoH. They set
 //!   `protocol`, `ip`, `port`, `tls_host`, `path` and `operator`. NextDNS takes the profile ID.
-//! - **Group presets** (`cloudflare`, `quad9`, `nextdns`): the group's members, each an upstream
+//! - **Group presets** (`cloudflare`, `cloudflare-security`, `quad9`, `nextdns`): the group's
+//!   members, each an upstream
 //!   preset under a stable slot, plus its strategy. A group that names one owns those members:
 //!   upstreams `<group>--<slot>`, built from the members' presets (never stored, never edited on
 //!   their own: [`super::net_live`]).
 //!
 //! Sources: Cloudflare's 1.1.1.1 docs (DoT `one.one.one.one`, DoH `cloudflare-dns.com`
-//! `/dns-query`), Quad9's service addresses (`dns.quad9.net`, DoH `/dns-query`) and NextDNS's
+//! `/dns-query`; its malware-blocking resolvers `security.cloudflare-dns.com`), Quad9's service addresses (`dns.quad9.net`, DoH `/dns-query`) and NextDNS's
 //! anycast resolvers (DoT `<profile>.dns.nextdns.io`, DoH `dns.nextdns.io/<profile>`). The
 //! `dns` lookup module's presets name the same services (`providers/lookup/dns`).
 
@@ -77,11 +79,14 @@ fn transport_str(t: Encrypted) -> &'static str {
 struct Service {
     id: &'static str,
     title: &'static str,
+    /// Who runs it (the upstreams' `operator`): Cloudflare runs both of its services.
+    operator: &'static str,
     addrs: [&'static str; 4],
 }
 
 const CLOUDFLARE: Service = Service {
     id: "cloudflare",
+    operator: "cloudflare",
     title: "Cloudflare",
     addrs: [
         "1.1.1.1",
@@ -90,18 +95,26 @@ const CLOUDFLARE: Service = Service {
         "2606:4700:4700::1001",
     ],
 };
+const CLOUDFLARE_SECURITY: Service = Service {
+    id: "cloudflare-security",
+    operator: "cloudflare",
+    title: "Cloudflare Security",
+    addrs: picket_lookup_dns::presets::CLOUDFLARE_SECURITY_SERVERS,
+};
 const QUAD9: Service = Service {
     id: "quad9",
+    operator: "quad9",
     title: "Quad9",
     addrs: picket_lookup_dns::presets::QUAD9_SERVERS,
 };
 const NEXTDNS: Service = Service {
     id: "nextdns",
+    operator: "nextdns",
     title: "NextDNS",
     addrs: picket_lookup_dns::presets::NEXTDNS_SERVERS,
 };
 
-/// `cloudflare` and `quad9` upstream parameters.
+/// `cloudflare`, `cloudflare-security` and `quad9` upstream parameters.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceParams {
@@ -149,7 +162,7 @@ pub struct NextDnsGroupParams {
     pub transport: Encrypted,
 }
 
-/// `cloudflare` group parameters: none.
+/// `cloudflare` and `cloudflare-security` group parameters: none.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NoParams {}
@@ -192,6 +205,12 @@ pub fn upstream_presets() -> Vec<UpstreamPresetInfo> {
             params_schema: schema::<ServiceParams>(),
         },
         UpstreamPresetInfo {
+            id: CLOUDFLARE_SECURITY.id,
+            title: CLOUDFLARE_SECURITY.title,
+            description: "One of Cloudflare's malware-blocking resolver addresses (1.1.1.2, 1.0.0.2 or IPv6).",
+            params_schema: schema::<ServiceParams>(),
+        },
+        UpstreamPresetInfo {
             id: QUAD9.id,
             title: QUAD9.title,
             description: "One of Quad9's resolver addresses, over DNS over TLS or DNS over HTTPS.",
@@ -213,6 +232,12 @@ pub fn group_presets() -> Vec<UpstreamPresetInfo> {
             id: CLOUDFLARE.id,
             title: CLOUDFLARE.title,
             description: "1.1.1.1 and 1.0.0.1 over IPv4 and IPv6, by DNS over TLS, and DNS over HTTPS to 1.1.1.1. No filtering.",
+            params_schema: schema::<NoParams>(),
+        },
+        UpstreamPresetInfo {
+            id: CLOUDFLARE_SECURITY.id,
+            title: CLOUDFLARE_SECURITY.title,
+            description: "1.1.1.2 and 1.0.0.2 over IPv4 and IPv6, by DNS over TLS, and DNS over HTTPS to 1.1.1.2. Cloudflare answers names of known malware and phishing sites with 0.0.0.0 or ::.",
             params_schema: schema::<NoParams>(),
         },
         UpstreamPresetInfo {
@@ -246,6 +271,10 @@ fn endpoint(s: &Service, t: Encrypted, slot: Slot, profile: Option<&str>) -> Bui
         ("cloudflare", Encrypted::Doh, _) => {
             ("cloudflare-dns.com".to_string(), Some("/dns-query".to_string()))
         }
+        ("cloudflare-security", t, _) => (
+            picket_lookup_dns::presets::CLOUDFLARE_SECURITY_TLS_HOST.to_string(),
+            (t == Encrypted::Doh).then(|| "/dns-query".to_string()),
+        ),
         ("nextdns", Encrypted::Dot, Some(p)) => (format!("{p}.dns.nextdns.io"), None),
         ("nextdns", Encrypted::Doh, Some(p)) => ("dns.nextdns.io".to_string(), Some(format!("/{p}"))),
         (_, Encrypted::Dot, _) => (picket_lookup_dns::presets::QUAD9_TLS_HOST.to_string(), None),
@@ -271,10 +300,10 @@ fn endpoint(s: &Service, t: Encrypted, slot: Slot, profile: Option<&str>) -> Bui
             "port": port,
             "tls_host": tls_host,
             "path": path,
-            "operator": s.id,
+            "operator": s.operator,
             // None of these services answers a blocked name with a block page of its own: Quad9
-            // says NXDOMAIN, NextDNS 0.0.0.0 and :: (sinkhole addresses already), Cloudflare's
-            // 1.1.1.1 doesn't block.
+            // says NXDOMAIN, NextDNS and Cloudflare's 1.1.1.2 0.0.0.0 and :: (sinkhole addresses
+            // already), Cloudflare's 1.1.1.1 doesn't block.
             "block_page_ips": [],
         }),
     }
@@ -284,8 +313,12 @@ fn endpoint(s: &Service, t: Encrypted, slot: Slot, profile: Option<&str>) -> Bui
 /// parameters don't build.
 pub fn build_upstream(id: &str, p: &Value) -> anyhow::Result<BuiltUpstream> {
     match id {
-        "cloudflare" | "quad9" => {
-            let s = if id == "cloudflare" { &CLOUDFLARE } else { &QUAD9 };
+        "cloudflare" | "cloudflare-security" | "quad9" => {
+            let s = match id {
+                "cloudflare" => &CLOUDFLARE,
+                "cloudflare-security" => &CLOUDFLARE_SECURITY,
+                _ => &QUAD9,
+            };
             let p: ServiceParams = params(p)?;
             Ok(endpoint(s, p.transport, p.address, None))
         }
@@ -339,16 +372,21 @@ fn members(service: &str, t: Encrypted, profile: Option<&str>, prefix: bool) -> 
 pub fn build_group(id: &str, p: &Value) -> anyhow::Result<BuiltGroup> {
     let layer = json!({"strategy": "fastest", "optimistic": true});
     match id {
-        "cloudflare" => {
+        "cloudflare" | "cloudflare-security" => {
             let _: NoParams = params(p)?;
-            // Four DoT addresses, and DoH to 1.1.1.1 should DoT's port be blocked.
-            let mut m = members("cloudflare", Encrypted::Dot, None, true);
+            let s = if id == "cloudflare" {
+                &CLOUDFLARE
+            } else {
+                &CLOUDFLARE_SECURITY
+            };
+            // Four DoT addresses, and DoH to the first should DoT's port be blocked.
+            let mut m = members(s.id, Encrypted::Dot, None, true);
             m.push(Member {
                 slot: "doh-v4a".into(),
-                preset: json!({"id": "cloudflare", "params": {"transport": "doh", "address": "v4a"}}),
+                preset: json!({"id": s.id, "params": {"transport": "doh", "address": "v4a"}}),
             });
             Ok(BuiltGroup {
-                title: CLOUDFLARE.title.into(),
+                title: s.title.into(),
                 layer,
                 members: m,
             })
@@ -404,6 +442,27 @@ mod tests {
         assert!(build_upstream("nextdns", &json!({"profile": "a b"})).is_err());
         assert!(build_upstream("quad9", &json!({"bogus": 1})).is_err());
         assert!(build_upstream("nope", &Value::Null).is_err());
+        let s = build_upstream(
+            "cloudflare-security",
+            &json!({"transport": "doh", "address": "v6b"}),
+        )
+        .unwrap();
+        assert_eq!(
+            s.layer,
+            json!({"protocol": "doh", "ip": "2606:4700:4700::1002", "port": 443,
+                   "tls_host": "security.cloudflare-dns.com", "path": "/dns-query",
+                   "operator": "cloudflare", "block_page_ips": []})
+        );
+        assert_eq!(s.name, "Cloudflare Security DoH 2606:4700:4700::1002");
+        let s = build_upstream("cloudflare-security", &Value::Null).unwrap();
+        assert_eq!(
+            (
+                s.layer["ip"].as_str(),
+                s.layer["port"].as_u64(),
+                s.layer["path"].as_str()
+            ),
+            (Some("1.1.1.2"), Some(853), None)
+        );
     }
 
     #[test]
@@ -412,6 +471,28 @@ mod tests {
         let slots: Vec<&str> = c.members.iter().map(|m| m.slot.as_str()).collect();
         assert_eq!(slots, ["dot-v4a", "dot-v4b", "dot-v6a", "dot-v6b", "doh-v4a"]);
         assert!(slots.iter().all(|s| s.len() <= MAX_SLOT));
+        let s = build_group("cloudflare-security", &Value::Null).unwrap();
+        assert_eq!(s.title, "Cloudflare Security");
+        let built: Vec<(String, Value, Value)> = s
+            .members
+            .iter()
+            .map(|m| {
+                assert_eq!(m.preset["id"], "cloudflare-security");
+                let b = build_upstream("cloudflare-security", &m.preset["params"]).unwrap();
+                (m.slot.clone(), b.layer["ip"].clone(), b.layer["protocol"].clone())
+            })
+            .collect();
+        assert_eq!(
+            built,
+            [
+                ("dot-v4a".into(), json!("1.1.1.2"), json!("dot")),
+                ("dot-v4b".into(), json!("1.0.0.2"), json!("dot")),
+                ("dot-v6a".into(), json!("2606:4700:4700::1112"), json!("dot")),
+                ("dot-v6b".into(), json!("2606:4700:4700::1002"), json!("dot")),
+                ("doh-v4a".into(), json!("1.1.1.2"), json!("doh")),
+            ]
+        );
+        assert!(build_group("cloudflare-security", &json!({"transport": "doh"})).is_err());
         let q = build_group("quad9", &json!({"transport": "doh"})).unwrap();
         assert_eq!(q.members.len(), 4);
         for m in &q.members {

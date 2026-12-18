@@ -2854,7 +2854,66 @@
    "params_schema": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "title": "ServiceParams",
-    "description": "`cloudflare` and `quad9` upstream parameters.",
+    "description": "`cloudflare`, `cloudflare-security` and `quad9` upstream parameters.",
+    "type": "object",
+    "properties": {
+     "transport": {
+      "description": "`dot` (default) or `doh`.",
+      "$ref": "#/$defs/Encrypted",
+      "default": "dot"
+     },
+     "address": {
+      "description": "Which of the service's addresses: `v4a` (default), `v4b`, `v6a` or `v6b`.",
+      "$ref": "#/$defs/Slot",
+      "default": "v4a"
+     }
+    },
+    "additionalProperties": false,
+    "$defs": {
+     "Encrypted": {
+      "description": "The presets offer DoT and DoH only (plain DNS isn't offered).",
+      "type": "string",
+      "enum": [
+       "dot",
+       "doh"
+      ]
+     },
+     "Slot": {
+      "description": "One resolver address of a service, by its stable slot.",
+      "oneOf": [
+       {
+        "description": "The first IPv4 address.",
+        "type": "string",
+        "const": "v4a"
+       },
+       {
+        "description": "The second IPv4 address.",
+        "type": "string",
+        "const": "v4b"
+       },
+       {
+        "description": "The first IPv6 address.",
+        "type": "string",
+        "const": "v6a"
+       },
+       {
+        "description": "The second IPv6 address.",
+        "type": "string",
+        "const": "v6b"
+       }
+      ]
+     }
+    }
+   }
+  },
+  {
+   "id": "cloudflare-security",
+   "description": "One of Cloudflare's malware-blocking resolver addresses (1.1.1.2, 1.0.0.2 or IPv6).",
+   "title": "Cloudflare Security",
+   "params_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "ServiceParams",
+    "description": "`cloudflare`, `cloudflare-security` and `quad9` upstream parameters.",
     "type": "object",
     "properties": {
      "transport": {
@@ -2913,7 +2972,7 @@
    "params_schema": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "title": "ServiceParams",
-    "description": "`cloudflare` and `quad9` upstream parameters.",
+    "description": "`cloudflare`, `cloudflare-security` and `quad9` upstream parameters.",
     "type": "object",
     "properties": {
      "transport": {
@@ -3041,7 +3100,19 @@
    "params_schema": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "title": "NoParams",
-    "description": "`cloudflare` group parameters: none.",
+    "description": "`cloudflare` and `cloudflare-security` group parameters: none.",
+    "type": "object",
+    "additionalProperties": false
+   }
+  },
+  {
+   "id": "cloudflare-security",
+   "description": "1.1.1.2 and 1.0.0.2 over IPv4 and IPv6, by DNS over TLS, and DNS over HTTPS to 1.1.1.2. Cloudflare answers names of known malware and phishing sites with 0.0.0.0 or ::.",
+   "title": "Cloudflare Security",
+   "params_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "NoParams",
+    "description": "`cloudflare` and `cloudflare-security` group parameters: none.",
     "type": "object",
     "additionalProperties": false
    }
