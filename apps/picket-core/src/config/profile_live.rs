@@ -136,13 +136,6 @@ pub fn stored_of(p: &ProfileDef) -> Value {
     split(&serde_json::to_value(p).unwrap_or_else(|_| json!({}))).1
 }
 
-/// The intent a row with none adopts (decision record 0220, "Adoption of earlier data"): every
-/// inheritable field its stored body holds, as the row holds it, so a value the definition
-/// doesn't write out (a blocked reply's absent address) is taken as the row has it.
-pub fn adopted(body: &Value) -> Value {
-    split(body).1
-}
-
 /// The profile resolved from its intent with this release's defaults.
 pub fn resolve_definition(p: &ProfileDef) -> Result<ProfileDef, String> {
     if p.stored.as_ref().is_some_and(|s| !s.is_object()) {

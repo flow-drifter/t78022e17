@@ -426,8 +426,8 @@ override nobody made, and an admin who explicitly set the default value was show
 - **Storage:** `profiles.intent_json` holds the overrides; `body_json` holds the effective
   definition, which readers such as the lookup receipts' SQL use. Both are written with every save;
   at a start, a row is rewritten only where what it holds differs from what its intent resolves to
-  (`config::store::refresh_effective`), so a start with nothing new writes nothing. A row with no
-  recorded intent adopts every inheritable field as its stored body holds it.
+  (`config::store::refresh_effective`), so a start with nothing new writes nothing. Every save
+  writes an intent; a row without one counts every inheritable field of its definition as set.
 - **Validation:** unknown fields are refused at every depth, a leaf's included. A release default
   that would make a profile invalid beside a field it sets (`firewall.confirm_before_answer` with
   answers no longer opening the firewall, say) leaves the profile on its last definition, with a
@@ -453,8 +453,7 @@ override nobody made, and an admin who explicitly set the default value was show
 - **Storage:** `edges.intent_json`; `settings_json` holds the effective settings. As for
   profiles, both are written with every save and only where they differ at a start, and a
   definition a new default would make invalid keeps its last settings. A row with no recorded
-  intent adopts its settings as `settings_json` holds them, so an explicit `query_waterfall: false`
-  stays set there.
+  intent counts every setting of its definition as set, as a profile's does.
 - **Runtime:** core already resolves edge configs centrally for publication. An inherited change
   at the start of a new release renders a new config for every edge that inherits it, and each
   activates it as for an edit. Memory budget defaults need the care decision record 0230 asks for:
