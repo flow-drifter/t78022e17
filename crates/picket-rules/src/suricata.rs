@@ -171,9 +171,10 @@ fn addresses(src: &str, dst: &str) -> Vec<(bool, IpRange)> {
         .collect()
 }
 
-/// The text each rule of a rule with several addresses keeps, one per rule [`suricata_line`]
-/// gives for them (none for other rules): the rule for that address alone (written as its entry's
-/// key, so it reads back whatever the feed wrote, such as a zone), with its action, direction,
+/// The text each rule of a rule with several addresses keeps, for each of its header's addresses
+/// in the order [`suricata_line`] gives their rules (read only for a line that gives several): the
+/// rule for that address alone (written as its entry's key, so it reads back whatever the feed
+/// wrote, such as a zone), with its action, direction,
 /// `gid`, `sid` and `rev` and nothing else (`alert ip any any -> 192.0.2.1 any (sid:1; rev:2;)`).
 /// The whole rule in every one would take space growing with the square of the line; the other
 /// options don't change what Picket reads. The rules share the rule's `sid`, so each still names
