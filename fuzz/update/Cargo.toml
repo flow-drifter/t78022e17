@@ -1,7 +1,5 @@
-# cargo-fuzz targets for picket-edge-update (build-and-test.md §4, Fuzzing): every decoder of
-# input the updater doesn't trust. Its own workspace; the main workspace doesn't build it.
-#
-#   cargo +nightly fuzz run pending          (from fuzz/update)
+# Fuzz targets for picket-edge-update: every decoder of input the updater doesn't trust.
+# Its own workspace; the main workspace doesn't build it. Run via `scripts/fuzz.sh`.
 [package]
 name = "picket-edge-update-fuzz"
 version = "0.0.0"

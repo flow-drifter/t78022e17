@@ -301,12 +301,13 @@ image has no effect on policy. Browsers request images only from the
 authenticated Picket UI. The edge sends artwork hints with inventory and
 never fetches an image while processing a query.
 
-Run the optional importer as the Core service user with Python 3 and Pillow.
-Create Core's `unifi-icons` directory by running it once. Use Core’s data
-directory in place of `DATA`.
+Run the optional importer as the Core service user with `uv` (using the
+locked `Pillow` dependency in `pyproject.toml` / `uv.lock`). Create Core's
+`unifi-icons` directory by running it once. Use Core's data directory in place
+of `DATA`.
 
 ```sh
-python3 scripts/unifi-icons.py DATA/unifi-icons --products --uploads
+uv run --locked scripts/unifi-icons.py DATA/unifi-icons --products --uploads
 ```
 
 | Option | Icons | Requests |

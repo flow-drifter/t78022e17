@@ -39,7 +39,7 @@ def github(path):
 
 
 def accepted(risk, name):
-    return name in ACCEPTED[risk]
+    return isinstance(name, str) and bool(name.strip()) and name in ACCEPTED[risk]
 
 
 def version(value):
@@ -78,7 +78,7 @@ def dependabot(runs, today):
         name = run["display_title"].split(" - Update #")[0]
         if " for " not in name and run["status"] == "completed":
             latest.setdefault(name.split(" ")[0], run)
-    for ecosystem in ("cargo", "npm_and_yarn", "github_actions", "go_modules", "docker"):
+    for ecosystem in ("cargo", "npm_and_yarn", "github_actions", "go_modules", "docker", "docker_compose", "uv"):
         run = latest.get(ecosystem)
         if not run or date.fromisoformat(run["created_at"][:10]) < today - timedelta(days=8):
             yield f"Dependabot {ecosystem} has no recent completed group run"
@@ -216,22 +216,37 @@ def cargo_repository(source):
     return source.removeprefix("git+") if source.startswith("git+") else None
 
 
-def rust_packages(repos):
+def crate_last_release_date(data):
+    dates = [v["created_at"][:10] for v in data.get("versions", []) if not v.get("yanked") and v.get("created_at")]
+    return max(dates) if dates else None
+
+
+def rust_packages(repos, direct_crates=None):
     direct = set()
     for path in files():
         if path.endswith(CARGO_LOCK):
             direct.update((name, version, source) for _, name, version, source in rust_declarations(toml(path)["package"]))
     crates = {}
+    stale_cutoff = date.today() - timedelta(days=730)
     for name, locked, source in sorted(direct):
         if source != CRATES_IO:
             url = cargo_repository(source)
             repos[f"Cargo {name} {locked} ({github_repo(url) or 'non-default source'})"] = url
             continue
+        if direct_crates is not None:
+            direct_crates.add(name)
         if name not in crates:
             time.sleep(1)  # crates.io API policy, one request per second
             crates[name] = fetch(f"https://crates.io/api/v1/crates/{name}")
-        repos[name] = crates[name]["crate"]["repository"]
-        if update := crate_update(locked, crates[name]):
+        data = crates[name]
+        repo_url = data["crate"]["repository"]
+        repos[name] = repo_url
+        if any(v["num"] == locked and v.get("yanked") for v in data.get("versions", [])):
+            yield f"Cargo {name} {locked}: yanked"
+        last_release = crate_last_release_date(data)
+        if last_release and date.fromisoformat(last_release) < stale_cutoff and not accepted("stale-release", name):
+            yield f"Cargo {name}: no release in 2 years (last {last_release})"
+        if update := crate_update(locked, data):
             yield f"Cargo {name} update: {locked} -> {update}"
 
 
@@ -311,18 +326,37 @@ def project_status(repo, info=None):
 
 def weekly():
     repos = {}
+    direct_crates = set()
     yield from npm_packages(repos)
-    yield from rust_packages(repos)
+    yield from rust_packages(repos, direct_crates)
     yield from go_packages(repos)
     projects = set()
+    unmapped_urls = set()
     for name, url in repos.items():
         repo = github_repo(url)
         if repo:
             projects.add(repo)
-        elif not accepted("unmapped", url):
-            yield f"Check upstream manually (no GitHub mapping): {name}"
+        else:
+            if url:
+                unmapped_urls.add(url)
+            if not accepted("unmapped", url):
+                yield f"Check upstream manually (no GitHub mapping): {name}"
     with ThreadPoolExecutor(max_workers=3) as pool:
         yield from filter(None, pool.map(project_status, sorted(projects)))
+    _, all_npm = npm_versions()
+    npm_keys = {f"{name} {ver}" for name, ver in all_npm}
+    for risk, entries in ACCEPTED.items():
+        for entry in sorted(entries):
+            if risk == "deprecated" and entry not in npm_keys:
+                yield f"Unused accepted risk ({risk}): {entry}"
+            elif risk == "unmapped" and entry not in unmapped_urls:
+                yield f"Unused accepted risk ({risk}): {entry}"
+            elif risk == "stale-release" and entry not in direct_crates:
+                yield f"Unused accepted risk ({risk}): {entry}"
+            elif risk in {"low-stars", "quiet", "archived", "maintenance-notice"} and entry not in projects:
+                yield f"Unused accepted risk ({risk}): {entry}"
+            else:
+                yield f"Recheck accepted risk ({risk}): {entry}"
     for name in re.findall(r"dependency-name: (\S+)", Path(".github/dependabot.yml").read_text()):
         yield f"Recheck Dependabot hold: {name}"
     for entry in toml("osv-scanner.toml").get("IgnoredVulns", []):

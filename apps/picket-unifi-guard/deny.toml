@@ -1,0 +1,55 @@
+# Dependency boundary for picket-unifi-guard (runs as root on UniFi OS gateways).
+# Checked by scripts/check-updater-deps.sh alongside apps/picket-edge-update/deny.toml.
+#
+# The egress guard talks only to the UniFi controller over HTTPS (via picket-unifi) and writes
+# firewall rules. Keep it decoupled from all other Picket crates and from DNS resolvers, HTTP/2,
+# WebSockets, SQLite, archives, netlink, inotify, regex, and schema generators.
+
+[graph]
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+exclude-dev = true
+
+[bans]
+multiple-versions = "allow"
+wildcards = "allow"
+deny = [
+    { crate = "picket-api", reason = "guard stays decoupled from core/edge API crate" },
+    { crate = "picket-core", reason = "guard stays decoupled from core" },
+    { crate = "picket-edge", reason = "guard stays decoupled from edge" },
+    { crate = "picket-edge-helper", reason = "guard stays decoupled from firewall helper" },
+    { crate = "picket-edge-update", reason = "guard stays decoupled from updater" },
+    { crate = "picket-bundle", reason = "guard stays decoupled from bundles" },
+    { crate = "picket-rules", reason = "guard stays decoupled from rules" },
+    { crate = "picket-wire", reason = "guard stays decoupled from DNS wire parsing" },
+    { crate = "picket-download", reason = "guard stays decoupled from downloads" },
+    { crate = "picket-lookup", reason = "guard stays decoupled from lookups" },
+    { crate = "picket-proxy", reason = "guard stays decoupled from proxies" },
+    { crate = "picket-release", reason = "guard stays decoupled from releases" },
+    { crate = "picket-schedule", reason = "guard stays decoupled from scheduling" },
+    { crate = "picket-provider-sdk", reason = "guard stays decoupled from provider SDK" },
+    { crate = "reqwest", reason = "guard uses picket-unifi's minimal hyper HTTP/1.1 client" },
+    { crate = "axum", reason = "guard runs no HTTP server" },
+    { crate = "h2", reason = "guard needs only HTTP/1.1 to the UniFi controller" },
+    { crate = "tower", reason = "guard needs no tower middleware stack" },
+    { crate = "hickory-proto", reason = "guard has no DNS stack" },
+    { crate = "hickory-net", reason = "guard has no DNS stack" },
+    { crate = "hickory-resolver", reason = "guard has no DNS stack" },
+    { crate = "domain", reason = "guard has no DNS stack" },
+    { crate = "tungstenite", reason = "guard has no WebSockets" },
+    { crate = "tokio-tungstenite", reason = "guard has no WebSockets" },
+    { crate = "quinn-udp", reason = "guard has no UDP DNS listeners" },
+    { crate = "rusqlite", reason = "guard has no SQLite database" },
+    { crate = "libsqlite3-sys", reason = "guard has no SQLite database" },
+    { crate = "ruzstd", reason = "guard handles no archives" },
+    { crate = "flate2", reason = "guard handles no compressed streams" },
+    { crate = "notify", reason = "guard uses no filesystem watcher" },
+    { crate = "rtnetlink", reason = "guard uses no netlink client" },
+    { crate = "netlink-sys", reason = "guard uses no netlink client" },
+    { crate = "schemars", reason = "guard generates no JSON schemas" },
+    { crate = "rcgen", reason = "guard generates no certificates" },
+    { crate = "x509-parser", reason = "guard parses no X.509 extensions" },
+    { crate = "argon2", reason = "guard hashes no passwords" },
+    { crate = "regex", reason = "guard needs no regex engine" },
+    { crate = "blake3", reason = "guard needs no BLAKE3 hashing" },
+    { crate = "sha2", reason = "guard needs no SHA-2 hashing" },
+]

@@ -1,5 +1,5 @@
 //! The download HTTP client of [`TestServer::client`]: what a module sees of the host's client,
-//! without its proxies, resolvers and route checks. HTTPS only, gzip and brotli decoded,
+//! without its proxies, resolvers and route checks. HTTPS only, gzip decoded,
 //! redirects followed with the host's policy ([`crate::download::http::redirect`]), credential
 //! headers only on the first request, and at most [`TestClient::IDLE_TIMEOUT`] (or the
 //! client's own idle timeout) waiting for the response head and for each body chunk. Unlike the
@@ -50,7 +50,6 @@ impl TestClient {
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(USER_AGENT)
             .gzip(true)
-            .brotli(true)
             .no_proxy()
             .referer(false);
         for host in srv.hosts() {

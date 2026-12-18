@@ -3,7 +3,7 @@
 # `tag` is the release's tag. Renovate updates it with the checksum (.github/renovate.json5).
 set -eu
 
-tool=${1:?usage: install-ci-tool.sh cargo-machete|cargo-deny|cargo-zigbuild|cargo-nextest|cargo-llvm-cov|typos|zizmor|shellcheck|actionlint|osv-scanner}
+tool=${1:?usage: install-ci-tool.sh cargo-machete|cargo-deny|cargo-zigbuild|cargo-nextest|cargo-llvm-cov|cargo-auditable|typos|zizmor|shellcheck|actionlint|hadolint|osv-scanner|uv}
 platform="$(uname -s)-$(uname -m)"
 case "$tool:$platform" in
     cargo-machete:Linux-x86_64)
@@ -66,7 +66,27 @@ case "$tool:$platform" in
         checksum=fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
         url="https://github.com/google/osv-scanner/releases/download/$tag/osv-scanner_linux_amd64"
         ;;
-    cargo-machete:* | cargo-deny:* | cargo-zigbuild:* | cargo-nextest:* | cargo-llvm-cov:* | typos:* | zizmor:* | shellcheck:* | actionlint:* | osv-scanner:*)
+    cargo-auditable:Linux-x86_64)
+        tag=v0.7.8
+        checksum=b45933cd4e6ad7be0b70bf62de81efd7ff33c6d254bfba059137aa0a6a9b6783
+        url="https://github.com/rust-secure-code/cargo-auditable/releases/download/$tag/cargo-auditable-x86_64-unknown-linux-gnu.tar.xz"
+        ;;
+    cargo-auditable:Linux-aarch64)
+        tag=v0.7.8
+        checksum=a5c316bafde3585b85c55c568dbb9153f144f7dbbaa6c663c2a9037e3df66fe9
+        url="https://github.com/rust-secure-code/cargo-auditable/releases/download/$tag/cargo-auditable-aarch64-unknown-linux-gnu.tar.xz"
+        ;;
+    hadolint:Linux-x86_64)
+        tag=v2.16.1
+        checksum=a61d39d96e6567f80066a978f37374116392ebae7024f1e09130eb1c96402244
+        url="https://github.com/hadolint/hadolint/releases/download/$tag/hadolint-linux-x86_64"
+        ;;
+    uv:Linux-x86_64)
+        tag=0.13.15
+        checksum=0bfe1e1319fcf977189b2cae1e39de6525f9412714a580b5c6d209d03e7dceab
+        url="https://github.com/astral-sh/uv/releases/download/$tag/uv-x86_64-unknown-linux-gnu.tar.gz"
+        ;;
+    cargo-machete:* | cargo-deny:* | cargo-zigbuild:* | cargo-nextest:* | cargo-llvm-cov:* | cargo-auditable:* | typos:* | zizmor:* | shellcheck:* | actionlint:* | hadolint:* | osv-scanner:* | uv:*)
         echo "no pinned $tool binary for $platform" >&2
         exit 1
         ;;
@@ -103,6 +123,13 @@ if [ ! -x "$root/bin/$tool" ]; then
 fi
 case "$tool" in
     cargo-llvm-cov) "$root/bin/$tool" llvm-cov --version ;;  # runs only as a cargo subcommand
+    cargo-auditable)
+        if command -v cargo >/dev/null 2>&1; then
+            PATH="$root/bin:$PATH" cargo auditable --version
+        else
+            echo "cargo-auditable $version"
+        fi
+        ;;
     *) "$root/bin/$tool" --version ;;
 esac
 if [ -n "${GITHUB_PATH:-}" ]; then

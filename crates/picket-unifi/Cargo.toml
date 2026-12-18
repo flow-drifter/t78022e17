@@ -17,19 +17,17 @@ workspace = true
 testkit = ["dep:rcgen", "hyper/server"]
 
 [dependencies]
-# Minimal features on the workspace-locked versions, not the workspace's `full` sets: what is
-# enabled here ends up in picket-unifi-guard.
-aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
+aws-lc-rs.workspace = true
 bytes.workspace = true
 http.workspace = true
 http-body-util.workspace = true
-hyper = { version = "1.12", default-features = false, features = ["client", "http1"] }
-hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
+hyper.workspace = true
+hyper-util.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio = { version = "1.54", default-features = false, features = ["rt", "net", "time", "sync"] }
+tokio = { workspace = true, features = ["net"] }
 tokio-rustls.workspace = true
 url.workspace = true
 rcgen = { workspace = true, optional = true }
@@ -39,4 +37,8 @@ rustix.workspace = true
 
 [dev-dependencies]
 picket-unifi = { path = ".", features = ["testkit"] }
-tokio = { version = "1.54", default-features = false, features = ["macros"] }
+tokio = { workspace = true, features = ["macros"] }
+
+[package.metadata.cargo-machete]
+# Self-dev-dependency turns on the `testkit` feature for this crate's own tests.
+ignored = ["picket-unifi"]

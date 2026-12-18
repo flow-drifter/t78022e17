@@ -114,7 +114,7 @@ async fn prometheus_exports_job_ms_by_kind() {
     let scrape = common::prom::parse(&picket_core::metrics::export::body(&c.state).await);
     assert_eq!(
         scrape.kind("picket_job_ms"),
-        Some(prometheus_scraper::owned::MetricType::Histogram)
+        Some(common::prom::MetricType::Histogram)
     );
     let compile = scrape.histogram("picket_job_ms", &[("kind", "compile")]).unwrap();
     assert_eq!((compile.count, compile.sum), (1, 1500.0));

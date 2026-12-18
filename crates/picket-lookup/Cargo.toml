@@ -14,7 +14,7 @@ testkit = []
 
 [dependencies]
 # the module contract: LookupModule, LookupCtx and their types, secrets, cron
-picket-provider-sdk.workspace = true
+picket-provider-sdk = { path = "../picket-provider-sdk", default-features = false, features = ["lookup"] }
 # LookupSettings, log records, heartbeat metrics, the histogram layout, name text forms
 picket-api.workspace = true
 async-trait.workspace = true
@@ -22,7 +22,7 @@ anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 schemars.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["macros"] }
 # the edge's RAM tier: S3-FIFO with a byte weigher (edge.md §10)
 quick_cache.workspace = true
 thiserror.workspace = true
@@ -42,6 +42,6 @@ picket-provider-sdk = { workspace = true, features = ["testkit"] }
 # the built-in modules through the LookupClient (tests/builtin_modules.rs)
 picket-lookup-dns.workspace = true
 picket-lookup-http-json.workspace = true
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util", "rt-multi-thread"] }
 # the golden timestamp tables of the chrono → jiff compatibility tests (README §2)
 picket-api = { workspace = true, features = ["testkit"] }

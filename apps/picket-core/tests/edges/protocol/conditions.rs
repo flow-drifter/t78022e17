@@ -133,7 +133,7 @@ async fn heartbeat_metrics_take_deltas_within_a_boot_and_restart_from_zero() {
     );
     assert_eq!(
         scrape.kind("picket_latency_us"),
-        Some(prometheus_scraper::owned::MetricType::Histogram)
+        Some(common::prom::MetricType::Histogram)
     );
     assert_eq!(
         scrape.value(

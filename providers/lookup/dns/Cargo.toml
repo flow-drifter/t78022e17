@@ -10,7 +10,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-picket-provider-sdk.workspace = true
+picket-provider-sdk = { path = "../../../crates/picket-provider-sdk", default-features = false, features = ["lookup"] }
 # providers.md §5 `dns`: the query writer and the upstream-answer checks the edge uses
 picket-wire.workspace = true
 anyhow.workspace = true
@@ -25,4 +25,4 @@ tokio-util.workspace = true
 
 [dev-dependencies]
 picket-provider-sdk = { workspace = true, features = ["testkit"] }
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util", "macros"] }

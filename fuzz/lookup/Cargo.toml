@@ -2,9 +2,7 @@
 # decoder of untrusted input is fuzzed): http_json response handling, JSONPath parsing and
 # evaluation (json_match), comparison parsing, Retry-After, dns configs and rules over arbitrary
 # answers, and `${secret:…}` resolution with redaction.
-# Its own workspace; the main workspace doesn't build it.
-#
-#   cargo +nightly fuzz run --fuzz-dir lookup http_json_response   (from fuzz/)
+# Its own workspace; the main workspace doesn't build it. Run via `scripts/fuzz.sh`.
 [package]
 name = "picket-lookup-fuzz"
 version = "0.0.0"
@@ -85,6 +83,3 @@ path = "fuzz_targets/secrets.rs"
 test = false
 doc = false
 bench = false
-
-[profile.release]
-debug = 1

@@ -27,7 +27,7 @@ jobs:
       matrix:
         include:
           - arch: x86_64
-            runner: ubuntu-latest
+            runner: ubuntu-26.04
           - arch: arm64
             runner: ubuntu-24.04-arm
     steps:
@@ -91,7 +91,7 @@ jobs:
           - {arch: arm64, shard: 7}
           - {arch: arm64, shard: 8}
         include:
-          - {arch: x86_64, runner: ubuntu-latest, shards: 8}
+          - {arch: x86_64, runner: ubuntu-26.04, shards: 8}
           - {arch: arm64, runner: ubuntu-24.04-arm, shards: 4}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -138,7 +138,7 @@ jobs:
       matrix:
         include:
           - arch: x86_64
-            runner: ubuntu-latest
+            runner: ubuntu-26.04
           - arch: arm64
             runner: ubuntu-24.04-arm
     steps:
@@ -173,12 +173,14 @@ jobs:
       # build-support/ is compiled into build scripts, which the tests don't run. GitHub shows lines
       # only, and without the functions the report is less than half the size.
       - name: Merge into one Cobertura report
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
           tar --zstd -xf "$RUNNER_TEMP/rust-tests/rust-tests.tar.zst"
           coverage_env=$(cargo llvm-cov show-env --sh --continuous-mode)
           eval "$coverage_env"
           cargo llvm-cov report --profile ci --ignore-filename-regex '/build-support/' \
-            --cobertura --skip-functions --output-path "$RUNNER_TEMP/rust-${{ matrix.arch }}.xml"
+            --cobertura --skip-functions --output-path "$RUNNER_TEMP/rust-$ARCH.xml"
 
       - name: Upload the report
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -191,7 +193,7 @@ jobs:
 
   javascript:
     name: ${{ matrix.package }} tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     strategy:
       matrix:

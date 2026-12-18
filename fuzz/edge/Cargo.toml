@@ -6,13 +6,10 @@
 # the config as the data path compiles it; the activation layer's inputs: helper frames, bypass
 # API bodies and probe names, and active.json. Release signatures use the shared updater fuzz targets.
 # A refused ClientHello is parsed solely by rustls (#157).
-# Its own workspace; the main workspace doesn't build it.
-#
-#   cargo +nightly fuzz run config_object    (from fuzz/edge)
+# Its own workspace; the main workspace doesn't build it. Run via `scripts/fuzz.sh`.
 #
 # Seeds: hand-named files in corpus/<target>/ are tracked; libFuzzer's own units (SHA-1 names)
-# are ignored by the root .gitignore. Fuzz a scratch copy, so a run adds nothing here:
-#   cp -r corpus/<target> <scratch> && cargo +nightly fuzz run <target> <scratch>
+# are ignored by the root .gitignore.
 [package]
 name = "picket-edge-fuzz"
 version = "0.0.0"
@@ -35,7 +32,7 @@ picket-rules = { path = "../../crates/picket-rules" }
 serde_json = "1"
 bytes = "1"
 jiff = { version = "1.0.3", default-features = false, features = ["std"] }
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time"] }
 
 [[bin]]
 name = "config_object"

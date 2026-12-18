@@ -476,7 +476,6 @@ impl Http {
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(user_agent())
             .gzip(true)
-            .brotli(true)
             .no_proxy()
             .referer(false)
             // The resolver group's lookup is part of connecting: its budget (each member's
@@ -1455,7 +1454,7 @@ mod tests {
         let seen = srv.seen();
         assert_eq!(
             seen[0].header("accept-encoding").unwrap().replace(' ', ""),
-            "gzip,br"
+            "gzip"
         );
         assert_eq!(seen[0].header("user-agent"), Some(user_agent().as_str()));
 

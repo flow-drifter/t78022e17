@@ -26,11 +26,11 @@ path = "src/main.rs"
 picket-release.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-rustix = { version = "1.1", features = ["fs"] }
+rustix.workspace = true
 
 # Only package CI reads the ELF version field and enables the short E1 deadline.
 [target.'cfg(target_os = "linux")'.dependencies]
-object = { version = "=0.41.1", default-features = false, features = ["read", "std"], optional = true }
+object = { workspace = true, optional = true }
 
 [features]
 package-ci = ["dep:object"]
@@ -40,3 +40,7 @@ minisign-verify.workspace = true
 picket-api = { workspace = true, features = ["testkit"] }
 tempfile.workspace = true
 minisign.workspace = true
+
+[package.metadata.cargo-machete]
+# `object` is compiled only under Linux with `--features package-ci`.
+ignored = ["object"]
