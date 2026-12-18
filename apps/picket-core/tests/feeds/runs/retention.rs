@@ -468,9 +468,12 @@ async fn deleted_feeds_retention_is_bounded_and_keeps_a_recorded_sweeps_format()
            VALUES ('b', 'h', '{{}}', '{}', 'd', '{at}');",
         Value::Object(pins)
     );
-    exec(&c, &sql).await;
     let hook = picket_core::feeds::retention::FeedRetention::of(&c.state);
     let cx = picket_core::retention::RetentionCx::of(&c.state);
+    // Drain initial store maintenance (such as first-run key-set scrubs on the settled system
+    // bundles) so the two steps below measure only the bounded deletion of the synthetic runs.
+    while hook.step(&cx).await.unwrap() == Step::More {}
+    exec(&c, &sql).await;
     // Only the runs inserted here, all dated `at`: core records its system feeds' runs meanwhile.
     let all = || q_i64(&c, "SELECT count(*) FROM feed_runs WHERE updated_at = ?1", at);
     assert_eq!(all().await, 16 + 3 + 6001);

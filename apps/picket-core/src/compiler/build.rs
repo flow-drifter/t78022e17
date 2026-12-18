@@ -553,7 +553,18 @@ impl BuildJob {
                 Ok(Some((snapshot, row, prev, seed_head, incarnation)))
             })
             .await?;
-        let Some((crate::entries::Snapshot { runs, pin }, row, prev, seed_head, incarnation)) = read else {
+        let Some((
+            crate::entries::Snapshot {
+                runs,
+                changed_runs,
+                pin,
+            },
+            row,
+            prev,
+            seed_head,
+            incarnation,
+        )) = read
+        else {
             // Deleted since the model was read: as above.
             super::retire(&self.cx, &self.bundle, None).await?;
             return Ok(None);
@@ -609,7 +620,7 @@ impl BuildJob {
             Mode::Incremental
         };
         if mode == Mode::Incremental
-            && runs == old_runs
+            && spec::feeds_up_to_date(&old_runs, &changed_runs)
             && !request.force
             && !request.rerank
             && request.compact.is_empty()

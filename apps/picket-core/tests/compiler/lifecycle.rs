@@ -814,9 +814,9 @@ async fn a_build_without_an_edge_bundle_clears_the_shard_rows() {
     assert_eq!(shards().await, 0, "no shard rows of the old head");
 }
 
-/// #920: `common::settled` catches up bundles whose recorded feed runs lag behind empty/no-op
-/// feed runs so unrelated config commits do not rebuild system bundles or change edge manifests,
-/// while deliberately failing bundles settle without an unbounded rebuild loop.
+/// #920 / #955: `common::settled` leaves system bundles semantically fresh so unrelated config
+/// commits do not rebuild them or change edge manifests, while deliberately failing bundles settle
+/// without an unbounded rebuild loop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn settled_catches_up_system_bundles_and_bounds_failing_builds() {
     let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
@@ -838,17 +838,17 @@ async fn settled_catches_up_system_bundles_and_bounds_failing_builds() {
             .unwrap_or_else(|| panic!("missing build row for {id}"));
         assert_eq!(row.status, "ok", "{id}");
         let spec = picket_core::compiler::spec::Spec::of(&model.bundles[id], &model);
-        let runs = picket_core::compiler::spec::snapshot(&c.state.entries, &spec).runs;
-        assert!(!runs.is_empty(), "{id} should have member feeds");
-        for (feed, run) in &runs {
+        let snap = picket_core::compiler::spec::snapshot(&c.state.entries, &spec);
+        assert!(!snap.runs.is_empty(), "{id} should have member feeds");
+        for (feed, run) in &snap.runs {
             assert!(
                 *run >= 1,
                 "{id}: feed {feed} should have completed its startup run"
             );
-            assert_eq!(
-                row.feed_runs.get(feed).copied().unwrap_or(0),
-                *run,
-                "{id} recorded run for {feed} should match snapshot after settled"
+            let changed = snap.changed_runs.get(feed).copied().unwrap_or(0);
+            assert!(
+                row.feed_runs.get(feed).copied().unwrap_or(0) >= changed,
+                "{id} recorded run for {feed} should cover last_changed_run {changed} after settled"
             );
         }
         before.insert(id, (row.head_id.clone(), row.attempt));
@@ -914,7 +914,7 @@ async fn settled_catches_up_system_bundles_and_bounds_failing_builds() {
         "{st}"
     );
 
-    // A previously ok bundle that falls behind a no-op feed run and then fails on catch-up is
+    // A previously ok bundle that falls behind a content change and then fails on catch-up is
     // requested at most once by `settled`.
     manual_feed(&c, "f-behind", json!({})).await;
     put_entity(
@@ -926,38 +926,311 @@ async fn settled_catches_up_system_bundles_and_bounds_failing_builds() {
     .await;
     settled(&c).await;
     let ok_attempt = status_of(&c, "b-behind").await["attempt"].as_i64().unwrap();
-    save(&c, "f-behind", "").await;
-    idle(&c).await;
-    let model = c.state.config.model().await.unwrap();
-    let spec = picket_core::compiler::spec::Spec::of(&model.bundles["b-behind"], &model);
-    let snap_run = picket_core::compiler::spec::snapshot(&c.state.entries, &spec).runs["f-behind"];
-    let recorded_run = c
-        .state
-        .db
-        .read(|db| {
-            Ok::<_, anyhow::Error>(
-                picket_core::compiler::store::build_row(db, "b-behind")?
-                    .unwrap()
-                    .feed_runs
-                    .get("f-behind")
-                    .copied()
-                    .unwrap_or(0),
-            )
-        })
-        .await
-        .unwrap();
-    assert!(
-        recorded_run < snap_run,
-        "empty save should advance f-behind without marking b-behind dirty"
-    );
     c.state
         .compiler
         .fail_next_build("b-behind", "deliberate catch-up failure");
+    save(&c, "f-behind", "||behind.example^\n").await;
     settled(&c).await;
     let st = status_of(&c, "b-behind").await;
     assert_eq!(
         (st["status"].as_str(), st["attempt"].as_i64()),
         (Some("failed"), Some(ok_attempt + 1)),
         "{st}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_op_feed_runs_keep_bundle_fresh_across_commits_and_restart() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    // System bundles start settled and fresh; an unrelated config commit does not rebuild them.
+    let before_allow = status_of(&c, "allow-common").await;
+    let before_block = status_of(&c, "block-common").await;
+    assert_eq!(before_allow["behind_feeds"], json!([]));
+    assert_eq!(before_block["behind_feeds"], json!([]));
+    let _edge = common::edge::FakeEdge::registered(&c, "edge-fresh").await;
+    settled(&c).await;
+    assert_eq!(status_of(&c, "allow-common").await["head"], before_allow["head"]);
+    assert_eq!(status_of(&c, "block-common").await["head"], before_block["head"]);
+
+    let head1 = with_bundle(&c).await;
+    let attempt1 = status_of(&c, "b").await["attempt"].as_i64().unwrap();
+    let (head_before, changed_before): (i64, i64) = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT head_run, last_changed_run FROM feed_store WHERE feed_id = 'f' AND closed_run IS NULL",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(head_before, changed_before);
+
+    // A comment-only save runs ingest (new blob) and advances head_run with zero entry changes.
+    save(&c, "f", "# comment\n||a.example^\n").await;
+    settled(&c).await;
+
+    let (head_after, changed_after): (i64, i64) = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT head_run, last_changed_run FROM feed_store WHERE feed_id = 'f' AND closed_run IS NULL",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert!(
+        head_after > head_before,
+        "head_run advanced: {head_before} -> {head_after}"
+    );
+    assert_eq!(changed_after, changed_before, "last_changed_run stayed put");
+
+    let st = status_of(&c, "b").await;
+    assert_eq!(st["head"].as_str(), Some(head1.as_str()));
+    assert_eq!(st["attempt"].as_i64(), Some(attempt1));
+    assert_eq!(st["behind_feeds"], json!([]));
+
+    let explain: serde_json::Value = common::client()
+        .get(format!(
+            "{}/api/ui/v1/bundles/b/explain?name=a.example",
+            c.base("http")
+        ))
+        .header("cookie", c.cookie())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(explain["built"], json!("same"), "{explain}");
+
+    // An unforced build request reports UpToDate and an unrelated config commit does not rebuild.
+    let mut events = c.state.compiler.events();
+    request(&c, "unforced-noop", false);
+    assert!(matches!(
+        next_build(&c, &mut events, "b").await,
+        BuildEvent::UpToDate { .. }
+    ));
+    let _edge2 = common::edge::FakeEdge::registered(&c, "edge-after-noop").await;
+    settled(&c).await;
+    assert_eq!(status_of(&c, "b").await["head"].as_str(), Some(head1.as_str()));
+    assert_eq!(status_of(&c, "b").await["attempt"].as_i64(), Some(attempt1));
+
+    // A restart after the no-op run also keeps the existing head without rebuilding.
+    let snap = tempfile::tempdir().unwrap();
+    common::snapshot_dir(c.dir.path(), snap.path());
+    let init = c.init.clone();
+    drop(c);
+    let restarted = common::start_core_in(
+        snap,
+        init,
+        picket_core::run::StartOptions {
+            release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        status_of(&restarted, "b").await["head"].as_str(),
+        Some(head1.as_str())
+    );
+    assert_eq!(
+        status_of(&restarted, "b").await["attempt"].as_i64(),
+        Some(attempt1)
+    );
+    assert_eq!(status_of(&restarted, "b").await["behind_feeds"], json!([]));
+
+    // A failed forced rebuild retains the previous valid head and feed_runs, so Explain still
+    // agrees with BundleStatus that the built version matches current feed content.
+    restarted
+        .state
+        .compiler
+        .fail_next_build("b", "forced rebuild failure");
+    let mut events = restarted.state.compiler.events();
+    request(&restarted, "forced-fail", true);
+    assert!(matches!(
+        next_build(&restarted, &mut events, "b").await,
+        BuildEvent::Failed { .. }
+    ));
+    assert_eq!(status_of(&restarted, "b").await["behind_feeds"], json!([]));
+    let explain_after_fail: serde_json::Value = common::client()
+        .get(format!(
+            "{}/api/ui/v1/bundles/b/explain?name=a.example",
+            restarted.base("http")
+        ))
+        .header("cookie", restarted.cookie())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(explain_after_fail["built"], json!("same"), "{explain_after_fail}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn real_change_then_noop_and_fold_still_builds_incrementally() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    let head1 = with_bundle(&c).await;
+
+    // A real change followed by a no-op before any build still leaves the bundle behind.
+    save_quietly(&c, "||a.example^\n||b.example^\n").await;
+    save_quietly(&c, "# noop after real change\n||a.example^\n||b.example^\n").await;
+
+    assert_eq!(status_of(&c, "b").await["behind_feeds"], json!(["f"]));
+    let explain: serde_json::Value = common::client()
+        .get(format!(
+            "{}/api/ui/v1/bundles/b/explain?name=b.example",
+            c.base("http")
+        ))
+        .header("cookie", c.cookie())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(explain["built"], json!("differs"), "{explain}");
+
+    let mut events = c.state.compiler.events();
+    let cx = picket_core::compiler::BuildCx::of(&c.state);
+    assert_eq!(
+        picket_core::compiler::derive_pending(&cx, "test").await.unwrap(),
+        1
+    );
+    let head2 = match next_build(&c, &mut events, "b").await {
+        BuildEvent::Built {
+            head: Some(h),
+            published: true,
+            ..
+        } => h,
+        e => panic!("expected rebuild after real change + noop: {e:?}"),
+    };
+    assert_ne!(head2, head1);
+    assert_eq!(status_of(&c, "b").await["behind_feeds"], json!([]));
+
+    // Several no-ops followed by store maintenance/folding, then a real change, still stays replayable.
+    for i in 0..3 {
+        save(&c, "f", &format!("# noop {i}\n||a.example^\n||b.example^\n")).await;
+        settled(&c).await;
+    }
+    while picket_core::feeds::maintain::step(&picket_core::feeds::maintain::MaintainCx::of(&c.state))
+        .await
+        .unwrap()
+    {}
+    let built_run = status_of(&c, "b").await["feed_runs"]["f"].as_i64().unwrap();
+    assert!(
+        c.state.entries.replayable("f", built_run),
+        "folding must keep the bundle's recorded run {built_run} replayable"
+    );
+    save(&c, "f", "||a.example^\n||b.example^\n||c.example^\n").await;
+    settled(&c).await;
+    let head3 = status_of(&c, "b").await["head"].as_str().unwrap().to_string();
+    assert_ne!(head3, head2);
+    assert_eq!(status_of(&c, "b").await["behind_feeds"], json!([]));
+    let load_head = |id: &str| {
+        let path = picket_core::blobs::path(c.dir.path(), id).unwrap();
+        picket_bundle::Head::from_bytes(&std::fs::read(path).unwrap()).unwrap()
+    };
+    let h2 = load_head(&head2);
+    let h3 = load_head(&head3);
+    assert_eq!(
+        h3.shards[0].base, h2.shards[0].base,
+        "post-fold build must stay incremental and keep the previous shard base"
+    );
+    assert_eq!(
+        h3.shards[0].deltas.len(),
+        h2.shards[0].deltas.len() + 1,
+        "post-fold incremental build must append one delta"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn aggregate_dropped_metadata_delta_does_not_mark_bundle_behind() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    manual_feed(
+        &c,
+        "agg",
+        json!({
+            "modes": {"dns": {"mode": "aggregate", "expire_after": "30d"}}
+        }),
+    )
+    .await;
+    put_entity(
+        &c,
+        "bundles",
+        "b-agg",
+        json!({"id": "b-agg", "name": "b-agg", "feeds": [{"feed": "agg"}]}),
+    )
+    .await;
+    save(&c, "agg", "||one.example^\n||two.example^\n").await;
+    settled(&c).await;
+    let head1 = status_of(&c, "b-agg").await["head"].as_str().unwrap().to_string();
+    let attempt1 = status_of(&c, "b-agg").await["attempt"].as_i64().unwrap();
+
+    // Removing `two.example` in Aggregate mode writes a delta segment marking it dropped,
+    // while keeping both entries open until expiry.
+    save(&c, "agg", "||one.example^\n").await;
+    settled(&c).await;
+
+    let (head_run, last_changed_run): (i64, i64) = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT head_run, last_changed_run FROM feed_store WHERE feed_id = 'agg' AND closed_run IS NULL",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert!(
+        head_run > last_changed_run,
+        "aggregate drop-only delta advances head_run ({head_run}) without last_changed_run ({last_changed_run})"
+    );
+    let cx = picket_core::compiler::BuildCx::of(&c.state);
+    assert_eq!(
+        picket_core::compiler::derive_pending(&cx, "test").await.unwrap(),
+        0
+    );
+    assert_eq!(
+        status_of(&c, "b-agg").await["head"].as_str(),
+        Some(head1.as_str())
+    );
+    assert_eq!(status_of(&c, "b-agg").await["attempt"].as_i64(), Some(attempt1));
+    assert_eq!(status_of(&c, "b-agg").await["behind_feeds"], json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unsettled_startup_overlaps_and_settles_manual_feeds() {
+    // Deliberately keeps startup concurrency coverage via `start_core_unsettled`.
+    let c = common::start_core_unsettled(Some(json!({"web": {"tls": "off"}}))).await;
+    let _edge = common::edge::FakeEdge::registered(&c, "edge-overlap").await;
+    settled(&c).await;
+    assert!(!c.state.feeds.manual_busy());
+    assert_eq!(status_of(&c, "block-common").await["behind_feeds"], json!([]));
+    let explain: serde_json::Value = common::client()
+        .get(format!(
+            "{}/api/ui/v1/bundles/block-common/explain?name=use-application-dns.net",
+            c.base("http")
+        ))
+        .header("cookie", c.cookie())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(explain["built"], json!("same"), "{explain}");
+    assert_ne!(
+        explain["outcome"],
+        json!("none"),
+        "canaries rule must be built: {explain}"
     );
 }

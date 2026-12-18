@@ -23,12 +23,12 @@
 //
 // A bundle whose Explain could not be read makes everything after it unknown: the decision is
 // then "unknown", never a guess.
-import type { BundleStatus, Explanation, ForwardZoneDef, ProfileDef } from "@/api/types";
+import type { BuiltMatch, Explanation, ForwardZoneDef, ProfileDef } from "@/api/types";
 
 export type StepKind = "special_name" | "forward_zone" | "allow_bundle" | "block_bundle" | "trial_bundle" | "lookup";
 
 /** How a bundle's built version relates to what Explain read (current feed content). */
-export type Built = "same" | "differs" | "not_built" | "unknown";
+export type Built = BuiltMatch;
 
 export interface PreviewStep {
   step: StepKind;
@@ -73,8 +73,6 @@ export interface PreviewInput {
   forwardZones: ForwardZoneDef[];
   /** Explain's answer per bundle; a bundle without one could not be read. */
   explanations: Record<string, Explanation | undefined>;
-  /** Core's build status per bundle, to tell whether the built version holds the content Explain read. */
-  statuses?: Record<string, BundleStatus | undefined>;
   /** Bundles the profile names that do not exist: an edge skips a bundle it does not hold (filter.rs). */
   missing?: string[];
   /** The query type asked about: a lookup provider is called only for the types of its scope. */
@@ -141,14 +139,6 @@ export function answersWithRecords(outcome: unknown): boolean {
 /** A name is "in" a bundle for a lookup's scope when its rules match it in any way but an exception (filter.rs `in_bundle`). */
 const inBundle = (e: Explanation | undefined): boolean | null => (e ? !["none", "exception"].includes(outcomeName(e.outcome)) : null);
 
-function builtOf(e: Explanation, s: BundleStatus | undefined): Built {
-  if (!s) return "unknown";
-  if (!s.head) return "not_built";
-  const a = Object.entries(e.feed_runs);
-  const b = s.feed_runs;
-  return a.length === Object.keys(b).length && a.every(([feed, run]) => Object.hasOwn(b, feed) && b[feed] === run) ? "same" : "differs";
-}
-
 /** The profile's forward zone that is the longest suffix of the name (pipeline.rs `longest_match`). */
 function forwardZoneFor(name: string, profile: ProfileDef, zones: ForwardZoneDef[]): ForwardZoneDef | null {
   const mine = (profile.forward_zones ?? []).map((id) => zones.find((z) => z.id === id)).filter((z): z is ForwardZoneDef => !!z?.zone && underZone(name, z.zone));
@@ -181,7 +171,7 @@ function localhostAnswer(qtype = "A"): string {
 }
 
 export function previewFromLists(input: PreviewInput, lookups: LookupScope[] = []): Preview {
-  const { name, profile, explanations, statuses } = input;
+  const { name, profile, explanations } = input;
   const gone = new Set(input.missing ?? []);
   const GONE = "This bundle does not exist: an edge skips a bundle it does not hold.";
   const steps: PreviewStep[] = [];
@@ -189,7 +179,7 @@ export function previewFromLists(input: PreviewInput, lookups: LookupScope[] = [
   const policy = { kind: "current_feed_content" } as const;
   const bundleStep = (step: StepKind, id: string, result: PreviewStep["result"], note?: string): PreviewStep => {
     const e = explanations[id];
-    return { step, id, result, outcome: e?.outcome, matches: e?.matches, built: e ? builtOf(e, statuses?.[id]) : undefined, note };
+    return { step, id, result, outcome: e?.outcome, matches: e?.matches, built: e?.built, note };
   };
   const skipRest = (why: string) => {
     for (const b of profile.allow ?? []) steps.push({ step: "allow_bundle", id: b, result: "skipped", note: why });

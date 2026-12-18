@@ -258,7 +258,7 @@ impl Drop for Core {
     }
 }
 
-/// Inits and starts a core in-process; `patch` adjusts settings first.
+/// Inits and starts a core in-process, waiting for startup work to settle; `patch` adjusts settings first.
 pub async fn start_core(patch: Option<serde_json::Value>) -> Core {
     start_core_with(
         patch,
@@ -271,10 +271,39 @@ pub async fn start_core(patch: Option<serde_json::Value>) -> Core {
     .await
 }
 
+/// [`start_core`] without waiting for [`settled`] (for tests that exercise startup work itself or
+/// deliberately overlap startup concurrency).
+pub async fn start_core_unsettled(patch: Option<serde_json::Value>) -> Core {
+    start_core_with_unsettled(
+        patch,
+        picket_core::run::StartOptions {
+            release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
 /// [`start_core`] on the manual clock `time`: the compiler's retries and build stamps move only
 /// when the test calls `time.advance` (module docs).
 pub async fn start_core_at(patch: Option<serde_json::Value>, time: &picket_core::clock::ManualTime) -> Core {
     start_core_with(
+        patch,
+        picket_core::run::StartOptions {
+            release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+            time: Some(time.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+/// [`start_core_at`] without waiting for [`settled`].
+pub async fn start_core_at_unsettled(
+    patch: Option<serde_json::Value>,
+    time: &picket_core::clock::ManualTime,
+) -> Core {
+    start_core_with_unsettled(
         patch,
         picket_core::run::StartOptions {
             release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
@@ -340,18 +369,40 @@ pub async fn hold_writer(
     (go_tx, task)
 }
 
-/// [`start_core`] with start options (a test release and its key). Every port binds 0 and
-/// [`Core::info`] holds what the system gave it.
+/// [`start_core`] with start options (a test release and its key), waiting for startup work to
+/// settle. Every port binds 0 and [`Core::info`] holds what the system gave it.
 pub async fn start_core_with(patch: Option<serde_json::Value>, opts: picket_core::run::StartOptions) -> Core {
+    let c = start_core_with_unsettled(patch, opts).await;
+    settled(&c).await;
+    c
+}
+
+/// [`start_core_with`] without waiting for [`settled`].
+pub async fn start_core_with_unsettled(
+    patch: Option<serde_json::Value>,
+    opts: picket_core::run::StartOptions,
+) -> Core {
     let (dir, init, _web, _edge) = init_dir();
     if let Some(p) = patch {
         set_settings(dir.path(), p);
     }
-    start_core_in(dir, init, opts).await
+    start_core_in_unsettled(dir, init, opts).await
 }
 
-/// Starts core in an initialized directory, including a snapshot taken across a restart.
+/// Starts core in an initialized directory, including a snapshot taken across a restart, and waits
+/// for startup work to settle.
 pub async fn start_core_in(
+    dir: tempfile::TempDir,
+    init: InitOutcome,
+    opts: picket_core::run::StartOptions,
+) -> Core {
+    let c = start_core_in_unsettled(dir, init, opts).await;
+    settled(&c).await;
+    c
+}
+
+/// [`start_core_in`] without waiting for [`settled`].
+pub async fn start_core_in_unsettled(
     dir: tempfile::TempDir,
     init: InitOutcome,
     opts: picket_core::run::StartOptions,

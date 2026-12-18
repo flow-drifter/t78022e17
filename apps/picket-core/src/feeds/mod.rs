@@ -94,7 +94,7 @@ use std::time::Duration;
 use tracing::Instrument;
 
 use jiff::Timestamp;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 use crate::config::model::{FeedDef, FeedProviderDef, Trigger};
 use crate::modules::download::Registry;
@@ -284,9 +284,22 @@ struct FeedRt {
     import_retry: Option<Timestamp>,
     /// Loaded from `feed_state` at start, before the first reload gave it its definition.
     restored: bool,
+    /// Follow-up tasks or synchronous handoffs spawned by [`Feeds::release`] / [`Feeds::purge_done`]
+    /// that may re-acquire the feed without letting `manual_busy` flicker idle in between. Held in
+    /// an `Arc` so a guard cannot decrement a different feed instance after delete + recreate.
+    follow_up: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl FeedRt {
+    /// True while this is a manual feed with an in-flight run, queued save, purge or follow-up.
+    fn is_manual_busy(&self) -> bool {
+        self.def.as_ref().is_some_and(FeedDef::is_manual)
+            && (self.busy
+                || self.queued_save
+                || self.follow_up.load(std::sync::atomic::Ordering::Acquire) > 0
+                || self.purging.is_some())
+    }
+
     /// An in-flight run can publish different parameters even when the last applied run
     /// matches an edit. Its release must repeat the comparison using the saved definition.
     fn idle_for_reingest(&mut self) -> Option<&FeedDef> {
@@ -507,6 +520,8 @@ pub struct Feeds {
     dirty: dirty::Dirty,
     /// The configuration generation the feed set was last reloaded from ([`spawn_config_watch`]).
     config_seen: crate::config::Seen,
+    /// Bumped whenever a feed's busy/follow-up state changes so completion waits wake without polling.
+    activity: watch::Sender<u64>,
     save_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     learners: Mutex<HashMap<String, Learner>>,
     /// Manual feed uploads and imports in progress ([`manual::MAX_UPLOADS`]).
@@ -576,6 +591,7 @@ impl Feeds {
             checked: Notify::new(),
             dirty: dirty::Dirty::default(),
             config_seen: crate::config::Seen::default(),
+            activity: watch::channel(0).0,
             save_locks: Mutex::new(HashMap::new()),
             learners: Mutex::new(HashMap::new()),
             uploads: Arc::new(tokio::sync::Semaphore::new(manual::MAX_UPLOADS)),
@@ -663,6 +679,36 @@ impl Feeds {
     /// queued and its deleted feeds retired.
     pub fn config_seen(&self) -> &crate::config::Seen {
         &self.config_seen
+    }
+
+    /// Wakes whenever a feed's busy or follow-up state changes (docs/decisions/0004).
+    pub fn activity(&self) -> watch::Receiver<u64> {
+        self.activity.subscribe()
+    }
+
+    fn bump_activity(&self) {
+        self.activity.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// True while any manual feed has a run, queued save, purge or follow-up in progress.
+    pub fn manual_busy(&self) -> bool {
+        self.with(|i| i.feeds.values().any(FeedRt::is_manual_busy))
+            .unwrap_or(false)
+    }
+
+    /// Ids of manual feeds currently busy or handing off follow-up work (for diagnostics).
+    pub fn busy_manual_feeds(&self) -> Vec<String> {
+        let mut out = self
+            .with(|i| {
+                i.feeds
+                    .iter()
+                    .filter(|(_, f)| f.is_manual_busy())
+                    .map(|(id, _)| id.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        out.sort();
+        out
     }
 
     /// The HTTP client for core's resolver as it runs now (`ConfigStore::refs`: the `resolver`
@@ -1284,7 +1330,7 @@ impl Feeds {
     /// A purge ended: the feed id is free, unless another deletion asked for a newer purge. A
     /// feed created again with the id is a new feed (a manual one runs its start check).
     pub(crate) fn purge_done(&self, state: &SharedState, feed: &str) {
-        let (manual, provider) = self
+        let (guard, provider) = self
             .with(|i| {
                 let f = i.feeds.get_mut(feed)?;
                 f.purging = None;
@@ -1293,14 +1339,19 @@ impl Feeds {
                 f.manual_retry = None;
                 f.ask = None;
                 let def = f.def.as_ref()?;
-                Some((def.is_manual(), def.provider.clone()))
+                let guard = def
+                    .is_manual()
+                    .then(|| FollowUpGuard::track(&f.follow_up, &self.activity));
+                Some((guard, def.provider.clone()))
             })
             .flatten()
-            .unwrap_or((false, None));
+            .unwrap_or((None, None));
+        let manual = guard.is_some();
         self.release(state, feed);
         if manual {
             let _ = self.trigger_manual(state, feed);
         }
+        drop(guard);
         if let Some(p) = provider {
             // A feed created again is a new feed: due at once, with no `min_interval` carried
             // over from checks that left it out while its id was being purged.
@@ -1317,11 +1368,12 @@ impl Feeds {
                 let f = i.feeds.get_mut(feed)?;
                 f.rebuilding = false;
                 let run = f.pending_purge.take()?;
+                let guard = FollowUpGuard::track(&f.follow_up, &self.activity);
                 f.busy = false;
-                Some(run)
+                Some((run, guard))
             })
             .flatten();
-        if let Some(run) = purge {
+        if let Some((run, _guard)) = purge {
             self.submit_purge(state, feed, run);
             return;
         }
@@ -1340,56 +1392,63 @@ impl Feeds {
             rebuild::submit(state, feed);
             return;
         }
-        let accept = self
-            .with(|i| {
-                let f = i.feeds.get_mut(feed)?;
-                f.accept.take().filter(|a| !a.running && f.def.is_some())
-            })
-            .flatten();
-        let (save, reingest, regate, owed) = self
+        let (accept, save, reingest, regate, owed, imports_guard, accept_guard, manual_guard) = self
             .with(|i| {
                 let Some(f) = i.feeds.get_mut(feed) else {
-                    return (false, false, false, None);
+                    return (None, false, false, false, None, None, None, None);
                 };
+                let accept = f.accept.take().filter(|a| !a.running && f.def.is_some());
                 f.busy = false;
                 if f.def.is_none() {
                     // A deleted feed: nothing waits for it any more.
                     i.feeds.remove(feed);
-                    return (false, false, false, None);
+                    return (None, false, false, false, None, None, None, None);
                 }
                 let owed = f
                     .owed
                     .take()
                     .and_then(|c| Some((f.def.as_ref()?.provider.clone()?, c)));
+                let save = std::mem::take(&mut f.queued_save);
+                let reingest = std::mem::take(&mut f.pending_reingest);
+                let regate = std::mem::take(&mut f.pending_regate);
+                let imports = f.imports && f.import_retry.is_none();
+                let imports_guard = imports.then(|| FollowUpGuard::track(&f.follow_up, &self.activity));
+                let accept_guard = accept
+                    .as_ref()
+                    .map(|_| FollowUpGuard::track(&f.follow_up, &self.activity));
+                let manual_guard =
+                    (reingest || regate || save).then(|| FollowUpGuard::track(&f.follow_up, &self.activity));
                 (
-                    std::mem::take(&mut f.queued_save),
-                    std::mem::take(&mut f.pending_reingest),
-                    std::mem::take(&mut f.pending_regate),
+                    accept,
+                    save,
+                    reingest,
+                    regate,
                     owed,
+                    imports_guard,
+                    accept_guard,
+                    manual_guard,
                 )
             })
-            .unwrap_or((false, false, false, None));
+            .unwrap_or((None, false, false, false, None, None, None, None));
         if let Some((provider, cause)) = owed {
-            // Its run is stored: the check that left it out catches it up (feeds.md §3 step 1).
+            // Its run is stored: the check that left it out catches it up.
             self.want_now(&provider, cause);
         }
-        let imports = self
-            .with(|i| {
-                i.feeds
-                    .get(feed)
-                    .is_some_and(|f| f.imports && f.import_retry.is_none() && f.def.is_some())
-            })
-            .unwrap_or(false);
-        if imports {
+        if let Some(guard) = imports_guard {
             let (s, f) = (state.clone(), feed.to_string());
-            tokio::spawn(async move { s.feeds.resume_import(&s, &f, false).await });
+            tokio::spawn(async move {
+                let _guard = guard;
+                s.feeds.resume_import(&s, &f, false).await;
+            });
         }
         if let Some(a) = accept {
             self.start_accept(state, feed, a.run, a.blob);
+            drop(accept_guard);
         }
         if reingest || regate {
             let (s, f) = (state.clone(), feed.to_string());
             tokio::spawn(async move {
+                let _guard = manual_guard;
                 if reingest {
                     s.feeds.maybe_reingest(&s, &f).await;
                 }
@@ -1402,7 +1461,9 @@ impl Feeds {
             });
         } else if save {
             let _ = self.trigger_manual(state, feed);
+            drop(manual_guard);
         }
+        self.bump_activity();
         self.claims.wake.notify_one();
     }
 
@@ -1592,9 +1653,14 @@ impl Feeds {
         });
         match decision {
             Some(Triggered::Started) => {
+                self.bump_activity();
                 let (s, f) = (state.clone(), feed.to_string());
                 tokio::spawn(async move { manual::run(s, f).await });
                 Triggered::Started
+            }
+            Some(Triggered::Queued) => {
+                self.bump_activity();
+                Triggered::Queued
             }
             Some(other) => other,
             None => Triggered::Unknown,
@@ -2915,6 +2981,33 @@ impl Drop for JobGuard {
                 state.feeds.release(&state, &feed);
             });
         }
+    }
+}
+
+/// Keeps a feed's `follow_up` count elevated across a handoff out of [`Feeds::release`] /
+/// [`Feeds::purge_done`], and wakes activity watchers once the follow-up finishes.
+struct FollowUpGuard {
+    count: Arc<std::sync::atomic::AtomicUsize>,
+    activity: tokio::sync::watch::Sender<u64>,
+}
+
+impl FollowUpGuard {
+    fn track(
+        count: &Arc<std::sync::atomic::AtomicUsize>,
+        activity: &tokio::sync::watch::Sender<u64>,
+    ) -> Self {
+        count.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self {
+            count: Arc::clone(count),
+            activity: activity.clone(),
+        }
+    }
+}
+
+impl Drop for FollowUpGuard {
+    fn drop(&mut self) {
+        self.count.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        self.activity.send_modify(|n| *n = n.wrapping_add(1));
     }
 }
 

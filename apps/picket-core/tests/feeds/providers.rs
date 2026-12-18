@@ -2387,7 +2387,10 @@ async fn discoveries_are_reviewed_and_skipped_files_say_why() {
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "{v}");
-    wait_until("the listing's feeds", || async { feed_ids(&c).len() == 4 }).await;
+    wait_until("the listing's feeds and feed_added alert", || async {
+        feed_ids(&c).len() == 4 && alert_state(&c, "feed_added:hz-a").await.as_deref() == Some("open")
+    })
+    .await;
     let d = get_json(&c, "/feed-providers/hz/discoveries").await;
     assert_eq!(d["pending"].as_array().unwrap().len(), 4, "{d}");
     assert_eq!(d["pending"][0]["feed"], "hz-a");
@@ -2487,6 +2490,56 @@ async fn discoveries_are_reviewed_and_skipped_files_say_why() {
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keeping_a_discovered_feed_before_announce_leaves_no_open_alert() {
+    let (srv, repo) = github::fake().await;
+    let now = Timestamp::now();
+    {
+        let mut r = repo.lock().unwrap();
+        r.set(1, &[("a.txt", "||a.example^\n")]);
+        r.commits = vec![commit(&picket_api::time::format_secs(&now), false)];
+    }
+    let c = core_with(Some(&srv), None).await;
+    let (st, v) = post(
+        &c,
+        "/feed-providers",
+        json!({"id": "hz", "name": "HZ", "module": "github", "config": {"owner": "o", "repo": "r"},
+               "files": [{"match": "*.txt", "feed": {"format": "adblock"}}]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    wait_until("the discovered feed", || async {
+        feed_ids(&c).iter().any(|id| id == "hz-a")
+    })
+    .await;
+    // Simulate a review arriving while `added_pending` is still set (before `select::announce`).
+    c.state
+        .db
+        .write(|conn| {
+            conn.execute("DELETE FROM alerts WHERE dedupe_key = 'feed_added:hz-a'", [])?;
+            conn.execute(
+                "UPDATE feed_state SET added_pending = 1, reviewed_at = NULL, review_action = NULL WHERE feed_id = 'hz-a'",
+                [],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let (st, v) = post(
+        &c,
+        "/feed-providers/hz/discoveries/review",
+        json!({"feeds": ["hz-a"], "action": "keep"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    picket_core::feeds::select::announce(&c.state).await;
+    assert_ne!(
+        alert_state(&c, "feed_added:hz-a").await.as_deref(),
+        Some("open"),
+        "a feed already reviewed as keep must not end up with an open feed_added alert"
+    );
 }
 
 /// A-14: a provider's activity counts its checks once per provider check and its feeds' updates

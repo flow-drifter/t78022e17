@@ -776,12 +776,20 @@ function explain(s: DemoState, inv: Investigate, b: DemoBundle, q: URLSearchPara
     winner = hits.find((r) => r.does === "allow") ?? hits.find((r) => r.does === "rewrite") ?? hits.find((r) => r.does === "block");
     if (winner) outcome = blockOutcome(winner);
   }
+  const runs = feedRuns(s, b);
+  const same =
+    Object.keys(runs).length === Object.keys(b.runs).length &&
+    Object.entries(runs).every(([feed, run]) => Object.hasOwn(b.runs, feed) && b.runs[feed]! >= run);
+  let built: "not_built" | "same" | "differs" = "differs";
+  if (!b.head) built = "not_built";
+  else if (same) built = "same";
   return {
     bundle: b.def.id,
     name,
     outcome,
     step: winner ? (winner.does === "rewrite" ? "rewrite" : "network") : null,
-    feed_runs: feedRuns(s, b),
+    feed_runs: runs,
+    built,
     matches: hits.map((r) => ({ feed: r.feed, rule: r.text, line: r.line, role: r === winner ? "decisive" : "overridden", format: "adblock", rule_type: "dns", value: name })),
   };
 }

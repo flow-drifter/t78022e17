@@ -169,9 +169,11 @@ pub struct Schema {
 /// Version 63: a bundle a feed trial created records the profile it was made for
 /// (`bundles.trial_profile`, #664).
 /// Version 64: `edge_grants.link` stores the blocked query's ingress link index (#751).
+/// Version 65: `feed_store.last_changed_run` tracks the newest run that changed a feed's entries
+/// so no-change runs do not trigger bundle rebuilds (#955).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 64,
+    version: 65,
     sql: CORE_SQL,
 };
 
@@ -883,6 +885,7 @@ CREATE TABLE feed_store (
     origin_id TEXT NOT NULL,
     first_run INTEGER NOT NULL DEFAULT 0,
     head_run INTEGER NOT NULL DEFAULT 0,
+    last_changed_run INTEGER NOT NULL DEFAULT 0,
     floor_run INTEGER NOT NULL DEFAULT 0,
     closed_run INTEGER,
     open_entries INTEGER NOT NULL DEFAULT 0,

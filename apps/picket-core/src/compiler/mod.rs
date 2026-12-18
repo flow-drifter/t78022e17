@@ -783,7 +783,7 @@ pub async fn derive_pending(cx: &BuildCx, reason: &str) -> anyhow::Result<usize>
                 // The split a build would apply now: a proposed one waits for its dry run.
                 let (s, _) = tier::effective_in(c, s, now)?;
                 let s = &s;
-                let runs = spec::snapshot(&entries, s).runs;
+                let changed = spec::snapshot(&entries, s).changed_runs;
                 // A row of another incarnation is the deleted bundle's: this one never built.
                 let row = rows
                     .get(&s.id)
@@ -793,9 +793,7 @@ pub async fn derive_pending(cx: &BuildCx, reason: &str) -> anyhow::Result<usize>
                     Some(r) => {
                         r.definition_hash != s.def_hash
                             || r.status != "ok"
-                            || runs
-                                .iter()
-                                .any(|(f, run)| r.feed_runs.get(f).copied().unwrap_or(0) < *run)
+                            || !spec::feeds_up_to_date(&r.feed_runs, &changed)
                     }
                 };
                 if behind {
@@ -1079,6 +1077,10 @@ pub struct BundleStatus {
     pub built_at: Option<String>,
     /// The feed runs the last build read, by feed id.
     pub feed_runs: BTreeMap<String, i64>,
+    /// Member feeds whose entries changed after the last build's recorded run (or that are not in
+    /// the last build yet). Empty when the built version already holds every member's current
+    /// entries.
+    pub behind_feeds: Vec<String>,
     /// The last build's counts and sizes.
     pub stats: Option<serde_json::Value>,
     /// What a failed build leaves (with `status` `failed`: what the last one left): `version`, a
@@ -1135,6 +1137,9 @@ pub async fn statuses(cx: &BuildCx) -> anyhow::Result<Vec<BundleStatus>> {
         .map(|d| {
             let s = spec::Spec::of(d, &model);
             let r = rows.get(&d.id);
+            let changed = spec::snapshot(&cx.entries, &s).changed_runs;
+            let feed_runs = r.map(|r| r.feed_runs.clone()).unwrap_or_default();
+            let behind_feeds = spec::behind_feeds(&feed_runs, &changed);
             BundleStatus {
                 bundle: d.id.clone(),
                 purpose: d.purpose.as_str().into(),
@@ -1145,7 +1150,8 @@ pub async fn statuses(cx: &BuildCx) -> anyhow::Result<Vec<BundleStatus>> {
                 building: busy.contains(&d.id),
                 head: r.and_then(|r| r.head_id.clone()),
                 built_at: r.and_then(|r| r.built_at.clone()),
-                feed_runs: r.map(|r| r.feed_runs.clone()).unwrap_or_default(),
+                feed_runs,
+                behind_feeds,
                 stats: r.and_then(|r| r.stats.clone()),
                 previous: r.map_or(store::Previous::None, store::BuildRow::previous),
                 browser_list: s.has_browser_list().then(|| format!("/lists/{}.txt", d.id)),

@@ -871,6 +871,7 @@ impl RebuildJob {
         let parse_errors = parse.errors;
         let head = Head {
             run: run.run.id,
+            changed: true,
             open: run.open,
             listed: run.listed,
             dropped_min: run.dropped_min,

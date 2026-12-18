@@ -225,18 +225,18 @@ pub async fn check_provider(c: &Core, provider: &str) -> Value {
 /// Checks a feed now through its provider and waits until the check is recorded and the feed is
 /// free again (its run, if any, stored).
 pub async fn check_now(c: &Core, feed: &str) {
-    let before = checks(c, feed).await;
     let provider = c
         .state
         .feeds
         .def(feed)
         .and_then(|d| d.provider)
         .unwrap_or_else(|| feed.to_string());
-    // A check of the provider may be running (a first check): wait for it, then check again.
-    wait_until("the provider to be free", || async {
-        !c.state.feeds.is_checking(&provider)
+    // A check of the provider or a prior run/discard of the feed may still be finishing.
+    wait_until("the provider and feed to be free", || async {
+        !c.state.feeds.is_checking(&provider) && !c.state.feeds.is_busy(feed)
     })
     .await;
+    let before = checks(c, feed).await;
     let body = check_provider(c, &provider).await;
     assert!(
         ["started", "queued"].contains(&body["result"].as_str().unwrap()),

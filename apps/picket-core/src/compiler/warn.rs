@@ -346,7 +346,7 @@ impl MatcherLoad {
         if kind == "allow" {
             s.members.retain(|m| m.downloaded);
         }
-        let entries::Snapshot { runs, pin } = spec::snapshot(entries, &s);
+        let entries::Snapshot { runs, pin, .. } = spec::snapshot(entries, &s);
         MatcherLoad {
             id: spec.id.clone(),
             kind,

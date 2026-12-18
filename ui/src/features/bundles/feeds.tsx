@@ -30,9 +30,8 @@ function BuiltState({ feed, status, d }: { feed: string; status: FeedStatus | un
   if (!d) return <span className="text-muted-foreground">—</span>;
   const read = Object.hasOwn(d.feed_runs, feed) ? d.feed_runs[feed] : undefined;
   if (read === undefined) return <StatusText tone="info">Not in a built version yet</StatusText>;
-  const latest = status?.latest_run;
   if (status?.pending_update?.status === "held") return <StatusText tone="attention">An update is held; the previous content is in use</StatusText>;
-  if (latest && latest.status === "accepted" && latest.id > read) return <StatusText tone="info">Newer content waits for the next build</StatusText>;
+  if (d.behind_feeds.includes(feed)) return <StatusText tone="info">Newer content waits for the next build</StatusText>;
   return <StatusText tone="ok">Built with its current content</StatusText>;
 }
 

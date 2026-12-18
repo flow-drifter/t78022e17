@@ -1271,7 +1271,7 @@ async fn replay_chunk(
             let head = keyset.head(c, &spec2.id);
             let tiers: HashMap<&str, Tier> =
                 spec2.members.iter().map(|m| (m.feed.as_str(), m.tier)).collect();
-            let crate::entries::Snapshot { runs, pin: _pin } = super::spec::snapshot(&entries, &spec2);
+            let crate::entries::Snapshot { runs, pin: _pin, .. } = super::spec::snapshot(&entries, &spec2);
             let seed = picket_bundle::hash::bundle_hash_seed(&spec2.id);
             let view = super::source::View::new(&entries, &spec2, &runs);
             let mut out = Vec::with_capacity(keys.len());
