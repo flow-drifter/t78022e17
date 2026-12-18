@@ -1,22 +1,67 @@
-# DNS redirection and destination access per UniFi network
+# DNS redirection, firewall blocking, and destination access per UniFi network
 
-Picket redirects the port-53 traffic of every network that has a DNS profile, and leaves the
-others to UniFi. There is no switch: assign the network a profile to redirect it, and take the
-profile away to stop. For each address family the edge keeps one DNAT rule of its own in UniFi and
-proves on the gateway that queries reach it.
+Picket enforces a fail-closed DNS posture on UniFi gateways using two complementary layers:
 
-Without a profile a network's devices get no answer from Picket, so a redirect there would only cut
-their DNS off. That is also why connecting a controller redirects nothing by itself.
+1. **Zone-wide UniFi DNS/DoT/DoH block policies (armed immediately on controller connect).** As
+   soon as an edge connects to its UniFi controller and holds Core's write authority—even before
+   any network has a DNS profile assigned, since initial setup does not require DNS—`picket-edge`
+   creates and maintains three UniFi Zone-Based Firewall policies (`REJECT`, `IPV4_AND_IPV6`,
+   `loggingEnabled: true`) via the UniFi Network Integration API v1 for every firewall zone except
+   `Gateway` and `External` (`Internal`, `Vpn`, `Dmz`, `Hotspot`, and custom zones):
+   - **Gateway `:53` (`PicketEdge:DNS-GW:<zone>`, `<Zone> → Gateway`, TCP/UDP `53`):** blocks
+     direct client access to UniFi's local `dnsmasq` on port `53`. Local `picket-edge` forwarding
+     to `dnsmasq` stays on loopback (`lo`) and never enters zone firewall chains; gateway DoT
+     (`:853`) and DoH (`:9853`) listeners remain reachable.
+   - **External `:53, :853` (`PicketEdge:DNS-Ext:<zone>`, `<Zone> → External`, TCP/UDP `53, 853`):**
+     deterministically blocks external plain DNS, DoT (`853/tcp`), and DoQ (`853/udp`) without
+     depending on DPI.
+   - **External DPI DoH/DoT (`PicketEdge:DNS-App:<zone>`, `<Zone> → External`, DPI `APPLICATION`):**
+     blocks `"DNS over HTTPS (DoH)"` and `"DNS over TLS"` (application IDs resolved dynamically by
+     name from `/integration/v1/dpi/applications`; all protocols and all connection states so DPI
+     inspects TLS ClientHello/SNI). If UniFi DPI is disabled in site settings, the edge raises
+     `unifi_nat:dns_firewall_dpi_disabled` while keeping the policies in place so DPI blocking
+     activates as soon as DPI is turned on. Note that UniFi's DPI engine inspects SNI and does not
+     match IP-literal DoH (for example `https://198.51.100.53/dns-query`); blocking IP-literal DoH
+     requires `destination = enforce`.
+2. **Per-network port-53 DNAT redirection (active when a network has a DNS profile).** Picket
+   redirects the port-53 traffic of every network that has a DNS profile to its own listener (DNAT
+   in `nat PREROUTING` rewrites port `53` to `edge_dns.port` before the filter table sees it, so
+   redirected networks reach Picket unaffected by the `<Zone> → Gateway :53` reject). There is no
+   separate switch: assign the network a profile to redirect it, and take the profile away to stop.
+   For each address family the edge keeps one DNAT rule of its own in UniFi and proves on the
+   gateway that queries reach it.
+
+Unassigned networks and routed VPN/Teleport networks have no port-53 DNAT redirect, so the
+zone-wide firewall policies intentionally fail closed on them: unassigned networks cannot fall back
+to UniFi's `dnsmasq` or external resolvers, and VPN/Teleport clients are blocked from direct DNS
+as a safeguard until dedicated VPN DNS redirection is implemented. Because all managed policies set
+`loggingEnabled: true`, blocked attempts are recorded in UniFi Flows (client IP and port, not the
+queried domain name).
 
 An edge also sets two things for each UniFi network, by the network's controller id:
 
 | Setting | Values | Effect |
 | --- | --- | --- |
-| `ipv6` | `reject` (default), `redirect` | What happens to IPv6 DNS while the network has a profile. With `reject`, the helper rejects it. With `redirect`, it needs its own rule and an IPv6 gateway address on the network. |
+| `ipv6` | `reject` (default), `redirect` | What happens to IPv6 port-53 DNS while the network has a profile. With `reject`, the helper rejects IPv6 `:53` via `PICKET-DNS6`. Port `853` (IPv4 and IPv6 DoT/DoQ) is handled solely by UniFi's managed `PicketEdge:DNS-Ext:*` policy so administrator DoT `ALLOW` rules work identically on IPv4 and IPv6 (if the controller does not support zone-based firewall policies or reconciliation fails, the edge alerts via `unifi_nat:dns_firewall_unsupported` / `dns_firewall_failed`). With `redirect`, it needs its own rule and an IPv6 gateway address on the network. |
 | `destination` | `off` (default), `monitor`, `enforce` | Monitor counts misses without opening destinations; Enforce opens destinations only above a verified UniFi block. |
 
 An edge sets at most 64 network policies and redirects at most 64 networks; each redirected family
-is one NAT intent in that edge's own manifest. A routed (VPN) network is never redirected.
+is one NAT intent in that edge's own manifest. A routed (VPN) network is never redirected over
+DNAT; its zone (`Vpn`) is still covered by the managed DNS/DoT/DoH block policies until VPN DNS
+redirection is built.
+
+### Administrator DoH/DoT bypass rules
+
+To permit direct DoH or DoT to a specific resolver for a client or network (for example, during
+testing, or for Picket Core when Core runs on a LAN host behind the gateway and queries upstream
+DoT/DoH resolvers for DNSSEC validation, cross-check, or `dns` lookup providers), create a normal
+UniFi `ALLOW` Firewall Policy in UniFi Network ordered **above** Picket's `PicketEdge:DNS-Ext:*`
+and `PicketEdge:DNS-App:*` policies and **above** any enabled zone-wide or per-network `Block All`
+catch-all policy. Picket preserves administrator `ALLOW` policies placed ahead of its rules while
+keeping its own managed policies in `beforeSystemDefined` and directly above any enabled
+zone-wide or per-network `Block All` catch-all policy (so `Enforce` mode's `PURE_MODULES` layout
+stays valid even with DPI policies present). Plain port-53 traffic on redirected networks is still
+intercepted in `nat PREROUTING` before filter policies run.
 
 ## Before assigning a profile
 
@@ -144,24 +189,32 @@ unconfirmed update trial, the edge also mirrors its tracked and released NAT rul
   and DNS on that network fails closed. A helper that is unavailable makes coverage
   `unavailable`, never a proof.
 - **Planned stop.** The edge logs `unifi_redirect_stop` naming the redirected networks.
-- **Local recovery.** On the gateway, `picket-edge-helper dns-bypass on` lets port-53 traffic
-  skip every nat rule, UniFi's included, without core or the controller. Run
+- **Local recovery.** On the gateway, `picket-edge-helper dns-bypass on` installs
+  `PICKET-DNSBYPASS` at the top of `*nat PREROUTING`, per non-WAN client ingress interface in
+  `*filter INPUT`, and at the top of each non-WAN zone→External chain (`UBIOS_<ZONE>_WAN_USER`)
+  in IPv4 and IPv6, while suspending `PICKET-DNS6`. Port-53 traffic from local zones skips NAT
+  redirects and UniFi's managed `:53` block policies without exposing WAN ingress or breaking
+  inter-VLAN isolation, and needs neither core nor the controller. Run
   `picket-edge-helper dns-bypass off` once the edge is back. The setting survives restarts, and
-  no redirect is reported in place while it is on.
+  neither redirect nor IPv6 reject coverage is reported in place while it is on.
 - **Taking a network's profile away.** The intents go; the rules stay listed for removal and show as
   `cleanup_pending` on their network's row (a row of their own when the network is gone from
   the read) until the edge reads the removal back. Removing the edge's controller leaves its
   rules for a person to remove in UniFi and dismiss; an edge can't be deleted while it has a
   controller.
-- **Untracked rules and explicit cleanup.** Live UniFi NAT rules whose description starts with
-  `PicketEdge:` without matching a tracked or released rule id raise the alert-only condition
-  `unifi_nat:untracked` (never auto-deleted). Before uninstalling or disconnecting a stopped edge,
-  run `picket-edge cleanup-unifi` (read-only preview by default) and then
-  `picket-edge cleanup-unifi --yes` to delete tracked NAT rules from `<data_dir>/unifi-state.json`
-  whose markers are still intact. Released rules and rules whose markers are missing are skipped;
+- **Untracked rules and explicit cleanup.** Live UniFi NAT rules and firewall policies carrying
+  the `PicketEdge:` prefix without matching a tracked or released id in `<data_dir>/unifi-state.json`
+  raise the alert-only conditions `unifi_nat:untracked` / `unifi_nat:dns_firewall_untracked`
+  (never auto-deleted). Editing a managed policy to remove its `PicketEdge:` prefix or description
+  marker (`PicketEdge:DNSFW[<kind>:<zone_id>]`) hands ownership to the administrator (`released: true`)
+  so Picket stops modifying or recreating it while it remains in UniFi. Before uninstalling or
+  disconnecting a stopped edge, run `picket-edge cleanup-unifi` (read-only preview by default) and
+  then `picket-edge cleanup-unifi --yes` to delete tracked firewall policies and NAT rules from
+  `<data_dir>/unifi-state.json` whose markers are still intact (firewall policies are removed
+  before NAT rules). Released resources and resources whose markers are missing are skipped;
   `--include-profile-objects` and `--include-untracked` are opt-in. Cleanup verifies the controller
-  origin and site against `unifi-state.json` before acting and preserves tracked entries if the NAT
-  endpoint is unavailable.
+  origin and site against `unifi-state.json` before acting and preserves tracked entries if the
+  firewall policy or NAT endpoint is unavailable.
 - **A new controller generation.** The edge proves each listed rule again. One
   not found under the new generation is `unproven`: it may still be on the controller the old
   generation reached. One whose marker was removed is `released`, an administrator's rule from

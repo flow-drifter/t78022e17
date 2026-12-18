@@ -15,6 +15,8 @@ use crate::{Error, code};
 
 /// The Network application's prefix on a UniFi OS console.
 pub const NETWORK: &str = "/proxy/network";
+/// The Integration API v1 prefix on a UniFi OS console.
+pub const INTEGRATION_V1: &str = "/proxy/network/integration/v1";
 
 pub fn sites_path() -> String {
     format!("{NETWORK}/api/self/sites")
@@ -58,6 +60,30 @@ pub fn timeline_path(site: &str, from_ms: i64, to_ms: i64) -> String {
 }
 pub fn system_log_path(site: &str) -> String {
     v2(site, "system-log/all", None)
+}
+pub fn integration_sites_path(offset: usize, limit: usize) -> String {
+    format!("{INTEGRATION_V1}/sites?offset={offset}&limit={limit}")
+}
+pub fn firewall_zones_path(site_id: &str, offset: usize, limit: usize) -> String {
+    format!("{INTEGRATION_V1}/sites/{site_id}/firewall/zones?offset={offset}&limit={limit}")
+}
+pub fn firewall_policies_path(site_id: &str, id: Option<&str>) -> String {
+    match id {
+        Some(id) => format!("{INTEGRATION_V1}/sites/{site_id}/firewall/policies/{id}"),
+        None => format!("{INTEGRATION_V1}/sites/{site_id}/firewall/policies"),
+    }
+}
+pub fn firewall_policies_page_path(site_id: &str, offset: usize, limit: usize) -> String {
+    format!("{INTEGRATION_V1}/sites/{site_id}/firewall/policies?offset={offset}&limit={limit}")
+}
+pub fn firewall_policy_ordering_path(site_id: &str, src_zone_id: &str, dst_zone_id: &str) -> String {
+    format!(
+        "{INTEGRATION_V1}/sites/{site_id}/firewall/policies/ordering\
+         ?sourceFirewallZoneId={src_zone_id}&destinationFirewallZoneId={dst_zone_id}"
+    )
+}
+pub fn dpi_applications_path(offset: usize, limit: usize) -> String {
+    format!("{INTEGRATION_V1}/dpi/applications?offset={offset}&limit={limit}")
 }
 
 fn v2(site: &str, what: &str, id: Option<&str>) -> String {
@@ -360,6 +386,185 @@ impl Default for NtpSetting {
             ntp_server_4: String::new(),
         }
     }
+}
+
+/// A `rest/setting` row carrying the DPI toggle (`key == "dpi"`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct SiteSetting {
+    #[serde(deserialize_with = "or_default")]
+    pub key: String,
+    pub enabled: Option<bool>,
+}
+
+/// Paginated list envelope returned by UniFi Integration API v1 endpoints.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntegrationPage<T> {
+    pub offset: usize,
+    pub count: usize,
+    pub total_count: usize,
+    pub data: Vec<T>,
+}
+
+impl<T> IntegrationPage<T> {
+    /// Checks that the page matches the requested `expected_offset` and its own `count`.
+    pub fn check(&self, path: &str, expected_offset: usize) -> Result<(), Error> {
+        if self.offset != expected_offset {
+            return Err(Error::new(
+                code::INCOMPATIBLE,
+                format!(
+                    "{}: expected offset {expected_offset}, got {}",
+                    endpoint(path),
+                    self.offset
+                ),
+            ));
+        }
+        if self.count != self.data.len() {
+            return Err(Error::new(
+                code::TRUNCATED,
+                format!(
+                    "{}: the page holds {} of {} entries",
+                    endpoint(path),
+                    self.data.len(),
+                    self.count
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// One site returned by `GET /integration/v1/sites`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct IntegrationSite {
+    #[serde(deserialize_with = "or_default")]
+    pub id: String,
+    #[serde(deserialize_with = "or_default")]
+    pub internal_reference: String,
+    #[serde(deserialize_with = "or_default")]
+    pub name: String,
+}
+
+/// Origin metadata returned on Integration API v1 firewall zones and policies.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct IntegrationMetadata {
+    #[serde(deserialize_with = "or_default")]
+    pub origin: String,
+}
+
+impl IntegrationMetadata {
+    pub fn is_system_defined(&self) -> bool {
+        self.origin.eq_ignore_ascii_case("SYSTEM_DEFINED")
+    }
+}
+
+/// One firewall zone returned by `GET /integration/v1/sites/{siteId}/firewall/zones`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FirewallZone {
+    #[serde(deserialize_with = "or_default")]
+    pub id: String,
+    #[serde(deserialize_with = "or_default")]
+    pub name: String,
+    pub metadata: IntegrationMetadata,
+}
+
+/// One DPI application returned by `GET /integration/v1/dpi/applications`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DpiApplication {
+    pub id: u64,
+    #[serde(deserialize_with = "or_default")]
+    pub name: String,
+}
+
+/// Action field of an Integration API v1 firewall policy.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FirewallPolicyAction {
+    #[serde(rename = "type", deserialize_with = "or_default")]
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_return_traffic: Option<bool>,
+}
+
+/// Source or destination endpoint of an Integration API v1 firewall policy.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FirewallPolicyEndpoint {
+    #[serde(deserialize_with = "or_default")]
+    pub zone_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub traffic_filter: Option<serde_json::Value>,
+}
+
+/// IP version and protocol filter scope of an Integration API v1 firewall policy.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FirewallIpProtocolScope {
+    #[serde(deserialize_with = "or_default")]
+    pub ip_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protocol_filter: Option<serde_json::Value>,
+}
+
+/// One firewall policy returned by Integration API v1 `GET`/`POST`/`PUT` firewall policy endpoints.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FirewallPolicy {
+    #[serde(deserialize_with = "or_default")]
+    pub id: String,
+    pub enabled: bool,
+    #[serde(deserialize_with = "or_default")]
+    pub name: String,
+    #[serde(deserialize_with = "or_default")]
+    pub description: String,
+    pub index: Option<i64>,
+    pub action: FirewallPolicyAction,
+    pub source: FirewallPolicyEndpoint,
+    pub destination: FirewallPolicyEndpoint,
+    pub ip_protocol_scope: FirewallIpProtocolScope,
+    pub connection_state_filter: Option<serde_json::Value>,
+    pub schedule: Option<serde_json::Value>,
+    pub logging_enabled: bool,
+    pub metadata: IntegrationMetadata,
+}
+
+/// Request body for `POST` and `PUT` on Integration API v1 firewall policies.
+///
+/// Omits response-only fields (`id`, `index`, `metadata`), which UniFi Network rejects on `PUT`
+/// with HTTP 400 (`api.request.unknown-property`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FirewallPolicyRequest {
+    pub enabled: bool,
+    pub name: String,
+    pub description: String,
+    pub action: FirewallPolicyAction,
+    pub source: FirewallPolicyEndpoint,
+    pub destination: FirewallPolicyEndpoint,
+    pub ip_protocol_scope: FirewallIpProtocolScope,
+    pub logging_enabled: bool,
+}
+
+/// Envelope for `GET` and `PUT /integration/v1/sites/{siteId}/firewall/policies/ordering`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FirewallPolicyOrderingEnvelope {
+    pub ordered_firewall_policy_ids: FirewallPolicyOrdering,
+}
+
+/// Ordered user-defined firewall policy IDs for one `(sourceZone, destinationZone)` pair.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FirewallPolicyOrdering {
+    #[serde(deserialize_with = "or_default")]
+    pub before_system_defined: Vec<String>,
+    #[serde(deserialize_with = "or_default")]
+    pub after_system_defined: Vec<String>,
 }
 
 /// `null` read as an absent field is: an administrator's own objects may leave more out than

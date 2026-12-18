@@ -160,8 +160,8 @@ pub enum Cmd {
         /// Actually delete the listed UniFi resources (default is read-only preview).
         #[arg(long)]
         yes: bool,
-        /// Also delete untracked PicketEdge: NAT rules (and unknown Picket:Profile:/Allow: objects
-        /// when combined with --include-profile-objects).
+        /// Also delete untracked PicketEdge: firewall policies and NAT rules (and unknown
+        /// Picket:Profile:/Allow: objects when combined with --include-profile-objects).
         #[arg(long)]
         include_untracked: bool,
         /// Also delete Picket:Profile:* and Picket:Allow:* client groups and device tags matching
@@ -448,6 +448,31 @@ fn print_cleanup_dry_run(
     report: &crate::controller::cleanup::CleanupReport,
     opts: crate::controller::cleanup::CleanupOptions,
 ) {
+    for r in &report.tracked_firewall_to_delete {
+        println!(
+            "  [dry-run] delete tracked firewall_policy: id={} name={:?}",
+            r.unifi_id,
+            r.name.as_deref().unwrap_or(&r.logical_key)
+        );
+    }
+    for r in &report.tracked_firewall_already_gone {
+        println!(
+            "  [dry-run] prune already-absent tracked firewall_policy: id={}",
+            r.unifi_id
+        );
+    }
+    for r in &report.tracked_firewall_skipped_modified {
+        println!(
+            "  [skip] tracked firewall_policy id={} lost its Picket marker (modified externally; will not delete)",
+            r.unifi_id
+        );
+    }
+    for r in &report.tracked_firewall_released {
+        println!(
+            "  [skip] released firewall_policy id={} (handed over to administrator; will not delete)",
+            r.unifi_id
+        );
+    }
     for r in &report.tracked_nat_to_delete {
         println!(
             "  [dry-run] delete tracked nat_rule: _id={} name={:?}",
@@ -478,6 +503,12 @@ fn print_cleanup_dry_run(
     } else {
         "untracked (pass --include-untracked to delete)"
     };
+    for u in &report.untracked_firewall {
+        println!(
+            "  [dry-run] {untracked_tag} {}: id={} name={:?}",
+            u.kind, u.unifi_id, u.name
+        );
+    }
     for u in &report.untracked_nat {
         println!(
             "  [dry-run] {untracked_tag} {}: _id={} name={:?}",
@@ -497,7 +528,12 @@ fn print_cleanup_dry_run(
         opts,
     );
 
-    let has_any = !report.tracked_nat_to_delete.is_empty()
+    let has_any = !report.tracked_firewall_to_delete.is_empty()
+        || !report.tracked_firewall_already_gone.is_empty()
+        || !report.tracked_firewall_skipped_modified.is_empty()
+        || !report.tracked_firewall_released.is_empty()
+        || !report.untracked_firewall.is_empty()
+        || !report.tracked_nat_to_delete.is_empty()
         || !report.tracked_nat_already_gone.is_empty()
         || !report.tracked_nat_skipped_modified.is_empty()
         || !report.tracked_nat_released.is_empty()
@@ -517,6 +553,18 @@ fn print_cleanup_applied(
     report: &crate::controller::cleanup::CleanupReport,
     opts: crate::controller::cleanup::CleanupOptions,
 ) {
+    for r in &report.tracked_firewall_skipped_modified {
+        eprintln!(
+            "WARNING: skipped tracked firewall_policy id={} (marker missing; modified externally)",
+            r.unifi_id
+        );
+    }
+    for r in &report.tracked_firewall_released {
+        println!(
+            "Skipped released firewall_policy id={} (handed over to administrator).",
+            r.unifi_id
+        );
+    }
     for r in &report.tracked_nat_skipped_modified {
         eprintln!(
             "WARNING: skipped tracked nat_rule _id={} (marker missing; modified externally)",
@@ -529,6 +577,15 @@ fn print_cleanup_applied(
             r.unifi_id
         );
     }
+    if !opts.include_untracked && !report.untracked_firewall.is_empty() {
+        eprintln!(
+            "WARNING: {} untracked PicketEdge firewall policy(ies) remain (pass --include-untracked --yes to delete):",
+            report.untracked_firewall.len()
+        );
+        for u in &report.untracked_firewall {
+            eprintln!("  {}: id={} name={:?}", u.kind, u.unifi_id, u.name);
+        }
+    }
     if !opts.include_untracked && !report.untracked_nat.is_empty() {
         eprintln!(
             "WARNING: {} untracked PicketEdge NAT rule(s) remain (pass --include-untracked --yes to delete):",
@@ -539,7 +596,9 @@ fn print_cleanup_applied(
         }
     }
     println!(
-        "Cleaned up {} tracked NAT rule(s), {} untracked NAT rule(s), {} profile group(s) (+{} untracked), {} device tag(s) (+{} untracked).",
+        "Cleaned up {} tracked firewall policy(ies), {} untracked firewall policy(ies), {} tracked NAT rule(s), {} untracked NAT rule(s), {} profile group(s) (+{} untracked), {} device tag(s) (+{} untracked).",
+        report.deleted_tracked_firewall,
+        report.deleted_untracked_firewall,
         report.deleted_tracked_nat,
         report.deleted_untracked_nat,
         report.deleted_profile_groups,
@@ -568,6 +627,12 @@ async fn cleanup_unifi(
     let report = crate::controller::cleanup::run_cleanup(&client, &state_path, &known_profiles, opts).await?;
 
     println!("UniFi site: {}", report.site);
+    if report.firewall_endpoint_unavailable {
+        eprintln!(
+            "WARNING: UniFi controller firewall policy endpoint returned 404; preserving tracked firewall policy entries in {}",
+            state_path.display()
+        );
+    }
     if report.nat_endpoint_unavailable {
         eprintln!(
             "WARNING: UniFi controller NAT endpoint returned 404; preserving tracked NAT entries in {}",

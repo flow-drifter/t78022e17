@@ -115,17 +115,14 @@ pub fn fwd_rules(family: Family, guards: &[String], pairs: &[IfName]) -> Vec<Str
     v
 }
 
-/// The `PICKET-DNS6` jumps for one redirect interface: port 53 to the gateway (INPUT hook), port
-/// 53 and 853/tcp to anything else (FORWARD hook).
-pub fn dns6_rules(iface: &str, forward: bool) -> Vec<String> {
-    let mut v = vec![
+/// The `PICKET-DNS6` jumps for one redirect interface: IPv6 port 53 (`INPUT` and `FORWARD`
+/// hooks). Port 853 (DoT/DoQ) is handled in UniFi's zone firewall policies so administrator DoT
+/// `ALLOW` policies ordered ahead of Picket's rules work identically on IPv4 and IPv6.
+pub fn dns6_rules(iface: &str) -> Vec<String> {
+    vec![
         format!("-i {iface} -p udp -m udp --dport 53 -j {DNS6}"),
         format!("-i {iface} -p tcp -m tcp --dport 53 -j {DNS6}"),
-    ];
-    if forward {
-        v.push(format!("-i {iface} -p tcp -m tcp --dport 853 -j {DNS6}"));
-    }
-    v
+    ]
 }
 
 /// What the plan is asked for.
@@ -461,13 +458,13 @@ pub fn plan(t: &Table, w: &Want<'_>) -> Plan {
     if !w.disabled && w.family == Family::V6 {
         let (input, forward) = layout::DNS6_HOOKS;
         for iface in w.dns6 {
-            for (hook, fwd) in [(input, false), (forward, true)] {
+            for hook in [input, forward] {
                 if t.has_chain(hook) {
                     wants
                         .entry(hook.to_string())
                         .or_default()
                         .top
-                        .extend(dns6_rules(iface, fwd));
+                        .extend(dns6_rules(iface));
                 } else {
                     p.problems.push(format!("dns6_hook_missing:{hook}"));
                 }
@@ -589,13 +586,13 @@ pub fn plan(t: &Table, w: &Want<'_>) -> Plan {
     if !w.disabled && w.family == Family::V6 {
         let (input, forward) = layout::DNS6_HOOKS;
         for iface in w.dns6 {
-            let hooks = [(input, false), (forward, true)];
+            let hooks = [input, forward];
             let all_ok = hooks
                 .iter()
-                .all(|(h, f)| dns6_rules(iface, *f).iter().all(|r| first_in(h, r)));
+                .all(|h| dns6_rules(iface).iter().all(|r| first_in(h, r)));
             let any_present = hooks
                 .iter()
-                .any(|(h, f)| dns6_rules(iface, *f).iter().any(|r| present(h, r)));
+                .any(|h| dns6_rules(iface).iter().any(|r| present(h, r)));
             let state = if all_ok {
                 ObjState::Ok
             } else if any_present {
@@ -617,18 +614,14 @@ pub fn plan(t: &Table, w: &Want<'_>) -> Plan {
                 64,
             )));
             // What [`dns6_rules`] rejects at each hook.
-            let dns = [
-                (nat::Proto::Udp, 53),
-                (nat::Proto::Tcp, 53),
-                (nat::Proto::Tcp, 853),
-            ];
+            let dns = [(nat::Proto::Udp, 53), (nat::Proto::Tcp, 53)];
             let reached = state == ObjState::Ok
                 && dns6_chain_ok
                 && w.scopes.unverified.is_none()
                 && w.scopes.subnets.contains_key(iface.as_str())
-                && [("INPUT", input, &dns[..2]), ("FORWARD", forward, &dns[..])]
+                && [("INPUT", input), ("FORWARD", forward)]
                     .iter()
-                    .all(|(from, hook, q)| nat::hook_reached(t, Family::V6, iface, &subnets, from, hook, q));
+                    .all(|(from, hook)| nat::hook_reached(t, Family::V6, iface, &subnets, from, hook, &dns));
             p.dns6_reached.push((iface.clone(), reached));
         }
     }
@@ -696,8 +689,8 @@ mod tests {
                 "-P INPUT ACCEPT\n-P FORWARD ACCEPT\n-N PICKET-DNS6\n-N {input}\n-N {forward}\n\
 -A INPUT -j {input}\n-A FORWARD -j {forward}\n"
             );
-            for (hook, fwd) in [(input, false), (forward, true)] {
-                for r in dns6_rules("br0", fwd) {
+            for hook in [input, forward] {
+                for r in dns6_rules("br0") {
                     text.push_str(&format!("-A {hook} {r}\n"));
                 }
             }

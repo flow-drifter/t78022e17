@@ -144,7 +144,9 @@ pub mod kind {
     pub const DISABLE: &str = "disable";
     pub const ENABLE: &str = "enable";
     /// Local recovery (root only, `picket-edge-helper dns-bypass on|off`): port-53 traffic skips
-    /// every nat rule, UniFi's DNS redirects included, and reaches what it was sent to.
+    /// every nat rule (UniFi's DNS redirects included), suspends `PICKET-DNS6`, and accepts
+    /// non-WAN client `:53` traffic in the filter table (gateway `INPUT` per non-WAN interface and
+    /// non-WAN zone→External chains) while preserving WAN-in blocks and inter-VLAN isolation.
     pub const DNS_BYPASS_ON: &str = "dns_bypass_on";
     pub const DNS_BYPASS_OFF: &str = "dns_bypass_off";
     pub const ENSURE: &str = "ensure";

@@ -41,11 +41,16 @@ of that object, including other applications.
    change with local management access available.
 5. In **Networks**, select the edge, assign an ordinary DNS profile and
    preview the effect before saving. Add named profiles only where needed.
-   A network without a profile keeps UniFi's own DNS, unfiltered. If only some of
-   its clients should use DNS, give the network a profile that blocks everything
-   and those clients their own in **Client Devices**. Do the same in
-   **UniFi Devices** for infrastructure, including the gateway: it has no DNS
-   until it has a profile.
+   As soon as the edge connects with write authority, Picket arms zone-wide UniFi firewall policies
+   blocking direct Gateway `:53`, external `:53`/`:853`, and DPI DoH/DoT across every non-Gateway,
+   non-External zone (`docs/unifi-dns-redirection.md`). Unassigned networks therefore fail closed
+   until assigned a profile. If only some of a network's clients should use DNS, give the network a
+   profile that blocks everything and those clients their own in **Client Devices**. Do the same in
+   **UniFi Devices** for infrastructure, including the gateway: it has no DNS until it has a
+   profile. If Picket Core itself runs on a LAN host behind this gateway and uses direct DoT/DoH
+   (for DNSSEC validation, cross-check, or `dns` lookup providers), add a UniFi `ALLOW` Firewall
+   Policy for Core's host ordered above Picket's `PicketEdge:DNS-Ext:*` and `PicketEdge:DNS-App:*`
+   policies (and assign Core's network or host a profile if it uses the system resolver).
 6. Compare the offered revision with the revision the edge reports as applied.
    An accepted write still needs a matching controller read and activation on
    the edge. Check the applied revision again after a reconnect.

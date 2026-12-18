@@ -2,7 +2,8 @@
 //!
 //! A network with a DNS profile has its port-53 traffic redirected to Picket: the edge keeps one
 //! network-scoped DNAT rule per address family in UniFi, owned by Picket, and its helper
-//! verifies that every query reaches Picket. A network without a profile is left to UniFi.
+//! verifies that every query reaches Picket. Unassigned networks get no DNAT rule and fail closed
+//! under Picket's zone-wide UniFi DNS/DoT/DoH block firewall policies.
 //!
 //! The edge's settings name a UniFi network by its controller id ([`NetworkPolicy`]) and say,
 //! independently:

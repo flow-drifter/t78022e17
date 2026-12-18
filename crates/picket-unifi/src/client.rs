@@ -519,7 +519,7 @@ pub fn endpoint(path: &str) -> String {
             skip = false;
             continue;
         }
-        skip = seg == "s" || seg == "site";
+        skip = seg == "s" || seg == "site" || seg == "sites";
         out.push(seg);
     }
     crate::text(&out.join("/"), 96)
@@ -680,6 +680,20 @@ mod tests {
         assert_eq!(
             endpoint("/proxy/network/v2/api/site/default/network-members-groups"),
             "/proxy/network/v2/api/site/<site>/network-members-groups"
+        );
+        assert_eq!(
+            endpoint("/proxy/network/api/self/sites"),
+            "/proxy/network/api/self/sites"
+        );
+        assert_eq!(
+            endpoint("/proxy/network/integration/v1/sites"),
+            "/proxy/network/integration/v1/sites"
+        );
+        assert_eq!(
+            endpoint(
+                "/proxy/network/integration/v1/sites/550e8400-e29b-41d4-a716-446655440000/firewall/policies"
+            ),
+            "/proxy/network/integration/v1/sites/<site>/firewall/policies"
         );
     }
 

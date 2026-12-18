@@ -188,6 +188,21 @@ fn condition_title(c: &Condition, name: &str) -> String {
                 "untracked UniFi NAT rules carry the PicketEdge: prefix without being tracked in Picket; inspect and remove them in UniFi or run `picket-edge cleanup-unifi --include-untracked`"
                     .into()
             }
+            "dns_firewall_failed" => {
+                "Picket's UniFi DNS/DoT/DoH block firewall policies could not be reconciled".into()
+            }
+            "dns_firewall_dpi_disabled" => {
+                "UniFi Deep Packet Inspection (DPI) is disabled, so Picket's UniFi DoH firewall policies cannot inspect encrypted DNS; enable DPI in UniFi"
+                    .into()
+            }
+            "dns_firewall_unsupported" => {
+                "this UniFi controller does not expose zone-based firewall policies for Picket's DNS/DoT/DoH block rules"
+                    .into()
+            }
+            "dns_firewall_untracked" => {
+                "untracked UniFi firewall policies carry the PicketEdge: prefix without being tracked in Picket; inspect and remove them in UniFi or run `picket-edge cleanup-unifi --include-untracked`"
+                    .into()
+            }
             _ => format!("a UniFi DNS redirect rule isn't confirmed ({key})"),
         },
         "listener_failed" => {
@@ -2502,6 +2517,24 @@ mod tests {
         );
         assert!(title.contains("PicketEdge:"), "{title}");
         assert!(title.contains("cleanup-unifi --include-untracked"), "{title}");
+
+        for (key, needle) in [
+            ("dns_firewall_failed", "DNS/DoT/DoH"),
+            ("dns_firewall_dpi_disabled", "DPI"),
+            ("dns_firewall_unsupported", "zone-based firewall"),
+            ("dns_firewall_untracked", "cleanup-unifi --include-untracked"),
+        ] {
+            let t = condition_title(
+                &Condition {
+                    kind: "unifi_nat".into(),
+                    key: Some(key.into()),
+                    since: Timestamp::UNIX_EPOCH,
+                    detail: None,
+                },
+                "edge-1",
+            );
+            assert!(t.contains(needle), "{key}: {t}");
+        }
     }
 
     #[test]
