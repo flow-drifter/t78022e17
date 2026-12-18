@@ -204,7 +204,9 @@ async fn a_trial_ends_promoted_into_a_block_bundle_or_kept() {
     let trial = start(&c, "ads").await["bundle"].as_str().unwrap().to_owned();
     // Refused, or stale: the trial, its bundle and the target stay as they were.
     let promote = format!("/profiles/kids/trials/{trial}/promote");
-    for into in ["allowed", trial.as_str(), "nope"] {
+    // Not another trial's bundle either: that trial's end could delete what the promotion added.
+    let other = start(&c, "malware").await["bundle"].as_str().unwrap().to_owned();
+    for into in ["allowed", trial.as_str(), "nope", other.as_str()] {
         let (st, v) = send(&c, Method::POST, &promote, Some(json!({"into": into}))).await;
         assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{into}: {v}");
     }
@@ -214,9 +216,17 @@ async fn a_trial_ends_promoted_into_a_block_bundle_or_kept() {
     let keep = format!("/profiles/kids/trials/{trial}/keep");
     let (st, _) = send(&c, Method::POST, &format!("{keep}?base_revision={STALE}"), None).await;
     assert_eq!(st, StatusCode::CONFLICT);
-    assert_eq!(lists(&c, "kids").await, (json!(["base"]), json!([trial])));
+    assert_eq!(lists(&c, "kids").await, (json!(["base"]), json!([trial, other])));
     assert_eq!(feeds(&bundle(&c, "base").await), ["malware"]);
     assert!(!bundle(&c, &trial).await.is_null());
+    let (st, v) = send(
+        &c,
+        Method::DELETE,
+        &format!("/profiles/kids/trials/{other}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
 
     // Promoted: the feed joins the block bundle, the trial ends and its bundle goes.
     let path = format!("{promote}?base_revision={}", revision(&c, "kids").await);

@@ -21158,7 +21158,7 @@
         "description": "`POST profiles/{id}/trials/{bundle}/promote`.",
         "properties": {
           "into": {
-            "description": "The block bundle the trial bundle's feeds join (those it doesn't hold already).",
+            "description": "The block bundle the trial bundle's feeds join (those it doesn't hold already): every\nprofile blocking with it enforces them. Not a bundle a trial created.",
             "type": "string"
           }
         },
@@ -33434,7 +33434,7 @@
                 }
               }
             },
-            "description": "`invalid`: `into` isn't another block bundle; `validation`: the configuration after the change would be invalid. Nothing changed."
+            "description": "`invalid`: `into` isn't another block bundle, or is one a trial created; `validation`: the configuration after the change would be invalid. Nothing changed."
           },
           "503": {
             "$ref": "#/components/responses/Starting"
@@ -33460,7 +33460,7 @@
             "ui": []
           }
         ],
-        "summary": "End the trial by adding the trial bundle's feeds to another block bundle; a bundle the trial's start created is deleted unless something else names it",
+        "summary": "End the trial by adding the trial bundle's feeds to another block bundle, which every profile blocking with it then enforces; a bundle the trial's start created is deleted unless something else names it",
         "tags": [
           "profiles"
         ]

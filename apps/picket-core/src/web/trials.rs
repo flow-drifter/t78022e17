@@ -12,9 +12,12 @@
 //! A bundle a start creates records the profile it was made for (`BundleDef::trial_profile`).
 //! When a promotion or a stop ends that profile's trial of it, it is deleted unless something else
 //! in the configuration names it; otherwise, or when the trial is kept, it becomes an ordinary
-//! bundle. A bundle made otherwise, or for another profile, is never deleted here. None of these
-//! changes what a profile enforces, but keeping. A profile whose stored intent can't be read is
-//! refused (`409 intent_unreadable`), as a read-modify-write of it would drop what it sets.
+//! bundle. A bundle made otherwise, or for another profile, is never deleted here. A start and a
+//! stop leave what every profile enforces as it was; keeping adds the bundle to this profile's
+//! block list, and a promotion enforces the feeds for every profile blocking with the bundle they
+//! join (the response's `effects` name the edges). A promotion never joins a trial's own bundle,
+//! which that trial's end could delete. A profile whose stored intent can't be read is refused
+//! (`409 intent_unreadable`), as a read-modify-write of it would drop what it sets.
 
 use std::sync::Arc;
 
@@ -46,7 +49,8 @@ pub struct TrialStart {
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TrialPromote {
-    /// The block bundle the trial bundle's feeds join (those it doesn't hold already).
+    /// The block bundle the trial bundle's feeds join (those it doesn't hold already): every
+    /// profile blocking with it enforces them. Not a bundle a trial created.
     pub into: String,
 }
 
@@ -181,10 +185,14 @@ async fn run(
                     let mut target = before
                         .bundles
                         .get(into)
-                        .filter(|b| b.purpose == BundlePurpose::Block && *into != bundle)
+                        .filter(|b| {
+                            b.purpose == BundlePurpose::Block && b.trial_profile.is_none() && *into != bundle
+                        })
                         .cloned()
                         .ok_or_else(|| {
-                            CoreError::Invalid(format!("into: {into:?} is not another block bundle"))
+                            CoreError::Invalid(format!(
+                                "into: {into:?} is not another block bundle, or is one a trial created"
+                            ))
                         })?;
                     let missing: Vec<_> = before
                         .bundles
@@ -318,7 +326,7 @@ pub fn routes() -> Routes {
             Route::post(
                 "/profiles/{id}/trials/{bundle}/promote",
                 "promoteProfileTrial",
-                "End the trial by adding the trial bundle's feeds to another block bundle; a bundle the trial's start created is deleted unless something else names it",
+                "End the trial by adding the trial bundle's feeds to another block bundle, which every profile blocking with it then enforces; a bundle the trial's start created is deleted unless something else names it",
                 tag,
             )
             .query::<IntentSaveQuery>()
@@ -326,7 +334,7 @@ pub fn routes() -> Routes {
             .ok::<TrialOutcome>()
             .err("404", "`not_found`: no such profile, or the bundle isn't on its trial. Nothing changed.")
             .err("409", STALE)
-            .err("422", "`invalid`: `into` isn't another block bundle; `validation`: the configuration after the change would be invalid. Nothing changed."),
+            .err("422", "`invalid`: `into` isn't another block bundle, or is one a trial created; `validation`: the configuration after the change would be invalid. Nothing changed."),
             promote,
         )
         .route(
