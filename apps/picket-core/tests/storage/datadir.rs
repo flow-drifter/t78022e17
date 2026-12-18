@@ -438,7 +438,7 @@ fn reset_listeners_waits_for_an_accepted_recovery() {
     let o = run_bin(&["reset-listeners", "--data-dir", &d.path().display().to_string()]);
     assert_eq!(o.status.code(), Some(78), "{}", stdout(&o));
     let err = stderr(&o);
-    assert!(err.contains(&id) && err.contains("Start core first"), "{err}");
+    assert!(err.contains(&id) && err.contains("Start core"), "{err}");
     let after = picket_core::settings::load(&rusqlite::Connection::open(&db).unwrap()).unwrap();
     assert_eq!(after, before);
     assert_eq!(recovery::read_state(d.path()).unwrap(), accepted);

@@ -428,6 +428,24 @@ fn lock_offline(dir: &Path) -> Result<(crate::instance::DataDirLock, crate::reco
     Ok((lock, journal))
 }
 
+/// Refuses an offline edit (`edit`, as a gerund) while an accepted recovery waits to be installed:
+/// the next start replaces core.db with the backup's, so the edit would be lost though the
+/// command reported success.
+fn refuse_while_accepted(journal: &crate::recovery::State, edit: &str) -> Result<(), ExitError> {
+    match journal
+        .current
+        .as_ref()
+        .filter(|op| op.phase == crate::recovery::Phase::Accepted)
+    {
+        Some(op) => Err(ExitError::config(format!(
+            "instance recovery {} is accepted and waiting to be installed, and it replaces core.db. \
+             Start core to install it before {edit}; nothing was changed",
+            op.id
+        ))),
+        None => Ok(()),
+    }
+}
+
 fn retry_upgrade(dir: &Path) -> Result<(), ExitError> {
     let (_lock, mut state) = lock_offline(dir)?;
     let target = picket_api::release_version();
@@ -539,18 +557,7 @@ fn recovery_ports(edge: u16) -> (u16, u16) {
 /// replace core.db, reset included.
 fn reset_listeners(data_dir: &Path) -> Result<(), ExitError> {
     let (_lock, journal) = lock_offline(data_dir)?;
-    if let Some(op) = journal
-        .current
-        .as_ref()
-        .filter(|op| op.phase == crate::recovery::Phase::Accepted)
-    {
-        return Err(ExitError::config(format!(
-            "recovery {} was accepted and the next start of core installs it, replacing these \
-             settings. Start core first, then reset the listeners if they still need it; nothing \
-             was changed",
-            op.id
-        )));
-    }
+    refuse_while_accepted(&journal, "resetting the listeners")?;
     // core.db only, with the data directory as the last workspace, as for `passwd`.
     crate::db::schema::check_core_using(data_dir, &[data_dir.to_path_buf()])?;
     let opts = crate::db::DbOptions::core(data_dir);
@@ -737,16 +744,7 @@ fn edges_add(
     let (_lock, journal) = lock_offline(data_dir)?;
     // Installing an accepted recovery replaces `edges` with the backup's, so an edge added here
     // would disappear on the next start (docs/decisions/0240-instance-backup-and-restart-recovery.md).
-    if let Some(op) = journal
-        .current
-        .as_ref()
-        .filter(|op| op.phase == crate::recovery::Phase::Accepted)
-    {
-        return Err(ExitError::config(format!(
-            "instance recovery {} is accepted and waiting to be installed. Start core to install it before adding an edge",
-            op.id
-        )));
-    }
+    refuse_while_accepted(&journal, "adding an edge")?;
     // core.db only, with the data directory as the last workspace, as for `passwd`.
     crate::db::schema::check_core_using(data_dir, &[data_dir.to_path_buf()])?;
     let key = crate::edges::normalize_key(key).map_err(|e| ExitError::new(2, e.to_string()))?;
