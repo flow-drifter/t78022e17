@@ -105,9 +105,11 @@ an administrator's conflicting redirect, or Picket's own rule that a create woul
 On Network 11.1.61 the rule is a DNAT with the network's id as ingress, any source and
 destination address, TCP and UDP to port 53, translated to the network's gateway address and
 the port every edge answers plain DNS on (`edge_dns.port`, 5335 by default). UniFi OS holds
-port 53 itself. The rule's description carries a random 16-digit marker that Picket
-records with the rule's id. Picket changes only rules it proves its own, with `PUT` under the
-same id.
+port 53 itself. The rule's description carries the `PicketEdge:DNS[<16-hex>]` prefix and
+random 16-hex-character marker (32 characters total) that Picket records with the rule's id.
+Picket changes only rules it proves its own, with `PUT` under the same id. Outside an
+unconfirmed update trial, the edge also mirrors its tracked and released NAT rule ids to
+`<data_dir>/unifi-state.json` (mode `0640`) for offline inspection and cleanup.
 
 ## Authority and ownership
 
@@ -151,6 +153,15 @@ same id.
   the read) until the edge reads the removal back. Removing the edge's controller leaves its
   rules for a person to remove in UniFi and dismiss; an edge can't be deleted while it has a
   controller.
+- **Untracked rules and explicit cleanup.** Live UniFi NAT rules whose description starts with
+  `PicketEdge:` without matching a tracked or released rule id raise the alert-only condition
+  `unifi_nat:untracked` (never auto-deleted). Before uninstalling or disconnecting a stopped edge,
+  run `picket-edge cleanup-unifi` (read-only preview by default) and then
+  `picket-edge cleanup-unifi --yes` to delete tracked NAT rules from `<data_dir>/unifi-state.json`
+  whose markers are still intact. Released rules and rules whose markers are missing are skipped;
+  `--include-profile-objects` and `--include-untracked` are opt-in. Cleanup verifies the controller
+  origin and site against `unifi-state.json` before acting and preserves tracked entries if the NAT
+  endpoint is unavailable.
 - **A new controller generation.** The edge proves each listed rule again. One
   not found under the new generation is `unproven`: it may still be on the controller the old
   generation reached. One whose marker was removed is `released`, an administrator's rule from

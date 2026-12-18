@@ -871,7 +871,7 @@ impl Worker {
             ledger.site = site;
             ledger.resources = merged;
             ledger.sort_entries();
-            ledger.save_atomic(&path, 0o640)?;
+            ledger.save_or_remove_atomic(&path, 0o640)?;
             Ok(())
         })
         .await;

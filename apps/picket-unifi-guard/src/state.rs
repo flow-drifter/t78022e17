@@ -1,5 +1,5 @@
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -51,6 +51,7 @@ fn open_lock_file(lock_path: &Path, label: &str) -> Result<fs::File> {
         rustix::fs::OFlags::RDWR
             | rustix::fs::OFlags::CREATE
             | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK
             | rustix::fs::OFlags::CLOEXEC,
         rustix::fs::Mode::from_raw_mode(0o600),
     )
@@ -63,16 +64,133 @@ fn open_lock_file(lock_path: &Path, label: &str) -> Result<fs::File> {
     if !meta.file_type().is_file() {
         bail!("refusing to use non-regular {label} {}", lock_path.display());
     }
-    file.set_permissions(fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("cannot chmod {label} {}", lock_path.display()))?;
+    if (meta.permissions().mode() & 0o7777) != 0o600 {
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("cannot chmod {label} {}", lock_path.display()))?;
+    }
     Ok(file)
 }
 
+const MAX_LOCK_RETRIES: usize = 16;
+
+fn lock_path_matches_open_file(lock_path: &Path, opened: &fs::Metadata) -> Result<bool> {
+    match fs::symlink_metadata(lock_path) {
+        Ok(cur) => Ok(!cur.file_type().is_symlink()
+            && cur.file_type().is_file()
+            && cur.dev() == opened.dev()
+            && cur.ino() == opened.ino()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err).with_context(|| format!("cannot stat {}", lock_path.display())),
+    }
+}
+
+/// Removes the advisory lock files associated with `state_path` after a clean uninstall.
+///
+/// Refuses to remove symlinks, non-regular files, non-empty files, or lock files currently held by
+/// another process. Revalidates pathname identity while holding the lock so concurrent unlinks
+/// cannot cause a newly created lock file to be deleted. Missing lock files are ignored.
+pub fn remove_lock_files(state_path: &Path) -> Result<()> {
+    let dir = lock_dir_for(state_path);
+    let mut errors = Vec::new();
+    for (name, label) in [
+        (CONTROLLER_LOCK_FILENAME, "controller lock"),
+        (STATE_LOCK_FILENAME, "state lock"),
+    ] {
+        if let Err(err) = remove_one_lock_file(&dir.join(name), label) {
+            errors.push(format!("{err:#}"));
+        }
+    }
+    if !errors.is_empty() {
+        bail!("{}", errors.join("; "));
+    }
+    Ok(())
+}
+
+fn remove_one_lock_file(lock_path: &Path, label: &str) -> Result<()> {
+    let fd = match rustix::fs::open(
+        lock_path,
+        rustix::fs::OFlags::RDWR
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(()),
+        Err(err) => {
+            return Err(std::io::Error::from(err)).with_context(|| {
+                format!(
+                    "cannot open {label} {} for removal (refusing symlinks)",
+                    lock_path.display()
+                )
+            });
+        }
+    };
+    let file = fs::File::from(fd);
+    let pre_meta = file
+        .metadata()
+        .with_context(|| format!("cannot stat {label} {}", lock_path.display()))?;
+    if !pre_meta.file_type().is_file() {
+        bail!("refusing to remove non-regular {label} {}", lock_path.display());
+    }
+    if pre_meta.len() != 0 {
+        bail!(
+            "refusing to remove non-empty {label} {} ({} bytes)",
+            lock_path.display(),
+            pre_meta.len()
+        );
+    }
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => {
+            bail!(
+                "refusing to remove {label} {} because another process currently holds it",
+                lock_path.display()
+            );
+        }
+        Err(fs::TryLockError::Error(err)) => {
+            return Err(err).with_context(|| format!("cannot lock {label} {}", lock_path.display()));
+        }
+    }
+    let locked_meta = file
+        .metadata()
+        .with_context(|| format!("cannot stat {label} {}", lock_path.display()))?;
+    if locked_meta.len() != 0 {
+        bail!(
+            "refusing to remove non-empty {label} {} ({} bytes)",
+            lock_path.display(),
+            locked_meta.len()
+        );
+    }
+    if !lock_path_matches_open_file(lock_path, &locked_meta)? {
+        // Another process already unlinked or replaced this path before we locked it.
+        return Ok(());
+    }
+    if let Err(err) = fs::remove_file(lock_path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(err).with_context(|| format!("failed removing {label} {}", lock_path.display()));
+    }
+    drop(file);
+    Ok(())
+}
+
 fn acquire_flock(lock_path: &Path, label: &str) -> Result<fs::File> {
-    let file = open_lock_file(lock_path, label)?;
-    file.lock()
-        .with_context(|| format!("cannot acquire exclusive {label} on {}", lock_path.display()))?;
-    Ok(file)
+    for _ in 0..MAX_LOCK_RETRIES {
+        let file = open_lock_file(lock_path, label)?;
+        file.lock()
+            .with_context(|| format!("cannot acquire exclusive {label} on {}", lock_path.display()))?;
+        let meta = file
+            .metadata()
+            .with_context(|| format!("cannot stat {label} {}", lock_path.display()))?;
+        if lock_path_matches_open_file(lock_path, &meta)? {
+            return Ok(file);
+        }
+    }
+    bail!(
+        "{label} {} was concurrently replaced while acquiring lock",
+        lock_path.display()
+    )
 }
 
 /// Exclusive advisory lock serializing UniFi controller API calls across `provision-unifi`,
@@ -100,14 +218,25 @@ pub fn acquire_controller_lock(state_path: &Path) -> Result<ControllerLock> {
 /// (such as `provision-unifi`) already holds the controller lock.
 pub fn try_acquire_controller_lock(state_path: &Path) -> Result<Option<ControllerLock>> {
     let lock_path = lock_dir_for(state_path).join(CONTROLLER_LOCK_FILENAME);
-    let file = open_lock_file(&lock_path, "controller lock")?;
-    match file.try_lock() {
-        Ok(()) => Ok(Some(ControllerLock(file))),
-        Err(fs::TryLockError::WouldBlock) => Ok(None),
-        Err(fs::TryLockError::Error(err)) => {
-            Err(err).with_context(|| format!("cannot try_lock controller lock on {}", lock_path.display()))
+    for _ in 0..MAX_LOCK_RETRIES {
+        let file = open_lock_file(&lock_path, "controller lock")?;
+        match file.try_lock() {
+            Ok(()) => {
+                let meta = file
+                    .metadata()
+                    .with_context(|| format!("cannot stat controller lock {}", lock_path.display()))?;
+                if lock_path_matches_open_file(&lock_path, &meta)? {
+                    return Ok(Some(ControllerLock(file)));
+                }
+            }
+            Err(fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(fs::TryLockError::Error(err)) => {
+                return Err(err)
+                    .with_context(|| format!("cannot try_lock controller lock on {}", lock_path.display()));
+            }
         }
     }
+    Ok(None)
 }
 
 pub fn acquire_state_file_lock(state_path: &Path) -> Result<StateFileLock> {
@@ -182,5 +311,51 @@ mod tests {
             state_path_for(Path::new("/data/picket-unifi-guard/egress.json")),
             PathBuf::from("/data/picket-unifi-guard/unifi-state.json")
         );
+    }
+
+    #[test]
+    fn open_lock_tightens_mode_refuses_symlink_and_remove_cleans_unused_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join(STATE_FILENAME);
+        let ctrl_lock = dir.path().join(CONTROLLER_LOCK_FILENAME);
+        let state_lock = dir.path().join(STATE_LOCK_FILENAME);
+
+        // Pre-existing permissive lock file is tightened to 0600.
+        fs::write(&ctrl_lock, b"").unwrap();
+        fs::set_permissions(&ctrl_lock, fs::Permissions::from_mode(0o644)).unwrap();
+        let held = acquire_controller_lock(&state_path).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&ctrl_lock).unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
+
+        // While controller lock is held, remove_lock_files refuses to unlink it.
+        let _state = acquire_state_file_lock(&state_path).unwrap();
+        drop(_state);
+        let busy_err = remove_lock_files(&state_path).unwrap_err();
+        assert!(format!("{busy_err:#}").contains("currently holds it"));
+        assert!(ctrl_lock.try_exists().unwrap());
+        assert!(!state_lock.try_exists().unwrap());
+
+        // Once released, remove_lock_files cleans up the remaining lock file cleanly.
+        drop(held);
+        remove_lock_files(&state_path).unwrap();
+        assert!(!ctrl_lock.try_exists().unwrap());
+        assert!(!state_lock.try_exists().unwrap());
+
+        // Symlink at a lock path is refused by both open and remove.
+        let victim = dir.path().join("victim.txt");
+        fs::write(&victim, b"keep").unwrap();
+        std::os::unix::fs::symlink(&victim, &ctrl_lock).unwrap();
+        assert!(acquire_controller_lock(&state_path).is_err());
+        assert!(remove_lock_files(&state_path).is_err());
+        assert!(victim.try_exists().unwrap());
+        fs::remove_file(&ctrl_lock).unwrap();
+
+        // Non-empty file at a lock path is refused by remove_lock_files.
+        fs::write(&ctrl_lock, b"{\"mode\":\"enforce\"}\n").unwrap();
+        let nonempty_err = remove_lock_files(&state_path).unwrap_err();
+        assert!(format!("{nonempty_err:#}").contains("non-empty"));
+        assert!(ctrl_lock.try_exists().unwrap());
     }
 }
