@@ -1,7 +1,7 @@
 //! The edge identity (api.md §1, security.md §2): an Ed25519 key and a self-signed certificate
 //! (`rcgen` default dates, so it never expires) in `<data_dir>/identity/{key.pem,cert.pem}`, 0600;
-//! and the X25519 key core seals the edge's secrets to (`secrets.key`, with `secrets.key.previous`
-//! after a rotation; decision record 0131, [`crate::secrets`]).
+//! and the hybrid X25519 + ML-KEM-768 key core seals the edge's secrets to (`secrets.key`, with
+//! `secrets.key.previous` after a rotation; decision record 0131, [`crate::secrets`]).
 //! The certificate's CN is the edge's name (default: the hostname); `setup --name` reissues the
 //! certificate with the same key, so core's pin doesn't change.
 //!
@@ -236,7 +236,7 @@ fn cert_cn(cert: &CertificateDer<'_>) -> Result<String> {
 
 const SECRETS_KEY: &str = "secrets.key";
 const SECRETS_KEY_PREVIOUS: &str = "secrets.key.previous";
-const MAX_SECRETS_KEY: u64 = 1024;
+const MAX_SECRETS_KEY: u64 = 16 << 10;
 
 /// The secrets keys as read at start (decision record 0131).
 #[derive(Debug, Default)]
@@ -255,18 +255,10 @@ pub struct SecretsKeys {
 /// Reads one key file: `Ok(None)` when it doesn't exist; `Err` when it can't be read or isn't a
 /// key (never quoting its bytes).
 fn read_secrets_key(dir: &OwnedFd, name: &str) -> Result<Option<picket_api::envelope::KeyPair>> {
-    use base64::Engine as _;
     match fsutil::read_at_bounded(dir, name, MAX_SECRETS_KEY) {
         Ok((b, _)) => {
-            let text = std::str::from_utf8(&b).map_err(|_| anyhow!("{name} isn't text"))?;
-            let seed = base64::engine::general_purpose::STANDARD_NO_PAD
-                .decode(text.trim().trim_end_matches('='))
-                .map_err(|_| anyhow!("{name} isn't base64"))?;
-            if seed.len() != 32 {
-                bail!("{name} doesn't hold a 32-byte key");
-            }
-            let k = picket_api::envelope::KeyPair::from_seed(&seed)
-                .map_err(|_| anyhow!("{name} isn't an X25519 key"))?;
+            let k = picket_api::envelope::KeyPair::from_bytes(&b)
+                .map_err(|_| anyhow!("{name} isn't a valid hybrid secrets key"))?;
             Ok(Some(k))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -275,17 +267,15 @@ fn read_secrets_key(dir: &OwnedFd, name: &str) -> Result<Option<picket_api::enve
 }
 
 fn write_secrets_key(dir: &OwnedFd, name: &str, k: &picket_api::envelope::KeyPair) -> Result<()> {
-    use base64::Engine as _;
-    let seed = k
-        .seed()
+    let mut bytes = k
+        .to_bytes()
         .map_err(|_| anyhow!("the secrets key can't be written out"))?;
-    let mut text = base64::engine::general_purpose::STANDARD_NO_PAD.encode(seed);
-    text.push('\n');
+    bytes.push(b'\n');
     let opts = WriteOpts {
         mode: 0o600,
         owner: file_owner(),
     };
-    fsutil::atomic_write_at(dir, name, text.as_bytes(), opts).with_context(|| format!("writing {name}"))
+    fsutil::atomic_write_at(dir, name, &bytes, opts).with_context(|| format!("writing {name}"))
 }
 
 /// Loads existing secrets keys without creating any directory or key file.

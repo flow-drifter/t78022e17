@@ -11,7 +11,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use picket_api::helper::{ApplyResponse, Conditions, InterfaceMode, RulesRepaired, SetStatus};
+use picket_helper_api::helper::{ApplyResponse, Conditions, InterfaceMode, RulesRepaired, SetStatus};
 use tokio::sync::{Notify, oneshot};
 
 use crate::rules::Desired;

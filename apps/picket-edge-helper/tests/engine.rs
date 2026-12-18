@@ -17,8 +17,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::*;
-use picket_api::edge_config::FwMode;
-use picket_api::helper::{IfName, sets};
 use picket_edge_helper::backend::{Backend, SetOp, kernel_set};
 use picket_edge_helper::engine::{Engine, Mode, kernel_sets};
 use picket_edge_helper::fake::FakeBackend;
@@ -29,6 +27,8 @@ use picket_edge_helper::iptables::{ExecError, Family, TableName};
 use picket_edge_helper::rules::{RULES_FILE, RulesFile};
 use picket_edge_helper::shared::Shared;
 use picket_edge_helper::snapshot::{self, SNAP_FILE};
+use picket_helper_api::FwMode;
+use picket_helper_api::helper::{IfName, sets};
 
 const WAN: &str = "UBIOS_LAN_WAN_USER";
 
@@ -1278,8 +1278,8 @@ fn a_wildcard_redirect_loses_coverage_when_its_target_leaves_the_gateway() {
 
 // ---- UniFi's local networks (issue #47) ------------------------------------------------------
 
-use picket_api::helper::{LocalDst, MAX_LOCAL_DST_NETS};
 use picket_edge_helper::ipset::{SetFamily, SetType};
+use picket_helper_api::helper::{LocalDst, MAX_LOCAL_DST_NETS};
 
 const LOCAL4: &str = "UBIOS_local_zoned_subnets";
 const LOCAL6: &str = "UBIOS6_local_zoned_subnets";
@@ -1802,7 +1802,7 @@ fn each_network_has_its_own_check_and_ipv6_choice() {
     g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
     g.b.set_table(Family::V6, TableName::Nat, &fx("nat6-redirect-present.rules"));
     let mut r = lan();
-    let one = |i: &str, ipv6: bool| picket_api::helper::RedirectCheck {
+    let one = |i: &str, ipv6: bool| picket_helper_api::helper::RedirectCheck {
         interfaces: vec![i.into()],
         ..redirect(ipv6)
     };
@@ -1826,8 +1826,8 @@ fn each_network_has_its_own_check_and_ipv6_choice() {
     );
     assert!(!fwd.iter().any(|x| x.starts_with("-i br0 ")), "{fwd:#?}");
     // A proven redirect names the listener it reaches, so the edge never takes it for another.
-    let l = picket_api::helper::ListenerTarget { port: 5335 };
-    let proven = |c: &picket_api::helper::Conditions, i: &str, f: &str| {
+    let l = picket_helper_api::helper::ListenerTarget { port: 5335 };
+    let proven = |c: &picket_helper_api::helper::Conditions, i: &str, f: &str| {
         c.dns_coverage
             .iter()
             .find(|d| d.interface == i && d.family == f)
@@ -1837,7 +1837,7 @@ fn each_network_has_its_own_check_and_ipv6_choice() {
     assert_eq!(proven(&c, "br0", "ipv6"), Some(l));
     assert_eq!(proven(&c, "br10", "ipv6"), None, "a reject names none");
     // Another port: the redirects in place reach the old one.
-    r.redirect = vec![picket_api::helper::RedirectCheck {
+    r.redirect = vec![picket_helper_api::helper::RedirectCheck {
         port: 5300,
         ..one("br0", true)
     }];
@@ -2216,7 +2216,7 @@ fn a_redirect_only_network_gets_its_ipv6_reject_proven() {
     );
     g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
     let mut r = req(&[("br0", FwMode::Enforce)]);
-    r.redirect = vec![picket_api::helper::RedirectCheck {
+    r.redirect = vec![picket_helper_api::helper::RedirectCheck {
         interfaces: vec!["br10".into()],
         ..redirect(false)
     }];

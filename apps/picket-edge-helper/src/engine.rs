@@ -13,8 +13,8 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, sync_channel};
 use std::time::{Duration, Instant};
 
 use ipnet::IpNet;
-use picket_api::edge_config::FwMode;
-use picket_api::helper::{
+use picket_helper_api::FwMode;
+use picket_helper_api::helper::{
     ApplyRequest, ApplyResponse, CatchAllFinding, Conditions, DnsCoverage, FwNetwork, HelperError, IfName,
     ListenerTarget, LocalDst, MAX_LOCAL_DST_NETS, MAX_LOCAL_DST_TOTAL, RedirectCheck, RulesRepaired,
     SetStatus, error_code, sets,
@@ -1931,8 +1931,12 @@ impl<B: Backend> Engine<B> {
 
     fn publish_pass(&mut self, mode: Mode, rep: &PassReport, cond: Conditions, timed_status: Vec<SetStatus>) {
         let repaired = mode != Mode::Startup && (!rep.repaired.is_empty() || !rep.recreated.is_empty());
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "wall-clock timestamp for StatusResponse.last_repair in the standalone helper"
+        )]
         let last_repair =
-            repaired.then(|| picket_api::time::format_secs(&picket_api::time::Timestamp::now()));
+            repaired.then(|| picket_helper_api::format_rfc3339_secs(std::time::SystemTime::now()));
         let interfaces = self.desired.interface_modes();
         let pending = rep.pending.clone();
         let rules_ok = rep.rules_ok;
@@ -2416,7 +2420,7 @@ mod tests {
         within_budget(&mut v6);
         c.local_dst = v4.into_iter().chain(v6).collect();
         let bytes = serde_json::to_vec(&c).unwrap().len();
-        assert!(bytes < picket_api::helper::MAX_FRAME / 2, "{bytes} bytes");
+        assert!(bytes < picket_helper_api::helper::MAX_FRAME / 2, "{bytes} bytes");
     }
 
     #[test]

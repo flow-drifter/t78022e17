@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use bytes::{Bytes, BytesMut};
-use picket_api::helper::{ApplyResponse, HelperError, kind};
+use picket_helper_api::helper::{ApplyResponse, HelperError, kind};
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;

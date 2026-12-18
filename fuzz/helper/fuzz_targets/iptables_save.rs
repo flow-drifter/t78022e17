@@ -8,12 +8,12 @@
 use std::time::{Duration, Instant};
 
 use libfuzzer_sys::fuzz_target;
-use picket_api::edge_config::FwMode;
 use picket_edge_helper::iptables::exec::{restore_bytes, save_text};
 use picket_edge_helper::iptables::layout;
 use picket_edge_helper::iptables::model::Table;
 use picket_edge_helper::iptables::nat::{IfAddr, redirect_present};
 use picket_edge_helper::iptables::plan::{Family, Want, plan};
+use picket_helper_api::FwMode;
 
 /// Longest the placement, plan and redirect checks may take for one input.
 const LIMIT: Duration = Duration::from_secs(2);

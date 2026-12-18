@@ -164,9 +164,11 @@ pub struct Schema {
 /// unchanged full profile browser lists (#934); `bundles.suricata_rules` enables generated
 /// Suricata 8.0.7+ dataset rulesets per block or allow bundle, with persistent SID blocks in
 /// `suricata_sid_blocks` and published archive metadata in `suricata_lists` (#940).
+/// Version 62: `edge_keys` stores both hybrid public keys (`x25519_public`, `mlkem768_public`)
+/// for the v2 X25519 + ML-KEM-768 secrets envelope (decision record 0131).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 61,
+    version: 62,
     sql: CORE_SQL,
 };
 
@@ -1184,12 +1186,13 @@ CREATE TABLE edge_envelopes (
 ) STRICT;
 CREATE INDEX edge_envelopes_edge ON edge_envelopes(edge_id, created_at);
 
--- The secrets key each edge reported over its authenticated session (decision record 0131):
--- the public half core seals that edge's envelopes to.
+-- The hybrid secrets key each edge reported over its authenticated session (decision record 0131):
+-- the X25519 and ML-KEM-768 public keys core seals that edge's envelopes to.
 CREATE TABLE edge_keys (
     edge_id TEXT PRIMARY KEY,
     key_id TEXT NOT NULL,
-    public_key TEXT NOT NULL,
+    x25519_public TEXT NOT NULL,
+    mlkem768_public TEXT NOT NULL,
     enrolled_at TEXT NOT NULL
 ) STRICT;
 

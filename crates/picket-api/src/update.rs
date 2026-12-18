@@ -67,14 +67,7 @@ pub struct UnitsOutput {
 
 pub const UNITS_FORMAT: u32 = 1;
 
-/// True when `v` matches `^[0-9]+\.[0-9]+\.[0-9]+$` (edge.md §14).
-pub fn is_release_version(v: &str) -> bool {
-    let parts: Vec<&str> = v.split('.').collect();
-    parts.len() == 3
-        && parts
-            .iter()
-            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-}
+pub use picket_helper_api::is_release_version;
 
 /// Compares two release versions numerically; `None` if either is malformed.
 pub fn compare_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {

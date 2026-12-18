@@ -1332,10 +1332,12 @@ pub fn enroll_key(
         return Ok(false);
     }
     let n = tx.execute(
-        "INSERT INTO edge_keys(edge_id, key_id, public_key, enrolled_at) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(edge_id) DO UPDATE SET key_id = excluded.key_id, public_key = excluded.public_key,
+        "INSERT INTO edge_keys(edge_id, key_id, x25519_public, mlkem768_public, enrolled_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(edge_id) DO UPDATE SET key_id = excluded.key_id,
+            x25519_public = excluded.x25519_public, mlkem768_public = excluded.mlkem768_public,
             enrolled_at = excluded.enrolled_at WHERE edge_keys.key_id <> excluded.key_id",
-        params![edge, k.id, k.public, now],
+        params![edge, k.id, k.x25519, k.mlkem768, now],
     )?;
     if n > 0 {
         tracing::info!(edge, key = %picket_api::ids::short_id(&k.id), "edge secrets key enrolled");

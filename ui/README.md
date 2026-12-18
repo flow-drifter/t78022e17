@@ -56,8 +56,8 @@ CI fails on drift: core's unit test `the_uis_document_is_the_codes` fails while
 `src/api/openapi.json` differs from the code's document, and the UI job fails while
 `src/api/schema.d.ts` differs from `npm run gen:api`'s output.
 
-The two version-scoped npm overrides keep Hey API’s generator on patched releases of
-`js-yaml` and `cross-spawn`. Remove them when the upstream pins are updated.
+The version-scoped npm overrides keep Hey API’s generator on patched releases of
+`js-yaml`, `cross-spawn` and `semver`. Remove them when the upstream pins are updated.
 
 Entity forms are rendered from the bundled document's component schemas, so a new field in core
 shows up in the UI after this step without UI code.

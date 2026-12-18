@@ -18,13 +18,13 @@ use std::net::IpAddr;
 
 use common::*;
 use ipnet::IpNet;
-use picket_api::edge_config::FwMode;
-use picket_api::helper::{Conditions, FwNetwork};
 use picket_edge_helper::engine::Mode;
 use picket_edge_helper::ipset::{Elem, SetFamily, SetType};
 use picket_edge_helper::iptables::model::{Spec, Table};
 use picket_edge_helper::iptables::plan::chain_rules;
 use picket_edge_helper::iptables::{ExecError, Family, TableName};
+use picket_helper_api::FwMode;
+use picket_helper_api::helper::{Conditions, FwNetwork};
 
 const WAN: &str = "UBIOS_LAN_WAN_USER";
 const FWD: &str = "PICKET-FWD";
@@ -279,7 +279,7 @@ fn verdict(g: &Env, x: &Fam, granted: &[&str], iface: &str, src: &str, dst: &str
         .expect("the zone chain decides")
 }
 
-fn both_enforce() -> picket_api::helper::ApplyRequest {
+fn both_enforce() -> picket_helper_api::helper::ApplyRequest {
     req(&[("br0", FwMode::Enforce), ("br10", FwMode::Enforce)])
 }
 
@@ -571,7 +571,7 @@ fn a_network_is_not_active_while_its_guards_are_missing() {
 
 // ---- family-scoped failures -----------------------------------------------------------------
 
-fn coverage<'a>(c: &'a Conditions, iface: &str, f: Family) -> &'a picket_api::helper::DnsCoverage {
+fn coverage<'a>(c: &'a Conditions, iface: &str, f: Family) -> &'a picket_helper_api::helper::DnsCoverage {
     c.dns_coverage
         .iter()
         .find(|d| d.interface == iface && d.family == f.label())
@@ -588,7 +588,7 @@ fn assert_states(c: &Conditions, f: Family, state: &str, reason: Option<&str>) {
 
 /// Both networks enforce, with the IPv6 DNS reject on both (a redirect without IPv6), and an
 /// Object Manager rule below IPv6's Block All only (an IPv6-only `shadowed_rules`).
-fn with_reject() -> (Env, picket_api::helper::ApplyRequest) {
+fn with_reject() -> (Env, picket_helper_api::helper::ApplyRequest) {
     let g = gateway("", "", [true, true]);
     let six = format!(
         "{}-A {WAN} -d 2001:db8:ee::/48 -m comment --comment \"GEN_BLK_FP lab\" -j DROP\n",
@@ -708,7 +708,7 @@ fn policy(id: u32, m: &str, target: &str) -> String {
 }
 
 /// br0 gets no accepting jump and reports why; br10, whose block is above none of it, is active.
-fn assert_br0_withheld(g: &Env, r: &picket_api::helper::ApplyResponse, needle: &str) {
+fn assert_br0_withheld(g: &Env, r: &picket_helper_api::helper::ApplyResponse, needle: &str) {
     for x in [&V4, &V6] {
         let n = net(&r.conditions, "br0", x.f);
         assert_eq!(n.state, "unavailable", "{n:?}");

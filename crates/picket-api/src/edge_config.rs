@@ -961,14 +961,7 @@ pub struct LookupProviderConfig {
 // ---------------------------------------------------------------------------------------------
 // Firewall and UniFi (edge-firewall.md, edge-unifi.md §3)
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum FwMode {
-    Enforce,
-    #[default]
-    Monitor,
-    Off,
-}
+pub use picket_helper_api::FwMode;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]

@@ -32,11 +32,6 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use picket_api::edge_config::FwMode;
-use picket_api::helper::{
-    ApplyRequest, Conditions, DumpRequest, FwNetwork, IfName, InterfaceMode, LocalDst, RedirectCheck,
-    SetEntry, sets, sets::pair_set,
-};
 use picket_edge_helper::backend::{Backend, RealBackend, SetOp, kernel_set};
 use picket_edge_helper::dump::{self, DumpStore};
 use picket_edge_helper::engine::{Engine, Mode, kernel_sets};
@@ -49,6 +44,11 @@ use picket_edge_helper::iptables::plan::{chain_rules, dns6_rules};
 use picket_edge_helper::iptables::{Family, TableName};
 use picket_edge_helper::shared::Shared;
 use picket_edge_helper::snapshot;
+use picket_helper_api::FwMode;
+use picket_helper_api::helper::{
+    ApplyRequest, Conditions, DumpRequest, FwNetwork, IfName, InterfaceMode, LocalDst, RedirectCheck,
+    SetEntry, sets, sets::pair_set,
+};
 
 const INNER: &str = "PICKET_HELPER_KERNEL_INNER";
 /// The helper's `PATH` for iptables (`iptables::exec`): the backend found there is the one tested.

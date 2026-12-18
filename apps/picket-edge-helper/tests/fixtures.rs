@@ -14,12 +14,12 @@
 mod common;
 
 use common::*;
-use picket_api::edge_config::FwMode;
-use picket_api::helper::{ApplyRequest, CatchAllFinding, RedirectCheck};
 use picket_edge_helper::engine::Mode;
 use picket_edge_helper::ipset::{SetFamily, SetType};
 use picket_edge_helper::iptables::plan::chain_rules;
 use picket_edge_helper::iptables::{Family, TableName};
+use picket_helper_api::FwMode;
+use picket_helper_api::helper::{ApplyRequest, CatchAllFinding, RedirectCheck};
 
 const WAN: &str = "UBIOS_LAN_WAN_USER";
 
@@ -60,8 +60,8 @@ fn assert_only_monitor_above(rules: &[String], anchor: &str) {
 /// The conditions without `local_dst`, which only reports UniFi's local networks (here: no set,
 /// so unavailable) and is no finding about the layout.
 /// The conditions the edge raises, without the per-network reports.
-fn findings(c: &picket_api::helper::Conditions) -> picket_api::helper::Conditions {
-    picket_api::helper::Conditions {
+fn findings(c: &picket_helper_api::helper::Conditions) -> picket_helper_api::helper::Conditions {
+    picket_helper_api::helper::Conditions {
         local_dst: vec![],
         fw_networks: vec![],
         dns_coverage: vec![],

@@ -759,7 +759,11 @@ async fn a_held_config_still_revokes_controller_writes() {
     drop(ws);
 
     let mut h = hello("unsealable");
-    h["have"]["secrets_key"] = json!({"id":envelope::key_id(&[0;32]), "public":"A".repeat(43)});
+    let unsealable = envelope::PublicKey::new(
+        [0; envelope::X25519_PUBLIC_LEN],
+        [0; envelope::ML_KEM_768_PUBLIC_LEN],
+    );
+    h["have"]["secrets_key"] = json!(unsealable.to_report());
     let (_ws, _) = edge.session(h).await;
     connect(&c, &edge, json!({"url": "https://another.example"})).await;
     publisher.render(&c.state, None).await.unwrap();

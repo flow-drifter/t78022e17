@@ -8,8 +8,6 @@ use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
-use picket_api::diag_relay::{self, Relay};
-use picket_api::helper::DEFAULT_SOCKET;
 use picket_edge_helper::backend::RealBackend;
 use picket_edge_helper::engine::{self, Cmd, Engine};
 use picket_edge_helper::iptables;
@@ -17,13 +15,15 @@ use picket_edge_helper::server::{self, Server, ServerConfig};
 use picket_edge_helper::shared::Shared;
 use picket_edge_helper::watch::{self, LockWatch};
 use picket_edge_helper::{cli, fast, users};
+use picket_helper_api::diag_relay::{self, Relay};
+use picket_helper_api::helper::DEFAULT_SOCKET;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{oneshot, watch as tokio_watch};
 
 #[derive(Parser)]
 #[command(
     name = "picket-edge-helper",
-    version = picket_api::release_version(),
+    version = picket_helper_api::release_version(),
     about = "Picket's ipset and iptables helper"
 )]
 struct Cli {
@@ -76,7 +76,7 @@ enum OnOff {
 }
 
 /// Where `run`'s diagnostic lines go when stderr isn't a terminal: the edge's relay socket, else
-/// stderr (picket_api::diag_relay). Unset for `disable` and `enable`, whose callers read their
+/// stderr (picket_helper_api::diag_relay). Unset for `disable` and `enable`, whose callers read their
 /// stderr, and for a run on a terminal.
 static RELAY: OnceLock<Relay> = OnceLock::new();
 
@@ -168,8 +168,8 @@ fn main() -> ExitCode {
         Command::DnsBypass { state, socket } => control(
             &socket,
             match state {
-                OnOff::On => picket_api::helper::kind::DNS_BYPASS_ON,
-                OnOff::Off => picket_api::helper::kind::DNS_BYPASS_OFF,
+                OnOff::On => picket_helper_api::helper::kind::DNS_BYPASS_ON,
+                OnOff::Off => picket_helper_api::helper::kind::DNS_BYPASS_OFF,
             },
         ),
     };
@@ -428,7 +428,7 @@ mod tests {
         assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
         assert_eq!(
             err.to_string(),
-            format!("picket-edge-helper {}\n", picket_api::release_version())
+            format!("picket-edge-helper {}\n", picket_helper_api::release_version())
         );
     }
 }

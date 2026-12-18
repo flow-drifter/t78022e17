@@ -2,12 +2,12 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use picket_api::helper::{IfName, MAX_TIMEOUT_S};
 use picket_edge_helper::backend::{Backend, kernel_set};
 use picket_edge_helper::engine::kernel_sets;
 use picket_edge_helper::fake::FakeBackend;
 use picket_edge_helper::ipset::CreateSpec;
 use picket_edge_helper::snapshot::{SNAP_FILE, restore};
+use picket_helper_api::helper::{IfName, MAX_TIMEOUT_S};
 
 fuzz_target!(|data: &[u8]| {
     let b = FakeBackend::new();

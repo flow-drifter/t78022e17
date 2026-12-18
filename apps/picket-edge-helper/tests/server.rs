@@ -47,7 +47,7 @@ struct H {
 }
 
 fn harness(cfg: ServerConfig) -> H {
-    let dir = tempfile::tempdir_in(picket_api::socket_test_base()).unwrap();
+    let dir = tempfile::tempdir_in(picket_helper_api::socket_test_base()).unwrap();
     let path = dir.path().join("helper.sock");
     let b = Arc::new(FakeBackend::new());
     b.set_table(
@@ -154,7 +154,7 @@ async fn hello_subscribes_to_events() {
     let r = edge.call("hello", json!({"proto_version": 3})).await;
     assert_eq!(r["type"], "hello");
     assert_eq!(r["data"]["proto_version"], 3);
-    assert_eq!(r["data"]["helper_version"], picket_api::VERSION);
+    assert_eq!(r["data"]["helper_version"], picket_helper_api::VERSION);
     // The CLI disables; the subscribed connection hears about it.
     let mut cli = Client::connect(&h).await;
     let r = cli.call("disable", Value::Null).await;
@@ -561,10 +561,10 @@ async fn dump_pages_a_large_set_within_the_frame_limit() {
                 .unwrap();
             let dst: std::net::Ipv6Addr = "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff".parse().unwrap();
             SetOp {
-                ingress: picket_api::helper::IfName::new("br0"),
+                ingress: picket_helper_api::helper::IfName::new("br0"),
                 set: "picket6",
                 elem: Elem::host_pair(src.into(), dst.into()),
-                timeout: Some(picket_api::helper::MAX_TIMEOUT_S),
+                timeout: Some(picket_helper_api::helper::MAX_TIMEOUT_S),
             }
         })
         .collect();
@@ -578,7 +578,7 @@ async fn dump_pages_a_large_set_within_the_frame_limit() {
         }
         let r = c.call("dump", req).await;
         assert_eq!(r["type"], "dump", "{r}");
-        assert!(serde_json::to_vec(&r).unwrap().len() < picket_api::helper::MAX_FRAME);
+        assert!(serde_json::to_vec(&r).unwrap().len() < picket_helper_api::helper::MAX_FRAME);
         pages.push(r["data"]["entries"].as_array().unwrap().len());
         match r["data"]["next_cursor"].as_str() {
             Some(n) => cursor = Some(n.to_string()),

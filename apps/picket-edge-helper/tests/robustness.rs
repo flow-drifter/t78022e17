@@ -17,8 +17,6 @@
 mod common;
 
 use common::fx;
-use picket_api::edge_config::FwMode;
-use picket_api::helper::IfName;
 use picket_edge_helper::backend::{Backend, kernel_set};
 use picket_edge_helper::engine::kernel_sets;
 use picket_edge_helper::fake::FakeBackend;
@@ -33,6 +31,8 @@ use picket_edge_helper::iptables::plan::{Family, Want, plan};
 use picket_edge_helper::rules::Desired;
 use picket_edge_helper::server::{Request, parse_request};
 use picket_edge_helper::snapshot::{self, SNAP_FILE};
+use picket_helper_api::FwMode;
+use picket_helper_api::helper::IfName;
 
 /// xorshift64*: deterministic, no dependency.
 struct Rng(u64);
@@ -264,7 +264,9 @@ fn socket_requests_and_ip_addr_json() {
             Ok((_, Request::Ensure(r))) => {
                 for e in &r.entries {
                     if let Ok(op) = to_op(e, true) {
-                        assert!((1..=picket_api::helper::MAX_TIMEOUT_S).contains(&op.timeout.unwrap()));
+                        assert!(
+                            (1..=picket_helper_api::helper::MAX_TIMEOUT_S).contains(&op.timeout.unwrap())
+                        );
                     }
                 }
             }

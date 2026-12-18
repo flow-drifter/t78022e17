@@ -204,7 +204,7 @@ impl Published {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EdgeKey {
     pub id: String,
-    pub public: [u8; 32],
+    pub public: picket_api::envelope::PublicKey,
 }
 
 /// What becomes of an edge's envelope in a render.
@@ -1705,18 +1705,19 @@ pub fn current_bundle_heads(c: &Connection) -> rusqlite::Result<BTreeMap<String,
 
 /// Each edge's secrets key (`edge_keys`); a row that doesn't check out is left out.
 pub fn edge_keys(c: &Connection) -> rusqlite::Result<BTreeMap<String, EdgeKey>> {
-    let mut st = c.prepare("SELECT edge_id, key_id, public_key FROM edge_keys")?;
+    let mut st = c.prepare("SELECT edge_id, key_id, x25519_public, mlkem768_public FROM edge_keys")?;
     let rows = st.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
         ))
     })?;
     let mut out = BTreeMap::new();
     for row in rows {
-        let (edge, id, public) = row?;
-        let k = picket_api::session::EdgeSecretsKey { id, public };
+        let (edge, id, x25519, mlkem768) = row?;
+        let k = picket_api::session::EdgeSecretsKey { id, x25519, mlkem768 };
         if let Some(public) = picket_api::envelope::reported_public(&k) {
             out.insert(edge, EdgeKey { id: k.id, public });
         }
@@ -2038,7 +2039,10 @@ mod tests {
     fn the_envelope_is_resealed_only_when_its_revisions_or_key_change() {
         let k = EdgeKey {
             id: "k1".into(),
-            public: [7; 32],
+            public: picket_api::envelope::PublicKey::new(
+                [7; picket_api::envelope::X25519_PUBLIC_LEN],
+                [7; picket_api::envelope::ML_KEM_768_PUBLIC_LEN],
+            ),
         };
         assert_eq!(
             plan_envelope(&rendered(&[], &[]), Some(&k), None),
@@ -2054,7 +2058,10 @@ mod tests {
         assert_eq!(plan_envelope(&r2, Some(&k), Some(&cur)), EnvelopePlan::Seal);
         let k2 = EdgeKey {
             id: "k2".into(),
-            public: [8; 32],
+            public: picket_api::envelope::PublicKey::new(
+                [8; picket_api::envelope::X25519_PUBLIC_LEN],
+                [8; picket_api::envelope::ML_KEM_768_PUBLIC_LEN],
+            ),
         };
         assert_eq!(plan_envelope(&r1, Some(&k2), Some(&cur)), EnvelopePlan::Seal);
         // The source of a value it holds can't answer: kept, even with another value changed.

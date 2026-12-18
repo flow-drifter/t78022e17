@@ -38,7 +38,7 @@ env:
   RUST_BACKTRACE: '1'
   # The edge side of the workspace. Its tests run natively on arm64 (edge-arm64), where the edge
   # ships. The x86_64 test shards run the rest.
-  EDGE_PACKAGES: picket-edge picket-edge-helper picket-edge-update picket-wire picket-rules picket-bundle picket-lookup picket-api
+  EDGE_PACKAGES: picket-edge picket-edge-helper picket-edge-update picket-wire picket-rules picket-bundle picket-lookup picket-api picket-helper-api
   # nextest's ci profile stops at the first failure. Every run but a PR's sets this, and the test
   # steps pass `--no-fail-fast`, so main reports every failing test.
   NEXTEST_NO_FAIL_FAST: ${{ github.event_name != 'pull_request' && 'true' || '' }}
@@ -468,9 +468,9 @@ jobs:
       - name: cargo clippy (package-ci)
         if: needs.changes.outputs.full == 'true'
         run: >-
-          cargo clippy --profile ci -p picket-api -p picket-edge-update
+          cargo clippy --profile ci -p picket-helper-api -p picket-api -p picket-edge-helper -p picket-edge-update
           --all-targets --locked
-          --features picket-api/package-ci,picket-edge-update/package-ci -- -D warnings
+          --features picket-helper-api/package-ci,picket-api/package-ci,picket-edge-update/package-ci -- -D warnings
 
       - name: cargo doc (broken links fail)
         if: needs.changes.outputs.full == 'true'
@@ -935,7 +935,7 @@ jobs:
         run: python3 -m unittest scripts/test_check_updater_deps.py -v
 
       # Also when the workspace-wide check fails (an unrelated advisory must not hide this one).
-      - name: Updater dependency allowlist (build-and-test.md §4)
+      - name: Privileged binary dependency policies
         if: ${{ !cancelled() && steps.install-deny.outcome == 'success' }}
         run: scripts/check-updater-deps.sh
 

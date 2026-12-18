@@ -10,8 +10,8 @@
 use std::collections::HashMap;
 
 use ipnet::IpNet;
-use picket_api::edge_config::FwMode;
-use picket_api::helper::{IfName, sets};
+use picket_helper_api::FwMode;
+use picket_helper_api::helper::{IfName, sets};
 
 use super::layout::{self, CatchAll, DNS6, FWD, Found, MON, NetPlace, OUR_CHAINS, Scopes, is_ours};
 use super::model::{Chain, Table, norm_text};
