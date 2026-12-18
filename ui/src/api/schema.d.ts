@@ -948,6 +948,11 @@ export type BuildQueued = {
     queued: boolean;
 };
 
+/**
+ * Whether the rules Explain evaluated match the bundle's currently built version.
+ */
+export type BuiltMatch = 'same' | 'differs' | 'not_built';
+
 export type BundleDef = {
     /**
      * What the bundle is for, in plain text: at most 500 characters, no control characters.
@@ -1005,6 +1010,12 @@ export type BundleDetail = {
      * or waiting.
      */
     attempt: number;
+    /**
+     * Member feeds whose entries changed after the last build's recorded run (or that are not in
+     * the last build yet). Empty when the built version already holds every member's current
+     * entries.
+     */
+    behind_feeds: Array<string>;
     /**
      * The browser list's URL path on the downloads port (`services` in GET identity), when the
      * bundle has one.
@@ -1168,6 +1179,12 @@ export type BundleStatus = {
      * or waiting.
      */
     attempt: number;
+    /**
+     * Member feeds whose entries changed after the last build's recorded run (or that are not in
+     * the last build yet). Empty when the built version already holds every member's current
+     * entries.
+     */
+    behind_feeds: Array<string>;
     /**
      * The browser list's URL path on the downloads port (`services` in GET identity), when the
      * bundle has one.
@@ -3402,6 +3419,10 @@ export type ExplainMatch = {
  * How the bundle's rules decide.
  */
 export type Explanation = {
+    /**
+     * Whether the bundle's currently built version already holds the evaluated content.
+     */
+    built: BuiltMatch;
     bundle: string;
     /**
      * The feed runs read (the feeds as they stand now, or the version's with `head=`).
@@ -19446,6 +19467,7 @@ export interface components {
     BrowserList: BrowserList;
     BudgetFit: BudgetFit;
     BuildQueued: BuildQueued;
+    BuiltMatch: BuiltMatch;
     BundleDef: BundleDef;
     BundleDefPage: BundleDefPage;
     BundleDetail: BundleDetail;

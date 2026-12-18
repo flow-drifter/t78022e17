@@ -18,7 +18,7 @@ function explainRoutes(answers: Record<string, Rec | number>): Route[] {
   return Object.entries(answers).map(([bundle, a]) =>
     typeof a === "number"
       ? { method: "GET", path: `/bundles/${bundle}/explain`, status: a, body: { error: { code: "internal", message: "matcher failed" } } }
-      : { method: "GET", path: `/bundles/${bundle}/explain`, body: { bundle, name: "ads.example", step: null, matches: [], feed_runs: {}, ...a } },
+      : { method: "GET", path: `/bundles/${bundle}/explain`, body: { bundle, name: "ads.example", step: null, matches: [], feed_runs: {}, built: "same", ...a } },
   );
 }
 const stock = (fixtures as unknown as Record<string, { items: Rec[] }>)["/profiles"]!.items[0];
@@ -66,7 +66,7 @@ describe("Check a name", () => {
   });
 
   it("says 'no rule', not 'allowed', when nothing matches, with the limit of what Explain reads", async () => {
-    mockApi(explainRoutes({ "allow-common": blocked["allow-common"], "block-common": { outcome: "none", feed_runs: { canaries: 1, "manual-block": 8 } } }));
+    mockApi(explainRoutes({ "allow-common": blocked["allow-common"], "block-common": { outcome: "none", feed_runs: { canaries: 1, "manual-block": 8 }, built: "differs" } }));
     renderApp("/check?name=ads.example&profile=default");
     const head = await screen.findByRole("region", { name: "What the lists say" }, T);
     expect(within(head).getByText("With today's list content, the lists of profile Default have no rule for ads.example.")).toBeInTheDocument();

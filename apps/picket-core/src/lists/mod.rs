@@ -595,7 +595,7 @@ impl SourceRead {
         let mut v = Vec::new();
         let mut pins = Vec::new();
         for s in specs {
-            let crate::entries::Snapshot { runs, pin } = spec::snapshot(entries, s);
+            let crate::entries::Snapshot { runs, pin, .. } = spec::snapshot(entries, s);
             pins.push(pin);
             let mut members: Vec<usize> = (0..s.members.len())
                 .filter(|i| s.members[*i].takes(picket_rules::RuleType::Browser))
@@ -1140,7 +1140,7 @@ impl crate::scheduler::HeavyJob for ListJob {
 /// any pattern in an allow bundle, an exception or `$dnsrewrite` pattern in a block bundle; core
 /// doesn't analyse patterns, which only keeps rules).
 fn prevents_pruning(c: &Connection, entries: &Entries, s: &Spec) -> Result<bool> {
-    let crate::entries::Snapshot { runs, pin: _pin } = spec::snapshot(entries, s);
+    let crate::entries::Snapshot { runs, pin: _pin, .. } = spec::snapshot(entries, s);
     let view = crate::compiler::source::View::new(entries, s, &runs);
     let mut bad = 0u64;
     let Ok(pats) = view.patterns(c, crate::compiler::build::MAX_PATTERN_RULES, &mut bad)? else {

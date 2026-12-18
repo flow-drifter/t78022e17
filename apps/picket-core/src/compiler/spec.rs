@@ -241,6 +241,25 @@ pub fn snapshot(entries: &Entries, spec: &Spec) -> Snapshot {
     entries.snapshot(spec.members.iter().map(|m| m.feed.as_str()))
 }
 
+/// Member feeds in `changed` that have newer entry changes than `built` (or are absent from
+/// `built`). Sorted by feed id because `Runs` is a `BTreeMap`.
+pub fn behind_feeds(built: &Runs, changed: &Runs) -> Vec<String> {
+    changed
+        .iter()
+        .filter(|(f, ch)| built.get(*f).is_none_or(|&r| r < **ch))
+        .map(|(f, _)| f.clone())
+        .collect()
+}
+
+/// True when `built` covers the same member feed set as `changed` and every member's recorded
+/// run is at or past its latest entry-changing run.
+pub fn feeds_up_to_date(built: &Runs, changed: &Runs) -> bool {
+    built.len() == changed.len()
+        && changed
+            .iter()
+            .all(|(f, ch)| built.get(f).is_some_and(|&r| r >= *ch))
+}
+
 /// Parses a stored `{feed: run}` object (`feed_runs_json`).
 pub fn parse_runs(s: &str) -> Runs {
     serde_json::from_str::<BTreeMap<String, serde_json::Value>>(s)

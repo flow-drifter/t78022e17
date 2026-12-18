@@ -352,7 +352,11 @@ async fn mark(s: &SharedState, feed: &str, action: &'static str) -> anyhow::Resu
         s.db.write(move |c| {
             let tx = c.transaction()?;
             tx.execute(
-                "UPDATE feed_state SET reviewed_at = ?2, review_action = ?3 WHERE feed_id = ?1",
+                "UPDATE feed_state
+                 SET reviewed_at = ?2,
+                     review_action = ?3,
+                     added_pending = CASE WHEN ?3 = 'keep' THEN 0 ELSE added_pending END
+                 WHERE feed_id = ?1",
                 params![feed, clock.now_ts(), action],
             )?;
             let mut ch = AlertChanges::default();

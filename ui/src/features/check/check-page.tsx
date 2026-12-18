@@ -15,7 +15,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { useBundleStatuses, useEntities } from "@/api/queries";
+import { useEntities } from "@/api/queries";
 import { ApiError, NO_SUCH_ENDPOINT, errorMessage } from "@/api/errors";
 import type { Explanation, ProfileDef } from "@/api/types";
 import { effectiveScope } from "@/features/profiles/model";
@@ -62,7 +62,6 @@ const BUILT: Record<string, string> = {
   same: "The built version holds this content.",
   differs: "Its feeds changed since the bundle was built: the built version does not hold this content yet.",
   not_built: "The bundle has not been built: no edge has it.",
-  unknown: "Whether the built version holds this content is not known.",
 };
 
 const DECISION_TONE: Record<Preview["decision"]["kind"], keyof typeof TONE_SURFACE> = { local: "info", forward: "info", allow: "ok", block: "critical", replace: "info", none: "neutral", unknown: "attention" };
@@ -166,7 +165,6 @@ type Answers = Record<string, Explanation | { error: unknown }>;
 function Result({ name, qtype, profile }: Readonly<{ name: string; qtype: string; profile: ProfileDef }>) {
   const zones = useEntities("forward-zones");
   const providers = useEntities("lookup-providers");
-  const statuses = useBundleStatuses();
   // Only lookups that run before the reply can change it; each one's scope is the provider's and the attachment's together.
   const lookups: LookupScope[] | null = providers.data
     ? (profile.lookup_providers ?? [])
@@ -233,8 +231,7 @@ function Result({ name, qtype, profile }: Readonly<{ name: string; qtype: string
     else if ("error" in a) errors[b] = a.error;
     else explanations[b] = a;
   }
-  const byBundle = Object.fromEntries((statuses.data ?? []).map((s) => [s.bundle, s]));
-  const preview = previewFromLists({ name, profile, forwardZones: zones.data, explanations, statuses: statuses.data ? byBundle : undefined, missing, qtype }, lookups);
+  const preview = previewFromLists({ name, profile, forwardZones: zones.data, explanations, missing, qtype }, lookups);
   const said = headline(preview, name, profileName);
   return (
     <>

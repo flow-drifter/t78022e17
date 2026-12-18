@@ -25,7 +25,7 @@ function core(extra: Route[] = []) {
     ...extra,
     ...bundles.routes,
     ...profiles.routes,
-    { path: "/bundles/spare/status", body: { ...status, bundle: "spare", edges: {}, feed_runs: { "manual-block": 7 } } },
+    { path: "/bundles/spare/status", body: { ...status, bundle: "spare", edges: {}, feed_runs: { "manual-block": 7 }, behind_feeds: [] } },
     { path: "/bundles/spare/versions", body: base["/bundles/block-common/versions"] },
     { path: "/bundles/spare/safety-findings", body: base["/bundles/block-common/safety-findings"] },
     { path: "/bundles/allow-common/status", body: { ...status, bundle: "allow-common", purpose: "allow" } },
@@ -88,7 +88,7 @@ describe("a bundle's page", () => {
     const { calls } = core([
       {
         path: "/bundles/block-common/explain",
-        body: { bundle: "block-common", name: "ads.example", outcome: "block", step: null, feed_runs: { "manual-block": 7 }, matches: [{ feed: "manual-block", rule: "||ads.example^", line: 3, role: "decisive", level: null }] },
+        body: { bundle: "block-common", name: "ads.example", outcome: "block", step: null, feed_runs: { "manual-block": 7 }, built: "same", matches: [{ feed: "manual-block", rule: "||ads.example^", line: 3, role: "decisive", level: null }] },
       },
     ]);
     renderApp("/bundles/block-common");
@@ -264,7 +264,7 @@ describe("a bundle's settings", () => {
     const { calls } = core([
       {
         path: "/bundles/block-common/explain",
-        body: { bundle: "block-common", name: "ads.example", outcome: "block", step: null, feed_runs: { "manual-block": 7 }, matches: [{ feed: "manual-block", rule: "||ads.example^", line: 3, role: "decisive", level: null }] },
+        body: { bundle: "block-common", name: "ads.example", outcome: "block", step: null, feed_runs: { "manual-block": 7 }, built: "same", matches: [{ feed: "manual-block", rule: "||ads.example^", line: 3, role: "decisive", level: null }] },
       },
     ]);
     renderApp("/bundles/block-common/settings");

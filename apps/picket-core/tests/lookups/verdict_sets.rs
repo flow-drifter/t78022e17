@@ -75,6 +75,8 @@ async fn verdict_publication_advances_past_unrepresentable_stored_names() {
         q::<i64>(&s.c, "SELECT count(*) FROM verdict_set_state").await == 1
     })
     .await;
+    // Drain any duplicate base job queued during setup before driving publish_delta directly.
+    common::settled(&s.c).await;
 
     // A root Block belongs in the log even though its name cannot enter the verdict cache.
     s.post(vec![s.late("q9", "", "block", &now_ts())]).await;
@@ -90,6 +92,7 @@ async fn verdict_publication_advances_past_unrepresentable_stored_names() {
         q::<i64>(&s.c, "SELECT count(*) FROM lookup_verdicts WHERE name = ''").await,
         0
     );
+    stop_workers(&s.c).await;
     let generation = s.generation("q9");
     let newest = s.c.state.db.write(move |db| {
         let tx = db.transaction()?;
@@ -361,6 +364,7 @@ async fn verdict_sets_round_trip_through_the_edge_reader() {
             == 1
     })
     .await;
+    common::settled(&s.c).await;
     let first: String = q(&s.c, "SELECT head_id FROM verdict_set_state").await;
     // Verdicts from the log: Blocks and Cleans.
     let long_name = "a".repeat(picket_bundle::verdict::MAX_NAME);
@@ -626,6 +630,7 @@ async fn retention_collects_old_versions_and_tombstones() {
         q::<i64>(&s.c, "SELECT count(*) FROM verdict_set_state").await == 1
     })
     .await;
+    common::settled(&s.c).await;
     s.post(vec![s.late("q9", "bad.a.example", "block", &now_ts())])
         .await;
     wait_for("a delta", 20, || async {
@@ -732,6 +737,7 @@ async fn verdict_set_change_numbers_survive_retention() {
         q::<i64>(&s.c, "SELECT count(*) FROM verdict_set_state").await == 1
     })
     .await;
+    common::settled(&s.c).await;
     s.post(vec![s.late("q9", "bad.a.example", "block", &now_ts())])
         .await;
     wait_for("a delta", 20, || async {

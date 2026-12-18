@@ -1923,9 +1923,8 @@ async fn finish(cx: &BuildCx, ctx: &mut Ctx) -> Result<()> {
         max_shard_keys: ctx.spec.max_shard_keys,
         next_shard: hot.next,
         // A cold shard number is used only by a cold part: without one, the counter of the head
-        // the build planned from stands (numbers are never reused, bundles.md §4; a fresh
-        // build's too, #153 step 0), so a build that changes nothing gives the previous head back
-        // (§2 Determinism).
+        // the build planned from stands (numbers are never reused), so a rebuild of identical
+        // inputs and feed runs gives the previous head back.
         next_cold_shard: match &cold {
             Some(c) => c.next.max(ctx.next_cold_shard),
             None => ctx.kept_cold_shard,

@@ -1546,8 +1546,11 @@ impl IngestJob {
         let reg = state.entries.registry().clone();
         let dir = run.dir;
         let read_head = run.view.as_ref().map_or(0, |v| v.head_run);
+        let work_is_expire = matches!(self.work, Work::Expire);
+        let entries_changed = applied && (added.total() > 0 || removed.total() > 0 || work_is_expire);
         let head = Head {
             run: u64::try_from(run.run_id)?,
+            changed: entries_changed,
             open: changes.open,
             listed: changes.listed,
             dropped_min: changes.dropped_min,
@@ -1673,7 +1676,6 @@ impl IngestJob {
                 .collect::<Vec<_>>(),
         );
         let work_is_download = matches!(self.work, Work::Download(_));
-        let work_is_expire = matches!(self.work, Work::Expire);
         let work_is_import = matches!(self.work, Work::Import { .. });
         let import_id = match &self.work {
             Work::Import { import, source_gen } => Some((*import, *source_gen)),
@@ -2016,7 +2018,7 @@ impl IngestJob {
                 .set_floor(&self.feed, super::schedule::expires_floor(downloaded_dt, expires));
         }
         state.alerts.announce(ch);
-        if applied && (added.total() > 0 || removed.total() > 0 || work_is_expire) {
+        if entries_changed {
             state.feeds.dirty().mark(&bundles, &self.feed);
         }
         tracing::info!(feed = %self.feed, run = event_run, status = status.as_str(), kind = kind.as_str(),

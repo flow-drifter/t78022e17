@@ -262,6 +262,15 @@ pub struct Represents {
     pub built_at: Option<String>,
 }
 
+/// Whether the rules Explain evaluated match the bundle's currently built version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BuiltMatch {
+    Same,
+    Differs,
+    NotBuilt,
+}
+
 /// How the bundle's rules decide.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct Explanation {
@@ -274,6 +283,8 @@ pub struct Explanation {
     pub matches: Vec<ExplainMatch>,
     /// The feed runs read (the feeds as they stand now, or the version's with `head=`).
     pub feed_runs: BTreeMap<String, i64>,
+    /// Whether the bundle's currently built version already holds the evaluated content.
+    pub built: BuiltMatch,
     pub represents: Represents,
 }
 
@@ -743,6 +754,98 @@ async fn build_now(
     ))
 }
 
+struct ExplainTarget {
+    spec: Spec,
+    runs: spec::Runs,
+    built: BuiltMatch,
+    represents: Represents,
+    _pin: Option<crate::entries::Pin>,
+}
+
+fn load_explain_target(
+    c: &rusqlite::Connection,
+    bundle: &str,
+    head: Option<&str>,
+    current: Spec,
+    model: &crate::config::Model,
+    entries: &crate::entries::Entries,
+    now: jiff::Timestamp,
+) -> anyhow::Result<Result<ExplainTarget, crate::logs::replay::Unavailable>> {
+    let live = super::store::incarnation(c, bundle)?;
+    let build_row = super::store::build_row(c, bundle)?.filter(|r| live == Some(r.incarnation));
+    let has_built = build_row.as_ref().is_some_and(|r| {
+        if current.has_edge_bundle() {
+            r.head_id.is_some()
+        } else {
+            r.built_at.is_some()
+        }
+    });
+    match head {
+        Some(h) => match crate::logs::replay::load_version(c, bundle, h, model)? {
+            Err(u) => Ok(Err(u)),
+            Ok(v) => {
+                let built_at: Option<String> = c
+                    .query_row(
+                        "SELECT published_at FROM bundle_versions WHERE bundle_id = ?1 AND head_id = ?2",
+                        rusqlite::params![bundle, v.head_id],
+                        |r| r.get::<_, Option<String>>(0),
+                    )
+                    .optional()?
+                    .flatten();
+                let built = if !has_built {
+                    BuiltMatch::NotBuilt
+                } else if build_row.as_ref().and_then(|r| r.head_id.as_deref()) == Some(v.head_id.as_str()) {
+                    BuiltMatch::Same
+                } else {
+                    BuiltMatch::Differs
+                };
+                Ok(Ok(ExplainTarget {
+                    spec: v.spec,
+                    runs: v.runs,
+                    built,
+                    represents: Represents {
+                        kind: "head".into(),
+                        head: Some(v.head_id),
+                        built_at,
+                    },
+                    _pin: None,
+                }))
+            }
+        },
+        None => {
+            let crate::entries::Snapshot {
+                runs,
+                changed_runs,
+                pin,
+            } = spec::snapshot(entries, &current);
+            let built = if !has_built {
+                BuiltMatch::NotBuilt
+            } else {
+                let (eff, _) = super::tier::effective_in(c, &current, now)?;
+                let fresh = build_row.as_ref().is_some_and(|r| {
+                    r.definition_hash == eff.def_hash && spec::feeds_up_to_date(&r.feed_runs, &changed_runs)
+                });
+                if fresh {
+                    BuiltMatch::Same
+                } else {
+                    BuiltMatch::Differs
+                }
+            };
+            Ok(Ok(ExplainTarget {
+                spec: current,
+                runs,
+                built,
+                represents: Represents {
+                    kind: "current_feeds".into(),
+                    head: None,
+                    built_at: None,
+                },
+                _pin: Some(pin),
+            }))
+        }
+    }
+}
+
 async fn explain(
     State(s): State<SharedState>,
     ApiPath(id): ApiPath<String>,
@@ -782,38 +885,19 @@ async fn explain(
         ));
     }
     let bundle = id.clone();
+    let now = s.clock.now();
     let out =
         s.db.read(move |c| {
             // The version `head=` names, or the feeds as they stand now (pinned while read).
-            let (spec, runs, represents, _pin) = match &head {
-                Some(h) => match crate::logs::replay::load_version(c, &bundle, h, &model)? {
-                    Err(u) => return Ok::<_, anyhow::Error>(Err(u)),
-                    Ok(v) => {
-                        let built_at: Option<String> = c
-                            .query_row(
-                                "SELECT published_at FROM bundle_versions WHERE bundle_id = ?1 AND head_id = ?2",
-                                rusqlite::params![bundle, v.head_id],
-                                |r| r.get::<_, Option<String>>(0),
-                            )
-                            .optional()?
-                            .flatten();
-                        let represents = Represents {
-                            kind: "head".into(),
-                            head: Some(v.head_id.clone()),
-                            built_at,
-                        };
-                        (v.spec, v.runs, represents, None)
-                    }
-                },
-                None => {
-                    let crate::entries::Snapshot { runs, pin } = spec::snapshot(&entries, &current);
-                    let represents = Represents {
-                        kind: "current_feeds".into(),
-                        head: None,
-                        built_at: None,
-                    };
-                    (current, runs, represents, Some(pin))
-                }
+            let ExplainTarget {
+                spec,
+                runs,
+                built,
+                represents,
+                _pin,
+            } = match load_explain_target(c, &bundle, head.as_deref(), current, &model, &entries, now)? {
+                Ok(t) => t,
+                Err(u) => return Ok::<_, anyhow::Error>(Err(u)),
             };
             let view = View::new(&entries, &spec, &runs);
             let mut bad = 0u64;
@@ -889,6 +973,7 @@ async fn explain(
                 step: r.step.map(|s| format!("{s:?}").to_ascii_lowercase()),
                 matches,
                 feed_runs: runs.clone(),
+                built,
                 represents,
             }))
         })

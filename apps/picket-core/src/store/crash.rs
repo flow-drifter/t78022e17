@@ -207,6 +207,7 @@ fn run(w: &mut World, id: u64, hosts: std::ops::Range<u64>) -> Result<()> {
     }
     let head = Head {
         run: id,
+        changed: ch.added.iter().any(|&n| n > 0) || ch.removed.iter().any(|&n| n > 0),
         open: ch.open,
         listed: ch.listed,
         dropped_min: ch.dropped_min,

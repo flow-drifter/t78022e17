@@ -189,6 +189,7 @@ pub struct StoreRow {
     pub origin_id: String,
     pub first_run: u64,
     pub head_run: u64,
+    pub last_changed_run: u64,
     pub floor_run: u64,
     pub closed_run: Option<u64>,
     pub open: PerType<u64>,
@@ -208,6 +209,7 @@ impl StoreRow {
             segs,
             first_run: self.first_run,
             head_run: self.head_run,
+            last_changed_run: self.last_changed_run,
             floor_run: self.floor_run,
             closed_run: self.closed_run,
             open: self.open,
@@ -217,23 +219,24 @@ impl StoreRow {
     }
 }
 
-const STORE_COLUMNS: &str = "dir, feed_id, origin_id, first_run, head_run, floor_run, closed_run, open_by_type, \
-     listed_json, dropped_min_json, damaged";
+const STORE_COLUMNS: &str = "dir, feed_id, origin_id, first_run, head_run, last_changed_run, floor_run, \
+     closed_run, open_by_type, listed_json, dropped_min_json, damaged";
 
 fn store_row(r: &Row<'_>) -> Result<StoreRow> {
-    let listed: PerType<Option<(u64, i64)>> = from_json(&r.get::<_, String>(8)?)?;
+    let listed: PerType<Option<(u64, i64)>> = from_json(&r.get::<_, String>(9)?)?;
     Ok(StoreRow {
         dir: nat(r.get(0)?)?,
         feed_id: r.get(1)?,
         origin_id: r.get(2)?,
         first_run: nat(r.get(3)?)?,
         head_run: nat(r.get(4)?)?,
-        floor_run: nat(r.get(5)?)?,
-        closed_run: r.get::<_, Option<i64>>(6)?.map(nat).transpose()?,
-        open: from_json(&r.get::<_, String>(7)?)?,
+        last_changed_run: nat(r.get(5)?)?,
+        floor_run: nat(r.get(6)?)?,
+        closed_run: r.get::<_, Option<i64>>(7)?.map(nat).transpose()?,
+        open: from_json(&r.get::<_, String>(8)?)?,
         listed: listed.map(|l| l.map(|(id, at)| RunRef { id, at })),
-        dropped_min: from_json(&r.get::<_, String>(9)?)?,
-        damaged: r.get(10)?,
+        dropped_min: from_json(&r.get::<_, String>(10)?)?,
+        damaged: r.get(11)?,
     })
 }
 
@@ -394,11 +397,14 @@ pub fn scrubbed(c: &Connection, dir: u64, file: &str, at: i64) -> Result<()> {
     Ok(())
 }
 
-/// The store's state after a publication that changes its entries.
+/// The store's state after a publication.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Head {
     /// The run published.
     pub run: u64,
+    /// True when this publication changed the feed's effective entries (same semantic condition
+    /// that marks member bundles dirty) and should advance `last_changed_run`.
+    pub changed: bool,
     pub open: PerType<u64>,
     pub listed: PerType<Option<RunRef>>,
     pub dropped_min: PerType<Option<i64>>,
@@ -407,6 +413,11 @@ pub struct Head {
 fn write_head(c: &Connection, dir: u64, h: &Head, rebuilt: bool) -> Result<()> {
     let open_total = h.open.iter().fold(0u64, |a, b| a.saturating_add(*b));
     let listed = h.listed.map(|l| l.map(|r| (r.id, r.at)));
+    let last_changed = if rebuilt || h.changed {
+        ", last_changed_run = ?2"
+    } else {
+        ""
+    };
     // A rebuild replaces the history: runs before it cannot be read any more, and the store is
     // whole again.
     let rebuild = if rebuilt {
@@ -417,7 +428,7 @@ fn write_head(c: &Connection, dir: u64, h: &Head, rebuilt: bool) -> Result<()> {
     c.execute(
         &format!(
             "UPDATE feed_store SET head_run = ?2, first_run = CASE first_run WHEN 0 THEN ?2 ELSE first_run END,
-                 open_entries = ?3, open_by_type = ?4, listed_json = ?5, dropped_min_json = ?6{rebuild}
+                 open_entries = ?3, open_by_type = ?4, listed_json = ?5, dropped_min_json = ?6{last_changed}{rebuild}
              WHERE dir = ?1"
         ),
         params![
@@ -857,6 +868,7 @@ pub(crate) mod tests {
     fn head(at: u64, open: u64) -> Head {
         Head {
             run: at,
+            changed: true,
             open: [open, 0, 0],
             listed: [Some(run(at)), None, None],
             dropped_min: [None, Some(5), None],

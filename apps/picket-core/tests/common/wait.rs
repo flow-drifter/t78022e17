@@ -49,9 +49,9 @@ use tokio::sync::{broadcast, watch};
 
 use super::Core;
 
-/// The longest a helper here waits. It is far past any build these tests make, even on a loaded
-/// CI machine, so reaching it means the awaited thing will never happen.
-pub const LIMIT: Duration = Duration::from_secs(600);
+/// The longest a helper here waits. Shorter than nextest's 300 s kill limit so a stalled test
+/// panics here with its `pending` diagnostics instead of being killed silently.
+pub const LIMIT: Duration = Duration::from_secs(240);
 
 /// Core's change signals.
 pub struct Signals {
@@ -61,6 +61,7 @@ pub struct Signals {
     publisher: watch::Receiver<u64>,
     config: watch::Receiver<u64>,
     feeds_seen: watch::Receiver<u64>,
+    feeds_activity: watch::Receiver<u64>,
     edges_seen: watch::Receiver<u64>,
 }
 
@@ -73,6 +74,7 @@ impl Signals {
             publisher: state.edges.publisher.activity(),
             config: state.config.subscribe(),
             feeds_seen: state.feeds.config_seen().subscribe(),
+            feeds_activity: state.feeds.activity(),
             edges_seen: state.edges.config_seen.subscribe(),
         }
     }
@@ -92,6 +94,7 @@ impl Signals {
                 self.publisher.borrow_and_update();
                 self.config.borrow_and_update();
                 self.feeds_seen.borrow_and_update();
+                self.feeds_activity.borrow_and_update();
                 self.edges_seen.borrow_and_update();
                 if check().await {
                     return;
@@ -102,6 +105,7 @@ impl Signals {
                     r = self.publisher.changed() => gone(r),
                     r = self.config.changed() => gone(r),
                     r = self.feeds_seen.changed() => gone(r),
+                    r = self.feeds_activity.changed() => gone(r),
                     r = self.edges_seen.changed() => gone(r),
                 }
             }
@@ -128,7 +132,7 @@ fn gone(r: Result<(), watch::error::RecvError>) {
 pub fn pending(s: &SharedState) -> String {
     let h = s.scheduler.heavy.stats();
     format!(
-        "compiler {:?}; heavy lane running {:?}, {} queued; configuration generation {}, acted on by the compiler {}, the feeds {}, the edges {}; dirty bundles {:?}; edge publisher idle: {}",
+        "compiler {:?}; heavy lane running {:?}, {} queued; configuration generation {}, acted on by the compiler {}, the feeds {}, the edges {}; busy manual feeds {:?}; dirty bundles {:?}; edge publisher idle: {}",
         s.compiler.pending(),
         h.running,
         s.scheduler.heavy.depth(),
@@ -136,22 +140,25 @@ pub fn pending(s: &SharedState) -> String {
         s.compiler.config_seen(),
         s.feeds.config_seen().get(),
         s.edges.config_seen.get(),
+        s.feeds.busy_manual_feeds(),
         s.feeds.dirty().pending().keys().collect::<Vec<_>>(),
         s.edges.publisher.idle(),
     )
 }
 
 /// True when the compiler, the feeds and the edges have acted on the current configuration, no
-/// build is requested, queued or running, and the heavy lane is empty and idle. Each of them
-/// reacts to a commit in its own task, so without their marks a check right after a commit
-/// could pass before they queued the work it sets off. The marks are read first: each queues
-/// that work before it marks the generation seen, so the queues read after them hold it. Read
-/// after the queues, a subscriber could queue its work and mark it seen in between.
+/// manual feed run or follow-up is in flight, no build is requested, queued or running, and the
+/// heavy lane is empty and idle. Each of them reacts to a commit in its own task, so without
+/// their marks a check right after a commit could pass before they queued the work it sets off.
+/// The marks are read first: each queues that work before it marks the generation seen, so the
+/// queues read after them hold it. Read after the queues, a subscriber could queue its work and
+/// mark it seen in between.
 pub fn is_idle(s: &SharedState) -> bool {
     let generation = *s.config.subscribe().borrow();
     s.compiler.config_seen() >= generation
         && s.feeds.config_seen().get() >= generation
         && s.edges.config_seen.get() >= generation
+        && !s.feeds.manual_busy()
         && s.compiler.idle()
         && s.scheduler.heavy.idle()
 }
@@ -185,10 +192,10 @@ pub async fn idle(c: &Core) {
         .await;
 }
 
-/// Bundles whose last successful build recorded an older feed run than the feed's current snapshot,
-/// mapped to the snapshot's runs. Bundles that failed (`status != "ok"`) or never built
-/// successfully are skipped so deliberate build failures stay failed without retry loops;
-/// definition-hash mismatches are left to the configuration watch.
+/// Bundles whose last successful build recorded an older feed run than a feed's newest
+/// content-changing run (`last_changed_run`), mapped to the snapshot's changed runs. Bundles that
+/// failed (`status != "ok"`) or never built successfully are skipped so deliberate build failures
+/// stay failed without retry loops; definition-hash mismatches are left to the configuration watch.
 async fn behind_bundles(s: &SharedState) -> Vec<(String, picket_core::compiler::spec::Runs)> {
     let Ok(model) = s.config.model().await else {
         return Vec::new();
@@ -204,18 +211,15 @@ async fn behind_bundles(s: &SharedState) -> Vec<(String, picket_core::compiler::
         let live = picket_core::compiler::store::incarnations(c)?;
         let mut due = Vec::new();
         for spec in &specs {
-            let runs = picket_core::compiler::spec::snapshot(&entries, spec).runs;
+            let changed = picket_core::compiler::spec::snapshot(&entries, spec).changed_runs;
             let Some(row) = rows
                 .get(&spec.id)
                 .filter(|r| live.get(&spec.id) == Some(&r.incarnation) && r.status == "ok")
             else {
                 continue;
             };
-            if runs
-                .iter()
-                .any(|(f, run)| row.feed_runs.get(f).copied().unwrap_or(0) < *run)
-            {
-                due.push((spec.id.clone(), runs));
+            if !picket_core::compiler::spec::feeds_up_to_date(&row.feed_runs, &changed) {
+                due.push((spec.id.clone(), changed));
             }
         }
         Ok::<_, anyhow::Error>(due)

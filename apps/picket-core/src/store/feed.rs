@@ -54,6 +54,8 @@ pub struct FeedView {
     pub first_run: u64,
     /// The newest run published to the store.
     pub head_run: u64,
+    /// The newest run that changed entries in the store (0: none yet).
+    pub last_changed_run: u64,
     /// Runs below this one cannot be read any more (a fold dropped what they would need, or a
     /// rebuild replaced the history).
     pub floor_run: u64,
@@ -79,6 +81,7 @@ impl FeedView {
             segs: Vec::new(),
             first_run: 0,
             head_run: 0,
+            last_changed_run: 0,
             floor_run: 0,
             closed_run: None,
             open: [0; 3],
@@ -350,17 +353,34 @@ impl Registry {
         self: &Arc<Self>,
         feeds: impl IntoIterator<Item = &'a str>,
     ) -> (BTreeMap<String, i64>, PinGuard) {
+        let (runs, _changed, pin) = self.snapshot_with_changes(feeds);
+        (runs, pin)
+    }
+
+    /// Like [`Self::snapshot`], also returning each feed's semantic entry-change watermark
+    /// (`last_changed_run` of its live store, or `closed_run` of a deleted store with the same id
+    /// when newer) under the same lock.
+    pub fn snapshot_with_changes<'a>(
+        self: &Arc<Self>,
+        feeds: impl IntoIterator<Item = &'a str>,
+    ) -> (BTreeMap<String, i64>, BTreeMap<String, i64>, PinGuard) {
         let mut inner = lock(&self.inner);
         let mut runs = BTreeMap::new();
+        let mut changed_runs = BTreeMap::new();
         let mut pairs = Vec::new();
         for feed in feeds {
             let mut run = 0u64;
+            let mut changed = 0u64;
             let stores = inner.by_origin.get(feed).into_iter().flatten();
             for v in stores.filter_map(|d| inner.views.get(d)) {
                 match v.closed_run {
-                    Some(closed) => run = run.max(closed),
+                    Some(closed) => {
+                        run = run.max(closed);
+                        changed = changed.max(closed);
+                    }
                     None => {
                         run = run.max(v.head_run);
+                        changed = changed.max(v.last_changed_run);
                         if v.head_run > 0 {
                             pairs.push((v.dir, v.head_run));
                         }
@@ -368,12 +388,14 @@ impl Registry {
                 }
             }
             runs.insert(feed.to_string(), i64::try_from(run).unwrap_or(i64::MAX - 1));
+            changed_runs.insert(feed.to_string(), i64::try_from(changed).unwrap_or(i64::MAX - 1));
         }
         for (dir, run) in &pairs {
             *inner.pins.entry(*dir).or_default().entry(*run).or_insert(0) += 1;
         }
         (
             runs,
+            changed_runs,
             PinGuard {
                 reg: Arc::downgrade(self),
                 pairs,

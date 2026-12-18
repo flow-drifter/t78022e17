@@ -188,6 +188,7 @@ pub fn seed(
     }
     let head = Head {
         run,
+        changed: true,
         open,
         listed: row.listed,
         dropped_min,

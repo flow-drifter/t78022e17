@@ -202,6 +202,10 @@ impl Db {
     /// schema at this binary's version ([`schema::check`]).
     pub fn open(opts: DbOptions) -> Result<Self> {
         let mut writer_conn = open_connection(&opts, opts.writer_cache_kib)?;
+        // Acquire the write lock at BEGIN so read-then-write transactions wait on `busy_timeout`
+        // instead of failing immediately with SQLITE_BUSY on an upgrade behind an auxiliary
+        // IMMEDIATE connection (such as delivery trace attachment).
+        writer_conn.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
         let mut readers = Vec::with_capacity(opts.readers);
         for _ in 0..opts.readers.max(1) {
             readers.push(open_reader(&opts)?);
@@ -596,5 +600,62 @@ mod tests {
         let r: Result<(), anyhow::Error> = db.write(|_| panic!("boom")).await;
         assert!(r.is_err());
         assert!(db.ping(Duration::from_secs(2)).await);
+    }
+
+    #[tokio::test]
+    async fn writer_read_then_write_transaction_waits_for_auxiliary_immediate_lock() {
+        let d = tempfile::tempdir().unwrap();
+        let mut opts = DbOptions::core(d.path());
+        opts.path = d.path().join("t.db");
+        let db = Db::open(opts.clone()).unwrap();
+        db.write(|c| {
+            c.execute_batch(
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a');",
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let aux_path = opts.path.clone();
+        let holder = std::thread::spawn(move || {
+            let mut aux =
+                rusqlite::Connection::open_with_flags(&aux_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+                    .unwrap();
+            let tx = aux
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            locked_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            drop(tx);
+        });
+        locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let db2 = db.clone();
+        let writer = tokio::spawn(async move {
+            db2.write(|c| {
+                let tx = c.transaction()?;
+                let cur: String = tx.query_row("SELECT v FROM t WHERE id = 1", [], |r| r.get(0))?;
+                assert_eq!(cur, "a");
+                tx.execute("UPDATE t SET v = 'b' WHERE id = 1", [])?;
+                tx.commit()?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+        });
+
+        // Let the writer start its transaction while the auxiliary connection holds the lock.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        writer.await.unwrap().unwrap();
+
+        let got: String = db
+            .read(|c| Ok::<_, anyhow::Error>(c.query_row("SELECT v FROM t WHERE id = 1", [], |r| r.get(0))?))
+            .await
+            .unwrap();
+        assert_eq!(got, "b");
     }
 }
