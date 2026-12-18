@@ -976,6 +976,11 @@ pub fn scan_answers(
     since: jiff::Timestamp,
     limit: i64,
 ) -> anyhow::Result<Vec<AnswerRef>> {
+    if picket_wire::QName::from_text(name)
+        .is_ok_and(|n| picket_wire::reverse::is_private_reverse(n.as_name()))
+    {
+        return Ok(Vec::new());
+    }
     let mut out = Vec::new();
     let since_hour = crate::logs::partition::hour_start(&since);
     let mut parts = store.list()?;
@@ -1004,6 +1009,7 @@ pub fn scan_answers(
                  FROM events
                  WHERE qname = ?1 AND ts >= ?2 AND profile IN (SELECT value FROM json_each(?3))
                    AND rcode = 'NOERROR'
+                   AND (coalesce(step, -1) <> 0 OR coalesce(match_kind, '') <> 'local')
                    AND (decision = 'allow' OR (decision = 'rewrite' AND (coalesce(answers_json, '[]') <> '[]'
                         OR coalesce(targets_json, '[]') <> '[]' OR coalesce(cname_json, '[]') <> '[]'
                         OR response IS NOT NULL)))

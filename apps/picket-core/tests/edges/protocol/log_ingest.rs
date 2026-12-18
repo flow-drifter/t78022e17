@@ -1011,3 +1011,649 @@ async fn batches_an_unsynchronised_clock_cannot_misplace_are_stored() {
     assert_eq!(r.status(), 200);
     assert_eq!(times_in(&c, hour), [at.as_str()]);
 }
+
+async fn delete_edge(c: &common::Core, edge: &str) {
+    c.state
+        .config
+        .apply(EntityKind::Edge, Op::Delete(edge.to_string()), Actor::cli(), None)
+        .await
+        .unwrap();
+}
+
+async fn revoke_edge(c: &common::Core, edge: &FakeEdge, delete: bool) {
+    if delete {
+        delete_edge(c, &edge.id).await;
+    } else {
+        let replacement = FakeEdge::new(c, "edge-replacement");
+        replace_key(c, &edge.id, &replacement.fingerprint).await;
+    }
+}
+
+fn part_count(c: &common::Core, hour: Timestamp, sql: &str) -> i64 {
+    let Some(p) = picket_core::logs::LogStore::new(&c.state.data_dir)
+        .open(&hour, false)
+        .unwrap()
+    else {
+        return 0;
+    };
+    p.conn.query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+fn transition_query(boot: &str, seq: u64, at: &str, qname: &str, attempt_id: &str) -> Value {
+    let mut v = query(boot, seq, at, qname, None);
+    v["t"] = json!("transition");
+    v["attempt_id"] = json!(attempt_id);
+    v
+}
+
+async fn install_partition_pause(
+    c: &common::Core,
+    hour: Timestamp,
+    trigger: &'static str,
+) -> (tokio::sync::oneshot::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let store = picket_core::logs::LogStore::new(&c.state.data_dir);
+    let _ = store.open(&hour, true).unwrap().unwrap();
+    let (reached_tx, reached_rx) = tokio::sync::oneshot::channel::<()>();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+    let reached = std::sync::Mutex::new(Some(reached_tx));
+    let gate = std::sync::Mutex::new(Some(resume_rx));
+    c.state
+        .logs
+        .writer()
+        .with_partition(hour, move |p| {
+            p.conn.create_scalar_function(
+                "pause_write",
+                0,
+                rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+                move |_| {
+                    if let Some(tx) = reached.lock().unwrap().take() {
+                        tx.send(()).ok();
+                    }
+                    if let Some(rx) = gate.lock().unwrap().take() {
+                        rx.recv_timeout(Duration::from_secs(30))
+                            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+                    }
+                    Ok(0)
+                },
+            )?;
+            p.conn.execute_batch(trigger)?;
+            Ok(())
+        })
+        .await
+        .unwrap()
+        .expect("partition exists");
+    (reached_rx, resume_tx)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn key_replacement_and_deletion_block_queued_ordinary_and_transition_only_writes() {
+    for delete in [false, true] {
+        for transition_only in [false, true] {
+            for in_tx in [false, true] {
+                let c = common::start_core(plain()).await;
+                let edge = FakeEdge::registered(&c, "edge-a").await;
+                let now = Timestamp::now() - jiff::SignedDuration::from_mins(2);
+                let hour = picket_core::logs::partition::hour_start(&now);
+                let t = ts(now);
+                let wire = b"\x12\x34\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00queued answer";
+                let (ans, aid) = answer("b-queued", 1, &t, wire);
+                let lines = if transition_only {
+                    vec![transition_query("b-queued", 2, &t, "queued.example", "attempt-1")]
+                } else {
+                    vec![ans, query("b-queued", 2, &t, "queued.example", Some(&aid))]
+                };
+
+                let response = if in_tx {
+                    let trigger = if transition_only {
+                        "CREATE TRIGGER pause_t AFTER INSERT ON transition_only_seen WHEN NEW.seq = 2
+                         BEGIN SELECT pause_write(); END;"
+                    } else {
+                        "CREATE TRIGGER pause_q AFTER INSERT ON events WHEN NEW.qname = 'queued.example'
+                         BEGIN SELECT pause_write(); END;"
+                    };
+                    let (reached, resume) = install_partition_pause(&c, hour, trigger).await;
+                    let post = edge.post_logs_once(&lines);
+                    let revoke = async {
+                        tokio::time::timeout(Duration::from_secs(10), reached)
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        revoke_edge(&c, &edge, delete).await;
+                        resume.send(()).unwrap();
+                    };
+                    let (resp, ()) = tokio::join!(post, revoke);
+                    resp
+                } else {
+                    let store = picket_core::logs::LogStore::new(&c.state.data_dir);
+                    let _ = store.open(&hour, true).unwrap().unwrap();
+                    let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+                    let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+                    let writer = c.state.logs.writer().clone();
+                    let hold = tokio::spawn(async move {
+                        writer
+                            .with_partition(hour, move |_| {
+                                reached_tx.send(()).unwrap();
+                                resume_rx.recv_timeout(Duration::from_secs(30))?;
+                                Ok(())
+                            })
+                            .await
+                            .unwrap()
+                    });
+                    reached_rx.await.unwrap();
+                    let post = edge.post_logs_once(&lines);
+                    let revoke = async {
+                        common::wait::poll("register_boots committed", || async {
+                            q1::<i64>(
+                                &c,
+                                "SELECT count(*) FROM edge_boots WHERE edge_id = ?1 AND boot = 'b-queued'",
+                                vec![edge.id.clone()],
+                            )
+                            .await
+                                == Some(1)
+                        })
+                        .await;
+                        revoke_edge(&c, &edge, delete).await;
+                        resume_tx.send(()).unwrap();
+                    };
+                    let (resp, ()) = tokio::join!(post, revoke);
+                    hold.await.unwrap();
+                    resp
+                };
+
+                assert_eq!(
+                    response.status(),
+                    403,
+                    "delete={delete} transition_only={transition_only} in_tx={in_tx}"
+                );
+                assert_eq!(part_count(&c, hour, "SELECT count(*) FROM events"), 0);
+                assert_eq!(part_count(&c, hour, "SELECT count(*) FROM answers"), 0);
+                assert_eq!(part_count(&c, hour, "SELECT count(*) FROM transition_only"), 0);
+                assert_eq!(
+                    part_count(&c, hour, "SELECT count(*) FROM transition_only_seen"),
+                    0
+                );
+                assert_eq!(
+                    part_count(&c, hour, "SELECT count(*) FROM transition_only_totals"),
+                    0
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn key_change_before_clamped_hour_write_prevents_new_pins() {
+    for delete in [false, true] {
+        let c = common::start_core(plain()).await;
+        let edge = FakeEdge::registered(&c, "edge-a").await;
+        common::settled(&c).await;
+
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel::<()>();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+        let reached = std::sync::Mutex::new(Some(reached_tx));
+        let gate = std::sync::Mutex::new(Some(resume_rx));
+        common::on_write(
+            &c.state.db,
+            "CREATE TRIGGER pause_boot AFTER INSERT ON edge_boots WHEN NEW.boot = 'b-clamp'
+             BEGIN SELECT happened(); END;",
+            move || {
+                if let Some(tx) = reached.lock().unwrap().take() {
+                    tx.send(()).ok();
+                }
+                if let Some(rx) = gate.lock().unwrap().take() {
+                    rx.recv_timeout(Duration::from_secs(30)).ok();
+                }
+            },
+        )
+        .await;
+
+        let future = ts(Timestamp::now() + jiff::SignedDuration::from_hours(2));
+        let lines = vec![query("b-clamp", 1, &future, "clamped.example", None)];
+        let post = edge.post_logs_once(&lines);
+        let replacement = FakeEdge::new(&c, "edge-replacement");
+        let id = edge.id.clone();
+        let fp = replacement.fingerprint.clone();
+        let cfg = c.state.config.clone();
+        let pre = c.state.config.model().await.unwrap().edges[&id].clone();
+        let db = c.state.db.clone();
+        let change_fut = async move {
+            tokio::time::timeout(Duration::from_secs(10), reached_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            let queued = db.pending_writes();
+            let op = if delete {
+                Op::Delete(id.clone())
+            } else {
+                let mut def = pre;
+                def.key = fp;
+                Op::Update(id.clone(), serde_json::to_value(&def).unwrap())
+            };
+            let apply = cfg.apply(EntityKind::Edge, op, Actor::cli(), None);
+            let release = async {
+                common::wait::poll("key change queued ahead of pin_clamped_hours", || async {
+                    db.pending_writes() > queued
+                })
+                .await;
+                resume_tx.send(()).unwrap();
+            };
+            let (applied, ()) = tokio::join!(apply, release);
+            applied.unwrap();
+        };
+        let (resp, ()) = tokio::join!(post, change_fut);
+        assert_eq!(resp.status(), 403, "delete={delete}");
+        let pins: Option<i64> = q1(&c, "SELECT count(*) FROM log_clamped", vec![]).await;
+        assert_eq!(
+            pins,
+            Some(0),
+            "no new pins written after key change (delete={delete})"
+        );
+        assert_eq!(stored_queries(&c).await, 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn key_change_during_per_record_retry_and_multi_hour_batch_preserves_committed_rows() {
+    // Part 1: per-record retry commits the first record, drops the poison record, and refuses
+    // the third record when the key is replaced before its commit.
+    {
+        let c = common::start_core(plain()).await;
+        let edge = FakeEdge::registered(&c, "edge-a").await;
+        let now = Timestamp::now() - jiff::SignedDuration::from_mins(2);
+        let hour = picket_core::logs::partition::hour_start(&now);
+        let t = ts(now);
+        let (reached, resume) = install_partition_pause(
+            &c,
+            hour,
+            "CREATE TRIGGER poison BEFORE INSERT ON events WHEN NEW.qname = 'poison.example'
+             BEGIN SELECT RAISE(ABORT, 'poison'); END;
+             CREATE TRIGGER pause_second AFTER INSERT ON events WHEN NEW.qname = 'second.example'
+             BEGIN SELECT pause_write(); END;",
+        )
+        .await;
+        let (ans1, aid1) = answer(
+            "b1",
+            1,
+            &t,
+            b"\x12\x34\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00first",
+        );
+        let (ans2, aid2) = answer(
+            "b1",
+            2,
+            &t,
+            b"\x12\x34\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00second",
+        );
+        let lines = vec![
+            ans1,
+            ans2,
+            query("b1", 3, &t, "first.example", Some(&aid1)),
+            query("b1", 4, &t, "poison.example", None),
+            query("b1", 5, &t, "second.example", Some(&aid2)),
+        ];
+        let post = edge.post_logs_once(&lines);
+        let revoke = async {
+            tokio::time::timeout(Duration::from_secs(10), reached)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                part_count(
+                    &c,
+                    hour,
+                    "SELECT count(*) FROM events WHERE qname = 'first.example'"
+                ),
+                1,
+                "first record already committed before retry reached second"
+            );
+            revoke_edge(&c, &edge, false).await;
+            resume.send(()).unwrap();
+        };
+        let (resp, ()) = tokio::join!(post, revoke);
+        assert_eq!(resp.status(), 403);
+        assert_eq!(
+            part_count(
+                &c,
+                hour,
+                "SELECT count(*) FROM events WHERE qname = 'first.example'"
+            ),
+            1
+        );
+        assert_eq!(
+            part_count(
+                &c,
+                hour,
+                "SELECT count(*) FROM events WHERE qname = 'second.example'"
+            ),
+            0
+        );
+        assert_eq!(part_count(&c, hour, "SELECT count(*) FROM answers"), 1);
+    }
+
+    // Part 2: a batch spanning two hours keeps the already-committed first hour intact and
+    // refuses the second hour after edge deletion.
+    {
+        let c = common::start_core(plain()).await;
+        let edge = FakeEdge::registered(&c, "edge-a").await;
+        let now = Timestamp::now() - jiff::SignedDuration::from_mins(2);
+        let h2 = picket_core::logs::partition::hour_start(&now);
+        let h1 = h2 - jiff::SignedDuration::from_hours(1);
+        let t1 = ts(h1 + jiff::SignedDuration::from_mins(10));
+        let t2 = ts(h2 + jiff::SignedDuration::from_secs(10));
+        let (reached, resume) = install_partition_pause(
+            &c,
+            h2,
+            "CREATE TRIGGER pause_h2 AFTER INSERT ON events WHEN NEW.qname = 'h2.example'
+             BEGIN SELECT pause_write(); END;",
+        )
+        .await;
+        let (ans1, aid1) = answer(
+            "b1",
+            1,
+            &t1,
+            b"\x12\x34\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00hour1",
+        );
+        let (ans2, aid2) = answer(
+            "b1",
+            2,
+            &t2,
+            b"\x12\x34\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00hour2",
+        );
+        let lines = vec![
+            ans1,
+            ans2,
+            query("b1", 3, &t1, "h1.example", Some(&aid1)),
+            query("b1", 4, &t2, "h2.example", Some(&aid2)),
+        ];
+        let post = edge.post_logs_once(&lines);
+        let revoke = async {
+            tokio::time::timeout(Duration::from_secs(10), reached)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(part_count(&c, h1, "SELECT count(*) FROM events"), 1);
+            assert_eq!(part_count(&c, h1, "SELECT count(*) FROM answers"), 1);
+            revoke_edge(&c, &edge, true).await;
+            resume.send(()).unwrap();
+        };
+        let (resp, ()) = tokio::join!(post, revoke);
+        assert_eq!(resp.status(), 403);
+        assert_eq!(part_count(&c, h1, "SELECT count(*) FROM events"), 1);
+        assert_eq!(part_count(&c, h1, "SELECT count(*) FROM answers"), 1);
+        assert_eq!(part_count(&c, h2, "SELECT count(*) FROM events"), 0);
+        assert_eq!(part_count(&c, h2, "SELECT count(*) FROM answers"), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn valid_key_writes_replays_dedupe_and_busy_partition_remains_retryable() {
+    let c = common::start_core(plain()).await;
+    let edge = FakeEdge::registered(&c, "edge-a").await;
+    let now = Timestamp::now() - jiff::SignedDuration::from_mins(2);
+    let hour = picket_core::logs::partition::hour_start(&now);
+    let t = ts(now);
+    let (ans, aid) = answer(
+        "b1",
+        1,
+        &t,
+        b"\x12\x34\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00valid",
+    );
+    let first = vec![ans, query("b1", 2, &t, "valid.example", Some(&aid))];
+    assert_eq!(edge.post_logs_once(&first).await.status(), 200);
+    assert_eq!(edge.post_logs_once(&first).await.status(), 200);
+    assert_eq!(part_count(&c, hour, "SELECT count(*) FROM events"), 1);
+    assert_eq!(part_count(&c, hour, "SELECT count(*) FROM answers"), 1);
+
+    // Keep the test fast while exercising SQLITE_BUSY retryability on the partition handle.
+    c.state
+        .logs
+        .writer()
+        .with_partition(hour, |p| {
+            p.conn.busy_timeout(Duration::from_millis(50))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let locker = picket_core::logs::LogStore::new(&c.state.data_dir)
+        .open(&hour, false)
+        .unwrap()
+        .unwrap();
+    locker.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let second = vec![query("b1", 3, &t, "retry.example", None)];
+    let busy = edge.post_logs_once(&second).await;
+    assert_eq!(busy.status(), 503);
+    assert!(busy.headers().contains_key("retry-after"));
+    locker.conn.execute_batch("ROLLBACK").unwrap();
+    drop(locker);
+
+    let retried = edge.post_logs_once(&second).await;
+    assert_eq!(retried.status(), 200);
+    assert_eq!(part_count(&c, hour, "SELECT count(*) FROM events"), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn key_change_before_unifi_inventory_and_topology_storage_commits_nothing() {
+    for delete in [false, true] {
+        let c = common::views::core().await;
+        add_profile(&c, "kids").await;
+        let edge = FakeEdge::registered(&c, "edge-unifi").await;
+        let generation = common::unifi::connect(&c, &edge.id).await;
+        let now = c.state.clock.now();
+        let t0 = ts(now - jiff::SignedDuration::from_mins(5));
+        let t1 = ts(now - jiff::SignedDuration::from_mins(1));
+        let mac = "02:00:00:00:00:42";
+
+        let initial_inv = json!({
+            "read_id": "r-init",
+            "generation": generation,
+            "started_at": t0,
+            "observed_at": t0,
+            "clock_synced": true,
+            "complete": true,
+            "capabilities": {"groups": true, "tags": true, "adoption": true},
+            "site": {
+                "id": "s1",
+                "name": "default",
+                "desc": "Home",
+                "networks": [{"id": "lan", "name": "LAN", "purpose": "corporate", "subnets": ["192.0.2.0/24"], "enabled": true}],
+                "clients": [{"id": "c-1", "mac": mac, "name": "Initial", "network_id": "lan", "groups": ["g-kids"], "active": true}],
+                "devices": [],
+                "groups": [{"id": "g-kids", "name": "Picket:Profile:kids", "members": [mac]}],
+                "tags": []
+            }
+        });
+        let (st, v) = common::unifi::post_read_as(&edge, &initial_inv).await;
+        assert_eq!((st.as_u16(), &v["stored"]), (200, &json!(true)), "{v}");
+
+        // Create an alert with an enrichable device context (location unknown) under (generation, s1).
+        let alert = c
+            .state
+            .alerts
+            .raise(
+                picket_core::alerts::RaiseSpec::new(
+                    "category_blocked",
+                    picket_core::alerts::Severity::Warning,
+                    format!("category_blocked:{}:revoked-test", edge.id),
+                    "Blocked test",
+                    json!({"edge": edge.id, "device": mac}),
+                )
+                .edge(&edge.id),
+            )
+            .await
+            .unwrap();
+        let edge_id = edge.id.clone();
+        let gen2 = generation.clone();
+        let at_ms = (now - jiff::SignedDuration::from_mins(2)).as_millisecond();
+        let at_s = ts(now - jiff::SignedDuration::from_mins(2));
+        let now_s = ts(now);
+        c.state
+            .db
+            .write(move |db| {
+                db.execute(
+                    "INSERT INTO unifi_assignments(assignment_id, edge_id, generation, site_id, created_at, body_json)
+                     VALUES ('asgn-1', ?1, ?2, 's1', ?3, '{}')",
+                    rusqlite::params![edge_id, gen2, now_s],
+                )?;
+                let rec = picket_core::logs::record::Rec {
+                    edge: edge_id,
+                    boot: "b1".into(),
+                    seq: 1,
+                    ts: at_s,
+                    client_ip: "192.0.2.42".into(),
+                    mac: Some(mac.into()),
+                    assignment: Some("asgn-1".into()),
+                    network: Some("lan".into()),
+                    profile: Some("kids".into()),
+                    ..Default::default()
+                };
+                picket_core::unifi::topology::capture_in(db, alert.id, &rec, &now_s)?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        let before_ctx = c
+            .state
+            .db
+            .read(move |db| Ok::<_, anyhow::Error>(picket_core::unifi::topology::load(db, alert.id)?))
+            .await
+            .unwrap()
+            .expect("context captured");
+        assert_eq!(
+            before_ctx.location,
+            picket_core::unifi::topology::Location::Unknown
+        );
+
+        common::settled(&c).await;
+
+        let revoked_inv = json!({
+            "read_id": "r-revoked",
+            "generation": generation,
+            "started_at": t1,
+            "observed_at": t1,
+            "clock_synced": true,
+            "complete": true,
+            "capabilities": {"groups": true, "tags": true, "adoption": true},
+            "site": {
+                "id": "s1",
+                "name": "default",
+                "desc": "Home",
+                "networks": [{"id": "lan", "name": "LAN", "purpose": "corporate", "subnets": ["192.0.2.0/24"], "enabled": true}],
+                "clients": [{"id": "c-1", "mac": mac, "name": "Revoked", "network_id": "lan", "groups": [], "active": true}],
+                "devices": [],
+                "groups": [],
+                "tags": []
+            }
+        });
+        let revoked_topo = json!({
+            "batch_id": "b-revoked",
+            "generation": generation,
+            "site": "s1",
+            "events": [{
+                "key": "s:r-revoked:mac",
+                "at_ms": at_ms - 10_000,
+                "mac": mac,
+                "kind": "observed",
+                "source": "snapshot",
+                "device": false,
+                "name": "Revoked",
+                "network": "lan",
+                "wired": true,
+                "uplink": {"switch_mac": "02:00:00:00:00:aa", "port": 3, "port_name": "Port 3"},
+                "ips": ["192.0.2.42"]
+            }],
+            "history_from_ms": at_ms - 20_000,
+            "history_to_ms": at_ms + 20_000
+        });
+
+        let (go, held) = common::hold_writer(&c).await;
+        let queued = c.state.db.pending_writes();
+        let pre_edge = c.state.config.model().await.unwrap().edges[&edge.id].clone();
+        let replacement = FakeEdge::new(&c, "edge-replacement");
+        let op = if delete {
+            Op::Delete(edge.id.clone())
+        } else {
+            let mut def = pre_edge;
+            def.key = replacement.fingerprint.clone();
+            Op::Update(edge.id.clone(), serde_json::to_value(&def).unwrap())
+        };
+        let change = c.state.config.apply(EntityKind::Edge, op, Actor::cli(), None);
+        let inv_post = common::unifi::post_read_as(&edge, &revoked_inv);
+        let topo_post = async {
+            let r = edge
+                .http
+                .post(edge.url(picket_api::edge_api::paths::UNIFI_TOPOLOGY))
+                .header("Content-Encoding", "gzip")
+                .header("Content-Type", "application/json")
+                .body(common::edge::gzip(revoked_topo.to_string().as_bytes()))
+                .send()
+                .await
+                .unwrap();
+            let st = r.status();
+            (st, r.json::<Value>().await.unwrap_or(Value::Null))
+        };
+        let release = async {
+            common::wait::poll("key change and both UniFi writes queued", || async {
+                c.state.db.pending_writes() >= queued + 3
+            })
+            .await;
+            go.send(()).unwrap();
+        };
+        let (changed, (inv_st, inv_body), (topo_st, topo_body), (), ()) =
+            tokio::join!(biased; change, inv_post, topo_post, release, held);
+        changed.unwrap();
+        assert_eq!(inv_st.as_u16(), 403, "delete={delete} inv={inv_body}");
+        assert_eq!(inv_body["error"]["code"], "forbidden", "{inv_body}");
+        assert_eq!(topo_st.as_u16(), 403, "delete={delete} topo={topo_body}");
+        assert_eq!(topo_body["error"]["code"], "forbidden", "{topo_body}");
+
+        assert_eq!(
+            q1::<i64>(
+                &c,
+                "SELECT count(*) FROM unifi_reads WHERE read_id = 'r-revoked'",
+                vec![]
+            )
+            .await,
+            Some(0)
+        );
+        if !delete {
+            assert_eq!(
+                q1::<String>(
+                    &c,
+                    "SELECT read_id FROM unifi_sites WHERE edge_id = ?1",
+                    vec![edge.id.clone()],
+                )
+                .await
+                .as_deref(),
+                Some("r-init")
+            );
+        }
+        assert_eq!(
+            q1::<i64>(
+                &c,
+                "SELECT count(*) FROM unifi_membership WHERE read_id = 'r-revoked'",
+                vec![],
+            )
+            .await,
+            Some(0)
+        );
+        assert_eq!(
+            q1::<i64>(&c, "SELECT count(*) FROM unifi_topology", vec![]).await,
+            Some(0)
+        );
+        assert_eq!(
+            q1::<i64>(&c, "SELECT count(*) FROM unifi_topology_spans", vec![]).await,
+            Some(0)
+        );
+        let after_ctx = c
+            .state
+            .db
+            .read(move |db| Ok::<_, anyhow::Error>(picket_core::unifi::topology::load(db, alert.id)?))
+            .await
+            .unwrap()
+            .expect("context kept");
+        assert_eq!(
+            after_ctx.location,
+            picket_core::unifi::topology::Location::Unknown
+        );
+        assert!(after_ctx.switch_mac.is_none());
+    }
+}

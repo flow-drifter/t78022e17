@@ -23420,6 +23420,7 @@
                 "edge_memory_low",
                 "edge_fw_set_full",
                 "edge_fw_repairs",
+                "edge_fw_ack_late",
                 "edge_fw_drift",
                 "edge_helper_unreachable",
                 "edge_ssd_unavailable",

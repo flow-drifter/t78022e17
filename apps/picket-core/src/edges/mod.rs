@@ -55,6 +55,7 @@ pub struct Runtime {
     pub publisher: Arc<publish::Publisher>,
     pub releases: Arc<releases::Releases>,
     pub spikes: status::SpikeTracker,
+    pub fw_ack_late: Arc<status::FwAckLateTracker>,
     /// CSR admission per registration (`POST /v1/csr`); the commit hook retires ended ones.
     pub csr: Arc<crate::edge_api::api::CsrLimiter>,
     /// The configuration generation the registry was refreshed from and every edge's config
@@ -78,6 +79,7 @@ impl Runtime {
             publisher: Arc::new(publish::Publisher::default()),
             releases: Arc::new(releases::Releases::new(release_dir, release_keys)),
             spikes: status::SpikeTracker::default(),
+            fw_ack_late: Arc::new(status::FwAckLateTracker::default()),
             config_seen: crate::config::Seen::default(),
             started: clock.instant(),
             backdate_ms: std::sync::atomic::AtomicU64::new(0),
@@ -308,6 +310,10 @@ impl crate::retention::RetentionHook for EdgesRetention {
             let window = cx.settings.retention.query_logs.as_duration();
             let cutoff_at = crate::util::window_start(cx.clock.now(), window);
             let cutoff = crate::util::ts(&cutoff_at);
+            let unifi_cutoff = crate::util::ts(&crate::util::window_start(
+                cx.clock.now(),
+                crate::retention::unifi_window(&cx.settings),
+            ));
             let margin = jiff::SignedDuration::try_from(BOOT_ARRIVAL_MARGIN)
                 .unwrap_or(jiff::SignedDuration::from_hours(1));
             let boots_cutoff = crate::util::ts(&picket_api::time::saturating_sub(cutoff_at, margin));
@@ -353,9 +359,9 @@ impl crate::retention::RetentionHook for EdgesRetention {
                            LIMIT 5000)",
                         params![cutoff, current],
                     )?;
-                    // UniFi assignments, for replay (#729): those no edge uses now go with the
-                    // configs.
-                    n += crate::unifi::store::prune_assignments(&tx, &cutoff)?;
+                    // UniFi assignments, for replay and late alert enrichment: keep across the
+                    // same window as topology (query retention plus an hour, at least ENRICH_MS).
+                    n += crate::unifi::store::prune_assignments(&tx, &unifi_cutoff)?;
                     n += crate::unifi::store::prune_writes(&tx, &cutoff)?;
                     // An envelope holds secret values (sealed): kept no longer than an edge may
                     // still fetch it or report it.

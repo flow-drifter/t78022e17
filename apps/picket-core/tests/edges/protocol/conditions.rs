@@ -1234,3 +1234,142 @@ async fn the_status_shows_where_an_edges_diagnostics_go() {
     assert!(eventually(|| async { status().await["diag_log"]["lost"] == 4 }).await);
     assert_eq!(status().await["diag_log"]["reason"], Value::Null);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sustained_fw_ack_late_raises_dedupes_recovers_and_tracks_edges_independently() {
+    let start = Timestamp::now();
+    let time = picket_core::clock::ManualTime::starting_at(start);
+    let c = common::start_core_at(plain(), &time).await;
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let b = FakeEdge::registered(&c, "edge-b").await;
+    let (mut ws_a, _) = a.session(hello("b1")).await;
+    let (mut ws_b, _) = b.session(hello("b1")).await;
+    let mut events = c.state.events.subscribe();
+
+    async fn send_hb(ws: &mut common::edge::Ws, boot: &str, late: u64, now: Timestamp) {
+        let mut hb = heartbeat(boot, now, 1000, 0);
+        hb["metrics"]["fw_ack_late"] = json!(late);
+        send(ws, json!({"type": "heartbeat", "data": hb})).await;
+    }
+
+    let key_a = picket_core::edges::status::fw_ack_late_key(&a.id);
+    let key_b = picket_core::edges::status::fw_ack_late_key(&b.id);
+    let helper_key_a = format!("edge_helper_unreachable:{}", a.id);
+
+    // Baseline samples (non-zero starting value must not raise).
+    send_hb(&mut ws_a, "b1", 10, time.now()).await;
+    send_hb(&mut ws_b, "b1", 0, time.now()).await;
+    heartbeats_done(&mut events, 2).await;
+    assert!(!alert_open(&c, &key_a).await);
+    assert!(!alert_open(&c, &key_b).await);
+
+    // Edge A: isolated single delay; Edge B: single large burst. Neither raises.
+    time.advance(Duration::from_secs(30));
+    send_hb(&mut ws_a, "b1", 11, time.now()).await;
+    send_hb(&mut ws_b, "b1", 100, time.now()).await;
+    heartbeats_done(&mut events, 2).await;
+    assert!(!alert_open(&c, &key_a).await);
+    assert!(!alert_open(&c, &key_b).await);
+
+    // Edge A: second late interval still below sustained report threshold (3).
+    time.advance(Duration::from_secs(30));
+    send_hb(&mut ws_a, "b1", 14, time.now()).await;
+    send_hb(&mut ws_b, "b1", 100, time.now()).await;
+    heartbeats_done(&mut events, 2).await;
+    assert!(!alert_open(&c, &key_a).await);
+    assert!(!alert_open(&c, &key_b).await);
+
+    // Edge A: third late interval brings observed total to 6 across 3 reports -> raises while
+    // helper remains reachable (no helper_unreachable condition/alert).
+    time.advance(Duration::from_secs(30));
+    send_hb(&mut ws_a, "b1", 16, time.now()).await;
+    send_hb(&mut ws_b, "b1", 100, time.now()).await;
+    heartbeats_done(&mut events, 2).await;
+    let al = c
+        .state
+        .alerts
+        .get_by_key(&key_a)
+        .await
+        .unwrap()
+        .expect("alert raised for edge A");
+    assert_eq!(al.state, picket_core::alerts::AlertState::Open);
+    assert_eq!(al.alert_type, picket_core::alerts::AlertType::Operational);
+    assert_eq!(al.count, 1);
+    assert_eq!(al.details["observed"], 6);
+    assert_eq!(al.details["reports"], 3);
+    assert_eq!(
+        al.details["window_s"],
+        picket_core::edges::status::FW_ACK_LATE_WINDOW.as_secs()
+    );
+    assert!(al.title.contains("6 late firewall confirmations"), "{}", al.title);
+    assert!(al.title.contains("5 min"), "{}", al.title);
+    assert!(!alert_open(&c, &helper_key_a).await, "helper remains reachable");
+    assert!(!alert_open(&c, &key_b).await, "edge B stays clear");
+
+    // Further sustained delays deduplicate into the same open alert and refresh details.
+    time.advance(Duration::from_secs(30));
+    send_hb(&mut ws_a, "b1", 20, time.now()).await;
+    heartbeats_done(&mut events, 1).await;
+    let al2 = c.state.alerts.get_by_key(&key_a).await.unwrap().unwrap();
+    assert_eq!(al2.id, al.id);
+    assert_eq!(al2.count, 1);
+    assert_eq!(al2.details["observed"], 10);
+    assert_eq!(al2.details["reports"], 4);
+
+    // A reporting gap must NOT count towards recovery.
+    time.advance(Duration::from_secs(30));
+    send_hb(&mut ws_a, "b1", 20, time.now()).await;
+    heartbeats_done(&mut events, 1).await;
+    time.advance(Duration::from_secs(400));
+    send_hb(&mut ws_a, "b1", 20, time.now()).await;
+    heartbeats_done(&mut events, 1).await;
+    assert!(
+        alert_open(&c, &key_a).await,
+        "missing reports must not count towards recovery"
+    );
+
+    // Continuous healthy reporting across the recovery window resolves the alert.
+    for _ in 0..10 {
+        time.advance(Duration::from_secs(30));
+        send_hb(&mut ws_a, "b1", 20, time.now()).await;
+        heartbeats_done(&mut events, 1).await;
+        assert!(alert_open(&c, &key_a).await, "not recovered yet");
+    }
+    time.advance(Duration::from_secs(30));
+    send_hb(&mut ws_a, "b1", 20, time.now()).await;
+    heartbeats_done(&mut events, 1).await;
+    let resolved = c.state.alerts.get_by_key(&key_a).await.unwrap().unwrap();
+    assert_eq!(resolved.state, picket_core::alerts::AlertState::Resolved);
+
+    // Boot change resets baseline (does not raise even when new boot starts with a higher count).
+    let (mut ws_a2, _) = a.session(hello("b2")).await;
+    time.advance(Duration::from_secs(30));
+    send_hb(&mut ws_a2, "b2", 50, time.now()).await;
+    heartbeats_done(&mut events, 1).await;
+    time.advance(Duration::from_secs(30));
+    send_hb(&mut ws_a2, "b2", 54, time.now()).await;
+    heartbeats_done(&mut events, 1).await;
+    time.advance(Duration::from_secs(30));
+    send_hb(&mut ws_a2, "b2", 58, time.now()).await;
+    heartbeats_done(&mut events, 1).await;
+    assert!(!alert_open(&c, &key_a).await, "only 2 intervals on new boot");
+
+    // Counter regression resets baseline (does not carry the previous 2 intervals forward).
+    time.advance(Duration::from_secs(30));
+    send_hb(&mut ws_a2, "b2", 1, time.now()).await;
+    heartbeats_done(&mut events, 1).await;
+    time.advance(Duration::from_secs(30));
+    send_hb(&mut ws_a2, "b2", 10, time.now()).await;
+    heartbeats_done(&mut events, 1).await;
+    assert!(!alert_open(&c, &key_a).await, "regression reset the baseline");
+
+    // A reporting gap with a large jump does not raise.
+    time.advance(Duration::from_secs(30));
+    send_hb(&mut ws_a2, "b2", 15, time.now()).await;
+    heartbeats_done(&mut events, 1).await;
+    time.advance(Duration::from_secs(120));
+    send_hb(&mut ws_a2, "b2", 99, time.now()).await;
+    heartbeats_done(&mut events, 1).await;
+    assert!(!alert_open(&c, &key_a).await, "gap jump must not raise");
+}

@@ -320,9 +320,11 @@ impl Ingest {
             );
         }
 
-        // 4a. Records clamped from a later hour keep their first attempt's hour (core.md §6:
-        // dedupe on (edge, boot, seq), whatever the clamp).
-        pin_clamped_hours(state, edge, &mut batch).await?;
+        let peer = EdgeKey { edge, key };
+
+        // 4a. Records clamped from a later hour keep their first attempt's hour (dedupe on
+        // (edge, boot, seq), whatever the clamp).
+        pin_clamped_hours(state, peer, &mut batch).await?;
 
         // 4. Query records into their partitions, with their answers.
         let Sorted {
@@ -349,7 +351,7 @@ impl Ingest {
             mut attempts,
             transports,
         } = self
-            .store_queries(by_hour, &answers, queries, &mut report, &mut batch.dropped)
+            .store_queries(peer, by_hour, &answers, queries, &mut report, &mut batch.dropped)
             .await?;
 
         // 4b. Records only the transition replay takes (decision record 0043), up to the bound
@@ -357,7 +359,7 @@ impl Ingest {
         if !t_by_hour.is_empty() {
             self.store_transition_only(
                 state,
-                edge,
+                peer,
                 t_by_hour,
                 &answers,
                 &mut report,
@@ -439,6 +441,7 @@ impl Ingest {
     /// async lookups, the transports' counts and the transition replay's windows.
     async fn store_queries(
         &self,
+        peer: EdgeKey<'_>,
         by_hour: BTreeMap<Timestamp, Vec<EventRow>>,
         answers: &Arc<HashMap<String, Vec<u8>>>,
         mut q: QueryMeta<'_>,
@@ -451,13 +454,15 @@ impl Ingest {
             let out = self
                 .writer
                 .write(StoreJob {
+                    edge_id: peer.edge.to_string(),
+                    key: peer.key.to_string(),
                     hour,
                     rows,
                     answers: answers.clone(),
                     room: HashMap::new(),
                 })
                 .await
-                .map_err(|StoreError::System(e)| IngestError::Unavailable(e))?;
+                .map_err(store_err)?;
             report.stored += out.stored.len();
             report.duplicates += out.duplicates;
             report.answer_missing += out.answer_missing;
@@ -480,7 +485,7 @@ impl Ingest {
     async fn store_transition_only(
         &self,
         state: &AppState,
-        edge: &str,
+        peer: EdgeKey<'_>,
         t_by_hour: BTreeMap<Timestamp, Vec<EventRow>>,
         answers: &Arc<HashMap<String, Vec<u8>>>,
         report: &mut IngestReport,
@@ -493,7 +498,7 @@ impl Ingest {
             .flatten()
             .filter_map(|r| r.attempt_id.clone())
             .collect();
-        let edge_s = edge.to_string();
+        let edge_s = peer.edge.to_string();
         let kept = state
             .db
             .read(move |c| {
@@ -517,21 +522,36 @@ impl Ingest {
             let out = self
                 .writer
                 .write(StoreJob {
+                    edge_id: peer.edge.to_string(),
+                    key: peer.key.to_string(),
                     hour,
                     rows,
                     answers: answers.clone(),
                     room: room.clone(),
                 })
                 .await
-                .map_err(|StoreError::System(e)| IngestError::Unavailable(e))?;
+                .map_err(store_err)?;
             report.transition_only += out.stored.len();
             report.duplicates += out.duplicates;
             if out.failed > 0 {
                 *dropped.entry(DropReason::StoreFailed).or_insert(0) += out.failed as u64;
             }
-            note_transition_only(edge, &hour, out, &of_row, &mut room, stored_attempts);
+            note_transition_only(peer.edge, &hour, out, &of_row, &mut room, stored_attempts);
         }
         Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct EdgeKey<'a> {
+    edge: &'a str,
+    key: &'a str,
+}
+
+fn store_err(e: StoreError) -> IngestError {
+    match e {
+        StoreError::KeyGone => IngestError::KeyGone,
+        StoreError::System(e) => IngestError::Unavailable(e),
     }
 }
 
@@ -779,9 +799,14 @@ fn seq_i64(seq: u64) -> i64 {
 /// Pins every `q` record whose `ts` was clamped from a later hour to its first attempt's hour
 /// (`log_clamped` runs, written before the partitions), and moves the records a run holds
 /// whose `ts` is in a later hour than the run's back to it, `ts` at the end of that hour: a
-/// retry after the hour turns lands in the same partition, where (edge, boot, seq) dedupes it
-/// (core.md §6). Only the batch's own seqs are looked up.
-async fn pin_clamped_hours(state: &AppState, edge: &str, batch: &mut Batch) -> Result<(), IngestError> {
+/// retry after the hour turns lands in the same partition, where (edge, boot, seq) dedupes it.
+/// Only the batch's own seqs are looked up.
+async fn pin_clamped_hours(
+    state: &AppState,
+    peer: EdgeKey<'_>,
+    batch: &mut Batch,
+) -> Result<(), IngestError> {
+    let (edge, key) = (peer.edge, peer.key);
     let mut wanted: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
     let mut fresh: BTreeMap<(String, String), BTreeSet<i64>> = BTreeMap::new();
     for r in &batch.records {
@@ -801,21 +826,26 @@ async fn pin_clamped_hours(state: &AppState, edge: &str, batch: &mut Batch) -> R
     let (pinned, unpinned): (HashMap<(String, i64), String>, usize) = if fresh.is_empty() {
         state
             .db
-            .read(move |c| Ok::<_, anyhow::Error>((read_pins(c, &edge_s, &wanted)?, 0)))
+            .read(move |c| Ok::<_, anyhow::Error>(Some((read_pins(c, &edge_s, &wanted)?, 0))))
             .await
     } else {
+        let key_s = key.to_string();
         state
             .db
             .write(move |c| {
                 let tx = c.transaction()?;
+                if !crate::edges::status::key_holds(&tx, &edge_s, &key_s)? {
+                    return Ok(None);
+                }
                 let mut pinned = pinned_hours(&tx, &edge_s, &wanted)?;
                 let unpinned = pin_fresh(&tx, &edge_s, &fresh, &mut pinned)?;
                 tx.commit()?;
-                Ok::<_, anyhow::Error>((pinned, unpinned))
+                Ok::<_, anyhow::Error>(Some((pinned, unpinned)))
             })
             .await
     }
-    .map_err(|e| unavailable(&e))?;
+    .map_err(|e| unavailable(&e))?
+    .ok_or(IngestError::KeyGone)?;
     if unpinned > 0 {
         tracing::warn!(
             edge,

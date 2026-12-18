@@ -1503,10 +1503,15 @@ pub struct AlertDetail {
 }
 
 async fn get_alert(State(s): State<SharedState>, ApiPath(id): ApiPath<i64>) -> ApiResult<Json<AlertDetail>> {
-    let (alert, history, history_dropped) = s.alerts.get(id).await?;
-    let device_context =
-        s.db.read(move |c| crate::unifi::topology::load(c, id).map_err(crate::error::CoreError::from))
-            .await?;
+    let (alert, history, history_dropped, device_context) =
+        s.db.read(move |c| {
+            let tx = c.unchecked_transaction()?;
+            let (alert, history, history_dropped) = crate::alerts::Alerts::get_in(&tx, id)?;
+            let device_context = crate::unifi::topology::load(&tx, id)?;
+            tx.commit()?;
+            Ok::<_, crate::error::CoreError>((alert, history, history_dropped, device_context))
+        })
+        .await?;
     let text = |k: &str| alert.details.get(k).and_then(Value::as_str);
     let edge = text("edge").or(alert.edge.as_deref());
     let device_id = crate::unifi::known_devices(&s).await?.id(edge, text("device"));
