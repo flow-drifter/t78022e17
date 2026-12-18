@@ -26,6 +26,8 @@
 //!   read shows it, else `accepted` with `mismatch` (or the read's error, when it fails). Later
 //!   complete reads can still verify it ([`WriteOp::confirmed_by`]), a creation by its name.
 
+use std::collections::BTreeSet;
+
 use http::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -216,7 +218,22 @@ async fn send(
     body: impl Into<Option<&Value>>,
 ) -> Result<Value, ControllerError> {
     gate.check().await?;
-    let r = client.call(method, path, body.into(), MAX_SMALL).await?;
+    send_now(client, method, path, body.into()).await
+}
+
+/// [`send`] without asking the gate.
+async fn send_now(
+    client: &ControllerClient,
+    method: Method,
+    path: &str,
+    body: Option<&Value>,
+) -> Result<Value, ControllerError> {
+    let r = match client.call(method, path, body, MAX_SMALL).await {
+        Ok(r) => r,
+        // The controller may have made it: the read-back decides, as for a cut body.
+        Err(e) if e.code == code::NO_REPLY => return Ok(Value::Null),
+        Err(e) => return Err(e),
+    };
     // A successful response head is acceptance. If the body was cut,
     // require independent read-back and never infer the new object's id.
     if r.status.is_success() && !r.body.as_ref().is_ok_and(|b| !b.is_empty()) {
@@ -334,20 +351,33 @@ fn members(obj: &Value, field: &str) -> Result<Vec<String>, ControllerError> {
         .collect()
 }
 
-/// Sends each membership put in turn. `Ok(Some(e))`: `e` stopped them after at least one went
-/// through.
-async fn put_all(
-    client: &ControllerClient,
+/// Puts `target` in group or tag `id` (`add`), or takes it out, every other member as the
+/// controller lists it right before the put. `Ok(None)`: nothing to change; `Ok(Some(others))`:
+/// the other members a client group was put back with (a tag's put names only `target`).
+async fn put_member(
+    o: &Objects<'_>,
     gate: &dyn Gate,
-    puts: &[(String, Value)],
-    path: impl Fn(&str) -> String,
-) -> Result<Option<ControllerError>, ControllerError> {
-    for (i, (id, body)) in puts.iter().enumerate() {
-        if let Err(e) = send(client, gate, Method::PUT, &path(id), body).await {
-            return if i == 0 { Err(e) } else { Ok(Some(e)) };
-        }
+    id: &str,
+    target: &str,
+    add: bool,
+) -> Result<Option<BTreeSet<String>>, ControllerError> {
+    gate.check().await?;
+    let list = o.list().await?;
+    let raw = only(&list, id_key(o.kind), id, "group or tag")?;
+    if members(raw, field(o.kind))?.iter().any(|m| m == target) == add {
+        return Ok(None);
     }
-    Ok(None)
+    let one = [target.to_owned()];
+    let (adds, removes): (&[String], &[String]) = if add { (&one, &[]) } else { (&[], &one) };
+    let body = change(o.kind, raw, adds, removes)?;
+    send_now(o.client, Method::PUT, &o.path(Some(id)), Some(&body)).await?;
+    Ok(Some(match o.kind {
+        GroupKind::ClientGroup => members(&body, field(o.kind))?
+            .into_iter()
+            .filter(|m| m != target)
+            .collect(),
+        GroupKind::DeviceTag => BTreeSet::new(),
+    }))
 }
 
 /// The key of an object's id.
@@ -487,6 +517,8 @@ impl Objects<'_> {
 }
 
 /// Puts `target` in a group or tag of each of `names`, and takes it out of every other of Picket's.
+/// Each is read again right before its put; a client group the read-back lists with other members
+/// than its put sent was changed meanwhile, and the write is `mismatch`.
 async fn set_profiles(
     client: &ControllerClient,
     gate: &dyn Gate,
@@ -499,6 +531,8 @@ async fn set_profiles(
     let list = o.list().await?;
     let groups = picket(kind, &list)?;
     let one = [target.to_owned()];
+    // Each change, checked against this read with nothing sent: the group or tag, and whether
+    // `target` goes in.
     let mut puts = Vec::new();
     for name in names {
         let named = || groups.iter().filter(|(g, _)| &g.name == name);
@@ -509,17 +543,47 @@ async fn set_profiles(
             ));
         };
         if !named().any(|(g, _)| g.members.contains(&one[0])) {
-            puts.push((g.id.clone(), change(kind, raw, &one, &[])?));
+            change(kind, raw, &one, &[])?;
+            puts.push((g.id.clone(), true));
         }
     }
     for (g, raw) in &groups {
         if !names.contains(&g.name) && g.members.contains(&one[0]) {
-            puts.push((g.id.clone(), change(kind, raw, &[], &one)?));
+            change(kind, raw, &[], &one)?;
+            puts.push((g.id.clone(), false));
         }
     }
-    let partial = put_all(client, gate, &puts, |id| o.path(Some(id))).await?;
+    let mut sent = Vec::new();
+    let mut partial = None;
+    for (i, (id, add)) in puts.iter().enumerate() {
+        match put_member(&o, gate, id, target, *add).await {
+            Ok(others) => sent.extend(others.map(|m| (id, m))),
+            Err(e) if i == 0 => return Err(e),
+            Err(e) => {
+                partial = Some(e);
+                break;
+            }
+        }
+    }
     let after = o.list().await.and_then(|l| {
         let now: Vec<Group> = picket(kind, &l)?.into_iter().map(|(g, _)| g).collect();
+        let changed = kind == GroupKind::ClientGroup
+            && sent.iter().any(|(id, others)| {
+                now.iter().find(|g| g.id == **id).is_some_and(|g| {
+                    g.members
+                        .iter()
+                        .filter(|m| *m != target)
+                        .cloned()
+                        .collect::<BTreeSet<_>>()
+                        != *others
+                })
+            });
+        if changed {
+            return Err(ControllerError::new(
+                code::MISMATCH,
+                "a client group was changed in UniFi during the write; check its members",
+            ));
+        }
         Ok(gives_access(&now, target, names))
     });
     Ok(Done::read_back(None, after, partial))

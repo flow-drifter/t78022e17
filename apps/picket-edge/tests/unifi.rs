@@ -1286,7 +1286,8 @@ async fn topology_follows_each_complete_read_and_resumes() {
             "s1"
         ) == Some(picket_edge::state::HistoryCursor {
             through_ms: to,
-            caught_up: true
+            caught_up: true,
+            resume_ms: None,
         }))
         .await,
         "the acknowledged end is kept"
@@ -1500,7 +1501,8 @@ async fn a_short_timeline_page_resumes_after_the_last_complete_window() {
             "s1"
         ) == Some(HistoryCursor {
             through_ms: midpoint,
-            caught_up: false
+            caught_up: false,
+            resume_ms: None,
         }))
         .await
     );
@@ -1737,6 +1739,125 @@ async fn a_closed_gate_stops_a_write_between_requests() {
     assert_eq!(f.writes_seen().len(), 1, "{:?}", f.writes_seen());
 }
 
+/// A write whose reply is lost may have been made: the read-back decides, and one it shows is
+/// verified, never failed for good.
+#[tokio::test]
+async fn a_write_whose_reply_is_lost_is_read_back() {
+    let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
+    let c = client(&f.config());
+    f.with(|s| s.lose_write_reply = true);
+    let path = "/proxy/network/api/s/default/rest/user/u2";
+    let e = c
+        .call(Method::PUT, path, Some(&json!({"name": "Desk"})), 1 << 20)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, code::NO_REPLY);
+    let rename = w(
+        "w1",
+        WriteOp::RenameClient {
+            mac: "aa:bb:cc:00:00:02".into(),
+            name: "Study".into(),
+        },
+    );
+    f.with(|s| s.lose_write_reply = true);
+    let done = write::apply(&c, "default", &rename, &open).await.unwrap();
+    assert!(done.verified, "{done:?}");
+    let create = w(
+        "w2",
+        WriteOp::CreateGroup {
+            kind: GroupKind::ClientGroup,
+            name: "Picket:Profile:guests".into(),
+        },
+    );
+    f.with(|s| s.lose_write_reply = true);
+    let done = write::apply(&c, "default", &create, &open).await.unwrap();
+    let made = f.with(|s| s.sites[0].groups.last().unwrap()["id"].clone());
+    assert!(
+        done.verified && done.created.as_deref() == made.as_str(),
+        "{done:?}"
+    );
+    assert!(!f.with(|s| s.lose_write_reply), "the replies were lost");
+    assert_eq!(f.writes_seen().len(), 3, "each sent once: {:?}", f.writes_seen());
+}
+
+/// A profile write puts each group back as it is listed right before its put, so a member an
+/// administrator adds meanwhile stays; one added after its put shows in the read-back as a group
+/// changed during the write (`mismatch`).
+#[tokio::test]
+async fn a_member_added_in_unifi_during_a_profile_write_is_kept_or_reported() {
+    let mut s = site("s1", "default", "admin");
+    s.groups[1]["name"] = json!("Picket:Profile:home");
+    let f = Fixture::start(vec![s], Duration::ZERO).await;
+    let c = client(&f.config());
+    // The laptop goes into home (g2), then out of kids (g1): two puts.
+    let op = w(
+        "w1",
+        WriteOp::SetProfiles {
+            kind: GroupKind::ClientGroup,
+            mac: "aa:bb:cc:00:00:02".into(),
+            profile: Some("home".into()),
+            allowed: vec![],
+        },
+    );
+    let add = |m: &str| {
+        f.with(|s| {
+            s.sites[0].groups[1]["members"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(m));
+        });
+    };
+    let checks = AtomicUsize::new(0);
+    let gate = || {
+        match checks.fetch_add(1, SeqCst) {
+            0 => add("aa:bb:cc:00:00:07"),
+            1 => add("aa:bb:cc:00:00:08"),
+            _ => {}
+        }
+        Ok(())
+    };
+    let done = write::apply(&c, "default", &op, &gate).await.unwrap();
+    let home = f.with(|s| s.sites[0].groups[1]["members"].clone());
+    for m in ["aa:bb:cc:00:00:02", "aa:bb:cc:00:00:07", "aa:bb:cc:00:00:08"] {
+        assert!(home.as_array().unwrap().contains(&json!(m)), "{m}: {home}");
+    }
+    assert!(!done.verified);
+    assert_eq!(done.error.unwrap().code, code::MISMATCH);
+    assert_eq!(f.writes_seen().len(), 2, "{:?}", f.writes_seen());
+}
+
+/// A refused event list makes the interval a gap, so the history moves on; a failure for a
+/// moment is read again next time.
+#[tokio::test]
+async fn a_refused_event_list_is_a_gap() {
+    let mut s = site("s1", "default", "admin");
+    s.events = Some(vec![]);
+    let f = Fixture::start(vec![s], Duration::ZERO).await;
+    let c = client(&f.config());
+    for (status, reason) in [
+        (403, Some("forbidden")),
+        (401, Some("forbidden")),
+        (404, Some("unsupported")),
+        (500, None),
+    ] {
+        f.with(|s| s.fail.insert("system-log/all".into(), status));
+        let read = picket_edge::controller::topology::read_history(&c, "default", 1_000, 2_000).await;
+        match reason {
+            Some(reason) => {
+                let h = read.unwrap();
+                let gaps: Vec<_> = h
+                    .gaps
+                    .iter()
+                    .map(|g| (g.from_ms, g.to_ms, g.reason.as_str()))
+                    .collect();
+                assert_eq!(gaps, [(1_000, 2_000, reason)], "{status}");
+                assert_eq!(h.covered, None);
+            }
+            None => assert!(read.is_err(), "{status}"),
+        }
+    }
+}
+
 /// A creation the controller accepted stands when the read-back fails: a later read verifies it.
 #[tokio::test]
 async fn a_later_read_verifies_a_creation_whose_read_back_failed() {
@@ -1968,6 +2089,139 @@ async fn a_grant_core_cant_confirm_writes_nothing() {
     r.shutdown().await;
 }
 
+/// Core confirms the grant before a write is marked started, then can't at the check right before
+/// its request: nothing was sent, and the write waits for the next pass instead of failing for
+/// good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_core_cant_confirm_at_its_request_waits() {
+    let core = MockCore::start().await;
+    let d = dirs();
+    let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
+    let (r, env) = integrated(&core, &d, &f, tuning(&d)).await;
+    let edge = Arc::clone(&r.edge);
+    let mut steps = core.step_config_fetches();
+    let controller = serde_json::to_value(f.config()).unwrap();
+    let m = core.set_config(&doc(json!({
+        "secrets": {"id": env}, "unifi": {"controller": controller},
+        "controller_writes": [rename("w1")], "controller_authority": grant("gen1"),
+    })));
+    core.changed(&m);
+    let mut confirmations = 0;
+    while let Ok(Some((inm, permit))) = tokio::time::timeout(T, steps.recv()).await {
+        if inm.is_none() {
+            confirmations += 1;
+            if confirmations == 2 {
+                core.with(|s| s.forbid_config = true);
+            }
+        }
+        #[expect(clippy::let_underscore_must_use, reason = "the fetch may have given up")]
+        let _ = permit.send(());
+        if confirmations == 2 {
+            break;
+        }
+    }
+    assert_eq!(confirmations, 2, "the write asked core twice");
+    core.resume_config_fetches();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(f.writes_seen().is_empty(), "{:?}", f.writes_seen());
+    assert!(!edge.state.get().applied.controller_writes.contains_key("w1"));
+    assert!(edge.state.get().unifi_writes_started.is_empty());
+    core.with(|s| s.forbid_config = false);
+    assert!(
+        wait_until(T, || edge
+            .state
+            .get()
+            .applied
+            .controller_writes
+            .get("w1")
+            .is_some_and(|r| r.state == WriteState::Verified))
+        .await,
+        "{:?}",
+        edge.state.get().applied.controller_writes
+    );
+    assert_eq!(f.writes_seen().len(), 1);
+    r.shutdown().await;
+}
+
+/// A refresh is answered only by a read core stores as the snapshot: one core kept its older
+/// snapshot over is read again soon, as an incomplete one is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refresh_waits_for_a_read_core_stores() {
+    let core = MockCore::start().await;
+    let d = dirs();
+    let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
+    let (r, env) = integrated(&core, &d, &f, tuning(&d)).await;
+    let edge = Arc::clone(&r.edge);
+    let reads = core.with(|s| {
+        s.keep_snapshot = 1;
+        s.inventories.len()
+    });
+    let controller = serde_json::to_value(f.config()).unwrap();
+    let m = core.set_config(&doc(json!({
+        "secrets": {"id": env}, "unifi": {"controller": controller},
+        "controller_refresh": "0123456789abcdef", "controller_authority": grant("gen1"),
+    })));
+    core.changed(&m);
+    assert!(
+        wait_until(T, || edge.state.get().applied.controller_refresh.as_deref()
+            == Some("0123456789abcdef"))
+        .await
+    );
+    core.with(|s| {
+        assert_eq!(s.keep_snapshot, 0);
+        let complete = s.inventories[reads..].iter().filter(|i| i.complete).count();
+        assert!(
+            complete >= 2,
+            "the read core didn't store answered nothing: {complete}"
+        );
+    });
+    r.shutdown().await;
+}
+
+/// A withdrawal `state.json` can't keep still takes the stored assignment away: a restart
+/// without core applies none, rather than the withdrawn one until its lease ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_withdrawal_that_cant_be_saved_leaves_nothing_to_restart_with() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    core.set_config(&doc(json!({})));
+    let r = start(&d, tuning(&d)).await;
+    let edge = Arc::clone(&r.edge);
+    let a = picket_api::unifi::Assignment {
+        site: "s1".into(),
+        generation: "g1".into(),
+        ..Default::default()
+    };
+    let bytes = serde_json::to_vec(&a).unwrap();
+    let id = picket_api::ids::object_id(&bytes);
+    let fp = edge.identity.fp_path();
+    core.with(|s| s.objects.insert(format!("assignments/{fp}/{id}.json"), bytes));
+    let now = jiff::Timestamp::now().as_second();
+    let m = core.set_config(&doc(json!({"unifi": {"controller": {"generation": "g1"}},
+        "assignment": {"id": id, "observed_at": now - 10, "expires_at": now + 3600}})));
+    core.changed(&m);
+    let stored = d.data.join(format!("assignments/{id}.json"));
+    assert!(wait_until(T, || edge.assignment.held().is_some() && stored.exists()).await);
+    // `state.json` can't be replaced while its directory takes no new files.
+    let mode = |m: u32| std::fs::set_permissions(&d.data, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o500);
+    let m = core.set_config(&doc(json!({"unifi": {"controller": {"generation": "g1"}}})));
+    core.changed(&m);
+    let gone = wait_until(T, || edge.assignment.held().is_none() && !stored.exists()).await;
+    mode(0o700);
+    assert!(gone, "the withdrawn assignment stops, and its stored copy goes");
+    r.shutdown().await;
+    let st: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(d.data.join("state.json")).unwrap()).unwrap();
+    assert!(!st["unifi_assignment"].is_null(), "the save failed: {st}");
+    drop(core);
+    let r = start(&d, tuning(&d)).await;
+    assert!(r.edge.assignment.held().is_none());
+    r.shutdown().await;
+}
+
 /// A release-only reply supersedes the last manifest: the controller grant it carried goes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_release_only_reply_withdraws_the_grant() {
@@ -2090,6 +2344,7 @@ mod nat_rules {
             site: Some("default".to_owned()),
             generation: "g1".into(),
             now: 1_800_000_000,
+            absent: BTreeMap::new(),
         }
     }
 
@@ -2161,6 +2416,63 @@ mod nat_rules {
         assert!(wait_until(T, || state().is_some_and(|v| v.state == RuleState::Owned)).await);
         assert_eq!(state().unwrap().marker, rec.marker);
         assert_eq!(count(&f, Method::POST), 1);
+        r.shutdown().await;
+    }
+
+    /// A redirect changed in UniFi is put back after any complete read, a hinted one too, not
+    /// only at the next periodic pass.
+    #[tokio::test]
+    async fn a_hinted_read_checks_the_redirects() {
+        let core = MockCore::start().await;
+        let d = dirs();
+        let f = with_nat(vec![]).await;
+        let (r, env) = integrated(&core, &d, &f, tuning(&d)).await;
+        let mut intent = managed("k4", "192.0.2.1:5353");
+        intent.generation = "gen1".into();
+        let serve = |known: &[NatRule]| {
+            let m = core.set_config(&doc(json!({
+                "secrets": {"id": env},
+                "unifi": {"controller": f.config()},
+                "controller_authority": grant("gen1"),
+                "controller_nat": [intent],
+                "controller_nat_rules": known,
+            })));
+            core.changed(&m);
+        };
+        serve(&[]);
+        let state = || {
+            r.edge
+                .state
+                .get()
+                .applied
+                .controller_nat_rules
+                .values()
+                .next()
+                .cloned()
+        };
+        assert!(wait_until(T, || state().is_some_and(|v| v.state == RuleState::Creating)).await);
+        serve(std::slice::from_ref(&state().unwrap()));
+        let verified = || {
+            r.edge
+                .state
+                .get()
+                .applied
+                .controller_nat
+                .get("k4")
+                .is_some_and(|x| x.state == NatState::Verified)
+        };
+        assert!(wait_until(T, verified).await);
+        // An administrator sends the redirect elsewhere; a webhook asks for a read.
+        f.with(|s| s.sites[0].nat.as_mut().unwrap()[0]["port"] = json!("53"));
+        let puts = count(&f, Method::PUT);
+        r.edge.controller.hint();
+        assert!(
+            wait_until(T, || count(&f, Method::PUT) > puts
+                && rules(&f)[0]["port"] == "5353")
+            .await,
+            "{:?}",
+            rules(&f)
+        );
         r.shutdown().await;
     }
 
@@ -2865,6 +3177,107 @@ mod nat_rules {
         assert_eq!(out.results["k"].state, NatState::Verified);
         assert_eq!(out.results["k"].rule_id, first.rule_id);
         assert_eq!(rules(&f).len(), 1);
+    }
+
+    /// A duplicate goes only while the rule kept for its redirect is still listed as wanted: one an
+    /// administrator changes during the pass (here, during the removal of another duplicate)
+    /// leaves the rest, and the pass is retried.
+    #[tokio::test]
+    async fn a_duplicate_stays_while_the_kept_rule_changes() {
+        let f = with_nat(vec![]).await;
+        let c = client(&f.config());
+        let mut sim = Sim::default();
+        let x = ctx();
+        let i = managed("k", "192.168.20.1:53");
+        sim.pass(&c, &x, std::slice::from_ref(&i)).await;
+        let first = sim.core.values().next().unwrap().clone();
+        let kept = first.rule_id.clone().unwrap();
+        // Two more rules Picket made for the same key, turned off: never the one kept.
+        for (marker, id) in [
+            ("0000000000000001", "000000000000000000000001"),
+            ("0000000000000002", "000000000000000000000002"),
+        ] {
+            f.with(|s| {
+                let nat = s.sites[0].nat.as_mut().unwrap();
+                let mut r = nat[0].clone();
+                r["_id"] = id.into();
+                r["enabled"] = false.into();
+                r["rule_index"] = (nat.len() + 10).into();
+                r["description"] = r["description"]
+                    .as_str()
+                    .unwrap()
+                    .replace(&first.marker, marker)
+                    .into();
+                nat.push(r);
+            });
+            sim.core.insert(
+                marker.into(),
+                NatRule {
+                    marker: marker.into(),
+                    rule_id: Some(id.into()),
+                    ..first.clone()
+                },
+            );
+        }
+        // The first removal lands with an administrator's edit of the kept rule.
+        f.with(|s| s.strip_on_nat = Some((Method::DELETE, kept.clone())));
+        let out = sim.pass(&c, &x, std::slice::from_ref(&i)).await;
+        assert_eq!(count(&f, Method::DELETE), 1, "{:?}", f.writes_seen());
+        let left: Vec<_> = rules(&f).iter().map(|r| r["_id"].clone()).collect();
+        assert_eq!(left, [json!(kept), json!("000000000000000000000002")]);
+        assert!(out.retry);
+    }
+
+    /// A create whose answer was lost, for a redirect turned off before its rule shows: it stays
+    /// `creating` for a while, so a rule the controller makes late is found and removed. Only one
+    /// absent for [`nat::LOST_CREATE_S`] counts as gone.
+    #[tokio::test]
+    async fn a_lost_create_is_awaited_before_it_counts_as_gone() {
+        let f = with_nat(vec![]).await;
+        let c = client(&f.config());
+        let mut sim = Sim::default();
+        let mut x = ctx();
+        let i = managed("k", "192.168.20.1:53");
+        f.with(|s| s.refuse_nat_create = true);
+        let out = sim.pass(&c, &x, std::slice::from_ref(&i)).await;
+        assert_eq!(out.results["k"].state, NatState::Failed);
+        let marker = sim.core.keys().next().unwrap().clone();
+        assert!(rules(&f).is_empty());
+        // Turned off: the controller makes the create later.
+        x.absent = out.absent;
+        let out = sim.pass(&c, &x, &[]).await;
+        assert_eq!(out.rules[&marker].state, RuleState::Creating);
+        assert!(out.retry);
+        x.absent = out.absent;
+        let almost = nat::Context {
+            now: x.now + nat::LOST_CREATE_S - 1,
+            ..x.clone()
+        };
+        let out = sim.pass(&c, &almost, &[]).await;
+        assert_eq!(out.rules[&marker].state, RuleState::Creating);
+        x.absent = out.absent;
+        let mut late = nat::desired_body(&i, "192.168.20.1:53".parse().unwrap(), &marker);
+        late["_id"] = "000000000000000000000009".into();
+        f.with(|s| s.sites[0].nat.as_mut().unwrap().push(late));
+        let out = sim.pass(&c, &x, &[]).await;
+        assert_eq!(out.rules[&marker].state, RuleState::Removed);
+        assert_eq!(count(&f, Method::DELETE), 1);
+        assert!(rules(&f).is_empty());
+
+        // One that never shows is gone once it has been absent long enough.
+        let mut sim = Sim::default();
+        let mut x = ctx();
+        f.with(|s| s.refuse_nat_create = true);
+        let out = sim.pass(&c, &x, std::slice::from_ref(&i)).await;
+        let marker = sim.core.keys().next().unwrap().clone();
+        x.absent = out.absent;
+        let out = sim.pass(&c, &x, &[]).await;
+        assert_eq!(out.rules[&marker].state, RuleState::Creating);
+        x.absent = out.absent;
+        x.now += nat::LOST_CREATE_S;
+        let out = sim.pass(&c, &x, &[]).await;
+        assert_eq!(out.rules[&marker].state, RuleState::Removed);
+        assert!(sim.core.is_empty());
     }
 
     /// A pass that can't read the site's NAT rules, or has no complete read of the site yet,

@@ -1573,7 +1573,8 @@ export type ControllerBody = {
  */
 export type ControllerError = {
     /**
-     * `unreachable`, `timeout`, `tls_untrusted`, `unauthorized` (401), `forbidden` (403, or a
+     * `unreachable`, `timeout`, `no_reply` (a write went out and no reply came: it may have
+     * been made), `tls_untrusted`, `unauthorized` (401), `forbidden` (403, or a
      * key that can only read),
      * `not_found`, `incompatible` (an endpoint answered something this release can't read),
      * `truncated` (a list over its bound), `no_secret` (the API key isn't available),
@@ -1896,7 +1897,7 @@ export type DeviceContext = {
     flags: Array<string>;
     /**
      * A gap may reflect `ports_unsupported`, `ports_forbidden`, `ports_unrecognised`,
-     * `truncated`, `unsupported`, `backfill_bound` (the edge's
+     * `truncated`, `unsupported`, `forbidden`, `backfill_bound` (the edge's
      * reasons), `not_observed` (no read covers it), `no_assignment` (the record names no
      * assignment), `assignment_unknown` (core no longer keeps the one it names), `no_identity`.
      */

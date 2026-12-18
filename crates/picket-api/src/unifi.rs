@@ -177,7 +177,8 @@ pub struct Capabilities {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct ControllerError {
-    /// `unreachable`, `timeout`, `tls_untrusted`, `unauthorized` (401), `forbidden` (403, or a
+    /// `unreachable`, `timeout`, `no_reply` (a write went out and no reply came: it may have
+    /// been made), `tls_untrusted`, `unauthorized` (401), `forbidden` (403, or a
     /// key that can only read),
     /// `not_found`, `incompatible` (an endpoint answered something this release can't read),
     /// `truncated` (a list over its bound), `no_secret` (the API key isn't available),
@@ -748,9 +749,10 @@ pub struct TopologyGap {
     pub to_ms: i64,
     /// `truncated` (more history than [`MAX_HISTORY_PAGES`] pages, or a port timeline window
     /// still full at its narrowest), `unsupported` (the controller has no readable event list),
-    /// `ports_unsupported`, `ports_forbidden` or `ports_unrecognised` (its wired port timeline is
-    /// missing, refused or in a format this release can't read), `failed` (the history read
-    /// failed), `backfill_bound` (the edge was away longer than [`TOPOLOGY_BACKFILL_MS`]).
+    /// `forbidden` (its event list is refused), `ports_unsupported`, `ports_forbidden` or
+    /// `ports_unrecognised` (its wired port timeline is missing, refused or in a format this
+    /// release can't read), `failed` (the history read failed), `backfill_bound` (the edge was
+    /// away longer than [`TOPOLOGY_BACKFILL_MS`]).
     pub reason: String,
 }
 

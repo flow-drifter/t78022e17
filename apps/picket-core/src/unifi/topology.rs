@@ -575,7 +575,7 @@ pub struct DeviceContext {
     /// Others on its wired port then, at most `unifi::MAX_NEIGHBOURS`.
     pub neighbours: Vec<Neighbour>,
     /// A gap may reflect `ports_unsupported`, `ports_forbidden`, `ports_unrecognised`,
-    /// `truncated`, `unsupported`, `backfill_bound` (the edge's
+    /// `truncated`, `unsupported`, `forbidden`, `backfill_bound` (the edge's
     /// reasons), `not_observed` (no read covers it), `no_assignment` (the record names no
     /// assignment), `assignment_unknown` (core no longer keeps the one it names), `no_identity`.
     pub gap: Option<String>,

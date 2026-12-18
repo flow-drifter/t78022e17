@@ -84,7 +84,14 @@ pub struct Context {
     pub generation: String,
     /// Unix seconds, for results.
     pub now: i64,
+    /// The creates without an id that earlier passes found no rule for, by marker, and since
+    /// when (Unix seconds): [`Outcome::absent`] of the pass before.
+    pub absent: BTreeMap<String, i64>,
 }
+
+/// How long a create without an id, whose answer was lost, stays `creating` while no rule
+/// carries its marker: a controller may make it late, and only a rule found can be removed.
+pub const LOST_CREATE_S: i64 = 10 * 60;
 
 fn family_text(f: Family) -> &'static str {
     match f {
@@ -364,6 +371,8 @@ pub struct Outcome {
     pub untracked: Vec<UntrackedResource>,
     /// Whether this pass successfully read the controller's live NAT rule list.
     pub read_ok: bool,
+    /// [`Context::absent`] after this pass.
+    pub absent: BTreeMap<String, i64>,
     /// Something failed and should be retried soon.
     pub retry: bool,
 }
@@ -467,6 +476,7 @@ pub async fn reconcile(
     let mut out = Outcome {
         rules: candidates(known, local, &ctx.generation),
         local: local.clone(),
+        absent: ctx.absent.clone(),
         ..Default::default()
     };
     let wanted: BTreeSet<&str> = intents.iter().map(|i| i.key.as_str()).collect();
@@ -524,7 +534,7 @@ pub async fn reconcile(
                 break 'site;
             }
         };
-        prove(ctx, &rules, &mut out.rules);
+        prove(ctx, &rules, &mut out.rules, &mut out.absent);
         for intent in &intents {
             let r = one(client, ctx, &name, intent, &mut rules, &mut out, store).await;
             out.retry |= r.state == NatState::Failed || r.state == NatState::Accepted;
@@ -558,8 +568,38 @@ pub async fn reconcile(
             .map(|(m, _)| m.clone())
             .collect();
         for m in gone {
+            // A duplicate goes only while the rule kept for its intent is still listed as
+            // wanted: one changed meanwhile may leave the duplicate the one that works.
+            if let Some(intent) = out
+                .rules
+                .get(&m)
+                .and_then(|r| intents.iter().find(|i| i.key == r.key))
+            {
+                match list(client, &name).await {
+                    Ok(Some(now)) => {
+                        reprove(ctx, &now, &mut out.rules, &mut out.absent, "");
+                        rules = now;
+                    }
+                    _ => {
+                        out.retry = true;
+                        continue;
+                    }
+                }
+                if !out
+                    .results
+                    .get(&intent.key)
+                    .is_some_and(|r| kept(intent, r, &rules))
+                {
+                    out.retry = true;
+                    continue;
+                }
+            }
             remove(client, ctx, &name, &m, &mut rules, &mut out, store).await;
         }
+        // A create still waiting to be found is looked for again soon.
+        out.absent
+            .retain(|m, _| out.rules.get(m).is_some_and(|r| r.state == RuleState::Creating));
+        out.retry |= out.rules.values().any(|r| r.state == RuleState::Creating);
         out.untracked = find_untracked(&rules, &out.rules, Some(&name));
         out.live_descriptions = rules
             .iter()
@@ -602,8 +642,14 @@ pub async fn reconcile(
     out
 }
 
-/// Proves each rule Picket recorded against the rules listed now.
-fn prove(ctx: &Context, rules: &[Rule], recorded: &mut BTreeMap<String, NatRule>) {
+/// Proves each rule Picket recorded against the rules listed now. A create without an id that no
+/// rule answers to is gone only once `absent` has it so for [`LOST_CREATE_S`].
+fn prove(
+    ctx: &Context,
+    rules: &[Rule],
+    recorded: &mut BTreeMap<String, NatRule>,
+    absent: &mut BTreeMap<String, i64>,
+) {
     for (m, r) in recorded.iter_mut() {
         r.at = ctx.now;
         r.error = None;
@@ -622,6 +668,9 @@ fn prove(ctx: &Context, rules: &[Rule], recorded: &mut BTreeMap<String, NatRule>
             }
             None => by_marker(rules, m),
         };
+        if found.is_some() {
+            absent.remove(m);
+        }
         match found {
             Some(x) if x.description().contains(&t) => {
                 r.rule_id = Some(x.id.clone());
@@ -637,6 +686,15 @@ fn prove(ctx: &Context, rules: &[Rule], recorded: &mut BTreeMap<String, NatRule>
                         x.id
                     ),
                 ));
+            }
+            // A create whose answer was lost may still be made.
+            None if r.generation == ctx.generation && r.rule_id.is_none() => {
+                let since = *absent.entry(m.clone()).or_insert(ctx.now);
+                r.state = if ctx.now.saturating_sub(since) < LOST_CREATE_S {
+                    RuleState::Creating
+                } else {
+                    RuleState::Removed
+                };
             }
             None if r.generation == ctx.generation => r.state = RuleState::Removed,
             None => {
@@ -655,7 +713,13 @@ fn prove(ctx: &Context, rules: &[Rule], recorded: &mut BTreeMap<String, NatRule>
 
 /// [`prove`] against a read-back, for every rule but `written` (the one just written, which
 /// the read-back itself decides): one whose marker went meanwhile is never written to again.
-fn reprove(ctx: &Context, rules: &[Rule], recorded: &mut BTreeMap<String, NatRule>, written: &str) {
+fn reprove(
+    ctx: &Context,
+    rules: &[Rule],
+    recorded: &mut BTreeMap<String, NatRule>,
+    absent: &mut BTreeMap<String, i64>,
+    written: &str,
+) {
     // A read-back for another mutation must not cancel a pending reservation.
     let mut kept = BTreeMap::new();
     recorded.retain(|marker, rule| {
@@ -665,8 +729,18 @@ fn reprove(ctx: &Context, rules: &[Rule], recorded: &mut BTreeMap<String, NatRul
         }
         true
     });
-    prove(ctx, rules, recorded);
+    prove(ctx, rules, recorded, absent);
     recorded.extend(kept);
+}
+
+/// Whether `rules` list the rule `res` verified for `intent` as Picket's and as wanted.
+fn kept(intent: &NatIntent, res: &NatResult, rules: &[Rule]) -> bool {
+    let (Some(target), Some(id), Some(marker)) = (intent.target, &res.rule_id, &res.marker) else {
+        return false;
+    };
+    rules
+        .iter()
+        .any(|r| r.id == *id && r.description().contains(&tag(marker)) && r.is_wanted(intent, target))
 }
 
 /// Removes the owned rule `marker` and reads the removal back.
@@ -712,7 +786,7 @@ async fn remove(
     // Read back: the deletion counts only once the rule is no longer listed.
     match list(client, name).await {
         Ok(Some(after)) if !after.iter().any(|r| r.id == id) => {
-            reprove(ctx, &after, &mut out.rules, marker);
+            reprove(ctx, &after, &mut out.rules, &mut out.absent, marker);
             *rules = after;
             set(out, RuleState::Removed, None);
         }
@@ -726,7 +800,7 @@ async fn remove(
                 )),
             );
             if let Some(after) = after {
-                reprove(ctx, &after, &mut out.rules, marker);
+                reprove(ctx, &after, &mut out.rules, &mut out.absent, marker);
                 *rules = after;
             }
             out.retry = true;
@@ -786,7 +860,7 @@ fn reservation(out: &Outcome, intent: &NatIntent, now: i64) -> NatRule {
                 && r.generation == intent.generation
                 && !r.remove
                 && r.rule_id.is_none()
-                && r.state == RuleState::Removed
+                && matches!(r.state, RuleState::Removed | RuleState::Creating)
         })
         .map_or_else(picket_api::ids::new_id64, |r| r.marker.clone());
     NatRule {
@@ -921,6 +995,8 @@ async fn one(
             }
             let mut body = desired_body(intent, target, &marker);
             body["rule_index"] = json!(index);
+            // Sent again: a rule it makes late is waited for from now.
+            out.absent.remove(&marker);
             let w = send(client, store, Method::POST, &nat_path(name, None), Some(&body))
                 .await
                 .map(|v| {
@@ -986,7 +1062,7 @@ async fn one(
     }
     .filter(|r| r.description().contains(&t))
     .cloned();
-    reprove(ctx, &after, &mut out.rules, &marker);
+    reprove(ctx, &after, &mut out.rules, &mut out.absent, &marker);
     if let Some(m) = &made
         && let Some(rec) = out.rules.get_mut(&marker)
     {

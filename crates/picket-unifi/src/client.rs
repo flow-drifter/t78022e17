@@ -330,10 +330,15 @@ impl Client {
         .collect();
         let mut last = Error::new(code::UNREACHABLE, "no address for the controller");
         for a in addrs {
+            // Another address may present the trusted certificate (a stale record): the key goes
+            // only after a trusted handshake. An untrusted one is the error reported.
             match self.handshake(a).await {
                 Ok(sender) => return Ok(sender),
-                Err(e) if e.code == code::TLS_UNTRUSTED => return Err(e),
-                Err(e) => last = e,
+                Err(e) => {
+                    if e.code == code::TLS_UNTRUSTED || last.code != code::TLS_UNTRUSTED {
+                        last = e;
+                    }
+                }
             }
         }
         Err(last)
@@ -393,6 +398,7 @@ impl Client {
 
     /// Sends one request and reads its reply, at most `max` bytes. A GET that fails on a reused
     /// connection is sent once more on a fresh one; a write never is (it may have been applied).
+    /// A write whose reply doesn't come is `no_reply`: it may have been made.
     pub async fn call(
         &self,
         method: Method,
@@ -403,6 +409,16 @@ impl Client {
         let mut slot = self.conn.lock().await;
         let reused = slot.take().filter(|s| !s.is_closed() && s.is_ready());
         let retry = method == Method::GET;
+        let lost = |e: Error| {
+            if retry {
+                e
+            } else {
+                Error::new(
+                    code::NO_REPLY,
+                    format!("no reply to the write ({e}); it may have been made"),
+                )
+            }
+        };
         let resp = match reused {
             Some(mut s) => match tokio::time::timeout(
                 self.timeouts.response,
@@ -412,8 +428,8 @@ impl Client {
             {
                 Ok(Ok(r)) => Some((r, s)),
                 _ if retry => None,
-                Ok(Err(e)) => return Err(Error::new(code::UNREACHABLE, e)),
-                Err(_) => return Err(Error::new(code::TIMEOUT, "no reply in time")),
+                Ok(Err(e)) => return Err(lost(Error::new(code::UNREACHABLE, e))),
+                Err(_) => return Err(lost(Error::new(code::TIMEOUT, "no reply in time"))),
             },
             None => None,
         };
@@ -428,8 +444,8 @@ impl Client {
                 .await
                 {
                     Ok(Ok(r)) => (r, s),
-                    Ok(Err(e)) => return Err(Error::new(code::UNREACHABLE, e)),
-                    Err(_) => return Err(Error::new(code::TIMEOUT, "no reply in time")),
+                    Ok(Err(e)) => return Err(lost(Error::new(code::UNREACHABLE, e))),
+                    Err(_) => return Err(lost(Error::new(code::TIMEOUT, "no reply in time"))),
                 }
             }
         };

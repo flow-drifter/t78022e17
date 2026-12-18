@@ -505,18 +505,27 @@ pub fn verify(bytes: &[u8], id: &str, generation: &str) -> Result<Assignment> {
     Ok(a)
 }
 
-/// Drops the held assignment (and what is stored of it).
+/// Drops the held assignment (and what is stored of it). The stored assignment goes even when
+/// `state.json` can't be saved: a restart then has nothing to apply.
 async fn drop_held(edge: &Edge) -> Result<()> {
     if edge.assignment.held().is_none() && edge.state.get().unifi_assignment.is_none() {
         return Ok(());
     }
     edge.assignment.store(None);
-    edge.state
+    let saved = edge
+        .state
         .update_async(|s| {
             s.unifi_assignment = None;
             s.unifi_assignment_paired = None;
         })
-        .await?;
+        .await;
+    forget_stored(edge).await?;
+    saved
+}
+
+/// Deletes every stored assignment, so a restart applies none: what follows a change of the held
+/// lease that `state.json` couldn't keep.
+async fn forget_stored(edge: &Edge) -> Result<()> {
     let layout = edge.layout.clone();
     tokio::task::spawn_blocking(move || prune(&layout, None)).await?;
     Ok(())
@@ -581,7 +590,8 @@ pub async fn converge(
                 .await;
             let boot_expires = edge.assignment.boot_expires_for(lease).or(h.boot_expires);
             if let Err(e) = saved {
-                // An earlier end holds at once, under the pairing in use.
+                // An earlier end holds at once, under the pairing in use; a restart, which would
+                // find the later one stored, applies nothing.
                 if lease.expires_at < h.lease.expires_at {
                     edge.assignment.store(Some(Held {
                         lease: lease.clone(),
@@ -589,6 +599,7 @@ pub async fn converge(
                         paired: h.paired.clone(),
                         boot_expires: edge.assignment.boot_expires_for(lease),
                     }));
+                    forget_stored(edge).await?;
                 }
                 return Err(e);
             }
@@ -625,8 +636,10 @@ pub async fn converge(
             })
             .await
     {
-        // It stops as a failed fetch stops it; the next round takes its lease out again.
+        // It stops as a failed fetch stops it, and a restart applies nothing; the next round
+        // takes its lease out again.
         edge.assignment.store(None);
+        forget_stored(edge).await?;
         return Err(e);
     }
     match stage(edge, client, lease, generation, offer.config).await {

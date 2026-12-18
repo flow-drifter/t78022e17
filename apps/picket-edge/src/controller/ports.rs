@@ -207,6 +207,12 @@ pub fn parse(
             let parent = devices.get(&ev.mac).and_then(Option::as_deref);
             let source = text(o, &["source_mac", "device_mac", "switch_mac", "sw_mac"]).and_then(mac);
             if parent.is_none() || parent != source.as_deref() {
+                // Reported by neither its parent now nor a child of it: a port it was on before
+                // it moved, dropped with the window marked partial.
+                let child = source
+                    .as_deref()
+                    .is_some_and(|s| devices.get(s).and_then(Option::as_deref) == Some(ev.mac.as_str()));
+                partial |= !child;
                 continue;
             }
         }
@@ -339,11 +345,28 @@ mod tests {
         ]);
         let r = parse(&v, T0, T0, T0, &devices()).unwrap();
         assert_eq!(r.entries, 6);
+        assert!(!r.partial, "the child's side of its own uplink is no gap");
         assert_eq!(r.events.len(), 2);
         assert_eq!(r.events[0].key, "p:device1");
         assert_eq!(r.events[0].uplink.port, Some(7));
         assert_eq!(r.events[1].key, "p:client1");
         assert_eq!(r.events[1].uplink.port, Some(9));
+    }
+
+    /// A device reported on a port by a switch that is neither its parent now nor its child: a
+    /// port it was on before it moved. Dropped, with the window marked partial.
+    #[test]
+    fn a_devices_past_port_marks_the_window_partial() {
+        let v = json!([
+            {"timestamp":T0,"type":"DEVICE_CONNECTED","mac":"f0:00:00:00:00:02",
+                "source_mac":"f0:00:00:00:00:03","port_idx":5,"external_id":"before"},
+            {"timestamp":T0,"type":"CLIENT_CONNECTED","mac":"02:00:00:00:00:08",
+                "source_mac":"f0:00:00:00:00:02","port_idx":9,"external_id":"client1"}
+        ]);
+        let r = parse(&v, T0, T0, T0, &devices()).unwrap();
+        assert!(r.partial);
+        let keys: Vec<_> = r.events.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(keys, ["p:client1"]);
     }
 
     #[test]
