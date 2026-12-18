@@ -37,17 +37,25 @@ describe("coreTarget", () => {
   });
 
   it.each([
-    ["", /not a URL/],
+    ["", /must start with https:\/\//],
+    ["https://", /not a URL/],
     ["core.home.arpa:8443", /must start with https:\/\//],
+    ["https:core.home.arpa", /must start with https:\/\//],
+    ["http:127.1", /must start with https:\/\//],
     ["ftp://core.home.arpa", /must start with https:\/\//],
-    ["https://core.home.arpa:8443/api", /origin/],
-    ["https://core.home.arpa:8443/?x=1", /origin/],
-    ["https://admin:secret@core.home.arpa:8443", /origin/],
+    ["https://core.home.arpa:8443/api", /no path, query or fragment/],
+    ["https://core.home.arpa:8443/?x=1", /no path, query or fragment/],
+    ["https://admin:secret@core.home.arpa:8443", /must not hold a user name or password/],
     ["http://core.home.arpa:8443", /plain HTTP/],
     ["http://localhost:8443", /plain HTTP/],
     ["http://192.0.2.10:8443", /plain HTTP/],
   ])("refuses %j", (value, message) => {
     expect(() => coreTarget(value)).toThrow(message);
+  });
+
+  it("never repeats a password it refuses", () => {
+    expect(() => coreTarget("https://admin:secret@core.home.arpa:8443")).toThrow(/^(?!.*secret)/);
+    expect(() => coreTarget("https://admin:secret@[bad")).toThrow(/^(?!.*secret)/);
   });
 });
 

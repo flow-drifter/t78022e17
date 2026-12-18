@@ -25,18 +25,16 @@ export function isLoopbackAddress(hostname: string): boolean {
 /** Reads PICKET_CORE_DEV_URL (`value`; the local test instance when unset). Throws a message saying what is wrong. */
 export function coreTarget(value: string | undefined): CoreTarget {
   const raw = value ?? DEFAULT_CORE_URL;
+  // No message repeats the setting: it may hold a password.
+  if (!/^https?:\/\//i.test(raw)) throw new Error("PICKET_CORE_DEV_URL must start with https:// (http:// only for a loopback address)");
   let url: URL;
   try {
     url = new URL(raw);
   } catch {
-    throw new Error(`PICKET_CORE_DEV_URL is not a URL: ${JSON.stringify(raw)}`);
+    throw new Error("PICKET_CORE_DEV_URL is not a URL");
   }
-  if (url.protocol !== "https:" && url.protocol !== "http:") {
-    throw new Error(`PICKET_CORE_DEV_URL must start with https:// (got ${JSON.stringify(raw)})`);
-  }
-  if (url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
-    throw new Error(`PICKET_CORE_DEV_URL must be core's origin, a scheme, host and port only (got ${JSON.stringify(raw)})`);
-  }
+  if (url.username || url.password) throw new Error(`PICKET_CORE_DEV_URL for ${url.origin} must not hold a user name or password: sign in on the page`);
+  if (url.pathname !== "/" || url.search || url.hash) throw new Error(`PICKET_CORE_DEV_URL must be core's origin, ${url.origin}, with no path, query or fragment`);
   const loopback = isLoopbackAddress(url.hostname);
   if (url.protocol === "http:" && !loopback) {
     throw new Error(

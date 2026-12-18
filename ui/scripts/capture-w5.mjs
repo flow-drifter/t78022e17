@@ -91,7 +91,7 @@ check("abc", "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85")
 
 
 /**
- * The capture without this machine's own data: the work dir becomes /tmp/picket-w5, and each
+ * The capture without this machine's own names: the work dir becomes /tmp/picket-w5, and each
  * address and MAC of its network interfaces (core reports its addresses in an edge's config)
  * one from the documentation ranges.
  */
@@ -110,6 +110,22 @@ function scrub(text) {
     t = t.replace(new RegExp(`(?<![0-9A-Za-z.:])${escaped}(?![0-9A-Za-z.:])`, "gi"), doc);
   }
   return t;
+}
+
+/**
+ * The disk series and their boundaries as of a 100 GiB disk: core reports this machine's disk
+ * size and free space; the capture keeps their proportions.
+ */
+function withoutDisk(captures) {
+  const size = captures["/metrics?series=core_disk_used"]?.body?.boundaries?.find((b) => b.source === "disk_size")?.value;
+  if (!size) return captures;
+  const scale = (v) => (typeof v === "number" ? Math.round((v * 100 * 2 ** 30) / size) : v);
+  for (const series of ["core_disk_used", "core_disk_free"]) {
+    const body = captures[`/metrics?series=${series}`]?.body;
+    for (const s of body?.series ?? []) s.points = s.points.map(([t, v]) => [t, scale(v)]);
+    for (const b of body?.boundaries ?? []) b.value = scale(b.value);
+  }
+  return captures;
 }
 
 const [bin, work, outFile] = process.argv.slice(2);
@@ -135,7 +151,7 @@ const stop = () => {
 };
 process.on("exit", () => {
   stop();
-  if (outFile && !fs.existsSync(outFile)) fs.writeFileSync(outFile + ".partial", scrub(JSON.stringify(out, null, 1)));
+  if (outFile && !fs.existsSync(outFile)) fs.writeFileSync(outFile + ".partial", scrub(JSON.stringify(withoutDisk(out), null, 1)));
 });
 const password = fs.readFileSync(path.join(data, "initial-password"), "utf8").trim();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -822,7 +838,7 @@ else {
   const r = await ui2("PUT", "/settings", { lanca: { zones: ["home.arpa", "lan.example"], rotate_from: unsynced.lanca.fingerprint } });
   keep("PUT /settings lanca.zones (clock not synchronised)", { status: r.status, body: r.json });
 }
-fs.writeFileSync(outFile, scrub(JSON.stringify(out, null, 1)) + "\n");
+fs.writeFileSync(outFile, scrub(JSON.stringify(withoutDisk(out), null, 1)) + "\n");
 console.log(`captured ${Object.keys(out).length} responses into ${outFile}`);
 stop();
 process.exit(0);
