@@ -755,6 +755,11 @@ BLAKE3               of everything before it
   line in every entry would take space growing with the square of the line (about 1 GiB for one
   of 64 KiB), and an export, which writes each entry's raw text, would repeat the line per name
   and list names the feed no longer has.
+  A Suricata rule whose header lists several addresses is the same: each of its entries has a
+  rule for its own address alone as its raw text, with the rule's action, direction, `gid`,
+  `sid` and `rev` and no other option (`alert ip any any -> 192.0.2.1 any (sid:1; rev:2;)`). The
+  entries share the `sid`, so each still names the rule it came from; `/lists/<bundle>.rules`
+  serves the rules as downloaded, not this text.
 * **Newest wins**: a feed is its base plus its deltas, oldest first. A delta holds the complete
   new state of every record a run touched (added, closed, re-listed, no longer listed, earlier
   first-seen). The state of an entry is its record in the newest segment that has one. An entry

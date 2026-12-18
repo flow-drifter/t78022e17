@@ -318,24 +318,26 @@ pub fn parse_lines<R: BufRead, F: FnMut(Entry)>(
             Item::Notice(n) => Some(*n),
             _ => None,
         });
-        // Each rule of a hosts line with several names gets a line of its own: with the whole line
-        // in every rule, the text kept would grow with the square of the line.
-        let mut hosts = (items.len() > 1)
-            .then(|| classify::hosts_line_names(text))
-            .flatten();
+        // Each rule of a hosts line with several names, or of a Suricata rule with several
+        // addresses, gets a line of its own: with the whole line in every rule, the text kept
+        // would grow with the square of the line.
+        let mut own_lines: Box<dyn Iterator<Item = String>> = match (items.len() > 1, cfg.format) {
+            (false, _) => Box::new(std::iter::empty()),
+            (true, Format::Suricata) => Box::new(crate::suricata::address_lines(text).into_iter().flatten()),
+            (true, _) => Box::new(
+                classify::hosts_line_names(text)
+                    .into_iter()
+                    .flat_map(|(address, names)| names.map(move |name| format!("{address} {name}"))),
+            ),
+        };
         for item in items {
-            let name = hosts
-                .as_mut()
-                .and_then(|(address, names)| Some((*address, names.next()?)));
+            let own_line = own_lines.next();
             match item {
                 Item::Rule(rule) => {
                     stats.entries.add(Some(rule.rule_type));
                     sink(Entry {
                         rule,
-                        raw: match name {
-                            Some((address, name)) => format!("{address} {name}"),
-                            None => text.to_string(),
-                        },
+                        raw: own_line.unwrap_or_else(|| text.to_string()),
                         line_no,
                         first_seen,
                         notice,
@@ -672,6 +674,83 @@ mod tests {
         assert!(e.len() > 16_000);
         let kept: usize = e.iter().map(|e| e.raw.len()).sum();
         assert!(kept < 4 * line.len(), "{kept} bytes from {}", line.len());
+    }
+
+    /// A Suricata rule with several addresses gives each address a short rule of its own: both
+    /// sides, each range once (however written), the `gid`, `sid` and `rev`, no other option.
+    #[test]
+    fn a_suricata_rule_gives_each_address_its_own_rule() {
+        let big = "x".repeat(4096);
+        let text = format!(
+            "alert tcp [192.0.2.1,198.51.100.0/24,192.0.2.1] [80,443] <> [2001:DB8::/32,192.0.2.1/32,203.0.113.9] any (msg:\"{big}\"; flowbits:set,ET.x; gid:1; sid:2024001; rev:3; metadata:note {big};)\n\
+             drop ip $HOME_NET any -> 203.0.113.5 any (msg:\"one\"; sid:7;)\n\
+             ALERT ip $HOME_NET any -> [192.0.2.8,192.0.2.9] any (msg:\"bad ids\"; sid:x; rev:99999999999;)\n"
+        );
+        let (e, s) = run(Format::Suricata, DomainsAs::Exact, &text);
+        assert_eq!((s.errors, s.warnings.total()), (0, 0));
+        let raws: Vec<(&str, String, u64)> = e
+            .iter()
+            .map(|e| (e.rule.key.as_str(), e.raw.clone(), e.line_no))
+            .collect();
+        let ids = "(gid:1; sid:2024001; rev:3;)";
+        assert_eq!(
+            raws,
+            vec![
+                ("192.0.2.1", format!("alert ip 192.0.2.1 any <> any any {ids}"), 1),
+                (
+                    "198.51.100.0/24",
+                    format!("alert ip 198.51.100.0/24 any <> any any {ids}"),
+                    1
+                ),
+                (
+                    "2001:db8::/32",
+                    format!("alert ip any any <> 2001:DB8::/32 any {ids}"),
+                    1
+                ),
+                (
+                    "203.0.113.9",
+                    format!("alert ip any any <> 203.0.113.9 any {ids}"),
+                    1
+                ),
+                (
+                    "203.0.113.5",
+                    "drop ip $HOME_NET any -> 203.0.113.5 any (msg:\"one\"; sid:7;)".into(),
+                    2
+                ),
+                ("192.0.2.8", "ALERT ip any any -> 192.0.2.8 any ()".into(), 3),
+                ("192.0.2.9", "ALERT ip any any -> 192.0.2.9 any ()".into(), 3),
+            ]
+        );
+        // Each is the rule it came with when read again, as an import of an export does.
+        for e in &e {
+            let (again, _) = run(Format::Suricata, DomainsAs::Exact, &e.raw);
+            assert_eq!(again.len(), 1, "{}", e.raw);
+            assert_eq!(again[0].rule, e.rule, "{}", e.raw);
+        }
+    }
+
+    #[test]
+    fn a_long_suricata_rules_text_is_kept_once() {
+        let mut line = "alert ip $HOME_NET any -> [198.18.0.0".to_string();
+        let mut n = 0u32;
+        while line.len() < DEFAULT_MAX_LINE_LEN - 4096 {
+            n += 1;
+            line.push_str(&format!(
+                ",198.{}.{}.{}",
+                18 + (n >> 16 & 1),
+                n >> 8 & 255,
+                n & 255
+            ));
+        }
+        line.push_str(&format!(
+            "] any (msg:\"{}\"; sid:2024002; rev:1;)",
+            "x".repeat(2048)
+        ));
+        let (e, s) = run(Format::Suricata, DomainsAs::Exact, &line);
+        assert_eq!(s.errors, 0);
+        assert!(e.len() > 4_000);
+        let kept: usize = e.iter().map(|e| e.raw.len()).sum();
+        assert!(kept < 8 * line.len(), "{kept} bytes from {}", line.len());
     }
 
     #[test]
