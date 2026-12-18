@@ -1,7 +1,5 @@
 //! `hello` and `heartbeat` contents (api.md §3).
 
-use std::sync::Arc;
-
 use picket_api::session::{CgroupMem, CpuMs, Have, Heartbeat, Hello, InProgress, LogsInfo, SpoolInfo};
 use picket_api::time::Timestamp;
 
@@ -161,11 +159,6 @@ pub async fn heartbeat(edge: &Edge, helper_cpu: &mut HelperCpu) -> Heartbeat {
         diag_log: Some(edge.storage.diag_log()),
         unifi_networks: crate::network_dns::report(edge),
     }
-}
-
-/// For `status`: a snapshot shared with the admin socket.
-pub fn arc_hello(edge: &Arc<Edge>) -> Hello {
-    hello(edge)
 }
 
 #[cfg(test)]

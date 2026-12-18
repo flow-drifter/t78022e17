@@ -1703,12 +1703,6 @@ pub fn current_bundle_heads(c: &Connection) -> rusqlite::Result<BTreeMap<String,
     crate::compiler::store::current_heads(c)
 }
 
-/// The verdict-set heads core names: each provider's current head under its current
-/// `cache_generation` (core.md §7; published by [`crate::lookups::verdict_sets`]).
-pub fn current_verdict_sets(c: &Connection) -> rusqlite::Result<BTreeMap<String, String>> {
-    crate::lookups::verdict_sets::current_heads(c)
-}
-
 /// Each edge's secrets key (`edge_keys`); a row that doesn't check out is left out.
 pub fn edge_keys(c: &Connection) -> rusqlite::Result<BTreeMap<String, EdgeKey>> {
     let mut st = c.prepare("SELECT edge_id, key_id, public_key FROM edge_keys")?;

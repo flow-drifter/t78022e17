@@ -1226,21 +1226,6 @@ pub fn to_value(s: &Settings) -> Value {
     serde_json::to_value(s).unwrap_or(Value::Null)
 }
 
-/// Reads one setting row's value (for tools and tests).
-pub fn get_row(conn: &Connection, key: &str) -> Result<Option<Value>> {
-    let v: Option<String> = conn
-        .query_row("SELECT value_json FROM settings WHERE key = ?1", [key], |r| {
-            r.get(0)
-        })
-        .map(Some)
-        .or_else(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => Ok(None),
-            e => Err(e),
-        })?;
-    v.map(|s| serde_json::from_str(&s).map_err(|e| anyhow!(e)))
-        .transpose()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

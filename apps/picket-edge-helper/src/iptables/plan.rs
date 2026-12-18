@@ -91,11 +91,6 @@ pub fn chain_rules(family: Family, chain: &str, pairs: &[IfName]) -> Vec<String>
     }
 }
 
-/// The jump rule for one protected interface.
-pub fn jump_rule(iface: &str, mode: FwMode) -> Option<String> {
-    network_jump(&format!("-i {iface}"), mode)
-}
-
 /// The jump rule for one network, with its matches ([`NetPlace::matches`]).
 pub fn network_jump(matches: &str, mode: FwMode) -> Option<String> {
     match mode {

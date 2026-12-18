@@ -199,11 +199,6 @@ fn map_value<F: FnMut(Entry)>(
     }
 }
 
-/// Maps one MISP value by the list's type (feeds.md §7).
-pub fn map_item(list_type: &str, v: &str) -> Item {
-    map_item_with(list_type, v, false)
-}
-
 pub fn map_item_with(list_type: &str, v: &str, strict: bool) -> Item {
     match list_type {
         "hostname" => {

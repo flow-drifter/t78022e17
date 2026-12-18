@@ -66,9 +66,9 @@ fn intent_json(s: Option<String>) -> Option<Value> {
     }
 }
 
-/// A profile's or an edge's `intent_json` (#71): an object is its intent; SQL NULL is a row with
-/// no recorded intent (adopted from what the row holds). Anything else (JSON `null`, an array, a
-/// scalar, text that doesn't parse) is unreadable: kept as its own text, as a `Value::String`, so
+/// A profile's or an edge's `intent_json` (#71): an object is its intent. SQL NULL is none, and
+/// the definition counts every field it holds as set (`stored_of`). Anything else (JSON `null`,
+/// an array, a scalar, text that doesn't parse) is unreadable: kept as its own text, as a `Value::String`, so
 /// the entity runs with its last definition, the row keeps it, and no view or write starts from
 /// it until a save sets a whole intent.
 fn object_intent(s: Option<String>) -> Option<Value> {
@@ -339,22 +339,13 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
         let mut st =
             conn.prepare("SELECT id, name, key_sha256, settings_json, created_at, intent_json FROM edges")?;
         let rows = st.query_map([], |r| {
-            let raw: Option<String> = r.get(3)?;
-            let intent: Option<String> = r.get(5)?;
-            // A row with no recorded intent adopts what its settings hold, as written there (an
-            // explicit `query_waterfall: false` included).
-            let adopted = intent
-                .is_none()
-                .then(|| raw.as_deref().and_then(|t| serde_json::from_str::<Value>(t).ok()))
-                .flatten()
-                .map(|v| super::edge_live::split(&v).1);
             Ok(EdgeDef {
                 id: r.get(0)?,
                 name: r.get(1)?,
                 key: r.get(2)?,
-                settings: json("edge settings", raw),
+                settings: json("edge settings", r.get(3)?),
                 created_at: r.get(4)?,
-                stored: object_intent(intent).or(adopted),
+                stored: object_intent(r.get(5)?),
             })
         })?;
         for e in rows {
@@ -381,18 +372,12 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
         })?;
         for row in rows {
             let (id, name, dns_name, system, body, intent) = row?;
-            // A row with no recorded intent adopts what its body holds, as written there.
-            let adopted = intent
-                .is_none()
-                .then(|| serde_json::from_str::<Value>(&body).ok())
-                .flatten()
-                .map(|b| super::profile_live::adopted(&b));
             let mut p: ProfileDef = json("profile body", Some(body));
             p.id = id;
             p.name = name;
             p.edge.dns_name = dns_name;
             p.system = system != 0;
-            p.stored = object_intent(intent).or(adopted);
+            p.stored = object_intent(intent);
             // Live defaults (#71): resolved again from its intent with this release's defaults.
             let p = super::profile_live::refreshed(p);
             m.profiles.insert(p.id.clone(), p);

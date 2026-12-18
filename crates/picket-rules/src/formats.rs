@@ -5,7 +5,6 @@
 //! [`ParseConfig::max_line_len`] is a parse error and is skipped without being held in memory.
 
 use std::io::{self, BufRead};
-use std::net::IpAddr;
 
 use picket_api::time::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -481,14 +480,6 @@ pub(crate) fn ip_indicator(range: IpRange) -> Rule {
         key: range.to_text(),
         flags: Flags::B_EXACT,
         spec: RuleSpec::default(),
-    }
-}
-
-/// A host mapping or block for `name` from a hosts-style address (for providers that convert).
-pub fn hosts_entry(ip: IpAddr, name: &str) -> Option<Rule> {
-    match classify::hosts_name(ip, name, false) {
-        Item::Rule(r) => Some(r),
-        _ => None,
     }
 }
 

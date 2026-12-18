@@ -120,14 +120,6 @@ pub fn parse_rr_type(s: &str) -> Option<u16> {
         .map(|&(_, v)| v)
 }
 
-/// The mnemonic of an RR type, or `TYPEnnn`.
-pub fn rr_type_name(t: u16) -> String {
-    match TYPES.iter().find(|&&(_, v)| v == t) {
-        Some((n, _)) => (*n).to_string(),
-        None => format!("TYPE{t}"),
-    }
-}
-
 /// Rcode mnemonics → numbers (miekg/dns `StringToRcode`; `BADVERS` shares 16 with `BADSIG`).
 const RCODES: &[(&str, u16)] = &[
     ("NOERROR", 0),
@@ -169,14 +161,6 @@ pub fn parse_rcode(s: &str) -> Option<u16> {
         .map(|&(_, v)| v)
 }
 
-/// The mnemonic of an rcode, or its number.
-pub fn rcode_name(r: u16) -> String {
-    match RCODES.iter().find(|&&(_, v)| v == r) {
-        Some((n, _)) => (*n).to_string(),
-        None => r.to_string(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,9 +172,6 @@ mod tests {
         assert_eq!(parse_rr_type("nsap-ptr"), Some(23));
         assert_eq!(parse_rr_type("None"), None);
         assert_eq!(parse_rr_type("TYPE65"), None);
-        assert_eq!(rr_type_name(65), "HTTPS");
-        assert_eq!(rr_type_name(999), "TYPE999");
         assert_eq!(parse_rcode("nxdomain"), Some(3));
-        assert_eq!(rcode_name(5), "REFUSED");
     }
 }

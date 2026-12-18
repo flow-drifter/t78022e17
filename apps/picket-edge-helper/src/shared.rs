@@ -213,10 +213,6 @@ impl Shared {
         lock(&self.subscribers).retain(|x| !Arc::ptr_eq(x, m));
     }
 
-    pub fn subscriber_count(&self) -> usize {
-        lock(&self.subscribers).len()
-    }
-
     pub fn publish_conditions(&self, c: &Conditions) {
         for m in lock(&self.subscribers).iter() {
             m.push_conditions(c);

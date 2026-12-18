@@ -13,12 +13,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::client::{AsyncOutcome, AsyncResult, StoredVerdict};
-use crate::cron::parse_cron;
 use crate::{Expect, SelfTest};
 
 /// How soon a failed test is tested again.
@@ -135,25 +133,28 @@ pub fn next_state(state: SelfTestState, result: &SelfTestResult) -> (SelfTestSta
     }
 }
 
-/// The next `n` run times after `after`, for the form (providers.md §5 `dns` "Self-test").
-pub fn next_runs(expr: &str, after: Timestamp, n: usize) -> Result<Vec<Timestamp>, String> {
-    let cron = parse_cron(expr)?;
-    let mut out = Vec::with_capacity(n.min(64));
-    let mut t = after;
-    for _ in 0..n.min(64) {
-        let Some(next) = crate::cron::next_after(&cron, t) else {
-            break;
-        };
-        out.push(next);
-        t = next;
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
+    use jiff::Timestamp;
+
     use super::*;
     use crate::client::{ErrorKind, Source};
+    use crate::cron::parse_cron;
+
+    /// The next `n` run times after `after`.
+    fn next_runs(expr: &str, after: Timestamp, n: usize) -> Result<Vec<Timestamp>, String> {
+        let cron = parse_cron(expr)?;
+        let mut out = Vec::with_capacity(n.min(64));
+        let mut t = after;
+        for _ in 0..n.min(64) {
+            let Some(next) = crate::cron::next_after(&cron, t) else {
+                break;
+            };
+            out.push(next);
+            t = next;
+        }
+        Ok(out)
+    }
 
     fn outcome(result: AsyncResult) -> AsyncOutcome {
         AsyncOutcome {

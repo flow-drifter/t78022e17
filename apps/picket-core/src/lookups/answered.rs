@@ -1094,18 +1094,6 @@ pub fn blocks_for_answer(
         .collect())
 }
 
-/// True when a Block for (provider, name) obtained at `at` is already known (an edge's cache hit
-/// of a Block core has checked).
-pub fn known_block(c: &rusqlite::Connection, provider: &str, name: &str, at: &str) -> rusqlite::Result<bool> {
-    Ok(c.query_row(
-        "SELECT 1 FROM lookup_blocks WHERE provider_id = ?1 AND name = ?2 AND obtained_at = ?3",
-        params![provider, name, at],
-        |_| Ok(()),
-    )
-    .optional()?
-    .is_some())
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

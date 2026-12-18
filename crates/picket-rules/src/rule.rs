@@ -629,7 +629,7 @@ pub struct RichRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hosts_ip: Option<IpAddr>,
     /// urlfilter's filing of a `$dnsrewrite` rule, which orders a query's rewrites
-    /// ([`crate::order`]); set by the compiler from [`crate::matcher::BundleMatcher::match_orders`].
+    /// ([`crate::order`]); set by the compiler.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<crate::order::MatchOrder>,
     /// `$badfilter` rules with their own `$dnstype`/`$denyallow` remove this rule only for the

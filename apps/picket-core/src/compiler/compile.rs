@@ -5,7 +5,7 @@
 //! - **One key** ([`compile_key`]): the rules folding into a domain key, with `$badfilter`
 //!   resolved among them (a `$badfilter` targets rules with its own pattern text, which name the
 //!   same key), folded into flags and rich rules ([`KeyValue`]).
-//! - **Patterns** ([`compile_patterns`]) and **IP rules** ([`compile_ips`]): every one of the
+//! - **Patterns** ([`compile_patterns`]) and **IP rules** ([`compile_ips_ordered`]): every one of the
 //!   bundle's, read in full each build that needs them; the pattern admission is the reference
 //!   matcher's ([`pattern_admission`]), so the edge drops exactly what core's reference drops.
 //! - **Bundle-wide inputs** ([`BundleWide`]): urlfilter's matched-rule order of `$dnsrewrite`
@@ -258,19 +258,8 @@ pub fn compile_patterns(
     })
 }
 
-/// Compiles every IP rule (rows in bundle order) into the inputs runs fold from.
-pub fn compile_ips(
-    wide: &BundleWide,
-    rows: &[Row],
-    counts: &mut CompileCounts,
-) -> Result<Vec<IpRuleInput>, TooManySuppressors> {
-    Ok(compile_ips_ordered(wide, rows, counts)?
-        .into_iter()
-        .map(|(_, i)| i)
-        .collect())
-}
-
-/// [`compile_ips`] with each input's place in bundle order. `$badfilter` only relates rules with
+/// Compiles every IP rule (rows in bundle order) into the inputs runs fold from, each with its
+/// place in bundle order. `$badfilter` only relates rules with
 /// one identity (one range), so a group holding every rule of its ranges compiles as the whole
 /// bundle would ([`super::ipfold`] compiles one range group at a time).
 pub fn compile_ips_ordered(

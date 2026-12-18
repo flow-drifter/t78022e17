@@ -268,11 +268,6 @@ impl LanCa {
             && leaf.verify_signature(Some(root.public_key())).is_ok()
     }
 
-    /// True when `name` (or the name under a leading `*.`) is a zone or under one.
-    pub fn name_allowed(&self, name: &str) -> bool {
-        name_under_zones(name, &self.zones)
-    }
-
     /// Signs a server-auth leaf for `names` with the public key from `csr_pem`. The CSR's signature
     /// is verified; its subject, SANs and extensions are ignored: only its public key is used. The leaf has no CA flag and EKU `serverAuth`.
     pub fn sign_leaf(

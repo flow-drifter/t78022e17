@@ -622,20 +622,6 @@ pub async fn ensure_page_file(
     download_page_file(edge, &core, dir, id, key, max).await
 }
 
-/// Fetches page file `id` again to `path`, where it was before (#120): into its existing
-/// directory only (none is made: the caller checked the storage, and a missing directory means
-/// it isn't the storage the file was placed on), and no more than `size` bytes, the file's
-/// length when it was verified.
-pub async fn refetch_page_file(
-    edge: &Edge,
-    path: &Path,
-    id: &str,
-    size: Option<u64>,
-) -> Result<(), StepError> {
-    let install = edge.bundles.pages.lock_install(id).await;
-    refetch_page_file_locked(edge, path, id, size, &install).await
-}
-
 pub(super) async fn refetch_page_file_locked(
     edge: &Edge,
     path: &Path,

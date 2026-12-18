@@ -56,8 +56,8 @@ transaction for the export, so it sees one snapshot. The unary `+` on `first_run
 feeds. When no run is open, the journal lookup is a probe of an empty table for each row.
 
 The export takes its format, `format_options` and MISP list `type` from the run behind its
-entries. That run is `feeds::store::accepted_run`: the newest `applied` run that is newer than
-any waiting purge. The run's settings are used only when they read differently from the feed's
+entries. That run is `feeds::store::accepted_run_at`: the newest `applied` run up to the newest run
+of the view the export reads. The run's settings are used only when they read differently from the feed's
 current ones. The response's content type and file name follow that format too. They are decided
 inside the export's read transaction and passed back before the body streams.
 

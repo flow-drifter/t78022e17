@@ -597,31 +597,32 @@ fn profiles_and_edges_keep_their_intent_as_core_reads_it() {
     refresh(&mut c);
     assert_eq!(refresh(&mut c), 0, "a start with nothing new writes no row");
 
-    // A row with no recorded intent adopts what its JSON holds, an explicit false included.
-    c.execute(
-        "UPDATE edges SET intent_json = NULL,
-            settings_json = json_set(settings_json, '$.logging.query_waterfall', json('false'))",
-        [],
-    )
-    .unwrap();
+    // A row without an intent is readable: its definition's fields count as set, and a start
+    // records that intent once.
+    c.execute("UPDATE edges SET intent_json = NULL", []).unwrap();
     c.execute("UPDATE profiles SET intent_json = NULL WHERE id = 'kids'", [])
         .unwrap();
     let m = crate::config::store::load_model(&c).unwrap();
-    let stored = m.edges[&e1].stored.clone().unwrap();
-    assert_eq!(stored["logging"]["query_waterfall"], json!(false), "{stored}");
-    assert!(crate::config::layers::at(&stored, "logging.retention_h").is_none());
+    let kids = &m.profiles["kids"];
+    assert!(crate::config::profile_live::resolve_definition(kids).is_ok());
+    assert!(crate::config::edge_live::resolve_definition(&m.edges[&e1]).is_ok());
+    assert_eq!(
+        crate::config::profile_live::stored_of(kids)["query_log"],
+        json!("all")
+    );
+    assert!(refresh(&mut c) > 0, "the intents are recorded");
+    assert_eq!(refresh(&mut c), 0);
+    let m = crate::config::store::load_model(&c).unwrap();
     assert_eq!(
         m.profiles["kids"].stored.as_ref().unwrap()["query_log"],
         json!("all")
     );
-    assert!(refresh(&mut c) > 0, "the adopted intents are recorded");
-    assert_eq!(refresh(&mut c), 0);
+    assert!(m.edges[&e1].stored.as_ref().is_some_and(Value::is_object));
 }
 
 /// #71 review: an `intent_json` that isn't an object (JSON `null`, an array, a scalar, text that
 /// doesn't parse) is unreadable, for profiles and edges alike: the entity keeps its last
-/// definition, a start rewrites neither row, and a save of a whole intent repairs it. SQL NULL is
-/// a row with no recorded intent, adopted from what it holds.
+/// definition, a start rewrites neither row, and a save of a whole intent repairs it.
 #[test]
 fn a_profile_or_edge_intent_that_isn_t_an_object_keeps_the_last_definition() {
     let (_dir, mut c) = db();
@@ -689,14 +690,6 @@ fn a_profile_or_edge_intent_that_isn_t_an_object_keeps_the_last_definition() {
     let m = crate::config::store::load_model(&c).unwrap();
     assert_eq!(m.profiles["kids"].stored, Some(json!({"query_log": "none"})));
     assert_eq!(m.edges[&e1].stored, Some(json!({"cache": {"size_mib": 32}})));
-    // SQL NULL: adopted from what the rows hold.
-    c.execute("UPDATE profiles SET intent_json = NULL WHERE id = 'kids'", [])
-        .unwrap();
-    let m = crate::config::store::load_model(&c).unwrap();
-    assert_eq!(
-        m.profiles["kids"].stored.as_ref().unwrap()["query_log"],
-        json!("none")
-    );
 }
 
 #[test]

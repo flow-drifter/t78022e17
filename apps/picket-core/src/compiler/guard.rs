@@ -1542,9 +1542,8 @@ fn open_with_prefix(
 }
 
 /// The public-suffix step of a build's commit (#49): the rules it read go into
-/// `bundle_psl_hits`, rows whose rule left the bundle go, the per-rule public-suffix alerts of
-/// earlier releases are superseded (resolved, their history kept), and each (bundle, feed) pair's
-/// grouped warning is brought in line with its current set ([`psl_summarise`]).
+/// `bundle_psl_hits`, rows whose rule left the bundle go, and each (bundle, feed) pair's grouped
+/// warning is brought in line with its current set ([`psl_summarise_section`]).
 #[expect(
     clippy::too_many_arguments,
     reason = "one commit's transaction, entry store, bundle, runs and hits"
@@ -1609,10 +1608,6 @@ fn apply_public_suffix(
                 rusqlite::params![bundle, feed, hash],
             )?;
         }
-    }
-    for (key, feed) in open_with_prefix(tx, bundle, &format!("bundle_guardrail:{bundle}:psl:"))? {
-        let by = feed.as_deref().map(|f| psl_key(bundle, f));
-        alerts.resolve_in(tx, &key, Some(&json!({"superseded_by": by})), ch)?;
     }
     for prefix in [psl_key(bundle, ""), psl_private_key(bundle, "")] {
         for (_, feed) in open_with_prefix(tx, bundle, &prefix)? {
@@ -1737,11 +1732,7 @@ pub fn retire_public_suffix(
     ch: &mut Changes,
 ) -> rusqlite::Result<()> {
     tx.execute("DELETE FROM bundle_psl_hits WHERE bundle_id = ?1", [bundle])?;
-    for prefix in [
-        psl_key(bundle, ""),
-        psl_private_key(bundle, ""),
-        format!("bundle_guardrail:{bundle}:psl:"),
-    ] {
+    for prefix in [psl_key(bundle, ""), psl_private_key(bundle, "")] {
         for (key, _) in open_with_prefix(tx, bundle, &prefix)? {
             alerts.resolve_in(tx, &key, Some(&json!({"bundle_deleted": true})), ch)?;
         }

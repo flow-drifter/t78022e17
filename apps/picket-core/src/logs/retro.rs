@@ -938,25 +938,6 @@ impl crate::queues::scan::Scan for RetroScan {
     }
 }
 
-/// Waits until the selected partition has committed this feed run.
-pub async fn wait_for_run(state: &AppState, hour: Timestamp, run: i64) -> anyhow::Result<()> {
-    let mut signal = state.analysis.progress.subscribe();
-    loop {
-        let key = hour_key(&hour);
-        let cursor = state
-            .db
-            .read(move |c| Ok::<_, anyhow::Error>(progress_get(c, &key)?.run))
-            .await?;
-        if cursor >= run {
-            return Ok(());
-        }
-        tokio::select! {
-            r = signal.changed() => r?,
-            _ = state.shutdown.cancelled() => anyhow::bail!("scan interrupted"),
-        }
-    }
-}
-
 /// Runs one bounded piece of the retro work due on partition `hour` (see the module docs): its
 /// close or late records first, then the next run. Holds the partition's retro lock.
 pub async fn step(state: &AppState, hour: Timestamp, model: Arc<Model>) -> anyhow::Result<StepOutcome> {
@@ -1158,7 +1139,6 @@ async fn commit_step(
             }
             progress_put(&tx, &hk, &next)?;
             tx.commit()?;
-            an.progress.send_replace(());
             alerts.committed(&ch);
             Ok::<_, anyhow::Error>(Some((ch, new)))
         })

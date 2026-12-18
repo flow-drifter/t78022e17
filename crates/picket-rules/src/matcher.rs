@@ -18,7 +18,7 @@
 //! Rule order matters only where AdGuard's does (rewrites): pass rules in bundle order (feed
 //! order, then line order). Rewrites and `@@…$dnsrewrite` exceptions are taken in urlfilter's
 //! matched-rule order ([`crate::order`]), not list order; the compiler stores each rewrite rule's
-//! [`crate::order::MatchOrder`] (from [`BundleMatcher::match_orders`]) in `rich.json`.
+//! [`crate::order::MatchOrder`] in `rich.json`.
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
@@ -779,8 +779,7 @@ impl BundleMatcher {
     /// Gives the matcher the public suffix list, so `$denyallow` entities (`tracker.*`) decide as
     /// in urlfilter ([`crate::entity`]); each entity is expanded once, as the compiler expands it
     /// for the edge, and shared by every rule naming it. Without it a block or rewrite rule naming
-    /// an entity doesn't apply ([`BundleMatcher::rules_with_unexpanded_entities`]). Core passes
-    /// its bundled list.
+    /// an entity doesn't apply. Core passes its bundled list.
     pub fn with_public_suffix_list(mut self, list: &PublicSuffixList) -> BundleMatcher {
         let mut cache: HashMap<String, EntityExpansion> = HashMap::new();
         let mut expand = |ents: &mut Vec<EntityExpansion>| {
@@ -802,7 +801,8 @@ impl BundleMatcher {
 
     /// The rules naming a `$denyallow` entity that isn't expanded (no public suffix list given):
     /// a block or rewrite among them doesn't apply rather than block every name (fail safe,
-    /// review round 2, CC4); the caller counts them.
+    /// review round 2, CC4).
+    #[cfg(test)]
     pub fn rules_with_unexpanded_entities(&self) -> Vec<usize> {
         let own = self
             .rich
@@ -828,17 +828,6 @@ impl BundleMatcher {
     /// The rules the matcher was built from.
     pub fn rules(&self) -> &[Rule] {
         &self.rules
-    }
-
-    /// urlfilter's filing of each rule (index-aligned with [`BundleMatcher::rules`]): what the
-    /// compiler stores with each `$dnsrewrite` rich rule ([`crate::order`]).
-    pub fn match_orders(&self) -> &[Option<MatchOrder>] {
-        &self.orders
-    }
-
-    /// The `$badfilter` resolution of the bundle (index-aligned with [`BundleMatcher::rules`]).
-    pub fn badfilter_effects(&self) -> &[BadfilterEffect] {
-        &self.effects
     }
 
     /// Matches a query or response-target name given as wire labels, most specific first.
