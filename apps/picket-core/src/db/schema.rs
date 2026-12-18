@@ -166,9 +166,11 @@ pub struct Schema {
 /// `suricata_sid_blocks` and published archive metadata in `suricata_lists` (#940).
 /// Version 62: `edge_keys` stores both hybrid public keys (`x25519_public`, `mlkem768_public`)
 /// for the v2 X25519 + ML-KEM-768 secrets envelope (decision record 0131).
+/// Version 63: a bundle a feed trial created records the profile it was made for
+/// (`bundles.trial_profile`, #664).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 62,
+    version: 63,
     sql: CORE_SQL,
 };
 
@@ -733,7 +735,9 @@ CREATE TABLE manual_files (
 ) STRICT;
 
 -- incarnation: drawn when the row is created and kept while it is edited, so a build tells a
--- bundle deleted and created again with its id from the one it read (#168).
+-- bundle deleted and created again with its id from the one it read (#168). trial_profile: the
+-- profile whose feed trial created the bundle (#664); ending that trial deletes it unless
+-- something else names it.
 CREATE TABLE bundles (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -743,7 +747,8 @@ CREATE TABLE bundles (
     hot_max_mib INTEGER,
     description TEXT NOT NULL DEFAULT '',
     suricata_rules INTEGER NOT NULL DEFAULT 0,
-    incarnation INTEGER NOT NULL DEFAULT (random())
+    incarnation INTEGER NOT NULL DEFAULT (random()),
+    trial_profile TEXT
 ) STRICT;
 
 -- position keeps the bundle definition's feed order.

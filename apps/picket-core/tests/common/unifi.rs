@@ -60,8 +60,14 @@ pub async fn assign_simulated(
     );
     let binding =
         json!({"edge": edge, "generation": generation, "object": conn["network"], "profile": profile});
-    let path = format!("/unifi/bindings?read_id={}", read().await.unwrap());
-    let (st, v) = send_ui(c, Method::POST, &path, Some(json!({"upsert":[binding]}))).await;
+    let change = json!({"upsert":[binding]});
+    let (st, preview) = send_ui(c, Method::POST, "/unifi/preview", Some(change.clone())).await;
+    assert_eq!(st, StatusCode::OK, "{preview}");
+    let path = format!(
+        "/unifi/bindings?token={}",
+        preview["edges"][0]["token"].as_str().unwrap()
+    );
+    let (st, v) = send_ui(c, Method::POST, &path, Some(change)).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     // The assignment of the first read has no profile yet: the edge refuses DNS under that one.
     let gives = || {
@@ -104,17 +110,17 @@ pub async fn post_read_as(edge: &FakeEdge, body: &Value) -> (StatusCode, Value) 
     (st, r.json().await.unwrap_or(Value::Null))
 }
 
-/// Binds `body`'s object on `edge`, through the preview's read.
+/// Binds `body`'s object on `edge`, through its preview.
 pub async fn bind(c: &Core, edge: &FakeEdge, mut body: Value) -> Value {
     body["edge"] = json!(edge.id);
     body["generation"] = json!(generation(c, edge).await);
     let (st, preview) = send_ui(c, Method::POST, "/unifi/preview", Some(json!({"upsert":[body]}))).await;
     assert_eq!(st, StatusCode::OK, "{preview}");
-    let read = preview["edges"][0]["read_id"].as_str().unwrap();
+    let token = preview["edges"][0]["token"].as_str().unwrap();
     let (st, v) = send_ui(
         c,
         Method::POST,
-        &format!("/unifi/bindings?read_id={read}"),
+        &format!("/unifi/bindings?token={token}"),
         Some(json!({"upsert":[body]})),
     )
     .await;

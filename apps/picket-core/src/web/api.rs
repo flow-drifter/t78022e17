@@ -201,7 +201,7 @@ fn page_by<K: Ord, T>(
     })
 }
 
-fn actor(peer: Option<axum::Extension<PeerAddr>>) -> Actor {
+pub(crate) fn actor(peer: Option<axum::Extension<PeerAddr>>) -> Actor {
     Actor::ui(peer.map(|p| crate::net::canonical_ip(p.0.0.ip()).to_string()))
 }
 
@@ -239,7 +239,7 @@ pub struct IntentSaveQuery {
 }
 
 impl IntentSaveQuery {
-    fn opts(&self) -> ApiResult<crate::config::SaveOpts> {
+    pub(crate) fn opts(&self) -> ApiResult<crate::config::SaveOpts> {
         let base_revision = match &self.base_revision {
             None => None,
             Some(r) => Some(crate::config::layers::parse_revision(r).ok_or_else(|| {
@@ -2178,6 +2178,7 @@ pub fn routes() -> Routes {
         .merge(crate::dnssec::api::routes())
         .merge(crate::alerts::kinds::routes())
         .merge(crate::unifi::api::routes())
+        .merge(crate::web::trials::routes())
 }
 
 /// `IssuePage`: every current problem at once (`GET config/issues` takes no cursor or limit).

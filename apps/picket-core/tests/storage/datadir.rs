@@ -410,6 +410,40 @@ fn reset_listeners_keeps_the_edge_port() {
     }
 }
 
+/// An accepted recovery replaces core.db at the next start, so a reset made before it would be
+/// lost: `reset-listeners` refuses and changes nothing.
+#[test]
+fn reset_listeners_waits_for_an_accepted_recovery() {
+    use picket_core::recovery;
+    let (d, _, _, _) = init_dir();
+    let db = d.path().join("core.db");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            r#"INSERT OR REPLACE INTO settings(key, value_json) VALUES ('web.bind', '"192.0.2.1"')"#,
+        )
+        .unwrap();
+    let before = picket_core::settings::load(&rusqlite::Connection::open(&db).unwrap()).unwrap();
+    let id = recovery::new_id();
+    let accepted = recovery::State {
+        current: Some(recovery::Operation::new(
+            id.clone(),
+            "cli",
+            recovery::Phase::Accepted,
+            1,
+        )),
+        ..Default::default()
+    };
+    recovery::write_state(d.path(), &accepted).unwrap();
+    let o = run_bin(&["reset-listeners", "--data-dir", &d.path().display().to_string()]);
+    assert_eq!(o.status.code(), Some(78), "{}", stdout(&o));
+    let err = stderr(&o);
+    assert!(err.contains(&id) && err.contains("Start core first"), "{err}");
+    let after = picket_core::settings::load(&rusqlite::Connection::open(&db).unwrap()).unwrap();
+    assert_eq!(after, before);
+    assert_eq!(recovery::read_state(d.path()).unwrap(), accepted);
+}
+
 #[test]
 fn passwd_sets_a_new_password_offline() {
     let (d, out, _, _) = init_dir();

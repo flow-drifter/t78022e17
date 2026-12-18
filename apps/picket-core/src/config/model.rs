@@ -1227,6 +1227,10 @@ pub struct BundleDef {
     pub suricata_rules: bool,
     /// System bundles can be edited but not deleted (read-only).
     pub system: bool,
+    /// The profile whose feed trial created this bundle (`POST profiles/{id}/trials`), null for
+    /// any other: promoting or stopping a trial of it deletes it unless something else names it
+    /// (read-only).
+    pub trial_profile: Option<String>,
 }
 
 impl Default for BundleDef {
@@ -1241,6 +1245,7 @@ impl Default for BundleDef {
             hot_max_mib: None,
             suricata_rules: false,
             system: false,
+            trial_profile: None,
         }
     }
 }

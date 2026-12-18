@@ -1,7 +1,8 @@
 //! Bundles: feeds compiled into one rule set for edges.
 //!
-//! - **Validation.** `system` is the system's to set. `hot`, the default tier, is stored as unset
-//!   on block bundles.
+//! - **Validation.** `system` is the system's to set, and `trial_profile` a feed trial's
+//!   (`web::trials`): a save keeps the stored one. `hot`, the default tier, is stored as unset on
+//!   block bundles.
 //! - **Storage.** The `bundles` row and its `bundle_feeds`. A delete ends a preset install
 //!   waiting to attach feeds to it.
 //! - **Sets off.** A build when the compiler's view of it changes, and the configuration objects
@@ -40,6 +41,7 @@ impl Handler for Bundle {
 
     fn store(m: &mut Model, id: &str, mut b: BundleDef, _cx: &mut Decode) -> CoreResult<()> {
         b.system = system::is_system(Self::KIND, id);
+        b.trial_profile = m.bundles.get(id).and_then(|old| old.trial_profile.clone());
         m.bundles.insert(id.into(), b);
         Ok(())
     }

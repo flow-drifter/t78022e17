@@ -535,9 +535,22 @@ fn recovery_ports(edge: u16) -> (u16, u16) {
 
 /// `reset-listeners`: the stored rows of [`LISTENER_KEYS`] removed, so the next start listens as
 /// a fresh instance does but on the edge port it had ([`recovery_ports`]), and the change
-/// journalled as the CLI's.
+/// journalled as the CLI's. Refused while a recovery waits to be installed: the next start would
+/// replace core.db, reset included.
 fn reset_listeners(data_dir: &Path) -> Result<(), ExitError> {
-    let (_lock, _) = lock_offline(data_dir)?;
+    let (_lock, journal) = lock_offline(data_dir)?;
+    if let Some(op) = journal
+        .current
+        .as_ref()
+        .filter(|op| op.phase == crate::recovery::Phase::Accepted)
+    {
+        return Err(ExitError::config(format!(
+            "recovery {} was accepted and the next start of core installs it, replacing these \
+             settings. Start core first, then reset the listeners if they still need it; nothing \
+             was changed",
+            op.id
+        )));
+    }
     // core.db only, with the data directory as the last workspace, as for `passwd`.
     crate::db::schema::check_core_using(data_dir, &[data_dir.to_path_buf()])?;
     let opts = crate::db::DbOptions::core(data_dir);

@@ -33,6 +33,7 @@ pub mod protect;
 pub mod queues;
 pub mod range;
 pub mod session;
+pub mod trials;
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -733,8 +734,11 @@ pub struct ServiceUrls {
 /// [`ServiceUrls`] for a browser that reached the administration port at `authority` (its
 /// `Host`), over TLS or not (`tls`: every port but the plain-HTTP one started with the same
 /// `web.tls`). A port bound to one address is named by that address; a port on every address by
-/// the host the browser used. With the LAN CA's certificate the HTTPS ports are named by core's
-/// name, which is all it covers. Nothing before the ports start, or without a usable `Host`.
+/// the host the browser used. Over TLS, a browser that came by name has the HTTPS ports named by
+/// that name: every HTTPS port presents the certificate it was checked against, and an address
+/// may be one the certificate doesn't cover. One that came by address gets core's name with the
+/// LAN CA's certificate, which covers names alone. Nothing before the ports start, or without a
+/// usable `Host`.
 pub fn service_urls(state: &SharedState, authority: Option<&str>, tls: bool) -> ServiceUrls {
     let (Some(running), Some(host)) = (
         state.services.get(),
@@ -742,11 +746,11 @@ pub fn service_urls(state: &SharedState, authority: Option<&str>, tls: bool) -> 
     ) else {
         return ServiceUrls::default();
     };
-    // The managed certificate covers core's names alone, whatever the browser used.
-    let by_name = (tls && state.web_cert.get().is_some())
+    let by_name = tls
         .then(|| match host.parse::<IpAddr>() {
-            Ok(_) => state.settings().web_names().into_iter().next(),
             Err(_) => Some(host.clone()),
+            Ok(_) if state.web_cert.get().is_some() => state.settings().web_names().into_iter().next(),
+            Ok(_) => None,
         })
         .flatten();
     let url = |scheme: &str, at: SocketAddr, name: Option<&String>| {

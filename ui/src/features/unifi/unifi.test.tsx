@@ -321,7 +321,7 @@ describe("UniFi assignments", () => {
     const user = userEvent.setup();
     const { calls } = inventory(false, [{
       path: "/unifi/preview", method: "POST",
-      body: { bindings: [], edges: [{ ...scope, read_id: "sample", before: "r1", after: "r3", truncated: false, changes: [] }] },
+      body: { bindings: [], edges: [{ ...scope, read_id: "sample", token: "t-sample", before: "r1", after: "r3", truncated: false, changes: [] }] },
     }]);
     renderApp("/networks");
     await user.click(await screen.findByRole("button", { name: network.name }, T));
@@ -338,7 +338,7 @@ describe("UniFi assignments", () => {
     const user = userEvent.setup();
     const { calls } = inventory(false, [{
       path: "/unifi/preview", method: "POST",
-      body: { bindings: [], edges: [{ ...scope, read_id: "sample", before: "r2", after: "r3", truncated: false, changes: [{ kind: "client", id: client.mac, name: "Lab guest", before: refused, after: granted }] }] },
+      body: { bindings: [], edges: [{ ...scope, read_id: "sample", token: "t-sample", before: "r2", after: "r3", truncated: false, changes: [{ kind: "client", id: client.mac, name: "Lab guest", before: refused, after: granted }] }] },
     }]);
     renderApp("/networks");
     await user.click(await screen.findByRole("button", { name: network.name }, T));
@@ -362,7 +362,7 @@ describe("Additional profiles", () => {
     ({ ...binding, id, profile, additional: true, ...extra });
   const bound = (...extras: object[]): Route[] => [
     { path: "/unifi/networks", body: [{ ...network, bindings: [named("own", "default", { additional: false }), ...extras] }] },
-    { method: "POST", path: "/unifi/preview", body: { bindings: [], edges: [{ ...scope, read_id: "sample", before: "r2", after: "r3", changes: [], truncated: false }] } },
+    { method: "POST", path: "/unifi/preview", body: { bindings: [], edges: [{ ...scope, read_id: "sample", token: "t-sample", before: "r2", after: "r3", changes: [], truncated: false }] } },
     { method: "POST", path: "/unifi/bindings", body: [] },
   ];
 
@@ -527,7 +527,7 @@ describe("UniFi configuration", () => {
     const old = { ...binding, state: "controller_changed" };
     const { calls } = inventory(false, [
       { path: "/unifi/networks", body: [{ ...network, bindings: [old] }] },
-      { method: "POST", path: "/unifi/preview", body: { bindings: [binding], edges: [{ ...scope, read_id: "sample", before: "r2", after: "r3", changes: [], truncated: false }] } },
+      { method: "POST", path: "/unifi/preview", body: { bindings: [binding], edges: [{ ...scope, read_id: "sample", token: "t-sample", before: "r2", after: "r3", changes: [], truncated: false }] } },
       { method: "POST", path: "/unifi/bindings", body: [binding] },
     ]);
     renderApp("/networks");
@@ -549,7 +549,7 @@ describe("UniFi configuration", () => {
     const existing = { ...binding, renamed: true, name_at_bind: "Previous name" };
     const { calls } = inventory(false, [
       { method: "GET", path: "/unifi/networks", body: [{ ...network, bindings: [existing] }] },
-      { method: "POST", path: "/unifi/preview", body: { bindings: [], edges: [{ ...scope, read_id: "sample", before: "r2", after: "r3", changes: [], truncated: false }] } },
+      { method: "POST", path: "/unifi/preview", body: { bindings: [], edges: [{ ...scope, read_id: "sample", token: "t-sample", before: "r2", after: "r3", changes: [], truncated: false }] } },
       { method: "POST", path: "/unifi/bindings", body: [{ ...existing, profile: "default" }] },
     ]);
     renderApp("/networks");
@@ -562,7 +562,7 @@ describe("UniFi configuration", () => {
     await waitFor(() => expect(editor.getByRole("button", { name: "Save assignment" })).toBeEnabled());
     await user.click(editor.getByRole("button", { name: "Save assignment" }));
     await waitFor(() => expect(saves(calls)).toHaveLength(1));
-    expect(saves(calls)[0]!.query.get("read_id")).toBe("sample");
+    expect(saves(calls)[0]!.query.get("token")).toBe("t-sample");
     expect(saves(calls)[0]!.body).toMatchObject({ upsert: [{ id: "b1", profile: "default", object: network.id }] });
     // What is saved is what was previewed.
     expect(calls.find((c) => c.path === "/unifi/preview")?.body).toEqual(saves(calls)[0]!.body);
