@@ -28,22 +28,31 @@ pub mod source;
 pub mod stream;
 pub mod udp;
 
-use std::collections::{HashMap, HashSet};
-use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering::Relaxed};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{
+    AtomicBool, AtomicU16, AtomicU64,
+    Ordering::{Relaxed, SeqCst},
+};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use serde::Serialize;
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, oneshot, watch};
 
 use picket_api::edge_config::ListenerProto;
 use picket_api::session::condition_kind;
 
 use super::certs::CertSlot;
 use super::runtime::ListenerSpec;
+use crate::controller::webhook::{self, WebhookConfig};
 use crate::edge::Edge;
+use crate::state::RetainedDns;
+
+/// Most retained plain DNS listeners kept simultaneously across repeated unconfirmed port moves.
+/// Listeners serving confirmed redirects or acting as failed-bind fallbacks are never evicted.
+pub const MAX_RETAINED_LISTENERS: usize = 8;
 
 /// A listener's state for `status`.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -203,6 +212,26 @@ struct Bound {
     local: Vec<SocketAddr>,
 }
 
+impl Bound {
+    async fn close(mut self) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort channel send; receiver may have dropped"
+        )]
+        let _ = self.shutdown.send(true);
+        for t in &self.tasks {
+            t.abort();
+        }
+        for t in self.tasks.drain(..) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "waiting for aborted task ensures its socket fd is closed"
+            )]
+            let _ = t.await;
+        }
+    }
+}
+
 impl Drop for Bound {
     fn drop(&mut self) {
         #[expect(
@@ -216,9 +245,38 @@ impl Drop for Bound {
     }
 }
 
+struct RetainedEntry {
+    id: Arc<str>,
+    bind: String,
+    local: SocketAddr,
+    /// Kept because the replacement plain DNS listener failed to bind rather than for a held
+    /// redirect target; released once the replacement binds.
+    fallback: bool,
+    bound: Bound,
+}
+
+#[derive(Default)]
+struct RetainedState {
+    held_targets: BTreeSet<SocketAddr>,
+    confirmed_targets: BTreeSet<SocketAddr>,
+    live: Vec<RetainedEntry>,
+    pending: Vec<RetainedDns>,
+}
+
+struct WebhookHandle {
+    listen: SocketAddr,
+    shutdown: Option<oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
 pub struct ListenerManager {
     status: ArcSwap<Vec<ListenerStatus>>,
     bound: tokio::sync::Mutex<HashMap<Arc<str>, Bound>>,
+    retained: Mutex<RetainedState>,
+    persist_lock: tokio::sync::Mutex<()>,
+    webhook: tokio::sync::Mutex<Option<WebhookHandle>>,
+    webhook_allowed: AtomicBool,
+    webhook_suppressed: AtomicBool,
     pub wake: Notify,
     /// A redirect's target may be new (a listener bound, a config or assignment in force):
     /// [`crate::network_dns`] probes them now.
@@ -230,7 +288,7 @@ pub struct ListenerManager {
     pub shares: Arc<share::SourceShares>,
     /// The rate limit of `tls_version_refused` events ([`handshake`]).
     pub tls_refusals: handshake::TlsRefusals,
-    /// Every bound listener task's liveness mark, by listener (read by the watchdog's test).
+    /// Every bound or retained listener task's liveness mark, by listener (read by the watchdog's test).
     lives: ArcSwap<Vec<(Arc<str>, Arc<Live>)>>,
     /// The first `dns` listener's UDP address (the watchdog's test query goes there).
     primary_udp: ArcSwap<Option<SocketAddr>>,
@@ -244,7 +302,7 @@ pub struct ListenerManager {
     /// ([`udp`], #155).
     pub(crate) udp_backlog: AtomicU64,
     /// Redirect targets a probe found answered by a `dns` listener ([`crate::network_dns`]).
-    proven_targets: ArcSwap<std::collections::BTreeSet<SocketAddr>>,
+    proven_targets: ArcSwap<BTreeSet<SocketAddr>>,
 }
 
 /// Holds a test query's source registered ([`ListenerManager::mark_self_test`]).
@@ -262,6 +320,11 @@ impl ListenerManager {
         Arc::new(Self {
             status: ArcSwap::from_pointee(vec![]),
             bound: tokio::sync::Mutex::new(HashMap::new()),
+            retained: Mutex::new(RetainedState::default()),
+            persist_lock: tokio::sync::Mutex::new(()),
+            webhook: tokio::sync::Mutex::new(None),
+            webhook_allowed: AtomicBool::new(false),
+            webhook_suppressed: AtomicBool::new(false),
             wake: Notify::new(),
             probe: Notify::new(),
             ready_marked: AtomicBool::new(false),
@@ -274,8 +337,213 @@ impl ListenerManager {
             self_test_src: Mutex::new(None),
             self_test_lock: tokio::sync::Mutex::new(()),
             udp_backlog: AtomicU64::new(0),
-            proven_targets: ArcSwap::from_pointee(std::collections::BTreeSet::new()),
+            proven_targets: ArcSwap::from_pointee(BTreeSet::new()),
         })
+    }
+
+    fn lock_retained(&self) -> std::sync::MutexGuard<'_, RetainedState> {
+        self.retained
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Seeds held redirect targets and retained plain DNS listeners loaded from `state.json`
+    /// before reconciliation runs on startup.
+    pub fn seed_from_state(&self, state: &crate::state::State) {
+        let mut ret = self.lock_retained();
+        if ret.held_targets.is_empty() && !state.dns_held_targets.is_empty() {
+            let seeded: BTreeSet<SocketAddr> = state.dns_held_targets.iter().copied().collect();
+            ret.confirmed_targets.clone_from(&seeded);
+            ret.held_targets = seeded;
+        }
+        if ret.pending.is_empty() && !state.dns_retained.is_empty() {
+            ret.pending.clone_from(&state.dns_retained);
+        }
+    }
+
+    /// Allows the optional UniFi webhook listener to bind once stored DNS config has loaded.
+    pub fn allow_webhook(&self) {
+        if !self.webhook_allowed.swap(true, Relaxed) {
+            self.wake.notify_one();
+        }
+    }
+
+    /// Stops the optional UniFi webhook listener and waits for its TCP socket to close.
+    pub async fn stop_webhook(&self) {
+        let mut slot = self.webhook.lock().await;
+        stop_webhook_locked(&mut slot).await;
+    }
+
+    /// Stops all bound DNS listeners, live retained listeners, and the optional webhook, waiting
+    /// for their tasks to exit so every socket descriptor is closed before shutdown completes.
+    pub async fn stop_all(&self) {
+        let mut to_close = Vec::new();
+        {
+            let mut bound = self.bound.lock().await;
+            to_close.extend(bound.drain().map(|(_, b)| b));
+            let mut ret = self.lock_retained();
+            to_close.extend(ret.live.drain(..).map(|e| e.bound));
+        }
+        for b in to_close {
+            b.close().await;
+        }
+        self.stop_webhook().await;
+    }
+
+    /// Adds redirect targets that must keep their plain DNS listener open (e.g. a newly probed
+    /// target about to be reported to Core).
+    pub fn add_held_targets(&self, targets: &BTreeSet<SocketAddr>) {
+        if targets.is_empty() {
+            return;
+        }
+        let mut ret = self.lock_retained();
+        ret.held_targets.extend(targets.iter().copied());
+    }
+
+    /// Marks targets whose redirects the helper has confirmed active (protected from eviction).
+    pub fn note_confirmed_targets(&self, targets: &BTreeSet<SocketAddr>) {
+        if targets.is_empty() {
+            return;
+        }
+        let mut ret = self.lock_retained();
+        ret.held_targets.extend(targets.iter().copied());
+        ret.confirmed_targets.extend(targets.iter().copied());
+    }
+
+    /// Replaces held and confirmed targets once every managed redirect has moved to `confirmed`.
+    pub fn set_confirmed_handover(&self, confirmed: BTreeSet<SocketAddr>) {
+        let mut ret = self.lock_retained();
+        ret.held_targets.clone_from(&confirmed);
+        ret.confirmed_targets = confirmed;
+    }
+
+    /// Clears all held and confirmed redirect targets (used once no redirects or cleanups remain).
+    pub fn clear_held_targets(&self) {
+        let mut ret = self.lock_retained();
+        ret.held_targets.clear();
+        ret.confirmed_targets.clear();
+    }
+
+    /// Targets currently held for plain DNS listener handover.
+    pub fn held_targets(&self) -> BTreeSet<SocketAddr> {
+        self.lock_retained().held_targets.clone()
+    }
+
+    /// Local addresses of currently open retained plain DNS listeners.
+    pub fn retained_addrs(&self) -> Vec<SocketAddr> {
+        self.lock_retained().live.iter().map(|e| e.local).collect()
+    }
+
+    /// Drops retained plain DNS listeners no longer needed for held redirect targets (preserving
+    /// any active fallback while the replacement plain DNS listener is unbound), refreshes
+    /// watchdog coverage, and wakes reconcile if a suppressed webhook may now bind.
+    pub async fn release_unheld(&self, edge: &Edge) -> usize {
+        let bound = self.bound.lock().await;
+        if edge.stopping.load(SeqCst) {
+            return 0;
+        }
+        let active = edge.active();
+        let desired = active.dns.as_ref().map_or(&[][..], |rt| rt.listeners.as_slice());
+        let is_unbound = |id: &Arc<str>| {
+            desired
+                .iter()
+                .any(|s| s.id == *id && s.proto == ListenerProto::Dns)
+                && !bound.contains_key(id)
+        };
+        let (closed, dropped_bounds) = {
+            let mut ret = self.lock_retained();
+            let before = ret.live.len() + ret.pending.len();
+            let held = ret.held_targets.clone();
+            let mut keep = Vec::with_capacity(ret.live.len());
+            let mut dropped = Vec::new();
+            for e in ret.live.drain(..) {
+                if serves_any(e.local, &held) || (e.fallback && is_unbound(&e.id)) {
+                    keep.push(e);
+                } else {
+                    dropped.push(e.bound);
+                }
+            }
+            ret.live = keep;
+            ret.pending.retain(|p| serves_any(p.local, &held));
+            (before - (ret.live.len() + ret.pending.len()), dropped)
+        };
+        if closed > 0 {
+            let n_serving = publish_liveness(self, desired, &bound);
+            drop(bound);
+            for b in dropped_bounds {
+                b.close().await;
+            }
+            if n_serving == 0 && edge.watchdog.in_pipeline_mode() {
+                edge.watchdog.use_tick();
+                crate::systemd::notify_status("no DNS listener bound; waiting for a config, core or the SSD");
+            }
+            self.wake.notify_one();
+        }
+        closed
+    }
+
+    /// Persists held redirect targets and retained plain DNS listeners to `state.json` when changed.
+    /// Includes currently bound plain DNS listeners serving held targets so a crash between
+    /// activating a new config and running `reconcile` still restores the old port on restart.
+    pub async fn persist_retained(&self, edge: &Edge) {
+        let _guard = self.persist_lock.lock().await;
+        let (held_vec, records) = {
+            let bound = self.bound.lock().await;
+            if edge.stopping.load(SeqCst) {
+                return;
+            }
+            let ret = self.lock_retained();
+            let held_vec: Vec<SocketAddr> = ret.held_targets.iter().copied().collect();
+            let mut records = Vec::new();
+            let mut seen = HashSet::new();
+            for p in &ret.pending {
+                if serves_any(p.local, &ret.held_targets) && seen.insert(p.local) {
+                    records.push(p.clone());
+                }
+            }
+            for e in &ret.live {
+                if serves_any(e.local, &ret.held_targets) && seen.insert(e.local) {
+                    records.push(RetainedDns {
+                        id: e.id.to_string(),
+                        bind: e.bind.clone(),
+                        local: e.local,
+                    });
+                }
+            }
+            for (id, b) in bound.iter() {
+                let spec = b.spec.load();
+                if spec.proto == ListenerProto::Dns
+                    && let Some(&local) = b.local.first()
+                    && serves_any(local, &ret.held_targets)
+                    && seen.insert(local)
+                {
+                    records.push(RetainedDns {
+                        id: id.to_string(),
+                        bind: spec.bind_text.clone(),
+                        local,
+                    });
+                }
+            }
+            records.sort_by(|a, b| a.local.cmp(&b.local).then_with(|| a.id.cmp(&b.id)));
+            (held_vec, records)
+        };
+        if edge.stopping.load(SeqCst) {
+            return;
+        }
+        let st = edge.state.get();
+        if st.dns_held_targets == held_vec && st.dns_retained == records {
+            return;
+        }
+        if let Err(e) = edge
+            .state
+            .update_async(move |s| {
+                s.dns_held_targets = held_vec;
+                s.dns_retained = records;
+            })
+            .await
+        {
+            tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
+        }
     }
 
     /// The redirect targets a probe found answered now ([`crate::network_dns`]).
@@ -347,30 +615,50 @@ impl ListenerManager {
         self.all_bound.load(Relaxed)
     }
 
-    /// Ends a bound listener's tasks, leaving it recorded as bound: what a crashed receive or
-    /// accept loop looks like to the watchdog (its sockets close; tests, edge.md §16). Returns
-    /// how many.
+    /// Ends a bound or retained listener's tasks, leaving it recorded as serving: what a crashed
+    /// receive or accept loop looks like to the watchdog (its sockets close; tests). Returns how
+    /// many.
     #[doc(hidden)]
     pub async fn end_tasks_for_test(&self, id: &str) -> usize {
         let bound = self.bound.lock().await;
-        let Some(b) = bound.get(id) else { return 0 };
-        for t in &b.tasks {
-            t.abort();
+        if let Some(b) = bound.get(id) {
+            for t in &b.tasks {
+                t.abort();
+            }
+            return b.tasks.len();
         }
-        b.tasks.len()
+        let ret = self.lock_retained();
+        let mut count = 0;
+        for e in ret.live.iter().filter(|e| e.id.as_ref() == id) {
+            for t in &e.bound.tasks {
+                t.abort();
+            }
+            count += e.bound.tasks.len();
+        }
+        count
     }
 
-    /// Stalls a bound listener's tasks: each parks at its next turn holding its socket open, so
-    /// datagrams and connections queue unanswered and its mark stops, as a stuck loop does
-    /// (tests, edge.md §16). Returns how many.
+    /// Stalls a bound or retained listener's tasks: each parks at its next turn holding its socket
+    /// open, so datagrams and connections queue unanswered and its mark stops, as a stuck loop
+    /// does (tests). Returns how many.
     #[doc(hidden)]
     pub async fn stall_tasks_for_test(&self, id: &str) -> usize {
         let bound = self.bound.lock().await;
-        let Some(b) = bound.get(id) else { return 0 };
-        for l in &b.lives {
-            l.stall.store(true, Relaxed);
+        if let Some(b) = bound.get(id) {
+            for l in &b.lives {
+                l.stall.store(true, Relaxed);
+            }
+            return b.lives.len();
         }
-        b.lives.len()
+        let ret = self.lock_retained();
+        let mut count = 0;
+        for e in ret.live.iter().filter(|e| e.id.as_ref() == id) {
+            for l in &e.bound.lives {
+                l.stall.store(true, Relaxed);
+            }
+            count += e.bound.lives.len();
+        }
+        count
     }
 
     /// The local addresses a listener is bound to (tests use port 0).
@@ -517,32 +805,443 @@ pub(crate) async fn bound_mask(edge: &Edge) -> Option<u64> {
     Some(mask)
 }
 
-/// One reconcile pass. Returns true when something is still to retry.
-pub async fn reconcile(edge: &Arc<Edge>, required_listeners: u64) -> bool {
-    let mgr = &edge.dns.listeners;
-    let active = edge.active();
-    let desired: Vec<Arc<ListenerSpec>> = active
-        .dns
-        .as_ref()
-        .map(|rt| rt.listeners.clone())
-        .unwrap_or_default();
-    let lanca_root = active.config.as_ref().and_then(|c| c.lanca_root.clone());
-    let slots = edge.dns.certs.sync(&desired, lanca_root.as_deref());
-    let mut bound = mgr.bound.lock().await;
-    let mut status = vec![];
-    let mut want_ids: HashSet<Arc<str>> = HashSet::new();
+/// True when a socket bound at `listener` can receive packets sent to `target`.
+/// IPv6 wildcard sockets (`[::]`) are dual-stack and cover both IPv4 and IPv6 targets on the same
+/// port; IPv4 wildcard sockets (`0.0.0.0`) cover IPv4 targets on the same port.
+pub(crate) fn listener_serves(listener: SocketAddr, target: SocketAddr) -> bool {
+    if listener.port() == 0 || listener.port() != target.port() {
+        return false;
+    }
+    let l = listener.ip().to_canonical();
+    let t = target.ip().to_canonical();
+    if l == t {
+        return true;
+    }
+    match l {
+        IpAddr::V6(v6) if v6.is_unspecified() => true,
+        IpAddr::V4(v4) if v4.is_unspecified() => t.is_ipv4(),
+        _ => false,
+    }
+}
 
-    // Close what is gone or rebinds elsewhere first, so a moved listener can take its port.
-    bound.retain(|id, b| {
-        desired
+/// True when binding `a` and `b` on TCP would collide, including wildcard binds (`0.0.0.0`, `[::]`).
+pub(crate) fn addrs_overlap(a: SocketAddr, b: SocketAddr) -> bool {
+    listener_serves(a, b) || listener_serves(b, a)
+}
+
+fn serves_any(local: SocketAddr, targets: &BTreeSet<SocketAddr>) -> bool {
+    targets.iter().any(|&t| listener_serves(local, t))
+}
+
+fn effective_bind(edge: &Edge, spec: &ListenerSpec) -> Option<SocketAddr> {
+    let addr = spec.bind?;
+    #[cfg(feature = "testkit")]
+    let addr = edge.dns.tuning.binds.get(&*spec.id).copied().unwrap_or(addr);
+    #[cfg(not(feature = "testkit"))]
+    let _ = edge;
+    Some(addr)
+}
+
+fn webhook_conflicts(
+    listen: SocketAddr,
+    edge: &Edge,
+    desired: &[Arc<ListenerSpec>],
+    bound: &HashMap<Arc<str>, Bound>,
+    ret: &RetainedState,
+) -> bool {
+    let desired_hit = desired
+        .iter()
+        .filter_map(|s| effective_bind(edge, s))
+        .any(|a| addrs_overlap(listen, a));
+    if desired_hit {
+        return true;
+    }
+    let bound_hit = bound
+        .values()
+        .flat_map(|b| b.local.iter().copied())
+        .any(|a| addrs_overlap(listen, a));
+    if bound_hit {
+        return true;
+    }
+    ret.live.iter().any(|e| addrs_overlap(listen, e.local))
+        || ret
+            .pending
             .iter()
-            .any(|s| s.id == *id && s.bind.is_some() && b.spec.load().same_sockets(s))
+            .any(|p| serves_any(p.local, &ret.held_targets) && addrs_overlap(listen, p.local))
+}
+
+async fn stop_webhook_locked(slot: &mut Option<WebhookHandle>) {
+    if let Some(mut handle) = slot.take() {
+        if let Some(tx) = handle.shutdown.take() {
+            #[expect(clippy::let_underscore_must_use, reason = "task may have exited already")]
+            let _ = tx.send(());
+        }
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "waiting for listener task exit closes its TCP socket"
+        )]
+        let _ = handle.task.await;
+    }
+}
+
+fn webhook_conflicts_now(
+    listen: SocketAddr,
+    edge: &Edge,
+    desired: &[Arc<ListenerSpec>],
+    bound: &HashMap<Arc<str>, Bound>,
+) -> bool {
+    let ret = edge.dns.listeners.lock_retained();
+    webhook_conflicts(listen, edge, desired, bound, &ret)
+}
+
+async fn sync_webhook(
+    edge: &Arc<Edge>,
+    desired: &[Arc<ListenerSpec>],
+    bound: &HashMap<Arc<str>, Bound>,
+) -> bool {
+    let mgr = &edge.dns.listeners;
+    let Some(cfg) = edge.local.unifi_webhook.as_ref() else {
+        return false;
+    };
+    if !WebhookConfig::listen_ok(&cfg.listen) {
+        if !mgr.webhook_suppressed.swap(true, Relaxed) {
+            tracing::warn!(
+                listen = %cfg.listen,
+                "refusing UniFi webhook listener: must bind loopback only"
+            );
+        }
+        return false;
+    }
+    let conflicts = webhook_conflicts_now(cfg.listen, edge, desired, bound);
+    let mut slot = mgr.webhook.lock().await;
+    if conflicts {
+        stop_webhook_locked(&mut slot).await;
+        if !mgr.webhook_suppressed.swap(true, Relaxed) {
+            tracing::warn!(
+                listen = %cfg.listen,
+                "UniFi webhook listener yields TCP port to a configured DNS listener"
+            );
+        }
+        return false;
+    }
+    mgr.webhook_suppressed.store(false, Relaxed);
+    if !mgr.webhook_allowed.load(Relaxed) {
+        return false;
+    }
+    if slot
+        .as_ref()
+        .is_some_and(|h| h.listen == cfg.listen && !h.task.is_finished())
+    {
+        return false;
+    }
+    stop_webhook_locked(&mut slot).await;
+    match tokio::net::TcpListener::bind(cfg.listen).await {
+        Ok(listener) => {
+            let (tx, rx) = oneshot::channel();
+            let controller = Arc::clone(&edge.controller);
+            let token = cfg.token.clone();
+            let task = tokio::spawn(async move {
+                webhook::serve_until(listener, controller, &token, rx).await;
+            });
+            *slot = Some(WebhookHandle {
+                listen: cfg.listen,
+                shutdown: Some(tx),
+                task,
+            });
+            false
+        }
+        Err(e) => {
+            tracing::warn!(listen = %cfg.listen, "binding UniFi webhook listener: {e}");
+            true
+        }
+    }
+}
+
+async fn detach_leaving(
+    edge: &Edge,
+    desired: &[Arc<ListenerSpec>],
+    bound: &mut HashMap<Arc<str>, Bound>,
+) -> Vec<(Arc<str>, Bound)> {
+    let desired_binds: Vec<SocketAddr> = desired.iter().filter_map(|s| effective_bind(edge, s)).collect();
+    let keep: HashSet<Arc<str>> = bound
+        .iter()
+        .filter(|(id, b)| {
+            desired
+                .iter()
+                .any(|s| s.id == **id && s.bind.is_some() && b.spec.load().same_sockets(s))
+        })
+        .map(|(id, _)| Arc::clone(id))
+        .collect();
+    let leaving_ids: Vec<Arc<str>> = bound.keys().filter(|id| !keep.contains(*id)).cloned().collect();
+    let mut leaving_dns = Vec::new();
+    let mut to_close = Vec::new();
+    for id in leaving_ids {
+        let Some(b) = bound.remove(&id) else { continue };
+        let is_dns = b.spec.load().proto == ListenerProto::Dns;
+        let overlaps_desired = b
+            .local
+            .iter()
+            .any(|&a| desired_binds.iter().any(|&d| addrs_overlap(a, d)));
+        if is_dns && !b.local.is_empty() && !overlaps_desired {
+            leaving_dns.push((id, b));
+        } else {
+            to_close.push(b);
+        }
+    }
+    for b in to_close {
+        b.close().await;
+    }
+    leaving_dns
+}
+
+fn promote_or_clear_retained(
+    edge: &Edge,
+    desired: &[Arc<ListenerSpec>],
+    bound: &mut HashMap<Arc<str>, Bound>,
+    ret: &mut RetainedState,
+) -> (bool, bool, Vec<Bound>) {
+    let mut rebound = false;
+    let mut changed = false;
+    let desired_binds: Vec<SocketAddr> = desired.iter().filter_map(|s| effective_bind(edge, s)).collect();
+    for spec in desired {
+        if spec.proto != ListenerProto::Dns || bound.contains_key(&spec.id) {
+            continue;
+        }
+        let Some(addr) = effective_bind(edge, spec).filter(|a| a.port() != 0) else {
+            continue;
+        };
+        if let Some(pos) = ret.live.iter().position(|e| e.local == addr) {
+            let entry = ret.live.remove(pos);
+            entry.bound.spec.store(Arc::clone(spec));
+            bound.insert(Arc::clone(&spec.id), entry.bound);
+            rebound = true;
+            changed = true;
+        }
+    }
+    let mut keep_live = Vec::with_capacity(ret.live.len());
+    let mut to_close = Vec::new();
+    for e in ret.live.drain(..) {
+        if desired_binds.iter().any(|&d| addrs_overlap(e.local, d)) {
+            to_close.push(e.bound);
+            changed = true;
+        } else {
+            keep_live.push(e);
+        }
+    }
+    ret.live = keep_live;
+    let before_pending = ret.pending.len();
+    ret.pending.retain(|p| {
+        !desired_binds.iter().any(|&d| addrs_overlap(p.local, d))
+            && !bound
+                .values()
+                .flat_map(|b| b.local.iter().copied())
+                .any(|a| addrs_overlap(p.local, a))
     });
+    changed |= ret.pending.len() != before_pending;
+    (rebound, changed, to_close)
+}
+
+fn evict_retained_to_cap(
+    live: &mut Vec<RetainedEntry>,
+    confirmed: &BTreeSet<SocketAddr>,
+    to_close: &mut Vec<Bound>,
+) {
+    while live.len() > MAX_RETAINED_LISTENERS {
+        if let Some(idx) = live
+            .iter()
+            .position(|e| !e.fallback && !serves_any(e.local, confirmed))
+        {
+            to_close.push(live.remove(idx).bound);
+        } else {
+            break;
+        }
+    }
+}
+
+fn retain_entries(
+    live: &mut Vec<RetainedEntry>,
+    to_close: &mut Vec<Bound>,
+    mut keep_fn: impl FnMut(&RetainedEntry) -> bool,
+) -> bool {
+    let before = live.len();
+    let mut kept = Vec::with_capacity(before);
+    for e in live.drain(..) {
+        if keep_fn(&e) {
+            kept.push(e);
+        } else {
+            to_close.push(e.bound);
+        }
+    }
+    *live = kept;
+    live.len() != before
+}
+
+fn reconcile_retained(
+    edge: &Arc<Edge>,
+    bound: &HashMap<Arc<str>, Bound>,
+    leaving_dns: Vec<(Arc<str>, Bound)>,
+    failed_dns_ids: &HashSet<Arc<str>>,
+    retain_redirects: bool,
+) -> (bool, bool, bool, Vec<Bound>) {
+    let mgr = &edge.dns.listeners;
     let mut retry = false;
     let mut rebound = false;
+    let mut changed = false;
+    let mut to_close = Vec::new();
+    let mut ret = mgr.lock_retained();
+    if !retain_redirects {
+        changed |=
+            !ret.held_targets.is_empty() || !ret.confirmed_targets.is_empty() || !ret.pending.is_empty();
+        ret.held_targets.clear();
+        ret.confirmed_targets.clear();
+        ret.pending.clear();
+    }
+    let held = ret.held_targets.clone();
+    let confirmed = ret.confirmed_targets.clone();
 
-    for spec in &desired {
-        want_ids.insert(Arc::clone(&spec.id));
+    changed |= retain_entries(&mut ret.live, &mut to_close, |e| {
+        !e.fallback || failed_dns_ids.contains(&e.id) || serves_any(e.local, &held)
+    });
+    for e in &mut ret.live {
+        if !failed_dns_ids.contains(&e.id) {
+            e.fallback = false;
+        }
+    }
+
+    for (id, b) in leaving_dns {
+        let Some(&local) = b.local.first() else {
+            to_close.push(b);
+            continue;
+        };
+        let is_held = serves_any(local, &held);
+        let is_fallback = failed_dns_ids.contains(&id);
+        if !is_held && !is_fallback {
+            to_close.push(b);
+            continue;
+        }
+        let bind_text = b.spec.load().bind_text.clone();
+        if let Some(existing) = ret.live.iter_mut().find(|e| e.local == local) {
+            existing.fallback &= !is_held;
+            to_close.push(b);
+            continue;
+        }
+        tracing::info!(
+            listener = %id,
+            local = %local,
+            fallback = !is_held,
+            "keeping previous plain DNS listener open"
+        );
+        ret.live.push(RetainedEntry {
+            id,
+            bind: bind_text,
+            local,
+            fallback: !is_held,
+            bound: b,
+        });
+        changed = true;
+    }
+
+    changed |= retain_entries(&mut ret.live, &mut to_close, |e| {
+        serves_any(e.local, &held) || (e.fallback && failed_dns_ids.contains(&e.id))
+    });
+
+    let pending_in = std::mem::take(&mut ret.pending);
+    for p in pending_in {
+        if !serves_any(p.local, &held) {
+            changed = true;
+            continue;
+        }
+        let covered = bound
+            .values()
+            .flat_map(|b| b.local.iter().copied())
+            .any(|a| addrs_overlap(a, p.local))
+            || ret.live.iter().any(|e| addrs_overlap(e.local, p.local));
+        if covered {
+            changed = true;
+            continue;
+        }
+        let spec = ListenerSpec::retained(&p.id, &p.bind, p.local);
+        match bind(edge, &spec, p.local, None) {
+            Ok(b) => {
+                let local = b.local.first().copied().unwrap_or(p.local);
+                tracing::info!(
+                    listener = %p.id,
+                    local = %local,
+                    "restored retained plain DNS listener until handover completes"
+                );
+                ret.live.push(RetainedEntry {
+                    id: Arc::clone(&spec.id),
+                    bind: p.bind,
+                    local,
+                    fallback: false,
+                    bound: b,
+                });
+                rebound = true;
+                changed = true;
+            }
+            Err(e) => {
+                tracing::warn!(listener = %p.id, local = %p.local, "restoring retained plain DNS listener: {e:#}");
+                ret.pending.push(p);
+                retry = true;
+            }
+        }
+    }
+
+    let before = ret.live.len();
+    evict_retained_to_cap(&mut ret.live, &confirmed, &mut to_close);
+    changed |= ret.live.len() != before;
+    (retry, rebound, changed, to_close)
+}
+
+fn publish_liveness(
+    mgr: &ListenerManager,
+    desired: &[Arc<ListenerSpec>],
+    bound: &HashMap<Arc<str>, Bound>,
+) -> usize {
+    let ret = mgr.lock_retained();
+    let lives: Vec<(Arc<str>, Arc<Live>)> = bound
+        .iter()
+        .flat_map(|(id, b)| b.lives.iter().map(|l| (Arc::clone(id), Arc::clone(l))))
+        .chain(
+            ret.live
+                .iter()
+                .flat_map(|e| e.bound.lives.iter().map(|l| (Arc::clone(&e.id), Arc::clone(l)))),
+        )
+        .collect();
+    let primary = desired
+        .iter()
+        .filter(|s| s.proto == ListenerProto::Dns)
+        .find_map(|s| bound.get(&s.id).and_then(|b| b.local.first().copied()))
+        .or_else(|| ret.live.first().map(|e| e.local));
+    let n_serving = bound.len() + ret.live.len();
+    mgr.lives.store(Arc::new(lives));
+    mgr.primary_udp.store(Arc::new(primary));
+    n_serving
+}
+
+struct BindPass {
+    status: Vec<ListenerStatus>,
+    want_ids: HashSet<Arc<str>>,
+    failed_dns_ids: HashSet<Arc<str>>,
+    rebound: bool,
+    retry: bool,
+}
+
+fn bind_desired_listeners(
+    edge: &Arc<Edge>,
+    desired: &[Arc<ListenerSpec>],
+    slots: &HashMap<Arc<str>, Arc<CertSlot>>,
+    bound: &mut HashMap<Arc<str>, Bound>,
+) -> BindPass {
+    let mut pass = BindPass {
+        status: Vec::with_capacity(desired.len()),
+        want_ids: HashSet::with_capacity(desired.len()),
+        failed_dns_ids: HashSet::new(),
+        rebound: false,
+        retry: false,
+    };
+    for spec in desired {
+        pass.want_ids.insert(Arc::clone(&spec.id));
         let mut st = ListenerStatus {
             id: spec.id.to_string(),
             proto: spec.proto,
@@ -552,31 +1251,33 @@ pub async fn reconcile(edge: &Arc<Edge>, required_listeners: u64) -> bool {
             error: None,
             tls: tls_status(slots.get(&spec.id)),
         };
-        let Some(addr) = spec.bind else {
+        let Some(addr) = effective_bind(edge, spec) else {
             st.state = ListenerState::Failed;
             st.error = Some("bind isn't ip:port".into());
+            if spec.proto == ListenerProto::Dns {
+                pass.failed_dns_ids.insert(Arc::clone(&spec.id));
+            }
             edge.conditions.set(
                 condition_kind::LISTENER_FAILED,
                 Some(&spec.id),
                 Some("bind isn't ip:port".into()),
             );
-            status.push(st);
+            pass.status.push(st);
             continue;
         };
         if let Some(b) = bound.get(&spec.id) {
             b.spec.store(Arc::clone(spec));
             st.local = Some(b.local.clone());
-            status.push(st);
+            edge.conditions
+                .clear(condition_kind::LISTENER_FAILED, Some(&spec.id));
+            pass.status.push(st);
             continue;
         }
-        // Test edges share a host, so each has addresses of its own.
-        #[cfg(feature = "testkit")]
-        let addr = edge.dns.tuning.binds.get(&*spec.id).copied().unwrap_or(addr);
         match bind(edge, spec, addr, slots.get(&spec.id).cloned()) {
             Ok(b) => {
                 st.local = Some(b.local.clone());
                 bound.insert(Arc::clone(&spec.id), b);
-                rebound = true;
+                pass.rebound = true;
                 edge.conditions
                     .clear(condition_kind::LISTENER_FAILED, Some(&spec.id));
             }
@@ -585,14 +1286,20 @@ pub async fn reconcile(edge: &Arc<Edge>, required_listeners: u64) -> bool {
                 tracing::warn!("listener {} ({}): {msg}", spec.id, spec.bind_text);
                 st.state = ListenerState::Failed;
                 st.error = Some(msg.clone());
+                if spec.proto == ListenerProto::Dns {
+                    pass.failed_dns_ids.insert(Arc::clone(&spec.id));
+                }
                 edge.conditions
                     .set(condition_kind::LISTENER_FAILED, Some(&spec.id), Some(msg.into()));
-                retry = true;
+                pass.retry = true;
             }
         }
-        status.push(st);
+        pass.status.push(st);
     }
-    // Conditions of listeners that are gone.
+    pass
+}
+
+fn clear_stale_listener_conditions(edge: &Edge, want_ids: &HashSet<Arc<str>>) {
     for c in edge.conditions.snapshot() {
         if c.kind == condition_kind::LISTENER_FAILED
             && let Some(k) = &c.key
@@ -601,47 +1308,120 @@ pub async fn reconcile(edge: &Arc<Edge>, required_listeners: u64) -> bool {
             edge.conditions.clear(condition_kind::LISTENER_FAILED, Some(k));
         }
     }
+}
+
+async fn update_watchdog_and_ready(
+    edge: &Edge,
+    n_serving: usize,
+    n_bound: usize,
+    required_listeners: u64,
+) -> bool {
+    let mgr = &edge.dns.listeners;
+    if n_serving == 0 {
+        if edge.watchdog.in_pipeline_mode() {
+            edge.watchdog.use_tick();
+            crate::systemd::notify_status("no DNS listener bound; waiting for a config, core or the SSD");
+        }
+        return false;
+    }
+    // The watchdog follows the pipeline from the moment anything is serving (including a
+    // retained fallback listener while a replacement bind fails), before `ready_version`.
+    if !edge.watchdog.in_pipeline_mode() {
+        edge.watchdog.use_pipeline();
+        crate::systemd::notify_status("serving DNS");
+    }
+    if n_bound > 0
+        && edge.fw.incompatible().is_none()
+        && can_confirm_dns(edge, required_listeners).await
+        && !mgr.ready_marked.swap(true, Relaxed)
+        && let Err(e) = edge
+            .state
+            .update_async(|s| s.ready_version = Some(picket_api::release_version().to_owned()))
+            .await
+    {
+        mgr.ready_marked.store(false, Relaxed);
+        tracing::warn!("writing ready_version: {}", crate::diag::cap_chain(&e));
+        return true;
+    }
+    false
+}
+
+/// One reconcile pass. Returns true when something is still to retry.
+pub async fn reconcile(edge: &Arc<Edge>, required_listeners: u64) -> bool {
+    let mgr = &edge.dns.listeners;
+    let active = edge.active();
+    let has_dns = active.dns.is_some();
+    let desired: Vec<Arc<ListenerSpec>> = active
+        .dns
+        .as_ref()
+        .map(|rt| rt.listeners.clone())
+        .unwrap_or_default();
+    let retain_redirects = active
+        .config
+        .as_ref()
+        .is_none_or(|c| crate::network_dns::retains_redirect_ports(&c.policy));
+    let lanca_root = active.config.as_ref().and_then(|c| c.lanca_root.clone());
+    let slots = edge.dns.certs.sync(&desired, lanca_root.as_deref());
+    let mut bound = mgr.bound.lock().await;
+    if edge.stopping.load(SeqCst) {
+        return false;
+    }
+
+    // Stop the optional webhook before binding DNS if it occupies any desired or retained port.
+    if let Some(cfg) = edge.local.unifi_webhook.as_ref()
+        && webhook_conflicts_now(cfg.listen, edge, &desired, &bound)
+    {
+        let mut slot = mgr.webhook.lock().await;
+        stop_webhook_locked(&mut slot).await;
+    }
+
+    let leaving_dns = detach_leaving(edge, &desired, &mut bound).await;
+    let (mut rebound, mut retained_changed, overlapping_retained) = if has_dns {
+        let mut ret = mgr.lock_retained();
+        promote_or_clear_retained(edge, &desired, &mut bound, &mut ret)
+    } else {
+        (false, false, Vec::new())
+    };
+    for b in overlapping_retained {
+        b.close().await;
+    }
+
+    let pass = bind_desired_listeners(edge, &desired, &slots, &mut bound);
+    rebound |= pass.rebound;
+    let mut retry = pass.retry;
+
+    if has_dns {
+        let (ret_retry, ret_rebound, ret_changed, dropped_retained) =
+            reconcile_retained(edge, &bound, leaving_dns, &pass.failed_dns_ids, retain_redirects);
+        for b in dropped_retained {
+            b.close().await;
+        }
+        retry |= ret_retry;
+        rebound |= ret_rebound;
+        retained_changed |= ret_changed;
+    } else {
+        for (_, b) in leaving_dns {
+            b.close().await;
+        }
+    }
+
+    retry |= sync_webhook(edge, &desired, &bound).await;
+    clear_stale_listener_conditions(edge, &pass.want_ids);
+
     let n_bound = bound.len();
-    let lives: Vec<(Arc<str>, Arc<Live>)> = bound
-        .iter()
-        .flat_map(|(id, b)| b.lives.iter().map(|l| (Arc::clone(id), Arc::clone(l))))
-        .collect();
-    let primary = desired
-        .iter()
-        .filter(|s| s.proto == ListenerProto::Dns)
-        .find_map(|s| bound.get(&s.id).and_then(|b| b.local.first().copied()));
-    mgr.lives.store(Arc::new(lives));
-    mgr.primary_udp.store(Arc::new(primary));
-    let all = !status.is_empty() && status.iter().all(|s| s.state == ListenerState::Bound) && n_bound > 0;
+    let n_serving = publish_liveness(mgr, &desired, &bound);
+    let all =
+        !pass.status.is_empty() && pass.status.iter().all(|s| s.state == ListenerState::Bound) && n_bound > 0;
     mgr.all_bound.store(all, Relaxed);
-    mgr.status.store(Arc::new(status));
+    mgr.status.store(Arc::new(pass.status));
     if rebound {
         mgr.probe.notify_one();
     }
     drop(bound);
-    if n_bound > 0 {
-        // The watchdog follows the pipeline from the moment anything is bound, before
-        // `ready_version` says so (anything seeing it ready sees the pipeline watched).
-        if !edge.watchdog.in_pipeline_mode() {
-            edge.watchdog.use_pipeline();
-            crate::systemd::notify_status("serving DNS");
-        }
-        if edge.fw.incompatible().is_none()
-            && can_confirm_dns(edge, required_listeners).await
-            && !mgr.ready_marked.swap(true, Relaxed)
-            && let Err(e) = edge
-                .state
-                .update_async(|s| s.ready_version = Some(picket_api::release_version().to_owned()))
-                .await
-        {
-            mgr.ready_marked.store(false, Relaxed);
-            tracing::warn!("writing ready_version: {}", crate::diag::cap_chain(&e));
-            retry = true;
-        }
-    } else if edge.watchdog.in_pipeline_mode() {
-        edge.watchdog.use_tick();
-        crate::systemd::notify_status("no DNS listener bound; waiting for a config, core or the SSD");
+    if retained_changed {
+        mgr.persist_retained(edge).await;
     }
+    retry |= update_watchdog_and_ready(edge, n_serving, n_bound, required_listeners).await;
     retry
 }
 
@@ -664,5 +1444,42 @@ pub async fn run(edge: Arc<Edge>, required_listeners: u64) -> anyhow::Result<()>
             _ = edge.dns.listeners.wake.notified() => {}
             _ = tokio::time::sleep(wait) => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addr_overlap_and_serves_handle_exact_and_wildcard_binds() {
+        let at = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let lo4 = at("127.0.0.1:8080");
+        let lo6 = at("[::1]:8080");
+        let any4 = at("0.0.0.0:8080");
+        let any6 = at("[::]:8080");
+        let other = at("127.0.0.1:8081");
+        let eph = at("127.0.0.1:0");
+
+        for (a, b) in [
+            (lo4, lo4),
+            (lo6, lo6),
+            (any4, lo4),
+            (any6, lo4),
+            (any6, lo6),
+            (any6, any4),
+            (at("[::ffff:127.0.0.1]:8080"), lo4),
+        ] {
+            assert!(addrs_overlap(a, b), "{a} vs {b}");
+            assert!(addrs_overlap(b, a), "{b} vs {a}");
+        }
+        for (a, b) in [(lo4, lo6), (any4, lo6), (lo4, other), (any6, other), (lo4, eph)] {
+            assert!(!addrs_overlap(a, b), "{a} vs {b}");
+            assert!(!addrs_overlap(b, a), "{b} vs {a}");
+        }
+        assert!(listener_serves(any6, at("192.0.2.1:8080")));
+        assert!(listener_serves(any6, at("[2001:db8::1]:8080")));
+        assert!(listener_serves(any4, at("192.0.2.1:8080")));
+        assert!(!listener_serves(any4, at("[2001:db8::1]:8080")));
     }
 }

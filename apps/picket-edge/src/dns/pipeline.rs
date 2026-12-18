@@ -606,7 +606,9 @@ async fn origin_of(edge: &Edge, inb: &Inbound<'_>) -> crate::gateway::origin::Ve
     };
     let peer = inb.client;
     let ip = peer.ip().to_canonical();
-    if !edge.origins.enabled() || !(ip.is_loopback() || edge.dns.interfaces.is_local(ip)) {
+    if !edge.origins.enabled()
+        || !(ip.is_loopback() || edge.dns.interfaces.snapshot().is_own_on(ip, inb.ingress))
+    {
         return Verdict::Unproven;
     }
     let transport = if inb.proto == Proto::Udp {

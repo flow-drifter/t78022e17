@@ -53,6 +53,7 @@ Picket and lose DNS. This comes from reading Android's source; it was not tried 
 ## Consequences
 
 - An edge can't listen on one address only, or have a name, port or certificate of its own.
-- Changing the plain DNS port interrupts DNS on the redirected networks until UniFi has the new
-  rules (`docs/unifi-dns-redirection.md`).
+- Changing the plain DNS port keeps the previous UDP and TCP listener answering until the helper
+  confirms every managed UniFi redirect has moved and flushed conntrack (or while a replacement
+  bind fails; `docs/unifi-dns-redirection.md`).
 - Connection, idle and reply-size limits are fixed at what were the defaults.

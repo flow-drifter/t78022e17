@@ -202,6 +202,17 @@ impl ListenerSpec {
     pub fn same_sockets(&self, other: &ListenerSpec) -> bool {
         self.bind == other.bind && self.proto == other.proto
     }
+
+    /// Spec for a retained plain DNS listener restored from `state.json` after a restart.
+    pub fn retained(id: &str, bind_text: &str, local: SocketAddr) -> Arc<Self> {
+        Arc::new(Self {
+            id: Arc::from(id),
+            proto: ListenerProto::Dns,
+            bind: Some(local),
+            bind_text: bind_text.to_owned(),
+            name: None,
+        })
+    }
 }
 
 /// The compiled config.

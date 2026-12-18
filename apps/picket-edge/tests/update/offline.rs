@@ -887,3 +887,222 @@ async fn listener_trial_requires_each_working_bind_and_allows_existing_failures(
         candidate.shutdown().await;
     }
 }
+
+/// Replaces the manifest's UniFi assignment lease on `core` while keeping the same config,
+/// returning `(new_assignment_id, object_key)`.
+fn publish_replacement_assignment(
+    core: &MockCore,
+    edge: &picket_edge::edge::Edge,
+    extra_client_mac: &str,
+    delay: Option<Duration>,
+    unavailable: bool,
+) -> (String, String) {
+    let cur = edge.assignment.held().expect("source holds initial assignment");
+    let mut next = (*cur.assignment).clone();
+    next.clients.push(picket_api::unifi::ClientAssignment {
+        mac: extra_client_mac.into(),
+        profiles: vec!["default".into()],
+        allowed: vec![],
+    });
+    let bytes = picket_api::ids::canonical_json(&serde_json::to_value(&next).unwrap());
+    let new_id = picket_api::ids::object_id(&bytes);
+    assert_ne!(new_id, cur.lease.id);
+    let key = format!("assignments/{}/{new_id}.json", edge.identity.fp_path());
+    let now = jiff::Timestamp::now().as_second();
+    let manifest_id = core.with(|s| {
+        s.objects.insert(key.clone(), bytes);
+        if let Some(d) = delay {
+            s.object_delays.insert(key.clone(), d);
+        }
+        if unavailable {
+            s.unavailable.insert(key.clone());
+        }
+        let mut m: Value = serde_json::from_slice(s.config.as_ref().unwrap()).unwrap();
+        m["assignment"] = json!({
+            "id": new_id,
+            "observed_at": now - 5,
+            "expires_at": now + 3600,
+        });
+        let raw = picket_api::ids::canonical_json(&m);
+        let mid = picket_api::ids::object_id(&raw);
+        s.config = Some(raw);
+        mid
+    });
+    core.changed(&manifest_id);
+    (new_id, key)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn handoff_waits_for_in_flight_assignment_fetch_and_boots_offline_with_new_pair() {
+    use picket_edge::release::update_command;
+
+    let up =
+        FakeUpstream::plain(|m, _| Act::Answer(Ans::records(vec![a(&m.qname, "93.184.216.34", 0)]))).await;
+    let d = dirs();
+    let core = MockCore::start().await;
+    let source = serving(&d, &core, &up, false).await;
+    answers(&source).await;
+    wait_saved(&source).await;
+
+    let (a2_id, key) = publish_replacement_assignment(
+        &core,
+        &source.edge,
+        "02:00:00:00:00:91",
+        Some(Duration::from_millis(600)),
+        false,
+    );
+    // Wait until the replacement fetch has cleared the stored lease and is in flight.
+    assert!(
+        wait_until(T, || {
+            core.with(|s| s.object_gets.get(&key).copied().unwrap_or(0) >= 1)
+                && source.edge.state.get().unifi_assignment.is_none()
+        })
+        .await,
+        "replacement assignment fetch should be in flight with cleared stored lease"
+    );
+
+    let reply = update_command(&source.edge, true).await.unwrap();
+    assert_eq!(reply["handed_off"], true);
+    assert_eq!(
+        source
+            .edge
+            .state
+            .get()
+            .unifi_assignment
+            .as_ref()
+            .map(|l| l.id.as_str()),
+        Some(a2_id.as_str()),
+        "handoff must wait until the replacement assignment is durable"
+    );
+    let policy: [u8; 40] = fs::read(d.data.join("complete")).unwrap().try_into().unwrap();
+    drop(core);
+    source.shutdown().await;
+
+    // Candidate boots offline in trial mode with the new durable assignment pair.
+    trial(&d, policy);
+    let candidate = restart(&d, None).await;
+    assert!(wait_until(T, || d.data.join(READY_FILE).exists()).await);
+    assert_eq!(
+        candidate.edge.assignment.held().map(|h| h.lease.id.clone()),
+        Some(a2_id)
+    );
+    answers(&candidate).await;
+    candidate.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn handoff_refuses_after_failed_assignment_fetch_and_never_restores_superseded_lease() {
+    use picket_edge::release::update_command;
+
+    let up =
+        FakeUpstream::plain(|m, _| Act::Answer(Ans::records(vec![a(&m.qname, "93.184.216.34", 0)]))).await;
+    let d = dirs();
+    let core = MockCore::start().await;
+    let source = serving(&d, &core, &up, false).await;
+    answers(&source).await;
+    wait_saved(&source).await;
+
+    let (_a2_id, key) = publish_replacement_assignment(&core, &source.edge, "02:00:00:00:00:92", None, true);
+    assert!(
+        wait_until(T, || {
+            core.with(|s| s.object_gets.get(&key).copied().unwrap_or(0) >= 1)
+                && source.edge.assignment.held().is_none()
+                && source.edge.state.get().unifi_assignment.is_none()
+        })
+        .await,
+        "failed fetch must clear both disk and in-memory assignment"
+    );
+
+    let err = update_command(&source.edge, true).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("UniFi assignment"),
+        "expected assignment refusal, got {err:#}"
+    );
+    assert!(!d.data.join("complete").exists());
+    assert!(
+        source.edge.assignment.held().is_none() && source.edge.state.get().unifi_assignment.is_none(),
+        "superseded lease must never be restored"
+    );
+    source.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn handoff_refuses_after_failed_assignment_save_until_repaired() {
+    use picket_edge::release::{pending_path, update_command};
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestorePerms(std::path::PathBuf, fs::Permissions);
+    impl Drop for RestorePerms {
+        fn drop(&mut self) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort test cleanup restoring directory permissions"
+            )]
+            let _ = fs::set_permissions(&self.0, self.1.clone());
+        }
+    }
+
+    let up =
+        FakeUpstream::plain(|m, _| Act::Answer(Ans::records(vec![a(&m.qname, "93.184.216.34", 0)]))).await;
+    let d = dirs();
+    let core = MockCore::start().await;
+    let source = serving(&d, &core, &up, false).await;
+    answers(&source).await;
+    wait_saved(&source).await;
+
+    let assignments_dir = d.data.join("assignments");
+    let orig_perms = fs::metadata(&assignments_dir).unwrap().permissions();
+    let guard = RestorePerms(assignments_dir.clone(), orig_perms);
+    fs::set_permissions(&assignments_dir, fs::Permissions::from_mode(0o500)).unwrap();
+
+    let (a2_id, key) = publish_replacement_assignment(&core, &source.edge, "02:00:00:00:00:93", None, false);
+    assert!(
+        wait_until(T, || {
+            core.with(|s| s.object_gets.get(&key).copied().unwrap_or(0) >= 1)
+                && source.edge.assignment.held().is_none()
+                && source.edge.state.get().unifi_assignment.is_none()
+        })
+        .await,
+        "failed assignment save must leave no usable lease"
+    );
+
+    let err = update_command(&source.edge, true).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("UniFi assignment"),
+        "expected assignment refusal after failed save, got {err:#}"
+    );
+    assert!(!d.data.join("complete").exists());
+    assert!(
+        source.edge.assignment.held().is_none() && source.edge.state.get().unifi_assignment.is_none(),
+        "failed save must never restore superseded lease"
+    );
+
+    // Restore directory write permission; next round persists A2 and handoff succeeds.
+    drop(guard);
+    fs::remove_file(pending_path(&source.edge)).unwrap();
+    source.edge.fetch_now.notify_one();
+    assert!(
+        wait_until(T, || {
+            source
+                .edge
+                .state
+                .get()
+                .unifi_assignment
+                .as_ref()
+                .is_some_and(|l| l.id == a2_id)
+                && source.edge.assignment.held().is_some_and(|h| h.lease.id == a2_id)
+        })
+        .await
+    );
+    let reply = update_command(&source.edge, true).await.unwrap();
+    assert_eq!(reply["handed_off"], true);
+    let policy: [u8; 40] = fs::read(d.data.join("complete")).unwrap().try_into().unwrap();
+    drop(core);
+    source.shutdown().await;
+
+    trial(&d, policy);
+    let candidate = restart(&d, None).await;
+    assert!(wait_until(T, || d.data.join(READY_FILE).exists()).await);
+    answers(&candidate).await;
+    candidate.shutdown().await;
+}

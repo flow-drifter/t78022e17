@@ -278,6 +278,21 @@ pub fn applied(inputs: &Inputs, model: &Model, def: &EdgeDef) -> Vec<AppliedNetw
     out.into_values().collect()
 }
 
+/// Whether Picket is actively removing any of `def`'s live managed DNS redirect rules on its
+/// current controller (`requests` marks them `remove: true` and `proven_now` allows removal).
+/// Rules left for an operator (controller removed, released after external edits, or unproven
+/// under another controller generation) and rules intentionally held in `wanted_keys` do not set
+/// this flag so port handovers cannot wedge indefinitely.
+pub fn cleanup_pending(inputs: &Inputs, model: &Model, def: &EdgeDef) -> bool {
+    let Some(c) = inputs.controller(&def.id) else {
+        return false;
+    };
+    let keys = wanted_keys(inputs, model, def);
+    inputs.nat_rules.iter().any(|r| {
+        r.owner_edge == def.id && r.live() && r.proven_now(Some(&c.generation)) && !keys.contains(&r.key)
+    })
+}
+
 /// The keys whose rules `def` wants: every intent's, and both families' of a network whose profile
 /// doesn't apply now or whose policy is suspended. Its rules stay as they are until an operator
 /// decides, so its DNS fails closed.
@@ -1455,6 +1470,20 @@ mod tests {
                 "unproven",
             ),
         ];
+        assert!(cleanup_pending(&i, &m, &m.edges["a"]));
+        assert!(!cleanup_pending(&i, &m, &m.edges["b"]));
+        // Rules Picket will not remove (removed, released, unproven, or controller removed)
+        // must not hold `cleanup_pending` indefinitely.
+        for state in ["removed", "released", "unproven"] {
+            i.nat_rules[1].state = state.into();
+            assert!(!cleanup_pending(&i, &m, &m.edges["a"]), "state={state}");
+        }
+        i.nat_rules[1].state = "owned".into();
+        let saved_ctl = i.controllers.remove("a");
+        assert!(!cleanup_pending(&i, &m, &m.edges["a"]));
+        if let Some(c) = saved_ctl {
+            i.controllers.insert("a".into(), c);
+        }
         // Only the edge's own rules: the deleted edge's rule isn't on its controller.
         let (_, rules) = requests(&i, &m, &m.edges["a"]);
         let remove: BTreeMap<&str, bool> = rules.iter().map(|r| (r.marker.as_str(), r.remove)).collect();

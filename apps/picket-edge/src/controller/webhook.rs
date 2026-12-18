@@ -150,18 +150,14 @@ impl Hook {
     }
 }
 
-/// Serves hints on `cfg.listen` until the task is dropped.
-pub async fn run(controller: Arc<Controller>, cfg: WebhookConfig) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        WebhookConfig::listen_ok(&cfg.listen),
-        "the UniFi hint listener binds loopback only"
-    );
-    let listener = TcpListener::bind(cfg.listen).await?;
-    serve(listener, controller, &cfg.token).await
-}
-
-/// Serves hints on `listener`.
-pub async fn serve(listener: TcpListener, controller: Arc<Controller>, token: &str) -> anyhow::Result<()> {
+/// Serves hints on `listener` until `shutdown` resolves. Transient `accept` errors back off
+/// briefly rather than terminating the listener task.
+pub async fn serve_until(
+    listener: TcpListener,
+    controller: Arc<Controller>,
+    token: &str,
+    mut shutdown: tokio::sync::oneshot::Receiver<()>,
+) {
     let now = Instant::now();
     let hook = Arc::new(Hook {
         token: blake3::hash(token.as_bytes()),
@@ -170,8 +166,29 @@ pub async fn serve(listener: TcpListener, controller: Arc<Controller>, token: &s
         controller,
     });
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let mut accept_warned = false;
     loop {
-        let (tcp, _) = listener.accept().await?;
+        let tcp = tokio::select! {
+            biased;
+            _ = &mut shutdown => return,
+            accepted = listener.accept() => match accepted {
+                Ok((tcp, _)) => {
+                    accept_warned = false;
+                    tcp
+                }
+                Err(e) => {
+                    if !accept_warned {
+                        accept_warned = true;
+                        tracing::warn!("UniFi webhook accept failed: {e}");
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = &mut shutdown => return,
+                        () = tokio::time::sleep(Duration::from_millis(50)) => continue,
+                    }
+                }
+            },
+        };
         let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
             drop(tcp);
             continue;
@@ -258,7 +275,8 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let c = Arc::clone(&controller);
         let t = token.clone();
-        let task = tokio::spawn(async move { serve(listener, c, &t).await });
+        let (_tx, rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move { serve_until(listener, c, &t, rx).await });
         assert_eq!(post(addr, PATH, Some(&"x".repeat(40))).await, 401);
         assert_eq!(post(addr, PATH, None).await, 401);
         assert!(!controller.hinted.load(std::sync::atomic::Ordering::SeqCst));

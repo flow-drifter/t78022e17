@@ -406,7 +406,7 @@ fn identity_in(
     let ip = ip.to_canonical();
     // A stale table still knows the edge's own addresses: they stay local.
     let table = snap.last_table();
-    let local = snap.is_own(ip);
+    let local = snap.is_own_on(ip, ingress);
     let s = identify(ip, ingress, &edge.neighbours.snapshot(), table, local);
     let device = Device { ip, mac: s.mac };
     let key = s.mac.map_or(DeviceKey::Addr(ip), DeviceKey::Mac);
@@ -620,7 +620,7 @@ fn resolve_arrived_with_slot(
                 // Not verified yet: the tables are asked to look again (rate-limited there).
                 Refusal::UnresolvedIdentity if !s.local => {
                     edge.neighbours.nudge();
-                    if s.link.is_some_and(|l| !table.names.contains_key(&l)) {
+                    if s.link.is_none_or(|l| !table.names.contains_key(&l)) {
                         edge.dns.interfaces.ask_refresh();
                     }
                 }
@@ -629,9 +629,15 @@ fn resolve_arrived_with_slot(
                         raise_conflict(edge, &c, &held, r, &m);
                     }
                 }
-                // A newer controller read may place it (a new network, a finished adoption):
-                // a flag the controller worker paces.
-                Refusal::UnknownNetwork | Refusal::PendingAdoption | Refusal::AdoptionUnknown => {
+                // A newer interface read (new or renumbered VLAN) or controller read may place it:
+                // both triggers are rate-limited by their workers.
+                Refusal::UnknownNetwork => {
+                    if !s.local {
+                        edge.dns.interfaces.ask_refresh();
+                    }
+                    edge.controller.note_unresolved();
+                }
+                Refusal::PendingAdoption | Refusal::AdoptionUnknown => {
                     edge.controller.note_unresolved();
                 }
                 _ => {}

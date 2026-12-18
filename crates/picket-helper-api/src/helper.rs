@@ -434,6 +434,11 @@ pub struct DnsCoverage {
     /// check is never taken for the current one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub listener: Option<ListenerTarget>,
+    /// True while a port-53 conntrack flush for this interface and family is still pending
+    /// (missing subnet information or failed `conntrack -D`, retried until it succeeds or the
+    /// drain horizon elapses): existing redirected flows may still reach the previous port.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub conntrack_pending: bool,
     /// Why coverage can't be checked at all (a table or the gateway's addresses can't be read),
     /// when that is why it is `missing`.
     #[serde(skip_serializing_if = "Option::is_none")]

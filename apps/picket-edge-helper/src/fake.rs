@@ -298,6 +298,10 @@ pub struct FakeState {
     pub add_ctl_cuts: VecDeque<usize>,
     /// Recorded `flush_dns_conntrack` calls, in order.
     pub conntrack_flushes: Vec<(Family, Vec<IpNet>)>,
+    /// Queued errors for `flush_dns_conntrack`, popped one per call.
+    pub conntrack_errors: VecDeque<ExecError>,
+    /// While set, every `flush_dns_conntrack` call fails with a timeout.
+    pub conntrack_fail: bool,
 }
 
 pub struct FakeBackend {
@@ -353,6 +357,8 @@ impl FakeBackend {
                 ctl_write_fail: Vec::new(),
                 add_ctl_cuts: VecDeque::new(),
                 conntrack_flushes: Vec::new(),
+                conntrack_errors: VecDeque::new(),
+                conntrack_fail: false,
             }),
             gate: Arc::new((Mutex::new(None), Condvar::new())),
             probe_hang: AtomicBool::new(false),
@@ -799,8 +805,15 @@ impl Backend for FakeBackend {
     }
 
     fn flush_dns_conntrack(&self, family: Family, src_nets: &[IpNet]) -> Result<(), ExecError> {
+        let mut st = self.st();
+        if let Some(e) = st.conntrack_errors.pop_front() {
+            return Err(e);
+        }
+        if st.conntrack_fail {
+            return Err(ExecError::Timeout);
+        }
         if !src_nets.is_empty() {
-            self.st().conntrack_flushes.push((family, src_nets.to_vec()));
+            st.conntrack_flushes.push((family, src_nets.to_vec()));
         }
         Ok(())
     }

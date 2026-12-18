@@ -56,6 +56,7 @@ pub async fn of(state: &SharedState, before: &Model, after: &Model) -> CoreResul
         let old = before.edges.get(id).and_then(|def| {
             let st = crate::edges::render::EdgeState {
                 unifi_networks: crate::unifi::nat::applied(&shared.unifi, before, def),
+                dns_cleanup_pending: crate::unifi::nat::cleanup_pending(&shared.unifi, before, def),
                 ..st.clone()
             };
             crate::edges::render(before, id, &st).ok()

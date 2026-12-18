@@ -6070,6 +6070,7 @@ mod tests {
             family: family.into(),
             coverage: coverage.into(),
             listener: None,
+            conntrack_pending: false,
             reason: None,
         };
         c.apply_conditions(&HelperConditions {

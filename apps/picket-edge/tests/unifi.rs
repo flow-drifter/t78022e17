@@ -2320,9 +2320,9 @@ async fn a_change_that_cant_be_saved_leaves_no_assignment_to_restart_with() {
         let m = core.set_config(&doc(next));
         core.changed(&m);
         let gone = wait_until(T, || edge.assignment.held().is_none() && !stored.exists()).await;
+        r.shutdown().await;
         mode(0o700);
         assert!(gone, "replaced {replaced}: it stops, and its stored copy goes");
-        r.shutdown().await;
         let st: serde_json::Value =
             serde_json::from_slice(&std::fs::read(d.data.join("state.json")).unwrap()).unwrap();
         assert!(
@@ -3925,6 +3925,7 @@ mod nat_rules {
             &active_cfg_hash,
             BTreeMap::<&str, (&str, bool)>::new(),
             BTreeMap::<&str, &str>::new(),
+            None::<&str>,
         ))
         .unwrap();
         let handoff = Handoff {
@@ -4737,6 +4738,7 @@ mod nat_rules {
             &active_cfg_hash,
             BTreeMap::<&str, (&str, bool)>::new(),
             BTreeMap::<&str, &str>::new(),
+            None::<&str>,
         ))
         .unwrap();
         let handoff = Handoff {
