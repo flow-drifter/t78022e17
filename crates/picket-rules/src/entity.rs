@@ -7,8 +7,8 @@
 //! not; and, as a quirk of that text test, `a.tracker.xtracker.com` is exempt too: it holds
 //! `.tracker.` and ends with `tracker.com`.
 //!
-//! - [`entity_covers_trie`] is that test given a [`PublicSuffixTrie`]: on the text form for patterns and
-//!   for ordinary names (rules.md §3), by whole labels for keyed rules on names with unusual bytes.
+//! - [`entity_covers_trie`] is that test given a [`PublicSuffixTrie`]: on the text form for patterns
+//!   and for ordinary names, by whole labels for keyed rules on names with unusual bytes.
 //! - [`EntityExpansion`] is what the compiler ships in `rich.json` so the edge, which has no public
 //!   suffix list, decides the same: the entity's `prefix.S` domains for every ICANN suffix `S`
 //!   (its ICANN rules), plus the few other rules that can change a covered name's suffix (wildcards,

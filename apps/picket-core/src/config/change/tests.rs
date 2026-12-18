@@ -596,6 +596,28 @@ fn profiles_and_edges_keep_their_intent_as_core_reads_it() {
     };
     refresh(&mut c);
     assert_eq!(refresh(&mut c), 0, "a start with nothing new writes no row");
+
+    // A row without an intent is readable: its definition's fields count as set, and a start
+    // records that intent once.
+    c.execute("UPDATE edges SET intent_json = NULL", []).unwrap();
+    c.execute("UPDATE profiles SET intent_json = NULL WHERE id = 'kids'", [])
+        .unwrap();
+    let m = crate::config::store::load_model(&c).unwrap();
+    let kids = &m.profiles["kids"];
+    assert!(crate::config::profile_live::resolve_definition(kids).is_ok());
+    assert!(crate::config::edge_live::resolve_definition(&m.edges[&e1]).is_ok());
+    assert_eq!(
+        crate::config::profile_live::stored_of(kids)["query_log"],
+        json!("all")
+    );
+    assert!(refresh(&mut c) > 0, "the intents are recorded");
+    assert_eq!(refresh(&mut c), 0);
+    let m = crate::config::store::load_model(&c).unwrap();
+    assert_eq!(
+        m.profiles["kids"].stored.as_ref().unwrap()["query_log"],
+        json!("all")
+    );
+    assert!(m.edges[&e1].stored.as_ref().is_some_and(Value::is_object));
 }
 
 /// #71 review: an `intent_json` that isn't an object (JSON `null`, an array, a scalar, text that

@@ -1702,6 +1702,12 @@ mod tests {
 
     #[test]
     fn subnets() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert_eq!(parse_subnet("192.168.1.1/24"), Some((ip("192.168.1.1"), 24)));
+        assert_eq!(parse_subnet("0.0.0.0/0"), Some((ip("0.0.0.0"), 0)));
+        assert_eq!(parse_subnet("fd00::1/64"), Some((ip("fd00::1"), 64)));
+        assert_eq!(parse_subnet("::/128"), Some((ip("::"), 128)));
+        assert!(parse_subnet("fd00::1/129").is_none());
         assert!(parse_subnet("192.168.1.1/33").is_none());
         assert!(parse_subnet("192.168.1.1").is_none());
     }

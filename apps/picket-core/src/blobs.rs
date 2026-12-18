@@ -824,6 +824,15 @@ mod tests {
         std::fs::write(&dst, vec![0u8; 64]).unwrap();
         assert!(copy_in(d.path(), &src, &id, 32).is_ok());
         assert_eq!(std::fs::read(&dst).unwrap(), good);
+
+        // An id that isn't an object id names no path.
+        assert!(copy_in(d.path(), &src, "short", 1 << 20).is_err(), "short id");
+        let traversal = format!("../../etc/passwd{}", "0".repeat(48));
+        assert_eq!(traversal.len(), id.len());
+        assert!(
+            copy_in(d.path(), &src, &traversal, 1 << 20).is_err(),
+            "traversal id"
+        );
     }
 
     /// The directories a blob's durability needs, in the order they are synced.

@@ -469,7 +469,7 @@ edges/{id}/resolved` and `POST edge-drafts/resolve` return the view lookup provi
 (`stored`, `inherited`, `effective`, `provenance`, `chain`). An edge's chain names its platform as
 the preset, and an edge draft's view has the installation's log retention. A profile or an edge
 whose stored intent can't be read (text that doesn't parse, or JSON that isn't an object: `null`,
-an array, a scalar; SQL NULL is a row with no recorded intent, adopted as above) has no view
+an array, a scalar; SQL NULL is a row with no recorded intent, read as above) has no view
 (`409 intent_unreadable`), keeps its last definition through restarts, and its row is left as it
 is: what it sets here isn't
 known, so no form, copy, trial action or read-modify-write starts from it and drops what it sets;
