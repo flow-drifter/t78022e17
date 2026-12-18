@@ -753,7 +753,7 @@ test("linked Settings tabs stay visible and the resolver choice labels both its 
   assert.ok(await picker.evaluate(el => document.activeElement === el));
   assert.equal(await mode.getAttribute("aria-invalid"), null);
   await picker.click();
-  await page.getByRole("dialog", { name: "Choose an upstream group" }).getByRole("button", { name: /^Cloudflare/ }).click();
+  await page.getByRole("dialog", { name: "Choose an upstream group" }).getByRole("button", { name: /^Cloudflare cloudflare\b/ }).click();
   await page.setViewportSize({ width: 1280, height: 900 });
   for (const name of ["Password", "Backup and recovery"]) {
     await page.getByRole("tab", { name, exact: true }).click();
