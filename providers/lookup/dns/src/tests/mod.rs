@@ -222,6 +222,17 @@ async fn cloudflare_security_answers_per_transport() {
     ] {
         assert_eq!(run_fixtures(file, text, cloudflare_security_config(t)).await, 5);
     }
+    // Only the EDE marks a block: a bare 0.0.0.0 (an answer without EDNS, or a name whose own
+    // zone says 0.0.0.0) is Clean, as the unfiltered resolver's answer would be.
+    let m = Msg::response(0, "zero.example", 1, 0).rr(1, &ptr(12), 1, 60, &a("0.0.0.0"));
+    let a = lookup(
+        &cloudflare_security_config(Encrypted::Dot),
+        answering(m.build()),
+        "zero.example",
+    )
+    .await
+    .unwrap();
+    assert_eq!(verdict_and_rule(&a), ("clean".into(), None));
 }
 
 #[tokio::test]

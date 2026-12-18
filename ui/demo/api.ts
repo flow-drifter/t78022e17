@@ -33,8 +33,9 @@ const LOOKUP_MANAGED = ["id", "name", "module", "preset", "cache_generation", "l
 
 /**
  * The preset layer a `dns` draft's reference gives, as core's presets build it (the captured
- * `quad9`; `nextdns` from the module's code, providers/lookup/dns/src/presets.rs), null
- * for none, or undefined for a reference the demo cannot build.
+ * `quad9`; `cloudflare-security` and `nextdns` from the module's code,
+ * providers/lookup/dns/src/presets.rs), null for none, or undefined for a reference the demo
+ * cannot build.
  */
 function dnsPresetLayer(fixtures: Record<string, unknown>, preset: unknown): { id: string; layer: Rec } | null | undefined {
   if (preset === undefined || preset === null) return null;
@@ -43,6 +44,14 @@ function dnsPresetLayer(fixtures: Record<string, unknown>, preset: unknown): { i
   if (typeof params !== "object" || Array.isArray(params)) return undefined;
   if (ref.id === "quad9" && Object.keys(params).length === 0) {
     return { id: "quad9", layer: presetLayerOf((fixtures["POST /lookup-providers/resolve (quad9)"] as { body: Parameters<typeof presetLayerOf>[0] }).body) };
+  }
+  if (ref.id === "cloudflare-security" && Object.keys(params).length === 0) {
+    const config: Rec = {
+      qtype: "A",
+      rules: [{ id: "blocked", when: { ede: [15, 16, 17] }, verdict: "block" }],
+      self_test: { name: "malware.testcategory.com", expect: "block", cron: "0 * * * *" },
+    };
+    return { id: "cloudflare-security", layer: { config, category: "security" } };
   }
   if (ref.id === "nextdns" && Object.keys(params).every((k) => k === "self_test")) {
     const name = typeof params.self_test === "string" ? params.self_test.trim() : "";
@@ -73,7 +82,7 @@ function dnsDraft(fixtures: Record<string, unknown>, body: unknown) {
   const managed = Object.fromEntries(Object.entries(draft).filter(([k]) => LOOKUP_MANAGED.includes(k)));
   const overrides = Object.fromEntries(Object.entries(draft).filter(([k]) => !LOOKUP_MANAGED.includes(k)));
   const { inherited, effective, provenance } = resolveLayers(defaults, preset, overrides);
-  const title = preset?.id === "quad9" ? "Quad9" : "NextDNS";
+  const title = ({ quad9: "Quad9", "cloudflare-security": "Cloudflare Security" } as Record<string, string>)[preset?.id ?? ""] ?? "NextDNS";
   return {
     stored: draft,
     inherited,

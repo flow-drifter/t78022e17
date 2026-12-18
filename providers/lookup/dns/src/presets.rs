@@ -50,11 +50,15 @@ impl Encrypted {
     }
 }
 
-/// `quad9` and `cloudflare-security` preset parameters: none (the servers come from the
-/// provider's group).
+/// `quad9` preset parameters: none (the servers come from the provider's group).
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Quad9PresetParams {}
+
+/// `cloudflare-security` preset parameters: none (the servers come from the provider's group).
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CloudflareSecurityPresetParams {}
 
 /// `nextdns` preset parameters (the profile is the group's: core's `nextdns` group preset).
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
@@ -138,8 +142,9 @@ pub fn cloudflare_security_preset() -> Value {
     })
 }
 
-/// The whole `cloudflare-security` config as it runs: [`cloudflare_security_preset`] with
-/// Cloudflare's malware-blocking resolvers, as core expands a `cloudflare-security` group.
+/// A whole `cloudflare-security` config as it runs: [`cloudflare_security_preset`] with
+/// Cloudflare's four malware-blocking resolvers over one transport, for the module's examples and
+/// tests. Core's `cloudflare-security` group gives the four over DoT and DoH to 1.1.1.2.
 pub fn cloudflare_security_config(t: Encrypted) -> Value {
     let servers: Vec<Value> = CLOUDFLARE_SECURITY_SERVERS
         .iter()
@@ -157,7 +162,7 @@ pub fn cloudflare_security_config(t: Encrypted) -> Value {
 }
 
 fn build_cloudflare_security(v: &Value) -> anyhow::Result<(Value, Option<Category>)> {
-    let _: Quad9PresetParams = params(v)?;
+    let _: CloudflareSecurityPresetParams = params(v)?;
     Ok((cloudflare_security_preset(), Some(Category::Security)))
 }
 
@@ -220,7 +225,7 @@ pub fn presets() -> Vec<Preset> {
             id: "cloudflare-security",
             title: "Cloudflare Security",
             description: "Asks Cloudflare's malware-blocking resolver (1.1.1.2) whether it blocks a name: known malware and phishing sites. Tests itself every hour.",
-            params_schema: schemars::schema_for!(Quad9PresetParams),
+            params_schema: schemars::schema_for!(CloudflareSecurityPresetParams),
             build: build_cloudflare_security,
         },
         Preset {

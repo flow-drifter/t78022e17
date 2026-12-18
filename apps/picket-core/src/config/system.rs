@@ -4,7 +4,7 @@
 //!   `||local^`, `||lan^`, `||arpa^`, `||home.arpa^`) and `canaries` (the three NXDOMAIN rewrites);
 //! - the scope bundle `lookup-exclude`; bundles `allow-common`, `block-common`, the warn bundle
 //!   `warn-common` and the IDS bundle `ids-common` (no feeds until a preset adds some);
-//! - the upstream group `cloudflare` with its upstreams (edge.md §6), the DNSSEC audit's group by
+//! - the upstream group `cloudflare` with its upstreams, the DNSSEC audit's group by
 //!   default (`dnssec.group`, #72), and `cloudflare-security`, Cloudflare's malware-blocking
 //!   resolvers, for profiles and lookup providers to choose.
 

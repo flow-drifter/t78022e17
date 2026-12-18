@@ -575,6 +575,9 @@ fn crosscheck_group_independence_in_either_order() {
     c.ok(EntityKind::UpstreamGroup, group("g-dom", &["cc-dom"]));
     refused(c.settings(check("g-dom")), "crosscheck_domain");
     refused(c.settings(check("cloudflare")), "crosscheck_forwards");
+    // Cloudflare's malware-blocking resolvers are the same operator as its 1.1.1.1, never an
+    // independent check of it.
+    refused(c.settings(check("cloudflare-security")), "crosscheck_operator");
     // Plain members and oversized groups can't answer the cross-check.
     c.ok(EntityKind::Upstream, json!({"id": "lan", "name": "lan", "protocol": "udp", "ip": "192.168.1.1", "port": 53, "operator": "lan"}));
     c.ok(EntityKind::UpstreamGroup, group("g-lan", &["lan"]));

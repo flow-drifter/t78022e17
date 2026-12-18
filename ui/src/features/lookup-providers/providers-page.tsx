@@ -114,7 +114,7 @@ export function LookupProvidersPage() {
               rowLabel={(p) => p.name || p.id || ""}
               empty={
                 <Empty title="No lookup providers yet." action={create}>
-                  Blocking works from bundles alone. A lookup provider adds a live check of names no list holds yet. A preset sets one up for Quad9 or NextDNS.
+                  Blocking works from bundles alone. A lookup provider adds a live check of names no list holds yet. A preset sets one up for Quad9, Cloudflare Security or NextDNS.
                 </Empty>
               }
             />

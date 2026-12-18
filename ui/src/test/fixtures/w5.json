@@ -604,7 +604,7 @@
      "params_schema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "`quad9` and `cloudflare-security` preset parameters: none (the servers come from the\nprovider's group).",
+      "description": "`quad9` preset parameters: none (the servers come from the provider's group).",
       "title": "Quad9PresetParams",
       "type": "object"
      }
@@ -616,8 +616,8 @@
      "params_schema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "`quad9` and `cloudflare-security` preset parameters: none (the servers come from the\nprovider's group).",
-      "title": "Quad9PresetParams",
+      "description": "`cloudflare-security` preset parameters: none (the servers come from the provider's group).",
+      "title": "CloudflareSecurityPresetParams",
       "type": "object"
      }
     },

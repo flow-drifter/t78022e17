@@ -27,6 +27,12 @@ describe("the demo's draft views", () => {
     expect(quad9.provenance["config.qtype"]).toEqual({ source: "override", preset: "quad9", inherited: "A", inherited_from: "preset" });
     expect(quad9.provenance["config.rules"]).toEqual({ source: "preset", preset: "quad9" });
     expect(request("POST", "/lookup-modules/dns/resolve", { preset: { id: "quad9", params: { transport: "doh" } } }).status).toBe(405);
+    const cfs = request("POST", "/lookup-modules/dns/resolve", { preset: { id: "cloudflare-security", params: {} } });
+    expect(cfs.status).toBe(200);
+    const cv = cfs.body as View & { chain: { layer: string; title?: string }[] };
+    expect(cv.effective.category).toBe("security");
+    expect((cv.effective.config as { self_test: { name: string } }).self_test.name).toBe("malware.testcategory.com");
+    expect(cv.chain[1]).toEqual({ layer: "preset", id: "cloudflare-security", title: "Cloudflare Security" });
   });
 
   it("apply an upstream's and a group's overrides over their presets", () => {
@@ -37,6 +43,9 @@ describe("the demo's draft views", () => {
     const g = request("POST", "/upstream-group-drafts/resolve", { id: "g", name: "G", preset: { id: "cloudflare", params: {} }, exclude: ["dot-v6a"], strategy: "failover" }).body as View;
     expect(g.effective.members).toEqual(["g--dot-v4a", "g--dot-v4b", "g--dot-v6b", "g--doh-v4a"]);
     expect(g.provenance.strategy).toEqual({ source: "override", preset: "cloudflare", inherited: "fastest", inherited_from: "preset" });
+    // The system Cloudflare Security group, built from its own preset.
+    const cfs = request("GET", "/upstream-groups/cloudflare-security").body as { members: string[] };
+    expect(cfs.members).toEqual(["cloudflare-security--dot-v4a", "cloudflare-security--dot-v4b", "cloudflare-security--dot-v6a", "cloudflare-security--dot-v6b", "cloudflare-security--doh-v4a"]);
   });
 
   it("serves the system Cloudflare group with its members built from its preset, and the q9 provider's group", () => {
