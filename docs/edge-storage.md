@@ -95,10 +95,14 @@ The edge can't count lines lost in the helper or the updater, for example when b
 their own stderr fail. It also can't count a datagram that arrives just as the service stops,
 after it last reads the socket.
 
-## Accepted exception: `next-segment`
+## Accepted exceptions on `data_dir`
 
-`<data_dir>/spool/next-segment` stays on `data_dir` even while the SSD passes. It reserves the
-log spool's segment numbers. Keeping it on `data_dir` keeps segments in order across locations
-and runs: when the edge starts before the SSD mounts, a segment written to `data_dir` still sorts
-after the SSD's older backlog. One small write reserves 1,024 segment numbers, so the file is
-written to the eMMC about once per 1 GiB spooled.
+- **`next-segment`**: `<data_dir>/spool/next-segment` stays on `data_dir` even while the SSD passes.
+  It reserves the log spool's segment numbers. Keeping it on `data_dir` keeps segments in order
+  across locations and runs: when the edge starts before the SSD mounts, a segment written to
+  `data_dir` still sorts after the SSD's older backlog. One small write reserves 1,024 segment
+  numbers, so the file is written to the eMMC about once per 1 GiB spooled.
+- **`unifi-state.json`**: `<data_dir>/unifi-state.json` (mode `0640`) records the UniFi controller
+  NAT rules tracked or released by this edge so `picket-edge cleanup-unifi` works even without an
+  SSD. Saves skip writing when the on-disk bytes and permissions already match and remove the file
+  when empty, resulting in no steady-state ledger rewrites.

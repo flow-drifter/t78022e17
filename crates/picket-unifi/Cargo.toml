@@ -34,6 +34,9 @@ tokio-rustls.workspace = true
 url.workspace = true
 rcgen = { workspace = true, optional = true }
 
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
 [dev-dependencies]
 picket-unifi = { path = ".", features = ["testkit"] }
 tokio = { version = "1.54", default-features = false, features = ["macros"] }

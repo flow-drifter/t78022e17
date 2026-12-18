@@ -401,11 +401,12 @@ impl StateLedger {
 
     /// Writes the ledger atomically to `path` as pretty-printed JSON with a trailing newline.
     ///
-    /// Creates parent directories as needed, refuses to overwrite a symlink, sets Unix file mode
-    /// `mode`, fsyncs the temp file, atomically renames it into place, and best-effort fsyncs the
-    /// parent directory.
+    /// Creates parent directories as needed, refuses to overwrite a symlink, skips disk writes when
+    /// `path` already holds identical serialized bytes with the requested Unix `mode`, otherwise
+    /// sets `mode`, fsyncs the temp file, atomically renames it into place, and best-effort fsyncs
+    /// the parent directory.
     pub fn save_atomic(&self, path: &Path, mode: u32) -> Result<(), LedgerError> {
-        match fs::symlink_metadata(path) {
+        let existing_meta = match fs::symlink_metadata(path) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 return Err(LedgerError::Invalid(format!(
                     "refusing to overwrite symlink {}",
@@ -418,16 +419,15 @@ impl StateLedger {
                     path.display()
                 )));
             }
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Ok(meta) => Some(meta),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(LedgerError::Io(e)),
-        }
+        };
 
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .ok_or_else(|| LedgerError::Invalid(format!("{} has no parent directory", path.display())))?;
-        fs::create_dir_all(parent)?;
 
         let mut ordered = self.clone();
         ordered.sort_entries();
@@ -441,6 +441,14 @@ impl StateLedger {
                 MAX_LEDGER_BYTES
             )));
         }
+
+        if let Some(ref meta) = existing_meta
+            && existing_file_matches(path, meta, content.as_bytes(), mode)
+        {
+            return Ok(());
+        }
+
+        fs::create_dir_all(parent)?;
 
         let file_name = path
             .file_name()
@@ -740,6 +748,70 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         let _ = write!(&mut out, "{b:02x}");
     }
     out
+}
+
+/// Returns `true` when `path` already points to the same regular file as `expected_meta`, with
+/// matching Unix permission bits and exact bytes, allowing `save_atomic` to avoid unnecessary
+/// steady-state eMMC writes.
+fn existing_file_matches(
+    path: &Path,
+    expected_meta: &fs::Metadata,
+    expected_bytes: &[u8],
+    expected_mode: u32,
+) -> bool {
+    if expected_meta.len() != expected_bytes.len() as u64 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if (expected_meta.permissions().mode() & 0o7777) != (expected_mode & 0o7777) {
+            return false;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = expected_mode;
+
+    #[cfg(unix)]
+    let file = {
+        let Ok(fd) = rustix::fs::open(
+            path,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        ) else {
+            return false;
+        };
+        File::from(fd)
+    };
+    #[cfg(not(unix))]
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let Ok(opened_meta) = file.metadata() else {
+        return false;
+    };
+    if !opened_meta.file_type().is_file() || opened_meta.len() != expected_bytes.len() as u64 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if opened_meta.dev() != expected_meta.dev()
+            || opened_meta.ino() != expected_meta.ino()
+            || (opened_meta.permissions().mode() & 0o7777) != (expected_mode & 0o7777)
+        {
+            return false;
+        }
+    }
+
+    let mut existing = Vec::with_capacity(expected_bytes.len());
+    file.take(expected_bytes.len() as u64 + 1)
+        .read_to_end(&mut existing)
+        .is_ok()
+        && existing == expected_bytes
 }
 
 /// On-disk verification status for a [`TrackedHostFile`].
@@ -1394,6 +1466,60 @@ mod tests {
             Err(LedgerError::Invalid(_))
         ));
         assert_eq!(fs::read_to_string(&path).unwrap(), before);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_atomic_skips_disk_write_when_content_and_mode_unchanged() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = tmp_dir("noop-save");
+        let path = dir.join("unifi-state.json");
+        let mut ledger = StateLedger::new(ManagedOwner::Edge);
+        ledger.controller_url = Some("https://127.0.0.1".into());
+        ledger.site = Some("default".into());
+        ledger.record_resource(TrackedResource {
+            logical_key: "nat:lan1:ipv4".into(),
+            kind: ResourceKind::NatRule,
+            unifi_id: "r1".into(),
+            name: Some("PicketEdge:DNS[0123456789abcdef]".into()),
+            site: Some("default".into()),
+            marker: Some("0123456789abcdef".into()),
+            released: false,
+            extra: BTreeMap::new(),
+        });
+
+        ledger.save_atomic(&path, 0o640).unwrap();
+        let meta_initial = fs::symlink_metadata(&path).unwrap();
+
+        // Saving the exact same ledger with the same mode must not replace the file (same inode).
+        ledger.save_atomic(&path, 0o640).unwrap();
+        let meta_noop = fs::symlink_metadata(&path).unwrap();
+        assert_eq!(meta_noop.ino(), meta_initial.ino());
+
+        // Tightening permissions must atomically rewrite to enforce the requested mode.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        ledger.save_atomic(&path, 0o640).unwrap();
+        let meta_rechmod = fs::symlink_metadata(&path).unwrap();
+        assert_ne!(meta_rechmod.ino(), meta_initial.ino());
+        assert_eq!(meta_rechmod.permissions().mode() & 0o7777, 0o640);
+
+        // Changing a resource must rewrite.
+        ledger.record_resource(TrackedResource {
+            logical_key: "nat:lan2:ipv4".into(),
+            kind: ResourceKind::NatRule,
+            unifi_id: "r2".into(),
+            name: Some("PicketEdge:DNS[fedcba9876543210]".into()),
+            site: Some("default".into()),
+            marker: Some("fedcba9876543210".into()),
+            released: false,
+            extra: BTreeMap::new(),
+        });
+        ledger.save_atomic(&path, 0o640).unwrap();
+        let meta_changed = fs::symlink_metadata(&path).unwrap();
+        assert_ne!(meta_changed.ino(), meta_rechmod.ino());
 
         let _ = fs::remove_dir_all(&dir);
     }
