@@ -201,6 +201,9 @@ pub fn parse(
             partial = true;
             continue;
         };
+        if !(from_ms..=to_ms).contains(&ev.at_ms) {
+            continue;
+        }
         if ev.device || ty.starts_with("DEVICE_") {
             // A switch reports its parent on its own uplink as well. Only
             // the parent sees the port to which the child is attached.
@@ -216,9 +219,7 @@ pub fn parse(
                 continue;
             }
         }
-        if (from_ms..=to_ms).contains(&ev.at_ms) {
-            events.push(ev);
-        }
+        events.push(ev);
     }
     Some(Reply {
         events,
@@ -367,6 +368,10 @@ mod tests {
         assert!(r.partial);
         let keys: Vec<_> = r.events.iter().map(|e| e.key.as_str()).collect();
         assert_eq!(keys, ["p:client1"]);
+        assert!(
+            !parse(&v, T0 + 1, T0 + 2, T0, &devices()).unwrap().partial,
+            "outside the window it says nothing of it"
+        );
     }
 
     #[test]

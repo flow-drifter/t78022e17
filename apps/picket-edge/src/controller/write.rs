@@ -352,18 +352,21 @@ fn members(obj: &Value, field: &str) -> Result<Vec<String>, ControllerError> {
 }
 
 /// Puts `target` in group or tag `id` (`add`), or takes it out, every other member as the
-/// controller lists it right before the put. `Ok(None)`: nothing to change; `Ok(Some(others))`:
-/// the other members a client group was put back with (a tag's put names only `target`).
+/// controller lists it right before the put, while it is still named `name`. `Ok(None)`: nothing
+/// to change, nothing sent; `Ok(Some(others))`: the other members a client group was put back
+/// with (a tag's put names only `target`).
 async fn put_member(
     o: &Objects<'_>,
     gate: &dyn Gate,
-    id: &str,
+    (id, name): (&str, &str),
     target: &str,
     add: bool,
 ) -> Result<Option<BTreeSet<String>>, ControllerError> {
     gate.check().await?;
     let list = o.list().await?;
-    let raw = only(&list, id_key(o.kind), id, "group or tag")?;
+    let raw = o
+        .named(&list, id, name)?
+        .ok_or_else(|| ControllerError::new(code::NOT_FOUND, "a group or tag isn't there"))?;
     if members(raw, field(o.kind))?.iter().any(|m| m == target) == add {
         return Ok(None);
     }
@@ -518,7 +521,7 @@ impl Objects<'_> {
 
 /// Puts `target` in a group or tag of each of `names`, and takes it out of every other of Picket's.
 /// Each is read again right before its put; a client group the read-back lists with other members
-/// than its put sent was changed meanwhile, and the write is `mismatch`.
+/// than its put sent was changed meanwhile, and the write fails with `mismatch`.
 async fn set_profiles(
     client: &ControllerClient,
     gate: &dyn Gate,
@@ -544,21 +547,23 @@ async fn set_profiles(
         };
         if !named().any(|(g, _)| g.members.contains(&one[0])) {
             change(kind, raw, &one, &[])?;
-            puts.push((g.id.clone(), true));
+            puts.push((g, true));
         }
     }
     for (g, raw) in &groups {
         if !names.contains(&g.name) && g.members.contains(&one[0]) {
             change(kind, raw, &[], &one)?;
-            puts.push((g.id.clone(), false));
+            puts.push((g, false));
         }
     }
+    // The puts made: each group's id, and the other members it was put back with.
     let mut sent = Vec::new();
     let mut partial = None;
-    for (i, (id, add)) in puts.iter().enumerate() {
-        match put_member(&o, gate, id, target, *add).await {
-            Ok(others) => sent.extend(others.map(|m| (id, m))),
-            Err(e) if i == 0 => return Err(e),
+    for (g, add) in puts {
+        match put_member(&o, gate, (&g.id, &g.name), target, add).await {
+            Ok(others) => sent.extend(others.map(|m| (&g.id, m))),
+            // Nothing went out yet.
+            Err(e) if sent.is_empty() => return Err(e),
             Err(e) => {
                 partial = Some(e);
                 break;
@@ -566,26 +571,33 @@ async fn set_profiles(
         }
     }
     let after = o.list().await.and_then(|l| {
-        let now: Vec<Group> = picket(kind, &l)?.into_iter().map(|(g, _)| g).collect();
-        let changed = kind == GroupKind::ClientGroup
-            && sent.iter().any(|(id, others)| {
-                now.iter().find(|g| g.id == **id).is_some_and(|g| {
-                    g.members
-                        .iter()
-                        .filter(|m| *m != target)
-                        .cloned()
-                        .collect::<BTreeSet<_>>()
-                        != *others
-                })
-            });
-        if changed {
-            return Err(ControllerError::new(
-                code::MISMATCH,
-                "a client group was changed in UniFi during the write; check its members",
-            ));
-        }
-        Ok(gives_access(&now, target, names))
+        Ok(picket(kind, &l)?
+            .into_iter()
+            .map(|(g, _)| g)
+            .collect::<Vec<Group>>())
     });
+    // A client group listed with other members than its put sent was changed meanwhile: the
+    // write may have undone someone's change, and no later read can tell.
+    if partial.is_none()
+        && kind == GroupKind::ClientGroup
+        && let Ok(now) = &after
+        && sent.iter().any(|(id, others)| {
+            now.iter().find(|g| g.id == **id).is_some_and(|g| {
+                g.members
+                    .iter()
+                    .filter(|m| *m != target)
+                    .cloned()
+                    .collect::<BTreeSet<_>>()
+                    != *others
+            })
+        })
+    {
+        return Err(ControllerError::new(
+            code::MISMATCH,
+            "a client group was changed in UniFi during the write; check its members",
+        ));
+    }
+    let after = after.map(|now| gives_access(&now, target, names));
     Ok(Done::read_back(None, after, partial))
 }
 

@@ -1816,14 +1816,62 @@ async fn a_member_added_in_unifi_during_a_profile_write_is_kept_or_reported() {
         }
         Ok(())
     };
-    let done = write::apply(&c, "default", &op, &gate).await.unwrap();
+    let e = write::apply(&c, "default", &op, &gate).await.unwrap_err();
+    assert_eq!(e.code, code::MISMATCH);
     let home = f.with(|s| s.sites[0].groups[1]["members"].clone());
     for m in ["aa:bb:cc:00:00:02", "aa:bb:cc:00:00:07", "aa:bb:cc:00:00:08"] {
         assert!(home.as_array().unwrap().contains(&json!(m)), "{m}: {home}");
     }
-    assert!(!done.verified);
-    assert_eq!(done.error.unwrap().code, code::MISMATCH);
     assert_eq!(f.writes_seen().len(), 2, "{:?}", f.writes_seen());
+}
+
+/// What the read right before a put finds decides it: a change someone already made sends
+/// nothing (so a check that stops the next put stops the write with nothing sent), and a group
+/// renamed meanwhile is left alone.
+#[tokio::test]
+async fn each_profile_put_goes_by_the_read_right_before_it() {
+    let mut s = site("s1", "default", "admin");
+    s.groups[1]["name"] = json!("Picket:Profile:home");
+    let f = Fixture::start(vec![s], Duration::ZERO).await;
+    let c = client(&f.config());
+    let op = w(
+        "w1",
+        WriteOp::SetProfiles {
+            kind: GroupKind::ClientGroup,
+            mac: "aa:bb:cc:00:00:02".into(),
+            profile: Some("home".into()),
+            allowed: vec![],
+        },
+    );
+    let checks = AtomicUsize::new(0);
+    let gate = || match checks.fetch_add(1, SeqCst) {
+        0 => {
+            f.with(|s| {
+                s.sites[0].groups[1]["members"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!("aa:bb:cc:00:00:02"));
+            });
+            Ok(())
+        }
+        _ => Err(ControllerError::new(code::UNCONFIRMED, "core didn't answer")),
+    };
+    let e = write::apply(&c, "default", &op, &gate).await.unwrap_err();
+    assert_eq!(e.code, code::UNCONFIRMED, "nothing went out");
+    assert!(f.writes_seen().is_empty(), "{:?}", f.writes_seen());
+    f.with(|s| {
+        s.sites[0].groups[1]["members"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|m| m != "aa:bb:cc:00:00:02");
+    });
+    let renamed = || {
+        f.with(|s| s.sites[0].groups[1]["name"] = json!("Admins"));
+        Ok(())
+    };
+    let e = write::apply(&c, "default", &op, &renamed).await.unwrap_err();
+    assert_eq!(e.code, code::MISMATCH);
+    assert!(f.writes_seen().is_empty(), "{:?}", f.writes_seen());
 }
 
 /// A refused event list makes the interval a gap, so the history moves on; a failure for a
@@ -2178,48 +2226,63 @@ async fn a_refresh_waits_for_a_read_core_stores() {
     r.shutdown().await;
 }
 
-/// A withdrawal `state.json` can't keep still takes the stored assignment away: a restart
-/// without core applies none, rather than the withdrawn one until its lease ends.
+/// A withdrawal, or a replacement that comes with a new config, that `state.json` can't keep
+/// still takes the stored assignment away: a restart without core applies none, rather than the
+/// superseded one until its lease ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_withdrawal_that_cant_be_saved_leaves_nothing_to_restart_with() {
+async fn a_change_that_cant_be_saved_leaves_no_assignment_to_restart_with() {
     use std::os::unix::fs::PermissionsExt as _;
-    let core = MockCore::start().await;
-    let d = dirs();
-    write_edge_json(&d.config, Some(&core), json!({}));
-    core.set_config(&doc(json!({})));
-    let r = start(&d, tuning(&d)).await;
-    let edge = Arc::clone(&r.edge);
-    let a = picket_api::unifi::Assignment {
-        site: "s1".into(),
-        generation: "g1".into(),
-        ..Default::default()
-    };
-    let bytes = serde_json::to_vec(&a).unwrap();
-    let id = picket_api::ids::object_id(&bytes);
-    let fp = edge.identity.fp_path();
-    core.with(|s| s.objects.insert(format!("assignments/{fp}/{id}.json"), bytes));
-    let now = jiff::Timestamp::now().as_second();
-    let m = core.set_config(&doc(json!({"unifi": {"controller": {"generation": "g1"}},
-        "assignment": {"id": id, "observed_at": now - 10, "expires_at": now + 3600}})));
-    core.changed(&m);
-    let stored = d.data.join(format!("assignments/{id}.json"));
-    assert!(wait_until(T, || edge.assignment.held().is_some() && stored.exists()).await);
-    // `state.json` can't be replaced while its directory takes no new files.
-    let mode = |m: u32| std::fs::set_permissions(&d.data, std::fs::Permissions::from_mode(m)).unwrap();
-    mode(0o500);
-    let m = core.set_config(&doc(json!({"unifi": {"controller": {"generation": "g1"}}})));
-    core.changed(&m);
-    let gone = wait_until(T, || edge.assignment.held().is_none() && !stored.exists()).await;
-    mode(0o700);
-    assert!(gone, "the withdrawn assignment stops, and its stored copy goes");
-    r.shutdown().await;
-    let st: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(d.data.join("state.json")).unwrap()).unwrap();
-    assert!(!st["unifi_assignment"].is_null(), "the save failed: {st}");
-    drop(core);
-    let r = start(&d, tuning(&d)).await;
-    assert!(r.edge.assignment.held().is_none());
-    r.shutdown().await;
+    for replaced in [false, true] {
+        let core = MockCore::start().await;
+        let d = dirs();
+        write_edge_json(&d.config, Some(&core), json!({}));
+        core.set_config(&doc(json!({})));
+        let r = start(&d, tuning(&d)).await;
+        let edge = Arc::clone(&r.edge);
+        let a = picket_api::unifi::Assignment {
+            site: "s1".into(),
+            generation: "g1".into(),
+            ..Default::default()
+        };
+        let bytes = serde_json::to_vec(&a).unwrap();
+        let id = picket_api::ids::object_id(&bytes);
+        let fp = edge.identity.fp_path();
+        core.with(|s| s.objects.insert(format!("assignments/{fp}/{id}.json"), bytes));
+        let now = jiff::Timestamp::now().as_second();
+        let lease = |id: &str| json!({"id": id, "observed_at": now - 10, "expires_at": now + 3600});
+        let m = core.set_config(&doc(
+            json!({"unifi": {"controller": {"generation": "g1"}}, "assignment": lease(&id)}),
+        ));
+        core.changed(&m);
+        let stored = d.data.join(format!("assignments/{id}.json"));
+        assert!(wait_until(T, || edge.assignment.held().is_some() && stored.exists()).await);
+        // `state.json` can't be replaced while its directory takes no new files.
+        let mode = |m: u32| std::fs::set_permissions(&d.data, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o500);
+        let next = if replaced {
+            // Another assignment, under another config.
+            json!({"unifi": {"controller": {"generation": "g1"}}, "edge": {"id": "e-01", "name": "renamed"},
+                "assignment": lease(&"a".repeat(64))})
+        } else {
+            json!({"unifi": {"controller": {"generation": "g1"}}})
+        };
+        let m = core.set_config(&doc(next));
+        core.changed(&m);
+        let gone = wait_until(T, || edge.assignment.held().is_none() && !stored.exists()).await;
+        mode(0o700);
+        assert!(gone, "replaced {replaced}: it stops, and its stored copy goes");
+        r.shutdown().await;
+        let st: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(d.data.join("state.json")).unwrap()).unwrap();
+        assert!(
+            !st["unifi_assignment"].is_null(),
+            "replaced {replaced}: the save failed: {st}"
+        );
+        drop(core);
+        let r = start(&d, tuning(&d)).await;
+        assert!(r.edge.assignment.held().is_none(), "replaced {replaced}");
+        r.shutdown().await;
+    }
 }
 
 /// A release-only reply supersedes the last manifest: the controller grant it carried goes.
@@ -2344,6 +2407,7 @@ mod nat_rules {
             site: Some("default".to_owned()),
             generation: "g1".into(),
             now: 1_800_000_000,
+            boot: 1_000,
             absent: BTreeMap::new(),
         }
     }
@@ -3250,7 +3314,7 @@ mod nat_rules {
         assert!(out.retry);
         x.absent = out.absent;
         let almost = nat::Context {
-            now: x.now + nat::LOST_CREATE_S - 1,
+            boot: x.boot + nat::LOST_CREATE_S - 1,
             ..x.clone()
         };
         let out = sim.pass(&c, &almost, &[]).await;
@@ -3274,7 +3338,7 @@ mod nat_rules {
         let out = sim.pass(&c, &x, &[]).await;
         assert_eq!(out.rules[&marker].state, RuleState::Creating);
         x.absent = out.absent;
-        x.now += nat::LOST_CREATE_S;
+        x.boot += nat::LOST_CREATE_S;
         let out = sim.pass(&c, &x, &[]).await;
         assert_eq!(out.rules[&marker].state, RuleState::Removed);
         assert!(sim.core.is_empty());

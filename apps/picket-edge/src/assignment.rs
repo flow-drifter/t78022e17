@@ -821,8 +821,11 @@ pub(crate) async fn prepare_for_activation(
         return Ok(None);
     }
     if let Err(e) = clear_persisted_lease(edge).await {
+        // A restart, which would find the superseded lease stored, applies nothing.
         edge.assignment.store(None);
+        let forgot = forget_stored(edge).await;
         recheck_if_changed(edge, before).await;
+        forgot?;
         return Err(e);
     }
     match fetch_and_verify(edge, client, lease, generation).await {

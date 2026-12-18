@@ -134,6 +134,7 @@ pub async fn read_history(
     let mut malformed = false;
     let mut out = History {
         supported: true,
+        since_ms,
         ..Default::default()
     };
     let mut oldest = now_ms;
@@ -156,6 +157,7 @@ pub async fn read_history(
                     _ => return Err(e),
                 };
                 return Ok(History {
+                    since_ms,
                     gaps: vec![TopologyGap {
                         from_ms: since_ms,
                         to_ms: now_ms,
@@ -449,8 +451,9 @@ pub fn roamed(
         {
             continue;
         }
+        // The last of one time wins, as core orders them.
         let l = latest.entry(e.mac.as_str()).or_insert(e);
-        if e.at_ms > l.at_ms {
+        if e.at_ms >= l.at_ms {
             *l = e;
         }
     }
@@ -460,7 +463,12 @@ pub fn roamed(
             continue;
         };
         let left = e.kind == TopologyKind::Disconnected;
-        if !left && e.uplink.ap_mac == p.uplink.ap_mac {
+        let differs = |event: Option<&String>, place: Option<&String>| event.is_some() && event != place;
+        if !left
+            && e.uplink.ap_mac == p.uplink.ap_mac
+            && !differs(e.uplink.essid.as_ref(), p.uplink.essid.as_ref())
+            && !differs(e.network.as_ref(), p.network.as_ref())
+        {
             continue;
         }
         let kept = (!left).then(|| Place {
@@ -1167,9 +1175,34 @@ mod tests {
                 TopologyKind::Connected,
                 Some("f0:00:00:00:00:01"),
             ),
+            // Two at one time: the last counts, as core orders them.
+            ev(
+                "aa:00:00:00:00:03",
+                1_600,
+                TopologyKind::Connected,
+                Some("f0:00:00:00:00:01"),
+            ),
+            ev("aa:00:00:00:00:03", 1_600, TopologyKind::Disconnected, None),
+            // Another network on the same access point.
+            TopologyEvent {
+                network: Some("n2".into()),
+                ..ev(
+                    "aa:00:00:00:00:05",
+                    1_700,
+                    TopologyKind::Connected,
+                    Some("f0:00:00:00:00:01"),
+                )
+            },
         ];
+        let mut now = now;
+        now.insert("aa:00:00:00:00:05".to_owned(), wifi("f0:00:00:00:00:01"));
         let held = roamed(&now, &events, start, at);
-        assert_eq!(held.len(), 2, "{held:?}");
+        assert_eq!(held.len(), 4, "{held:?}");
+        assert_eq!(held["aa:00:00:00:00:03"], None);
+        assert_eq!(
+            held["aa:00:00:00:00:05"].as_ref().unwrap().network.as_deref(),
+            Some("n2")
+        );
         let moved = held["aa:00:00:00:00:01"].as_ref().unwrap();
         assert_eq!(moved.uplink.ap_mac.as_deref(), Some("f0:00:00:00:00:02"));
         assert_eq!(moved.wired, Some(false));

@@ -731,6 +731,7 @@ impl Worker {
             site: last.site.as_ref().map(|s| s.name.clone()),
             generation: cfg.generation.clone(),
             now: jiff::Timestamp::now().as_second(),
+            boot: crate::assignment::Now::read().boot,
             absent: std::mem::take(&mut self.nat_absent),
         };
         let store = StateStore(Arc::clone(&self.edge), cfg.clone(), req);

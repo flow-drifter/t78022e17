@@ -84,8 +84,11 @@ pub struct Context {
     pub generation: String,
     /// Unix seconds, for results.
     pub now: i64,
+    /// Seconds on the boot clock, which `absent` is measured on: a wall clock stepped meanwhile
+    /// doesn't cut the wait short.
+    pub boot: i64,
     /// The creates without an id that earlier passes found no rule for, by marker, and since
-    /// when (Unix seconds): [`Outcome::absent`] of the pass before.
+    /// when (`boot`): [`Outcome::absent`] of the pass before.
     pub absent: BTreeMap<String, i64>,
 }
 
@@ -689,8 +692,8 @@ fn prove(
             }
             // A create whose answer was lost may still be made.
             None if r.generation == ctx.generation && r.rule_id.is_none() => {
-                let since = *absent.entry(m.clone()).or_insert(ctx.now);
-                r.state = if ctx.now.saturating_sub(since) < LOST_CREATE_S {
+                let since = *absent.entry(m.clone()).or_insert(ctx.boot);
+                r.state = if ctx.boot.saturating_sub(since) < LOST_CREATE_S {
                     RuleState::Creating
                 } else {
                     RuleState::Removed

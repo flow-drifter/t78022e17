@@ -328,10 +328,15 @@ impl Client {
         .filter(|a| !local || a.ip().is_loopback())
         .take(4)
         .collect();
+        self.connect_any(addrs).await
+    }
+
+    /// A connection to the first of `addrs` that completes a trusted handshake. Another address
+    /// may present the trusted certificate (a stale record): the key goes only after a trusted
+    /// handshake, and an untrusted one is the error reported.
+    async fn connect_any(&self, addrs: Vec<std::net::SocketAddr>) -> Result<SendRequest<Full<Bytes>>, Error> {
         let mut last = Error::new(code::UNREACHABLE, "no address for the controller");
         for a in addrs {
-            // Another address may present the trusted certificate (a stale record): the key goes
-            // only after a trusted handshake. An untrusted one is the error reported.
             match self.handshake(a).await {
                 Ok(sender) => return Ok(sender),
                 Err(e) => {
@@ -673,6 +678,27 @@ mod tests {
         }
         assert!(client("https://192.0.2.1", roots()).is_ok());
         assert!(client("https://192.0.2.1", Trust::Pin([0; 32])).is_ok());
+    }
+
+    /// An address that presents another certificate leaves the next one to try; with none
+    /// trusted, the untrusted certificate is the error. Nothing is sent before a trusted handshake.
+    #[cfg(feature = "testkit")]
+    #[tokio::test]
+    async fn an_untrusted_address_leaves_the_next_to_try() {
+        use crate::testkit::Server;
+        let other = Server::start(vec![], std::time::Duration::ZERO).await;
+        let ours = Server::start(vec![], std::time::Duration::ZERO).await;
+        let client = Client::new(&ours.url(), "k", Trust::Pin(ours.leaf_sha256), "test/1").unwrap();
+        assert!(client.connect_any(vec![other.addr, ours.addr]).await.is_ok());
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        for addrs in [vec![other.addr, closed], vec![closed, other.addr]] {
+            let e = client.connect_any(addrs).await.unwrap_err();
+            assert_eq!(e.code, code::TLS_UNTRUSTED, "{e}");
+        }
+        assert!(other.with(|s| s.requests.is_empty()));
     }
 
     #[test]
