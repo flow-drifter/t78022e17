@@ -23044,6 +23044,10 @@
               }
             ]
           },
+          "generation": {
+            "description": "The controller generation this write was requested under.",
+            "type": "string"
+          },
           "id": {
             "type": "string"
           },
@@ -23078,6 +23082,7 @@
         },
         "required": [
           "id",
+          "generation",
           "edge",
           "op",
           "requested_at",

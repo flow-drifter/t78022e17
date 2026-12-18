@@ -812,4 +812,41 @@ mod tests {
         assert_eq!(recovery_ports(8443), (8445, 8444));
         assert_eq!(recovery_ports(8444), (8443, 8445));
     }
+
+    /// Corrupt bind-address rows fail closed in `load_refs`, and `reset-listeners` clears them so
+    /// core can start again.
+    #[test]
+    fn unreadable_bind_address_blocks_load_refs_and_reset_listeners_recovers() {
+        for key in ["web.bind", "downloads.bind", "metrics.bind", "edge_api.bind"] {
+            let dir = tempfile::tempdir().unwrap();
+            crate::instance::init(&crate::instance::InitOptions {
+                data_dir: dir.path().to_path_buf(),
+                web_port: None,
+                web_addresses: None,
+                downloads_port: None,
+                metrics_port: None,
+                edge_port: None,
+                lanca_zones: None,
+            })
+            .unwrap();
+            let opts = crate::db::DbOptions::core(dir.path());
+            {
+                let conn = crate::db::open_connection(&opts, 2048).unwrap();
+                conn.execute(
+                    "INSERT INTO settings(key, value_json) VALUES (?1, '\"not-an-ip\"')",
+                    [key],
+                )
+                .unwrap();
+                let err = crate::config::shared::load_refs(&conn).unwrap_err().to_string();
+                assert!(
+                    err.contains(key),
+                    "load_refs must refuse corrupt {key}: got {err}"
+                );
+            }
+            reset_listeners(dir.path()).unwrap();
+            let conn = crate::db::open_connection(&opts, 2048).unwrap();
+            crate::config::shared::load_refs(&conn)
+                .unwrap_or_else(|e| panic!("reset-listeners should recover {key}: {e}"));
+        }
+    }
 }

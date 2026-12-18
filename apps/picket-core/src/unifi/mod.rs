@@ -78,9 +78,37 @@ pub const MAX_BINDINGS: usize = 4096;
 pub const INITIAL_SNAPSHOT_GRACE_S: u64 = 60;
 /// How far ahead of core's clock a read or snapshot may be dated and still count.
 pub const MAX_SKEW_S: i64 = 60;
-/// How long before its lease ends a previous assignment gives way to the current one
-/// ([`held_lease`]): two periodic renders, so the edge has the current one by then.
-pub const HANDOVER_S: i64 = 2 * crate::edges::publish::RENDER_EVERY.as_secs().cast_signed();
+/// Minimum margin before a previous lease ends when core switches to the current assignment while
+/// a config is held ([`held_lease`]): two periodic renders.
+pub const HANDOVER_MIN_S: i64 = 2 * crate::edges::publish::RENDER_EVERY.as_secs().cast_signed();
+/// Maximum margin before a previous lease ends when core switches to the current assignment while
+/// a config is held: covers the edge's reboot clock-floor allowance (15 minutes 15 seconds) plus
+/// time for rendering, reconnection and delivery.
+pub const HANDOVER_MAX_S: i64 = 20 * 60;
+
+/// How long before a previous lease ends core switches to the current assignment while a config
+/// is held: one fifth of the lease lifetime, clamped to `[HANDOVER_MIN_S, HANDOVER_MAX_S]`.
+pub fn handover_margin_s(observed_at: i64, expires_at: i64) -> i64 {
+    let lifetime = expires_at.saturating_sub(observed_at).max(0);
+    (lifetime / 5).clamp(HANDOVER_MIN_S, HANDOVER_MAX_S)
+}
+
+/// The Unix second at which `previous` gives way to the current assignment under a controller
+/// with `max_age_s` (accounting for any shortening of `max_age_s` since `previous` was issued).
+pub fn handover_at(previous: &AssignmentLease, max_age_s: u64) -> i64 {
+    let effective_expires = previous.expires_at.min(
+        previous
+            .observed_at
+            .saturating_add(crate::util::sat_i64(max_age_s)),
+    );
+    effective_expires.saturating_sub(handover_margin_s(previous.observed_at, effective_expires))
+}
+
+/// Whether `applied` proves the edge is running the exact `issued` lease (not an earlier or
+/// unrenewed lease that happens to carry the same assignment bytes/id).
+pub fn lease_applied(applied: Option<&AssignmentLease>, issued: &AssignmentLease) -> bool {
+    applied == Some(issued)
+}
 /// The edge condition an edge holds while a client is in several of Picket's Profile groups, or a
 /// device has several such tags.
 pub const CONFLICT_CONDITION: &str = "unifi_assignment_conflict";
@@ -169,6 +197,9 @@ pub struct Controller {
     pub refresh_s: u32,
     pub max_age_s: u64,
     pub updated_at: String,
+    /// A read of this controller generation reported more than one site; cleared only by an
+    /// accepted complete read of a supported single-site controller.
+    pub multi_site_refused: bool,
 }
 
 /// An edge's last complete read of its controller's site.
@@ -498,7 +529,7 @@ pub fn lacking(assignment: &Assignment, config: &EdgeConfig) -> BTreeSet<String>
 
 /// The lease to send should core hold the config `current` gives the edge. An assignment that
 /// names a profile this config lacks waits while the previous one can stay in use: nothing renews
-/// that one, so it goes out only until [`HANDOVER_S`] before its lease ends. Past the lease the
+/// that one, so it goes out only until [`handover_at`] before its lease ends. Past the lease the
 /// edge would refuse every client, not only those of the missing profile, so the current one goes
 /// out then.
 pub async fn held_lease(
@@ -520,7 +551,7 @@ pub async fn held_lease(
         .saturating_add(crate::util::sat_i64(c.max_age_s));
     previous.expires_at = previous.expires_at.min(shortened);
     if lacking(&issued.assignment, &p.config).is_empty()
-        || previous.expires_at <= inputs.now.as_second().saturating_add(HANDOVER_S)
+        || inputs.now.as_second() >= handover_at(&previous, c.max_age_s)
     {
         return now;
     }
@@ -694,10 +725,15 @@ pub fn edge_inputs(
 }
 
 /// `def`'s right to write to its controller in force (`requests.controller_authority`); `None`
-/// for an edge without one yet.
+/// for an edge without one yet or while a multi-site refusal holds.
 pub fn authority(inputs: &Inputs, def: &EdgeDef) -> Option<picket_api::unifi::ControllerAuthority> {
-    let generation = inputs.controller(&def.id)?.generation.clone();
-    Some(picket_api::unifi::ControllerAuthority { generation })
+    let c = inputs.controller(&def.id)?;
+    if c.multi_site_refused {
+        return None;
+    }
+    Some(picket_api::unifi::ControllerAuthority {
+        generation: c.generation.clone(),
+    })
 }
 
 /// Keeps `issued` as `edge`'s current assignment (`unifi_assignments`, `unifi_edge_state`), before
@@ -728,92 +764,124 @@ pub fn listed_writes(
     store::listed_writes(c, edge, now)
 }
 
+fn in_initial_snapshot_grace(c: &Controller, now: Timestamp) -> bool {
+    crate::util::parse_ts(&c.updated_at).is_some_and(|u| {
+        let elapsed = (now - u).as_secs();
+        let grace = i64::try_from(INITIAL_SNAPSHOT_GRACE_S.min(c.max_age_s)).unwrap_or(i64::MAX);
+        elapsed >= 0 && elapsed < grace
+    })
+}
+
+fn snapshot_alert_for_edge(
+    c: &Controller,
+    edge_name: &str,
+    raw_time: Option<&(Timestamp, u64)>,
+    open: &[String],
+    now: Timestamp,
+    want: &mut BTreeSet<String>,
+) -> Option<crate::alerts::RaiseSpec> {
+    use crate::alerts::{RaiseSpec, Severity};
+    let edge = &c.edge;
+    // Give a newly configured or replaced controller a short window to deliver its first
+    // complete read before alerting `unifi_snapshot_expired`, without auto-resolving an alert
+    // that is already open (e.g. when editing a failing controller).
+    if raw_time.is_none() && in_initial_snapshot_grace(c, now) {
+        for kind in ["unifi_snapshot_expired", "unifi_snapshot_stale"] {
+            let key = format!("{kind}:{edge}");
+            if open.contains(&key) {
+                want.insert(key);
+            }
+        }
+        return None;
+    }
+    // A snapshot dated ahead of core can't be aged: expired alike.
+    let time = raw_time.filter(|(o, _)| o.as_second() <= now.as_second().saturating_add(MAX_SKEW_S));
+    let observed = time.map(|t| t.0);
+    let age = observed.map(|o| u64::try_from((now - o).as_secs()).unwrap_or(0));
+    let expired = time.is_none_or(|(_, max_age)| age.is_none_or(|a| a >= c.max_age_s.min(*max_age)));
+    let stale = age.is_none_or(|a| a >= u64::from(c.refresh_s).saturating_mul(STALE_REFRESHES));
+    let (kind, severity, title) = if expired {
+        (
+            "unifi_snapshot_expired",
+            Severity::Critical,
+            format!(
+                "Edge {edge_name}: no complete UniFi controller read within the maximum age; it refuses DNS"
+            ),
+        )
+    } else if stale {
+        (
+            "unifi_snapshot_stale",
+            Severity::Warning,
+            format!("Edge {edge_name}: UniFi controller reconciliation has stopped"),
+        )
+    } else {
+        return None;
+    };
+    let key = format!("{kind}:{edge}");
+    want.insert(key.clone());
+    if open.contains(&key) {
+        return None;
+    }
+    let observed_s = observed.map(|o| crate::util::ts(&o));
+    let detail = serde_json::json!({"edge": edge, "observed_at": observed_s, "max_age_s": c.max_age_s});
+    Some(RaiseSpec::new(kind, severity, key, title, detail).edge(edge))
+}
+
 /// One round of the integration's checks (from the edge watcher): Picket's groups and tags are
 /// reconciled ([`objects`]), and its alerts raised and resolved: `unifi_snapshot_stale` and
 /// `unifi_snapshot_expired` per edge, and `unifi_profile_object`.
+///
+/// Waits for clock synchronisation and rechecks snapshot times inside the transaction that raises
+/// or resolves alerts so a concurrent read or unsynced clock cannot raise a false critical alert.
 pub async fn watch(state: &AppState, model: &Model) -> CoreResult<()> {
-    use crate::alerts::{RaiseSpec, Severity};
-    let (controllers, times, open) = state
+    use crate::alerts::Changes;
+    if !state.clock.synced() {
+        return Ok(());
+    }
+    let object_alerts = objects::reconcile(state, model, &inputs(state).await?).await?;
+    let edge_names: BTreeMap<String, String> = model
+        .edges
+        .iter()
+        .map(|(id, e)| (id.clone(), e.name.clone()))
+        .collect();
+    let clock = state.clock.clone();
+    let alerts = state.alerts.clone();
+    let ch = state
         .db
-        .read(|c| {
-            Ok::<_, crate::error::CoreError>((
-                store::controllers(c)?,
-                store::site_times(c)?,
-                store::open_alerts(c)?,
-            ))
-        })
-        .await?;
-    let now = state.clock.now();
-    let mut want: BTreeSet<String> = BTreeSet::new();
-    for c in controllers.iter().filter(|c| model.edges.contains_key(&c.edge)) {
-        let edge = &c.edge;
-        let edge_name = model.edges.get(edge).map_or(edge.as_str(), |e| e.name.as_str());
-        let raw_time = times.get(edge);
-        // Give a newly configured or replaced controller a short window to deliver its first
-        // complete read before alerting `unifi_snapshot_expired`.
-        if raw_time.is_none()
-            && crate::util::parse_ts(&c.updated_at).is_some_and(|u| {
-                let elapsed = (now - u).as_secs();
-                let grace = i64::try_from(INITIAL_SNAPSHOT_GRACE_S.min(c.max_age_s)).unwrap_or(i64::MAX);
-                elapsed >= 0 && elapsed < grace
-            })
-        {
-            // Suppress raising a new alert during the initial grace window, without auto-resolving
-            // an alert that is already open (e.g. when editing a failing controller).
-            for kind in ["unifi_snapshot_expired", "unifi_snapshot_stale"] {
-                let key = format!("{kind}:{edge}");
-                if open.contains(&key) {
-                    want.insert(key);
+        .write(move |db| {
+            if !clock.synced() {
+                return Ok::<_, crate::error::CoreError>(Changes::default());
+            }
+            let tx = db.transaction()?;
+            let controllers = store::controllers(&tx)?;
+            let times = store::site_times(&tx)?;
+            let open = store::open_alerts(&tx)?;
+            let now = clock.now();
+            let mut ch = Changes::default();
+            let mut want: BTreeSet<String> = BTreeSet::new();
+            for c in controllers.iter().filter(|c| edge_names.contains_key(&c.edge)) {
+                let edge_name = edge_names.get(&c.edge).map_or(c.edge.as_str(), String::as_str);
+                if let Some(spec) =
+                    snapshot_alert_for_edge(c, edge_name, times.get(&c.edge), &open, now, &mut want)
+                {
+                    alerts.raise_in(&tx, &spec, &mut ch)?;
                 }
             }
-            continue;
-        }
-        // A snapshot dated ahead of core can't be aged: expired alike.
-        let time = raw_time.filter(|(o, _)| o.as_second() <= now.as_second().saturating_add(MAX_SKEW_S));
-        let observed = time.map(|t| t.0);
-        let age = observed.map(|o| u64::try_from((now - o).as_secs()).unwrap_or(0));
-        let expired = time.is_none_or(|(_, max_age)| age.is_none_or(|a| a >= c.max_age_s.min(*max_age)));
-        let stale = age.is_none_or(|a| a >= u64::from(c.refresh_s).saturating_mul(STALE_REFRESHES));
-        let observed_s = observed.map(|o| crate::util::ts(&o));
-        let detail = serde_json::json!({"edge": edge, "observed_at": observed_s, "max_age_s": c.max_age_s});
-        let mut raise = |kind: &str, severity: Severity, title: String| {
-            let key = format!("{kind}:{edge}");
-            want.insert(key.clone());
-            (!open.contains(&key))
-                .then(|| RaiseSpec::new(kind, severity, key, title, detail.clone()).edge(edge))
-        };
-        let spec = if expired {
-            raise(
-                "unifi_snapshot_expired",
-                Severity::Critical,
-                format!(
-                    "Edge {edge_name}: no complete UniFi controller read within the maximum age; it refuses DNS"
-                ),
-            )
-        } else if stale {
-            raise(
-                "unifi_snapshot_stale",
-                Severity::Warning,
-                format!("Edge {edge_name}: UniFi controller reconciliation has stopped"),
-            )
-        } else {
-            None
-        };
-        if let Some(spec) = spec {
-            state.alerts.raise(spec).await?;
-        }
-    }
-    for spec in objects::reconcile(state, model, &inputs(state).await?).await? {
-        if want.insert(spec.dedupe_key.clone()) && !open.contains(&spec.dedupe_key) {
-            state.alerts.raise(spec).await?;
-        }
-    }
-    for key in open.iter().filter(|k| !want.contains(*k)) {
-        state
-            .alerts
-            .resolve(key, Some(serde_json::json!({"cleared": crate::util::ts(&now)})))
-            .await?;
-    }
+            for spec in &object_alerts {
+                if want.insert(spec.dedupe_key.clone()) && !open.contains(&spec.dedupe_key) {
+                    alerts.raise_in(&tx, spec, &mut ch)?;
+                }
+            }
+            let cleared = serde_json::json!({"cleared": crate::util::ts(&now)});
+            for key in open.iter().filter(|k| !want.contains(*k)) {
+                alerts.resolve_in(&tx, key, Some(&cleared), &mut ch)?;
+            }
+            tx.commit()?;
+            alerts.committed(&ch);
+            Ok(ch)
+        })
+        .await?;
+    state.alerts.announce(ch);
     Ok(())
 }
 

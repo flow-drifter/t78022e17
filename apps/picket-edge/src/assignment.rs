@@ -793,12 +793,15 @@ async fn clear_persisted_lease(edge: &Edge) -> Result<()> {
     Ok(())
 }
 
-async fn recheck_if_changed(edge: &Edge, before: Option<String>) {
-    if in_use(edge) != before {
+async fn recheck_if_changed(edge: &Edge, before: Option<AssignmentLease>) {
+    let after = in_use(edge);
+    if after != before {
         edge.heartbeat_now.notify_one();
-        crate::network_dns::refresh_ingress(edge);
-        edge.dns.listeners.probe.notify_one();
-        edge.bypass.recheck_all(edge).await;
+        if after.as_ref().map(|l| &l.id) != before.as_ref().map(|l| &l.id) {
+            crate::network_dns::refresh_ingress(edge);
+            edge.dns.listeners.probe.notify_one();
+            edge.bypass.recheck_all(edge).await;
+        }
     }
 }
 
@@ -943,13 +946,13 @@ pub async fn converge_and_recheck(
     r
 }
 
-/// The assignment granting now (its id), as [`have`] without the profile check.
-pub(crate) fn in_use(edge: &Edge) -> Option<String> {
+/// The assignment lease granting now, as [`have`] without the profile check.
+pub(crate) fn in_use(edge: &Edge) -> Option<AssignmentLease> {
     let active = edge.active();
     edge.assignment
         .usable_in(&active, edge.clock.synced(), Now::read())
         .ok()
-        .map(|h| h.lease.id.clone())
+        .map(|h| h.lease.clone())
 }
 
 /// The generation of the active config's UniFi controller, once it has one.
@@ -1007,18 +1010,39 @@ pub fn check(edge: &Edge) -> bool {
     check_active(edge, &active)
 }
 
-/// `have.assignment`: the assignment the edge applies now. Only one that grants under the
-/// active config, and only once that config serves every profile it names: an assignment that
+/// `have.assignment`: the assignment lease `active` applies now. Only one that grants under
+/// `active`'s config, and only once that config serves every profile it names: an assignment that
 /// waits for its config isn't applied yet.
-pub fn have(edge: &Edge) -> Option<String> {
-    let active = edge.active();
+pub fn have_in(edge: &Edge, active: &ActiveState) -> Option<AssignmentLease> {
     let rt = active.dns.as_ref()?;
     let h = edge
         .assignment
-        .usable_in(&active, edge.clock.synced(), Now::read())
+        .usable_in(active, edge.clock.synced(), Now::read())
         .ok()?;
     let served = h.assignment.profiles().all(|p| rt.profile(p).is_some());
-    served.then(|| h.lease.id.clone())
+    served.then(|| h.lease.clone())
+}
+
+/// `have.assignment` for the edge's current active snapshot.
+pub fn have(edge: &Edge) -> Option<AssignmentLease> {
+    let active = edge.active();
+    have_in(edge, &active)
+}
+
+/// Whether `floor` should be persisted to `state.json` for `held` given the last stored floor.
+/// Persists once when a lease crosses expiry (so expiry survives restart), and every
+/// [`FLOOR_EVERY`] while the lease has not yet durably expired; avoids repeated disk writes while
+/// holding an already-expired lease during a Core outage.
+fn should_persist_floor(held: Option<&Held>, stored: i64, floor: i64) -> bool {
+    let Some(h) = held else {
+        return false;
+    };
+    if floor <= stored {
+        return false;
+    }
+    let already_expired = stored >= h.lease.expires_at;
+    let newly_ended = floor >= h.lease.expires_at && !already_expired;
+    newly_ended || (!already_expired && floor.saturating_sub(stored) >= FLOOR_EVERY)
 }
 
 /// Keeps `unifi_assignment` current: on every change, clock change, when the lease ends and
@@ -1028,7 +1052,7 @@ pub fn have(edge: &Edge) -> Option<String> {
 /// was judged at is stored when the lease ends and every [`FLOOR_EVERY`].
 pub async fn run(edge: Arc<Edge>) -> Result<()> {
     let mut clock = edge.clock.subscribe();
-    let mut seen: Option<(String, bool)> = None;
+    let mut seen: Option<(AssignmentLease, bool)> = None;
     let mut stored = edge
         .state
         .get()
@@ -1041,12 +1065,12 @@ pub async fn run(edge: Arc<Edge>) -> Result<()> {
             let active = edge.active();
             (check_active(&edge, &active), edge.assignment.held_in(&active))
         };
-        let now_seen = held.as_ref().map(|h| (h.lease.id.clone(), grants));
+        let now_seen = held.as_ref().map(|h| (h.lease.clone(), grants));
         if seen != now_seen {
             edge.heartbeat_now.notify_one();
         }
-        if let (Some((was, true)), Some((id, false))) = (&seen, &now_seen)
-            && was == id
+        if let (Some((was, true)), Some((cur, false))) = (&seen, &now_seen)
+            && was.id == cur.id
         {
             edge.bypass.recheck_all(&edge).await;
         }
@@ -1054,8 +1078,7 @@ pub async fn run(edge: Arc<Edge>) -> Result<()> {
         let now = Now::read();
         if let Some(mark) = edge.assignment.floor_mark(now) {
             let floor = mark.at;
-            let ended = held.as_ref().is_some_and(|h| floor >= h.lease.expires_at);
-            if held.is_some() && floor > stored && (ended || floor.saturating_sub(stored) >= FLOOR_EVERY) {
+            if should_persist_floor(held.as_deref(), stored, floor) {
                 match edge.state.update_async(move |s| keep_floor(s, Some(mark))).await {
                     Ok(()) => stored = floor,
                     Err(e) => tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e)),
@@ -1490,6 +1513,81 @@ mod tests {
             )
             .unwrap_err(),
             refusal::EXPIRED
+        );
+    }
+
+    #[test]
+    fn expired_lease_floor_persists_once_and_survives_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = DataLayout::new(tmp.path().to_path_buf());
+        let id = "d".repeat(64);
+        let expires_at = 2_000;
+        let h = held(&id, "g1", 1_000, expires_at).unwrap();
+
+        // While unexpired, persist only on FLOOR_EVERY intervals.
+        assert!(!should_persist_floor(Some(&h), 1_500, 1_515));
+        assert!(should_persist_floor(Some(&h), 1_000, 1_900));
+        // Crossing expiry persists immediately even within FLOOR_EVERY.
+        assert!(should_persist_floor(Some(&h), 1_900, 2_000));
+        // Once expiry is durably stored (stored >= expires_at), subsequent ticks do not rewrite.
+        assert!(!should_persist_floor(Some(&h), 2_000, 2_015));
+        assert!(!should_persist_floor(Some(&h), 2_000, 2_000 + FLOOR_EVERY + 60));
+        // A newer lease with a later expiry resumes floor persistence.
+        let renewed = held(&id, "g1", 2_000, 5_000).unwrap();
+        assert!(!should_persist_floor(Some(&renewed), 2_000, 2_015));
+        assert!(should_persist_floor(Some(&renewed), 2_000, 2_000 + FLOOR_EVERY));
+
+        // Durable expiry survives restart (both same boot and new boot) even if wall clock steps back.
+        let bytes = h.assignment.canonical_bytes();
+        let file_id = picket_api::ids::object_id(&bytes);
+        let mut lease_on_disk = h.lease.clone();
+        lease_on_disk.id = file_id.clone();
+        std::fs::create_dir_all(dir(&layout)).unwrap();
+        std::fs::write(dir(&layout).join(format!("{file_id}.json")), &bytes).unwrap();
+        let mut st = State {
+            unifi_assignment: Some(lease_on_disk),
+            unifi_assignment_paired: Some(Paired::with(C1)),
+            ..State::default()
+        };
+        keep_floor(
+            &mut st,
+            Some(ClockFloor {
+                at: 2_000,
+                boot_id: Some("boot-1".into()),
+                boot_s: 100,
+            }),
+        );
+        let reloaded = Assignments::load_at(&layout, &st, Some("boot-1".into()), 110);
+        assert_eq!(
+            reloaded
+                .usable(
+                    Some("g1"),
+                    Some(C1),
+                    true,
+                    Now {
+                        wall: 1_500,
+                        boot: 110
+                    }
+                )
+                .unwrap_err(),
+            refusal::EXPIRED,
+            "expired lease must stay expired across same-boot restart"
+        );
+        let rebooted = Assignments::load_at(&layout, &st, Some("boot-2".into()), 10);
+        assert_eq!(
+            rebooted
+                .usable(
+                    Some("g1"),
+                    Some(C1),
+                    true,
+                    Now {
+                        wall: 1_500,
+                        boot: 10
+                    }
+                )
+                .unwrap_err(),
+            refusal::EXPIRED,
+            "expired lease must stay expired across reboot"
         );
     }
 }

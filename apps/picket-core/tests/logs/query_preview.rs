@@ -191,7 +191,7 @@ async fn shared_matcher_and_compiled_edge_policy_agree() {
         .unwrap();
     c.state.edges.hub.update_live(&edge.id, |live| {
         live.last_seen = Some(c.state.clock.now());
-        live.have.assignment = served.manifest.assignment.as_ref().map(|a| a.id.clone());
+        live.have.assignment = served.manifest.assignment.clone();
         live.versions = Some(picket_api::logs::Versions {
             config: served.config_id.clone(),
             bundles: served
@@ -207,13 +207,18 @@ async fn shared_matcher_and_compiled_edge_policy_agree() {
         preview(&c, body(&edge, "exact.preview.demo")).await["before"]["policy"]["confirmation"],
         "confirmed"
     );
-    let applied = |id: Option<String>| {
+    let applied = |lease: Option<picket_api::unifi::AssignmentLease>| {
         c.state
             .edges
             .hub
-            .update_live(&edge.id, |live| live.have.assignment = id.clone());
+            .update_live(&edge.id, |live| live.have.assignment = lease.clone());
     };
-    applied(Some("0".repeat(64)));
+    applied(Some(picket_api::unifi::AssignmentLease {
+        id: "0".repeat(64),
+        observed_at: 1,
+        expires_at: 1000,
+        read_id: Some("other".into()),
+    }));
     let r = preview(&c, body(&edge, "exact.preview.demo")).await;
     assert_eq!(
         r["before"]["policy"]["confirmation"], "unconfirmed",
@@ -221,7 +226,17 @@ async fn shared_matcher_and_compiled_edge_policy_agree() {
     );
     let assignment = served.manifest.assignment.as_ref().map(|a| a.id.clone());
     assert_eq!(r["before"]["policy"]["assignment"], json!(assignment));
-    applied(assignment);
+    // Same assignment ID with an older lease must remain unconfirmed.
+    if let Some(mut stale) = served.manifest.assignment.clone() {
+        stale.expires_at -= 60;
+        applied(Some(stale));
+        assert_eq!(
+            preview(&c, body(&edge, "exact.preview.demo")).await["before"]["policy"]["confirmation"],
+            "unconfirmed",
+            "an earlier lease for the same assignment ID must not confirm the renewed lease"
+        );
+    }
+    applied(served.manifest.assignment.clone());
     c.state.edges.hub.update_live(&edge.id, |live| {
         live.versions.as_mut().unwrap().config = "0000000000000000".into()
     });
@@ -1493,5 +1508,230 @@ async fn preview_resolves_named_profile_by_dns_name_across_proposed_rename() {
     assert_eq!(r["before"]["outcome"], "refused", "{r}");
     assert_eq!(r["after"]["selection"]["profile"], "preview-profile", "{r}");
     assert_eq!(r["after"]["outcome"], "block_response", "{r}");
+    c.stop.cancel();
+}
+
+/// #809 Query preview:
+/// - Overlapping routed networks match the edge's `unknown_network` refusal instead of falling back
+///   to the client's LAN network.
+/// - Routed sources explain route-back proof and that UDP datagrams cannot supply it.
+/// - Routed selection drops the LAN client's MAC (`$client`) and receives only the routed
+///   network's selected profile `$ctag`.
+/// - When the newest inventory places the client differently from the assignment being served, the
+///   difference is exposed in `unknowns`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn routed_preview_matches_edge_ambiguity_drops_mac_explains_proof_and_exposes_inventory_drift() {
+    let time = ManualTime::new();
+    let (c, edge) = setup_at(&time).await;
+
+    // Create a distinct `vpn-profile` with rules matching:
+    // - `$client=<CHILD MAC>` (must NOT match on routed source!)
+    // - `$ctag=picket_preview_profile` (must NOT match on routed source!)
+    // - `$ctag=picket_vpn_profile` (MUST match on routed source!)
+    // - `$client=203.0.113.9` (MUST match on routed source!)
+    manual_feed(&c, "vpn-feed", json!({})).await;
+    save_feed(
+        &c,
+        "vpn-feed",
+        &format!(
+            "||mac-only.preview.demo^$client={CHILD}\n\
+             ||lan-tag.preview.demo^$ctag=picket_preview_profile\n\
+             ||vpn-tag.preview.demo^$ctag=picket_vpn_profile\n\
+             ||vpn-ip.preview.demo^$client=203.0.113.9\n"
+        ),
+    )
+    .await;
+    put_entity(
+        &c,
+        "bundles",
+        "vpn-block",
+        json!({"id":"vpn-block","name":"VPN block","purpose":"block","feeds":[{"feed":"vpn-feed"}]}),
+    )
+    .await;
+    put_entity(
+        &c,
+        "profiles",
+        "vpn-profile",
+        json!({"id":"vpn-profile","name":"VPN","block":["vpn-block"]}),
+    )
+    .await;
+
+    // Post an inventory with two routed networks (advance clock so it is newer than setup's read):
+    // - `vpn-a`: 203.0.113.0/24 (bound to vpn-profile)
+    // - `vpn-b`: 203.0.113.128/25 (bound to vpn-profile -> overlaps 203.0.113.200!)
+    time.advance(std::time::Duration::from_secs(10));
+    let at = picket_api::time::format_micros(&c.state.clock.now());
+    let net = |id: &str, purpose: &str, subnet: &str| json!({"id": id, "name": id, "purpose": purpose, "subnets": [subnet], "enabled": true});
+    let read1 = json!({
+        "read_id": "routed-r1", "started_at": at, "observed_at": at, "clock_synced": true, "complete": true,
+        "capabilities": {"groups": true, "tags": true, "adoption": true},
+        "site": {
+            "id": "s1", "name": "default", "desc": "Home",
+            "networks": [
+                net("lan", "corporate", "192.0.2.1/24"),
+                net("iot", "corporate", "198.51.100.1/24"),
+                net("dup-a", "corporate", "198.51.100.129/25"),
+                net("dup-b", "corporate", "198.51.100.130/25"),
+                net("vpn-a", "remote-user-vpn", "203.0.113.1/24"),
+                net("vpn-b", "site-vpn", "203.0.113.129/25")
+            ],
+            "clients": [
+                {"mac": CLIENT, "network_id": "lan", "ips": ["192.0.2.20"], "active": true},
+                {"mac": CHILD, "network_id": "lan", "ips": ["192.0.2.21"], "groups": ["g-child"], "active": true}
+            ],
+            "devices": [],
+            "groups": [{"id": "g-child", "name": "Picket:Profile:preview-profile", "members": [CHILD]}],
+            "tags": []
+        }
+    });
+    let (st, v) = common::unifi::post_read(&c, &edge, &read1).await;
+    assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
+    for (obj, prof) in [("vpn-a", "vpn-profile"), ("vpn-b", "vpn-profile")] {
+        bind(
+            &c,
+            &edge,
+            json!({"object": obj, "profile": prof, "additional": false}),
+        )
+        .await;
+    }
+    common::settled(&c).await;
+
+    let ask = async |device: &str, address: Option<&str>, name: &str| {
+        let mut b = body(&edge, name);
+        b["device"] = json!(device);
+        if let Some(a) = address {
+            b["address"] = json!(a);
+        }
+        preview(&c, b).await
+    };
+
+    // 1. Overlapping routed networks (203.0.113.200 in both vpn-a and vpn-b): must refuse
+    //    `unknown_network` even when the LAN client's MAC is provided, never falling back to LAN.
+    let ambig = ask(CHILD, Some("203.0.113.200"), "vpn-tag.preview.demo").await;
+    assert_eq!(ambig["before"]["outcome"], "refused", "{ambig}");
+    assert_eq!(
+        ambig["before"]["selection"]["reason"], "unknown_network",
+        "{ambig}"
+    );
+    assert_eq!(ambig["before"]["selection"]["profile"], Value::Null, "{ambig}");
+
+    // 1b. Equally specific overlapping local networks (198.51.100.200 in both dup-a and dup-b):
+    //     must refuse `unknown_network` without falling back to the client's inventory LAN or
+    //     emitting a routed-source route-back proof warning.
+    let local_ambig = ask(CHILD, Some("198.51.100.200"), "vpn-tag.preview.demo").await;
+    assert_eq!(local_ambig["before"]["outcome"], "refused", "{local_ambig}");
+    assert_eq!(
+        local_ambig["before"]["selection"]["reason"], "unknown_network",
+        "{local_ambig}"
+    );
+    assert!(
+        !local_ambig["before"]["unknowns"]
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("route-back"),
+        "local ambiguity must not emit routed proof warning: {local_ambig}"
+    );
+
+    // 2. Non-overlapping routed address (203.0.113.9 in vpn-a only) with CHILD's LAN MAC:
+    //    - selects vpn-profile (`routed_network`)
+    //    - explains route-back proof and datagram refusal in `unknowns`
+    //    - drops CHILD's MAC (`$client=<MAC>` does NOT match)
+    //    - gets ONLY vpn-profile's `$ctag` (`picket_vpn_profile`), not `picket_preview_profile`
+    let routed_mac = ask(CHILD, Some("203.0.113.9"), "mac-only.preview.demo").await;
+    assert_eq!(
+        routed_mac["before"]["selection"]["profile"], "vpn-profile",
+        "{routed_mac}"
+    );
+    assert_eq!(
+        routed_mac["before"]["selection"]["reason"], "routed_network",
+        "{routed_mac}"
+    );
+    assert_eq!(
+        routed_mac["before"]["outcome"], "answer",
+        "routed source must drop the LAN client's MAC ($client): {routed_mac}"
+    );
+    let unknowns_text = routed_mac["before"]["unknowns"].to_string().to_ascii_lowercase();
+    assert!(
+        unknowns_text.contains("route-back") && unknowns_text.contains("datagram"),
+        "routed preview must explain route-back proof and datagram limitation: {routed_mac}"
+    );
+
+    let routed_lan_tag = ask(CHILD, Some("203.0.113.9"), "lan-tag.preview.demo").await;
+    assert_eq!(
+        routed_lan_tag["before"]["outcome"], "answer",
+        "routed source must not receive LAN profile's $ctag: {routed_lan_tag}"
+    );
+
+    let routed_vpn_tag = ask(CHILD, Some("203.0.113.9"), "vpn-tag.preview.demo").await;
+    assert_eq!(
+        routed_vpn_tag["before"]["outcome"], "block_response",
+        "routed source must receive selected routed profile's $ctag: {routed_vpn_tag}"
+    );
+
+    let routed_ip = ask(CHILD, Some("203.0.113.9"), "vpn-ip.preview.demo").await;
+    assert_eq!(
+        routed_ip["before"]["outcome"], "block_response",
+        "routed source IP must still match $client=<ip>: {routed_ip}"
+    );
+
+    // 3. Newest inventory places client differently from served assignment:
+    //    Hold the edge's config with an over-budget profile `late`, move CLIENT onto `iot` (bound
+    //    to `late`) in a newer read while the served assignment remains `routed-r1` (`lan` ->
+    //    `preview-profile`), and verify preview exposes the difference in `unknowns`.
+    manual_feed(&c, "big-prev", json!({})).await;
+    save_feed(&c, "big-prev", "||big-prev.example^\n").await;
+    put_entity(
+        &c,
+        "bundles",
+        "big-prev",
+        json!({"id":"big-prev","name":"Big","purpose":"block","feeds":[{"feed":"big-prev"}]}),
+    )
+    .await;
+    let head = common::bundles::build(&c, "big-prev").await.unwrap();
+    common::bundles::resize_bundle(&c, &head, 1 << 40).await;
+    put_entity(
+        &c,
+        "profiles",
+        "late-prev",
+        json!({"id":"late-prev","name":"Late","block":["big-prev"]}),
+    )
+    .await;
+    // Rebind iot to late-prev so the newer assignment waits while the config is held.
+    let (_, existing_bindings) = get(&c, &format!("/unifi/bindings?edge={}", edge.id)).await;
+    let iot_binding_id = existing_bindings
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["object"] == "iot")
+        .unwrap()["id"]
+        .clone();
+    bind(
+        &c,
+        &edge,
+        json!({"id": iot_binding_id, "object": "iot", "profile": "late-prev", "additional": false}),
+    )
+    .await;
+
+    time.advance(std::time::Duration::from_secs(30));
+    let at2 = picket_api::time::format_micros(&c.state.clock.now());
+    let mut read2 = read1.clone();
+    read2["read_id"] = json!("routed-r2");
+    read2["started_at"] = json!(at2);
+    read2["observed_at"] = json!(at2);
+    // In newest inventory, CLIENT moved to `iot` with IP 198.51.100.20, while the query previews
+    // CLIENT at its served LAN IP 192.0.2.20.
+    read2["site"]["clients"][0] =
+        json!({"mac": CLIENT, "network_id": "iot", "ips": ["198.51.100.20"], "active": true});
+    let (st, v) = common::unifi::post_read(&c, &edge, &read2).await;
+    assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+
+    let drift = ask(CLIENT, Some("192.0.2.20"), "exact.preview.demo").await;
+    let drift_unknowns = drift["before"]["unknowns"].to_string().to_ascii_lowercase();
+    assert!(
+        drift_unknowns.contains("newest controller inventory") && drift_unknowns.contains("iot"),
+        "preview must expose when newest inventory places the client differently: {drift}"
+    );
+
     c.stop.cancel();
 }

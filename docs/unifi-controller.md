@@ -171,10 +171,13 @@ Core can also hold an edge's new configuration back, for example when its lists
 need more memory than the edge may use. If you then assign a profile the edge
 doesn't have yet, all assignment changes on that edge wait, including ones that
 take access away. **Networks** names the missing profile, the reason and how long
-Core keeps the previous assignments in place, which is until two minutes before
-they expire. After that the changes apply, and clients of the missing profile
-lose DNS until the edge has it. An edge that cannot reach Core at that point
-refuses DNS to every client until it reconnects.
+Core keeps the previous assignments in place: until one fifth of the previous
+lease's lifetime before expiry, at least two minutes and at most twenty minutes
+(twenty minutes before expiry for the default 24-hour lifetime, and three
+minutes before expiry for the shortest 15-minute lifetime). After that the
+changes apply, and clients of the missing profile lose DNS until the edge has
+it. An edge that cannot reach Core at that point refuses DNS to every client
+until it reconnects.
 
 ## Movement and inventory refreshes
 

@@ -280,11 +280,12 @@ pub fn applied(inputs: &Inputs, model: &Model, def: &EdgeDef) -> Vec<AppliedNetw
 
 /// Whether Picket is actively removing any of `def`'s live managed DNS redirect rules on its
 /// current controller (`requests` marks them `remove: true` and `proven_now` allows removal).
-/// Rules left for an operator (controller removed, released after external edits, or unproven
-/// under another controller generation) and rules intentionally held in `wanted_keys` do not set
-/// this flag so port handovers cannot wedge indefinitely.
+/// Rules left for an operator (controller removed, multi-site refusal withholding NAT requests,
+/// released after external edits, or unproven under another controller generation) and rules
+/// intentionally held in `wanted_keys` do not set this flag so port handovers cannot wedge
+/// indefinitely.
 pub fn cleanup_pending(inputs: &Inputs, model: &Model, def: &EdgeDef) -> bool {
-    let Some(c) = inputs.controller(&def.id) else {
+    let Some(c) = inputs.controller(&def.id).filter(|c| !c.multi_site_refused) else {
         return false;
     };
     let keys = wanted_keys(inputs, model, def);
@@ -335,9 +336,9 @@ pub fn intents(inputs: &Inputs, model: &Model, def: &EdgeDef) -> Vec<NatIntent> 
 
 /// The edge `def`'s NAT requests: its intents, and every rule Picket created on its
 /// controller that isn't gone, those nothing wants ([`wanted_keys`]) marked `remove`. Nothing for
-/// an edge without a controller.
+/// an edge without a controller or while a multi-site refusal holds.
 pub fn requests(inputs: &Inputs, model: &Model, def: &EdgeDef) -> (Vec<NatIntent>, Vec<NatRule>) {
-    if inputs.controller(&def.id).is_none() {
+    if inputs.controller(&def.id).is_none_or(|c| c.multi_site_refused) {
         return (Vec::new(), Vec::new());
     }
     let intents = intents(inputs, model, def);
@@ -1047,6 +1048,7 @@ mod tests {
             refresh_s: 300,
             max_age_s: 86_400,
             updated_at: String::new(),
+            multi_site_refused: false,
         }
     }
 
@@ -1479,6 +1481,16 @@ mod tests {
             assert!(!cleanup_pending(&i, &m, &m.edges["a"]), "state={state}");
         }
         i.nat_rules[1].state = "owned".into();
+        if let Some(c) = i.controllers.get_mut("a") {
+            c.multi_site_refused = true;
+        }
+        assert!(
+            !cleanup_pending(&i, &m, &m.edges["a"]),
+            "multi-site refusal withholds NAT removals and must not wedge cleanup_pending"
+        );
+        if let Some(c) = i.controllers.get_mut("a") {
+            c.multi_site_refused = false;
+        }
         let saved_ctl = i.controllers.remove("a");
         assert!(!cleanup_pending(&i, &m, &m.edges["a"]));
         if let Some(c) = saved_ctl {

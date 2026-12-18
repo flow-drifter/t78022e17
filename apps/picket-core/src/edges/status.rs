@@ -885,7 +885,7 @@ pub async fn on_hello(
             // A rule Picket created changed (#729): the edge's NAT requests follow.
             fx.rerender |=
                 crate::unifi::nat::note_rules(&tx, &edge_id, &h.applied.controller_nat_rules, &now_s)?;
-            crate::unifi::store::applied(&tx, &edge_id, h.have.assignment.as_deref(), &now_s)?;
+            crate::unifi::store::applied(&tx, &edge_id, h.have.assignment.as_ref(), &now_s)?;
             // The edge's secrets key, reported over this authenticated session: a new one has
             // its envelope sealed to it (decision record 0131).
             fx.rerender |= enroll_key(&tx, &edge_id, h.have.secrets_key.as_ref(), &now_s)?;
@@ -1214,7 +1214,7 @@ pub async fn on_heartbeat(
             // follow.
             fx.rerender |=
                 crate::unifi::nat::note_targets(&tx, &edge_id, &hb2.unifi_networks, &now_s)? || rules;
-            crate::unifi::store::applied(&tx, &edge_id, hb2.have.assignment.as_deref(), &now_s)?;
+            crate::unifi::store::applied(&tx, &edge_id, hb2.have.assignment.as_ref(), &now_s)?;
             fx.rerender |= enroll_key(&tx, &edge_id, hb2.have.secrets_key.as_ref(), &now_s)?;
             crate::edges::publish::end_pins(&tx, &edge_id, &hb2.have, &now_s)?;
             fx.lags = converge(&tx, &edge_id, hb2.versions.as_ref(), &hb2.have, now)?;
@@ -2834,18 +2834,26 @@ mod tests {
 
     #[test]
     fn assignment_changed_detects_new_and_cleared_assignments() {
-        let with = |id: Option<&str>| {
+        let lease = |id: &str, expires_at: i64| picket_api::unifi::AssignmentLease {
+            id: id.into(),
+            observed_at: 100,
+            expires_at,
+            read_id: Some("r1".into()),
+        };
+        let with = |l: Option<picket_api::unifi::AssignmentLease>| {
             let mut hb = Heartbeat::default();
-            hb.have.assignment = id.map(str::to_owned);
+            hb.have.assignment = l;
             hb
         };
         let none = with(None);
-        let a1 = with(Some("a1"));
-        let a2 = with(Some("a2"));
+        let a1 = with(Some(lease("a1", 1000)));
+        let a1_renewed = with(Some(lease("a1", 2000)));
+        let a2 = with(Some(lease("a2", 1000)));
         assert!(!assignment_changed(None, &none));
         assert!(assignment_changed(None, &a1));
         assert!(assignment_changed(Some(&none), &a1));
         assert!(!assignment_changed(Some(&a1), &a1));
+        assert!(assignment_changed(Some(&a1), &a1_renewed));
         assert!(assignment_changed(Some(&a1), &a2));
         assert!(assignment_changed(Some(&a1), &none));
     }
