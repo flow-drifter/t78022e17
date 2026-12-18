@@ -1025,20 +1025,25 @@ impl Convergence {
         {
             tracing::warn!("applying release offer: {}", crate::diag::cap_chain(&e));
         }
-        // Requests and secrets first, each on its own: neither waits on the config (#154).
-        if let Err(e) = self.apply_requests().await {
-            tracing::warn!("applying requests: {}", crate::diag::cap_chain(&e));
-        }
         let Some(f) = self.latest.clone() else {
+            // Requests run even without a manifest (held revocations).
+            if let Err(e) = self.apply_requests().await {
+                tracing::warn!("applying requests: {}", crate::diag::cap_chain(&e));
+            }
             // A release-only reply superseded the last manifest: no write under its grant.
             self.edge.controller.withdraw();
             return;
         };
         self.apply_secrets(&f).await;
         self.edge.controller.set_requests(f.requests.controller.clone());
-        // Before the attempt too: the assignment in use is paired with the config at hand, so it
-        // keeps granting the moment that config runs.
+        // Apply the assignment before requests and the config attempt so a renewed lease
+        // arriving with a granted allow is already in place while requests (revocations,
+        // flushes) still run before config activation (#154).
         self.apply_assignment(&f).await;
+        if let Err(e) = self.apply_requests().await {
+            tracing::warn!("applying requests: {}", crate::diag::cap_chain(&e));
+        }
+        let assign_before = self.edge.assignment.held();
         let staged_assignment_failed = self.converge_config(&f).await;
         // After the activation attempt: the assignment is checked against the config that runs
         // now, whatever became of the one at hand. Skip an immediate duplicate fetch in the same
@@ -1047,6 +1052,15 @@ impl Convergence {
             self.edge.assignment.changed.notify_one();
         } else if let Some(f) = self.latest.clone() {
             self.apply_assignment(&f).await;
+            let assign_after = self.edge.assignment.held();
+            let assign_changed = match (&assign_before, &assign_after) {
+                (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+                (None, Some(_)) => true,
+                _ => false,
+            };
+            if assign_changed && let Err(e) = self.apply_open_grants().await {
+                tracing::warn!("applying granted allows: {}", crate::diag::cap_chain(&e));
+            }
         }
     }
 
@@ -1521,6 +1535,36 @@ impl Convergence {
                     applied
                         .controller_nat_rules
                         .clone_from(&s.applied.controller_nat_rules);
+                    s.set_applied(applied);
+                })
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Runs only still-open `granted_allows` after a post-activation assignment update brings a
+    /// new UniFi generation or lease online, without re-running flushes or revocations.
+    async fn apply_open_grants(&self) -> Result<()> {
+        let Some(req) = self.current_requests() else {
+            return Ok(());
+        };
+        let edge = &self.edge;
+        let state = edge.state.get();
+        let open: Vec<GrantedAllow> = req
+            .granted_allows
+            .iter()
+            .filter(|g| !state.applied.grants.contains_key(&g.id))
+            .cloned()
+            .collect();
+        if open.is_empty() {
+            return Ok(());
+        }
+        let done = edge.hooks.requests().grant_allows(edge, &open).await?;
+        if !done.is_empty() {
+            edge.state
+                .update_async(move |s| {
+                    let mut applied = s.applied.clone();
+                    applied.grants.extend(done);
                     s.set_applied(applied);
                 })
                 .await?;

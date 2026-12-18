@@ -1128,6 +1128,9 @@ pub struct GrantedAllow {
     /// The blocked query's source address: the edge works out the device from it, as for a
     /// bypass API request from that address.
     pub source_addr: String,
+    /// The ingress link index recorded on the blocked query, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<u32>,
     /// The device the block's record named (its client name, else its MAC). The edge refuses
     /// the grant (`unknown_device`) when the address names another device now; null: no check.
     #[serde(skip_serializing_if = "Option::is_none")]

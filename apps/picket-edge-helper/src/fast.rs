@@ -137,7 +137,12 @@ impl<B: Backend> Worker<B> {
                     self.shared.publish_set_full(op.set);
                 }
             }
-            no_set |= e.is_no_set();
+            if e.is_no_set() {
+                no_set = true;
+                if add {
+                    self.shared.record_no_set(&op.kernel_set());
+                }
+            }
             failed.push(EntryFailure {
                 index: *i,
                 reason: e.reason(),

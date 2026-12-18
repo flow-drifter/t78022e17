@@ -128,9 +128,14 @@ redirect without a verified address reports incomplete coverage.
 ## Status
 
 Each family reports DNS interception (`redirect`, `reject`, `missing` or `unavailable`) and
-destination access (`active`, `no_block`, `partial` or `unavailable`) with a reason. Only the
-helper's current pass counts. A failed table or address read leaves the family unverified. A
-missing helper makes every family unavailable.
+destination access (`active`, `no_block`, `partial` or `unavailable`) with a reason. Redirect
+proofs require a fresh NAT table and gateway address read on the helper's current pass: any
+failed NAT table or address read immediately withholds redirect proof. Filter scopes
+(source-scoped destination blocks and IPv6 DNS reject proofs) refresh gateway addresses every
+60 seconds on filter-only re-assert passes and may reuse cached addresses for at most 180 seconds
+(inclusive) after a failed refresh while reporting the address failure as pending; once the cache
+exceeds 180 seconds, filter scopes also become unverified. A failed filter table read always
+leaves the family unverified. A missing helper makes every family unavailable.
 
 The edge reports each NAT intent separately (`verified`, `accepted`, `missing`,
 `conflict`, `unsupported`, `no_target`, `failed`) and each rule

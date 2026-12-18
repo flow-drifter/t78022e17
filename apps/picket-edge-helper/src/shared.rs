@@ -7,6 +7,7 @@
 //! lagging reader therefore never loses a `rules_repaired`, and its pending events take a few
 //! KiB whatever happens.
 
+use std::collections::HashSet;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -145,7 +146,13 @@ pub struct Shared {
     pub engine_beat: AtomicU64,
     wake_flags: AtomicU8,
     pending_apply: Mutex<Option<PendingApply>>,
+    /// Kernel set names that recently returned `no_set` on a fast-path `ensure`: the next
+    /// `Apply` that creates one still emits `rules_repaired` so the edge resends the refused
+    /// grant. Bounded by [`MAX_NO_SET_NAMES`].
+    no_set_seen: Mutex<HashSet<String>>,
 }
+
+const MAX_NO_SET_NAMES: usize = 256;
 
 /// A socket `apply` waiting for the engine. An `apply` replaces the whole desired state, so a
 /// newer one supersedes a waiting one, and every waiting caller gets the answer of the apply
@@ -240,6 +247,19 @@ impl Shared {
     pub fn request_wake(&self, bits: u8) -> bool {
         debug_assert!(bits != 0);
         self.wake_flags.fetch_or(bits, Ordering::AcqRel) == 0
+    }
+
+    /// Records that a fast-path `ensure` hit `no_set` on kernel set `name`.
+    pub fn record_no_set(&self, name: &str) {
+        let mut g = lock(&self.no_set_seen);
+        if g.len() < MAX_NO_SET_NAMES {
+            g.insert(name.to_string());
+        }
+    }
+
+    /// Returns true and removes `name` if a fast-path `ensure` previously hit `no_set` on it.
+    pub fn take_no_set(&self, name: &str) -> bool {
+        lock(&self.no_set_seen).remove(name)
     }
 
     /// Drains and returns all pending wake bits.

@@ -182,24 +182,32 @@ impl Ring {
         }
     }
 
-    /// The device's most recent block of `name` (wire form, lowercase).
-    pub fn find_name(&self, device: &DeviceKey, name: &[u8]) -> Option<Entry> {
+    /// The device's most recent block of `name` under `profile` (wire form, lowercase).
+    pub fn find_name(&self, device: &DeviceKey, profile: &str, name: &[u8]) -> Option<Entry> {
         let g = self.lock();
         let d = g.devices.get(device)?;
         d.entries
             .iter()
             .rev()
-            .find(|e| e.name.as_slice().eq_ignore_ascii_case(name))
+            .find(|e| &*e.profile == profile && e.name.as_slice().eq_ignore_ascii_case(name))
             .cloned()
     }
 
-    /// The (block time, block TTL) of every block the device's ring keeps for this name.
-    pub fn name_blocks(&self, device: &DeviceKey, name: &[u8]) -> Vec<(Timestamp, u32)> {
+    /// The (block time, block TTL) of every block the device's ring keeps for this name (under
+    /// `profile` when given).
+    pub fn name_blocks(
+        &self,
+        device: &DeviceKey,
+        name: &[u8],
+        profile: Option<&str>,
+    ) -> Vec<(Timestamp, u32)> {
         let g = self.lock();
         g.devices.get(device).map_or_else(Vec::new, |d| {
             d.entries
                 .iter()
-                .filter(|e| e.name.as_slice().eq_ignore_ascii_case(name))
+                .filter(|e| {
+                    e.name.as_slice().eq_ignore_ascii_case(name) && profile.is_none_or(|p| &*e.profile == p)
+                })
                 .map(|e| (e.wall, e.response.ttl))
                 .collect()
         })
@@ -311,8 +319,8 @@ mod tests {
         }
         let n0 = QName::from_text("n0.example").unwrap();
         let n69 = QName::from_text("n69.example").unwrap();
-        assert!(r.find_name(&d1, n0.wire()).is_none(), "the oldest went");
-        assert!(r.find_name(&d1, n69.wire()).is_some());
+        assert!(r.find_name(&d1, &p, n0.wire()).is_none(), "the oldest went");
+        assert!(r.find_name(&d1, &p, n69.wire()).is_some());
         assert_eq!(r.find_id(&d1, "abcdefgh").unwrap().name.as_slice(), n69.wire());
         // Fill the budget with other devices: the least recently active go first, d1 last used
         // long ago.
@@ -333,7 +341,7 @@ mod tests {
             }
         }
         assert!(r.bytes() <= MAX_BYTES, "{}", r.bytes());
-        assert!(r.find_name(&d1, n69.wire()).is_none(), "d1 evicted first");
+        assert!(r.find_name(&d1, &p, n69.wire()).is_none(), "d1 evicted first");
     }
 
     #[test]
@@ -367,5 +375,56 @@ mod tests {
             r.heap_bytes()
         );
         assert!(r.devices() > 100, "still many devices: {}", r.devices());
+    }
+
+    #[test]
+    fn find_name_and_name_blocks_match_profile() {
+        let r = Ring::default();
+        let b: Arc<str> = "block-common".into();
+        let h: Arc<str> = "0".repeat(64).into();
+        let p1: Arc<str> = "kids".into();
+        let p2: Arc<str> = "adults".into();
+        let br1 = BlockResponse {
+            ttl: 10,
+            ..BlockResponse::default()
+        };
+        let br2 = BlockResponse {
+            ttl: 600,
+            ..BlockResponse::default()
+        };
+        let d = DeviceKey::Addr("192.168.1.10".parse().unwrap());
+        let n = QName::from_text("shared.example").unwrap();
+
+        r.record(
+            &d,
+            &note(
+                "kids1111",
+                &n,
+                BlockSource::Bundle { bundle: &b, head: &h },
+                &p1,
+                &br1,
+            ),
+        );
+        r.record(
+            &d,
+            &note(
+                "adlt2222",
+                &n,
+                BlockSource::Bundle { bundle: &b, head: &h },
+                &p2,
+                &br2,
+            ),
+        );
+
+        assert_eq!(r.find_name(&d, &p1, n.wire()).unwrap().block_id(), "kids1111");
+        assert_eq!(r.find_name(&d, &p2, n.wire()).unwrap().block_id(), "adlt2222");
+        assert!(r.find_name(&d, "other", n.wire()).is_none());
+
+        let kids_blocks = r.name_blocks(&d, n.wire(), Some(&p1));
+        assert_eq!(kids_blocks.len(), 1);
+        assert_eq!(kids_blocks[0].1, 10);
+
+        let all_blocks = r.name_blocks(&d, n.wire(), None);
+        assert_eq!(all_blocks.len(), 2);
     }
 }

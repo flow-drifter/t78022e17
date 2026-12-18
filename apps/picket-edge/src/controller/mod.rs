@@ -529,7 +529,24 @@ impl Worker {
                     }
                 }
             }
-            Ok(NeighbourEvent::LinkChanged { .. }) => self.soon(),
+            Ok(NeighbourEvent::LinkChanged { mac, ip }) => {
+                if self.last.is_some()
+                    && self.pending_macs.len() < MAX_PENDING_MACS
+                    && self
+                        .edge
+                        .neighbours
+                        .snapshot()
+                        .links_of(&ip)
+                        .iter()
+                        .any(|&(_, m)| m == mac)
+                {
+                    let m = format_mac(&mac);
+                    if !self.known_macs.contains(&m) {
+                        self.pending_macs.insert(m);
+                    }
+                }
+                self.soon();
+            }
             Ok(NeighbourEvent::Lost { .. }) => {}
             Err(broadcast::error::RecvError::Lagged(_)) => self.soon(),
             Err(broadcast::error::RecvError::Closed) => {

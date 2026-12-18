@@ -5002,4 +5002,49 @@ mod nat_rules {
         );
         r.shutdown().await;
     }
+
+    /// A full neighbour table dump that adds an unknown MAC sharing an IP with a known MAC on
+    /// another link emits `LinkChanged` rather than `Gained`; the controller worker still records
+    /// the unknown device in `pending_macs` so when the immediate read does not yet list it, a
+    /// follow-up retry read is scheduled.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn table_dump_shared_address_new_device_schedules_follow_up_read() {
+        use std::net::IpAddr;
+        let core = MockCore::start().await;
+        let d = dirs();
+        let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
+        let (r, _env) = integrated(&core, &d, &f, tuning(&d)).await;
+        let edge = Arc::clone(&r.edge);
+
+        // `site("s1", ...)` already lists `known` with IP `192.168.20.10`, so seeding it on
+        // link 1 triggers no extra controller read after `integrated()` completes the initial read.
+        let known = picket_edge::neighbours::parse_mac("aa:bb:cc:00:00:01").unwrap();
+        let unknown = picket_edge::neighbours::parse_mac("aa:bb:cc:00:00:77").unwrap();
+        let shared: IpAddr = "192.168.20.10".parse().unwrap();
+
+        let reads_before = f.reads_of("/stat/sta");
+        edge.neighbours.replace_on(&[(shared, known, 1)]);
+
+        // Full table dump keeps `known` as primary owner on link 1 while adding `unknown` on
+        // link 2 with the same IP: emits `LinkChanged`, not `Gained`.
+        let mut sub = edge.neighbours.subscribe();
+        edge.neighbours
+            .replace_on(&[(shared, unknown, 2), (shared, known, 1)]);
+        assert_eq!(
+            sub.try_recv().unwrap(),
+            picket_edge::neighbours::NeighbourEvent::LinkChanged {
+                mac: unknown,
+                ip: shared
+            }
+        );
+        // The immediate `LinkChanged` read runs once, still does not see `unknown` in the
+        // controller fixture, and ONLY because `unknown` was recorded in `pending_macs` schedules
+        // a second follow-up retry read at `t.retry` (well before `refresh_s`).
+        assert!(
+            wait_until(T, || f.reads_of("/stat/sta") >= reads_before + 2).await,
+            "unknown MAC discovered via shared-IP LinkChanged must trigger a follow-up retry read (reads={}, before={reads_before})",
+            f.reads_of("/stat/sta")
+        );
+        r.shutdown().await;
+    }
 }
