@@ -517,15 +517,7 @@ async fn an_ip_allow_follows_the_device_to_its_interface_and_is_revoked_there() 
     c.neighbour_event(NeighbourEvent::Gained { mac: B, ip });
     let device = crate::neighbours::format_mac(&B);
     let dst: IpAddr = "8.8.4.4".parse().unwrap();
-    let c2 = Arc::clone(&c);
-    let d2 = device.clone();
-    let mut grant = tokio::spawn(async move { c2.grant_allow(&d2, &[ip], dst, 600).await });
-    let keys = loop {
-        tokio::select! {
-            r = &mut grant => break r.unwrap().unwrap(),
-            Some(op) = rx.recv() => c.complete(op, &OpResult::Ok),
-        }
-    };
+    let keys = grant(&c, &mut rx, B, ip, dst).await.unwrap();
     assert_eq!(keys, vec![key("192.168.10.10", "8.8.4.4", "br10")]);
     let stored = keys[0].unscoped();
     assert!(c.holds_allow(&device, &stored));

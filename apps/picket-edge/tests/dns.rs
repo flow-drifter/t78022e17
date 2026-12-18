@@ -20,25 +20,9 @@ use picket_edge::service::{self, Options, Running, Tuning};
 use picket_rules::matcher::BundlePurpose;
 
 fn tuning(d: &Dirs) -> Tuning {
-    let mut t = Tuning {
-        clock: Some(picket_edge::clock::Clock::fixed(true)),
-        update_result: Some(d.result.clone()),
-        service: Some(false),
-        firmware_file: d.data.join("no-such-version-file"),
-        import_every: Duration::from_millis(200),
-        ..Default::default()
-    };
+    let mut t = crate::support::fast_tuning(d);
     picket_edge::testkit::simulate(&mut t);
-    t.session.heartbeat = Duration::from_millis(200);
-    t.session.backoff_min = Duration::from_millis(50);
-    t.session.backoff_max = Duration::from_millis(200);
-    t.convergence.retry_min = Duration::from_millis(50);
-    t.convergence.retry_max = Duration::from_millis(200);
     t.convergence.every = Duration::from_millis(300);
-    t.shipper.tick = Duration::from_millis(50);
-    t.shipper.retry_min = Duration::from_millis(20);
-    t.shipper.retry_max = Duration::from_millis(100);
-    t.supervisor.min = Duration::from_millis(20);
     t.dns.watchdog_every = Duration::from_millis(100);
     t.dns.rebind_every = Duration::from_millis(200);
     t.dns.certs_every = Duration::from_millis(200);

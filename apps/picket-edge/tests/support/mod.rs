@@ -957,6 +957,16 @@ pub struct Dirs {
     pub result: PathBuf,
 }
 
+impl Dirs {
+    pub fn options(&self) -> picket_edge::service::Options {
+        picket_edge::service::Options {
+            config: Some(self.config.clone()),
+            data_dir: Some(self.data.clone()),
+            runtime_dir: self.run.clone(),
+        }
+    }
+}
+
 pub fn dirs() -> Dirs {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();
@@ -969,4 +979,51 @@ pub fn dirs() -> Dirs {
         _tmp: tmp,
         _run: run,
     }
+}
+
+/// Base test [`picket_edge::service::Tuning`] shared across edge integration tests: fixed
+/// synced clock, isolated update-result and firmware paths, no host service, and short
+/// session/convergence backoffs.
+pub fn base_tuning(data: &Path) -> picket_edge::service::Tuning {
+    let mut t = picket_edge::service::Tuning {
+        clock: Some(picket_edge::clock::Clock::fixed(true)),
+        update_result: Some(data.join("no-update-result.json")),
+        service: Some(false),
+        firmware_file: data.join("no-such-version-file"),
+        ..Default::default()
+    };
+    t.session.backoff_min = Duration::from_millis(50);
+    t.session.backoff_max = Duration::from_millis(300);
+    t.convergence.retry_min = Duration::from_millis(50);
+    t.convergence.retry_max = Duration::from_millis(300);
+    t
+}
+
+/// [`base_tuning`] with the simulated LAN harness (`testkit::simulate`) and fast
+/// heartbeat, shipper and supervisor intervals.
+pub fn simulated_tuning(data: &Path) -> picket_edge::service::Tuning {
+    let mut t = base_tuning(data);
+    picket_edge::testkit::simulate(&mut t);
+    t.session.heartbeat = Duration::from_millis(300);
+    t.shipper.tick = Duration::from_millis(50);
+    t.shipper.retry_min = Duration::from_millis(20);
+    t.shipper.retry_max = Duration::from_millis(100);
+    t.supervisor.min = Duration::from_millis(20);
+    t
+}
+
+/// [`base_tuning`] with 200 ms session, convergence and update-result import intervals,
+/// pointing `update_result` at `d.result`, plus fast shipper and supervisor ticks.
+pub fn fast_tuning(d: &Dirs) -> picket_edge::service::Tuning {
+    let mut t = base_tuning(&d.data);
+    t.update_result = Some(d.result.clone());
+    t.import_every = Duration::from_millis(200);
+    t.session.heartbeat = Duration::from_millis(200);
+    t.session.backoff_max = Duration::from_millis(200);
+    t.convergence.retry_max = Duration::from_millis(200);
+    t.shipper.tick = Duration::from_millis(50);
+    t.shipper.retry_min = Duration::from_millis(20);
+    t.shipper.retry_max = Duration::from_millis(100);
+    t.supervisor.min = Duration::from_millis(20);
+    t
 }
