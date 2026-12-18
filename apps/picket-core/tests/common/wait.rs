@@ -39,6 +39,7 @@
 //! dirty-set debounce, the heavy lane's aging and the edge publisher. `picket_core::clock` lists
 //! what follows the clock.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::time::{Duration, Instant};
 
@@ -184,32 +185,102 @@ pub async fn idle(c: &Core) {
         .await;
 }
 
+/// Bundles whose last successful build recorded an older feed run than the feed's current snapshot,
+/// mapped to the snapshot's runs. Bundles that failed (`status != "ok"`) or never built
+/// successfully are skipped so deliberate build failures stay failed without retry loops;
+/// definition-hash mismatches are left to the configuration watch.
+async fn behind_bundles(s: &SharedState) -> Vec<(String, picket_core::compiler::spec::Runs)> {
+    let Ok(model) = s.config.model().await else {
+        return Vec::new();
+    };
+    let specs: Vec<_> = model
+        .bundles
+        .values()
+        .map(|d| picket_core::compiler::spec::Spec::of(d, &model))
+        .collect();
+    let entries = s.entries.clone();
+    s.db.read(move |c| {
+        let rows = picket_core::compiler::store::build_rows(c)?;
+        let live = picket_core::compiler::store::incarnations(c)?;
+        let mut due = Vec::new();
+        for spec in &specs {
+            let runs = picket_core::compiler::spec::snapshot(&entries, spec).runs;
+            let Some(row) = rows
+                .get(&spec.id)
+                .filter(|r| live.get(&spec.id) == Some(&r.incarnation) && r.status == "ok")
+            else {
+                continue;
+            };
+            if runs
+                .iter()
+                .any(|(f, run)| row.feed_runs.get(f).copied().unwrap_or(0) < *run)
+            {
+                due.push((spec.id.clone(), runs));
+            }
+        }
+        Ok::<_, anyhow::Error>(due)
+    })
+    .await
+    .unwrap_or_default()
+}
+
 /// Drives core's startup and follow-up work to its end: [`is_idle`], with no bundle waiting in
-/// the feeds' dirty set and the edge publisher idle. A bundle in the dirty set is handed to the
-/// compiler at once instead of after its 10 s debounce. Otherwise its build could land in the
-/// middle of the test. The system bundles' first builds publish new config objects, so a test
-/// that counts `changed` messages waits for them first. On a loaded machine they run late.
+/// the feeds' dirty set, no successfully built bundle still behind its feeds' current runs, and
+/// the edge publisher idle. A bundle in the dirty set is handed to the compiler at once instead
+/// of after its 10 s debounce. Otherwise its build could land in the middle of the test. The
+/// system bundles' first builds publish new config objects, so a test that counts `changed`
+/// messages waits for them first. On a loaded machine they run late.
 pub async fn settled(c: &Core) {
     let s = c.state.clone();
-    Signals::of(&s)
-        .until("core's startup work to settle", || {
-            let s = s.clone();
-            async move {
-                let dirty = s.feeds.dirty();
-                let flushed = || {
-                    if dirty.pending().is_empty() {
-                        return false;
-                    }
-                    // The compiler's request wakes the wait.
-                    dirty.flush();
-                    true
-                };
-                // Again after the heavy lane read idle: a feed run that ended in between marked
-                // its bundles dirty first.
-                !flushed() && is_idle(&s) && s.edges.publisher.idle() && !flushed()
+    let mut signals = Signals::of(&s);
+    // Request each behind bundle at most once per feed-run snapshot so even a build that ends ok
+    // without advancing `feed_runs` cannot loop.
+    let mut requested: HashMap<String, picket_core::compiler::spec::Runs> = HashMap::new();
+    loop {
+        signals
+            .until("core's startup work to settle", || {
+                let s = s.clone();
+                async move {
+                    let dirty = s.feeds.dirty();
+                    let flushed = || {
+                        if dirty.pending().is_empty() {
+                            return false;
+                        }
+                        // The compiler's request wakes the wait.
+                        dirty.flush();
+                        true
+                    };
+                    // Again after the heavy lane read idle: a feed run that ended in between marked
+                    // its bundles dirty first.
+                    !flushed() && is_idle(&s) && s.edges.publisher.idle() && !flushed()
+                }
+            })
+            .await;
+        let due: Vec<_> = behind_bundles(&s)
+            .await
+            .into_iter()
+            .filter(|(b, runs)| requested.get(b) != Some(runs))
+            .collect();
+        if due.is_empty() {
+            if s.feeds.dirty().pending().is_empty() && is_idle(&s) && s.edges.publisher.idle() {
+                return;
             }
-        })
-        .await;
+            continue;
+        }
+        let cx = picket_core::compiler::BuildCx::of(&s);
+        for (bundle, runs) in due {
+            requested.insert(bundle.clone(), runs);
+            s.compiler.request(
+                &cx,
+                &bundle,
+                picket_core::compiler::Request {
+                    reasons: ["settled".into()].into(),
+                    ..Default::default()
+                },
+                picket_core::scheduler::Priority::P0,
+            );
+        }
+    }
 }
 
 /// The next [`BuildEvent`] of `bundle` on `events`. Subscribe with `compiler.events()` before

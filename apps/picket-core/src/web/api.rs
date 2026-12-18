@@ -617,28 +617,45 @@ async fn delete_edge(
     Ok(Json(crate::edges::effects::fill(&s, out).await))
 }
 
+/// The last published configuration core retains while serving an update-only response.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct RetainedConfig {
+    /// The retained config's id: BLAKE3 of its canonical bytes.
+    pub id: String,
+    /// When core first published that config.
+    pub published_at: String,
+    /// The retained config object as stored (carries `${secret:name}` references, never secret values).
+    pub config: Value,
+}
+
 /// The config core serves an edge now, exactly as the edge gets it, with the manifest that names
-/// it (decision record 0131), and why a newer config is held back while it is. Neither holds a
-/// secret value: the config carries `${secret:name}` references, and the manifest names the
-/// sealed envelope by id.
+/// it (`docs/decisions/0131-delivery-channels-and-secrets.md`), any retained configuration kept
+/// separate during an update-only response, and why a newer config is held back while it is.
+/// Neither holds a secret value: the config carries `${secret:name}` references, and the manifest
+/// names the sealed envelope by id.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct ConfigPreview {
     /// The config's id: BLAKE3 of the bytes core serves (what the edge reports running). None
-    /// while core serves the edge none.
+    /// while core serves no config in the current response.
     pub id: Option<String>,
     /// When core first published that config.
     pub published_at: Option<String>,
-    /// The config as served; null while core serves the edge none.
+    /// The config as served; null while core serves no config in the current response.
     pub config: Value,
     /// The manifest's id: the `ETag` the edge fetches it under (`have.fetched`).
     pub manifest_id: Option<String>,
-    /// The manifest as served: the config's id, the envelope's id and key (never a value), the
-    /// bundle and verdict-set heads, the release offer and the requests; null while core serves
-    /// the edge none.
+    /// The manifest as served: the config's id (or null for an update-only response), the
+    /// envelope's id and key (never a value), the bundle and verdict-set heads, the release offer
+    /// and the requests; null while core serves the edge none.
     pub manifest: Value,
-    /// Bundles its profiles reference that have no head yet.
+    /// The last published configuration core retains for recovery and filtering while serving an
+    /// update-only response (`manifest.config` is null); null otherwise.
+    pub retained: Option<RetainedConfig>,
+    /// Bundles its profiles reference that have no head yet; empty while core serves no config in
+    /// the current response.
     pub missing_heads: Vec<String>,
-    /// Secrets its sync providers reference that have no value.
+    /// Secrets its sync providers reference that have no value; empty while core serves no config
+    /// in the current response.
     pub missing_secrets: Vec<String>,
     /// Why core holds a newer config back (with the whole manifest, unless it is a budget hold),
     /// while it does.
@@ -655,33 +672,44 @@ async fn edge_config(
     let Some(edge) = m.edges.get(&id) else {
         return Err(ApiError::not_found(format!("no edge {id:?}")));
     };
-    let publisher = &s.edges.publisher;
-    let (served, decision) = publisher.served_for(&id, &edge.key).unwrap_or_default();
-    if served.is_none() && decision.held.is_none() {
-        // A read asks the same background publisher as a config change. In particular, a
-        // whole-pass render failure must leave this nothing-served view available.
-        publisher.trigger(Some(&id));
-    }
+    let preview = s.edges.publisher.preview(&s, &id, &edge.key).await?;
     // The served bytes themselves, so the view is what the edge gets: the config holds no secret
     // value (render masks a credential written in clear), and the manifest names the envelope.
     let parsed = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap_or(Value::Null);
-    Ok(Json(ConfigPreview {
-        id: served.as_ref().map(|p| p.config_id.clone()),
-        published_at: served.as_ref().map(|p| p.config_published_at.clone()),
-        config: served.as_ref().map_or(Value::Null, |p| parsed(&p.config_bytes)),
-        manifest_id: served.as_ref().map(|p| p.id.clone()),
-        manifest: served.as_ref().map_or(Value::Null, |p| parsed(&p.bytes)),
-        missing_heads: served
-            .as_ref()
-            .map(|p| p.missing_heads.clone())
-            .unwrap_or_default(),
-        missing_secrets: served
-            .as_ref()
-            .map(|p| p.missing_secrets.clone())
-            .unwrap_or_default(),
-        held: decision.held,
-        kept_bundles: decision.kept,
-    }))
+    let mut out = ConfigPreview {
+        id: None,
+        published_at: None,
+        config: Value::Null,
+        manifest_id: None,
+        manifest: Value::Null,
+        retained: None,
+        missing_heads: Vec::new(),
+        missing_secrets: Vec::new(),
+        held: preview.decision.held,
+        kept_bundles: preview.decision.kept,
+    };
+    match preview.response {
+        crate::edges::publish::SelectedResponse::Policy(served) => {
+            out.id = Some(served.config_id.clone());
+            out.published_at = Some(served.config_published_at.clone());
+            out.config = parsed(&served.config_bytes);
+            out.manifest_id = Some(served.id.clone());
+            out.manifest = parsed(&served.bytes);
+            out.missing_heads.clone_from(&served.missing_heads);
+            out.missing_secrets.clone_from(&served.missing_secrets);
+        }
+        crate::edges::publish::SelectedResponse::UpdateOnly { update, retained } => {
+            out.manifest_id = Some(update.id);
+            out.manifest = parsed(&update.bytes);
+            out.retained = retained.map(|p| RetainedConfig {
+                id: p.config_id.clone(),
+                published_at: p.config_published_at.clone(),
+                config: parsed(&p.config_bytes),
+            });
+        }
+        crate::edges::publish::SelectedResponse::None => {}
+    }
+    Ok(Json(out))
 }
 
 /// A request made to an edge (Update, a flush, a revoke): its id, pending until the edge's

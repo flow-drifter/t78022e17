@@ -1510,13 +1510,14 @@ export type ConfigChangePage = {
 
 /**
  * The config core serves an edge now, exactly as the edge gets it, with the manifest that names
- * it (decision record 0131), and why a newer config is held back while it is. Neither holds a
- * secret value: the config carries `${secret:name}` references, and the manifest names the
- * sealed envelope by id.
+ * it (`docs/decisions/0131-delivery-channels-and-secrets.md`), any retained configuration kept
+ * separate during an update-only response, and why a newer config is held back while it is.
+ * Neither holds a secret value: the config carries `${secret:name}` references, and the manifest
+ * names the sealed envelope by id.
  */
 export type ConfigPreview = {
     /**
-     * The config as served; null while core serves the edge none.
+     * The config as served; null while core serves no config in the current response.
      */
     config: unknown;
     /**
@@ -1526,7 +1527,7 @@ export type ConfigPreview = {
     held?: EdgeConfigHeld | null;
     /**
      * The config's id: BLAKE3 of the bytes core serves (what the edge reports running). None
-     * while core serves the edge none.
+     * while core serves no config in the current response.
      */
     id?: string | null;
     /**
@@ -1534,9 +1535,9 @@ export type ConfigPreview = {
      */
     kept_bundles: Array<KeptBundle>;
     /**
-     * The manifest as served: the config's id, the envelope's id and key (never a value), the
-     * bundle and verdict-set heads, the release offer and the requests; null while core serves
-     * the edge none.
+     * The manifest as served: the config's id (or null for an update-only response), the
+     * envelope's id and key (never a value), the bundle and verdict-set heads, the release offer
+     * and the requests; null while core serves the edge none.
      */
     manifest: unknown;
     /**
@@ -1544,17 +1545,24 @@ export type ConfigPreview = {
      */
     manifest_id?: string | null;
     /**
-     * Bundles its profiles reference that have no head yet.
+     * Bundles its profiles reference that have no head yet; empty while core serves no config in
+     * the current response.
      */
     missing_heads: Array<string>;
     /**
-     * Secrets its sync providers reference that have no value.
+     * Secrets its sync providers reference that have no value; empty while core serves no config
+     * in the current response.
      */
     missing_secrets: Array<string>;
     /**
      * When core first published that config.
      */
     published_at?: string | null;
+    /**
+     * The last published configuration core retains for recovery and filtering while serving an
+     * update-only response (`manifest.config` is null); null otherwise.
+     */
+    retained?: RetainedConfig | null;
 };
 
 /**
@@ -7883,6 +7891,24 @@ export type ResolvesView = {
 };
 
 export type ResponseChecks = 'skip_after_allow' | 'all';
+
+/**
+ * The last published configuration core retains while serving an update-only response.
+ */
+export type RetainedConfig = {
+    /**
+     * The retained config object as stored (carries `${secret:name}` references, never secret values).
+     */
+    config: unknown;
+    /**
+     * The retained config's id: BLAKE3 of its canonical bytes.
+     */
+    id: string;
+    /**
+     * When core first published that config.
+     */
+    published_at: string;
+};
 
 /**
  * Retention windows per data class (default 72 h, feed checks 60 days).
@@ -19469,6 +19495,7 @@ export interface components {
     ResolverName: ResolverName;
     ResolvesView: ResolvesView;
     ResponseChecks: ResponseChecks;
+    RetainedConfig: RetainedConfig;
     RetentionSettings: RetentionSettings;
     ReviewAction: ReviewAction;
     ReviewBody: ReviewBody;

@@ -70,6 +70,8 @@ use crate::state::{AppState, SharedState};
 pub const DEBOUNCE: Duration = Duration::from_millis(300);
 /// Every edge is re-rendered at least this often.
 pub const RENDER_EVERY: Duration = Duration::from_secs(60);
+/// How long after a failed render before retrying (background loop and on-demand fetch).
+pub const RETRY_AFTER: Duration = Duration::from_secs(5);
 /// Edges named in the dirty set before it becomes "all" (README §2, Bounded).
 const MAX_DIRTY: usize = 4096;
 /// Keep policy pins for this many recent serves per edge, even without a `have` report.
@@ -308,8 +310,27 @@ pub struct KeptBundle {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct UpdateOnly {
     pub release: Option<ReleaseOffer>,
-    id: String,
-    bytes: Bytes,
+    pub(crate) id: String,
+    pub(crate) bytes: Bytes,
+}
+
+/// The manifest response selected for an edge, shared between delivery and preview.
+pub(crate) enum SelectedResponse {
+    /// Core serves the full manifest and policy.
+    Policy(Arc<Published>),
+    /// Core serves an update-only response (`config: null`), keeping any stored policy separate.
+    UpdateOnly {
+        update: Box<UpdateOnly>,
+        retained: Option<Arc<Published>>,
+    },
+    /// Core has no response to serve yet for this registration.
+    None,
+}
+
+/// Read-only preview of what core would serve an edge now, paired with its hold decision.
+pub(crate) struct ResponsePreview {
+    pub response: SelectedResponse,
+    pub decision: Decision,
 }
 
 impl UpdateOnly {
@@ -440,6 +461,14 @@ impl Decision {
 struct Served {
     objects: HashMap<String, Arc<Published>>,
     decisions: HashMap<String, Decision>,
+    /// On-demand render backoff per edge after a failed refresh: `(fingerprint, retry_at)`.
+    refresh_failures: HashMap<String, (String, tokio::time::Instant)>,
+}
+
+enum CachedDecision {
+    Ready(Option<Arc<Published>>, Box<Decision>),
+    Backoff,
+    Miss,
 }
 
 #[derive(Debug, Default)]
@@ -600,6 +629,31 @@ impl Publisher {
         (decision.fingerprint == fingerprint).then_some((policy, decision))
     }
 
+    fn decision_for(&self, edge: &str, fingerprint: &str, now: tokio::time::Instant) -> CachedDecision {
+        let Ok(s) = self.current.lock() else {
+            return CachedDecision::Miss;
+        };
+        if let Some(decision) = s.decisions.get(edge)
+            && decision.fingerprint == fingerprint
+        {
+            return CachedDecision::Ready(s.objects.get(edge).cloned(), Box::new(decision.clone()));
+        }
+        if let Some((fp, retry_at)) = s.refresh_failures.get(edge)
+            && fp == fingerprint
+            && now < *retry_at
+        {
+            return CachedDecision::Backoff;
+        }
+        CachedDecision::Miss
+    }
+
+    fn record_refresh_failure(&self, edge: &str, fingerprint: &str, now: tokio::time::Instant) {
+        if let Ok(mut s) = self.current.lock() {
+            s.refresh_failures
+                .insert(edge.to_owned(), (fingerprint.to_owned(), now + RETRY_AFTER));
+        }
+    }
+
     /// Pair the update with the last usable policy when possible. Otherwise
     /// publish just the update and leave the stored policy intact.
     fn hold(
@@ -675,6 +729,7 @@ impl Publisher {
                 state.edges.hub.notify_changed(edge, id);
             }
             cur.decisions.insert(edge.clone(), decision);
+            cur.refresh_failures.remove(edge);
         }
         None
     }
@@ -754,7 +809,7 @@ impl Publisher {
             if rendered.is_err() {
                 tokio::select! {
                     _ = state.shutdown.cancelled() => return,
-                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    _ = state.clock.sleep_until(state.clock.instant() + RETRY_AFTER) => {}
                 }
             }
         }
@@ -850,6 +905,7 @@ impl Publisher {
                 Ok(es) => es,
                 Err(e) => {
                     tracing::warn!(edge, error = %e, "loading edge render inputs failed");
+                    self.record_refresh_failure(edge, &def.key, state.clock.instant());
                     failed = Some(e);
                     continue;
                 }
@@ -938,6 +994,7 @@ impl Publisher {
                     }
                     None => {
                         tracing::warn!(edge, error = %e, "rendering edge configuration failed");
+                        self.record_refresh_failure(edge, &def.key, state.clock.instant());
                         failed = Some(CoreError::Other(e.into()));
                         continue;
                     }
@@ -1004,6 +1061,7 @@ impl Publisher {
         {
             cur.objects.retain(|e, _| model.edges.contains_key(e));
             cur.decisions.retain(|e, _| model.edges.contains_key(e));
+            cur.refresh_failures.retain(|e, _| model.edges.contains_key(e));
         }
         // A verified release can be temporarily unavailable while the store
         // recovers. Withdraw its offer but preserve the operator's request.
@@ -1041,6 +1099,7 @@ impl Publisher {
         if cur.decisions.get(&cand.edge).is_some_and(|d| d.update.is_some()) {
             state.edges.hub.notify_changed(&cand.edge, &p.id);
         }
+        cur.refresh_failures.remove(&cand.edge);
         cur.decisions.insert(cand.edge, cand.decision);
     }
 
@@ -1150,6 +1209,7 @@ impl Publisher {
                     for edge in &deleted {
                         cur.objects.remove(edge);
                         cur.decisions.remove(edge);
+                        cur.refresh_failures.remove(edge);
                     }
                     for (p, decision) in out {
                         hub.notify_changed(&p.edge, &p.id);
@@ -1160,6 +1220,7 @@ impl Publisher {
                             p.envelope.as_ref().map(|e| e.id.clone()),
                             p.manifest.assignment.as_ref().map(|a| a.id.clone()),
                         ));
+                        cur.refresh_failures.remove(&p.edge);
                         cur.decisions.insert(p.edge.clone(), decision);
                         cur.objects.insert(p.edge.clone(), Arc::new(p));
                     }
@@ -1180,6 +1241,97 @@ impl Publisher {
         Ok(())
     }
 
+    /// Read-only response selection shared between delivery and config preview.
+    async fn select_response(
+        state: &AppState,
+        edge: &str,
+        fingerprint: &str,
+        policy: Option<Arc<Published>>,
+        decision: &Decision,
+    ) -> CoreResult<(SelectedResponse, Option<Held>)> {
+        // A new hello can arrive before the publisher has replaced its previous offer.
+        let live = state.edges.hub.live_with_hello_for(edge, fingerprint);
+        if let Some(why) = live
+            .hello
+            .as_ref()
+            .and_then(|h| crate::instance::unsupported_release(&h.edge_version))
+        {
+            // A policy hold must still let the administrator end temporary allows.
+            let requests = super::requests(&state.db, &state.clock, edge).await?;
+            return Ok((
+                SelectedResponse::UpdateOnly {
+                    update: Box::new(UpdateOnly::new(None, None, requests.revoked_allows.as_ref())),
+                    retained: policy,
+                },
+                Some(unsupported_held(&why)),
+            ));
+        }
+        if let Some(update) = decision.update.clone() {
+            return Ok((
+                SelectedResponse::UpdateOnly {
+                    update: Box::new(update),
+                    retained: policy,
+                },
+                None,
+            ));
+        }
+        let Some(p) = policy else {
+            return Ok((SelectedResponse::None, None));
+        };
+        let Some(held) = Self::incompatible_held(state, &p, fingerprint).await? else {
+            return Ok((SelectedResponse::Policy(p), None));
+        };
+        // An incompatible policy must not prevent an explicit withdrawal.
+        let update = UpdateOnly::new(
+            p.manifest.release.clone(),
+            p.manifest.requests.install_now.as_ref(),
+            p.manifest.requests.revoked_allows.as_ref(),
+        );
+        Ok((
+            SelectedResponse::UpdateOnly {
+                update: Box::new(update),
+                retained: Some(p),
+            },
+            Some(held),
+        ))
+    }
+
+    /// Read-only preview of what core would serve `edge` for `fingerprint`, without rendering on
+    /// demand, pinning a response, or counting as an edge fetch.
+    pub(crate) async fn preview(
+        &self,
+        state: &AppState,
+        edge: &str,
+        fingerprint: &str,
+    ) -> CoreResult<ResponsePreview> {
+        let Some((policy, mut decision)) = self.served_for(edge, fingerprint) else {
+            // A read asks the same background publisher as a config change. In particular, a
+            // whole-pass render failure must leave this nothing-served view available.
+            self.trigger(Some(edge));
+            return Ok(ResponsePreview {
+                response: SelectedResponse::None,
+                decision: Decision::default(),
+            });
+        };
+        let (response, live_held) =
+            Self::select_response(state, edge, fingerprint, policy, &decision).await?;
+        if let Some(held) = live_held {
+            decision.held = Some(held);
+        }
+        if matches!(response, SelectedResponse::None) && decision.held.is_none() {
+            self.trigger(Some(edge));
+        }
+        Ok(ResponsePreview { response, decision })
+    }
+
+    fn backoff_error(state: &AppState, edge: &str, fingerprint: &str) -> CoreError {
+        if !state.edges.hub.registry_stale() && !state.edges.hub.pins(edge, fingerprint) {
+            CoreError::Forbidden("edge registration changed".into())
+        } else {
+            CoreError::Unavailable("edge configuration refresh recently failed".into())
+        }
+    }
+
     /// Resolve and pin the exact response before sending any bytes.
     pub(crate) async fn delivery(
         &self,
@@ -1187,68 +1339,80 @@ impl Publisher {
         edge: &str,
         fingerprint: &str,
     ) -> CoreResult<(Bytes, String, Option<String>, i64)> {
-        let (policy, decision) = match self.served_for(edge, fingerprint) {
-            Some(pair) => pair,
-            None => {
+        let (policy, decision) = match self.decision_for(edge, fingerprint, state.clock.instant()) {
+            CachedDecision::Ready(policy, decision) => (policy, *decision),
+            CachedDecision::Backoff => return Err(Self::backoff_error(state, edge, fingerprint)),
+            CachedDecision::Miss => {
                 // A concurrent fetch or the publisher may have refreshed the
-                // registration while this request waited for the render lock.
+                // registration (or hit a failure) while this request waited for the render lock.
                 let _serial = self.render_lock.lock().await;
-                if self.served_for(edge, fingerprint).is_none() {
-                    let (model, revision) = state.config.model_at_revision().await?;
-                    if model.edges.get(edge).is_none_or(|def| def.key != fingerprint) {
-                        return Err(CoreError::Forbidden("edge registration changed".into()));
+                match self.decision_for(edge, fingerprint, state.clock.instant()) {
+                    CachedDecision::Ready(policy, decision) => (policy, *decision),
+                    CachedDecision::Backoff => return Err(Self::backoff_error(state, edge, fingerprint)),
+                    CachedDecision::Miss => {
+                        let (model, revision) = match state.config.model_at_revision().await {
+                            Ok(pair) => pair,
+                            Err(e) => {
+                                self.record_refresh_failure(edge, fingerprint, state.clock.instant());
+                                self.trigger(Some(edge));
+                                return Err(e);
+                            }
+                        };
+                        if model.edges.get(edge).is_none_or(|def| def.key != fingerprint) {
+                            return Err(CoreError::Forbidden("edge registration changed".into()));
+                        }
+                        if let Err(e) = self
+                            .render_locked(state, (model, revision), Some(BTreeSet::from([edge.to_string()])))
+                            .await
+                        {
+                            if self.served_for(edge, fingerprint).is_none() {
+                                self.record_refresh_failure(edge, fingerprint, state.clock.instant());
+                                self.trigger(Some(edge));
+                            }
+                            return Err(e);
+                        }
+                        self.served_for(edge, fingerprint)
+                            .ok_or_else(|| CoreError::Forbidden("edge registration changed".into()))?
                     }
-                    self.render_locked(state, (model, revision), Some(BTreeSet::from([edge.to_string()])))
-                        .await?;
                 }
-                self.served_for(edge, fingerprint)
-                    .ok_or_else(|| CoreError::Forbidden("edge registration changed".into()))?
             }
         };
-        // A new hello can arrive before the publisher has replaced its previous offer.
-        let live = state.edges.hub.live_with_hello_for(edge, fingerprint);
-        let update = if live
-            .hello
-            .as_ref()
-            .is_some_and(|h| crate::instance::unsupported_release(&h.edge_version).is_some())
-        {
-            // A policy hold must still let the administrator end temporary allows.
-            let requests = super::requests(&state.db, &state.clock, edge).await?;
-            UpdateOnly::new(None, None, requests.revoked_allows.as_ref())
-        } else if let Some(update) = decision.update {
-            update
-        } else {
-            let p = policy.ok_or_else(|| CoreError::NotFound(format!("no config for edge {edge:?}")))?;
-            if Self::can_serve(state, &p).await? {
+        let (response, _) = Self::select_response(state, edge, fingerprint, policy, &decision).await?;
+        match response {
+            SelectedResponse::Policy(p) => {
                 let seq = self
                     .pin_served(state, edge, &p.id, p.manifest.release.as_ref(), Some(&p))
                     .await?;
-                return Ok((p.bytes.clone(), p.id.clone(), Some(p.published_at.clone()), seq));
+                Ok((p.bytes.clone(), p.id.clone(), Some(p.published_at.clone()), seq))
             }
-            // An incompatible policy must not prevent an explicit withdrawal.
-            UpdateOnly::new(
-                p.manifest.release.clone(),
-                p.manifest.requests.install_now.as_ref(),
-                p.manifest.requests.revoked_allows.as_ref(),
-            )
-        };
-        let seq = self
-            .pin_served(state, edge, &update.id, update.release.as_ref(), None)
-            .await?;
-        Ok((update.bytes, update.id, None, seq))
+            SelectedResponse::UpdateOnly { update, .. } => {
+                let seq = self
+                    .pin_served(state, edge, &update.id, update.release.as_ref(), None)
+                    .await?;
+                Ok((update.bytes, update.id, None, seq))
+            }
+            SelectedResponse::None => Err(CoreError::NotFound(format!("no config for edge {edge:?}"))),
+        }
     }
 
-    async fn can_serve(state: &AppState, published: &Published) -> CoreResult<bool> {
+    async fn incompatible_held(
+        state: &AppState,
+        published: &Published,
+        fingerprint: &str,
+    ) -> CoreResult<Option<Held>> {
         // A cached publication may precede a downgrade or replacement of the edge.
         if published.config.lookup_providers.is_empty() {
-            return Ok(true);
+            return Ok(None);
         }
-        let id = published.edge.clone();
+        let (id, fp) = (published.edge.clone(), fingerprint.to_owned());
         let hello = state
             .db
-            .read(move |c| crate::config::store::lookup_report(c, &id, None))
+            .read(move |c| crate::config::store::lookup_report(c, &id, Some(&fp)))
             .await?;
-        Ok(published.compatible(hello.as_ref().map(|h| h.lookup_modules.as_slice())))
+        Ok(missing_module_held(
+            published,
+            hello.as_ref().map(|h| h.lookup_modules.as_slice()),
+        ))
     }
 
     /// Pin once per release version, even across policy changes and repeated
@@ -1980,6 +2144,33 @@ async fn store_assignment(state: &AppState, edge: &str, es: &mut EdgeState) -> C
     Ok(())
 }
 
+fn unsupported_held(why: &str) -> Held {
+    Held {
+        reason: HeldReason::UnsupportedRelease,
+        message: format!(
+            "Edge {why}. Reinstall a supported release on the device. Core is holding new policy and updates."
+        ),
+    }
+}
+
+fn missing_module_held(published: &Published, reported: Option<&[String]>) -> Option<Held> {
+    published
+        .config
+        .lookup_providers
+        .iter()
+        .find_map(|(provider, cfg)| {
+            (!super::render::supports_lookup(reported, &cfg.module))
+                .then(|| {
+                    Held::of_render(&RenderError::MissingModule {
+                        edge: published.edge.clone(),
+                        module: cfg.module.clone(),
+                        provider: provider.clone(),
+                    })
+                })
+                .flatten()
+        })
+}
+
 fn unsupported_edge(es: &EdgeState, def: &crate::config::model::EdgeDef) -> Option<Decision> {
     let why = es
         .running
@@ -1988,12 +2179,7 @@ fn unsupported_edge(es: &EdgeState, def: &crate::config::model::EdgeDef) -> Opti
         .and_then(crate::instance::unsupported_release)?;
     Some(Decision {
         fingerprint: def.key.clone(),
-        held: Some(Held {
-            reason: HeldReason::UnsupportedRelease,
-            message: format!(
-                "Edge {why}. Reinstall a supported release on the device. Core is holding new policy and updates."
-            ),
-        }),
+        held: Some(unsupported_held(&why)),
         ..Decision::default()
     })
 }
@@ -2159,5 +2345,47 @@ mod tests {
         p.take_dirty();
         p.finish_render(None);
         assert!(p.idle());
+    }
+
+    #[test]
+    fn refresh_failure_backoff_is_scoped_to_edge_key_and_window() {
+        let p = Publisher::new(DEBOUNCE);
+        let t0 = tokio::time::Instant::now();
+        assert!(matches!(p.decision_for("e1", "fp1", t0), CachedDecision::Miss));
+
+        p.record_refresh_failure("e1", "fp1", t0);
+        assert!(matches!(
+            p.decision_for("e1", "fp1", t0 + Duration::from_secs(1)),
+            CachedDecision::Backoff
+        ));
+        // A different key for the same edge (valid replacement) or another edge is not backed off.
+        assert!(matches!(
+            p.decision_for("e1", "fp2", t0 + Duration::from_secs(1)),
+            CachedDecision::Miss
+        ));
+        assert!(matches!(
+            p.decision_for("e2", "fp1", t0 + Duration::from_secs(1)),
+            CachedDecision::Miss
+        ));
+        // Backoff expires at RETRY_AFTER.
+        assert!(matches!(
+            p.decision_for("e1", "fp1", t0 + RETRY_AFTER),
+            CachedDecision::Miss
+        ));
+        // A recorded decision for the key takes precedence even if an earlier failure was noted.
+        p.record_refresh_failure("e1", "fp1", t0 + RETRY_AFTER);
+        if let Ok(mut cur) = p.current.lock() {
+            cur.decisions.insert(
+                "e1".into(),
+                Decision {
+                    fingerprint: "fp1".into(),
+                    ..Decision::default()
+                },
+            );
+        }
+        assert!(matches!(
+            p.decision_for("e1", "fp1", t0 + RETRY_AFTER + Duration::from_secs(1)),
+            CachedDecision::Ready(None, _)
+        ));
     }
 }
