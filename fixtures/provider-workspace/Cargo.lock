@@ -2591,6 +2591,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "rustix",
  "rustls",
  "rustls-pki-types",
  "serde",

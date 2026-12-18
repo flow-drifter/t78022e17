@@ -527,8 +527,8 @@ fn remove_tracked_systemd_files(systemd_dir: &Path, state_path: &Path) -> Result
     Ok(errors)
 }
 
-fn cleanup_lock_files_if_ledger_absent(state_path: &Path, errors: &mut Vec<String>) {
-    if !errors.is_empty() {
+fn cleanup_lock_files_if_ledger_absent(state_path: &Path, prior_errors: &[String]) {
+    if !prior_errors.is_empty() {
         return;
     }
     let ledger_absent = matches!(
@@ -536,7 +536,7 @@ fn cleanup_lock_files_if_ledger_absent(state_path: &Path, errors: &mut Vec<Strin
         Err(err) if err.kind() == io::ErrorKind::NotFound
     );
     if ledger_absent && let Err(err) = remove_lock_files(state_path) {
-        errors.push(format!("failed removing advisory lock files: {err:#}"));
+        eprintln!("WARNING: left advisory lock files in place: {err:#}");
     }
 }
 
@@ -666,7 +666,7 @@ pub fn run_uninstall(
         eprintln!("  Run 'picket-unifi-guard cleanup-orphans --files --yes' to remove them.");
     }
 
-    cleanup_lock_files_if_ledger_absent(state_path, &mut errors);
+    cleanup_lock_files_if_ledger_absent(state_path, &errors);
 
     if !errors.is_empty() {
         bail!("uninstall encountered errors:\n- {}", errors.join("\n- "));
@@ -947,22 +947,26 @@ mod tests {
         fs::write(&state_path, "{}\n").unwrap();
 
         // While ledger still exists, lock files stay intact for follow-up cleanup.
-        let mut errors = Vec::new();
-        cleanup_lock_files_if_ledger_absent(&state_path, &mut errors);
-        assert!(errors.is_empty());
+        cleanup_lock_files_if_ledger_absent(&state_path, &[]);
         assert!(ctrl_lock.try_exists().unwrap());
         assert!(state_lock.try_exists().unwrap());
 
         // When prior uninstall errors occurred, lock files stay intact.
         fs::remove_file(&state_path).unwrap();
-        let mut prior_errors = vec!["earlier failure".to_string()];
-        cleanup_lock_files_if_ledger_absent(&state_path, &mut prior_errors);
+        let prior_errors = vec!["earlier failure".to_string()];
+        cleanup_lock_files_if_ledger_absent(&state_path, &prior_errors);
         assert!(ctrl_lock.try_exists().unwrap());
         assert!(state_lock.try_exists().unwrap());
 
-        // With no errors and no ledger left on disk, both advisory lock files are removed.
-        cleanup_lock_files_if_ledger_absent(&state_path, &mut errors);
-        assert!(errors.is_empty(), "{errors:?}");
+        // A busy controller lock is left in place with a warning while the idle state lock is removed.
+        let held = crate::state::acquire_controller_lock(&state_path).unwrap();
+        cleanup_lock_files_if_ledger_absent(&state_path, &[]);
+        assert!(ctrl_lock.try_exists().unwrap());
+        assert!(!state_lock.try_exists().unwrap());
+        drop(held);
+
+        // With no errors, no ledger, and no held locks, remaining lock files are removed.
+        cleanup_lock_files_if_ledger_absent(&state_path, &[]);
         assert!(!ctrl_lock.try_exists().unwrap());
         assert!(!state_lock.try_exists().unwrap());
     }
