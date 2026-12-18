@@ -46,7 +46,7 @@ CREATE TABLE bundle_build_rank (
 ) STRICT, WITHOUT ROWID;
 "#;
 
-/// Full legacy SQL work-table schema retained for the `#[cfg(test)]` `SqlKeys` differential oracle.
+/// The work tables the `SqlKeys` oracle reads and writes (tests: [`super::sql`]).
 #[cfg(test)]
 pub(crate) const SCHEMA: &str = r#"
 CREATE TABLE bundle_build_keys (
@@ -85,41 +85,6 @@ CREATE TABLE bundle_build_fresh (
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX bundle_build_fresh_shard ON bundle_build_fresh(bundle_id, part, shard, key);
 
--- The head keys of the shards the build rebuilds as bases, staged in one pass over the head
--- (bundle_build_based: which shards are), so that each base step reads its own.
-CREATE TABLE bundle_build_base (
-    bundle_id TEXT NOT NULL,
-    part TEXT NOT NULL,
-    shard INTEGER NOT NULL,
-    key TEXT NOT NULL,
-    value INTEGER NOT NULL,
-    PRIMARY KEY (bundle_id, part, shard, key)
-) STRICT, WITHOUT ROWID;
-CREATE TABLE bundle_build_based (
-    bundle_id TEXT NOT NULL,
-    part TEXT NOT NULL,
-    shard INTEGER NOT NULL,
-    PRIMARY KEY (bundle_id, part, shard)
-) STRICT, WITHOUT ROWID;
-
-CREATE TABLE bundle_build_ip_rules (
-    bundle_id TEXT NOT NULL,
-    fam INTEGER NOT NULL,
-    "first" BLOB NOT NULL,
-    "last" BLOB NOT NULL,
-    entry_id INTEGER NOT NULL,
-    feed_id TEXT NOT NULL,
-    position INTEGER NOT NULL,
-    line_no INTEGER NOT NULL,
-    rule_type TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    key TEXT NOT NULL,
-    flags INTEGER NOT NULL,
-    value_json TEXT NOT NULL,
-    first_seen_at TEXT NOT NULL,
-    PRIMARY KEY (bundle_id, fam, "first", "last", entry_id)
-) STRICT, WITHOUT ROWID;
-
 CREATE TABLE bundle_build_ip_runs (
     bundle_id TEXT NOT NULL,
     ip_shard TEXT NOT NULL,
@@ -127,14 +92,6 @@ CREATE TABLE bundle_build_ip_runs (
     "last" BLOB NOT NULL,
     value INTEGER NOT NULL,
     PRIMARY KEY (bundle_id, ip_shard, "first")
-) STRICT, WITHOUT ROWID;
-
-CREATE TABLE bundle_build_rank (
-    bundle_id TEXT NOT NULL,
-    rkey BLOB NOT NULL,
-    hash128 BLOB NOT NULL,
-    r TEXT NOT NULL,
-    PRIMARY KEY (bundle_id, rkey, hash128)
 ) STRICT, WITHOUT ROWID;
 "#;
 

@@ -1,11 +1,7 @@
-//! The key set as SQL tables, as it was before decision 0003's merge B. Two uses:
-//!
-//! - A build's work tables in its work file ([`super::scratch`]): [`SqlKeys::work`] answers the
-//!   reads and writes that need only them (changed keys, ops, staged keys, new runs), and reads
-//!   the head keys of the shards a build rebuilds from the rows staged beside them.
-//! - The oracle the file-backed key set is compared with (tests): `SqlKeys::new` over
-//!   `bundle_keys` and `bundle_ip_ranges` (`TABLES`) with the work tables in the same database.
-//!   The same builds applied to both must read the same.
+//! The key set as SQL tables, as it was before decision 0003's merge B, kept as the oracle the
+//! file-backed key set is compared with in tests: [`SqlKeys::new`] over `bundle_keys` and
+//! `bundle_ip_ranges` ([`TABLES`]) with the work tables ([`super::scratch::SCHEMA`]) in the same
+//! database. The same builds applied to both must read the same.
 
 use std::collections::HashMap;
 
@@ -15,17 +11,14 @@ use picket_bundle::hash::{KeyHash, bundle_hash_seed};
 use picket_bundle::ips::{IpShardId, Run};
 use picket_bundle::writer::KeyChange;
 use picket_rules::compile::Part;
-#[cfg(test)]
 use rusqlite::Transaction;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
 use super::super::store::{parse_part, part_text};
-#[cfg(test)]
 use super::CommitPlan;
 use super::{BuildKeys, KeySet, KeyState, Op, Scanned, Seed, ShardOps};
 
 /// The oracle's head tables; the work tables are the work file's ([`super::scratch`]).
-#[cfg(test)]
 pub(crate) const TABLES: &str = r#"
 CREATE TABLE bundle_keys (
     bundle_id TEXT NOT NULL,
@@ -49,7 +42,6 @@ CREATE TABLE bundle_ip_ranges (
 CREATE INDEX bundle_ip_ranges_first ON bundle_ip_ranges(bundle_id, ip_shard, "first");
 "#;
 
-#[cfg(test)]
 /// A database for the oracle: the head tables, the work tables and `bundle_key_hits`.
 pub(crate) fn oracle_db() -> Connection {
     let c = Connection::open_in_memory().unwrap_or_else(|e| panic!("{e}"));
@@ -64,7 +56,6 @@ pub(crate) fn oracle_db() -> Connection {
     c
 }
 
-#[cfg(test)]
 /// A build's commit over the tables: the build's keys become the head's.
 pub(crate) fn commit(tx: &Transaction<'_>, plan: CommitPlan) -> Result<()> {
     let CommitPlan {
@@ -138,13 +129,11 @@ pub(crate) fn commit(tx: &Transaction<'_>, plan: CommitPlan) -> Result<()> {
     Ok(())
 }
 
-/// The key set over `core.db`: one bundle's, through one connection.
+/// The key set as SQL tables: one bundle's, through one connection.
 pub(crate) struct SqlKeys<'c> {
     c: &'c Connection,
     bundle: &'c str,
     fresh: bool,
-    /// The table of the head's keys: `bundle_keys` (the oracle), or a build's staged base keys.
-    head: &'static str,
 }
 
 /// A stored hash (a hash of the wrong length reads as 0).
@@ -213,14 +202,8 @@ fn next_op(rows: &mut rusqlite::Rows<'_>) -> Result<Option<(String, Option<(Part
 
 impl<'c> SqlKeys<'c> {
     /// The oracle: the head in `bundle_keys`.
-    #[cfg(test)]
     pub(crate) fn new(c: &'c Connection, bundle: &'c str, fresh: bool) -> SqlKeys<'c> {
-        SqlKeys {
-            c,
-            bundle,
-            fresh,
-            head: "bundle_keys",
-        }
+        SqlKeys { c, bundle, fresh }
     }
 }
 
@@ -232,7 +215,7 @@ impl SqlKeys<'_> {
         if self.fresh {
             "bundle_build_fresh"
         } else {
-            self.head
+            "bundle_keys"
         }
     }
 
