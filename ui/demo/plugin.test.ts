@@ -162,11 +162,12 @@ describe("the demo's request bodies", () => {
   it("cut off before their end are not handled", async () => {
     const at = await start();
     const body = profile("cut");
+    // The whole JSON is sent, but the body was to be one byte longer: it never ends.
     await new Promise<void>((resolve) => {
-      const req = http.request({ host: "127.0.0.1", port: at.port, method: "POST", path: "/api/ui/v1/profiles", headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body) } });
+      const req = http.request({ host: "127.0.0.1", port: at.port, method: "POST", path: "/api/ui/v1/profiles", headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body) + 1 } });
       req.on("error", () => resolve());
       req.on("close", () => resolve());
-      req.write(body.slice(0, 5), () => req.destroy());
+      req.write(body, () => req.destroy());
     });
     expect((await request(at, "GET", "/profiles/cut")).status).toBe(404);
     expect((await request(at, "POST", "/profiles", body)).status).toBe(201);

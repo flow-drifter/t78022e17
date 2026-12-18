@@ -804,12 +804,13 @@ function appendLines(s: DemoState, inv: Investigate, feed: string, body: unknown
   const f = s.feeds.find((x) => x.id === feed);
   if (!f) return refuse(404, "not_found", "no such feed");
   if (f.provider) return refuse(409, "conflict", "only a manual list can be edited");
-  const lines = Array.isArray((body as { lines?: unknown } | undefined)?.lines) ? ((body as { lines: unknown[] }).lines.filter((l) => typeof l === "string") as string[]) : [];
+  const lines: unknown[] = Array.isArray((body as { lines?: unknown } | undefined)?.lines) ? (body as { lines: unknown[] }).lines : [];
   const parsed: { text: string; m: RegExpExecArray }[] = [];
   for (const line of lines) {
-    const text = line.trim();
+    // A line is a string without a line break, as core takes it.
+    const text = typeof line === "string" && !/[\r\n]/.test(line) ? line.trim() : "";
     const m = /^(@@)?\|\|([a-z0-9_.-]+)\^$/i.exec(text);
-    if (!m) return refuse(422, "invalid", `the demo adds only rules of the form ||name^ or @@||name^, not ${line}`);
+    if (!m) return refuse(422, "invalid", `the demo adds only rules of the form ||name^ or @@||name^, not ${JSON.stringify(line)}`);
     parsed.push({ text, m });
   }
   const mine = inv.rules.filter((r) => r.feed === feed);

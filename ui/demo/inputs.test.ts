@@ -132,7 +132,9 @@ describe("a batch of rules appended to a manual list", () => {
     const before = { status: status(), runs: runs(), first: append([]).body.version };
 
     // A bad later line: nothing of the batch is kept, and nothing is built.
-    expect(append(["||one.example^", "not a rule"]).status).toBe(422);
+    for (const bad of ["not a rule", null, 7, "||two.example^\n"]) {
+      expect(request("POST", "/feeds/manual-block/file/lines", { lines: ["||one.example^", bad] }).status, String(bad)).toBe(422);
+    }
     expect(explain("one.example").matches).toEqual([]);
     expect(runs()).toBe(before.runs);
     expect(status()).toEqual(before.status);
