@@ -17,6 +17,7 @@ import { lookupsOf, traceOf } from "./trace";
 import { deviceIdOf, deviceMacOf, gatewayOf, uniFi } from "./unifi";
 import { presetLayerOf, resolveLayers } from "../src/test/layers";
 import { intents } from "./intents";
+import { badWindow, windowOf } from "./window";
 import { edgeIntentView, edgeView as edgeResolvedView, profileIntentView, profileView } from "../src/test/local-core";
 
 export interface Answer {
@@ -218,10 +219,8 @@ function detailOf(s: DemoState, r: LogRecord) {
   };
 }
 
-const WINDOW_S: Record<string, number> = { "1h": 3600, "6h": 21_600, "24h": 86_400, "72h": 259_200 };
-
-function inWindow(s: DemoState, q: URLSearchParams, now: number): LogRecord[] {
-  const from = now - (WINDOW_S[q.get("window") ?? "24h"] ?? 86_400) * 1000;
+function inWindow(s: DemoState, q: URLSearchParams, span: number, now: number): LogRecord[] {
+  const from = now - span * 1000;
   const edge = q.get("edge");
   return s.logs.filter((r) => Date.parse(r.ts) >= from && (!edge || edge === "all" || r.edge === edge));
 }
@@ -243,8 +242,7 @@ function top(records: LogRecord[], key: (r: LogRecord) => string | null | undefi
     .map(([k, v]) => ({ key: k, count: v.count, ...(v.bundle ? { bundle: v.bundle } : {}) }));
 }
 
-function decisionLines(records: LogRecord[], q: URLSearchParams, now: number) {
-  const span = WINDOW_S[q.get("window") ?? "24h"] ?? 86_400;
+function decisionLines(records: LogRecord[], span: number, now: number) {
   const step = span <= 3600 ? 60 : span <= 21_600 ? 300 : span <= 86_400 ? 900 : 3600;
   const start = Math.floor((now / 1000 - span) / step) * step;
   const buckets = Math.ceil(span / step);
@@ -317,9 +315,9 @@ const DAY = 86_400_000;
 const lastDay = (now: number) => ({ from: iso(now - DAY), to: iso(now), step_s: 3600, retained_from: null, clipped: false, complete: true, incomplete_reason: null });
 
 /** A device's protection: the profiles its retained queries got, and how the edge chose each. */
-function protectionOf(s: DemoState, device: string, q: URLSearchParams, now: number): Protection {
+function protectionOf(s: DemoState, device: string, q: URLSearchParams, span: number, now: number): Protection {
   const observed: Protection["observed"] = [];
-  for (const r of inWindow(s, q, now)) {
+  for (const r of inWindow(s, q, span, now)) {
     if (r.device !== device) continue;
     const row = observed.find((o) => o.edge === r.edge && o.listener === r.listener && o.profile === r.profile && o.selected === r.selected);
     if (row) row.queries++;
@@ -347,8 +345,7 @@ function reachOf(s: DemoState, profile: string, now: number): Reach {
   return { profile, devices, by_reason, devices_total: new Set(devices.map((d) => d.device)).size, complete: true, range: lastDay(now) };
 }
 
-function metrics(q: URLSearchParams, now: number) {
-  const span = WINDOW_S[q.get("window") ?? "24h"] ?? 86_400;
+function metrics(q: URLSearchParams, span: number, now: number) {
   const step = span <= 3600 ? 60 : span <= 21_600 ? 300 : span <= 86_400 ? 900 : 3600;
   const start = Math.floor((now / 1000 - span) / step) * step;
   const n = Math.ceil(span / step);
@@ -468,9 +465,12 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
       const seen = devicesOf(s).find((x) => x.key === mac) ?? { key: mac, mac, macs: [mac], addresses: [], queries: 0, blocked: 0 };
       return ok({ ...seen, id: seg[1] });
     }
+    // The endpoints that take a chart window refuse one core does not know.
+    const span = windowOf(q);
     if (seg[0] === "devices" && seg[2] === "protection") {
       const mac = deviceMacOf(s, seg[1]);
-      return mac ? ok(protectionOf(s, mac, q, now)) : notFound("device");
+      if (!mac) return notFound("device");
+      return span === null ? badWindow : ok(protectionOf(s, mac, q, span, now));
     }
     if (seg[0] === "profiles" && seg[2] === "reach") return ok(reachOf(s, seg[1], now));
     if (path === "/feeds") return ok(page(s.feeds));
@@ -513,16 +513,18 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
       return ok(page(s.alerts.filter((a) => (!state || a.state === state) && (!area || a.area === area))));
     }
     if (path === "/top") {
-      const records = inWindow(s, q, now);
+      if (span === null) return badWindow;
+      const records = inWindow(s, q, span, now);
       const kind = q.get("kind");
       if (kind === "clients") return ok({ items: top(records, (r) => r.device).map((t) => ({ ...t, id: deviceIdOf(s, t.key) })) });
       return ok({ items: top(records.filter((r) => (kind === "blocked" ? r.decision === "block" : r.decision === "allow")), (r) => r.qname) });
     }
     if (path === "/query-summary") {
+      if (span === null) return badWindow;
       const device = deviceMacOf(s, q.get("device"));
       const profile = q.get("profile");
-      const records = inWindow(s, q, now).filter((r) => (device ? r.device === device : profile ? r.profile === profile : true));
-      const d = decisionLines(records, q, now);
+      const records = inWindow(s, q, span, now).filter((r) => (device ? r.device === device : !profile || r.profile === profile));
+      const d = decisionLines(records, span, now);
       const devices = new Map<string, { key: string; queries: number; blocked: number }>();
       for (const r of records) {
         const k = r.device ?? r.source_addr;
@@ -542,7 +544,7 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
         temporary_allows: [],
       });
     }
-    if (path === "/metrics") return ok(metrics(q, now));
+    if (path === "/metrics") return span === null ? badWindow : ok(metrics(q, span, now));
     if (path === "/temp-allows") return ok(page([]));
     return fixture(s, path, q) ?? notFound("UI API endpoint");
   }

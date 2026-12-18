@@ -14,21 +14,46 @@ import { seed, type DemoState } from "./seed";
 
 const PREFIX = "/api/ui/v1";
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+/** UI API request bodies are capped, as core caps them (apps/picket-core/src/web/mod.rs `API_BODY_LIMIT`). */
+const BODY_LIMIT = 1024 * 1024;
 
-function readBody(req: IncomingMessage): Promise<unknown> {
+/** A request's body as read: its JSON (undefined when empty or not JSON), over the limit, or cut off. */
+type Body = { json: unknown } | "too_large" | "aborted";
+
+/**
+ * Reads a request's body, counting bytes as they arrive (a chunked body too): past the limit the
+ * rest is read but not kept. A request cut off before its end settles as aborted.
+ */
+function readBody(req: IncomingMessage): Promise<Body> {
   return new Promise((resolve) => {
     const chunks: Buffer[] = [];
-    req.on("data", (c: Buffer) => chunks.push(c));
+    let size = 0;
+    req.on("data", (c: Buffer) => {
+      size += c.length;
+      if (size <= BODY_LIMIT) {
+        chunks.push(c);
+        return;
+      }
+      chunks.length = 0;
+      resolve("too_large");
+    });
     req.on("end", () => {
+      if (size > BODY_LIMIT) return;
       const text = Buffer.concat(chunks).toString("utf8");
       try {
-        resolve(text ? JSON.parse(text) : undefined);
+        resolve({ json: text ? (JSON.parse(text) as unknown) : undefined });
       } catch {
-        resolve(undefined);
+        resolve({ json: undefined });
       }
     });
+    // After `end` these change nothing: the read has settled.
+    req.on("error", () => resolve("aborted"));
+    req.on("close", () => resolve("aborted"));
   });
 }
+
+/** Core's answer to a body over the limit; the request is not handled. */
+const tooLarge = { status: 413, body: { error: { code: "bad_body", message: "the body is over 1 MiB" } } };
 
 function middleware(state: DemoState, icon: Buffer, iconId: string) {
   return (req: IncomingMessage, res: ServerResponse, next: () => void) => {
@@ -62,7 +87,9 @@ function middleware(state: DemoState, icon: Buffer, iconId: string) {
     if (!url.pathname.startsWith(`${PREFIX}/`)) return next();
     void readBody(req)
       .then((body) => {
-        const a = handle(state, req.method ?? "GET", url.pathname.slice(PREFIX.length), url.searchParams, body);
+        // No one is left to answer.
+        if (body === "aborted") return;
+        const a = body === "too_large" ? tooLarge : handle(state, req.method ?? "GET", url.pathname.slice(PREFIX.length), url.searchParams, body.json);
         res.statusCode = a.status;
         res.setHeader("cache-control", "no-store");
         // An answer without a body (204) has no content type either.
@@ -88,7 +115,11 @@ function middleware(state: DemoState, icon: Buffer, iconId: string) {
   };
 }
 
-/** Accepts the UI's events socket and keeps it open, so the page shows "Live". The demo sends no events. */
+/**
+ * Accepts the UI's events socket and keeps it open while the page is there, so the page shows
+ * "Live". The demo sends no events; what the page sends is read and dropped, and the socket is
+ * closed when the page ends the connection or it fails. Other upgrades (Vite's own) are left alone.
+ */
 function acceptEvents(req: IncomingMessage, socket: Duplex) {
   if (!req.url?.startsWith(`${PREFIX}/events`)) return;
   const key = req.headers["sec-websocket-key"];
@@ -96,7 +127,9 @@ function acceptEvents(req: IncomingMessage, socket: Duplex) {
   const accept = createHash("sha1").update(key + WS_GUID).digest("base64");
   // eslint-disable-next-line no-restricted-syntax -- a network socket, not a document
   socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+  socket.on("end", () => socket.end());
   socket.on("error", () => socket.destroy());
+  socket.resume();
 }
 
 export function picketDemo(): Plugin {

@@ -7,6 +7,7 @@ import { LISTED, hex, iso, type DemoState } from "./seed";
 import { intents } from "./intents";
 import { deviceIdOf } from "./unifi";
 import { profileIntentView } from "../src/test/local-core";
+import { badWindow, windowOf } from "./window";
 
 interface Answer {
   status: number;
@@ -15,7 +16,6 @@ interface Answer {
 
 const ok = (body: unknown): Answer => ({ status: 200, body });
 const HOUR = 3_600_000;
-const WINDOW_S: Record<string, number> = { "1h": 3600, "6h": 21_600, "24h": 86_400, "72h": 259_200 };
 
 /** Names the demo's social-network feed lists that devices outside the Kids profile ask for. */
 const SOCIAL: Record<string, { feed: string; rule: string; line: number }> = {
@@ -89,17 +89,17 @@ export function wouldBlocks(s: DemoState, r: LogRecord): { bundle: string; feed:
   return out;
 }
 
-function matching(s: DemoState, q: URLSearchParams, now: number): LogRecord[] {
+function matching(s: DemoState, q: URLSearchParams, span: number, now: number): LogRecord[] {
   const profile = q.get("profile");
   const bundle = q.get("bundle");
-  const from = now - (WINDOW_S[q.get("window") ?? "24h"] ?? 86_400) * 1000;
+  const from = now - span * 1000;
   const edge = q.get("edge");
   return s.logs.filter((r) => Date.parse(r.ts) >= from && r.profile === profile && (!edge || edge === "all" || r.edge === edge) && wouldBlocks(s, r).some((w) => w.bundle === bundle));
 }
 
-function trialResults(s: DemoState, q: URLSearchParams, now: number) {
+function trialResults(s: DemoState, q: URLSearchParams, span: number, now: number) {
   const bundle = q.get("bundle") ?? "";
-  const records = matching(s, q, now);
+  const records = matching(s, q, span, now);
   const tally = (key: (r: LogRecord) => string | null | undefined) => {
     const counts = new Map<string, number>();
     for (const r of records) {
@@ -124,8 +124,7 @@ function trialResults(s: DemoState, q: URLSearchParams, now: number) {
 }
 
 /** `trial_would_block`: one line per profile and bundle on trial, counted when each query happened. */
-function trialMetric(s: DemoState, q: URLSearchParams, now: number) {
-  const span = WINDOW_S[q.get("window") ?? "24h"] ?? 86_400;
+function trialMetric(s: DemoState, q: URLSearchParams, span: number, now: number) {
   const step = span <= 3600 ? 60 : span <= 21_600 ? 300 : span <= 86_400 ? 900 : 3600;
   const start = Math.floor((now / 1000 - span) / step) * step;
   const n = Math.ceil(span / step);
@@ -175,8 +174,11 @@ function followTrials(p: Protect, profile: string, before: string[], after: stri
 export function protect(s: DemoState, method: string, path: string, seg: string[], q: URLSearchParams, body: unknown, now: number, publish: () => void): Answer | null {
   const p = protectOf(s);
   if (method === "GET") {
-    if (path === "/trial-results") return ok(trialResults(s, q, now));
-    if (path === "/metrics" && q.get("series") === "trial_would_block") return ok(trialMetric(s, q, now));
+    if (path === "/trial-results" || (path === "/metrics" && q.get("series") === "trial_would_block")) {
+      const span = windowOf(q);
+      if (span === null) return badWindow;
+      return ok(path === "/trial-results" ? trialResults(s, q, span, now) : trialMetric(s, q, span, now));
+    }
     if (path === "/config-changes") {
       const older = (s.fixtures["/config-changes"] as { items: ConfigChange[] }).items;
       const limit = Math.min(Number(q.get("limit") ?? 100) || 100, 500);
