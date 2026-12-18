@@ -76,7 +76,11 @@ jobs:
         if: needs.metadata.outputs.scope == '' || contains(needs.metadata.outputs.scope, 'rust')
         continue-on-error: true
         working-directory: head
-        run: scripts/install-ci-tool.sh cargo-machete
+        run: |
+          scripts/install-ci-tool.sh cargo-machete
+          # Pre-install pinned Rust toolchains sequentially before cargo-machete spawns parallel `cargo metadata` calls.
+          (cd ../base && cargo --version)
+          cargo --version
       - name: Install Knip
         if: needs.metadata.outputs.scope != 'rust'
         continue-on-error: true

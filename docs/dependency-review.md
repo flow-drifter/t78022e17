@@ -132,7 +132,7 @@ rationale (`Cargo.lock` net change: `438 -> 401` packages).
 
 ### Python (`pyproject.toml` + `uv.lock`)
 
-- `pillow` `13.0.0` (0 transitive Python dependencies) — **locked (done)** for `scripts/unifi-icons.py`. Scanned by OSV-Scanner, updated by Dependabot (`uv`), and exercised unconditionally in CI via `uv run --locked`. Drop `pyproject.toml` and `uv.lock` if `scripts/unifi-icons.py` is retired.
+- `pillow` `13.0.0` (0 transitive Python dependencies) — **locked (done)** for `scripts/unifi-icons.py`. Scanned by OSV-Scanner, updated by Dependabot (`uv`), and exercised unconditionally in CI via `uv run --locked --no-build`. `CVE-2026-137940` (`PIL.ImageMath` integer divide/modulo on crafted mode-I TIFFs, `NO_FIX` in latest `13.0.0`) is unreachable because `scripts/unifi-icons.py` is an offline script that restricts `Image.open` to `formats=("JPEG", "PNG")` and never uses `ImageMath`. Drop `pyproject.toml` and `uv.lock` if `scripts/unifi-icons.py` is retired.
 
 ## 4. Toolchains, CI Tools, GitHub Actions, and Container Images
 

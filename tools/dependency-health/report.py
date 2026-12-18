@@ -60,27 +60,39 @@ def workflow_pins(versions):
                 yield f"{path} and installer disagree on {name}"
 
 
+DIGEST_RE = re.compile(r"@sha256:[0-9a-f]{64}$")
+FROM_RE = re.compile(r"^\s*FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+[Aa][Ss]\s+(\S+))?")
+COMPOSE_IMAGE_RE = re.compile(r"^\s*image:\s*(\S+)", re.M)
+
+
+def _dockerfile_digests(path):
+    stages = set()
+    for line in path.read_text().splitlines():
+        m = FROM_RE.match(line)
+        if not m:
+            continue
+        image, alias = m.group(1), m.group(2)
+        if image != "scratch" and image not in stages and not DIGEST_RE.search(image):
+            yield f"{path} base image should pin an @sha256 digest: {image}"
+        if alias:
+            stages.add(alias)
+
+
+def _compose_digests(path):
+    for m in COMPOSE_IMAGE_RE.finditer(path.read_text()):
+        image = m.group(1).strip("\"'")
+        if not image.startswith("${") and not DIGEST_RE.search(image):
+            yield f"{path} image should pin an @sha256 digest: {image}"
+
+
 def docker_digests():
-    digest_re = re.compile(r"@sha256:[0-9a-f]{64}$")
     for path in sorted(Path("packaging/docker").rglob("*")):
         if not path.is_file():
             continue
         if "Dockerfile" in path.name:
-            stages = set()
-            for line in path.read_text().splitlines():
-                m = re.match(r"^\s*FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+[Aa][Ss]\s+(\S+))?", line)
-                if not m:
-                    continue
-                image, alias = m.group(1), m.group(2)
-                if image != "scratch" and image not in stages and not digest_re.search(image):
-                    yield f"{path} base image should pin an @sha256 digest: {image}"
-                if alias:
-                    stages.add(alias)
+            yield from _dockerfile_digests(path)
         elif path.name.startswith("compose") and path.suffix in (".yml", ".yaml"):
-            for m in re.finditer(r"^\s*image:\s*(\S+)", path.read_text(), re.M):
-                image = m.group(1).strip("\"'")
-                if not image.startswith("${") and not digest_re.search(image):
-                    yield f"{path} image should pin an @sha256 digest: {image}"
+            yield from _compose_digests(path)
 
 
 def cargo_lock_sync():

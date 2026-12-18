@@ -291,6 +291,132 @@ impl FamilyBuilder {
     }
 }
 
+fn flush_family(
+    current: &mut Option<(String, FamilyBuilder)>,
+    families: &mut BTreeMap<String, MetricFamily>,
+) {
+    if let Some((name, builder)) = current.take() {
+        let fam = builder.finish(name.clone());
+        assert!(
+            families.insert(name.clone(), fam).is_none(),
+            "family {name} twice"
+        );
+    }
+}
+
+fn parse_metric_type(kind_str: &str, line: &str) -> MetricType {
+    match kind_str {
+        "counter" => MetricType::Counter,
+        "gauge" => MetricType::Gauge,
+        "histogram" => MetricType::Histogram,
+        "summary" => MetricType::Summary,
+        "untyped" => MetricType::Untyped,
+        other => panic!("unknown TYPE {other:?}: {line}"),
+    }
+}
+
+fn handle_comment_line(
+    line: &str,
+    comment: &str,
+    current: &mut Option<(String, FamilyBuilder)>,
+    families: &mut BTreeMap<String, MetricFamily>,
+    pending_help: &mut Option<String>,
+) {
+    let comment = comment.trim_start();
+    if let Some(rest) = comment.strip_prefix("HELP")
+        && rest.starts_with([' ', '\t'])
+    {
+        let name = rest
+            .split_whitespace()
+            .next()
+            .unwrap_or_else(|| panic!("missing HELP metric name: {line}"));
+        assert!(is_metric_name(name), "metric name {name:?}");
+        if current.as_ref().is_some_and(|(cur, _)| cur != name) {
+            flush_family(current, families);
+        }
+        assert!(!families.contains_key(name), "family {name} twice");
+        *pending_help = Some(name.to_string());
+    } else if let Some(rest) = comment.strip_prefix("TYPE")
+        && rest.starts_with([' ', '\t'])
+    {
+        let mut parts = rest.split_whitespace();
+        let name = parts
+            .next()
+            .unwrap_or_else(|| panic!("missing TYPE metric name: {line}"));
+        let kind_str = parts
+            .next()
+            .unwrap_or_else(|| panic!("missing TYPE kind: {line}"));
+        assert!(parts.next().is_none(), "trailing tokens in TYPE: {line}");
+        assert!(is_metric_name(name), "metric name {name:?}");
+        let kind = parse_metric_type(kind_str, line);
+        if current.as_ref().is_some_and(|(cur, _)| cur != name) {
+            flush_family(current, families);
+        }
+        assert!(
+            !families.contains_key(name) && current.is_none(),
+            "family {name} twice"
+        );
+        if let Some(h) = pending_help.take() {
+            assert_eq!(h, name, "HELP for {h} followed by TYPE for {name}");
+        }
+        *current = Some((name.to_string(), FamilyBuilder::new(kind)));
+    }
+}
+
+fn record_sample(
+    fam_name: &str,
+    builder: &mut FamilyBuilder,
+    sample_name: &str,
+    mut label_set: LabelSet,
+    value_str: &str,
+    line: &str,
+) {
+    match builder {
+        FamilyBuilder::Scalar { kind, metrics, seen } => {
+            assert!(seen.insert(label_set.clone()), "{fam_name}: one label set twice");
+            let v = parse_float(value_str);
+            let value = match *kind {
+                MetricType::Counter => MetricValue::Counter(v),
+                MetricType::Gauge => MetricValue::Gauge(v),
+                _ => MetricValue::Untyped(v),
+            };
+            metrics.push(Metric {
+                labels: label_set,
+                value,
+            });
+        }
+        FamilyBuilder::Histogram { series } => {
+            let suffix = sample_name
+                .strip_prefix(fam_name)
+                .expect("histogram sample matches family");
+            match suffix {
+                "_bucket" => {
+                    let le_str = label_set
+                        .remove("le")
+                        .unwrap_or_else(|| panic!("{fam_name}: _bucket missing le: {line}"));
+                    let le = parse_float(&le_str);
+                    assert!(!le.is_nan(), "{fam_name}: NaN le: {line}");
+                    let count = parse_u64_count(value_str, line);
+                    series.entry(label_set).or_default().buckets.push((le, count));
+                }
+                "_sum" => {
+                    let hb = series.entry(label_set).or_default();
+                    assert!(
+                        hb.sum.replace(parse_float(value_str)).is_none(),
+                        "{fam_name}: duplicate _sum"
+                    );
+                }
+                "_count" => {
+                    let hb = series.entry(label_set).or_default();
+                    let c = parse_u64_count(value_str, line);
+                    assert!(hb.count.replace(c).is_none(), "{fam_name}: duplicate _count");
+                }
+                other => panic!("unexpected histogram suffix {other:?}: {line}"),
+            }
+        }
+    }
+}
+
 /// Parses an export body; panics on anything Prometheus wouldn't read (module docs).
 pub fn parse(text: &str) -> Scrape {
     let mut seen_samples: BTreeSet<(String, LabelSet)> = BTreeSet::new();
@@ -298,73 +424,17 @@ pub fn parse(text: &str) -> Scrape {
     let mut current: Option<(String, FamilyBuilder)> = None;
     let mut pending_help: Option<String> = None;
 
-    let flush = |current: &mut Option<(String, FamilyBuilder)>,
-                 families: &mut BTreeMap<String, MetricFamily>| {
-        if let Some((name, builder)) = current.take() {
-            let fam = builder.finish(name.clone());
-            assert!(
-                families.insert(name.clone(), fam).is_none(),
-                "family {name} twice"
-            );
-        }
-    };
-
     for raw_line in text.lines() {
         let line = raw_line.trim();
         if line.is_empty() {
             continue;
         }
         if let Some(comment) = line.strip_prefix('#') {
-            let comment = comment.trim_start();
-            if let Some(rest) = comment.strip_prefix("HELP")
-                && rest.starts_with([' ', '\t'])
-            {
-                let name = rest
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or_else(|| panic!("missing HELP metric name: {line}"));
-                assert!(is_metric_name(name), "metric name {name:?}");
-                if current.as_ref().is_some_and(|(cur, _)| cur != name) {
-                    flush(&mut current, &mut families);
-                }
-                assert!(!families.contains_key(name), "family {name} twice");
-                pending_help = Some(name.to_string());
-            } else if let Some(rest) = comment.strip_prefix("TYPE")
-                && rest.starts_with([' ', '\t'])
-            {
-                let mut parts = rest.split_whitespace();
-                let name = parts
-                    .next()
-                    .unwrap_or_else(|| panic!("missing TYPE metric name: {line}"));
-                let kind_str = parts
-                    .next()
-                    .unwrap_or_else(|| panic!("missing TYPE kind: {line}"));
-                assert!(parts.next().is_none(), "trailing tokens in TYPE: {line}");
-                assert!(is_metric_name(name), "metric name {name:?}");
-                let kind = match kind_str {
-                    "counter" => MetricType::Counter,
-                    "gauge" => MetricType::Gauge,
-                    "histogram" => MetricType::Histogram,
-                    "summary" => MetricType::Summary,
-                    "untyped" => MetricType::Untyped,
-                    other => panic!("unknown TYPE {other:?}: {line}"),
-                };
-                if current.as_ref().is_some_and(|(cur, _)| cur != name) {
-                    flush(&mut current, &mut families);
-                }
-                assert!(
-                    !families.contains_key(name) && current.is_none(),
-                    "family {name} twice"
-                );
-                if let Some(h) = pending_help.take() {
-                    assert_eq!(h, name, "HELP for {h} followed by TYPE for {name}");
-                }
-                current = Some((name.to_string(), FamilyBuilder::new(kind)));
-            }
+            handle_comment_line(line, comment, &mut current, &mut families, &mut pending_help);
             continue;
         }
 
-        let (sample_name, mut label_set, value_str) = parse_sample_line(line);
+        let (sample_name, label_set, value_str) = parse_sample_line(line);
         assert!(
             seen_samples.insert((sample_name.clone(), label_set.clone())),
             "a sample twice: {line}"
@@ -378,7 +448,7 @@ pub fn parse(text: &str) -> Scrape {
             None => false,
         };
         if !belongs {
-            flush(&mut current, &mut families);
+            flush_family(&mut current, &mut families);
             if let Some(h) = pending_help.take() {
                 assert_eq!(h, sample_name, "HELP for {h} followed by sample {sample_name}");
             }
@@ -387,52 +457,9 @@ pub fn parse(text: &str) -> Scrape {
         }
 
         let (fam_name, builder) = current.as_mut().expect("current family set");
-        match builder {
-            FamilyBuilder::Scalar { kind, metrics, seen } => {
-                assert!(seen.insert(label_set.clone()), "{fam_name}: one label set twice");
-                let v = parse_float(value_str);
-                let value = match *kind {
-                    MetricType::Counter => MetricValue::Counter(v),
-                    MetricType::Gauge => MetricValue::Gauge(v),
-                    _ => MetricValue::Untyped(v),
-                };
-                metrics.push(Metric {
-                    labels: label_set,
-                    value,
-                });
-            }
-            FamilyBuilder::Histogram { series } => {
-                let suffix = sample_name
-                    .strip_prefix(fam_name.as_str())
-                    .expect("histogram sample matches family");
-                match suffix {
-                    "_bucket" => {
-                        let le_str = label_set
-                            .remove("le")
-                            .unwrap_or_else(|| panic!("{fam_name}: _bucket missing le: {line}"));
-                        let le = parse_float(&le_str);
-                        assert!(!le.is_nan(), "{fam_name}: NaN le: {line}");
-                        let count = parse_u64_count(value_str, line);
-                        series.entry(label_set).or_default().buckets.push((le, count));
-                    }
-                    "_sum" => {
-                        let hb = series.entry(label_set).or_default();
-                        assert!(
-                            hb.sum.replace(parse_float(value_str)).is_none(),
-                            "{fam_name}: duplicate _sum"
-                        );
-                    }
-                    "_count" => {
-                        let hb = series.entry(label_set).or_default();
-                        let c = parse_u64_count(value_str, line);
-                        assert!(hb.count.replace(c).is_none(), "{fam_name}: duplicate _count");
-                    }
-                    other => panic!("unexpected histogram suffix {other:?}: {line}"),
-                }
-            }
-        }
+        record_sample(fam_name, builder, &sample_name, label_set, value_str, line);
     }
-    flush(&mut current, &mut families);
+    flush_family(&mut current, &mut families);
     assert!(pending_help.is_none(), "dangling HELP without samples");
     Scrape { families }
 }

@@ -11,8 +11,8 @@ never checked for advisories or malware reports, on a PR or daily. Reported in t
   command (including when `uv` has global options before the subcommand or when split across a
   YAML folded scalar `run: >-`);
 - a script with its own dependency block (`# /// script`);
-- a tracked `.py` file importing a non-stdlib, non-local module that is not declared in a
-  tracked `pyproject.toml` and locked in a tracked `uv.lock`.
+- a tracked `.py` file importing a non-stdlib, non-local module that is not declared in its
+  enclosing `pyproject.toml` and locked in its adjacent `uv.lock`.
 
 Skipped for command scanning: Markdown, and comments other than `# /// script`.
 
@@ -29,10 +29,14 @@ import tomllib
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 
+PYPROJECT = "pyproject.toml"
+UV_LOCK = "uv.lock"
+MSG_NO_LOCK = "installs packages without a lockfile"
+
 # What a manifest needs beside it: the lockfiles OSV-Scanner reads (the same names are in
 # check-osv.sh and in ci.yml's `deps` filter).
 LOCKS = {
-    "pyproject.toml": ("uv.lock", "poetry.lock", "pdm.lock", "pylock.toml", "pylock.*.toml"),
+    PYPROJECT: (UV_LOCK, "poetry.lock", "pdm.lock", "pylock.toml", "pylock.*.toml"),
     "Pipfile": ("Pipfile.lock",),
 }
 # These hold the commands as patterns and test cases.
@@ -48,12 +52,13 @@ HINT = "declare the package in a pyproject.toml, commit its uv.lock and install 
 # Quotes, commas and brackets become spaces, so `["pip", "install", "foo"]` reads as a command.
 PLAIN = str.maketrans("\"'`,[]()", " " * 8)
 INSTALLS = [
-    re.compile(r"(?<![\w.:-])(?:(?:[\w.~$-]|/(?!/))+/)?pip[\d.]*[ \t]+(?:-\S+[ \t]+)*(?:install|sync)\b"),
-    re.compile(r"(?<![\w.:-])(?:(?:[\w.~$-]|/(?!/))+/)?(?:uvx[ \t]+\S|pipx[ \t]+(?:install|inject|run)\b)"),
+    re.compile(r"(?<![\w-])pip[\d.]*[ \t]+(?:-\S+[ \t]+)*(?:install|sync)\b"),
+    re.compile(r"(?<![\w-])uvx[ \t]+\S"),
+    re.compile(r"(?<![\w-])pipx[ \t]+(?:install|inject|run)\b"),
 ]
 INLINE = re.compile(r"^#[ \t]*///[ \t]*script\b", re.M)
 FOLDED_HEADER = re.compile(r"^([ \t]*)(?:-[ \t]+)?[\w.-]+:[ \t]*>[+-]?\d*[+-]?[ \t]*(?:#.*)?$")
-UV_CMD = re.compile(r"(?<![\w.:-])(?:(?:[\w.~$-]|/(?!/))+/)?uv(?=[ \t])")
+UV_CMD = re.compile(r"(?<![\w-])uv(?=[ \t])")
 # Only value-taking options from `uv --help` and `uv run --help` (boolean flags such as
 # `--native-tls`, `--system-certs`, `-m`/`--module`, `--compile-bytecode` must NOT be here).
 UV_GLOBAL_VALUE_OPTS = frozenset({
@@ -121,6 +126,44 @@ def _norm_dist(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
+def _should_fold_next(lines: list[str], idx: int, block_indent: int) -> bool:
+    if idx + 1 >= len(lines):
+        return False
+    nxt = lines[idx + 1]
+    nxt_stripped = nxt.lstrip(" \t")
+    if nxt_stripped in ("", "\n", "\r\n") or nxt_stripped.startswith("#"):
+        return False
+    return (len(nxt) - len(nxt_stripped)) >= block_indent
+
+
+def _replace_eol_with_spaces(line: str) -> str:
+    if line.endswith("\r\n"):
+        return line[:-2] + "  "
+    if line.endswith("\n"):
+        return line[:-1] + " "
+    return line
+
+
+def _fold_block(lines: list[str], out: list[str], start: int, header_indent: int) -> int:
+    block_indent: int | None = None
+    j = start
+    while j < len(lines):
+        raw = lines[j]
+        stripped = raw.lstrip(" \t")
+        if stripped in ("", "\n", "\r\n"):
+            j += 1
+            continue
+        indent = len(raw) - len(stripped)
+        if indent <= header_indent:
+            break
+        if block_indent is None:
+            block_indent = indent
+        if indent == block_indent and not stripped.startswith("#") and _should_fold_next(lines, j, block_indent):
+            out[j] = _replace_eol_with_spaces(out[j])
+        j += 1
+    return j
+
+
 def _fold_yaml_scalars(text: str) -> str:
     """Replace newlines inside YAML folded scalar blocks (`key: >`, `run: >-`) with spaces.
 
@@ -134,34 +177,90 @@ def _fold_yaml_scalars(text: str) -> str:
         if not m:
             i += 1
             continue
-        header_indent = len(m.group(1))
-        block_indent: int | None = None
-        j = i + 1
-        while j < len(lines):
-            raw = lines[j]
-            stripped = raw.lstrip(" \t")
-            if stripped in ("", "\n", "\r\n"):
-                j += 1
-                continue
-            indent = len(raw) - len(stripped)
-            if indent <= header_indent:
-                break
-            if block_indent is None:
-                block_indent = indent
-            if indent == block_indent and not stripped.startswith("#"):
-                # Peek next line: if it's also a non-empty non-comment line at block_indent, fold newline.
-                if j + 1 < len(lines):
-                    nxt = lines[j + 1]
-                    nxt_stripped = nxt.lstrip(" \t")
-                    nxt_indent = len(nxt) - len(nxt_stripped)
-                    if nxt_stripped not in ("", "\n", "\r\n") and nxt_indent >= block_indent and not nxt_stripped.startswith("#"):
-                        if out[j].endswith("\r\n"):
-                            out[j] = out[j][:-2] + "  "
-                        elif out[j].endswith("\n"):
-                            out[j] = out[j][:-1] + " "
-            j += 1
-        i = j
+        i = _fold_block(lines, out, i + 1, len(m.group(1)))
     return "".join(out)
+
+
+def _in_url_path(plain: str, start: int) -> bool:
+    line_start = plain.rfind("\n", 0, start) + 1
+    token_start = start
+    while token_start > line_start and plain[token_start - 1] not in " \t;&|":
+        token_start -= 1
+    return "://" in plain[token_start:start]
+
+
+def _tokenize_shell_cmd(plain: str, pos: int) -> list[str]:
+    tokens: list[str] = []
+    for tm in TOKEN_RE.finditer(plain, pos):
+        tok = tm.group(0)
+        if tok in (";", "&", "|", "#", "\n"):
+            break
+        tokens.append(tok)
+    return tokens
+
+
+def _skip_uv_global_opts(tokens: list[str]) -> int:
+    idx = 0
+    while idx < len(tokens) and tokens[idx].startswith("-"):
+        opt = tokens[idx]
+        idx += 1
+        if "=" not in opt and opt in UV_GLOBAL_VALUE_OPTS and idx < len(tokens):
+            idx += 1
+    return idx
+
+
+def _parse_uv_run_short_opt(tok: str, rest: list[str], r_idx: int) -> tuple[int, bool]:
+    """Advance past a short option/cluster (e.g. `-w pkg`, `-wpkg`, `-qw pkg`) and flag `-w`."""
+    ad_hoc = False
+    r_idx += 1
+    shorts = tok[1:]
+    for pos, ch in enumerate(shorts):
+        if ch in UV_RUN_SHORT_VALUE_CHARS:
+            ad_hoc = ch == "w"
+            if pos == len(shorts) - 1 and r_idx < len(rest):
+                r_idx += 1
+            break
+    return r_idx, ad_hoc
+
+
+def _check_uv_run(rest: list[str], line: int) -> tuple[int, str] | None:
+    """Parse options belonging to `uv run` itself; stop at `--` or the first positional command."""
+    r_idx = 0
+    has_lock_flag = False
+    has_no_project = False
+    has_ad_hoc = False
+    while r_idx < len(rest):
+        tok = rest[r_idx]
+        if tok == "--" or not tok.startswith("-"):
+            break
+        if tok.startswith("--"):
+            opt_name = tok.split("=", 1)[0]
+            has_ad_hoc = has_ad_hoc or opt_name in UV_RUN_AD_HOC_OPTS
+            has_lock_flag = has_lock_flag or opt_name in ("--locked", "--frozen")
+            has_no_project = has_no_project or opt_name == "--no-project"
+            r_idx += 1
+            if "=" not in tok and opt_name in UV_RUN_VALUE_OPTS and r_idx < len(rest):
+                r_idx += 1
+        else:
+            r_idx, short_ad_hoc = _parse_uv_run_short_opt(tok, rest, r_idx)
+            has_ad_hoc = has_ad_hoc or short_ad_hoc
+    if has_ad_hoc:
+        return (line, MSG_NO_LOCK)
+    if not (has_lock_flag or has_no_project):
+        return (line, "runs `uv run` without `--locked`")
+    return None
+
+
+def _check_uv_subcommand(subcmd: str, rest: list[str], line: int) -> tuple[int, str] | None:
+    if subcmd == "pip" and any(t in ("install", "sync") for t in rest):
+        return (line, MSG_NO_LOCK)
+    if subcmd == "tool" and any(t in ("install", "run", "inject") for t in rest):
+        return (line, MSG_NO_LOCK)
+    if subcmd == "sync" and not any(t in ("--locked", "--frozen") for t in rest):
+        return (line, "runs `uv sync` without `--locked`")
+    if subcmd == "run":
+        return _check_uv_run(rest, line)
+    return None
 
 
 def _check_uv_commands(plain: str, orig: str) -> list[tuple[int, str]]:
@@ -169,81 +268,15 @@ def _check_uv_commands(plain: str, orig: str) -> list[tuple[int, str]]:
     findings: list[tuple[int, str]] = []
     for m in UV_CMD.finditer(plain):
         start = m.start()
-        if in_comment(orig, start):
+        if in_comment(orig, start) or _in_url_path(plain, start):
             continue
-        # Tokenize until a shell separator, comment, or newline.
-        tokens: list[str] = []
-        for tm in TOKEN_RE.finditer(plain, m.end()):
-            tok = tm.group(0)
-            if tok in (";", "&", "|", "#", "\n"):
-                break
-            tokens.append(tok)
-        if not tokens:
-            continue
-
-        # Skip global `uv` options before the subcommand.
-        idx = 0
-        while idx < len(tokens) and tokens[idx].startswith("-"):
-            opt = tokens[idx]
-            idx += 1
-            if "=" not in opt and opt in UV_GLOBAL_VALUE_OPTS and idx < len(tokens):
-                idx += 1
+        tokens = _tokenize_shell_cmd(plain, m.end())
+        idx = _skip_uv_global_opts(tokens)
         if idx >= len(tokens):
             continue
-
-        subcmd = tokens[idx]
-        rest = tokens[idx + 1 :]
         line = orig.count("\n", 0, start) + 1
-
-        if subcmd == "pip":
-            if any(t in ("install", "sync") for t in rest):
-                findings.append((line, "installs packages without a lockfile"))
-        elif subcmd == "tool":
-            if any(t in ("install", "run", "inject") for t in rest):
-                findings.append((line, "installs packages without a lockfile"))
-        elif subcmd == "sync":
-            has_lock_flag = any(t in ("--locked", "--frozen") for t in rest)
-            if not has_lock_flag:
-                findings.append((line, "runs `uv sync` without `--locked`"))
-        elif subcmd == "run":
-            # Parse options belonging to `uv run` itself; stop at `--` or the first positional command/script.
-            r_idx = 0
-            has_lock_flag = False
-            has_no_project = False
-            has_ad_hoc = False
-            while r_idx < len(rest):
-                tok = rest[r_idx]
-                if tok == "--":
-                    break
-                if not tok.startswith("-"):
-                    break
-                opt_name = tok.split("=", 1)[0]
-                if tok.startswith("--"):
-                    if opt_name in UV_RUN_AD_HOC_OPTS:
-                        has_ad_hoc = True
-                    elif opt_name in ("--locked", "--frozen"):
-                        has_lock_flag = True
-                    elif opt_name == "--no-project":
-                        has_no_project = True
-                    r_idx += 1
-                    if "=" not in tok and opt_name in UV_RUN_VALUE_OPTS and r_idx < len(rest):
-                        r_idx += 1
-                else:
-                    # Short option or cluster (e.g. `-w pkg`, `-wpkg`, `-qw pkg`, `-p3.13`).
-                    r_idx += 1
-                    shorts = tok[1:]
-                    for pos, ch in enumerate(shorts):
-                        if ch in UV_RUN_SHORT_VALUE_CHARS:
-                            if ch == "w":
-                                has_ad_hoc = True
-                            # Value is the rest of this token if non-empty, else the next token.
-                            if pos == len(shorts) - 1 and r_idx < len(rest):
-                                r_idx += 1
-                            break
-            if has_ad_hoc:
-                findings.append((line, "installs packages without a lockfile"))
-            elif not (has_lock_flag or has_no_project):
-                findings.append((line, "runs `uv run` without `--locked`"))
+        if finding := _check_uv_subcommand(tokens[idx], tokens[idx + 1 :], line):
+            findings.append(finding)
     return findings
 
 
@@ -267,9 +300,9 @@ def check_text(text: str) -> list[tuple[int, str]]:
     plain = folded.replace("\\\n", "  ").replace(",\n", "  ").translate(PLAIN)
     installs = [m for pattern in INSTALLS for m in pattern.finditer(plain)]
     found: list[tuple[int, str]] = [
-        (text.count("\n", 0, m.start()) + 1, "installs packages without a lockfile")
+        (text.count("\n", 0, m.start()) + 1, MSG_NO_LOCK)
         for m in installs
-        if not in_comment(text, m.start())
+        if not in_comment(text, m.start()) and not _in_url_path(plain, m.start())
     ]
     found += _check_uv_commands(plain, text)
     found += [(text.count("\n", 0, m.start()) + 1, "declares dependencies inside a script") for m in INLINE.finditer(text)]
@@ -281,38 +314,47 @@ def in_comment(text: str, pos: int) -> bool:
     return line.startswith(("#", "//"))
 
 
-def _project_packages(root: Path, project_dir: PurePosixPath, tracked: set[str]) -> tuple[set[str], set[str]]:
+def _read_toml_file(file: Path) -> dict | None:
+    if not file.is_file() or file.is_symlink():
+        return None
+    try:
+        return tomllib.loads(file.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        # Unreadable or malformed manifests yield no declared/locked packages so imports fail closed.
+        return None
+
+
+def _extract_pyproject_declared(data: dict) -> set[str]:
+    project = data.get("project", {})
+    specs = list(project.get("dependencies", []))
+    for group in project.get("optional-dependencies", {}).values():
+        specs.extend(group)
+    for group in data.get("dependency-groups", {}).values():
+        specs.extend(s for s in group if isinstance(s, str))
     declared: set[str] = set()
+    for spec in specs:
+        if m := re.match(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)", spec):
+            declared.add(_norm_dist(m.group(1)))
+    return declared
+
+
+def _extract_uv_lock_packages(data: dict) -> set[str]:
     locked: set[str] = set()
-    pyproj_rel = str(project_dir / "pyproject.toml") if str(project_dir) != "." else "pyproject.toml"
-    lock_rel = str(project_dir / "uv.lock") if str(project_dir) != "." else "uv.lock"
-    if pyproj_rel in tracked:
-        file = root / pyproj_rel
-        if file.is_file() and not file.is_symlink():
-            try:
-                data = tomllib.loads(file.read_text(encoding="utf-8"))
-                project = data.get("project", {})
-                specs = list(project.get("dependencies", []))
-                for group in project.get("optional-dependencies", {}).values():
-                    specs.extend(group)
-                for group in data.get("dependency-groups", {}).values():
-                    specs.extend(s for s in group if isinstance(s, str))
-                for spec in specs:
-                    m = re.match(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)", spec)
-                    if m:
-                        declared.add(_norm_dist(m.group(1)))
-            except (OSError, tomllib.TOMLDecodeError):
-                pass
-    if lock_rel in tracked:
-        file = root / lock_rel
-        if file.is_file() and not file.is_symlink():
-            try:
-                data = tomllib.loads(file.read_text(encoding="utf-8"))
-                for pkg in data.get("package", []):
-                    if isinstance(pkg, dict) and isinstance(pkg.get("name"), str) and pkg.get("source", {}).get("virtual") is None:
-                        locked.add(_norm_dist(pkg["name"]))
-            except (OSError, tomllib.TOMLDecodeError):
-                pass
+    for pkg in data.get("package", []):
+        if isinstance(pkg, dict) and isinstance(pkg.get("name"), str) and pkg.get("source", {}).get("virtual") is None:
+            locked.add(_norm_dist(pkg["name"]))
+    return locked
+
+
+def _project_packages(root: Path, project_dir: PurePosixPath, tracked: set[str]) -> tuple[set[str], set[str]]:
+    pyproj_rel = str(project_dir / PYPROJECT) if str(project_dir) != "." else PYPROJECT
+    lock_rel = str(project_dir / UV_LOCK) if str(project_dir) != "." else UV_LOCK
+    declared = set()
+    if pyproj_rel in tracked and (data := _read_toml_file(root / pyproj_rel)):
+        declared = _extract_pyproject_declared(data)
+    locked = set()
+    if lock_rel in tracked and (data := _read_toml_file(root / lock_rel)):
+        locked = _extract_uv_lock_packages(data)
     return declared, locked
 
 
@@ -326,58 +368,71 @@ def _enclosing_project_dir(script_dir: PurePosixPath, project_dirs: set[PurePosi
         cur = cur.parent
 
 
-def check_imports(root: Path, tracked: set[str]) -> list[str]:
-    py_files = sorted(p for p in tracked if p.endswith(".py"))
-    if not py_files:
-        return []
-    # Track sibling `.py` modules and real packages (`__init__.py`) per directory so non-Python
-    # directories (like `packaging/`) cannot mask undeclared third-party imports.
+def _build_dir_modules(py_files: list[str]) -> dict[PurePosixPath, set[str]]:
+    """Map each directory to sibling `.py` stems and direct subpackages containing `__init__.py`."""
     dir_modules: dict[PurePosixPath, set[str]] = {}
     for p in py_files:
         pp = PurePosixPath(p)
         dir_modules.setdefault(pp.parent, set()).add(pp.stem)
         if pp.name == "__init__.py" and pp.parent != PurePosixPath("."):
             dir_modules.setdefault(pp.parent.parent, set()).add(pp.parent.name)
-    project_dirs = {
-        PurePosixPath(p).parent
-        for p in tracked
-        if PurePosixPath(p).name == "pyproject.toml"
-    }
+    return dir_modules
+
+
+def _imported_top_modules(tree: ast.AST) -> list[tuple[int, str]]:
+    found: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            found.extend((node.lineno, alias.name.split(".")[0]) for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            found.append((node.lineno, node.module.split(".")[0]))
+    return found
+
+
+def _check_file_imports(
+    path: str,
+    file: Path,
+    local_modules: set[str],
+    declared: set[str],
+    locked: set[str],
+) -> list[str]:
+    if file.is_symlink() or not file.is_file():
+        return []
+    try:
+        tree = ast.parse(file.read_text(encoding="utf-8"), filename=path)
+    except (OSError, SyntaxError):
+        return []
+    problems: list[str] = []
+    for lineno, mod in _imported_top_modules(tree):
+        if mod in sys.stdlib_module_names or mod in local_modules:
+            continue
+        dist = _norm_dist(IMPORT_TO_DIST.get(mod.lower(), mod))
+        if dist not in declared:
+            problems.append(f"{path}:{lineno}: imports undeclared Python package '{mod}'")
+        elif dist not in locked:
+            problems.append(f"{path}:{lineno}: imports unlocked Python package '{mod}'")
+    return problems
+
+
+def check_imports(root: Path, tracked: set[str]) -> list[str]:
+    py_files = sorted(p for p in tracked if p.endswith(".py"))
+    if not py_files:
+        return []
+    dir_modules = _build_dir_modules(py_files)
+    project_dirs = {PurePosixPath(p).parent for p in tracked if PurePosixPath(p).name == PYPROJECT}
     project_cache: dict[PurePosixPath, tuple[set[str], set[str]]] = {}
     problems: list[str] = []
     for path in py_files:
-        file = root / path
-        if file.is_symlink() or not file.is_file():
-            continue
-        try:
-            tree = ast.parse(file.read_text(encoding="utf-8"), filename=path)
-        except (OSError, SyntaxError):
-            continue
         script_dir = PurePosixPath(path).parent
         proj_dir = _enclosing_project_dir(script_dir, project_dirs)
         local_modules = set(dir_modules.get(script_dir, ()))
         if proj_dir is not None:
             local_modules.update(dir_modules.get(proj_dir, ()))
-            if proj_dir not in project_cache:
-                project_cache[proj_dir] = _project_packages(root, proj_dir, tracked)
-            declared, locked = project_cache[proj_dir]
+            declared, locked = project_cache.setdefault(proj_dir, _project_packages(root, proj_dir, tracked))
         else:
             local_modules.update(dir_modules.get(PurePosixPath("."), ()))
             declared, locked = set(), set()
-        for node in ast.walk(tree):
-            mods: list[str] = []
-            if isinstance(node, ast.Import):
-                mods = [alias.name.split(".")[0] for alias in node.names]
-            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-                mods = [node.module.split(".")[0]]
-            for mod in mods:
-                if mod in sys.stdlib_module_names or mod in local_modules:
-                    continue
-                dist = _norm_dist(IMPORT_TO_DIST.get(mod.lower(), mod))
-                if dist not in declared:
-                    problems.append(f"{path}:{node.lineno}: imports undeclared Python package '{mod}'")
-                elif dist not in locked:
-                    problems.append(f"{path}:{node.lineno}: imports unlocked Python package '{mod}'")
+        problems.extend(_check_file_imports(path, root / path, local_modules, declared, locked))
     return problems
 
 

@@ -221,6 +221,16 @@ def crate_last_release_date(data):
     return max(dates) if dates else None
 
 
+def _check_rust_crate(name, locked, data, stale_cutoff):
+    if any(v["num"] == locked and v.get("yanked") for v in data.get("versions", [])):
+        yield f"Cargo {name} {locked}: yanked"
+    last_release = crate_last_release_date(data)
+    if last_release and date.fromisoformat(last_release) < stale_cutoff and not accepted("stale-release", name):
+        yield f"Cargo {name}: no release in 2 years (last {last_release})"
+    if update := crate_update(locked, data):
+        yield f"Cargo {name} update: {locked} -> {update}"
+
+
 def rust_packages(repos, direct_crates=None):
     direct = set()
     for path in files():
@@ -239,15 +249,8 @@ def rust_packages(repos, direct_crates=None):
             time.sleep(1)  # crates.io API policy, one request per second
             crates[name] = fetch(f"https://crates.io/api/v1/crates/{name}")
         data = crates[name]
-        repo_url = data["crate"]["repository"]
-        repos[name] = repo_url
-        if any(v["num"] == locked and v.get("yanked") for v in data.get("versions", [])):
-            yield f"Cargo {name} {locked}: yanked"
-        last_release = crate_last_release_date(data)
-        if last_release and date.fromisoformat(last_release) < stale_cutoff and not accepted("stale-release", name):
-            yield f"Cargo {name}: no release in 2 years (last {last_release})"
-        if update := crate_update(locked, data):
-            yield f"Cargo {name} update: {locked} -> {update}"
+        repos[name] = data["crate"]["repository"]
+        yield from _check_rust_crate(name, locked, data, stale_cutoff)
 
 
 def go_repository(name):
@@ -324,6 +327,27 @@ def project_status(repo, info=None):
     return None
 
 
+def _accepted_risk_used(risk, entry, npm_keys, unmapped_urls, direct_crates, projects):
+    if risk == "deprecated":
+        return entry in npm_keys
+    if risk == "unmapped":
+        return entry in unmapped_urls
+    if risk == "stale-release":
+        return entry in direct_crates
+    if risk in {"low-stars", "quiet", "archived", "maintenance-notice"}:
+        return entry in projects
+    return True
+
+
+def _recheck_accepted(projects, unmapped_urls, direct_crates):
+    _, all_npm = npm_versions()
+    npm_keys = {f"{name} {ver}" for name, ver in all_npm}
+    for risk, entries in ACCEPTED.items():
+        for entry in sorted(entries):
+            prefix = "Recheck" if _accepted_risk_used(risk, entry, npm_keys, unmapped_urls, direct_crates, projects) else "Unused"
+            yield f"{prefix} accepted risk ({risk}): {entry}"
+
+
 def weekly():
     repos = {}
     direct_crates = set()
@@ -336,27 +360,14 @@ def weekly():
         repo = github_repo(url)
         if repo:
             projects.add(repo)
-        else:
-            if url:
-                unmapped_urls.add(url)
-            if not accepted("unmapped", url):
-                yield f"Check upstream manually (no GitHub mapping): {name}"
+            continue
+        if url:
+            unmapped_urls.add(url)
+        if not accepted("unmapped", url):
+            yield f"Check upstream manually (no GitHub mapping): {name}"
     with ThreadPoolExecutor(max_workers=3) as pool:
         yield from filter(None, pool.map(project_status, sorted(projects)))
-    _, all_npm = npm_versions()
-    npm_keys = {f"{name} {ver}" for name, ver in all_npm}
-    for risk, entries in ACCEPTED.items():
-        for entry in sorted(entries):
-            if risk == "deprecated" and entry not in npm_keys:
-                yield f"Unused accepted risk ({risk}): {entry}"
-            elif risk == "unmapped" and entry not in unmapped_urls:
-                yield f"Unused accepted risk ({risk}): {entry}"
-            elif risk == "stale-release" and entry not in direct_crates:
-                yield f"Unused accepted risk ({risk}): {entry}"
-            elif risk in {"low-stars", "quiet", "archived", "maintenance-notice"} and entry not in projects:
-                yield f"Unused accepted risk ({risk}): {entry}"
-            else:
-                yield f"Recheck accepted risk ({risk}): {entry}"
+    yield from _recheck_accepted(projects, unmapped_urls, direct_crates)
     for name in re.findall(r"dependency-name: (\S+)", Path(".github/dependabot.yml").read_text()):
         yield f"Recheck Dependabot hold: {name}"
     for entry in toml("osv-scanner.toml").get("IgnoredVulns", []):

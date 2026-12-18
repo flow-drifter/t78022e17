@@ -47,6 +47,8 @@ jobs:
       - name: Install pinned analysis tools and project dependencies
         run: |
           scripts/install-ci-tool.sh cargo-machete
+          # Pre-install the pinned Rust toolchain sequentially before parallel `cargo metadata` calls.
+          cargo --version
           for root in tools/dependency-health ui browser-extension; do
             npm ci --prefix "$root" --ignore-scripts --prefer-offline --no-audit --no-fund
           done
