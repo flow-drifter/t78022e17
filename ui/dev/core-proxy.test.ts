@@ -26,7 +26,7 @@ describe("coreTarget", () => {
     ["https://[0:0:0:0:0:0:0:1]:8443", "https://[::1]:8443", false],
     ["http://127.0.0.1:8080", "http://127.0.0.1:8080", false],
     ["https://192.0.2.10:8443", "https://192.0.2.10:8443", true],
-    ["https://[fd00::10]:8443", "https://[fd00::10]:8443", true],
+    ["https://[fdab:cdef:1234::10]:8443", "https://[fdab:cdef:1234::10]:8443", true],
     ["https://[::ffff:127.0.0.1]:8443", "https://[::ffff:7f00:1]:8443", true],
     ["https://core.home.arpa:8443", "https://core.home.arpa:8443", true],
     ["https://localhost:8443", "https://localhost:8443", true],
