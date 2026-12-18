@@ -2436,8 +2436,8 @@ async fn declared_addresses_are_hosts_but_never_in_the_certificate() {
 
 /// With the operator's certificate (`web.tls = file`) for a name and the service ports bound to
 /// one address, the links name the HTTPS ports by a name the certificate covers rather than by
-/// the bind address it doesn't: the name the browser came by, or the certificate's own when it
-/// came by address. A public downloads URL still wins.
+/// the bind address it doesn't: the name the browser came by, or, when it came by address, the
+/// first of the certificate's names the `Host` allowlist takes. A public downloads URL still wins.
 #[tokio::test(flavor = "multi_thread")]
 async fn file_certificate_links_use_the_name_it_covers() {
     let ca_key = rcgen::KeyPair::generate().unwrap();
@@ -2446,7 +2446,8 @@ async fn file_certificate_links_use_the_name_it_covers() {
     let ca_cert = ca.self_signed(&ca_key).unwrap();
     let issuer = rcgen::Issuer::new(ca, ca_key);
     let leaf_key = rcgen::KeyPair::generate().unwrap();
-    let leaf = rcgen::CertificateParams::new(vec!["core.home.arpa".to_owned()])
+    // Its first name isn't one of core's (`web.names`), so the Host allowlist would refuse it.
+    let leaf = rcgen::CertificateParams::new(vec!["other.test".to_owned(), "core.home.arpa".to_owned()])
         .unwrap()
         .signed_by(&leaf_key, &issuer)
         .unwrap();

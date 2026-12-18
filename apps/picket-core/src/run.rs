@@ -333,7 +333,7 @@ async fn open_after_recovery(
             lanca_rt: Default::default(),
             core_ips: ArcSwap::from_pointee(crate::net::local_ips()),
             web_cert: std::sync::OnceLock::new(),
-            web_file_name: std::sync::OnceLock::new(),
+            web_file_names: std::sync::OnceLock::new(),
             services: std::sync::OnceLock::new(),
             clock: clock.clone(),
             dir_lock: Arc::new(

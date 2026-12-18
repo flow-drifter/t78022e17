@@ -383,10 +383,12 @@ def connect(edge: str, controller: str) -> None:
     api("PUT", "/secrets/e2_unifi", {"value": c["api_key"]})
     settings = {"url": c["url"], "api_key_secret": "e2_unifi", "pin_sha256": c["pin_sha256"]}
     generation = api("PUT", f"/unifi/controllers/{edge}", settings)[1]["generation"]  # type: ignore[index]
-    read = until(120, "the edge has read its UniFi controller",
-                 lambda: unifi_status(edge).get("site", {}).get("read_id"))
-    api("POST", f"/unifi/bindings?read_id={read}",
-        {"upsert": [{"edge": edge, "generation": generation, "object": c["network"], "profile": "default"}]})
+    until(120, "the edge has read its UniFi controller",
+          lambda: unifi_status(edge).get("site", {}).get("read_id"))
+    # A save sends back the token of the preview of the same change.
+    change = {"upsert": [{"edge": edge, "generation": generation, "object": c["network"], "profile": "default"}]}
+    token = api("POST", "/unifi/preview", change)[1]["edges"][0]["token"]  # type: ignore[index]
+    api("POST", f"/unifi/bindings?token={token}", change)
 
 
 def unifi_status(edge: str) -> dict:

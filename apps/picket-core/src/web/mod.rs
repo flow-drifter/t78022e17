@@ -337,16 +337,24 @@ fn der_matches(der: &[u8], names: &[String], now: Option<Timestamp>) -> bool {
     have == names
 }
 
-/// The first name `der` covers that a URL can carry: a DNS name, not a wildcard.
-fn first_dns_name(der: &[u8]) -> Option<String> {
-    let (_, cert) = x509_parser::parse_x509_certificate(der).ok()?;
-    let san = cert.subject_alternative_name().ok()??;
-    san.value.general_names.iter().find_map(|g| match g {
-        x509_parser::extensions::GeneralName::DNSName(n) if !n.starts_with('*') => {
-            Some(n.to_ascii_lowercase())
-        }
-        _ => None,
-    })
+/// The names `der` covers that a URL can carry: DNS names, not wildcards.
+fn dns_names(der: &[u8]) -> Vec<String> {
+    let Ok((_, cert)) = x509_parser::parse_x509_certificate(der) else {
+        return Vec::new();
+    };
+    let Ok(Some(san)) = cert.subject_alternative_name() else {
+        return Vec::new();
+    };
+    san.value
+        .general_names
+        .iter()
+        .filter_map(|g| match g {
+            x509_parser::extensions::GeneralName::DNSName(n) if !n.starts_with('*') => {
+                Some(n.to_ascii_lowercase())
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// Builds a rustls key from PEM chain + key text.
@@ -696,14 +704,15 @@ pub fn bind_services(state: &SharedState, any_port: bool) -> Result<BoundService
             let _ = state.web_cert.set(swap.clone());
         }
         Some((_, swap)) => {
-            let name = swap
+            let names = swap
                 .0
                 .load()
                 .cert
                 .first()
-                .and_then(|c| first_dns_name(c.as_ref()));
+                .map(|c| dns_names(c.as_ref()))
+                .unwrap_or_default();
             #[expect(clippy::let_underscore_must_use, reason = "OnceLock: first setter wins")]
-            let _ = state.web_file_name.set(name);
+            let _ = state.web_file_names.set(names);
         }
     }
     let tls = tls.map(|(c, _)| c);
@@ -758,8 +767,9 @@ pub struct ServiceUrls {
 /// the host the browser used. Over TLS, a browser that came by name has the HTTPS ports named by
 /// that name: every HTTPS port presents the certificate it was checked against, and an address
 /// may be one the certificate doesn't cover. One that came by address gets a name the certificate
-/// covers: core's with the LAN CA's certificate, the first DNS name of the operator's, and an
-/// address only when that names none. Nothing before the ports start, or without a usable `Host`.
+/// covers and the `Host` allowlist takes: core's with the LAN CA's certificate, the first of the
+/// operator's certificate's DNS names among core's names (`web.names`), and an address only when
+/// there is none. Nothing before the ports start, or without a usable `Host`.
 pub fn service_urls(state: &SharedState, authority: Option<&str>, tls: bool) -> ServiceUrls {
     let (Some(running), Some(host)) = (
         state.services.get(),
@@ -771,7 +781,13 @@ pub fn service_urls(state: &SharedState, authority: Option<&str>, tls: bool) -> 
         .then(|| match host.parse::<IpAddr>() {
             Err(_) => Some(host.clone()),
             Ok(_) if state.web_cert.get().is_some() => state.settings().web_names().into_iter().next(),
-            Ok(_) => state.web_file_name.get().cloned().flatten(),
+            Ok(_) => {
+                let names = state.settings().web_names();
+                state
+                    .web_file_names
+                    .get()
+                    .and_then(|covered| covered.iter().find(|n| names.contains(n)).cloned())
+            }
         })
         .flatten();
     let url = |scheme: &str, at: SocketAddr, name: Option<&String>| {
@@ -843,10 +859,10 @@ mod tests {
         }
     }
 
-    /// A link carries the operator's certificate's first plain DNS name: never a wildcard, and
-    /// none from a certificate of addresses alone.
+    /// The operator's certificate's plain DNS names: never a wildcard, and none from a
+    /// certificate of addresses alone.
     #[test]
-    fn a_file_certificate_names_its_first_plain_dns_name() {
+    fn a_file_certificate_names_its_plain_dns_names() {
         let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let der = |names: &[&str]| {
             let names = names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
@@ -854,10 +870,15 @@ mod tests {
             p.self_signed(&key).unwrap().der().to_vec()
         };
         assert_eq!(
-            first_dns_name(&der(&["*.example.test", "Core.Example.Test", "192.0.2.10"])),
-            Some("core.example.test".into())
+            dns_names(&der(&[
+                "*.example.test",
+                "Core.Example.Test",
+                "192.0.2.10",
+                "b.example.test"
+            ])),
+            ["core.example.test", "b.example.test"]
         );
-        assert_eq!(first_dns_name(&der(&["192.0.2.10"])), None);
+        assert!(dns_names(&der(&["192.0.2.10"])).is_empty());
     }
 
     async fn connect_from(src: [u8; 4], addr: SocketAddr) -> tokio::net::TcpStream {

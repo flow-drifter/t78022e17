@@ -126,13 +126,7 @@ async fn run(
                 .profiles
                 .get(&profile)
                 .ok_or_else(|| CoreError::NotFound(format!("no profile {profile:?}")))?;
-            // As a profile save checks them, before anything else is looked at.
-            if p.stored.as_ref().is_some_and(|stored| !stored.is_object()) {
-                return Err(CoreError::ConflictCode(
-                    "intent_unreadable",
-                    format!("profile {profile:?}'s stored settings can't be read; save it whole first"),
-                ));
-            }
+            // A stale request first, as a profile save checks it, before anything else is looked at.
             if opts
                 .base_revision
                 .is_some_and(|base| profile_live::revision(p) != base)
@@ -140,6 +134,12 @@ async fn run(
                 return Err(CoreError::ConflictCode(
                     "intent_changed",
                     "this profile changed since its settings were read: read it again and act on what it holds now".into(),
+                ));
+            }
+            if p.stored.as_ref().is_some_and(|stored| !stored.is_object()) {
+                return Err(CoreError::ConflictCode(
+                    "intent_unreadable",
+                    format!("profile {profile:?}'s stored settings can't be read; save it whole first"),
                 ));
             }
             let (mut block, mut trial) = (p.edge.block.clone(), p.trial_bundles.clone());
