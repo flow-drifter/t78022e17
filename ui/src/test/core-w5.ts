@@ -1,45 +1,15 @@
 // Core's wave-5 answers (logs, attribution, trials, evidence, lookups, DNSSEC, extension builds,
-// config export), captured from a real picket-core built from c58ba80 with data: manual feeds in
-// a block bundle and a trial bundle, a profile that alerts on security feeds, a client, a lookup
-// provider and records posted through the edge API by a registered edge (ui/scripts/capture-w5.mjs).
-// Since 720be97 also: the UI events core sent meanwhile (`events`), a revoke the edge acknowledged
-// (the `… (revoked)` captures), devices with their MACs, evidence pages (`/alerts/{paged}/…`), the
-// per-edge trial metric and a LAN CA rotation with core's refusals (`PUT /settings lanca.zones (…)`,
-// `/settings (rotating)`, `(rotating, edge offline)`, `(rotated)`).
-// Recaptured from core c58ba80: rotations with `lanca.rotate_from` and its refusals (`(no
-// rotate_from)`, `(stale rotate_from)`, `(replaced root)`), the edge's `cert_roots`, a second core
-// whose clock isn't synchronised (`/settings (clock not synchronised)` and its 503), the `lanca`
-// events, a sync lookup provider's block (`/alerts/{lookup block}`), a second edge (`second edge`)
-// whose copy makes `/alerts/{paged}` one of several edges and comes first on its evidence pages
-// (newest stored first), and core 720be97's evidence cursor refused (`(old cursor)`).
-// Recaptured from core 07acc1c: `lanca_root_changed` for a replaced root, `(null rotate_from)`,
-// the `lanca` events naming the `previous` root, `lanca_served` and `dnssec_queued` events,
-// devices keyed by a former client's name (`laptop`) and by an entry
-// without MACs (`phone`), the lookup block's record (`/logs/{seq 18}`, a decimal score), every
-// kind of `limit` and the backtest's `days` and `k` out of range (`limits`), and a self-test that
-// passed (this capture's core reached quad9).
-// Recaptured from core a3eb6d5: the coalesced `alert` and `feed_run` events (each lists what
-// changed since the previous one), among them a burst of 100 alerts raised and bulk-deleted
-// (`DELETE /alerts (burst)`), whose events list 64 and say the rest went unlisted
-// (`alerts_truncated`: `capturedTruncated`); `dnssec_queued` with every kind of queue change; and
-// a lookup's `detail` as a JSON object in a record (`/logs/{seq 9}`, `/logs/{seq 18}`).
-// Adapted by hand to core 5ef64b0, not recaptured: the settings views (#160: `lanca.listeners`
-// in place of `lanca.previous` and `can_rotate`, and no `(previous root in use)` refusal or
-// `previous_dropped` event; A-50: `version`) and the alerts' `area` (A-9). The edge, listener and
-// fingerprints in them are the capture's own. The rotation part of ui/scripts/capture-w5.mjs was
-// changed to match and has not been run against that core.
-// Adapted by hand to the core of decision record 0070, not recaptured: each record's `context`
-// (A-17: the listener and the versions the record logged; `head`, `built_at` and `edge_config`
-// null as for versions core no longer keeps, `reason` null as from an older edge, `since`
-// incomplete) and the `temp_allow` events' `grants` (A-26: 0, the capture asked for none).
-// Adapted by hand to #159's ordered job snapshots, not recaptured: each `job` event's
-// `snapshot_epoch` ("w5-jobs-epoch") and monotonic `snapshot_seq` (1..4).
-// Adapted by hand to #804, not recaptured: the controller's IDs of the devices (`id`, `device_id`),
-// `c-tablet`, `c-laptop`, `c-phone` and `c-02` for the MAC ending in 02.
-// Adapted by hand to core.db version 53, not recaptured: the temporary allows' `profile`.
+// a LAN CA rotation and the UI events core sent meanwhile), captured by ui/scripts/capture-w5.mjs
+// from a real picket-core with data: manual feeds in a block bundle and a trial bundle, a profile
+// that alerts on security feeds, a lookup provider asking the `quad9` group, two edges posting
+// records through the edge API, and the first edge's UniFi controller, which lists the tablet
+// (`c-tablet`, 02:11:22:33:44:55) and the MACs ending in 01 and 02 (`c-01`, `c-02`). The script
+// says what each capture is. Recaptured whole for #732, with nothing edited by hand: a capture
+// core's OpenAPI document no longer describes fails test/w5-shapes.test.ts, and is captured again.
 // The mock core answers these GETs from here when a test gives no route of its own.
 import w5 from "./fixtures/w5.json";
 import type { SettingsView, UiEventFrame } from "@/api/types";
+import type { Route } from "./mock-api";
 
 export const W5 = w5 as unknown as Record<string, unknown> & {
   "record ids": Record<string, string>;
@@ -70,6 +40,13 @@ export function capturedTruncated(of: "raised" | "deleted"): Extract<UiEventFram
   if (!f) throw new Error(`no captured truncated alert event (${of})`);
   return f;
 }
+
+/**
+ * `GET unifi/known-devices` as the captured core answers it: the first edge's controller lists the
+ * tablet (`c-tablet`, named "tablet") and the MACs ending in 01 and 02. core.json's core lists
+ * none, so a test that shows the tablet by its name serves this route.
+ */
+export const KNOWN_DEVICES: Route = { method: "GET", path: "/unifi/known-devices", body: W5["/unifi/known-devices"] };
 
 /** The captured record id of the `q` record with this edge `seq`. */
 export function recordId(seq: number): string {

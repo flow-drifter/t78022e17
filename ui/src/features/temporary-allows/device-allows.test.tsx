@@ -25,7 +25,8 @@ function refreshOf(qc: QueryClient, queryKey: QueryKey) {
   return { interval: val(o?.refetchInterval), focus: val(o?.refetchOnWindowFocus) };
 }
 
-const EDGE = "e-5fe9fbe4";
+/** The captured edge, whose controller lists the tablet. */
+const EDGE = W5["trial edge"] as string;
 const DEVICE = "c-tablet";
 const PAGE = `/client-devices/${DEVICE}`;
 /** Core with the captured allows, and the tablet they are for among the edge's clients. */
@@ -35,7 +36,7 @@ const mockDevice = (routes: Route[] = []) =>
     {
       method: "GET",
       path: "/unifi/clients",
-      body: [{ generation: "g1", edge: EDGE, id: DEVICE, mac: "02:aa:bb:cc:dd:01", name: "Tablet", hostname: "tablet", ips: ["192.0.2.10"], active: true, wired: false, groups: [], profiles: [], allowed: [], oui: null, effective: [{ edge: EDGE, assignment: "r1", ordinary: { profile: "p1", selected: "network_profile" }, named: { profiles: ["p1"] } }] }],
+      body: [{ generation: "g1", edge: EDGE, id: DEVICE, mac: "02:11:22:33:44:55", name: "Tablet", hostname: "tablet", ips: ["192.0.2.10"], active: true, wired: false, groups: [], profiles: [], allowed: [], oui: null, effective: [{ edge: EDGE, assignment: "r1", ordinary: { profile: "p1", selected: "network_profile" }, named: { profiles: ["p1"] } }] }],
     },
   ]);
 /** Opens the ended allows, which are read only then. */

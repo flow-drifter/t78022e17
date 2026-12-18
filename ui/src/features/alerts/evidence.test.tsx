@@ -647,9 +647,10 @@ describe("what an alert copies, its counts and copies", () => {
         { method: "GET", path: `/alerts/${id}/evidence`, body: ev },
       ]);
       renderApp(`/alerts/${id}`);
-      expect(await screen.findByText("Copies records for ads.example and names under it, from tablet.", undefined, T)).toBeInTheDocument();
+      // The rule and the counts name the device as the records do, by its MAC.
+      expect(await screen.findByText("Copies records for ads.example and names under it, from 02:11:22:33:44:55.", undefined, T)).toBeInTheDocument();
       const clients = screen.getByRole("table", { name: "Evidence counts per client" });
-      expect(within(clients).getByText("tablet")).toBeInTheDocument();
+      expect(within(clients).getByText("02:11:22:33:44:55")).toBeInTheDocument();
       const names = screen.getByRole("table", { name: "Evidence counts per name" });
       expect(within(names).getByText("ads.example")).toBeInTheDocument();
       const copies = screen.getByRole("table", { name: "Evidence copies" });

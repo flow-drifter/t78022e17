@@ -150,12 +150,12 @@ describe("a lookup provider's overview (status, Test now, Flush)", () => {
   it("shows core's status in words: calls, failures, latency, verdicts, the published set and the last self-test", async () => {
     core();
     renderApp("/lookup-providers/q9");
-    // Captured from core a3eb6d5 after Test now and its self-test at the create, both passed
-    // (quad9 answered with its filter's NXDOMAIN).
+    // Captured after Test now and its self-test at the create, both passed (quad9 answered with
+    // its filter's NXDOMAIN).
     expect(await screen.findByText("2, of which 0 failed (0 of those timed out) and 0 were rejected", undefined, T)).toBeInTheDocument();
     expect(screen.getByText("Closed: the provider is asked")).toBeInTheDocument();
     expect(screen.getByText("0.0 %")).toBeInTheDocument();
-    expect(screen.getByText("Half within 164 ms, 99 % within 1,843 ms")).toBeInTheDocument();
+    expect(screen.getByText("Half within 49 ms, 99 % within 58 ms")).toBeInTheDocument();
     expect(screen.getByText(/None published/)).toBeInTheDocument();
     expect(screen.getByText("Passed")).toBeInTheDocument();
     expect(screen.getByText("filtered")).toBeInTheDocument();

@@ -29,6 +29,21 @@ npm run dev       # dev server; proxies /api to PICKET_CORE_DEV_URL
 user with `picket-core init --data-dir <dir> --web-port 18443 --edge-port 17443` and
 `picket-core run --data-dir <dir>` (the first admin password is in `<dir>/initial-password`).
 
+The proxy verifies core's certificate and host name, except when `PICKET_CORE_DEV_URL` names a
+loopback IP address (`127.0.0.0/8` or `[::1]`): a test instance's managed certificate names core,
+not the loopback address. A name such as `localhost` is always verified. Plain `http://` is
+accepted only for a loopback address. Anything else stops `npm run dev` with a message saying
+what is wrong. Builds, tests and `npm run demo` don't read the setting.
+
+To use a core on another machine, give a name its certificate holds and have Node trust the CA
+that issued it. For core's managed certificate that is its LAN CA root: `lanca/ca.crt` in core's
+data directory, or `/lanca/ca.pem` from its downloads port with its fingerprint checked against
+the LAN CA page's.
+
+```sh
+NODE_EXTRA_CA_CERTS=/path/to/picket-lan-ca.pem PICKET_CORE_DEV_URL=https://core.home.arpa:8443 npm run dev
+```
+
 ### Checking side-by-side fields
 
 Use `FieldGrid` from `src/components/patterns/field.tsx` around adjacent fields to align their
@@ -252,16 +267,25 @@ mocked in `src/test/manual-core.ts`; other stateful mocks live with their tests.
 
 Fixtures are captured from real cores: `src/test/fixtures/core.json` (its `/settings` carries the
 LAN CA view in core c58ba80's shape), and the wave-5 answers in `src/test/fixtures/w5.json`
-(`src/test/core-w5.ts`), captured from core a3eb6d5 with data by `scripts/capture-w5.mjs` (manual
-feeds, a block and a trial bundle, a profile, clients, a disabled feed provider, a lookup provider
-and a block by it, records posted through the edge API by two fake edges, devices keyed by a
-former client's name and by the name of an entry without MACs, a session acknowledging a revoke
-and reporting its certificate's root, a LAN CA rotation with core's refusals, every kind of `limit`
-and the backtest's `days` and `k` out of range, a second core whose clock isn't synchronised,
-and the UI events core sent meanwhile, among them a burst of alerts raised and bulk-deleted whose
-`alert` events list only some). The lookup modules, the lookup provider (which names the quad9
-preset and sets nothing itself), its resolved view and the views of a `dns` draft with and
-without the preset were captured again for #12 from that release's core. The mock core answers
+(`src/test/core-w5.ts`), captured whole by `scripts/capture-w5.mjs` from a core built from this
+repository, with data (manual feeds, a block and a trial bundle, a profile, a disabled feed
+provider, a lookup provider asking a `quad9` group and a block by it, records posted through the
+edge API by two fake edges, a UniFi controller listing the tablet and two other MACs, devices keyed
+by names no controller lists, a session acknowledging a revoke and reporting its certificates'
+root, a LAN CA rotation with core's refusals, every kind of `limit` and the backtest's `days` and
+`k` out of range, a second core whose clock isn't synchronised, and the UI events core sent
+meanwhile, among them a burst of alerts raised and bulk-deleted whose `alert` events list only
+some). Run it from the repository root with a debug build of core, a new work directory (the
+script empties it) and the output file:
+
+```sh
+cargo build -p picket-core
+node ui/scripts/capture-w5.mjs target/debug/picket-core "$(mktemp -d)" ui/src/test/fixtures/w5.json
+```
+
+It replaces this machine's work directory, network addresses and MACs before it writes the file.
+`src/test/w5-shapes.test.ts` checks every capture against core's OpenAPI document, so a change to
+a captured answer's shape fails until the fixture is captured again. The mock core answers
 GETs from both when a test gives no route of its own; lookup providers with live defaults are
 mocked as intents, resolved from those captured layers, in `src/test/lookup-core.ts`; feed providers
 and feeds (#70) in `src/test/feed-core.ts`, from this release's defaults, the captured download

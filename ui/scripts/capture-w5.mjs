@@ -1,14 +1,14 @@
 #!/usr/bin/env node
 // Captures the wave-5 UI API answers the tests use (src/test/fixtures/w5.json, read by
 // src/test/core-w5.ts) from a real picket-core with data: manual feeds in a block bundle and a
-// trial bundle, a profile that alerts on security feeds, a client, a lookup provider, and log
-// records posted through the edge API by a fake edge (an Ed25519 identity, as core's tests make).
+// trial bundle, a profile that alerts on security feeds, a lookup provider, and log records
+// posted through the edge API by a fake edge (an Ed25519 identity, as core's tests make).
 // Since core 720be97 also: the UI events core sends meanwhile (`events`), the fake edge's session
 // (hello, heartbeats acknowledging a revoke: a `revoked` allow), devices with their MACs, evidence
 // pages, the per-edge trial metric, and a LAN CA rotation with core's refusals (names the new
 // zones wouldn't cover, a public suffix, a previous root still in use) and the root's use ending.
 // Since core 5ef64b0 (#160) a rotation keeps no previous root: the rotation part waits for the
-// certificate's state in `lanca.listeners` instead (changed by hand, not run since).
+// certificate's state in `lanca.listeners` instead.
 // Since core c58ba80 also: rotations name `lanca.rotate_from` (refusals without it and with a
 // stale one), the edge reports the root behind its certificate (`cert_roots`), a block
 // by a sync lookup provider (`category_blocked` with `details.providers`), a second edge whose copy
@@ -24,11 +24,17 @@
 // Since core a3eb6d5 also: the coalesced `alert` and `feed_run` events, with a burst of alerts
 // raised and bulk-deleted that makes `alert` events list only some (`alerts_truncated`), and
 // `dnssec_queued` counting every queue change.
+// Since #732 also: each core is signed in to (a session cookie, as the page has), the manual
+// feeds' files are sent as they are, the fake edges read their config and bundle heads from their
+// manifest, and the first edge's UniFi controller lists the tablet by its MAC and two other MACs,
+// so the device views are read by the controller's ID (`c-tablet`) and pages name the tablet
+// (`/unifi/known-devices`). The lookup provider asks a `quad9` group. The rotation follows the
+// first edge's DoT and DoH; the second edge is deleted before it.
 // Node built-ins, the openssl and unshare CLIs only. It starts a throwaway core on ports
 // 18963–18965 (the unsynchronised one on 18966–18968) and stops it at the end.
 //
 // Usage: node ui/scripts/capture-w5.mjs <picket-core binary> <empty work dir> <out.json>
-// Then replace the work dir's path in out.json (core_disk_low names it) before saving it as
+// out.json names the work dir as /tmp/picket-w5 (core_disk_low names it); save it as
 // src/test/fixtures/w5.json.
 import { spawn, execFileSync } from "node:child_process";
 import https from "node:https";
@@ -36,6 +42,7 @@ import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
 import crypto from "node:crypto";
+import os from "node:os";
 
 // A minimal BLAKE3 (hash mode) for inputs of one chunk (≤ 1024 bytes): an answer record's id is
 // the first 16 hex characters of its wire's BLAKE3 (api.md §5), which core checks. Checked against
@@ -83,6 +90,28 @@ check("", "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262");
 check("abc", "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85");
 
 
+/**
+ * The capture without this machine's own data: the work dir becomes /tmp/picket-w5, and each
+ * address and MAC of its network interfaces (core reports its addresses in an edge's config)
+ * one from the documentation ranges.
+ */
+function scrub(text) {
+  let i = 0;
+  const own = new Map();
+  for (const a of Object.values(os.networkInterfaces()).flat()) {
+    if (!a || a.internal) continue;
+    const n = ++i;
+    own.set(a.address.toLowerCase(), a.family === "IPv4" ? `192.0.2.${200 + n}` : `2001:db8::${n.toString(16)}`);
+    if (a.mac !== "00:00:00:00:00:00") own.set(a.mac.toLowerCase(), `00:00:5e:00:53:${n.toString(16).padStart(2, "0")}`);
+  }
+  let t = text.replaceAll(path.resolve(work), "/tmp/picket-w5");
+  for (const [mine, doc] of own) {
+    const escaped = mine.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    t = t.replace(new RegExp(`(?<![0-9A-Za-z.:])${escaped}(?![0-9A-Za-z.:])`, "gi"), doc);
+  }
+  return t;
+}
+
 const [bin, work, outFile] = process.argv.slice(2);
 const WEB = 18963;
 const EDGE = 18964;
@@ -106,7 +135,7 @@ const stop = () => {
 };
 process.on("exit", () => {
   stop();
-  if (outFile && !fs.existsSync(outFile)) fs.writeFileSync(outFile + ".partial", JSON.stringify(out, null, 1));
+  if (outFile && !fs.existsSync(outFile)) fs.writeFileSync(outFile + ".partial", scrub(JSON.stringify(out, null, 1)));
 });
 const password = fs.readFileSync(path.join(data, "initial-password"), "utf8").trim();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -133,7 +162,15 @@ function req(opts, body) {
   });
 }
 
-const auth = "Basic " + Buffer.from(`admin:${password}`).toString("base64");
+/** Signs in to the core on `port` (`POST session`): the session cookie the page's requests and events socket send. */
+async function signIn(port, pw) {
+  const b = Buffer.from(JSON.stringify({ user: "admin", password: pw }));
+  const r = await req({ port, method: "POST", path: "/api/ui/v1/session", headers: { "x-picket-ui": "1", "content-type": "application/json", "content-length": String(b.length) } }, b);
+  if (r.status !== 200) throw new Error(`sign-in: ${r.status} ${r.buf.toString().slice(0, 300)}`);
+  const cookie = [r.headers["set-cookie"] ?? []].flat().map((c) => c.split(";")[0]).find((c) => /^(__Host-)?picket-session=/.test(c));
+  if (!cookie) throw new Error("sign-in: no session cookie");
+  return cookie;
+}
 
 /**
  * A WebSocket client (RFC 6455) over node:https: masked text frames out; text frames in (kept in
@@ -220,12 +257,14 @@ function wsConnect(port, p, headers = {}, tlsOpts = {}) {
     r.end();
   });
 }
+let session = "";
+/** A UI API request with the session: a body other than a Buffer goes as JSON. */
 async function ui(method, p, body, extraHeaders = {}) {
-  const headers = { authorization: auth, "x-picket-ui": "1", ...extraHeaders };
+  const headers = { cookie: session, "x-picket-ui": "1", ...extraHeaders };
   let b;
   if (body !== undefined) {
     b = Buffer.isBuffer(body) ? body : Buffer.from(JSON.stringify(body));
-    headers["content-type"] = "application/json";
+    headers["content-type"] ??= "application/json";
     headers["content-length"] = String(b.length);
   }
   return req({ port: WEB, method, path: `/api/ui/v1${p}`, headers }, b);
@@ -256,16 +295,17 @@ async function waitFor(what, f, ms = 60_000) {
   }
 }
 
-await waitFor("core", async () => (await ui("GET", "/identity")).status === 200);
+session = await waitFor("core", () => signIn(WEB, password));
 const identity = await capture("/identity");
-// Core's UI events while the rest runs (api.md §7; the page's own Origin and basic auth).
-const uiEvents = await wsConnect(WEB, "/api/ui/v1/events", { authorization: auth, origin: `https://127.0.0.1:${WEB}` });
-keep("/settings (fresh)", await ok("GET", "/settings"));
+// Core's UI events while the rest runs (the page's own Origin and its session).
+const uiEvents = await wsConnect(WEB, "/api/ui/v1/events", { cookie: session, origin: `https://127.0.0.1:${WEB}` });
 
 // --- configuration -------------------------------------------------------------------------
 async function manualFeed(id, category, text) {
   await ok("POST", "/feeds", { id, name: id, category, format: "adblock" });
-  await ok("PUT", `/feeds/${id}/file`, { content: text, base_version: null });
+  // The file as it is (the first save names no base_version).
+  const r = await ui("PUT", `/feeds/${id}/file`, Buffer.from(text), { "content-type": "text/plain" });
+  if (r.status !== 200) throw new Error(`PUT /feeds/${id}/file: ${r.status} ${r.buf.toString().slice(0, 300)}`);
 }
 await manualFeed("f-sec", "security", "||ads.example^\n||tracker.example^\n||malware.example^\n||198.51.100.7^\n");
 await manualFeed("f-priv", "privacy", "||ads.example^\n||tracker.example^$badfilter\n|tracker.example^\n");
@@ -301,11 +341,35 @@ const dns = modules.find((m) => m.id === "dns") ?? modules[0];
 const preset = dns?.presets?.[0];
 
 // --- the fake edge -------------------------------------------------------------------------
+const ts = (t) => new Date(t).toISOString().replace(/\.(\d{3})Z$/, ".$1000Z");
+/** The tablet's MAC: its records name it, and the first edge's controller lists it as `c-tablet`. */
+const TABLET = "02:11:22:33:44:55";
+const TABLET_ID = "c-tablet";
+
 /**
- * Registers a fake edge (an Ed25519 identity) and fetches its published config object (api.md
- * §1), so core keeps that config for replay; its records name the config and b1's head.
+ * Connects edge `edge` to a UniFi controller whose complete read (posted as the edge, `opts`)
+ * lists `clients` ([ID, MAC, name]): the device views take the controller's ID of a MAC.
  */
-async function fakeEdge(name) {
+async function listClients(edge, opts, clients) {
+  await ok("PUT", "/secrets/unifi_capture_key", { value: "capture-key" });
+  const { generation } = await ok("PUT", `/unifi/controllers/${edge}`, { url: "https://192.0.2.1", api_key_secret: "unifi_capture_key" });
+  const at = ts(Date.now());
+  const read = {
+    read_id: `listed-${edge}`, generation, started_at: at, observed_at: at, clock_synced: true, complete: true,
+    capabilities: { groups: true, tags: true, adoption: true },
+    site: { id: "s1", name: "default", desc: "Home", networks: [], clients: clients.map(([id, mac, name]) => ({ id, mac, ...(name ? { name } : {}) })), devices: [], groups: [], tags: [] },
+  };
+  const gz = zlib.gzipSync(Buffer.from(JSON.stringify(read)));
+  const r = await req({ ...opts, method: "POST", path: "/v1/unifi/inventory", headers: { "content-encoding": "gzip", "content-type": "application/json", "content-length": String(gz.length) } }, gz);
+  if (r.status !== 200 || r.json?.stored !== true) throw new Error(`POST /v1/unifi/inventory: ${r.status} ${r.buf.toString().slice(0, 300)}`);
+}
+
+/**
+ * Registers a fake edge (an Ed25519 identity), gives it `clients` (listClients) and fetches its
+ * manifest, which pins what it names for the edge; its records name the manifest's config and
+ * b1's head.
+ */
+async function fakeEdge(name, clients = []) {
   const key = path.join(work, `${name}.key`);
   const cert = path.join(work, `${name}.crt`);
   execFileSync("openssl", ["genpkey", "-algorithm", "ed25519", "-out", key]);
@@ -314,29 +378,34 @@ async function fakeEdge(name) {
   const fp = "SHA256:" + crypto.createHash("sha256").update(spki).digest("base64").replace(/=+$/, "");
   const edge = await ok("POST", "/edges", { name, key: fp });
   const opts = { port: EDGE, key: fs.readFileSync(key), cert: fs.readFileSync(cert), minVersion: "TLSv1.3", ALPNProtocols: ["http/1.1"] };
+  if (clients.length) await listClients(edge.id, opts, clients);
   const cfg = await waitFor(
-    `${name}'s published config naming b1's head`,
+    `${name}'s manifest naming b1's head`,
     async () => {
       const c = await ok("GET", `/edges/${edge.id}/config`);
-      return c?.id && c.config?.bundles?.b1 === b1.head ? c : null;
+      return c?.id && c.manifest?.bundles?.b1 === b1.head ? c : null;
     },
     120_000,
   );
   const fpPath = crypto.createHash("sha256").update(spki).digest("base64url");
   const fetched = await req({ ...opts, method: "GET", path: `/objects/configs/${fpPath}.json` });
-  if (fetched.status !== 200) throw new Error(`${name} config fetch: ${fetched.status} ${fetched.buf.toString().slice(0, 300)}`);
-  const etag = String(fetched.headers.etag ?? "").replace(/"/g, "");
-  const configId = etag || cfg.id;
-  console.log(name, "config", configId.slice(0, 16), "published", cfg.id.slice(0, 16));
-  return { id: edge.id, opts, cfg, versions: { config: configId.slice(0, 16), bundles: { b1: b1.head.slice(0, 16) } } };
+  if (fetched.status !== 200) throw new Error(`${name} manifest fetch: ${fetched.status} ${fetched.buf.toString().slice(0, 300)}`);
+  const manifest = fetched.json;
+  if (!manifest?.config || !manifest.bundles?.b1) throw new Error(`${name}'s manifest names no config or b1 head: ${fetched.buf.toString().slice(0, 300)}`);
+  console.log(name, "config", manifest.config.slice(0, 16), "b1", manifest.bundles.b1.slice(0, 16));
+  return { id: edge.id, opts, cfg, versions: { config: manifest.config.slice(0, 16), bundles: { b1: manifest.bundles.b1.slice(0, 16) } } };
 }
-const e1 = await fakeEdge("e1");
+const e1 = await fakeEdge("e1", [
+  [TABLET_ID, TABLET, "tablet"],
+  ["c-01", "02:aa:bb:cc:dd:01"],
+  ["c-02", "02:aa:bb:cc:dd:02"],
+]);
 const edgeId = e1.id;
+await capture("/unifi/known-devices");
 const edgeOpts = e1.opts;
 keep(`/edges/${edgeId}/config`, e1.cfg);
 const versions = e1.versions;
 
-const ts = (t) => new Date(t).toISOString().replace(/\.(\d{3})Z$/, ".$1000Z");
 const now = Date.now() - 60_000;
 const q = (seq, at, qname, decision, reason, extra = {}) => ({
   t: "q",
@@ -346,7 +415,7 @@ const q = (seq, at, qname, decision, reason, extra = {}) => ({
   listener: "lan-dns",
   proto: "udp",
   source_addr: "192.0.2.10",
-  device: "tablet",
+  device: TABLET,
   profile: "p1",
   qname,
   qtype: "A",
@@ -402,7 +471,7 @@ const lines = [
     answers: ["192.0.2.7"],
     lookups: [{ provider: "q9", verdict: "clean", cached: false, gen: "0000000000000001", ms: 23, timed_out: false, retry: false, reason: "not listed", detail: { server: "9.9.9.9" } }],
   }),
-  { t: "allow", ts: ts(now + 8000), boot: "b-cap", seq: 10, action: "created", allow_id: "a-1", source_addr: "192.0.2.10", device: "tablet", kind: "dns", target: "ads.example", expires_at: ts(Date.now() + 3600_000), via: "extension" },
+  { t: "allow", ts: ts(now + 8000), boot: "b-cap", seq: 10, action: "created", allow_id: "a-1", source_addr: "192.0.2.10", device: TABLET, profile: "p1", kind: "dns", target: "ads.example", expires_at: ts(Date.now() + 3600_000), via: "extension" },
   { t: "allow", ts: ts(now + 9000), boot: "b-cap", seq: 11, action: "created", allow_id: "a-2", source_addr: "192.0.2.11", kind: "ip", target: "198.51.100.7", expires_at: ts(now + 9500), via: "extension" },
 ];
 const body = zlib.gzipSync(Buffer.from(lines.map((l) => JSON.stringify(l) + "\n").join("")));
@@ -427,7 +496,7 @@ keep("record ids", Object.fromEntries([2, 3, 4, 5, 6, 7, 8, 9].map((s) => [s, id
 for (const kind of ["blocked", "allowed", "clients"]) await capture(`/top?kind=${kind}&window=24h&limit=10`, `/top?kind=${kind}`);
 // A second batch, after the log captures above (which keep the first batch's records alone).
 const more = [
-  // A MAC the edge logged as the device of the tablet's address (core lists it in the tablet's `macs`).
+  // Another device at the tablet's address, which the controller lists as c-01.
   q(12, now + 10000, "mac.example", "allow", null, { answers: ["192.0.2.8"], device: "02:aa:bb:cc:dd:01" }),
   // More copies for malware.example's security alert (its evidence pages).
   q(13, now + 11000, "malware.example", "block", { step: 3, bundle: "b1", key: "malware.example", kind: "subs", stage: "query" }, { answers: ["0.0.0.0"] }),
@@ -444,7 +513,7 @@ const posted2 = await req({ ...edgeOpts, method: "POST", path: "/v1/logs", heade
 if (posted2.status !== 200) throw new Error(`POST /v1/logs: ${posted2.status} ${posted2.buf.toString()}`);
 await waitFor("the second batch", async () => (await ok("GET", "/logs?limit=100")).items.length >= page.items.length + 6);
 await capture("/devices");
-await capture("/query-summary?device=tablet&window=24h", "/query-summary?device=tablet");
+await capture(`/query-summary?device=${TABLET_ID}&window=24h`, "/query-summary?device=tablet");
 await capture("/query-summary?profile=p1&window=24h", "/query-summary?profile=p1");
 await capture("/trial-results?profile=p1&bundle=trial-b&window=24h", "/trial-results");
 for (const st of ["all", "active", "recent"]) await capture(`/temp-allows?state=${st}`, `/temp-allows?state=${st}`);
@@ -523,18 +592,20 @@ heartbeat();
 await waitFor("the revoke acknowledged", async () => ((await ok("GET", "/temp-allows?state=recent")).items ?? []).some((a) => a.allow_id === "a-1" && a.state === "revoked"));
 for (const st of ["all", "active", "recent"]) await capture(`/temp-allows?state=${st}`, `/temp-allows?state=${st} (revoked)`);
 await capture("/query-summary?profile=p1&window=24h", "/query-summary?profile=p1 (revoked)");
-await capture("/query-summary?device=tablet&window=24h", "/query-summary?device=tablet (revoked)");
+await capture(`/query-summary?device=${TABLET_ID}&window=24h`, "/query-summary?device=tablet (revoked)");
 
 
 // Lookup provider: what a draft inherits, create, its resolved view, status, Test now, flush.
-// It names its preset and sets nothing itself (#12): the preset is a live reference, so its
-// config is the preset's as this release builds it, not a copy.
+// It names its preset and sets only the group it asks (#12): the preset is a live reference, so
+// the rest of its config is the preset's as this release builds it, not a copy. The group,
+// `quad9`, is made from the quad9 group preset.
 for (const [name, draft] of [["dns", { module: dns.id, preset: null }], [preset?.id, { module: dns.id, preset: preset ? { id: preset.id, params: {} } : null }]]) {
   const { module, ...rest } = draft;
   const r = await ui("POST", `/lookup-modules/${module}/resolve`, rest);
   keep(`POST /lookup-providers/resolve (${name})`, { status: r.status, body: r.json });
 }
-const lp = await ui("POST", "/lookup-providers", { id: "q9", name: "q9", module: dns.id, preset: preset ? { id: preset.id, params: {} } : null });
+await ok("POST", "/upstream-groups", { id: "quad9", name: "Quad9", preset: { id: "quad9", params: { transport: "dot" } } });
+const lp = await ui("POST", "/lookup-providers", { id: "q9", name: "q9", module: dns.id, preset: preset ? { id: preset.id, params: {} } : null, config: { servers: { group: "quad9" } } });
 keep("POST /lookup-providers", { status: lp.status, body: lp.json });
 if (lp.status < 300) {
   await capture("/lookup-providers/q9");
@@ -640,10 +711,37 @@ keep("trial edge", edgeId);
 const perEdge = await ui("GET", `/metrics?series=trial_would_block&window=1h&edge=${encodeURIComponent(edgeId)}`);
 keep("/metrics?series=trial_would_block&edge={edge}", { status: perEdge.status, body: perEdge.json });
 
-// --- LAN CA rotation (core.md §11, security.md §2) ---------------------------------------------
+// --- LAN CA rotation ---------------------------------------------------------------------------
+// The rotation follows one edge: the second, which never had a session, is deleted first.
+await ok("DELETE", `/edges/${e2.id}`);
+// The edge asks for its DoT and DoH certificates (`POST /v1/csr`): the current root signs them,
+// and the edge reports that root (`cert_roots`) from then on.
+const LISTENERS = ["dot", "doh"];
+const csr = async () => {
+  for (const listener of LISTENERS) {
+    const k = path.join(work, `${listener}.key`);
+    const c = path.join(work, `${listener}.csr`);
+    execFileSync("openssl", ["req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", k, "-subj", `/CN=${listener}`, "-out", c], { stdio: "ignore" });
+    const b = Buffer.from(JSON.stringify({ csr_pem: fs.readFileSync(c, "utf8"), listener }));
+    const r = await req({ ...edgeOpts, method: "POST", path: "/v1/csr", headers: { "content-type": "application/json", "content-length": String(b.length) } }, b);
+    if (r.status !== 200) throw new Error(`POST /v1/csr (${listener}): ${r.status} ${r.buf.toString().slice(0, 300)}`);
+  }
+};
+const reporting = (root) => Object.fromEntries(LISTENERS.map((l) => [l, root]));
+/** The settings once each of the edge's listeners is in `state`. */
+const listenersIn = (what, state) =>
+  waitFor(what, async () => {
+    const s = await ok("GET", "/settings");
+    const mine = s.lanca.listeners.filter((l) => l.edge_id === edgeId);
+    return mine.length === LISTENERS.length && mine.every((l) => l.state === state) ? s : null;
+  });
+await csr();
+certRoots = reporting((await ok("GET", "/settings")).lanca.fingerprint);
+heartbeat();
+// Before any zones change: the edge serves certificates from the current root.
+const fresh = keep("/settings (fresh)", await listenersIn("the edge on the first root", "current"));
 // The edges' name, set: it must stay under lanca.zones.
 await ok("PUT", "/settings", { edge_dns: { name: "dns.home.arpa" } });
-const fresh = await ok("GET", "/settings");
 // A rotation names the root it replaces (`lanca.rotate_from`, core c58ba80).
 const zones = async (key, z, from) => {
   const r = await ui("PUT", "/settings", { lanca: from === undefined ? { zones: z } : { zones: z, rotate_from: from } });
@@ -655,48 +753,25 @@ await zones("PUT /settings lanca.zones (null rotate_from)", ["home.arpa", "lan.e
 await zones("PUT /settings lanca.zones (stale rotate_from)", ["home.arpa", "lan.example"], "SHA256:" + "0".repeat(64));
 await zones("PUT /settings lanca.zones (orphans)", ["lan.example"], fresh.lanca.fingerprint);
 await zones("PUT /settings lanca.zones (public suffix)", ["com"], fresh.lanca.fingerprint);
-// The edge asks for its DoT certificate (api.md §2 `POST /v1/csr`): the current root signs
-// it, and the edge reports that root (`cert_roots`) from then on.
-const csr = async () => {
-  const k = path.join(work, "listener.key");
-  const c = path.join(work, "listener.csr");
-  execFileSync("openssl", ["req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", k, "-subj", "/CN=dot", "-out", c], { stdio: "ignore" });
-  const b = Buffer.from(JSON.stringify({ csr_pem: fs.readFileSync(c, "utf8"), listener: "dot" }));
-  const r = await req({ ...edgeOpts, method: "POST", path: "/v1/csr", headers: { "content-type": "application/json", "content-length": String(b.length) } }, b);
-  if (r.status !== 200) throw new Error(`POST /v1/csr: ${r.status} ${r.buf.toString().slice(0, 300)}`);
-};
-await csr();
-certRoots = { "dot": fresh.lanca.fingerprint };
-heartbeat();
-await sleep(1000);
 const rotated = await zones("PUT /settings lanca.zones (rotation)", ["home.arpa", "lan.example"], fresh.lanca.fingerprint);
 if (rotated.status !== 200) throw new Error(`rotation: ${rotated.status} ${rotated.buf.toString().slice(0, 300)}`);
 const newRoot = rotated.json.lanca.fingerprint;
 // #160: nothing waits for the edges. The edge serves the replaced root until it re-issues.
-keep("/settings (rotating)", await waitFor("the edge on the replaced root", async () => {
-  const s = await ok("GET", "/settings");
-  return s.lanca.listeners.find((l) => l.listener === "dot")?.state === "other_root" ? s : null;
-}));
+keep("/settings (rotating)", await listenersIn("the edge on the replaced root", "other_root"));
 // The old tab's rotation, sent again after this one: its root is no longer the current one.
 await zones("PUT /settings lanca.zones (replaced root)", ["home.arpa", "lan.example", "other.example"], fresh.lanca.fingerprint);
 // The edge goes offline: what it serves is not known.
 clearInterval(beats);
 edgeWs.close();
-keep("/settings (rotating, edge offline)", await waitFor("the edge offline", async () => {
-  const s = await ok("GET", "/settings");
-  return s.lanca.listeners.find((l) => l.listener === "dot")?.state === "offline" ? s : null;
-}));
-// A certificate from the new root, reported in the edge's next hello: it is on the current root.
+keep("/settings (rotating, edge offline)", await listenersIn("the edge offline", "offline"));
+// Certificates from the new root, reported in the edge's next hello: it is on the current root.
 await csr();
-certRoots = { "dot": newRoot };
+certRoots = reporting(newRoot);
 edgeWs = await wsConnect(EDGE, "/v1/session", {}, edgeOpts);
 edgeWs.send(hello());
 await edgeWs.next((f) => f.type === "welcome");
 beats = setInterval(heartbeat, 3000);
-keep("/settings (rotated)", await waitFor("the edge on the current root", async () => {
-  const s = await ok("GET", "/settings");
-  return s.lanca.listeners.find((l) => l.listener === "dot")?.state === "current" ? s : null;
-}));
+keep("/settings (rotated)", await listenersIn("the edge on the current root", "current"));
 await uiEvents.next((f) => f.type === "lanca_served").catch(() => null);
 clearInterval(beats);
 edgeWs.close();
@@ -731,13 +806,13 @@ const env2 = { ...process.env, PATH: `${fakeBin}:${process.env.PATH}` };
 delete env2.PICKET_CLOCK_SYNCED;
 const log2 = fs.openSync(path.join(work, "core-unsynced.log"), "w");
 core2 = spawn("unshare", ["-rm", "sh", "-c", 'mount -t tmpfs tmpfs /run/systemd/timesync 2>/dev/null; exec "$0" run --data-dir "$1"', bin, data2], { stdio: ["ignore", log2, log2], env: env2 });
-const auth2 = "Basic " + Buffer.from(`admin:${fs.readFileSync(path.join(data2, "initial-password"), "utf8").trim()}`).toString("base64");
+const session2 = await waitFor("the unsynchronised core", () => signIn(W2, fs.readFileSync(path.join(data2, "initial-password"), "utf8").trim()));
 const ui2 = (method, p, body) => {
   const b = body === undefined ? undefined : Buffer.from(JSON.stringify(body));
-  const headers = { authorization: auth2, "x-picket-ui": "1", ...(b ? { "content-type": "application/json", "content-length": String(b.length) } : {}) };
+  const headers = { cookie: session2, "x-picket-ui": "1", ...(b ? { "content-type": "application/json", "content-length": String(b.length) } : {}) };
   return req({ port: W2, method, path: `/api/ui/v1${p}`, headers }, b);
 };
-const unsynced = await waitFor("the unsynchronised core", async () => {
+const unsynced = await waitFor("its settings", async () => {
   const r = await ui2("GET", "/settings");
   return r.status === 200 ? r.json : null;
 });
@@ -747,7 +822,7 @@ else {
   const r = await ui2("PUT", "/settings", { lanca: { zones: ["home.arpa", "lan.example"], rotate_from: unsynced.lanca.fingerprint } });
   keep("PUT /settings lanca.zones (clock not synchronised)", { status: r.status, body: r.json });
 }
-fs.writeFileSync(outFile, JSON.stringify(out, null, 1) + "\n");
+fs.writeFileSync(outFile, scrub(JSON.stringify(out, null, 1)) + "\n");
 console.log(`captured ${Object.keys(out).length} responses into ${outFile}`);
 stop();
 process.exit(0);
