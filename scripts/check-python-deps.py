@@ -223,30 +223,35 @@ def _parse_uv_run_short_opt(tok: str, rest: list[str], r_idx: int) -> tuple[int,
     return r_idx, ad_hoc
 
 
+def _parse_uv_run_long_opt(tok: str, rest: list[str], r_idx: int) -> tuple[int, bool, bool]:
+    """Advance past a long `--opt` token, returning `(next_idx, is_ad_hoc, is_locked_or_no_project)`."""
+    opt_name = tok.split("=", 1)[0]
+    ad_hoc = opt_name in UV_RUN_AD_HOC_OPTS
+    locked_ok = opt_name in ("--locked", "--frozen", "--no-project")
+    r_idx += 1
+    if "=" not in tok and opt_name in UV_RUN_VALUE_OPTS and r_idx < len(rest):
+        r_idx += 1
+    return r_idx, ad_hoc, locked_ok
+
+
 def _check_uv_run(rest: list[str], line: int) -> tuple[int, str] | None:
     """Parse options belonging to `uv run` itself; stop at `--` or the first positional command."""
     r_idx = 0
-    has_lock_flag = False
-    has_no_project = False
+    locked_ok = False
     has_ad_hoc = False
     while r_idx < len(rest):
         tok = rest[r_idx]
         if tok == "--" or not tok.startswith("-"):
             break
         if tok.startswith("--"):
-            opt_name = tok.split("=", 1)[0]
-            has_ad_hoc = has_ad_hoc or opt_name in UV_RUN_AD_HOC_OPTS
-            has_lock_flag = has_lock_flag or opt_name in ("--locked", "--frozen")
-            has_no_project = has_no_project or opt_name == "--no-project"
-            r_idx += 1
-            if "=" not in tok and opt_name in UV_RUN_VALUE_OPTS and r_idx < len(rest):
-                r_idx += 1
+            r_idx, ad_hoc, opt_locked = _parse_uv_run_long_opt(tok, rest, r_idx)
+            locked_ok |= opt_locked
         else:
-            r_idx, short_ad_hoc = _parse_uv_run_short_opt(tok, rest, r_idx)
-            has_ad_hoc = has_ad_hoc or short_ad_hoc
+            r_idx, ad_hoc = _parse_uv_run_short_opt(tok, rest, r_idx)
+        has_ad_hoc |= ad_hoc
     if has_ad_hoc:
         return (line, MSG_NO_LOCK)
-    if not (has_lock_flag or has_no_project):
+    if not locked_ok:
         return (line, "runs `uv run` without `--locked`")
     return None
 
