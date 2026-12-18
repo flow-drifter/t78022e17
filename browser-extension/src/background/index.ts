@@ -26,7 +26,7 @@ import { isBlockCandidate } from '../shared/block-errors';
 import { DETECTION_PERMISSIONS, DETECTION_RESTART_KEY } from '../shared/permissions';
 import { loadSettings, originPattern, saveSettings } from '../shared/settings';
 import { EdgeClient, sessionClockStore } from './edge-client';
-import { NavigationFlow, type ErrorDetails, type FrameDetails } from './navigation';
+import { NavigationFlow, type FrameDetails } from './navigation';
 import { probeUrl } from './probe';
 import { Router, type Sender } from './router';
 import { SessionMap } from './session';
@@ -287,7 +287,7 @@ browser.webNavigation.onErrorOccurred.addListener((d) => {
       failedFrom.set(d.tabId, { nav: navToken, documentId: (d as { documentId?: string }).documentId });
     }
   }
-  void nav.onErrorOccurred(d as ErrorDetails).catch(() => undefined);
+  void nav.onErrorOccurred(d).catch(() => undefined);
 });
 if (FIREFOX) {
   // Only `load` on Firefox reads the commits.

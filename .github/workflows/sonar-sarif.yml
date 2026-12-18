@@ -45,7 +45,7 @@ jobs:
           persist-credentials: false
 
       - name: Run unit tests
-        run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
+        run: python3 -m unittest scripts/test_sonarcloud_to_sarif.py -v
 
   sync:
     name: Sync SonarQube Cloud findings
@@ -126,7 +126,7 @@ jobs:
 
       - name: Upload SARIF to GitHub Code Scanning
         if: steps.export.outputs.skip != 'true'
-        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           sarif_file: ${{ runner.temp }}/sonarcloud.sarif
           checkout_path: ${{ runner.temp }}/sarif-upload
