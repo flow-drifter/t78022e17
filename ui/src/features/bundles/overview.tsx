@@ -114,6 +114,32 @@ export function BundleHolds({ bundle, d }: { bundle: BundleDef; d: BundleDetail 
                   ],
                 ] as [React.ReactNode, React.ReactNode][])
               : []),
+            ...(d.suricata_rules_file
+              ? ([
+                  [
+                    "Generated Suricata ruleset",
+                    <span key="suricata-rules-file" className="space-y-1">
+                      {downloads ? <CopyValue value={`${downloads}${d.suricata_rules_file}`} label={`Copy the generated Suricata ruleset address of ${bundle.id}`} /> : "Download address unavailable"}
+                      <span className="block text-small text-muted-foreground">
+                        {bundle.purpose === "allow"
+                          ? "Suricata 8.0.7+ dataset archive setting flow-scoped Picket allow flowbits (noalert) to suppress Picket block alerts without affecting other IDS rules."
+                          : "Suricata 8.0.7+ alert dataset archive covering DNS, TLS SNI, QUIC SNI, HTTP host, and IP indicators."}
+                        {d.suricata_rules_stats
+                          ? (() => {
+                              const st = d.suricata_rules_stats;
+                              const omitted = st.omitted_rich + st.omitted_rich_ips + st.omitted_patterns + st.omitted_by_pattern + st.omitted_ip_runs + st.omitted_ip_cidrs;
+                              const notes = [
+                                st.narrowed_subtrees > 0 ? `${formatNumber(st.narrowed_subtrees)} narrowed subtrees` : "",
+                                omitted > 0 ? `${formatNumber(omitted)} omitted entries` : "",
+                              ].filter(Boolean);
+                              return ` ${formatNumber(st.rules)} rules (${formatNumber(st.exact_domains + st.subs_domains + st.subs_only_domains)} domains, ${formatNumber(st.ipv4_cidrs + st.ipv6_cidrs)} IP CIDRs; SIDs ${st.base_sid}–${st.end_sid}${notes.length > 0 ? `; ${notes.join(", ")}` : ""}).`;
+                            })()
+                          : " Waiting for its first build."}
+                      </span>
+                    </span>,
+                  ],
+                ] as [React.ReactNode, React.ReactNode][])
+              : []),
           ]}
         />
       </div>

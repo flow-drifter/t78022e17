@@ -2003,6 +2003,19 @@
             "$ref": "#/components/schemas/BundlePurpose",
             "default": "block"
           },
+          "suricata_rules": {
+            "default": false,
+            "description": "Block and allow bundles only: publish a generated Suricata >= 8.0.7 dataset ruleset\narchive at `/lists/<id>.suricata.tar.gz`.",
+            "type": "boolean",
+            "x-picket": {
+              "applies_when": {
+                "purpose": [
+                  "block",
+                  "allow"
+                ]
+              }
+            }
+          },
           "system": {
             "default": false,
             "description": "System bundles can be edited but not deleted (read-only).",
@@ -2153,6 +2166,24 @@
           "status": {
             "description": "`ok`, `failed`, or `never` (not built yet).",
             "type": "string"
+          },
+          "suricata_rules_file": {
+            "description": "The generated Suricata >= 8.0.7 dataset archive's URL path on the downloads port, when the\nbundle opts into `suricata_rules`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "suricata_rules_stats": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SuricataStats"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Counts and SID block metadata of the last generated Suricata ruleset archive, when built."
           }
         },
         "required": [
@@ -2397,6 +2428,24 @@
           "status": {
             "description": "`ok`, `failed`, or `never` (not built yet).",
             "type": "string"
+          },
+          "suricata_rules_file": {
+            "description": "The generated Suricata >= 8.0.7 dataset archive's URL path on the downloads port, when the\nbundle opts into `suricata_rules`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "suricata_rules_stats": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SuricataStats"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Counts and SID block metadata of the last generated Suricata ruleset archive, when built."
           }
         },
         "required": [
@@ -20480,6 +20529,106 @@
           "top_blocked",
           "temporary_allows",
           "devices"
+        ],
+        "type": "object"
+      },
+      "SuricataStats": {
+        "description": "Statistics stored in `suricata_lists.stats_json` and surfaced via bundle status.",
+        "properties": {
+          "base_sid": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "end_sid": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "exact_domains": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ipv4_cidrs": {
+            "description": "Emitted IPv4 CIDRs included in the generated rules (excluding CIDRs past the SID cap).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ipv6_cidrs": {
+            "description": "Emitted IPv6 CIDRs included in the generated rules (excluding CIDRs past the SID cap).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "narrowed_subtrees": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "omitted_by_pattern": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "omitted_ip_cidrs": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "omitted_ip_runs": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "omitted_patterns": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "omitted_rich": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "omitted_rich_ips": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rules": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "subs_domains": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "subs_only_domains": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "exact_domains",
+          "subs_domains",
+          "subs_only_domains",
+          "ipv4_cidrs",
+          "ipv6_cidrs",
+          "rules",
+          "base_sid",
+          "end_sid",
+          "narrowed_subtrees",
+          "omitted_rich",
+          "omitted_rich_ips",
+          "omitted_patterns",
+          "omitted_by_pattern",
+          "omitted_ip_runs",
+          "omitted_ip_cidrs"
         ],
         "type": "object"
       },

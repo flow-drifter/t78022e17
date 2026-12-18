@@ -967,6 +967,11 @@ export type BundleDef = {
     name?: string;
     purpose?: BundlePurpose;
     /**
+     * Block and allow bundles only: publish a generated Suricata >= 8.0.7 dataset ruleset
+     * archive at `/lists/<id>.suricata.tar.gz`.
+     */
+    suricata_rules?: boolean;
+    /**
      * System bundles can be edited but not deleted (read-only).
      */
     system?: boolean;
@@ -1069,6 +1074,15 @@ export type BundleDetail = {
      * `ok`, `failed`, or `never` (not built yet).
      */
     status: string;
+    /**
+     * The generated Suricata >= 8.0.7 dataset archive's URL path on the downloads port, when the
+     * bundle opts into `suricata_rules`.
+     */
+    suricata_rules_file?: string | null;
+    /**
+     * Counts and SID block metadata of the last generated Suricata ruleset archive, when built.
+     */
+    suricata_rules_stats?: SuricataStats | null;
 };
 
 export type BundleFeed = {
@@ -1199,6 +1213,15 @@ export type BundleStatus = {
      * `ok`, `failed`, or `never` (not built yet).
      */
     status: string;
+    /**
+     * The generated Suricata >= 8.0.7 dataset archive's URL path on the downloads port, when the
+     * bundle opts into `suricata_rules`.
+     */
+    suricata_rules_file?: string | null;
+    /**
+     * Counts and SID block metadata of the last generated Suricata ruleset archive, when built.
+     */
+    suricata_rules_stats?: SuricataStats | null;
 };
 
 export type BundleStatusList = Array<BundleStatus>;
@@ -9190,6 +9213,33 @@ export type Summary = {
     temporary_allows: Array<AllowView>;
     top: Array<TopItem>;
     top_blocked: Array<TopItem>;
+};
+
+/**
+ * Statistics stored in `suricata_lists.stats_json` and surfaced via bundle status.
+ */
+export type SuricataStats = {
+    base_sid: number;
+    end_sid: number;
+    exact_domains: number;
+    /**
+     * Emitted IPv4 CIDRs included in the generated rules (excluding CIDRs past the SID cap).
+     */
+    ipv4_cidrs: number;
+    /**
+     * Emitted IPv6 CIDRs included in the generated rules (excluding CIDRs past the SID cap).
+     */
+    ipv6_cidrs: number;
+    narrowed_subtrees: number;
+    omitted_by_pattern: number;
+    omitted_ip_cidrs: number;
+    omitted_ip_runs: number;
+    omitted_patterns: number;
+    omitted_rich: number;
+    omitted_rich_ips: number;
+    rules: number;
+    subs_domains: number;
+    subs_only_domains: number;
 };
 
 /**
@@ -19478,6 +19528,7 @@ export interface components {
     StatusView: StatusView;
     StoreCoverage: StoreCoverage;
     Summary: Summary;
+    SuricataStats: SuricataStats;
     TempAllowEvent: TempAllowEvent;
     TempAllowView: TempAllowView;
     TemporaryAllows: TemporaryAllows;

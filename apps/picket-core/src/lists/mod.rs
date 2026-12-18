@@ -1,19 +1,24 @@
-//! Browser lists (bundles.md §8): one per bundle that takes `browser` rules, and two (pruned and
-//! full) per profile with `browser_list` on, served under `/lists/*` on the downloads port and the
-//! plain-HTTP downloads port.
+//! Published lists served under `/lists/*` on the downloads port and the plain-HTTP downloads
+//! port: browser subscription lists (one per bundle that takes `browser` rules, and two — pruned
+//! and full — per profile with `browser_list` on), raw Suricata feeds, and generated Suricata
+//! dataset ruleset archives.
 //!
 //! | Module | Job |
 //! |---|---|
 //! | this one | the runtime: rebuild triggers and debounce, the DNS-change tracking of pruned lists, the jobs that write the files, the DNS oracle over the bundles' compiled keys |
 //! | [`render`] | the list text: conversion, exact cancellation, pruning, warnings (pure) |
-//! | [`serve`] | `GET /lists/<bundle>.txt`, `/lists/profiles/<profile>.txt`, `…-all.txt` |
-//! | [`rules`] | `GET /lists/<bundle>.rules`: a bundle's Suricata rules, read from its feeds' downloads |
+//! | [`serve`] | `GET /lists/<bundle>.txt`, `/lists/profiles/<profile>.txt`, `…-all.txt`, `/lists/<bundle>.rules`, `/lists/<bundle>.suricata.tar.gz` |
+//! | [`rules`] | `GET /lists/<bundle>.rules`: a bundle's raw Suricata rules, streamed from its feeds' downloads |
+//! | [`suricata`] | `GET /lists/<bundle>.suricata.tar.gz`: generated Suricata >= 8.0.7 dataset ruleset archive for opt-in block and allow bundles |
 //!
 //! **Builds** (heavy lane P0, debounced 10 s): a bundle list after a build that read changed
 //! `browser` entries; a profile's lists when one of its bundles' `browser` rules change, or its
 //! allow or block bundles, `browser_list`, or forward zones change. Each build is a [`ListJob`] in
-//! bounded steps (core.md §3): a page of rules per step, the pruning check a bundle per step, the
-//! list itself a bounded amount of work per step ([`render`]'s builders), then the files.
+//! bounded steps: a page of rules per step, the pruning check a bundle per step, the list itself a
+//! bounded amount of work per step ([`render`]'s builders), then the files. When only DNS coverage
+//! changes (a profile's browser-relevant membership and rule inputs match the last published full
+//! list and both `<profile>-all.txt` and its `.gz` copy are intact), the build skips regenerating
+//! and rewriting the full list.
 //! **DNS changes** rebuild pruned lists by name: core keeps the names each profile's rules refer
 //! to ([`Tracked`]; past [`MAX_NAMES`], every change counts), and a build whose changed keys hold
 //! one of them, a parent or a name below one (or too many keys to tell), or that wrote a new
@@ -21,20 +26,22 @@
 //! `lists.profile_recheck_interval` and no later than one interval after the change. At start
 //! every list is rebuilt once, which also fills the name sets.
 //!
-//! **DNS-blocked names** ([`DbDns`]): conditions 1–4 of bundles.md §8 over the bundles' key sets; an IP
-//! host is never DNS-blocked (a browser never resolves it), and a name's scope isn't when an
-//! allow-level subdomain flag at the name or a parent outranks the block for names below it.
-//! Nor is a name while one of the profile's bundles has a damaged key set, or a read of a key
-//! set it needs fails: what the bundles hold is then unknown, so nothing is pruned on it.
+//! **DNS-blocked names** ([`DbDns`]): over the bundles' key sets; an IP host is never DNS-blocked
+//! (a browser never resolves it), and a name's scope isn't when an allow-level subdomain flag at
+//! the name or a parent outranks the block for names below it. Nor is a name while one of the
+//! profile's bundles has a damaged key set, or a read of a key set it needs fails: what the
+//! bundles hold is then unknown, so nothing is pruned on it.
 //!
-//! **Files:** `lists/<bundle>.txt` and `lists/profiles/<profile>.txt` / `<profile>-all.txt`, each
-//! with a gzip copy, written atomically; `browser_lists` holds each served list's BLAKE3 (its
-//! ETag), time and counts (rules, added, removed; profile lists also the blocks an allow cancels,
-//! the rules dropped in conversion and, pruned, the rules left out as DNS-blocked).
+//! **Files:** `lists/<bundle>.txt`, `lists/profiles/<profile>.txt`, `lists/profiles/<profile>-all.txt`
+//! (each with a gzip copy, written atomically), and `lists/<bundle>.suricata.tar.gz` for opt-in
+//! bundles; `browser_lists` holds each served browser list's BLAKE3 (its ETag), time, counts, and
+//! (for profile full lists) `input_blake3`, and `suricata_lists` holds each generated Suricata
+//! archive's BLAKE3, time, head id, and counts.
 
 pub mod render;
 pub mod rules;
 pub mod serve;
+pub mod suricata;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -100,6 +107,17 @@ impl Tracked {
     }
 }
 
+/// Verified on-disk metadata of a profile's unchanged full browser list (`<profile>-all.txt` and
+/// its `.gz` copy). Once verified by a streaming BLAKE3 check against `browser_lists.blake3`,
+/// subsequent DNS-only rebuilds validate file presence and metadata with two `stat` calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VerifiedFull {
+    txt_len: u64,
+    txt_mtime: Option<std::time::SystemTime>,
+    gz_len: u64,
+    gz_mtime: Option<std::time::SystemTime>,
+}
+
 /// The lists runtime, one per running core.
 #[derive(Default)]
 pub struct Lists {
@@ -112,6 +130,10 @@ pub struct Lists {
     pending_dns: Mutex<HashSet<String>>,
     /// A digest of each profile's list inputs, to see configuration changes.
     profile_digests: Mutex<HashMap<String, String>>,
+    /// Profile → last verified on-disk metadata for `lists/profiles/<profile>-all.txt`.
+    verified_full: Mutex<HashMap<String, VerifiedFull>>,
+    /// Bundle → `(purpose, suricata_rules)` to notice Suricata ruleset toggle or purpose changes.
+    suricata_digests: Mutex<HashMap<String, (BundlePurpose, bool)>>,
 }
 
 impl Lists {
@@ -119,27 +141,52 @@ impl Lists {
         if let Some(d) = self.debounce.get()
             && !d.trigger(key.clone())
         {
-            tracing::warn!(list = %key, "too many browser-list rebuilds pending");
+            tracing::warn!(list = %key, "too many list rebuilds pending");
         }
     }
 
-    /// After a bundle's build: rewrite its list if its `browser` rules changed, the lists of the
-    /// profiles using it, and schedule DNS-change rebuilds of pruned lists whose names the
-    /// changed keys touch (`None`: too many keys to tell), or of every pruned list using the
-    /// bundle when its `patterns.bin` or `rich.json` changed (`segments_changed`, bundles.md §8
-    /// Builds).
+    /// After a bundle is retired (deleted), remove any published generated Suricata ruleset archive.
+    pub fn bundle_retired(&self, bundle: &str) {
+        self.trigger(format!("suricata:{bundle}"));
+    }
+
+    /// After a bundle's build: rewrite its browser list if its `browser` rules changed, the lists
+    /// of the profiles using it, schedule DNS-change rebuilds of pruned lists whose names the
+    /// changed keys touch (`None`: too many keys to tell) or when `patterns.bin` / `rich.json`
+    /// changed (`segments_changed`), and rebuild its generated Suricata ruleset when enabled and
+    /// compiled content changed (or its stored archive lags the live head/incarnation/purpose).
     pub async fn bundle_built(
         &self,
         state: &SharedState,
         bundle: &str,
+        published: bool,
         browser_changed: bool,
         changed_keys: Option<&[String]>,
         segments_changed: bool,
     ) {
         let Ok(model) = state.config.model().await else {
             self.trigger(format!("bundle:{bundle}"));
+            self.trigger(format!("suricata:{bundle}"));
             return;
         };
+        if let Some(def) = model.bundles.get(bundle).filter(|d| suricata::enabled(d)) {
+            let compiled_changed =
+                published || segments_changed || changed_keys.as_ref().is_none_or(|k| !k.is_empty());
+            let out_of_sync = if compiled_changed {
+                true
+            } else {
+                let def = def.clone();
+                let dd = state.data_dir.clone();
+                state
+                    .db
+                    .read(move |c| suricata::needs_build(c, &dd, &def))
+                    .await
+                    .unwrap_or(true)
+            };
+            if out_of_sync {
+                self.trigger(format!("suricata:{bundle}"));
+            }
+        }
         let profiles: Vec<String> = model
             .profiles
             .values()
@@ -258,11 +305,46 @@ pub async fn start(state: &SharedState) -> Result<()> {
     });
     #[expect(clippy::let_underscore_must_use, reason = "OnceLock: first setter wins")]
     let _ = state.lists.debounce.set(d);
-    crate::util::ensure_dir(&dir(&state.data_dir).join("profiles"))?;
-    // At start, every list once (fills the name sets).
+    let lists_dir = dir(&state.data_dir);
+    crate::util::ensure_dir(&lists_dir.join("profiles"))?;
+    crate::util::ensure_dir(&suricata::archive_dir(&state.data_dir))?;
+    let referenced = state
+        .db
+        .read(suricata::referenced_paths)
+        .await
+        .unwrap_or_default();
+    suricata::cleanup_and_sweep(&lists_dir, &referenced);
+    // At start, rebuild browser lists once (fills the name sets), build any missing/stale Suricata
+    // archives (skipping already up-to-date ones), and clean up stale Suricata rows.
     let model = state.config.model().await?;
+    let enabled_defs: Vec<crate::config::model::BundleDef> = model
+        .bundles
+        .values()
+        .filter(|d| suricata::enabled(d))
+        .cloned()
+        .collect();
+    let dd = state.data_dir.clone();
+    let suricata_needed: Vec<String> = state
+        .db
+        .read(move |c| {
+            let mut out = Vec::new();
+            for def in &enabled_defs {
+                if suricata::needs_build(c, &dd, def).unwrap_or(true) {
+                    out.push(def.id.clone());
+                }
+            }
+            Ok::<_, anyhow::Error>(out)
+        })
+        .await
+        .unwrap_or_default();
     for id in model.bundles.keys() {
         submit(state, &format!("bundle:{id}"));
+    }
+    for id in suricata_needed {
+        submit(state, &format!("suricata:{id}"));
+    }
+    for id in suricata::stale_bundles(state, &model).await {
+        submit(state, &format!("suricata:{id}"));
     }
     for p in model.profiles.keys() {
         submit(state, &format!("profile:{p}"));
@@ -286,6 +368,12 @@ pub async fn start(state: &SharedState) -> Result<()> {
             // their build.
             for id in stale_bundle_lists(&st, &model).await {
                 st.lists.trigger(format!("bundle:{id}"));
+            }
+            for id in changed_suricata_bundles(&st, &model) {
+                st.lists.trigger(format!("suricata:{id}"));
+            }
+            for id in suricata::stale_bundles(&st, &model).await {
+                st.lists.trigger(format!("suricata:{id}"));
             }
         }
     });
@@ -336,6 +424,39 @@ fn remember_digests(state: &SharedState, model: &Model) {
             .map(|p| (p.id.clone(), profile_digest(model, p)))
             .collect();
     }
+    if let Ok(mut m) = state.lists.suricata_digests.lock() {
+        *m = model
+            .bundles
+            .values()
+            .map(|d| (d.id.clone(), (d.purpose, d.suricata_rules)))
+            .collect();
+    }
+}
+
+/// Bundles whose generated Suricata ruleset opt-in or purpose changed (or that were added/deleted).
+fn changed_suricata_bundles(state: &SharedState, model: &Model) -> Vec<String> {
+    let Ok(mut m) = state.lists.suricata_digests.lock() else {
+        return Vec::new();
+    };
+    let now: HashMap<String, (BundlePurpose, bool)> = model
+        .bundles
+        .values()
+        .map(|d| (d.id.clone(), (d.purpose, d.suricata_rules)))
+        .collect();
+    let mut out = Vec::new();
+    for (id, cur) in &now {
+        let prev = m.get(id).copied();
+        if prev != Some(*cur) && (cur.1 || prev.is_some_and(|p| p.1)) {
+            out.push(id.clone());
+        }
+    }
+    for (id, prev) in m.iter() {
+        if !now.contains_key(id) && prev.1 {
+            out.push(id.clone());
+        }
+    }
+    *m = now;
+    out
 }
 
 /// Profiles whose list inputs changed (or that were added or deleted) since the last look.
@@ -386,8 +507,15 @@ async fn stale_bundle_lists(state: &SharedState, model: &Model) -> Vec<String> {
         .collect()
 }
 
-/// Queues the job for `key` (`bundle:<id>` or `profile:<id>`).
+/// Queues the job for `key` (`bundle:<id>`, `profile:<id>`, or `suricata:<id>`).
 fn submit(state: &SharedState, key: &str) {
+    if let Some(bundle) = key.strip_prefix("suricata:") {
+        state.scheduler.heavy.submit(
+            Priority::P0,
+            Box::new(suricata::SuricataJob::new(state.clone(), bundle)),
+        );
+        return;
+    }
     state
         .scheduler
         .heavy
@@ -397,9 +525,12 @@ fn submit(state: &SharedState, key: &str) {
 /// `browser` rows one step of a list job reads (core.md §3: bounded steps).
 pub const LIST_ROWS_PER_STEP: usize = 50_000;
 
-/// A list's `browser` rules read a page per step (core.md §3), each bundle at its feeds' runs
-/// when the job started, in bundle order: member position, line, text. Each page is sorted and
-/// merged into its feed's rules so far in linear time (no step sorts a whole feed).
+/// A list's `browser` rules read a page per step, each bundle at its feeds' runs when the job
+/// started, in bundle order: member position, line, text. Each page is sorted and merged into its
+/// feed's rules so far in linear time (no step sorts a whole feed). Profile builds also stream an
+/// unambiguous BLAKE3 fingerprint of browser-relevant membership and ordered rule texts (excluding
+/// feed run ids and absolute line numbers) so DNS-only rebuilds can skip regenerating the full
+/// list.
 struct SourceRead {
     specs: Vec<(Spec, Runs, Vec<usize>)>,
     si: usize,
@@ -409,14 +540,58 @@ struct SourceRead {
     out: Vec<Vec<Source>>,
     total: usize,
     entries: Entries,
+    hasher: Option<blake3::Hasher>,
     /// Keep the feeds readable at the bundles' runs while they are read.
     _pins: Vec<crate::entries::Pin>,
 }
 
 type Runs = crate::compiler::spec::Runs;
 
+fn hash_str(h: &mut blake3::Hasher, s: &str) {
+    h.update(&(s.len() as u64).to_le_bytes());
+    h.update(s.as_bytes());
+}
+
+fn hash_specs(h: &mut blake3::Hasher, specs: &[Spec]) {
+    h.update(&(specs.len() as u64).to_le_bytes());
+    for s in specs {
+        hash_str(h, &s.id);
+        hash_str(h, s.purpose.as_str());
+        let mut members: Vec<&crate::compiler::spec::Member> = s
+            .members
+            .iter()
+            .filter(|m| m.takes(picket_rules::RuleType::Browser))
+            .collect();
+        members.sort_by_key(|m| m.position);
+        h.update(&(members.len() as u64).to_le_bytes());
+        for m in members {
+            hash_str(h, &m.feed);
+        }
+    }
+}
+
 impl SourceRead {
     fn new(entries: &Entries, specs: &[Spec]) -> SourceRead {
+        Self::build(entries, specs, None)
+    }
+
+    fn new_profile(
+        entries: &Entries,
+        profile: &str,
+        allow_specs: &[Spec],
+        block_specs: &[Spec],
+    ) -> SourceRead {
+        let mut h = blake3::Hasher::new();
+        // Bump this version tag whenever full-list rendering or rule conversion output changes.
+        hash_str(&mut h, "profile-full-v1");
+        hash_str(&mut h, profile);
+        hash_specs(&mut h, allow_specs);
+        hash_specs(&mut h, block_specs);
+        let all: Vec<Spec> = allow_specs.iter().chain(block_specs.iter()).cloned().collect();
+        Self::build(entries, &all, Some(h))
+    }
+
+    fn build(entries: &Entries, specs: &[Spec], hasher: Option<blake3::Hasher>) -> SourceRead {
         let mut v = Vec::new();
         let mut pins = Vec::new();
         for s in specs {
@@ -437,8 +612,13 @@ impl SourceRead {
             feed: Vec::new(),
             total: 0,
             entries: entries.clone(),
+            hasher,
             _pins: pins,
         }
+    }
+
+    fn input_blake3(&self) -> Option<String> {
+        self.hasher.as_ref().map(|h| h.finalize().to_hex().to_string())
     }
 
     /// One page; `true` when every bundle is read.
@@ -488,6 +668,15 @@ impl SourceRead {
         self.feed = merged;
         if last {
             let feed = std::mem::take(&mut self.feed);
+            if let Some(h) = self.hasher.as_mut() {
+                h.update(&[1u8]);
+                hash_str(h, &spec.id);
+                hash_str(h, &m.feed);
+                h.update(&(feed.len() as u64).to_le_bytes());
+                for (_, text) in &feed {
+                    hash_str(h, text);
+                }
+            }
             let out = &mut self.out[self.si];
             out.extend(feed.into_iter().map(|(_, text)| Source {
                 bundle: spec.id.clone(),
@@ -527,6 +716,10 @@ pub struct ListJob {
     allow_list: bool,
     allow_specs: Vec<Spec>,
     block_specs: Vec<Spec>,
+    /// Fingerprint of the browser-relevant inputs for a profile's full list.
+    full_input_blake3: Option<String>,
+    /// Whether this profile build needs both variants or only the DNS-pruned variant.
+    profile_mode: render::ProfileBuildMode,
     /// A profile list's rules once read, until the pruning check is done: (allow, block).
     pending: Option<(Vec<Source>, Vec<Source>)>,
     dns: DnsCarry,
@@ -542,6 +735,8 @@ impl ListJob {
             allow_list: false,
             allow_specs: Vec::new(),
             block_specs: Vec::new(),
+            full_input_blake3: None,
+            profile_mode: render::ProfileBuildMode::Both,
             pending: None,
             dns: DnsCarry::default(),
         }
@@ -577,6 +772,7 @@ impl ListJob {
                 if !done {
                     LPhase::Read(r2)
                 } else {
+                    let input_blake3 = r2.input_blake3();
                     let mut out = r2.out;
                     if self.key.starts_with("bundle:") {
                         LPhase::Bundle(Box::new(render::BundleListBuild::new(
@@ -584,6 +780,17 @@ impl ListJob {
                             out.pop().unwrap_or_default(),
                         )))
                     } else {
+                        self.full_input_blake3 = input_blake3.clone();
+                        let profile = self.key.trim_start_matches("profile:");
+                        let skip_full = match input_blake3.as_deref() {
+                            Some(fp) => self.can_skip_full(profile, fp).await?,
+                            None => false,
+                        };
+                        self.profile_mode = if skip_full {
+                            render::ProfileBuildMode::PrunedOnly
+                        } else {
+                            render::ProfileBuildMode::Both
+                        };
                         let block: Vec<Source> = out
                             .split_off(self.allow_specs.len())
                             .into_iter()
@@ -615,7 +822,11 @@ impl ListJob {
                     }
                     _ => {
                         let (allow, block) = self.pending.take().unwrap_or_default();
-                        LPhase::Profile(Box::new(render::ProfileListBuild::new(allow, block)))
+                        LPhase::Profile(Box::new(render::ProfileListBuild::with_mode(
+                            allow,
+                            block,
+                            self.profile_mode,
+                        )))
                     }
                 }
             }
@@ -693,6 +904,9 @@ impl ListJob {
             if let Ok(mut m) = self.state.lists.names.lock() {
                 m.remove(profile);
             }
+            if let Ok(mut m) = self.state.lists.verified_full.lock() {
+                m.remove(profile);
+            }
             write_lists(
                 &self.state,
                 vec![],
@@ -725,15 +939,70 @@ impl ListJob {
             ..DnsCarry::default()
         };
         self.model = Some(Arc::new(model));
-        let all: Vec<Spec> = self
-            .allow_specs
-            .iter()
-            .chain(self.block_specs.iter())
-            .cloned()
-            .collect();
         let entries = self.state.entries.clone();
-        let r = SourceRead::new(&entries, &all);
+        let r = SourceRead::new_profile(&entries, profile, &self.allow_specs, &self.block_specs);
         Ok(LPhase::Read(Box::new(r)))
+    }
+
+    /// Returns true when the profile's published full list (`<profile>-all.txt` and `.gz`)
+    /// already matches `input_blake3` and both files are intact on disk.
+    async fn can_skip_full(&self, profile: &str, input_blake3: &str) -> Result<bool> {
+        use rusqlite::OptionalExtension;
+        let full_path = format!("lists/profiles/{profile}-all.txt");
+        let p = full_path.clone();
+        let row: Option<(String, Option<String>)> = self
+            .state
+            .db
+            .read(move |c| {
+                c.query_row(
+                    "SELECT blake3, input_blake3 FROM browser_lists WHERE path = ?1",
+                    [&p],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(anyhow::Error::from)
+            })
+            .await?;
+        let Some((want_blake3, stored_input)) = row else {
+            return Ok(false);
+        };
+        if stored_input.as_deref() != Some(input_blake3) {
+            return Ok(false);
+        }
+        let txt = self.state.data_dir.join(&full_path);
+        let mut gzp = txt.clone().into_os_string();
+        gzp.push(".gz");
+        let gz = PathBuf::from(gzp);
+        let cached = self
+            .state
+            .lists
+            .verified_full
+            .lock()
+            .ok()
+            .and_then(|m| m.get(profile).copied());
+        let verified = tokio::task::spawn_blocking(move || -> Option<VerifiedFull> {
+            if let Some(prev) = cached
+                && current_stat(&txt, &gz) == Some(prev)
+            {
+                return Some(prev);
+            }
+            verify_full_files(&txt, &gz, &want_blake3)
+        })
+        .await?;
+        match verified {
+            Some(v) => {
+                if let Ok(mut m) = self.state.lists.verified_full.lock() {
+                    m.insert(profile.to_string(), v);
+                }
+                Ok(true)
+            }
+            None => {
+                if let Ok(mut m) = self.state.lists.verified_full.lock() {
+                    m.remove(profile);
+                }
+                Ok(false)
+            }
+        }
     }
 
     async fn write_bundle(&self, out: render::BundleList) -> Result<()> {
@@ -761,12 +1030,14 @@ impl ListJob {
                 lines: out.lines,
                 title: format!("Picket {bundle}"),
                 extra: json!({"dropped": out.dropped}),
+                input_blake3: None,
             }],
             warnings,
             format!("bundle/{bundle}"),
             vec![],
         )
-        .await
+        .await?;
+        Ok(())
     }
 
     async fn write_profile(&self, out: render::ProfileLists) -> Result<()> {
@@ -802,31 +1073,47 @@ impl ListJob {
         if let Some(o) = pruned_extra.as_object_mut() {
             o.insert("dns_blocked".into(), json!(out.dns_blocked));
         }
-        write_lists(
+        let full_path = format!("lists/profiles/{profile}-all.txt");
+        let mut to_write = vec![Written {
+            path: format!("lists/profiles/{profile}.txt"),
+            kind: "not_covered_by_dns",
+            target: profile.clone(),
+            lines: out.pruned,
+            title: format!("Picket profile {profile}"),
+            extra: pruned_extra,
+            input_blake3: None,
+        }];
+        if self.profile_mode == render::ProfileBuildMode::Both {
+            // Invalidate cached full-list stat before touching disk so an interrupted write is
+            // re-verified on the next build.
+            if let Ok(mut m) = self.state.lists.verified_full.lock() {
+                m.remove(&profile);
+            }
+            to_write.push(Written {
+                path: full_path.clone(),
+                kind: "all",
+                target: profile.clone(),
+                lines: out.full,
+                title: format!("Picket profile {profile} (all)"),
+                extra,
+                input_blake3: self.full_input_blake3.clone(),
+            });
+        }
+        let written = write_lists(
             &self.state,
-            vec![
-                Written {
-                    path: format!("lists/profiles/{profile}.txt"),
-                    kind: "not_covered_by_dns",
-                    target: profile.clone(),
-                    lines: out.pruned,
-                    title: format!("Picket profile {profile}"),
-                    extra: pruned_extra,
-                },
-                Written {
-                    path: format!("lists/profiles/{profile}-all.txt"),
-                    kind: "all",
-                    target: profile.clone(),
-                    lines: out.full,
-                    title: format!("Picket profile {profile} (all)"),
-                    extra,
-                },
-            ],
+            to_write,
             warnings,
             format!("profile/{profile}"),
             vec![],
         )
-        .await
+        .await?;
+        if self.profile_mode == render::ProfileBuildMode::Both
+            && let Some(v) = written.get(&full_path).copied()
+            && let Ok(mut m) = self.state.lists.verified_full.lock()
+        {
+            m.insert(profile, v);
+        }
+        Ok(())
     }
 }
 
@@ -866,6 +1153,62 @@ fn prevents_pruning(c: &Connection, entries: &Entries, s: &Spec) -> Result<bool>
     })
 }
 
+fn file_stat(path: &Path) -> Option<(u64, Option<std::time::SystemTime>)> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 {
+        return None;
+    }
+    Some((meta.len(), meta.modified().ok()))
+}
+
+fn current_stat(txt: &Path, gz: &Path) -> Option<VerifiedFull> {
+    let (txt_len, txt_mtime) = file_stat(txt)?;
+    let (gz_len, gz_mtime) = file_stat(gz)?;
+    Some(VerifiedFull {
+        txt_len,
+        txt_mtime,
+        gz_len,
+        gz_mtime,
+    })
+}
+
+fn stream_blake3(mut r: impl std::io::Read) -> std::io::Result<String> {
+    let mut h = blake3::Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = r.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize().to_hex().to_string())
+}
+
+fn verify_full_files(txt: &Path, gz: &Path, want_blake3: &str) -> Option<VerifiedFull> {
+    use std::io::Read;
+    let before = current_stat(txt, gz)?;
+    let txt_hash = std::fs::File::open(txt)
+        .ok()
+        .and_then(|f| stream_blake3(std::io::BufReader::new(f)).ok())?;
+    if txt_hash != want_blake3 {
+        return None;
+    }
+    let gz_file = std::fs::File::open(gz).ok()?;
+    let mut dec = flate2::bufread::GzDecoder::new(std::io::BufReader::new(gz_file));
+    let gz_hash = stream_blake3(&mut dec).ok()?;
+    if gz_hash != want_blake3 {
+        return None;
+    }
+    // Reject trailing garbage or appended gzip members after the verified member.
+    let mut extra = [0u8; 1];
+    if dec.into_inner().read(&mut extra).ok()? != 0 {
+        return None;
+    }
+    let after = current_stat(txt, gz)?;
+    (before == after).then_some(after)
+}
+
 /// What one written list records.
 struct Written {
     path: String,
@@ -874,6 +1217,7 @@ struct Written {
     lines: Vec<String>,
     title: String,
     extra: serde_json::Value,
+    input_blake3: Option<String>,
 }
 
 /// Writes lists (text and gzip copy) and their rows, and applies their warnings: new ones raise
@@ -884,18 +1228,19 @@ async fn write_lists(
     warnings: Vec<(String, Option<String>, render::ListWarning)>,
     warning_scope: String,
     removed: Vec<String>,
-) -> Result<()> {
+) -> Result<HashMap<String, VerifiedFull>> {
     let at = state.clock.now();
     let dd = state.data_dir.clone();
     let mut rows = Vec::new();
+    let mut written_stats = HashMap::new();
     for l in lists {
         let path = dd.join(&l.path);
         // Reading the old list, rendering, gzipping, hashing and writing are blocking work: off
-        // the async workers, so a large list doesn't stall the runtime (README §2 Bounded).
+        // the async workers, so a large list doesn't stall the runtime.
         let n_rules = l.lines.len();
         let (title, lines) = (l.title, l.lines);
-        let (added, removed_n, b3) =
-            tokio::task::spawn_blocking(move || -> Result<(usize, usize, String)> {
+        let (added, removed_n, b3, stat) =
+            tokio::task::spawn_blocking(move || -> Result<(usize, usize, String, Option<VerifiedFull>)> {
                 let previous: HashSet<String> = std::fs::read_to_string(&path)
                     .map(|t| {
                         t.lines()
@@ -921,10 +1266,15 @@ async fn write_lists(
                 crate::util::write_atomic(&path, &bytes, 0o644)?;
                 let mut gzp = path.clone().into_os_string();
                 gzp.push(".gz");
-                crate::util::write_atomic(Path::new(&gzp), &gz, 0o644)?;
-                Ok((added, removed_n, picket_api::ids::object_id(&bytes)))
+                let gz_path = PathBuf::from(gzp);
+                crate::util::write_atomic(&gz_path, &gz, 0o644)?;
+                let stat = current_stat(&path, &gz_path);
+                Ok((added, removed_n, picket_api::ids::object_id(&bytes), stat))
             })
             .await??;
+        if let Some(s) = stat {
+            written_stats.insert(l.path.clone(), s);
+        }
         let mut stats = json!({"rules": n_rules, "added": added, "removed": removed_n});
         if let (Some(o), Some(e)) = (stats.as_object_mut(), l.extra.as_object()) {
             o.extend(e.clone());
@@ -936,6 +1286,7 @@ async fn write_lists(
             b3,
             render::version(&at),
             stats.to_string(),
+            l.input_blake3,
         ));
     }
     let alerts = state.alerts.clone();
@@ -945,13 +1296,13 @@ async fn write_lists(
         .db
         .write(move |c| {
             let tx = c.transaction()?;
-            for (path, kind, target, b3, version, stats) in &rows {
+            for (path, kind, target, b3, version, stats, input_blake3) in &rows {
                 tx.execute(
-                    "INSERT INTO browser_lists(path, kind, target, blake3, written_at, version, stats_json)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                    "INSERT INTO browser_lists(path, kind, target, blake3, written_at, version, stats_json, input_blake3)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                      ON CONFLICT(path) DO UPDATE SET kind = ?2, target = ?3, blake3 = ?4, written_at = ?5,
-                       version = ?6, stats_json = ?7",
-                    params![path, kind, target, b3, now, version, stats],
+                       version = ?6, stats_json = ?7, input_blake3 = ?8",
+                    params![path, kind, target, b3, now, version, stats, input_blake3],
                 )?;
             }
             for p in &removed_paths {
@@ -1013,7 +1364,7 @@ async fn write_lists(
         })
         .await?;
     }
-    Ok(())
+    Ok(written_stats)
 }
 
 /// Writes (or removes) a bundle's list now (every step of its job).
@@ -1028,6 +1379,11 @@ pub async fn build_profile_lists(state: &SharedState, profile: &str) -> Result<(
     ListJob::new(state.clone(), &format!("profile:{profile}"))
         .run()
         .await
+}
+
+/// Writes (or removes) a bundle's generated Suricata ruleset archive now (every step of its job).
+pub async fn build_suricata_rules(state: &SharedState, bundle: &str) -> Result<()> {
+    suricata::SuricataJob::new(state.clone(), bundle).run().await
 }
 
 /// A name's verdict: the bundle blocking its whole scope, and the one blocking the name itself

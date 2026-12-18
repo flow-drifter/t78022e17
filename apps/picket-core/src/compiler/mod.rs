@@ -1092,6 +1092,11 @@ pub struct BundleStatus {
     /// The Suricata rules file's URL path on the downloads port, when the bundle has `suricata`
     /// feeds.
     pub rules_file: Option<String>,
+    /// The generated Suricata >= 8.0.7 dataset archive's URL path on the downloads port, when the
+    /// bundle opts into `suricata_rules`.
+    pub suricata_rules_file: Option<String>,
+    /// Counts and SID block metadata of the last generated Suricata ruleset archive, when built.
+    pub suricata_rules_stats: Option<crate::lists::suricata::SuricataStats>,
     /// Open guardrail and build alerts of the bundle.
     pub open_alerts: i64,
 }
@@ -1102,13 +1107,14 @@ pub async fn statuses(cx: &BuildCx) -> anyhow::Result<Vec<BundleStatus>> {
     // Which builds run or wait is taken before the rows are read: a build that is not busy here
     // has its outcome in them.
     let busy = cx.compiler.busy_bundles();
-    let rows = cx
+    let (rows, suricata_stats) = cx
         .db
         .read(|c| {
             let live = store::incarnations(c)?;
             let mut rows = store::build_rows(c)?;
             rows.retain(|b, r| live.get(b) == Some(&r.incarnation));
-            Ok::<_, anyhow::Error>(rows)
+            let suricata_stats = crate::lists::suricata::stats_by_bundle(c)?;
+            Ok::<_, anyhow::Error>((rows, suricata_stats))
         })
         .await?;
     let open: BTreeMap<String, i64> = cx
@@ -1144,6 +1150,10 @@ pub async fn statuses(cx: &BuildCx) -> anyhow::Result<Vec<BundleStatus>> {
                 previous: r.map_or(store::Previous::None, store::BuildRow::previous),
                 browser_list: s.has_browser_list().then(|| format!("/lists/{}.txt", d.id)),
                 rules_file: crate::lists::rules::url_path(d, &model),
+                suricata_rules_file: crate::lists::suricata::url_path(d),
+                suricata_rules_stats: crate::lists::suricata::enabled(d)
+                    .then(|| suricata_stats.get(&d.id).cloned())
+                    .flatten(),
                 open_alerts: open.get(&d.id).copied().unwrap_or(0),
             }
         })

@@ -160,9 +160,13 @@ pub struct Schema {
 /// straight from `edge_status` (`heartbeat_json`, `heartbeat_at`, `applied_json`) (#742).
 /// Version 60: `secrets.value_enc` format byte `0x01` uses AES-256-GCM-SIV instead of
 /// XChaCha20-Poly1305 (#656).
+/// Version 61: `browser_lists.input_blake3` tracks the browser-input fingerprint for skipping
+/// unchanged full profile browser lists (#934); `bundles.suricata_rules` enables generated
+/// Suricata 8.0.7+ dataset rulesets per block or allow bundle, with persistent SID blocks in
+/// `suricata_sid_blocks` and published archive metadata in `suricata_lists` (#940).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 60,
+    version: 61,
     sql: CORE_SQL,
 };
 
@@ -736,6 +740,7 @@ CREATE TABLE bundles (
     max_shard_keys INTEGER NOT NULL,
     hot_max_mib INTEGER,
     description TEXT NOT NULL DEFAULT '',
+    suricata_rules INTEGER NOT NULL DEFAULT 0,
     incarnation INTEGER NOT NULL DEFAULT (random())
 ) STRICT;
 
@@ -1968,8 +1973,9 @@ CREATE TABLE safety_checks (
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX safety_checks_reference ON safety_checks(reference_id);
 
--- Browser lists (bundles.md §8): each list file core serves, with its metrics and the BLAKE3 of
--- its text (ETag).
+-- Browser lists: each list file core serves, with its metrics, the BLAKE3 of its text (ETag),
+-- and the browser-input fingerprint (`input_blake3`) used to skip rewriting unchanged full
+-- profile subscriptions when only DNS coverage changes.
 CREATE TABLE browser_lists (
     path TEXT PRIMARY KEY,
     kind TEXT NOT NULL,
@@ -1977,7 +1983,27 @@ CREATE TABLE browser_lists (
     blake3 TEXT NOT NULL,
     written_at TEXT NOT NULL,
     version TEXT NOT NULL,
-    stats_json TEXT
+    stats_json TEXT,
+    input_blake3 TEXT
+) STRICT;
+
+-- Persistent non-overlapping 1,000-SID blocks allocated per bundle for generated Suricata rulesets
+-- in the local SID range (1,000,000–1,999,999). Retained across backups so SIDs stay stable.
+CREATE TABLE suricata_sid_blocks (
+    bundle_id TEXT PRIMARY KEY,
+    base_sid INTEGER NOT NULL UNIQUE
+) STRICT;
+
+-- Generated Suricata 8.0.7+ dataset ruleset archives served at `/lists/<bundle>.suricata.tar.gz`.
+CREATE TABLE suricata_lists (
+    bundle_id TEXT PRIMARY KEY,
+    incarnation INTEGER NOT NULL,
+    path TEXT NOT NULL UNIQUE,
+    purpose TEXT NOT NULL,
+    head_id TEXT,
+    blake3 TEXT NOT NULL,
+    written_at TEXT NOT NULL,
+    stats_json TEXT NOT NULL
 ) STRICT;
 
 -- Async lookups (core.md §7) ------------------------------------------------------------------
@@ -2675,6 +2701,8 @@ mod tests {
         "sqs_queue_state",
         "sqs_queues",
         "store_seq",
+        "suricata_lists",
+        "suricata_sid_blocks",
         "temp_allows",
         "tier_dry_runs",
         "trial_pending",

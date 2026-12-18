@@ -38,6 +38,7 @@ pub const CLEARED: &[&str] = &[
     "activation_windows",
     "edge_events",
     "browser_lists",
+    "suricata_lists",
     // A build's work table, emptied at start anyway: what it marks as pending goes below.
     "bundle_build_blobs",
 ];
