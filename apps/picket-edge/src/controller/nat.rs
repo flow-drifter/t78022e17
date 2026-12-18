@@ -573,29 +573,16 @@ pub async fn reconcile(
         for m in gone {
             // A duplicate goes only while the rule kept for its intent is still listed as
             // wanted: one changed meanwhile may leave the duplicate the one that works.
-            if let Some(intent) = out
+            let dup_of = out
                 .rules
                 .get(&m)
                 .and_then(|r| intents.iter().find(|i| i.key == r.key))
+                .copied();
+            if let Some(intent) = dup_of
+                && !still_kept(client, ctx, &name, intent, &mut rules, &mut out).await
             {
-                match list(client, &name).await {
-                    Ok(Some(now)) => {
-                        reprove(ctx, &now, &mut out.rules, &mut out.absent, "");
-                        rules = now;
-                    }
-                    _ => {
-                        out.retry = true;
-                        continue;
-                    }
-                }
-                if !out
-                    .results
-                    .get(&intent.key)
-                    .is_some_and(|r| kept(intent, r, &rules))
-                {
-                    out.retry = true;
-                    continue;
-                }
+                out.retry = true;
+                continue;
             }
             remove(client, ctx, &name, &m, &mut rules, &mut out, store).await;
         }
@@ -736,8 +723,24 @@ fn reprove(
     recorded.extend(kept);
 }
 
-/// Whether `rules` list the rule `res` verified for `intent` as Picket's and as wanted.
-fn kept(intent: &NatIntent, res: &NatResult, rules: &[Rule]) -> bool {
+/// Reads the NAT list again before a duplicate of `intent`'s rule goes: whether the rule the
+/// pass verified for it is still listed as Picket's and as wanted.
+async fn still_kept(
+    client: &ControllerClient,
+    ctx: &Context,
+    name: &str,
+    intent: &NatIntent,
+    rules: &mut Vec<Rule>,
+    out: &mut Outcome,
+) -> bool {
+    let Ok(Some(now)) = list(client, name).await else {
+        return false;
+    };
+    reprove(ctx, &now, &mut out.rules, &mut out.absent, "");
+    *rules = now;
+    let Some(res) = out.results.get(&intent.key) else {
+        return false;
+    };
     let (Some(target), Some(id), Some(marker)) = (intent.target, &res.rule_id, &res.marker) else {
         return false;
     };
