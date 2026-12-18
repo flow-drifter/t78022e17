@@ -24,12 +24,13 @@ export function useEntity<K extends EntityKind>(kind: K, id: string | undefined)
   });
 }
 
-// Entities have no server-side version check (api.md §7), so every write to one goes through
+// Most entities have no server-side version check, so every write to one goes through
 // one queue per entity (`serialised`): the read-modify-write actions (Add to bundle…, Enforce,
 // Disable, …), form saves, creates and deletes alike. Each action reads the entity fresh inside
 // its turn, applies its change and writes it back; a form save first checks that the entity is
 // still the one the form was edited from (`StaleEntity` otherwise). So no write starts from a
-// value read before an earlier write of this page landed.
+// value read before an earlier write of this page landed. Kinds that carry a server revision
+// (profiles, edges and bundles) also pass `base_revision` on save.
 const writeQueues = new Map<string, Promise<unknown>>();
 
 /** Runs `fn` after every earlier write queued under `key`. */
@@ -78,7 +79,8 @@ export function useSaveEntity<K extends EntityKind>(kind: K) {
             // a change made elsewhere) reads it here, in the entity's turn, and checks it itself;
             // the write is conditional on that read.
             if (compose) return composedWrite(compose, (c) => updateEntity(kind, id, c.body, { ...flags, ...(c.revision ? { base_revision: c.revision } : {}) }));
-            return updateEntity(kind, id, body, flags);
+            const baseRevision = kind === "bundles" && base !== undefined ? (base as { revision?: string | null }).revision : undefined;
+            return updateEntity(kind, id, body, baseRevision ? { ...flags, base_revision: baseRevision } : flags);
           })
         : serialised(entityKey(kind, entityId(body)), () => createEntity(kind, body)),
     // The save ends once the kind is read again (#146): a form that takes its saved values as
@@ -112,9 +114,10 @@ export async function composedWrite<T, R>(compose: () => Promise<Composed<T>>, p
 }
 
 /**
- * The kinds whose save is their intent (#70, #71, decision record 0220): what a read-modify-write starts
- * from is the stored intent (the entity's own fields and what is set on it), so a change of one of
- * its own fields (on, off, its excluded files) never turns an inherited value into one set here.
+ * The kinds whose read-modify-write starts from a dedicated read: live-default kinds read their
+ * stored intent (decision record 0220) so a change to one field never turns an inherited value
+ * into an override, and kinds with a server revision (profiles, bundles) carry that `revision` so
+ * the write is conditional (`base_revision`).
  */
 const INTENT_READ: Partial<Record<EntityKind, (id: string) => Promise<{ stored: unknown; revision?: string | null }>>> = {
   feeds: (id) => unwrap(client.GET("/api/ui/v1/feeds/{id}/resolved", { params: { path: { id } } })).then((v) => ({ stored: v.stored })),
@@ -128,6 +131,7 @@ const INTENT_READ: Partial<Record<EntityKind, (id: string) => Promise<{ stored: 
       if (v.stored === null || typeof v.stored !== "object" || Array.isArray(v.stored)) throw new Error("Core could not read what this profile sets here, so it was not changed.");
       return { stored: v.stored, revision: v.revision };
     }),
+  bundles: (id) => getEntity("bundles", id).then((b) => ({ stored: b, revision: b.revision })),
 };
 
 /** A change already there: nothing to write. */
@@ -146,8 +150,8 @@ export async function modifyEntity<K extends EntityKind>(
       const next = change(await getEntity(kind, id));
       return next === null ? null : updateEntity(kind, id, next, flags);
     }
-    // Conditional on the read where core keeps a revision (#71): a write landing in between is
-    // read and the change made again on it, rather than written over.
+    // Conditional on the read where core keeps a revision (profiles, edges and bundles): a write
+    // landing in between is read and the change made again on it, rather than written over.
     const compose = async (): Promise<Composed<EntityTypes[K]>> => {
       const now = await intent(id);
       const next = change(now.stored as EntityTypes[K]);

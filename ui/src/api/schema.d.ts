@@ -972,6 +972,13 @@ export type BundleDef = {
     name?: string;
     purpose?: BundlePurpose;
     /**
+     * Content revision of this bundle definition (32 lowercase hex digits): pass as
+     * `base_revision` to `PUT bundles/{id}` or as `bundle_revision` to trial end operations so a
+     * write is refused (`409`) if the bundle changed since it was read (read-only; ignored on
+     * save).
+     */
+    revision?: string | null;
+    /**
      * Block and allow bundles only: publish a generated Suricata >= 8.0.7 dataset ruleset
      * archive at `/lists/<id>.suricata.tar.gz`.
      */
@@ -9499,6 +9506,11 @@ export type TrialOutcome = {
      */
     bundle: string;
     /**
+     * The trial bundle's revision now (`GET /bundles/{bundle}`), for a conditional bundle save
+     * or trial end (`base_revision` / `bundle_revision`); null when the bundle was deleted.
+     */
+    bundle_revision?: string | null;
+    /**
      * The trial's bundle was deleted: this profile's start created it and nothing else names it.
      */
     deleted: boolean;
@@ -11231,7 +11243,14 @@ export type PutBundlesData = {
     path: {
         id: string;
     };
-    query?: never;
+    query?: {
+        /**
+         * The `revision` of the bundle (`GET bundles/{id}`) the body was composed from. The save is
+         * refused with `409 intent_changed` unless the bundle still has it, so nothing written since
+         * that read is lost. Left out, the save is unconditional.
+         */
+        base_revision?: string;
+    };
     url: '/api/ui/v1/bundles/{id}';
 };
 
@@ -11241,7 +11260,7 @@ export type PutBundlesErrors = {
      */
     401: Error;
     /**
-     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `intent_changed`: base_revision no longer matches the bundle; read it again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -16507,7 +16526,7 @@ export type StartProfileTrialErrors = {
      */
     409: Error;
     /**
-     * `invalid`: no such feed, or the bundle can't hold it; `validation` as for a bundle save. Nothing changed.
+     * `invalid`: no such feed, or the bundle can't hold it; `validation`: the configuration after the change would be invalid (such as too many trial bundles on the profile). Nothing changed.
      */
     422: Error;
     /**
@@ -16546,11 +16565,18 @@ export type StopProfileTrialData = {
     };
     query?: {
         /**
-         * The `revision` of the resolved view (`GET …/{id}/resolved`) the body was composed from. The
-         * save is refused with `409 intent_changed` unless the entity still has it, so nothing
-         * written since that read is lost. Left out, the save is unconditional.
+         * The `revision` of the profile's resolved view (`GET /profiles/{id}/resolved`) the action
+         * was decided from. Refused with `409 intent_changed` unless the profile still has it. Left
+         * out, the profile check is unconditional.
          */
         base_revision?: string;
+        /**
+         * The `revision` of the trial bundle (`GET /bundles/{bundle}`) the action was decided from.
+         * Refused with `409 bundle_changed` unless the trial bundle still has it, so edits to the
+         * trial bundle made meanwhile aren't promoted, enforced or deleted unseen. Left out, the
+         * bundle check is unconditional.
+         */
+        bundle_revision?: string;
     };
     url: '/api/ui/v1/profiles/{id}/trials/{bundle}';
 };
@@ -16565,7 +16591,7 @@ export type StopProfileTrialErrors = {
      */
     404: Error;
     /**
-     * `intent_changed`: base_revision no longer matches the profile; read its resolved view again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `intent_changed`: base_revision no longer matches the profile; `bundle_changed`: bundle_revision no longer matches the trial bundle; read them again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -16608,11 +16634,18 @@ export type KeepProfileTrialData = {
     };
     query?: {
         /**
-         * The `revision` of the resolved view (`GET …/{id}/resolved`) the body was composed from. The
-         * save is refused with `409 intent_changed` unless the entity still has it, so nothing
-         * written since that read is lost. Left out, the save is unconditional.
+         * The `revision` of the profile's resolved view (`GET /profiles/{id}/resolved`) the action
+         * was decided from. Refused with `409 intent_changed` unless the profile still has it. Left
+         * out, the profile check is unconditional.
          */
         base_revision?: string;
+        /**
+         * The `revision` of the trial bundle (`GET /bundles/{bundle}`) the action was decided from.
+         * Refused with `409 bundle_changed` unless the trial bundle still has it, so edits to the
+         * trial bundle made meanwhile aren't promoted, enforced or deleted unseen. Left out, the
+         * bundle check is unconditional.
+         */
+        bundle_revision?: string;
     };
     url: '/api/ui/v1/profiles/{id}/trials/{bundle}/keep';
 };
@@ -16627,7 +16660,7 @@ export type KeepProfileTrialErrors = {
      */
     404: Error;
     /**
-     * `intent_changed`: base_revision no longer matches the profile; read its resolved view again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `intent_changed`: base_revision no longer matches the profile; `bundle_changed`: bundle_revision no longer matches the trial bundle; read them again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -16670,11 +16703,18 @@ export type PromoteProfileTrialData = {
     };
     query?: {
         /**
-         * The `revision` of the resolved view (`GET …/{id}/resolved`) the body was composed from. The
-         * save is refused with `409 intent_changed` unless the entity still has it, so nothing
-         * written since that read is lost. Left out, the save is unconditional.
+         * The `revision` of the profile's resolved view (`GET /profiles/{id}/resolved`) the action
+         * was decided from. Refused with `409 intent_changed` unless the profile still has it. Left
+         * out, the profile check is unconditional.
          */
         base_revision?: string;
+        /**
+         * The `revision` of the trial bundle (`GET /bundles/{bundle}`) the action was decided from.
+         * Refused with `409 bundle_changed` unless the trial bundle still has it, so edits to the
+         * trial bundle made meanwhile aren't promoted, enforced or deleted unseen. Left out, the
+         * bundle check is unconditional.
+         */
+        bundle_revision?: string;
     };
     url: '/api/ui/v1/profiles/{id}/trials/{bundle}/promote';
 };
@@ -16689,7 +16729,7 @@ export type PromoteProfileTrialErrors = {
      */
     404: Error;
     /**
-     * `intent_changed`: base_revision no longer matches the profile; read its resolved view again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `intent_changed`: base_revision no longer matches the profile; `bundle_changed`: bundle_revision no longer matches the trial bundle; read them again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**

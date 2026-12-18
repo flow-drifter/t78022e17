@@ -592,6 +592,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                 description: r.get(6)?,
                 suricata_rules: r.get::<_, i64>(7)? != 0,
                 trial_profile: r.get(8)?,
+                revision: None,
                 feeds: vec![],
             })
         })?;
@@ -918,11 +919,12 @@ pub fn write_feed_provider(tx: &Transaction<'_>, p: &FeedProviderDef) -> Result<
 
 pub fn write_bundle(tx: &Transaction<'_>, b: &BundleDef) -> Result<()> {
     tx.execute(
-        r#"INSERT INTO bundles(id, name, system, "purpose", max_shard_keys, hot_max_mib, description, suricata_rules)
-           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        r#"INSERT INTO bundles(id, name, system, "purpose", max_shard_keys, hot_max_mib, description, suricata_rules, trial_profile)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
            ON CONFLICT(id) DO UPDATE SET name = excluded.name, "purpose" = excluded."purpose",
               max_shard_keys = excluded.max_shard_keys, hot_max_mib = excluded.hot_max_mib,
-              description = excluded.description, suricata_rules = excluded.suricata_rules"#,
+              description = excluded.description, suricata_rules = excluded.suricata_rules,
+              trial_profile = excluded.trial_profile"#,
         params![
             b.id,
             b.name,
@@ -932,6 +934,7 @@ pub fn write_bundle(tx: &Transaction<'_>, b: &BundleDef) -> Result<()> {
             b.hot_max_mib.map(i64::from),
             b.description,
             i64::from(b.suricata_rules),
+            b.trial_profile,
         ],
     )?;
     tx.execute("DELETE FROM bundle_feeds WHERE bundle_id = ?1", [&b.id])?;
@@ -1107,6 +1110,12 @@ pub fn for_ui(kind: EntityKind, mut v: Value) -> Value {
                 "certificates".into(),
                 serde_json::to_value(certs).unwrap_or(Value::Null),
             );
+        }
+    }
+    if kind == EntityKind::Bundle {
+        let rev = super::layers::revision_hex(super::change::bundle_revision_value(&v));
+        if let Some(o) = v.as_object_mut() {
+            o.insert("revision".into(), Value::String(rev));
         }
     }
     v

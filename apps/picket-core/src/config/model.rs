@@ -1231,6 +1231,12 @@ pub struct BundleDef {
     /// any other. When that trial ends, the bundle is deleted unless something else names it; kept,
     /// or still named elsewhere, it becomes an ordinary bundle (read-only).
     pub trial_profile: Option<String>,
+    /// Content revision of this bundle definition (32 lowercase hex digits): pass as
+    /// `base_revision` to `PUT bundles/{id}` or as `bundle_revision` to trial end operations so a
+    /// write is refused (`409`) if the bundle changed since it was read (read-only; ignored on
+    /// save).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
 }
 
 impl Default for BundleDef {
@@ -1246,6 +1252,7 @@ impl Default for BundleDef {
             suricata_rules: false,
             system: false,
             trial_profile: None,
+            revision: None,
         }
     }
 }

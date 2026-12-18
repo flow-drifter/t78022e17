@@ -1,6 +1,7 @@
-//! A profile's trial of one feed (#664). Each operation is one configuration transaction, with
-//! the profile's `base_revision` checked as a profile save checks it (`409 intent_changed`), so a
-//! stale or refused one leaves nothing changed.
+//! A profile's trial of one feed (#664, #961). Each operation is one configuration transaction,
+//! with the profile's `base_revision` checked as a profile save checks it (`409 intent_changed`)
+//! and trial-ending operations also checking the trial bundle's `bundle_revision`
+//! (`409 bundle_changed`), so a stale or refused one leaves nothing changed.
 //!
 //! | Route | What |
 //! |---|---|
@@ -27,15 +28,44 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::config::change::bundle_revision;
 use crate::config::model::{BundlePurpose, EntityKind, Model, ProfileDef};
 use crate::config::store::{self, Actor, Committed, Effects, Op, SaveOpts};
 use crate::config::{layers, profile_live, refs};
 use crate::error::CoreError;
 use crate::state::SharedState;
-use crate::web::api::{IntentSaveQuery, actor};
+use crate::web::api::{IntentSaveQuery, actor, parse_revision};
 use crate::web::error::{ApiJson, ApiPath, ApiQuery, ApiResult};
 use crate::web::openapi::{Op as Route, Routes};
 use crate::web::protect::PeerAddr;
+
+/// Query string for ending a profile's trial of one bundle (`promote`, `keep`, `stop`).
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+pub struct TrialBundleQuery {
+    /// The `revision` of the profile's resolved view (`GET /profiles/{id}/resolved`) the action
+    /// was decided from. Refused with `409 intent_changed` unless the profile still has it. Left
+    /// out, the profile check is unconditional.
+    pub base_revision: Option<String>,
+    /// The `revision` of the trial bundle (`GET /bundles/{bundle}`) the action was decided from.
+    /// Refused with `409 bundle_changed` unless the trial bundle still has it, so edits to the
+    /// trial bundle made meanwhile aren't promoted, enforced or deleted unseen. Left out, the
+    /// bundle check is unconditional.
+    pub bundle_revision: Option<String>,
+}
+
+impl TrialBundleQuery {
+    fn parse(&self) -> ApiResult<(SaveOpts, Option<[u8; 16]>)> {
+        let base_revision = parse_revision("base_revision", self.base_revision.as_deref())?;
+        let bundle_revision = parse_revision("bundle_revision", self.bundle_revision.as_deref())?;
+        Ok((
+            SaveOpts {
+                base_revision,
+                ..SaveOpts::default()
+            },
+            bundle_revision,
+        ))
+    }
+}
 
 /// `POST profiles/{id}/trials`.
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
@@ -68,6 +98,9 @@ pub struct TrialOutcome {
     pub deleted: bool,
     /// The profile's revision now, for its next conditional save (`base_revision`).
     pub revision: String,
+    /// The trial bundle's revision now (`GET /bundles/{bundle}`), for a conditional bundle save
+    /// or trial end (`base_revision` / `bundle_revision`); null when the bundle was deleted.
+    pub bundle_revision: Option<String>,
     /// What the change sets in motion; null when it couldn't be worked out.
     pub effects: Option<Effects>,
 }
@@ -112,11 +145,11 @@ fn no_trial(profile: &str, bundle: &str) -> CoreError {
 async fn run(
     state: &SharedState,
     profile: String,
-    query: &IntentSaveQuery,
+    opts: SaveOpts,
+    expected_bundle_rev: Option<[u8; 16]>,
     actor: Actor,
     action: Action,
 ) -> ApiResult<Json<TrialOutcome>> {
-    let opts = query.opts()?;
     let modules = state.config.modules.clone();
     let clock = state.clock.clone();
     let (mut out, committed) = state
@@ -147,6 +180,10 @@ async fn run(
                 ));
             }
             let (mut block, mut trial) = (p.edge.block.clone(), p.trial_bundles.clone());
+            let set_trial = SaveOpts {
+                set_trial_profile: true,
+                ..SaveOpts::default()
+            };
             let bundle = match &action {
                 Action::Start { feed } => {
                     let f = before
@@ -154,19 +191,30 @@ async fn run(
                         .get(feed)
                         .ok_or_else(|| CoreError::Invalid(format!("feed: no feed {feed:?}")))?;
                     let id = new_bundle_id(&before, feed);
-                    let def =
-                        json!({"id": id, "name": f.name, "purpose": "block", "feeds": [{"feed": feed}]});
-                    apply(EntityKind::Bundle, Op::Create(def), SaveOpts::default())?;
-                    tx.execute(
-                        "UPDATE bundles SET trial_profile = ?1 WHERE id = ?2",
-                        [&profile, &id],
-                    )?;
+                    let def = json!({
+                        "id": id,
+                        "name": f.name,
+                        "purpose": "block",
+                        "feeds": [{"feed": feed}],
+                        "trial_profile": profile,
+                    });
+                    apply(EntityKind::Bundle, Op::Create(def), set_trial)?;
                     trial.push(id.clone());
                     id
                 }
                 Action::Promote { bundle, .. } | Action::Keep { bundle } | Action::Stop { bundle } => {
                     if !trial.contains(bundle) {
                         return Err(no_trial(&profile, bundle));
+                    }
+                    if let Some(want) = expected_bundle_rev
+                        && before.bundles.get(bundle).map(bundle_revision) != Some(want)
+                    {
+                        return Err(CoreError::ConflictCode(
+                            "bundle_changed",
+                            format!(
+                                "trial bundle {bundle:?} changed since it was read: read it again and act on what it holds now"
+                            ),
+                        ));
                     }
                     trial.retain(|b| b != bundle);
                     bundle.clone()
@@ -231,7 +279,14 @@ async fn run(
                     SaveOpts::default(),
                 )?;
             } else if owned {
-                tx.execute("UPDATE bundles SET trial_profile = NULL WHERE id = ?1", [&bundle])?;
+                let mut cleared = before
+                    .bundles
+                    .get(&bundle)
+                    .cloned()
+                    .ok_or_else(|| CoreError::Other(anyhow::anyhow!("trial bundle {bundle:?} missing")))?;
+                cleared.trial_profile = None;
+                let body = serde_json::to_value(&cleared).map_err(|e| CoreError::Other(e.into()))?;
+                apply(EntityKind::Bundle, Op::Update(bundle.clone(), body), set_trial)?;
             }
             let after = load()?;
             let revision = after
@@ -239,6 +294,10 @@ async fn run(
                 .get(&profile)
                 .map(|p| layers::revision_hex(profile_live::revision(p)))
                 .unwrap_or_default();
+            let bundle_revision = after
+                .bundles
+                .get(&bundle)
+                .map(|b| layers::revision_hex(bundle_revision(b)));
             let committed = Committed {
                 revision: store::revision(tx)?,
                 models: Arc::new((before, after)),
@@ -249,6 +308,7 @@ async fn run(
                 into,
                 deleted,
                 revision,
+                bundle_revision,
                 effects: None,
             };
             Ok::<_, CoreError>((out, committed))
@@ -265,42 +325,70 @@ async fn start(
     ApiQuery(q): ApiQuery<IntentSaveQuery>,
     ApiJson(body): ApiJson<TrialStart>,
 ) -> ApiResult<Json<TrialOutcome>> {
-    run(&s, profile, &q, actor(peer), Action::Start { feed: body.feed }).await
+    run(
+        &s,
+        profile,
+        q.opts()?,
+        None,
+        actor(peer),
+        Action::Start { feed: body.feed },
+    )
+    .await
 }
 
 async fn promote(
     State(s): State<SharedState>,
     peer: Option<axum::Extension<PeerAddr>>,
     ApiPath((profile, bundle)): ApiPath<(String, String)>,
-    ApiQuery(q): ApiQuery<IntentSaveQuery>,
+    ApiQuery(q): ApiQuery<TrialBundleQuery>,
     ApiJson(body): ApiJson<TrialPromote>,
 ) -> ApiResult<Json<TrialOutcome>> {
+    let (opts, bundle_rev) = q.parse()?;
     let action = Action::Promote {
         bundle,
         into: body.into,
     };
-    run(&s, profile, &q, actor(peer), action).await
+    run(&s, profile, opts, bundle_rev, actor(peer), action).await
 }
 
 async fn keep(
     State(s): State<SharedState>,
     peer: Option<axum::Extension<PeerAddr>>,
     ApiPath((profile, bundle)): ApiPath<(String, String)>,
-    ApiQuery(q): ApiQuery<IntentSaveQuery>,
+    ApiQuery(q): ApiQuery<TrialBundleQuery>,
 ) -> ApiResult<Json<TrialOutcome>> {
-    run(&s, profile, &q, actor(peer), Action::Keep { bundle }).await
+    let (opts, bundle_rev) = q.parse()?;
+    run(
+        &s,
+        profile,
+        opts,
+        bundle_rev,
+        actor(peer),
+        Action::Keep { bundle },
+    )
+    .await
 }
 
 async fn stop(
     State(s): State<SharedState>,
     peer: Option<axum::Extension<PeerAddr>>,
     ApiPath((profile, bundle)): ApiPath<(String, String)>,
-    ApiQuery(q): ApiQuery<IntentSaveQuery>,
+    ApiQuery(q): ApiQuery<TrialBundleQuery>,
 ) -> ApiResult<Json<TrialOutcome>> {
-    run(&s, profile, &q, actor(peer), Action::Stop { bundle }).await
+    let (opts, bundle_rev) = q.parse()?;
+    run(
+        &s,
+        profile,
+        opts,
+        bundle_rev,
+        actor(peer),
+        Action::Stop { bundle },
+    )
+    .await
 }
 
 const STALE: &str = "`intent_changed`: base_revision no longer matches the profile; read its resolved view again. Nothing changed.";
+const STALE_BUNDLE: &str = "`intent_changed`: base_revision no longer matches the profile; `bundle_changed`: bundle_revision no longer matches the trial bundle; read them again. Nothing changed.";
 const REFUSED: &str = "`validation`: the configuration after the change would be invalid. Nothing changed.";
 
 /// The routes, with their operations (`web::openapi`).
@@ -319,7 +407,7 @@ pub fn routes() -> Routes {
             .ok::<TrialOutcome>()
             .err("404", "`not_found`: no such profile. Nothing changed.")
             .err("409", STALE)
-            .err("422", "`invalid`: no such feed, or the bundle can't hold it; `validation` as for a bundle save. Nothing changed."),
+            .err("422", "`invalid`: no such feed, or the bundle can't hold it; `validation`: the configuration after the change would be invalid (such as too many trial bundles on the profile). Nothing changed."),
             start,
         )
         .route(
@@ -329,11 +417,11 @@ pub fn routes() -> Routes {
                 "End the trial by adding the trial bundle's feeds to another block bundle, which every profile blocking with it then enforces; a bundle the trial's start created is deleted unless something else names it",
                 tag,
             )
-            .query::<IntentSaveQuery>()
+            .query::<TrialBundleQuery>()
             .body::<TrialPromote>()
             .ok::<TrialOutcome>()
             .err("404", "`not_found`: no such profile, or the bundle isn't on its trial. Nothing changed.")
-            .err("409", STALE)
+            .err("409", STALE_BUNDLE)
             .err("422", "`invalid`: `into` isn't another block bundle, or is one a trial created; `validation`: the configuration after the change would be invalid. Nothing changed."),
             promote,
         )
@@ -344,10 +432,10 @@ pub fn routes() -> Routes {
                 "End the trial by blocking with the trial bundle itself on the profile; it stays as an ordinary bundle",
                 tag,
             )
-            .query::<IntentSaveQuery>()
+            .query::<TrialBundleQuery>()
             .ok::<TrialOutcome>()
             .err("404", "`not_found`: no such profile, or the bundle isn't on its trial. Nothing changed.")
-            .err("409", STALE)
+            .err("409", STALE_BUNDLE)
             .err("422", REFUSED),
             keep,
         )
@@ -358,10 +446,10 @@ pub fn routes() -> Routes {
                 "Stop the trial: the bundle leaves the profile's trial bundles, and is deleted if the trial's start created it and nothing else names it",
                 tag,
             )
-            .query::<IntentSaveQuery>()
+            .query::<TrialBundleQuery>()
             .ok::<TrialOutcome>()
             .err("404", "`not_found`: no such profile, or the bundle isn't on its trial. Nothing changed.")
-            .err("409", STALE)
+            .err("409", STALE_BUNDLE)
             .err("422", REFUSED),
             stop,
         )

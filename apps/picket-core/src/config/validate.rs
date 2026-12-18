@@ -1026,6 +1026,18 @@ fn profile_rules(m: &Model, o: &mut Out) {
                 }
             }
         }
+        if p.trial_bundles.len() > crate::logs::trial::MAX_TRIAL_BUNDLES {
+            o.err(
+                e,
+                id,
+                Some("trial_bundles"),
+                "too_many",
+                format!(
+                    "trial_bundles holds more than {} bundles, the most trial analysis checks",
+                    crate::logs::trial::MAX_TRIAL_BUNDLES
+                ),
+            );
+        }
         for d in dupes(&p.trial_bundles) {
             o.err(
                 e,

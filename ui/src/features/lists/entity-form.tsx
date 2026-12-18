@@ -228,10 +228,20 @@ function followedInheritance(layers: Layers | undefined, creating: boolean, inhe
   return draftView ? JSON.stringify(draftView.inherited) : "saved";
 }
 
-/** A form's starting values: the entity, or in the inheritance mode what it runs with (over what the controls show where nothing is inherited) with the paths its intent sets. */
+/** Strips server-computed read-only `revision` so form draft comparisons track edited fields only. */
+function withoutRevision<T>(v: T): T {
+  if (v && typeof v === "object" && !Array.isArray(v) && "revision" in v) {
+    const rest = { ...(v as Record<string, unknown>) };
+    delete rest.revision;
+    return rest as T;
+  }
+  return v;
+}
+
+/** A form's starting values: the entity (without read-only `revision`), or in the inheritance mode what it runs with (over what the controls show where nothing is inherited) with the paths its intent sets. */
 function startingValues<T>(begin: T, saved: T | undefined, inherit: Inherit | undefined): T {
   const layers = inherit?.layers;
-  if (!layers) return saved ?? begin;
+  if (!layers) return saved ? withoutRevision(saved) : begin;
   const view = inherit.view;
   if (saved && view) return { ...(overlay(inherit.display ?? {}, view.effective) as Values), [OVERRIDES]: [...overridesOf(view, layers)].sort(byPath) } as T;
   return { ...(begin as Values), [OVERRIDES]: [] } as T;
@@ -366,7 +376,7 @@ export function useListsForm<K extends ListsKind>({
         if (overwrite) {
           // "Save mine over it": the reader's changes on top of what core has now.
           const current = await getEntity(kind, id);
-          body = mergeKeepingMine(against, values, current).value;
+          body = mergeKeepingMine(withoutRevision(against), values, withoutRevision(current)).value;
           against = current;
         }
         outcome = await send({ id, body, base: against, flags: flags?.() });
