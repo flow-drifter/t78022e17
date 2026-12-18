@@ -1129,8 +1129,9 @@ mod tests {
 
     /// Steps of 2,048 work a bundle list and a profile list take, with 20 keys that each have
     /// `m` blocks and `m` exceptions, from `sources` interleaved feeds (bundle list) or block
-    /// bundles (profile list, which also has `m` allows of each key). A step holds more than one
-    /// rule's plain scan of its group, so the step count follows the total work.
+    /// bundles (profile list, which also has `m` allows of each key, cancelling every block). A
+    /// step holds more than one rule's plain scan of its group, so the step count follows the
+    /// total work.
     fn steps(m: usize, sources: usize) -> (usize, usize) {
         let work = 2_048;
         let (mut rules, mut allow) = (Vec::new(), Vec::new());
@@ -1143,7 +1144,7 @@ mod tests {
                 allow.push(src(
                     "allow",
                     "allow",
-                    &format!("||k{key}.example^$domain={d},script,3p"),
+                    &format!("||k{key}.example^$script,domain={d}"),
                 ));
             }
         }
@@ -1157,6 +1158,7 @@ mod tests {
         while !p.step(&mut NoDns, work) {
             profile_steps += 1;
         }
+        assert_eq!(p.finish().cancelled, 20 * m as u64);
         (bundle_steps, profile_steps)
     }
 

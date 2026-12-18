@@ -150,7 +150,7 @@ pub(crate) fn suricata_line(text: &str, strict: bool) -> Line {
             addrs => Line::Items(
                 addrs
                     .into_iter()
-                    .map(|a| Item::Rule(ip_indicator(a.range)))
+                    .map(|(_, range)| Item::Rule(ip_indicator(range)))
                     .collect(),
             ),
         },
@@ -159,33 +159,21 @@ pub(crate) fn suricata_line(text: &str, strict: bool) -> Line {
     }
 }
 
-/// One literal address of a rule's header.
-struct Address<'a> {
-    /// On the destination side.
-    dst: bool,
-    /// As written.
-    text: &'a str,
-    range: IpRange,
-}
-
 /// The literal addresses of a rule's source and destination groups, each range once, where it
-/// first appears.
-fn addresses<'a>(src: &'a str, dst: &'a str) -> Vec<Address<'a>> {
+/// first appears, and whether that is the destination.
+fn addresses(src: &str, dst: &str) -> Vec<(bool, IpRange)> {
     let mut seen = BTreeSet::new();
     [(false, src), (true, dst)]
         .into_iter()
         .filter_map(|(dst, group)| Some((dst, literal_addresses(group)?)))
-        .flat_map(|(dst, addrs)| {
-            addrs
-                .into_iter()
-                .map(move |(text, range)| Address { dst, text, range })
-        })
-        .filter(|a| seen.insert(a.range.to_text()))
+        .flat_map(|(dst, addrs)| addrs.into_iter().map(move |range| (dst, range)))
+        .filter(|(_, range)| seen.insert(range.to_text()))
         .collect()
 }
 
 /// The text each rule of a rule with several addresses keeps, one per rule [`suricata_line`]
-/// gives for them (none for other rules): the rule for that address alone, with its action, direction,
+/// gives for them (none for other rules): the rule for that address alone (written as its entry's
+/// key, so it reads back whatever the feed wrote, such as a zone), with its action, direction,
 /// `gid`, `sid` and `rev` and nothing else (`alert ip any any -> 192.0.2.1 any (sid:1; rev:2;)`).
 /// The whole rule in every one would take space growing with the square of the line; the other
 /// options don't change what Picket reads. The rules share the rule's `sid`, so each still names
@@ -202,8 +190,13 @@ pub(crate) fn address_lines(text: &str) -> Option<Vec<String>> {
         .collect();
     let lines = addresses(&src, &dst)
         .into_iter()
-        .map(|a| {
-            let (s, d) = if a.dst { ("any", a.text) } else { (a.text, "any") };
+        .map(|(on_dst, range)| {
+            let address = range.to_text();
+            let (s, d) = if on_dst {
+                ("any", address.as_str())
+            } else {
+                (address.as_str(), "any")
+            };
             format!("{action} ip {s} any {dir} {d} any ({})", ids.trim_end())
         })
         .collect();
@@ -218,9 +211,9 @@ fn has_literal(group: &str) -> bool {
     })
 }
 
-/// The addresses of a group made only of literal addresses (`1.2.3.4`, `[1.2.3.4,10.0.0.0/8]`),
-/// each as written and read; `None` for variables, `any`, negations and mixed groups.
-fn literal_addresses(group: &str) -> Option<Vec<(&str, IpRange)>> {
+/// The addresses of a group made only of literal addresses (`1.2.3.4`, `[1.2.3.4,10.0.0.0/8]`);
+/// `None` for variables, `any`, negations and mixed groups.
+fn literal_addresses(group: &str) -> Option<Vec<IpRange>> {
     let inner = match group.strip_prefix('[') {
         Some(g) => g.strip_suffix(']')?,
         None => group,
@@ -228,13 +221,7 @@ fn literal_addresses(group: &str) -> Option<Vec<(&str, IpRange)>> {
     if inner.is_empty() {
         return None;
     }
-    inner
-        .split(',')
-        .map(|a| {
-            let a = a.trim();
-            Some((a, IpRange::parse(a)?))
-        })
-        .collect()
+    inner.split(',').map(|a| IpRange::parse(a.trim())).collect()
 }
 
 /// What a rule's options say, when nothing in them narrows the rule beyond its matchers.

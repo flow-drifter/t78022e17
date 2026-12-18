@@ -677,14 +677,16 @@ mod tests {
     }
 
     /// A Suricata rule with several addresses gives each address a short rule of its own: both
-    /// sides, each range once (however written), the `gid`, `sid` and `rev`, no other option.
+    /// sides, each range once (however written) and written as its key, the `gid`, `sid` and
+    /// `rev`, no other option.
     #[test]
     fn a_suricata_rule_gives_each_address_its_own_rule() {
         let big = "x".repeat(4096);
         let text = format!(
             "alert tcp [192.0.2.1,198.51.100.0/24,192.0.2.1] [80,443] <> [2001:DB8::/32,192.0.2.1/32,203.0.113.9] any (msg:\"{big}\"; flowbits:set,ET.x; gid:1; sid:2024001; rev:3; metadata:note {big};)\n\
              drop ip $HOME_NET any -> 203.0.113.5 any (msg:\"one\"; sid:7;)\n\
-             ALERT ip $HOME_NET any -> [192.0.2.8,192.0.2.9] any (msg:\"bad ids\"; sid:x; rev:99999999999;)\n"
+             ALERT ip $HOME_NET any -> [192.0.2.8,192.0.2.9] any (msg:\"bad ids\"; sid:x; rev:99999999999;)\n\
+             alert ip [fe80::1%[a,fe80::2%b]] any => any any (sid:9;)\n"
         );
         let (e, s) = run(Format::Suricata, DomainsAs::Exact, &text);
         assert_eq!((s.errors, s.warnings.total()), (0, 0));
@@ -704,7 +706,7 @@ mod tests {
                 ),
                 (
                     "2001:db8::/32",
-                    format!("alert ip any any <> 2001:DB8::/32 any {ids}"),
+                    format!("alert ip any any <> 2001:db8::/32 any {ids}"),
                     1
                 ),
                 (
@@ -719,6 +721,8 @@ mod tests {
                 ),
                 ("192.0.2.8", "ALERT ip any any -> 192.0.2.8 any ()".into(), 3),
                 ("192.0.2.9", "ALERT ip any any -> 192.0.2.9 any ()".into(), 3),
+                ("fe80::1", "alert ip fe80::1 any => any any (sid:9;)".into(), 4),
+                ("fe80::2", "alert ip fe80::2 any => any any (sid:9;)".into(), 4),
             ]
         );
         // Each is the rule it came with when read again, as an import of an export does.
