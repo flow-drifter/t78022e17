@@ -5,8 +5,8 @@ import type { components } from "../src/api/schema";
 import core from "../src/test/fixtures/core.json";
 import kinds from "../src/test/fixtures/alert-kinds.json";
 import wave5 from "../src/test/fixtures/w5.json";
-import { handle } from "./api";
-import { seed } from "./seed";
+import { handle, uiEvents } from "./api";
+import { PUBLISH_MS, seed } from "./seed";
 
 type Schemas = components["schemas"];
 
@@ -152,6 +152,15 @@ describe("a feed's updates", () => {
   });
 });
 
+/** The two pages that delete a feed: its own, and its provider's files. */
+const deletes: [string, (request: ReturnType<typeof demo>["request"]) => { status: number; body: Schemas["Outcome"] }][] = [
+  ["the feed", (request) => request("DELETE", "/feeds/hagezi-tif")],
+  ["its provider's files", (request) => {
+    const provider = request<{ exclude: string[] }>("GET", "/feed-providers/hagezi").body;
+    return request("PUT", "/feed-providers/hagezi?delete_unselected=true", { ...provider, exclude: [...provider.exclude, "adblock/tif.txt"] });
+  }],
+];
+
 describe("a bundle's figures", () => {
   const read = (request: ReturnType<typeof demo>["request"], after: number) => {
     const status = request<Schemas["BundleDetail"]>("GET", "/bundles/block-common/status", undefined, after).body;
@@ -176,13 +185,6 @@ describe("a bundle's figures", () => {
   });
 
   it("lose a deleted feed's entries only once the bundle is built again, whichever page deletes it", () => {
-    const deletes: [string, (request: ReturnType<typeof demo>["request"]) => { status: number }][] = [
-      ["the feed", (request) => request("DELETE", "/feeds/hagezi-tif")],
-      ["its provider's files", (request) => {
-        const provider = request<{ exclude: string[] }>("GET", "/feed-providers/hagezi").body;
-        return request("PUT", "/feed-providers/hagezi?delete_unselected=true", { ...provider, exclude: [...provider.exclude, "adblock/tif.txt"] });
-      }],
-    ];
     for (const [by, remove] of deletes) {
       const { state, request } = demo();
       const before = read(request, 0);
@@ -216,5 +218,71 @@ describe("a bundle's figures", () => {
     request("DELETE", "/feeds/hagezi-pro");
     expect(request("POST", "/feed-providers/hagezi/files", { file: "adblock/pro.txt", feed: {} }).body).toMatchObject({ feeds_added: ["hagezi-pro"] });
     expect(request("GET", "/feeds/hagezi-pro/status").body).toMatchObject({ totals: { dns: 184_000 } });
+  });
+});
+
+describe("the demo's builds", () => {
+  it("each send core's bundle_version event once they end, whichever change starts them", () => {
+    const changes: [string, (d: ReturnType<typeof demo>) => unknown][] = [
+      ["a bundle save", ({ state, request }) => request("PUT", "/bundles/block-kids", state.bundles.find((b) => b.def.id === "block-kids")!.def)],
+      ["a rule added to a list", ({ request }) => request("POST", "/feeds/manual-block/file/lines", { lines: ["||added.example^"] })],
+      ["a deleted feed", ({ request }) => request("DELETE", "/feeds/hagezi-tif")],
+      ["an accepted update", ({ request }) => request("POST", "/feeds/hagezi-pro/runs/12/accept")],
+    ];
+    for (const [by, change] of changes) {
+      const d = demo();
+      const events = (after: number) => uiEvents(d.state, d.state.startedAt + after);
+      expect(events(0), by).toEqual([]);
+      change(d);
+      const building = d.state.bundles.filter((b) => b.next).map((b) => b.def.id ?? "");
+      expect(building.length, by).toBeGreaterThan(0);
+      expect(events(2_900), by).toEqual([]);
+      // A read in between moves the build on; the event still comes, once.
+      const heads = building.map((id) => d.request<Schemas["BundleDetail"]>("GET", `/bundles/${id}/status`, undefined, 3_000).body.head);
+      expect(events(3_000), by).toEqual(building.map((bundle, i) => ({ type: "bundle_version", data: { bundle, head: heads[i], published: true, stats: expect.objectContaining({ shards: expect.any(Number) }) } })));
+      expect(events(60_000), by).toEqual([]);
+    }
+  });
+
+  it("send no event for a build a later change replaces before it ends", () => {
+    const { state, request } = demo();
+    request("POST", "/feeds/manual-block/file/lines", { lines: ["||one.example^"] });
+    request("POST", "/feeds/hagezi-pro/runs/12/accept", undefined, 2_000);
+    const head = request<Schemas["BundleDetail"]>("GET", "/bundles/block-common/status", undefined, 60_000).body.head;
+    expect(uiEvents(state, state.startedAt + 60_000)).toEqual([{ type: "bundle_version", data: expect.objectContaining({ bundle: "block-common", head }) }]);
+  });
+
+  it("read each feed's latest accepted run, so Explain names a newer one until the bundle is built again", () => {
+    const { request } = demo();
+    const inUse = (after: number) => new Map(request<{ items: Schemas["FeedStatus"][] }>("GET", "/feed-status", undefined, after).body.items.map((f) => [f.feed, f.pending_update?.in_use?.run ?? f.latest_run?.id]));
+    const runs = inUse(0);
+    const read = request<Schemas["BundleStatus"][]>("GET", "/bundle-status").body.flatMap((st) => Object.entries(st.feed_runs).map(([feed, run]) => [`${st.bundle}: ${feed}`, run, runs.get(feed)]));
+    expect(read.length).toBeGreaterThan(10);
+    for (const [what, run, latest] of read) expect(run, String(what)).toBe(latest);
+    const built = (after: number) => request<Schemas["BundleDetail"]>("GET", "/bundles/block-common/status", undefined, after).body.feed_runs;
+    const explained = (after: number) => request<Schemas["Explanation"]>("GET", "/bundles/block-common/explain?name=example.com", undefined, after).body.feed_runs;
+    expect(built(0)).toEqual({ "manual-block": 7, canaries: 1, "hagezi-light": 11, "hagezi-tif": 11, "hagezi-pro": 11, "partner-threats": 11 });
+    expect(explained(0)).toEqual(built(0));
+    request("POST", "/feeds/hagezi-pro/runs/12/accept", undefined, 1_000);
+    expect(inUse(1_000).get("hagezi-pro")).toBe(13);
+    expect(explained(1_000)).toEqual({ ...built(0), "hagezi-pro": 13 });
+    expect(built(1_000)).toEqual(built(0));
+    expect(built(4_000)).toEqual(explained(1_000));
+  });
+
+  it("are named in a deletion's effects, and its edges get the new configuration only once those builds are published", () => {
+    for (const [by, remove] of deletes) {
+      const { request } = demo();
+      const status = (after: number) => request<Schemas["EdgeStatusView"]>("GET", "/edges/e-home/status", undefined, after).body;
+      const before = status(0);
+      const saved = remove(request);
+      expect(saved.status, by).toBe(200);
+      expect(saved.body.effects, by).toEqual({ builds: ["block-common"], edges: ["e-home", "e-office", "e-cabin"], edge_configs: {}, blocked: {}, none: false, revision: before.config_revision! + 1 });
+      expect(status(PUBLISH_MS - 1), by).toMatchObject({ config: before.config, config_revision: before.config_revision });
+      const published = status(PUBLISH_MS);
+      expect(published.config, by).not.toBe(before.config);
+      expect(published.config_revision, by).toBe(saved.body.effects!.revision);
+      expect(status(60_000).rollout.config, by).toMatchObject({ published: published.config, applied: published.config, state: "applied" });
+    }
   });
 });
