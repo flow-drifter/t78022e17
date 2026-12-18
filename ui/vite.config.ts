@@ -49,8 +49,6 @@ export default defineConfig(({ mode }) => ({
           });
         },
       },
-      "/lanca": { target: coreUrl, secure: false, changeOrigin: true },
-      "/lists": { target: coreUrl, secure: false, changeOrigin: true },
     },
   },
   test: {

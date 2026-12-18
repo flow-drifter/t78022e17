@@ -22,7 +22,7 @@ npm run build     # type-check and build ui/dist
 npm test          # vitest: API client, schema forms, every page and the main flows
 ./node_modules/.bin/playwright-core install --only-shell chromium  # install the layout test browser once
 npm run test:layout  # check desktop, tablet and phone layouts in Chromium
-npm run dev       # dev server; proxies /api, /lists, /lanca to PICKET_CORE_DEV_URL
+npm run dev       # dev server; proxies /api to PICKET_CORE_DEV_URL
 ```
 
 `PICKET_CORE_DEV_URL` defaults to `https://127.0.0.1:8443`; a test instance runs as an ordinary
