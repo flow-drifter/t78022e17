@@ -96,18 +96,21 @@ check("abc", "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85")
  * one from the documentation ranges.
  */
 function scrub(text) {
-  let i = 0;
+  // Kind of each address and MAC of this machine's interfaces; each that the capture holds gets
+  // the next documentation value of its kind.
   const own = new Map();
   for (const a of Object.values(os.networkInterfaces()).flat()) {
     if (!a || a.internal) continue;
-    const n = ++i;
-    own.set(a.address.toLowerCase(), a.family === "IPv4" ? `192.0.2.${200 + n}` : `2001:db8::${n.toString(16)}`);
-    if (a.mac !== "00:00:00:00:00:00") own.set(a.mac.toLowerCase(), `00:00:5e:00:53:${n.toString(16).padStart(2, "0")}`);
+    own.set(a.address.toLowerCase(), a.family === "IPv4" ? "v4" : "v6");
+    if (a.mac !== "00:00:00:00:00:00") own.set(a.mac.toLowerCase(), "mac");
   }
-  let t = text.replaceAll(path.resolve(work), "/tmp/picket-w5");
-  for (const [mine, doc] of own) {
+  const used = { v4: 0, v6: 0, mac: 0 };
+  const doc = { v4: (n) => `192.0.2.${200 + n}`, v6: (n) => `2001:db8::${n.toString(16)}`, mac: (n) => `00:00:5e:00:53:${n.toString(16).padStart(2, "0")}` };
+  let t = text.replaceAll(work, "/tmp/picket-w5");
+  for (const [mine, kind] of own) {
     const escaped = mine.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    t = t.replace(new RegExp(`(?<![0-9A-Za-z.:])${escaped}(?![0-9A-Za-z.:])`, "gi"), doc);
+    const found = new RegExp(`(?<![0-9A-Za-z.:])${escaped}(?![0-9A-Za-z.:])`, "gi");
+    if (found.test(t)) t = t.replace(found, doc[kind](++used[kind]));
   }
   return t;
 }
@@ -128,7 +131,9 @@ function withoutDisk(captures) {
   return captures;
 }
 
-const [bin, work, outFile] = process.argv.slice(2);
+const [bin, workArg, outFile] = process.argv.slice(2);
+// Absolute, as core reports its data directory as it was given.
+const work = path.resolve(workArg);
 const WEB = 18963;
 const EDGE = 18964;
 const DOWNLOADS = 18965;

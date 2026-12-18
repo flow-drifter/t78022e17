@@ -1,12 +1,12 @@
 {
  "/identity": {
-  "fingerprint": "SHA256:hAFXsEW+sq+bJmCnTAY142uHC76cTeUjnR17w6tXCng",
-  "instance_id": "708ab5ee16af431d452a77656d72fce2",
+  "fingerprint": "SHA256:90ix/y0E2Kls48jgKy6oiFyouL/0w2dx1kqIbhbqTSY",
+  "instance_id": "cd2185cddf01650950f234b92bc214d5",
   "version": "0.1.0",
   "lanca_zones": [
    "home.arpa"
   ],
-  "lanca_fingerprint": "SHA256:662532321d5c3b08c2e93c647ec34493772d7ea3dc2b36687e79cf0ab1b5b147",
+  "lanca_fingerprint": "SHA256:3b3b1a3e1f771f043cfe99467394162c389e38f26405cf4ab0f0a90a296aad52",
   "lanca_download": "/lanca/ca.crt",
   "services": {
    "downloads": "https://picket.home.arpa:18965",
@@ -16,8 +16,8 @@
   },
   "ui_embedded": false,
   "plain_http": false,
-  "started_at": "2026-12-18T13:30:05.016012Z",
-  "dataset": "d-9e5b750d3809419a"
+  "started_at": "2026-12-18T13:42:48.182492Z",
+  "dataset": "d-159c9c3b782bd277"
  },
  "/bundles/b1": {
   "description": "",
@@ -45,8 +45,8 @@
   "failed_at": null,
   "attempt": 2,
   "building": false,
-  "head": "d360524522ca95fcef922541329bc65fbfe234f11444e54d9687303cf1603317",
-  "built_at": "2026-12-18T13:30:11.640056Z",
+  "head": "27184aadb4dd28941f2d35bb186848f96e87463ef6a04cfe9f222015fdc336d8",
+  "built_at": "2026-12-18T13:42:52.992504Z",
   "feed_runs": {
    "f-priv": 12,
    "f-sec": 11
@@ -59,8 +59,8 @@
    "cold_keys": 0,
    "cold_page_bytes": 0,
    "cold_shards": 0,
-   "delta_bytes": 189,
-   "duration_ms": 592,
+   "delta_bytes": 191,
+   "duration_ms": 347,
    "edge_mem_bytes": 2386,
    "entity_refused": 0,
    "entries_read": 7,
@@ -105,7 +105,7 @@
     "overlay_entries": 4,
     "mem_bytes": 91,
     "disk_bytes": 0,
-    "created_at": "2026-12-18T13:30:09.037055Z"
+    "created_at": "2026-12-18T13:42:50.942355Z"
    }
   ],
   "ip_shards": [
@@ -125,13 +125,13 @@
     "bundle": "b1",
     "reference": "warn-common",
     "kind": "warn",
-    "state": "pending",
-    "pending": "recheck_waiting",
+    "state": "checked",
+    "pending": null,
     "reason": null,
     "over": null,
     "names": 0,
     "limit": 2000000,
-    "checked_at": "2026-12-18T13:30:11.166636Z",
+    "checked_at": "2026-12-18T13:42:52.695296Z",
     "feeds": [
      "f-sec"
     ]
@@ -680,29 +680,29 @@
  "/unifi/known-devices": [
   {
    "id": "c-tablet",
-   "edge": "e-9350b6a9",
+   "edge": "e-a8db904f",
    "mac": "02:11:22:33:44:55",
    "name": "tablet",
    "unifi_device": false
   },
   {
    "id": "c-01",
-   "edge": "e-9350b6a9",
+   "edge": "e-a8db904f",
    "mac": "02:aa:bb:cc:dd:01",
    "name": null,
    "unifi_device": false
   },
   {
    "id": "c-02",
-   "edge": "e-9350b6a9",
+   "edge": "e-a8db904f",
    "mac": "02:aa:bb:cc:dd:02",
    "name": null,
    "unifi_device": false
   }
  ],
- "/edges/e-9350b6a9/config": {
-  "id": "8a3fef4ed0e59080bf62e61ea5aef913b75059231ae0bad6e4bb784c41cce159",
-  "published_at": "2026-12-18T13:30:13.084761Z",
+ "/edges/e-a8db904f/config": {
+  "id": "184223b5cdd197dc011a016fa2b60a042b010207d058cb7d1c58d4e78887654a",
+  "published_at": "2026-12-18T13:42:53.936035Z",
   "config": {
    "cache": {
     "prefetch_min_hits": 3,
@@ -713,7 +713,7 @@
    "core": {
     "addresses": [
      "192.0.2.201",
-     "2001:db8::2"
+     "2001:db8::1"
     ],
     "names": [
      "picket.home.arpa"
@@ -725,14 +725,14 @@
     "scheme": "https"
    },
    "edge": {
-    "id": "e-9350b6a9",
+    "id": "e-a8db904f",
     "name": "e1"
    },
    "firewall": {
     "ack_wait_ms": 20
    },
    "forward_zones": {},
-   "lanca_root": "SHA256:662532321d5c3b08c2e93c647ec34493772d7ea3dc2b36687e79cf0ab1b5b147",
+   "lanca_root": "SHA256:3b3b1a3e1f771f043cfe99467394162c389e38f26405cf4ab0f0a90a296aad52",
    "limits": {
     "client_inflight": 64,
     "client_qps": 100,
@@ -845,15 +845,7 @@
      "upstream_group": "cloudflare"
     }
    },
-   "unifi": {
-    "controller": {
-     "api_key": "${secret:unifi_capture_key}",
-     "api_key_revision": "f8c2999ef62ce51c",
-     "generation": "c621243036b38681",
-     "refresh_s": 300,
-     "url": "https://192.0.2.1"
-    }
-   },
+   "unifi": {},
    "upstream_groups": {
     "cloudflare": {
      "optimistic": true,
@@ -911,25 +903,16 @@
     }
    }
   },
-  "manifest_id": "3de1d527b8f4f5ab68683a5957c864fa4df3ed9741eba2727b92624776892915",
+  "manifest_id": "58ba26726c539ddd94a3a0a2128e866aab447b347d90f480beb4de9b53013f36",
   "manifest": {
-   "assignment": {
-    "expires_at": 1797687012,
-    "id": "d02bc2adc698a21ad086dff2b3ef62beabc494787fcfc82a890eecf08398b6c3",
-    "observed_at": 1797600612,
-    "read_id": "listed-e-9350b6a9"
-   },
    "bundles": {
-    "allow-common": "b649337ca3ba1d5736a4ec1eeb401ed56486bd913d08de6ccebd99b73c5380ef",
-    "b1": "d360524522ca95fcef922541329bc65fbfe234f11444e54d9687303cf1603317",
-    "block-common": "6643df5020637c72faecda2f0ee1777789c90623fdb4808b053ff1d29f5f248c"
+    "allow-common": "2bdf6c9320e141c53309431b60148c1bb4e8ae26c57e05523266c93bafd8b242",
+    "b1": "27184aadb4dd28941f2d35bb186848f96e87463ef6a04cfe9f222015fdc336d8",
+    "block-common": "e08aad82f74bfe5e53044718ea98a173a91d5aad29a565f55424e2dfa14bdeac"
    },
-   "config": "8a3fef4ed0e59080bf62e61ea5aef913b75059231ae0bad6e4bb784c41cce159",
+   "config": "184223b5cdd197dc011a016fa2b60a042b010207d058cb7d1c58d4e78887654a",
    "release": null,
    "requests": {
-    "controller_authority": {
-     "generation": "c621243036b38681"
-    },
     "flush_dns": null,
     "flush_lookups": {},
     "install_now": null,
@@ -952,9 +935,9 @@
  "/logs": {
   "items": [
    {
-    "id": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTk",
-    "ts": "2026-12-18T13:29:20.390000Z",
-    "edge": "e-9350b6a9",
+    "id": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTk",
+    "ts": "2026-12-18T13:42:01.043000Z",
+    "edge": "e-a8db904f",
     "boot": "b-cap",
     "seq": 9,
     "listener": "lan-dns",
@@ -994,14 +977,14 @@
     },
     "cold_unchecked": [],
     "wire_check": null,
-    "trial_check": "2026-12-18T13:30:13.680153Z",
+    "trial_check": "2026-12-18T13:42:54.354134Z",
     "cold_check": null,
     "incomplete": false
    },
    {
-    "id": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTg",
-    "ts": "2026-12-18T13:29:19.390000Z",
-    "edge": "e-9350b6a9",
+    "id": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTg",
+    "ts": "2026-12-18T13:42:00.043000Z",
+    "edge": "e-a8db904f",
     "boot": "b-cap",
     "seq": 8,
     "listener": "lan-dns",
@@ -1052,9 +1035,9 @@
     "incomplete": false
    },
    {
-    "id": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTc",
-    "ts": "2026-12-18T13:29:18.390000Z",
-    "edge": "e-9350b6a9",
+    "id": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTc",
+    "ts": "2026-12-18T13:41:59.043000Z",
+    "edge": "e-a8db904f",
     "boot": "b-cap",
     "seq": 7,
     "listener": "lan-dns",
@@ -1094,14 +1077,14 @@
     },
     "cold_unchecked": [],
     "wire_check": null,
-    "trial_check": "2026-12-18T13:30:13.680153Z",
+    "trial_check": "2026-12-18T13:42:54.354134Z",
     "cold_check": null,
     "incomplete": false
    },
    {
-    "id": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTY",
-    "ts": "2026-12-18T13:29:17.390000Z",
-    "edge": "e-9350b6a9",
+    "id": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTY",
+    "ts": "2026-12-18T13:41:58.043000Z",
+    "edge": "e-a8db904f",
     "boot": "b-cap",
     "seq": 6,
     "listener": "lan-dns",
@@ -1152,9 +1135,9 @@
     "incomplete": false
    },
    {
-    "id": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTU",
-    "ts": "2026-12-18T13:29:16.390000Z",
-    "edge": "e-9350b6a9",
+    "id": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTU",
+    "ts": "2026-12-18T13:41:57.043000Z",
+    "edge": "e-a8db904f",
     "boot": "b-cap",
     "seq": 5,
     "listener": "lan-dns",
@@ -1194,14 +1177,14 @@
     },
     "cold_unchecked": [],
     "wire_check": null,
-    "trial_check": "2026-12-18T13:30:13.680153Z",
+    "trial_check": "2026-12-18T13:42:54.354134Z",
     "cold_check": null,
     "incomplete": false
    },
    {
-    "id": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTQ",
-    "ts": "2026-12-18T13:29:15.390000Z",
-    "edge": "e-9350b6a9",
+    "id": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTQ",
+    "ts": "2026-12-18T13:41:56.043000Z",
+    "edge": "e-a8db904f",
     "boot": "b-cap",
     "seq": 4,
     "listener": "lan-dns",
@@ -1245,14 +1228,14 @@
     },
     "cold_unchecked": [],
     "wire_check": "mismatch",
-    "trial_check": "2026-12-18T13:30:13.680153Z",
+    "trial_check": "2026-12-18T13:42:54.354134Z",
     "cold_check": null,
     "incomplete": false
    },
    {
-    "id": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTM",
-    "ts": "2026-12-18T13:29:14.390000Z",
-    "edge": "e-9350b6a9",
+    "id": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTM",
+    "ts": "2026-12-18T13:41:55.043000Z",
+    "edge": "e-a8db904f",
     "boot": "b-cap",
     "seq": 3,
     "listener": "lan-dns",
@@ -1300,14 +1283,14 @@
     },
     "cold_unchecked": [],
     "wire_check": "ok",
-    "trial_check": "2026-12-18T13:30:13.680153Z",
+    "trial_check": "2026-12-18T13:42:54.354134Z",
     "cold_check": null,
     "incomplete": false
    },
    {
-    "id": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTI",
-    "ts": "2026-12-18T13:29:13.390000Z",
-    "edge": "e-9350b6a9",
+    "id": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTI",
+    "ts": "2026-12-18T13:41:54.043000Z",
+    "edge": "e-a8db904f",
     "boot": "b-cap",
     "seq": 2,
     "listener": "lan-dns",
@@ -1363,9 +1346,9 @@
  "/logs?limit=3": {
   "items": [
    {
-    "id": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTk",
-    "ts": "2026-12-18T13:29:20.390000Z",
-    "edge": "e-9350b6a9",
+    "id": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTk",
+    "ts": "2026-12-18T13:42:01.043000Z",
+    "edge": "e-a8db904f",
     "boot": "b-cap",
     "seq": 9,
     "listener": "lan-dns",
@@ -1405,14 +1388,14 @@
     },
     "cold_unchecked": [],
     "wire_check": null,
-    "trial_check": "2026-12-18T13:30:13.680153Z",
+    "trial_check": "2026-12-18T13:42:54.354134Z",
     "cold_check": null,
     "incomplete": false
    },
    {
-    "id": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTg",
-    "ts": "2026-12-18T13:29:19.390000Z",
-    "edge": "e-9350b6a9",
+    "id": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTg",
+    "ts": "2026-12-18T13:42:00.043000Z",
+    "edge": "e-a8db904f",
     "boot": "b-cap",
     "seq": 8,
     "listener": "lan-dns",
@@ -1463,9 +1446,9 @@
     "incomplete": false
    },
    {
-    "id": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTc",
-    "ts": "2026-12-18T13:29:18.390000Z",
-    "edge": "e-9350b6a9",
+    "id": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTc",
+    "ts": "2026-12-18T13:41:59.043000Z",
+    "edge": "e-a8db904f",
     "boot": "b-cap",
     "seq": 7,
     "listener": "lan-dns",
@@ -1505,17 +1488,17 @@
     },
     "cold_unchecked": [],
     "wire_check": null,
-    "trial_check": "2026-12-18T13:30:13.680153Z",
+    "trial_check": "2026-12-18T13:42:54.354134Z",
     "cold_check": null,
     "incomplete": false
    }
   ],
-  "next_cursor": "eyJoIjoiMjAyNi0xMi0xOFQxMzowMDowMC4wMDAwMDBaIiwidHMiOiIyMDI2LTEyLTE4VDEzOjI5OjE4LjM5MDAwMFoiLCJlIjoiZS05MzUwYjZhOSIsImIiOiJiLWNhcCIsInMiOjd9"
+  "next_cursor": "eyJoIjoiMjAyNi0xMi0xOFQxMzowMDowMC4wMDAwMDBaIiwidHMiOiIyMDI2LTEyLTE4VDEzOjQxOjU5LjA0MzAwMFoiLCJlIjoiZS1hOGRiOTA0ZiIsImIiOiJiLWNhcCIsInMiOjd9"
  },
  "/logs/{seq 2}": {
-  "id": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTI",
-  "ts": "2026-12-18T13:29:13.390000Z",
-  "edge": "e-9350b6a9",
+  "id": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTI",
+  "ts": "2026-12-18T13:41:54.043000Z",
+  "edge": "e-a8db904f",
   "boot": "b-cap",
   "seq": 2,
   "listener": "lan-dns",
@@ -1603,9 +1586,9 @@
   "lookups": [],
   "versions": {
    "bundles": {
-    "b1": "d360524522ca95fc"
+    "b1": "27184aadb4dd2894"
    },
-   "config": "8a3fef4ed0e59080"
+   "config": "184223b5cdd197dc"
   },
   "answer": null,
   "response": {
@@ -1627,13 +1610,13 @@
     "listener": "lan-dns"
    },
    "policy": {
-    "edge_config_recorded": "8a3fef4ed0e59080",
-    "edge_config": "8a3fef4ed0e59080bf62e61ea5aef913b75059231ae0bad6e4bb784c41cce159",
+    "edge_config_recorded": "184223b5cdd197dc",
+    "edge_config": "184223b5cdd197dc011a016fa2b60a042b010207d058cb7d1c58d4e78887654a",
     "bundles": {
      "b1": {
-      "recorded": "d360524522ca95fc",
-      "head": "d360524522ca95fcef922541329bc65fbfe234f11444e54d9687303cf1603317",
-      "built_at": "2026-12-18T13:30:11.640056Z",
+      "recorded": "27184aadb4dd2894",
+      "head": "27184aadb4dd28941f2d35bb186848f96e87463ef6a04cfe9f222015fdc336d8",
+      "built_at": "2026-12-18T13:42:52.992504Z",
       "partial": false
      }
     }
@@ -1650,9 +1633,9 @@
   "device_id": "c-tablet"
  },
  "/logs/{seq 3}": {
-  "id": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTM",
-  "ts": "2026-12-18T13:29:14.390000Z",
-  "edge": "e-9350b6a9",
+  "id": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTM",
+  "ts": "2026-12-18T13:41:55.043000Z",
+  "edge": "e-a8db904f",
   "boot": "b-cap",
   "seq": 3,
   "listener": "lan-dns",
@@ -1700,16 +1683,16 @@
   },
   "cold_unchecked": [],
   "wire_check": "ok",
-  "trial_check": "2026-12-18T13:30:13.680153Z",
+  "trial_check": "2026-12-18T13:42:54.354134Z",
   "cold_check": null,
   "incomplete": false,
   "attribution": null,
   "lookups": [],
   "versions": {
    "bundles": {
-    "b1": "d360524522ca95fc"
+    "b1": "27184aadb4dd2894"
    },
-   "config": "8a3fef4ed0e59080"
+   "config": "184223b5cdd197dc"
   },
   "answer": {
    "id": "4575132879dd0098",
@@ -1812,13 +1795,13 @@
     "listener": "lan-dns"
    },
    "policy": {
-    "edge_config_recorded": "8a3fef4ed0e59080",
-    "edge_config": "8a3fef4ed0e59080bf62e61ea5aef913b75059231ae0bad6e4bb784c41cce159",
+    "edge_config_recorded": "184223b5cdd197dc",
+    "edge_config": "184223b5cdd197dc011a016fa2b60a042b010207d058cb7d1c58d4e78887654a",
     "bundles": {
      "b1": {
-      "recorded": "d360524522ca95fc",
-      "head": "d360524522ca95fcef922541329bc65fbfe234f11444e54d9687303cf1603317",
-      "built_at": "2026-12-18T13:30:11.640056Z",
+      "recorded": "27184aadb4dd2894",
+      "head": "27184aadb4dd28941f2d35bb186848f96e87463ef6a04cfe9f222015fdc336d8",
+      "built_at": "2026-12-18T13:42:52.992504Z",
       "partial": false
      }
     }
@@ -1835,9 +1818,9 @@
   "device_id": "c-tablet"
  },
  "/logs/{seq 4}": {
-  "id": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTQ",
-  "ts": "2026-12-18T13:29:15.390000Z",
-  "edge": "e-9350b6a9",
+  "id": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTQ",
+  "ts": "2026-12-18T13:41:56.043000Z",
+  "edge": "e-a8db904f",
   "boot": "b-cap",
   "seq": 4,
   "listener": "lan-dns",
@@ -1881,16 +1864,16 @@
   },
   "cold_unchecked": [],
   "wire_check": "mismatch",
-  "trial_check": "2026-12-18T13:30:13.680153Z",
+  "trial_check": "2026-12-18T13:42:54.354134Z",
   "cold_check": null,
   "incomplete": false,
   "attribution": null,
   "lookups": [],
   "versions": {
    "bundles": {
-    "b1": "d360524522ca95fc"
+    "b1": "27184aadb4dd2894"
    },
-   "config": "8a3fef4ed0e59080"
+   "config": "184223b5cdd197dc"
   },
   "answer": {
    "id": "4575132879dd0098",
@@ -1993,13 +1976,13 @@
     "listener": "lan-dns"
    },
    "policy": {
-    "edge_config_recorded": "8a3fef4ed0e59080",
-    "edge_config": "8a3fef4ed0e59080bf62e61ea5aef913b75059231ae0bad6e4bb784c41cce159",
+    "edge_config_recorded": "184223b5cdd197dc",
+    "edge_config": "184223b5cdd197dc011a016fa2b60a042b010207d058cb7d1c58d4e78887654a",
     "bundles": {
      "b1": {
-      "recorded": "d360524522ca95fc",
-      "head": "d360524522ca95fcef922541329bc65fbfe234f11444e54d9687303cf1603317",
-      "built_at": "2026-12-18T13:30:11.640056Z",
+      "recorded": "27184aadb4dd2894",
+      "head": "27184aadb4dd28941f2d35bb186848f96e87463ef6a04cfe9f222015fdc336d8",
+      "built_at": "2026-12-18T13:42:52.992504Z",
       "partial": false
      }
     }
@@ -2016,9 +1999,9 @@
   "device_id": "c-tablet"
  },
  "/logs/{seq 5}": {
-  "id": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTU",
-  "ts": "2026-12-18T13:29:16.390000Z",
-  "edge": "e-9350b6a9",
+  "id": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTU",
+  "ts": "2026-12-18T13:41:57.043000Z",
+  "edge": "e-a8db904f",
   "boot": "b-cap",
   "seq": 5,
   "listener": "lan-dns",
@@ -2058,16 +2041,16 @@
   },
   "cold_unchecked": [],
   "wire_check": null,
-  "trial_check": "2026-12-18T13:30:13.680153Z",
+  "trial_check": "2026-12-18T13:42:54.354134Z",
   "cold_check": null,
   "incomplete": false,
   "attribution": null,
   "lookups": [],
   "versions": {
    "bundles": {
-    "b1": "d360524522ca95fc"
+    "b1": "27184aadb4dd2894"
    },
-   "config": "8a3fef4ed0e59080"
+   "config": "184223b5cdd197dc"
   },
   "answer": null,
   "response": {
@@ -2085,7 +2068,7 @@
   "would_blocks": [
    {
     "bundle": "trial-b",
-    "head": "2c11aa64d45c38dc44086026feeb6139fbd98bdcaf4768ebf46f5c9736d9875a",
+    "head": "f7f4622711453a4df5b7b1fe09e20d1c67e4f44c5065ba05b68997369a71645e",
     "key": "trial.example",
     "stage": "query",
     "status": "complete",
@@ -2111,13 +2094,13 @@
     "listener": "lan-dns"
    },
    "policy": {
-    "edge_config_recorded": "8a3fef4ed0e59080",
-    "edge_config": "8a3fef4ed0e59080bf62e61ea5aef913b75059231ae0bad6e4bb784c41cce159",
+    "edge_config_recorded": "184223b5cdd197dc",
+    "edge_config": "184223b5cdd197dc011a016fa2b60a042b010207d058cb7d1c58d4e78887654a",
     "bundles": {
      "b1": {
-      "recorded": "d360524522ca95fc",
-      "head": "d360524522ca95fcef922541329bc65fbfe234f11444e54d9687303cf1603317",
-      "built_at": "2026-12-18T13:30:11.640056Z",
+      "recorded": "27184aadb4dd2894",
+      "head": "27184aadb4dd28941f2d35bb186848f96e87463ef6a04cfe9f222015fdc336d8",
+      "built_at": "2026-12-18T13:42:52.992504Z",
       "partial": false
      }
     }
@@ -2134,9 +2117,9 @@
   "device_id": "c-tablet"
  },
  "/logs/{seq 6}": {
-  "id": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTY",
-  "ts": "2026-12-18T13:29:17.390000Z",
-  "edge": "e-9350b6a9",
+  "id": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTY",
+  "ts": "2026-12-18T13:41:58.043000Z",
+  "edge": "e-a8db904f",
   "boot": "b-cap",
   "seq": 6,
   "listener": "lan-dns",
@@ -2212,9 +2195,9 @@
   "lookups": [],
   "versions": {
    "bundles": {
-    "b1": "d360524522ca95fc"
+    "b1": "27184aadb4dd2894"
    },
-   "config": "8a3fef4ed0e59080"
+   "config": "184223b5cdd197dc"
   },
   "answer": null,
   "response": {
@@ -2236,13 +2219,13 @@
     "listener": "lan-dns"
    },
    "policy": {
-    "edge_config_recorded": "8a3fef4ed0e59080",
-    "edge_config": "8a3fef4ed0e59080bf62e61ea5aef913b75059231ae0bad6e4bb784c41cce159",
+    "edge_config_recorded": "184223b5cdd197dc",
+    "edge_config": "184223b5cdd197dc011a016fa2b60a042b010207d058cb7d1c58d4e78887654a",
     "bundles": {
      "b1": {
-      "recorded": "d360524522ca95fc",
-      "head": "d360524522ca95fcef922541329bc65fbfe234f11444e54d9687303cf1603317",
-      "built_at": "2026-12-18T13:30:11.640056Z",
+      "recorded": "27184aadb4dd2894",
+      "head": "27184aadb4dd28941f2d35bb186848f96e87463ef6a04cfe9f222015fdc336d8",
+      "built_at": "2026-12-18T13:42:52.992504Z",
       "partial": false
      }
     }
@@ -2259,9 +2242,9 @@
   "device_id": "c-tablet"
  },
  "/logs/{seq 9}": {
-  "id": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTk",
-  "ts": "2026-12-18T13:29:20.390000Z",
-  "edge": "e-9350b6a9",
+  "id": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTk",
+  "ts": "2026-12-18T13:42:01.043000Z",
+  "edge": "e-a8db904f",
   "boot": "b-cap",
   "seq": 9,
   "listener": "lan-dns",
@@ -2301,7 +2284,7 @@
   },
   "cold_unchecked": [],
   "wire_check": null,
-  "trial_check": "2026-12-18T13:30:13.680153Z",
+  "trial_check": "2026-12-18T13:42:54.354134Z",
   "cold_check": null,
   "incomplete": false,
   "attribution": null,
@@ -2322,9 +2305,9 @@
   ],
   "versions": {
    "bundles": {
-    "b1": "d360524522ca95fc"
+    "b1": "27184aadb4dd2894"
    },
-   "config": "8a3fef4ed0e59080"
+   "config": "184223b5cdd197dc"
   },
   "answer": null,
   "response": {
@@ -2346,13 +2329,13 @@
     "listener": "lan-dns"
    },
    "policy": {
-    "edge_config_recorded": "8a3fef4ed0e59080",
-    "edge_config": "8a3fef4ed0e59080bf62e61ea5aef913b75059231ae0bad6e4bb784c41cce159",
+    "edge_config_recorded": "184223b5cdd197dc",
+    "edge_config": "184223b5cdd197dc011a016fa2b60a042b010207d058cb7d1c58d4e78887654a",
     "bundles": {
      "b1": {
-      "recorded": "d360524522ca95fc",
-      "head": "d360524522ca95fcef922541329bc65fbfe234f11444e54d9687303cf1603317",
-      "built_at": "2026-12-18T13:30:11.640056Z",
+      "recorded": "27184aadb4dd2894",
+      "head": "27184aadb4dd28941f2d35bb186848f96e87463ef6a04cfe9f222015fdc336d8",
+      "built_at": "2026-12-18T13:42:52.992504Z",
       "partial": false
      }
     }
@@ -2369,14 +2352,14 @@
   "device_id": "c-tablet"
  },
  "record ids": {
-  "2": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTI",
-  "3": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTM",
-  "4": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTQ",
-  "5": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTU",
-  "6": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTY",
-  "7": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTc",
-  "8": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTg",
-  "9": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTk"
+  "2": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTI",
+  "3": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTM",
+  "4": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTQ",
+  "5": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTU",
+  "6": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTY",
+  "7": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTc",
+  "8": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTg",
+  "9": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTk"
  },
  "/top?kind=blocked": {
   "items": [
@@ -2394,10 +2377,10 @@
    }
   ],
   "range": {
-   "from": "2026-12-17T13:30:14.287540Z",
-   "to": "2026-12-18T13:30:14.287540Z",
+   "from": "2026-12-17T13:42:54.972525Z",
+   "to": "2026-12-18T13:42:54.972525Z",
    "step_s": 300,
-   "retained_from": "2026-12-15T13:30:14.287540Z",
+   "retained_from": "2026-12-15T13:42:54.972525Z",
    "clipped": false,
    "complete": true,
    "incomplete_reason": null
@@ -2423,10 +2406,10 @@
    }
   ],
   "range": {
-   "from": "2026-12-17T13:30:14.290016Z",
-   "to": "2026-12-18T13:30:14.290016Z",
+   "from": "2026-12-17T13:42:54.976019Z",
+   "to": "2026-12-18T13:42:54.976019Z",
    "step_s": 300,
-   "retained_from": "2026-12-15T13:30:14.290016Z",
+   "retained_from": "2026-12-15T13:42:54.976019Z",
    "clipped": false,
    "complete": true,
    "incomplete_reason": null
@@ -2445,10 +2428,10 @@
    }
   ],
   "range": {
-   "from": "2026-12-17T13:30:14.292477Z",
-   "to": "2026-12-18T13:30:14.292477Z",
+   "from": "2026-12-17T13:42:54.983371Z",
+   "to": "2026-12-18T13:42:54.983371Z",
    "step_s": 300,
-   "retained_from": "2026-12-15T13:30:14.292477Z",
+   "retained_from": "2026-12-15T13:42:54.983371Z",
    "clipped": false,
    "complete": true,
    "incomplete_reason": null
@@ -2466,8 +2449,8 @@
     ],
     "ptr": null,
     "dhcp_name": null,
-    "edge": "e-9350b6a9",
-    "last_seen": "2026-12-18T13:29:26.090000Z",
+    "edge": "e-a8db904f",
+    "last_seen": "2026-12-18T13:42:06.743000Z",
     "queries": 1,
     "blocked": 0
    },
@@ -2481,8 +2464,8 @@
     ],
     "ptr": null,
     "dhcp_name": null,
-    "edge": "e-9350b6a9",
-    "last_seen": "2026-12-18T13:29:25.990000Z",
+    "edge": "e-a8db904f",
+    "last_seen": "2026-12-18T13:42:06.643000Z",
     "queries": 1,
     "blocked": 0
    },
@@ -2498,8 +2481,8 @@
     ],
     "ptr": null,
     "dhcp_name": null,
-    "edge": "e-9350b6a9",
-    "last_seen": "2026-12-18T13:29:25.890000Z",
+    "edge": "e-a8db904f",
+    "last_seen": "2026-12-18T13:42:06.543000Z",
     "queries": 1,
     "blocked": 0
    },
@@ -2515,8 +2498,8 @@
     ],
     "ptr": null,
     "dhcp_name": null,
-    "edge": "e-9350b6a9",
-    "last_seen": "2026-12-18T13:29:25.390000Z",
+    "edge": "e-a8db904f",
+    "last_seen": "2026-12-18T13:42:06.043000Z",
     "queries": 8,
     "blocked": 4
    },
@@ -2532,8 +2515,8 @@
     ],
     "ptr": null,
     "dhcp_name": null,
-    "edge": "e-9350b6a9",
-    "last_seen": "2026-12-18T13:29:23.390000Z",
+    "edge": "e-a8db904f",
+    "last_seen": "2026-12-18T13:42:04.043000Z",
     "queries": 1,
     "blocked": 0
    },
@@ -2549,8 +2532,8 @@
     ],
     "ptr": null,
     "dhcp_name": null,
-    "edge": "e-9350b6a9",
-    "last_seen": "2026-12-18T13:29:19.390000Z",
+    "edge": "e-a8db904f",
+    "last_seen": "2026-12-18T13:42:00.043000Z",
     "queries": 2,
     "blocked": 1
    }
@@ -2572,14 +2555,6 @@
     "edge": null,
     "points": [
      [
-      1797514200,
-      0
-     ],
-     [
-      1797514500,
-      0
-     ],
-     [
       1797514800,
       0
      ],
@@ -3721,11 +3696,19 @@
      ],
      [
       1797600300,
-      4
+      0
      ],
      [
       1797600600,
       0
+     ],
+     [
+      1797600900,
+      0
+     ],
+     [
+      1797601200,
+      4
      ]
     ]
    },
@@ -3737,14 +3720,6 @@
     "edge": null,
     "points": [
      [
-      1797514200,
-      0
-     ],
-     [
-      1797514500,
-      0
-     ],
-     [
       1797514800,
       0
      ],
@@ -4886,11 +4861,19 @@
      ],
      [
       1797600300,
-      4
+      0
      ],
      [
       1797600600,
       0
+     ],
+     [
+      1797600900,
+      0
+     ],
+     [
+      1797601200,
+      4
      ]
     ]
    }
@@ -4947,9 +4930,9 @@
     "allow_id": "a-1",
     "target": "ads.example",
     "kind": "dns",
-    "expires_at": "2026-12-18T14:30:13.392000Z",
+    "expires_at": "2026-12-18T14:42:54.044000Z",
     "ended_at": null,
-    "edge": "e-9350b6a9",
+    "edge": "e-a8db904f",
     "device": "02:11:22:33:44:55",
     "source_addr": "192.0.2.10",
     "state": "active",
@@ -4958,10 +4941,10 @@
   ],
   "devices": [],
   "range": {
-   "from": "2026-12-17T13:30:14.427609Z",
-   "to": "2026-12-18T13:30:14.427609Z",
+   "from": "2026-12-17T13:42:55.120234Z",
+   "to": "2026-12-18T13:42:55.120234Z",
    "step_s": 300,
-   "retained_from": "2026-12-15T13:30:14.427609Z",
+   "retained_from": "2026-12-15T13:42:55.120234Z",
    "clipped": false,
    "complete": true,
    "incomplete_reason": null
@@ -4979,14 +4962,6 @@
     "edge": null,
     "points": [
      [
-      1797514200,
-      0
-     ],
-     [
-      1797514500,
-      0
-     ],
-     [
       1797514800,
       0
      ],
@@ -6128,11 +6103,19 @@
      ],
      [
       1797600300,
-      7
+      0
      ],
      [
       1797600600,
       0
+     ],
+     [
+      1797600900,
+      0
+     ],
+     [
+      1797601200,
+      7
      ]
     ]
    },
@@ -6144,14 +6127,6 @@
     "edge": null,
     "points": [
      [
-      1797514200,
-      0
-     ],
-     [
-      1797514500,
-      0
-     ],
-     [
       1797514800,
       0
      ],
@@ -7293,11 +7268,19 @@
      ],
      [
       1797600300,
-      5
+      0
      ],
      [
       1797600600,
       0
+     ],
+     [
+      1797600900,
+      0
+     ],
+     [
+      1797601200,
+      5
      ]
     ]
    }
@@ -7376,9 +7359,9 @@
     "allow_id": "a-2",
     "target": "198.51.100.7",
     "kind": "ip",
-    "expires_at": "2026-12-18T13:29:22.890000Z",
-    "ended_at": "2026-12-18T13:29:22.890000Z",
-    "edge": "e-9350b6a9",
+    "expires_at": "2026-12-18T13:42:03.543000Z",
+    "ended_at": "2026-12-18T13:42:03.543000Z",
+    "edge": "e-a8db904f",
     "device": null,
     "source_addr": "192.0.2.11",
     "state": "expired",
@@ -7388,9 +7371,9 @@
     "allow_id": "a-1",
     "target": "ads.example",
     "kind": "dns",
-    "expires_at": "2026-12-18T14:30:13.392000Z",
+    "expires_at": "2026-12-18T14:42:54.044000Z",
     "ended_at": null,
-    "edge": "e-9350b6a9",
+    "edge": "e-a8db904f",
     "device": "02:11:22:33:44:55",
     "source_addr": "192.0.2.10",
     "state": "active",
@@ -7424,10 +7407,10 @@
    }
   ],
   "range": {
-   "from": "2026-12-17T13:30:14.432043Z",
-   "to": "2026-12-18T13:30:14.432043Z",
+   "from": "2026-12-17T13:42:55.128543Z",
+   "to": "2026-12-18T13:42:55.128543Z",
    "step_s": 300,
-   "retained_from": "2026-12-15T13:30:14.432043Z",
+   "retained_from": "2026-12-15T13:42:55.128543Z",
    "clipped": false,
    "complete": true,
    "incomplete_reason": null
@@ -7487,12 +7470,12 @@
    "Results arrive after ingest; records core checked before the bundle went on trial aren't checked again, so the results cover the time it has been on trial.",
    "The ladder isn't replayed with the bundle added: a name response checks would still let through counts too, and before-answer lookups are approximated from the logged verdicts."
   ],
-  "observing_since": "2026-12-18T13:30:06.265667Z",
+  "observing_since": "2026-12-18T13:42:49.849222Z",
   "range": {
-   "from": "2026-12-17T13:30:14.436001Z",
-   "to": "2026-12-18T13:30:14.436001Z",
+   "from": "2026-12-17T13:42:55.135565Z",
+   "to": "2026-12-18T13:42:55.135565Z",
    "step_s": 300,
-   "retained_from": "2026-12-15T13:30:14.436001Z",
+   "retained_from": "2026-12-15T13:42:55.135565Z",
    "clipped": false,
    "complete": true,
    "incomplete_reason": null
@@ -7501,7 +7484,7 @@
  "/temp-allows?state=all": {
   "items": [
    {
-    "edge": "e-9350b6a9",
+    "edge": "e-a8db904f",
     "allow_id": "a-2",
     "source_addr": "192.0.2.11",
     "device": null,
@@ -7509,16 +7492,16 @@
     "kind": "ip",
     "target": "198.51.100.7",
     "profile": null,
-    "created_at": "2026-12-18T13:29:22.390000Z",
-    "expires_at": "2026-12-18T13:29:22.890000Z",
-    "ended_at": "2026-12-18T13:29:22.890000Z",
+    "created_at": "2026-12-18T13:42:03.043000Z",
+    "expires_at": "2026-12-18T13:42:03.543000Z",
+    "ended_at": "2026-12-18T13:42:03.543000Z",
     "state": "expired",
     "revoke_requested_at": null,
     "revoke_acked_at": null,
     "revoke_pending": false
    },
    {
-    "edge": "e-9350b6a9",
+    "edge": "e-a8db904f",
     "allow_id": "a-1",
     "source_addr": "192.0.2.10",
     "device": "02:11:22:33:44:55",
@@ -7526,8 +7509,8 @@
     "kind": "dns",
     "target": "ads.example",
     "profile": "p1",
-    "created_at": "2026-12-18T13:29:21.390000Z",
-    "expires_at": "2026-12-18T14:30:13.392000Z",
+    "created_at": "2026-12-18T13:42:02.043000Z",
+    "expires_at": "2026-12-18T14:42:54.044000Z",
     "ended_at": null,
     "state": "active",
     "revoke_requested_at": null,
@@ -7541,7 +7524,7 @@
  "/temp-allows?state=active": {
   "items": [
    {
-    "edge": "e-9350b6a9",
+    "edge": "e-a8db904f",
     "allow_id": "a-1",
     "source_addr": "192.0.2.10",
     "device": "02:11:22:33:44:55",
@@ -7549,8 +7532,8 @@
     "kind": "dns",
     "target": "ads.example",
     "profile": "p1",
-    "created_at": "2026-12-18T13:29:21.390000Z",
-    "expires_at": "2026-12-18T14:30:13.392000Z",
+    "created_at": "2026-12-18T13:42:02.043000Z",
+    "expires_at": "2026-12-18T14:42:54.044000Z",
     "ended_at": null,
     "state": "active",
     "revoke_requested_at": null,
@@ -7564,7 +7547,7 @@
  "/temp-allows?state=recent": {
   "items": [
    {
-    "edge": "e-9350b6a9",
+    "edge": "e-a8db904f",
     "allow_id": "a-2",
     "source_addr": "192.0.2.11",
     "device": null,
@@ -7572,9 +7555,9 @@
     "kind": "ip",
     "target": "198.51.100.7",
     "profile": null,
-    "created_at": "2026-12-18T13:29:22.390000Z",
-    "expires_at": "2026-12-18T13:29:22.890000Z",
-    "ended_at": "2026-12-18T13:29:22.890000Z",
+    "created_at": "2026-12-18T13:42:03.043000Z",
+    "expires_at": "2026-12-18T13:42:03.543000Z",
+    "ended_at": "2026-12-18T13:42:03.543000Z",
     "state": "expired",
     "revoke_requested_at": null,
     "revoke_acked_at": null,
@@ -7587,7 +7570,7 @@
  "/temp-allows?limit=1": {
   "items": [
    {
-    "edge": "e-9350b6a9",
+    "edge": "e-a8db904f",
     "allow_id": "a-2",
     "source_addr": "192.0.2.11",
     "device": null,
@@ -7595,16 +7578,16 @@
     "kind": "ip",
     "target": "198.51.100.7",
     "profile": null,
-    "created_at": "2026-12-18T13:29:22.390000Z",
-    "expires_at": "2026-12-18T13:29:22.890000Z",
-    "ended_at": "2026-12-18T13:29:22.890000Z",
+    "created_at": "2026-12-18T13:42:03.043000Z",
+    "expires_at": "2026-12-18T13:42:03.543000Z",
+    "ended_at": "2026-12-18T13:42:03.543000Z",
     "state": "expired",
     "revoke_requested_at": null,
     "revoke_acked_at": null,
     "revoke_pending": false
    }
   ],
-  "next_cursor": "MjAyNi0xMi0xOFQxMzoyOToyMi4zOTAwMDBaH2UtOTM1MGI2YTkfYS0y",
+  "next_cursor": "MjAyNi0xMi0xOFQxMzo0MjowMy4wNDMwMDBaH2UtYThkYjkwNGYfYS0y",
   "range": null
  },
  "/dnssec/queue": {
@@ -7614,11 +7597,11 @@
     "qtype": "A",
     "kind": "answer",
     "attempts": 0,
-    "next_at": "2026-12-18T13:30:13.702797Z",
-    "queued_at": "2026-12-18T13:30:13.702797Z",
+    "next_at": "2026-12-18T13:42:54.371118Z",
+    "queued_at": "2026-12-18T13:42:54.371118Z",
     "received_at": null,
     "edges": [
-     "e-9350b6a9"
+     "e-a8db904f"
     ],
     "clients": [
      "02:11:22:33:44:55"
@@ -7657,10 +7640,10 @@
     "dedupe_key": "category_blocked:02:11:22:33:44:55:malware.example",
     "title": "02:11:22:33:44:55 was blocked from malware.example by a feed its profile alerts on",
     "details": {
-     "answered_at": "2026-12-18T13:29:17.390000Z",
+     "answered_at": "2026-12-18T13:41:58.043000Z",
      "device": "02:11:22:33:44:55",
      "domain": "malware.example",
-     "edge": "e-9350b6a9",
+     "edge": "e-a8db904f",
      "feeds": [
       {
        "category": "security",
@@ -7669,15 +7652,15 @@
      ],
      "name": "malware.example",
      "profile": "p1",
-     "record": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTY",
+     "record": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTY",
      "source_addr": "192.0.2.10"
     },
-    "edge": "e-9350b6a9",
+    "edge": "e-a8db904f",
     "feed_provider": null,
     "feed": null,
     "bundle": null,
-    "first_seen": "2026-12-18T13:30:13.734952Z",
-    "last_seen": "2026-12-18T13:30:13.734952Z",
+    "first_seen": "2026-12-18T13:42:54.395074Z",
+    "last_seen": "2026-12-18T13:42:54.395074Z",
     "count": 1,
     "state": "open",
     "resolved_by_hand": false
@@ -7688,11 +7671,11 @@
     "severity": "warning",
     "kind": "wire_mismatch",
     "area": "health",
-    "dedupe_key": "wire_mismatch:e-9350b6a9:unknown",
+    "dedupe_key": "wire_mismatch:e-a8db904f:unknown",
     "title": "Edge e1 (unknown): core's decode of a logged answer disagrees with what the edge logged",
     "details": {
      "answer_id": "4575132879dd0098",
-     "edge": "e-9350b6a9",
+     "edge": "e-a8db904f",
      "kinds": [
       "cname",
       "answers",
@@ -7701,12 +7684,12 @@
      "qname": "www.example.com",
      "release": "unknown"
     },
-    "edge": "e-9350b6a9",
+    "edge": "e-a8db904f",
     "feed_provider": null,
     "feed": null,
     "bundle": null,
-    "first_seen": "2026-12-18T13:30:13.734548Z",
-    "last_seen": "2026-12-18T13:30:13.734548Z",
+    "first_seen": "2026-12-18T13:42:54.394622Z",
+    "last_seen": "2026-12-18T13:42:54.394622Z",
     "count": 1,
     "state": "open",
     "resolved_by_hand": false
@@ -7720,10 +7703,10 @@
     "dedupe_key": "category_blocked:02:11:22:33:44:55:ads.example",
     "title": "02:11:22:33:44:55 was blocked from ads.example by a feed its profile alerts on",
     "details": {
-     "answered_at": "2026-12-18T13:29:13.390000Z",
+     "answered_at": "2026-12-18T13:41:54.043000Z",
      "device": "02:11:22:33:44:55",
      "domain": "ads.example",
-     "edge": "e-9350b6a9",
+     "edge": "e-a8db904f",
      "feeds": [
       {
        "category": "security",
@@ -7732,15 +7715,15 @@
      ],
      "name": "ads.example",
      "profile": "p1",
-     "record": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTI",
+     "record": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTI",
      "source_addr": "192.0.2.10"
     },
-    "edge": "e-9350b6a9",
+    "edge": "e-a8db904f",
     "feed_provider": null,
     "feed": null,
     "bundle": null,
-    "first_seen": "2026-12-18T13:30:13.734097Z",
-    "last_seen": "2026-12-18T13:30:13.734097Z",
+    "first_seen": "2026-12-18T13:42:54.394109Z",
+    "last_seen": "2026-12-18T13:42:54.394109Z",
     "count": 1,
     "state": "open",
     "resolved_by_hand": false
@@ -7778,8 +7761,8 @@
     "feed_provider": null,
     "feed": "f-priv",
     "bundle": "b1",
-    "first_seen": "2026-12-18T13:30:11.744306Z",
-    "last_seen": "2026-12-18T13:30:11.744306Z",
+    "first_seen": "2026-12-18T13:42:53.124625Z",
+    "last_seen": "2026-12-18T13:42:53.124625Z",
     "count": 1,
     "state": "open",
     "resolved_by_hand": false
@@ -7798,10 +7781,10 @@
    "dedupe_key": "category_blocked:02:11:22:33:44:55:ads.example",
    "title": "02:11:22:33:44:55 was blocked from ads.example by a feed its profile alerts on",
    "details": {
-    "answered_at": "2026-12-18T13:29:13.390000Z",
+    "answered_at": "2026-12-18T13:41:54.043000Z",
     "device": "02:11:22:33:44:55",
     "domain": "ads.example",
-    "edge": "e-9350b6a9",
+    "edge": "e-a8db904f",
     "feeds": [
      {
       "category": "security",
@@ -7810,28 +7793,28 @@
     ],
     "name": "ads.example",
     "profile": "p1",
-    "record": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTI",
+    "record": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTI",
     "source_addr": "192.0.2.10"
    },
-   "edge": "e-9350b6a9",
+   "edge": "e-a8db904f",
    "feed_provider": null,
    "feed": null,
    "bundle": null,
-   "first_seen": "2026-12-18T13:30:13.734097Z",
-   "last_seen": "2026-12-18T13:30:13.734097Z",
+   "first_seen": "2026-12-18T13:42:54.394109Z",
+   "last_seen": "2026-12-18T13:42:54.394109Z",
    "count": 1,
    "state": "open",
    "resolved_by_hand": false
   },
   "history": [
    {
-    "at": "2026-12-18T13:30:13.734097Z",
+    "at": "2026-12-18T13:42:54.394109Z",
     "change": "raised",
     "detail": {
-     "answered_at": "2026-12-18T13:29:13.390000Z",
+     "answered_at": "2026-12-18T13:41:54.043000Z",
      "device": "02:11:22:33:44:55",
      "domain": "ads.example",
-     "edge": "e-9350b6a9",
+     "edge": "e-a8db904f",
      "feeds": [
       {
        "category": "security",
@@ -7840,7 +7823,7 @@
      ],
      "name": "ads.example",
      "profile": "p1",
-     "record": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTI",
+     "record": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTI",
      "source_addr": "192.0.2.10"
     }
    }
@@ -7869,9 +7852,9 @@
     "device_id": "c-tablet",
     "device_key": null,
     "do": false,
-    "edge": "e-9350b6a9",
+    "edge": "e-a8db904f",
     "fw": null,
-    "id": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTI",
+    "id": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTI",
     "incomplete": false,
     "listener": "lan-dns",
     "lookups": [],
@@ -7899,7 +7882,7 @@
     "tc": false,
     "trial_check": null,
     "truncated": false,
-    "ts": "2026-12-18T13:29:13.390000Z",
+    "ts": "2026-12-18T13:41:54.043000Z",
     "upstream": null,
     "us": {
      "filter": 6,
@@ -7907,9 +7890,9 @@
     },
     "versions": {
      "bundles": {
-      "b1": "d360524522ca95fc"
+      "b1": "27184aadb4dd2894"
      },
-     "config": "8a3fef4ed0e59080"
+     "config": "184223b5cdd197dc"
     },
     "wire_check": null
    }
@@ -7939,11 +7922,11 @@
    "severity": "warning",
    "kind": "wire_mismatch",
    "area": "health",
-   "dedupe_key": "wire_mismatch:e-9350b6a9:unknown",
+   "dedupe_key": "wire_mismatch:e-a8db904f:unknown",
    "title": "Edge e1 (unknown): core's decode of a logged answer disagrees with what the edge logged",
    "details": {
     "answer_id": "4575132879dd0098",
-    "edge": "e-9350b6a9",
+    "edge": "e-a8db904f",
     "kinds": [
      "cname",
      "answers",
@@ -7952,23 +7935,23 @@
     "qname": "www.example.com",
     "release": "unknown"
    },
-   "edge": "e-9350b6a9",
+   "edge": "e-a8db904f",
    "feed_provider": null,
    "feed": null,
    "bundle": null,
-   "first_seen": "2026-12-18T13:30:13.734548Z",
-   "last_seen": "2026-12-18T13:30:13.734548Z",
+   "first_seen": "2026-12-18T13:42:54.394622Z",
+   "last_seen": "2026-12-18T13:42:54.394622Z",
    "count": 1,
    "state": "open",
    "resolved_by_hand": false
   },
   "history": [
    {
-    "at": "2026-12-18T13:30:13.734548Z",
+    "at": "2026-12-18T13:42:54.394622Z",
     "change": "raised",
     "detail": {
      "answer_id": "4575132879dd0098",
-     "edge": "e-9350b6a9",
+     "edge": "e-a8db904f",
      "kinds": [
       "cname",
       "answers",
@@ -8000,7 +7983,7 @@
       "other.example"
      ],
      "decision": "allow",
-     "edge": "e-9350b6a9",
+     "edge": "e-a8db904f",
      "qname": "www.example.com",
      "qtype": "A",
      "reason": null,
@@ -8009,7 +7992,7 @@
      "targets": [
       "svc.example"
      ],
-     "ts": "2026-12-18T13:29:15.390000Z"
+     "ts": "2026-12-18T13:41:56.043000Z"
     },
     "wire": "EjSBgAABAAIAAAAAA3d3dwdleGFtcGxlA2NvbQAAAQABA3d3dwdleGFtcGxlA2NvbQAABQABAAABAAARA2NkbgdleGFtcGxlA25ldAADY2RuB2V4YW1wbGUDbmV0AAABAAEAAAEAAATAAAIB",
     "decoded": {
@@ -8031,7 +8014,7 @@
       "targets": []
      }
     },
-    "at": "2026-12-18T13:30:13.734548Z"
+    "at": "2026-12-18T13:42:54.394622Z"
    }
   ],
   "counts": {},
@@ -8073,15 +8056,15 @@
    "feed_provider": null,
    "feed": "f-priv",
    "bundle": "b1",
-   "first_seen": "2026-12-18T13:30:11.744306Z",
-   "last_seen": "2026-12-18T13:30:11.744306Z",
+   "first_seen": "2026-12-18T13:42:53.124625Z",
+   "last_seen": "2026-12-18T13:42:53.124625Z",
    "count": 1,
    "state": "open",
    "resolved_by_hand": false
   },
   "history": [
    {
-    "at": "2026-12-18T13:30:11.744306Z",
+    "at": "2026-12-18T13:42:53.124625Z",
     "change": "raised",
     "detail": {
      "bundle": "b1",
@@ -8120,7 +8103,7 @@
   "answers": [],
   "rule": null
  },
- "second edge": "e-6b9cc374",
+ "second edge": "e-1e80a00e",
  "/alerts/{paged}": {
   "alert": {
    "id": 4,
@@ -8131,10 +8114,10 @@
    "dedupe_key": "category_blocked:02:11:22:33:44:55:malware.example",
    "title": "02:11:22:33:44:55 was blocked from malware.example by a feed its profile alerts on",
    "details": {
-    "answered_at": "2026-12-18T13:29:13.890000Z",
+    "answered_at": "2026-12-18T13:41:54.543000Z",
     "device": "02:11:22:33:44:55",
     "domain": "malware.example",
-    "edge": "e-6b9cc374",
+    "edge": "e-1e80a00e",
     "feeds": [
      {
       "category": "security",
@@ -8143,28 +8126,28 @@
     ],
     "name": "malware.example",
     "profile": "p1",
-    "record": "MjAyNi0xMi0xOFQxMwllLTZiOWNjMzc0CWItY2FwMgkx",
+    "record": "MjAyNi0xMi0xOFQxMwllLTFlODBhMDBlCWItY2FwMgkx",
     "source_addr": "192.0.2.10"
    },
    "edge": null,
    "feed_provider": null,
    "feed": null,
    "bundle": null,
-   "first_seen": "2026-12-18T13:30:13.734952Z",
-   "last_seen": "2026-12-18T13:30:15.189085Z",
+   "first_seen": "2026-12-18T13:42:54.395074Z",
+   "last_seen": "2026-12-18T13:42:56.092355Z",
    "count": 4,
    "state": "open",
    "resolved_by_hand": false
   },
   "history": [
    {
-    "at": "2026-12-18T13:30:13.734952Z",
+    "at": "2026-12-18T13:42:54.395074Z",
     "change": "raised",
     "detail": {
-     "answered_at": "2026-12-18T13:29:17.390000Z",
+     "answered_at": "2026-12-18T13:41:58.043000Z",
      "device": "02:11:22:33:44:55",
      "domain": "malware.example",
-     "edge": "e-9350b6a9",
+     "edge": "e-a8db904f",
      "feeds": [
       {
        "category": "security",
@@ -8173,18 +8156,18 @@
      ],
      "name": "malware.example",
      "profile": "p1",
-     "record": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTY",
+     "record": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTY",
      "source_addr": "192.0.2.10"
     }
    },
    {
-    "at": "2026-12-18T13:30:14.467268Z",
+    "at": "2026-12-18T13:42:55.510247Z",
     "change": "repeated",
     "detail": {
-     "answered_at": "2026-12-18T13:29:24.390000Z",
+     "answered_at": "2026-12-18T13:42:05.043000Z",
      "device": "02:11:22:33:44:55",
      "domain": "malware.example",
-     "edge": "e-9350b6a9",
+     "edge": "e-a8db904f",
      "feeds": [
       {
        "category": "security",
@@ -8193,18 +8176,18 @@
      ],
      "name": "malware.example",
      "profile": "p1",
-     "record": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTEz",
+     "record": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTEz",
      "source_addr": "192.0.2.10"
     }
    },
    {
-    "at": "2026-12-18T13:30:14.468635Z",
+    "at": "2026-12-18T13:42:55.510530Z",
     "change": "repeated",
     "detail": {
-     "answered_at": "2026-12-18T13:29:25.390000Z",
+     "answered_at": "2026-12-18T13:42:06.043000Z",
      "device": "02:11:22:33:44:55",
      "domain": "malware.example",
-     "edge": "e-9350b6a9",
+     "edge": "e-a8db904f",
      "feeds": [
       {
        "category": "security",
@@ -8213,18 +8196,18 @@
      ],
      "name": "www.malware.example",
      "profile": "p1",
-     "record": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTE0",
+     "record": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTE0",
      "source_addr": "192.0.2.10"
     }
    },
    {
-    "at": "2026-12-18T13:30:15.189085Z",
+    "at": "2026-12-18T13:42:56.092355Z",
     "change": "repeated",
     "detail": {
-     "answered_at": "2026-12-18T13:29:13.890000Z",
+     "answered_at": "2026-12-18T13:41:54.543000Z",
      "device": "02:11:22:33:44:55",
      "domain": "malware.example",
-     "edge": "e-6b9cc374",
+     "edge": "e-1e80a00e",
      "feeds": [
       {
        "category": "security",
@@ -8233,7 +8216,7 @@
      ],
      "name": "malware.example",
      "profile": "p1",
-     "record": "MjAyNi0xMi0xOFQxMwllLTZiOWNjMzc0CWItY2FwMgkx",
+     "record": "MjAyNi0xMi0xOFQxMwllLTFlODBhMDBlCWItY2FwMgkx",
      "source_addr": "192.0.2.10"
     }
    }
@@ -8262,9 +8245,9 @@
     "device_id": "c-tablet",
     "device_key": null,
     "do": false,
-    "edge": "e-6b9cc374",
+    "edge": "e-1e80a00e",
     "fw": null,
-    "id": "MjAyNi0xMi0xOFQxMwllLTZiOWNjMzc0CWItY2FwMgkx",
+    "id": "MjAyNi0xMi0xOFQxMwllLTFlODBhMDBlCWItY2FwMgkx",
     "incomplete": false,
     "listener": "lan-dns",
     "lookups": [],
@@ -8292,7 +8275,7 @@
     "tc": false,
     "trial_check": null,
     "truncated": false,
-    "ts": "2026-12-18T13:29:13.890000Z",
+    "ts": "2026-12-18T13:41:54.543000Z",
     "upstream": null,
     "us": {
      "filter": 6,
@@ -8300,9 +8283,9 @@
     },
     "versions": {
      "bundles": {
-      "b1": "d360524522ca95fc"
+      "b1": "27184aadb4dd2894"
      },
-     "config": "a26688ee1a764927"
+     "config": "42c4b3354d11f523"
     },
     "wire_check": null
    },
@@ -8324,9 +8307,9 @@
     "device_id": "c-tablet",
     "device_key": null,
     "do": false,
-    "edge": "e-9350b6a9",
+    "edge": "e-a8db904f",
     "fw": null,
-    "id": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTE0",
+    "id": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTE0",
     "incomplete": false,
     "listener": "lan-dns",
     "lookups": [],
@@ -8354,7 +8337,7 @@
     "tc": false,
     "trial_check": null,
     "truncated": false,
-    "ts": "2026-12-18T13:29:25.390000Z",
+    "ts": "2026-12-18T13:42:06.043000Z",
     "upstream": null,
     "us": {
      "filter": 6,
@@ -8362,9 +8345,9 @@
     },
     "versions": {
      "bundles": {
-      "b1": "d360524522ca95fc"
+      "b1": "27184aadb4dd2894"
      },
-     "config": "8a3fef4ed0e59080"
+     "config": "184223b5cdd197dc"
     },
     "wire_check": null
    },
@@ -8386,9 +8369,9 @@
     "device_id": "c-tablet",
     "device_key": null,
     "do": false,
-    "edge": "e-9350b6a9",
+    "edge": "e-a8db904f",
     "fw": null,
-    "id": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTEz",
+    "id": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTEz",
     "incomplete": false,
     "listener": "lan-dns",
     "lookups": [],
@@ -8416,7 +8399,7 @@
     "tc": false,
     "trial_check": null,
     "truncated": false,
-    "ts": "2026-12-18T13:29:24.390000Z",
+    "ts": "2026-12-18T13:42:05.043000Z",
     "upstream": null,
     "us": {
      "filter": 6,
@@ -8424,9 +8407,9 @@
     },
     "versions": {
      "bundles": {
-      "b1": "d360524522ca95fc"
+      "b1": "27184aadb4dd2894"
      },
-     "config": "8a3fef4ed0e59080"
+     "config": "184223b5cdd197dc"
     },
     "wire_check": null
    },
@@ -8448,9 +8431,9 @@
     "device_id": "c-tablet",
     "device_key": null,
     "do": false,
-    "edge": "e-9350b6a9",
+    "edge": "e-a8db904f",
     "fw": null,
-    "id": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTY",
+    "id": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTY",
     "incomplete": false,
     "listener": "lan-dns",
     "lookups": [],
@@ -8478,7 +8461,7 @@
     "tc": false,
     "trial_check": null,
     "truncated": false,
-    "ts": "2026-12-18T13:29:17.390000Z",
+    "ts": "2026-12-18T13:41:58.043000Z",
     "upstream": null,
     "us": {
      "filter": 6,
@@ -8486,9 +8469,9 @@
     },
     "versions": {
      "bundles": {
-      "b1": "d360524522ca95fc"
+      "b1": "27184aadb4dd2894"
      },
-     "config": "8a3fef4ed0e59080"
+     "config": "184223b5cdd197dc"
     },
     "wire_check": null
    }
@@ -8532,9 +8515,9 @@
     "device_id": "c-tablet",
     "device_key": null,
     "do": false,
-    "edge": "e-6b9cc374",
+    "edge": "e-1e80a00e",
     "fw": null,
-    "id": "MjAyNi0xMi0xOFQxMwllLTZiOWNjMzc0CWItY2FwMgkx",
+    "id": "MjAyNi0xMi0xOFQxMwllLTFlODBhMDBlCWItY2FwMgkx",
     "incomplete": false,
     "listener": "lan-dns",
     "lookups": [],
@@ -8562,7 +8545,7 @@
     "tc": false,
     "trial_check": null,
     "truncated": false,
-    "ts": "2026-12-18T13:29:13.890000Z",
+    "ts": "2026-12-18T13:41:54.543000Z",
     "upstream": null,
     "us": {
      "filter": 6,
@@ -8570,9 +8553,9 @@
     },
     "versions": {
      "bundles": {
-      "b1": "d360524522ca95fc"
+      "b1": "27184aadb4dd2894"
      },
-     "config": "a26688ee1a764927"
+     "config": "42c4b3354d11f523"
     },
     "wire_check": null
    },
@@ -8594,9 +8577,9 @@
     "device_id": "c-tablet",
     "device_key": null,
     "do": false,
-    "edge": "e-9350b6a9",
+    "edge": "e-a8db904f",
     "fw": null,
-    "id": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTE0",
+    "id": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTE0",
     "incomplete": false,
     "listener": "lan-dns",
     "lookups": [],
@@ -8624,7 +8607,7 @@
     "tc": false,
     "trial_check": null,
     "truncated": false,
-    "ts": "2026-12-18T13:29:25.390000Z",
+    "ts": "2026-12-18T13:42:06.043000Z",
     "upstream": null,
     "us": {
      "filter": 6,
@@ -8632,9 +8615,9 @@
     },
     "versions": {
      "bundles": {
-      "b1": "d360524522ca95fc"
+      "b1": "27184aadb4dd2894"
      },
-     "config": "8a3fef4ed0e59080"
+     "config": "184223b5cdd197dc"
     },
     "wire_check": null
    }
@@ -8678,9 +8661,9 @@
     "device_id": "c-tablet",
     "device_key": null,
     "do": false,
-    "edge": "e-9350b6a9",
+    "edge": "e-a8db904f",
     "fw": null,
-    "id": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTEz",
+    "id": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTEz",
     "incomplete": false,
     "listener": "lan-dns",
     "lookups": [],
@@ -8708,7 +8691,7 @@
     "tc": false,
     "trial_check": null,
     "truncated": false,
-    "ts": "2026-12-18T13:29:24.390000Z",
+    "ts": "2026-12-18T13:42:05.043000Z",
     "upstream": null,
     "us": {
      "filter": 6,
@@ -8716,9 +8699,9 @@
     },
     "versions": {
      "bundles": {
-      "b1": "d360524522ca95fc"
+      "b1": "27184aadb4dd2894"
      },
-     "config": "8a3fef4ed0e59080"
+     "config": "184223b5cdd197dc"
     },
     "wire_check": null
    },
@@ -8740,9 +8723,9 @@
     "device_id": "c-tablet",
     "device_key": null,
     "do": false,
-    "edge": "e-9350b6a9",
+    "edge": "e-a8db904f",
     "fw": null,
-    "id": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTY",
+    "id": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTY",
     "incomplete": false,
     "listener": "lan-dns",
     "lookups": [],
@@ -8770,7 +8753,7 @@
     "tc": false,
     "trial_check": null,
     "truncated": false,
-    "ts": "2026-12-18T13:29:17.390000Z",
+    "ts": "2026-12-18T13:41:58.043000Z",
     "upstream": null,
     "us": {
      "filter": 6,
@@ -8778,9 +8761,9 @@
     },
     "versions": {
      "bundles": {
-      "b1": "d360524522ca95fc"
+      "b1": "27184aadb4dd2894"
      },
-     "config": "8a3fef4ed0e59080"
+     "config": "184223b5cdd197dc"
     },
     "wire_check": null
    }
@@ -8805,15 +8788,15 @@
     "message": "bad cursor"
    }
   },
-  "cursor": "MjAyNi0xMi0xOFQxMzoyOToyNS4zOTAwMDBaHzI"
+  "cursor": "MjAyNi0xMi0xOFQxMzo0MjowNi4wNDMwMDBaHzI"
  },
  "POST /edges/{id}/allows/a-1/revoke": {
-  "request_id": "631e8579d2844b9e"
+  "request_id": "9057ecf335a9d570"
  },
  "/temp-allows?state=active (revoke pending)": {
   "items": [
    {
-    "edge": "e-9350b6a9",
+    "edge": "e-a8db904f",
     "allow_id": "a-1",
     "source_addr": "192.0.2.10",
     "device": "02:11:22:33:44:55",
@@ -8821,11 +8804,11 @@
     "kind": "dns",
     "target": "ads.example",
     "profile": "p1",
-    "created_at": "2026-12-18T13:29:21.390000Z",
-    "expires_at": "2026-12-18T14:30:13.392000Z",
+    "created_at": "2026-12-18T13:42:02.043000Z",
+    "expires_at": "2026-12-18T14:42:54.044000Z",
     "ended_at": null,
     "state": "active",
-    "revoke_requested_at": "2026-12-18T13:30:15.758669Z",
+    "revoke_requested_at": "2026-12-18T13:42:56.644264Z",
     "revoke_acked_at": null,
     "revoke_pending": true
    }
@@ -8836,7 +8819,7 @@
  "/temp-allows?state=all (revoked)": {
   "items": [
    {
-    "edge": "e-9350b6a9",
+    "edge": "e-a8db904f",
     "allow_id": "a-2",
     "source_addr": "192.0.2.11",
     "device": null,
@@ -8844,16 +8827,16 @@
     "kind": "ip",
     "target": "198.51.100.7",
     "profile": null,
-    "created_at": "2026-12-18T13:29:22.390000Z",
-    "expires_at": "2026-12-18T13:29:22.890000Z",
-    "ended_at": "2026-12-18T13:29:22.890000Z",
+    "created_at": "2026-12-18T13:42:03.043000Z",
+    "expires_at": "2026-12-18T13:42:03.543000Z",
+    "ended_at": "2026-12-18T13:42:03.543000Z",
     "state": "expired",
     "revoke_requested_at": null,
     "revoke_acked_at": null,
     "revoke_pending": false
    },
    {
-    "edge": "e-9350b6a9",
+    "edge": "e-a8db904f",
     "allow_id": "a-1",
     "source_addr": "192.0.2.10",
     "device": "02:11:22:33:44:55",
@@ -8861,12 +8844,12 @@
     "kind": "dns",
     "target": "ads.example",
     "profile": "p1",
-    "created_at": "2026-12-18T13:29:21.390000Z",
-    "expires_at": "2026-12-18T14:30:13.392000Z",
+    "created_at": "2026-12-18T13:42:02.043000Z",
+    "expires_at": "2026-12-18T14:42:54.044000Z",
     "ended_at": null,
     "state": "revoked",
-    "revoke_requested_at": "2026-12-18T13:30:15.758669Z",
-    "revoke_acked_at": "2026-12-18T13:30:15.783539Z",
+    "revoke_requested_at": "2026-12-18T13:42:56.644264Z",
+    "revoke_acked_at": "2026-12-18T13:42:56.663443Z",
     "revoke_pending": false
    }
   ],
@@ -8881,7 +8864,7 @@
  "/temp-allows?state=recent (revoked)": {
   "items": [
    {
-    "edge": "e-9350b6a9",
+    "edge": "e-a8db904f",
     "allow_id": "a-2",
     "source_addr": "192.0.2.11",
     "device": null,
@@ -8889,16 +8872,16 @@
     "kind": "ip",
     "target": "198.51.100.7",
     "profile": null,
-    "created_at": "2026-12-18T13:29:22.390000Z",
-    "expires_at": "2026-12-18T13:29:22.890000Z",
-    "ended_at": "2026-12-18T13:29:22.890000Z",
+    "created_at": "2026-12-18T13:42:03.043000Z",
+    "expires_at": "2026-12-18T13:42:03.543000Z",
+    "ended_at": "2026-12-18T13:42:03.543000Z",
     "state": "expired",
     "revoke_requested_at": null,
     "revoke_acked_at": null,
     "revoke_pending": false
    },
    {
-    "edge": "e-9350b6a9",
+    "edge": "e-a8db904f",
     "allow_id": "a-1",
     "source_addr": "192.0.2.10",
     "device": "02:11:22:33:44:55",
@@ -8906,12 +8889,12 @@
     "kind": "dns",
     "target": "ads.example",
     "profile": "p1",
-    "created_at": "2026-12-18T13:29:21.390000Z",
-    "expires_at": "2026-12-18T14:30:13.392000Z",
+    "created_at": "2026-12-18T13:42:02.043000Z",
+    "expires_at": "2026-12-18T14:42:54.044000Z",
     "ended_at": null,
     "state": "revoked",
-    "revoke_requested_at": "2026-12-18T13:30:15.758669Z",
-    "revoke_acked_at": "2026-12-18T13:30:15.783539Z",
+    "revoke_requested_at": "2026-12-18T13:42:56.644264Z",
+    "revoke_acked_at": "2026-12-18T13:42:56.663443Z",
     "revoke_pending": false
    }
   ],
@@ -8930,14 +8913,6 @@
     "edge": null,
     "points": [
      [
-      1797514200,
-      0
-     ],
-     [
-      1797514500,
-      0
-     ],
-     [
       1797514800,
       0
      ],
@@ -10079,11 +10054,19 @@
      ],
      [
       1797600300,
-      7
+      0
      ],
      [
       1797600600,
       0
+     ],
+     [
+      1797600900,
+      0
+     ],
+     [
+      1797601200,
+      7
      ]
     ]
    },
@@ -10095,14 +10078,6 @@
     "edge": null,
     "points": [
      [
-      1797514200,
-      0
-     ],
-     [
-      1797514500,
-      0
-     ],
-     [
       1797514800,
       0
      ],
@@ -11244,11 +11219,19 @@
      ],
      [
       1797600300,
-      6
+      0
      ],
      [
       1797600600,
       0
+     ],
+     [
+      1797600900,
+      0
+     ],
+     [
+      1797601200,
+      6
      ]
     ]
    }
@@ -11327,9 +11310,9 @@
     "allow_id": "a-2",
     "target": "198.51.100.7",
     "kind": "ip",
-    "expires_at": "2026-12-18T13:29:22.890000Z",
-    "ended_at": "2026-12-18T13:29:22.890000Z",
-    "edge": "e-9350b6a9",
+    "expires_at": "2026-12-18T13:42:03.543000Z",
+    "ended_at": "2026-12-18T13:42:03.543000Z",
+    "edge": "e-a8db904f",
     "device": null,
     "source_addr": "192.0.2.11",
     "state": "expired",
@@ -11339,13 +11322,13 @@
     "allow_id": "a-1",
     "target": "ads.example",
     "kind": "dns",
-    "expires_at": "2026-12-18T14:30:13.392000Z",
+    "expires_at": "2026-12-18T14:42:54.044000Z",
     "ended_at": null,
-    "edge": "e-9350b6a9",
+    "edge": "e-a8db904f",
     "device": "02:11:22:33:44:55",
     "source_addr": "192.0.2.10",
     "state": "revoked",
-    "revoke_acked_at": "2026-12-18T13:30:15.783539Z"
+    "revoke_acked_at": "2026-12-18T13:42:56.663443Z"
    }
   ],
   "devices": [
@@ -11375,10 +11358,10 @@
    }
   ],
   "range": {
-   "from": "2026-12-17T13:30:16.296752Z",
-   "to": "2026-12-18T13:30:16.296752Z",
+   "from": "2026-12-17T13:42:57.173686Z",
+   "to": "2026-12-18T13:42:57.173686Z",
    "step_s": 300,
-   "retained_from": "2026-12-15T13:30:16.296752Z",
+   "retained_from": "2026-12-15T13:42:57.173686Z",
    "clipped": false,
    "complete": true,
    "incomplete_reason": null
@@ -11396,14 +11379,6 @@
     "edge": null,
     "points": [
      [
-      1797514200,
-      0
-     ],
-     [
-      1797514500,
-      0
-     ],
-     [
       1797514800,
       0
      ],
@@ -12545,11 +12520,19 @@
      ],
      [
       1797600300,
-      4
+      0
      ],
      [
       1797600600,
       0
+     ],
+     [
+      1797600900,
+      0
+     ],
+     [
+      1797601200,
+      4
      ]
     ]
    },
@@ -12561,14 +12544,6 @@
     "edge": null,
     "points": [
      [
-      1797514200,
-      0
-     ],
-     [
-      1797514500,
-      0
-     ],
-     [
       1797514800,
       0
      ],
@@ -13710,11 +13685,19 @@
      ],
      [
       1797600300,
-      5
+      0
      ],
      [
       1797600600,
       0
+     ],
+     [
+      1797600900,
+      0
+     ],
+     [
+      1797601200,
+      5
      ]
     ]
    }
@@ -13771,21 +13754,21 @@
     "allow_id": "a-1",
     "target": "ads.example",
     "kind": "dns",
-    "expires_at": "2026-12-18T14:30:13.392000Z",
+    "expires_at": "2026-12-18T14:42:54.044000Z",
     "ended_at": null,
-    "edge": "e-9350b6a9",
+    "edge": "e-a8db904f",
     "device": "02:11:22:33:44:55",
     "source_addr": "192.0.2.10",
     "state": "revoked",
-    "revoke_acked_at": "2026-12-18T13:30:15.783539Z"
+    "revoke_acked_at": "2026-12-18T13:42:56.663443Z"
    }
   ],
   "devices": [],
   "range": {
-   "from": "2026-12-17T13:30:16.301057Z",
-   "to": "2026-12-18T13:30:16.301057Z",
+   "from": "2026-12-17T13:42:57.186374Z",
+   "to": "2026-12-18T13:42:57.186374Z",
    "step_s": 300,
-   "retained_from": "2026-12-15T13:30:16.301057Z",
+   "retained_from": "2026-12-15T13:42:57.186374Z",
    "clipped": false,
    "complete": true,
    "incomplete_reason": null
@@ -14347,7 +14330,7 @@
      "max_mib": 2,
      "unknown_ttl_s": 60
     },
-    "cache_generation": "0b25084c7f50e121",
+    "cache_generation": "bcef1c07da65c75f",
     "category": "security",
     "config": {
      "qtype": "A",
@@ -14467,7 +14450,7 @@
    "max_mib": 2,
    "unknown_ttl_s": 60
   },
-  "cache_generation": "0b25084c7f50e121",
+  "cache_generation": "bcef1c07da65c75f",
   "category": "security",
   "config": {
    "qtype": "A",
@@ -14562,7 +14545,7 @@
  },
  "/lookup-providers/q9/resolved": {
   "stored": {
-   "cache_generation": "0b25084c7f50e121",
+   "cache_generation": "bcef1c07da65c75f",
    "config": {
     "servers": {
      "group": "quad9"
@@ -14690,7 +14673,7 @@
     "max_mib": 2,
     "unknown_ttl_s": 60
    },
-   "cache_generation": "0b25084c7f50e121",
+   "cache_generation": "bcef1c07da65c75f",
    "category": "security",
    "config": {
     "qtype": "A",
@@ -14907,7 +14890,7 @@
   "body": {
    "provider": "q9",
    "module": "dns",
-   "cache_generation": "0b25084c7f50e121",
+   "cache_generation": "bcef1c07da65c75f",
    "breaker": "closed",
    "paused_until": null,
    "calls": 1,
@@ -14945,7 +14928,7 @@
      "rejected": 0,
      "breaker_open": false,
      "in_flight": 1,
-     "reported_at": "2026-12-18T13:30:16.479353Z"
+     "reported_at": "2026-12-18T13:42:57.433988Z"
     }
    ]
   }
@@ -14953,7 +14936,7 @@
  "/lookup-providers/q9/status": {
   "provider": "q9",
   "module": "dns",
-  "cache_generation": "0b25084c7f50e121",
+  "cache_generation": "bcef1c07da65c75f",
   "breaker": "closed",
   "paused_until": null,
   "calls": 1,
@@ -14962,8 +14945,8 @@
   "rejected": 0,
   "error_rate": 0,
   "latency_ms": {
-   "p50": 57.926,
-   "p99": 57.926
+   "p50": 81.92,
+   "p99": 81.92
   },
   "queue": 0,
   "queue_by_reason": {},
@@ -14972,7 +14955,7 @@
   "blocks": 0,
   "verdict_set": null,
   "last_self_test": {
-   "at": "2026-12-18T13:30:16.516911Z",
+   "at": "2026-12-18T13:42:57.467021Z",
    "detail": {
     "answers": [],
     "cname": [],
@@ -15017,14 +15000,14 @@
     "rejected": 0,
     "breaker_open": false,
     "in_flight": 0,
-    "reported_at": "2026-12-18T13:30:16.990253Z"
+    "reported_at": "2026-12-18T13:42:57.950769Z"
    }
   ]
  },
  "POST /lookup-providers/q9/test": {
   "status": 200,
   "body": {
-   "at": "2026-12-18T13:30:17.044993Z",
+   "at": "2026-12-18T13:42:58.014916Z",
    "name": "isitblocked.org",
    "expect": "block",
    "result": "pass",
@@ -15055,13 +15038,13 @@
   "status": 200,
   "body": {
    "provider": "q9",
-   "cache_generation": "406e18f14f99a814"
+   "cache_generation": "e3d1b2ec4b83b095"
   }
  },
  "/lookup-providers/q9/status (after)": {
   "provider": "q9",
   "module": "dns",
-  "cache_generation": "406e18f14f99a814",
+  "cache_generation": "e3d1b2ec4b83b095",
   "breaker": "closed",
   "paused_until": null,
   "calls": 2,
@@ -15070,8 +15053,8 @@
   "rejected": 0,
   "error_rate": 0,
   "latency_ms": {
-   "p50": 49.443,
-   "p99": 57.756339999999994
+   "p50": 57.926,
+   "p99": 81.44012
   },
   "queue": 0,
   "queue_by_reason": {},
@@ -15080,7 +15063,7 @@
   "blocks": 0,
   "verdict_set": null,
   "last_self_test": {
-   "at": "2026-12-18T13:30:17.044993Z",
+   "at": "2026-12-18T13:42:58.014916Z",
    "detail": {
     "answers": [],
     "cname": [],
@@ -15125,7 +15108,7 @@
     "rejected": 0,
     "breaker_open": false,
     "in_flight": 0,
-    "reported_at": "2026-12-18T13:30:17.192533Z"
+    "reported_at": "2026-12-18T13:42:58.089605Z"
    }
   ]
  },
@@ -15139,10 +15122,10 @@
    "dedupe_key": "category_blocked:02:11:22:33:44:55:lookup-block.example",
    "title": "02:11:22:33:44:55 was blocked from lookup-block.example by a lookup provider its profile alerts on",
    "details": {
-    "answered_at": "2026-12-18T13:29:26.390000Z",
+    "answered_at": "2026-12-18T13:42:07.043000Z",
     "device": "02:11:22:33:44:55",
     "domain": "lookup-block.example",
-    "edge": "e-9350b6a9",
+    "edge": "e-a8db904f",
     "name": "lookup-block.example",
     "profile": "p1",
     "providers": [
@@ -15158,28 +15141,28 @@
       "score": 0.97
      }
     ],
-    "record": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTE4",
+    "record": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTE4",
     "source_addr": "192.0.2.10"
    },
-   "edge": "e-9350b6a9",
+   "edge": "e-a8db904f",
    "feed_provider": null,
    "feed": null,
    "bundle": null,
-   "first_seen": "2026-12-18T13:30:17.271807Z",
-   "last_seen": "2026-12-18T13:30:17.271807Z",
+   "first_seen": "2026-12-18T13:42:58.141028Z",
+   "last_seen": "2026-12-18T13:42:58.141028Z",
    "count": 1,
    "state": "open",
    "resolved_by_hand": false
   },
   "history": [
    {
-    "at": "2026-12-18T13:30:17.271807Z",
+    "at": "2026-12-18T13:42:58.141028Z",
     "change": "raised",
     "detail": {
-     "answered_at": "2026-12-18T13:29:26.390000Z",
+     "answered_at": "2026-12-18T13:42:07.043000Z",
      "device": "02:11:22:33:44:55",
      "domain": "lookup-block.example",
-     "edge": "e-9350b6a9",
+     "edge": "e-a8db904f",
      "name": "lookup-block.example",
      "profile": "p1",
      "providers": [
@@ -15195,7 +15178,7 @@
        "score": 0.97
       }
      ],
-     "record": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTE4",
+     "record": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTE4",
      "source_addr": "192.0.2.10"
     }
    }
@@ -15224,9 +15207,9 @@
     "device_id": "c-tablet",
     "device_key": null,
     "do": false,
-    "edge": "e-9350b6a9",
+    "edge": "e-a8db904f",
     "fw": null,
-    "id": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTE4",
+    "id": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTE4",
     "incomplete": false,
     "listener": "lan-dns",
     "lookups": [
@@ -15236,7 +15219,7 @@
        "list": "malware",
        "server": "9.9.9.9"
       },
-      "gen": "406e18f14f99a814",
+      "gen": "e3d1b2ec4b83b095",
       "ms": 18,
       "provider": "q9",
       "reason": "listed: malware",
@@ -15269,7 +15252,7 @@
     "tc": false,
     "trial_check": null,
     "truncated": false,
-    "ts": "2026-12-18T13:29:26.390000Z",
+    "ts": "2026-12-18T13:42:07.043000Z",
     "upstream": null,
     "us": {
      "filter": 6,
@@ -15277,9 +15260,9 @@
     },
     "versions": {
      "bundles": {
-      "b1": "d360524522ca95fc"
+      "b1": "27184aadb4dd2894"
      },
-     "config": "8a3fef4ed0e59080"
+     "config": "184223b5cdd197dc"
     },
     "wire_check": null
    }
@@ -15303,9 +15286,9 @@
   }
  },
  "/logs/{seq 18}": {
-  "id": "MjAyNi0xMi0xOFQxMwllLTkzNTBiNmE5CWItY2FwCTE4",
-  "ts": "2026-12-18T13:29:26.390000Z",
-  "edge": "e-9350b6a9",
+  "id": "MjAyNi0xMi0xOFQxMwllLWE4ZGI5MDRmCWItY2FwCTE4",
+  "ts": "2026-12-18T13:42:07.043000Z",
+  "edge": "e-a8db904f",
   "boot": "b-cap",
   "seq": 18,
   "listener": "lan-dns",
@@ -15372,9 +15355,9 @@
   ],
   "versions": {
    "bundles": {
-    "b1": "d360524522ca95fc"
+    "b1": "27184aadb4dd2894"
    },
-   "config": "8a3fef4ed0e59080"
+   "config": "184223b5cdd197dc"
   },
   "answer": null,
   "response": {
@@ -15396,13 +15379,13 @@
     "listener": "lan-dns"
    },
    "policy": {
-    "edge_config_recorded": "8a3fef4ed0e59080",
-    "edge_config": "8a3fef4ed0e59080bf62e61ea5aef913b75059231ae0bad6e4bb784c41cce159",
+    "edge_config_recorded": "184223b5cdd197dc",
+    "edge_config": "184223b5cdd197dc011a016fa2b60a042b010207d058cb7d1c58d4e78887654a",
     "bundles": {
      "b1": {
-      "recorded": "d360524522ca95fc",
-      "head": "d360524522ca95fcef922541329bc65fbfe234f11444e54d9687303cf1603317",
-      "built_at": "2026-12-18T13:30:11.640056Z",
+      "recorded": "27184aadb4dd2894",
+      "head": "27184aadb4dd28941f2d35bb186848f96e87463ef6a04cfe9f222015fdc336d8",
+      "built_at": "2026-12-18T13:42:52.992504Z",
       "partial": false
      }
     }
@@ -15609,110 +15592,6 @@
      "edge": null,
      "points": [
       [
-       1797597030,
-       null
-      ],
-      [
-       1797597060,
-       null
-      ],
-      [
-       1797597090,
-       null
-      ],
-      [
-       1797597120,
-       null
-      ],
-      [
-       1797597150,
-       null
-      ],
-      [
-       1797597180,
-       null
-      ],
-      [
-       1797597210,
-       null
-      ],
-      [
-       1797597240,
-       null
-      ],
-      [
-       1797597270,
-       null
-      ],
-      [
-       1797597300,
-       null
-      ],
-      [
-       1797597330,
-       null
-      ],
-      [
-       1797597360,
-       null
-      ],
-      [
-       1797597390,
-       null
-      ],
-      [
-       1797597420,
-       null
-      ],
-      [
-       1797597450,
-       null
-      ],
-      [
-       1797597480,
-       null
-      ],
-      [
-       1797597510,
-       null
-      ],
-      [
-       1797597540,
-       null
-      ],
-      [
-       1797597570,
-       null
-      ],
-      [
-       1797597600,
-       null
-      ],
-      [
-       1797597630,
-       null
-      ],
-      [
-       1797597660,
-       null
-      ],
-      [
-       1797597690,
-       null
-      ],
-      [
-       1797597720,
-       null
-      ],
-      [
-       1797597750,
-       null
-      ],
-      [
-       1797597780,
-       null
-      ],
-      [
        1797597810,
        null
       ],
@@ -16078,7 +15957,7 @@
       ],
       [
        1797600540,
-       1
+       null
       ],
       [
        1797600570,
@@ -16086,7 +15965,111 @@
       ],
       [
        1797600600,
+       null
+      ],
+      [
+       1797600630,
+       null
+      ],
+      [
+       1797600660,
+       null
+      ],
+      [
+       1797600690,
+       null
+      ],
+      [
+       1797600720,
+       null
+      ],
+      [
+       1797600750,
+       null
+      ],
+      [
+       1797600780,
+       null
+      ],
+      [
+       1797600810,
+       null
+      ],
+      [
+       1797600840,
+       null
+      ],
+      [
+       1797600870,
+       null
+      ],
+      [
+       1797600900,
+       null
+      ],
+      [
+       1797600930,
+       null
+      ],
+      [
+       1797600960,
+       null
+      ],
+      [
+       1797600990,
+       null
+      ],
+      [
+       1797601020,
+       null
+      ],
+      [
+       1797601050,
+       null
+      ],
+      [
+       1797601080,
+       null
+      ],
+      [
+       1797601110,
+       null
+      ],
+      [
+       1797601140,
+       null
+      ],
+      [
+       1797601170,
+       null
+      ],
+      [
+       1797601200,
+       null
+      ],
+      [
+       1797601230,
+       null
+      ],
+      [
+       1797601260,
+       null
+      ],
+      [
+       1797601290,
+       1
+      ],
+      [
+       1797601320,
+       null
+      ],
+      [
+       1797601350,
        0
+      ],
+      [
+       1797601380,
+       null
       ]
      ]
     },
@@ -16099,110 +16082,6 @@
      "edge": null,
      "points": [
       [
-       1797597030,
-       null
-      ],
-      [
-       1797597060,
-       null
-      ],
-      [
-       1797597090,
-       null
-      ],
-      [
-       1797597120,
-       null
-      ],
-      [
-       1797597150,
-       null
-      ],
-      [
-       1797597180,
-       null
-      ],
-      [
-       1797597210,
-       null
-      ],
-      [
-       1797597240,
-       null
-      ],
-      [
-       1797597270,
-       null
-      ],
-      [
-       1797597300,
-       null
-      ],
-      [
-       1797597330,
-       null
-      ],
-      [
-       1797597360,
-       null
-      ],
-      [
-       1797597390,
-       null
-      ],
-      [
-       1797597420,
-       null
-      ],
-      [
-       1797597450,
-       null
-      ],
-      [
-       1797597480,
-       null
-      ],
-      [
-       1797597510,
-       null
-      ],
-      [
-       1797597540,
-       null
-      ],
-      [
-       1797597570,
-       null
-      ],
-      [
-       1797597600,
-       null
-      ],
-      [
-       1797597630,
-       null
-      ],
-      [
-       1797597660,
-       null
-      ],
-      [
-       1797597690,
-       null
-      ],
-      [
-       1797597720,
-       null
-      ],
-      [
-       1797597750,
-       null
-      ],
-      [
-       1797597780,
-       null
-      ],
-      [
        1797597810,
        null
       ],
@@ -16568,7 +16447,7 @@
       ],
       [
        1797600540,
-       1
+       null
       ],
       [
        1797600570,
@@ -16576,7 +16455,111 @@
       ],
       [
        1797600600,
+       null
+      ],
+      [
+       1797600630,
+       null
+      ],
+      [
+       1797600660,
+       null
+      ],
+      [
+       1797600690,
+       null
+      ],
+      [
+       1797600720,
+       null
+      ],
+      [
+       1797600750,
+       null
+      ],
+      [
+       1797600780,
+       null
+      ],
+      [
+       1797600810,
+       null
+      ],
+      [
+       1797600840,
+       null
+      ],
+      [
+       1797600870,
+       null
+      ],
+      [
+       1797600900,
+       null
+      ],
+      [
+       1797600930,
+       null
+      ],
+      [
+       1797600960,
+       null
+      ],
+      [
+       1797600990,
+       null
+      ],
+      [
+       1797601020,
+       null
+      ],
+      [
+       1797601050,
+       null
+      ],
+      [
+       1797601080,
+       null
+      ],
+      [
+       1797601110,
+       null
+      ],
+      [
+       1797601140,
+       null
+      ],
+      [
+       1797601170,
+       null
+      ],
+      [
+       1797601200,
+       null
+      ],
+      [
+       1797601230,
+       null
+      ],
+      [
+       1797601260,
+       null
+      ],
+      [
+       1797601290,
+       null
+      ],
+      [
+       1797601320,
+       1
+      ],
+      [
+       1797601350,
        0
+      ],
+      [
+       1797601380,
+       null
       ]
      ]
     },
@@ -16589,110 +16572,6 @@
      "edge": null,
      "points": [
       [
-       1797597030,
-       null
-      ],
-      [
-       1797597060,
-       null
-      ],
-      [
-       1797597090,
-       null
-      ],
-      [
-       1797597120,
-       null
-      ],
-      [
-       1797597150,
-       null
-      ],
-      [
-       1797597180,
-       null
-      ],
-      [
-       1797597210,
-       null
-      ],
-      [
-       1797597240,
-       null
-      ],
-      [
-       1797597270,
-       null
-      ],
-      [
-       1797597300,
-       null
-      ],
-      [
-       1797597330,
-       null
-      ],
-      [
-       1797597360,
-       null
-      ],
-      [
-       1797597390,
-       null
-      ],
-      [
-       1797597420,
-       null
-      ],
-      [
-       1797597450,
-       null
-      ],
-      [
-       1797597480,
-       null
-      ],
-      [
-       1797597510,
-       null
-      ],
-      [
-       1797597540,
-       null
-      ],
-      [
-       1797597570,
-       null
-      ],
-      [
-       1797597600,
-       null
-      ],
-      [
-       1797597630,
-       null
-      ],
-      [
-       1797597660,
-       null
-      ],
-      [
-       1797597690,
-       null
-      ],
-      [
-       1797597720,
-       null
-      ],
-      [
-       1797597750,
-       null
-      ],
-      [
-       1797597780,
-       null
-      ],
-      [
        1797597810,
        null
       ],
@@ -17058,7 +16937,7 @@
       ],
       [
        1797600540,
-       105
+       null
       ],
       [
        1797600570,
@@ -17066,16 +16945,120 @@
       ],
       [
        1797600600,
+       null
+      ],
+      [
+       1797600630,
+       null
+      ],
+      [
+       1797600660,
+       null
+      ],
+      [
+       1797600690,
+       null
+      ],
+      [
+       1797600720,
+       null
+      ],
+      [
+       1797600750,
+       null
+      ],
+      [
+       1797600780,
+       null
+      ],
+      [
+       1797600810,
+       null
+      ],
+      [
+       1797600840,
+       null
+      ],
+      [
+       1797600870,
+       null
+      ],
+      [
+       1797600900,
+       null
+      ],
+      [
+       1797600930,
+       null
+      ],
+      [
+       1797600960,
+       null
+      ],
+      [
+       1797600990,
+       null
+      ],
+      [
+       1797601020,
+       null
+      ],
+      [
+       1797601050,
+       null
+      ],
+      [
+       1797601080,
+       null
+      ],
+      [
+       1797601110,
+       null
+      ],
+      [
+       1797601140,
+       null
+      ],
+      [
+       1797601170,
+       null
+      ],
+      [
+       1797601200,
+       null
+      ],
+      [
+       1797601230,
+       null
+      ],
+      [
+       1797601260,
+       null
+      ],
+      [
+       1797601290,
+       3
+      ],
+      [
+       1797601320,
+       102
+      ],
+      [
+       1797601350,
        0
+      ],
+      [
+       1797601380,
+       null
       ]
      ]
     }
    ],
    "range": {
-    "from": "2026-12-18T12:30:19.716000Z",
-    "to": "2026-12-18T13:30:19.716000Z",
+    "from": "2026-12-18T12:43:00.208000Z",
+    "to": "2026-12-18T13:43:00.208000Z",
     "step_s": 30,
-    "retained_from": "2026-12-15T13:30:19.716000Z",
+    "retained_from": "2026-12-15T13:43:00.208000Z",
     "clipped": false,
     "complete": true,
     "incomplete_reason": null
@@ -17099,110 +17082,6 @@
      "edge": null,
      "points": [
       [
-       1797597030,
-       null
-      ],
-      [
-       1797597060,
-       null
-      ],
-      [
-       1797597090,
-       null
-      ],
-      [
-       1797597120,
-       null
-      ],
-      [
-       1797597150,
-       null
-      ],
-      [
-       1797597180,
-       null
-      ],
-      [
-       1797597210,
-       null
-      ],
-      [
-       1797597240,
-       null
-      ],
-      [
-       1797597270,
-       null
-      ],
-      [
-       1797597300,
-       null
-      ],
-      [
-       1797597330,
-       null
-      ],
-      [
-       1797597360,
-       null
-      ],
-      [
-       1797597390,
-       null
-      ],
-      [
-       1797597420,
-       null
-      ],
-      [
-       1797597450,
-       null
-      ],
-      [
-       1797597480,
-       null
-      ],
-      [
-       1797597510,
-       null
-      ],
-      [
-       1797597540,
-       null
-      ],
-      [
-       1797597570,
-       null
-      ],
-      [
-       1797597600,
-       null
-      ],
-      [
-       1797597630,
-       null
-      ],
-      [
-       1797597660,
-       null
-      ],
-      [
-       1797597690,
-       null
-      ],
-      [
-       1797597720,
-       null
-      ],
-      [
-       1797597750,
-       null
-      ],
-      [
-       1797597780,
-       null
-      ],
-      [
        1797597810,
        null
       ],
@@ -17568,7 +17447,7 @@
       ],
       [
        1797600540,
-       2
+       null
       ],
       [
        1797600570,
@@ -17576,16 +17455,120 @@
       ],
       [
        1797600600,
+       null
+      ],
+      [
+       1797600630,
+       null
+      ],
+      [
+       1797600660,
+       null
+      ],
+      [
+       1797600690,
+       null
+      ],
+      [
+       1797600720,
+       null
+      ],
+      [
+       1797600750,
+       null
+      ],
+      [
+       1797600780,
+       null
+      ],
+      [
+       1797600810,
+       null
+      ],
+      [
+       1797600840,
+       null
+      ],
+      [
+       1797600870,
+       null
+      ],
+      [
+       1797600900,
+       null
+      ],
+      [
+       1797600930,
+       null
+      ],
+      [
+       1797600960,
+       null
+      ],
+      [
+       1797600990,
+       null
+      ],
+      [
+       1797601020,
+       null
+      ],
+      [
+       1797601050,
+       null
+      ],
+      [
+       1797601080,
+       null
+      ],
+      [
+       1797601110,
+       null
+      ],
+      [
+       1797601140,
+       null
+      ],
+      [
+       1797601170,
+       null
+      ],
+      [
+       1797601200,
+       null
+      ],
+      [
+       1797601230,
+       null
+      ],
+      [
+       1797601260,
+       null
+      ],
+      [
+       1797601290,
+       2
+      ],
+      [
+       1797601320,
+       null
+      ],
+      [
+       1797601350,
        0
+      ],
+      [
+       1797601380,
+       null
       ]
      ]
     }
    ],
    "range": {
-    "from": "2026-12-18T12:30:19.726000Z",
-    "to": "2026-12-18T13:30:19.726000Z",
+    "from": "2026-12-18T12:43:00.217000Z",
+    "to": "2026-12-18T13:43:00.217000Z",
     "step_s": 30,
-    "retained_from": "2026-12-15T13:30:19.726000Z",
+    "retained_from": "2026-12-15T13:43:00.217000Z",
     "clipped": false,
     "complete": true,
     "incomplete_reason": null
@@ -17601,10 +17584,10 @@
    "step_s": 30,
    "series": [],
    "range": {
-    "from": "2026-12-18T12:30:19.733000Z",
-    "to": "2026-12-18T13:30:19.733000Z",
+    "from": "2026-12-18T12:43:00.225000Z",
+    "to": "2026-12-18T13:43:00.225000Z",
     "step_s": 30,
-    "retained_from": "2026-12-15T13:30:19.733000Z",
+    "retained_from": "2026-12-15T13:43:00.225000Z",
     "clipped": false,
     "complete": true,
     "incomplete_reason": null
@@ -17627,110 +17610,6 @@
      "edge": null,
      "points": [
       [
-       1797597030,
-       null
-      ],
-      [
-       1797597060,
-       null
-      ],
-      [
-       1797597090,
-       null
-      ],
-      [
-       1797597120,
-       null
-      ],
-      [
-       1797597150,
-       null
-      ],
-      [
-       1797597180,
-       null
-      ],
-      [
-       1797597210,
-       null
-      ],
-      [
-       1797597240,
-       null
-      ],
-      [
-       1797597270,
-       null
-      ],
-      [
-       1797597300,
-       null
-      ],
-      [
-       1797597330,
-       null
-      ],
-      [
-       1797597360,
-       null
-      ],
-      [
-       1797597390,
-       null
-      ],
-      [
-       1797597420,
-       null
-      ],
-      [
-       1797597450,
-       null
-      ],
-      [
-       1797597480,
-       null
-      ],
-      [
-       1797597510,
-       null
-      ],
-      [
-       1797597540,
-       null
-      ],
-      [
-       1797597570,
-       null
-      ],
-      [
-       1797597600,
-       null
-      ],
-      [
-       1797597630,
-       null
-      ],
-      [
-       1797597660,
-       null
-      ],
-      [
-       1797597690,
-       null
-      ],
-      [
-       1797597720,
-       null
-      ],
-      [
-       1797597750,
-       null
-      ],
-      [
-       1797597780,
-       null
-      ],
-      [
        1797597810,
        null
       ],
@@ -18096,7 +17975,7 @@
       ],
       [
        1797600540,
-       1
+       null
       ],
       [
        1797600570,
@@ -18104,7 +17983,111 @@
       ],
       [
        1797600600,
+       null
+      ],
+      [
+       1797600630,
+       null
+      ],
+      [
+       1797600660,
+       null
+      ],
+      [
+       1797600690,
+       null
+      ],
+      [
+       1797600720,
+       null
+      ],
+      [
+       1797600750,
+       null
+      ],
+      [
+       1797600780,
+       null
+      ],
+      [
+       1797600810,
+       null
+      ],
+      [
+       1797600840,
+       null
+      ],
+      [
+       1797600870,
+       null
+      ],
+      [
+       1797600900,
+       null
+      ],
+      [
+       1797600930,
+       null
+      ],
+      [
+       1797600960,
+       null
+      ],
+      [
+       1797600990,
+       null
+      ],
+      [
+       1797601020,
+       null
+      ],
+      [
+       1797601050,
+       null
+      ],
+      [
+       1797601080,
+       null
+      ],
+      [
+       1797601110,
+       null
+      ],
+      [
+       1797601140,
+       null
+      ],
+      [
+       1797601170,
+       null
+      ],
+      [
+       1797601200,
+       null
+      ],
+      [
+       1797601230,
+       null
+      ],
+      [
+       1797601260,
+       null
+      ],
+      [
+       1797601290,
+       1
+      ],
+      [
+       1797601320,
+       null
+      ],
+      [
+       1797601350,
        0
+      ],
+      [
+       1797601380,
+       null
       ]
      ]
     },
@@ -18116,110 +18099,6 @@
      "edge": null,
      "points": [
       [
-       1797597030,
-       null
-      ],
-      [
-       1797597060,
-       null
-      ],
-      [
-       1797597090,
-       null
-      ],
-      [
-       1797597120,
-       null
-      ],
-      [
-       1797597150,
-       null
-      ],
-      [
-       1797597180,
-       null
-      ],
-      [
-       1797597210,
-       null
-      ],
-      [
-       1797597240,
-       null
-      ],
-      [
-       1797597270,
-       null
-      ],
-      [
-       1797597300,
-       null
-      ],
-      [
-       1797597330,
-       null
-      ],
-      [
-       1797597360,
-       null
-      ],
-      [
-       1797597390,
-       null
-      ],
-      [
-       1797597420,
-       null
-      ],
-      [
-       1797597450,
-       null
-      ],
-      [
-       1797597480,
-       null
-      ],
-      [
-       1797597510,
-       null
-      ],
-      [
-       1797597540,
-       null
-      ],
-      [
-       1797597570,
-       null
-      ],
-      [
-       1797597600,
-       null
-      ],
-      [
-       1797597630,
-       null
-      ],
-      [
-       1797597660,
-       null
-      ],
-      [
-       1797597690,
-       null
-      ],
-      [
-       1797597720,
-       null
-      ],
-      [
-       1797597750,
-       null
-      ],
-      [
-       1797597780,
-       null
-      ],
-      [
        1797597810,
        null
       ],
@@ -18585,7 +18464,7 @@
       ],
       [
        1797600540,
-       1
+       null
       ],
       [
        1797600570,
@@ -18593,7 +18472,111 @@
       ],
       [
        1797600600,
+       null
+      ],
+      [
+       1797600630,
+       null
+      ],
+      [
+       1797600660,
+       null
+      ],
+      [
+       1797600690,
+       null
+      ],
+      [
+       1797600720,
+       null
+      ],
+      [
+       1797600750,
+       null
+      ],
+      [
+       1797600780,
+       null
+      ],
+      [
+       1797600810,
+       null
+      ],
+      [
+       1797600840,
+       null
+      ],
+      [
+       1797600870,
+       null
+      ],
+      [
+       1797600900,
+       null
+      ],
+      [
+       1797600930,
+       null
+      ],
+      [
+       1797600960,
+       null
+      ],
+      [
+       1797600990,
+       null
+      ],
+      [
+       1797601020,
+       null
+      ],
+      [
+       1797601050,
+       null
+      ],
+      [
+       1797601080,
+       null
+      ],
+      [
+       1797601110,
+       null
+      ],
+      [
+       1797601140,
+       null
+      ],
+      [
+       1797601170,
+       null
+      ],
+      [
+       1797601200,
+       null
+      ],
+      [
+       1797601230,
+       null
+      ],
+      [
+       1797601260,
+       null
+      ],
+      [
+       1797601290,
+       1
+      ],
+      [
+       1797601320,
+       null
+      ],
+      [
+       1797601350,
        0
+      ],
+      [
+       1797601380,
+       null
       ]
      ]
     },
@@ -18605,110 +18588,6 @@
      "edge": null,
      "points": [
       [
-       1797597030,
-       null
-      ],
-      [
-       1797597060,
-       null
-      ],
-      [
-       1797597090,
-       null
-      ],
-      [
-       1797597120,
-       null
-      ],
-      [
-       1797597150,
-       null
-      ],
-      [
-       1797597180,
-       null
-      ],
-      [
-       1797597210,
-       null
-      ],
-      [
-       1797597240,
-       null
-      ],
-      [
-       1797597270,
-       null
-      ],
-      [
-       1797597300,
-       null
-      ],
-      [
-       1797597330,
-       null
-      ],
-      [
-       1797597360,
-       null
-      ],
-      [
-       1797597390,
-       null
-      ],
-      [
-       1797597420,
-       null
-      ],
-      [
-       1797597450,
-       null
-      ],
-      [
-       1797597480,
-       null
-      ],
-      [
-       1797597510,
-       null
-      ],
-      [
-       1797597540,
-       null
-      ],
-      [
-       1797597570,
-       null
-      ],
-      [
-       1797597600,
-       null
-      ],
-      [
-       1797597630,
-       null
-      ],
-      [
-       1797597660,
-       null
-      ],
-      [
-       1797597690,
-       null
-      ],
-      [
-       1797597720,
-       null
-      ],
-      [
-       1797597750,
-       null
-      ],
-      [
-       1797597780,
-       null
-      ],
-      [
        1797597810,
        null
       ],
@@ -19074,7 +18953,7 @@
       ],
       [
        1797600540,
-       1
+       null
       ],
       [
        1797600570,
@@ -19082,16 +18961,120 @@
       ],
       [
        1797600600,
+       null
+      ],
+      [
+       1797600630,
+       null
+      ],
+      [
+       1797600660,
+       null
+      ],
+      [
+       1797600690,
+       null
+      ],
+      [
+       1797600720,
+       null
+      ],
+      [
+       1797600750,
+       null
+      ],
+      [
+       1797600780,
+       null
+      ],
+      [
+       1797600810,
+       null
+      ],
+      [
+       1797600840,
+       null
+      ],
+      [
+       1797600870,
+       null
+      ],
+      [
+       1797600900,
+       null
+      ],
+      [
+       1797600930,
+       null
+      ],
+      [
+       1797600960,
+       null
+      ],
+      [
+       1797600990,
+       null
+      ],
+      [
+       1797601020,
+       null
+      ],
+      [
+       1797601050,
+       null
+      ],
+      [
+       1797601080,
+       null
+      ],
+      [
+       1797601110,
+       null
+      ],
+      [
+       1797601140,
+       null
+      ],
+      [
+       1797601170,
+       null
+      ],
+      [
+       1797601200,
+       null
+      ],
+      [
+       1797601230,
+       null
+      ],
+      [
+       1797601260,
+       null
+      ],
+      [
+       1797601290,
+       1
+      ],
+      [
+       1797601320,
+       null
+      ],
+      [
+       1797601350,
        0
+      ],
+      [
+       1797601380,
+       null
       ]
      ]
     }
    ],
    "range": {
-    "from": "2026-12-18T12:30:19.741000Z",
-    "to": "2026-12-18T13:30:19.741000Z",
+    "from": "2026-12-18T12:43:00.233000Z",
+    "to": "2026-12-18T13:43:00.233000Z",
     "step_s": 30,
-    "retained_from": "2026-12-15T13:30:19.741000Z",
+    "retained_from": "2026-12-15T13:43:00.233000Z",
     "clipped": false,
     "complete": true,
     "incomplete_reason": null
@@ -19112,110 +19095,6 @@
      "edge": null,
      "points": [
       [
-       1797597030,
-       null
-      ],
-      [
-       1797597060,
-       null
-      ],
-      [
-       1797597090,
-       null
-      ],
-      [
-       1797597120,
-       null
-      ],
-      [
-       1797597150,
-       null
-      ],
-      [
-       1797597180,
-       null
-      ],
-      [
-       1797597210,
-       null
-      ],
-      [
-       1797597240,
-       null
-      ],
-      [
-       1797597270,
-       null
-      ],
-      [
-       1797597300,
-       null
-      ],
-      [
-       1797597330,
-       null
-      ],
-      [
-       1797597360,
-       null
-      ],
-      [
-       1797597390,
-       null
-      ],
-      [
-       1797597420,
-       null
-      ],
-      [
-       1797597450,
-       null
-      ],
-      [
-       1797597480,
-       null
-      ],
-      [
-       1797597510,
-       null
-      ],
-      [
-       1797597540,
-       null
-      ],
-      [
-       1797597570,
-       null
-      ],
-      [
-       1797597600,
-       null
-      ],
-      [
-       1797597630,
-       null
-      ],
-      [
-       1797597660,
-       null
-      ],
-      [
-       1797597690,
-       null
-      ],
-      [
-       1797597720,
-       null
-      ],
-      [
-       1797597750,
-       null
-      ],
-      [
-       1797597780,
-       null
-      ],
-      [
        1797597810,
        null
       ],
@@ -19589,16 +19468,120 @@
       ],
       [
        1797600600,
+       null
+      ],
+      [
+       1797600630,
+       null
+      ],
+      [
+       1797600660,
+       null
+      ],
+      [
+       1797600690,
+       null
+      ],
+      [
+       1797600720,
+       null
+      ],
+      [
+       1797600750,
+       null
+      ],
+      [
+       1797600780,
+       null
+      ],
+      [
+       1797600810,
+       null
+      ],
+      [
+       1797600840,
+       null
+      ],
+      [
+       1797600870,
+       null
+      ],
+      [
+       1797600900,
+       null
+      ],
+      [
+       1797600930,
+       null
+      ],
+      [
+       1797600960,
+       null
+      ],
+      [
+       1797600990,
+       null
+      ],
+      [
+       1797601020,
+       null
+      ],
+      [
+       1797601050,
+       null
+      ],
+      [
+       1797601080,
+       null
+      ],
+      [
+       1797601110,
+       null
+      ],
+      [
+       1797601140,
+       null
+      ],
+      [
+       1797601170,
+       null
+      ],
+      [
+       1797601200,
+       null
+      ],
+      [
+       1797601230,
+       null
+      ],
+      [
+       1797601260,
+       null
+      ],
+      [
+       1797601290,
+       null
+      ],
+      [
+       1797601320,
+       null
+      ],
+      [
+       1797601350,
        0
+      ],
+      [
+       1797601380,
+       null
       ]
      ]
     }
    ],
    "range": {
-    "from": "2026-12-18T12:30:19.749000Z",
-    "to": "2026-12-18T13:30:19.749000Z",
+    "from": "2026-12-18T12:43:00.246000Z",
+    "to": "2026-12-18T13:43:00.246000Z",
     "step_s": 30,
-    "retained_from": "2026-12-15T13:30:19.749000Z",
+    "retained_from": "2026-12-15T13:43:00.246000Z",
     "clipped": false,
     "complete": true,
     "incomplete_reason": null
@@ -19636,110 +19619,6 @@
      "edge": null,
      "points": [
       [
-       1797597030,
-       null
-      ],
-      [
-       1797597060,
-       null
-      ],
-      [
-       1797597090,
-       null
-      ],
-      [
-       1797597120,
-       null
-      ],
-      [
-       1797597150,
-       null
-      ],
-      [
-       1797597180,
-       null
-      ],
-      [
-       1797597210,
-       null
-      ],
-      [
-       1797597240,
-       null
-      ],
-      [
-       1797597270,
-       null
-      ],
-      [
-       1797597300,
-       null
-      ],
-      [
-       1797597330,
-       null
-      ],
-      [
-       1797597360,
-       null
-      ],
-      [
-       1797597390,
-       null
-      ],
-      [
-       1797597420,
-       null
-      ],
-      [
-       1797597450,
-       null
-      ],
-      [
-       1797597480,
-       null
-      ],
-      [
-       1797597510,
-       null
-      ],
-      [
-       1797597540,
-       null
-      ],
-      [
-       1797597570,
-       null
-      ],
-      [
-       1797597600,
-       null
-      ],
-      [
-       1797597630,
-       null
-      ],
-      [
-       1797597660,
-       null
-      ],
-      [
-       1797597690,
-       null
-      ],
-      [
-       1797597720,
-       null
-      ],
-      [
-       1797597750,
-       null
-      ],
-      [
-       1797597780,
-       null
-      ],
-      [
        1797597810,
        null
       ],
@@ -20113,7 +19992,111 @@
       ],
       [
        1797600600,
+       null
+      ],
+      [
+       1797600630,
+       null
+      ],
+      [
+       1797600660,
+       null
+      ],
+      [
+       1797600690,
+       null
+      ],
+      [
+       1797600720,
+       null
+      ],
+      [
+       1797600750,
+       null
+      ],
+      [
+       1797600780,
+       null
+      ],
+      [
+       1797600810,
+       null
+      ],
+      [
+       1797600840,
+       null
+      ],
+      [
+       1797600870,
+       null
+      ],
+      [
+       1797600900,
+       null
+      ],
+      [
+       1797600930,
+       null
+      ],
+      [
+       1797600960,
+       null
+      ],
+      [
+       1797600990,
+       null
+      ],
+      [
+       1797601020,
+       null
+      ],
+      [
+       1797601050,
+       null
+      ],
+      [
+       1797601080,
+       null
+      ],
+      [
+       1797601110,
+       null
+      ],
+      [
+       1797601140,
+       null
+      ],
+      [
+       1797601170,
+       null
+      ],
+      [
+       1797601200,
+       null
+      ],
+      [
+       1797601230,
+       null
+      ],
+      [
+       1797601260,
+       null
+      ],
+      [
+       1797601290,
+       null
+      ],
+      [
+       1797601320,
+       null
+      ],
+      [
+       1797601350,
        0
+      ],
+      [
+       1797601380,
+       null
       ]
      ]
     },
@@ -20125,110 +20108,6 @@
      "edge": null,
      "points": [
       [
-       1797597030,
-       null
-      ],
-      [
-       1797597060,
-       null
-      ],
-      [
-       1797597090,
-       null
-      ],
-      [
-       1797597120,
-       null
-      ],
-      [
-       1797597150,
-       null
-      ],
-      [
-       1797597180,
-       null
-      ],
-      [
-       1797597210,
-       null
-      ],
-      [
-       1797597240,
-       null
-      ],
-      [
-       1797597270,
-       null
-      ],
-      [
-       1797597300,
-       null
-      ],
-      [
-       1797597330,
-       null
-      ],
-      [
-       1797597360,
-       null
-      ],
-      [
-       1797597390,
-       null
-      ],
-      [
-       1797597420,
-       null
-      ],
-      [
-       1797597450,
-       null
-      ],
-      [
-       1797597480,
-       null
-      ],
-      [
-       1797597510,
-       null
-      ],
-      [
-       1797597540,
-       null
-      ],
-      [
-       1797597570,
-       null
-      ],
-      [
-       1797597600,
-       null
-      ],
-      [
-       1797597630,
-       null
-      ],
-      [
-       1797597660,
-       null
-      ],
-      [
-       1797597690,
-       null
-      ],
-      [
-       1797597720,
-       null
-      ],
-      [
-       1797597750,
-       null
-      ],
-      [
-       1797597780,
-       null
-      ],
-      [
        1797597810,
        null
       ],
@@ -20602,7 +20481,111 @@
       ],
       [
        1797600600,
+       null
+      ],
+      [
+       1797600630,
+       null
+      ],
+      [
+       1797600660,
+       null
+      ],
+      [
+       1797600690,
+       null
+      ],
+      [
+       1797600720,
+       null
+      ],
+      [
+       1797600750,
+       null
+      ],
+      [
+       1797600780,
+       null
+      ],
+      [
+       1797600810,
+       null
+      ],
+      [
+       1797600840,
+       null
+      ],
+      [
+       1797600870,
+       null
+      ],
+      [
+       1797600900,
+       null
+      ],
+      [
+       1797600930,
+       null
+      ],
+      [
+       1797600960,
+       null
+      ],
+      [
+       1797600990,
+       null
+      ],
+      [
+       1797601020,
+       null
+      ],
+      [
+       1797601050,
+       null
+      ],
+      [
+       1797601080,
+       null
+      ],
+      [
+       1797601110,
+       null
+      ],
+      [
+       1797601140,
+       null
+      ],
+      [
+       1797601170,
+       null
+      ],
+      [
+       1797601200,
+       null
+      ],
+      [
+       1797601230,
+       null
+      ],
+      [
+       1797601260,
+       null
+      ],
+      [
+       1797601290,
+       null
+      ],
+      [
+       1797601320,
+       null
+      ],
+      [
+       1797601350,
        0
+      ],
+      [
+       1797601380,
+       null
       ]
      ]
     },
@@ -20614,110 +20597,6 @@
      "edge": null,
      "points": [
       [
-       1797597030,
-       null
-      ],
-      [
-       1797597060,
-       null
-      ],
-      [
-       1797597090,
-       null
-      ],
-      [
-       1797597120,
-       null
-      ],
-      [
-       1797597150,
-       null
-      ],
-      [
-       1797597180,
-       null
-      ],
-      [
-       1797597210,
-       null
-      ],
-      [
-       1797597240,
-       null
-      ],
-      [
-       1797597270,
-       null
-      ],
-      [
-       1797597300,
-       null
-      ],
-      [
-       1797597330,
-       null
-      ],
-      [
-       1797597360,
-       null
-      ],
-      [
-       1797597390,
-       null
-      ],
-      [
-       1797597420,
-       null
-      ],
-      [
-       1797597450,
-       null
-      ],
-      [
-       1797597480,
-       null
-      ],
-      [
-       1797597510,
-       null
-      ],
-      [
-       1797597540,
-       null
-      ],
-      [
-       1797597570,
-       null
-      ],
-      [
-       1797597600,
-       null
-      ],
-      [
-       1797597630,
-       null
-      ],
-      [
-       1797597660,
-       null
-      ],
-      [
-       1797597690,
-       null
-      ],
-      [
-       1797597720,
-       null
-      ],
-      [
-       1797597750,
-       null
-      ],
-      [
-       1797597780,
-       null
-      ],
-      [
        1797597810,
        null
       ],
@@ -21091,7 +20970,111 @@
       ],
       [
        1797600600,
+       null
+      ],
+      [
+       1797600630,
+       null
+      ],
+      [
+       1797600660,
+       null
+      ],
+      [
+       1797600690,
+       null
+      ],
+      [
+       1797600720,
+       null
+      ],
+      [
+       1797600750,
+       null
+      ],
+      [
+       1797600780,
+       null
+      ],
+      [
+       1797600810,
+       null
+      ],
+      [
+       1797600840,
+       null
+      ],
+      [
+       1797600870,
+       null
+      ],
+      [
+       1797600900,
+       null
+      ],
+      [
+       1797600930,
+       null
+      ],
+      [
+       1797600960,
+       null
+      ],
+      [
+       1797600990,
+       null
+      ],
+      [
+       1797601020,
+       null
+      ],
+      [
+       1797601050,
+       null
+      ],
+      [
+       1797601080,
+       null
+      ],
+      [
+       1797601110,
+       null
+      ],
+      [
+       1797601140,
+       null
+      ],
+      [
+       1797601170,
+       null
+      ],
+      [
+       1797601200,
+       null
+      ],
+      [
+       1797601230,
+       null
+      ],
+      [
+       1797601260,
+       null
+      ],
+      [
+       1797601290,
+       null
+      ],
+      [
+       1797601320,
+       null
+      ],
+      [
+       1797601350,
        0
+      ],
+      [
+       1797601380,
+       null
       ]
      ]
     },
@@ -21103,110 +21086,6 @@
      "edge": null,
      "points": [
       [
-       1797597030,
-       null
-      ],
-      [
-       1797597060,
-       null
-      ],
-      [
-       1797597090,
-       null
-      ],
-      [
-       1797597120,
-       null
-      ],
-      [
-       1797597150,
-       null
-      ],
-      [
-       1797597180,
-       null
-      ],
-      [
-       1797597210,
-       null
-      ],
-      [
-       1797597240,
-       null
-      ],
-      [
-       1797597270,
-       null
-      ],
-      [
-       1797597300,
-       null
-      ],
-      [
-       1797597330,
-       null
-      ],
-      [
-       1797597360,
-       null
-      ],
-      [
-       1797597390,
-       null
-      ],
-      [
-       1797597420,
-       null
-      ],
-      [
-       1797597450,
-       null
-      ],
-      [
-       1797597480,
-       null
-      ],
-      [
-       1797597510,
-       null
-      ],
-      [
-       1797597540,
-       null
-      ],
-      [
-       1797597570,
-       null
-      ],
-      [
-       1797597600,
-       null
-      ],
-      [
-       1797597630,
-       null
-      ],
-      [
-       1797597660,
-       null
-      ],
-      [
-       1797597690,
-       null
-      ],
-      [
-       1797597720,
-       null
-      ],
-      [
-       1797597750,
-       null
-      ],
-      [
-       1797597780,
-       null
-      ],
-      [
        1797597810,
        null
       ],
@@ -21580,7 +21459,111 @@
       ],
       [
        1797600600,
+       null
+      ],
+      [
+       1797600630,
+       null
+      ],
+      [
+       1797600660,
+       null
+      ],
+      [
+       1797600690,
+       null
+      ],
+      [
+       1797600720,
+       null
+      ],
+      [
+       1797600750,
+       null
+      ],
+      [
+       1797600780,
+       null
+      ],
+      [
+       1797600810,
+       null
+      ],
+      [
+       1797600840,
+       null
+      ],
+      [
+       1797600870,
+       null
+      ],
+      [
+       1797600900,
+       null
+      ],
+      [
+       1797600930,
+       null
+      ],
+      [
+       1797600960,
+       null
+      ],
+      [
+       1797600990,
+       null
+      ],
+      [
+       1797601020,
+       null
+      ],
+      [
+       1797601050,
+       null
+      ],
+      [
+       1797601080,
+       null
+      ],
+      [
+       1797601110,
+       null
+      ],
+      [
+       1797601140,
+       null
+      ],
+      [
+       1797601170,
+       null
+      ],
+      [
+       1797601200,
+       null
+      ],
+      [
+       1797601230,
+       null
+      ],
+      [
+       1797601260,
+       null
+      ],
+      [
+       1797601290,
+       null
+      ],
+      [
+       1797601320,
+       null
+      ],
+      [
+       1797601350,
        0
+      ],
+      [
+       1797601380,
+       null
       ]
      ]
     },
@@ -21592,110 +21575,6 @@
      "edge": null,
      "points": [
       [
-       1797597030,
-       null
-      ],
-      [
-       1797597060,
-       null
-      ],
-      [
-       1797597090,
-       null
-      ],
-      [
-       1797597120,
-       null
-      ],
-      [
-       1797597150,
-       null
-      ],
-      [
-       1797597180,
-       null
-      ],
-      [
-       1797597210,
-       null
-      ],
-      [
-       1797597240,
-       null
-      ],
-      [
-       1797597270,
-       null
-      ],
-      [
-       1797597300,
-       null
-      ],
-      [
-       1797597330,
-       null
-      ],
-      [
-       1797597360,
-       null
-      ],
-      [
-       1797597390,
-       null
-      ],
-      [
-       1797597420,
-       null
-      ],
-      [
-       1797597450,
-       null
-      ],
-      [
-       1797597480,
-       null
-      ],
-      [
-       1797597510,
-       null
-      ],
-      [
-       1797597540,
-       null
-      ],
-      [
-       1797597570,
-       null
-      ],
-      [
-       1797597600,
-       null
-      ],
-      [
-       1797597630,
-       null
-      ],
-      [
-       1797597660,
-       null
-      ],
-      [
-       1797597690,
-       null
-      ],
-      [
-       1797597720,
-       null
-      ],
-      [
-       1797597750,
-       null
-      ],
-      [
-       1797597780,
-       null
-      ],
-      [
        1797597810,
        null
       ],
@@ -22069,7 +21948,111 @@
       ],
       [
        1797600600,
+       null
+      ],
+      [
+       1797600630,
+       null
+      ],
+      [
+       1797600660,
+       null
+      ],
+      [
+       1797600690,
+       null
+      ],
+      [
+       1797600720,
+       null
+      ],
+      [
+       1797600750,
+       null
+      ],
+      [
+       1797600780,
+       null
+      ],
+      [
+       1797600810,
+       null
+      ],
+      [
+       1797600840,
+       null
+      ],
+      [
+       1797600870,
+       null
+      ],
+      [
+       1797600900,
+       null
+      ],
+      [
+       1797600930,
+       null
+      ],
+      [
+       1797600960,
+       null
+      ],
+      [
+       1797600990,
+       null
+      ],
+      [
+       1797601020,
+       null
+      ],
+      [
+       1797601050,
+       null
+      ],
+      [
+       1797601080,
+       null
+      ],
+      [
+       1797601110,
+       null
+      ],
+      [
+       1797601140,
+       null
+      ],
+      [
+       1797601170,
+       null
+      ],
+      [
+       1797601200,
+       null
+      ],
+      [
+       1797601230,
+       null
+      ],
+      [
+       1797601260,
+       null
+      ],
+      [
+       1797601290,
+       null
+      ],
+      [
+       1797601320,
+       null
+      ],
+      [
+       1797601350,
        0
+      ],
+      [
+       1797601380,
+       null
       ]
      ]
     },
@@ -22081,110 +22064,6 @@
      "edge": null,
      "points": [
       [
-       1797597030,
-       null
-      ],
-      [
-       1797597060,
-       null
-      ],
-      [
-       1797597090,
-       null
-      ],
-      [
-       1797597120,
-       null
-      ],
-      [
-       1797597150,
-       null
-      ],
-      [
-       1797597180,
-       null
-      ],
-      [
-       1797597210,
-       null
-      ],
-      [
-       1797597240,
-       null
-      ],
-      [
-       1797597270,
-       null
-      ],
-      [
-       1797597300,
-       null
-      ],
-      [
-       1797597330,
-       null
-      ],
-      [
-       1797597360,
-       null
-      ],
-      [
-       1797597390,
-       null
-      ],
-      [
-       1797597420,
-       null
-      ],
-      [
-       1797597450,
-       null
-      ],
-      [
-       1797597480,
-       null
-      ],
-      [
-       1797597510,
-       null
-      ],
-      [
-       1797597540,
-       null
-      ],
-      [
-       1797597570,
-       null
-      ],
-      [
-       1797597600,
-       null
-      ],
-      [
-       1797597630,
-       null
-      ],
-      [
-       1797597660,
-       null
-      ],
-      [
-       1797597690,
-       null
-      ],
-      [
-       1797597720,
-       null
-      ],
-      [
-       1797597750,
-       null
-      ],
-      [
-       1797597780,
-       null
-      ],
-      [
        1797597810,
        null
       ],
@@ -22558,16 +22437,120 @@
       ],
       [
        1797600600,
+       null
+      ],
+      [
+       1797600630,
+       null
+      ],
+      [
+       1797600660,
+       null
+      ],
+      [
+       1797600690,
+       null
+      ],
+      [
+       1797600720,
+       null
+      ],
+      [
+       1797600750,
+       null
+      ],
+      [
+       1797600780,
+       null
+      ],
+      [
+       1797600810,
+       null
+      ],
+      [
+       1797600840,
+       null
+      ],
+      [
+       1797600870,
+       null
+      ],
+      [
+       1797600900,
+       null
+      ],
+      [
+       1797600930,
+       null
+      ],
+      [
+       1797600960,
+       null
+      ],
+      [
+       1797600990,
+       null
+      ],
+      [
+       1797601020,
+       null
+      ],
+      [
+       1797601050,
+       null
+      ],
+      [
+       1797601080,
+       null
+      ],
+      [
+       1797601110,
+       null
+      ],
+      [
+       1797601140,
+       null
+      ],
+      [
+       1797601170,
+       null
+      ],
+      [
+       1797601200,
+       null
+      ],
+      [
+       1797601230,
+       null
+      ],
+      [
+       1797601260,
+       null
+      ],
+      [
+       1797601290,
+       null
+      ],
+      [
+       1797601320,
+       null
+      ],
+      [
+       1797601350,
        0
+      ],
+      [
+       1797601380,
+       null
       ]
      ]
     }
    ],
    "range": {
-    "from": "2026-12-18T12:30:19.756000Z",
-    "to": "2026-12-18T13:30:19.756000Z",
+    "from": "2026-12-18T12:43:00.254000Z",
+    "to": "2026-12-18T13:43:00.254000Z",
     "step_s": 30,
-    "retained_from": "2026-12-15T13:30:19.756000Z",
+    "retained_from": "2026-12-15T13:43:00.254000Z",
     "clipped": false,
     "complete": true,
     "incomplete_reason": null
@@ -22588,110 +22571,6 @@
      "edge": null,
      "points": [
       [
-       1797597030,
-       null
-      ],
-      [
-       1797597060,
-       null
-      ],
-      [
-       1797597090,
-       null
-      ],
-      [
-       1797597120,
-       null
-      ],
-      [
-       1797597150,
-       null
-      ],
-      [
-       1797597180,
-       null
-      ],
-      [
-       1797597210,
-       null
-      ],
-      [
-       1797597240,
-       null
-      ],
-      [
-       1797597270,
-       null
-      ],
-      [
-       1797597300,
-       null
-      ],
-      [
-       1797597330,
-       null
-      ],
-      [
-       1797597360,
-       null
-      ],
-      [
-       1797597390,
-       null
-      ],
-      [
-       1797597420,
-       null
-      ],
-      [
-       1797597450,
-       null
-      ],
-      [
-       1797597480,
-       null
-      ],
-      [
-       1797597510,
-       null
-      ],
-      [
-       1797597540,
-       null
-      ],
-      [
-       1797597570,
-       null
-      ],
-      [
-       1797597600,
-       null
-      ],
-      [
-       1797597630,
-       null
-      ],
-      [
-       1797597660,
-       null
-      ],
-      [
-       1797597690,
-       null
-      ],
-      [
-       1797597720,
-       null
-      ],
-      [
-       1797597750,
-       null
-      ],
-      [
-       1797597780,
-       null
-      ],
-      [
        1797597810,
        null
       ],
@@ -23065,16 +22944,120 @@
       ],
       [
        1797600600,
-       77078528
+       null
+      ],
+      [
+       1797600630,
+       null
+      ],
+      [
+       1797600660,
+       null
+      ],
+      [
+       1797600690,
+       null
+      ],
+      [
+       1797600720,
+       null
+      ],
+      [
+       1797600750,
+       null
+      ],
+      [
+       1797600780,
+       null
+      ],
+      [
+       1797600810,
+       null
+      ],
+      [
+       1797600840,
+       null
+      ],
+      [
+       1797600870,
+       null
+      ],
+      [
+       1797600900,
+       null
+      ],
+      [
+       1797600930,
+       null
+      ],
+      [
+       1797600960,
+       null
+      ],
+      [
+       1797600990,
+       null
+      ],
+      [
+       1797601020,
+       null
+      ],
+      [
+       1797601050,
+       null
+      ],
+      [
+       1797601080,
+       null
+      ],
+      [
+       1797601110,
+       null
+      ],
+      [
+       1797601140,
+       null
+      ],
+      [
+       1797601170,
+       null
+      ],
+      [
+       1797601200,
+       null
+      ],
+      [
+       1797601230,
+       null
+      ],
+      [
+       1797601260,
+       null
+      ],
+      [
+       1797601290,
+       null
+      ],
+      [
+       1797601320,
+       null
+      ],
+      [
+       1797601350,
+       72884224
+      ],
+      [
+       1797601380,
+       null
       ]
      ]
     }
    ],
    "range": {
-    "from": "2026-12-18T12:30:19.763000Z",
-    "to": "2026-12-18T13:30:19.763000Z",
+    "from": "2026-12-18T12:43:00.262000Z",
+    "to": "2026-12-18T13:43:00.262000Z",
     "step_s": 30,
-    "retained_from": "2026-12-15T13:30:19.763000Z",
+    "retained_from": "2026-12-15T13:43:00.262000Z",
     "clipped": false,
     "complete": true,
     "incomplete_reason": null
@@ -23092,10 +23075,10 @@
    "step_s": 30,
    "series": [],
    "range": {
-    "from": "2026-12-18T12:30:19.770000Z",
-    "to": "2026-12-18T13:30:19.770000Z",
+    "from": "2026-12-18T12:43:00.275000Z",
+    "to": "2026-12-18T13:43:00.275000Z",
     "step_s": 30,
-    "retained_from": "2026-12-15T13:30:19.770000Z",
+    "retained_from": "2026-12-15T13:43:00.275000Z",
     "clipped": false,
     "complete": true,
     "incomplete_reason": null
@@ -23118,110 +23101,6 @@
      "edge": null,
      "points": [
       [
-       1797597030,
-       null
-      ],
-      [
-       1797597060,
-       null
-      ],
-      [
-       1797597090,
-       null
-      ],
-      [
-       1797597120,
-       null
-      ],
-      [
-       1797597150,
-       null
-      ],
-      [
-       1797597180,
-       null
-      ],
-      [
-       1797597210,
-       null
-      ],
-      [
-       1797597240,
-       null
-      ],
-      [
-       1797597270,
-       null
-      ],
-      [
-       1797597300,
-       null
-      ],
-      [
-       1797597330,
-       null
-      ],
-      [
-       1797597360,
-       null
-      ],
-      [
-       1797597390,
-       null
-      ],
-      [
-       1797597420,
-       null
-      ],
-      [
-       1797597450,
-       null
-      ],
-      [
-       1797597480,
-       null
-      ],
-      [
-       1797597510,
-       null
-      ],
-      [
-       1797597540,
-       null
-      ],
-      [
-       1797597570,
-       null
-      ],
-      [
-       1797597600,
-       null
-      ],
-      [
-       1797597630,
-       null
-      ],
-      [
-       1797597660,
-       null
-      ],
-      [
-       1797597690,
-       null
-      ],
-      [
-       1797597720,
-       null
-      ],
-      [
-       1797597750,
-       null
-      ],
-      [
-       1797597780,
-       null
-      ],
-      [
        1797597810,
        null
       ],
@@ -23595,16 +23474,120 @@
       ],
       [
        1797600600,
-       181021
+       null
+      ],
+      [
+       1797600630,
+       null
+      ],
+      [
+       1797600660,
+       null
+      ],
+      [
+       1797600690,
+       null
+      ],
+      [
+       1797600720,
+       null
+      ],
+      [
+       1797600750,
+       null
+      ],
+      [
+       1797600780,
+       null
+      ],
+      [
+       1797600810,
+       null
+      ],
+      [
+       1797600840,
+       null
+      ],
+      [
+       1797600870,
+       null
+      ],
+      [
+       1797600900,
+       null
+      ],
+      [
+       1797600930,
+       null
+      ],
+      [
+       1797600960,
+       null
+      ],
+      [
+       1797600990,
+       null
+      ],
+      [
+       1797601020,
+       null
+      ],
+      [
+       1797601050,
+       null
+      ],
+      [
+       1797601080,
+       null
+      ],
+      [
+       1797601110,
+       null
+      ],
+      [
+       1797601140,
+       null
+      ],
+      [
+       1797601170,
+       null
+      ],
+      [
+       1797601200,
+       null
+      ],
+      [
+       1797601230,
+       null
+      ],
+      [
+       1797601260,
+       null
+      ],
+      [
+       1797601290,
+       null
+      ],
+      [
+       1797601320,
+       null
+      ],
+      [
+       1797601350,
+       181020
+      ],
+      [
+       1797601380,
+       null
       ]
      ]
     }
    ],
    "range": {
-    "from": "2026-12-18T12:30:19.776000Z",
-    "to": "2026-12-18T13:30:19.776000Z",
+    "from": "2026-12-18T12:43:00.282000Z",
+    "to": "2026-12-18T13:43:00.282000Z",
     "step_s": 30,
-    "retained_from": "2026-12-15T13:30:19.776000Z",
+    "retained_from": "2026-12-15T13:43:00.282000Z",
     "clipped": false,
     "complete": true,
     "incomplete_reason": null
@@ -23642,110 +23625,6 @@
      "edge": null,
      "points": [
       [
-       1797597030,
-       null
-      ],
-      [
-       1797597060,
-       null
-      ],
-      [
-       1797597090,
-       null
-      ],
-      [
-       1797597120,
-       null
-      ],
-      [
-       1797597150,
-       null
-      ],
-      [
-       1797597180,
-       null
-      ],
-      [
-       1797597210,
-       null
-      ],
-      [
-       1797597240,
-       null
-      ],
-      [
-       1797597270,
-       null
-      ],
-      [
-       1797597300,
-       null
-      ],
-      [
-       1797597330,
-       null
-      ],
-      [
-       1797597360,
-       null
-      ],
-      [
-       1797597390,
-       null
-      ],
-      [
-       1797597420,
-       null
-      ],
-      [
-       1797597450,
-       null
-      ],
-      [
-       1797597480,
-       null
-      ],
-      [
-       1797597510,
-       null
-      ],
-      [
-       1797597540,
-       null
-      ],
-      [
-       1797597570,
-       null
-      ],
-      [
-       1797597600,
-       null
-      ],
-      [
-       1797597630,
-       null
-      ],
-      [
-       1797597660,
-       null
-      ],
-      [
-       1797597690,
-       null
-      ],
-      [
-       1797597720,
-       null
-      ],
-      [
-       1797597750,
-       null
-      ],
-      [
-       1797597780,
-       null
-      ],
-      [
        1797597810,
        null
       ],
@@ -24119,16 +23998,120 @@
       ],
       [
        1797600600,
-       61624442976
+       null
+      ],
+      [
+       1797600630,
+       null
+      ],
+      [
+       1797600660,
+       null
+      ],
+      [
+       1797600690,
+       null
+      ],
+      [
+       1797600720,
+       null
+      ],
+      [
+       1797600750,
+       null
+      ],
+      [
+       1797600780,
+       null
+      ],
+      [
+       1797600810,
+       null
+      ],
+      [
+       1797600840,
+       null
+      ],
+      [
+       1797600870,
+       null
+      ],
+      [
+       1797600900,
+       null
+      ],
+      [
+       1797600930,
+       null
+      ],
+      [
+       1797600960,
+       null
+      ],
+      [
+       1797600990,
+       null
+      ],
+      [
+       1797601020,
+       null
+      ],
+      [
+       1797601050,
+       null
+      ],
+      [
+       1797601080,
+       null
+      ],
+      [
+       1797601110,
+       null
+      ],
+      [
+       1797601140,
+       null
+      ],
+      [
+       1797601170,
+       null
+      ],
+      [
+       1797601200,
+       null
+      ],
+      [
+       1797601230,
+       null
+      ],
+      [
+       1797601260,
+       null
+      ],
+      [
+       1797601290,
+       null
+      ],
+      [
+       1797601320,
+       null
+      ],
+      [
+       1797601350,
+       56183691192
+      ],
+      [
+       1797601380,
+       null
       ]
      ]
     }
    ],
    "range": {
-    "from": "2026-12-18T12:30:19.784000Z",
-    "to": "2026-12-18T13:30:19.784000Z",
+    "from": "2026-12-18T12:43:00.290000Z",
+    "to": "2026-12-18T13:43:00.290000Z",
     "step_s": 30,
-    "retained_from": "2026-12-15T13:30:19.784000Z",
+    "retained_from": "2026-12-15T13:43:00.290000Z",
     "clipped": false,
     "complete": true,
     "incomplete_reason": null
@@ -24168,110 +24151,6 @@
      "edge": null,
      "points": [
       [
-       1797597030,
-       null
-      ],
-      [
-       1797597060,
-       null
-      ],
-      [
-       1797597090,
-       null
-      ],
-      [
-       1797597120,
-       null
-      ],
-      [
-       1797597150,
-       null
-      ],
-      [
-       1797597180,
-       null
-      ],
-      [
-       1797597210,
-       null
-      ],
-      [
-       1797597240,
-       null
-      ],
-      [
-       1797597270,
-       null
-      ],
-      [
-       1797597300,
-       null
-      ],
-      [
-       1797597330,
-       null
-      ],
-      [
-       1797597360,
-       null
-      ],
-      [
-       1797597390,
-       null
-      ],
-      [
-       1797597420,
-       null
-      ],
-      [
-       1797597450,
-       null
-      ],
-      [
-       1797597480,
-       null
-      ],
-      [
-       1797597510,
-       null
-      ],
-      [
-       1797597540,
-       null
-      ],
-      [
-       1797597570,
-       null
-      ],
-      [
-       1797597600,
-       null
-      ],
-      [
-       1797597630,
-       null
-      ],
-      [
-       1797597660,
-       null
-      ],
-      [
-       1797597690,
-       null
-      ],
-      [
-       1797597720,
-       null
-      ],
-      [
-       1797597750,
-       null
-      ],
-      [
-       1797597780,
-       null
-      ],
-      [
        1797597810,
        null
       ],
@@ -24645,7 +24524,111 @@
       ],
       [
        1797600600,
+       null
+      ],
+      [
+       1797600630,
+       null
+      ],
+      [
+       1797600660,
+       null
+      ],
+      [
+       1797600690,
+       null
+      ],
+      [
+       1797600720,
+       null
+      ],
+      [
+       1797600750,
+       null
+      ],
+      [
+       1797600780,
+       null
+      ],
+      [
+       1797600810,
+       null
+      ],
+      [
+       1797600840,
+       null
+      ],
+      [
+       1797600870,
+       null
+      ],
+      [
+       1797600900,
+       null
+      ],
+      [
+       1797600930,
+       null
+      ],
+      [
+       1797600960,
+       null
+      ],
+      [
+       1797600990,
+       null
+      ],
+      [
+       1797601020,
+       null
+      ],
+      [
+       1797601050,
+       null
+      ],
+      [
+       1797601080,
+       null
+      ],
+      [
+       1797601110,
+       null
+      ],
+      [
+       1797601140,
+       null
+      ],
+      [
+       1797601170,
+       null
+      ],
+      [
+       1797601200,
+       null
+      ],
+      [
+       1797601230,
+       null
+      ],
+      [
+       1797601260,
+       null
+      ],
+      [
+       1797601290,
+       null
+      ],
+      [
+       1797601320,
+       null
+      ],
+      [
+       1797601350,
        1273960
+      ],
+      [
+       1797601380,
+       null
       ]
      ]
     },
@@ -24657,110 +24640,6 @@
      "edge": null,
      "points": [
       [
-       1797597030,
-       null
-      ],
-      [
-       1797597060,
-       null
-      ],
-      [
-       1797597090,
-       null
-      ],
-      [
-       1797597120,
-       null
-      ],
-      [
-       1797597150,
-       null
-      ],
-      [
-       1797597180,
-       null
-      ],
-      [
-       1797597210,
-       null
-      ],
-      [
-       1797597240,
-       null
-      ],
-      [
-       1797597270,
-       null
-      ],
-      [
-       1797597300,
-       null
-      ],
-      [
-       1797597330,
-       null
-      ],
-      [
-       1797597360,
-       null
-      ],
-      [
-       1797597390,
-       null
-      ],
-      [
-       1797597420,
-       null
-      ],
-      [
-       1797597450,
-       null
-      ],
-      [
-       1797597480,
-       null
-      ],
-      [
-       1797597510,
-       null
-      ],
-      [
-       1797597540,
-       null
-      ],
-      [
-       1797597570,
-       null
-      ],
-      [
-       1797597600,
-       null
-      ],
-      [
-       1797597630,
-       null
-      ],
-      [
-       1797597660,
-       null
-      ],
-      [
-       1797597690,
-       null
-      ],
-      [
-       1797597720,
-       null
-      ],
-      [
-       1797597750,
-       null
-      ],
-      [
-       1797597780,
-       null
-      ],
-      [
        1797597810,
        null
       ],
@@ -25134,7 +25013,111 @@
       ],
       [
        1797600600,
+       null
+      ],
+      [
+       1797600630,
+       null
+      ],
+      [
+       1797600660,
+       null
+      ],
+      [
+       1797600690,
+       null
+      ],
+      [
+       1797600720,
+       null
+      ],
+      [
+       1797600750,
+       null
+      ],
+      [
+       1797600780,
+       null
+      ],
+      [
+       1797600810,
+       null
+      ],
+      [
+       1797600840,
+       null
+      ],
+      [
+       1797600870,
+       null
+      ],
+      [
+       1797600900,
+       null
+      ],
+      [
+       1797600930,
+       null
+      ],
+      [
+       1797600960,
+       null
+      ],
+      [
+       1797600990,
+       null
+      ],
+      [
+       1797601020,
+       null
+      ],
+      [
+       1797601050,
+       null
+      ],
+      [
+       1797601080,
+       null
+      ],
+      [
+       1797601110,
+       null
+      ],
+      [
+       1797601140,
+       null
+      ],
+      [
+       1797601170,
+       null
+      ],
+      [
+       1797601200,
+       null
+      ],
+      [
+       1797601230,
+       null
+      ],
+      [
+       1797601260,
+       null
+      ],
+      [
+       1797601290,
+       null
+      ],
+      [
+       1797601320,
+       null
+      ],
+      [
+       1797601350,
        0
+      ],
+      [
+       1797601380,
+       null
       ]
      ]
     },
@@ -25146,110 +25129,6 @@
      "edge": null,
      "points": [
       [
-       1797597030,
-       null
-      ],
-      [
-       1797597060,
-       null
-      ],
-      [
-       1797597090,
-       null
-      ],
-      [
-       1797597120,
-       null
-      ],
-      [
-       1797597150,
-       null
-      ],
-      [
-       1797597180,
-       null
-      ],
-      [
-       1797597210,
-       null
-      ],
-      [
-       1797597240,
-       null
-      ],
-      [
-       1797597270,
-       null
-      ],
-      [
-       1797597300,
-       null
-      ],
-      [
-       1797597330,
-       null
-      ],
-      [
-       1797597360,
-       null
-      ],
-      [
-       1797597390,
-       null
-      ],
-      [
-       1797597420,
-       null
-      ],
-      [
-       1797597450,
-       null
-      ],
-      [
-       1797597480,
-       null
-      ],
-      [
-       1797597510,
-       null
-      ],
-      [
-       1797597540,
-       null
-      ],
-      [
-       1797597570,
-       null
-      ],
-      [
-       1797597600,
-       null
-      ],
-      [
-       1797597630,
-       null
-      ],
-      [
-       1797597660,
-       null
-      ],
-      [
-       1797597690,
-       null
-      ],
-      [
-       1797597720,
-       null
-      ],
-      [
-       1797597750,
-       null
-      ],
-      [
-       1797597780,
-       null
-      ],
-      [
        1797597810,
        null
       ],
@@ -25623,16 +25502,120 @@
       ],
       [
        1797600600,
+       null
+      ],
+      [
+       1797600630,
+       null
+      ],
+      [
+       1797600660,
+       null
+      ],
+      [
+       1797600690,
+       null
+      ],
+      [
+       1797600720,
+       null
+      ],
+      [
+       1797600750,
+       null
+      ],
+      [
+       1797600780,
+       null
+      ],
+      [
+       1797600810,
+       null
+      ],
+      [
+       1797600840,
+       null
+      ],
+      [
+       1797600870,
+       null
+      ],
+      [
+       1797600900,
+       null
+      ],
+      [
+       1797600930,
+       null
+      ],
+      [
+       1797600960,
+       null
+      ],
+      [
+       1797600990,
+       null
+      ],
+      [
+       1797601020,
+       null
+      ],
+      [
+       1797601050,
+       null
+      ],
+      [
+       1797601080,
+       null
+      ],
+      [
+       1797601110,
+       null
+      ],
+      [
+       1797601140,
+       null
+      ],
+      [
+       1797601170,
+       null
+      ],
+      [
+       1797601200,
+       null
+      ],
+      [
+       1797601230,
+       null
+      ],
+      [
+       1797601260,
+       null
+      ],
+      [
+       1797601290,
+       null
+      ],
+      [
+       1797601320,
+       null
+      ],
+      [
+       1797601350,
        82048
+      ],
+      [
+       1797601380,
+       null
       ]
      ]
     }
    ],
    "range": {
-    "from": "2026-12-18T12:30:19.791000Z",
-    "to": "2026-12-18T13:30:19.791000Z",
+    "from": "2026-12-18T12:43:00.297000Z",
+    "to": "2026-12-18T13:43:00.297000Z",
     "step_s": 30,
-    "retained_from": "2026-12-15T13:30:19.791000Z",
+    "retained_from": "2026-12-15T13:43:00.297000Z",
     "clipped": false,
     "complete": true,
     "incomplete_reason": null
@@ -25650,10 +25633,10 @@
    "step_s": 30,
    "series": [],
    "range": {
-    "from": "2026-12-18T12:30:19.802000Z",
-    "to": "2026-12-18T13:30:19.802000Z",
+    "from": "2026-12-18T12:43:00.305000Z",
+    "to": "2026-12-18T13:43:00.305000Z",
     "step_s": 30,
-    "retained_from": "2026-12-15T13:30:19.802000Z",
+    "retained_from": "2026-12-15T13:43:00.305000Z",
     "clipped": false,
     "complete": true,
     "incomplete_reason": null
@@ -25669,10 +25652,10 @@
    "step_s": 30,
    "series": [],
    "range": {
-    "from": "2026-12-18T12:30:19.809000Z",
-    "to": "2026-12-18T13:30:19.809000Z",
+    "from": "2026-12-18T12:43:00.311000Z",
+    "to": "2026-12-18T13:43:00.311000Z",
     "step_s": 30,
-    "retained_from": "2026-12-15T13:30:19.809000Z",
+    "retained_from": "2026-12-15T13:43:00.311000Z",
     "clipped": false,
     "complete": true,
     "incomplete_reason": null
@@ -25695,110 +25678,6 @@
      "edge": null,
      "points": [
       [
-       1797597030,
-       null
-      ],
-      [
-       1797597060,
-       null
-      ],
-      [
-       1797597090,
-       null
-      ],
-      [
-       1797597120,
-       null
-      ],
-      [
-       1797597150,
-       null
-      ],
-      [
-       1797597180,
-       null
-      ],
-      [
-       1797597210,
-       null
-      ],
-      [
-       1797597240,
-       null
-      ],
-      [
-       1797597270,
-       null
-      ],
-      [
-       1797597300,
-       null
-      ],
-      [
-       1797597330,
-       null
-      ],
-      [
-       1797597360,
-       null
-      ],
-      [
-       1797597390,
-       null
-      ],
-      [
-       1797597420,
-       null
-      ],
-      [
-       1797597450,
-       null
-      ],
-      [
-       1797597480,
-       null
-      ],
-      [
-       1797597510,
-       null
-      ],
-      [
-       1797597540,
-       null
-      ],
-      [
-       1797597570,
-       null
-      ],
-      [
-       1797597600,
-       null
-      ],
-      [
-       1797597630,
-       null
-      ],
-      [
-       1797597660,
-       null
-      ],
-      [
-       1797597690,
-       null
-      ],
-      [
-       1797597720,
-       null
-      ],
-      [
-       1797597750,
-       null
-      ],
-      [
-       1797597780,
-       null
-      ],
-      [
        1797597810,
        null
       ],
@@ -26172,16 +26051,120 @@
       ],
       [
        1797600600,
+       null
+      ],
+      [
+       1797600630,
+       null
+      ],
+      [
+       1797600660,
+       null
+      ],
+      [
+       1797600690,
+       null
+      ],
+      [
+       1797600720,
+       null
+      ],
+      [
+       1797600750,
+       null
+      ],
+      [
+       1797600780,
+       null
+      ],
+      [
+       1797600810,
+       null
+      ],
+      [
+       1797600840,
+       null
+      ],
+      [
+       1797600870,
+       null
+      ],
+      [
+       1797600900,
+       null
+      ],
+      [
+       1797600930,
+       null
+      ],
+      [
+       1797600960,
+       null
+      ],
+      [
+       1797600990,
+       null
+      ],
+      [
+       1797601020,
+       null
+      ],
+      [
+       1797601050,
+       null
+      ],
+      [
+       1797601080,
+       null
+      ],
+      [
+       1797601110,
+       null
+      ],
+      [
+       1797601140,
+       null
+      ],
+      [
+       1797601170,
+       null
+      ],
+      [
+       1797601200,
+       null
+      ],
+      [
+       1797601230,
+       null
+      ],
+      [
+       1797601260,
+       null
+      ],
+      [
+       1797601290,
+       null
+      ],
+      [
+       1797601320,
+       null
+      ],
+      [
+       1797601350,
        1
+      ],
+      [
+       1797601380,
+       null
       ]
      ]
     }
    ],
    "range": {
-    "from": "2026-12-18T12:30:19.815000Z",
-    "to": "2026-12-18T13:30:19.815000Z",
+    "from": "2026-12-18T12:43:00.318000Z",
+    "to": "2026-12-18T13:43:00.318000Z",
     "step_s": 30,
-    "retained_from": "2026-12-15T13:30:19.815000Z",
+    "retained_from": "2026-12-15T13:43:00.318000Z",
     "clipped": false,
     "complete": true,
     "incomplete_reason": null
@@ -26197,10 +26180,10 @@
    "step_s": 30,
    "series": [],
    "range": {
-    "from": "2026-12-18T12:30:19.821000Z",
-    "to": "2026-12-18T13:30:19.821000Z",
+    "from": "2026-12-18T12:43:00.326000Z",
+    "to": "2026-12-18T13:43:00.326000Z",
     "step_s": 30,
-    "retained_from": "2026-12-15T13:30:19.821000Z",
+    "retained_from": "2026-12-15T13:43:00.326000Z",
     "clipped": false,
     "complete": true,
     "incomplete_reason": null
@@ -26221,110 +26204,6 @@
      "edge": null,
      "points": [
       [
-       1797597030,
-       null
-      ],
-      [
-       1797597060,
-       null
-      ],
-      [
-       1797597090,
-       null
-      ],
-      [
-       1797597120,
-       null
-      ],
-      [
-       1797597150,
-       null
-      ],
-      [
-       1797597180,
-       null
-      ],
-      [
-       1797597210,
-       null
-      ],
-      [
-       1797597240,
-       null
-      ],
-      [
-       1797597270,
-       null
-      ],
-      [
-       1797597300,
-       null
-      ],
-      [
-       1797597330,
-       null
-      ],
-      [
-       1797597360,
-       null
-      ],
-      [
-       1797597390,
-       null
-      ],
-      [
-       1797597420,
-       null
-      ],
-      [
-       1797597450,
-       null
-      ],
-      [
-       1797597480,
-       null
-      ],
-      [
-       1797597510,
-       null
-      ],
-      [
-       1797597540,
-       null
-      ],
-      [
-       1797597570,
-       null
-      ],
-      [
-       1797597600,
-       null
-      ],
-      [
-       1797597630,
-       null
-      ],
-      [
-       1797597660,
-       null
-      ],
-      [
-       1797597690,
-       null
-      ],
-      [
-       1797597720,
-       null
-      ],
-      [
-       1797597750,
-       null
-      ],
-      [
-       1797597780,
-       null
-      ],
-      [
        1797597810,
        null
       ],
@@ -26690,7 +26569,7 @@
       ],
       [
        1797600540,
-       9
+       null
       ],
       [
        1797600570,
@@ -26698,16 +26577,120 @@
       ],
       [
        1797600600,
+       null
+      ],
+      [
+       1797600630,
+       null
+      ],
+      [
+       1797600660,
+       null
+      ],
+      [
+       1797600690,
+       null
+      ],
+      [
+       1797600720,
+       null
+      ],
+      [
+       1797600750,
+       null
+      ],
+      [
+       1797600780,
+       null
+      ],
+      [
+       1797600810,
+       null
+      ],
+      [
+       1797600840,
+       null
+      ],
+      [
+       1797600870,
+       null
+      ],
+      [
+       1797600900,
+       null
+      ],
+      [
+       1797600930,
+       null
+      ],
+      [
+       1797600960,
+       null
+      ],
+      [
+       1797600990,
+       null
+      ],
+      [
+       1797601020,
+       null
+      ],
+      [
+       1797601050,
+       null
+      ],
+      [
+       1797601080,
+       null
+      ],
+      [
+       1797601110,
+       null
+      ],
+      [
+       1797601140,
+       null
+      ],
+      [
+       1797601170,
+       null
+      ],
+      [
+       1797601200,
+       null
+      ],
+      [
+       1797601230,
+       null
+      ],
+      [
+       1797601260,
+       null
+      ],
+      [
+       1797601290,
+       4
+      ],
+      [
+       1797601320,
+       5
+      ],
+      [
+       1797601350,
        0
+      ],
+      [
+       1797601380,
+       null
       ]
      ]
     }
    ],
    "range": {
-    "from": "2026-12-18T12:30:19.827000Z",
-    "to": "2026-12-18T13:30:19.827000Z",
+    "from": "2026-12-18T12:43:00.334000Z",
+    "to": "2026-12-18T13:43:00.334000Z",
     "step_s": 30,
-    "retained_from": "2026-12-15T13:30:19.827000Z",
+    "retained_from": "2026-12-15T13:43:00.334000Z",
     "clipped": false,
     "complete": true,
     "incomplete_reason": null
@@ -26731,110 +26714,6 @@
      "edge": null,
      "points": [
       [
-       1797597030,
-       null
-      ],
-      [
-       1797597060,
-       null
-      ],
-      [
-       1797597090,
-       null
-      ],
-      [
-       1797597120,
-       null
-      ],
-      [
-       1797597150,
-       null
-      ],
-      [
-       1797597180,
-       null
-      ],
-      [
-       1797597210,
-       null
-      ],
-      [
-       1797597240,
-       null
-      ],
-      [
-       1797597270,
-       null
-      ],
-      [
-       1797597300,
-       null
-      ],
-      [
-       1797597330,
-       null
-      ],
-      [
-       1797597360,
-       null
-      ],
-      [
-       1797597390,
-       null
-      ],
-      [
-       1797597420,
-       null
-      ],
-      [
-       1797597450,
-       null
-      ],
-      [
-       1797597480,
-       null
-      ],
-      [
-       1797597510,
-       null
-      ],
-      [
-       1797597540,
-       null
-      ],
-      [
-       1797597570,
-       null
-      ],
-      [
-       1797597600,
-       null
-      ],
-      [
-       1797597630,
-       null
-      ],
-      [
-       1797597660,
-       null
-      ],
-      [
-       1797597690,
-       null
-      ],
-      [
-       1797597720,
-       null
-      ],
-      [
-       1797597750,
-       null
-      ],
-      [
-       1797597780,
-       null
-      ],
-      [
        1797597810,
        null
       ],
@@ -27200,7 +27079,7 @@
       ],
       [
        1797600540,
-       1
+       null
       ],
       [
        1797600570,
@@ -27208,7 +27087,111 @@
       ],
       [
        1797600600,
+       null
+      ],
+      [
+       1797600630,
+       null
+      ],
+      [
+       1797600660,
+       null
+      ],
+      [
+       1797600690,
+       null
+      ],
+      [
+       1797600720,
+       null
+      ],
+      [
+       1797600750,
+       null
+      ],
+      [
+       1797600780,
+       null
+      ],
+      [
+       1797600810,
+       null
+      ],
+      [
+       1797600840,
+       null
+      ],
+      [
+       1797600870,
+       null
+      ],
+      [
+       1797600900,
+       null
+      ],
+      [
+       1797600930,
+       null
+      ],
+      [
+       1797600960,
+       null
+      ],
+      [
+       1797600990,
+       null
+      ],
+      [
+       1797601020,
+       null
+      ],
+      [
+       1797601050,
+       null
+      ],
+      [
+       1797601080,
+       null
+      ],
+      [
+       1797601110,
+       null
+      ],
+      [
+       1797601140,
+       null
+      ],
+      [
+       1797601170,
+       null
+      ],
+      [
+       1797601200,
+       null
+      ],
+      [
+       1797601230,
+       null
+      ],
+      [
+       1797601260,
+       null
+      ],
+      [
+       1797601290,
+       1
+      ],
+      [
+       1797601320,
+       null
+      ],
+      [
+       1797601350,
        0
+      ],
+      [
+       1797601380,
+       null
       ]
      ]
     },
@@ -27221,110 +27204,6 @@
      "edge": null,
      "points": [
       [
-       1797597030,
-       null
-      ],
-      [
-       1797597060,
-       null
-      ],
-      [
-       1797597090,
-       null
-      ],
-      [
-       1797597120,
-       null
-      ],
-      [
-       1797597150,
-       null
-      ],
-      [
-       1797597180,
-       null
-      ],
-      [
-       1797597210,
-       null
-      ],
-      [
-       1797597240,
-       null
-      ],
-      [
-       1797597270,
-       null
-      ],
-      [
-       1797597300,
-       null
-      ],
-      [
-       1797597330,
-       null
-      ],
-      [
-       1797597360,
-       null
-      ],
-      [
-       1797597390,
-       null
-      ],
-      [
-       1797597420,
-       null
-      ],
-      [
-       1797597450,
-       null
-      ],
-      [
-       1797597480,
-       null
-      ],
-      [
-       1797597510,
-       null
-      ],
-      [
-       1797597540,
-       null
-      ],
-      [
-       1797597570,
-       null
-      ],
-      [
-       1797597600,
-       null
-      ],
-      [
-       1797597630,
-       null
-      ],
-      [
-       1797597660,
-       null
-      ],
-      [
-       1797597690,
-       null
-      ],
-      [
-       1797597720,
-       null
-      ],
-      [
-       1797597750,
-       null
-      ],
-      [
-       1797597780,
-       null
-      ],
-      [
        1797597810,
        null
       ],
@@ -27690,7 +27569,7 @@
       ],
       [
        1797600540,
-       8
+       null
       ],
       [
        1797600570,
@@ -27698,16 +27577,120 @@
       ],
       [
        1797600600,
+       null
+      ],
+      [
+       1797600630,
+       null
+      ],
+      [
+       1797600660,
+       null
+      ],
+      [
+       1797600690,
+       null
+      ],
+      [
+       1797600720,
+       null
+      ],
+      [
+       1797600750,
+       null
+      ],
+      [
+       1797600780,
+       null
+      ],
+      [
+       1797600810,
+       null
+      ],
+      [
+       1797600840,
+       null
+      ],
+      [
+       1797600870,
+       null
+      ],
+      [
+       1797600900,
+       null
+      ],
+      [
+       1797600930,
+       null
+      ],
+      [
+       1797600960,
+       null
+      ],
+      [
+       1797600990,
+       null
+      ],
+      [
+       1797601020,
+       null
+      ],
+      [
+       1797601050,
+       null
+      ],
+      [
+       1797601080,
+       null
+      ],
+      [
+       1797601110,
+       null
+      ],
+      [
+       1797601140,
+       null
+      ],
+      [
+       1797601170,
+       null
+      ],
+      [
+       1797601200,
+       null
+      ],
+      [
+       1797601230,
+       null
+      ],
+      [
+       1797601260,
+       null
+      ],
+      [
+       1797601290,
+       3
+      ],
+      [
+       1797601320,
+       5
+      ],
+      [
+       1797601350,
        0
+      ],
+      [
+       1797601380,
+       null
       ]
      ]
     }
    ],
    "range": {
-    "from": "2026-12-18T12:30:19.834000Z",
-    "to": "2026-12-18T13:30:19.834000Z",
+    "from": "2026-12-18T12:43:00.340000Z",
+    "to": "2026-12-18T13:43:00.340000Z",
     "step_s": 30,
-    "retained_from": "2026-12-15T13:30:19.834000Z",
+    "retained_from": "2026-12-15T13:43:00.340000Z",
     "clipped": false,
     "complete": true,
     "incomplete_reason": null
@@ -27723,10 +27706,10 @@
    "step_s": 30,
    "series": [],
    "range": {
-    "from": "2026-12-18T12:30:19.841000Z",
-    "to": "2026-12-18T13:30:19.841000Z",
+    "from": "2026-12-18T12:43:00.354000Z",
+    "to": "2026-12-18T13:43:00.354000Z",
     "step_s": 30,
-    "retained_from": "2026-12-15T13:30:19.841000Z",
+    "retained_from": "2026-12-15T13:43:00.354000Z",
     "clipped": false,
     "complete": true,
     "incomplete_reason": null
@@ -27742,10 +27725,10 @@
    "step_s": 30,
    "series": [],
    "range": {
-    "from": "2026-12-18T12:30:19.847000Z",
-    "to": "2026-12-18T13:30:19.847000Z",
+    "from": "2026-12-18T12:43:00.372000Z",
+    "to": "2026-12-18T13:43:00.372000Z",
     "step_s": 30,
-    "retained_from": "2026-12-15T13:30:19.847000Z",
+    "retained_from": "2026-12-15T13:43:00.372000Z",
     "clipped": false,
     "complete": true,
     "incomplete_reason": null
@@ -27761,10 +27744,10 @@
    "step_s": 30,
    "series": [],
    "range": {
-    "from": "2026-12-18T12:30:19.854000Z",
-    "to": "2026-12-18T13:30:19.854000Z",
+    "from": "2026-12-18T12:43:00.383000Z",
+    "to": "2026-12-18T13:43:00.383000Z",
     "step_s": 30,
-    "retained_from": "2026-12-15T13:30:19.854000Z",
+    "retained_from": "2026-12-15T13:43:00.383000Z",
     "clipped": false,
     "complete": true,
     "incomplete_reason": null
@@ -27780,10 +27763,10 @@
    "step_s": 30,
    "series": [],
    "range": {
-    "from": "2026-12-18T12:30:19.860000Z",
-    "to": "2026-12-18T13:30:19.860000Z",
+    "from": "2026-12-18T12:43:00.391000Z",
+    "to": "2026-12-18T13:43:00.391000Z",
     "step_s": 30,
-    "retained_from": "2026-12-15T13:30:19.860000Z",
+    "retained_from": "2026-12-15T13:43:00.391000Z",
     "clipped": false,
     "complete": true,
     "incomplete_reason": null
@@ -27799,10 +27782,10 @@
    "step_s": 30,
    "series": [],
    "range": {
-    "from": "2026-12-18T12:30:19.867000Z",
-    "to": "2026-12-18T13:30:19.867000Z",
+    "from": "2026-12-18T12:43:00.397000Z",
+    "to": "2026-12-18T13:43:00.397000Z",
     "step_s": 30,
-    "retained_from": "2026-12-15T13:30:19.867000Z",
+    "retained_from": "2026-12-15T13:43:00.397000Z",
     "clipped": false,
     "complete": true,
     "incomplete_reason": null
@@ -27818,10 +27801,10 @@
    "step_s": 30,
    "series": [],
    "range": {
-    "from": "2026-12-18T12:30:19.873000Z",
-    "to": "2026-12-18T13:30:19.873000Z",
+    "from": "2026-12-18T12:43:00.404000Z",
+    "to": "2026-12-18T13:43:00.404000Z",
     "step_s": 30,
-    "retained_from": "2026-12-15T13:30:19.873000Z",
+    "retained_from": "2026-12-15T13:43:00.404000Z",
     "clipped": false,
     "complete": true,
     "incomplete_reason": null
@@ -27837,10 +27820,10 @@
    "step_s": 30,
    "series": [],
    "range": {
-    "from": "2026-12-18T12:30:19.879000Z",
-    "to": "2026-12-18T13:30:19.879000Z",
+    "from": "2026-12-18T12:43:00.415000Z",
+    "to": "2026-12-18T13:43:00.415000Z",
     "step_s": 30,
-    "retained_from": "2026-12-15T13:30:19.879000Z",
+    "retained_from": "2026-12-15T13:43:00.415000Z",
     "clipped": false,
     "complete": true,
     "incomplete_reason": null
@@ -27850,7 +27833,7 @@
    "stale_after_s": {}
   }
  },
- "trial edge": "e-9350b6a9",
+ "trial edge": "e-a8db904f",
  "/metrics?series=trial_would_block&edge={edge}": {
   "status": 200,
   "body": {
@@ -27862,112 +27845,8 @@
       "bundle": "trial-b",
       "profile": "p1"
      },
-     "edge": "e-9350b6a9",
+     "edge": "e-a8db904f",
      "points": [
-      [
-       1797597030,
-       null
-      ],
-      [
-       1797597060,
-       null
-      ],
-      [
-       1797597090,
-       null
-      ],
-      [
-       1797597120,
-       null
-      ],
-      [
-       1797597150,
-       null
-      ],
-      [
-       1797597180,
-       null
-      ],
-      [
-       1797597210,
-       null
-      ],
-      [
-       1797597240,
-       null
-      ],
-      [
-       1797597270,
-       null
-      ],
-      [
-       1797597300,
-       null
-      ],
-      [
-       1797597330,
-       null
-      ],
-      [
-       1797597360,
-       null
-      ],
-      [
-       1797597390,
-       null
-      ],
-      [
-       1797597420,
-       null
-      ],
-      [
-       1797597450,
-       null
-      ],
-      [
-       1797597480,
-       null
-      ],
-      [
-       1797597510,
-       null
-      ],
-      [
-       1797597540,
-       null
-      ],
-      [
-       1797597570,
-       null
-      ],
-      [
-       1797597600,
-       null
-      ],
-      [
-       1797597630,
-       null
-      ],
-      [
-       1797597660,
-       null
-      ],
-      [
-       1797597690,
-       null
-      ],
-      [
-       1797597720,
-       null
-      ],
-      [
-       1797597750,
-       null
-      ],
-      [
-       1797597780,
-       null
-      ],
       [
        1797597810,
        null
@@ -28334,7 +28213,7 @@
       ],
       [
        1797600540,
-       2
+       null
       ],
       [
        1797600570,
@@ -28342,16 +28221,120 @@
       ],
       [
        1797600600,
+       null
+      ],
+      [
+       1797600630,
+       null
+      ],
+      [
+       1797600660,
+       null
+      ],
+      [
+       1797600690,
+       null
+      ],
+      [
+       1797600720,
+       null
+      ],
+      [
+       1797600750,
+       null
+      ],
+      [
+       1797600780,
+       null
+      ],
+      [
+       1797600810,
+       null
+      ],
+      [
+       1797600840,
+       null
+      ],
+      [
+       1797600870,
+       null
+      ],
+      [
+       1797600900,
+       null
+      ],
+      [
+       1797600930,
+       null
+      ],
+      [
+       1797600960,
+       null
+      ],
+      [
+       1797600990,
+       null
+      ],
+      [
+       1797601020,
+       null
+      ],
+      [
+       1797601050,
+       null
+      ],
+      [
+       1797601080,
+       null
+      ],
+      [
+       1797601110,
+       null
+      ],
+      [
+       1797601140,
+       null
+      ],
+      [
+       1797601170,
+       null
+      ],
+      [
+       1797601200,
+       null
+      ],
+      [
+       1797601230,
+       null
+      ],
+      [
+       1797601260,
+       null
+      ],
+      [
+       1797601290,
+       2
+      ],
+      [
+       1797601320,
+       null
+      ],
+      [
+       1797601350,
        0
+      ],
+      [
+       1797601380,
+       null
       ]
      ]
     }
    ],
    "range": {
-    "from": "2026-12-18T12:30:19.885000Z",
-    "to": "2026-12-18T13:30:19.885000Z",
+    "from": "2026-12-18T12:43:00.422000Z",
+    "to": "2026-12-18T13:43:00.422000Z",
     "step_s": 30,
-    "retained_from": "2026-12-15T13:30:19.885000Z",
+    "retained_from": "2026-12-15T13:43:00.422000Z",
     "clipped": false,
     "complete": true,
     "incomplete_reason": null
@@ -28457,24 +28440,24 @@
    "zones": [
     "home.arpa"
    ],
-   "fingerprint": "SHA256:662532321d5c3b08c2e93c647ec34493772d7ea3dc2b36687e79cf0ab1b5b147",
-   "created_at": "2026-12-18T13:30:04.897121Z",
+   "fingerprint": "SHA256:3b3b1a3e1f771f043cfe99467394162c389e38f26405cf4ab0f0a90a296aad52",
+   "created_at": "2026-12-18T13:42:47.917809Z",
    "download": "/lanca/ca.crt",
-   "pem": "-----BEGIN CERTIFICATE-----\nMIICCjCCAbCgAwIBAgIQOVKWszM16Hhq/ll6mykIizAKBggqhkjOPQQDAjA6MQ8w\nDQYDVQQKDAZQaWNrZXQxJzAlBgNVBAMMHlBpY2tldCBMQU4gQ0EgNzA4YWI1ZWUx\nNmFmNDMxZDAgFw0yNjAxMDEwMDAwMDBaGA85OTk5MTIzMTIzNTk1OVowOjEPMA0G\nA1UECgwGUGlja2V0MScwJQYDVQQDDB5QaWNrZXQgTEFOIENBIDcwOGFiNWVlMTZh\nZjQzMWQwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARz0vMYkroMWnaq5XihksMy\ng5vG9NQkhQgDL+ChrLirHcxjluY+HCh6yWvfFZmu9DJOD4RXp6D+dx6AizKKu5/X\no4GVMIGSMA4GA1UdDwEB/wQEAwIBhjBNBgNVHR4BAf8EQzBBoA0wC4IJaG9tZS5h\ncnBhoTAwCocIAAAAAAAAAAAwIocgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\nAAAAAAAwHQYDVR0OBBYEFMwD360EFTYp/hEbZDqKOPacits1MBIGA1UdEwEB/wQI\nMAYBAf8CAQAwCgYIKoZIzj0EAwIDSAAwRQIhANLGy/SCi6hN3C8RLa4xPRwroifA\n/0pAq9QEuLTWDQyhAiAlqAb6QJPwql0vswqpbY3D65KC8ie+08h5jh6AvqDt5A==\n-----END CERTIFICATE-----\n",
+   "pem": "-----BEGIN CERTIFICATE-----\nMIICCTCCAbCgAwIBAgIQEEOS74xh+RcCysYQAC69IzAKBggqhkjOPQQDAjA6MQ8w\nDQYDVQQKDAZQaWNrZXQxJzAlBgNVBAMMHlBpY2tldCBMQU4gQ0EgY2QyMTg1Y2Rk\nZjAxNjUwOTAgFw0yNjAxMDEwMDAwMDBaGA85OTk5MTIzMTIzNTk1OVowOjEPMA0G\nA1UECgwGUGlja2V0MScwJQYDVQQDDB5QaWNrZXQgTEFOIENBIGNkMjE4NWNkZGYw\nMTY1MDkwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQMTjOanRPUxMMTc2FiGXGq\nMkBrJ5KRaYGxjKOP2EsJpY1K5OQlxt4DVmUoRsv1P3fTYQ7ghSV9ZOwFMWJcqBfn\no4GVMIGSMA4GA1UdDwEB/wQEAwIBhjBNBgNVHR4BAf8EQzBBoA0wC4IJaG9tZS5h\ncnBhoTAwCocIAAAAAAAAAAAwIocgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\nAAAAAAAwHQYDVR0OBBYEFELIkCUeiOYckfoq1Pnwji9a8rMoMBIGA1UdEwEB/wQI\nMAYBAf8CAQAwCgYIKoZIzj0EAwIDRwAwRAIgXM/YMRizLlrjRxqc50slraJhcRHQ\n4INO+jSTAHY/79sCIE8kN6rBbEgv5onmecIQjtGZl4OS2Or9TPNHAkXLjea/\n-----END CERTIFICATE-----\n",
    "listeners": [
     {
-     "edge_id": "e-9350b6a9",
+     "edge_id": "e-a8db904f",
      "edge_name": "e1",
      "listener": "doh",
      "state": "current",
-     "root": "SHA256:662532321d5c3b08c2e93c647ec34493772d7ea3dc2b36687e79cf0ab1b5b147"
+     "root": "SHA256:3b3b1a3e1f771f043cfe99467394162c389e38f26405cf4ab0f0a90a296aad52"
     },
     {
-     "edge_id": "e-9350b6a9",
+     "edge_id": "e-a8db904f",
      "edge_name": "e1",
      "listener": "dot",
      "state": "current",
-     "root": "SHA256:662532321d5c3b08c2e93c647ec34493772d7ea3dc2b36687e79cf0ab1b5b147"
+     "root": "SHA256:3b3b1a3e1f771f043cfe99467394162c389e38f26405cf4ab0f0a90a296aad52"
     }
    ],
    "clock_synced": true
@@ -28524,7 +28507,7 @@
   "body": {
    "error": {
     "code": "lanca_root_changed",
-    "message": "lanca.rotate_from names SHA256:0000000000000000000000000000000000000000000000000000000000000000, but the LAN CA root is SHA256:662532321d5c3b08c2e93c647ec34493772d7ea3dc2b36687e79cf0ab1b5b147 (zones home.arpa) now: another change replaced it. Reload the settings and decide again"
+    "message": "lanca.rotate_from names SHA256:0000000000000000000000000000000000000000000000000000000000000000, but the LAN CA root is SHA256:3b3b1a3e1f771f043cfe99467394162c389e38f26405cf4ab0f0a90a296aad52 (zones home.arpa) now: another change replaced it. Reload the settings and decide again"
    }
   },
   "sent": {
@@ -28547,7 +28530,7 @@
    "zones": [
     "lan.example"
    ],
-   "rotate_from": "SHA256:662532321d5c3b08c2e93c647ec34493772d7ea3dc2b36687e79cf0ab1b5b147"
+   "rotate_from": "SHA256:3b3b1a3e1f771f043cfe99467394162c389e38f26405cf4ab0f0a90a296aad52"
   }
  },
  "PUT /settings lanca.zones (public suffix)": {
@@ -28562,7 +28545,7 @@
    "zones": [
     "com"
    ],
-   "rotate_from": "SHA256:662532321d5c3b08c2e93c647ec34493772d7ea3dc2b36687e79cf0ab1b5b147"
+   "rotate_from": "SHA256:3b3b1a3e1f771f043cfe99467394162c389e38f26405cf4ab0f0a90a296aad52"
   }
  },
  "PUT /settings lanca.zones (rotation)": {
@@ -28665,24 +28648,24 @@
      "home.arpa",
      "lan.example"
     ],
-    "fingerprint": "SHA256:0104ee0a8becbddc4615c6cba45be798975706ccf69d54b3431b0f1b53c8515c",
-    "created_at": "2026-12-18T13:30:20.287943Z",
+    "fingerprint": "SHA256:2406c96fa54b9d80087ebbbf8acf56754dbb0b745336da27e1ecce0c51ee6400",
+    "created_at": "2026-12-18T13:43:00.767834Z",
     "download": "/lanca/ca.crt",
-    "pem": "-----BEGIN CERTIFICATE-----\nMIICOTCCAd+gAwIBAgIQaS9F45vMuD3GKVlcnj9jTzAKBggqhkjOPQQDAjBLMQ8w\nDQYDVQQKDAZQaWNrZXQxODA2BgNVBAMML1BpY2tldCBMQU4gQ0EgNzA4YWI1ZWUx\nNmFmNDMxZCAyMDI2LTEyLTE4IDEzOjMwMB4XDTI2MTIxNzEzMzAyMFoXDTQ2MTIx\nMzEzMzAyMFowSzEPMA0GA1UECgwGUGlja2V0MTgwNgYDVQQDDC9QaWNrZXQgTEFO\nIENBIDcwOGFiNWVlMTZhZjQzMWQgMjAyNi0xMi0xOCAxMzozMDBZMBMGByqGSM49\nAgEGCCqGSM49AwEHA0IABI4IXsxiMVUfATVMtLndr2aDpBNcf4nhlHfNXWqAc1G8\n3imU1cgWMsqWfcpi1KJjJjQzFvLAQoIzskHxDhnMDw2jgaQwgaEwDgYDVR0PAQH/\nBAQDAgGGMFwGA1UdHgEB/wRSMFCgHDALgglob21lLmFycGEwDYILbGFuLmV4YW1w\nbGWhMDAKhwgAAAAAAAAAADAihyAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\nAAAAADAdBgNVHQ4EFgQUILQ10pWUWKrdO3PewezM6QihjUYwEgYDVR0TAQH/BAgw\nBgEB/wIBADAKBggqhkjOPQQDAgNIADBFAiBHb7Fa4sL5DiG3kqZdZi3uSgLMd95G\ngq0M61Fy7da/nwIhAPDqO4nYIW8EELbzdV443Y4J/18t4ysZLlu2YdPk848F\n-----END CERTIFICATE-----\n",
+    "pem": "-----BEGIN CERTIFICATE-----\nMIICOjCCAd+gAwIBAgIQAKLAUgCQTotkLyO6opepkjAKBggqhkjOPQQDAjBLMQ8w\nDQYDVQQKDAZQaWNrZXQxODA2BgNVBAMML1BpY2tldCBMQU4gQ0EgY2QyMTg1Y2Rk\nZjAxNjUwOSAyMDI2LTEyLTE4IDEzOjQzMB4XDTI2MTIxNzEzNDMwMFoXDTQ2MTIx\nMzEzNDMwMFowSzEPMA0GA1UECgwGUGlja2V0MTgwNgYDVQQDDC9QaWNrZXQgTEFO\nIENBIGNkMjE4NWNkZGYwMTY1MDkgMjAyNi0xMi0xOCAxMzo0MzBZMBMGByqGSM49\nAgEGCCqGSM49AwEHA0IABM4LOjShuSKyKvK1KG15iSXrK4jmihGoYMYfihN35uOV\nVTAQq/4Ya5t9fF/IzLDudHkZvKnluwTtjbVng++/oxujgaQwgaEwDgYDVR0PAQH/\nBAQDAgGGMFwGA1UdHgEB/wRSMFCgHDALgglob21lLmFycGEwDYILbGFuLmV4YW1w\nbGWhMDAKhwgAAAAAAAAAADAihyAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\nAAAAADAdBgNVHQ4EFgQUrnMxjsinF4gZ2iYAaavmCJucAEkwEgYDVR0TAQH/BAgw\nBgEB/wIBADAKBggqhkjOPQQDAgNJADBGAiEAkJRSG4UNr/IX5rgd4whnehzKrMF1\nvQvke3oVKPE69JYCIQCDNxehgk07HfxarkMo1ezZo1EYBSkUZL27wcDqKBUXkg==\n-----END CERTIFICATE-----\n",
     "listeners": [
      {
-      "edge_id": "e-9350b6a9",
+      "edge_id": "e-a8db904f",
       "edge_name": "e1",
       "listener": "doh",
       "state": "other_root",
-      "root": "SHA256:662532321d5c3b08c2e93c647ec34493772d7ea3dc2b36687e79cf0ab1b5b147"
+      "root": "SHA256:3b3b1a3e1f771f043cfe99467394162c389e38f26405cf4ab0f0a90a296aad52"
      },
      {
-      "edge_id": "e-9350b6a9",
+      "edge_id": "e-a8db904f",
       "edge_name": "e1",
       "listener": "dot",
       "state": "other_root",
-      "root": "SHA256:662532321d5c3b08c2e93c647ec34493772d7ea3dc2b36687e79cf0ab1b5b147"
+      "root": "SHA256:3b3b1a3e1f771f043cfe99467394162c389e38f26405cf4ab0f0a90a296aad52"
      }
     ],
     "clock_synced": true
@@ -28702,7 +28685,7 @@
     "home.arpa",
     "lan.example"
    ],
-   "rotate_from": "SHA256:662532321d5c3b08c2e93c647ec34493772d7ea3dc2b36687e79cf0ab1b5b147"
+   "rotate_from": "SHA256:3b3b1a3e1f771f043cfe99467394162c389e38f26405cf4ab0f0a90a296aad52"
   }
  },
  "/settings (rotating)": {
@@ -28803,24 +28786,24 @@
     "home.arpa",
     "lan.example"
    ],
-   "fingerprint": "SHA256:0104ee0a8becbddc4615c6cba45be798975706ccf69d54b3431b0f1b53c8515c",
-   "created_at": "2026-12-18T13:30:20.287943Z",
+   "fingerprint": "SHA256:2406c96fa54b9d80087ebbbf8acf56754dbb0b745336da27e1ecce0c51ee6400",
+   "created_at": "2026-12-18T13:43:00.767834Z",
    "download": "/lanca/ca.crt",
-   "pem": "-----BEGIN CERTIFICATE-----\nMIICOTCCAd+gAwIBAgIQaS9F45vMuD3GKVlcnj9jTzAKBggqhkjOPQQDAjBLMQ8w\nDQYDVQQKDAZQaWNrZXQxODA2BgNVBAMML1BpY2tldCBMQU4gQ0EgNzA4YWI1ZWUx\nNmFmNDMxZCAyMDI2LTEyLTE4IDEzOjMwMB4XDTI2MTIxNzEzMzAyMFoXDTQ2MTIx\nMzEzMzAyMFowSzEPMA0GA1UECgwGUGlja2V0MTgwNgYDVQQDDC9QaWNrZXQgTEFO\nIENBIDcwOGFiNWVlMTZhZjQzMWQgMjAyNi0xMi0xOCAxMzozMDBZMBMGByqGSM49\nAgEGCCqGSM49AwEHA0IABI4IXsxiMVUfATVMtLndr2aDpBNcf4nhlHfNXWqAc1G8\n3imU1cgWMsqWfcpi1KJjJjQzFvLAQoIzskHxDhnMDw2jgaQwgaEwDgYDVR0PAQH/\nBAQDAgGGMFwGA1UdHgEB/wRSMFCgHDALgglob21lLmFycGEwDYILbGFuLmV4YW1w\nbGWhMDAKhwgAAAAAAAAAADAihyAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\nAAAAADAdBgNVHQ4EFgQUILQ10pWUWKrdO3PewezM6QihjUYwEgYDVR0TAQH/BAgw\nBgEB/wIBADAKBggqhkjOPQQDAgNIADBFAiBHb7Fa4sL5DiG3kqZdZi3uSgLMd95G\ngq0M61Fy7da/nwIhAPDqO4nYIW8EELbzdV443Y4J/18t4ysZLlu2YdPk848F\n-----END CERTIFICATE-----\n",
+   "pem": "-----BEGIN CERTIFICATE-----\nMIICOjCCAd+gAwIBAgIQAKLAUgCQTotkLyO6opepkjAKBggqhkjOPQQDAjBLMQ8w\nDQYDVQQKDAZQaWNrZXQxODA2BgNVBAMML1BpY2tldCBMQU4gQ0EgY2QyMTg1Y2Rk\nZjAxNjUwOSAyMDI2LTEyLTE4IDEzOjQzMB4XDTI2MTIxNzEzNDMwMFoXDTQ2MTIx\nMzEzNDMwMFowSzEPMA0GA1UECgwGUGlja2V0MTgwNgYDVQQDDC9QaWNrZXQgTEFO\nIENBIGNkMjE4NWNkZGYwMTY1MDkgMjAyNi0xMi0xOCAxMzo0MzBZMBMGByqGSM49\nAgEGCCqGSM49AwEHA0IABM4LOjShuSKyKvK1KG15iSXrK4jmihGoYMYfihN35uOV\nVTAQq/4Ya5t9fF/IzLDudHkZvKnluwTtjbVng++/oxujgaQwgaEwDgYDVR0PAQH/\nBAQDAgGGMFwGA1UdHgEB/wRSMFCgHDALgglob21lLmFycGEwDYILbGFuLmV4YW1w\nbGWhMDAKhwgAAAAAAAAAADAihyAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\nAAAAADAdBgNVHQ4EFgQUrnMxjsinF4gZ2iYAaavmCJucAEkwEgYDVR0TAQH/BAgw\nBgEB/wIBADAKBggqhkjOPQQDAgNJADBGAiEAkJRSG4UNr/IX5rgd4whnehzKrMF1\nvQvke3oVKPE69JYCIQCDNxehgk07HfxarkMo1ezZo1EYBSkUZL27wcDqKBUXkg==\n-----END CERTIFICATE-----\n",
    "listeners": [
     {
-     "edge_id": "e-9350b6a9",
+     "edge_id": "e-a8db904f",
      "edge_name": "e1",
      "listener": "doh",
      "state": "other_root",
-     "root": "SHA256:662532321d5c3b08c2e93c647ec34493772d7ea3dc2b36687e79cf0ab1b5b147"
+     "root": "SHA256:3b3b1a3e1f771f043cfe99467394162c389e38f26405cf4ab0f0a90a296aad52"
     },
     {
-     "edge_id": "e-9350b6a9",
+     "edge_id": "e-a8db904f",
      "edge_name": "e1",
      "listener": "dot",
      "state": "other_root",
-     "root": "SHA256:662532321d5c3b08c2e93c647ec34493772d7ea3dc2b36687e79cf0ab1b5b147"
+     "root": "SHA256:3b3b1a3e1f771f043cfe99467394162c389e38f26405cf4ab0f0a90a296aad52"
     }
    ],
    "clock_synced": true
@@ -28840,7 +28823,7 @@
   "body": {
    "error": {
     "code": "lanca_root_changed",
-    "message": "lanca.rotate_from names SHA256:662532321d5c3b08c2e93c647ec34493772d7ea3dc2b36687e79cf0ab1b5b147, but the LAN CA root is SHA256:0104ee0a8becbddc4615c6cba45be798975706ccf69d54b3431b0f1b53c8515c (zones home.arpa, lan.example) now: another change replaced it. Reload the settings and decide again"
+    "message": "lanca.rotate_from names SHA256:3b3b1a3e1f771f043cfe99467394162c389e38f26405cf4ab0f0a90a296aad52, but the LAN CA root is SHA256:2406c96fa54b9d80087ebbbf8acf56754dbb0b745336da27e1ecce0c51ee6400 (zones home.arpa, lan.example) now: another change replaced it. Reload the settings and decide again"
    }
   },
   "sent": {
@@ -28849,7 +28832,7 @@
     "lan.example",
     "other.example"
    ],
-   "rotate_from": "SHA256:662532321d5c3b08c2e93c647ec34493772d7ea3dc2b36687e79cf0ab1b5b147"
+   "rotate_from": "SHA256:3b3b1a3e1f771f043cfe99467394162c389e38f26405cf4ab0f0a90a296aad52"
   }
  },
  "/settings (rotating, edge offline)": {
@@ -28950,20 +28933,20 @@
     "home.arpa",
     "lan.example"
    ],
-   "fingerprint": "SHA256:0104ee0a8becbddc4615c6cba45be798975706ccf69d54b3431b0f1b53c8515c",
-   "created_at": "2026-12-18T13:30:20.287943Z",
+   "fingerprint": "SHA256:2406c96fa54b9d80087ebbbf8acf56754dbb0b745336da27e1ecce0c51ee6400",
+   "created_at": "2026-12-18T13:43:00.767834Z",
    "download": "/lanca/ca.crt",
-   "pem": "-----BEGIN CERTIFICATE-----\nMIICOTCCAd+gAwIBAgIQaS9F45vMuD3GKVlcnj9jTzAKBggqhkjOPQQDAjBLMQ8w\nDQYDVQQKDAZQaWNrZXQxODA2BgNVBAMML1BpY2tldCBMQU4gQ0EgNzA4YWI1ZWUx\nNmFmNDMxZCAyMDI2LTEyLTE4IDEzOjMwMB4XDTI2MTIxNzEzMzAyMFoXDTQ2MTIx\nMzEzMzAyMFowSzEPMA0GA1UECgwGUGlja2V0MTgwNgYDVQQDDC9QaWNrZXQgTEFO\nIENBIDcwOGFiNWVlMTZhZjQzMWQgMjAyNi0xMi0xOCAxMzozMDBZMBMGByqGSM49\nAgEGCCqGSM49AwEHA0IABI4IXsxiMVUfATVMtLndr2aDpBNcf4nhlHfNXWqAc1G8\n3imU1cgWMsqWfcpi1KJjJjQzFvLAQoIzskHxDhnMDw2jgaQwgaEwDgYDVR0PAQH/\nBAQDAgGGMFwGA1UdHgEB/wRSMFCgHDALgglob21lLmFycGEwDYILbGFuLmV4YW1w\nbGWhMDAKhwgAAAAAAAAAADAihyAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\nAAAAADAdBgNVHQ4EFgQUILQ10pWUWKrdO3PewezM6QihjUYwEgYDVR0TAQH/BAgw\nBgEB/wIBADAKBggqhkjOPQQDAgNIADBFAiBHb7Fa4sL5DiG3kqZdZi3uSgLMd95G\ngq0M61Fy7da/nwIhAPDqO4nYIW8EELbzdV443Y4J/18t4ysZLlu2YdPk848F\n-----END CERTIFICATE-----\n",
+   "pem": "-----BEGIN CERTIFICATE-----\nMIICOjCCAd+gAwIBAgIQAKLAUgCQTotkLyO6opepkjAKBggqhkjOPQQDAjBLMQ8w\nDQYDVQQKDAZQaWNrZXQxODA2BgNVBAMML1BpY2tldCBMQU4gQ0EgY2QyMTg1Y2Rk\nZjAxNjUwOSAyMDI2LTEyLTE4IDEzOjQzMB4XDTI2MTIxNzEzNDMwMFoXDTQ2MTIx\nMzEzNDMwMFowSzEPMA0GA1UECgwGUGlja2V0MTgwNgYDVQQDDC9QaWNrZXQgTEFO\nIENBIGNkMjE4NWNkZGYwMTY1MDkgMjAyNi0xMi0xOCAxMzo0MzBZMBMGByqGSM49\nAgEGCCqGSM49AwEHA0IABM4LOjShuSKyKvK1KG15iSXrK4jmihGoYMYfihN35uOV\nVTAQq/4Ya5t9fF/IzLDudHkZvKnluwTtjbVng++/oxujgaQwgaEwDgYDVR0PAQH/\nBAQDAgGGMFwGA1UdHgEB/wRSMFCgHDALgglob21lLmFycGEwDYILbGFuLmV4YW1w\nbGWhMDAKhwgAAAAAAAAAADAihyAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\nAAAAADAdBgNVHQ4EFgQUrnMxjsinF4gZ2iYAaavmCJucAEkwEgYDVR0TAQH/BAgw\nBgEB/wIBADAKBggqhkjOPQQDAgNJADBGAiEAkJRSG4UNr/IX5rgd4whnehzKrMF1\nvQvke3oVKPE69JYCIQCDNxehgk07HfxarkMo1ezZo1EYBSkUZL27wcDqKBUXkg==\n-----END CERTIFICATE-----\n",
    "listeners": [
     {
-     "edge_id": "e-9350b6a9",
+     "edge_id": "e-a8db904f",
      "edge_name": "e1",
      "listener": "doh",
      "state": "offline",
      "root": null
     },
     {
-     "edge_id": "e-9350b6a9",
+     "edge_id": "e-a8db904f",
      "edge_name": "e1",
      "listener": "dot",
      "state": "offline",
@@ -29080,24 +29063,24 @@
     "home.arpa",
     "lan.example"
    ],
-   "fingerprint": "SHA256:0104ee0a8becbddc4615c6cba45be798975706ccf69d54b3431b0f1b53c8515c",
-   "created_at": "2026-12-18T13:30:20.287943Z",
+   "fingerprint": "SHA256:2406c96fa54b9d80087ebbbf8acf56754dbb0b745336da27e1ecce0c51ee6400",
+   "created_at": "2026-12-18T13:43:00.767834Z",
    "download": "/lanca/ca.crt",
-   "pem": "-----BEGIN CERTIFICATE-----\nMIICOTCCAd+gAwIBAgIQaS9F45vMuD3GKVlcnj9jTzAKBggqhkjOPQQDAjBLMQ8w\nDQYDVQQKDAZQaWNrZXQxODA2BgNVBAMML1BpY2tldCBMQU4gQ0EgNzA4YWI1ZWUx\nNmFmNDMxZCAyMDI2LTEyLTE4IDEzOjMwMB4XDTI2MTIxNzEzMzAyMFoXDTQ2MTIx\nMzEzMzAyMFowSzEPMA0GA1UECgwGUGlja2V0MTgwNgYDVQQDDC9QaWNrZXQgTEFO\nIENBIDcwOGFiNWVlMTZhZjQzMWQgMjAyNi0xMi0xOCAxMzozMDBZMBMGByqGSM49\nAgEGCCqGSM49AwEHA0IABI4IXsxiMVUfATVMtLndr2aDpBNcf4nhlHfNXWqAc1G8\n3imU1cgWMsqWfcpi1KJjJjQzFvLAQoIzskHxDhnMDw2jgaQwgaEwDgYDVR0PAQH/\nBAQDAgGGMFwGA1UdHgEB/wRSMFCgHDALgglob21lLmFycGEwDYILbGFuLmV4YW1w\nbGWhMDAKhwgAAAAAAAAAADAihyAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\nAAAAADAdBgNVHQ4EFgQUILQ10pWUWKrdO3PewezM6QihjUYwEgYDVR0TAQH/BAgw\nBgEB/wIBADAKBggqhkjOPQQDAgNIADBFAiBHb7Fa4sL5DiG3kqZdZi3uSgLMd95G\ngq0M61Fy7da/nwIhAPDqO4nYIW8EELbzdV443Y4J/18t4ysZLlu2YdPk848F\n-----END CERTIFICATE-----\n",
+   "pem": "-----BEGIN CERTIFICATE-----\nMIICOjCCAd+gAwIBAgIQAKLAUgCQTotkLyO6opepkjAKBggqhkjOPQQDAjBLMQ8w\nDQYDVQQKDAZQaWNrZXQxODA2BgNVBAMML1BpY2tldCBMQU4gQ0EgY2QyMTg1Y2Rk\nZjAxNjUwOSAyMDI2LTEyLTE4IDEzOjQzMB4XDTI2MTIxNzEzNDMwMFoXDTQ2MTIx\nMzEzNDMwMFowSzEPMA0GA1UECgwGUGlja2V0MTgwNgYDVQQDDC9QaWNrZXQgTEFO\nIENBIGNkMjE4NWNkZGYwMTY1MDkgMjAyNi0xMi0xOCAxMzo0MzBZMBMGByqGSM49\nAgEGCCqGSM49AwEHA0IABM4LOjShuSKyKvK1KG15iSXrK4jmihGoYMYfihN35uOV\nVTAQq/4Ya5t9fF/IzLDudHkZvKnluwTtjbVng++/oxujgaQwgaEwDgYDVR0PAQH/\nBAQDAgGGMFwGA1UdHgEB/wRSMFCgHDALgglob21lLmFycGEwDYILbGFuLmV4YW1w\nbGWhMDAKhwgAAAAAAAAAADAihyAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\nAAAAADAdBgNVHQ4EFgQUrnMxjsinF4gZ2iYAaavmCJucAEkwEgYDVR0TAQH/BAgw\nBgEB/wIBADAKBggqhkjOPQQDAgNJADBGAiEAkJRSG4UNr/IX5rgd4whnehzKrMF1\nvQvke3oVKPE69JYCIQCDNxehgk07HfxarkMo1ezZo1EYBSkUZL27wcDqKBUXkg==\n-----END CERTIFICATE-----\n",
    "listeners": [
     {
-     "edge_id": "e-9350b6a9",
+     "edge_id": "e-a8db904f",
      "edge_name": "e1",
      "listener": "doh",
      "state": "current",
-     "root": "SHA256:0104ee0a8becbddc4615c6cba45be798975706ccf69d54b3431b0f1b53c8515c"
+     "root": "SHA256:2406c96fa54b9d80087ebbbf8acf56754dbb0b745336da27e1ecce0c51ee6400"
     },
     {
-     "edge_id": "e-9350b6a9",
+     "edge_id": "e-a8db904f",
      "edge_name": "e1",
      "listener": "dot",
      "state": "current",
-     "root": "SHA256:0104ee0a8becbddc4615c6cba45be798975706ccf69d54b3431b0f1b53c8515c"
+     "root": "SHA256:2406c96fa54b9d80087ebbbf8acf56754dbb0b745336da27e1ecce0c51ee6400"
     }
    ],
    "clock_synced": true
@@ -29113,14 +29096,14 @@
   "effects": null
  },
  "/identity (rotated)": {
-  "fingerprint": "SHA256:hAFXsEW+sq+bJmCnTAY142uHC76cTeUjnR17w6tXCng",
-  "instance_id": "708ab5ee16af431d452a77656d72fce2",
+  "fingerprint": "SHA256:90ix/y0E2Kls48jgKy6oiFyouL/0w2dx1kqIbhbqTSY",
+  "instance_id": "cd2185cddf01650950f234b92bc214d5",
   "version": "0.1.0",
   "lanca_zones": [
    "home.arpa",
    "lan.example"
   ],
-  "lanca_fingerprint": "SHA256:0104ee0a8becbddc4615c6cba45be798975706ccf69d54b3431b0f1b53c8515c",
+  "lanca_fingerprint": "SHA256:2406c96fa54b9d80087ebbbf8acf56754dbb0b745336da27e1ecce0c51ee6400",
   "lanca_download": "/lanca/ca.crt",
   "services": {
    "downloads": "https://picket.home.arpa:18965",
@@ -29130,8 +29113,8 @@
   },
   "ui_embedded": false,
   "plain_http": false,
-  "started_at": "2026-12-18T13:30:05.016011Z",
-  "dataset": "d-9e5b750d3809419a"
+  "started_at": "2026-12-18T13:42:48.182491Z",
+  "dataset": "d-159c9c3b782bd277"
  },
  "/settings": {
   "settings": {
@@ -29231,20 +29214,20 @@
     "home.arpa",
     "lan.example"
    ],
-   "fingerprint": "SHA256:0104ee0a8becbddc4615c6cba45be798975706ccf69d54b3431b0f1b53c8515c",
-   "created_at": "2026-12-18T13:30:20.287943Z",
+   "fingerprint": "SHA256:2406c96fa54b9d80087ebbbf8acf56754dbb0b745336da27e1ecce0c51ee6400",
+   "created_at": "2026-12-18T13:43:00.767834Z",
    "download": "/lanca/ca.crt",
-   "pem": "-----BEGIN CERTIFICATE-----\nMIICOTCCAd+gAwIBAgIQaS9F45vMuD3GKVlcnj9jTzAKBggqhkjOPQQDAjBLMQ8w\nDQYDVQQKDAZQaWNrZXQxODA2BgNVBAMML1BpY2tldCBMQU4gQ0EgNzA4YWI1ZWUx\nNmFmNDMxZCAyMDI2LTEyLTE4IDEzOjMwMB4XDTI2MTIxNzEzMzAyMFoXDTQ2MTIx\nMzEzMzAyMFowSzEPMA0GA1UECgwGUGlja2V0MTgwNgYDVQQDDC9QaWNrZXQgTEFO\nIENBIDcwOGFiNWVlMTZhZjQzMWQgMjAyNi0xMi0xOCAxMzozMDBZMBMGByqGSM49\nAgEGCCqGSM49AwEHA0IABI4IXsxiMVUfATVMtLndr2aDpBNcf4nhlHfNXWqAc1G8\n3imU1cgWMsqWfcpi1KJjJjQzFvLAQoIzskHxDhnMDw2jgaQwgaEwDgYDVR0PAQH/\nBAQDAgGGMFwGA1UdHgEB/wRSMFCgHDALgglob21lLmFycGEwDYILbGFuLmV4YW1w\nbGWhMDAKhwgAAAAAAAAAADAihyAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\nAAAAADAdBgNVHQ4EFgQUILQ10pWUWKrdO3PewezM6QihjUYwEgYDVR0TAQH/BAgw\nBgEB/wIBADAKBggqhkjOPQQDAgNIADBFAiBHb7Fa4sL5DiG3kqZdZi3uSgLMd95G\ngq0M61Fy7da/nwIhAPDqO4nYIW8EELbzdV443Y4J/18t4ysZLlu2YdPk848F\n-----END CERTIFICATE-----\n",
+   "pem": "-----BEGIN CERTIFICATE-----\nMIICOjCCAd+gAwIBAgIQAKLAUgCQTotkLyO6opepkjAKBggqhkjOPQQDAjBLMQ8w\nDQYDVQQKDAZQaWNrZXQxODA2BgNVBAMML1BpY2tldCBMQU4gQ0EgY2QyMTg1Y2Rk\nZjAxNjUwOSAyMDI2LTEyLTE4IDEzOjQzMB4XDTI2MTIxNzEzNDMwMFoXDTQ2MTIx\nMzEzNDMwMFowSzEPMA0GA1UECgwGUGlja2V0MTgwNgYDVQQDDC9QaWNrZXQgTEFO\nIENBIGNkMjE4NWNkZGYwMTY1MDkgMjAyNi0xMi0xOCAxMzo0MzBZMBMGByqGSM49\nAgEGCCqGSM49AwEHA0IABM4LOjShuSKyKvK1KG15iSXrK4jmihGoYMYfihN35uOV\nVTAQq/4Ya5t9fF/IzLDudHkZvKnluwTtjbVng++/oxujgaQwgaEwDgYDVR0PAQH/\nBAQDAgGGMFwGA1UdHgEB/wRSMFCgHDALgglob21lLmFycGEwDYILbGFuLmV4YW1w\nbGWhMDAKhwgAAAAAAAAAADAihyAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\nAAAAADAdBgNVHQ4EFgQUrnMxjsinF4gZ2iYAaavmCJucAEkwEgYDVR0TAQH/BAgw\nBgEB/wIBADAKBggqhkjOPQQDAgNJADBGAiEAkJRSG4UNr/IX5rgd4whnehzKrMF1\nvQvke3oVKPE69JYCIQCDNxehgk07HfxarkMo1ezZo1EYBSkUZL27wcDqKBUXkg==\n-----END CERTIFICATE-----\n",
    "listeners": [
     {
-     "edge_id": "e-9350b6a9",
+     "edge_id": "e-a8db904f",
      "edge_name": "e1",
      "listener": "doh",
      "state": "offline",
      "root": null
     },
     {
-     "edge_id": "e-9350b6a9",
+     "edge_id": "e-a8db904f",
      "edge_name": "e1",
      "listener": "dot",
      "state": "offline",
@@ -29269,7 +29252,7 @@
     "type": "bundle_version",
     "data": {
      "bundle": "allow-common",
-     "head": "5e32f92ae3e7515e857f42a9cd2e9d923bfbd69074a95cde9ad034f8fb12f6c1",
+     "head": "2bdf6c9320e141c53309431b60148c1bb4e8ae26c57e05523266c93bafd8b242",
      "published": true,
      "stats": {
       "badfiltered": 0,
@@ -29280,7 +29263,7 @@
       "cold_page_bytes": 0,
       "cold_shards": 0,
       "delta_bytes": 0,
-      "duration_ms": 496,
+      "duration_ms": 872,
       "edge_mem_bytes": 91,
       "entity_refused": 0,
       "entries_read": 0,
@@ -29315,7 +29298,7 @@
     "type": "bundle_version",
     "data": {
      "bundle": "block-common",
-     "head": "6643df5020637c72faecda2f0ee1777789c90623fdb4808b053ff1d29f5f248c",
+     "head": "e08aad82f74bfe5e53044718ea98a173a91d5aad29a565f55424e2dfa14bdeac",
      "published": true,
      "stats": {
       "badfiltered": 0,
@@ -29326,7 +29309,7 @@
       "cold_page_bytes": 0,
       "cold_shards": 0,
       "delta_bytes": 0,
-      "duration_ms": 830,
+      "duration_ms": 709,
       "edge_mem_bytes": 91,
       "entity_refused": 0,
       "entries_read": 0,
@@ -29373,7 +29356,7 @@
       "cold_page_bytes": 0,
       "cold_shards": 0,
       "delta_bytes": 0,
-      "duration_ms": 419,
+      "duration_ms": 197,
       "edge_mem_bytes": 0,
       "entity_refused": 0,
       "entries_read": 0,
@@ -29409,7 +29392,7 @@
     "type": "bundle_version",
     "data": {
      "bundle": "lookup-exclude",
-     "head": "7410ecd2602f59f4a4efecb2f798faac202bdf6bfd995a72e4d0be3f9db049a7",
+     "head": "e016ba5261b40fea92935469554c7af5124a8bf5e7f1a41f150e35a85f7df23c",
      "published": true,
      "stats": {
       "badfiltered": 0,
@@ -29420,7 +29403,7 @@
       "cold_page_bytes": 0,
       "cold_shards": 0,
       "delta_bytes": 0,
-      "duration_ms": 1576,
+      "duration_ms": 472,
       "edge_mem_bytes": 91,
       "entity_refused": 0,
       "entries_read": 0,
@@ -29460,7 +29443,7 @@
      "coalesced": 0,
      "dropped": 0,
      "heavy_completed": 1,
-     "heavy_depth": 18,
+     "heavy_depth": 19,
      "heavy_dropped": 0,
      "heavy_failed": 0,
      "heavy_running": null,
@@ -29468,12 +29451,12 @@
      "kind": "bundle_build",
      "light_depth": 0,
      "light_dropped": 0,
-     "ms": 572,
+     "ms": 981,
      "outcome": "ok",
      "phase": "end",
      "run": 5,
-     "snapshot_epoch": "d5d74472239416f62104655ee885534c",
-     "snapshot_seq": 71,
+     "snapshot_epoch": "43d966a6ed3bfd9ed35af3b15c65900a",
+     "snapshot_seq": 72,
      "target": "allow-common"
     }
    },
@@ -29495,7 +29478,7 @@
      "outcome": null,
      "phase": "start",
      "run": 6,
-     "snapshot_epoch": "d5d74472239416f62104655ee885534c",
+     "snapshot_epoch": "43d966a6ed3bfd9ed35af3b15c65900a",
      "snapshot_seq": 123,
      "target": "block-common"
     }
@@ -29514,11 +29497,11 @@
      "kind": "bundle_build",
      "light_depth": 0,
      "light_dropped": 0,
-     "ms": 1172,
+     "ms": 734,
      "outcome": "ok",
      "phase": "end",
      "run": 6,
-     "snapshot_epoch": "d5d74472239416f62104655ee885534c",
+     "snapshot_epoch": "43d966a6ed3bfd9ed35af3b15c65900a",
      "snapshot_seq": 144,
      "target": "block-common"
     }
@@ -29526,23 +29509,23 @@
    {
     "type": "job",
     "data": {
-     "coalesced": 0,
+     "coalesced": 1,
      "dropped": 0,
-     "heavy_completed": 2,
-     "heavy_depth": 21,
+     "heavy_completed": 3,
+     "heavy_depth": 20,
      "heavy_dropped": 0,
      "heavy_failed": 0,
-     "heavy_running": "bundle_build:ids-common",
+     "heavy_running": "bundle_build:lookup-exclude",
      "job": "bundle_build:ids-common",
      "kind": "bundle_build",
      "light_depth": 0,
      "light_dropped": 0,
-     "ms": null,
-     "outcome": null,
-     "phase": "start",
+     "ms": 73,
+     "outcome": "ok",
+     "phase": "end",
      "run": 7,
-     "snapshot_epoch": "d5d74472239416f62104655ee885534c",
-     "snapshot_seq": 167,
+     "snapshot_epoch": "43d966a6ed3bfd9ed35af3b15c65900a",
+     "snapshot_seq": 209,
      "target": "ids-common"
     }
    }
@@ -29553,14 +29536,14 @@
     "data": {
      "runs": [
       {
-       "feed": "manual-warn",
+       "feed": "lookup-exclude",
        "gate": null,
        "kind": "save",
        "run": 1,
-       "saved_at": "2026-12-18T13:30:04.330181Z",
+       "saved_at": "2026-12-18T13:42:46.777200Z",
        "source_run": null,
        "status": "accepted",
-       "version": "af1349b9f5f9a1a6"
+       "version": "bfda6a841d713372"
       }
      ],
      "runs_truncated": false,
@@ -29576,47 +29559,47 @@
        "gate": null,
        "kind": "save",
        "run": 7,
-       "saved_at": "2026-12-18T13:30:04.330181Z",
+       "saved_at": "2026-12-18T13:42:46.777200Z",
        "source_run": null,
        "status": "accepted",
        "version": "af1349b9f5f9a1a6"
-      },
-      {
-       "feed": "lookup-exclude",
-       "gate": null,
-       "kind": "save",
-       "run": 8,
-       "saved_at": "2026-12-18T13:30:04.330181Z",
-       "source_run": null,
-       "status": "accepted",
-       "version": "bfda6a841d713372"
-      },
-      {
-       "feed": "canaries",
-       "gate": null,
-       "kind": "save",
-       "run": 9,
-       "saved_at": "2026-12-18T13:30:04.330181Z",
-       "source_run": null,
-       "status": "accepted",
-       "version": "7b214782ec8616e3"
       },
       {
        "feed": "manual-allow",
        "gate": null,
        "kind": "save",
-       "run": 10,
-       "saved_at": "2026-12-18T13:30:04.330181Z",
+       "run": 8,
+       "saved_at": "2026-12-18T13:42:46.777200Z",
        "source_run": null,
        "status": "accepted",
        "version": "af1349b9f5f9a1a6"
+      },
+      {
+       "feed": "manual-warn",
+       "gate": null,
+       "kind": "save",
+       "run": 9,
+       "saved_at": "2026-12-18T13:42:46.777200Z",
+       "source_run": null,
+       "status": "accepted",
+       "version": "af1349b9f5f9a1a6"
+      },
+      {
+       "feed": "canaries",
+       "gate": null,
+       "kind": "save",
+       "run": 10,
+       "saved_at": "2026-12-18T13:42:46.777200Z",
+       "source_run": null,
+       "status": "accepted",
+       "version": "7b214782ec8616e3"
       },
       {
        "feed": "f-sec",
        "gate": null,
        "kind": "save",
        "run": 11,
-       "saved_at": "2026-12-18T13:30:05.619137Z",
+       "saved_at": "2026-12-18T13:42:49.109063Z",
        "source_run": null,
        "status": "accepted",
        "version": "37e346139aee4aaf"
@@ -29626,7 +29609,7 @@
        "gate": null,
        "kind": "save",
        "run": 12,
-       "saved_at": "2026-12-18T13:30:05.810408Z",
+       "saved_at": "2026-12-18T13:42:49.394830Z",
        "source_run": null,
        "status": "accepted",
        "version": "39375786188cbd85"
@@ -29636,7 +29619,7 @@
        "gate": null,
        "kind": "save",
        "run": 13,
-       "saved_at": "2026-12-18T13:30:05.973868Z",
+       "saved_at": "2026-12-18T13:42:49.673562Z",
        "source_run": null,
        "status": "accepted",
        "version": "ed655efbb5b5ce64"
@@ -29683,22 +29666,38 @@
        "state": "open"
       },
       {
-       "count": 3,
+       "count": 1,
        "deleted": false,
        "id": 4,
        "kind": "category_blocked",
        "state": "open"
-      },
+      }
+     ],
+     "alerts_truncated": false,
+     "changes": 5
+    }
+   },
+   {
+    "type": "alert",
+    "data": {
+     "alerts": [
       {
        "count": 1,
        "deleted": false,
        "id": 5,
        "kind": "dnssec_bogus",
        "state": "open"
+      },
+      {
+       "count": 3,
+       "deleted": false,
+       "id": 4,
+       "kind": "category_blocked",
+       "state": "open"
       }
      ],
      "alerts_truncated": false,
-     "changes": 10
+     "changes": 5
     }
    },
    {
@@ -29711,16 +29710,7 @@
        "id": 4,
        "kind": "category_blocked",
        "state": "open"
-      }
-     ],
-     "alerts_truncated": false,
-     "changes": 2
-    }
-   },
-   {
-    "type": "alert",
-    "data": {
-     "alerts": [
+      },
       {
        "count": 1,
        "deleted": false,
@@ -29730,13 +29720,20 @@
       }
      ],
      "alerts_truncated": false,
-     "changes": 1
+     "changes": 3
     }
    },
    {
     "type": "alert",
     "data": {
      "alerts": [
+      {
+       "count": 1,
+       "deleted": false,
+       "id": 7,
+       "kind": "category_blocked",
+       "state": "open"
+      },
       {
        "count": 1,
        "deleted": false,
@@ -30177,17 +30174,10 @@
        "id": 70,
        "kind": "category_blocked",
        "state": "open"
-      },
-      {
-       "count": 1,
-       "deleted": false,
-       "id": 71,
-       "kind": "category_blocked",
-       "state": "open"
       }
      ],
      "alerts_truncated": true,
-     "changes": 200
+     "changes": 201
     }
    },
    {
@@ -30653,7 +30643,7 @@
     "type": "temp_allow",
     "data": {
      "edges": [
-      "e-9350b6a9"
+      "e-a8db904f"
      ],
      "edges_truncated": false,
      "expired": 0,
@@ -30667,7 +30657,7 @@
     "type": "temp_allow",
     "data": {
      "edges": [
-      "e-9350b6a9"
+      "e-a8db904f"
      ],
      "edges_truncated": false,
      "expired": 0,
@@ -30675,17 +30665,6 @@
      "ingested": 0,
      "revoke_acked": 1,
      "revoke_requested": 1
-    }
-   }
-  ],
-  "dnssec": [
-   {
-    "type": "dnssec",
-    "data": {
-     "outcomes": {
-      "bogus": 1
-     },
-     "results": 1
     }
    }
   ],
@@ -30705,32 +30684,43 @@
     }
    }
   ],
+  "dnssec": [
+   {
+    "type": "dnssec",
+    "data": {
+     "outcomes": {
+      "bogus": 1
+     },
+     "results": 1
+    }
+   }
+  ],
   "edge_status": [
    {
     "type": "edge_status",
     "data": {
-     "edge": "e-9350b6a9",
+     "edge": "e-a8db904f",
      "event": "hello"
     }
    },
    {
     "type": "edge_status",
     "data": {
-     "edge": "e-9350b6a9",
+     "edge": "e-a8db904f",
      "event": "heartbeat"
     }
    },
    {
     "type": "edge_status",
     "data": {
-     "edge": "e-9350b6a9",
+     "edge": "e-a8db904f",
      "event": "session_ended"
     }
    },
    {
     "type": "edge_status",
     "data": {
-     "edge": "e-9350b6a9",
+     "edge": "e-a8db904f",
      "event": "hello"
     }
    }
@@ -30740,7 +30730,7 @@
     "type": "lanca_served",
     "data": {
      "edges": [
-      "e-9350b6a9"
+      "e-a8db904f"
      ],
      "edges_truncated": false,
      "reports": 1
@@ -30750,20 +30740,10 @@
     "type": "lanca_served",
     "data": {
      "edges": [
-      "e-9350b6a9"
+      "e-a8db904f"
      ],
      "edges_truncated": false,
-     "reports": 2
-    }
-   },
-   {
-    "type": "lanca_served",
-    "data": {
-     "edges": [
-      "e-9350b6a9"
-     ],
-     "edges_truncated": false,
-     "reports": 2
+     "reports": 4
     }
    }
   ],
@@ -30771,24 +30751,24 @@
    {
     "type": "lanca",
     "data": {
-     "current": "SHA256:0104ee0a8becbddc4615c6cba45be798975706ccf69d54b3431b0f1b53c8515c",
+     "current": "SHA256:2406c96fa54b9d80087ebbbf8acf56754dbb0b745336da27e1ecce0c51ee6400",
      "event": "rotated",
-     "previous": "SHA256:662532321d5c3b08c2e93c647ec34493772d7ea3dc2b36687e79cf0ab1b5b147",
-     "root": "SHA256:0104ee0a8becbddc4615c6cba45be798975706ccf69d54b3431b0f1b53c8515c"
+     "previous": "SHA256:3b3b1a3e1f771f043cfe99467394162c389e38f26405cf4ab0f0a90a296aad52",
+     "root": "SHA256:2406c96fa54b9d80087ebbbf8acf56754dbb0b745336da27e1ecce0c51ee6400"
     }
    }
   ]
  },
  "event counts": {
   "bundle_version": 13,
-  "job": 65,
+  "job": 58,
   "feed_run": 2,
   "alert": 7,
   "temp_allow": 2,
-  "dnssec": 1,
   "dnssec_queued": 1,
+  "dnssec": 1,
   "edge_status": 5,
-  "lanca_served": 3,
+  "lanca_served": 2,
   "lanca": 1
  },
  "/settings (clock not synchronised)": {
@@ -30887,10 +30867,10 @@
    "zones": [
     "home.arpa"
    ],
-   "fingerprint": "SHA256:5bcea2019db6fde35e8f539aa5218316cba298f7610e208df8fc467a0c5bc639",
-   "created_at": "2026-12-18T13:30:23.813108Z",
+   "fingerprint": "SHA256:20bdf915fbf8584ca712081746ded3a263210505ec53872bb379ccf2a3337c63",
+   "created_at": "2026-12-18T13:43:05.551101Z",
    "download": "/lanca/ca.crt",
-   "pem": "-----BEGIN CERTIFICATE-----\nMIICCTCCAbCgAwIBAgIQNtngVyYT09ycq9AUSaROxDAKBggqhkjOPQQDAjA6MQ8w\nDQYDVQQKDAZQaWNrZXQxJzAlBgNVBAMMHlBpY2tldCBMQU4gQ0EgODUxNGJlMThk\nM2ZjYTM3MzAgFw0yNjAxMDEwMDAwMDBaGA85OTk5MTIzMTIzNTk1OVowOjEPMA0G\nA1UECgwGUGlja2V0MScwJQYDVQQDDB5QaWNrZXQgTEFOIENBIDg1MTRiZTE4ZDNm\nY2EzNzMwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASwJtrCEWIatPHlUu1Lhrj7\nc1XCZoDtWjS10FA1xMNWtCxUZp84oor+KykyYfYBlGqudBlrVZ6BcQW7l2QXrF03\no4GVMIGSMA4GA1UdDwEB/wQEAwIBhjBNBgNVHR4BAf8EQzBBoA0wC4IJaG9tZS5h\ncnBhoTAwCocIAAAAAAAAAAAwIocgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\nAAAAAAAwHQYDVR0OBBYEFGlTJ5bXeaK2OhnEv6c+idzQ4SScMBIGA1UdEwEB/wQI\nMAYBAf8CAQAwCgYIKoZIzj0EAwIDRwAwRAIgOZMC3M5pbGIRw6JnKAvtr+zPwTY6\n8m4dXNH2kYYQ5VoCIE2TsUF39uB/apMk8ksLSdRQxv5ggfLi1Aq/tgLDbk3d\n-----END CERTIFICATE-----\n",
+   "pem": "-----BEGIN CERTIFICATE-----\nMIICCjCCAbCgAwIBAgIQe+GHGmveXGhsgs+CQpxlPzAKBggqhkjOPQQDAjA6MQ8w\nDQYDVQQKDAZQaWNrZXQxJzAlBgNVBAMMHlBpY2tldCBMQU4gQ0EgMmUzZDY2YzU1\nMTNlNmNiOTAgFw0yNjAxMDEwMDAwMDBaGA85OTk5MTIzMTIzNTk1OVowOjEPMA0G\nA1UECgwGUGlja2V0MScwJQYDVQQDDB5QaWNrZXQgTEFOIENBIDJlM2Q2NmM1NTEz\nZTZjYjkwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAS8EcJ0R992FSeGq0s6I4Ra\ncuRfJVJdSDujQY2TewdMLZI5a88GMFPtrpVpJigP50LY6/vOMj65tdSry+TjnvbJ\no4GVMIGSMA4GA1UdDwEB/wQEAwIBhjBNBgNVHR4BAf8EQzBBoA0wC4IJaG9tZS5h\ncnBhoTAwCocIAAAAAAAAAAAwIocgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\nAAAAAAAwHQYDVR0OBBYEFB8dZSAi1dNOlgd7o+2qMhC/sbyBMBIGA1UdEwEB/wQI\nMAYBAf8CAQAwCgYIKoZIzj0EAwIDSAAwRQIgWPhtvdCYnxxn4elozRN2atlCU7ko\n1MZMuBrDO8FaO9cCIQDO9gSlT5jgV/UCYD3mSxsrgsqcZ5TY8hAI7fsJ4t499w==\n-----END CERTIFICATE-----\n",
    "listeners": [],
    "clock_synced": false
   },
