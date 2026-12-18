@@ -73,14 +73,17 @@ enum Action {
     Stop { bundle: String },
 }
 
-/// A new bundle id for a trial of `feed`: `trial-<feed>`, numbered when taken.
+/// A new bundle id for a trial of `feed`: `trial-<feed>-<random>`, so a later trial of the feed
+/// never takes an earlier one's id, and with it that trial's results.
 fn new_bundle_id(m: &Model, feed: &str) -> String {
-    let base: String = format!("trial-{feed}").chars().take(56).collect();
+    let base: String = format!("trial-{feed}").chars().take(52).collect();
     let base = base.trim_end_matches(['-', '_']);
-    std::iter::once(base.to_owned())
-        .chain((2..).map(|n| format!("{base}-{n}")))
-        .find(|id| !m.bundles.contains_key(id))
-        .unwrap_or_default()
+    loop {
+        let id = format!("{base}-{}", crate::util::random_hex(4));
+        if !m.bundles.contains_key(&id) {
+            return id;
+        }
+    }
 }
 
 /// `p`'s intent with `block` and `trial_bundles` replaced, as a save takes it.

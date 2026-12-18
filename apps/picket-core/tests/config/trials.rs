@@ -44,6 +44,17 @@ async fn bundle(c: &common::Core, id: &str) -> Value {
     v
 }
 
+/// Every bundle's id.
+async fn bundle_ids(c: &common::Core) -> Vec<String> {
+    let (_, v) = get(c, "/bundles?limit=500").await;
+    v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
 fn feeds(b: &Value) -> Vec<&str> {
     b["feeds"]
         .as_array()
@@ -100,7 +111,7 @@ const STALE: &str = "00000000000000000000000000000000";
 #[tokio::test(flavor = "multi_thread")]
 async fn a_trial_starts_without_enforcing_and_stops_without_leftovers() {
     let c = setup().await;
-    let before = revision(&c, "kids").await;
+    let before = (revision(&c, "kids").await, bundle_ids(&c).await);
     // A stale revision, or an unknown feed or profile: nothing is created.
     let path = format!("/profiles/kids/trials?base_revision={STALE}");
     let (st, v) = send(&c, Method::POST, &path, Some(json!({"feed": "ads"}))).await;
@@ -109,41 +120,33 @@ async fn a_trial_starts_without_enforcing_and_stops_without_leftovers() {
         (StatusCode::CONFLICT, &json!("intent_changed")),
         "{v}"
     );
-    let (st, v) = send(
-        &c,
-        Method::POST,
-        "/profiles/kids/trials",
-        Some(json!({"feed": "nope"})),
-    )
-    .await;
-    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
-    let (st, v) = send(
-        &c,
-        Method::POST,
-        "/profiles/nope/trials",
-        Some(json!({"feed": "ads"})),
-    )
-    .await;
-    assert_eq!(st, StatusCode::NOT_FOUND, "{v}");
-    assert!(bundle(&c, "trial-ads").await.is_null());
-    assert_eq!(revision(&c, "kids").await, before);
+    for (profile, feed, want) in [
+        ("kids", "nope", StatusCode::UNPROCESSABLE_ENTITY),
+        ("nope", "ads", StatusCode::NOT_FOUND),
+    ] {
+        let path = format!("/profiles/{profile}/trials");
+        let (st, v) = send(&c, Method::POST, &path, Some(json!({"feed": feed}))).await;
+        assert_eq!(st, want, "{v}");
+    }
+    assert_eq!((revision(&c, "kids").await, bundle_ids(&c).await), before);
 
     let out = start(&c, "ads").await;
+    let trial = out["bundle"].as_str().unwrap().to_owned();
+    assert!(trial.starts_with("trial-ads-"), "{out}");
     assert_eq!(
-        (&out["profile"], &out["bundle"]),
-        (&json!("kids"), &json!("trial-ads")),
+        (&out["profile"], &out["deleted"]),
+        (&json!("kids"), &json!(false)),
         "{out}"
     );
-    assert_eq!(out["deleted"], false);
     assert_eq!(out["revision"], json!(revision(&c, "kids").await));
     assert!(
         out["effects"]["builds"]
             .as_array()
             .unwrap()
-            .contains(&json!("trial-ads")),
+            .contains(&json!(trial)),
         "{out}"
     );
-    let b = bundle(&c, "trial-ads").await;
+    let b = bundle(&c, &trial).await;
     assert_eq!(
         (&b["purpose"], &b["trial_profile"]),
         (&json!("block"), &json!("kids")),
@@ -151,9 +154,10 @@ async fn a_trial_starts_without_enforcing_and_stops_without_leftovers() {
     );
     assert_eq!(feeds(&b), ["ads"]);
     // What the profile blocks is as it was.
-    assert_eq!(lists(&c, "kids").await, (json!(["base"]), json!(["trial-ads"])));
+    assert_eq!(lists(&c, "kids").await, (json!(["base"]), json!([trial])));
     // A second trial of the feed gets a bundle of its own; a save can't take the trial's mark.
-    assert_eq!(start(&c, "ads").await["bundle"], "trial-ads-2");
+    let second = start(&c, "ads").await["bundle"].as_str().unwrap().to_owned();
+    assert_ne!(second, trial);
     put_entity(
         &c,
         "bundles",
@@ -164,33 +168,27 @@ async fn a_trial_starts_without_enforcing_and_stops_without_leftovers() {
     assert!(bundle(&c, "mine").await["trial_profile"].is_null());
 
     // A stale stop changes nothing; a stop deletes the bundle its start created.
-    let (st, _) = send(
-        &c,
-        Method::DELETE,
-        &format!("/profiles/kids/trials/trial-ads?base_revision={STALE}"),
-        None,
-    )
-    .await;
+    let stop = format!("/profiles/kids/trials/{trial}");
+    let (st, _) = send(&c, Method::DELETE, &format!("{stop}?base_revision={STALE}"), None).await;
     assert_eq!(st, StatusCode::CONFLICT);
-    let path = format!(
-        "/profiles/kids/trials/trial-ads?base_revision={}",
-        revision(&c, "kids").await
-    );
+    let path = format!("{stop}?base_revision={}", revision(&c, "kids").await);
     let (st, out) = send(&c, Method::DELETE, &path, None).await;
     assert_eq!(st, StatusCode::OK, "{out}");
     assert_eq!(
         (&out["bundle"], &out["deleted"]),
-        (&json!("trial-ads"), &json!(true)),
+        (&json!(trial), &json!(true)),
         "{out}"
     );
-    assert!(bundle(&c, "trial-ads").await.is_null());
-    assert_eq!(lists(&c, "kids").await, (json!(["base"]), json!(["trial-ads-2"])));
-    let (st, v) = send(&c, Method::DELETE, "/profiles/kids/trials/trial-ads", None).await;
+    assert!(bundle(&c, &trial).await.is_null());
+    assert_eq!(lists(&c, "kids").await, (json!(["base"]), json!([second])));
+    let (st, v) = send(&c, Method::DELETE, &stop, None).await;
     assert_eq!(
         (st, &v["error"]["code"]),
         (StatusCode::NOT_FOUND, &json!("not_found")),
         "{v}"
     );
+    // A trial started again never takes the id, and so the results, of the one that ended.
+    assert_ne!(start(&c, "ads").await["bundle"], json!(trial));
 }
 
 #[tokio::test(flavor = "multi_thread")]
