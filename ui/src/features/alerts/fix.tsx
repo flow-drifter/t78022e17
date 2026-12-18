@@ -141,6 +141,10 @@ const FIX: Record<string, (a: Alert, d: Details, deviceId: string | null) => Fix
   edge_fw_set_full: firewall,
   edge_fw_drift: firewall,
   edge_fw_repairs: (a) => ({ how: "Find what else on the device changes its firewall, and stop it.", places: [edge(a, "Open what happened", "history"), edgeLog(a)] }),
+  edge_fw_ack_late: (a) => ({
+    how: "Check the edge's firewall helper load, settings and logs to see why temporary permissions are taking longer to confirm.",
+    places: [edge(a, "Open the edge"), edge(a, "Open its firewall settings", "settings", "firewall"), edgeLog(a)],
+  }),
   edge_fw_layout_unknown: trafficRefusal,
   edge_fw_catch_all: trafficRefusal,
   edge_listener_failed: listenerFix,

@@ -1759,9 +1759,10 @@ impl Worker {
             let ports = ports::read_ports(client, &site.name, since, now_ms, &devices, end).await;
             let (history, cursor) = topology::combine(since, now_ms, list, ports);
             supported &= history.supported;
-            let places = topology::places(site);
+            let mut places = topology::places(site);
             let base = self.topology.base(generation, &site.id, at_ms);
-            let (snapshot, macs) = topology::snapshot(base, &places, &inv.read_id, at_ms);
+            let (snapshot, macs) = topology::snapshot(base, &places, Some(&history), &inv.read_id, at_ms);
+            let drop_from_base = topology::post_snapshot_changed(&places, &history, at_ms);
             let mut b = topology::batch(
                 picket_api::ids::new_id64(),
                 generation,
@@ -1778,6 +1779,9 @@ impl Worker {
             let started_ms = inv.started_at.as_millisecond();
             for (m, p) in topology::roamed(&places, &b.events, started_ms, at_ms) {
                 held.entry(m).or_insert(p);
+            }
+            for m in drop_from_base {
+                places.remove(&m);
             }
             b.events.retain(|e| {
                 e.source != picket_api::unifi::TopologySource::Snapshot || !held.contains_key(&e.mac)

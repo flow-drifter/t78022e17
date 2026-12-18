@@ -280,8 +280,19 @@ async fn open_after_recovery(
 
     let events = UiEvents::new();
     let alerts = Alerts::new(db.clone(), events.clone(), clock.clone());
-    let log_writer = crate::logs::writer::LogWriter::start(crate::logs::LogStore::new(data_dir))
-        .map_err(|e| failed(format!("cannot start the log writer: {e:#}")))?;
+    let config = ConfigStore::with_modules(
+        db.clone(),
+        secrets_key.map(Arc::new),
+        settings,
+        opts.modules.clone(),
+        clock.clone(),
+    );
+    let log_writer = crate::logs::writer::LogWriter::start(
+        crate::logs::LogStore::new(data_dir),
+        db.options().clone(),
+        config.edge_key_locks(),
+    )
+    .map_err(|e| failed(format!("cannot start the log writer: {e:#}")))?;
     // The feed stores (docs/decisions/0003-feed-storage.md, Start-up): a view per store from its
     // rows, and no file under `feeds/` that no row names. `staging/` was emptied above.
     let (store_fs, store_root): (crate::store::fs::FsRef, PathBuf) = match &opts.feed_stores {
@@ -316,13 +327,7 @@ async fn open_after_recovery(
         state: Arc::new(AppState {
             data_dir: data_dir.to_path_buf(),
             marker,
-            config: ConfigStore::with_modules(
-                db.clone(),
-                secrets_key.map(Arc::new),
-                settings,
-                opts.modules.clone(),
-                clock.clone(),
-            ),
+            config,
             auth: crate::web::auth::AuthState::new(db.clone(), Some(alerts.clone()), clock.clone()),
             alerts,
             scheduler: Scheduler::new(),

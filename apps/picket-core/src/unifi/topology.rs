@@ -98,34 +98,47 @@ pub async fn ingest(
         Ok(t) => t,
         Err(r) => return r,
     };
+    enum Outcome {
+        Stored(TopologyAck),
+        KeyGone,
+        StaleGeneration,
+        WrongSite,
+    }
     let now = state.clock.now();
     let edge = peer.edge_id.clone();
+    let key = peer.fingerprint.clone();
+    let alerts = state.alerts.clone();
     match state
         .db
         .write(move |c| {
             let tx = c.transaction()?;
+            if !crate::edges::status::key_holds(&tx, &edge, &key)? {
+                return Ok::<_, CoreError>(Outcome::KeyGone);
+            }
             // Read under a controller since replaced: the edge reads again under the new one.
             if super::store::generation(&tx, &edge)?.as_deref() != Some(t.generation.as_str()) {
-                return Ok::<_, CoreError>(Err(false));
+                return Ok(Outcome::StaleGeneration);
             }
             // Only the site the edge's snapshot is of: its controller's one site.
             if super::store::snapshot_site(&tx, &edge)?.as_deref() != Some(t.site.as_str()) {
-                return Ok(Err(true));
+                return Ok(Outcome::WrongSite);
             }
             let ack = store_batch(&tx, &t, now.as_millisecond())?;
-            enrich_in(&tx, &t.generation, &t.site, now.as_millisecond())?;
+            let touched = enrich_in(&tx, &t.generation, &t.site, now.as_millisecond())?;
             tx.commit()?;
-            Ok(Ok(ack))
+            alerts.evidence_changed(c, &touched);
+            Ok(Outcome::Stored(ack))
         })
         .await
     {
-        Ok(Ok(ack)) => (StatusCode::OK, Json(ack)).into_response(),
-        Ok(Err(true)) => error(
+        Ok(Outcome::Stored(ack)) => (StatusCode::OK, Json(ack)).into_response(),
+        Ok(Outcome::KeyGone) => crate::edge_api::api::key_gone(),
+        Ok(Outcome::WrongSite) => error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid",
             "the site isn't the one the edge's last stored controller read is of",
         ),
-        Ok(Err(false)) => error(
+        Ok(Outcome::StaleGeneration) => error(
             StatusCode::CONFLICT,
             "stale_generation",
             "the topology was read under a UniFi controller since replaced",
@@ -198,6 +211,8 @@ impl Row {
     }
 
     /// Whether both say it is in the same place: what makes two rows the same state.
+    /// History rows carry no port label, so only snapshot-to-snapshot comparison requires
+    /// identical `port_name` (treating a removed port label as a change).
     fn same_place(&self, o: &Row) -> bool {
         self.connected() == o.connected()
             && self.network == o.network
@@ -206,7 +221,9 @@ impl Row {
             && self.port == o.port
             && self.ap_mac == o.ap_mac
             && self.essid == o.essid
-            && (self.port_name == o.port_name || o.port_name.is_none())
+            && (self.port_name == o.port_name
+                || (self.source != TopologySource::Snapshot && self.port_name.is_none())
+                || (o.source != TopologySource::Snapshot && o.port_name.is_none()))
     }
 }
 
@@ -242,6 +259,28 @@ fn snapshot_at(c: &Connection, s: Scope<'_>, mac: &str, at_ms: i64) -> rusqlite:
     ))?
     .query_row(params![s.generation, s.site, mac, at_ms], row)
     .optional()
+}
+
+/// `mac`'s last connected snapshot at or before `at_ms`, used when a history row has no name.
+fn connected_snapshot_at(
+    c: &Connection,
+    s: Scope<'_>,
+    mac: &str,
+    at_ms: i64,
+) -> rusqlite::Result<Option<Row>> {
+    c.prepare_cached(&format!(
+        "SELECT {ROW_COLS} FROM unifi_topology WHERE generation = ?1 AND site_id = ?2 AND mac = ?3
+         AND at_ms <= ?4 AND source = 'snapshot' AND kind != 'disconnected' ORDER BY at_ms DESC, id DESC LIMIT 1"
+    ))?
+    .query_row(params![s.generation, s.site, mac, at_ms], row)
+    .optional()
+}
+
+fn row_name(c: &Connection, s: Scope<'_>, r: &Row) -> rusqlite::Result<Option<String>> {
+    if r.name.is_some() || (r.source == TopologySource::Snapshot && r.connected()) {
+        return Ok(r.name.clone());
+    }
+    Ok(connected_snapshot_at(c, s, &r.mac, r.at_ms)?.and_then(|snap| snap.name))
 }
 
 /// The addresses [`snapshot_at`] gives `mac`.
@@ -297,8 +336,10 @@ pub fn store_batch(c: &Connection, t: &Topology, now_ms: i64) -> rusqlite::Resul
             && prev.same_place(&new)
             && (e.source == TopologySource::History
                 || (prev.name == new.name
+                    && row_name(c, scope, &prev)? == new.name
                     && prev.device == new.device
-                    && snapshot_ips(c, scope, &e.mac, e.at_ms)? == ips))
+                    && snapshot_ips(c, scope, &e.mac, e.at_ms)? == ips
+                    && latest_port_snapshot_label(c, scope, &new, e.at_ms)? == new.port_name))
             && !e.clock_ahead
         {
             ack.duplicates += 1;
@@ -675,11 +716,19 @@ fn mac_for_addr(
         if !snap.connected() || !ips_of(c, snap.id)?.contains(ip) {
             continue;
         }
-        if network.is_some() && snap.network.as_deref().is_some_and(|n| Some(n) != network) {
+        if network.is_some() && snap.network.as_deref() != network {
             continue;
         }
-        if state_at(c, s, &m, at_ms)?.is_some_and(|s| !s.connected()) {
-            continue;
+        if let Some(latest) = state_at(c, s, &m, at_ms)? {
+            if !latest.connected() {
+                continue;
+            }
+            if let Some(latest_net) = latest.network.as_deref()
+                && (network.is_some_and(|n| n != latest_net)
+                    || snap.network.as_deref().is_some_and(|n| n != latest_net))
+            {
+                continue;
+            }
         }
         found.push(m);
     }
@@ -803,7 +852,7 @@ pub fn context_at(c: &Connection, f: &Facts, now: &str) -> rusqlite::Result<Devi
         ctx.location = Location::Stale;
         ctx.gap = Some(gap_at(c, sc, f.at_ms)?.unwrap_or_else(|| "not_observed".into()));
     }
-    ctx.name = at.name.clone();
+    ctx.name = row_name(c, sc, &at)?;
     ctx.device = Some(at.device);
     ctx.wired = at.wired;
     ctx.switch_mac = at.switch_mac.clone();
@@ -843,7 +892,10 @@ pub fn context_at(c: &Connection, f: &Facts, now: &str) -> rusqlite::Result<Devi
             break;
         }
         let s = state_at(c, sc, &hop.mac, f.at_ms)?;
-        hop.name = s.as_ref().and_then(|s| s.name.clone());
+        hop.name = match s.as_ref() {
+            Some(row) => row_name(c, sc, row)?,
+            None => None,
+        };
         ctx.parents.push(hop);
         up = match s.filter(Row::connected) {
             Some(s) => hop_of(c, &s)?,
@@ -889,7 +941,7 @@ fn port_neighbours(
                 }
                 ctx.neighbours.push(Neighbour {
                     mac: m,
-                    name: s.name,
+                    name: row_name(c, sc, &s)?,
                     device: s.device,
                 });
             }
@@ -898,21 +950,46 @@ fn port_neighbours(
     Ok(())
 }
 
-/// The label of `r`'s switch port at `at_ms`: its own, else the one the latest snapshot at or
-/// before then gave that port.
-fn port_label(c: &Connection, s: Scope<'_>, r: &Row, at_ms: i64) -> rusqlite::Result<Option<String>> {
-    if r.port_name.is_some() {
-        return Ok(r.port_name.clone());
-    }
+/// The port label reported by the latest snapshot of `r`'s switch port at or before `at_ms`.
+fn latest_port_snapshot_label(
+    c: &Connection,
+    s: Scope<'_>,
+    r: &Row,
+    at_ms: i64,
+) -> rusqlite::Result<Option<String>> {
     let (Some(sw), Some(port)) = (&r.switch_mac, r.port) else {
         return Ok(None);
     };
-    c.prepare_cached(
+    Ok(c.prepare_cached(
         "SELECT port_name FROM unifi_topology WHERE generation = ?1 AND site_id = ?2 AND switch_mac = ?3
-           AND port = ?4 AND at_ms <= ?5 AND port_name IS NOT NULL ORDER BY at_ms DESC, id DESC LIMIT 1",
+           AND port = ?4 AND at_ms <= ?5 AND source = 'snapshot' ORDER BY at_ms DESC, id DESC LIMIT 1",
     )?
-    .query_row(params![s.generation, s.site, sw, port, at_ms], |r| r.get(0))
-    .optional()
+    .query_row(params![s.generation, s.site, sw, port, at_ms], |r| {
+        r.get::<_, Option<String>>(0)
+    })
+    .optional()?
+    .flatten())
+}
+
+/// The label of `r`'s switch port at `at_ms`: its own when `r` is a snapshot, else the one the
+/// latest snapshot at or before then gave that port (returning `None` if removed).
+fn port_label(c: &Connection, s: Scope<'_>, r: &Row, at_ms: i64) -> rusqlite::Result<Option<String>> {
+    if r.source == TopologySource::Snapshot || r.port_name.is_some() {
+        return Ok(r.port_name.clone());
+    }
+    latest_port_snapshot_label(c, s, r, at_ms)
+}
+
+/// Removes future-dated membership rows for `site` under `generation` when a recovery read
+/// replaces a snapshot recorded ahead of Core's clock.
+pub fn prune_future_membership(
+    c: &Connection,
+    generation: &str,
+    site: &str,
+    after_ms: i64,
+) -> rusqlite::Result<usize> {
+    c.prepare_cached("DELETE FROM unifi_membership WHERE generation = ?1 AND site_id = ?2 AND at_ms > ?3")?
+        .execute(params![generation, site, after_ms])
 }
 
 /// `mac`'s memberships as the latest complete read at or before `at_ms` listed them, with that
@@ -1184,6 +1261,13 @@ pub fn device_display_name(c: &Connection, r: &Rec) -> rusqlite::Result<Option<S
     Ok(name)
 }
 
+type RecordOrder<'a> = (Option<jiff::Timestamp>, &'a str, Option<(String, String, i64)>);
+
+fn record_order<'a>(at: &'a str, record_id: &str) -> RecordOrder<'a> {
+    let key = crate::logs::record::parse_record_id(record_id).map(|(_, e, b, s)| (e, b, s));
+    (crate::util::parse_ts(at), at, key)
+}
+
 /// Keeps the context of record `r` with alert `alert_id`, unless the alert has one of a record
 /// at or before `r`'s time: records can arrive out of order, and the alert shows its earliest.
 /// A record without evidence of its device or place gets none.
@@ -1192,10 +1276,13 @@ pub fn capture_in(c: &Connection, alert_id: i64, r: &Rec, now: &str) -> rusqlite
     if !f.recorded() {
         return Ok(());
     }
-    let has = c
-        .prepare_cached("SELECT 1 FROM alert_device_context WHERE alert_id = ?1 AND at_ms <= ?2")?
-        .exists(params![alert_id, f.at_ms])?;
-    if has {
+    let existing: Option<(String, String)> = c
+        .prepare_cached("SELECT at, record_id FROM alert_device_context WHERE alert_id = ?1")?
+        .query_row([alert_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    if let Some((at, record_id)) = existing
+        && record_order(&f.at, &f.record) >= record_order(&at, &record_id)
+    {
         return Ok(());
     }
     let ctx = context_at(c, &f, now)?;
@@ -1291,7 +1378,13 @@ pub fn load(c: &Connection, alert_id: i64) -> rusqlite::Result<Option<DeviceCont
 /// Late enrichment (module docs): alerts of `site` under `generation` whose context isn't
 /// `observed` yet are worked out again from evidence at or before their time, at most
 /// [`ENRICH_BATCH`] per call; past [`ENRICH_MS`] they keep what they have.
-pub fn enrich_in(c: &Connection, generation: &str, site: &str, now_ms: i64) -> rusqlite::Result<usize> {
+/// Returns the alert IDs whose kept context changed so callers can publish UI notifications.
+pub fn enrich_in(
+    c: &Connection,
+    generation: &str,
+    site: &str,
+    now_ms: i64,
+) -> rusqlite::Result<crate::logs::evidence::Touched> {
     let now = ts_ms(now_ms);
     c.prepare_cached(
         "UPDATE alert_device_context SET enrich_until_ms = NULL
@@ -1326,7 +1419,8 @@ pub fn enrich_in(c: &Connection, generation: &str, site: &str, now_ms: i64) -> r
             ))
         })?
         .collect::<rusqlite::Result<_>>()?;
-    let mut n = 0;
+    let mut touched = crate::logs::evidence::Touched::default();
+    let is_disconnected = |ctx: &DeviceContext| ctx.flags.iter().any(|x| x == "disconnected");
     for (id, mut f, attempts) in rows {
         let Some(old) = load(c, id)? else { continue };
         // Only the record's own MAC is evidence. Late snapshots can invalidate an inference.
@@ -1334,21 +1428,34 @@ pub fn enrich_in(c: &Connection, generation: &str, site: &str, now_ms: i64) -> r
             f.mac = None;
         }
         let new = context_at(c, &f, &now)?;
+        let same_slot = (new.location, new.identity) == (old.location, old.identity) && new.mac == old.mac;
         let contradicted = old.identity == Identity::Inferred
             && (new.flags.iter().any(|x| x == "address_reused") || new.mac != old.mac);
         // As sure as before, but of a later place at or before the record's time.
-        let moved = (new.location, new.identity) == (old.location, old.identity)
-            && new.mac == old.mac
-            && new.located_at > old.located_at;
-        if contradicted || moved || (new.location, new.identity) > (old.location, old.identity) {
+        let moved = same_slot && new.located_at > old.located_at;
+        // Late disconnection clears stale port neighbours without changing location or located_at.
+        let disconnected_changed = same_slot && is_disconnected(&new) != is_disconnected(&old);
+        // Late membership (including unlisting) updates groups/icon even when location is unchanged.
+        let membership_updated = same_slot
+            && (new.membership_at > old.membership_at
+                || (old.membership_at.is_some()
+                    && (new.membership_at.is_none()
+                        || (new.membership_at == old.membership_at
+                            && (new.membership != old.membership || new.icon != old.icon)))));
+        if contradicted
+            || moved
+            || disconnected_changed
+            || membership_updated
+            || (new.location, new.identity) > (old.location, old.identity)
+        {
             save(c, id, &f, &new)?;
-            n += 1;
+            touched.add(id);
         }
         // Give every waiting alert a turn before retrying the same batch.
         c.prepare_cached("UPDATE alert_device_context SET enrich_attempts = ?2 WHERE alert_id = ?1 AND enrich_until_ms IS NOT NULL")?
             .execute(params![id, attempts + 1])?;
     }
-    Ok(n)
+    Ok(touched)
 }
 
 #[cfg(test)]

@@ -3750,3 +3750,246 @@ async fn multiple_gateways_refuse_gateway_effective_profiles() {
     assert_eq!(sw["ordinary"]["profile"], "home", "{sw}");
     assert_eq!(sw["named"]["profiles"], json!(["home"]), "{sw}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn assignment_pruning_uses_unifi_window_at_both_retention_boundaries() {
+    use picket_core::scheduler::HeavyJob;
+
+    for (query_logs, keep_age_mins, prune_age_mins) in [
+        // query_logs + 1h boundary (72h + 1h = 73h)
+        ("72h", 72 * 60 + 30, 73 * 60 + 10),
+        // 6h alert-enrichment floor when query_logs is short (1h -> 6h)
+        ("1h", 5 * 60 + 30, 6 * 60 + 10),
+    ] {
+        let now = Timestamp::from_second(1_796_500_000).unwrap();
+        let time = picket_core::clock::ManualTime::starting_at(now);
+        let c = common::start_core_at(
+            Some(json!({"web": {"tls": "off"}, "retention": {"query_logs": query_logs}})),
+            &time,
+        )
+        .await;
+        let edge = FakeEdge::registered(&c, "edge-ret").await;
+        let keep_at =
+            picket_api::time::format_micros(&(now - jiff::SignedDuration::from_mins(keep_age_mins)));
+        let prune_at =
+            picket_api::time::format_micros(&(now - jiff::SignedDuration::from_mins(prune_age_mins)));
+        let edge_id = edge.id.clone();
+        c.state
+            .db
+            .write(move |db| {
+                db.execute(
+                    "INSERT INTO unifi_assignments(edge_id, assignment_id, generation, site_id, created_at, body_json)
+                     VALUES (?1, 'keep-me', 'g1', 's1', ?2, '{}'),
+                            (?1, 'prune-me', 'g1', 's1', ?3, '{}')",
+                    rusqlite::params![edge_id, keep_at, prune_at],
+                )?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+
+        let mut job = picket_core::retention::RetentionJob::of(&c.state, false);
+        while matches!(job.step().await.unwrap(), picket_core::scheduler::Step::More) {}
+
+        let ids: Vec<String> = c
+            .state
+            .db
+            .read(|db| {
+                let mut st =
+                    db.prepare("SELECT assignment_id FROM unifi_assignments ORDER BY assignment_id")?;
+                let rows = st
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<Vec<String>>>()?;
+                Ok::<_, anyhow::Error>(rows)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            ids,
+            vec!["keep-me".to_string()],
+            "query_logs={query_logs} must keep assignment at {keep_age_mins}m and prune at {prune_age_mins}m"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clock_set_back_recovery_removes_future_dated_membership_rows() {
+    let base = Timestamp::from_second(1_796_500_000).unwrap();
+    let time = picket_core::clock::ManualTime::starting_at(base + jiff::SignedDuration::from_hours(2));
+    let c = common::start_core_at(Some(json!({"web": {"tls": "off"}})), &time).await;
+    put_entity(&c, "profiles", "kids", json!({"id": "kids", "name": "kids"})).await;
+    let e1 = FakeEdge::registered(&c, "e1").await;
+    let generation = common::unifi::connect(&c, &e1.id).await;
+
+    // Initial read recorded while Core's clock was 2 hours ahead.
+    let future_read = read("r-future", time.now(), true, "FutureName");
+    let (st, v) = post_read(&c, &e1, &future_read).await;
+    assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
+
+    // Core's clock steps back by 2 hours; a recovery read arrives with updated membership (no groups).
+    time.step_wall(jiff::SignedDuration::from_hours(-2));
+    let mut recovery = read("r-recovery", time.now(), true, "RecoveredName");
+    recovery["site"]["clients"][0]["groups"] = json!([]);
+    recovery["site"]["groups"] = json!([]);
+    let (st, v) = post_read(&c, &e1, &recovery).await;
+    assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
+
+    // Advance past the old future timestamp: the superseded future-dated membership must not reappear.
+    time.advance(Duration::from_secs(3 * 3600));
+    let after_ms = time.now().as_millisecond();
+    let (future_rows, membership): (i64, Vec<String>) = c
+        .state
+        .db
+        .read(move |db| {
+            let future_rows: i64 = db.query_row(
+                "SELECT count(*) FROM unifi_membership WHERE read_id = 'r-future'",
+                [],
+                |r| r.get(0),
+            )?;
+            // Query active membership at after_ms under (generation, s1).
+            let membership: Vec<String> = db
+                .prepare(
+                    "SELECT objects FROM unifi_membership WHERE generation = ?1 AND site_id = 's1'
+                       AND mac = ?2 AND at_ms <= ?3 ORDER BY at_ms DESC, id DESC LIMIT 1",
+                )?
+                .query_map(rusqlite::params![generation, MAC1, after_ms], |r| {
+                    r.get::<_, String>(0)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok::<_, anyhow::Error>((future_rows, membership))
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        future_rows, 0,
+        "future-dated membership row must be pruned on recovery"
+    );
+    assert_eq!(
+        membership,
+        vec![String::new()],
+        "recovered empty membership stays active"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_enrichment_notifies_open_consumers_and_alert_detail_reads_coherently() {
+    let (c, e1, _) = setup(json!({})).await;
+    let generation = generation(&c, &e1).await;
+    let now = c.state.clock.now();
+    let (st, v) = post_read(
+        &c,
+        &e1,
+        &read("r1", now - jiff::SignedDuration::from_mins(5), true, "KidTablet"),
+    )
+    .await;
+    assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
+
+    let alert = c
+        .state
+        .alerts
+        .raise(
+            picket_core::alerts::RaiseSpec::new(
+                "category_blocked",
+                picket_core::alerts::Severity::Warning,
+                format!("category_blocked:{}:enrich-notify", e1.id),
+                "Blocked notify",
+                json!({"edge": e1.id, "device": MAC1}),
+            )
+            .edge(&e1.id),
+        )
+        .await
+        .unwrap();
+    let edge_id = e1.id.clone();
+    let gen2 = generation.clone();
+    let at = now - jiff::SignedDuration::from_mins(2);
+    let at_ms = at.as_millisecond();
+    let at_s = picket_api::time::format_micros(&at);
+    let now_s = picket_api::time::format_micros(&now);
+    c.state
+        .db
+        .write(move |db| {
+            db.execute(
+                "INSERT INTO unifi_assignments(edge_id, assignment_id, generation, site_id, created_at, body_json)
+                 VALUES (?1, 'asgn-notify', ?2, 's1', ?3, '{}')",
+                rusqlite::params![edge_id, gen2, now_s],
+            )?;
+            let rec = picket_core::logs::record::Rec {
+                edge: edge_id,
+                boot: "b1".into(),
+                seq: 1,
+                ts: at_s,
+                client_ip: "192.0.2.10".into(),
+                mac: Some(MAC1.into()),
+                assignment: Some("asgn-notify".into()),
+                network: Some("lan".into()),
+                profile: Some("kids".into()),
+                ..Default::default()
+            };
+            picket_core::unifi::topology::capture_in(db, alert.id, &rec, &now_s)?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+
+    // Subscribe to UI events before posting the topology batch that enriches the alert's location.
+    let mut rx = c.state.events.subscribe();
+    let topo = json!({
+        "batch_id": "b-enrich-notify",
+        "generation": generation,
+        "site": "s1",
+        "events": [{
+            "key": "s:enrich:mac1",
+            "at_ms": at_ms - 10_000,
+            "mac": MAC1,
+            "kind": "observed",
+            "source": "snapshot",
+            "device": false,
+            "name": "KidTablet",
+            "network": "lan",
+            "wired": true,
+            "uplink": {"switch_mac": "dd:00:00:00:00:01", "port": 4, "port_name": "Playroom"},
+            "ips": ["192.0.2.10"]
+        }],
+        "history_from_ms": at_ms - 20_000,
+        "history_to_ms": at_ms + 20_000
+    });
+    let r = e1
+        .http
+        .post(e1.url(picket_api::edge_api::paths::UNIFI_TOPOLOGY))
+        .header("Content-Encoding", "gzip")
+        .header("Content-Type", "application/json")
+        .body(common::edge::gzip(topo.to_string().as_bytes()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    // Core's coalesced alert notification path must announce the enriched alert ID.
+    let notified = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match rx.recv().await {
+                Ok(ev) if ev.kind == "alert" => {
+                    if ev.data["alerts"]
+                        .as_array()
+                        .is_some_and(|arr| arr.iter().any(|item| item["id"] == alert.id))
+                    {
+                        break true;
+                    }
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(_) => break false,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(notified, "late enrichment must notify open alert consumers");
+
+    // GET /alerts/{id} returns coherent alert, history, and enriched device_context in one snapshot.
+    let (st, detail) = get(&c, &format!("/alerts/{}", alert.id)).await;
+    assert_eq!(st, StatusCode::OK, "{detail}");
+    assert_eq!(detail["alert"]["count"], 1);
+    assert_eq!(detail["device_context"]["location"], "observed");
+    assert_eq!(detail["device_context"]["port"], 4);
+    assert_eq!(detail["device_context"]["port_name"], "Playroom");
+}

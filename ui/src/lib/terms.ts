@@ -617,6 +617,7 @@ export const ALERT_KIND: Record<string, string> = {
   edge_fw_drift: "Firewall entries differ from the edge's own",
   edge_fw_layout_unknown: "An edge's firewall layout is not recognised",
   edge_fw_repairs: "Firewall rules were repaired",
+  edge_fw_ack_late: "Firewall confirmations are running late",
   edge_fw_set_full: "Firewall set nearly full",
   edge_helper_disabled: "Picket's firewall rules are disabled",
   edge_helper_unreachable: "An edge's helper cannot be reached",

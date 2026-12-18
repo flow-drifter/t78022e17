@@ -376,7 +376,16 @@ const RULES: &[Rule] = &[
             OR (NOT EXISTS (SELECT 1 FROM unifi_topology o WHERE o.generation = unifi_topology.generation
                   AND o.site_id = unifi_topology.site_id AND o.mac = unifi_topology.mac AND o.id != unifi_topology.id)
               AND (kind = 'disconnected' OR NOT EXISTS (SELECT 1 FROM unifi_topology_spans s
-                  WHERE s.generation = unifi_topology.generation AND s.site_id = unifi_topology.site_id AND s.to_at >= ?1))))",
+                  WHERE s.generation = unifi_topology.generation AND s.site_id = unifi_topology.site_id AND s.to_at >= ?1))))
+          AND NOT (source = 'snapshot' AND switch_mac IS NOT NULL AND port IS NOT NULL
+            AND EXISTS (SELECT 1 FROM unifi_topology l WHERE l.generation = unifi_topology.generation
+              AND l.site_id = unifi_topology.site_id AND l.switch_mac = unifi_topology.switch_mac
+              AND l.port = unifi_topology.port AND l.source != 'snapshot' AND l.port_name IS NULL
+              AND l.at_ms >= unifi_topology.at_ms
+              AND NOT EXISTS (SELECT 1 FROM unifi_topology p WHERE p.generation = unifi_topology.generation
+                AND p.site_id = unifi_topology.site_id AND p.switch_mac = unifi_topology.switch_mac
+                AND p.port = unifi_topology.port AND p.source = 'snapshot' AND p.at_ms <= l.at_ms
+                AND (p.at_ms > unifi_topology.at_ms OR (p.at_ms = unifi_topology.at_ms AND p.id > unifi_topology.id)))))",
         window: unifi_window,
     },
     // Memberships likewise: each MAC's last row before the window while the reads still list
@@ -430,7 +439,7 @@ const RULES: &[Rule] = &[
 /// The UniFi topology window: the query-log window and an hour (the oldest partition goes whole,
 /// so a query up to an hour older can still be opened), but at least as long as an alert's device
 /// context may still be filled from the evidence at its record's time.
-fn unifi_window(s: &crate::settings::Settings) -> Duration {
+pub(crate) fn unifi_window(s: &crate::settings::Settings) -> Duration {
     (s.retention.query_logs.as_duration() + Duration::from_secs(3600)).max(Duration::from_millis(
         crate::unifi::topology::ENRICH_MS.unsigned_abs(),
     ))
@@ -673,7 +682,12 @@ impl HeavyJob for RetentionJob {
                         .db
                         .write(move |c| Ok::<_, anyhow::Error>(c.execute(&sql, [cutoff])?))
                         .await?;
-                    if crate::util::sat_i64(n) >= CHUNK {
+                    // Tables whose final row per MAC can only be removed once earlier rows are
+                    // gone need another step whenever anything was deleted, even below `CHUNK`,
+                    // so a departed device's closing row does not wait for the next hourly run.
+                    let drain_dependents =
+                        n > 0 && matches!(rule.table, "unifi_topology" | "unifi_membership");
+                    if crate::util::sat_i64(n) >= CHUNK || drain_dependents {
                         self.tasks.push_front(Task::Table(i)); // more to delete
                     }
                 }
@@ -984,5 +998,159 @@ mod tests {
         );
         s.retention.query_logs = picket_api::DurationStr::hours(72);
         assert_eq!(unifi_window(&s), Duration::from_secs(73 * 3600));
+    }
+
+    /// Pruning preserves the latest pre-cutoff port-label snapshot needed by a later non-snapshot
+    /// row on that port even after the device that carried it moved elsewhere, and removes it once
+    /// superseded or once no dependent non-snapshot row remains.
+    #[test]
+    fn topology_pruning_keeps_needed_port_label_snapshot() {
+        let mut c = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::schema::create(&mut c, &crate::db::schema::CORE).unwrap();
+        let (older, old, before, after) = (
+            "2026-12-01T00:00:00Z",
+            "2026-12-01T12:00:00Z",
+            "2026-12-02T00:00:00Z",
+            "2026-12-04T00:00:00Z",
+        );
+        // Superseded pre-cutoff snapshot on (sw1, port 7).
+        c.execute(
+            "INSERT INTO unifi_topology(id, generation, site_id, event_key, at_ms, at, mac, kind, source, device, switch_mac, port, port_name, clock_ahead, received_at)
+             VALUES (1, 'g1', 's1', 'k1', 1, ?1, 'aa', 'observed', 'snapshot', 0, 'sw1', 7, 'Old Label', 0, ?1)",
+            [older],
+        )
+        .unwrap();
+        // Latest pre-cutoff snapshot on (sw1, port 7) by MAC `aa`.
+        c.execute(
+            "INSERT INTO unifi_topology(id, generation, site_id, event_key, at_ms, at, mac, kind, source, device, switch_mac, port, port_name, clock_ahead, received_at)
+             VALUES (2, 'g1', 's1', 'k2', 2, ?1, 'aa', 'observed', 'snapshot', 0, 'sw1', 7, 'Office Jack', 0, ?1)",
+            [old],
+        )
+        .unwrap();
+        // MAC `aa` then moved off that port before cutoff.
+        c.execute(
+            "INSERT INTO unifi_topology(id, generation, site_id, event_key, at_ms, at, mac, kind, source, device, ap_mac, clock_ahead, received_at)
+             VALUES (3, 'g1', 's1', 'k3', 3, ?1, 'aa', 'observed', 'snapshot', 0, 'ap1', 0, ?1)",
+            [before],
+        )
+        .unwrap();
+        // MAC `bb` has an in-window history row on (sw1, port 7) that needs the label from row 2.
+        c.execute(
+            "INSERT INTO unifi_topology(id, generation, site_id, event_key, at_ms, at, mac, kind, source, device, switch_mac, port, clock_ahead, received_at)
+             VALUES (4, 'g1', 's1', 'k4', 4, ?1, 'bb', 'connected', 'history', 0, 'sw1', 7, 0, ?1)",
+            [after],
+        )
+        .unwrap();
+
+        run_rules(&c, "unifi_topology", "2026-12-03T00:00:00Z");
+        let ids: Vec<i64> = c
+            .prepare("SELECT id FROM unifi_topology ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            ids,
+            [2, 3, 4],
+            "row 1 is superseded, row 2 is kept for (sw1, port 7)'s label, row 3 stays as aa's latest state, row 4 is in window"
+        );
+
+        // Once the in-window row on (sw1, port 7) ages past cutoff with no active span, row 2 goes too.
+        run_rules(&c, "unifi_topology", "2026-12-05T00:00:00Z");
+        let remaining: i64 = c
+            .query_row("SELECT count(*) FROM unifi_topology", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining, 0);
+    }
+
+    /// A single retention run removes both wireless and wired departed devices' earlier rows,
+    /// their IP rows, and their final `disconnected` / unlisted closing rows without needing a
+    /// second hourly run, even while the site's snapshot span stays active.
+    #[tokio::test]
+    async fn departed_device_final_row_is_removed_in_a_single_retention_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(crate::db::DbOptions::core(dir.path())).unwrap();
+        let metrics_db = crate::db::Db::open(crate::db::DbOptions::metrics(dir.path())).unwrap();
+        db.write(|c| crate::db::schema::create(c, &crate::db::schema::CORE))
+            .await
+            .unwrap();
+        metrics_db
+            .write(|c| crate::db::schema::create(c, &crate::db::schema::METRICS))
+            .await
+            .unwrap();
+        let now = jiff::Timestamp::from_second(1_796_500_000).unwrap();
+        let time = crate::clock::ManualTime::starting_at(now);
+        let clock = Arc::new(crate::clock::Clock::with_time(Some(time)));
+        clock.pin(true);
+        let settings = db.read(crate::settings::load).await.unwrap();
+        let config = crate::config::ConfigStore::with_modules(
+            db.clone(),
+            None,
+            settings,
+            Default::default(),
+            clock.clone(),
+        );
+        let old = crate::util::ts(&(now - jiff::SignedDuration::from_hours(120)));
+        let before = crate::util::ts(&(now - jiff::SignedDuration::from_hours(100)));
+        let active = crate::util::ts(&(now - jiff::SignedDuration::from_hours(1)));
+        db.write(move |c| {
+            c.execute(
+                "INSERT INTO unifi_topology(id, generation, site_id, event_key, at_ms, at, mac, kind, source, device, switch_mac, port, port_name, clock_ahead, received_at)
+                 VALUES (1, 'g1', 's1', 'k1', 1, ?1, 'dp', 'observed', 'snapshot', 0, NULL, NULL, NULL, 0, ?1),
+                        (2, 'g1', 's1', 'k2', 2, ?2, 'dp', 'disconnected', 'snapshot', 0, NULL, NULL, NULL, 0, ?2),
+                        (3, 'g1', 's1', 'k3', 3, ?1, 'dp-wired', 'observed', 'snapshot', 0, 'sw1', 7, 'Office Jack', 0, ?1),
+                        (4, 'g1', 's1', 'k4', 4, ?2, 'dp-wired', 'disconnected', 'snapshot', 0, NULL, NULL, NULL, 0, ?2)",
+                rusqlite::params![old, before],
+            )?;
+            c.execute(
+                "INSERT INTO unifi_topology_ips(topology_id, ip) VALUES (3, '192.0.2.7')",
+                [],
+            )?;
+            c.execute(
+                "INSERT INTO unifi_membership(id, generation, site_id, mac, at_ms, at, read_id, objects, icon, listed)
+                 VALUES (1, 'g1', 's1', 'dp', 1, ?1, 'r1', 'g-kids', NULL, 1),
+                        (2, 'g1', 's1', 'dp', 2, ?2, 'r2', '', NULL, 0),
+                        (3, 'g1', 's1', 'dp-wired', 3, ?1, 'r1', 'g-kids', NULL, 1),
+                        (4, 'g1', 's1', 'dp-wired', 4, ?2, 'r2', '', NULL, 0)",
+                rusqlite::params![old, before],
+            )?;
+            c.execute(
+                "INSERT INTO unifi_topology_spans(generation, site_id, kind, from_ms, to_ms, to_at)
+                 VALUES ('g1', 's1', 'snapshot', 0, 10, ?1)",
+                [active],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+
+        let mut job = RetentionJob::new(
+            db.clone(),
+            metrics_db,
+            clock,
+            config,
+            Retention::default(),
+            Arc::new(crate::metrics::Metrics::default()),
+            false,
+        );
+        while matches!(job.step().await.unwrap(), crate::scheduler::Step::More) {}
+
+        let (topo_left, ips_left, mem_left): (i64, i64, i64) = db
+            .read(|c| {
+                Ok::<_, anyhow::Error>((
+                    c.query_row("SELECT count(*) FROM unifi_topology", [], |r| r.get(0))?,
+                    c.query_row("SELECT count(*) FROM unifi_topology_ips", [], |r| r.get(0))?,
+                    c.query_row("SELECT count(*) FROM unifi_membership", [], |r| r.get(0))?,
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            topo_left, 0,
+            "departed final topology rows (wireless and wired) removed in one run"
+        );
+        assert_eq!(ips_left, 0, "departed wired IP rows removed in one run");
+        assert_eq!(mem_left, 0, "unlisted final membership rows removed in one run");
     }
 }

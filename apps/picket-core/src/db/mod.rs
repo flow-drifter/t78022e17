@@ -249,6 +249,10 @@ impl Db {
         &self.inner.path
     }
 
+    pub fn options(&self) -> &DbOptions {
+        &self.inner.opts
+    }
+
     /// Writes queued for the writer and not yet started (tests use it to order their steps).
     pub fn pending_writes(&self) -> usize {
         self.inner.writer.max_capacity() - self.inner.writer.capacity()
@@ -386,7 +390,7 @@ impl Db {
     }
 }
 
-fn open_reader(opts: &DbOptions) -> Result<Connection> {
+pub(crate) fn open_reader(opts: &DbOptions) -> Result<Connection> {
     let c = open_connection(opts, opts.reader_cache_kib)?;
     c.execute_batch("PRAGMA query_only = 1;")?;
     Ok(c)

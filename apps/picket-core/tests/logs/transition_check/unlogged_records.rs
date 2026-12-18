@@ -834,3 +834,150 @@ async fn a_window_with_false_blocks_keeps_its_blocked_records() {
     );
     assert_eq!(kept, "ok.ads.example");
 }
+
+/// An unlogged (`query_log: none`) query blocked by a MAC-dependent `$client` rule in an older
+/// leftover revision must be reclassified as mixed-state when a late activation report adds that
+/// older revision.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unlogged_mac_client_false_block_reclassifies_against_late_leftover_revision() {
+    const MAC1: &str = "02:00:00:00:00:11";
+    let s = Setup::new(None).await;
+    manual_feed(&s.c, "f-allow", json!({"category": "privacy"})).await;
+    save(&s.c, "f-allow", "||kids.example^\n").await;
+    put_entity(
+        &s.c,
+        "bundles",
+        "allow-b",
+        json!({"id": "allow-b", "name": "allow-b", "purpose": "allow", "feeds": [{"feed": "f-allow"}]}),
+    )
+    .await;
+    build(&s.c, "allow-b").await.unwrap();
+    manual_feed(&s.c, "f-client", json!({"category": "security"})).await;
+    save(
+        &s.c,
+        "f-client",
+        &format!("||other.example^\n||kids.example^$client='{MAC1}'\n"),
+    )
+    .await;
+    put_entity(
+        &s.c,
+        "bundles",
+        "b-client",
+        json!({"id": "b-client", "name": "b-client", "feeds": [{"feed": "f-client"}]}),
+    )
+    .await;
+    build(&s.c, "b-client").await.unwrap();
+    put_entity(
+        &s.c,
+        "profiles",
+        "p-mac-none",
+        json!({"id": "p-mac-none", "name": "p-mac-none", "allow": ["allow-b"], "block": ["b-client"], "query_log": "none"}),
+    )
+    .await;
+    common::unifi::connect(&s.c, &s.edge.id).await;
+
+    // O: explicitly allows kids.example at step 2 (ladder stop -> Allow).
+    let (obj_o, cfg_o) = publish_now(&s).await;
+    // T1 (the leftover revision): removes the allow so `||kids.example^$client='{MAC1}'` blocks.
+    save(&s.c, "f-allow", "||unrelated.example^\n").await;
+    build(&s.c, "allow-b").await.unwrap();
+    let (obj_t1, _) = publish_next(&s, &obj_o).await;
+    // T2: restores the step-2 allow for kids.example.
+    save(&s.c, "f-allow", "||kids.example^\n||extra-allow.example^\n").await;
+    build(&s.c, "allow-b").await.unwrap();
+    let (obj_t2, _) = publish_next(&s, &obj_t1).await;
+
+    let t0 = in_one_hour();
+    let ms = |n: i64| t0 + jiff::SignedDuration::from_millis(n);
+    let aid_pred = "cccccccccccc0001";
+    let aid_next = "cccccccccccc0002";
+    let assignment = "d".repeat(64);
+    let mut blocked = t_only(
+        &s,
+        "boot-1",
+        21,
+        ms(20),
+        "p-mac-none",
+        "kids.example",
+        "block",
+        json!({"step": 3, "bundle": "b-client", "key": "kids.example", "kind": "subs", "stage": "query"}),
+        aid_next,
+    );
+    blocked["versions"] = json!({"config": short(&cfg_o), "bundles": {}});
+    blocked["selected"] = json!("group_profile");
+    blocked["assignment"] = json!(assignment);
+    blocked["device_key"] = json!(format!("mac:{MAC1}"));
+
+    // Window aid_next arrives first (O -> T2): neither O nor T2 blocks kids.example -> false block.
+    s.post(vec![
+        ev(
+            "boot-1",
+            20,
+            ms(15),
+            "activation_started",
+            json!({
+                "attempt_id": aid_next,
+                "previous_object": obj_o,
+                "target_object": obj_t2,
+                "seq_start": 20,
+                "mode": "after_degraded"
+            }),
+        ),
+        blocked,
+        ev(
+            "boot-1",
+            22,
+            ms(30),
+            "activation_completed",
+            json!({"attempt_id": aid_next, "previous_object": obj_o, "target_object": obj_t2, "seq_start": 20, "seq_end": 22}),
+        ),
+    ])
+    .await;
+    s.drain().await;
+    let w_before = window_row(&s, aid_next).await;
+    assert_eq!(w_before["status"], "checked", "{w_before}");
+    assert_eq!(w_before["false_blocks"], 1, "{w_before}");
+
+    // Late predecessor report arrives and adds T1 as a leftover revision.
+    s.post(vec![
+        ev(
+            "boot-1",
+            10,
+            t0,
+            "activation_started",
+            json!({"attempt_id": aid_pred, "previous_object": obj_o, "target_object": obj_t1, "seq_start": 10}),
+        ),
+        ev(
+            "boot-1",
+            12,
+            ms(5),
+            "activation_failed",
+            json!({"attempt_id": aid_pred, "previous_object": obj_o, "target_object": obj_t1, "seq_start": 10, "seq_end": 12, "published": true}),
+        ),
+    ])
+    .await;
+    s.drain().await;
+
+    let edge_id = s.edge.id.clone();
+    let (mixed_flag, mixed_revs_s): (i64, String) =
+        s.c.state
+            .db
+            .read(move |c| {
+                Ok::<_, anyhow::Error>(c.query_row(
+                    "SELECT mixed_state, mixed_state_revisions_json
+                 FROM activation_windows WHERE edge_id = ?1 AND attempt_id = ?2",
+                    params![edge_id, aid_next],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .await
+            .unwrap();
+    assert_eq!(
+        mixed_flag, 1,
+        "leftover reclassification must match MAC-dependent $client rule"
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&mixed_revs_s).unwrap(),
+        json!([obj_t1])
+    );
+}

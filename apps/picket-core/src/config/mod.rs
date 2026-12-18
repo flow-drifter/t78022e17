@@ -23,7 +23,8 @@ pub mod system;
 pub mod trust;
 pub mod validate;
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
 
 use arc_swap::ArcSwap;
 use serde_json::Value;
@@ -81,6 +82,28 @@ impl Seen {
     }
 }
 
+/// Per-edge mutexes ordering partition commits with edge key replacement or deletion.
+#[derive(Clone, Default)]
+pub struct EdgeKeyLocks {
+    inner: Arc<Mutex<HashMap<String, Weak<Mutex<()>>>>>,
+}
+
+impl EdgeKeyLocks {
+    /// Returns the shared lock for `edge`.
+    pub fn get(&self, edge: &str) -> Arc<Mutex<()>> {
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(lock) = map.get(edge).and_then(Weak::upgrade) {
+            return lock;
+        }
+        if map.len() >= 256 {
+            map.retain(|_, w| w.strong_count() > 0);
+        }
+        let lock = Arc::new(Mutex::new(()));
+        map.insert(edge.to_owned(), Arc::downgrade(&lock));
+        lock
+    }
+}
+
 /// Async access to the configuration. Every write goes through the writer task as one
 /// transaction. The settings snapshot and the generation are published by the writer itself,
 /// right after the commit: in commit order, and even when the caller has gone away (a client
@@ -106,6 +129,8 @@ pub struct ConfigStore {
     on_commit: Arc<std::sync::OnceLock<CommitHook>>,
     /// Dials through core's named proxies (#66, [`routes`]).
     dialer: Arc<routes::ProxyDialer>,
+    /// Orders edge key replacement and deletion with partition commits for the same edge.
+    edge_key_locks: EdgeKeyLocks,
 }
 
 /// State another part of core keeps from core.db and must never let lag a commit: it reads it
@@ -241,7 +266,13 @@ impl ConfigStore {
                 settings,
             }),
             on_commit: Default::default(),
+            edge_key_locks: EdgeKeyLocks::default(),
         }
+    }
+
+    /// Per-edge locks shared with the log writer to order partition commits with key changes.
+    pub fn edge_key_locks(&self) -> EdgeKeyLocks {
+        self.edge_key_locks.clone()
     }
 
     /// Installs the hook every later commit runs on the writer, right after it commits: before the
@@ -435,6 +466,7 @@ impl ConfigStore {
         let p = self.publisher();
         let modules = self.modules.clone();
         let clock = self.clock.clone();
+        let edge_key_locks = self.edge_key_locks.clone();
         self.db
             .write(move |c| {
                 let tx = c.transaction()?;
@@ -442,10 +474,22 @@ impl ConfigStore {
                 // (`edges::effects`).
                 let before = store::load_selected(&tx, None, &modules).map_err(CoreError::Other)?;
                 let op = edit(&before)?;
+                let edge_key_lock = if kind == EntityKind::Edge {
+                    match &op {
+                        Op::Update(id, _) | Op::Delete(id) => Some(edge_key_locks.get(id)),
+                        Op::Create(_) => None,
+                    }
+                } else {
+                    None
+                };
+                let edge_key_guard = edge_key_lock
+                    .as_ref()
+                    .map(|l| l.lock().unwrap_or_else(|e| e.into_inner()));
                 let mut out = store::apply_selected(&tx, clock.now(), kind, op, &actor, opts, &modules)?;
                 let after = store::load_selected(&tx, None, &modules).map_err(CoreError::Other)?;
                 let read = read(&tx, &out)?;
                 tx.commit()?;
+                drop(edge_key_guard);
                 p.publish(c, None);
                 out.models = Some(std::sync::Arc::new((before, after)));
                 Ok::<_, CoreError>((out, read))

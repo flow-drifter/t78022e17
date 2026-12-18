@@ -134,7 +134,7 @@ pub(crate) async fn refused_since(state: &SharedState, peer: &super::EdgePeer) -
 }
 
 /// `403`: the request's key was replaced, or its edge deleted, after the request began.
-fn key_gone() -> Response {
+pub(crate) fn key_gone() -> Response {
     error(
         StatusCode::FORBIDDEN,
         "forbidden",

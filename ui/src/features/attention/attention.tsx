@@ -87,6 +87,10 @@ const EFFECT: Record<string, { effect: string; next?: string }> = {
   edge_fw_drift: { effect: "The firewall entries on the edge's device differ from the ones the edge keeps. What the firewall enforces may not match what Picket decided." },
   edge_fw_layout_unknown: { effect: "Picket cannot verify safe placement of temporary permissions. Existing UniFi blocks and exceptions still apply." },
   edge_fw_repairs: { effect: "The edge had to put its firewall rules back. Something else on the device keeps changing them." },
+  edge_fw_ack_late: {
+    effect: "The edge answered DNS queries before its firewall helper confirmed temporary permissions, so a client may have tried to connect before the destination was reachable.",
+    next: "Check the edge's firewall helper load and logs; the alert clears once confirmations stay on time.",
+  },
   edge_helper_disabled: { effect: "DNS filtering continues. A UniFi block can still prevent connections while Picket’s firewall permissions are disabled." },
   edge_helper_unreachable: { effect: "The edge cannot reach its helper, so it cannot change firewall entries. Names are still filtered." },
   edge_ssd_unavailable: { effect: "The edge cannot use its SSD. What it keeps there is unavailable until the disk is back." },

@@ -2855,7 +2855,7 @@ async fn reclassify_window_records(
 
 /// One bounded page of already-processed block records for leftover mixed-state reclassification.
 struct ReclassifyPage {
-    records: Vec<(String, Rec)>,
+    records: Vec<(String, bool, Rec)>,
     completed_hours: Vec<(String, i64)>,
     has_more: bool,
 }
@@ -2880,13 +2880,13 @@ fn load_window_reclassify_page(
     'hours: for hour in hours {
         let hour_key = super::partition::hour_key(&hour);
         // Each source of the partition with block records past the leftover cursor.
-        let sources: Vec<(&str, String, i64, i64)> = SOURCES
+        let sources: Vec<(&str, bool, String, i64, i64)> = SOURCES
             .iter()
             .filter_map(|&(table, transition)| {
                 let key = cursor_key(&hour_key, transition);
                 let max_rowid = max_cursor.get(&key).copied().filter(|&id| id > 0)?;
                 let after_rowid = leftover_cursor.get(&key).copied().unwrap_or(0);
-                (after_rowid < max_rowid).then_some((table, key, after_rowid, max_rowid))
+                (after_rowid < max_rowid).then_some((table, transition, key, after_rowid, max_rowid))
             })
             .collect();
         if sources.is_empty() {
@@ -2898,10 +2898,10 @@ fn load_window_reclassify_page(
         }
         visited += 1;
         let Some(part) = cache.open(hour)? else {
-            completed_hours.extend(sources.into_iter().map(|(_, key, _, max)| (key, max)));
+            completed_hours.extend(sources.into_iter().map(|(_, _, key, _, max)| (key, max)));
             continue;
         };
-        for (table, key, after_rowid, max_rowid) in sources {
+        for (table, transition, key, after_rowid, max_rowid) in sources {
             if !part.has_column(table, "attempt_id") {
                 completed_hours.push((key, max_rowid));
                 continue;
@@ -2921,7 +2921,7 @@ fn load_window_reclassify_page(
                     has_more = true;
                     break 'hours;
                 }
-                records.push((key.clone(), r));
+                records.push((key.clone(), transition, r));
             }
             completed_hours.push((key, max_rowid));
         }
@@ -2946,7 +2946,7 @@ fn evaluate_leftover_reclassify(
     data_dir: &Path,
     w: &WindowRow,
     lcursor: &BTreeMap<String, i64>,
-    records: Vec<(String, Rec)>,
+    records: Vec<(String, bool, Rec)>,
     completed_hours: Vec<(String, i64)>,
 ) -> Result<ReclassifyOutcome> {
     let mut out = ReclassifyOutcome {
@@ -2995,7 +2995,8 @@ fn evaluate_leftover_reclassify(
         data_dir: data_dir.to_path_buf(),
     };
 
-    for (hour_key, r) in records {
+    for (hour_key, transition, mut r) in records {
+        restore_transition_identity(&mut r, transition);
         let rowid = r.rowid;
         match check_record(
             &env,

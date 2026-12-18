@@ -192,17 +192,39 @@ impl Tally {
             Some((&rec.edge, &device)),
             &bad_name,
         );
-        let g = self.groups.entry(key).or_insert_with(|| Group {
-            rec: rec.clone(),
-            run: run.clone(),
-            entry: entry.clone(),
-            value: value.to_string(),
-            cat,
-            bad_name,
-            device,
-            n: 0,
-            ips: BTreeSet::new(),
-        });
+        fn rec_order(r: &Rec) -> (Option<Timestamp>, &str, &str, &str, i64) {
+            (
+                crate::util::parse_ts(&r.ts),
+                r.ts.as_str(),
+                r.edge.as_str(),
+                r.boot.as_str(),
+                r.seq,
+            )
+        }
+        let g = match self.groups.entry(key) {
+            std::collections::btree_map::Entry::Vacant(v) => v.insert(Group {
+                rec: rec.clone(),
+                run: run.clone(),
+                entry: entry.clone(),
+                value: value.to_string(),
+                cat,
+                bad_name,
+                device,
+                n: 0,
+                ips: BTreeSet::new(),
+            }),
+            std::collections::btree_map::Entry::Occupied(o) => {
+                let g = o.into_mut();
+                if rec_order(rec) < rec_order(&g.rec) {
+                    g.rec = rec.clone();
+                    g.run = run.clone();
+                    g.entry = entry.clone();
+                    g.value = value.to_string();
+                    g.bad_name = bad_name;
+                }
+                g
+            }
+        };
         g.n = g.n.saturating_add(1);
         if let Some(ip) = ip
             && g.ips.len() < 16
@@ -1695,5 +1717,89 @@ mod tests {
             "name lookup must not reuse empty address memo under the same text"
         );
         assert_eq!(name_hits[0].raw, "||3.4^");
+    }
+
+    #[test]
+    fn tally_keeps_earliest_record_entry_and_value_when_out_of_order() {
+        let mut model = Model::default();
+        let mut profile = crate::config::model::ProfileDef {
+            id: "p1".into(),
+            name: "p1".into(),
+            ..Default::default()
+        };
+        profile.traffic_alerts.feed_categories = vec!["security".into()];
+        model.profiles.insert("p1".into(), profile);
+        model.feeds.insert(
+            "f-sec".into(),
+            crate::config::model::FeedDef {
+                id: "f-sec".into(),
+                name: "sec".into(),
+                category: crate::config::model::Category::Security,
+                ..Default::default()
+            },
+        );
+
+        let run_early = SeenRun {
+            id: 1,
+            feed: "f-sec".into(),
+            at: Timestamp::from_second(1_800_000_100).unwrap(),
+        };
+        let run_late = SeenRun {
+            id: 2,
+            feed: "f-sec".into(),
+            at: Timestamp::from_second(1_800_000_200).unwrap(),
+        };
+        let parse_rule = |text: &str| match picket_rules::classify::classify_adblock_line(text, false) {
+            picket_rules::classify::Line::Items(items) => match items.as_slice() {
+                [picket_rules::classify::Item::Rule(r)] => r.clone(),
+                other => panic!("expected rule, got {other:?}"),
+            },
+            other => panic!("expected rule, got {other:?}"),
+        };
+        let entry_early = Arc::new(Added {
+            run: 1,
+            feed: "f-sec".into(),
+            entry: 10,
+            rule: parse_rule("||a.shared.example^"),
+            raw: "||a.shared.example^".into(),
+            line: Some(1),
+        });
+        let entry_late = Arc::new(Added {
+            run: 2,
+            feed: "f-sec".into(),
+            entry: 20,
+            rule: parse_rule("||b.shared.example^"),
+            raw: "||b.shared.example^".into(),
+            line: Some(2),
+        });
+        let make_rec = |seq: i64, ts: &str, qname: &str| {
+            Arc::new(Rec {
+                edge: "e1".into(),
+                boot: "b1".into(),
+                seq,
+                ts: ts.into(),
+                client_ip: "192.0.2.10".into(),
+                profile: Some("p1".into()),
+                qname: qname.into(),
+                ..Default::default()
+            })
+        };
+        let rec_late = make_rec(2, "2026-12-01T10:05:00.000000Z", "b.shared.example");
+        let rec_early = make_rec(1, "2026-12-01T10:01:00.000000Z", "a.shared.example");
+
+        let mut tally = Tally::default();
+        // Later record arrives first, earlier second.
+        tally.add(&model, &run_late, &entry_late, &rec_late, "b.shared.example");
+        tally.add(&model, &run_early, &entry_early, &rec_early, "a.shared.example");
+
+        assert_eq!(tally.groups.len(), 1);
+        let g = tally.groups.values().next().unwrap();
+        assert_eq!(g.n, 2);
+        assert_eq!(g.rec.seq, 1);
+        assert_eq!(g.rec.ts, "2026-12-01T10:01:00.000000Z");
+        assert_eq!(g.run.id, 1);
+        assert_eq!(g.entry.entry, 10);
+        assert_eq!(g.value, "a.shared.example");
+        assert_eq!(g.bad_name, "a.shared.example");
     }
 }

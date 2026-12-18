@@ -472,7 +472,7 @@ fn a_new_generation_never_joins_another_generations_history() {
             vec![connected("h:9", T0 + 29 * H, PHONE, ap(AP1))],
         ),
     );
-    assert_eq!(enrich_in(&c, GEN, SITE, T0 + 31 * H).unwrap(), 0);
+    assert_eq!(enrich_in(&c, GEN, SITE, T0 + 31 * H).unwrap().ids().len(), 0);
     assert_eq!(load(&c, a).unwrap().unwrap().location, Location::Unknown);
     let mut mine = history(
         "b4",
@@ -482,7 +482,7 @@ fn a_new_generation_never_joins_another_generations_history() {
     );
     mine.generation = "g2".into();
     store(&c, &mine);
-    assert_eq!(enrich_in(&c, "g2", SITE, T0 + 31 * H).unwrap(), 1);
+    assert_eq!(enrich_in(&c, "g2", SITE, T0 + 31 * H).unwrap().ids().len(), 1);
     assert_eq!(load(&c, a).unwrap().unwrap().ap_mac.as_deref(), Some(AP2));
 }
 
@@ -612,7 +612,7 @@ fn alert_context_is_enriched_late_and_survives_purge() {
             vec![connected("h:1", T0 + H, LAPTOP, port(SW1, 3))],
         ),
     );
-    assert_eq!(enrich_in(&c, GEN, SITE, T0 + 5 * H).unwrap(), 1);
+    assert_eq!(enrich_in(&c, GEN, SITE, T0 + 5 * H).unwrap().ids().len(), 1);
     let filled = load(&c, a).unwrap().unwrap();
     assert_eq!((filled.location, filled.port), (Location::Observed, Some(3)));
     assert_eq!(filled.confidence, Confidence::Observed);
@@ -635,7 +635,13 @@ fn alert_context_is_enriched_late_and_survives_purge() {
             vec![connected("h:2", T0 + 9 * H, PHONE, ap(AP1))],
         ),
     );
-    assert_eq!(enrich_in(&c, GEN, SITE, T0 + 10 * H + ENRICH_MS + 1).unwrap(), 0);
+    assert_eq!(
+        enrich_in(&c, GEN, SITE, T0 + 10 * H + ENRICH_MS + 1)
+            .unwrap()
+            .ids()
+            .len(),
+        0
+    );
     assert_eq!(load(&c, b).unwrap().unwrap().location, Location::Unknown);
 
     // History purged: the alerts keep what they saw.
@@ -855,8 +861,8 @@ fn enrichment_rotates_past_unresolved_alerts() {
             vec![connected("h:1", T0 + H, LAPTOP, port(SW1, 3))],
         ),
     );
-    assert_eq!(enrich_in(&c, GEN, SITE, T0 + 3 * H).unwrap(), 0);
-    assert_eq!(enrich_in(&c, GEN, SITE, T0 + 3 * H).unwrap(), 1);
+    assert_eq!(enrich_in(&c, GEN, SITE, T0 + 3 * H).unwrap().ids().len(), 0);
+    assert_eq!(enrich_in(&c, GEN, SITE, T0 + 3 * H).unwrap().ids().len(), 1);
     assert_eq!(load(&c, id).unwrap().unwrap().port, Some(3));
 }
 
@@ -1217,7 +1223,7 @@ fn enrichment_takes_a_more_recent_stale_place() {
             vec![connected("h:2", T0 + H, LAPTOP, port(SW1, 7))],
         ),
     );
-    assert_eq!(enrich_in(&c, GEN, SITE, T0 + 3 * H).unwrap(), 1);
+    assert_eq!(enrich_in(&c, GEN, SITE, T0 + 3 * H).unwrap().ids().len(), 1);
     assert_eq!(place(), (Location::Stale, Some(7)));
 }
 
@@ -1276,4 +1282,245 @@ fn device_display_name_prefers_topology_then_site_snapshot() {
         super::device_display_name(&c, &rec(T0 + H, Some(GUEST1), "192.168.1.99")).unwrap(),
         None
     );
+}
+
+#[test]
+fn vpn_query_with_network_excludes_snapshot_without_network() {
+    let c = db();
+    let mut no_net = observed("s:1", T0, LAPTOP, port(SW1, 3), &["192.0.2.50"]);
+    no_net.network = None;
+    store(&c, &snapshot("s1", T0, vec![no_net]));
+
+    let mut vpn_rec = rec(T0 + H, None, "192.0.2.50");
+    vpn_rec.network = Some("vpn".into());
+    let ctx = context_at(&c, &Facts::of(&vpn_rec), &ts(T0 + H)).unwrap();
+    assert_eq!(ctx.identity, Identity::Unknown);
+    assert_eq!(ctx.mac, None);
+
+    // Without a network on the record, the network-less snapshot can still match.
+    let mut plain_rec = rec(T0 + H, None, "192.0.2.50");
+    plain_rec.network = None;
+    let ctx = context_at(&c, &Facts::of(&plain_rec), &ts(T0 + H)).unwrap();
+    assert_eq!(ctx.identity, Identity::Inferred);
+    assert_eq!(ctx.mac.as_deref(), Some(LAPTOP));
+}
+
+#[test]
+fn wifi_roam_uses_last_connected_snapshot_name() {
+    let c = db();
+    let mut snap = observed("s:1", T0, PHONE, ap(AP1), &["192.0.2.11"]);
+    snap.name = Some("Phone Alpha".into());
+    store(&c, &snapshot("s1", T0, vec![snap]));
+    let mut roam = connected("h:roam", T0 + 10_000, PHONE, ap(AP2));
+    roam.name = None;
+    store(&c, &history("h1", T0, T0 + 60_000, vec![roam]));
+
+    let ctx = context_at(
+        &c,
+        &Facts::of(&rec(T0 + 20_000, Some(PHONE), "192.0.2.11")),
+        &ts(T0 + 20_000),
+    )
+    .unwrap();
+    assert_eq!(ctx.ap_mac.as_deref(), Some(AP2));
+    assert_eq!(ctx.name.as_deref(), Some("Phone Alpha"));
+
+    // A newer connected snapshot that intentionally cleared the name does not resurrect the old one.
+    let mut cleared = observed("s:2", T0 + 30_000, PHONE, ap(AP2), &["192.0.2.11"]);
+    cleared.name = None;
+    store(&c, &snapshot("s2", T0 + 30_000, vec![cleared]));
+    let ctx = context_at(
+        &c,
+        &Facts::of(&rec(T0 + 35_000, Some(PHONE), "192.0.2.11")),
+        &ts(T0 + 35_000),
+    )
+    .unwrap();
+    assert_eq!(ctx.name, None);
+}
+
+#[test]
+fn mac_for_addr_excludes_device_that_moved_to_another_network() {
+    let c = db();
+    let mut snap = observed("s:1", T0, PHONE, ap(AP1), &["192.0.2.25"]);
+    snap.network = Some("lan".into());
+    store(&c, &snapshot("s1", T0, vec![snap]));
+
+    let mut moved = connected("h:move", T0 + 10_000, PHONE, ap(AP2));
+    moved.network = Some("guest".into());
+    store(&c, &history("h1", T0, T0 + 60_000, vec![moved]));
+
+    // Query on `lan` without MAC must not match PHONE now on `guest`.
+    let mut on_lan = rec(T0 + 20_000, None, "192.0.2.25");
+    on_lan.network = Some("lan".into());
+    let ctx = context_at(&c, &Facts::of(&on_lan), &ts(T0 + 20_000)).unwrap();
+    assert_eq!(ctx.mac, None);
+
+    // Query without a network must also not match PHONE after it left the snapshot's network.
+    let mut no_net = rec(T0 + 20_000, None, "192.0.2.25");
+    no_net.network = None;
+    let ctx = context_at(&c, &Facts::of(&no_net), &ts(T0 + 20_000)).unwrap();
+    assert_eq!(ctx.mac, None);
+}
+
+#[test]
+fn removed_port_label_is_stored_and_not_recovered_from_obsolete_snapshot() {
+    let c = db();
+    let mut labelled = observed("s:1", T0, LAPTOP, port(SW1, 3), &["192.0.2.10"]);
+    labelled.uplink.port_name = Some("Desk 3".into());
+    store(&c, &snapshot("s1", T0, vec![labelled]));
+
+    let mut removed = observed("s:2", T0 + 10_000, LAPTOP, port(SW1, 3), &["192.0.2.10"]);
+    removed.uplink.port_name = None;
+    let ack = store_batch(&c, &snapshot("s2", T0 + 10_000, vec![removed]), T0 + 10_000).unwrap();
+    assert_eq!(
+        ack.duplicates, 0,
+        "clearing a port label must not be treated as unchanged"
+    );
+
+    // Snapshot itself shows no label.
+    let ctx = context_at(
+        &c,
+        &Facts::of(&rec(T0 + 15_000, Some(LAPTOP), "192.0.2.10")),
+        &ts(T0 + 15_000),
+    )
+    .unwrap();
+    assert_eq!(ctx.port_name, None);
+
+    // Later history row on the same port must not recover the obsolete "Desk 3" label.
+    store(
+        &c,
+        &history(
+            "h1",
+            T0 + 10_000,
+            T0 + 30_000,
+            vec![connected("h:1", T0 + 20_000, GUEST1, port(SW1, 3))],
+        ),
+    );
+    let ctx = context_at(
+        &c,
+        &Facts::of(&rec(T0 + 25_000, Some(GUEST1), "192.0.2.15")),
+        &ts(T0 + 25_000),
+    )
+    .unwrap();
+    assert_eq!(ctx.port, Some(3));
+    assert_eq!(ctx.port_name, None);
+}
+
+#[test]
+fn capture_in_orders_sub_millisecond_queries_correctly() {
+    let c = db();
+    store(
+        &c,
+        &snapshot(
+            "s1",
+            T0,
+            vec![
+                observed("s:1", T0, LAPTOP, port(SW1, 3), &["192.0.2.10"]),
+                observed("s:2", T0, PHONE, port(SW1, 8), &["192.0.2.11"]),
+            ],
+        ),
+    );
+    let a = alert(&c, "subms");
+    let mut later = rec(T0 + H, Some(PHONE), "192.0.2.11");
+    later.seq = 2;
+    later.ts = format!("{}.000900Z", &ts(T0 + H)[..19]);
+    let mut earlier = rec(T0 + H, Some(LAPTOP), "192.0.2.10");
+    earlier.seq = 1;
+    earlier.ts = format!("{}.000100Z", &ts(T0 + H)[..19]);
+
+    capture_in(&c, a, &later, &ts(T0 + H)).unwrap();
+    assert_eq!(load(&c, a).unwrap().unwrap().mac.as_deref(), Some(PHONE));
+
+    // Earlier query in the exact same millisecond replaces the later one.
+    capture_in(&c, a, &earlier, &ts(T0 + H)).unwrap();
+    let kept = load(&c, a).unwrap().unwrap();
+    assert_eq!(kept.mac.as_deref(), Some(LAPTOP));
+    assert_eq!(kept.at, earlier.ts);
+
+    // Re-capturing the later query does not overwrite the earlier one.
+    capture_in(&c, a, &later, &ts(T0 + H)).unwrap();
+    assert_eq!(load(&c, a).unwrap().unwrap().mac.as_deref(), Some(LAPTOP));
+}
+
+#[test]
+fn late_disconnection_clears_stale_port_neighbours_during_enrichment() {
+    let c = db();
+    store(
+        &c,
+        &snapshot(
+            "s1",
+            T0,
+            vec![
+                observed("s:1", T0, LAPTOP, port(SW1, 3), &["192.0.2.10"]),
+                observed("s:2", T0, GUEST1, port(SW1, 3), &["192.0.2.15"]),
+            ],
+        ),
+    );
+    let a = alert(&c, "disc-nb");
+    // Uncovered time -> Stale location, so enrich_until_ms stays active.
+    capture_in(&c, a, &rec(T0 + H, Some(LAPTOP), "192.0.2.10"), &ts(T0 + H)).unwrap();
+    let before = load(&c, a).unwrap().unwrap();
+    assert_eq!(before.location, Location::Stale);
+    assert_eq!(before.neighbours.len(), 1);
+    assert!(!before.flags.iter().any(|f| f == "disconnected"));
+
+    // Late disconnection arrives before the query time (still without covering the query).
+    let disc = TopologyEvent {
+        key: "h:disc".into(),
+        at_ms: T0 + 10_000,
+        mac: LAPTOP.into(),
+        kind: TopologyKind::Disconnected,
+        source: TopologySource::History,
+        ..Default::default()
+    };
+    store(&c, &history("h1", T0, T0 + 20_000, vec![disc]));
+
+    let touched = enrich_in(&c, GEN, SITE, T0 + 2 * H).unwrap();
+    assert!(touched.ids().contains(&a));
+    let after = load(&c, a).unwrap().unwrap();
+    assert!(after.flags.iter().any(|f| f == "disconnected"));
+    assert!(after.neighbours.is_empty(), "stale neighbours must be cleared");
+}
+
+#[test]
+fn late_membership_updates_stale_groups_on_alert_without_location_change() {
+    let c = db();
+    store(
+        &c,
+        &snapshot(
+            "s1",
+            T0,
+            vec![observed("s:1", T0, LAPTOP, port(SW1, 3), &["192.0.2.10"])],
+        ),
+    );
+    let site_with = |groups: &[&str], listed: bool| -> picket_api::unifi::SiteInventory {
+        let clients = if listed {
+            serde_json::json!([{"mac": LAPTOP, "name": "Laptop", "groups": groups, "active": true}])
+        } else {
+            serde_json::json!([])
+        };
+        serde_json::from_value(serde_json::json!({
+            "id": SITE, "name": "default", "desc": "Home",
+            "networks": [], "clients": clients, "devices": [], "groups": [], "tags": []
+        }))
+        .unwrap()
+    };
+    store_membership(&c, GEN, &site_with(&["g-old"], true), "r1", T0).unwrap();
+
+    let a = alert(&c, "late-mem");
+    capture_in(&c, a, &rec(T0 + H, Some(LAPTOP), "192.0.2.10"), &ts(T0 + H)).unwrap();
+    assert_eq!(load(&c, a).unwrap().unwrap().membership, vec!["g-old"]);
+
+    // Newer membership at or before query time changes groups while location stays unchanged.
+    store_membership(&c, GEN, &site_with(&["g-new"], true), "r2", T0 + 10_000).unwrap();
+    let touched = enrich_in(&c, GEN, SITE, T0 + 2 * H).unwrap();
+    assert!(touched.ids().contains(&a));
+    assert_eq!(load(&c, a).unwrap().unwrap().membership, vec!["g-new"]);
+
+    // Unlisting the device clears membership as well.
+    store_membership(&c, GEN, &site_with(&[], false), "r3", T0 + 20_000).unwrap();
+    let touched = enrich_in(&c, GEN, SITE, T0 + 2 * H).unwrap();
+    assert!(touched.ids().contains(&a));
+    let after = load(&c, a).unwrap().unwrap();
+    assert!(after.membership.is_empty());
+    assert!(after.membership_at.is_none());
 }
