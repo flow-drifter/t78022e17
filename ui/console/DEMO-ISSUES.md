@@ -10,18 +10,18 @@ All ten bugs and both clarity issues have been fixed in the offline console. [Re
 
 | Finding | Verified behaviour |
 | --- | --- |
-| 1 | [Edge validation](model.ts#L1433) runs before writing the gateway alias or profiles. Refreshing after a rejected save shows the original values. |
-| 2 | [Records](details.tsx#L400) clears selections and edit positions when the saved list changes. Searching and paging the same list preserve selections. |
-| 3 | [Deletion](actions.tsx#L222) waits for the operator to apply or cancel pending edits. This covers shared resource editors and [edges](edges.tsx#L440). |
+| 1 | [Edge validation](model.ts#L1441) runs before writing the gateway alias or profiles. Refreshing after a rejected save shows the original values. |
+| 2 | [Records](details.tsx#L395) clears selections and edit positions when the saved list changes. Searching and paging the same list preserve selections. |
+| 3 | [Deletion](actions.tsx#L223) waits for the operator to apply or cancel pending edits. This covers shared resource editors and [edges](edges.tsx#L442). |
 | 4 | [Query filters](app.tsx#L105) travel with the URL. Back restores both dashboard decisions and filters picked in Queries. |
-| 5 | [Chart taps](shared.tsx#L815) keep the selected interval visible. A horizontal touch drag of at least eight pixels can zoom the query chart. |
+| 5 | [Chart taps](shared.tsx#L836) keep the selected interval visible. A horizontal touch drag of at least eight pixels can zoom the query chart. |
 | 6 | [Filter chips](styles.css#L705) scroll within a fifth of the viewport height. Ten device filters leave room for results at 320 × 568. |
 | 7 | [Keyboard focus](app.tsx#L574) moves into the inspector, skips covered controls and returns to the selected row on close. |
-| 8 | [Import drafts](actions.tsx#L492) survive switching to Export and changing between supported formats. Incompatible changes ask before dropping input. |
+| 8 | [Import drafts](actions.tsx#L493) survive switching to Export and changing between supported formats. Incompatible changes ask before dropping input. |
 | 9 | [Diagnostics](administration.tsx#L196) returns to the newest match on search, filtering and Follow updates. |
 | 10 | [Global search](app.tsx#L448) resets the collection only after navigation is accepted. Keep editing retains the draft and filters. |
 | 11 | [Empty Queries](collections.tsx#L955) suggests widening the range or resetting zoom. |
-| 12 | [Lookup activity](lookup.tsx#L272) shows custom time bounds and a Reset zoom action for inherited zoom. Lookup providers also has a time picker. |
+| 12 | [Lookup activity](lookup.tsx#L274) shows custom time bounds and a Reset zoom action for inherited zoom. Lookup providers also has a time picker. |
 
 ## Original high priority findings
 

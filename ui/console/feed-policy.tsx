@@ -3,7 +3,7 @@ import { ListFilter, ShieldCheck } from "lucide-react";
 import type { FeedDef, FeedFormat, ModeSpec, Modes } from "../src/api/schema";
 import { feedDefaults } from "../src/test/feed-core";
 import { parseDuration } from "../src/lib/format";
-import { Choice, SettingLabel, SettingsGroup, Toggle } from "./shared";
+import { Choice, SettingInput, SettingLabel, SettingsGroup, Toggle } from "./shared";
 
 // The fourth output mode is proposed for Core. Keep it local to the preview.
 export type FeedModes = Modes & { suricata?: ModeSpec };
@@ -74,7 +74,7 @@ export function useFeedPolicy(feed: FeedDef | undefined, format: FeedFormat, dow
       <div className="field">
         <SettingLabel label="Change limit (%)" htmlFor={id + "limit"}
           help={"Picket adds up additions and removals for each rule type. It holds an update if the count exceeds this share of the previous total and is over " + String(gates.min_change_allowance) + " changes."} />
-        <input id={id + "limit"} type="number" required step="any" min={0} max={100}
+        <SettingInput id={id + "limit"} aria-label="Change limit (%)" type="number" required step="any" min={0} max={100}
           value={Number.isFinite(limit) ? limit : ""}
           onChange={(e) => set({ ...draft, update_gates: { ...draft.update_gates, max_change_ratio: e.target.valueAsNumber / 100 } })} />
       </div>

@@ -2101,11 +2101,11 @@ a:hover .profile {
   min-height: 35px;
   gap: 12px;
 }
+/* Reserve the help button's width on the last line, even when the label wraps. */
 .setting-label {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
   min-width: 0;
+  padding-right: 27px;
+  line-height: 18px;
 }
 .setting-label label {
   cursor: pointer;
@@ -2116,7 +2116,8 @@ a:hover .profile {
   flex: none;
   width: 26px;
   height: 26px;
-  margin-block: -4px;
+  vertical-align: middle;
+  margin: -5px -27px -3px 1px;
   color: var(--muted);
   border-radius: 6px;
 }
@@ -3068,7 +3069,51 @@ a:hover .profile {
   height: 28px;
 }
 .edge-field {
-  grid-template-columns: minmax(0, 1fr) 87px 24px;
+  grid-template-columns: minmax(0, 1fr) 138px 24px;
+  container: setting / inline-size;
+}
+@container setting (max-width: 305px) {
+  .edge-field:has(input[type="number"]) > .field-source {
+    grid-column: 1/3;
+  }
+  .edge-field:has(input[type="number"]) > .reset-field {
+    grid-area: 1/3;
+  }
+  .edge-field > :is(.unit-input, input[type="number"]) {
+    grid-column: 1/-1;
+  }
+}
+.unit-input {
+  position: relative;
+  min-width: 0;
+  --unit-space: 64px;
+}
+.unit-input[data-unit="days"] { --unit-space: 44px; }
+.unit-input[data-unit="MiB"] { --unit-space: 39px; }
+.unit-input[data-unit="ms"] { --unit-space: 34px; }
+.unit-input[data-unit="%"] { --unit-space: 28px; }
+/* Keep numeric validation and keyboard stepping without a spinner between value and unit. */
+input[type="number"] {
+  appearance: textfield;
+}
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button {
+  appearance: none;
+  margin: 0;
+}
+.inline-edit .unit-input input[type="number"] {
+  padding-right: var(--unit-space);
+  text-align: right;
+}
+.unit-input > span {
+  position: absolute;
+  inset: 0 10px 0 auto;
+  display: flex;
+  align-items: center;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--muted);
+  pointer-events: none;
 }
 .edge-field:has(.switch) {
   grid-template-columns: minmax(0, 1fr) 31px 24px;
@@ -3569,7 +3614,7 @@ a:hover .profile {
   margin: 0;
   padding: 7px 0;
   border-top: 1px solid var(--line);
-  grid-template-columns: minmax(0, 1fr) min(38%, 172px) 24px;
+  grid-template-columns: minmax(0, 1fr) clamp(138px, 38%, 172px) 24px;
 }
 .system-settings .field-source .field-description {
   white-space: normal;
@@ -3758,6 +3803,16 @@ a:hover .profile {
   flex-wrap: wrap;
   margin-top: 16px;
 }
+.suricata-download {
+  margin-top: 16px;
+}
+.suricata-download + .suricata-download {
+  border-top: 1px solid var(--line);
+  padding-top: 16px;
+}
+.suricata-download p {
+  margin: 4px 0 10px;
+}
 .browser-controls .choice {
   flex: 1 1 180px;
   height: var(--control-height);
@@ -3854,7 +3909,7 @@ a:hover .profile {
 .ttl-fields { grid-column: 1/-1; }
 .ttl-fields {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 138px), 1fr));
   gap: 12px;
 }
 .provider-order {
@@ -3888,8 +3943,7 @@ a:hover .profile {
   min-width: 0;
   min-height: 32px;
 }
-.rule-toggle > svg { flex-shrink: 0; }
-.rule-toggle[aria-expanded="false"] > svg { transform: rotate(-90deg); }
+.rule-toggle > svg { flex-shrink: 0; color: var(--sub); }
 .rule-toggle small { color: var(--muted); }
 .condition-head { justify-content: space-between; }
 .rule-edit {
@@ -3974,6 +4028,9 @@ a:hover .profile {
   background: var(--canvas);
   border-color: var(--edge);
   height: 33px;
+}
+.record-counts .facts + h3 {
+  margin-top: 12px;
 }
 .record-counts summary {
   display: flex;
@@ -4125,7 +4182,7 @@ a:hover .profile {
 .administration .inline-footer {position:static;margin-top:14px;padding:12px 0 0}
 .administration .inline-edit input:not([type="checkbox"]) {background:var(--canvas);border:1px solid var(--line)}
 .administration p {color:var(--muted);line-height:1.5}
-.administration .edge-field {grid-template-columns:minmax(0,1fr) min(35%,132px) 24px;padding:8px 0}
+.administration .edge-field {padding:8px 0}
 .administration summary {cursor:pointer}
 .log-tools {display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:0 var(--pad) 14px}
 .log-tools .choice {width:auto;min-width:100px;max-width:min(100%,230px)}

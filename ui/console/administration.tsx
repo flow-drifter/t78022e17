@@ -7,7 +7,7 @@ import { PROCESSES, SEVERITIES, WINDOWS, WINDOW_SECONDS } from "../src/features/
 import { InlineEdit } from "./actions";
 import type { DetailProps } from "./inventory";
 import { saveFile } from "./recovery";
-import { alertTone, Choice, GatewayLabel, InheritedField, Pop, Toggle, editMark } from "./shared";
+import { alertTone, Choice, GatewayLabel, SettingInput, InheritedField, Pop, Toggle, editMark } from "./shared";
 import { capitalise, DataTable, FilterPanel, limit, toggle, type FilterGroup, type Selections } from "./table";
 
 type Context = Pick<DetailProps, "demo" | "data" | "changed" | "go">;
@@ -95,7 +95,7 @@ export function Administration({ ctx }: { ctx: Context }) {
               baseline={String(base)}
               reset={minutes[key] !== String(base) ? () => setMinutes({ ...minutes, [key]: String(base) }) : undefined}
             >
-              <input
+              <SettingInput
                 aria-label={label}
                 required
                 type="number"

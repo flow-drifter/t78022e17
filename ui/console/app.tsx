@@ -934,7 +934,7 @@ function App() {
         ) : page === "diagnostics" ? (
           <Diagnostics key={[reset, id, search].join("-")} ctx={ctx} source={id} search={search} />
         ) : page === "ids" ? (
-          <IdsIntegration data={data} id={id} go={go} />
+          <IdsIntegration id={id} {...ctx} />
         ) : page === "health" ? (
           <SystemStatus demo={demo} data={data} />
         ) : page === "overview" ? (

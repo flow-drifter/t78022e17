@@ -1,6 +1,6 @@
 import { timestamp } from "./time";
 import { useState } from "react";
-import { ChevronDown, Eraser, FlaskConical, Plus, X } from "lucide-react";
+import { Check, Eraser, FlaskConical, Pencil, Plus, X } from "lucide-react";
 import { encryptedGroupProblem, lookupGroupProblem } from "../src/features/network/references";
 import { isIpAddress } from "../src/lib/ip";
 import { Action, ActionHint, OrderButtons, QuickActions } from "./actions";
@@ -130,6 +130,7 @@ export function VerdictRules({ rules, change }: { rules: DnsRule[]; change: (rul
           patch({ when });
         };
         const summary = ruleSummary(rule);
+        const editing = active === rule.id;
         const remaining = keys.filter((k) => rule.when[k] === undefined);
         return (
           <div key={rule.id} className="verdict-rule">
@@ -137,19 +138,20 @@ export function VerdictRules({ rules, change }: { rules: DnsRule[]; change: (rul
               <button
                 type="button"
                 className="rule-toggle"
-                aria-expanded={active === rule.id}
-                aria-controls={active === rule.id ? "rule-" + rule.id : undefined}
-                onClick={() => edit(active === rule.id ? undefined : rule.id)}
+                aria-label={editing ? `Finish editing rule ${i + 1}` : `Edit rule ${i + 1}, ${summary}, ${rule.verdict}`}
+                aria-expanded={editing}
+                aria-controls={editing ? "rule-" + rule.id : undefined}
+                onClick={() => edit(editing ? undefined : rule.id)}
               >
-                <ChevronDown size={14} />
-                <span title={summary}>
-                  {i + 1}. {summary}
+                {editing ? <Check size={14} /> : <Pencil size={14} />}
+                <span title={editing ? undefined : summary}>
+                  {editing ? `Rule ${i + 1}` : `${i + 1}. ${summary}`}
                 </span>
-                <small>{rule.verdict}</small>
+                {!editing && <small>{rule.verdict}</small>}
               </button>
               {rules.length > 1 && <OrderButtons items={rules} index={i} name={`rule ${(i + 1)}`} move={change} />}
             </div>
-            {active === rule.id && (
+            {editing && (
               <div className="rule-edit" id={"rule-" + rule.id}>
                 <div className="field">
                   <SettingLabel label="Verdict" help="Block reports a threat. Clean reports no threat. Unknown means this provider cannot decide. The profile determines whether a verdict can stop a request." />

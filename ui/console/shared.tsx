@@ -1,7 +1,7 @@
 import { required } from "../demo/required";
 import { timestamp } from "./time";
 import { newKind } from "./catalog";
-import { useId, useRef, useState, type ReactNode } from "react";
+import { useId, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { DeviceArt } from "./art";
 import { Select } from "@base-ui/react/select";
 import { Popover } from "@base-ui/react/popover";
@@ -100,11 +100,31 @@ export function EmptyOverrides({ showAll }: { showAll: () => void }) {
   );
 }
 
+// Keep the full name for assistive technology, setting search and deep links.
+// Only fixed numeric units move beside the value. Qualifiers like (UTC) stay put.
+export function settingCaption(label: string) {
+  const match = / \((days|minutes|seconds|ms|MiB|%)\)$/.exec(label);
+  return match ? { text: label.slice(0, match.index), unit: match[1] } : { text: label };
+}
+
+export function SettingInput(props: ComponentProps<"input"> & { "aria-label": string }) {
+  const { unit } = settingCaption(props["aria-label"]);
+  if (!unit) return <input {...props} />;
+  return (
+    <span className="unit-input" data-unit={unit}>
+      <input {...props} />
+      <span aria-hidden="true">{unit}</span>
+    </span>
+  );
+}
+
 export function SettingLabel({ label, help, htmlFor }: { label: string; help?: string; htmlFor?: string }) {
-  if (!help) return htmlFor ? <label htmlFor={htmlFor}>{label}</label> : label;
+  const { text } = settingCaption(label);
+  const caption = htmlFor ? <label htmlFor={htmlFor}>{text}</label> : text;
+  if (!help) return caption;
   return (
     <span className="setting-label">
-      {htmlFor ? <label htmlFor={htmlFor}>{label}</label> : label}
+      {caption}
       <Popover.Root modal={false}>
         <Popover.Trigger type="button" className="setting-help" aria-label={"Help for " + label} openOnHover closeDelay={100}>
           <CircleQuestionMark size={14} aria-hidden />
@@ -112,7 +132,7 @@ export function SettingLabel({ label, help, htmlFor }: { label: string; help?: s
         <Popover.Portal>
           <Popover.Positioner className="floating" side="top" sideOffset={5} collisionPadding={10}>
             <Popover.Popup className="popup setting-explanation">
-              <Popover.Title>{label}</Popover.Title>
+              <Popover.Title>{text}</Popover.Title>
               <Popover.Description>{help}</Popover.Description>
             </Popover.Popup>
           </Popover.Positioner>
@@ -142,10 +162,11 @@ export function InheritedField({
   inline?: boolean;
 }) {
   const status = reset ? "Overridden" : source;
+  const { unit } = settingCaption(label);
   return (
     <div className={"inherited-field" + (inline ? " edge-field" : "")} role="group" aria-label={label + " · " + status}>
       <span className="field-source">
-        {help ? <SettingLabel label={label} help={help} /> : label}
+        <SettingLabel label={label} help={help} />
         {description && <small className="field-description">{description}</small>}
         <small className={reset ? "blue" : "muted"} title={status}>
           {status}
@@ -156,7 +177,7 @@ export function InheritedField({
         <button
           type="button"
           className="icon reset-field"
-          title={"Reset to " + source + " · " + baseline}
+          title={"Reset to " + source + " · " + baseline + (unit && baseline !== "No cap" ? " " + unit : "")}
           aria-label={"Reset " + label + " to default"}
           onClick={reset}
         >

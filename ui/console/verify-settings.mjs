@@ -25,6 +25,8 @@ try {
   for (const width of [1366, 360]) {
     await page.setViewportSize({ width, height: 700 });
     await find("resolved alerts");
+    const result = page.locator('.matches a[href="#settings/retention/long-term-storage-days"]');
+    assert.equal(await result.locator("span").first().innerText(), "Long-term storage");
     await page.keyboard.press("Enter");
     await checkFocus('input[aria-label="Long-term storage (days)"]');
     assert.equal(new URL(page.url()).hash, "#settings/retention/long-term-storage-days");

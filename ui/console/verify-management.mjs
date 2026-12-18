@@ -330,17 +330,24 @@ try {
     await row("Common blocks");
     assert.doesNotMatch(await panel.innerText(), /Source feeds|Source versions|Gateway delivery/);
     assert.equal(await panel.locator(".subscription").count(), 0);
-    await followLink("Suricata rules URL");
-    const rulesUrl = at(".subscription code");
+    await followLink("Suricata downloads");
+    const rulesUrl = at(".suricata-download.subscription code");
+    assert.match(await at(".suricata-download .subscription code").innerText(), /\/lists\/block-common\.suricata\.tar\.gz$/);
     assert.match(await rulesUrl.innerText(), /\/lists\/block-common\.rules$/);
     await field("Bundle").click();
     const options = page.getByRole("option");
     await options.first().waitFor();
     assert.deepEqual((await options.allTextContents()).sort(), [
       "Common IDS rules · IDS",
+      "Common allows · Allow",
       "Common blocks · Block",
+      "Kids: video and social · Block",
+      "Social networks (trial) · Block",
     ]);
-    await page.getByRole("option", { name: "Common IDS rules · IDS" }).click();
+    await page.getByRole("option", { name: "Kids: video and social · Block" }).click();
+    assert.match(await at(".subscription code").innerText(), /\/lists\/block-kids\.suricata\.tar\.gz$/);
+    await choose("Bundle", "Common IDS rules · IDS");
+    assert.equal(await at(".suricata-download .switch").count(), 0);
     assert.match(await rulesUrl.innerText(), /\/lists\/ids-common\.rules$/);
     await nav("Bundles");
     await row("Common blocks");
@@ -380,11 +387,11 @@ try {
     await multi("Rule types", "IP");
     await save();
     await panel.getByRole("tab", { name: "Overview", exact: true }).click();
-    await followLink("Suricata rules URL");
+    await followLink("Suricata downloads");
     assert.match(await rulesUrl.innerText(), /\/lists\/block-common\.rules$/);
     await nav("Bundles");
     await row("Common IDS rules");
-    await followLink("Suricata rules URL");
+    await followLink("Suricata downloads");
     assert.match(await rulesUrl.innerText(), /\/lists\/ids-common\.rules$/);
     await nav("Bundles");
     await row("Common IDS rules");
@@ -479,9 +486,11 @@ try {
   }
   await nav("IDS integration");
   await choose("Bundle", "Common blocks · Block");
+  await btn("Copy Suricata archive URL");
+  assert.equal(await page.evaluate(() => window.copiedURL), "https://core.example:8444/lists/block-common.suricata.tar.gz");
   await btn("Copy Suricata rules URL");
   assert.equal(await page.evaluate(() => window.copiedURL), "https://core.example:8444/lists/block-common.rules");
-  const feedback = at('.subscription [role="status"]');
+  const feedback = at('.suricata-download.subscription [role="status"]');
   assert.equal(await feedback.innerText(), "Copied");
   await page.evaluate(() => {
     navigator.clipboard.writeText = async () => { throw new Error("Permission denied"); };
@@ -659,6 +668,19 @@ try {
   assert.match(await at(".inline-footer [role=alert]").innerText(), /already exists/);
   await fill("Name", "Study bundle");
   await save("Create bundle");
+  const studyId = currentId();
+  await followLink("Suricata downloads");
+  const generate = page.getByRole("switch", { name: "Generate rules from domains and IPs" });
+  assert.equal(await generate.isChecked(), false);
+  assert.equal(await at(".subscription code").count(), 0);
+  await generate.click();
+  const pending = page.getByText("Building the first archive…", { exact: true });
+  await pending.waitFor();
+  assert.equal(await at(".subscription code").count(), 0);
+  await pending.waitFor({ state: "hidden", timeout: 9000 });
+  assert.ok((await at(".subscription code").innerText()).endsWith("/lists/" + studyId + ".suricata.tar.gz"));
+  await nav("Bundles");
+  await row("Study bundle");
   await edit();
   assert.match(await panel.innerText(), /School blocks/);
   await expandSettings("Advanced");
@@ -719,6 +741,8 @@ try {
   await fill("Block if", ">= 7");
   await multi("Only check names in", "Study bundle");
   await multi("Query types", "MX");
+  assert.match(await scopeField("Query types").innerText(), /MX/);
+  assert.equal(await scopeField("Query types").locator(".show-tags").count(), 0);
   await multi("Skip names in", "Lookup exclusions");
   await expandSettings("Authentication and routing");
   await choose("Credential", "Partner key");
@@ -847,10 +871,10 @@ try {
   await fill("IPv6 address", "2001:db8::1");
   await fill("Blocked reply lifetime (seconds)", "90");
   await expandSettings("DNS answers");
-  await fill("Minimum", "301");
+  await fill("Minimum (seconds)", "301");
   await btn("Create profile");
   assert.match(await panel.locator("[role=alert]").innerText(), /longest lifetime/);
-  await fill("Maximum", "450");
+  await fill("Maximum (seconds)", "450");
   await choose("Answer checks", "Check every answer");
   await choose("Private reverse lookups", "Send to the upstream group");
   await expandSettings("Traffic alerts");
@@ -868,8 +892,8 @@ try {
   assert.equal(await field("Temporary allows").getAttribute("aria-checked"), "true");
   assert.equal(await field("IPv6 address").inputValue(), "2001:db8::1");
   await expandSettings("DNS answers");
-  assert.equal(await field("Minimum").inputValue(), "301");
-  assert.equal(await field("Maximum").inputValue(), "450");
+  assert.equal(await field("Minimum (seconds)").inputValue(), "301");
+  assert.equal(await field("Maximum (seconds)").inputValue(), "450");
   await expandSettings("Traffic alerts");
   for (const text of ["Privacy", "Check every answer", "Local reputation", "Private names", "Office DNS", "Study bundle"])
     assert.ok((await panel.innerText()).includes(text), text);
@@ -886,7 +910,7 @@ try {
   assert.equal(await field("Temporary allows").getAttribute("aria-checked"), "false");
   assert.equal(await field("Block response").innerText(), "Null address");
   await expandSettings("DNS answers");
-  assert.equal(await field("Maximum").inputValue(), "450");
+  assert.equal(await field("Maximum (seconds)").inputValue(), "450");
   await btn("Delete");
   await btn("Delete profile");
   await nav("Browser integration");
@@ -1290,7 +1314,10 @@ try {
   await edit();
   await expandSettings("Verdict rules");
   assert.equal(await panel.locator(".rule-toggle").count(), 4);
-  await panel.locator(".rule-toggle").first().click();
+  await panel.getByRole("button", { name: /^Edit rule 1,/ }).click();
+  await btn("Finish editing rule 1");
+  assert.equal(await panel.locator(".rule-edit").count(), 0);
+  await panel.getByRole("button", { name: /^Edit rule 1,/ }).click();
   const inheritedId = (await panel.locator(".rule-edit").getAttribute("id")).slice(5);
   await close();
   await findById(inheritedId, /Quad9.*Verdict rule 1/s);
@@ -1733,7 +1760,8 @@ try {
     await save();
     await overview();
     assert.match(await panel.innerText(), /Network default\s+None\s+Additional profiles\s+Kids/);
-    assert.doesNotMatch(await panel.innerText(), /IPv4|IPv6|DNS protection/);
+    assert.match(await panel.locator(".note").filter({ hasText: "Network alert" }).innerText(), /DNS protection interrupted/);
+    assert.doesNotMatch(await panel.locator("section").filter({ hasText: "Network status" }).innerText(), /IPv4|IPv6|DNS protection/);
     await nav("Client Devices");
     await row("Office workstation");
     assert.match(await panel.innerText(), /DNS profile\s+None\s+Assigned by\s+Network default/);
@@ -1749,7 +1777,7 @@ try {
     await save();
     await overview();
     assert.match(await panel.innerText(), /Network default\s+Unmanaged\s+Additional profiles\s+None/);
-    assert.doesNotMatch(await panel.innerText(), /IPv4|IPv6|DNS protection/);
+    assert.doesNotMatch(await panel.locator("section").filter({ hasText: "Network status" }).innerText(), /IPv4|IPv6|DNS protection/);
     await nav("Profiles");
     await create("profile", "None");
     await save("Create profile");

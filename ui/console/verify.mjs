@@ -223,10 +223,10 @@ try {
   assert.deepEqual(await headerPositions(), expandedPositions);
   assert.ok(await at('a[href="#alerts"] b').isVisible());
   assert.equal(await at(".attention-list .attention").count(), 4);
-  await followLink("View all 15 alerts");
+  await followLink("View all 16 alerts");
   assert.match(await at(".segments [aria-pressed=true]").innerText(), /Open/);
-  assert.equal(await at(".grid tbody tr").count(), 15);
-  assert.match(await at(".list-foot").innerText(), /Showing all 15 matching alerts/);
+  assert.equal(await at(".grid tbody tr").count(), 16);
+  assert.match(await at(".list-foot").innerText(), /Showing all 16 matching alerts/);
   assert.equal(await byLabel("Next page").count(), 0);
   const severities = await at(".grid tbody td:nth-child(5)").allTextContents();
   const priority = ["Critical", "Warning", "Info"];
@@ -241,7 +241,7 @@ try {
   const security = await types();
   assert.ok(security.length && security.every((type) => type === "Security"));
   await option("Operational").click();
-  assert.equal((await types()).length, 15);
+  assert.equal((await types()).length, 16);
   await option("Security").click();
   await at(".filter-panel .segments button").filter({ hasText: "Severity" }).click();
   await option("Warning").click();
@@ -414,6 +414,11 @@ try {
   assert.equal(await at(".changes .bucket").count(), 90);
   assert.deepEqual(await barStyle(at(".inspector .changes")), expected);
   await tab("Records");
+  const recordCounts = at(".record-counts");
+  await recordCounts.locator("summary").click();
+  assert.match(await recordCounts.innerText(), /Illustrative DNS split/);
+  assert.equal(await recordCounts.locator("details, button[aria-expanded]").count(), 0);
+  await recordCounts.locator("summary").click();
   const grid = at(".grid.records");
   assert.equal(await grid.locator("tbody tr").count(), 50);
   const pagerGaps = await at(".feed-records .list-foot").evaluate((footer) => {
@@ -443,7 +448,7 @@ try {
   assert.match(await grid.innerText(), /promo-1/);
   assert.match(await at(".feed-records .list-foot").innerText(), /of 120/);
   await click(".record-counts summary");
-  await button("Show rule breakdown");
+  assert.equal(await records.getByRole("button").count(), 0);
   assert.match(await records.innerText(), /Regular expressions \(regex\)/);
   assert.deepEqual(await dnsCounts(), [137632, 43424, 2576, 368]);
   assert.equal(await records.locator("dd").first().innerText(), "184,000");
@@ -451,7 +456,7 @@ try {
   await row("Local IDS rules");
   await click(".record-counts summary");
   assert.doesNotMatch(await panel(), /Record changes/);
-  await button("Show rule breakdown");
+  assert.equal(await records.getByRole("button").count(), 0);
   assert.deepEqual(await dnsCounts(), [1, 0, 0, 1]);
   assert.deepEqual(await records.locator("dd").allTextContents(), ["2", "1", "0"]);
   assert.match(await panel(), /IDS source rules\s+4/);
@@ -843,7 +848,7 @@ try {
   await at(".segments button").filter({ hasText: "All" }).click();
   assert.equal(await at(".grid tbody tr").count(), allAlerts - 1);
   await nav("overview");
-  assert.match(await at(".attention-list").innerText(), /View all 11 alerts/);
+  assert.match(await at(".attention-list").innerText(), /View all 12 alerts/);
   console.log("Alert actions, history and dashboard counts passed.");
   assert.equal(await at('a[href="#edges"]').count(), 0);
   await nav("unifi");
@@ -1206,6 +1211,9 @@ try {
   await button("Cancel");
   assert.equal(await multi.innerText(), "Manual allow");
   await row("Kids: video");
+  await tab("Overview");
+  assert.match(await panel(), /Compiled records/);
+  assert.doesNotMatch(await panel(), /rule breakdown/);
   await tab("Settings");
   assert.ok(await deleteControl.isDisabled());
   assert.ok(page.url().endsWith("/settings"));

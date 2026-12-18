@@ -49,15 +49,25 @@ try {
   await p.locator('a.navlink[href="#alerts"]').click();
   const repaired = p.locator(".workspace tbody tr").filter({ hasText: "IPv4 DNS redirect restored" });
   assert.equal(await repaired.count(), 0);
-  await p.locator(".segments button").filter({ hasText: "Resolved" }).click();
-  assert.match(await repaired.innerText(), /Operational/);
   const gap = p.locator(".workspace tbody tr").filter({ hasText: "DNS protection interrupted" });
   assert.match(await gap.innerText(), /Security/);
   await gap.locator("td:first-child > a").click();
   assert.match(await panel.innerText(), /warning.*75 seconds.*Protection lost.*Protection restored/s);
-  await button("Close details");
+  assert.match(await panel.innerText(), /Traffic during this interval is unknown/);
+  await panel.getByRole("tab", { name: "History" }).click();
+  assert.match(await panel.innerText(), /Repair verified/);
+  assert.doesNotMatch(await panel.innerText(), /Resolved/);
+  await panel.getByRole("tab", { name: "Overview" }).click();
+  await button("Resolve");
+  await p.locator(".segments button").filter({ hasText: "Resolved" }).click();
+  await gap.locator("td:first-child > a").click();
+  await panel.getByRole("tab", { name: "History" }).click();
+  assert.match(await panel.innerText(), /Resolved.*Repair verified/s);
+  await panel.getByRole("tab", { name: "Overview" }).click();
+  await button("Reopen");
+  assert.match(await repaired.innerText(), /Operational/);
   await repaired.locator("td:first-child > a").click();
-  assert.match(await panel.innerText(), /recreated the missing UniFi rule/);
+  assert.match(await panel.innerText(), /recreated the missing UniFi rule.*firewall blocked direct DNS/s);
   assert.match(await panel.innerText(), /PicketEdge:DNS:Guest Wi-Fi:IPv4/);
   await panel.getByRole("tab", { name: "History" }).click();
   assert.match(await panel.innerText(), /Repair verified/);
@@ -82,6 +92,34 @@ try {
   const globalSettings = new URL("../../target/console/Picket.html#settings/firewall/grace-after-dns-expiry-seconds", import.meta.url);
   await p.goto(globalSettings.href);
   await p.locator('input[aria-label="Grace after DNS expiry (seconds)"]:focus').waitFor();
+  assert.equal(await grace.inputValue(), "120");
+  const firewall = p.locator("#settings-firewall");
+  assert.equal(await firewall.locator(".setting-label").innerText(), "Grace after DNS expiry");
+  assert.equal(await firewall.locator(".unit-input > span").innerText(), "seconds");
+  assert.equal(await grace.evaluate((input) => getComputedStyle(input).appearance), "textfield");
+  await grace.press("ArrowUp");
+  assert.equal(await grace.inputValue(), "121");
+  await grace.fill("86400");
+  for (const width of [320, 470, 1280]) {
+    await p.setViewportSize({ width, height: 850 });
+    const layout = await firewall.evaluate((section) => {
+      const label = section.querySelector(".setting-label");
+      const text = document.createRange();
+      text.selectNodeContents(label.firstChild);
+      const word = Array.from(text.getClientRects()).at(-1);
+      const help = label.querySelector("svg").getBoundingClientRect();
+      const input = section.querySelector("input").getBoundingClientRect();
+      const unit = section.querySelector(".unit-input > span").getBoundingClientRect();
+      return {
+        gap: help.left - word.right,
+        offset: Math.abs(help.top + help.height / 2 - word.top - word.height / 2),
+        inside: unit.right <= input.right && unit.left - input.left >= 70,
+        overflow: section.scrollWidth > section.clientWidth,
+      };
+    });
+    assert.ok(layout.gap >= 0 && layout.gap < 12 && layout.offset < 3 && layout.inside && !layout.overflow, JSON.stringify(layout));
+  }
+  await button("Reset Grace after DNS expiry (seconds) to default");
   assert.equal(await grace.inputValue(), "120");
   await grace.fill("456");
   await button("Apply Changes");
@@ -251,6 +289,43 @@ try {
     assert.deepEqual(await panel.locator(".settings-group:visible").evaluateAll((els) =>
       els.filter((e) => e.scrollWidth > e.clientWidth + 1).map((e) => e.querySelector("summary").innerText)), []);
   }
+  // All Allow bundles can generate datasets, independently of original signatures.
+  await p.setViewportSize({ width: 1280, height: 850 });
+  await show("bundles/allow-common");
+  await followLink("Suricata downloads");
+  const download = p.locator(".subscription code");
+  const archive = "https://core.example:8444/lists/allow-common.suricata.tar.gz";
+  const original = "https://core.example:8444/lists/allow-common.rules";
+  assert.equal(await download.innerText(), archive);
+  await show("bundles/allow-common");
+  await panel.getByRole("tab", { name: "Settings" }).click();
+  await panel.locator('.multi-choice[data-label="Source feeds"] .multi-trigger').click({ position: { x: 8, y: 8 } });
+  await p.getByRole("option", { name: "Local IDS rules", exact: true }).click();
+  await p.keyboard.press("Escape");
+  await p.locator(".multi-options").waitFor({ state: "hidden" });
+  await save();
+  await panel.getByRole("tab", { name: "Overview" }).click();
+  await followLink("Suricata downloads");
+  assert.deepEqual(await download.allInnerTexts(), [archive, original]);
+  const generate = p.getByRole("switch", { name: "Generate rules from domains and IPs" });
+  await generate.click();
+  assert.equal(await download.innerText(), original);
+  await p.getByLabel("Bundle", { exact: true }).click();
+  await p.getByRole("option", { name: "Common blocks · Block" }).click();
+  assert.ok(await generate.isChecked());
+  await p.getByLabel("Bundle", { exact: true }).click();
+  await p.getByRole("option", { name: "Common allows · Allow" }).click();
+  assert.equal(await generate.isChecked(), false);
+  await generate.click();
+  const pending = p.getByText("Building the first archive…", { exact: true });
+  await pending.waitFor();
+  assert.equal(await download.innerText(), original);
+  await generate.click();
+  assert.equal(await pending.count(), 0);
+  await generate.click();
+  await pending.waitFor();
+  await pending.waitFor({ state: "hidden", timeout: 9000 });
+  assert.deepEqual(await download.allInnerTexts(), [archive, original]);
   assert.deepEqual(errors, []);
   console.log(engine.name(), "network policy, upstreams, feeds and lookup settings passed");
 } finally {

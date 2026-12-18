@@ -21,6 +21,7 @@ import {
   Choice,
   type Dependency,
   InheritedField,
+  SettingInput,
   SettingLabel,
   OverrideFilter,
   editMark,
@@ -436,6 +437,7 @@ export function CatalogEditor({
             <MembershipChoices
               title={f.label}
               ordered={f.key === "servers"}
+              showAll={!!f.options}
               options={rows}
               selected={(draft[f.key] as string[] | undefined) ?? []}
               select={change}
@@ -474,7 +476,7 @@ export function CatalogEditor({
             onChange={(e) => change(e.target.value)}
           />
         ) : (
-          <input
+          <SettingInput
             id={fieldId + f.key}
             aria-label={f.label}
             aria-description={f.hint}

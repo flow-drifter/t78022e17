@@ -42,6 +42,7 @@ import {
   Toggle,
   ProfileLabel,
   InheritedField,
+  SettingInput,
   SettingLabel,
   OverrideFilter,
   Note,
@@ -729,12 +730,14 @@ export function MembershipChoices({
   select,
   openRecord,
   ordered,
+  showAll,
   summary,
   edited,
 }: {
   edited?: boolean;
   summary?: string;
   ordered?: boolean;
+  showAll?: boolean;
   openRecord?: (id: string) => LinkProps;
   title: string;
   options: { id: string; name: string; label?: ReactNode; icon?: ReactNode; meta?: string }[];
@@ -749,7 +752,7 @@ export function MembershipChoices({
   const items = options.map((o) => o.id).sort((a, b) => Number(pinned.has(b)) - Number(pinned.has(a)));
   const chosen = selected.flatMap((id) => byId.get(id) ?? []);
   // Keep enough space for a readable feed name beside the source and category.
-  const limit = chosen[0]?.icon && chosen.length > 2 ? 1 : 3;
+  const limit = showAll ? chosen.length : chosen[0]?.icon && chosen.length > 2 ? 1 : 3;
   return (
     <>
       <Combobox.Root
@@ -768,7 +771,7 @@ export function MembershipChoices({
         }}
       >
         <div className="choice multi-choice" data-label={title}>
-          <span className={expanded ? "chips" : "chips collapsed"}>
+          <span className={showAll || expanded ? "chips" : "chips collapsed"}>
             {ordered && chosen.length > 1
               ? `${chosen.length} providers`
               : (summary ?? (
@@ -1169,7 +1172,7 @@ function Membership({
                 <div className="field">
                   <SettingLabel label="Memory cap (MiB)" htmlFor={capId}
                     help="Limit the memory this bundle can use on each gateway. Leave blank to apply only the gateway’s overall bundle budget." />
-                  <input id={capId}
+                  <SettingInput id={capId} aria-label="Memory cap (MiB)"
                     type="number"
                     min="1"
                     placeholder="No cap"
@@ -1204,6 +1207,7 @@ function Membership({
                     <SettingLabel label="Rule types" help="Choose which kinds of rules from this feed go into the bundle. Other bundles using the same feed keep their own selection." />
                     <MembershipChoices
                       title="Rule types"
+                      showAll
                       options={types.map((id, i) => ({ id, name: ["DNS", "IP", "Browser"][i] ?? id }))}
                       selected={current.rule_types?.filter((type) => types.includes(type)) ?? types}
                       select={(ids) =>

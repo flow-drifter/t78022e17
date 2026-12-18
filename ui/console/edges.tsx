@@ -33,6 +33,7 @@ import {
   Note,
   OverrideFilter,
   InheritedField,
+  SettingInput,
 } from "./shared";
 import type { DetailProps } from "./inventory";
 
@@ -78,7 +79,7 @@ const sections: Record<string, { icon: typeof ServerCog; description: string; se
       ["logging.batch_max", "Records per batch", "The most query records the gateway sends to Core in one request.", 1, 1000],
       ["logging.spool_after_s", "Write to disk after (seconds)", "If Core stops accepting records for this long, the gateway writes pending records to disk.", 1, 3600],
       ["logging.spool_max_mib", "Spool limit (MiB)", "Disk space for undelivered records. When it fills, the oldest records are dropped, leaving a gap in the query log.", 1, 1048576],
-      ["logging.ssd_spool_max_mib", "SSD limit (MiB, blank for no cap)", "Limits pending records on gateways with an SSD. Leave blank to use the available space without a separate cap.", 1, 1048576],
+      ["logging.ssd_spool_max_mib", "SSD limit (MiB)", "Limits pending records on gateways with an SSD. Leave blank to use the available space without a separate cap.", 1, 1048576],
       ["logging.query_waterfall", "Keep query timing details", "Save the time spent on each step of a logged query for its Timeline. This increases log size."],
     ],
   },
@@ -290,12 +291,13 @@ export function EdgeSettings({
         {min === undefined ? (
           <Toggle inline label={label} edited={edited} value={Boolean(value)} onChange={(v) => edit(key, v)} />
         ) : (
-          <input
+          <SettingInput
             aria-label={label}
             {...editMark(edited)}
             type="number"
             min={min}
             max={max}
+            placeholder={key === "logging.ssd_spool_max_mib" ? "No cap" : undefined}
             value={fieldText(value)}
             onChange={(e) => edit(key, e.target.value)}
           />

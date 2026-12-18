@@ -16,7 +16,7 @@ import { withValueAt } from "../src/features/lists/value";
 import { CopyValue } from "./copy";
 import { dohUrl, dotName, encryptedDns } from "../src/features/network/edge-dns";
 import type { ProfileDef } from "../src/api/types";
-import { SettingsGroup, Choice, editMark, InheritedField, Toggle } from "./shared";
+import { SettingsGroup, Choice, editMark, SettingInput, InheritedField, Toggle } from "./shared";
 import { MembershipChoices } from "./actions";
 import { feedCategories } from "./safety";
 import { MAX_ALLOW_HOURS, type Data } from "./model";
@@ -112,7 +112,8 @@ export function ProfilePolicy({
     return (
       <label className="field">
         {label}
-        <input
+        <SettingInput
+          aria-label={label + " (seconds)"}
           type="number"
           required
           min={0}
@@ -155,7 +156,7 @@ export function ProfilePolicy({
                   ))}
                 </>
               )}
-              {number("block_response.ttl", "Blocked reply lifetime (seconds)", 86400)}
+              {number("block_response.ttl", "Blocked reply lifetime", 86400)}
               {warning && <p>{warning}</p>}
             </>,
           )}
@@ -212,6 +213,7 @@ export function ProfilePolicy({
             "Security",
             <MembershipChoices
               title="Feed categories"
+              showAll
               options={feedCategories.map((id) => ({ id, name: id.charAt(0).toUpperCase() + id.slice(1) }))}
               selected={alerts.feed_categories}
               select={(ids) => edit("traffic_alerts.feed_categories", ids)}

@@ -61,7 +61,9 @@ export const EMMA = "3c:22:fb:10:20:30";
 export const KIDS = "7c:bb:8a:44:55:66";
 
 export interface DemoBundle {
-  def: BundleDef;
+  def: BundleDef & { suricata_rules?: boolean };
+  /** Generation was enabled and no archive is available yet. Later builds keep the previous download. */
+  suricataPending?: boolean;
   head: string;
   builtAt: number;
   /** The DNS entries the last build read, by feed: the bundle's figures until it is built again. */
@@ -310,6 +312,7 @@ export function settleBuild(s: DemoState, b: DemoBundle, now: number) {
     b.head = n.head;
     b.built = n.built;
     b.builtAt = n.builtAt;
+    b.suricataPending = false;
   }
   if (now >= n.publishedAt) for (const e of s.edges) b.named[e.def.id ?? ""] = n.head;
   if (now >= n.appliedAt) {

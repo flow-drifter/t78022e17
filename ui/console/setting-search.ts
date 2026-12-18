@@ -4,6 +4,7 @@ import { ruleModes } from "./feed-policy";
 import { edgeLabels } from "./edges";
 import { presetsFor } from "./layers";
 import { policy, type Data, type Page } from "./model";
+import { settingCaption } from "./shared";
 import { settingsSections } from "./settings";
 
 type Target = { id: string; name: string };
@@ -22,8 +23,9 @@ export function settingIndex(data: Data) {
   const index = new Map<string, SettingHit>();
   function add(page: Page, item: Target | undefined, label: string, aliases = "", field = label, section?: string) {
     const key = page + "/" + label;
+    const { text, unit } = settingCaption(label);
     const hit = index.get(key) ?? {
-      page, name: label, field, aliases, id: section, targets: item ? [] : undefined,
+      page, name: text, field, aliases: unit ? label + " " + aliases : aliases, id: section, targets: item ? [] : undefined,
     };
     if (item) (hit.targets ??= []).push(item);
     index.set(key, hit);

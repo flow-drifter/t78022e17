@@ -285,7 +285,8 @@ function Trend({ f }: { f: Feed }) {
 }
 // Only the DNS total is in the feed API. Keep this proposed breakdown in the
 // presentation layer so illustrative counts never affect activity or totals.
-function DnsBreakdown({ count, regex = Math.floor(count * 0.002) }: { count: number; regex?: number }) {
+function DnsBreakdown({ count, regex = Math.floor(count * 0.002), collapsible = false }: { count: number; regex?: number; collapsible?: boolean }) {
+  const [open, toggle] = useState(false);
   const suffix = Math.min(count - regex, Math.floor(count * 0.236));
   const wild = Math.min(count - regex - suffix, Math.floor(count * 0.014));
   const groups = [
@@ -294,7 +295,8 @@ function DnsBreakdown({ count, regex = Math.floor(count * 0.002) }: { count: num
     ["Wildcards", wild, "indigo"],
     ["Regular expressions (regex)", regex, "amber"],
   ] as const;
-  return (
+  if (groups.filter(([, total]) => total > 0).length < 2) return null;
+  const breakdown = (
     <>
       <h3>Illustrative DNS split</h3>
       <div className="composition" aria-hidden="true">
@@ -311,21 +313,14 @@ function DnsBreakdown({ count, regex = Math.floor(count * 0.002) }: { count: num
       ))}
     </>
   );
-}
-function RuleBreakdown({ count, regex }: { count: number; regex?: number }) {
-  const [open, toggle] = useState(false);
-  if (!count) return null;
+  if (!collapsible) return breakdown;
   return (
     <>
       <button className="text-link" aria-expanded={open} onClick={() => toggle(!open)}>
         <ListFilter />
         {open ? "Hide" : "Show"} rule breakdown
       </button>
-      {open && (
-        <div className="indent">
-          <DnsBreakdown count={count} regex={regex} />
-        </div>
-      )}
+      {open && <div className="indent">{breakdown}</div>}
     </>
   );
 }
@@ -406,7 +401,7 @@ export function FeedDetails({ f, ctx }: { f: Feed; ctx: DetailProps }) {
                     ["Browser rules", fmt(s.totals.browser ?? 0)],
                   ]}
                 />
-                <RuleBreakdown count={s.totals.dns ?? 0} regex={f.regex} />
+                <DnsBreakdown count={s.totals.dns ?? 0} regex={f.regex} />
               </section>
               {f.format === "suricata" && (
                 <Section title="IDS source rules" action={<strong>{f.idsRules == null ? "—" : fmt(f.idsRules)}</strong>}>
@@ -502,7 +497,7 @@ export function BundleDetails({ b, ctx }: { b: Bundle; ctx: DetailProps }) {
                         ["Memory cap", b.hot_max_mib ? `${b.hot_max_mib} MiB` : "None"],
                       ]}
                     />
-                    <RuleBreakdown count={b.keys} />
+                    <DnsBreakdown count={b.keys} collapsible />
                   </>
                 ) : b.purpose === "ids" ? (
                   <p>
@@ -515,9 +510,9 @@ export function BundleDetails({ b, ctx }: { b: Bundle; ctx: DetailProps }) {
                 ) : (
                   <p>This bundle has no DNS memory allocation on an edge.</p>
                 )}
-                {b.rulesUrl && (
+                {(b.suricata_rules !== undefined || b.rulesUrl) && (
                   <a className="text-link" {...go.link("ids", b.id)}>
-                    Suricata rules URL <ArrowUpRight size={14} />
+                    Suricata downloads <ArrowUpRight size={14} />
                   </a>
                 )}
               </Section>

@@ -12,7 +12,7 @@ import type { AsyncWaterfall, Explanation, Chart, IdentityInfo, JobsView } from 
 import fixtures from "virtual:review-data";
 import { uniFi, gatewayOf, ids as networkIds } from "../demo/unifi";
 import { creation, ruleId, catalogPages, specs, initialCatalog, entry, trustStore, type Entry, type Area } from "./catalog";
-import { recordManualRun, seed, LISTED, hex, startBuild } from "../demo/seed";
+import { recordManualRun, seed, LISTED, hex, startBuild, type DemoBundle } from "../demo/seed";
 import { wouldBlocks } from "../demo/protect";
 import { initInvestigate } from "../demo/investigate";
 import { intents } from "../demo/intents";
@@ -256,6 +256,10 @@ export function session() {
     { feed: ids.id }, { feed: community.id },
   ];
   const state = seed(sample, now);
+  // Existing demo bundles illustrate both kinds of download. New bundles start with generation off.
+  for (const { def } of state.bundles) {
+    if (def.purpose === "block" || def.purpose === "allow") def.suricata_rules = true;
+  }
   // The Block bundle also uses the extracted records. The simulator tracks built DNS counts.
   const common = required(state.bundles.find((b) => b.def.id === "block-common"), "block bundle");
   (common.def.feeds ??= []).push({ feed: ids.id, rule_types: ["dns", "ip"] });
@@ -492,7 +496,7 @@ export function session() {
     }
   }
   refreshChecks();
-  // A verified repair stays in history. Routine cleanup of obsolete managed rules is silent.
+  // Guest traffic stayed protected by the firewall. Home lost both defences and requires review.
   for (const [network, name, ago, gap] of [
     [networkIds.guests, "Guest Wi-Fi", 18, false],
     [networkIds.main, "Home", 45, true],
@@ -510,15 +514,13 @@ export function session() {
       area: "health",
       severity: gap ? "warning" : "info",
       first_seen: detected, last_seen: restored, count: 1,
-      state: "resolved", resolved_by_hand: false,
+      state: gap ? "open" : "resolved", resolved_by_hand: false,
       details: { network, family: "ipv4", rule: "PicketEdge:DNS:" + name + ":IPv4",
         // Only the Home example has gateway evidence of the actual gap.
         ...(gap && { unprotected_from: detected, protected_at: restored }) },
     });
-    investigation.history.set(id, [
-      { at: detected, change: "raised", detail: null },
-      { at: restored, change: "resolved", detail: null },
-    ]);
+    investigation.history.set(id, [{ at: detected, change: "raised", detail: null }]);
+    if (!gap) investigation.history.get(id)?.push({ at: restored, change: "resolved", detail: null });
   }
   const checks = (api("/dnssec/results") as import("../src/api/schema").DnssecResultPage).items.toSorted((a, b) =>
     b.at.localeCompare(a.at),
@@ -1071,19 +1073,25 @@ export function session() {
       const { downloads } = (sample["/identity"] as IdentityInfo).services;
       const suricata = new Set(feeds.filter((f) => f.idsMode && f.idsMode !== "drop").map((f) => f.id));
       const builds = api("/bundle-status") as BundleStatus[];
-      const bundles = state.bundles.map(({ def: b }) => {
+      const bundles = state.bundles.map(({ def: b, suricataPending }) => {
         const id = required(b.id, "bundle ID");
         const build = required(builds.find((x) => x.bundle === id), "bundle status");
-        // Simulate the rules_file path that core supplies independently of rule_types.
-        const idsFile = publishesIds(b.purpose ?? "block") && b.feeds?.some((m) => m.feed && suricata.has(m.feed));
+        const path = downloads && downloads + "/lists/" + encodeURIComponent(id);
+        const purpose = b.purpose ?? "block";
+        const generate = purpose === "block" || purpose === "allow" ? b.suricata_rules ?? false : undefined;
+        // Original signatures remain independent of generated datasets and extracted rule types.
+        const idsFile = publishesIds(purpose) && b.feeds?.some((m) => m.feed && suricata.has(m.feed));
         const stats = build.stats as { hot_keys: number; cold_keys: number; edge_mem_bytes: number; cold_page_bytes: number };
         return {
           ...b,
           id,
           name: required(b.name, "bundle name"),
-          purpose: b.purpose ?? "block",
+          purpose,
           build,
-          rulesUrl: downloads && idsFile ? downloads + "/lists/" + encodeURIComponent(id) + ".rules" : null,
+          suricata_rules: generate,
+          suricataPending,
+          archiveUrl: path && generate && !suricataPending ? path + ".suricata.tar.gz" : null,
+          rulesUrl: path && idsFile ? path + ".rules" : null,
           keys: stats.hot_keys + stats.cold_keys,
           ram: stats.edge_mem_bytes,
           disk: stats.cold_page_bytes,
@@ -1346,7 +1354,7 @@ export function session() {
       refreshChecks();
       return id;
     },
-    editBundle(id: string, name: string, changes?: Pick<BundleDef, "feeds" | "hot_max_mib">) {
+    editBundle(id: string, name: string, changes?: Pick<DemoBundle["def"], "feeds" | "hot_max_mib" | "suricata_rules">) {
       checkName("bundles", name, id);
       const def = required(state.bundles.find((b) => b.def.id === id), "bundle").def;
       api("/bundles/" + id, "PUT", { ...def, ...changes, name });

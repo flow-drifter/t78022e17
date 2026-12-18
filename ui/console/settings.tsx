@@ -6,7 +6,7 @@ import { at } from "../src/test/layers";
 import fixtures from "virtual:review-data";
 import { feedCategories, defaultSafety, type SafetySettings } from "./safety";
 import { InlineEdit, MembershipChoices } from "./actions";
-import { categoryName, EmptyOverrides, InheritedField, OverrideFilter, Toggle, Choice, editMark } from "./shared";
+import { categoryName, EmptyOverrides, SettingInput, InheritedField, OverrideFilter, Toggle, Choice, editMark } from "./shared";
 import type { DetailProps } from "./inventory";
 
 type Field = {
@@ -218,7 +218,7 @@ export function SystemSettings({ ctx, section }: { ctx: Omit<DetailProps, "nameD
                       edited={edited}
                     />
                   ) : (
-                    <input
+                    <SettingInput
                       aria-label={label}
                       type="number"
                       min={min ?? 1}

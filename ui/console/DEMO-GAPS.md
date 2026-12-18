@@ -28,6 +28,10 @@ Links in the tables open the old demo on localhost. This pass checked the old ro
 
 [Queries](http://localhost:5173/queries) now keeps the search, filters, exact range, zoom and selection in the address bar. [Traffic alerts](http://localhost:5173/alerts/108) with stored evidence have a separate tab with a copy count, paging, JSON download and a current list check. Export evidence includes each available original DNS response as Base64 in the JSON file.
 
+### Generated Suricata archives
+
+Connect the per-bundle switch and archive URL to [#940](https://github.com/flow-drifter/t78022e17/issues/940) when it lands. Verify the API setting, build readiness, reported omissions and download URL for Block and Allow bundles with no Suricata source. Keep the original signatures URL independent. The offline demo simulates these URLs without generating files.
+
 ### Original Suricata signatures
 
 The demo offers Replace, Aggregate and Ignore for downloaded Suricata signatures, separately from extracted DNS and IP rules. Manual lists retain their originals. Core currently supports modes for DNS, IP and browser entries. Add a signature mode and apply the selected expiry when generating bundle downloads. Test mixed Block bundles and IDS-only bundles, including cases where all signature sources are ignored.
@@ -44,7 +48,7 @@ The demo shows the proposed description in the resolved Guest Wi-Fi repair alert
 - Give DNS redirects predictable descriptions such as `PicketEdge:DNS:Guest Wi-Fi:IPv4`. Remove the random marker from UniFi descriptions. Use the actual UniFi network ID and address family to identify the intended redirect even after a rename or when two networks share a name.
 - After an interrupted create, read back the current rules before retrying. Match the reserved prefix, network ID, family, TCP and UDP port 53, enabled state and translation target. Recover the ID of a matching rule. Verify one working redirect before removing duplicates.
 - Remove obsolete prefixed resources only after confirming the controller generation, write authority and complete desired state. A missing gateway, an unavailable target or an incomplete inventory cannot establish that a rule is obsolete. Verify removals by reading back the controller state.
-- Keep successful routine cleanup silent. Report failed cleanup as an operational alert. Report a confirmed protection gap as a security warning with the known interval and repair result. Keep these alerts reachable when the network has disappeared.
+- Keep successful routine cleanup silent. Report failed cleanup as an operational alert. Check whether UniFi DNS firewall policies covered the missing redirect. Auto-resolve the operational notice only when continued protection is verified. Keep confirmed or possible exposure open as a security warning until manual review, even after a successful repair. Distinguish verified exposure times from detection times and unknown traffic from observed requests. Keep these alerts reachable when the network has disappeared.
 - Test an interrupted create, duplicate rules, a renamed network, overlapping names, incomplete state, controller replacement and externally edited rules with and without their reserved prefix.
 
 ## 2. Missing or partial, with no decision to drop them

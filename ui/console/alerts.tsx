@@ -104,6 +104,10 @@ function AlertHistory({ alert, ctx, evidence }: AlertProps & { evidence: Evidenc
   const edge = ctx.data.edges.find((e) => e.id === alert.edge);
   const [offset, setOffset] = useState(0);
   const events = alert.history.toReversed();
+  if (alert.kind === "dns_redirect_repaired") {
+    const restored = (alert.details as { protected_at?: string } | null)?.protected_at;
+    if (restored) events.splice(events.length - 1, 0, { at: restored, change: "repair_verified" });
+  }
   const pageSize = 6;
   const logs = ctx.go.link("diagnostics", edge?.online ? edge.id : "core",
     edge ? (edge.online ? "" : edge.id) : alert.feed_provider || alert.feed || "");
@@ -122,7 +126,8 @@ function AlertHistory({ alert, ctx, evidence }: AlertProps & { evidence: Evidenc
               ? evidence.items.filter((q) => q.ts === entry.at) : [];
             const query = matches.length === 1 && ctx.data.queries.find((q) => q.id === matches[0]?.id);
             let label = "Reopened";
-            if (entry.change === "resolved") label = alert.kind === "dns_redirect_repaired" ? "Repair verified" : "Resolved";
+            if (entry.change === "resolved") label = alert.kind === "dns_redirect_repaired" && alert.type === "operational" ? "Repair verified" : "Resolved";
+            if (entry.change === "repair_verified") label = "Repair verified";
             if (entry.change === "raised") {
               label = offset + i === events.length - 1 ? "Alert opened" : "Detected again";
               if (alert.kind === "dns_redirect_repaired") label = "Redirect missing";
@@ -336,16 +341,19 @@ function AlertOverview({ alert: a, ctx }: AlertProps) {
       {repaired && (
         <Section title="Action taken">
           <code className="rule">{escapeControl(d.rule ?? "")}</code>
-          <p>Picket recreated the missing UniFi rule and verified the redirect for TCP and UDP on port 53.</p>
           {d.unprotected_from && d.protected_at ? (
             <>
-              <p>IPv4 DNS requests could bypass filtering for {Math.round((Date.parse(d.protected_at) - Date.parse(d.unprotected_from)) / 1000)} seconds.</p>
+              <p>Picket restored the DNS redirect and the gateway firewall rule. Both were missing for {Math.round((Date.parse(d.protected_at) - Date.parse(d.unprotected_from)) / 1000)} seconds.</p>
+              <p>DNS requests could have reached the gateway unfiltered. Traffic during this interval is unknown.</p>
               <FactList rows={[
                 ["Protection lost", timestamp(d.unprotected_from)],
                 ["Protection restored", timestamp(d.protected_at)],
               ]} />
+              {open && <p>Review UniFi traffic logs for this interval before resolving the alert.</p>}
             </>
-          ) : <small>Some DNS requests may have bypassed filtering before the repair.</small>}
+          ) : (
+            <p>Picket recreated the missing UniFi rule and verified the redirect. The firewall blocked direct DNS requests throughout the repair.</p>
+          )}
         </Section>
       )}
       {a.checks ? (
@@ -411,7 +419,7 @@ function AlertOverview({ alert: a, ctx }: AlertProps) {
           </Section>
         )
       )}
-      {!repaired && <QuickActions>
+      {(!repaired || a.type === "security") && <QuickActions>
         {provider && (
           <ActionHint hint={"Open " + provider.name + " files to create feeds, assign them to a bundle or ignore them."}>
             <a className="action secondary" {...go.link("providers", provider.id, "", "Files")}>
