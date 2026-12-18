@@ -1,9 +1,9 @@
+import { escapeControl } from "../src/lib/text";
 import { useState } from "react";
-import { Timer, ShieldBan, ShieldCheck, History, SearchCheck } from "lucide-react";
+import { Timer, ShieldBan, ShieldCheck, RotateCcwClock, SearchCheck } from "lucide-react";
 import { traceOf } from "../demo/trace";
 import { rowOutcome, words, type Span } from "../src/features/queries/waterfall-outcomes";
-import { ruleSafe, ruleFor } from "../src/features/bundles/append-rule";
-import { ruleReach } from "../src/features/queries/name-rule";
+import { ruleSafe, ruleFor, ruleReach } from "../src/features/bundles/rule";
 import { ActionHint, Action, QuickActions, UnavailableAction } from "./actions";
 import { Choice, DeviceLabel, Section, ProfileLabel, decisionTone } from "./shared";
 import type { DetailProps } from "./inventory";
@@ -303,7 +303,7 @@ export function QueryActions({ log, ctx }: { log: Log; ctx: DetailProps }) {
         )}
         <ActionHint hint="Filter the query log to this exact name across devices in the selected time range.">
           <a className="action secondary" {...go.link("queries", undefined, "name:" + log.qname)}>
-            <History />
+            <RotateCcwClock />
             Same name
           </a>
         </ActionHint>
@@ -334,7 +334,7 @@ export function CurrentLists({ ctx, profile, log }: {
             </div>
             {result.matches.map((m, i) => (
               <code key={i} className="rule">
-                {m.rule}
+                {escapeControl(m.rule)}
               </code>
             ))}
           </div>

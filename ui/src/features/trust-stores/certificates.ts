@@ -1,6 +1,7 @@
 // Named trust stores (#11, decision record 0220): PEM certificates trusted by whatever names the
 // store, beside Mozilla's list unless the store turns that off (#73). No store means the public
 // certificate authorities (Mozilla's list) alone.
+export { MAX_PEM_BYTES, pemProblem } from "@/lib/pem";
 import type { Consumer } from "@/components/patterns/impact";
 import type { EdgeView, FeedProviderDef, LookupProviderDef, ProxyDef, TrustStoreDef, UpstreamDef } from "@/api/types";
 import { edgePlace } from "@/features/edges/edge-link";
@@ -11,9 +12,6 @@ export const PUBLIC_ROOTS = "Public certificate authorities (Mozilla's list)";
 
 /** Core warns about a certificate that expires within this many days (config/trust.rs). */
 export const EXPIRY_WARNING_DAYS = 30;
-
-/** Most PEM text one store holds (picket_api::edge_limits::TRUST_STORE_BYTES). */
-export const MAX_PEM_BYTES = 64 * 1024;
 
 export type Certificate = NonNullable<TrustStoreDef["certificates"]>[number];
 
@@ -74,38 +72,4 @@ export function trustStoreUsers(id: string, upstreams: UpstreamDef[], feedProvid
       .filter((p) => p.trust_store === id)
       .map((p) => ({ kind: "Proxy", label: label(p), to: "/proxies" as const, effect: "checks the proxy's own certificate against it" })),
   ];
-}
-
-/** One line of pasted PEM read: whether a certificate block is open after it, or what is wrong with it. */
-function readPemLine(line: string, open: boolean): { open: boolean; problem?: string } {
-  if (open) {
-    if (line === "-----END CERTIFICATE-----") return { open: false };
-    return line.startsWith("-----") ? { open, problem: "A certificate block is not closed by -----END CERTIFICATE-----." } : { open };
-  }
-  if (line === "") return { open };
-  const label = /^-----BEGIN (.*)-----$/.exec(line)?.[1];
-  if (label === undefined) return { open, problem: "Only certificates can be pasted here: remove the text outside the -----BEGIN CERTIFICATE----- blocks." };
-  if (label !== "CERTIFICATE") return { open, problem: `A ${label.slice(0, 40)} block is not a certificate. A trust store holds certificates only: never paste a key here.` };
-  return { open: true };
-}
-
-/**
- * The form's own first look at pasted PEM: core reads every section and refuses anything but
- * certificate blocks (a private key above all), so the form says the same before sending it.
- * None is fine while the store trusts Mozilla's roots too (#73). Core's check of each certificate
- * is the one that counts.
- */
-export function pemProblem(pem: string, mozillaRoots: boolean): string | null {
-  if (pem.trim() === "") return mozillaRoots ? null : "Paste one or more certificates, each from -----BEGIN CERTIFICATE----- to -----END CERTIFICATE-----, or trust Mozilla's roots too.";
-  if (new TextEncoder().encode(pem).length > MAX_PEM_BYTES) return "A trust store holds at most 64 KiB of certificates.";
-  let open = false;
-  let blocks = 0;
-  for (const raw of pem.split("\n")) {
-    const read = readPemLine(raw.trim(), open);
-    if (read.problem) return read.problem;
-    if (open && !read.open) blocks += 1;
-    open = read.open;
-  }
-  if (open) return "The last certificate block is not closed by -----END CERTIFICATE-----.";
-  return blocks === 0 ? "Paste at least one certificate." : null;
 }

@@ -1,7 +1,7 @@
 import { Cable } from "lucide-react";
 import { ActionHint, QuickActions, UnavailableAction } from "./actions";
 import { isIpAddress } from "../src/lib/ip";
-import { pemProblem } from "../src/features/trust-stores/certificates";
+import { pemProblem } from "../src/lib/pem";
 import type { Area, Entry, Values } from "./catalog";
 import type { DetailProps } from "./inventory";
 import { FactList, GatewayLabel, LinkRow, Section, TestResult } from "./shared";

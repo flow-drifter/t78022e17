@@ -1,5 +1,5 @@
 import { useMemo, type ReactNode } from "react";
-import { ChevronDown, Cpu, HardDrive, ListChecks, ScrollText, TriangleAlert, type LucideIcon } from "lucide-react";
+import { ChevronDown, Cpu, HardDrive, ListChecks, ScrollText, TriangleExclamationPoint, type LucideIcon } from "lucide-react";
 import { age, fmt, windowTime, type Data, type Session } from "./model";
 import { delivery } from "./delivery";
 import { ChartBars, FactList } from "./shared";
@@ -57,7 +57,7 @@ export function SystemStatus({ demo, data }: { demo: Session; data: Data }) {
               <span className="amber">{gap}</span>
             ) : lost ? (
               <b>
-                <TriangleAlert size={14} />
+                <TriangleExclamationPoint size={14} />
                 {fmt(lost)} lost in 24h
               </b>
             ) : (

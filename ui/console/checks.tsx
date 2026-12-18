@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { History } from "lucide-react";
+import { RotateCcwClock } from "lucide-react";
 import type { CheckView } from "../src/api/schema";
 import { age, preset, queryTime, rangeLabel } from "./model";
 import { FactList, Section, SettingsGroup } from "./shared";
@@ -43,7 +43,7 @@ export function CheckResults({ rows, facts = [], title, failure = "Failed", deta
       </Section>
       {children}
       {count > 0 && (
-        <SettingsGroup title="Previous checks" summary={rangeLabel(preset(24))} icon={History}>
+        <SettingsGroup title="Previous checks" summary={rangeLabel(preset(24))} icon={RotateCcwClock}>
           <div className="check-history">
             <ol>
               {previous.slice(start, start + checksPerPage).map((check) => (

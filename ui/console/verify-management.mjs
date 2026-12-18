@@ -3,6 +3,7 @@ import { createHash, X509Certificate } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import assert from "node:assert/strict";
 import { chromium, firefox } from "playwright-core";
+import { HOME_CA_PEM } from "../demo/home-ca.ts";
 const engine = process.argv.includes("--firefox") ? firefox : chromium;
 const browser = await engine.launch({ ignoreDefaultArgs: ["--hide-scrollbars"] });
 try {
@@ -479,6 +480,13 @@ try {
   await choose("Bundle", "Common blocks · Block");
   await btn("Copy Suricata rules URL");
   assert.equal(await page.evaluate(() => window.copiedURL), "https://core.example:8444/lists/block-common.rules");
+  const feedback = at('.subscription [role="status"]');
+  assert.equal(await feedback.innerText(), "Copied");
+  await page.evaluate(() => {
+    navigator.clipboard.writeText = async () => { throw new Error("Permission denied"); };
+  });
+  await btn("Copy Suricata rules URL");
+  assert.match(await feedback.innerText(), /select the text instead/);
   await page.evaluate(() => delete navigator.clipboard);
   await nav("Profiles");
   await row("Default");
@@ -932,22 +940,23 @@ try {
   assert.equal(await at("nav:visible").count(), 2);
   assert.equal(await field("Configuration history (days)").count(), 0);
   assert.equal(await at(".system-settings .page-heading").getByRole("button", { name: "0 overrides" }).count(), 1);
-  await fill("Query logs (days)", "7");
+  assert.equal(await field("Long-term storage (days)").inputValue(), "60");
+  await fill("Short-term storage (days)", "7");
   await fill("Feeds per provider", "60");
   await field("Enable DNSSEC audit").click();
   await save();
   await nav("Settings");
-  assert.equal(await field("Query logs (days)").inputValue(), "7");
+  assert.equal(await field("Short-term storage (days)").inputValue(), "7");
   assert.equal(await field("Feeds per provider").inputValue(), "60");
   assert.equal(await field("Enable DNSSEC audit").getAttribute("aria-checked"), "false");
   await btn("3 overrides");
   assert.equal(await at(".inherited-field").count(), 3);
-  assert.equal(await page.getByRole("group", { name: "Query logs (days) · Overridden", exact: true }).count(), 1);
-  await btn("Reset Query logs (days) to default");
+  assert.equal(await page.getByRole("group", { name: "Short-term storage (days) · Overridden", exact: true }).count(), 1);
+  await btn("Reset Short-term storage (days) to default");
   await save();
   await btn("2 overrides");
-  assert.equal(await page.getByRole("group", { name: "Query logs (days) · Picket default", exact: true }).count(), 1);
-  assert.equal(await field("Query logs (days)").inputValue(), "3");
+  assert.equal(await page.getByRole("group", { name: "Short-term storage (days) · Picket default", exact: true }).count(), 1);
+  assert.equal(await field("Short-term storage (days)").inputValue(), "3");
   await nav("Client Devices");
   await btn("Filter");
   await btn("Kids");
@@ -1415,14 +1424,14 @@ try {
   for (const width of [320, 600, 728]) {
     await page.setViewportSize({ width, height: 600 });
     for (const route of [
-      "unifi?create=1",
-      "lookups?create=1",
-      "providers?create=1",
-      "upstreams?create=1",
-      "groups?create=1",
+      "new/unifi",
+      "new/lookups",
+      "new/providers",
+      "new/upstreams",
+      "new/groups",
       "settings/retention",
-      "bundles?create=1",
-      "feeds?create=1",
+      "new/bundles",
+      "new/feeds",
     ]) {
       await page.goto(new URL("../../target/console/Picket.html#" + route, import.meta.url).href);
       await at(route.startsWith("settings/") ? ".system-settings .inline-edit" : ".inspector .inline-edit").waitFor();
@@ -1536,6 +1545,34 @@ try {
     await page.getByRole("dialog").getByRole("button", { name: "Delete edge" }).click();
     assert.equal(await at(".grid").getByText("Spare gateway").count(), 0);
   }
+  await nav("Trust stores");
+  await row("Home CA");
+  const pem = HOME_CA_PEM.match(/-----BEGIN CERTIFICATE-----[^-]+-----END CERTIFICATE-----/)[0];
+  const bundle = panel.locator(".certificate-row");
+  assert.deepEqual(await bundle.locator("bdi").allTextContents(), ["Home CA", "Home CA 2027"]);
+  assert.equal(await bundle.locator("time").first().getAttribute("datetime"), new X509Certificate(pem).validToDate.toISOString());
+  await edit();
+  const certificates = "Additional CA certificates (PEM)";
+  for (const [text, expected] of [
+    ["", /Paste one or more certificates/],
+    ["-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----", /never paste a key/],
+    [pem + "\n-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----", /Certificate 2 is invalid/],
+  ]) {
+    await fill(certificates, text);
+    await btn("Apply Changes");
+    assert.match(await panel.innerText(), expected);
+    assert.equal(await field(certificates).inputValue(), text);
+  }
+  await btn("Cancel");
+  assert.equal((await field(certificates).inputValue()).trim(), HOME_CA_PEM.trim());
+  await fill(certificates, pem);
+  await save();
+  await page.getByRole("tab", { name: "Overview" }).click();
+  assert.deepEqual(await bundle.locator("bdi").allTextContents(), ["Home CA"]);
+  await edit();
+  await btn("Delete");
+  await btn("Delete trust store");
+  console.log("Trust store names, expiry, invalid bundles and replacement passed");
   await nav("Secrets");
   await create("secret", "Office console");
   assert.equal(await field("ID").count(), 0);
@@ -1549,12 +1586,12 @@ try {
   const verifyWith = "Trust store";
   assert.equal(await panel.getByRole("button", { name: "PEM", pressed: true }).count(), 1);
   await btn("CA");
-  assert.match(await panel.innerText(), /Add a CA under Manage/);
+  await choose(verifyWith, "+ Create trust store");
+  await page.getByRole("dialog").getByRole("button", { name: "Cancel", exact: true }).click();
+  assert.equal(await field("Console URL").inputValue(), "https://office.example");
   assert.equal(await field("Console certificate").count(), 0);
   await btn("PEM");
   assert.equal(await field("Console certificate").inputValue(), "ab".repeat(32));
-  const pemSource = await readFile(new URL("../demo/network.ts", import.meta.url), "utf8");
-  const pem = pemSource.match(/-----BEGIN CERTIFICATE-----[^-]+-----END CERTIFICATE-----/)[0];
   const fingerprint = new X509Certificate(pem).fingerprint256.replaceAll(":", "").toLowerCase();
   await fill("Console certificate", pem + "\n" + pem);
   await btn("Create secret");
@@ -1579,7 +1616,9 @@ try {
   await close();
   await nav("Trust stores");
   await create("trust store", "Lab CA");
+  await fill(certificates, HOME_CA_PEM);
   await save("Create trust store");
+  assert.equal(await bundle.count(), 2);
   await nav("Secrets");
   await row("Office console");
   await edit();

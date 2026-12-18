@@ -253,7 +253,8 @@ try {
   await option("Operational").click();
   await page.keyboard.press("Escape");
   await at(".segments button").filter({ hasText: "All" }).click();
-  assert.equal(await at(".grid tbody tr").count(), 19);
+  const allAlerts = await at(".grid tbody tr").count();
+  assert.equal(allAlerts, 20);
   assert.equal(await at("h1").innerText(), "Alerts");
   await byLabel("Toggle navigation").click();
   await page.setViewportSize({ width: 990, height: 626 });
@@ -839,7 +840,7 @@ try {
   assert.equal(await openCount(), initial - 4);
   assert.equal(await at(".grid tbody tr").count(), initial - 4);
   await at(".segments button").filter({ hasText: "All" }).click();
-  assert.equal(await at(".grid tbody tr").count(), 18);
+  assert.equal(await at(".grid tbody tr").count(), allAlerts - 1);
   await nav("overview");
   assert.match(await at(".attention-list").innerText(), /View all 11 alerts/);
   console.log("Alert actions, history and dashboard counts passed.");

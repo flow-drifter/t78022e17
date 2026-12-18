@@ -7,7 +7,7 @@ import { icons } from "./icons";
 import { ArrowUp, ArrowDown, Route, Server, ArrowLeftRight } from "lucide-react";
 import { encryptedDns, dotName } from "../src/features/network/edge-dns";
 import { feedCategories, usesReference } from "./safety";
-import { acceptsFeed, exampleRule, importedSource, parseList, downloadList } from "./feed-files";
+import { acceptsFeed, formatNames, formatOptions, exampleRule, importedSource, parseList, downloadList } from "./feed-files";
 import { slugFromName } from "../src/lib/ids";
 import type { BundleFeed, Category, FeedFormat, BundlePurpose } from "../src/api/schema";
 import { useEffect, useId, useState, type ReactElement, type ReactNode } from "react";
@@ -515,9 +515,15 @@ export function FeedSettings({ feed, ctx, cancelNew }: { feed?: Feed; ctx: Detai
   const id = useDraftId(feed?.id);
   const [enabled, toggle] = useState(feed?.enabled !== false);
   const [category, setCategory] = useState<Category>(feed?.category ?? "mixed");
-  const [format, setFormat] = useState<FeedFormat>(feed?.format ?? "adblock");
+  const [choice, setFormat] = useState<FeedFormat>();
   const [provider, setProvider] = useState(feed?.provider ?? "");
   const [file, setFile] = useState(feed?.file ?? "");
+  const source = ctx.data.providers.find((p) => p.id === provider);
+  const repository = source?.values.source === "GitHub";
+  const path = repository ? file.trim() : "response";
+  const detected = source && ctx.demo.detectedFormat(source, path);
+  const resolved = feed?.format ?? detected ?? choice ?? (!provider ? "adblock" : undefined);
+  const format = resolved ?? "adblock";
   const { input, resetInput, rules, pendingImport } = useListInput(format, !!provider);
   const [transfer, show] = useState<"Import" | "Export">();
   const [replace, setReplace] = useState(false);
@@ -535,6 +541,8 @@ export function FeedSettings({ feed, ctx, cancelNew }: { feed?: Feed; ctx: Detai
     setReplace(false);
   }
   function save() {
+    if (!feed && repository && !path) throw Error("Enter a repository file.");
+    if (!resolved) throw Error("Choose the file format.");
     if (feed && pendingImport && !importing) {
       show("Import");
       throw Error("Review the pending import before applying changes.");
@@ -559,7 +567,7 @@ export function FeedSettings({ feed, ctx, cancelNew }: { feed?: Feed; ctx: Detai
     set(name.trim());
     ctx.changed(
       settingsDirty
-        ? (feed ? "Updated " : "Created ") + name.trim()
+        ? feed ? "Changes saved" : "Created " + name.trim()
         : added
           ? "Imported " + countLabel(added, "rule")
           : replace && pendingImport ? "Imported comments only. No active rules." : "No new rules",
@@ -609,37 +617,30 @@ export function FeedSettings({ feed, ctx, cancelNew }: { feed?: Feed; ctx: Detai
               onChange={(v) => {
                 if (v === provider || !discardInput()) return;
                 setProvider(v);
+                setFormat(undefined);
                 setFile("");
               }}
               options={[["", "Manual"], ...ctx.data.providers.map((p) => [p.id, p.name] as [string, string])]}
             />
           </div>
-          {provider && ctx.data.providers.find((p) => p.id === provider)?.values.source === "GitHub" && (
-            <NameField label="Repository file" name={file} set={setFile} />
+          {repository && (
+            <NameField label="Repository file" name={file} set={(v) => { setFile(v); setFormat(undefined); }} />
           )}
-          <div className="field">
-            Format
-            <Choice
-              label="Format"
-              value={format}
-              onChange={(v) => {
-                const next = v as FeedFormat;
-                setFormat(next);
-              }}
-              options={[
-                ["adblock", "Adblock"],
-                ["hosts", "Hosts"],
-                ["plain", "Plain"],
-                ["suricata", "Suricata IDS"],
-                ["misp-warninglist", "MISP warning list"],
-              ]}
-            />
-          </div>
-          {handling.formatFields}
+          {detected ? (
+            <div className="meta-row"><span>Detected format</span><span>{formatNames[detected]}</span></div>
+          ) : path && (
+            <div className="field">
+              Format
+              <Choice label="Format" value={resolved ?? ""} inherited="Choose format…"
+                onChange={(v) => setFormat(v as FeedFormat)} options={formatOptions} />
+              {provider && <small>Couldn’t determine the format from this file.</small>}
+            </div>
+          )}
+          {resolved && handling.formatFields}
           {provider && <p>Provider updates use example data. The preview makes no downloads.</p>}
         </Section>
       )}
-      {handling.fields}
+      {resolved && handling.fields}
       {feed && (
         <Section title="Import and export" icon={ArrowLeftRight} action={<small>{feed.idsRules == null ? fmt(feedCount(feed)) + " active" : countLabel(feed.idsRules, "signature")}</small>}>
           <div className="feed-file">
@@ -1258,6 +1259,7 @@ function Membership({
               Upstream group
               <Choice
                 label="Upstream group"
+                create={{ page: "groups", open: ctx.createDependency }}
                 value={upstream}
                 options={data.groups.map((g) => [g.id, g.name])}
                 onChange={setUpstream}

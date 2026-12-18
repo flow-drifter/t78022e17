@@ -13,15 +13,20 @@ function initial(feed?: FeedDef): Settings {
   return { update_gates, modes, format_options };
 }
 
+export function ruleModes(format: FeedFormat, selected: Settings["modes"]) {
+  const defaults = feedDefaults(format, false) as Settings;
+  const available = (Object.keys(types) as (keyof Modes)[]).filter((type) =>
+    type === "dns" || (type === "ip" ? format !== "hosts" : format === "adblock"));
+  return { available, modes: { ...defaults.modes, ...selected }, types };
+}
+
 export function useFeedPolicy(feed: FeedDef | undefined, format: FeedFormat, downloaded: boolean) {
   const id = useId();
   const [draft, set] = useState(() => initial(feed));
   const defaults = feedDefaults(format, !downloaded) as Settings;
   const gates = { ...defaults.update_gates, ...draft.update_gates };
-  const modes = { ...defaults.modes, ...draft.modes };
+  const { modes, available } = ruleModes(format, draft.modes);
   const limit = Number((100 * gates.max_change_ratio!).toFixed(8));
-  const available = (Object.keys(types) as (keyof Modes)[]).filter((type) =>
-    type === "dns" || (type === "ip" ? format !== "hosts" : format === "adblock"));
   const active = available.filter((k) => modes[k]?.mode !== "drop").map((k) => types[k]);
   if (format === "suricata") active.push("IDS");
 

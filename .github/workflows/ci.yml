@@ -1277,6 +1277,7 @@ jobs:
           }
           npm run lint
           npm run build
+          npm run build:console
 
       - name: UI unit tests (shard 1/2)
         if: matrix.check == 'test-1'

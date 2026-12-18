@@ -1,0 +1,68 @@
+// Check real setting links, responsive search and restoration in the standalone demo.
+import assert from "node:assert/strict";
+import { chromium, firefox } from "playwright-core";
+
+const engine = process.argv.includes("--firefox") ? firefox : chromium;
+const browser = await engine.launch();
+try {
+  const page = await browser.newPage();
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  page.setDefaultTimeout(3500);
+  const base = new URL("../../target/console/Picket.html", import.meta.url).href;
+  await page.goto(base + "#overview");
+  const find = async (text) => {
+    await page.keyboard.press("Control+k");
+    await page.getByLabel("Search everywhere").fill(text);
+  };
+  const checkFocus = async (selector) => {
+    await page.locator(selector + ":focus").waitFor();
+    assert.ok(await page.locator(selector + ":focus").evaluate((e) => {
+      const rect = e.getBoundingClientRect();
+      return rect.top >= 0 && rect.bottom <= innerHeight && rect.left >= 0 && rect.right <= innerWidth;
+    }));
+  };
+  for (const width of [1366, 360]) {
+    await page.setViewportSize({ width, height: 700 });
+    await find("resolved alerts");
+    await page.keyboard.press("Enter");
+    await checkFocus('input[aria-label="Long-term storage (days)"]');
+    assert.equal(new URL(page.url()).hash, "#settings/retention/long-term-storage-days");
+    await find("change limit");
+    await page.keyboard.press("Enter");
+    await page.locator(".setting-context").waitFor();
+    assert.equal(await page.locator(".matches a").filter({ hasText: "Manual" }).count(), 0);
+    await page.getByLabel("Back to search").click();
+    assert.equal(await page.getByLabel("Search everywhere").inputValue(), "change limit");
+    await page.locator(".matches button").first().click();
+    await page.getByLabel("Search everywhere").fill("hagezi pro");
+    const target = page.locator(".matches a").first();
+    assert.equal(await target.getAttribute("href"), "#feeds/hagezi-pro/settings/change-limit");
+    await target.click();
+    await checkFocus('input[id$="limit"]');
+    await page.reload();
+    await checkFocus('input[id$="limit"]');
+    await find("query log");
+    await page.locator(".matches button").filter({ hasText: "Profiles" }).first().click();
+    await page.getByLabel("Search everywhere").fill("kids");
+    await page.keyboard.press("ArrowDown");
+    await page.keyboard.press("Enter");
+    await checkFocus('button[aria-label="Query log"]');
+    assert.equal(new URL(page.url()).hash, "#profiles/kids/settings/query-log");
+    await page.getByRole("tab", { name: "Overview" }).click();
+    assert.equal(new URL(page.url()).hash, "#profiles/kids");
+    await page.getByRole("tab", { name: "Settings" }).click();
+    assert.equal(new URL(page.url()).hash, "#profiles/kids/settings");
+    await page.getByRole("link", { name: "Duplicate profile" }).click();
+    assert.equal(new URL(page.url()).hash, "#profiles/kids/duplicate");
+    await page.reload();
+    await page.locator(".inspector").waitFor();
+    assert.ok((await page.getByLabel("Name", { exact: true }).first().inputValue()).includes("Kids"));
+    await page.goto(base + "#new/feeds");
+    await page.locator('.inspector[aria-label="New feed"]').waitFor();
+  }
+  assert.deepEqual(errors, []);
+  console.log(engine.name(), "setting search, field focus, reload, tabs and creation paths passed");
+} finally {
+  await browser.close();
+}

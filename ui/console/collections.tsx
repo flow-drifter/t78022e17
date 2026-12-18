@@ -1,4 +1,4 @@
-import { bundlesOf, feedState, FEED_STATE } from "../src/features/feeds/data";
+import { bundlesOf, feedState, FEED_STATE } from "../src/features/feeds/state";
 import { NO_DEFAULT } from "../demo/unifi";
 import { capitalise, DecisionFilters, FilterPanel, DataTable, limit, toggle, type FilterKind, type FilterGroup, type Selections } from "./table";
 import { supportsPresets, presetLabel } from "./layers";
@@ -12,7 +12,7 @@ import {
   ChevronsUpDown,
   Columns3,
   Download,
-  Filter,
+  Funnel,
   Search,
   X,
   Globe,
@@ -869,7 +869,7 @@ export function Collection({
           <Pop
             label="Filter"
             active={!!activeGroups.length || !!segments.length || !!term}
-            trigger={<Filter size={16} />}
+            trigger={<Funnel size={16} />}
             buttonClass="tool"
           >
             {page === "queries" && searchChip}

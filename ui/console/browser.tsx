@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { ChevronDown, Download, ListFilter, Puzzle } from "lucide-react";
 import { extensions } from "virtual:review-data";
-import { CopyValue } from "../src/features/network/copy";
+import { CopyValue } from "./copy";
 import { BROWSER_LIST_VARIANTS } from "../src/lib/terms";
 import { Choice, profileOptions } from "./shared";
 import type { Data } from "./model";

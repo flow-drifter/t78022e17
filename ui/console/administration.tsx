@@ -1,6 +1,7 @@
+import { escapeControl } from "../src/lib/text";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Clock, Download, Filter, Fingerprint, KeyRound, Search } from "lucide-react";
-import { CopyValue } from "../src/features/network/copy";
+import { Clock, Download, Funnel, FingerprintPattern, KeyRound, Search } from "lucide-react";
+import { CopyValue } from "./copy";
 import { PROCESSES, SEVERITIES, WINDOWS, WINDOW_SECONDS } from "../src/features/diagnostics/search";
 import { InlineEdit } from "./actions";
 import type { DetailProps } from "./inventory";
@@ -75,7 +76,7 @@ export function Administration({ ctx }: { ctx: Context }) {
             demo.access.idle = +minutes.idle;
             demo.access.lifetime = +minutes.lifetime;
             setMinutes({ idle: String(+minutes.idle), lifetime: String(+minutes.lifetime) });
-            changed("Session limits updated");
+            changed("Changes saved");
           }}
         >
           {(
@@ -107,7 +108,7 @@ export function Administration({ ctx }: { ctx: Context }) {
       </section>
       <section>
         <h2>
-          <Fingerprint size={16} />
+          <FingerprintPattern size={16} />
           Instance identity
         </h2>
         {(
@@ -177,7 +178,7 @@ export function Diagnostics({ ctx, source = "core", search }: { ctx: Context; so
     : [...new Set([...components, ...records.map((line) => line.target).filter(Boolean)])].sort();
   const groups: FilterGroup[] = [
     { kind: "severity", options: SEVERITIES.map((id) => ({ id, label: capitalise(id), text: id })) },
-    { kind: "component", options: targets.map((id) => ({ id, label: id, text: id })) },
+    { kind: "component", options: targets.map((id) => ({ id, label: escapeControl(id), text: id })) },
   ];
   const needle = term.trim().toLowerCase();
   const rows = records.filter(
@@ -247,7 +248,7 @@ export function Diagnostics({ ctx, source = "core", search }: { ctx: Context; so
                 }}
               />
             </label>
-            <Pop label="Filter" active={!!levels.length || !!components.length} buttonClass="tool" trigger={<Filter size={16} />}>
+            <Pop label="Filter" active={!!levels.length || !!components.length} buttonClass="tool" trigger={<Funnel size={16} />}>
               <FilterPanel
                 groups={groups}
                 selected={selected}
@@ -308,8 +309,8 @@ export function Diagnostics({ ctx, source = "core", search }: { ctx: Context; so
                   <td>{queryTime(l.at)}</td>
                   <td className={logTone[l.severity]}>{capitalise(l.severity)}</td>
                   <td>
-                    {l.text}
-                    {l.target && <small>{l.target}</small>}
+                    {escapeControl(l.text)}
+                    {l.target && <small>{escapeControl(l.target)}</small>}
                   </td>
                 </tr>
               ))}

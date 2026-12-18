@@ -1,5 +1,6 @@
+import { escapeControl } from "../src/lib/text";
 import { useMemo, useRef, useState, type ReactNode } from "react";
-import { Check, ChevronDown, Filter, Pencil, Plus, Search, Trash2, X } from "lucide-react";
+import { Check, ChevronDown, Funnel, Pencil, Plus, Search, Trash, X } from "lucide-react";
 import { InlineEdit } from "./actions";
 import { exampleRule, parseList, ruleValue, sourceRows, writeSource, type SourceRow } from "./feed-files";
 import type { DetailProps } from "./inventory";
@@ -149,7 +150,7 @@ export function FeedRecords({ feed, ctx, children }: { feed: Feed; ctx: DetailPr
           />
         </label>
         {options.length > 1 && (
-          <Pop label="Filter records" buttonClass="tool" active={!!types.length} trigger={<Filter size={16} />}>
+          <Pop label="Filter records" buttonClass="tool" active={!!types.length} trigger={<Funnel size={16} />}>
             <FilterPanel
               groups={[{ kind: "type", options: options.map((id) => ({ id, label: id, text: id })) }]}
               selected={{ type: types }}
@@ -162,7 +163,7 @@ export function FeedRecords({ feed, ctx, children }: { feed: Feed; ctx: DetailPr
           (selected.length ? (
             <>
               <button className="action secondary danger" onClick={() => remove(selected)}>
-                <Trash2 />
+                <Trash />
                 Remove {selected.length}
               </button>
               <button className="tool" aria-label="Clear selection" title="Clear selection" onClick={() => select([])}>
@@ -232,6 +233,7 @@ export function FeedRecords({ feed, ctx, children }: { feed: Feed; ctx: DetailPr
           <tbody>
             {rows.map(({ i, type, text }) => {
               const active = editing === i;
+              const display = escapeControl(text);
               const line = lines[i];
               const update = (patch: Partial<SourceRow>) => change(lines.with(i, { ...line!, ...patch }));
               return (
@@ -240,7 +242,7 @@ export function FeedRecords({ feed, ctx, children }: { feed: Feed; ctx: DetailPr
                     <td>
                       <input
                         type="checkbox"
-                        aria-label={"Select " + text}
+                        aria-label={"Select " + display}
                         checked={selected.includes(i)}
                         onChange={() => select(selected.includes(i) ? selected.filter((n) => n !== i) : [...selected, i])}
                       />
@@ -268,10 +270,10 @@ export function FeedRecords({ feed, ctx, children }: { feed: Feed; ctx: DetailPr
                       </div>
                     ) : editable ? (
                       <button className="rule-text" type="button" onClick={() => edit(i)}>
-                        {line?.comment ? <span className="muted">{line.marker ?? (feed.format === "adblock" ? "! " : "# ")}{text}</span> : text || "Empty rule"}
+                        {line?.comment ? <span className="muted">{line.marker ?? (feed.format === "adblock" ? "! " : "# ")}{display}</span> : display || "Empty rule"}
                       </button>
                     ) : (
-                      text
+                      display
                     )}
                   </td>
                   {editable ? (
@@ -279,7 +281,7 @@ export function FeedRecords({ feed, ctx, children }: { feed: Feed; ctx: DetailPr
                       <button
                         type="button"
                         className="icon"
-                        aria-label={(active ? "Finish editing " : "Edit ") + text}
+                        aria-label={(active ? "Finish editing " : "Edit ") + display}
                         onClick={() => edit(active ? undefined : i)}
                       >
                         {active ? <Check /> : <Pencil />}

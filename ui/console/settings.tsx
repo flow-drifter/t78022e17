@@ -1,5 +1,5 @@
 import { useLayoutEffect, useState } from "react";
-import { Database, ShieldAlert, ChartNoAxesCombined, FileCheck } from "lucide-react";
+import { Database, ShieldExclamationPoint, ChartNoAxesCombined, FileCheck } from "lucide-react";
 import { icons } from "./icons";
 import { at } from "../src/test/layers";
 import fixtures from "virtual:review-data";
@@ -12,6 +12,7 @@ type Field = {
   category?: keyof SafetySettings;
   key: string;
   label: string;
+  includes?: string;
   type?: "days" | "toggle" | "group";
   min?: number;
   max?: number;
@@ -22,10 +23,14 @@ export const settingsSections: { id: string; name: string; icon: typeof Database
     name: "Data retention",
     icon: Database,
     fields: [
-      { key: "query_logs", label: "Query logs (days)", type: "days" },
-      { key: "metrics", label: "Detailed metrics (days)", type: "days" },
-      { key: "feed_checks", label: "Feed checks (days)", type: "days" },
-      { key: "feed_runs", label: "Feed updates (days)", type: "days" },
+      {
+        key: "query_logs", label: "Short-term storage (days)", type: "days", max: 366,
+        includes: "Query logs, trial matches, detailed metrics and feed updates.",
+      },
+      {
+        key: "feed_checks", label: "Long-term storage (days)", type: "days", max: 366,
+        includes: "Feed checks, change summaries and resolved alerts. The clock starts when an alert is resolved.",
+      },
     ],
   },
   {
@@ -40,7 +45,7 @@ export const settingsSections: { id: string; name: string; icon: typeof Database
   {
     id: "safety",
     name: "Safety checks",
-    icon: ShieldAlert,
+    icon: ShieldExclamationPoint,
     fields: feedCategories.map((category) => ({ key: category, category, label: categoryName(category) })),
   },
   {
@@ -108,12 +113,17 @@ export function SystemSettings({ ctx, section }: { ctx: Omit<DetailProps, "nameD
         if (edit === undefined) continue;
         const value = edit === null ? null : type === "days" ? edit + "d" : type ? edit : Number(edit);
         const group = (patch[id] ??= {});
-        if (key === "audit.enabled") group.audit = { enabled: value };
+        // The demo API still exposes one duration per record type. Keep its count limits independent.
+        if (id === "retention" && key === "query_logs") {
+          for (const field of Object.keys(settings.retention!)) {
+            if (field !== "feed_checks" && field !== "raw_downloads_previous") group[field] = value;
+          }
+        } else if (key === "audit.enabled") group.audit = { enabled: value };
         else group[key] = value;
       }
     demo.saveSettings(patch, safety);
     setEdits({});
-    changed("Settings updated");
+    changed("Changes saved");
   }
   const shown = sections
     .map((s) => ({ ...s, fields: s.fields.filter((f) => !overridesOnly || modified(f)) }))
@@ -145,7 +155,7 @@ export function SystemSettings({ ctx, section }: { ctx: Omit<DetailProps, "nameD
                 DNS answers.
               </p>
             )}
-            {fields.map(({ label, path, type, min, max, category }) => {
+            {fields.map(({ label, path, type, min, max, category, includes }) => {
               if (category) {
                 const select = (ids: string[]) => setSafety({ ...safety, [category]: ids });
                 return (
@@ -181,6 +191,7 @@ export function SystemSettings({ ctx, section }: { ctx: Omit<DetailProps, "nameD
                   label={label}
                   inline
                   baseline={baseline}
+                  description={includes}
                   reset={modified({ path }) ? () => update(path, null) : undefined}
                 >
                   {type === "toggle" ? (
@@ -189,6 +200,7 @@ export function SystemSettings({ ctx, section }: { ctx: Omit<DetailProps, "nameD
                     <Choice
                       label={label}
                       options={data.groups.map((g) => [g.id, g.name])}
+                      create={{ page: "groups", open: ctx.createDependency }}
                       value={value}
                       onChange={(v) => update(path, v)}
                       edited={edited}

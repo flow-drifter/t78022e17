@@ -1,7 +1,8 @@
 import { CheckResults } from "./checks";
 import { useState } from "react";
-import { ChevronDown, Filter, RefreshCw, Search, X } from "lucide-react";
-import { acceptsFeed } from "./feed-files";
+import { ChevronDown, Funnel, RefreshCw, Search, X } from "lucide-react";
+import type { FeedFormat } from "../src/api/schema";
+import { acceptsFeed, formatNames, formatOptions } from "./feed-files";
 import { glob } from "../demo/lists";
 import { nextRuns } from "../src/lib/cron";
 import { providerFailure, queryTime, profileBundles } from "./model";
@@ -17,14 +18,7 @@ function listing({ item, ctx: { data, demo } }: Props) {
   const github = item.values.source === "GitHub";
   const include = (item.values.pattern ?? []).map(glob),
     exclude = (item.values.omit ?? []).map(glob);
-  const paths = github
-    ? [
-        ...(item.id === "hagezi" || item.values.preset === "hagezi"
-          ? demo.providerPaths.filter((path) => path.endsWith(".txt"))
-          : []),
-        ...Array.from({ length: 54 }, (_, i) => "examples/region-" + String(i + 1).padStart(2, "0") + ".txt"),
-      ]
-    : ["response"];
+  const paths = github ? demo.listing(item).keys() : ["response"];
   return [...new Set([...paths, ...feeds.map((f) => f.file!)])].sort().map((path) => {
     const feed = feeds.find((f) => f.file === path);
     const inUse = feed && data.bundles.some((b) => b.feeds?.some((f) => f.feed === feed.id));
@@ -37,7 +31,7 @@ function listing({ item, ctx: { data, demo } }: Props) {
           : !github || include.some((r) => r.test(path))
             ? "Matched"
             : "Available";
-    return { path, feed, state };
+    return { path, feed, state, format: feed?.format ?? demo.detectedFormat(item, path) };
   });
 }
 
@@ -102,6 +96,7 @@ export function ProviderFiles(props: Props & { editing: boolean }) {
   const [paths, select] = useState<string[]>([]);
   const [expanded, expand] = useState(false);
   const [action, choose] = useState<"add" | "ignore" | "remove">("add");
+  const [formats, setFormats] = useState(new Map<string, FeedFormat>());
   const [target, assign] = useState("");
   const [error, fail] = useState("");
   const rows = listing(props);
@@ -114,7 +109,11 @@ export function ProviderFiles(props: Props & { editing: boolean }) {
   const affected = data.bundles.filter((b) => b.feeds?.some((m) => chosen.some((c) => c.feed?.id === m.feed)));
   const canRemove = chosen.every((c) => c.feed);
   const alreadyEnabled = chosen.every((c) => c.feed && c.state !== "Ignored");
-  const eligible = (files: typeof chosen, purpose?: string | null) => files.every((c) => acceptsFeed(purpose, c.feed?.format));
+  const ambiguous = chosen.filter((c) => !c.format);
+  const unresolved = ambiguous.some((c) => !formats.has(c.path));
+  const detected = [...new Set(chosen.flatMap((c) => !c.feed && c.format ? [formatNames[c.format]] : []))];
+  const eligible = (files: typeof chosen, purpose?: string | null) =>
+    files.every((c) => acceptsFeed(purpose, c.format ?? formats.get(c.path)));
   const bundles = data.bundles.filter((b) => eligible(chosen, b.purpose));
   const used = data.profiles.filter((p) =>
     profileBundles(p).some((id) => (action === "remove" ? affected.some((b) => b.id === id) : target === id)),
@@ -123,6 +122,7 @@ export function ProviderFiles(props: Props & { editing: boolean }) {
   function selectFiles(next: string[]) {
     const files = rows.filter((r) => next.includes(r.path));
     select(next);
+    setFormats(new Map([...formats].filter(([path]) => next.includes(path))));
     if (!files.length || bundles.some((b) => b.id === target && !eligible(files, b.purpose))) assign("");
     if (!files.length || files.some((r) => (action === "remove" && !r.feed) || (action === "ignore" && r.state === "In use")))
       choose("add");
@@ -140,7 +140,7 @@ export function ProviderFiles(props: Props & { editing: boolean }) {
   }
   function apply() {
     try {
-      demo.updateFiles(item.id, paths, action, action === "add" ? target : undefined);
+      demo.updateFiles(item.id, paths, action, formats, action === "add" ? target : undefined);
       changed(paths.length + " file" + (paths.length === 1 ? "" : "s") + " updated");
       selectFiles([]);
     } catch (e) {
@@ -174,7 +174,7 @@ export function ProviderFiles(props: Props & { editing: boolean }) {
             {paths.length} selected <ChevronDown />
           </button>
         )}
-        <Pop label="Filter files" buttonClass="tool" active={!!status.length} trigger={<Filter size={16} />}>
+        <Pop label="Filter files" buttonClass="tool" active={!!status.length} trigger={<Funnel size={16} />}>
           <FilterPanel
             groups={[
               { kind: "type", options: [...new Set(rows.map((r) => r.state))].map((id) => ({ id, label: id, text: id })) },
@@ -210,7 +210,24 @@ export function ProviderFiles(props: Props & { editing: boolean }) {
                 fail("");
               }}
             />
-            {action === "add" && (
+            {action === "add" && detected.length > 0 && <p>Detected · {detected.join(", ")}</p>}
+            {action === "add" && ambiguous.map(({ path }) => (
+              <div key={path} className="field">
+                {path}
+                <Choice
+                  label={"Format for " + path}
+                  inherited="Choose format…"
+                  options={formatOptions}
+                  value={formats.get(path) ?? ""}
+                  onChange={(value) => {
+                    setFormats(new Map(formats).set(path, value as FeedFormat));
+                    if (!acceptsFeed(bundles.find((b) => b.id === target)?.purpose, value as FeedFormat)) assign("");
+                    fail("");
+                  }}
+                />
+              </div>
+            ))}
+            {action === "add" && !unresolved && (
               <Choice
                 label="Target bundle"
                 value={target}
@@ -237,7 +254,7 @@ export function ProviderFiles(props: Props & { editing: boolean }) {
             {error && <Note severity="warning">{error}</Note>}
             <button
               className={"action " + (action === "remove" ? "secondary danger" : "primary")}
-              disabled={props.editing || (action === "add" && !target && alreadyEnabled)}
+              disabled={props.editing || (action === "add" && (unresolved || (!target && alreadyEnabled)))}
               onClick={apply}
             >
               {action === "add"

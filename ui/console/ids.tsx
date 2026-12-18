@@ -1,4 +1,4 @@
-import { CopyValue } from "../src/features/network/copy";
+import { CopyValue } from "./copy";
 import { icons } from "./icons";
 import { purpose, type Data, type Go } from "./model";
 import { Choice } from "./shared";

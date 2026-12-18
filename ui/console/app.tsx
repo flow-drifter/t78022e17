@@ -1,6 +1,7 @@
 import { hasDraft, useDiscardPrompt } from "./drafts";
 import { canDuplicate } from "./layers";
 import { RecordTitle } from "./title";
+import type { Dependency } from "./shared";
 import type { DetailProps } from "./inventory";
 import { NewEdge } from "./edges";
 import { NewProfile, FeedSettings, NewBundle } from "./actions";
@@ -9,6 +10,7 @@ import { createRoot } from "react-dom/client";
 import { Menu } from "@base-ui/react/menu";
 import { Dialog } from "@base-ui/react/dialog";
 import {
+  ArrowLeft,
   ChevronDown,
   PanelLeftOpen,
   LogOut,
@@ -30,6 +32,7 @@ import { LanCA, Backup } from "./recovery";
 import { BrowserIntegration } from "./browser";
 import { IdsIntegration } from "./ids";
 import { SystemStatus } from "./status";
+import { fieldPath, settingIndex, revealSetting, type SettingHit } from "./setting-search";
 import { SystemSettings, settingsSections } from "./settings";
 import { Settings2 } from "lucide-react";
 import { icons } from "./icons";
@@ -84,6 +87,7 @@ type Route = {
   search: string;
   filters?: ListFilters;
   from?: string;
+  field?: string;
   tab?: string;
   overrides?: boolean;
   create?: boolean;
@@ -98,7 +102,11 @@ function queryScope(search: string, filters: ListFilters = {}) {
 }
 function readRoute(): Route {
   const [path = "", query] = window.location.hash.slice(1).split("?");
-  const [page = "", id, mode] = path.split("/");
+  const [first = "", second, third, fourth] = path.split("/");
+  const page = first === "new" ? second ?? "" : first;
+  const create = !!newKind(page) && (first === "new" || third === "duplicate");
+  const standalone = page === "admin" || page === "ca";
+  const field = standalone ? second : page === "settings" ? third : third === "settings" ? fourth : undefined;
   const params = new URLSearchParams(query);
   const search = params.get("q") || "";
   const filters: ListFilters = {};
@@ -107,18 +115,17 @@ function readRoute(): Route {
   }
   return {
     page: Object.hasOwn(pages, page) ? (page as Page) : "clients",
-    id,
-    tab: modes.get(mode ?? ""),
+    id: create || standalone ? undefined : second,
+    tab: modes.get(third ?? ""),
+    field,
     overrides: params.has("overrides"),
     ...(page === "queries" ? queryScope(search, filters) : { search, filters }),
-    from: params.has("create") ? (params.get("from") ?? undefined) : undefined,
-    create: !!newKind(page) && !id && params.has("create"),
+    from: create && third === "duplicate" ? second : undefined,
+    create,
   };
 }
-function pathOf({ filters, from, page, id, search, tab, overrides, create }: Route, period: TimeSpan, zoom?: TimeSpan) {
+function pathOf({ filters, from, page, id, search, tab, field, overrides, create }: Route, period: TimeSpan, zoom?: TimeSpan) {
   const params = new URLSearchParams();
-  if (create) params.set("create", "1");
-  if (create && from) params.set("from", from);
   if (overrides) params.set("overrides", "1");
   if (search) params.set("q", search);
   for (const [kind, selected] of Object.entries(filters ?? {})) {
@@ -128,7 +135,8 @@ function pathOf({ filters, from, page, id, search, tab, overrides, create }: Rou
     writeQueryWindow(params, period, zoom);
   }
   const mode = tab && tabPaths.get(tab);
-  return "#" + page + (id ? "/" + id : "") + (mode ? "/" + mode : "") + (params.size ? "?" + params : "");
+  const path = create ? (from ? [page, from, "duplicate"] : ["new", page]) : [page, id, mode, field];
+  return "#" + path.filter(Boolean).join("/") + (params.size ? "?" + params : "");
 }
 // Let the browser handle new tabs, new windows and the link context menu.
 function link(href: string, activate: () => void): LinkProps {
@@ -144,11 +152,19 @@ function link(href: string, activate: () => void): LinkProps {
 function Finder({ data, range, go, close }: { data: Data; range: TimeSpan; go: Go; close: () => void }) {
   const input = useRef<HTMLInputElement>(null);
   const [term, setTerm] = useState("");
-  const needle = term.trim().toLowerCase();
+  const settings = useMemo(() => settingIndex(data), [data]);
+  const [chosen, choose] = useState<SettingHit>();
+  const [object, setObject] = useState("");
+  const needle = chosen ? "" : term.trim().toLowerCase();
   const compact = needle.replaceAll("-", "");
   const uuid = /^[a-f0-9]{32}$/.test(compact) ? compact : undefined;
-  const results: { page: Page; name: string; id?: string; search?: string; rule?: number }[] = [];
-  for (const [page, name] of Object.entries(pages))
+  const results: { page: Page; name: string; id?: string; search?: string; rule?: number; field?: string; setting?: SettingHit }[] = [];
+  if (chosen) {
+    for (const item of chosen.targets ?? []) {
+      if (item.name.toLowerCase().includes(object.trim().toLowerCase()))
+        results.push({ page: chosen.page, id: item.id, name: item.name, field: chosen.field });
+    }
+  } else for (const [page, name] of Object.entries(pages))
     if (
       name.toLowerCase().includes(needle) ||
       (page === "admin" && "password session instance identity".includes(needle)) ||
@@ -158,8 +174,8 @@ function Finder({ data, range, go, close }: { data: Data; range: TimeSpan; go: G
     )
       results.push({ page: page as Page, name });
   if (needle) {
-    for (const { id, name, fields } of settingsSections)
-      if ([name, ...fields.map((f) => f.label)].join(" ").toLowerCase().includes(needle))
+    for (const { id, name } of settingsSections)
+      if (name.toLowerCase().includes(needle))
         results.push({ page: "settings", id, name });
     for (const page of [
       "clients",
@@ -188,6 +204,11 @@ function Finder({ data, range, go, close }: { data: Data; range: TimeSpan; go: G
         if (index >= 0) results.unshift({ page: "lookups", id, name, rule: index + 1 });
       }
     }
+    const words = needle.replaceAll("-", " ");
+    for (const hit of settings) {
+      if ([hit.name, hit.aliases].some((text) => text?.toLowerCase().replaceAll("-", " ").includes(words)))
+        results.push({ ...hit, setting: hit.targets ? hit : undefined });
+    }
     if (!uuid) results.sort((a, b) => Number(b.name.toLowerCase() === needle) - Number(a.name.toLowerCase() === needle));
     // Keep Enter on a direct inventory hit, and keep the query action visible for broad matches.
     results.splice(results.length ? 1 : 0, 0, {
@@ -201,6 +222,12 @@ function Finder({ data, range, go, close }: { data: Data; range: TimeSpan; go: G
         results.push({ page: "queries", name, search: name });
     }
   }
+  function selectSetting(hit?: SettingHit) {
+    choose(hit);
+    setObject("");
+    input.current?.focus();
+    input.current?.parentElement?.nextElementSibling?.scrollTo(0, 0);
+  }
   return (
     <Dialog.Root
       open
@@ -213,21 +240,23 @@ function Finder({ data, range, go, close }: { data: Data; range: TimeSpan; go: G
         <Dialog.Popup className="finder popup" initialFocus={input}>
           <Dialog.Title className="sr">Search Picket</Dialog.Title>
           <div className="find-input">
-            <Search size={19} />
+            {chosen ? <button type="button" className="icon" aria-label="Back to search" onClick={() => selectSetting()}>
+              <ArrowLeft size={18} />
+            </button> : <Search size={19} />}
             <input
               ref={input}
               aria-label="Search everywhere"
-              placeholder="Search pages, devices, queries and IP addresses"
-              value={term}
-              onChange={(e) => setTerm(e.target.value)}
+              placeholder={chosen ? "Search " + pages[chosen.page].toLowerCase() : "Search pages, settings, devices and queries"}
+              value={chosen ? object : term}
+              onChange={(e) => (chosen ? setObject : setTerm)(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === "Enter") {
                   e.preventDefault();
-                  e.currentTarget.parentElement?.nextElementSibling?.querySelector("a")?.click();
+                  e.currentTarget.parentElement?.nextElementSibling?.querySelector<HTMLElement>("a,button")?.click();
                 }
                 if (e.key === "ArrowDown") {
                   e.preventDefault();
-                  e.currentTarget.parentElement?.nextElementSibling?.querySelector("a")?.focus();
+                  e.currentTarget.parentElement?.nextElementSibling?.querySelector<HTMLElement>("a,button")?.focus();
                 }
               }}
             />
@@ -241,20 +270,27 @@ function Finder({ data, range, go, close }: { data: Data; range: TimeSpan; go: G
               const t = e.target as HTMLElement;
               if (e.key === "ArrowUp" || e.key === "ArrowDown") e.preventDefault();
               if (e.key === "ArrowDown") (t.nextElementSibling as HTMLElement)?.focus();
-              if (e.key === "ArrowUp") ((t.previousElementSibling as HTMLElement) || input.current)?.focus();
+              if (e.key === "ArrowUp") (t.previousElementSibling?.matches("a,button") ? t.previousElementSibling as HTMLElement : input.current)?.focus();
             }}
           >
-            {results.map(({ page, name, id, search, rule }) => {
+            {chosen && <div className="setting-context">{chosen.name} · {pages[chosen.page]}</div>}
+            {chosen && !results.length && <p>No matching records.</p>}
+            {results.map(({ page, name, id, search, rule, field, setting }) => {
               const Icon = icons[page];
-              const detail = search ? (range.hours ? "Last " + range.hours + "h" : "Custom") : id ? pages[page] : "Page";
+              if (setting) return (
+                <button type="button" key={page + ":" + name} onClick={() => selectSetting(setting)}>
+                  <Icon size={16} /><span>{name}</span><small>{pages[page]} ›</small>
+                </button>
+              );
+              const detail = field ? pages[page] : search ? (range.hours ? "Last " + range.hours + "h" : "Custom") : id ? pages[page] : "Page";
               const feed = page === "feeds" && id && data.feeds.find((f) => f.id === id);
               const alert = page === "alerts" && id && data.alerts.find((a) => a.id === id);
               const device = id && (page === "clients" || page === "unifi") && data[page].find((d) => d.id === id);
               return (
                 <a
-                  key={page + (id ?? name)}
+                  key={JSON.stringify([page, id, name, field, search])}
                   className={search && search === term.trim() ? "query-action" : undefined}
-                  {...go.link(page, id, search, rule ? "Settings" : undefined)}
+                  {...go.link(page, id, search, rule || chosen ? "Settings" : undefined, field && fieldPath(field))}
                 >
                   {device ? (
                     <DeviceLabel device={device} />
@@ -340,9 +376,17 @@ function App() {
   );
   const setZoom = (zoom?: TimeSpan) => setWindow({ period, zoom });
   const currentPath = pathOf(route, period, zoom);
+  // A cancelled traversal must return to the existing entry. Pushing a new
+  // one here would discard every entry ahead of the attempted destination.
+  const historyIndex = useRef<number>(0);
+  useLayoutEffect(() => {
+    if (window.self !== window.top) return;
+    historyIndex.current = history.state?.picketIndex ?? 0;
+    history.replaceState({ picketIndex: historyIndex.current }, "");
+  }, []);
   useLayoutEffect(() => {
     if (page === "queries" && window.self === window.top && location.hash !== currentPath)
-      history.replaceState(null, "", currentPath);
+      history.replaceState(history.state, "", currentPath);
   }, [page, currentPath]);
   const range = zoom ?? period;
   const [follow, setFollow] = useState(false);
@@ -360,7 +404,7 @@ function App() {
     return () => clearInterval(timer);
   }, [demo, follow, following]);
   const tab = route.tab || "Overview";
-  const tabRoute = (tab: string) => ({ ...route, overrides: false, tab: tab === "Overview" ? undefined : tab });
+  const tabRoute = (tab: string) => ({ ...route, field: undefined, overrides: false, tab: tab === "Overview" ? undefined : tab });
   const setTab: SelectTab = Object.assign((tab: string) => navigate(tabRoute(tab), true), {
     link: (tab: string) => routeLink(tabRoute(tab), true),
   });
@@ -380,6 +424,7 @@ function App() {
   const showClock = activityPages.includes(page);
 
   const { guard, dialog } = useDiscardPrompt();
+  const [dependency, createDependency] = useState<Dependency>();
   const pendingRoot = page === "ca" && demo.ca.needsDownload;
   function leavesEditor(next: Route) {
     return (
@@ -399,15 +444,18 @@ function App() {
 
     // Embedded previews can have an opaque origin. They still support in-memory navigation.
     if (window.self !== window.top) return;
-    if (!window.location.hash) window.history.replaceState(null, "", currentPath);
+    if (!location.hash) history.replaceState(history.state, "", currentPath);
     const path = pathOf(next, period, zoom);
-    if (path !== window.location.hash) window.history[replace ? "replaceState" : "pushState"](null, "", path);
+    if (path !== location.hash) {
+      if (!replace) historyIndex.current++;
+      history[replace ? "replaceState" : "pushState"]({ picketIndex: historyIndex.current }, "", path);
+    }
   }
   function routeLink(next: Route, replace = false) {
     return link(pathOf(next, period, zoom), () => navigate(next, replace));
   }
-  function destination([page, id, search = "", tab]: Parameters<Go>): Route {
-    return { page, id, tab, ...(page === "queries" ? queryScope(search) : { search }) };
+  function destination([page, id, search = "", tab, field]: Parameters<Go>): Route {
+    return { page, id, tab, field, ...(page === "queries" ? queryScope(search) : { search }) };
   }
   function openDestination(next: Route) {
     const byName = next.page === "queries" && !next.id && next.search.startsWith("name:");
@@ -447,7 +495,7 @@ function App() {
   }
   const position = useRef<{ top: number; section?: string; groups: boolean[] } | null>(null);
   function rowRoute(nextId: string): Route {
-    return { ...route, create: false, from: undefined, id: nextId, tab: found ? route.tab : undefined };
+    return { ...route, field: undefined, create: false, from: undefined, id: nextId, tab: found ? route.tab : undefined };
   }
   function selectRow(nextId: string, replace = false) {
     if (nextId === id) return;
@@ -480,19 +528,25 @@ function App() {
       event.preventDefault();
       event.returnValue = true;
     }
-    function onPop() {
+    function onPop(event: PopStateEvent) {
+      // A manually entered hash creates an entry without application state.
+      const index: number = event.state?.picketIndex ?? historyIndex.current + 1;
+      if (index === historyIndex.current) return;
+      if (event.state?.picketIndex == null) history.replaceState({ picketIndex: index }, "");
       const next = readRoute();
       if (
         (pendingRoot && next.page !== "ca" && !confirmLeavingRoot()) ||
-        (leavesEditor(next) && hasDraft() && !window.confirm("Discard unsaved changes?"))
+        ((leavesEditor(next) || document.querySelector(".dependency [data-unsaved]")) && hasDraft() && !window.confirm("Discard unsaved changes?"))
       ) {
-        window.history.pushState(null, "", currentPath);
+        history.go(historyIndex.current - index);
         return;
       }
+      historyIndex.current = index;
       if (activityPages.includes(next.page) && !next.create) {
         setFollow(false);
         setWindow(readQueryWindow());
       }
+      createDependency(undefined);
       setManageMode(undefined);
       setRoute(next);
     }
@@ -518,6 +572,18 @@ function App() {
       panel.current.querySelector(".tab-body:not([inert])")?.scrollTo(0, 0);
     }
   }, [tab]);
+  useEffect(() => {
+    if (!route.field || signedOut || route.overrides) return;
+    const field = settingIndex(data).find((s) =>
+      s.page === page && fieldPath(s.field) === route.field &&
+      (s.targets ? s.targets.some((t) => t.id === id) : s.id === id)
+    )?.field;
+    const frame = requestAnimationFrame(() => {
+      const root = activeBody() ?? document.querySelector(".system-settings,.admin-page");
+      if (!root || !field || !revealSetting(root, field)) say("This setting is unavailable for the current configuration.");
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [page, id, tab, route.field, signedOut, searchRun]);
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
   }, [theme]);
@@ -577,6 +643,7 @@ function App() {
   }
 
   const ctx = {
+    createDependency,
     data,
     go,
     range,
@@ -591,7 +658,7 @@ function App() {
         : undefined,
     duplicate: (from: string) => routeLink({ page, create: true, search, filters: route.filters, from }),
     overridesOnly: !!route.overrides,
-    toggleOverrides: () => navigate({ ...route, overrides: !route.overrides }, true),
+    toggleOverrides: () => navigate({ ...route, field: undefined, overrides: !route.overrides }, true),
   };
   const draftTitle = ctx.copyFrom ? "Duplicate " + newKind(page) : createTitle;
   function phoneSections(entries: [string, Page[]][]) {
@@ -903,6 +970,7 @@ function App() {
           />
         </aside>
       )}
+      {dependency && <DependencyPanel request={dependency} context={ctx} close={() => createDependency(undefined)} />}
       {dialog}
       {finder && (
         <Finder
@@ -921,9 +989,42 @@ function App() {
     </div>
   );
 }
-createRoot(document.getElementById("app")!).render(<App />);
+createRoot(document.getElementById("root")!).render(<App />);
+
+function DependencyPanel({ request, context, close }: {
+  request: Dependency;
+  context: Omit<DetailProps, "nameDraft">;
+  close: () => void;
+}) {
+  const [child, createDependency] = useState<Dependency>();
+  const panel = useRef<HTMLDivElement>(null);
+  const title = "New " + newKind(request.page);
+  function dismiss() {
+    if (!panel.current?.querySelector("[data-unsaved]") || window.confirm("Discard unsaved changes?")) close();
+  }
+  return (
+    <Dialog.Root open disablePointerDismissal onOpenChange={(open) => { if (!open) dismiss(); }}>
+      <Dialog.Portal container={document.querySelector<HTMLElement>(".console")}>
+        <Dialog.Popup className="inspector dependency" ref={panel} aria-label={title} finalFocus={request.trigger}>
+          <InspectorContent
+            page={request.page}
+            createTitle={title}
+            context={{ ...context, createDependency, copyFrom: undefined, overridesOnly: false }}
+            heading=""
+            dismiss={dismiss}
+            cancelNew={close}
+            dependency={{ ...request, select: (id) => { request.select(id); close(); } }}
+          />
+        </Dialog.Popup>
+      </Dialog.Portal>
+      {child && <DependencyPanel request={child} context={context} close={() => createDependency(undefined)} />}
+    </Dialog.Root>
+  );
+}
 
 function InspectorContent({
+  dependency,
+  cancelNew,
   page,
   id,
   heading,
@@ -931,6 +1032,8 @@ function InspectorContent({
   context,
   dismiss,
 }: {
+  cancelNew?: () => void;
+  dependency?: Dependency;
   page: List;
   id?: string;
   heading: string;
@@ -972,7 +1075,7 @@ function InspectorContent({
         ) : page === "bundles" ? (
           <NewBundle ctx={ctx} cancel={dismiss} />
         ) : isArea(page) ? (
-          <CatalogEditor ctx={ctx} page={page} cancelNew={dismiss} />
+          <CatalogEditor ctx={ctx} page={page} dependency={dependency} cancelNew={cancelNew ?? dismiss} />
         ) : (
           <NewProfile ctx={ctx} cancel={dismiss} />
         )}

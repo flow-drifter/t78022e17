@@ -97,6 +97,8 @@ const sections: Record<string, { icon: typeof ServerCog; description: string; se
 };
 const fields = Object.values(sections).flatMap((s) => s.settings);
 
+export const edgeLabels = fields.map(([, label]) => label);
+
 export function NewEdge({ ctx, cancel }: { ctx: DetailProps; cancel: () => void }) {
   const { demo, changed, go } = ctx;
   const [name, setName] = useState("");
@@ -262,7 +264,7 @@ export function EdgeSettings({
     setName(next.name);
     setClear(false);
     setReplace(false);
-    changed("Gateway settings saved");
+    changed("Changes saved");
   }
   function renderSetting([key, label, min, max]: Setting) {
     const override = at(draft, key);
@@ -351,6 +353,7 @@ export function EdgeSettings({
                     </div>
                     <Choice
                       label="UniFi controller"
+                      create={{ page: "secrets", open: ctx.createDependency, unifi: true }}
                       value={secret}
                       edited={connectionChanged}
                       onChange={selectSecret}

@@ -1,3 +1,4 @@
+import { groupBy } from "./group";
 import type { Category, FeedDef, BundleDef, ProfileDef } from "../src/api/schema";
 
 export const feedCategories: Category[] = ["security", "privacy", "mixed"];
@@ -25,7 +26,7 @@ export function sampleOverlaps(
   config: SafetySettings,
 ) {
   const result = new Map<string, Overlap[]>();
-  const records = Map.groupBy(rules, (r) => r.feed);
+  const records = groupBy(rules, (r) => r.feed);
   const enabled = feeds.filter((f) => f.enabled !== false && f.id);
   for (const target of bundles) {
     const warning = target.purpose === "reference";

@@ -4,19 +4,19 @@ import { ProviderFiles, ProviderOverview } from "./providers";
 import { parseDuration } from "../src/lib/format";
 import { parseCron } from "../src/lib/cron";
 import { Schedule } from "./schedule";
-import { presetsFor, presetLabel, supportsPresets } from "./layers";
+import { groupServers, presetsFor, presetLabel, supportsPresets } from "./layers";
 import { createElement, useEffect, useRef, useState, type ReactNode } from "react";
 import { LookupOverview, VerdictRules, validateHeader, validateLookup, routeProblem } from "./lookup";
 import { Database, Plus, X, Settings, FlaskConical, ListFilter, KeyRound, ListOrdered } from "lucide-react";
 import { icons } from "./icons";
-import { MAX_TTL_S } from "../src/features/lookup-providers/data";
-import { scopeRefusal } from "../src/features/lookup-providers/settings";
-import { derFingerprint, rootCertificate } from "../src/features/lan-ca/rotation";
-import { pemProblem } from "../src/features/trust-stores/certificates";
+import { MAX_TTL_S, scopeRefusal } from "../src/features/lookup-providers/policy";
+import { derFingerprint, rootCertificate } from "../src/lib/pem";
+import { pemProblem } from "../src/lib/pem";
 import { isIpAddress } from "../src/lib/ip";
 import { useDraftId, Duplicate, DeleteResource, InlineEdit, MembershipChoices, NameCard } from "./actions";
 import {
   Choice,
+  type Dependency,
   InheritedField,
   OverrideFilter,
   editMark,
@@ -152,8 +152,9 @@ export function CatalogEditor({
   ctx,
   item,
   cancelNew,
+  dependency,
   onDirty,
-}: Omit<Props, "item"> & { item?: Entry; cancelNew?: () => void; onDirty?: (dirty: boolean) => void }) {
+}: Omit<Props, "item"> & { item?: Entry; dependency?: Dependency; cancelNew?: () => void; onDirty?: (dirty: boolean) => void }) {
   const { data, demo, changed, go } = ctx;
   const kind = newKind(page);
 
@@ -161,7 +162,7 @@ export function CatalogEditor({
   const id = useDraftId(item?.id);
   // Only copy explicit settings. Resolved fields must still follow the preset.
   const copy = ctx.copyFrom && "intent" in ctx.copyFrom ? ctx.copyFrom : undefined;
-  const initial = item?.intent ?? item?.values ?? copy?.intent ?? specs[page].defaults;
+  const initial = item?.intent ?? item?.values ?? copy?.intent ?? (dependency?.unifi ? { kind: "UniFi" } : specs[page].defaults);
   const [own, set] = useState<Values>(initial);
   const [initialRules] = useState(() => item?.rules ?? copy?.rules?.map((rule) => ({ ...rule, id: ruleId() })));
   const [customRules, setRules] = useState(initialRules);
@@ -194,7 +195,7 @@ export function CatalogEditor({
   const excludedServers = !!members.length && !!own.exclude?.length;
   const overrideCount = overrides.length + Number(excludedServers) + Number(isDns && !!customRules);
   const shown = fields.filter(
-    (f) => !(item && page === "secrets" && f.key === "kind") && f.key !== "source" && f.key !== "module" && f.key !== "cron",
+    (f) => !((item || dependency) && page === "secrets" && f.key === "kind") && f.key !== "source" && f.key !== "module" && f.key !== "cron",
   );
   const filteredFields = shown.filter((f) => overrides.includes(f) || (f.key === "queue" && own.trigger));
   const layeredPage = supportsPresets(page);
@@ -258,8 +259,6 @@ export function CatalogEditor({
     if (page === "upstreams" && !isIpAddress(String(draft.ip))) throw Error("Enter an IPv4 or IPv6 address.");
     if (page === "zones" && data.zones.some((z) => z.id !== id && z.values.zone === draft.zone))
       throw Error("That domain already has a forward zone.");
-    if (page === "stores" && draft.roots !== "Yes" && !draft.certificates)
-      throw Error("Add a certificate or include Mozilla roots.");
     if (page === "lookups" && draft.module === "http_json") {
       const template = String(draft.url).trim();
       const url = URL.parse(template);
@@ -328,6 +327,13 @@ export function CatalogEditor({
           throw Error("Paste one PEM certificate or a SHA-256 fingerprint with 64 hexadecimal digits.");
       }
     }
+    if (dependency?.coreRequired && draft.core !== "Yes") throw Error("This proxy must be reachable from Core.");
+    if (dependency?.encrypted) {
+      const servers = groupServers(id, draft);
+      const problem = routeProblem({ ...data, upstreams: [...data.upstreams, ...servers] }, "",
+        [...servers.map((s) => s.id), ...((draft.members ?? []) as string[])], true);
+      if (problem) throw Error("Choose an encrypted group. " + problem);
+    }
     validateConnection(page, id, values, data);
     delete values.value;
     const title = name.trim();
@@ -339,8 +345,9 @@ export function CatalogEditor({
     );
     set(values);
     setName(title);
-    changed((item ? "Updated " : "Created ") + title);
-    if (!item) go(page, id);
+    changed(item ? "Changes saved" : "Created " + title);
+    if (dependency) dependency.select(id);
+    else if (!item) go(page, id);
   }
   function control(f: Field, showLabel = !sources[f.key]) {
     const extraServers = f.key === "members" && members.length > 0;
@@ -395,6 +402,13 @@ export function CatalogEditor({
       );
     if (f.ref || f.options || f.type === "bundles") {
       const ref = f.type === "bundles" ? "bundles" : f.ref;
+      const target = f.ref;
+      const create = target === "groups" || target === "proxies" || target === "stores" || target === "secrets" || target === "queues" ? {
+        page: target,
+        open: ctx.createDependency,
+        encrypted: f.key === "dnsGroup",
+        coreRequired: target === "proxies" && (page === "queues" || page === "providers"),
+      } : undefined;
       const rows =
         f.type === "bundles"
           ? scopedBundles
@@ -423,8 +437,9 @@ export function CatalogEditor({
               summary={draft[f.key]?.length ? undefined : f.empty}
               openRecord={!dirty && ref ? (key) => go.link(ref, key) : undefined}
             />
-          ) : options.length ? (
+          ) : options.length || create ? (
             <Choice
+              create={create}
               label={f.label}
               value={value}
               options={options}
@@ -433,11 +448,7 @@ export function CatalogEditor({
               inherited={f.optional ? undefined : (f.empty ?? "Choose…")}
             />
           ) : (
-            <Note>
-              {isConsole && f.key === "trust"
-                ? "Add a CA under Manage → Trust stores first."
-                : `Create a record in ${catalogPages[f.ref!]} first.`}
-            </Note>
+            <Note>Create a record in {catalogPages[f.ref!]} first.</Note>
           )}
           {extraServers && value && <small>These servers can also receive queries sent to this group.</small>}
         </div>
@@ -632,7 +643,7 @@ export function CatalogEditor({
                 them in Networks after the next read.
               </Note>
             )}
-            {isConsole && !linked && <p>Select this secret in the gateway’s settings under UniFi Devices.</p>}
+            {isConsole && !linked && !dependency && <p>Select this secret in the gateway’s settings under UniFi Devices.</p>}
           </Section>
         )}
         {!filtered && page === "groups" && <Failover values={draft} upstreams={data.upstreams}
@@ -763,6 +774,17 @@ export function CatalogDetails(props: Props) {
                 {page === "groups" && <ServerList item={item} ctx={ctx} />}
                 {page === "lookups" && <LookupOverview key={item.id} item={item} ctx={ctx} />}
                 {page === "proxies" && <ProxyHealth item={item} ctx={ctx} />}
+                {page === "stores" && (
+                  <Section title="Certificates" action={!!item.certificates?.length && <small>Expires</small>}>
+                    {item.certificates?.map(({ name, expires }, index) => (
+                      <div className="certificate-row" key={index}>
+                        <bdi>{name}</bdi>
+                        <time dateTime={expires}>{new Date(expires).toLocaleDateString("en-GB", { dateStyle: "medium" })}</time>
+                      </div>
+                    ))}
+                    {item.values.roots === "Yes" && <p>{item.certificates?.length ? "Also includes Mozilla roots." : "Mozilla roots only."}</p>}
+                  </Section>
+                )}
                 <Section title="Usage">
                   {page !== "lookups" && <p>{specs[page].description}</p>}
                   {!profiles.length && !links.length && !gateways.length && <p>No linked records.</p>}

@@ -12,8 +12,8 @@ import {
   valuesOf,
   withOverride,
 } from "../src/features/profiles/model";
-import { withValueAt } from "../src/features/lists/entity-form";
-import { CopyValue } from "../src/features/network/copy";
+import { withValueAt } from "../src/features/lists/value";
+import { CopyValue } from "./copy";
 import { dohUrl, dotName, encryptedDns } from "../src/features/network/edge-dns";
 import type { ProfileDef } from "../src/api/types";
 import { SettingsGroup, Choice, editMark, InheritedField, Toggle } from "./shared";

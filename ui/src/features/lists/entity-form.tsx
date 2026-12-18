@@ -7,6 +7,8 @@
 // paths set here beside the values, says where every other value comes from (core's provenance),
 // and a save sends the managed fields and the paths set here only. The other kinds keep the
 // fallback of DESIGN §6.3: a value equal to the document's default reads as Default.
+import { withValueAt } from "./value";
+export { withValueAt } from "./value";
 import * as React from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useHeldText, usePageDraftGuard } from "@/components/patterns/drafts";
@@ -32,18 +34,6 @@ export function valueAt(v: unknown, path: string): unknown {
   let cur = v;
   for (const k of path.split(".")) cur = cur !== null && typeof cur === "object" ? (cur as Record<string, unknown>)[k] : undefined;
   return cur;
-}
-
-/** A copy of `v` with the value at a dot-separated path replaced. */
-export function withValueAt<T>(v: T, path: string, x: unknown): T {
-  const at = path.indexOf(".");
-  if (at < 0) return { ...v, [path]: x };
-  const head = path.slice(0, at);
-  const inner = (v as Record<string, unknown>)[head];
-  return {
-    ...v,
-    [head]: withValueAt(inner !== null && typeof inner === "object" ? inner : {}, path.slice(at + 1), x),
-  };
 }
 
 /** Live defaults for a form (#12): what the entity inherits, and how its intent is kept. */
@@ -191,7 +181,6 @@ function words(v: unknown): string {
   if (Array.isArray(v)) return listWords(v);
   return JSON.stringify(v);
 }
-
 
 type WriteArgs<K extends ListsKind> = { id?: string; body: EntityTypes[K]; base?: EntityTypes[K]; flags?: SaveFlags; check?: () => Promise<void> };
 

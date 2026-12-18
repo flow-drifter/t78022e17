@@ -5,6 +5,7 @@
   font-display: swap;
 }
 :root {
+  --font-mono: ui-monospace, monospace;
   color-scheme: dark;
   --canvas: #101216;
   --surface: #16191e;
@@ -246,7 +247,7 @@ small {
 .figures,
 .global,
 .find-input,
-.matches a,
+.matches > :is(a, button),
 .period,
 .name,
 .list-foot,
@@ -1110,6 +1111,9 @@ a:hover .profile {
   min-width: 0;
   outline: none;
 }
+.inspector.dependency {
+  z-index: 5;
+}
 .panel-head {
   min-height: 44px;
   justify-content: center;
@@ -1375,6 +1379,25 @@ a:hover .profile {
 .linkrow small,
 .ticks,
 .waterfall {
+  font-variant-numeric: tabular-nums;
+}
+.certificate-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+  line-height: 1.5;
+}
+.certificate-row + .certificate-row,
+.certificate-row + p {
+  margin-top: 10px;
+}
+.certificate-row bdi {
+  overflow-wrap: anywhere;
+}
+.certificate-row time {
+  color: var(--muted);
+  white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
 .facts > div {
@@ -2162,7 +2185,7 @@ a:hover .profile {
   max-height: 62dvh;
   padding: 6px;
 }
-.matches a {
+.matches > :is(a, button) {
   gap: 12px;
   padding: 10px;
   border-radius: 6px;
@@ -2170,10 +2193,15 @@ a:hover .profile {
   width: 100%;
   overflow-wrap: anywhere;
 }
-.matches a:hover,
-.matches a:focus-visible {
+.matches > :is(a, button):hover,
+.matches > :is(a, button):focus-visible {
   background: var(--wash);
   outline: 0;
+}
+.matches .setting-context {
+  padding: 9px 10px;
+  color: var(--muted);
+  font-size: 12px;
 }
 .matches small {
   margin-left: auto;
@@ -2183,11 +2211,11 @@ a:hover .profile {
 .matches .query-action svg {
   color: var(--blue);
 }
-.matches a > svg {
+.matches > :is(a, button) > svg {
   flex: none;
   color: var(--muted);
 }
-.matches a span {
+.matches > :is(a, button) span {
   min-width: 0;
 }
 .global:hover {
@@ -3540,6 +3568,10 @@ a:hover .profile {
   padding: 7px 0;
   border-top: 1px solid var(--line);
   grid-template-columns: minmax(0, 1fr) min(38%, 172px) 24px;
+}
+.system-settings .field-source .field-description {
+  white-space: normal;
+  font-size: 12px;
 }
 .system-settings .field-source {
   font-size: 13px;

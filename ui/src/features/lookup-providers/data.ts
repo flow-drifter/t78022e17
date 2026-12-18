@@ -1,5 +1,6 @@
 // What the lookup-provider pages read and work out beyond the provider's definition: the lookup
 // modules and their presets, the provider's status on core, which profiles ask it and when.
+export { MAX_TTL_S } from "./policy";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { updateEntity } from "@/api/entities";
 import { ApiError, StaleEntity } from "@/api/errors";
@@ -178,6 +179,3 @@ export function profilesAsking(provider: string, profiles: ProfileDef[]): Lookup
   for (const p of profiles) for (const a of p.lookup_providers ?? []) if (a.provider === provider) out.push({ profile: p, timing: a.timing === "after_answer" ? "after_answer" : "before_answer" });
   return out;
 }
-
-/** A verdict is kept at most this long (core refuses more). */
-export const MAX_TTL_S = 30 * 86400;

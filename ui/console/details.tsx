@@ -1,3 +1,4 @@
+import { escapeControl } from "../src/lib/text";
 import { FeedRecords } from "./records";
 import { checksFor } from "./safety";
 import { icons } from "./icons";
@@ -10,7 +11,7 @@ import { AlertInspector } from "./alerts";
 import { StandaloneGateway } from "./edges";
 import { useRef, useState, useLayoutEffect } from "react";
 import { bundlesToExplain, isAddress, previewFromLists, wireName, type PreviewInput } from "../src/features/check/preview";
-import { ArrowUpRight, ListFilter, Globe2, RefreshCw, Search } from "lucide-react";
+import { ArrowUpRight, ListFilter, Earth, RefreshCw, Search } from "lucide-react";
 import { QueryActions, QueryTimeline } from "./query";
 import {
   age,
@@ -614,7 +615,7 @@ function Record({ l, ctx }: { l: Log; ctx: DetailProps }) {
     <>
       <div className="identity">
         <div className="emblem">
-          <Globe2 />
+          <Earth />
         </div>
         <div>
           <h2>
@@ -655,14 +656,14 @@ function Record({ l, ctx }: { l: Log; ctx: DetailProps }) {
         {feed && rule.bundle === bundle && (
           <>
             <FeedLink feed={feed} go={go} showType />
-            <code className="rule">{rule.rule}</code>
+            <code className="rule">{escapeControl(rule.rule)}</code>
           </>
         )}
       </Section>
       {l.trials?.map((hit) => (
         <Section key={hit.bundle} title="Trial match" action={<small>Would block</small>}>
           {data.bundles.find((b) => b.id === hit.bundle)?.name ?? "Removed bundle"}
-          <code className="rule">{hit.rule}</code>
+          <code className="rule">{escapeControl(hit.rule)}</code>
         </Section>
       ))}
       {check && (

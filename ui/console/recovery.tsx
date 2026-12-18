@@ -1,13 +1,13 @@
 import { useEffect, useState } from "react";
-import { ArchiveRestore, Download, Fingerprint, Router, Globe, MonitorSmartphone, Terminal } from "lucide-react";
-import { CopyValue } from "../src/features/network/copy";
-import { derFingerprint } from "../src/features/lan-ca/rotation";
+import { ArchiveArrowUp, Download, FingerprintPattern, Router, Globe, MonitorSmartphone, Terminal } from "lucide-react";
+import { CopyValue } from "./copy";
+import { derFingerprint } from "../src/lib/pem";
 import { GatewayLabel, Note, SettingsGroup } from "./shared";
 import type { DetailProps } from "./inventory";
 import type { Data } from "./model";
 
 // Like the network demo, the offline console only exports inert stand-ins.
-export function saveFile(name: string, content: string, type: string) {
+export function saveFile(name: string, content: BlobPart, type: string) {
   const anchor = document.createElement("a");
   anchor.href = URL.createObjectURL(new Blob([content], { type }));
   anchor.download = name;
@@ -63,7 +63,7 @@ export function LanCA({ ctx }: { ctx: Pick<DetailProps, "demo" | "data" | "chang
     <div className="browser-integration admin-page">
       <section>
         <h2>
-          <Fingerprint />
+          <FingerprintPattern />
           Root certificate
         </h2>
         <p>Trust this root on devices that use Picket’s HTTPS, DoH or DoT services. Demo downloads are inert samples.</p>
@@ -183,7 +183,7 @@ sudo systemctl start picket-core`;
     <div className="browser-integration admin-page">
       <section>
         <h2>
-          <ArchiveRestore />
+          <ArchiveArrowUp />
           Instance backup
         </h2>
         <p>A core backup contains the instance identity, LAN CA, configuration and secrets. Store it securely.</p>

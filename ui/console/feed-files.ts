@@ -1,9 +1,14 @@
 import { isIpAddress } from "../src/lib/ip";
-import { importMismatch } from "../src/features/feeds/data";
+import { importMismatch } from "../src/features/feeds/state";
 import type { FeedFormat } from "../src/api/schema";
 import { slugFromName } from "../src/lib/ids";
 import { inspectImport } from "../src/lib/import-file";
 import type { Feed } from "./model";
+
+export const formatNames: Record<FeedFormat, string> = {
+  adblock: "Adblock", hosts: "Hosts", plain: "Plain", suricata: "Suricata IDS", "misp-warninglist": "MISP warning list",
+};
+export const formatOptions = Object.entries(formatNames);
 
 export type ImportedRule = {
   text: string;

@@ -8,15 +8,15 @@ import { Switch } from "@base-ui/react/switch";
 import {
   type LucideIcon,
   Check,
-  CircleHelp,
-  Filter,
+  CircleQuestionMark,
+  Funnel,
   RotateCcw,
   X,
   ChevronDown,
   ChevronRight,
   ArrowUpRight,
   Info,
-  TriangleAlert,
+  TriangleExclamationPoint,
   Bell,
   Monitor,
   Binoculars,
@@ -70,7 +70,7 @@ export function OverrideFilter({
       title={ctx.overridesOnly ? "Show all settings" : "Show overrides only"}
       onClick={ctx.toggleOverrides}
     >
-      {ctx.overridesOnly ? <X size={14} /> : <Filter size={14} />}
+      {ctx.overridesOnly ? <X size={14} /> : <Funnel size={14} />}
       {count === 1 ? "1 override" : count + " overrides"}
     </button>
   );
@@ -104,7 +104,7 @@ export function SettingLabel({ label, help, htmlFor }: { label: string; help: st
       {htmlFor ? <label htmlFor={htmlFor}>{label}</label> : label}
       <Popover.Root modal={false}>
         <Popover.Trigger type="button" className="setting-help" aria-label={"Help for " + label} openOnHover closeDelay={100}>
-          <CircleHelp size={14} aria-hidden />
+          <CircleQuestionMark size={14} aria-hidden />
         </Popover.Trigger>
         <Popover.Portal>
           <Popover.Positioner className="floating" side="top" sideOffset={5} collisionPadding={10}>
@@ -122,6 +122,7 @@ export function SettingLabel({ label, help, htmlFor }: { label: string; help: st
 export function InheritedField({
   label,
   help,
+  description,
   source = "Picket default",
   baseline,
   reset,
@@ -130,6 +131,7 @@ export function InheritedField({
 }: {
   label: string;
   source?: string;
+  description?: string;
   help?: string;
   baseline: string;
   reset?: () => void;
@@ -141,6 +143,7 @@ export function InheritedField({
     <div className={"inherited-field" + (inline ? " edge-field" : "")} role="group" aria-label={label + " · " + status}>
       <span className="field-source">
         {help ? <SettingLabel label={label} help={help} /> : label}
+        {description && <small className="field-description">{description}</small>}
         <small className={reset ? "blue" : "muted"} title={status}>
           {status}
         </small>
@@ -170,12 +173,22 @@ export function MultiCheck() {
   );
 }
 
+export type Dependency = {
+  page: "groups" | "proxies" | "secrets" | "stores" | "queues";
+  select: (id: string) => void;
+  trigger: React.RefObject<HTMLButtonElement | null>;
+  unifi?: boolean;
+  coreRequired?: boolean;
+  encrypted?: boolean;
+};
+
 export function Choice({
   value,
   options,
   label,
   onChange,
   small = false,
+  create,
   inherited,
   edited,
 }: {
@@ -184,20 +197,26 @@ export function Choice({
   label: string;
   onChange: (id: string) => void;
   small?: boolean;
+  create?: Omit<Dependency, "select" | "trigger"> & { open: (request: Dependency) => void };
   inherited?: ReactNode;
   edited?: boolean;
 }) {
+  const trigger = useRef<HTMLButtonElement>(null);
   const selected = options.find(([id]) => id === value)?.[1];
+  if (create) options = [...options, ["$create", <span className="blue">+ Create {newKind(create.page)}</span>]];
   return (
     <Select.Root
       modal={false}
       value={inherited !== undefined && selected === undefined ? null : value}
       onValueChange={(v) => {
-        if (v !== null) onChange(v);
+        if (create && v === "$create") {
+          const { open, ...request } = create;
+          open({ ...request, select: onChange, trigger });
+        } else if (v !== null) onChange(v);
       }}
       items={options.map(([value, label]) => ({ value, label }))}
     >
-      <Select.Trigger {...editMark(edited)} className={"choice" + (small ? " small" : "")} aria-label={label}>
+      <Select.Trigger ref={trigger} {...editMark(edited)} className={"choice" + (small ? " small" : "")} aria-label={label}>
         <Select.Value
           className="choice-value"
           title={typeof selected === "string" ? selected : undefined}
@@ -592,7 +611,7 @@ export function FeedLink({ feed, go, showType }: { feed: Feed; go: Go; showType?
 export const alertTone = { critical: "red", warning: "amber", info: "blue" } as const;
 
 export function AlertIcon({ severity, size }: { severity: Alert["severity"]; size?: number }) {
-  const Icon = severity === "info" ? Bell : TriangleAlert;
+  const Icon = severity === "info" ? Bell : TriangleExclamationPoint;
   return <Icon aria-hidden className={alertTone[severity]} size={size} />;
 }
 

@@ -114,7 +114,7 @@ export default tseslint.config(
     },
   },
   {
-    files: ["*.config.{js,ts}", "demo/**/*.{ts,tsx}"],
+    files: ["*.config.{js,ts}", "demo/**/*.{ts,tsx}", "console/**/*.{ts,tsx}"],
     extends: [js.configs.recommended, ...tseslint.configs.recommended],
     languageOptions: { ecmaVersion: 2023, globals: globals.node },
     rules: {
@@ -123,6 +123,19 @@ export default tseslint.config(
         "error",
         { argsIgnorePattern: "^_", varsIgnorePattern: "^_", caughtErrorsIgnorePattern: "^_" },
       ],
+    },
+  },
+  {
+    files: ["console/**/*.{ts,tsx}"],
+    languageOptions: {
+      globals: globals.browser,
+      parserOptions: { projectService: true, tsconfigRootDir: import.meta.dirname },
+    },
+    plugins: { "react-hooks": reactHooks },
+    rules: {
+      "no-restricted-syntax": ["error", ...htmlSinks, ...safetyBans],
+      "react-hooks/rules-of-hooks": "error",
+      "@typescript-eslint/no-floating-promises": "error",
     },
   },
   {

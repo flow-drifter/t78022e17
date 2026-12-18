@@ -14,50 +14,9 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Label } from "@/components/ui/label";
 import { qk, useEntities } from "@/api/queries";
 import { client, unwrap } from "@/api/http";
-import type { BundleDef, ProfileDef } from "@/api/types";
-import { ruleFor, ruleSafe } from "@/features/bundles/append-rule";
+import { ruleFor, ruleSafe, ruleReach, type Action } from "@/features/bundles/rule";
+export { ruleReach, type RuleReach } from "@/features/bundles/rule";
 import { escapeControl } from "@/lib/text";
-
-type Action = "allow" | "block";
-
-export interface RuleReach {
-  /** Bundles of the rule's kind that contain the list. */
-  bundles: BundleDef[];
-  /** Profiles that use one of them as an allow (or block) list, with the bundle they use it through. */
-  profiles: { profile: ProfileDef; bundle: string }[];
-  /** Bundles of another kind that hold the list too, with what the rule does there. */
-  elsewhere: { bundle: BundleDef; what: string; profiles: ProfileDef[] }[];
-}
-
-/**
- * Whom a rule added to `feed` reaches: the bundles holding the feed whose action is the rule's,
- * and the profiles that list one of them; and every other bundle that holds the feed, where the
- * same line does something else: an allow line (`@@`) in a block bundle is an exception that
- * passes over that bundle only, and in a scope or reference bundle it changes a lookup's scope or
- * the bundle's findings, not what is blocked.
- */
-export function ruleReach(action: Action, feed: string, bundles: BundleDef[], profiles: ProfileDef[]): RuleReach {
-  const holding = bundles.filter((b) => (b.purpose ?? "block") === action && (b.feeds ?? []).some((f) => f.feed === feed));
-  const ids = new Set(holding.map((b) => b.id));
-  const used: RuleReach["profiles"] = [];
-  for (const p of profiles) {
-    const via = ((action === "allow" ? p.allow : p.block) ?? []).find((b) => ids.has(b));
-    if (via) used.push({ profile: p, bundle: via });
-  }
-  const elsewhere = bundles
-    .filter((b) => (b.purpose ?? "block") !== action && (b.feeds ?? []).some((f) => f.feed === feed))
-    .map((b) => {
-      const kind = b.purpose ?? "block";
-      const what =
-        action === "allow" && kind === "block"
-          ? "the line is an exception there: it passes the name over this block bundle only"
-          : action === "block" && kind === "allow"
-            ? "a block line does nothing in an allow bundle"
-            : "the line changes what this bundle covers (a lookup's scope, or its findings), not what is blocked";
-      return { bundle: b, what, profiles: kind === "block" ? profiles.filter((p) => (p.block ?? []).includes(b.id ?? "")) : kind === "allow" ? profiles.filter((p) => (p.allow ?? []).includes(b.id ?? "")) : [] };
-    });
-  return { bundles: holding, profiles: used, elsewhere };
-}
 
 /** The button and its dialog. `onDone` gets a sentence for the page's outcome note. */
 export function NameRuleButton({ action, name, label, onDone, size = "sm" }: { action: Action; name: string; label?: string; onDone?: (text: string) => void; size?: "sm" | "default" }) {

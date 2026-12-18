@@ -1,3 +1,5 @@
+import { ruleSafe, ruleFor } from "./rule";
+export { ruleSafe, ruleFor } from "./rule";
 import * as React from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -10,22 +12,6 @@ import { qk, useEntities } from "@/api/queries";
 import { client, unwrap } from "@/api/http";
 import { errorMessage } from "@/api/errors";
 import { escapeControl } from "@/lib/text";
-
-/**
- * A name or IPv4 address that can go into an adblock rule as is. Outside text (a query name, an
- * entry key) with other characters could turn into a different rule (`$`, `|`, `^`, spaces), so
- * one-click edits refuse it. An IPv6 address too: `||2001:db8::1^` is a pattern over the address
- * text (rules.md §1), which also matches `2001:db8::1:5`, and no allow form names an IPv6 address
- * (an exception with a scheme, `@@|https://[…]^`, is a browser rule).
- */
-export function ruleSafe(name: string): boolean {
-  return /^[a-z0-9_]([a-z0-9_.-]{0,252})$/i.test(name);
-}
-
-export function ruleFor(purpose: "allow" | "block", name: string): string {
-  const n = name.replace(/\.$/, "").toLowerCase();
-  return purpose === "allow" ? `@@||${n}^` : `||${n}^`;
-}
 
 /**
  * One-click Allow/Block (feeds.md §6): appends one line to an `adblock` manual feed the admin

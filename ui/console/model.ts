@@ -1,13 +1,14 @@
 import { SQS_QUEUES } from "../demo/connections";
 import { defaultSafety, sampleOverlaps, usesReference, type SafetySettings, type Overlap } from "./safety";
-import { appendSource, ruleValue, sourceRows, writeSource, parseList, type ImportedRule } from "./feed-files";
+import type { FeedFormat } from "../src/api/schema";
+import { acceptsFeed, appendSource, ruleValue, sourceRows, writeSource, parseList, type ImportedRule } from "./feed-files";
 import { groupServers, layerFor } from "./layers";
 import { isProfileId } from "../src/lib/ids";
 import { lookupsOf as sampleLookups } from "../demo/trace";
 import type { AsyncWaterfall, Explanation, Chart, IdentityInfo, JobsView, EdgeView } from "../src/api/schema";
 import fixtures from "virtual:review-data";
 import { uniFi, gatewayOf, ids as networkIds } from "../demo/unifi";
-import { creation, ruleId, catalogPages, specs, initialCatalog, entry, type Entry, type Area } from "./catalog";
+import { creation, ruleId, catalogPages, specs, initialCatalog, entry, trustStore, type Entry, type Area } from "./catalog";
 import { seed, LISTED, hex, startBuild } from "../demo/seed";
 import { wouldBlocks } from "../demo/protect";
 import { initInvestigate } from "../demo/investigate";
@@ -76,7 +77,7 @@ export type List = Exclude<
 >;
 export type LinkProps = { href: string; onClick: React.MouseEventHandler<HTMLAnchorElement> };
 type Navigation<T extends unknown[]> = ((...args: T) => void) & { link: (...args: T) => LinkProps };
-export type Go = Navigation<[page: Page, id?: string, search?: string, tab?: "Settings" | "Files"]>;
+export type Go = Navigation<[page: Page, id?: string, search?: string, tab?: "Settings" | "Files", field?: string]>;
 export type SelectTab = Navigation<[tab: string]>;
 export type Log = LogRecord & { async_waterfall?: AsyncWaterfall; trials?: ReturnType<typeof wouldBlocks> };
 // Keep the shared demo's Quad9 references aligned with the standalone fixture across reloads.
@@ -282,6 +283,17 @@ export function session() {
     return true;
   });
   const investigation = initInvestigate(state);
+  const security = state.alerts.find((a) => a.kind === "category_blocked" && a.state === "open" &&
+    (a.details as { name?: string })?.name === "malware-c2.example.org");
+  if (security) {
+    security.title = "living-room-tv was blocked from malware-c2.example.org by a security feed";
+    // Only this example includes a captured reply. Other copies may have just the logged answer.
+    const copy = investigation.evidence.get(security.id)?.rows.find(({ record }) =>
+      record.id === (security.details as { record?: string }).record);
+    if (copy) Object.assign(copy.record, {
+      response: "EjSBgAABAAEAAAAACm1hbHdhcmUtYzIHZXhhbXBsZQNvcmcAAAEAAcAMAAEAAQAAADwABAAAAAA=",
+    });
+  }
   for (const source of [ids, community]) {
     source.rules.forEach((rule, i) => investigation.rules.push({ ...rule, feed: source.id, line: i + 1 }));
   }
@@ -601,6 +613,20 @@ export function session() {
     }
     checkHistory.set(provider.id, rows);
   }
+  const activationId = Math.max(...state.alerts.map((a) => a.id)) + 1;
+  const failedAt = new Date(now - 3 * 3600000).toISOString();
+  const activeAt = new Date(now - 3 * 3600000 + 120000).toISOString();
+  state.alerts.push({
+    id: activationId, kind: "edge_activation_failed", dedupe_key: "edge_activation_failed:e-home:settings",
+    title: "Home gateway couldn’t apply saved settings", edge: "e-home",
+    type: "operational", area: "health", severity: "warning", state: "resolved", resolved_by_hand: false,
+    first_seen: failedAt, last_seen: failedAt, count: 1,
+    details: { reason: "The DNS listener couldn’t start because its port was in use." },
+  });
+  investigation.history.set(activationId, [
+    { at: failedAt, change: "raised", detail: null },
+    { at: activeAt, change: "resolved", detail: null },
+  ]);
   catalog.providers.push(entry(community.provider, "Community IDS", {
     source: "HTTP", enabled: "Yes", url: "https://ids.example/community.rules", pattern: ["response"], omit: [],
   }));
@@ -613,6 +639,24 @@ export function session() {
     undefined,
     new URLSearchParams({ q: "/" }),
   ).items.map((r) => r.file);
+  // Simulate Core's detection results for the offline listing. Unknown files have no inferred format.
+  const samples = new Map<string, FeedFormat | undefined>([
+    ["examples/community.rules", "suricata"],
+    ["examples/domains.txt", undefined],
+    ["examples/warninglist.json", "misp-warninglist"],
+  ]);
+  for (let i = 1; i <= 54; i++) samples.set("examples/region-" + String(i).padStart(2, "0") + ".txt", "adblock");
+  const hagezi = new Map(samples);
+  for (const path of providerPaths) {
+    if (path.endsWith(".txt")) hagezi.set(path, path.startsWith("hosts/") ? "hosts" : path.startsWith("wildcard/") ? "plain" : "adblock");
+  }
+  function listing(provider: Entry) {
+    return provider.id === "hagezi" || provider.values.preset === "hagezi" ? hagezi : samples;
+  }
+  function detectedFormat(provider: Entry, file: string) {
+    if (provider.values.source === "GitHub") return listing(provider).get(file);
+    return state.feeds.find((f) => f.provider === provider.id && f.file === file)?.format;
+  }
   const feedFiles = (id: string) => state.feeds.filter((f) => f.provider === id);
   function checkFeedLimit(id: string, count: number) {
     if (!count) return;
@@ -715,7 +759,8 @@ export function session() {
     return { at, checking, rows: checking ? rows.slice(1) : rows, last: rows[checking ? 1 : 0] };
   }
   return {
-    providerPaths,
+    listing,
+    detectedFormat,
     providerChecks,
     checkProvider(id: string) {
       const rows = checkHistory.get(id) ?? [];
@@ -723,7 +768,7 @@ export function session() {
       rows.unshift({ id: (rows[0]?.id ?? 0) + 1, t, ok: true, cause: "check_now", duration_ms: 2000 });
       checkHistory.set(id, rows);
     },
-    updateFiles(id: string, paths: string[], action: "add" | "ignore" | "remove", bundle?: string) {
+    updateFiles(id: string, paths: string[], action: "add" | "ignore" | "remove", formats: Map<string, FeedFormat>, bundle?: string) {
       const provider = catalog.providers.find((p) => p.id === id)!;
       const patterns = new Set(provider.values.pattern);
       const omit = new Set(provider.values.omit);
@@ -733,8 +778,16 @@ export function session() {
         if ([...omit].some((pattern) => pattern.includes("*") && paths.some((file) => glob(pattern).test(file))))
           throw Error("Change the matching exclusion in File selection first.");
         checkFeedLimit(id, newFiles.length);
+        const additions = newFiles.map((file) => {
+          const format = detectedFormat(provider, file) ?? formats.get(file);
+          if (!format) throw Error("Choose a format for " + file + ".");
+          return { file, format };
+        });
+        const target = bundle && state.bundles.find((b) => b.def.id === bundle);
+        if (bundle && (!target || [...selected, ...additions].some((f) => !acceptsFeed(target.def.purpose, f.format))))
+          throw Error("Choose a compatible bundle.");
         const ids = selected.map((f) => f.id!);
-        for (const file of newFiles) {
+        for (const { file, format } of additions) {
           const key = crypto.randomUUID();
           const name = provider.name + " · " + file;
           state.feeds.push({
@@ -744,7 +797,7 @@ export function session() {
             name,
             enabled: true,
             system: false,
-            format: file.startsWith("hosts/") ? "hosts" : file.startsWith("wildcard/") ? "plain" : "adblock",
+            format,
             category: "mixed",
           });
           ids.push(key);
@@ -754,8 +807,8 @@ export function session() {
           if (![...patterns].some((p) => glob(p).test(file))) patterns.add(file);
         }
         for (const f of selected) f.enabled = true;
-        if (bundle) {
-          const b = state.bundles.find((b) => b.def.id === bundle)!;
+        if (target) {
+          const b = target;
           b.def.feeds = [...new Set([...(b.def.feeds ?? []).map((m) => m.feed!), ...ids])].map(
             (feed) => b.def.feeds?.find((m) => m.feed === feed) ?? { feed },
           );
@@ -831,7 +884,7 @@ export function session() {
         for (const c of Object.values(state.unifi.controllers)) if (c.api_key_secret === item.id) connect(c.edge, item, rotate);
       }
       if (page === "proxies") proxyTests.delete(item.id);
-      const next = { ...item, values };
+      const next = page === "stores" ? trustStore({ ...item, values }) : { ...item, values };
       catalog[page] = create ? [next, ...catalog[page]] : catalog[page].map((row) => (row.id === item.id ? next : row));
     },
     renameEntry(page: Area, id: string, name: string) {

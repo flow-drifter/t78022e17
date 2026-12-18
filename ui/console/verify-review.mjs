@@ -39,10 +39,39 @@ try {
   };
 
   await page.goto(new URL("../../target/console/Picket.html#unifi", import.meta.url).href);
+  const start = page.url();
+  await nav("feeds");
+  const feeds = page.url();
+  await row("Manual block");
+  await tab("Settings");
+  const editor = page.url();
+  await nav("bundles");
+  const ahead = page.url();
+  await page.goBack();
+  await page.waitForURL(editor);
+  await field("Name").fill("Keep this draft");
+  for (const delta of [-2, 1]) {
+    const prompt = page.waitForEvent("dialog");
+    await page.evaluate((step) => history.go(step), delta);
+    const dialog = await prompt;
+    assert.match(dialog.message(), /Discard unsaved changes/);
+    await dialog.dismiss();
+    await page.waitForURL(editor);
+    assert.equal(await field("Name").inputValue(), "Keep this draft");
+  }
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.evaluate(() => history.go(-2));
+  await page.waitForURL(start);
+  for (const url of [feeds, editor, ahead]) {
+    await page.goForward();
+    await page.waitForURL(url);
+  }
+  await nav("unifi");
+  console.log("Cancelled Back and Forward preserve the draft and the entire history");
   const deviceLabel = at('.sidebar a[href="#unifi"] span');
   await page.setViewportSize({ width: 600, height: 800 });
   const toggleNav = page.getByRole("button", { name: "Toggle navigation" });
-  assert.equal(await deviceLabel.isVisible(), false);
+  await deviceLabel.waitFor({ state: "hidden" });
   await toggleNav.tap();
   await click("Manage");
   assert.equal(await deviceLabel.isVisible(), true);
@@ -204,7 +233,8 @@ try {
   await tab("Settings");
   await click("Import");
   await choose("Mode", "Replace");
-  const raw = "! Header\r\n\r\n   ||new.example^  \r\n! Keep me\n||other.example^\n\n! End";
+  const hidden = "\\u{202e}\\u{200b}\\x01";
+  const raw = "! Header\u202e\u200b\x01\r\n\r\n   ||new.example^  \r\n! Keep me\n||other.example^\n\n! End";
   await click("File");
   assert.doesNotMatch(await at(".inspector").innerText(), /4 MiB/);
   await field("Choose file").setInputFiles({ name: "large.txt", mimeType: "text/plain", buffer: Buffer.alloc(4 * 1024 * 1024 + 1) });
@@ -217,6 +247,9 @@ try {
   assert.match(await at(".inspector").innerText(), /list.txt/);
   await click("Replace rules");
   await tab("Records");
+  assert.ok((await at(".records tbody").innerText()).includes("Header" + hidden));
+  await click("Edit Header" + hidden);
+  assert.equal(await field("Comment text").inputValue(), raw.split("\r")[0].slice(2));
   await click("Edit ||new.example^");
   await field("Rule").fill("||edited.example^");
   await click("Insert above");

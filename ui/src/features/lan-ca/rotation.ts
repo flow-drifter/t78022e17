@@ -6,6 +6,8 @@
 // from the new root as soon as the change is made. Core keeps no previous root (#160, decision
 // record 0041): the old one is not trusted from that moment, by core either, and nothing about
 // the edges holds the next change up; `lanca.listeners` shows what each edge serves.
+import { rootCertificate, derFingerprint } from "@/lib/pem";
+export { rootCertificate, derFingerprint, type RootCertificate } from "@/lib/pem";
 import { LANCA_ROOT_CHANGED, StaleRoot, isCoreUnavailable } from "@/api/queries";
 import { ApiError, errorMessage } from "@/api/errors";
 import type { LancaEvent, LancaView, ListenerCertView, SettingsView } from "@/api/types";
@@ -153,69 +155,6 @@ export function coreRename(view: Pick<SettingsView, "settings">, zones: string[]
   const [to] = normalizeZones(zones);
   if (!from || !to || from === to || (view.settings.web?.names ?? []).length > 0) return null;
   return { from: `picket.${from}`, to: `picket.${to}` };
-}
-
-/** A root certificate as the LAN CA page holds it: its DER, and a PEM made from exactly those bytes. */
-export interface RootCertificate {
-  der: Uint8Array;
-  pem: string;
-}
-
-const UNREADABLE = "the certificate in the answer can't be read";
-
-/**
- * The root in core's answer for `/lanca/ca.pem`, which serves the root alone: exactly one
- * certificate block, decoded. Any other answer is refused, saying why: no certificate, several
- * (which of them would be the root isn't known, so none is taken), or one that doesn't decode.
- * The PEM is made again from the DER, never copied from the answer, so what the page checks
- * (`derFingerprint`) and what it gives to save or copy are the same certificate, and nothing else
- * the answer held goes with it.
- */
-export function rootCertificate(text: string): RootCertificate | { why: string } {
-  const blocks = text.match(/-----BEGIN CERTIFICATE-----/g)?.length ?? 0;
-  if (blocks === 0) return { why: "the answer holds no certificate" };
-  if (blocks > 1) return { why: `the answer holds ${blocks} certificates, not the one root` };
-  const body = /-----BEGIN CERTIFICATE-----([A-Za-z0-9+/=\s]+)-----END CERTIFICATE-----/.exec(text)?.[1]?.replace(/\s+/g, "");
-  if (!body) return { why: UNREADABLE };
-  let bin: string;
-  try {
-    bin = atob(body);
-  } catch {
-    return { why: UNREADABLE };
-  }
-  const der = binaryBytes(bin);
-  if (!der?.length) return { why: UNREADABLE };
-  const lines = btoa(bin).match(/.{1,64}/g) ?? [];
-  return { der, pem: `-----BEGIN CERTIFICATE-----\n${lines.join("\n")}\n-----END CERTIFICATE-----\n` };
-}
-
-/**
- * The bytes of a binary string, as `atob` gives one: one character per byte, each below U+0100.
- * Null for any other string, rather than bytes that would differ from what it holds.
- */
-function binaryBytes(bin: string): Uint8Array | null {
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) {
-    const b = bin.codePointAt(i);
-    if (b === undefined || b > 0xff) return null;
-    bytes[i] = b;
-  }
-  return bytes;
-}
-
-/**
- * A certificate's fingerprint as core writes it (`SHA256:` and the lowercase hex SHA-256 of its
- * DER). Null when the browser has no `crypto.subtle` here (a page served over plain HTTP).
- */
-export async function derFingerprint(der: Uint8Array): Promise<string | null> {
-  const subtle = (globalThis.crypto as { subtle?: SubtleCrypto } | undefined)?.subtle;
-  if (!subtle) return null;
-  try {
-    const hash = new Uint8Array(await subtle.digest("SHA-256", new Uint8Array(der)));
-    return `SHA256:${[...hash].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
-  } catch {
-    return null;
-  }
 }
 
 /**

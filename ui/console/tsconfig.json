@@ -1,11 +1,12 @@
 {
   "extends": "../tsconfig.node.json",
-  "include": ["./**/*.tsx", "./**/*.ts", "../src/router.tsx"],
+  "include": ["./**/*.tsx", "./**/*.ts"],
   "compilerOptions": {
     "types": ["vite/client", "node"],
     "paths": { "@/*": ["../src/*"] },
+    "noUncheckedSideEffectImports": true,
     "jsx": "react-jsx",
     "resolveJsonModule": true,
-    "lib": ["ES2024", "DOM", "DOM.Iterable"]
+    "lib": ["ES2023", "DOM", "DOM.Iterable"]
   }
 }

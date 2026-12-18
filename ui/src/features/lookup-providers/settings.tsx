@@ -1,6 +1,8 @@
 // A lookup provider's settings (DESIGN §6.8; terminology record §3): how it is reached (the
 // module's own form), what happens when it cannot answer, which names it is asked about, and
 // its limits, each worded with where the limit applies.
+import { scopeRefusal } from "./policy";
+export { scopeRefusal } from "./policy";
 import * as React from "react";
 import { Link } from "@tanstack/react-router";
 import { SchemaForm, blockOverride, type FieldOverride, type FieldRenderProps } from "@/components/schema-form/schema-form";
@@ -10,7 +12,7 @@ import { SettingBlock, SettingField } from "@/components/patterns/setting-field"
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { useEntities } from "@/api/queries";
-import type { BundleDef, LookupProviderDef } from "@/api/types";
+import type { LookupProviderDef } from "@/api/types";
 import { nextRuns, parseCron } from "@/lib/cron";
 import { formatTime, humanize } from "@/lib/format";
 import { classify, deref, type SchemaObject, type SchemaRoot } from "@/lib/schema";
@@ -272,14 +274,6 @@ export function ConnectionForm({ module, value, onChange, origin, suggest }: { m
   return <SchemaForm schema={{ description: "The module's settings as JSON." }} value={value} onChange={onChange} idPrefix="lcfg-json" />;
 }
 
-/** Why core refuses a bundle in a lookup scope (config/validate.rs `scope_bundles`), or null. */
-export function scopeRefusal(b: BundleDef): string | null {
-  if (b.purpose === "reference") return "a safety-check bundle cannot limit a lookup";
-  if (b.purpose === "ids") return "an IDS bundle cannot limit a lookup";
-  const cold = (b.purpose ?? "block") === "block" && (b.feeds ?? []).some((f) => f.tier === "cold" || (f.tier === "auto" && b.hot_max_mib !== null && b.hot_max_mib !== undefined));
-  return cold ? "can have a part on disk, which a lookup scope cannot use" : null;
-}
-
 /** Choosing bundles for the provider's scope: lookup-scope bundles first, since that is what they are for. */
 function BundlePicker({ api, path, help }: { api: LookupForm; path: "scope.include_bundles" | "scope.exclude_bundles"; help: React.ReactNode }) {
   const bundles = useEntities("bundles");
@@ -473,7 +467,6 @@ function GroupRoute({ group, lead }: Readonly<{ group: string; lead: string }>) 
     </p>
   );
 }
-
 
 /** What happens when it cannot answer, which names it is asked about, and the advanced limits. */
 export function LookupBehaviour({ api }: { api: LookupForm }) {

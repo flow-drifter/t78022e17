@@ -1,3 +1,4 @@
+import { groupBy } from "./group";
 import { NO_DEFAULT } from "../demo/unifi";
 import type { Duplicable } from "./layers";
 import { icons } from "./icons";
@@ -12,6 +13,7 @@ import {
   AlertIcon,
   AlertLink,
   Choice,
+  type Dependency,
   SettingsGroup,
   Toggle,
   InheritedField,
@@ -53,6 +55,7 @@ import {
 } from "./model";
 
 export interface DetailProps {
+  createDependency: (request: Dependency) => void;
   copyFrom?: Data[Duplicable][number];
   duplicate: (from: string) => LinkProps;
   nameDraft: [string, (value: string) => void];
@@ -251,7 +254,7 @@ function DeviceAccess({ d, ctx, edge }: { d: Station; ctx: DetailProps; edge?: D
       cancel={cancel}
       apply={() => {
         apply();
-        changed("Device settings updated");
+        changed("Changes saved");
       }}
     >
       {network && <OverrideFilter title="Client settings" count={profile ? 1 : 0} ctx={ctx} />}
@@ -530,10 +533,10 @@ export function DeviceDetails({ d, ctx }: { d: Station; ctx: DetailProps }) {
               </Section>
               <Section title="Most requested">
                 <FactList
-                  rows={Object.entries(Object.groupBy(logs, (l) => l.qname))
-                    .sort(([, a], [, b]) => b!.length - a!.length)
+                  rows={[...groupBy(logs, (l) => l.qname)]
+                    .sort(([, a], [, b]) => b.length - a.length)
                     .slice(0, 5)
-                    .map(([k, v]) => [k, v?.length])}
+                    .map(([k, v]) => [k, v.length])}
                 />
               </Section>
             </>,
@@ -558,7 +561,7 @@ export function StationList({ list, go }: { list: Station[]; go: Go }) {
 const firewallDefaults: Required<ProfileFirewall> = {
   add_entries: true, granularity: "per_device", grace_s: 120, on_full: "reply_anyway", confirm_before_answer: false,
 };
-type DemoPolicy = NetworkPolicy & { firewall?: ProfileFirewall };
+export type DemoPolicy = NetworkPolicy & { firewall?: ProfileFirewall };
 
 function NetworkAccess({ n, ctx, rule }: { n: Net; ctx: DetailProps; rule?: Data["policies"][number] }) {
   const { data, demo, changed } = ctx;
@@ -622,7 +625,7 @@ function NetworkAccess({ n, ctx, rule }: { n: Net; ctx: DetailProps; rule?: Data
         setPreview(undefined);
         setAllowed(value ? extras : []);
         setError("");
-        changed("Network settings updated");
+        changed("Changes saved");
       }}
     >
       {paused && (

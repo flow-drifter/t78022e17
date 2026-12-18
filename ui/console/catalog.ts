@@ -1,4 +1,6 @@
 import { SQS_QUEUES } from "../demo/connections";
+import { HOME_CA_PEM } from "../demo/home-ca";
+import { readCertificates } from "./certificates";
 // Form definitions for the offline review. These drafts never leave the browser.
 import type { FeedProviderDef, UpstreamGroupDef, LookupModuleInfoList, LookupProviderDef } from "../src/api/schema";
 
@@ -45,7 +47,15 @@ export type DnsRule = {
   verdict: "block" | "clean" | "unknown";
   when: Partial<Record<"rcode" | "ede" | "ede_text" | "answers_in" | "cname_suffix" | "soa", string>>;
 };
-export type Entry = { rules?: DnsRule[]; id: string; name: string; values: Values; intent?: Values; owner?: string };
+export type Entry = {
+  id: string;
+  name: string;
+  values: Values;
+  intent?: Values;
+  owner?: string;
+  rules?: DnsRule[];
+  certificates?: ReturnType<typeof readCertificates>;
+};
 export type Catalog = Record<Area, Entry[]>;
 export type Field = {
   key: string;
@@ -351,6 +361,10 @@ export const specs: Record<Area, Spec> = {
   },
 };
 export const entry = (id: string, name: string, values: Values): Entry => ({ id, name, values });
+export function trustStore(item: Entry): Entry {
+  const { certificates = "", roots } = item.values;
+  return { ...item, certificates: readCertificates(String(certificates), roots === "Yes") };
+}
 export const yes = (on?: boolean) => (on ? "Yes" : "No");
 export const protocols = { dot: "DoT", doh: "DoH", tcp: "TCP", udp: "UDP" };
 export function initialCatalog(
@@ -393,7 +407,7 @@ export function initialCatalog(
       entry(lookup.id!, "Quad9", { module: lookup.module!, preset: (lookup.preset as { id: string }).id, group: "quad9" }),
     ],
     zones: [],
-    stores: [],
+    stores: [trustStore(entry("home-ca", "Home CA", { roots: "No", certificates: HOME_CA_PEM }))],
     proxies: [
       entry("aac7e317-24d2-4bbb-9c80-f6a0a660c08f", "Outbound proxy", {
         address: "192.0.2.10:443",
@@ -433,7 +447,7 @@ export function fieldName(page: Area, key: string) {
 }
 export function fieldValue(page: Area, row: Entry, key: string, all: Catalog) {
   const value = row.values[key];
-  if (key === "certificates") return value ? "Added" : "None";
+  if (key === "certificates") return String(row.certificates?.length || "None");
   if (key === "enabled") return value === "Yes" ? "Enabled" : "Disabled";
   if (Array.isArray(value))
     return String(value.length + (key === "members" ? all.upstreams.filter((u) => u.owner === row.id).length : 0));

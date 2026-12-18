@@ -1,6 +1,7 @@
+import { escapeControl } from "../src/lib/text";
 import { CheckResults } from "./checks";
 import { useState } from "react";
-import { CloudDownload, Network, Download, ArrowUpRight, Check, ShieldBan, RotateCcw, Layers3, Shield, Globe, Files, Search } from "lucide-react";
+import { CloudDownload, Network, Download, ArrowUpRight, Check, ShieldBan, RotateCcw, Layers, Shield, Globe, Files, Search } from "lucide-react";
 import { ActionHint, Action, HeldActions, QuickActions, UnavailableAction } from "./actions";
 import { Pagination } from "./table";
 import { saveFile } from "./recovery";
@@ -33,7 +34,7 @@ function Overlap({ alert, ctx }: { alert: Data["alerts"][number]; ctx: DetailPro
     return (
       <Section title={title}>
         {feed && <FeedLink feed={feed} go={go} showType />}
-        {bundle && <LinkRow go={go} showType page="bundles" id={bundle.id} label={bundle.name} icon={<Layers3 />} />}
+        {bundle && <LinkRow go={go} showType page="bundles" id={bundle.id} label={bundle.name} icon={<Layers />} />}
       </Section>
     );
   }
@@ -103,6 +104,7 @@ function RecordedEvidence({ alert, ctx, evidence }: AlertProps & { evidence: Evi
   const profile = ctx.data.profiles.find((p) => p.id === record?.profile);
   const live = record && ctx.data.queries.some((q) => q.id === record.id);
   const match = record?.match;
+  const response = record?.response ? Uint8Array.from(atob(record.response), (c) => c.charCodeAt(0)) : undefined;
   function download() {
     saveFile("picket-alert-" + alert.id + ".json", JSON.stringify({ alert, evidence }, null, 2), "application/json");
   }
@@ -136,7 +138,13 @@ function RecordedEvidence({ alert, ctx, evidence }: AlertProps & { evidence: Evi
                 ["Matching feed", match.feedName + (match.run ? " · run " + match.run : "")] as const,
               ] : []),
             ]} />
-            {match && <code className="rule">{match.rule}</code>}
+            {match && <code className="rule">{escapeControl(match.rule)}</code>}
+            {response && (
+              <button className="text-link" onClick={() =>
+                saveFile("picket-" + record.id + ".dns", response, "application/dns-message")}>
+                <Download size={14} /> Raw DNS response · {response.length} bytes
+              </button>
+            )}
             <div className="evidence-links">
               {live ? (
                 <a className="text-link" {...ctx.go.link("queries", record.id)}>
@@ -179,7 +187,8 @@ function AlertOverview({ alert: a, ctx }: AlertProps) {
     record?: string;
     network?: string;
     rule?: string;
-    feeds?: { feed: string }[];
+    reason?: string;
+    feeds?: { feed: string; category?: string }[];
     add_to_manual_block?: { feed: string; line: string };
     status?: string;
     run?: number;
@@ -205,8 +214,9 @@ function AlertOverview({ alert: a, ctx }: AlertProps) {
       "Install Picket Guard on this gateway. Check that its self-test passes and the status changes to Enforcing. Resolving this alert alone leaves the gateway unprotected by Guard.",
     edge_offline:
       "Check power and connectivity at the site, then check when the edge last reported. Resolving this alert won’t reconnect the edge. The demo raises it again after eight seconds if still offline.",
-    category_blocked:
-      "The request was blocked. Check the query and the matching feed before deciding whether the device needs attention.",
+    category_blocked: d?.feeds?.some((f) => f.category === "security")
+      ? "A security feed blocked this DNS request. Review the recorded reply and check the device for repeated attempts."
+      : "The request was blocked. Check the query and the matching feed before deciding whether the device needs attention.",
     category_answered: d?.unrecorded_answers
       ? "No full query was retained. Review the provider’s suggested rule before applying it."
       : "Check the device and its DNS profile. The feed now lists the requested domain.",
@@ -274,6 +284,12 @@ function AlertOverview({ alert: a, ctx }: AlertProps) {
           </div>
         </div>
       </div>
+      {a.kind === "edge_activation_failed" && (
+        <Section title="Application failure">
+          <p>{d.reason}</p>
+          <p>{open ? "Check the gateway logs for the failed change." : "The gateway later confirmed the settings were active."}</p>
+        </Section>
+      )}
       {repaired && (
         <Section title="Action taken">
           <code className="rule">{d.rule}</code>
@@ -297,7 +313,7 @@ function AlertOverview({ alert: a, ctx }: AlertProps) {
             {rejected?.parse?.error_samples?.map((line) => (
               <div className="rejected-line" key={line.line_no}>
                 <small>Line {line.line_no} · {line.reason}</small>
-                <code className="rule">{line.text}</code>
+                <code className="rule">{escapeControl(line.text)}</code>
               </div>
             ))}
             {open && <p className="check-advice">{rejected
@@ -372,7 +388,7 @@ function AlertOverview({ alert: a, ctx }: AlertProps) {
               changed("Rule added to manual block feed");
             }}
           >
-            <code className="rule">{suggestion.line}</code>
+            <code className="rule">{escapeControl(suggestion.line)}</code>
             <p>
               This covers the domain and its subdomains for all profiles using this feed. Resolve the alert separately after
               review.
@@ -390,7 +406,7 @@ function AlertOverview({ alert: a, ctx }: AlertProps) {
               <LinkRow {...related} page="providers" id={failedProvider.id} label={failedProvider.name} icon={<CloudDownload />} />
             )}
             {feed && <FeedLink feed={feed} {...related} />}
-            {bundle && <LinkRow {...related} page="bundles" id={bundle.id} label={bundle.name} icon={<Layers3 />} />}
+            {bundle && <LinkRow {...related} page="bundles" id={bundle.id} label={bundle.name} icon={<Layers />} />}
             {edge && <LinkRow {...related} page="unifi" id={edge.gatewayId} label={<GatewayLabel data={data} edge={edge.id} />} />}
             {network && <LinkRow {...related} page="networks" id={network.id} label={network.name} meta="Network" icon={<Network />} />}
             {device && <LinkRow {...related} page="clients" id={device.id} label={<DeviceLabel device={device} />} />}
