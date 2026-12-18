@@ -3047,10 +3047,10 @@
         "type": "object"
       },
       "ConfigPreview": {
-        "description": "The config core serves an edge now, exactly as the edge gets it, with the manifest that names\nit (decision record 0131), and why a newer config is held back while it is. Neither holds a\nsecret value: the config carries `${secret:name}` references, and the manifest names the\nsealed envelope by id.",
+        "description": "The config core serves an edge now, exactly as the edge gets it, with the manifest that names\nit (`docs/decisions/0131-delivery-channels-and-secrets.md`), any retained configuration kept\nseparate during an update-only response, and why a newer config is held back while it is.\nNeither holds a secret value: the config carries `${secret:name}` references, and the manifest\nnames the sealed envelope by id.",
         "properties": {
           "config": {
-            "description": "The config as served; null while core serves the edge none."
+            "description": "The config as served; null while core serves no config in the current response."
           },
           "held": {
             "anyOf": [
@@ -3064,7 +3064,7 @@
             "description": "Why core holds a newer config back (with the whole manifest, unless it is a budget hold),\nwhile it does."
           },
           "id": {
-            "description": "The config's id: BLAKE3 of the bytes core serves (what the edge reports running). None\nwhile core serves the edge none.",
+            "description": "The config's id: BLAKE3 of the bytes core serves (what the edge reports running). None\nwhile core serves no config in the current response.",
             "type": [
               "string",
               "null"
@@ -3078,7 +3078,7 @@
             "type": "array"
           },
           "manifest": {
-            "description": "The manifest as served: the config's id, the envelope's id and key (never a value), the\nbundle and verdict-set heads, the release offer and the requests; null while core serves\nthe edge none."
+            "description": "The manifest as served: the config's id (or null for an update-only response), the\nenvelope's id and key (never a value), the bundle and verdict-set heads, the release offer\nand the requests; null while core serves the edge none."
           },
           "manifest_id": {
             "description": "The manifest's id: the `ETag` the edge fetches it under (`have.fetched`).",
@@ -3088,14 +3088,14 @@
             ]
           },
           "missing_heads": {
-            "description": "Bundles its profiles reference that have no head yet.",
+            "description": "Bundles its profiles reference that have no head yet; empty while core serves no config in\nthe current response.",
             "items": {
               "type": "string"
             },
             "type": "array"
           },
           "missing_secrets": {
-            "description": "Secrets its sync providers reference that have no value.",
+            "description": "Secrets its sync providers reference that have no value; empty while core serves no config\nin the current response.",
             "items": {
               "type": "string"
             },
@@ -3107,6 +3107,17 @@
               "string",
               "null"
             ]
+          },
+          "retained": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RetainedConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The last published configuration core retains for recovery and filtering while serving an\nupdate-only response (`manifest.config` is null); null otherwise."
           }
         },
         "required": [
@@ -17300,6 +17311,28 @@
           "all"
         ],
         "type": "string"
+      },
+      "RetainedConfig": {
+        "description": "The last published configuration core retains while serving an update-only response.",
+        "properties": {
+          "config": {
+            "description": "The retained config object as stored (carries `${secret:name}` references, never secret values)."
+          },
+          "id": {
+            "description": "The retained config's id: BLAKE3 of its canonical bytes.",
+            "type": "string"
+          },
+          "published_at": {
+            "description": "When core first published that config.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "published_at",
+          "config"
+        ],
+        "type": "object"
       },
       "RetentionSettings": {
         "description": "Retention windows per data class (default 72 h, feed checks 60 days).",
