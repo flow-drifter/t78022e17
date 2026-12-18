@@ -965,6 +965,7 @@ pub(crate) mod tests {
             assignment: None,
             refusal: None,
             device_key: None,
+            link: None,
             qname: "example.com".into(),
             qtype: "A".into(),
             dnssec_ok: false,

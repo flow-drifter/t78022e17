@@ -1187,6 +1187,7 @@ pub fn event_row(edge: &str, q: decode::Query) -> EventRow {
         assignment: who.assignment,
         refusal: who.refusal,
         device_key: who.device_key,
+        link: q.link.filter(|&l| l != 0 && !transition_only).map(i64::from),
         transition_only,
     }
 }

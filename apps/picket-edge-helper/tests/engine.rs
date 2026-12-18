@@ -2328,3 +2328,238 @@ fn intentional_policy_change_does_not_emit_rules_repaired() {
     );
     assert!(ev.missing.iter().any(|m| m == "chain4:PICKET-FWD"), "{ev:?}");
 }
+
+#[test]
+fn set_creation_during_apply_after_prior_failure_or_no_set_emits_recreated_sets() {
+    use picket_edge_helper::fast::{self, Job};
+    use picket_helper_api::helper::SetEntry;
+
+    let mut g = unifi("filter-block-all-reject.rules");
+
+    // 1. Clean initial creation of per-interface sets emits no rules_repaired.
+    let r = g.apply(&req(&[("br0", FwMode::Enforce)]));
+    assert!(r.rules_ok, "{r:?}");
+    assert!(
+        g.take_events().repaired.is_none(),
+        "initial set creation must not emit rules_repaired"
+    );
+
+    // 2. If creating a newly protected interface's set fails on Apply, a later Apply that
+    // creates it must report it in recreated_sets so the edge knows to catch up.
+    g.b.st().create_fail.push(pair(true, "br10"));
+    let r = g.apply(&lan());
+    assert!(!r.rules_ok, "{r:?}");
+    let _ = g.take_events();
+
+    g.b.st().create_fail.clear();
+    let r = g.apply(&lan());
+    assert!(r.rules_ok, "{r:?}");
+    let ev = g
+        .take_events()
+        .repaired
+        .expect("apply after prior create failure must emit rules_repaired");
+    assert!(
+        ev.recreated_sets.iter().any(|s| s == sets::PICKET4),
+        "expected picket4 in recreated_sets: {ev:?}"
+    );
+    assert!(
+        !ev.recreated_sets.iter().any(|s| s == sets::PICKET6),
+        "healthy set family must not be marked recreated: {ev:?}"
+    );
+
+    // 3. Fast-path ensure hitting no_set before Apply creates the interface's set also causes
+    // that Apply to emit recreated_sets for that set.
+    let (eng_tx, _eng_rx) = std::sync::mpsc::sync_channel(8);
+    let fast = fast::spawn(Arc::clone(&g.b), Arc::clone(&g.shared), eng_tx).unwrap();
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    fast.submit(Job::Ensure(
+        vec![SetEntry {
+            set: sets::PICKET4.into(),
+            src: Some(ip("192.168.20.5")),
+            dst: ip("1.1.1.1"),
+            timeout_s: 60,
+            ingress: Some(ifn("br20")),
+        }],
+        reply_tx,
+    ))
+    .unwrap();
+    let ens = reply_rx.blocking_recv().unwrap();
+    assert!(!ens.ok);
+    assert_eq!(ens.failed[0].reason, "no_set");
+
+    let r = g.apply(&req(&[
+        ("br0", FwMode::Enforce),
+        ("br10", FwMode::Monitor),
+        ("br20", FwMode::Monitor),
+    ]));
+    assert!(r.ok, "{r:?}");
+    let ev = g
+        .take_events()
+        .repaired
+        .expect("apply creating a set after fast-path no_set must emit rules_repaired");
+    assert!(
+        ev.recreated_sets.iter().any(|s| s == sets::PICKET4),
+        "expected picket4 in recreated_sets: {ev:?}"
+    );
+    assert!(
+        !ev.recreated_sets.iter().any(|s| s == sets::PICKET6),
+        "set family without prior no_set must not be marked recreated: {ev:?}"
+    );
+
+    // 4. Late fast-path no_set recorded AFTER Apply already created the set still emits
+    // recreated_sets on the next pass (SetCheck::Ok), never dropping the notice.
+    g.shared.record_no_set("picket4-br20");
+    g.e.pass(Mode::Reassert);
+    let ev = g
+        .take_events()
+        .repaired
+        .expect("late fast-path no_set must emit rules_repaired on the next pass");
+    assert!(
+        ev.recreated_sets.iter().any(|s| s == sets::PICKET4),
+        "expected picket4 in recreated_sets: {ev:?}"
+    );
+}
+
+#[test]
+fn refused_apply_preserves_existing_conditions() {
+    let mut g = unifi("filter-block-all-reject.rules");
+    local_sets(&g.b);
+    let r1 = g.apply(&req(&[("br0", FwMode::Enforce)]));
+    assert!(r1.ok && r1.rules_ok, "{r1:?}");
+    assert!(
+        !r1.conditions.fw_networks.is_empty(),
+        "live conditions populated before refusal"
+    );
+
+    // Strand picket4-br10 referenced by a rule so resetting it before enabling br10 fails EBUSY.
+    g.b.ipset_create(&CreateSpec {
+        name: pair(true, "br10"),
+        set_type: SetType::HashNetNet,
+        family: SetFamily::Inet,
+        revision: 0,
+        timeout: Some(300),
+        maxelem: 262_144,
+    })
+    .unwrap();
+    let mut t = g.b.table(Family::V4, TableName::Filter);
+    t.chains.iter_mut().find(|c| c.name == FWD).unwrap().rules.push((
+        format!(
+            "-i br10 -m set --match-set {} src,dst -j ACCEPT",
+            pair(true, "br10")
+        ),
+        0,
+    ));
+    g.b.st().tables.insert((Family::V4, TableName::Filter), t);
+
+    let refused = g.apply(&lan());
+    assert!(!refused.ok, "apply must be refused when reset fails: {refused:?}");
+    assert!(
+        refused
+            .pending
+            .iter()
+            .any(|p| p.starts_with("reset:picket4-br10:")),
+        "{refused:?}"
+    );
+    assert_eq!(
+        refused.conditions, r1.conditions,
+        "refused apply must return live conditions instead of zeroed defaults"
+    );
+}
+
+#[test]
+fn removing_and_readding_network_while_disabled_succeeds_and_retires_sets() {
+    let mut g = unifi("filter-block-all-reject.rules");
+    let r = g.apply(&lan());
+    assert!(r.rules_ok, "{r:?}");
+    g.b.ipset_add(&[SetOp {
+        ingress: Some(ifn("br10")),
+        set: sets::PICKET4,
+        elem: Elem::host_pair(ip("192.168.10.5"), ip("1.1.1.1")),
+        timeout: Some(120),
+    }]);
+    assert_eq!(g.b.members(&pair(true, "br10")).len(), 1);
+
+    let dis = g.e.disable();
+    assert!(dis.conditions.helper_disabled);
+
+    // Removing br10 while disabled strips its rules from PICKET-FWD/PICKET-MON and destroys its sets.
+    let removed = g.apply(&req(&[("br0", FwMode::Enforce)]));
+    assert!(removed.ok && removed.pending.is_empty(), "{removed:?}");
+    assert!(g.b.ipset_header(&pair(true, "br10")).unwrap().is_none());
+    assert!(g.b.ipset_header(&pair(false, "br10")).unwrap().is_none());
+    for f in [Family::V4, Family::V6] {
+        for c in [FWD, MON] {
+            assert!(
+                !g.chain(f, c).iter().any(|r| r.contains("br10")),
+                "disabled removal must strip br10 from {f:?} {c}: {:?}",
+                g.chain(f, c)
+            );
+        }
+    }
+
+    // Re-adding br10 while disabled and then re-enabling must succeed without spurious chain
+    // repairs (missing is empty; recreated_sets reports the newly created pair set families).
+    let readded = g.apply(&lan());
+    assert!(readded.ok && readded.pending.is_empty(), "{readded:?}");
+    let _ = g.take_events();
+    let en = g.e.enable();
+    assert!(en.ok && en.rules_ok, "{en:?}");
+    let ev = g
+        .take_events()
+        .repaired
+        .expect("enabling after br10 sets were destroyed reports recreated_sets");
+    assert!(
+        ev.missing.is_empty(),
+        "enable after disabled remove/re-add must not emit spurious chain repairs: {ev:?}"
+    );
+    let mut recreated = ev.recreated_sets.clone();
+    recreated.sort();
+    assert_eq!(recreated, vec!["picket4", "picket6"]);
+
+    // Restarting while disabled with a stranded br10 rule in PICKET-FWD/PICKET-MON and applying a
+    // policy without br10 also strips the stranded rules and destroys br10's sets.
+    g.e.disable();
+    let shared2 = Shared::new();
+    let mut e2 = Engine::new(Arc::clone(&g.b), shared2);
+    e2.startup();
+    let r2 = e2.apply(&req(&[("br0", FwMode::Enforce)])).unwrap();
+    assert!(r2.ok && r2.pending.is_empty(), "{r2:?}");
+    assert!(g.b.ipset_header(&pair(true, "br10")).unwrap().is_none());
+    assert!(g.b.ipset_header(&pair(false, "br10")).unwrap().is_none());
+}
+
+#[test]
+fn duplicate_accepting_jump_above_deny_repairs_and_reports_moved() {
+    let mut g = unifi("filter-block-all-reject.rules");
+    let r = g.apply(&lan());
+    assert!(r.rules_ok, "{r:?}");
+    let _ = g.take_events();
+
+    // Inject a duplicate accepting jump for br0 at the top of UBIOS_LAN_WAN_USER, above the
+    // network's legitimate placement and any earlier deny rules.
+    let mut t = g.b.table(Family::V4, TableName::Filter);
+    t.chains
+        .iter_mut()
+        .find(|c| c.name == WAN)
+        .unwrap()
+        .rules
+        .insert(0, ("-i br0 -j PICKET-FWD".into(), 0));
+    g.b.st().tables.insert((Family::V4, TableName::Filter), t);
+
+    let rep = g.e.pass(Mode::Reassert);
+    assert!(rep.rules_ok, "{rep:?}");
+    let wan_rules = g.chain(Family::V4, WAN);
+    let count = wan_rules
+        .iter()
+        .filter(|r| r.contains("-i br0") && r.ends_with("-j PICKET-FWD"))
+        .count();
+    assert_eq!(count, 1, "duplicate jump must be removed: {wan_rules:#?}");
+    let ev = g
+        .take_events()
+        .repaired
+        .expect("removing duplicate accepting jump must emit rules_repaired");
+    assert!(
+        ev.missing.iter().any(|m| m == "moved4:br0"),
+        "expected moved4:br0 repair detail: {ev:?}"
+    );
+}

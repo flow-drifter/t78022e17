@@ -113,7 +113,9 @@ struct Snap {
     set: &'static str,
     /// The interfaces a per-device set was listed for, by position.
     ifaces: Vec<IfName>,
-    taken: Duration,
+    /// Monotonic time each kernel set was listed (indexed by interface position, or `[0]` for
+    /// global sets), so each page ages rows from their own listing with a single rounding step.
+    listed_at: Vec<Duration>,
     used: Duration,
     rows: Rows,
 }
@@ -237,15 +239,14 @@ fn delete_foreign<B: Backend + ?Sized>(
 /// kernel sets. Members with a wider prefix (added by hand) are left out and deleted: they would
 /// allow whole ranges, the edge can't express them in a `delete`, and the reconcile never adopts
 /// what it didn't add.
-/// Timeouts are stored relative to `taken`, when the listing began: a row listed later (another
-/// interface's kernel set, after a slow listing) gets the time elapsed until its own listing
-/// added, so a page ages it only by the time since then.
+/// Timeouts are stored as listed from the kernel alongside each kernel set's exact monotonic
+/// listing time, so every served page computes elapsed time since that set's listing in one
+/// rounding step (never rounding skew twice).
 fn take<B: Backend + ?Sized>(
     b: &B,
     set: &'static str,
     ifaces: &[IfName],
-    taken: Duration,
-) -> Result<Rows, HelperError> {
+) -> Result<(Rows, Vec<Duration>), HelperError> {
     let cap = sets::MAXELEM as usize;
     let lists: Vec<(Option<IfName>, u8)> = if set == sets::PICKET4 || set == sets::PICKET6 {
         ifaces
@@ -268,12 +269,13 @@ fn take<B: Backend + ?Sized>(
         .min(cap);
     let mut rows = Rows::new(set, expect);
     let mut over = 0usize;
+    let mut listed_at = Vec::with_capacity(lists.len());
     // The last kernel set that doesn't exist, and whether any does: one interface's missing set
     // hides only its own entries.
     let (mut missing, mut listed) = (None, false);
     for (ingress, f) in lists {
         let name = kernel_set(set, ingress.as_ref());
-        let skew = secs(b.mono().saturating_sub(taken));
+        listed_at.push(b.mono());
         let mut foreign: Vec<Elem> = Vec::new();
         let res = b.ipset_list(&name, &mut |m| {
             if !is_host_member(&m.elem) {
@@ -287,9 +289,7 @@ fn take<B: Backend + ?Sized>(
                 return;
             }
             // 0: permanent, never aged.
-            let t = m
-                .timeout
-                .map_or(0, |t| if t == 0 { 0 } else { t.saturating_add(skew) });
+            let t = m.timeout.unwrap_or(0);
             match (&mut rows, m.elem.ip, m.elem.ip2) {
                 (Rows::V4Pair(v), IpAddr::V4(s), Some(IpAddr::V4(d))) => {
                     push(v, (s.octets(), d.octets(), t, f), cap)
@@ -330,12 +330,13 @@ fn take<B: Backend + ?Sized>(
             "dump: set holds more entries than maxelem; the rest are left out"
         );
     }
-    Ok(rows)
+    Ok((rows, listed_at))
 }
 
-/// Whole seconds, rounded to nearest.
+/// Whole elapsed seconds, rounded down so a sub-second listing delay never omits an entry in
+/// its final second.
 fn secs(d: Duration) -> u32 {
-    u32::try_from((d.as_millis() + 500) / 1000).unwrap_or(u32::MAX)
+    u32::try_from(d.as_secs()).unwrap_or(u32::MAX)
 }
 
 fn parse_cursor(c: &str) -> Option<(u64, usize)> {
@@ -369,7 +370,7 @@ pub fn page<B: Backend + ?Sized>(
         None => {
             // The slot is taken before the listing, so copies being built count too.
             let slot = reserve(store, now)?;
-            let rows = take(b, set, ifaces, now)?;
+            let (rows, listed_at) = take(b, set, ifaces)?;
             // Used as of the end of the listing, and kept under the lock until its first page
             // is cut, so no other first page can evict it in between.
             let used = b.mono();
@@ -381,7 +382,7 @@ pub fn page<B: Backend + ?Sized>(
                 id,
                 set,
                 ifaces: ifaces.to_vec(),
-                taken: now,
+                listed_at,
                 used,
                 rows,
             });
@@ -402,13 +403,22 @@ pub fn page<B: Backend + ?Sized>(
     };
     let snap = &mut st.snaps[pos];
     snap.used = now;
-    let elapsed = secs(now.saturating_sub(snap.taken));
+    let elapsed: Vec<u32> = snap
+        .listed_at
+        .iter()
+        .map(|&at| secs(now.saturating_sub(at)))
+        .collect();
     let mut entries = Vec::with_capacity(limit.min(snap.rows.len().saturating_sub(offset)));
     let mut i = offset;
     while i < snap.rows.len() && entries.len() < limit {
         let (src, dst, t, f) = snap.rows.get(i);
         i += 1;
-        let left = if t == 0 { 0 } else { t.saturating_sub(elapsed) };
+        let el = f
+            .and_then(|idx| elapsed.get(usize::from(idx)))
+            .or_else(|| elapsed.first())
+            .copied()
+            .unwrap_or(0);
+        let left = if t == 0 { 0 } else { t.saturating_sub(el) };
         if t != 0 && left == 0 {
             continue; // expired since the listing
         }
@@ -781,5 +791,58 @@ mod tests {
             page(&store, &b, &req(None, 2), &br0()).unwrap();
         }
         assert!(store.lock().unwrap().snaps.len() <= MAX_SNAPSHOTS);
+    }
+
+    #[test]
+    fn subsecond_listing_delays_do_not_double_round_or_omit_last_second() {
+        let b = setup(1);
+        b.ipset_create(&CreateSpec {
+            name: "picket4-br10".into(),
+            set_type: SetType::HashNetNet,
+            family: SetFamily::Inet,
+            revision: 0,
+            timeout: Some(300),
+            maxelem: 262_144,
+        })
+        .unwrap();
+        let br10 = IfName::new("br10");
+        let ops = [
+            SetOp {
+                ingress: br10,
+                set: "picket4",
+                elem: Elem::host_pair(
+                    Ipv4Addr::new(192, 168, 10, 10).into(),
+                    Ipv4Addr::new(10, 9, 9, 1).into(),
+                ),
+                timeout: Some(1),
+            },
+            SetOp {
+                ingress: br10,
+                set: "picket4",
+                elem: Elem::host_pair(
+                    Ipv4Addr::new(192, 168, 10, 10).into(),
+                    Ipv4Addr::new(10, 9, 9, 2).into(),
+                ),
+                timeout: Some(10),
+            },
+        ];
+        assert!(b.ipset_add(&ops).iter().all(Result::is_ok));
+        // Each interface list takes 600 ms: br0 is listed at t=0 (finishing at t=600ms), then
+        // br10 is listed at t=600ms (finishing at t=1200ms). At t=600ms the fake kernel reports
+        // timeouts 1s (clamped from 400ms) and 9s (floor of 9.4s). Rounding elapsed time down
+        // (`secs(1200ms - 600ms) = 0`) preserves both remaining timeouts without double rounding
+        // or omitting the final second.
+        b.st().list_delay = Duration::from_millis(600);
+        let store = Mutex::new(DumpStore::default());
+        let both = [IfName::new("br0").unwrap(), IfName::new("br10").unwrap()];
+        let p = page(&store, &b, &req(None, 10), &both).unwrap();
+        let br10_entries: Vec<_> = p.entries.iter().filter(|e| e.ingress == br10).collect();
+        assert_eq!(
+            br10_entries.len(),
+            2,
+            "1s entry must not be omitted: {br10_entries:?}"
+        );
+        assert_eq!(br10_entries[0].timeout_s, 1);
+        assert_eq!(br10_entries[1].timeout_s, 9);
     }
 }

@@ -26,9 +26,13 @@ jumps to another chain. The helper withholds a new accepting jump in these
 cases. Monitor can count misses without granting access. An existing UniFi
 block still applies in Monitor and Off.
 
-Check DNS interception separately. An unreadable NAT table or missing
-current gateway addresses can leave a family unverified even when its
-destination block is active.
+Check DNS interception separately. Redirect proofs never reuse cached gateway addresses, so an
+unreadable NAT table or any failed address read immediately withholds redirect proof even when
+the destination block stays active. For filter scopes (source-scoped destination blocks and IPv6
+DNS reject proofs), the helper refreshes gateway addresses every 60 seconds on filter-only
+re-assert passes and may reuse cached addresses for up to 180 seconds (inclusive) after a failed
+refresh; past 180 seconds without a successful address read, those filter scopes become
+unverified too.
 
 ## Editing rules safely
 

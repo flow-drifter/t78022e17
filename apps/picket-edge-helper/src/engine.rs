@@ -227,6 +227,10 @@ pub struct Engine<B: Backend> {
     /// left the rules or went `off`) is destroyed once no rule refers to it, so its entries
     /// can't come back with the interface.
     pair_sets: BTreeSet<String>,
+    /// Set keys (`set:<kernel_set>`) whose creation/check failed on an earlier pass (or saw a
+    /// fast-path `no_set`): a subsequent `Apply` that creates the set reports it in
+    /// `recreated_sets` so the edge retries refused grants.
+    failed_sets: HashSet<String>,
     /// True after a full pass finishes with no pending work and rules verified (or cleanly disabled).
     last_settled: bool,
     /// True if the last full pass called `iptables-restore` (filter or nat).
@@ -286,6 +290,7 @@ impl<B: Backend> Engine<B> {
             set_alarm: HashMap::new(),
             last_emitted: None,
             pair_sets: BTreeSet::new(),
+            failed_sets: HashSet::new(),
             persisted: None,
             persist_due: false,
             persist_logged: false,
@@ -439,6 +444,7 @@ impl<B: Backend> Engine<B> {
                     return (
                         ApplyResponse {
                             pending: vec![format!("reset:{name}:{}", e.reason())],
+                            conditions: self.conditions(),
                             ..Default::default()
                         },
                         false,
@@ -673,6 +679,7 @@ impl<B: Backend> Engine<B> {
     fn prune(&mut self) {
         let keep = self.desired_keys();
         self.last_ok.retain(|k, _| keep.contains(k));
+        self.failed_sets.retain(|k| keep.contains(k));
         self.last_chain_rules
             .retain(|(f, c), _| keep.contains(&internal_key(*f, &Obj::Chain(c), None)));
     }
@@ -727,9 +734,11 @@ impl<B: Backend> Engine<B> {
                 Ok(()) => {
                     self.pair_sets.remove(&name);
                     self.last_ok.remove(&format!("set:{name}"));
+                    self.failed_sets.remove(&format!("set:{name}"));
                 }
                 Err(e) if e.is_no_set() => {
                     self.pair_sets.remove(&name);
+                    self.failed_sets.remove(&format!("set:{name}"));
                 }
                 Err(e) => {
                     tracing::debug!(set = %name, error = %e, "a per-device set no longer wanted can't be destroyed yet")
@@ -1159,8 +1168,10 @@ impl<B: Backend> Engine<B> {
         out
     }
 
-    /// The gateway's addresses, unless unknown or older than [`ADDR_MAX_AGE`] (every read since
-    /// failed: the gateway may have been renumbered).
+    /// The gateway's cached interface addresses for filter-scope verification (source-scoped
+    /// network blocks and IPv6 DNS reject proofs), reusable for up to [`ADDR_MAX_AGE`] (180 s,
+    /// inclusive) after a failed refresh. Redirect proofs (`redirect_check` / `check_nat`) never
+    /// use this cache and require a fresh read on the current pass.
     fn fresh_addrs(&self, now: Duration) -> Option<&[IfAddr]> {
         self.addrs
             .as_ref()
@@ -1168,8 +1179,8 @@ impl<B: Backend> Engine<B> {
             .map(|(_, a)| a.as_slice())
     }
 
-    /// Reads the gateway's addresses when the cached ones are older than [`ADDR_TTL`] (or
-    /// `force`, unless already read in this pass).
+    /// Reads the gateway's addresses when the cached ones are older than [`ADDR_TTL`] (60 s) on
+    /// a filter-only pass, or whenever `force` is set (unless already read in this pass).
     fn ensure_addrs(&mut self, now: Duration, force: bool, pending: &mut Vec<String>) {
         let age = self.addrs.as_ref().map(|(t, _)| now.saturating_sub(*t));
         if (force && age != Some(Duration::ZERO)) || age.is_none_or(|a| a >= ADDR_TTL) {
@@ -1597,9 +1608,9 @@ impl<B: Backend> Engine<B> {
             restored |= self.reconcile_filter_family(f, now, &interfaces, fam_dns6, &mut rep, &mut tables_ok);
         }
 
-        if !self.disabled {
-            self.drop_stale_pair_sets(&pairs);
-        }
+        // Retire per-device sets for removed interfaces even while disabled, now that unused
+        // chains have dropped their references, so re-adding an interface while disabled succeeds.
+        self.drop_stale_pair_sets(&pairs);
 
         // Picket's own objects decide rules_ok (rule presence in `status`); address-read, persist
         // and nat failures stay in `pending` without clearing `rules_ok` unless a filter plan
@@ -1641,6 +1652,9 @@ impl<B: Backend> Engine<B> {
             let key = format!("set:{name}");
             if self.disabled {
                 if let Ok(Some(h)) = self.b.ipset_header(&name) {
+                    if per_interface(d) {
+                        self.pair_sets.insert(name.to_string());
+                    }
                     *fills.entry(d.name).or_default() += h.elements.unwrap_or(0) as u64;
                 }
                 continue;
@@ -1648,21 +1662,35 @@ impl<B: Backend> Engine<B> {
             match self.check_set(d, ingress.as_ref()) {
                 SetCheck::Ok(h) => {
                     *fills.entry(d.name).or_default() += h.elements.unwrap_or(0) as u64;
+                    self.failed_sets.remove(&key);
+                    // A fast-path `ensure` can hit `no_set` and record it after `Apply` already
+                    // created the set on the engine thread; surface `recreated` on the follow-up
+                    // pass so the edge still resends any refused grants.
+                    if self.shared.take_no_set(&name)
+                        && d.timed()
+                        && mode != Mode::Startup
+                        && !rep.recreated.iter().any(|r| r == d.name)
+                    {
+                        rep.recreated.push(d.name.to_string());
+                    }
                     self.last_ok.insert(key, now);
                 }
                 SetCheck::Created => {
                     fills.entry(d.name).or_default();
                     let seen = self.last_ok.get(&key).copied();
+                    let had_failure = self.failed_sets.remove(&key) | self.shared.take_no_set(&name);
                     if let Some(t) = seen {
                         rep.repaired.push(key.clone());
                         rep.gap = rep.gap.max(now.saturating_sub(t));
                     }
                     // A recreated set starts empty: the edge re-sends its entries for it. That
                     // holds for a set never seen in place too (its creation failed at start-up,
-                    // or `enable` after a disabled boot); only start-up step 1 needs no notice,
-                    // as the edge connects after it and seeds itself from `dump`.
-                    // A newly protected interface's first set held nothing the edge must re-send.
-                    let added = per_interface(d) && seen.is_none() && mode == Mode::Apply;
+                    // `enable` after a disabled boot, or an earlier `Apply` / fast-path `no_set`
+                    // failed); only start-up step 1 needs no notice, as the edge connects after
+                    // it and seeds itself from `dump`.
+                    // A newly protected interface's first set held nothing the edge must re-send
+                    // unless an earlier creation or ensure already failed on it.
+                    let added = per_interface(d) && seen.is_none() && !had_failure && mode == Mode::Apply;
                     if d.timed()
                         && mode != Mode::Startup
                         && !added
@@ -1674,6 +1702,8 @@ impl<B: Backend> Engine<B> {
                 }
                 SetCheck::Failed(r) => {
                     *tables_ok = false;
+                    self.failed_sets.insert(key);
+                    self.shared.take_no_set(&name);
                     rep.pending.push(format!("set:{name}:{r}"));
                 }
             }
@@ -1783,8 +1813,17 @@ impl<B: Backend> Engine<B> {
             scopes: &scopes,
         };
         let first = plan::plan(&table, &want);
+        for name in &first.stale_pair_sets {
+            self.pair_sets.insert(name.clone());
+        }
         let mut last = first.clone();
         let (plan_restored, unverified) = self.apply_filter_restores(f, &want, &mut last, &mut rep.pending);
+        if self.disabled && !first.stale_pair_sets.is_empty() && plan_restored {
+            for c in [FWD, MON] {
+                self.last_chain_rules.remove(&(f, c));
+                self.last_ok.remove(&internal_key(f, &Obj::Chain(c), None));
+            }
+        }
         let restored = bypass_restored || plan_restored;
         if !last.all_ok() || last.restore.is_some() {
             *tables_ok = false;

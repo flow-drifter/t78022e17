@@ -1082,3 +1082,97 @@ fn stale_addresses_never_verify_a_source_scoped_block() {
     let c = g.shared.snapshot().conditions;
     assert_eq!(net(&c, "br0", Family::V4).state, "active");
 }
+
+/// Documents and tests the filter-scope address cache boundaries:
+/// - Redirect proof immediately withholds on a failed address read (0 s age).
+/// - Filter scopes (source-scoped blocks and IPv6 DNS reject proofs) reuse cached addresses
+///   through 180 s inclusive and become unverified at 181 s.
+/// - Filter-only passes refresh addresses at the 60 s TTL and report `addresses:*` pending while
+///   keeping cached scopes valid until 180 s.
+#[test]
+fn filter_scope_cache_180s_boundary_mixed_redirect_and_60s_ttl() {
+    // 1. Exact 180 s inclusive boundary with mixed IPv4 redirect + IPv6 PICKET-DNS6 reject.
+    let mut g = gateway("", "", [true, true]);
+    g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
+    let mut req = both_enforce();
+    req.redirect = vec![common::redirect(false)]; // IPv4 redirect + IPv6 reject
+    let r = g.apply(&req);
+    assert_eq!(net(&r.conditions, "br0", Family::V4).state, "active");
+    assert_eq!(net(&r.conditions, "br0", Family::V6).state, "active");
+    assert!(r.conditions.redirect_missing.is_empty());
+    assert!(
+        r.conditions
+            .dns_coverage
+            .iter()
+            .any(|d| d.interface == "br0" && d.family == "ipv6" && d.coverage == "reject"),
+        "{:?}",
+        r.conditions.dns_coverage
+    );
+
+    // At 0 s after failure: IPv4 redirect proof fails immediately, while filter scopes (both
+    // source-scoped blocks and IPv6 reject coverage) remain valid.
+    g.b.st().addr_fail = true;
+    let r0 = g.e.pass(Mode::Reassert);
+    assert_eq!(r0.conditions.redirect_missing, vec!["ipv4"]);
+    assert_eq!(net(&r0.conditions, "br0", Family::V4).state, "active");
+    assert_eq!(net(&r0.conditions, "br0", Family::V6).state, "active");
+    assert!(
+        r0.conditions
+            .dns_coverage
+            .iter()
+            .any(|d| d.interface == "br0" && d.family == "ipv6" && d.coverage == "reject")
+    );
+
+    // At exact 180 s age (inclusive): filter scopes and IPv6 reject still valid.
+    g.b.st().mono += std::time::Duration::from_secs(180);
+    let r180 = g.e.pass(Mode::Reassert);
+    assert_eq!(r180.conditions.redirect_missing, vec!["ipv4"]);
+    assert_eq!(net(&r180.conditions, "br0", Family::V4).state, "active");
+    assert_eq!(net(&r180.conditions, "br0", Family::V6).state, "active");
+    assert!(
+        r180.conditions
+            .dns_coverage
+            .iter()
+            .any(|d| d.interface == "br0" && d.family == "ipv6" && d.coverage == "reject")
+    );
+
+    // At 181 s age (past 180 s max): filter scopes and IPv6 reject both become unverified.
+    g.b.st().mono += std::time::Duration::from_secs(1);
+    let r181 = g.e.pass(Mode::Reassert);
+    assert_eq!(net(&r181.conditions, "br0", Family::V4).state, "unavailable");
+    assert_eq!(net(&r181.conditions, "br0", Family::V6).state, "unavailable");
+    assert!(
+        r181.conditions
+            .dns_coverage
+            .iter()
+            .any(|d| d.interface == "br0" && d.family == "ipv6" && d.coverage == "missing"),
+        "{:?}",
+        r181.conditions.dns_coverage
+    );
+
+    // 2. Filter-only 60 s ADDR_TTL path: no refresh before 60 s, attempted at 60 s.
+    let mut g2 = gateway("", "", [true, true]);
+    let r = g2.apply(&both_enforce());
+    assert_eq!(net(&r.conditions, "br0", Family::V4).state, "active");
+    g2.b.st().addr_fail = true;
+    g2.b.st().mono += std::time::Duration::from_secs(59);
+    let r59 = g2.e.pass(Mode::Reassert);
+    assert!(
+        !r59.pending.iter().any(|p| p.starts_with("addresses:")),
+        "filter-only reassert must not refresh before 60 s TTL: {:?}",
+        r59.pending
+    );
+    assert_eq!(net(&r59.conditions, "br0", Family::V4).state, "active");
+    g2.b.st().mono += std::time::Duration::from_secs(1);
+    let r60 = g2.e.pass(Mode::Reassert);
+    assert!(
+        r60.pending.iter().any(|p| p.starts_with("addresses:")),
+        "filter-only reassert refreshes at 60 s TTL: {:?}",
+        r60.pending
+    );
+    assert!(r60.rules_ok, "cached filter scopes stay valid within 180 s");
+    assert_eq!(net(&r60.conditions, "br0", Family::V4).state, "active");
+    g2.b.st().mono += std::time::Duration::from_secs(121);
+    let r181 = g2.e.pass(Mode::Reassert);
+    assert_eq!(net(&r181.conditions, "br0", Family::V4).state, "unavailable");
+}

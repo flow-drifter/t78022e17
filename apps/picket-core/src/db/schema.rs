@@ -168,9 +168,10 @@ pub struct Schema {
 /// for the v2 X25519 + ML-KEM-768 secrets envelope (decision record 0131).
 /// Version 63: a bundle a feed trial created records the profile it was made for
 /// (`bundles.trial_profile`, #664).
+/// Version 64: `edge_grants.link` stores the blocked query's ingress link index (#751).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 63,
+    version: 64,
     sql: CORE_SQL,
 };
 
@@ -1366,6 +1367,7 @@ CREATE TABLE edge_grants (
     grant_id TEXT NOT NULL,
     record_id TEXT NOT NULL,
     client TEXT NOT NULL,
+    link INTEGER,
     device TEXT,
     target TEXT NOT NULL,
     subdomains INTEGER NOT NULL,

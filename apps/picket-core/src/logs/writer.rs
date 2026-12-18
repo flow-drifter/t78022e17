@@ -90,6 +90,7 @@ pub struct EventRow {
     pub assignment: Option<String>,
     pub refusal: Option<String>,
     pub device_key: Option<String>,
+    pub link: Option<i64>,
     /// Only the transition replay takes it (decision record 0043): it goes to
     /// [`super::partition::TRANSITION_ONLY`], not `events`.
     pub transition_only: bool,
@@ -667,6 +668,7 @@ fn insert_row(
         ("assignment", &row.assignment),
         ("refusal", &row.refusal),
         ("device_key", &row.device_key),
+        ("link", &row.link),
     ];
     p.insert("events", &values, false)?;
     Ok(RowOutcome::Inserted {

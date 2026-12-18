@@ -1390,18 +1390,77 @@ async fn a_query_uses_only_an_assignment_paired_with_its_own_config() {
 }
 
 /// A combined config and assignment update answers queries continuously with no refusal gap,
-/// never drops the active assignment or raises `unifi_assignment`, and keeps still-valid allows.
+/// never drops the active assignment or raises `unifi_assignment`, keeps still-valid allows,
+/// and preserves an authorized destination grant with its original kernel expiry across the swap
+/// and offline restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn combined_config_and_assignment_update_grants_without_a_gap() {
     use Heard::*;
     use picket_api::session::condition_kind::UNIFI_ASSIGNMENT;
     use picket_edge::assignment::Paired;
-    let env = Arc::new(start().await);
+    const GRANT_DST: &str = "93.184.216.35";
+    let h = Arc::new(helperkit::start());
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let make_cfg = |up: &FakeUpstream| {
+        let mut cfg = config(up, None);
+        cfg["unifi"]["networks"] = json!([{"network": "lan", "destination": "enforce"}]);
+        cfg["profiles"]["kids"]["firewall"] = json!({
+            "add_entries": true,
+            "granularity": "per_device",
+            "grace_s": 120
+        });
+        cfg
+    };
+    let r = start_on_links(&d, &h).await;
+    let env = Arc::new(Env { core, up, _d: d, r });
     let edge = Arc::clone(env.edge());
-    env.assign(&assignment(), 3600).await;
+    let (_, _, m1) = env.publish(&assignment(), 3600, make_cfg(&env.up), None);
+    let enforcing = |edge: &Arc<Edge>| {
+        edge.fw.view().active
+            && edge.fw.view().modes.contains_key("br10")
+            && edge.fw.state.load().rules_ok
+            && edge.assignment.held().is_some()
+    };
+    assert!(
+        wait_until(2 * T, || {
+            edge.active().object_id.as_deref() == Some(m1.as_str()) && enforcing(&edge)
+        })
+        .await,
+        "initial enforced config and assignment active"
+    );
+    env.bundles();
     edge.allows
         .upsert(allow("own", 1, "kids", "192.168.10.5"))
         .unwrap();
+
+    // Establish an authorized destination grant for a distinct IP that the background asker
+    // (`ok.example` -> 93.184.216.34) will not refresh, and record its exact kernel expiry.
+    assert_eq!(
+        env.ask("192.168.10.5", Some(LAN), Proto::Udp, None, "grant.alt.example")
+            .await,
+        Answered
+    );
+    assert!(
+        wait_until(T, || h.has("picket4-br10", Some("192.168.10.5"), GRANT_DST)).await,
+        "initial destination grant present on br10: {:?}",
+        h.members("picket4-br10")
+    );
+    let grant_elem = picket_edge_helper::ipset::Elem::host_pair(
+        "192.168.10.5".parse().unwrap(),
+        GRANT_DST.parse().unwrap(),
+    );
+    let grant_expiry = || {
+        h.b.st()
+            .sets
+            .get("picket4-br10")
+            .and_then(|s| s.members.get(&grant_elem).copied())
+            .flatten()
+    };
+    let original_expiry = grant_expiry().expect("initial monotonic kernel expiry");
+    let created_before = h.b.st().created.len();
 
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let asker = {
@@ -1419,10 +1478,11 @@ async fn combined_config_and_assignment_update_grants_without_a_gap() {
         })
     };
     let watcher = {
-        let (edge, stop) = (Arc::clone(&edge), Arc::clone(&stop));
+        let (edge, stop, h) = (Arc::clone(&edge), Arc::clone(&stop), Arc::clone(&h));
         tokio::spawn(async move {
             let mut saw_none = false;
             let mut saw_cond = false;
+            let mut saw_grant_missing = false;
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                 if edge.assignment.held().is_none() {
                     saw_none = true;
@@ -1435,13 +1495,16 @@ async fn combined_config_and_assignment_update_grants_without_a_gap() {
                 {
                     saw_cond = true;
                 }
+                if !h.has("picket4-br10", Some("192.168.10.5"), GRANT_DST) {
+                    saw_grant_missing = true;
+                }
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
-            (saw_none, saw_cond)
+            (saw_none, saw_cond, saw_grant_missing)
         })
     };
 
-    let mut cfg = config(&env.up, None);
+    let mut cfg = make_cfg(&env.up);
     cfg["logging"]["spool_after_s"] = 2.into();
     let mut next = assignment();
     next.clients.push(client(60, &["adults"]));
@@ -1459,40 +1522,49 @@ async fn combined_config_and_assignment_update_grants_without_a_gap() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let heard = asker.await.unwrap();
-    let (saw_none, saw_cond) = watcher.await.unwrap();
+    let (saw_none, saw_cond, saw_grant_missing) = watcher.await.unwrap();
     assert_eq!(heard.get(&Refused), None, "{heard:?}");
     assert!(heard.get(&Answered).copied().unwrap_or(0) > 20, "{heard:?}");
     assert!(!saw_none, "held assignment was never absent across the swap");
     assert!(!saw_cond, "unifi_assignment condition was never raised");
     assert!(
+        !saw_grant_missing,
+        "destination grant vanished from picket4-br10 during the combined swap"
+    );
+    assert_eq!(
+        grant_expiry(),
+        Some(original_expiry),
+        "destination grant must keep its original kernel expiry across the combined swap"
+    );
+    assert_eq!(
+        h.b.st().created.len(),
+        created_before,
+        "picket4-br10 must not be recreated during the combined swap"
+    );
+    assert!(
         edge.allows.list().iter().any(|a| a.allow_id == "own"),
         "still-valid allow survived the atomic swap"
     );
     let env = Arc::into_inner(env).expect("tasks finished");
-    // A restart without core keeps the atomically committed (C2, A2) pair from disk.
+    // A restart without core keeps the atomically committed (C2, A2) pair from disk and
+    // preserves the authorized destination grant with its original kernel expiry.
     let Env { core, up, _d: d, r } = env;
     drop(edge);
     r.shutdown().await;
     core.with(|s| s.forbid_config = true);
-    let r = service::start(
-        Options {
-            config: Some(d.config.clone()),
-            data_dir: Some(d.data.clone()),
-            runtime_dir: d.run.clone(),
-        },
-        tuning(&d),
-        |_| {},
-    )
-    .await
-    .unwrap();
+    let r = start_on_links(&d, &h).await;
     let held = r.edge.assignment.held().expect("held after restart");
     assert_eq!(held.lease.id, id);
     assert_eq!(held.paired, Paired::with(&c2));
     let env = Env { core, up, _d: d, r };
     let edge = Arc::clone(env.edge());
     assert!(wait_until(T, || edge.active().config_version.as_deref() == Some(c2.as_str())).await);
-    assert!(wait_until(T, || edge.dns.interfaces.available()).await);
-    on_lan(&edge);
+    assert!(wait_until(2 * T, || enforcing(&edge)).await);
+    assert_eq!(
+        grant_expiry(),
+        Some(original_expiry),
+        "destination grant kept its original kernel expiry across offline restart"
+    );
     env.bundles();
     assert_eq!(ask_lan(&env, "after-atomic-restart.example").await, Answered);
     env.r.shutdown().await;
@@ -2457,9 +2529,9 @@ async fn a_restart_keeps_an_enforced_network_and_what_it_opened() {
     let open = || {
         [DST, ALLOWED]
             .iter()
-            .all(|dst| h.has("picket4", Some("192.168.10.5"), dst))
+            .all(|dst| h.has("picket4-br10", Some("192.168.10.5"), dst))
     };
-    assert!(wait_until(T, open).await, "{:?}", h.members("picket4"));
+    assert!(wait_until(T, open).await, "{:?}", h.members("picket4-br10"));
     let chains = h.b.table(Family::V4, TableName::Filter).render("filter", false);
     assert!(
         chains.contains("br10") && chains.contains("picket4-br10"),
@@ -2492,7 +2564,7 @@ async fn a_restart_keeps_an_enforced_network_and_what_it_opened() {
         r.edge.fw.live_exp(&key(DST)).is_some(),
         "the edge knows the grant"
     );
-    assert!(open(), "{:?}", h.members("picket4"));
+    assert!(open(), "{:?}", h.members("picket4-br10"));
     let after = {
         let st = h.b.st();
         (st.created.len(), st.restores.len())
@@ -2667,6 +2739,75 @@ async fn failed_interface_refresh_clears_stale_proven_targets() {
         })
         .await,
         "failed interface refresh must mark ingress stale and clear proven targets"
+    );
+    env.r.shutdown().await;
+}
+
+/// When a renewed assignment lease and a `granted_allows` request arrive in the same manifest
+/// after the previous lease expired, convergence applies the assignment before running requests
+/// so the grant is made rather than refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn granted_allow_arriving_with_renewed_lease_is_made_not_refused() {
+    use picket_api::edge_config::GRANT_MADE;
+    use picket_api::session::condition_kind::UNIFI_ASSIGNMENT;
+
+    let env = start().await;
+    let edge = Arc::clone(env.edge());
+    edge.dns.interfaces.set(table());
+    let src: IpAddr = "192.168.10.5".parse().unwrap();
+    edge.neighbours.replace_on(&[(src, mac(1), LAN)]);
+
+    // 1. Install a valid assignment, then expire its lease so `unifi_assignment: expired` is raised.
+    let mut cfg = config(&env.up, None);
+    cfg["profiles"]["kids"]["temporary_allows"] =
+        json!({"self_service": true, "max_duration": "1h", "max_active": 10, "rate_per_hour": 50});
+    let a = assignment();
+    env.assign_with(&a, 3600, cfg.clone()).await;
+    let (_, _, m1) = env.publish(&a, -1, cfg.clone(), None);
+    assert!(
+        wait_until(T, || {
+            edge.active().object_id.as_deref() == Some(m1.as_str())
+                && edge.conditions.is_set(UNIFI_ASSIGNMENT, Some("expired"))
+        })
+        .await,
+        "expired assignment observed: {:?}",
+        edge.conditions.snapshot()
+    );
+
+    // 2. Publish a single manifest containing BOTH a renewed lease AND a granted_allow.
+    let now = jiff::Timestamp::now().as_second();
+    cfg["granted_allows"] = json!([{
+        "id": "g-renewed00001",
+        "source_addr": src.to_string(),
+        "link": LAN,
+        "target": "allowed.example",
+        "subdomains": false,
+        "profile": "kids",
+        "block_time": now - 5,
+        "expires_at": now + 1800
+    }]);
+    let (_, _, m2) = env.publish(&a, 3600, cfg, None);
+    assert!(
+        wait_until(T, || {
+            edge.active().object_id.as_deref() == Some(m2.as_str())
+                && edge
+                    .state
+                    .get()
+                    .applied
+                    .grants
+                    .get("g-renewed00001")
+                    .map(String::as_str)
+                    == Some(GRANT_MADE)
+        })
+        .await,
+        "grant must be made once renewed assignment is applied first: {:?}",
+        edge.state.get().applied.grants
+    );
+    assert!(
+        edge.allows
+            .list()
+            .iter()
+            .any(|x| x.allow_id == "g-renewed00001" && x.target == "allowed.example")
     );
     env.r.shutdown().await;
 }

@@ -283,6 +283,7 @@ impl<'a> QLog<'a> {
             assignment: None,
             refusal: None,
             device_key: None,
+            link: None,
             qname: String::new(),
             qtype: String::new(),
             dnssec_ok: q.do_bit(),
@@ -420,6 +421,7 @@ impl<'a> QLog<'a> {
             r.device = a.device.log_name();
             r.mac = a.device.log_name();
             r.network = a.network().map(str::to_owned);
+            r.link = a.link.filter(|&l| l != 0);
         }
         r.device_key = Some(record_key(&a.key));
         r.profile = self.profile.as_deref().map(str::to_owned);

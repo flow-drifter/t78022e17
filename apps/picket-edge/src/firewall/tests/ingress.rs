@@ -986,3 +986,272 @@ async fn a_delayed_answer_ack_after_disabling_protection_does_not_repopulate_sha
     assert!(c.live_exp(&k_br0).is_some());
     assert_eq!(drain(&c, &mut rx), vec![(OpKind::Delete, k_br10)]);
 }
+
+#[tokio::test]
+async fn replay_allows_waits_for_link_evidence_after_restart() {
+    let (c, mut rx, _d) = two_networks();
+    let ip: IpAddr = "192.168.10.10".parse().unwrap();
+    c.allows.upsert(ip_allow(ip)).unwrap();
+    let k = key("192.168.10.10", "8.8.4.4", "br10");
+
+    // 1. With no neighbour entry at all (cold restart), replay_allows does not guess by subnet.
+    assert!(c.replay_allows());
+    assert_eq!(drain(&c, &mut rx), vec![]);
+    assert!(c.live_exp(&k).is_none());
+
+    // 2. When another device currently holds the address on BR10, B's allow is not replayed.
+    c.neighbours.replace_on(&[(ip, A, BR10)]);
+    assert!(c.replay_allows());
+    assert_eq!(drain(&c, &mut rx), vec![]);
+
+    // 3. A non-MAC device allow is never replayed onto a per-interface set; once B is seen on
+    // BR10, only B's MAC allow replays onto br10.
+    let mut addr_allow = ip_allow(ip);
+    addr_allow.allow_id = "a-addr".into();
+    addr_allow.device = ip.to_string();
+    c.allows.upsert(addr_allow).unwrap();
+    c.neighbours.replace_on(&[(ip, B, BR10)]);
+    assert!(c.replay_allows());
+    let sent = drain(&c, &mut rx);
+    assert_eq!(sent, vec![(OpKind::Ensure, k)]);
+    assert!(c.holds_allow(&crate::neighbours::format_mac(&B), &k));
+    assert!(!c.holds_allow(&ip.to_string(), &k));
+}
+
+#[tokio::test]
+async fn dns_answer_grants_shared_address_last_seen_on_another_link() {
+    let (c, mut rx, _d) = networks(
+        ("enforce", "enforce"),
+        &[("192.168.1.0/24", BR0), ("192.168.1.0/24", BR10)],
+    );
+    let shared: IpAddr = "192.168.1.50".parse().unwrap();
+    // B is listed last on BR10 so by_ip[shared] == B, while A holds shared on BR0.
+    c.neighbours.replace_on(&[(shared, A, BR0), (shared, B, BR10)]);
+
+    let (o, sent) = answer(&c, &mut rx, "192.168.1.50", Some(A), Some(BR0), "198.51.100.7").await;
+    assert_eq!(o.refusal, None, "{o:?}");
+    let k_br0 = key("192.168.1.50", "198.51.100.7", "br0");
+    assert_eq!(sent, vec![k_br0]);
+    assert!(c.live_exp(&k_br0).is_some());
+}
+
+#[tokio::test]
+async fn table_dump_backfills_grants_for_shared_address_event_mac() {
+    let (c, mut rx, _d) = networks(
+        ("enforce", "enforce"),
+        &[("192.168.1.0/24", BR0), ("192.168.1.0/24", BR10)],
+    );
+    let shared: IpAddr = "192.168.1.50".parse().unwrap();
+    let dst: IpAddr = "8.8.4.4".parse().unwrap();
+    let now = c.now_s();
+    // Device A already has a live DNS grant (e.g. from another address), while initially only B
+    // holds `shared` on BR10.
+    c.shadow().grant(A, SetId::P4, dst, now + 300);
+    c.neighbours.replace_on(&[(shared, B, BR10)]);
+    let mut sub = c.neighbours.subscribe();
+
+    // Full table dump adds A on BR0 while B keeps by_ip[shared]: emits LinkChanged { mac: A, ip }.
+    c.neighbours.replace_on(&[(shared, A, BR0), (shared, B, BR10)]);
+    let ev = sub.try_recv().unwrap();
+    assert_eq!(ev, NeighbourEvent::LinkChanged { mac: A, ip: shared });
+    c.neighbour_event(ev);
+
+    let k_br0 = key("192.168.1.50", "8.8.4.4", "br0");
+    let k_br10 = key("192.168.1.50", "8.8.4.4", "br10");
+    assert_eq!(drain(&c, &mut rx), vec![(OpKind::Ensure, k_br0)]);
+    assert!(c.live_exp(&k_br0).is_some());
+    assert!(c.live_exp(&k_br10).is_none());
+
+    // Negative check: a grant for C (who does not hold shared on any link) is never backfilled.
+    let c_mac: Mac = [0x02, 0, 0, 0, 0, 0x0c];
+    c.shadow()
+        .grant(c_mac, SetId::P4, "8.8.8.8".parse().unwrap(), now + 300);
+    c.neighbour_event(NeighbourEvent::LinkChanged {
+        mac: c_mac,
+        ip: shared,
+    });
+    assert_eq!(drain(&c, &mut rx), vec![]);
+}
+
+#[tokio::test]
+async fn losing_both_shared_neighbour_entries_during_ack_succeeds() {
+    let (c, mut rx, _d) = networks(
+        ("enforce", "enforce"),
+        &[("192.168.1.0/24", BR0), ("192.168.1.0/24", BR10)],
+    );
+    let shared: IpAddr = "192.168.1.50".parse().unwrap();
+    c.neighbours.replace_on(&[(shared, A, BR0), (shared, B, BR10)]);
+
+    // 1. Both A (on BR0) and B (on BR10) expire while A's DNS ensure is in flight: per-link
+    // departure for (BR0, shared) still identifies A, so the ack succeeds.
+    let task = tokio::spawn({
+        let c2 = Arc::clone(&c);
+        async move {
+            let device = DeviceKey::Mac(A);
+            let addrs = [FwAddr {
+                ip: "198.51.100.11".parse().unwrap(),
+                client_ttl: 300,
+            }];
+            c2.ensure(&FwRequest {
+                client: shared,
+                ingress: Some(BR0),
+                device: &device,
+                profile: "p",
+                firewall: &strict(),
+                addrs: &addrs,
+                ttl_cap: None,
+            })
+            .await
+        }
+    });
+    let op = rx.recv().await.unwrap();
+    let k1 = key("192.168.1.50", "198.51.100.11", "br0");
+    assert_eq!((op.kind, op.key), (OpKind::Ensure, k1));
+
+    c.neighbours.apply_on(&[
+        (crate::neighbours::Change::Remove { ip: shared }, BR0),
+        (crate::neighbours::Change::Remove { ip: shared }, BR10),
+    ]);
+    c.complete(op, &OpResult::Ok);
+    let out = task.await.unwrap();
+    assert_eq!(
+        out.refusal, None,
+        "per-link departure must allow A's ack: {out:?}"
+    );
+    assert!(c.live_exp(&k1).is_some());
+
+    // 2. Negative check: if C replaces A on BR0 while in flight, the ack is refused and deleted.
+    let c_mac: Mac = [0x02, 0, 0, 0, 0, 0x0c];
+    c.neighbours.replace_on(&[(shared, A, BR0), (shared, B, BR10)]);
+    let task2 = tokio::spawn({
+        let c2 = Arc::clone(&c);
+        async move {
+            let device = DeviceKey::Mac(A);
+            let addrs = [FwAddr {
+                ip: "198.51.100.12".parse().unwrap(),
+                client_ttl: 300,
+            }];
+            c2.ensure(&FwRequest {
+                client: shared,
+                ingress: Some(BR0),
+                device: &device,
+                profile: "p",
+                firewall: &strict(),
+                addrs: &addrs,
+                ttl_cap: None,
+            })
+            .await
+        }
+    });
+    let op2 = rx.recv().await.unwrap();
+    let k2 = key("192.168.1.50", "198.51.100.12", "br0");
+    assert_eq!((op2.kind, op2.key), (OpKind::Ensure, k2));
+    c.neighbours.apply_on(&[(
+        crate::neighbours::Change::Upsert {
+            ip: shared,
+            mac: c_mac,
+        },
+        BR0,
+    )]);
+    c.complete(op2, &OpResult::Ok);
+    let out2 = task2.await.unwrap();
+    assert_eq!(out2.refusal, Some(FwRefusal::AddressChanged));
+    assert!(c.live_exp(&k2).is_none());
+    assert_eq!(drain(&c, &mut rx), vec![(OpKind::Delete, k2)]);
+}
+
+#[tokio::test]
+async fn move_during_dns_or_allow_grant_retires_previous_network() {
+    let (c, mut rx, _d) = networks(
+        ("enforce", "enforce"),
+        &[("192.168.1.0/24", BR0), ("192.168.1.0/24", BR10)],
+    );
+    let shared: IpAddr = "192.168.1.50".parse().unwrap();
+
+    // 1. Same-IP move BR0 -> BR10 during DNS ensure retires BR0 and refuses AddressChanged.
+    c.neighbours.replace_on(&[(shared, A, BR0)]);
+    let task = tokio::spawn({
+        let c2 = Arc::clone(&c);
+        async move {
+            let device = DeviceKey::Mac(A);
+            let addrs = [FwAddr {
+                ip: "198.51.100.21".parse().unwrap(),
+                client_ttl: 300,
+            }];
+            c2.ensure(&FwRequest {
+                client: shared,
+                ingress: Some(BR0),
+                device: &device,
+                profile: "p",
+                firewall: &strict(),
+                addrs: &addrs,
+                ttl_cap: None,
+            })
+            .await
+        }
+    });
+    let op = rx.recv().await.unwrap();
+    let k_dns = key("192.168.1.50", "198.51.100.21", "br0");
+    assert_eq!((op.kind, op.key), (OpKind::Ensure, k_dns));
+    c.neighbours.replace_on(&[(shared, A, BR10)]);
+    c.complete(op, &OpResult::Ok);
+    let out = task.await.unwrap();
+    assert_eq!(out.refusal, Some(FwRefusal::AddressChanged));
+    assert!(c.live_exp(&k_dns).is_none());
+    assert_eq!(drain(&c, &mut rx), vec![(OpKind::Delete, k_dns)]);
+
+    // 2. Same-IP move BR0 -> BR10 during IP allow grant retires BR0 and refuses AddressChanged.
+    c.neighbours.replace_on(&[(shared, A, BR0)]);
+    let dev = crate::neighbours::format_mac(&A);
+    let dst: IpAddr = "198.51.100.22".parse().unwrap();
+    let task2 = tokio::spawn({
+        let c2 = Arc::clone(&c);
+        let dev2 = dev.clone();
+        async move { c2.grant_allow_checked_with_undo(&dev2, &[shared], dst, 600).await }
+    });
+    let op2 = rx.recv().await.unwrap();
+    let k_allow = key("192.168.1.50", "198.51.100.22", "br0");
+    assert_eq!((op2.kind, op2.key), (OpKind::Ensure, k_allow));
+    c.neighbours.replace_on(&[(shared, A, BR10)]);
+    c.complete(op2, &OpResult::Ok);
+    let undo = task2
+        .await
+        .unwrap()
+        .expect("grant returns empty undo after retiring moved key");
+    assert!(undo.is_empty(), "moved key must not remain in AllowGrantUndo");
+    assert!(c.live_exp(&k_allow).is_none());
+    assert_eq!(drain(&c, &mut rx), vec![(OpKind::Delete, k_allow)]);
+}
+
+#[tokio::test]
+async fn allow_on_one_interface_does_not_hide_block_on_another() {
+    let (c, mut rx, _d) = networks(
+        ("enforce", "enforce"),
+        &[("192.168.1.0/24", BR0), ("192.168.1.0/24", BR10)],
+    );
+    let shared: IpAddr = "192.168.1.50".parse().unwrap();
+    let dst: IpAddr = "198.51.100.30".parse().unwrap();
+
+    // Grant on BR0 while A is on BR0.
+    c.neighbours.replace_on(&[(shared, A, BR0)]);
+    let (o, _) = answer(&c, &mut rx, "192.168.1.50", Some(A), Some(BR0), "198.51.100.30").await;
+    assert_eq!(o.refusal, None);
+
+    // Now A holds `shared` on BOTH enforcing interfaces BR0 and BR10 (Scope::Ambiguous for
+    // ip_blocked_for): the grant on BR0 must NOT hide the block on BR10.
+    c.neighbours.replace_on(&[(shared, A, BR0), (shared, A, BR10)]);
+    assert!(
+        c.ip_blocked_for(&[shared], dst, Some(A)),
+        "allow on br0 must not hide block on br10"
+    );
+
+    // Once BR10 also holds a grant, neither enforcing interface blocks dst.
+    let k_br10 = key("192.168.1.50", "198.51.100.30", "br10");
+    let now = c.now_s();
+    c.shadow()
+        .upsert_dns(k_br10, now + 300, owner_of_mac(&A), Some(owner_of_mac(&A)), now);
+    assert!(
+        !c.ip_blocked_for(&[shared], dst, Some(A)),
+        "granted on both enforcing interfaces"
+    );
+}

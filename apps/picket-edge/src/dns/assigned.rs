@@ -432,6 +432,8 @@ pub struct Resolved {
     /// The query is the gateway's own, proven, and got its profile: its answers never enter
     /// client firewall sets.
     pub gateway: bool,
+    /// The ingress link index resolved for the source, when known.
+    pub link: Option<u32>,
     network: Option<u16>,
 }
 
@@ -547,6 +549,7 @@ fn resolve_arrived_with_slot(
         refusal: None,
         held: None,
         gateway: false,
+        link: s.link,
         network: None,
     };
     let generation = rt.config.unifi.generation();
