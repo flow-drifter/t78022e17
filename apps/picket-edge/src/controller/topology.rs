@@ -204,11 +204,17 @@ pub async fn read_history(
     } else if reached {
         out.covered = Some((since_ms, now_ms));
     } else {
-        // More than the pages hold: what was read covers from its oldest event on.
-        out.covered = Some((oldest.max(since_ms), now_ms));
+        // More than the pages hold: page `MAX_HISTORY_PAGES` may hold more events sharing
+        // `oldest`, so drop events at `cut` and claim coverage strictly after `cut`.
+        let cut = oldest.max(since_ms);
+        out.events.retain(|e| e.at_ms > cut);
+        out.covered = cut
+            .checked_add(1)
+            .filter(|&from| from <= now_ms)
+            .map(|from| (from, now_ms));
         out.gaps.push(TopologyGap {
             from_ms: since_ms,
-            to_ms: oldest.max(since_ms),
+            to_ms: cut,
             reason: "truncated".into(),
         });
     }
@@ -513,23 +519,26 @@ pub fn batch(
         let room = MAX_TOPOLOGY_EVENTS - t.events.len();
         if h.events.len() > room {
             h.events.sort_by_key(|e| std::cmp::Reverse(e.at_ms));
-            let newest = h.events.first().map_or(h.since_ms, |e| e.at_ms);
+            let dropped_to = h.events[room].at_ms;
             h.events.truncate(room);
+            // Drop any kept events sharing the dropped millisecond so one millisecond is never
+            // split across kept events and the truncated gap.
+            h.events.retain(|e| e.at_ms > dropped_to);
             // Dropped, with or without an interval read in full: no event there is complete.
-            let (from, kept_from) = match h.covered {
-                Some((from, to)) => {
-                    let kept_from = h.events.last().map_or(to, |e| e.at_ms).clamp(from, to);
-                    h.covered = Some((kept_from, to));
-                    (from, kept_from)
+            let (from, gap_to) = match h.covered {
+                Some((from, to)) if dropped_to >= from => {
+                    let cut = dropped_to.min(to);
+                    h.covered = cut
+                        .checked_add(1)
+                        .filter(|&next| next <= to)
+                        .map(|next| (next, to));
+                    (from, cut)
                 }
-                None => (
-                    h.since_ms,
-                    h.events.last().map_or(newest, |e| e.at_ms).max(h.since_ms),
-                ),
+                Some(_) | None => (h.since_ms, dropped_to.max(h.since_ms)),
             };
             h.gaps.push(TopologyGap {
                 from_ms: from,
-                to_ms: kept_from,
+                to_ms: gap_to,
                 reason: "truncated".into(),
             });
         }
@@ -840,9 +849,10 @@ mod tests {
             "a dropped move cannot override a snapshot"
         );
         let kept_from = 1000 + 10;
+        let dropped_to = kept_from - 1;
         assert_eq!(t.history_from_ms, Some(kept_from));
         assert_eq!(t.gaps.len(), 1);
-        assert_eq!((t.gaps[0].from_ms, t.gaps[0].to_ms), (500, kept_from));
+        assert_eq!((t.gaps[0].from_ms, t.gaps[0].to_ms), (500, dropped_to));
         assert!(t.check().is_ok(), "{:?}", t.check());
         // Without an interval read in full (no port timeline) the dropped part is a gap too.
         let h = History {
@@ -859,8 +869,101 @@ mod tests {
             .iter()
             .map(|g| (g.from_ms, g.to_ms, g.reason.as_str()))
             .collect();
-        assert_eq!(g, [(500, kept_from, "truncated")]);
+        assert_eq!(g, [(500, dropped_to, "truncated")]);
         assert!(t.check().is_ok(), "{:?}", t.check());
+    }
+
+    #[test]
+    fn batch_truncation_does_not_split_events_sharing_a_millisecond() {
+        let ev = |key: &str, at_ms: i64| TopologyEvent {
+            key: key.into(),
+            at_ms,
+            mac: "aa:00:00:00:00:01".into(),
+            kind: TopologyKind::Connected,
+            source: TopologySource::History,
+            ..Default::default()
+        };
+        let room = MAX_TOPOLOGY_EVENTS;
+        // Boundary millisecond 2000 appears both inside `..room` and in `room..`, plus newer
+        // events at 2001. None of the events at 2000 may survive, and coverage must begin at 2001.
+        let mut events = Vec::with_capacity(room + 5);
+        for i in 0..(room - 3) {
+            events.push(ev(&format!("new-{i}"), 2001));
+        }
+        for i in 0..8 {
+            events.push(ev(&format!("tie-{i}"), 2000));
+        }
+        let h = History {
+            events,
+            since_ms: 1000,
+            covered: Some((1000, 3000)),
+            gaps: vec![],
+            supported: true,
+        };
+        let t = batch("b-tie".into(), "g1", "s1", None, Some(h), None);
+        assert!(t.events.iter().all(|e| e.at_ms > 2000));
+        assert_eq!(t.events.len(), room - 3);
+        assert_eq!((t.history_from_ms, t.history_to_ms), (Some(2001), Some(3000)));
+        assert_eq!(t.gaps.len(), 1);
+        assert_eq!((t.gaps[0].from_ms, t.gaps[0].to_ms), (1000, 2000));
+        assert!(t.check().is_ok(), "{:?}", t.check());
+
+        // When all events share `to`, coverage becomes None instead of claiming `to`.
+        let all_at_to = (0..(room + 2)).map(|i| ev(&format!("at-to-{i}"), 3000)).collect();
+        let h = History {
+            events: all_at_to,
+            since_ms: 1000,
+            covered: Some((1000, 3000)),
+            gaps: vec![],
+            supported: true,
+        };
+        let t = batch("b-to".into(), "g1", "s1", None, Some(h), None);
+        assert!(t.events.is_empty());
+        assert_eq!((t.history_from_ms, t.history_to_ms), (None, None));
+        assert_eq!((t.gaps[0].from_ms, t.gaps[0].to_ms), (1000, 3000));
+        assert!(t.check().is_ok(), "{:?}", t.check());
+    }
+
+    #[tokio::test]
+    async fn page_truncation_does_not_split_events_sharing_a_millisecond() {
+        use picket_api::unifi::ControllerConfig;
+        use picket_unifi::testkit::{KEY, Server, Site};
+        let total = MAX_HISTORY_PAGES * HISTORY_PAGE + 2;
+        let mut events = Vec::with_capacity(total);
+        // First 5 events at 2001, remaining events all share millisecond 2000 across the page limit.
+        for i in 0..total {
+            let at = if i < 5 { 2001 } else { 2000 };
+            events.push(serde_json::json!({
+                "id": format!("e-{i}"),
+                "timestamp": at,
+                "event": "CLIENT_CONNECTED_WIRELESS",
+                "parameters": {
+                    "CLIENT": {"id": format!("00:00:00:00:{:02x}:{:02x}", i / 256, i % 256)},
+                    "DEVICE": {"id": "aa:bb:cc:dd:ee:01"},
+                    "NETWORK": {"id": "lan"}
+                }
+            }));
+        }
+        let site = Site {
+            id: "s1".into(),
+            name: "default".into(),
+            role: "admin".into(),
+            events: Some(events),
+            ..Default::default()
+        };
+        let srv = Server::start(vec![site], std::time::Duration::ZERO).await;
+        let cfg = ControllerConfig {
+            url: srv.url(),
+            pin_sha256: Some(srv.leaf_sha256.iter().map(|b| format!("{b:02x}")).collect()),
+            ..Default::default()
+        };
+        let client = ControllerClient::new(&cfg, KEY).unwrap();
+        let h = read_history(&client, "default", 1000, 3000).await.unwrap();
+        assert!(h.events.iter().all(|e| e.at_ms > 2000));
+        assert_eq!(h.events.len(), 5);
+        assert_eq!(h.covered, Some((2001, 3000)));
+        assert_eq!(h.gaps.len(), 1);
+        assert_eq!((h.gaps[0].from_ms, h.gaps[0].to_ms), (1000, 2000));
     }
 
     fn port_ev(key: &str, at: i64, mac: &str, port: Option<u16>) -> TopologyEvent {

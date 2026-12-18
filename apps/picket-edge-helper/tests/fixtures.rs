@@ -896,6 +896,13 @@ fn ucgf_6019_default_allow_silent_drop_and_allow_below_block_all() {
     assert!(r.rules_ok, "{r:?}");
     assert_eq!(r.conditions.fw_catch_all, found_both("br0", "allow"));
     assert_eq!(r.conditions.unifi_conflict, vec!["shadowed_rules".to_string()]);
+    for f in [Family::V4, Family::V6] {
+        let rules = g.chain(f, "UBIOS_LAN_WAN_USER");
+        assert!(
+            !rules.iter().any(|r| r.contains("PICKET")),
+            "Enforce must not install PICKET jumps on silent Allow below Block All ({f:?}): {rules:#?}"
+        );
+    }
     let r = g.apply(&req(&[("br0", FwMode::Monitor)]));
     assert!(r.rules_ok, "{r:?}");
     for f in [Family::V4, Family::V6] {

@@ -13,13 +13,37 @@ pub const V6_EVERY: Duration = Duration::from_secs(60);
 /// Least time between reads that DNS refusals ask for.
 pub const REFUSAL_EVERY: Duration = Duration::from_secs(60);
 
-/// Multiple temporary addresses can arrive before a read. They share one deadline,
-/// so the next device never has to wait a minute for each address in a burst.
-pub(super) fn v6_deadline(previous: Option<Instant>, now: Instant, earliest: Instant) -> Instant {
-    match previous {
-        Some(at) if at > now => at,
-        Some(at) => earliest.max(at + V6_EVERY),
-        None => earliest,
+/// Pacing of reads triggered by new IPv6 addresses.
+///
+/// Multiple temporary addresses arriving before a read runs share one pending deadline, and the
+/// cooldown (`V6_EVERY`) is measured from when that read actually runs rather than when it was
+/// scheduled, so a delayed worker never runs two IPv6-hint reads back-to-back.
+#[derive(Debug, Default)]
+pub(super) struct V6 {
+    pending: Option<Instant>,
+    last_read: Option<Instant>,
+}
+
+impl V6 {
+    pub(super) fn schedule(&mut self, earliest: Instant) -> Instant {
+        if let Some(at) = self.pending {
+            return at;
+        }
+        let at = self
+            .last_read
+            .map_or(earliest, |last| earliest.max(last + V6_EVERY));
+        self.pending = Some(at);
+        at
+    }
+
+    pub(super) fn on_read(&mut self, now: Instant) {
+        if self.pending.take().is_some() {
+            self.last_read = Some(now);
+        }
+    }
+
+    pub(super) fn clear_pending(&mut self) {
+        self.pending = None;
     }
 }
 
@@ -45,17 +69,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ipv6_address_bursts_share_one_deadline() {
+    fn ipv6_address_bursts_share_one_deadline_and_pace_from_actual_read() {
         let t = Instant::now();
         let c = Duration::from_secs(2);
-        let first = v6_deadline(None, t, t + c);
+        let mut v6 = V6::default();
+        let first = v6.schedule(t + c);
         assert_eq!(first, t + c);
+        assert_eq!(v6.schedule(t + c), first, "a pending read is shared");
+        // Another hint arriving after the scheduled deadline but before the delayed worker reads
+        // still shares the pending read rather than advancing the cooldown early.
         assert_eq!(
-            v6_deadline(Some(first), t, t + c),
+            v6.schedule(first + Duration::from_secs(10)),
             first,
-            "a pending read is shared"
+            "an overdue pending read is still shared"
         );
-        assert_eq!(v6_deadline(Some(first), first, first + c), first + V6_EVERY);
+        // The delayed worker finally reads 55 s later; the next IPv6 hint waits a full V6_EVERY
+        // from the actual read time, not from the original scheduled deadline.
+        let read_at = t + Duration::from_secs(55);
+        v6.on_read(read_at);
+        let next = v6.schedule(t + Duration::from_secs(65));
+        assert_eq!(next, read_at + V6_EVERY);
     }
 
     #[test]

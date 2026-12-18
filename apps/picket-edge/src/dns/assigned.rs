@@ -303,20 +303,15 @@ fn network(c: &Compiled, s: &Source) -> Result<u16, Refusal> {
     Err(Refusal::UnknownNetwork)
 }
 
-/// The assignment's one gateway row: none when it lists none or several.
-fn gateway(a: &Assignment) -> Option<&picket_api::unifi::DeviceAssignment> {
-    let mut rows = a.devices.iter().filter(|d| d.is_gateway);
-    let first = rows.next()?;
-    rows.next().is_none().then_some(first)
-}
-
 /// The profile the assignment gives `s` (named: the profile in the DoH path or DoT name).
 /// Nothing allocated.
 pub fn select<'a>(c: &Compiled, a: &'a Assignment, s: &Source, named: Option<&str>) -> Selection<'a> {
     if s.local {
         // The gateway's own query gets the gateway's row; nothing else local gets anything.
         let who = match s.origin {
-            Verdict::Gateway => gateway(a).map_or(Who::Refused(Refusal::GatewayUnverified), Who::Device),
+            Verdict::Gateway => a
+                .gateway()
+                .map_or(Who::Refused(Refusal::GatewayUnverified), Who::Device),
             Verdict::Shared => Who::Refused(Refusal::SharedResolver),
             Verdict::Unproven => Who::Refused(Refusal::GatewayUnverified),
         };
@@ -592,7 +587,7 @@ fn resolve_arrived_with_slot(
     // Only a proven local sender can use the gateway's stable identity.
     if s.local
         && s.origin == Verdict::Gateway
-        && let Some(mac) = gateway(a).and_then(|d| parse_mac(&d.mac))
+        && let Some(mac) = a.gateway().and_then(|d| parse_mac(&d.mac))
     {
         out.device.mac = Some(mac);
         out.key = DeviceKey::Mac(mac);
@@ -628,7 +623,7 @@ fn resolve_arrived_with_slot(
                 }
                 Refusal::GroupConflict | Refusal::TagConflict => {
                     if let Some(m) = out.device.mac {
-                        raise_conflict(edge, &c, &held, sel.network, r, &m);
+                        raise_conflict(edge, &c, &held, r, &m);
                     }
                 }
                 // A newer controller read may place it (a new network, a finished adoption):
@@ -645,8 +640,9 @@ fn resolve_arrived_with_slot(
 }
 
 /// Raises `unifi_assignment_conflict` for `m` once (the key is built on the stack: a device
-/// in conflict asks again and again).
-fn raise_conflict(edge: &Edge, c: &Compiled, held: &Held, network: Option<u16>, r: Refusal, m: &Mac) {
+/// in conflict asks again and again). The conflict is site-wide per device/assignment rather than
+/// scoped to whichever network happened to carry the first query.
+fn raise_conflict(edge: &Edge, c: &Compiled, held: &Held, r: Refusal, m: &Mac) {
     let tag = r == Refusal::TagConflict;
     let key = ConflictKey::new(tag, m);
     if edge
@@ -672,7 +668,6 @@ fn raise_conflict(edge: &Edge, c: &Compiled, held: &Held, network: Option<u16>, 
         Some(key.as_str()),
         Some(serde_json::json!({
             "assignment": held.lease.id,
-            "network": network.and_then(|i| a.networks.get(usize::from(i))).map(|n| n.id.clone()),
             "profiles": profiles.unwrap_or_default(),
         })),
     );

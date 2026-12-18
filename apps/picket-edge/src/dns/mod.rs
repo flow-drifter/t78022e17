@@ -444,12 +444,6 @@ pub fn spawn(edge: &Arc<Edge>, core: Option<Arc<CoreClient>>, required_listeners
     }
     {
         let e = Arc::clone(edge);
-        sup.spawn("dns-interfaces", Kind::Background, move || {
-            Arc::clone(&e.dns.interfaces).run()
-        });
-    }
-    {
-        let e = Arc::clone(edge);
         sup.spawn("dns-cold-health", Kind::Background, move || {
             Arc::clone(&e.dns.cold).run()
         });

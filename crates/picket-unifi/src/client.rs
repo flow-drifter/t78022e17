@@ -314,12 +314,12 @@ impl Client {
     }
 
     async fn connect(&self) -> Result<SendRequest<Full<Bytes>>, Error> {
-        let t = self.timeouts.connect;
+        let deadline = tokio::time::Instant::now() + self.timeouts.connect;
         let timeout = || Error::new(code::TIMEOUT, "connecting to the controller timed out");
         // `localhost` may resolve elsewhere when the hosts file lacks it.
         let local = self.origin.is_loopback();
-        let addrs: Vec<std::net::SocketAddr> = tokio::time::timeout(
-            t,
+        let addrs: Vec<std::net::SocketAddr> = tokio::time::timeout_at(
+            deadline,
             tokio::net::lookup_host((self.origin.host.as_str(), self.origin.port)),
         )
         .await
@@ -328,16 +328,33 @@ impl Client {
         .filter(|a| !local || a.ip().is_loopback())
         .take(4)
         .collect();
-        self.connect_any(addrs).await
+        self.connect_any_until(addrs, deadline).await
     }
 
-    /// A connection to the first of `addrs` that completes a trusted handshake. Another address
-    /// may present the trusted certificate (a stale record): the key goes only after a trusted
-    /// handshake, and an untrusted one is the error reported.
+    /// A connection to the first of `addrs` that completes a trusted handshake within
+    /// `self.timeouts.connect`. Another address may present the trusted certificate (a stale
+    /// record): the key goes only after a trusted handshake, and an untrusted one is the error
+    /// reported.
+    #[cfg(test)]
     async fn connect_any(&self, addrs: Vec<std::net::SocketAddr>) -> Result<SendRequest<Full<Bytes>>, Error> {
+        self.connect_any_until(addrs, tokio::time::Instant::now() + self.timeouts.connect)
+            .await
+    }
+
+    async fn connect_any_until(
+        &self,
+        addrs: Vec<std::net::SocketAddr>,
+        deadline: tokio::time::Instant,
+    ) -> Result<SendRequest<Full<Bytes>>, Error> {
         let mut last = Error::new(code::UNREACHABLE, "no address for the controller");
         for a in addrs {
-            match self.handshake(a).await {
+            if tokio::time::Instant::now() >= deadline {
+                if last.code != code::TLS_UNTRUSTED {
+                    last = Error::new(code::TIMEOUT, "connecting to the controller timed out");
+                }
+                break;
+            }
+            match self.handshake_until(a, deadline).await {
                 Ok(sender) => return Ok(sender),
                 Err(e) => {
                     if e.code == code::TLS_UNTRUSTED || last.code != code::TLS_UNTRUSTED {
@@ -349,20 +366,23 @@ impl Client {
         Err(last)
     }
 
-    async fn handshake(&self, addr: std::net::SocketAddr) -> Result<SendRequest<Full<Bytes>>, Error> {
-        let t = self.timeouts.connect;
+    async fn handshake_until(
+        &self,
+        addr: std::net::SocketAddr,
+        deadline: tokio::time::Instant,
+    ) -> Result<SendRequest<Full<Bytes>>, Error> {
         let timeout = || Error::new(code::TIMEOUT, "connecting to the controller timed out");
-        let tcp = tokio::time::timeout(t, TcpStream::connect(addr))
+        let tcp = tokio::time::timeout_at(deadline, TcpStream::connect(addr))
             .await
             .map_err(|_| timeout())?
             .map_err(|e| Error::new(code::UNREACHABLE, e))?;
         #[expect(clippy::let_underscore_must_use, reason = "best-effort socket tuning")]
         let _ = tcp.set_nodelay(true);
         if !self.origin.https {
-            return http1(TokioIo::new(tcp), t).await;
+            return http1(TokioIo::new(tcp), deadline).await;
         }
-        let tls = tokio::time::timeout(
-            t,
+        let tls = tokio::time::timeout_at(
+            deadline,
             tokio_rustls::TlsConnector::from(Arc::clone(&self.tls)).connect(self.origin.server_name()?, tcp),
         )
         .await
@@ -374,7 +394,7 @@ impl Client {
                 Error::new(code::UNREACHABLE, e)
             }
         })?;
-        http1(TokioIo::new(tls), t).await
+        http1(TokioIo::new(tls), deadline).await
     }
 
     fn request(
@@ -402,7 +422,8 @@ impl Client {
     }
 
     /// Sends one request and reads its reply, at most `max` bytes. A GET that fails on a reused
-    /// connection is sent once more on a fresh one; a write never is (it may have been applied).
+    /// connection (before headers or when the connection is lost during the body) is sent once
+    /// more on a fresh one; a write never is (it may have been applied).
     /// A write whose reply doesn't come is `no_reply`: it may have been made.
     pub async fn call(
         &self,
@@ -414,6 +435,38 @@ impl Client {
         let mut slot = self.conn.lock().await;
         let reused = slot.take().filter(|s| !s.is_closed() && s.is_ready());
         let retry = method == Method::GET;
+        if let Some(sender) = reused {
+            match self.send_once(sender, &method, path, body, max, retry).await {
+                Ok((reply, keep)) => {
+                    let body_lost = reply
+                        .body
+                        .as_ref()
+                        .err()
+                        .is_some_and(|e| e.code == code::UNREACHABLE);
+                    if !retry || !body_lost {
+                        *slot = keep;
+                        return Ok(reply);
+                    }
+                }
+                Err(e) if retry && e.code == code::UNREACHABLE => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let sender = self.connect().await?;
+        let (reply, keep) = self.send_once(sender, &method, path, body, max, retry).await?;
+        *slot = keep;
+        Ok(reply)
+    }
+
+    async fn send_once(
+        &self,
+        mut sender: SendRequest<Full<Bytes>>,
+        method: &Method,
+        path: &str,
+        body: Option<&serde_json::Value>,
+        max: u64,
+        retry: bool,
+    ) -> Result<(Reply, Option<SendRequest<Full<Bytes>>>), Error> {
         let lost = |e: Error| {
             if retry {
                 e
@@ -424,35 +477,15 @@ impl Client {
                 )
             }
         };
-        let resp = match reused {
-            Some(mut s) => match tokio::time::timeout(
-                self.timeouts.response,
-                s.send_request(self.request(&method, path, body)?),
-            )
-            .await
-            {
-                Ok(Ok(r)) => Some((r, s)),
-                _ if retry => None,
-                Ok(Err(e)) => return Err(lost(Error::new(code::UNREACHABLE, e))),
-                Err(_) => return Err(lost(Error::new(code::TIMEOUT, "no reply in time"))),
-            },
-            None => None,
-        };
-        let (resp, sender) = match resp {
-            Some(r) => r,
-            None => {
-                let mut s = self.connect().await?;
-                match tokio::time::timeout(
-                    self.timeouts.response,
-                    s.send_request(self.request(&method, path, body)?),
-                )
-                .await
-                {
-                    Ok(Ok(r)) => (r, s),
-                    Ok(Err(e)) => return Err(lost(Error::new(code::UNREACHABLE, e))),
-                    Err(_) => return Err(lost(Error::new(code::TIMEOUT, "no reply in time"))),
-                }
-            }
+        let resp = match tokio::time::timeout(
+            self.timeouts.response,
+            sender.send_request(self.request(method, path, body)?),
+        )
+        .await
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => return Err(lost(Error::new(code::UNREACHABLE, e))),
+            Err(_) => return Err(lost(Error::new(code::TIMEOUT, "no reply in time"))),
         };
         let status = resp.status();
         let limit = if status.is_success() { max } else { MAX_SMALL };
@@ -461,16 +494,17 @@ impl Client {
             .get(header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
         if declared.is_some_and(|l| l > limit) {
-            return Ok(Reply {
-                status,
-                body: Err(over(path, limit)),
-            });
+            return Ok((
+                Reply {
+                    status,
+                    body: Err(over(path, limit)),
+                },
+                None,
+            ));
         }
         let body = self.read_body(resp.into_body(), path, limit).await;
-        if body.is_ok() {
-            *slot = Some(sender);
-        }
-        Ok(Reply { status, body })
+        let keep = body.is_ok().then_some(sender);
+        Ok((Reply { status, body }, keep))
     }
 
     /// A body of at most `limit` bytes, with an idle timeout between chunks and an overall
@@ -485,7 +519,7 @@ impl Client {
                 .await
                 .map_err(|_| slow())?;
             let Some(frame) = frame else { break };
-            let frame = frame.map_err(|e| Error::new(code::TIMEOUT, e))?;
+            let frame = frame.map_err(|e| Error::new(code::UNREACHABLE, e))?;
             if let Some(chunk) = frame.data_ref() {
                 if (buf.len() + chunk.len()) as u64 > limit {
                     return Err(over(path, limit));
@@ -504,11 +538,11 @@ impl Client {
 }
 
 /// An HTTP/1.1 connection over `io`, driven until it closes.
-async fn http1<I>(io: I, t: Duration) -> Result<SendRequest<Full<Bytes>>, Error>
+async fn http1<I>(io: I, deadline: tokio::time::Instant) -> Result<SendRequest<Full<Bytes>>, Error>
 where
     I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 {
-    let (sender, conn) = tokio::time::timeout(t, hyper::client::conn::http1::handshake(io))
+    let (sender, conn) = tokio::time::timeout_at(deadline, hyper::client::conn::http1::handshake(io))
         .await
         .map_err(|_| Error::new(code::TIMEOUT, "connecting to the controller timed out"))?
         .map_err(|e| Error::new(code::UNREACHABLE, e))?;
@@ -780,5 +814,186 @@ mod tests {
         }
         let err = decode::<Want>(path, &reply(br#"{"count":"nope"}"#)).unwrap_err();
         assert_eq!(err.code, code::INCOMPATIBLE, "{err}");
+    }
+
+    #[tokio::test]
+    async fn connect_timeout_bounds_all_connection_stages_and_addresses() {
+        let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a1 = l1.local_addr().unwrap();
+        let a2 = l2.local_addr().unwrap();
+        // Accept TCP connections then stall before completing the TLS handshake.
+        let stall = |l: tokio::net::TcpListener| {
+            tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Ok((s, _)) = l.accept().await {
+                    held.push(s);
+                }
+            })
+        };
+        let t1 = stall(l1);
+        let t2 = stall(l2);
+        let mut client = Client::new(&format!("https://{a1}"), "k", Trust::Loopback, "test/1").unwrap();
+        client.timeouts.connect = Duration::from_millis(120);
+        let start = tokio::time::Instant::now();
+        let err = client.connect_any(vec![a1, a2]).await.unwrap_err();
+        let elapsed = start.elapsed();
+        t1.abort();
+        t2.abort();
+        assert_eq!(err.code, code::TIMEOUT, "{err}");
+        assert!(
+            elapsed < Duration::from_millis(320),
+            "single connect budget exceeded across two stalled addresses: {elapsed:?}"
+        );
+    }
+
+    async fn read_some(s: &tokio::net::TcpStream, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            s.readable().await?;
+            match s.try_read(buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                other => return other,
+            }
+        }
+    }
+
+    async fn write_bytes(s: &tokio::net::TcpStream, mut data: &[u8]) -> std::io::Result<()> {
+        while !data.is_empty() {
+            s.writable().await?;
+            match s.try_write(data) {
+                Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::WriteZero)),
+                Ok(n) => data = &data[n..],
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    #[derive(Clone, Copy)]
+    enum ReusedFault {
+        DropMidBody,
+        StallBeforeHeaders,
+    }
+
+    async fn handle_mock_conn(
+        s: tokio::net::TcpStream,
+        conn_no: usize,
+        fault: ReusedFault,
+        hits: Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::Ordering;
+        let mut req_no = 0usize;
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = read_some(&s, &mut buf).await {
+            if n == 0 {
+                break;
+            }
+            req_no += 1;
+            hits.fetch_add(1, Ordering::SeqCst);
+            if conn_no == 1 && req_no == 2 {
+                match fault {
+                    ReusedFault::DropMidBody => {
+                        let _ =
+                            write_bytes(&s, b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n{\"ok\"").await;
+                    }
+                    ReusedFault::StallBeforeHeaders => {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                }
+                break;
+            }
+            let body = br#"{"ok":true}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                body.len()
+            );
+            if write_bytes(&s, resp.as_bytes()).await.is_err() || write_bytes(&s, body).await.is_err() {
+                break;
+            }
+        }
+    }
+
+    async fn start_reused_fault_server(
+        fault: ReusedFault,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let task = tokio::spawn(async move {
+            let mut conn_no = 0usize;
+            while let Ok((s, _)) = listener.accept().await {
+                conn_no += 1;
+                tokio::spawn(handle_mock_conn(s, conn_no, fault, Arc::clone(&hits_bg)));
+            }
+        });
+        (addr, hits, task)
+    }
+
+    #[tokio::test]
+    async fn reused_get_lost_during_body_retries_once_and_write_never_retries() {
+        use std::sync::atomic::Ordering;
+
+        // GET on a reused connection dropped mid-body retries once on a fresh connection.
+        let (addr, hits, task) = start_reused_fault_server(ReusedFault::DropMidBody).await;
+        let client = Client::new(&format!("http://{addr}"), "k", Trust::Loopback, "test/1").unwrap();
+        let first: serde_json::Value = client.get("/a", MAX_SMALL).await.unwrap();
+        assert_eq!(first["ok"], true);
+        let second: serde_json::Value = client.get("/b", MAX_SMALL).await.unwrap();
+        assert_eq!(second["ok"], true);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            3,
+            "1 initial + 1 dropped reused + 1 fresh retry"
+        );
+        task.abort();
+
+        // POST on a reused connection dropped mid-body must never retry automatically.
+        let (addr, hits, task) = start_reused_fault_server(ReusedFault::DropMidBody).await;
+        let client = Client::new(&format!("http://{addr}"), "k", Trust::Loopback, "test/1").unwrap();
+        let _: serde_json::Value = client.get("/warm", MAX_SMALL).await.unwrap();
+        let reply = client
+            .call(
+                Method::POST,
+                "/write",
+                Some(&serde_json::json!({"x": 1})),
+                MAX_SMALL,
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(reply.body.unwrap_err().code, code::UNREACHABLE);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            2,
+            "POST must not replay automatically"
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn reused_get_response_head_timeout_does_not_retry() {
+        use std::sync::atomic::Ordering;
+
+        let (addr, hits, stall_task) = start_reused_fault_server(ReusedFault::StallBeforeHeaders).await;
+        let mut client = Client::new(&format!("http://{addr}"), "k", Trust::Loopback, "test/1").unwrap();
+        client.timeouts.response = Duration::from_millis(120);
+        let _: serde_json::Value = client.get("/warm", MAX_SMALL).await.unwrap();
+        let err = client
+            .get::<serde_json::Value>("/slow", MAX_SMALL)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, code::TIMEOUT);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            2,
+            "response-head TIMEOUT on reused GET must not retry"
+        );
+        stall_task.abort();
     }
 }

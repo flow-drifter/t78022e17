@@ -395,14 +395,19 @@ fn destination_status(fs: &mut FamilyStatus, helper: &HelperConditions, l: &Link
 
 /// The heartbeat's `unifi_networks`.
 pub fn report(edge: &Edge) -> Vec<NetworkStatus> {
-    let active = edge.active();
+    report_in(edge, &edge.active())
+}
+
+/// [`report`] evaluated against a specific [`crate::edge::ActiveState`] so the reported controller
+/// generation always belongs to the same active state as the policy being reported.
+pub(crate) fn report_in(edge: &Edge, active: &crate::edge::ActiveState) -> Vec<NetworkStatus> {
     let Some(cfg) = active.config.as_ref() else {
         return Vec::new();
     };
     let st = edge.fw.state.load();
     let generation = edge
         .assignment
-        .held()
+        .held_in(active)
         .map(|h| h.assignment.generation.clone())
         .unwrap_or_default();
     let mut out = status(
@@ -441,7 +446,7 @@ const EVERY: Duration = Duration::from_secs(10);
 
 /// Keeps the helper's networks on the current ingress, and the targets redirects may reach probed.
 pub async fn run(edge: Arc<Edge>) -> anyhow::Result<()> {
-    let mut inventory = edge.dns.interfaces.subscribe_complete_inventory();
+    let mut inventory = edge.dns.interfaces.subscribe_changes();
     let mut last_reported = report(&edge);
     let mut next_probe = tokio::time::Instant::now() + EVERY;
     loop {
@@ -453,7 +458,7 @@ pub async fn run(edge: Arc<Edge>) -> anyhow::Result<()> {
             () = edge.fw.status_changed.notified() => {}
             r = inventory.changed() => {
                 if r.is_err() {
-                    inventory = edge.dns.interfaces.subscribe_complete_inventory();
+                    inventory = edge.dns.interfaces.subscribe_changes();
                 }
                 probed = true;
             }
@@ -487,8 +492,8 @@ pub async fn step(edge: &Arc<Edge>) {
 
 /// One pass of [`run`]; returns whether `heartbeat_now` was already notified.
 async fn step_inner(edge: &Arc<Edge>) -> bool {
+    let mut updates = edge.dns.interfaces.subscribe_changes();
     refresh_ingress(edge);
-    let mut updates = edge.dns.interfaces.subscribe_complete_inventory();
     let active = edge.active();
     let Some(cfg) = active.config.as_ref().map(|c| &c.policy) else {
         return false;
@@ -497,20 +502,30 @@ async fn step_inner(edge: &Arc<Edge>) -> bool {
     let wanted = candidates(cfg, &edge.fw.ingress(), &edge.dns.listeners.status());
     let mut proven = BTreeSet::new();
     for t in wanted {
-        // A slow probe must not hold up enforcement on a changed link.
+        // A slow probe must not hold up enforcement on a changed or failed link read.
         // Discard incomplete proofs and let the outer subscription restart.
         let answered = tokio::select! {
             _ = updates.changed() => {
                 refresh_ingress(edge);
+                if edge.fw.ingress().stale || !edge.dns.interfaces.available() {
+                    edge.dns.listeners.set_proven_targets(BTreeSet::new());
+                }
                 return false;
             }
-            ok = crate::dns::pipeline::probe_listener(edge,t) => ok,
+            ok = crate::dns::pipeline::probe_listener(edge, t) => ok,
         };
         if answered {
             proven.insert(t);
         } else {
             tracing::debug!(target = %t, "the listener doesn't answer there yet");
         }
+    }
+    if updates.has_changed().unwrap_or(true) || !edge.dns.interfaces.available() {
+        refresh_ingress(edge);
+        if edge.fw.ingress().stale || !edge.dns.interfaces.available() {
+            edge.dns.listeners.set_proven_targets(BTreeSet::new());
+        }
+        return false;
     }
     if edge.active().config_version != active.config_version {
         // These proofs are the last config's: probe again for the one in force.
@@ -525,6 +540,45 @@ async fn step_inner(edge: &Arc<Edge>) -> bool {
     false
 }
 
+/// Configured redirect networks that actually have an active redirect (reported by the helper's
+/// `dns_coverage` or tracked as an active managed UniFi NAT rule).
+fn active_redirect_networks<'a>(
+    cfg: &'a EdgeConfig,
+    ing: &Ingress,
+    helper_conditions: &HelperConditions,
+    state: &crate::state::State,
+) -> Vec<&'a str> {
+    let rule_active = |r: &picket_api::unifi_nat::NatRule| {
+        use picket_api::unifi_nat::RuleState;
+        // Conservatively include unresolved creates (`Creating` / `Unknown`) and earlier
+        // generations: a redirect whose POST reply was lost or whose controller was replaced may
+        // still be redirecting client traffic on the gateway.
+        matches!(
+            r.state,
+            RuleState::Owned | RuleState::Creating | RuleState::Unknown
+        )
+    };
+    policies(cfg)
+        .filter(|p| p.redirect)
+        .filter(|p| {
+            let helper_redirect = ing.link(&p.network).is_ok_and(|l| {
+                helper_conditions
+                    .dns_coverage
+                    .iter()
+                    .any(|d| d.interface == l.interface && d.coverage == "redirect")
+            });
+            let nat_redirect = state
+                .applied
+                .controller_nat_rules
+                .values()
+                .chain(state.unifi_nat.values())
+                .any(|r| r.network == p.network && rule_active(r));
+            helper_redirect || nat_redirect
+        })
+        .map(|p| p.network.as_str())
+        .collect()
+}
+
 /// A clean stop: warns when networks' DNS is redirected to this edge by rules Picket manages,
 /// as those queries fail until it returns.
 pub fn warn_stop(edge: &Edge) {
@@ -532,10 +586,10 @@ pub fn warn_stop(edge: &Edge) {
     let Some(cfg) = active.config.as_ref().map(|c| &c.policy) else {
         return;
     };
-    let managed: Vec<&str> = policies(cfg)
-        .filter(|p| p.redirect)
-        .map(|p| p.network.as_str())
-        .collect();
+    let ing = edge.fw.ingress();
+    let fw_state = edge.fw.state.load();
+    let st = edge.state.get();
+    let managed = active_redirect_networks(cfg, &ing, &fw_state.conditions, &st);
     if managed.is_empty() {
         return;
     }
@@ -938,5 +992,152 @@ mod tests {
             assert!(apply_parts(&c, &ing).1.is_empty(), "{bind}");
             assert!(candidates(&c, &ing, &[bound(bind, bind)]).is_empty(), "{bind}");
         }
+    }
+
+    #[test]
+    fn warn_stop_includes_only_networks_with_active_redirects() {
+        use picket_api::unifi_nat::{Family, NatRule, RuleState};
+        let ing = link10();
+        let c = cfg(
+            vec![
+                pol("n10", true, Ipv6Dns::Reject, FwMode::Off),
+                pol("n20", true, Ipv6Dns::Reject, FwMode::Off),
+                pol("n30", false, Ipv6Dns::Reject, FwMode::Off),
+            ],
+            "[::]:53",
+        );
+        let empty_conds = HelperConditions::default();
+        let mut st = crate::state::State::default();
+        // Configured redirects that were never active (and non-active rule states) are omitted.
+        assert!(active_redirect_networks(&c, &ing, &empty_conds, &st).is_empty());
+        st.applied.controller_nat_rules.insert(
+            "fedcba9876543210".into(),
+            NatRule {
+                marker: "fedcba9876543210".into(),
+                key: "k20-removed".into(),
+                generation: String::new(),
+                edge: "e1".into(),
+                network: "n20".into(),
+                family: Family::Ipv4,
+                rule_id: Some("r-gone".into()),
+                state: RuleState::Removed,
+                remove: false,
+                error: None,
+                at: 1,
+            },
+        );
+        assert!(active_redirect_networks(&c, &ing, &empty_conds, &st).is_empty());
+
+        // Helper reporting `redirect` activates n10; an unresolved `Creating` NAT rule (even
+        // without rule_id or from an earlier generation) conservatively activates n20.
+        let conds = helper(vec![cov("br10", "ipv4", Some(53))]);
+        assert_eq!(active_redirect_networks(&c, &ing, &conds, &st), vec!["n10"]);
+
+        st.unifi_nat.insert(
+            "0123456789abcdef".into(),
+            NatRule {
+                marker: "0123456789abcdef".into(),
+                key: "k20".into(),
+                generation: "old-gen".into(),
+                edge: "e1".into(),
+                network: "n20".into(),
+                family: Family::Ipv4,
+                rule_id: None,
+                state: RuleState::Creating,
+                remove: false,
+                error: None,
+                at: 1,
+            },
+        );
+        assert_eq!(active_redirect_networks(&c, &ing, &empty_conds, &st), vec!["n20"]);
+        assert_eq!(
+            active_redirect_networks(&c, &ing, &conds, &st),
+            vec!["n10", "n20"]
+        );
+    }
+
+    #[tokio::test]
+    async fn report_in_uses_controller_generation_from_the_given_active_state() {
+        use crate::assignment::{Held, Slot};
+        use crate::dns::interfaces::{Interfaces, Table};
+        use crate::service::{Options, Tuning, start};
+        use picket_api::unifi::{Assignment, AssignmentLease};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("edge.json");
+        let data_dir = dir.path().join("data");
+        let run_dir = dir.path().join("run");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::write(&cfg_path, b"{}").unwrap();
+
+        let ifs = Interfaces::simulated(Table::default());
+        let tuning = Tuning {
+            interfaces: Some(Arc::clone(&ifs)),
+            ..Default::default()
+        };
+        let r = start(
+            Options {
+                config: Some(cfg_path),
+                data_dir: Some(data_dir),
+                runtime_dir: run_dir,
+            },
+            tuning,
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        let mk_active = |gen_id: &str| {
+            let a = Assignment {
+                generation: gen_id.into(),
+                ..Default::default()
+            };
+            let now = jiff::Timestamp::now().as_second();
+            let slot = Arc::new(Slot::new(Some(Arc::new(Held {
+                lease: AssignmentLease {
+                    id: format!("asgn-{gen_id}"),
+                    read_id: Some(format!("read-{gen_id}")),
+                    observed_at: now,
+                    expires_at: now + 3600,
+                },
+                assignment: Arc::new(a),
+                paired: crate::assignment::Paired {
+                    config: None,
+                    next: None,
+                },
+                boot_expires: None,
+            }))));
+            let desired = crate::desired::Desired {
+                policy: Arc::new(cfg(
+                    vec![pol("n10", true, Ipv6Dns::Reject, FwMode::Off)],
+                    "[::]:53",
+                )),
+                ..Default::default()
+            };
+            Arc::new(crate::edge::ActiveState {
+                config: Some(Arc::new(desired)),
+                assignment: Some(slot),
+                ..Default::default()
+            })
+        };
+
+        let first = mk_active("gen-1");
+        r.edge.publish_active(first);
+        let old_active = r.edge.active();
+        // Publish a second active state with generation gen-2.
+        let second = mk_active("gen-2");
+        r.edge.publish_active(second);
+
+        let old_rows = report_in(&r.edge, &old_active);
+        assert_eq!(old_rows.len(), 1);
+        assert_eq!(
+            old_rows[0].generation, "gen-1",
+            "report_in must read controller generation from the active state being reported"
+        );
+        let new_rows = report(&r.edge);
+        assert_eq!(new_rows.len(), 1);
+        assert_eq!(new_rows[0].generation, "gen-2");
+        r.shutdown().await;
     }
 }

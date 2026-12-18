@@ -667,7 +667,7 @@ fn wiped_table_and_lost_set_are_recreated() {
 #[test]
 fn lock_timeout_is_retried_at_the_next_reassert() {
     let mut g = unifi("filter-block-all-reject.rules");
-    g.b.push_restore_error(ExecError::LockTimeout);
+    g.b.push_restore_error(TableName::Filter, ExecError::LockTimeout);
     let r = g.apply(&lan());
     assert!(r.ok);
     assert!(!r.rules_ok);
@@ -688,9 +688,10 @@ fn lock_timeout_is_retried_at_the_next_reassert() {
 #[test]
 fn lock_permission_error_is_not_a_timeout() {
     let mut g = unifi("filter-block-all-reject.rules");
-    g.b.push_restore_error(ExecError::LockPermission(
-        "Fatal: can't open lock file /run/xtables.lock: Permission denied".into(),
-    ));
+    g.b.push_restore_error(
+        TableName::Filter,
+        ExecError::LockPermission("Fatal: can't open lock file /run/xtables.lock: Permission denied".into()),
+    );
     let r = g.apply(&lan());
     assert!(
         r.pending.contains(&"restore4:lock_permission".to_string()),
@@ -1473,7 +1474,9 @@ fn a_failed_read_back_after_a_write_drops_that_familys_local_networks() {
         TableName::Filter,
         &fx("filter-block-all-reject.rules"),
     );
-    g.b.st().fail_reads_after_restore.push(Family::V4);
+    g.b.st()
+        .fail_reads_after_restore
+        .push((Family::V4, TableName::Filter));
     let c = g.e.pass(Mode::Reassert).conditions.local_dst;
     assert_eq!(c.len(), 1, "{c:#?}");
     assert_eq!(c[0].family, "ipv6");
@@ -1495,7 +1498,7 @@ fn a_failed_restore_drops_that_familys_local_networks() {
         TableName::Filter,
         &fx("filter-block-all-reject.rules"),
     );
-    g.b.push_restore_error(ExecError::Timeout);
+    g.b.push_restore_error(TableName::Filter, ExecError::Timeout);
     let c = g.e.pass(Mode::Reassert).conditions.local_dst;
     assert_eq!(c.len(), 1, "{c:#?}");
     assert_eq!(c[0].family, "ipv6");
@@ -1966,10 +1969,38 @@ fn the_local_dns_bypass_skips_every_redirect_until_off() {
     let pre = t.chains.iter().find(|c| c.name == "PREROUTING").unwrap();
     assert_eq!(pre.rules[0].0, "-j PICKET-DNSBYPASS");
     assert_eq!(pre.rules.iter().filter(|r| r.0.contains("DNSBYPASS")).count(), 1);
-    // Persisted: a restarted helper keeps it.
+    // Persisted: a restarted helper loads and re-enforces the saved DNS bypass.
     let file: RulesFile = serde_json::from_slice(&g.b.st().files.get(RULES_FILE).cloned().unwrap()).unwrap();
     assert!(file.dns_bypass);
-    let a = g.e.dns_bypass(false);
+    // Wipe the in-table bypass chains to verify startup restores them from RULES_FILE.
+    g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
+    g.b.set_table(Family::V6, TableName::Nat, &fx("nat6-redirect-present.rules"));
+    g.b.set_table(
+        Family::V4,
+        TableName::Filter,
+        &fx("filter-block-all-reject.rules"),
+    );
+    g.b.set_table(
+        Family::V6,
+        TableName::Filter,
+        &fx("filter6-block-all-reject.rules"),
+    );
+    let mut restarted = Engine::new(g.b.clone(), Shared::new());
+    let rep = restarted.startup();
+    assert!(rep.conditions.dns_bypass, "{:?}", rep.conditions);
+    assert_eq!(rep.conditions.redirect_missing, vec!["ipv4", "ipv6"]);
+    for f in [Family::V4, Family::V6] {
+        for tbl in [TableName::Nat, TableName::Filter] {
+            assert!(
+                g.b.table(f, tbl)
+                    .chains
+                    .iter()
+                    .any(|c| c.name == "PICKET-DNSBYPASS"),
+                "restarted helper did not re-install PICKET-DNSBYPASS in {f:?} {tbl:?}"
+            );
+        }
+    }
+    let a = restarted.dns_bypass(false);
     assert!(!a.conditions.dns_bypass);
     assert!(a.conditions.redirect_missing.is_empty(), "{:?}", a.conditions);
     for f in [Family::V4, Family::V6] {
@@ -2002,8 +2033,10 @@ fn a_failed_bypass_removal_is_retried_at_the_next_pass() {
     assert!(has_bypass(&g, Family::V4, TableName::Nat) && has_bypass(&g, Family::V6, TableName::Nat));
     assert!(has_bypass(&g, Family::V4, TableName::Filter) && has_bypass(&g, Family::V6, TableName::Filter));
     // Every filter and nat bypass restore of this pass fails (2 filter + 2 nat).
-    for _ in 0..4 {
-        g.b.st().restore_errors.push_back(ExecError::Timeout);
+    for tbl in [TableName::Filter, TableName::Nat] {
+        for _ in 0..2 {
+            g.b.push_restore_error(tbl, ExecError::Timeout);
+        }
     }
     let a = g.e.dns_bypass(false);
     assert!(
@@ -2028,8 +2061,10 @@ fn no_redirect_is_reported_while_the_bypass_is_wanted() {
     let mut r = lan();
     r.redirect = vec![redirect(true)];
     assert!(g.apply(&r).conditions.redirect_missing.is_empty());
-    for _ in 0..4 {
-        g.b.st().restore_errors.push_back(ExecError::Timeout);
+    for tbl in [TableName::Filter, TableName::Nat] {
+        for _ in 0..2 {
+            g.b.push_restore_error(tbl, ExecError::Timeout);
+        }
     }
     let a = g.e.dns_bypass(true);
     assert!(

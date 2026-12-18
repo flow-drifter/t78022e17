@@ -1576,7 +1576,7 @@ export type ConfigPreview = {
  */
 export type ControllerBody = {
     /**
-     * The name of the secret holding the API key (set with `PUT secrets/{name}`; never returned).
+     * The name of the secret holding the API key (set with `PUT secrets/{name}`; responses return the secret name, never its value).
      */
     api_key_secret: string;
     /**
@@ -6423,7 +6423,7 @@ export type PolicyRow = {
      */
     network: string;
     /**
-     * The saved policy can only be removed because the network is missing, disabled or routed.
+     * The saved policy can only be removed because the controller has no complete read yet or the network is missing, disabled or routed.
      */
     off_only: boolean;
     /**
@@ -18282,7 +18282,7 @@ export type PutUnifiControllerData = {
     };
     query?: {
         /**
-         * The controller revision displayed when editing, or "new" for initial setup.
+         * Optional controller revision (`generation@updated_at`), or `new` for initial setup.
          */
         revision?: string;
     };
@@ -18473,7 +18473,7 @@ export type PutUnifiNetworkPolicyErrors = {
      */
     401: Error;
     /**
-     * `no_controller`, `controller_changed` (read again), `no_snapshot`, `object_missing` (only the default policy is taken for a network gone from the read), `network_disabled`, `network_routed`. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `no_controller`, `controller_changed` (read again), `no_snapshot` (only the default policy is taken before the first complete read), `object_missing` (only the default policy is taken for a network gone from the read), `network_disabled`, `network_routed`. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -18602,7 +18602,7 @@ export type PreviewUnifiBindingsErrors = {
      */
     401: Error;
     /**
-     * As `POST unifi/bindings`, for the first upsert refused. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * As `POST unifi/bindings` (other than `snapshot_changed`), for the first refused upsert or removal (such as `has_additional`). `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**

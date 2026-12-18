@@ -1074,10 +1074,38 @@ async fn a_read_only_key_never_writes_and_is_reported() {
 async fn a_controller_timeout_reports_the_generation_that_started_the_read() {
     let core = MockCore::start().await;
     let d = dirs();
-    let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::from_secs(1)).await;
+    let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::from_secs(3)).await;
     let mut t = tuning(&d);
-    t.controller.read_deadline = Duration::from_millis(50);
-    let (r, _) = designate(&core, &d, &f, t).await;
+    t.controller.read_deadline = Duration::from_millis(1800);
+    let (r, env) = designate(&core, &d, &f, t).await;
+    assert!(
+        wait_until(T, || f.inflight.load(std::sync::atomic::Ordering::SeqCst) > 0).await,
+        "gen1 read must be in flight"
+    );
+    // Switch the active controller generation while the gen1 read is still in flight.
+    let mut gen2 = f.config();
+    gen2.generation = "gen2".into();
+    let m = core.set_config(&doc(json!({
+        "secrets": {"id": env},
+        "unifi": {"controller": serde_json::to_value(gen2).unwrap()},
+        "controller_authority": grant("gen2"),
+    })));
+    core.changed(&m);
+    assert!(
+        wait_until(T, || r
+            .edge
+            .active()
+            .config
+            .as_ref()
+            .and_then(|c| c.policy.unifi.controller.as_ref())
+            .is_some_and(|c| c.generation == "gen2"))
+        .await,
+        "active config must switch to gen2 before gen1 times out"
+    );
+    assert!(
+        core.with(|s| s.inventories.is_empty()),
+        "gen1 read must still be in flight when gen2 activates"
+    );
     assert!(
         wait_until(T, || core.with(|s| s.inventories.iter().any(|i| !i.complete
             && i.generation == "gen1"
@@ -1977,6 +2005,10 @@ async fn a_key_newer_than_the_config_is_never_sent() {
     tokio::time::sleep(Duration::from_millis(800)).await;
     assert_eq!(f.with(|s| s.requests.len()), n, "nothing more is sent");
     assert_eq!(f.with(|s| s.unauthorised), 0, "the new key never went out");
+    assert!(
+        f.with(|s| s.api_keys.iter().all(|k| k.as_deref() != Some("rotated-key"))),
+        "rotated key must not reach the controller before the config revision updates"
+    );
     // A config made for the new revision: the new key goes with it.
     let mut new = f.config();
     new.api_key_revision = "r2".into();
@@ -1985,7 +2017,14 @@ async fn a_key_newer_than_the_config_is_never_sent() {
         "controller_authority": grant("gen1"),
     })));
     core.changed(&m);
-    assert!(wait_until(T, || f.with(|s| s.unauthorised) > 0).await);
+    assert!(
+        wait_until(T, || f.with(
+            |s| s.unauthorised > 0 && s.api_keys.iter().any(|k| k.as_deref() == Some("rotated-key"))
+        ))
+        .await,
+        "rotated-key must actually reach the fixture: {:?}",
+        f.with(|s| s.api_keys.clone())
+    );
     r.shutdown().await;
 }
 
@@ -2009,12 +2048,24 @@ async fn writes_follow_cores_grant_not_only_the_config() {
         core.changed(&m);
     };
     let result = |id: &str| edge.state.get().applied.controller_writes.get(id).cloned();
-    for extra in [json!({}), json!({"controller_authority": grant("gen0")})] {
+    for (extra, want_auth) in [
+        (json!({}), None),
+        (json!({"controller_authority": grant("gen0")}), Some("gen0")),
+    ] {
         let mut v = json!({"controller_writes": [write("w2")]});
         v.as_object_mut()
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
         serve(v);
+        assert!(
+            wait_until(T, || {
+                let reqs = edge.controller.requests();
+                reqs.writes.iter().any(|w| w.id == "w2")
+                    && reqs.authority.as_ref().map(|a| a.generation.as_str()) == want_auth
+            })
+            .await,
+            "edge must receive the manifest with w2 and authority {want_auth:?}"
+        );
         tokio::time::sleep(Duration::from_millis(600)).await;
         assert!(result("w2").is_none(), "no grant: the write waits");
     }
@@ -4748,5 +4799,207 @@ mod nat_rules {
         assert_eq!(preserved.resources[0].unifi_id, "fp-old-controller");
 
         r2.shutdown().await;
+    }
+
+    /// An applied write whose 2xx reply carries nonempty malformed JSON must verify via read-back
+    /// rather than failing immediately.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn malformed_nonempty_2xx_write_replies_verify_via_read_back() {
+        let f = with_nat(vec![]).await;
+        let cfg = f.config();
+        let c = client(&cfg);
+
+        // Controller write: CreateGroup with malformed 2xx body recovers ID and verifies via read-back.
+        f.with(|s| s.malformed_write_reply = true);
+        let done = write::apply(
+            &c,
+            "default",
+            &w(
+                "w-malformed-create",
+                WriteOp::CreateGroup {
+                    kind: GroupKind::ClientGroup,
+                    name: "Picket:Profile:malformed".into(),
+                },
+            ),
+            &open,
+        )
+        .await
+        .unwrap();
+        assert!(done.verified, "{done:?}");
+        assert!(done.created.is_some(), "read-back must recover created id");
+        assert_eq!(f.writes_seen().len(), 1);
+
+        // Controller write: RenameClient with malformed 2xx body verifies via read-back.
+        f.with(|s| s.malformed_write_reply = true);
+        let done = write::apply(
+            &c,
+            "default",
+            &w(
+                "w-malformed-rename",
+                WriteOp::RenameClient {
+                    mac: "aa:bb:cc:00:00:01".into(),
+                    name: "Renamed".into(),
+                },
+            ),
+            &open,
+        )
+        .await
+        .unwrap();
+        assert!(done.verified, "{done:?}");
+        assert_eq!(f.writes_seen().len(), 2);
+
+        // NAT write: create with malformed 2xx body verifies via read-back without reporting failure.
+        let mut h = Sim::default();
+        let x = ctx();
+        let i = managed("k-malformed", "192.168.20.1:53");
+        f.with(|s| s.malformed_write_reply = true);
+        let out = h.pass(&c, &x, std::slice::from_ref(&i)).await;
+        assert_eq!(out.results["k-malformed"].state, NatState::Verified, "{out:?}");
+        assert!(out.results["k-malformed"].rule_id.is_some());
+
+        // NAT write: remove with malformed 2xx body verifies removal via read-back.
+        f.with(|s| s.malformed_write_reply = true);
+        let out = h.pass(&c, &x, &[]).await;
+        assert!(
+            out.rules.values().all(|r| r.state == RuleState::Removed),
+            "{out:?}"
+        );
+    }
+
+    /// If interrupted-write recovery cannot save `state.json` at startup, later worker steps retry
+    /// recovery once storage is writable instead of leaving the write stuck until expiry.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn interrupted_write_recovery_retries_after_startup_save_failure() {
+        let core = MockCore::start().await;
+        let d = dirs();
+        write_edge_json(&d.config, Some(&core), json!({}));
+        core.set_config(&doc(json!({})));
+        std::fs::create_dir_all(&d.data).unwrap();
+        let state_path = d.data.join("state.json");
+        let mut seeded = picket_edge::state::State::default();
+        seeded.unifi_writes_started.push("w-interrupted".into());
+        std::fs::write(&state_path, serde_json::to_vec(&seeded).unwrap()).unwrap();
+
+        let mut t = tuning(&d);
+        t.controller.tick = Duration::from_millis(50);
+        // Startup recovery handles the seeded write; a fresh Worker below then exercises the retry
+        // path while `state.json` is blocked by a directory.
+        let r = start(&d, t).await;
+        assert!(
+            wait_until(T, || {
+                r.edge
+                    .state
+                    .get()
+                    .applied
+                    .controller_writes
+                    .get("w-interrupted")
+                    .is_some_and(|res| {
+                        res.state == WriteState::Failed
+                            && res.error.as_ref().is_some_and(|e| e.code == code::INTERRUPTED)
+                    })
+            })
+            .await
+        );
+        // Now simulate a fresh Worker starting while `state.json` is blocked by a directory.
+        r.edge
+            .state
+            .update(|s| {
+                s.applied.controller_writes.clear();
+                s.unifi_writes_started.push("w-retry".into());
+            })
+            .unwrap();
+        std::fs::remove_file(&state_path).unwrap();
+        std::fs::create_dir(&state_path).unwrap();
+
+        let mut w = picket_edge::controller::Worker::new(Arc::clone(&r.edge), tuning(&d).controller);
+        w.step().await;
+        assert!(
+            r.edge
+                .state
+                .get()
+                .unifi_writes_started
+                .iter()
+                .any(|id| id == "w-retry"),
+            "failed startup save leaves w-retry in unifi_writes_started"
+        );
+        assert!(
+            !r.edge
+                .state
+                .get()
+                .applied
+                .controller_writes
+                .contains_key("w-retry")
+        );
+
+        // Once state.json is writable again, the next step completes recovery.
+        std::fs::remove_dir(&state_path).unwrap();
+        w.step().await;
+        let st = r.edge.state.get();
+        assert!(!st.unifi_writes_started.iter().any(|id| id == "w-retry"));
+        let res = st
+            .applied
+            .controller_writes
+            .get("w-retry")
+            .expect("recovered on retry");
+        assert_eq!(res.state, WriteState::Failed);
+        assert_eq!(
+            res.error.as_ref().map(|e| e.code.as_str()),
+            Some(code::INTERRUPTED)
+        );
+        r.shutdown().await;
+    }
+
+    /// Waiting NAT work or writes must not reset failed-read exponential backoff back to `min_gap`
+    /// before the first complete read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn waiting_nat_and_writes_do_not_shorten_failed_read_backoff() {
+        let core = MockCore::start().await;
+        let d = dirs();
+        let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
+        f.with(|s| {
+            s.fail.insert("/api/self/sites".into(), 500);
+        });
+        let mut t = tuning(&d);
+        t.controller.min_gap = Duration::from_millis(10);
+        t.controller.coalesce = Duration::ZERO;
+        t.controller.retry = Duration::from_millis(120);
+        t.controller.tick = Duration::from_millis(15);
+        t.controller.min_refresh = Duration::from_millis(960);
+
+        let (r, env) = designate(&core, &d, &f, t).await;
+        // Queue both a waiting write and a waiting NAT intent before any complete read succeeds.
+        let controller = serde_json::to_value(f.config()).unwrap();
+        let mut intent = managed("k-wait", "192.168.20.1:53");
+        intent.generation = "gen1".into();
+        let m = core.set_config(&doc(json!({
+            "secrets": {"id": env},
+            "unifi": {"controller": controller},
+            "controller_authority": grant("gen1"),
+            "controller_writes": [{
+                "id": "w-wait",
+                "generation": "gen1",
+                "site": "s1",
+                "op": {"rename_client": {"mac": "aa:bb:cc:00:00:01", "name": "Wait"}}
+            }],
+            "controller_nat": [intent],
+        })));
+        core.changed(&m);
+        assert!(
+            wait_until(T, || {
+                let reqs = r.edge.controller.requests();
+                !reqs.writes.is_empty() && !reqs.nat.is_empty() && f.reads_of("/api/self/sites") >= 1
+            })
+            .await
+        );
+        let start_reads = f.reads_of("/api/self/sites");
+        tokio::time::sleep(Duration::from_millis(550)).await;
+        let extra = f.reads_of("/api/self/sites") - start_reads;
+        // With retry=120ms doubling (120 -> 240 -> 480ms), at most 3 reads fit in 550ms.
+        // Without the fix, `soon()` resets backoff to min_gap=10ms on every tick (~30+ reads).
+        assert!(
+            extra <= 4,
+            "failed-read backoff was shortened by waiting NAT/writes ({extra} reads in 550ms)"
+        );
+        r.shutdown().await;
     }
 }

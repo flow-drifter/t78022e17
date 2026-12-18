@@ -78,25 +78,39 @@ fn check_restart(edge: &Edge, active: &ActiveState) -> Result<()> {
         );
         return Ok(());
     };
-    let selected = crate::convergence::load_stored(&edge.layout, &state)
-        .into_iter()
-        .find_map(|(sc, cfg, _)| {
-            let target = BundleManager::disk_config(&disk, &sc.hash, &cfg).ok()?;
-            crate::gateway::loops::check(edge, &target.policy).ok()?;
-            // A newer entry that startup cannot build does not outrank the running one.
-            if sc.hash != *config {
-                edge.dns.lookups.check_availability(&cfg).ok()?;
-                DnsRuntime::build(Arc::clone(&target.policy)).ok()?;
-                // prepare_set skips sets without a usable store. With one,
-                // a missing required set rejects this config on offline boot.
-                if let Some(root) = store::verdicts_root(edge) {
-                    for (name, id) in &target.verdict_sets {
-                        stored_set(&root, name, id).ok()?;
-                    }
-                }
+    let mut selected = None;
+    for (sc, cfg, _) in crate::convergence::load_stored(&edge.layout, &state) {
+        let Ok(target) = BundleManager::disk_config(&disk, &sc.hash, &cfg) else {
+            continue;
+        };
+        if let Err(reason) = crate::gateway::loops::check(edge, &target.policy) {
+            if sc.hash == *config {
+                anyhow::bail!("offline startup would not select the active configuration: {reason}");
             }
-            Some((sc.hash, target))
-        });
+            tracing::debug!(hash = %sc.hash, reason, "skipping stored config candidate");
+            continue;
+        }
+        // A newer entry that startup cannot build does not outrank the running one.
+        if sc.hash != *config {
+            if edge.dns.lookups.check_availability(&cfg).is_err()
+                || DnsRuntime::build(Arc::clone(&target.policy)).is_err()
+            {
+                continue;
+            }
+            // prepare_set skips sets without a usable store. With one,
+            // a missing required set rejects this config on offline boot.
+            if let Some(root) = store::verdicts_root(edge)
+                && target
+                    .verdict_sets
+                    .iter()
+                    .any(|(name, id)| stored_set(&root, name, id).is_err())
+            {
+                continue;
+            }
+        }
+        selected = Some((sc.hash, target));
+        break;
+    }
     let (_, target) = selected
         .filter(|(hash, _)| hash == config)
         .context("offline startup would not select the active configuration")?;
@@ -345,5 +359,92 @@ impl Trial {
             }
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dns::interfaces::{Interfaces, Table};
+    use crate::service::{Options, Tuning, start};
+    use picket_api::edge_config::{EdgeConfig, Listener, ListenerProto, Upstream, UpstreamProtocol};
+    use std::net::IpAddr;
+
+    #[tokio::test]
+    async fn restart_candidate_selection_preserves_resolver_loop_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("edge.json");
+        let data_dir = dir.path().join("data");
+        let run_dir = dir.path().join("run");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::write(&cfg_path, b"{}").unwrap();
+
+        let ifs = Interfaces::simulated(Table::default());
+        let tuning = Tuning {
+            interfaces: Some(Arc::clone(&ifs)),
+            ..Default::default()
+        };
+        let r = start(
+            Options {
+                config: Some(cfg_path),
+                data_dir: Some(data_dir),
+                runtime_dir: run_dir,
+            },
+            tuning,
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        // Store and activate a config with wildcard listener 0.0.0.0:5399 + upstream 192.0.2.5:5399
+        // while 192.0.2.5 is not a local address yet.
+        let mut pol = EdgeConfig::default();
+        pol.listeners.push(Listener {
+            id: "wild".into(),
+            proto: ListenerProto::Dns,
+            bind: "0.0.0.0:5399".into(),
+            ..Default::default()
+        });
+        pol.upstreams.insert(
+            "peer".into(),
+            Upstream {
+                protocol: UpstreamProtocol::Udp,
+                ip: "192.0.2.5".parse::<IpAddr>().unwrap(),
+                port: 5399,
+                ..Default::default()
+            },
+        );
+        let bytes = serde_json::to_vec(&pol).unwrap();
+        let hash = picket_api::ids::object_id(&bytes);
+        crate::convergence::store_config_file(&r.edge.layout, &hash, &bytes).unwrap();
+        r.edge
+            .state
+            .update({
+                let hash = hash.clone();
+                move |s| crate::convergence::push_config(s, &hash)
+            })
+            .unwrap();
+        let desired = crate::desired::Desired {
+            policy: Arc::new(pol),
+            ..Default::default()
+        };
+        let mut active = (*r.edge.active()).clone();
+        active.config_hash = Some(hash);
+        active.config = Some(Arc::new(desired));
+        r.edge.publish_active(Arc::new(active));
+
+        // Now 192.0.2.5 becomes a local interface address, turning the active config into a loop.
+        let mut tbl = Table::default();
+        tbl.addrs.insert("192.0.2.5".parse().unwrap(), 2);
+        ifs.set(tbl);
+
+        let err = policy(&r.edge, true).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("resolver loop:") && msg.contains("\"peer\""),
+            "expected preserved resolver-loop reason, got: {msg}"
+        );
+        r.shutdown().await;
     }
 }

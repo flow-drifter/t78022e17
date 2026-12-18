@@ -613,14 +613,17 @@ async fn the_assignment_matrix_decides_every_source() {
         (r["profile"].as_str(), r["selected"].as_str()),
         (Some("home"), Some("group_profile"))
     );
-    // Explaining a conflict must not create an alert for a simulated query.
+    // Explaining a conflict must find it without creating an alert for a simulated query.
     let key = format!("group:{}", mac_text(3));
-    let _ = picket_edge::dns::explain::explain(
+    let explained = picket_edge::dns::explain::explain(
         Arc::clone(&edge),
         json!({"name":"conflict.example","client":"192.168.10.7"}),
     )
     .await
     .unwrap();
+    assert_eq!(explained["decision"], "refused", "{explained}");
+    assert_eq!(explained["refusal"], "group_conflict", "{explained}");
+    assert_eq!(explained["device"]["key"], mac_text(3), "{explained}");
     assert!(!edge.conditions.is_set(CONFLICT, Some(&key)));
     // Several without it: refused, and alerted once per client.
     assert_eq!(udp("192.168.10.7", LAN, "conflict.example").await, Refused);
@@ -1202,20 +1205,13 @@ async fn a_replaced_assignment_grants_without_a_gap() {
 /// it is saved once it can.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_earlier_lease_end_holds_before_it_is_saved() {
-    use std::os::unix::fs::PermissionsExt;
     let env = start().await;
     let edge = Arc::clone(env.edge());
     env.assign(&assignment(), 3600).await;
-    let root = edge.layout.root.clone();
-    let mode = |m: u32| std::fs::set_permissions(&root, std::fs::Permissions::from_mode(m)).unwrap();
-    let before = std::fs::metadata(&root).unwrap().permissions().mode();
-    mode(0o555);
-    if std::fs::write(root.join("probe"), b"").is_ok() {
-        // Root writes whatever the mode says.
-        mode(before);
-        env.r.shutdown().await;
-        return;
-    }
+    let state = edge.layout.state_json();
+    // Replace `state.json` with a directory so saving fails even when running as root.
+    std::fs::remove_file(&state).unwrap();
+    std::fs::create_dir(&state).unwrap();
     // Only the end changes, as with a shorter maximum age.
     let lease = edge.assignment.held().unwrap().lease.clone();
     let end = lease.expires_at - 3000;
@@ -1226,7 +1222,7 @@ async fn an_earlier_lease_end_holds_before_it_is_saved() {
     let stored = || edge.state.get().unifi_assignment.as_ref().map(|l| l.expires_at);
     let early = wait_until(T, || ends() == Some(end)).await;
     let unsaved = stored();
-    mode(before);
+    std::fs::remove_dir(&state).unwrap();
     assert!(early, "{:?}", ends());
     assert_ne!(unsaved, Some(end));
     // The next round saves it.
@@ -1646,9 +1642,9 @@ async fn an_old_lease_that_cant_be_taken_out_stops_granting() {
     env.assign(&assignment(), 3600).await;
     assert_eq!(ask_lan(&env, "ok.example").await, Answered);
     let state = env._d.data.join("state.json");
-    let aside = env._d.data.join("state.json.aside");
-    std::fs::rename(&state, &aside).unwrap();
-    // A directory where the file was: every write of `state.json` fails.
+    // A directory where the file was: every write of `state.json` fails. Do not rename an older
+    // snapshot back on top when unblocking, as the convergence loop writes the new state itself.
+    std::fs::remove_file(&state).unwrap();
     std::fs::create_dir(&state).unwrap();
     let mut next = assignment();
     next.clients.push(client(60, &["adults"]));
@@ -1659,10 +1655,14 @@ async fn an_old_lease_that_cant_be_taken_out_stops_granting() {
     );
     assert_eq!(ask_lan(&env, "stopped.example").await, Refused);
     std::fs::remove_dir(&state).unwrap();
-    std::fs::rename(&aside, &state).unwrap();
     assert!(
         wait_until(T, || edge.assignment.held().is_some_and(|h| h.lease.id == id)).await,
         "then the new one is in"
+    );
+    let on_disk = picket_edge::state::StateStore::load(&state).unwrap().get();
+    assert_eq!(
+        on_disk.unifi_assignment.as_ref().map(|l| l.id.as_str()),
+        Some(id.as_str())
     );
     assert_eq!(ask_lan(&env, "replaced.example").await, Answered);
     env.r.shutdown().await;
@@ -2499,4 +2499,174 @@ async fn a_restart_keeps_an_enforced_network_and_what_it_opened() {
     };
     assert_eq!(after, before, "no set was made again and no rule changed");
     r.shutdown().await;
+}
+
+/// A client whose conflicting groups span queries on multiple networks produces one device-scoped
+/// warning whose detail does not pin the conflict to whichever network queried first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_conflict_across_networks_keeps_device_scoped_warning() {
+    use Heard::*;
+    let env = start().await;
+    let edge = Arc::clone(env.edge());
+    env.assign(&assignment(), 3600).await;
+    // Register the same conflicting MAC (`mac(3)`) on both LAN and IOT.
+    edge.neighbours.replace_on(&[
+        ("192.168.10.7".parse().unwrap(), mac(3), LAN),
+        ("192.168.20.7".parse().unwrap(), mac(3), IOT),
+    ]);
+    assert_eq!(
+        env.ask(
+            "192.168.10.7",
+            Some(LAN),
+            Proto::Udp,
+            None,
+            "lan-conflict.example"
+        )
+        .await,
+        Refused
+    );
+    assert_eq!(
+        env.ask(
+            "192.168.20.7",
+            Some(IOT),
+            Proto::Udp,
+            None,
+            "iot-conflict.example"
+        )
+        .await,
+        Refused
+    );
+    let key = format!("group:{}", mac_text(3));
+    let conflicts: Vec<_> = edge
+        .conditions
+        .snapshot()
+        .into_iter()
+        .filter(|c| c.kind == CONFLICT)
+        .collect();
+    assert_eq!(
+        conflicts.len(),
+        1,
+        "one site-wide warning per conflicting MAC: {conflicts:?}"
+    );
+    assert_eq!(conflicts[0].key.as_deref(), Some(key.as_str()));
+    let detail = conflicts[0].detail.as_ref().expect("conflict detail");
+    assert!(
+        detail.get("network").is_none(),
+        "conflict detail must not claim only the first network: {detail}"
+    );
+    assert_eq!(detail["profiles"], json!(["adults", "kids"]));
+    env.r.shutdown().await;
+}
+
+/// Startup loop detection waits for the first usable interface inventory before loading from
+/// disk, and `Interfaces::first_read` resolves as soon as the first table arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn startup_loop_detection_waits_for_first_interface_inventory() {
+    let ifs = picket_edge::dns::interfaces::Interfaces::new();
+    assert!(!ifs.has_inventory());
+    assert!(!ifs.first_read(Duration::from_millis(20)).await);
+    let bg = Arc::clone(&ifs);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        bg.set(table());
+    });
+    assert!(ifs.first_read(Duration::from_secs(2)).await);
+    assert!(ifs.has_inventory());
+
+    // A transient failed refresh does not abort `first_read` early: it keeps waiting within the
+    // budget until a fresh complete table arrives.
+    let retry_ifs = picket_edge::dns::interfaces::Interfaces::new();
+    let bg_retry = Arc::clone(&retry_ifs);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        bg_retry.mark_unavailable();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        bg_retry.set(table());
+    });
+    assert!(retry_ifs.first_read(Duration::from_secs(2)).await);
+    assert!(retry_ifs.has_inventory());
+
+    // A normal start with default host `Interfaces::new()` spawns `dns-interfaces` before
+    // `start_from_disk`, so the first interface inventory is ready by the time `start` returns.
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    core.set_config(&json!({}));
+    let r = picket_edge::service::start(
+        picket_edge::service::Options {
+            config: Some(d.config.clone()),
+            data_dir: Some(d.data.clone()),
+            runtime_dir: d.run.clone(),
+        },
+        picket_edge::service::Tuning::default(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert!(
+        r.edge.dns.interfaces.has_inventory(),
+        "dns-interfaces must populate interface inventory during startup"
+    );
+    r.shutdown().await;
+}
+
+/// A failed interface refresh (`mark_unavailable`) wakes `network_dns::run`, invalidates ingress,
+/// and clears stale proven targets instead of leaving earlier ingress targets in place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_interface_refresh_clears_stale_proven_targets() {
+    let h = helperkit::start();
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let mut cfg = config(&up, None);
+    cfg["unifi"]["networks"] = json!([{
+        "network": "lan",
+        "redirect": true,
+        "destination": "off",
+        "ipv6": "reject"
+    }]);
+    let r = start_on_links(&d, &h).await;
+    let env = Env { core, up, _d: d, r };
+    let edge = Arc::clone(env.edge());
+    env.assign_with(&assignment(), 3600, cfg).await;
+    // Wait for config_active + refresh_ingress to resolve `lan` on a fresh interface table.
+    assert!(
+        wait_until(T, || {
+            let ing = edge.fw.ingress();
+            edge.fw.view().active && !ing.stale && ing.networks.get("lan").is_some_and(Result::is_ok)
+        })
+        .await,
+        "lan ingress must resolve on the fresh interface table"
+    );
+
+    // Wait for `network_dns::run`'s initial activation-triggered probe pass to complete before
+    // seeding the target, so an earlier pass cannot race and overwrite our seeded target.
+    let sentinel: std::net::SocketAddr = "192.0.2.1:5353".parse().unwrap();
+    edge.dns
+        .listeners
+        .set_proven_targets(std::collections::BTreeSet::from([sentinel]));
+    edge.dns.listeners.probe.notify_one();
+    assert!(
+        wait_until(T, || edge.dns.listeners.proven_targets().is_empty()).await,
+        "initial network_dns probe pass must settle before seeding the failure test target"
+    );
+
+    // Seed a proven target, then mark interfaces unavailable and verify the live `network_dns`
+    // loop wakes up, marks ingress stale, and clears proven targets without a manual step call.
+    let target: std::net::SocketAddr = "192.168.10.1:5335".parse().unwrap();
+    edge.dns
+        .listeners
+        .set_proven_targets(std::collections::BTreeSet::from([target]));
+    assert!(!edge.dns.listeners.proven_targets().is_empty());
+
+    edge.dns.interfaces.mark_unavailable();
+    assert!(
+        wait_until(T, || {
+            edge.fw.ingress().stale && edge.dns.listeners.proven_targets().is_empty()
+        })
+        .await,
+        "failed interface refresh must mark ingress stale and clear proven targets"
+    );
+    env.r.shutdown().await;
 }

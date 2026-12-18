@@ -96,9 +96,11 @@ pub const CONFLICT_REFRESH_KEEP_S: i64 = 10 * 60;
 /// it is seen soon. A conflict the edge didn't report before asks within [`CONFLICT_RETRY_S`], a
 /// standing one every [`CONFLICT_REFRESH_S`], so many conflicts ask for one read. Nothing here
 /// waits on the controller.
-pub async fn conflict_refresh(
+pub(crate) async fn conflict_refresh(
     state: &AppState,
     edge: &str,
+    sid: u64,
+    fingerprint: &str,
     had: &[picket_api::session::Condition],
     now: &[picket_api::session::Condition],
 ) {
@@ -119,9 +121,14 @@ pub async fn conflict_refresh(
     };
     let at = state.clock.now();
     let e = edge.to_owned();
+    let fp = fingerprint.to_owned();
+    let hub = state.edges.hub.clone();
     match state
         .db
         .write(move |c| {
+            if !hub.is_current(&e, sid) || !crate::edges::status::key_holds(c, &e, &fp)? {
+                return Ok(false);
+            }
             store::request_conflict_refresh(c, &e, at, gap).map_err(crate::error::CoreError::from)
         })
         .await
@@ -542,9 +549,8 @@ pub async fn held_lease(
     if usable { Some(previous) } else { now }
 }
 
-/// Loads what a render pass needs.
-pub async fn inputs(state: &AppState) -> CoreResult<Inputs> {
-    let rows = state.db.read(store::load_inputs).await?;
+/// Builds [`Inputs`] from rows already read from the database.
+pub(crate) fn inputs_from_rows(state: &AppState, rows: store::InputRows) -> Inputs {
     let mut snapshots = BTreeMap::new();
     for r in rows.snapshots {
         let Some(inventory) = state.unifi.parse(&r.edge, &r.read_id, &r.body) else {
@@ -563,7 +569,7 @@ pub async fn inputs(state: &AppState) -> CoreResult<Inputs> {
             },
         );
     }
-    Ok(Inputs {
+    Inputs {
         now: state.clock.now(),
         controllers: rows
             .controllers
@@ -575,7 +581,13 @@ pub async fn inputs(state: &AppState) -> CoreResult<Inputs> {
         nat_targets: rows.nat_targets,
         nat_rules: rows.nat_rules,
         approvals: rows.approvals,
-    })
+    }
+}
+
+/// Loads what a render pass needs.
+pub async fn inputs(state: &AppState) -> CoreResult<Inputs> {
+    let rows = state.db.read(store::load_inputs).await?;
+    Ok(inputs_from_rows(state, rows))
 }
 
 /// A client or UniFi device an edge's controller lists with an ID.

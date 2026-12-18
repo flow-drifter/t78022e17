@@ -359,7 +359,7 @@ fn nat_changes_detected_on_lock_close_and_self_restore_does_not_spin() {
     // Verify a failing restore followed immediately by a lock close (self-write) does NOT spin
     // at 250–500 ms.
     std::thread::sleep(Duration::from_millis(650));
-    h.b.push_restore_error(ExecError::Timeout);
+    h.b.push_restore_error(TableName::Filter, ExecError::Timeout);
     h.wipe_v4_filter();
     touch_lock_readonly(&h.lock_path);
     assert!(
@@ -670,7 +670,7 @@ fn failed_disable_retries_at_two_seconds_with_healthy_lock_watch() {
     std::thread::sleep(Duration::from_millis(650));
 
     // Fail the v4 restore during disable so the jump stays behind.
-    h.b.push_restore_error(ExecError::Timeout);
+    h.b.push_restore_error(TableName::Filter, ExecError::Timeout);
     let (dtx, drx) = oneshot::channel();
     h.etx.send(Cmd::Disable(dtx)).unwrap();
     let resp = drx.blocking_recv().unwrap();

@@ -2610,16 +2610,16 @@ async fn sources_without_a_mac_are_limited_apart() {
     let edge = env.edge();
     let a: std::net::SocketAddr = "10.20.1.5:53000".parse().unwrap();
     let b: std::net::SocketAddr = "10.20.2.5:53000".parse().unwrap();
-    // Burst = max(5 × qps, 300) = 300.
-    for i in 0..300 {
-        assert!(
-            picket_edge::dns::pipeline::admit_early(edge, a).is_ok(),
-            "query {i}"
-        );
+    // Burst = max(5 × qps, 300) = 300. Exhaust a's bucket in a bounded loop so a slow host
+    // refilling a token or two mid-loop cannot spuriously fail the limiter check.
+    let mut admitted = 0usize;
+    while picket_edge::dns::pipeline::admit_early(edge, a).is_ok() {
+        admitted += 1;
+        assert!(admitted < 400, "a was never limited after {admitted} queries");
     }
     assert!(
-        picket_edge::dns::pipeline::admit_early(edge, a).is_err(),
-        "a's burst is spent"
+        admitted >= 300,
+        "burst must admit at least 300 queries (got {admitted})"
     );
     for i in 0..8 {
         assert!(

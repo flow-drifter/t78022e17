@@ -126,12 +126,17 @@ where
     }
     let parsed = tokio::task::spawn_blocking(move || -> Result<O, (StatusCode, &'static str, String)> {
         let raw = if gzip {
-            crate::logs::decode::gunzip(&bytes, MAX_INVENTORY_BYTES).map_err(|e| {
-                (
+            crate::logs::decode::gunzip(&bytes, MAX_INVENTORY_BYTES).map_err(|e| match e {
+                crate::logs::decode::BatchError::TooLarge => (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "too_large",
+                    format!("the {what} is too large"),
+                ),
+                other => (
                     StatusCode::BAD_REQUEST,
                     "bad_body",
-                    format!("the body isn't gzip within bounds: {e}"),
-                )
+                    format!("the body isn't gzip within bounds: {other}"),
+                ),
             })?
         } else {
             bytes.to_vec()

@@ -4,10 +4,10 @@
 //! the real `iptables-save`/`iptables-restore` through the engine.
 //!
 //! Without the opt-in it passes without running (a note on stderr). With it, a missing
-//! prerequisite fails the test instead of skipping: `unshare` and user namespaces, iptables and
-//! ip6tables (legacy or nft), and the netfilter modules loaded beforehand (a module can't load
-//! from inside the namespace). `scripts/helper-kernel-tests.sh` prepares a host and runs it for
-//! each backend; CI runs that (#199).
+//! prerequisite fails the test instead of skipping: `unshare` and `nsenter` (`util-linux`),
+//! `ip` (`iproute2`), user namespaces, iptables and ip6tables (legacy or nft), and the netfilter
+//! and `veth` kernel modules loaded beforehand (a module can't load from inside the namespace).
+//! `scripts/helper-kernel-tests.sh` prepares a host and runs it for each backend; CI runs that (#199).
 //!
 //! - `PICKET_HELPER_KERNEL_BACKEND=legacy|nft`: the backend the run must find behind
 //!   `iptables-restore` and `ip6tables-restore`, as the helper runs them; another fails the test.
@@ -88,6 +88,18 @@ fn kernel() {
         return;
     }
     // Opted in: every prerequisite is required from here on.
+    for (cmd, arg, pkg) in [("ip", "-V", "iproute2"), ("nsenter", "--version", "util-linux")] {
+        let out = Command::new(cmd)
+            .arg(arg)
+            .output()
+            .unwrap_or_else(|e| panic!("{cmd} isn't runnable: {e}; install {pkg}"));
+        assert!(
+            out.status.success(),
+            "{cmd} {arg} failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
     let v4 = backend_of("iptables-restore").unwrap_or_else(|e| panic!("{e}"));
     let v6 = backend_of("ip6tables-restore").unwrap_or_else(|e| panic!("{e}"));
     eprintln!(
@@ -668,11 +680,17 @@ fn grant_namespaces() -> (Ns, Ns, Ns) {
     let mac = |dev: &str| format!("02:00:00:00:{:02x}:{:02x}", dev.as_bytes()[0], dev.as_bytes()[1]);
     for (ns, here, there) in [(&a, "a0", "a1"), (&b, "b0", "b1"), (&recv, "r0", "r1")] {
         let pid = ns.pid().to_string();
-        ip_in(
-            None,
-            &[
+        let veth = Command::new("ip")
+            .args([
                 "link", "add", here, "type", "veth", "peer", "name", there, "netns", &pid,
-            ],
+            ])
+            .output()
+            .unwrap_or_else(|e| panic!("ip isn't runnable: {e}; install iproute2"));
+        assert!(
+            veth.status.success(),
+            "creating veth pair {here}/{there} failed ({}): {} (ensure the `veth` kernel module is loaded or built in)",
+            veth.status,
+            String::from_utf8_lossy(&veth.stderr)
         );
         ip_in(None, &["link", "set", here, "address", &mac(here), "up"]);
         ip_in(

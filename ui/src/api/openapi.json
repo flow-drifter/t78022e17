@@ -3142,7 +3142,7 @@
         "description": "`PUT unifi/controllers/{edge}`.",
         "properties": {
           "api_key_secret": {
-            "description": "The name of the secret holding the API key (set with `PUT secrets/{name}`; never returned).",
+            "description": "The name of the secret holding the API key (set with `PUT secrets/{name}`; responses return the secret name, never its value).",
             "type": "string"
           },
           "max_age_s": {
@@ -7881,7 +7881,7 @@
           },
           {
             "const": "expired",
-            "description": "Older than `max_age_s`: the edge refuses DNS.",
+            "description": "Older than the shorter of the stored and current `max_age_s` (or dated ahead of core's clock): the edge refuses DNS.",
             "type": "string"
           },
           {
@@ -13974,7 +13974,7 @@
             "type": "string"
           },
           "off_only": {
-            "description": "The saved policy can only be removed because the network is missing, disabled or routed.",
+            "description": "The saved policy can only be removed because the controller has no complete read yet or the network is missing, disabled or routed.",
             "type": "boolean"
           },
           "policy": {
@@ -35915,7 +35915,7 @@
             }
           },
           {
-            "description": "The controller revision displayed when editing, or \"new\" for initial setup.",
+            "description": "Optional controller revision (`generation@updated_at`), or `new` for initial setup.",
             "in": "query",
             "name": "revision",
             "required": false,
@@ -36241,7 +36241,7 @@
                 }
               }
             },
-            "description": "`no_controller`, `controller_changed` (read again), `no_snapshot`, `object_missing` (only the default policy is taken for a network gone from the read), `network_disabled`, `network_routed`. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+            "description": "`no_controller`, `controller_changed` (read again), `no_snapshot` (only the default policy is taken before the first complete read), `object_missing` (only the default policy is taken for a network gone from the read), `network_disabled`, `network_routed`. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "422": {
             "content": {
@@ -36449,7 +36449,7 @@
                 }
               }
             },
-            "description": "As `POST unifi/bindings`, for the first upsert refused. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+            "description": "As `POST unifi/bindings` (other than `snapshot_changed`), for the first refused upsert or removal (such as `has_additional`). `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "422": {
             "content": {

@@ -86,7 +86,19 @@ async fn edge_status(c: &common::Core, edge: &FakeEdge) -> Value {
 /// A core with profiles `home` and `kids`, the API key secret, edges `e1` and `e2`, and `e1`'s
 /// own controller set with `controller` (`e2` has none until a test connects it).
 async fn setup(controller: Value) -> (common::Core, FakeEdge, FakeEdge) {
-    let c = common::views::core().await;
+    setup_with(common::views::core().await, controller).await
+}
+
+async fn setup_at(
+    controller: Value,
+    time: &picket_core::clock::ManualTime,
+) -> (common::Core, FakeEdge, FakeEdge) {
+    let c = common::start_core_at(Some(json!({"web": {"tls": "off"}})), time).await;
+    c.state.clock.pin(true);
+    setup_with(c, controller).await
+}
+
+async fn setup_with(c: common::Core, controller: Value) -> (common::Core, FakeEdge, FakeEdge) {
     for p in ["home", "kids"] {
         put_entity(&c, "profiles", p, json!({"id": p, "name": p})).await;
     }
@@ -461,7 +473,7 @@ async fn binding_saves_refuse_changes_made_since_the_preview() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn complete_reads_lease_each_edge_its_own_assignment() {
     let (c, e1, e2) = setup(json!({})).await;
-    let now = Timestamp::now();
+    let now = Timestamp::now() - jiff::SignedDuration::from_secs(10);
     // e2 has no controller yet: its read is refused.
     let (st, v) = post_read_as(&e2, &read("r0", now, true, "Emma")).await;
     assert_eq!(
@@ -700,8 +712,22 @@ async fn complete_reads_lease_each_edge_its_own_assignment() {
         (StatusCode::UNPROCESSABLE_ENTITY, &json!("future")),
         "{v}"
     );
+    // None of the rejected reads (incomplete, duplicate, older, future) renew the unchanged
+    // assignment's lease expiry.
+    common::wait::settled(&c).await;
+    let after_rejected = e1.manifest(None).await.2["assignment"].clone();
+    assert_eq!(
+        after_rejected, l1b,
+        "rejected reads must leave assignment id, observed_at and expires_at intact"
+    );
     let (_, v) = post_read(&c, &e1, &read("r4", Timestamp::now(), true, "Emma")).await;
     assert_eq!(v["stored"], true);
+    let prev_exp = l1b["expires_at"].as_i64().unwrap();
+    until("r4 renews the unchanged assignment's lease expiry", || async {
+        let a = e1.manifest(None).await.2["assignment"].clone();
+        a["id"] == l1b["id"] && a["expires_at"].as_i64().is_some_and(|e| e > prev_exp)
+    })
+    .await;
     let e1_status = edge_status(&c, &e1).await;
     let observed: Timestamp = e1_status["site"]["observed_at"]
         .as_str()
@@ -1994,28 +2020,32 @@ async fn writes_wait_for_a_supported_read_after_a_multi_site_one() {
 /// asked apart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_assignment_conflict_asks_the_edge_for_one_refresh() {
-    let (c, e1, e2) = setup(json!({})).await;
+    let time = picket_core::clock::ManualTime::new();
+    let (c, e1, e2) = setup_at(json!({}), &time).await;
     c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
     connect(&c, &e2, json!({})).await;
-    post_read(&c, &e1, &read("r1", Timestamp::now(), true, "Emma")).await;
-    post_read(&c, &e2, &read("r2", Timestamp::now(), true, "Emma")).await;
+    post_read(&c, &e1, &read("r1", c.state.clock.now(), true, "Emma")).await;
+    post_read(&c, &e2, &read("r2", c.state.clock.now(), true, "Emma")).await;
     assert!(e1.manifest(None).await.2["requests"]["controller_refresh"].is_null());
-    let conflict = |mac: &str| {
+    let conflict = |mac: &str, at: Timestamp| {
         json!([{"kind": "unifi_assignment_conflict", "key": format!("group:{mac}"),
-                "since": common::logs::ts(Timestamp::now())}])
+                "since": common::logs::ts(at)}])
     };
     let (mut ws1, _) = e1.session(hello("b1")).await;
-    let mut hb = heartbeat("b1", Timestamp::now(), 1000, 0);
-    hb["conditions"] = conflict(MAC1);
+    let t0 = c.state.clock.now();
+    let mut hb = heartbeat("b1", t0, 1000, 0);
+    hb["conditions"] = conflict(MAC1, t0);
     send(&mut ws1, json!({"type": "heartbeat", "data": hb})).await;
     until("a refresh request on the edge", || async {
         e1.manifest(None).await.2["requests"]["controller_refresh"].is_string()
     })
     .await;
     let asked = e1.manifest(None).await.2["requests"]["controller_refresh"].clone();
-    // Another conflict on the edge just after shares it.
-    let mut hb = heartbeat("b1", Timestamp::now(), 1000, 0);
-    hb["conditions"] = conflict(MAC2);
+    // Another conflict on the edge within the retry window shares it.
+    time.advance(Duration::from_secs(5));
+    let t1 = c.state.clock.now();
+    let mut hb = heartbeat("b1", t1, 1000, 0);
+    hb["conditions"] = conflict(MAC2, t1);
     stored_heartbeat(&c, &e1, &mut ws1, json!({"type": "heartbeat", "data": hb})).await;
     assert_eq!(e1.manifest(None).await.2["requests"]["controller_refresh"], asked);
     assert!(
@@ -2024,14 +2054,25 @@ async fn an_assignment_conflict_asks_the_edge_for_one_refresh() {
     );
     // e2's own conflict, within e1's pause, asks e2's controller; e1's request stays.
     let (mut ws2, _) = e2.session(hello("b2")).await;
-    let mut hb = heartbeat("b2", Timestamp::now(), 1000, 0);
-    hb["conditions"] = conflict(MAC1);
+    let mut hb = heartbeat("b2", t1, 1000, 0);
+    hb["conditions"] = conflict(MAC1, t1);
     send(&mut ws2, json!({"type": "heartbeat", "data": hb})).await;
     until("a refresh request on e2", || async {
         e2.manifest(None).await.2["requests"]["controller_refresh"].is_string()
     })
     .await;
     assert_eq!(e1.manifest(None).await.2["requests"]["controller_refresh"], asked);
+    // Advancing past the standing-conflict interval asks e1 for a fresh read.
+    time.advance(Duration::from_secs(60));
+    let t2 = c.state.clock.now();
+    let mut hb = heartbeat("b1", t2, 1000, 0);
+    hb["conditions"] = conflict(MAC2, t1);
+    stored_heartbeat(&c, &e1, &mut ws1, json!({"type": "heartbeat", "data": hb})).await;
+    until("a new refresh request after the interval", || async {
+        let cur = e1.manifest(None).await.2["requests"]["controller_refresh"].clone();
+        cur.is_string() && cur != asked
+    })
+    .await;
 }
 
 /// A selector from a controller can choose local artwork, never a path or a server to fetch.
@@ -2274,6 +2315,10 @@ async fn network_policies_are_listed_changed_and_followed() {
         report("0000000000000000", "192.168.1.1:53", "redirect"),
     )
     .await;
+    assert!(
+        nat_requests(&e2).await.0[0]["target"].is_null(),
+        "wrong-generation target must be rejected before the next report"
+    );
     stored_heartbeat(&c, &e2, &mut ws2, report(&g, "192.168.1.9:53", "redirect")).await;
     assert!(nat_requests(&e2).await.0[0]["target"].is_null());
     // A new target doesn't wait for the interval between stored heartbeats: the redirect has to
@@ -3470,4 +3515,238 @@ async fn assignment_change_heartbeat_persists_immediately_within_storage_interva
         stored_after, stored_before,
         "unchanged have.assignment must not bypass heartbeat storage interval"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn superseded_session_heartbeat_does_not_request_conflict_refresh() {
+    let (c, e1, _e2) = setup(json!({})).await;
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    post_read(&c, &e1, &read("r1", Timestamp::now(), true, "Emma")).await;
+    let now = c.state.clock.now();
+    let addr: std::net::SocketAddr = "127.0.0.1:41001".parse().unwrap();
+    let h1 = c
+        .state
+        .edges
+        .hub
+        .register(&e1.id, &e1.fingerprint, None, addr, "b1", now)
+        .unwrap();
+    let _h2 = c
+        .state
+        .edges
+        .hub
+        .register(&e1.id, &e1.fingerprint, None, addr, "b2", now)
+        .unwrap();
+    let reg = picket_core::edges::hub::Registered {
+        id: e1.id.clone(),
+        name: e1.name.clone(),
+        fingerprint: e1.fingerprint.clone(),
+    };
+    let mut hb_val = heartbeat("b1", now, 1000, 0);
+    hb_val["conditions"] = json!([{
+        "kind": "unifi_assignment_conflict",
+        "key": format!("group:{MAC1}"),
+        "since": common::logs::ts(now),
+    }]);
+    let hb: picket_api::session::Heartbeat = serde_json::from_value(hb_val).unwrap();
+    // Both stored and unstored paths must reject the superseded session without asking for a read.
+    for interval in [Duration::ZERO, Duration::from_secs(600)] {
+        c.state.edges.hub.set_heartbeat_interval(interval);
+        let accepted = picket_core::edges::status::on_heartbeat(&c.state, &reg, h1.id, "b1", hb.clone())
+            .await
+            .unwrap();
+        assert!(!accepted, "superseded session must be rejected");
+    }
+    common::wait::settled(&c).await;
+    assert!(
+        e1.manifest(None).await.2["requests"]["controller_refresh"].is_null(),
+        "superseded session must not request a controller refresh"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn saved_network_policy_can_be_turned_off_before_replacement_controller_reads() {
+    let (c, e1, _e2) = setup(json!({})).await;
+    let mut r = read("r1", Timestamp::now(), true, "Emma");
+    r["capabilities"]["nat"] = json!(true);
+    post_read(&c, &e1, &r).await;
+    let g1 = generation(&c, &e1).await;
+    let saved = put_policy(
+        &c,
+        &e1.id,
+        &g1,
+        json!({"network": "lan", "ipv6": "reject", "destination": "enforce"}),
+    )
+    .await;
+    assert_eq!(saved["policy"]["destination"], "enforce", "{saved}");
+
+    // Replacing the controller drops the snapshot and starts a new generation.
+    connect(&c, &e1, json!({"url": "https://192.168.1.2"})).await;
+    let g2 = generation(&c, &e1).await;
+    assert_ne!(g2, g1);
+
+    // Before the replacement controller completes a read, the saved policy is still visible as
+    // off_only + editable so it can be turned off, while non-default changes return 409 no_snapshot.
+    let rows = policies(&c, &format!("?edge={}", e1.id)).await;
+    let lan = row(&rows, &e1.id, "lan");
+    assert_eq!(lan["editable"], true, "{lan}");
+    assert_eq!(lan["off_only"], true, "{lan}");
+
+    let (st, err) = send_ui(
+        &c,
+        Method::PUT,
+        "/unifi/network-policies",
+        Some(policy_put(
+            &e1.id,
+            &g2,
+            json!({"network": "lan", "ipv6": "reject", "destination": "monitor"}),
+        )),
+    )
+    .await;
+    assert_eq!(
+        (st, &err["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("no_snapshot")),
+        "{err}"
+    );
+
+    let turned_off = put_policy(&c, &e1.id, &g2, json!({"network": "lan"})).await;
+    assert_eq!(turned_off["network"], "lan", "{turned_off}");
+    assert_eq!(turned_off["policy"]["destination"], "off", "{turned_off}");
+    assert_eq!(turned_off["editable"], false, "{turned_off}");
+    assert!(
+        policies(&c, &format!("?edge={}", e1.id)).await.is_empty(),
+        "saved policy was removed from edge config"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn decompressed_upload_over_limit_returns_too_large() {
+    let (_c, e1, _e2) = setup(json!({})).await;
+    let big = vec![b' '; picket_api::unifi::MAX_INVENTORY_BYTES + 1];
+    let gz = common::edge::gzip(&big);
+    assert!(gz.len() < picket_api::unifi::MAX_INVENTORY_BYTES);
+    for path in [
+        picket_api::edge_api::paths::UNIFI_INVENTORY,
+        picket_api::edge_api::paths::UNIFI_TOPOLOGY,
+    ] {
+        let r = e1
+            .http
+            .post(e1.url(path))
+            .header("Content-Encoding", "gzip")
+            .header("Content-Type", "application/json")
+            .body(gz.clone())
+            .send()
+            .await
+            .unwrap();
+        let st = r.status();
+        let body: Value = r.json().await.unwrap();
+        assert_eq!(
+            (st, &body["error"]["code"]),
+            (StatusCode::PAYLOAD_TOO_LARGE, &json!("too_large")),
+            "{path}: {body}"
+        );
+    }
+    // Corrupt gzip still returns 400 bad_body.
+    let r = e1
+        .http
+        .post(e1.url(picket_api::edge_api::paths::UNIFI_INVENTORY))
+        .header("Content-Encoding", "gzip")
+        .header("Content-Type", "application/json")
+        .body(b"not-gzip".to_vec())
+        .send()
+        .await
+        .unwrap();
+    let st = r.status();
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(
+        (st, &body["error"]["code"]),
+        (StatusCode::BAD_REQUEST, &json!("bad_body")),
+        "{body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn later_verification_clears_earlier_read_back_error() {
+    let (c, e1, _e2) = setup(json!({})).await;
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    let earlier = Timestamp::from_second(Timestamp::now().as_second() - 30).unwrap();
+    post_read(&c, &e1, &read("r1", earlier, true, "Emma")).await;
+    let current = generation(&c, &e1).await;
+    let rename = |mac: &str, name: &str| json!({"generation": current, "edge": e1.id, "op": {"rename_client": {"mac": mac, "name": name}}});
+    let (st, w1) = send_ui(&c, Method::POST, "/unifi/writes", Some(rename(MAC2, "Printer"))).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{w1}");
+    let id1 = w1["id"].as_str().unwrap().to_owned();
+    let (st, w2) = send_ui(&c, Method::POST, "/unifi/writes", Some(rename(MAC1, "Ella"))).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{w2}");
+    let id2 = w2["id"].as_str().unwrap().to_owned();
+
+    // Order 1 (verify_by_snapshot): read arrives before heartbeat carrying accepted + mismatch error.
+    let now = Timestamp::now().as_second();
+    let mut r2 = read("r2", Timestamp::now(), true, "Emma");
+    r2["site"]["clients"][1]["name"] = json!("Printer");
+    post_read(&c, &e1, &r2).await;
+
+    let err = json!({"code": "mismatch", "detail": "the read-back doesn't show it yet"});
+    let (mut ws, _) = e1.session(hello("b1")).await;
+    let mut hb = heartbeat("b1", Timestamp::now(), 1000, 0);
+    hb["applied"] = json!({"controller_writes": {
+        id1.clone(): {"state": "accepted", "at": now - 2, "error": err},
+        id2.clone(): {"state": "accepted", "at": now - 2, "error": err},
+    }});
+    stored_heartbeat(&c, &e1, &mut ws, json!({"type": "heartbeat", "data": hb})).await;
+
+    // Order 2 (verify_writes): subsequent read arrives after heartbeat carrying accepted + mismatch error.
+    let r3_at = Timestamp::from_second(now + 2).unwrap();
+    let mut r3 = read("r3", r3_at, true, "Ella");
+    r3["site"]["clients"][1]["name"] = json!("Printer");
+    post_read(&c, &e1, &r3).await;
+
+    let (_, writes) = get(&c, &format!("/unifi/writes?edge={}", e1.id)).await;
+    for id in [&id1, &id2] {
+        let row = writes
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["id"] == id.as_str())
+            .unwrap();
+        assert_eq!(row["state"], "verified", "{row}");
+        assert!(
+            row["error"].is_null(),
+            "verification must clear earlier read-back error: {row}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multiple_gateways_refuse_gateway_effective_profiles() {
+    let (c, e1, _e2) = setup(json!({})).await;
+    let mut r = read("r1", Timestamp::now(), true, "Emma");
+    r["site"]["devices"] = json!([
+        {"id": "d-1", "mac": "dd:00:00:00:00:01", "name": "GW-1", "type": "udm", "adoption": "adopted", "is_gateway": true, "connected": true},
+        {"id": "d-2", "mac": "dd:00:00:00:00:02", "name": "GW-2", "type": "udm", "adoption": "adopted", "is_gateway": true, "connected": true},
+        {"id": "d-3", "mac": "dd:00:00:00:00:03", "name": "Switch", "type": "usw", "adoption": "adopted", "is_gateway": false, "connected": true}
+    ]);
+    r["site"]["tags"] = json!([
+        {"id": "t-home", "name": "Picket:Profile:home", "members": ["dd:00:00:00:00:01", "dd:00:00:00:00:02", "dd:00:00:00:00:03"]}
+    ]);
+    let (st, v) = post_read(&c, &e1, &r).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
+    let (st, devices) = get(&c, &format!("/unifi/devices?edge={}", e1.id)).await;
+    assert_eq!(st, StatusCode::OK, "{devices}");
+    let find = |mac: &str| {
+        devices
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["mac"] == mac)
+            .unwrap()
+    };
+    for gw in ["dd:00:00:00:00:01", "dd:00:00:00:00:02"] {
+        let eff = &find(gw)["effective"][0];
+        assert_eq!(eff["ordinary"]["refusal"], "gateway_unverified", "{eff}");
+        assert_eq!(eff["named"]["refusal"], "gateway_unverified", "{eff}");
+    }
+    let sw = &find("dd:00:00:00:00:03")["effective"][0];
+    assert_eq!(sw["ordinary"]["profile"], "home", "{sw}");
+    assert_eq!(sw["named"]["profiles"], json!(["home"]), "{sw}");
 }

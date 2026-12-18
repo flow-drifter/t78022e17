@@ -310,6 +310,17 @@ of `DATA`.
 uv run --locked scripts/unifi-icons.py DATA/unifi-icons --products --uploads
 ```
 
+`scripts/unifi-icons.py` is not bundled in the `.deb` package or the container
+image. On packaged or container installations, obtain `scripts/unifi-icons.py`
+from the matching Picket source release (together with `pyproject.toml` and
+`uv.lock` for `uv run --locked`, or run it directly with Python 3.11+ and
+`Pillow` installed) and run it on the host against Core's data directory:
+`/var/lib/picket-core/unifi-icons` as the `picket-core` user for a `.deb`
+install, or the host-mounted data directory for a container (ensuring
+`unifi-icons` and its files are owned by the container's `picket-core` UID/GID,
+`7443:7443` by default, since the importer creates the directory with mode
+`0700`).
+
 | Option | Icons | Requests |
 | --- | --- | --- |
 | `--products` | UniFi devices, such as a gateway or switch, by model. Also UniFi products that appear as clients. | Every icon in the [public product catalogue](https://static.ui.com/fingerprint/ui/public.json), about 700. |

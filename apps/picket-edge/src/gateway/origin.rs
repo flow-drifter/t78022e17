@@ -442,7 +442,13 @@ mod tests {
     #[test]
     fn a_resolver_started_since_the_last_read_shares_at_once() {
         let me = rustix::process::geteuid().as_raw();
-        for (bind_udp, host) in [(true, "127.0.0.1"), (false, "::1")] {
+        // Always test both UDP and TCP resolver listeners on IPv4; also test IPv6 loopback when
+        // available on the host.
+        let mut cases = vec![(true, "127.0.0.1"), (false, "127.0.0.1")];
+        if std::net::UdpSocket::bind(("::1", 0)).is_ok() {
+            cases.push((false, "::1"));
+        }
+        for (bind_udp, host) in cases {
             let (o, resolver) = loop {
                 let port = free_port();
                 let o = Origins::new(OriginConfig {

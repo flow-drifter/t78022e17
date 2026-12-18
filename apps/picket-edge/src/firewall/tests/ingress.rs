@@ -530,7 +530,10 @@ async fn an_ip_allow_follows_the_device_to_its_interface_and_is_revoked_there() 
     let stored = keys[0].unscoped();
     assert!(c.holds_allow(&device, &stored));
     c.revoke_allow(&device, &[stored]);
-    let op = rx.recv().await.unwrap();
+    let op = tokio::time::timeout(T, rx.recv())
+        .await
+        .expect("timed out waiting for revoke delete")
+        .expect("fast_rx closed");
     assert_eq!((op.kind, op.key), (OpKind::Delete, keys[0]));
     c.complete(op, &OpResult::Ok);
     assert!(!c.holds_allow(&device, &stored));
