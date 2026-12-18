@@ -1,3 +1,4 @@
+import type { FeedModes } from "./feed-policy";
 import { escapeControl } from "../src/lib/text";
 import { required } from "../demo/required";
 import { SQS_QUEUES } from "../demo/connections";
@@ -11,7 +12,7 @@ import type { AsyncWaterfall, Explanation, Chart, IdentityInfo, JobsView } from 
 import fixtures from "virtual:review-data";
 import { uniFi, gatewayOf, ids as networkIds } from "../demo/unifi";
 import { creation, ruleId, catalogPages, specs, initialCatalog, entry, trustStore, type Entry, type Area } from "./catalog";
-import { seed, LISTED, hex, startBuild } from "../demo/seed";
+import { recordManualRun, seed, LISTED, hex, startBuild } from "../demo/seed";
 import { wouldBlocks } from "../demo/protect";
 import { initInvestigate } from "../demo/investigate";
 import { intents } from "../demo/intents";
@@ -90,6 +91,7 @@ type ProfileSettings = ProfileDef & { dns_name?: string };
 export type Profile = ProfileSettings & { id: string; name: string };
 export const isDnsLabel = (label: string) => /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(label);
 export type Net = NetworkView & { id: string; name: string };
+export const defaultGrace = 120;
 export const countLabel = (n: number, singular: string) => `${n} ${singular}${(n === 1 ? "" : "s")}`;
 export const fmt = (n: number) => n.toLocaleString("en-US");
 export function age(t?: string | number | null, at = now) {
@@ -312,7 +314,9 @@ export function session() {
   for (const source of [ids, community]) {
     source.rules.forEach((rule, i) => investigation.rules.push({ ...rule, feed: source.id, line: i + 1 }));
   }
+  recordManualRun(state, ids.id, now - 86400000, sourceTotals(ids.rules));
   let safety = defaultSafety;
+  let graceSeconds: number | undefined;
   for (const feed of state.feeds) delete feed.safety_check_against;
   for (const [feed, names] of Object.entries({
     canaries: ["canary.example.net", "check.example.org", "test.example.com"],
@@ -489,29 +493,33 @@ export function session() {
   }
   refreshChecks();
   // A verified repair stays in history. Routine cleanup of obsolete managed rules is silent.
-  const repairId = Math.max(...state.alerts.map((a) => a.id)) + 1;
-  const detected = new Date(now - 18 * 60000).toISOString();
-  const restored = new Date(now - 18 * 60000 + 12000).toISOString();
-  state.alerts.push({
-    id: repairId,
-    kind: "dns_redirect_repaired",
-    dedupe_key: "dns_redirect_repaired:e-home:" + networkIds.guests + ":ipv4",
-    edge: "e-home",
-    title: "Guest Wi-Fi · IPv4 DNS redirect restored",
-    type: "operational",
-    area: "health",
-    severity: "info",
-    first_seen: detected,
-    last_seen: restored,
-    count: 1,
-    state: "resolved",
-    resolved_by_hand: false,
-    details: { network: networkIds.guests, family: "ipv4", rule: "PicketEdge:DNS:Guest Wi-Fi:IPv4" },
-  });
-  investigation.history.set(repairId, [
-    { at: detected, change: "raised", detail: null },
-    { at: restored, change: "resolved", detail: null },
-  ]);
+  for (const [network, name, ago, gap] of [
+    [networkIds.guests, "Guest Wi-Fi", 18, false],
+    [networkIds.main, "Home", 45, true],
+  ] as const) {
+    const id = Math.max(...state.alerts.map((a) => a.id)) + 1;
+    const start = now - ago * 60000;
+    const detected = new Date(start).toISOString();
+    const restored = new Date(start + (gap ? 75000 : 12000)).toISOString();
+    state.alerts.push({
+      id, kind: "dns_redirect_repaired",
+      dedupe_key: "dns_redirect_repaired:e-home:" + network + ":ipv4",
+      edge: "e-home",
+      title: name + (gap ? " · DNS protection interrupted" : " · IPv4 DNS redirect restored"),
+      type: gap ? "security" : "operational",
+      area: "health",
+      severity: gap ? "warning" : "info",
+      first_seen: detected, last_seen: restored, count: 1,
+      state: "resolved", resolved_by_hand: false,
+      details: { network, family: "ipv4", rule: "PicketEdge:DNS:" + name + ":IPv4",
+        // Only the Home example has gateway evidence of the actual gap.
+        ...(gap && { unprotected_from: detected, protected_at: restored }) },
+    });
+    investigation.history.set(id, [
+      { at: detected, change: "raised", detail: null },
+      { at: restored, change: "resolved", detail: null },
+    ]);
+  }
   const checks = (api("/dnssec/results") as import("../src/api/schema").DnssecResultPage).items.toSorted((a, b) =>
     b.at.localeCompare(a.at),
   );
@@ -565,6 +573,7 @@ export function session() {
   // Provider totals in the shared simulator are fixed snapshots.
   const merged = new Map<string, ImportedRule[]>();
   const files = new Map<string, string>();
+  recordManualRun(state, "kids-social", now - 20 * 3600000, { dns: 1 });
   for (const row of captured) {
     row.totals.dns = Math.max(row.totals.dns, investigation.rules.filter((r) => r.feed === row.feed).length);
   }
@@ -792,7 +801,7 @@ export function session() {
         checkFeedLimit(id, newFiles.length);
         const additions = newFiles.map((file) => {
           const format = detectedFormat(provider, file) ?? formats.get(file);
-          if (!format) throw Error("Choose a format for " + file + ".");
+          if (!format) throw Error("Choose a format for " + escapeControl(file) + ".");
           return { file, format };
         });
         const target = bundle && state.bundles.find((b) => b.def.id === bundle);
@@ -801,7 +810,7 @@ export function session() {
         const ids = selected.map((f) => required(f.id, "feed ID"));
         for (const { file, format } of additions) {
           const key = crypto.randomUUID();
-          const name = provider.name + " · " + file;
+          const name = escapeControl(provider.name + " · " + file);
           state.feeds.push({
             id: key,
             provider: id,
@@ -921,9 +930,10 @@ export function session() {
         chart: api("/metrics", "GET", undefined, params) as Chart,
       };
     },
-    saveSettings(patch: object, nextSafety: SafetySettings) {
+    saveSettings({ firewall, ...patch }: Record<string, Record<string, unknown>>, nextSafety: SafetySettings) {
       if (Object.keys(patch).length) api("/settings", "PUT", patch);
       safety = nextSafety;
+      if (firewall) graceSeconds = typeof firewall.grace_s === "number" ? firewall.grace_s : undefined;
       refreshChecks();
     },
     // Simulate the edge accepting an exact-name grant. Preserve the recorded block.
@@ -1026,6 +1036,8 @@ export function session() {
             ] } };
         }
         const source: ImportedRule[] = investigation.rules.filter((r) => r.feed === f.id);
+        const modes: FeedModes | undefined = f.modes;
+        const idsMode = f.format === "suricata" ? modes?.suricata?.mode ?? "replace" : undefined;
         const special = f.format === "suricata" || f.format === "misp-warninglist";
         if (special || (!f.provider && source.some((r) => r.recordKind))) {
           status.totals = sourceTotals(source);
@@ -1048,7 +1060,8 @@ export function session() {
           status,
           source: f.provider || f.format === "misp-warninglist" ? undefined :
             files.get(id) ?? source.map((r) => r.text + "\n").join(""),
-          recordVersion: investigation.appends[id]?.length ?? 0,
+          recordVersion: state.manualRuns.get(id)?.length ?? merged.get(id)?.length ?? 0,
+          idsMode,
           idsRules: f.format === "suricata" ? source.length : undefined,
           mispType: source[0]?.mispType,
           recordKinds: new Map(source.map((r) => [r.text, r.recordKind])),
@@ -1056,7 +1069,7 @@ export function session() {
         };
       });
       const { downloads } = (sample["/identity"] as IdentityInfo).services;
-      const suricata = new Set(feeds.filter((f) => f.format === "suricata").map((f) => f.id));
+      const suricata = new Set(feeds.filter((f) => f.idsMode && f.idsMode !== "drop").map((f) => f.id));
       const builds = api("/bundle-status") as BundleStatus[];
       const bundles = state.bundles.map(({ def: b }) => {
         const id = required(b.id, "bundle ID");
@@ -1139,13 +1152,18 @@ export function session() {
       const edge = (id: string) => state.edges.find((e) => e.def.id === id)?.def.name || id;
       const active = (id: string) => status.edges.find((e) => e.edge === id)?.state === "active";
       const lookups = resolved("lookups");
+      const view = api("/settings") as import("../src/api/schema").SettingsView;
       return {
         ...catalog,
         display,
         identity: core,
         version: core.version,
         safety,
-        settings: api("/settings") as import("../src/api/schema").SettingsView,
+        settings: {
+          ...view,
+          settings: { ...view.settings, firewall: { grace_s: graceSeconds ?? defaultGrace } },
+          stored: graceSeconds === undefined ? view.stored : [...view.stored, "firewall.grace_s"],
+        },
         providers: resolved("providers"),
         groups: resolved("groups"),
         lookups,
@@ -1268,7 +1286,7 @@ export function session() {
       checkName("feeds", required(f.name, "feed name"));
       if (f.provider) checkFeedLimit(f.provider, 1);
       state.feeds.push({ ...f, system: false });
-      captured.push({ feed: f.id, totals: { dns: 0 } });
+
     },
     createBundle(def: BundleDef & { id: string }) {
       checkName("bundles", required(def.name, "bundle name"));
@@ -1342,7 +1360,6 @@ export function session() {
           const i = captured.findIndex((f) => f.feed === id);
           if (i >= 0) captured.splice(i, 1);
           investigation.rules = investigation.rules.filter((r) => r.feed !== id);
-          Reflect.deleteProperty(investigation.appends, id);
           merged.delete(id);
           files.delete(id);
           refreshChecks();
@@ -1386,34 +1403,27 @@ export function session() {
           files.set(feed, appendSource(base, writeSource(added, format, { ...file, header: file.header.replace(/^\ufeff/, "") })));
         }
       }
-      const total = (api("/feeds/" + feed + "/status") as FeedStatus).totals.dns ?? 0;
       if (replace) investigation.rules = investigation.rules.filter((r) => r.feed !== feed);
       let line = replace ? 0 : previous.reduce((max, r) => Math.max(max, r.line), 0);
       for (const rule of entries) investigation.rules.push({ ...rule, feed, line: ++line });
+      const at = Date.now();
       if (provider) merged.set(feed, [...(merged.get(feed) ?? []), ...entries]);
       else {
-        const row = captured.find((r) => r.feed === feed);
-        const dns = (replace ? 0 : total) + sourceTotals(entries).dns;
-        if (row) row.totals.dns = dns;
-        else captured.push({ feed, totals: { dns } });
+        const current = new Set(entries.map((r) => r.text));
+        const added = replace ? entries.filter((r) => !known.has(r.text)) : entries;
+        const removed = replace ? previous.filter((r) => !current.has(r.text)) : [];
+        recordManualRun(state, feed, at, sourceTotals(added), sourceTotals(removed));
       }
-      const at = Date.now();
-      (investigation.appends[feed] ??= []).push(at);
       refreshChecks();
       for (const b of state.bundles) if (b.def.feeds?.some((m) => m.feed === feed)) startBuild(state, b, at);
       return entries.length;
     },
     addRule(feed: string, text: string) {
-      const row = captured.find((r) => r.feed === feed);
-      const previous = (api("/feeds/" + feed + "/status") as FeedStatus).totals.dns ?? 0;
       const saved = api("/feeds/" + feed + "/file/lines", "POST", { lines: [text] }) as { changed: boolean };
       if (saved.changed) {
         const file = files.get(feed);
         if (file !== undefined) files.set(feed, appendSource(file, text));
         refreshChecks();
-        if (row) row.totals.dns++;
-        else captured.push({ feed, totals: { dns: previous + 1 } });
-        for (const b of state.bundles) if (b.def.feeds?.some((m) => m.feed === feed)) startBuild(state, b, Date.now());
       }
     },
     edgeView(id: string) {

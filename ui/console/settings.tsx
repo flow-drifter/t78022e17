@@ -1,5 +1,6 @@
 import { useLayoutEffect, useState } from "react";
 import { Database, ShieldExclamationPoint, ChartNoAxesCombined, FileCheck } from "lucide-react";
+import { defaultGrace } from "./model";
 import { icons } from "./icons";
 import { at } from "../src/test/layers";
 import fixtures from "virtual:review-data";
@@ -13,6 +14,7 @@ type Field = {
   key: string;
   label: string;
   includes?: string;
+  help?: string;
   type?: "days" | "toggle" | "group";
   min?: number;
   max?: number;
@@ -38,8 +40,8 @@ export const settingsSections: { id: string; name: string; icon: typeof Database
     name: "Feed limits",
     icon: icons.feeds,
     fields: [
-      { key: "max_download_mib", label: "Maximum download (MiB)" },
-      { key: "max_per_provider", label: "Feeds per provider" },
+      { key: "max_download_mib", label: "Maximum download (MiB)", help: "The maximum size of one feed file after decompression. Larger updates are rejected." },
+      { key: "max_per_provider", label: "Feeds per provider", help: "Limits how many feeds one provider can create. You can still browse its other discovered files." },
     ],
   },
   {
@@ -53,19 +55,28 @@ export const settingsSections: { id: string; name: string; icon: typeof Database
     name: "Alerts",
     icon: icons.alerts,
     fields: [
-      { key: "feed_stale_days", label: "Stale feed threshold (days)" },
-      { key: "evidence_per_alert", label: "Evidence records per alert", min: 2 },
-      { key: "evidence_total_mib", label: "Evidence storage (MiB)" },
+      { key: "feed_stale_days", label: "Stale feed threshold (days)", help: "Picket compares each feed with its usual update pattern. This sets the expected days between false alarms for that feed. A higher value alerts later." },
+      { key: "evidence_per_alert", label: "Evidence records per alert", help: "The maximum number of query records saved with each alert. These copies remain after the query log expires.", min: 2 },
+      { key: "evidence_total_mib", label: "Evidence storage (MiB)", help: "Disk space shared by all alert evidence. If it fills, new alerts can arrive without a saved copy of the query." },
     ],
+  },
+  {
+    id: "firewall",
+    name: "Destination firewall",
+    icon: icons.networks,
+    fields: [{
+      key: "grace_s", label: "Grace after DNS expiry (seconds)", min: 0, max: 86400,
+      help: "Applies to every network that allows addresses from DNS answers. Keep an address allowed for this many extra seconds after the DNS answer expires. Set 0 for no extra time.",
+    }],
   },
   {
     id: "dnssec",
     name: "DNSSEC audit",
     icon: FileCheck,
     fields: [
-      { key: "audit.enabled", label: "Enable DNSSEC audit", type: "toggle" },
-      { key: "group", label: "Upstream group", type: "group" },
-      { key: "max_per_minute", label: "Checks per minute" },
+      { key: "audit.enabled", label: "Enable DNSSEC audit", help: "Core checks DNSSEC signatures after the device receives its answer. A failed check raises an alert without delaying the reply.", type: "toggle" },
+      { key: "group", label: "Upstream group", help: "Core asks these servers for the keys needed to verify signatures. The servers can see which names Core checks.", type: "group" },
+      { key: "max_per_minute", label: "Checks per minute", help: "Limits DNS lookups for the audit. Further checks wait in a queue." },
     ],
   },
   {
@@ -73,13 +84,13 @@ export const settingsSections: { id: string; name: string; icon: typeof Database
     name: "Metrics endpoint",
     icon: ChartNoAxesCombined,
     fields: [
-      { key: "enabled", label: "Enable metrics endpoint", type: "toggle" },
+      { key: "enabled", label: "Enable metrics endpoint", help: "Allows monitoring systems to read /metrics without signing in. Only expose this port to trusted networks.", type: "toggle" },
       { key: "port", label: "Port", max: 65535 },
     ],
   },
 ];
 
-const defaults = at(fixtures["/settings"], "settings");
+const defaults = { ...(at(fixtures["/settings"], "settings") as object), firewall: { grace_s: defaultGrace } };
 type Change = string | boolean | null;
 export function SystemSettings({ ctx, section }: { ctx: Omit<DetailProps, "nameDraft">; section?: string }) {
   const { data, demo, changed, overridesOnly } = ctx;
@@ -155,7 +166,7 @@ export function SystemSettings({ ctx, section }: { ctx: Omit<DetailProps, "nameD
                 DNS answers.
               </p>
             )}
-            {fields.map(({ label, path, type, min, max, category, includes }) => {
+            {fields.map(({ label, path, type, min, max, category, includes, help }) => {
               if (category) {
                 const select = (ids: string[]) => setSafety({ ...safety, [category]: ids });
                 return (
@@ -192,6 +203,7 @@ export function SystemSettings({ ctx, section }: { ctx: Omit<DetailProps, "nameD
                   inline
                   baseline={baseline}
                   description={includes}
+                  help={help}
                   reset={modified({ path }) ? () => update(path, null) : undefined}
                 >
                   {type === "toggle" ? (

@@ -78,12 +78,13 @@ export function ProfilePolicy({
 }) {
   const { v, defaults, edit, changed, reset } = policy;
   const show = (key: string) => !filtered || isSet(key, v);
-  function field(key: string, label: string, baseline: string, input: ReactNode, inline = false) {
+  function field(key: string, label: string, help: string, baseline: string, input: ReactNode, inline = false) {
     return (
       show(key) && (
         <InheritedField
           inline={inline}
           label={label}
+          help={help}
           baseline={baseline}
           reset={isSet(key, v) ? () => reset(key) : undefined}
         >
@@ -135,6 +136,7 @@ export function ProfilePolicy({
           {field(
             "block_response",
             "Block response",
+            "Choose what a device receives for a blocked name. The reply lifetime tells the device how long it can reuse that result.",
             BLOCK_RESPONSE[defaults.block_response.type]?.label ?? "Default",
             <>
               {choice("block_response.type", "Block response", BLOCK_RESPONSE)}
@@ -160,6 +162,7 @@ export function ProfilePolicy({
           {field(
             allow,
             "Temporary allows",
+            `Allow a device to lift a block on a name or IP address for up to ${MAX_ALLOW_HOURS} hours. Other devices keep their usual protection.`,
             "Off",
             <Toggle
               inline
@@ -170,7 +173,6 @@ export function ProfilePolicy({
             />,
             true,
           )}
-          {show(allow) && <p>Let devices temporarily allow blocked names and IP addresses for up to {MAX_ALLOW_HOURS} hours.</p>}
         </SettingsGroup>
       )}
       {(show("ttl") || show("response_checks") || show("private_reverse")) && (
@@ -178,6 +180,7 @@ export function ProfilePolicy({
           {field(
             "ttl",
             "Answer lifetime (seconds)",
+            "Limit how long devices can reuse an answer. A higher minimum reduces repeat queries but can keep an old address in use longer.",
             `${defaults.ttl.min}–${defaults.ttl.max}`,
             <div className="ttl-fields">
               {number("ttl.min", "Minimum", 604800)}
@@ -187,16 +190,17 @@ export function ProfilePolicy({
           {field(
             "response_checks",
             "Answer checks",
+            "An allowed name can point to a blocked name or address. Check every answer to apply block rules to those results too.",
             RESPONSE_CHECKS[defaults.response_checks]?.label ?? "Default",
             choice("response_checks", "Answer checks", RESPONSE_CHECKS),
           )}
           {field(
             "private_reverse",
             "Private reverse lookups",
+            "When no forward zone matches, either answer locally that the name does not exist or ask the upstream group. Asking upstream shares the private address.",
             PRIVATE_REVERSE[defaults.private_reverse]?.label ?? "Default",
             choice("private_reverse", "Private reverse lookups", PRIVATE_REVERSE),
           )}
-          {show("private_reverse") && <p>Applies when no forward zone matches the private address.</p>}
         </SettingsGroup>
       )}
       {show("traffic_alerts") && (
@@ -204,6 +208,7 @@ export function ProfilePolicy({
           {field(
             "traffic_alerts.feed_categories",
             "Feed categories",
+            "Raise an alert when a feed in one of these categories blocks a query. Clearing the selection leaves blocking in place.",
             "Security",
             <MembershipChoices
               title="Feed categories"
@@ -217,6 +222,7 @@ export function ProfilePolicy({
           {field(
             "traffic_alerts.lookup_providers",
             "Lookup providers",
+            "Choose which provider verdicts raise alerts. The default includes future security providers. A custom selection only covers the providers you choose.",
             "All security providers",
             <MembershipChoices
               title="Alert providers"
@@ -229,7 +235,6 @@ export function ProfilePolicy({
               }
             />,
           )}
-          <p>Raise an alert when a selected feed blocks a query or a selected provider reports a threat.</p>
         </SettingsGroup>
       )}
     </>

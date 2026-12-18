@@ -1,3 +1,4 @@
+import { escapeControl } from "../src/lib/text";
 import { required } from "../demo/required";
 import { useMemo, useRef, useState, type ReactNode } from "react";
 import { Check, ChevronDown, Funnel, Pencil, Plus, Search, Trash, X } from "lucide-react";
@@ -29,13 +30,19 @@ function browse(feed: Feed, lines: SourceRow[], types: string[], query: string, 
     if (i < dns + ip) return "192.0.2.0/24";
     return `example.org##.promo-${(i - dns - ip + 1)}`;
   }
-  const term = query.trim().toLowerCase().replaceAll("[.]", ".");
+  const term = query.trim().toLowerCase();
+  const domain = term.replaceAll("[.]", ".");
   const matches: number[] = [];
   const filtering = types.length > 0 || !!term;
   if (filtering) {
     for (let i = 0; i < total; i++) {
       if (types.length && i !== editing && !types.includes(kind(i))) continue;
-      if (!term || i === editing || text(i).toLowerCase().includes(term)) matches.push(i);
+      if (!term || i === editing) {
+        matches.push(i);
+        continue;
+      }
+      const line = text(i).toLowerCase();
+      if (line.includes(term) || (domain !== term && line.includes(domain))) matches.push(i);
     }
   }
   const count = filtering ? matches.length : total;
@@ -234,7 +241,7 @@ export function FeedRecords({ feed, ctx, children }: { feed: Feed; ctx: DetailPr
           <tbody>
             {rows.map(({ i, type, text }) => {
               const active = editing === i;
-              const display = ctx.data.display(text);
+              const display = escapeControl(text);
               const line = lines[i];
               const update = (patch: Partial<SourceRow>) => change(lines.with(i, { ...required(line, "record"), ...patch }));
               return (

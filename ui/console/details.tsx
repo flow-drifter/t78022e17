@@ -1,3 +1,4 @@
+import { escapeControl } from "../src/lib/text";
 import { required } from "../demo/required";
 import { timestamp, relativeTime } from "./time";
 import { FeedRecords } from "./records";
@@ -356,7 +357,7 @@ export function FeedDetails({ f, ctx }: { f: Feed; ctx: DetailProps }) {
                   title={<>{rejected ? "Update rejected" : "Download failed"} · {relativeTime(s.last_check)}</>}
                   action={<AlertLink alert={failure} go={go} />}
                 >
-                  {rejected?.error ?? f.failedCheck?.error} The previous version is still in use.
+                  {escapeControl(rejected?.error ?? f.failedCheck?.error ?? "")} The previous version is still in use.
                 </Note>
               )}
               {pending && (
@@ -369,7 +370,7 @@ export function FeedDetails({ f, ctx }: { f: Feed; ctx: DetailProps }) {
                     <p>
                       {pending.gate === "change_ratio"
                         ? "This update exceeds the change limit. The previous version is still in use."
-                        : pending.reason}
+                        : escapeControl(pending.reason ?? "")}
                     </p>
                   </Note>
                   <QuickActions>
@@ -410,8 +411,12 @@ export function FeedDetails({ f, ctx }: { f: Feed; ctx: DetailProps }) {
               {f.format === "suricata" && (
                 <Section title="IDS source rules" action={<strong>{f.idsRules == null ? "—" : fmt(f.idsRules)}</strong>}>
                   <p>
-                    Block, allow and IDS bundles publish the original Suricata rules separately. The demo counts only simple DNS
-                    and IP matches above.
+                    {f.idsMode === "drop"
+                      ? "Original signatures are excluded from bundle downloads."
+                      : f.idsMode === "aggregate"
+                        ? "Bundles retain missing signatures until their configured expiry."
+                        : "Bundles publish the latest original signatures in a separate .rules file."}
+                    {" "}DNS and IP matches are counted separately.
                   </p>
                 </Section>
               )}
@@ -477,7 +482,7 @@ export function BundleDetails({ b, ctx }: { b: Bundle; ctx: DetailProps }) {
                   </div>
                 </div>
               </div>
-              {b.build.error && <Note severity="warning">{b.build.error}</Note>}
+              {b.build.error && <Note severity="warning">{escapeControl(b.build.error)}</Note>}
               <Section title="Latest build" action={<small>{purpose(b.purpose)}</small>}>
                 {edgeBuild(b) ? (
                   <>
@@ -503,7 +508,7 @@ export function BundleDetails({ b, ctx }: { b: Bundle; ctx: DetailProps }) {
                   <p>
                     {b.rulesUrl
                       ? "IDS only. This bundle doesn’t filter DNS queries."
-                      : "Add a Suricata feed in Settings to publish IDS rules."}
+                      : "Choose a Suricata feed that publishes signatures."}
                   </p>
                 ) : b.purpose === "lookup_scope" ? (
                   <p>These rules select which names a lookup provider checks. They don’t block or allow queries on their own.</p>
@@ -597,6 +602,7 @@ function Record({ l, ctx }: { l: Log; ctx: DetailProps }) {
   const device = data.stationFor(l);
   const alert = data.alerts.find((a) => a.state === "open" && (a.details as { record?: string } | null)?.record === l.id);
   const check = data.latestCheck(l);
+  const proof = check?.proof || check?.ede_text;
   const dnssecAlert =
     check?.outcome === "bogus" &&
     data.alerts.find((a) => {
@@ -658,14 +664,14 @@ function Record({ l, ctx }: { l: Log; ctx: DetailProps }) {
         {feed && rule.bundle === bundle && (
           <>
             <FeedLink feed={feed} go={go} showType />
-            <code className="rule">{data.display(rule.rule)}</code>
+            <code className="rule">{escapeControl(rule.rule)}</code>
           </>
         )}
       </Section>
       {l.trials?.map((hit) => (
         <Section key={hit.bundle} title="Trial match" action={<small>Would block</small>}>
           {data.bundles.find((b) => b.id === hit.bundle)?.name ?? "Removed bundle"}
-          <code className="rule">{data.display(hit.rule)}</code>
+          <code className="rule">{escapeControl(hit.rule)}</code>
         </Section>
       ))}
       {check && (
@@ -682,7 +688,7 @@ function Record({ l, ctx }: { l: Log; ctx: DetailProps }) {
               ["Validator group", data.groups.find((g) => g.id === check.group)?.name ?? check.group ?? "—"],
             ]}
           />
-          {(check.proof || check.ede_text) && <p>{check.proof || check.ede_text}</p>}
+          {proof && <p>{escapeControl(proof)}</p>}
         </Section>
       )}
     </>

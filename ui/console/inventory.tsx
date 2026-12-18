@@ -18,6 +18,7 @@ import {
   SettingsGroup,
   Toggle,
   InheritedField,
+  SettingLabel,
   OverrideFilter,
   DeviceLabel,
   GatewayLabel,
@@ -266,6 +267,7 @@ function DeviceAccess({ d, ctx, edge }: { d: Station; ctx: DetailProps; edge?: D
               <Section title="Ordinary DNS" icon={icons.profiles}>
                 <InheritedField
                   label="DNS profile"
+                  help="Network default follows later network changes. Choosing a profile replaces the network assignment. None refuses ordinary DNS but still allows any additional profiles you select."
                   source="Network default"
                   baseline={baseline ?? data.profiles.find((p) => p.id === inherited)?.name ?? "Unassigned"}
                   reset={profile ? () => setProfile("") : undefined}
@@ -557,10 +559,11 @@ export function StationList({ list, go }: { list: Station[]; go: Go }) {
     <p>No devices in this group.</p>
   );
 }
-const firewallDefaults: Required<ProfileFirewall> = {
-  add_entries: true, granularity: "per_device", grace_s: 120, on_full: "reply_anyway", confirm_before_answer: false,
+type NetworkFirewall = Omit<ProfileFirewall, "grace_s">;
+const firewallDefaults: Required<NetworkFirewall> = {
+  add_entries: true, granularity: "per_device", on_full: "reply_anyway", confirm_before_answer: false,
 };
-export type DemoPolicy = NetworkPolicy & { firewall?: ProfileFirewall };
+export type DemoPolicy = NetworkPolicy & { firewall?: NetworkFirewall };
 
 function NetworkAccess({ n, ctx, rule }: { n: Net; ctx: DetailProps; rule?: Data["policies"][number] }) {
   const { data, demo, changed } = ctx;
@@ -568,7 +571,7 @@ function NetworkAccess({ n, ctx, rule }: { n: Net; ctx: DetailProps; rule?: Data
   const firewall = { ...firewallDefaults, ...draft?.firewall };
   const savedPolicy: DemoPolicy | undefined = rule?.policy;
   const savedFirewall = { ...firewallDefaults, ...savedPolicy?.firewall };
-  const configure = (changes: ProfileFirewall) => draft && setDraft({ ...draft, firewall: { ...firewall, ...changes } });
+  const configure = (changes: NetworkFirewall) => draft && setDraft({ ...draft, firewall: { ...firewall, ...changes } });
   const policyChanged =
     rule?.editable &&
     draft &&
@@ -617,8 +620,6 @@ function NetworkAccess({ n, ctx, rule }: { n: Net; ctx: DetailProps; rule?: Data
         setError("");
       }}
       apply={() => {
-        if (!Number.isInteger(firewall.grace_s) || firewall.grace_s < 0 || firewall.grace_s > 86400)
-          throw Error("Set the firewall grace to 0–86400 seconds or cancel the edit.");
         if (paused && current && !preview) demo.preview(n, current, saved).save();
         else preview?.save();
         if ((policyChanged || rule?.suspended) && draft) demo.savePolicy(n, draft);
@@ -702,7 +703,7 @@ function NetworkAccess({ n, ctx, rule }: { n: Net; ctx: DetailProps; rule?: Data
       {draft && rule?.editable && (
         <Section title="Network policy" icon={BrickWallShield}>
           <div className="field">
-            IPv6 DNS
+            <SettingLabel label="IPv6 DNS" help="Redirect sends DNS requests made over IPv6 to Picket. Reject refuses them. Devices can still look up IPv6 addresses over IPv4." />
             <Choice
               label="IPv6 DNS"
               edited={(draft.ipv6 ?? "reject") !== (rule.policy.ipv6 ?? "reject")}
@@ -715,7 +716,7 @@ function NetworkAccess({ n, ctx, rule }: { n: Net; ctx: DetailProps; rule?: Data
             />
           </div>
           <div className="field">
-            Destination firewall
+            <SettingLabel label="Destination firewall" help="Controls which IP addresses devices can connect to. Monitor records connections that Enforce would block. Off leaves DNS filtering in place." />
             <div className="segments traffic-scope" role="group" aria-label="Destination firewall">
               {(["off", "monitor", "enforce"] as const).map((destination) => (
                 <button type="button" key={destination} aria-pressed={(draft.destination ?? "off") === destination}
@@ -732,23 +733,25 @@ function NetworkAccess({ n, ctx, rule }: { n: Net; ctx: DetailProps; rule?: Data
       )}
       {rule?.editable && draft?.destination && draft.destination !== "off" && (
         <SettingsGroup title="Advanced" icon={Settings} summary="Destination firewall">
-          <Toggle label="Allow addresses from DNS answers" value={firewall.add_entries}
+          <Toggle label="Allow addresses from DNS answers"
+            help="Add IP addresses returned by Picket to the firewall’s allowed destinations for the lifetime of the DNS answer plus the global grace period set in Settings → Destination firewall."
+            value={firewall.add_entries}
             onChange={(add_entries) => configure({ add_entries, confirm_before_answer: false })} />
           {firewall.add_entries ? <>
-            <div className="field">Allow access for
+            <div className="field">
+              <SettingLabel label="Allow access for" help="Requesting device limits access to the device that looked up the address. All devices lets one lookup open access for everyone on the gateway." />
               <Choice label="Allow access for" value={firewall.granularity}
                 options={[["per_device", "Requesting device"], ["global", "All devices on this gateway"]]}
                 onChange={(value) => configure({ granularity: value === "global" ? "global" : "per_device" })} />
             </div>
-            <label className="field">Grace after DNS expiry (seconds)
-              <input required type="number" min={0} max={86400} value={Number.isNaN(firewall.grace_s) ? "" : firewall.grace_s}
-                onChange={(e) => configure({ grace_s: e.target.valueAsNumber })} />
-            </label>
             {draft.destination === "enforce" && <>
-              <Toggle label="Confirm access before answering" value={firewall.confirm_before_answer}
+              <Toggle label="Confirm access before answering"
+                help="Wait for the firewall to allow the returned addresses before sending the DNS reply. This can delay the reply while the gateway confirms access."
+                value={firewall.confirm_before_answer}
                 onChange={(confirm_before_answer) => configure({ confirm_before_answer })} />
               {firewall.confirm_before_answer ? <p>Return SERVFAIL if any address cannot be confirmed, including when the set is full.</p> :
-                <div className="field">When the set is full
+                <div className="field">
+                  <SettingLabel label="When the set is full" help="If the firewall has no room for another allowed IP address, Picket can send the DNS answer even though the connection may fail, or return a DNS error (SERVFAIL)." />
                   <Choice label="When the set is full" value={firewall.on_full}
                     options={[["reply_anyway", "Send the answer"], ["servfail", "Return SERVFAIL"]]}
                     onChange={(v) => configure({ on_full: v === "servfail" ? v : "reply_anyway" })} />

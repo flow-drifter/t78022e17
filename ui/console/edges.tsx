@@ -1,3 +1,4 @@
+import { escapeControl } from "../src/lib/text";
 import { relativeTime } from "./time";
 import { KEY_RE } from "../src/features/edges/facts";
 import { icons } from "./icons";
@@ -37,57 +38,57 @@ import type { DetailProps } from "./inventory";
 
 type Edge = Data["edges"][number];
 type Props = { edge: Edge; ctx: DetailProps };
-type Setting = [string, string, number?, number?];
+type Setting = [key: string, label: string, help: string, min?: number, max?: number];
 // Same numeric ranges as the edge settings form. Each row edits one leaf
 // of the stored draft so the remaining settings continue to inherit.
 const sections: Record<string, { icon: typeof ServerCog; description: string; settings: Setting[] }> = {
   General: {
     icon: ServerCog,
     description: "Only Picket releases offered by core are eligible for automatic installation.",
-    settings: [["auto_update", "Install Picket edge updates automatically"]],
+    settings: [["auto_update", "Install Picket edge updates automatically", "The gateway installs eligible Picket releases from Core. This setting does not update UniFi firmware."]],
   },
   "Limits per device": {
     icon: Gauge,
     description: "Limit the traffic a single device can send to this edge.",
     settings: [
-      ["limits.client_qps", "Queries per second", 1, 100000],
-      ["limits.client_inflight", "Simultaneous queries", 1, 4096],
-      ["limits.max_rrset_records", "Records per answer set", 0, 1024],
+      ["limits.client_qps", "Queries per second", "The sustained request rate for one device. Short bursts, such as opening a web page, can exceed it.", 1, 100000],
+      ["limits.client_inflight", "Simultaneous queries", "How many queries from one device can be waiting for an answer at once.", 1, 4096],
+      ["limits.max_rrset_records", "Records per answer set", "Limits records with the same name and type in one upstream answer. The gateway rejects larger sets. Use 0 to disable this limit.", 0, 1024],
     ],
   },
   "Answer cache": {
     icon: Database,
     description: "Control how long saved answers stay available and when to refresh them.",
     settings: [
-      ["cache.size_mib", "Cache size (MiB)", 1, 1024],
-      ["cache.stale_max_s", "Keep expired answers (seconds)", 0, 604800],
-      ["cache.stale_ttl_s", "Expired answer TTL (seconds)", 1, 3600],
-      ["cache.prefetch_min_hits", "Uses before prefetch", 1, 1000000],
+      ["cache.size_mib", "Cache size (MiB)", "Memory reserved for DNS answers. A larger cache can reduce requests to upstream servers.", 1, 1024],
+      ["cache.stale_max_s", "Keep expired answers (seconds)", "How long an expired answer remains available if upstreams fail or optimistic caching is on.", 0, 604800],
+      ["cache.stale_ttl_s", "Expired answer TTL (seconds)", "How long the client may cache an already expired answer before asking again.", 1, 3600],
+      ["cache.prefetch_min_hits", "Uses before prefetch", "When an answer gets this many requests near expiry, the gateway refreshes it in the background.", 1, 1000000],
     ],
   },
   "Destination firewall": {
     icon: BrickWallShield,
     description: "Set how long DNS waits for the firewall before returning an answer.",
-    settings: [["firewall.ack_wait_ms", "Wait for acknowledgement (ms)", 0, 2000]],
+    settings: [["firewall.ack_wait_ms", "Wait for acknowledgement (ms)", "How long the gateway waits for the firewall to confirm access when a network requires confirmation before answering.", 0, 2000]],
   },
   "Query log delivery": {
     icon: ScrollText,
     description: "Choose how this edge batches records and buffers them when core is unavailable.",
     settings: [
-      ["logging.batch_max", "Records per batch", 1, 1000],
-      ["logging.spool_after_s", "Write to disk after (seconds)", 1, 3600],
-      ["logging.spool_max_mib", "Spool limit (MiB)", 1, 1048576],
-      ["logging.ssd_spool_max_mib", "SSD limit (MiB, blank for no cap)", 1, 1048576],
-      ["logging.query_waterfall", "Keep query timing details"],
+      ["logging.batch_max", "Records per batch", "The most query records the gateway sends to Core in one request.", 1, 1000],
+      ["logging.spool_after_s", "Write to disk after (seconds)", "If Core stops accepting records for this long, the gateway writes pending records to disk.", 1, 3600],
+      ["logging.spool_max_mib", "Spool limit (MiB)", "Disk space for undelivered records. When it fills, the oldest records are dropped, leaving a gap in the query log.", 1, 1048576],
+      ["logging.ssd_spool_max_mib", "SSD limit (MiB, blank for no cap)", "Limits pending records on gateways with an SSD. Leave blank to use the available space without a separate cap.", 1, 1048576],
+      ["logging.query_waterfall", "Keep query timing details", "Save the time spent on each step of a logged query for its Timeline. This increases log size."],
     ],
   },
   Memory: {
     icon: MemoryStick,
     description: "Set the memory budget for filtering data on this edge.",
     settings: [
-      ["bundle_budget_mib", "Bundles (MiB)", 16, 65536],
-      ["overlay_budget_mib", "Changes since build (MiB)", 1, 4096],
-      ["verdict_budget_mib", "Lookup verdicts (MiB)", 1, 4096],
+      ["bundle_budget_mib", "Bundles (MiB)", "Total memory available for bundles on this gateway. If a new build would exceed it, the gateway keeps its previous version.", 16, 65536],
+      ["overlay_budget_mib", "Changes since build (MiB)", "Memory for changes to bundles and lookup verdicts since their last full build.", 1, 4096],
+      ["verdict_budget_mib", "Lookup verdicts (MiB)", "Memory budget for cached verdicts from providers that check names before the gateway answers.", 1, 4096],
     ],
   },
   "Replace the key": {
@@ -239,7 +240,7 @@ export function EdgeSettings({
       throw Error("Enter the edge name.");
     }
     for (const { settings: items } of Object.values(sections)) {
-      for (const [key, label, min, max] of items) {
+      for (const [key, label, , min, max] of items) {
         const raw = at(draft, key);
         if (raw === undefined || min === undefined || max === undefined) continue;
         const n = Number(raw);
@@ -271,7 +272,7 @@ export function EdgeSettings({
   function fieldText(value: unknown, fallback = "") {
     return typeof value === "string" || typeof value === "number" || typeof value === "boolean" ? String(value) : fallback;
   }
-  function renderSetting([key, label, min, max]: Setting) {
+  function renderSetting([key, label, help, min, max]: Setting) {
     const override = at(draft, key);
     const baseline = at(inherited, key);
     const value = override === undefined ? baseline : override;
@@ -281,6 +282,7 @@ export function EdgeSettings({
         inline
         key={key}
         label={label}
+        help={help}
         source={view.source(key)}
         baseline={typeof baseline === "boolean" ? (baseline ? "On" : "Off") : fieldText(baseline, "No cap")}
         reset={override !== undefined ? () => edit(key) : undefined}
@@ -382,7 +384,7 @@ export function EdgeSettings({
                     </Note>
                   )}
                   {!connectionChanged && lastRead?.error && (
-                    <Note severity="warning">{lastRead.error.detail || lastRead.error.code}</Note>
+                    <Note severity="warning">{escapeControl(lastRead.error.detail || lastRead.error.code || "Controller read failed.")}</Note>
                   )}
                   {!connectionChanged && !lastRead?.error && missing.length > 0 && (
                     <Note severity="warning">UniFi could not provide {missing.join(", ")}.</Note>

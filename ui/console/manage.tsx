@@ -6,7 +6,7 @@ import { parseDuration } from "../src/lib/format";
 import { parseCron } from "../src/lib/cron";
 import { Schedule } from "./schedule";
 import { groupServers, presetsFor, presetLabel, supportsPresets } from "./layers";
-import { createElement, useEffect, useRef, useState, type ReactNode } from "react";
+import { createElement, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { LookupOverview, VerdictRules, validateHeader, validateLookup, routeProblem } from "./lookup";
 import { Database, Plus, X, Settings, FlaskConical, ListFilter, KeyRound, ListOrdered } from "lucide-react";
 import { icons } from "./icons";
@@ -21,6 +21,7 @@ import {
   Choice,
   type Dependency,
   InheritedField,
+  SettingLabel,
   OverrideFilter,
   editMark,
   FactList,
@@ -68,7 +69,7 @@ function PresetFields({
       {source}
       {presets.length > 0 && (
         <div className={source ? "field" : "field preset-wide"}>
-          Preset
+          <SettingLabel label="Preset" help="Use the preset’s defaults and customise individual settings as needed. Reset an override to follow the preset again." />
           <Choice
             label="Preset"
             value={String(values.preset ?? "")}
@@ -105,7 +106,7 @@ function PatternRows({
   }
   return (
     <div className="field pattern-rows" role="group" aria-label={field.label} ref={list}>
-      {field.label}
+      <SettingLabel label={field.label} help={field.help} />
       {rows.map((row, i) => (
         <div className="row" key={i}>
           <input
@@ -161,6 +162,7 @@ export function CatalogEditor({
   const { data, demo, changed, go } = ctx;
   const kind = newKind(page);
 
+  const fieldId = useId();
   const [name, setName] = ctx.nameDraft;
   const id = useDraftId(item?.id);
   // Only copy explicit settings. Resolved fields must still follow the preset.
@@ -396,6 +398,7 @@ export function CatalogEditor({
       return (
         <Toggle
           inline={!showLabel}
+          help={f.help}
           key={f.key}
           label={f.label}
           value={value === "Yes"}
@@ -428,7 +431,7 @@ export function CatalogEditor({
       if (f.optional) options.unshift(["", f.empty ?? (f.ref === "stores" ? "Mozilla roots" : "None")]);
       return (
         <div key={f.key} className="field">
-          {showLabel && f.label}
+          {showLabel && <SettingLabel label={f.label} help={f.help} />}
           {f.many ? (
             <MembershipChoices
               title={f.label}
@@ -458,10 +461,11 @@ export function CatalogEditor({
       );
     }
     return (
-      <label key={f.key} className="field">
-        {showLabel && f.label}
+      <div key={f.key} className={f.key === "configuration" ? "field preset-wide" : "field"}>
+        {showLabel && <SettingLabel label={f.label} help={f.help} htmlFor={fieldId + f.key} />}
         {f.type === "textarea" ? (
           <textarea
+            id={fieldId + f.key}
             {...editMark(edited)}
             value={value}
             aria-label={f.label}
@@ -471,6 +475,7 @@ export function CatalogEditor({
           />
         ) : (
           <input
+            id={fieldId + f.key}
             aria-label={f.label}
             aria-description={f.hint}
             {...editMark(edited)}
@@ -486,7 +491,7 @@ export function CatalogEditor({
         )}
         {f.key === "pin" && <small aria-hidden="true">Verify the fingerprint before saving.</small>}
         {f.hint && <small aria-hidden="true">{f.hint}</small>}
-      </label>
+      </div>
     );
   }
   function renderField(f: Field) {
@@ -497,7 +502,9 @@ export function CatalogEditor({
       return (
         <div key={key} className="field">
           <div className="source-heading">
-            {title}
+            <SettingLabel label={title} help={isConsole
+              ? "PEM pins this specific console certificate. CA uses a trust store to verify the certificate and the name or IP address in the console URL."
+              : "Text saves the identifier here. Secret uses the value of a saved credential."} />
             <div className="segments" role="group" aria-label={isConsole ? "Certificate verification" : title + " source"}>
               <button type="button" aria-pressed={!stored} onClick={() => update(key)}>
                 {isConsole ? "PEM" : "Text"}
@@ -584,7 +591,7 @@ export function CatalogEditor({
                     {own.preset === "nextdns" && control({ key: "configuration", label: "NextDNS configuration ID" })}
                     {(page === "upstreams" || own.preset !== "cloudflare") && (
                       <div className={page === "groups" ? "field preset-wide" : "field"}>
-                        Preset transport
+                        <SettingLabel label="Preset transport" help="Choose how to connect to this preset’s DNS servers. DoT uses DNS over TLS and DoH uses DNS over HTTPS." />
                         <Choice
                           label="Preset transport"
                           options={[
@@ -599,7 +606,7 @@ export function CatalogEditor({
                     )}
                     {page === "upstreams" && (
                       <div className="field">
-                        Address slot
+                        <SettingLabel label="Address slot" help="Select one of the preset’s IP addresses for this server. The upstream group determines failover order." />
                         <Choice
                           label="Address slot"
                           options={[
@@ -622,6 +629,7 @@ export function CatalogEditor({
             {!!members.length && (!filtered || excludedServers) && (
               <InheritedField
                 label="Preset servers"
+                help="Choose which of the preset’s servers this group can use. Excluding a server only affects this group."
                 source={"Preset · " + presetLabel(page, own)}
                 baseline={`All ${members.length} servers`}
                 reset={excludedServers ? () => update("exclude") : undefined}

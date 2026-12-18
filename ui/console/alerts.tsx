@@ -184,7 +184,7 @@ function RecordedEvidence({ alert, ctx, evidence }: AlertProps & { evidence: Evi
                 ["Matching feed", match.feedName] as const,
               ] : []),
             ]} />
-            {match && <code className="rule">{ctx.data.display(match.rule)}</code>}
+            {match && <code className="rule">{escapeControl(match.rule)}</code>}
             {!live && <p>The original query is no longer in the log.</p>}
           </>
         )}
@@ -227,6 +227,8 @@ function AlertOverview({ alert: a, ctx }: AlertProps) {
     device?: string;
     record?: string;
     network?: string;
+    unprotected_from?: string;
+    protected_at?: string;
     rule?: string;
     reason?: string;
     feeds?: { feed: string; category?: string }[];
@@ -335,7 +337,15 @@ function AlertOverview({ alert: a, ctx }: AlertProps) {
         <Section title="Action taken">
           <code className="rule">{escapeControl(d.rule ?? "")}</code>
           <p>Picket recreated the missing UniFi rule and verified the redirect for TCP and UDP on port 53.</p>
-          <small>Some DNS requests may have bypassed filtering before the repair.</small>
+          {d.unprotected_from && d.protected_at ? (
+            <>
+              <p>IPv4 DNS requests could bypass filtering for {Math.round((Date.parse(d.protected_at) - Date.parse(d.unprotected_from)) / 1000)} seconds.</p>
+              <FactList rows={[
+                ["Protection lost", timestamp(d.unprotected_from)],
+                ["Protection restored", timestamp(d.protected_at)],
+              ]} />
+            </>
+          ) : <small>Some DNS requests may have bypassed filtering before the repair.</small>}
         </Section>
       )}
       {a.checks ? (
@@ -410,7 +420,7 @@ function AlertOverview({ alert: a, ctx }: AlertProps) {
           </ActionHint>
         )}
         {query && !recorded && (
-          <ActionHint hint={"Find queries for " + query + " in the query log."}>
+          <ActionHint hint={"Find queries for " + data.display(query) + " in the query log."}>
             <a className="action secondary" {...go.link("queries", undefined, query)}>
               <Search /> Search queries
             </a>
@@ -429,7 +439,7 @@ function AlertOverview({ alert: a, ctx }: AlertProps) {
               changed("Rule added to manual block feed");
             }}
           >
-            <code className="rule">{data.display(suggestion.line)}</code>
+            <code className="rule">{escapeControl(suggestion.line)}</code>
             <p>
               This covers the domain and its subdomains for all profiles using this feed. Resolve the alert separately after
               review.

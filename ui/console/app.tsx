@@ -6,7 +6,7 @@ import type { Dependency } from "./shared";
 import type { DetailProps } from "./inventory";
 import { NewEdge } from "./edges";
 import { NewProfile, FeedSettings, NewBundle } from "./actions";
-import { useEffect, useLayoutEffect, useState, useRef, useMemo } from "react";
+import { useEffect, useEffectEvent, useLayoutEffect, useState, useRef, useMemo } from "react";
 import { createRoot } from "react-dom/client";
 import { Menu } from "@base-ui/react/menu";
 import { Dialog } from "@base-ui/react/dialog";
@@ -580,18 +580,20 @@ function App() {
       panel.current.querySelector(".tab-body:not([inert])")?.scrollTo(0, 0);
     }
   }, [tab]);
-  useEffect(() => {
-    if (!route.field || signedOut || route.overrides) return;
+  // Read the latest settings when navigating. Refreshing data is not navigation.
+  const revealLinkedSetting = useEffectEvent(() => {
     const field = settingIndex(data).find((s) =>
       s.page === page && fieldPath(s.field) === route.field &&
       (s.targets ? s.targets.some((t) => t.id === id) : s.id === id)
     )?.field;
-    const frame = requestAnimationFrame(() => {
-      const root = activeBody() ?? document.querySelector(".system-settings,.admin-page");
-      if (!root || !field || !revealSetting(root, field)) say("This setting is unavailable for the current configuration.");
-    });
+    const root = activeBody() ?? document.querySelector(".system-settings,.admin-page");
+    if (!root || !field || !revealSetting(root, field)) say("This setting is unavailable for the current configuration.");
+  });
+  useEffect(() => {
+    if (!route.field || signedOut || route.overrides) return;
+    const frame = requestAnimationFrame(() => revealLinkedSetting());
     return () => cancelAnimationFrame(frame);
-  }, [page, id, tab, route.field, route.overrides, signedOut, searchRun, data]);
+  }, [page, id, tab, route.field, route.overrides, signedOut, searchRun]);
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
   }, [theme]);

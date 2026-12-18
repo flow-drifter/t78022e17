@@ -12,15 +12,23 @@ type Instant = string | number;
 export function fullTime(value: Instant) {
   const date = new Date(value);
   const local = queryTime(value);
-  return zone === "UTC" ? local + " UTC" : local + "\n" + utc.format(date).replace(",", "") + " UTC";
+  if (zone === "UTC") return local + " UTC";
+  const offset = -date.getTimezoneOffset();
+  const minutes = Math.abs(offset);
+  const hours = String(Math.floor(minutes / 60)).padStart(2, "0");
+  const remainder = String(minutes % 60).padStart(2, "0");
+  return local + " UTC" + (offset < 0 ? "-" : "+") + hours + ":" + remainder + "\n" + utc.format(date).replace(",", "") + " UTC";
 }
 
 // Keep the machine-readable instant and both time zones even on compact labels.
-export function timestamp(value: Instant, label = queryTime(value)) {
+export function timestamp(value: Instant, label?: string) {
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return "—";
+  const text = label ?? queryTime(value);
   const title = fullTime(value);
   return (
     <ActionHint hint={<span className="time-hint">{title}</span>}>
-      <time dateTime={new Date(value).toISOString()} title="" aria-label={label + " · " + title}>{label}</time>
+      <time dateTime={date.toISOString()} title="" aria-label={text + " · " + title}>{text}</time>
     </ActionHint>
   );
 }

@@ -376,7 +376,7 @@ try {
     const types = panel.locator('.multi-choice[data-label="Rule types"]');
     assert.match(await types.innerText(), /DNS.*IP/s);
     assert.doesNotMatch(await types.innerText(), /Browser/);
-    assert.match(await panel.innerText(), /Suricata .*included automatically/);
+    assert.match(await panel.innerText(), /Suricata .*published in a separate file/);
     await multi("Rule types", "IP");
     await save();
     await panel.getByRole("tab", { name: "Overview", exact: true }).click();
@@ -391,7 +391,7 @@ try {
     assert.doesNotMatch(await panel.innerText(), /Check a name|Gateway delivery|Source versions/);
     await edit();
     assert.doesNotMatch(await panel.innerText(), /Advanced|Description/);
-    assert.match(await panel.innerText(), /Suricata rules are included automatically/);
+    assert.match(await panel.innerText(), /feed’s rule handling determines which Suricata signatures/);
     await nav("Feeds");
     await create("feed", "Provider IDS rules");
     await choose("Source", "HaGeZi");

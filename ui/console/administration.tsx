@@ -89,6 +89,9 @@ export function Administration({ ctx }: { ctx: Context }) {
               inline
               key={key}
               label={label}
+              help={key === "idle"
+                ? "Sign out after this many minutes without activity."
+                : "Require a new sign-in after this many minutes, even during active use."}
               baseline={String(base)}
               reset={minutes[key] !== String(base) ? () => setMinutes({ ...minutes, [key]: String(base) }) : undefined}
             >

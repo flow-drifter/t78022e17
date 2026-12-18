@@ -91,7 +91,6 @@ export function settingIndex(data: Data) {
     add("networks", n, "Allow addresses from DNS answers");
     if (firewall?.add_entries === false) continue;
     add("networks", n, "Allow access for");
-    add("networks", n, "Grace after DNS expiry (seconds)");
     if (destination === "enforce") {
       add("networks", n, "Confirm access before answering");
       if (!firewall?.confirm_before_answer) add("networks", n, "When the set is full");

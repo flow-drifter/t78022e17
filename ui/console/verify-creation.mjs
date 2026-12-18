@@ -116,7 +116,7 @@ try {
   const exact = new Date(await lastSeen.getAttribute("datetime"));
   const title = await tooltip.innerText();
   const brisbane = new Date(exact.getTime() + 10 * 3600000);
-  assert.ok(title.includes(brisbane.toISOString().slice(11, 19) + "\n"));
+  assert.ok(title.includes(brisbane.toISOString().slice(11, 19) + " UTC+10:00\n"));
   assert.ok(title.endsWith(exact.toISOString().slice(11, 19) + " UTC"));
   assert.doesNotMatch(title, /local/);
   const tab = page.context().waitForEvent("page");
@@ -152,6 +152,7 @@ try {
   const json = page.waitForEvent("download");
   await button("Export evidence").click();
   const exported = JSON.parse(await readFile(await (await json).path(), "utf8"));
+  assert.equal(await panel.locator(".rule").first().innerText(), exported.evidence.items[0].match.rule);
   const packet = Buffer.from(exported.evidence.items[0].response, "base64");
   assert.equal(packet.length, 56);
   assert.equal(packet.readUInt16BE(6), 1);
@@ -170,6 +171,8 @@ try {
     const html = await readFile(new URL("../../target/console/Picket.html", import.meta.url), "utf8");
     await writeFile(file, html
       .replaceAll("CN=Home CA", "CN=Home\u202e\u200b CA")
+      .replaceAll("examples/community.rules", "examples/community\u202e\u200b.rules")
+      .replaceAll("Download timed out after 30 seconds.", "Timeout\u202e\u0085")
       .replaceAll(packet.toString("base64"), "invalid-base64!"));
     await page.goto(file.href + "#stores/home-ca");
     assert.equal(await panel.locator(".certificate-row bdi").first().innerText(), "Home\\u{202e}\\u{200b} CA");
@@ -179,6 +182,20 @@ try {
     await button("Export evidence").click();
     const raw = JSON.parse(await readFile(await (await download).path(), "utf8"));
     assert.equal(raw.evidence.items[0].response, "invalid-base64!");
+    await page.goto(file.href + "#providers/partner-threats");
+    await panel.locator("summary").filter({ hasText: "Previous checks" }).click();
+    assert.equal(await panel.getByText("Timeout\\u{202e}\\x85", { exact: true }).count(), 3);
+    await page.goto(file.href + "#providers/hagezi/files");
+    const path = "examples/community\\u{202e}\\u{200b}.rules";
+    await field("Select " + path).check();
+    await button("File actions (1 selected)").click();
+    await button("Create feeds").click();
+    const feed = panel.getByRole("link", { name: path, exact: true });
+    assert.equal(await feed.getAttribute("title"), "Open HaGeZi · " + path);
+    await feed.click();
+    await page.waitForURL(/#feeds\//);
+    assert.equal(await panel.locator(".panel-head").innerText(), "HaGeZi · " + path);
+    assert.doesNotMatch(await page.locator(".workspace").innerText(), /[\u202e\u200b]/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

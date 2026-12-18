@@ -1,3 +1,4 @@
+import { escapeControl } from "../src/lib/text";
 import { relativeTime } from "./time";
 import { useState, type ReactNode } from "react";
 import { RotateCcwClock } from "lucide-react";
@@ -35,7 +36,7 @@ export function CheckResults({ rows, facts = [], title, failure = "Failed", deta
           </span>
         }
       >
-        {failed && <p className="check-error">{last.error || "No error details were recorded."}</p>}
+        {failed && <p className="check-error">{escapeControl(last.error || "No error details were recorded.")}</p>}
         <FactList rows={[
           ...(failed ? [["Last successful check", lastSuccess ? relativeTime(lastSuccess.t, at) : "None recorded"] as const] : []),
           ...facts,
@@ -53,7 +54,7 @@ export function CheckResults({ rows, facts = [], title, failure = "Failed", deta
                     {relativeTime(check.t, at)}
                     <span className={check.ok ? "green" : "red"}>{check.ok ? "Successful" : "Failed"}</span>
                   </div>
-                  {!check.ok && check.error && <div className="under">{check.error}</div>}
+                  {!check.ok && check.error && <div className="under">{escapeControl(check.error)}</div>}
                 </li>
               ))}
             </ol>

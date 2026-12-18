@@ -28,6 +28,13 @@ try {
     await page.keyboard.press("Enter");
     await checkFocus('input[aria-label="Long-term storage (days)"]');
     assert.equal(new URL(page.url()).hash, "#settings/retention/long-term-storage-days");
+    const checks = page.getByLabel("Checks per minute", { exact: true });
+    await checks.fill((await checks.inputValue()) === "10" ? "11" : "10");
+    await page.getByRole("button", { name: "Apply Changes" }).click();
+    await page.locator(".toast").filter({ hasText: "Changes saved" }).waitFor();
+    // Wait for any reveal scheduled by the refresh to run.
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(await page.locator('input[aria-label="Long-term storage (days)"]:focus').count(), 0);
     await find("change limit");
     await page.keyboard.press("Enter");
     await page.locator(".setting-context").waitFor();

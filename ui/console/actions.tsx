@@ -11,7 +11,7 @@ import { feedCategories, usesReference } from "./safety";
 import { acceptsFeed, formatNames, formatOptions, exampleRule, importedSource, parseList, downloadList } from "./feed-files";
 import { slugFromName } from "../src/lib/ids";
 import type { BundleFeed, Category, FeedFormat, BundlePurpose } from "../src/api/schema";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useId, useState, type ReactNode } from "react";
 import { Combobox } from "@base-ui/react/combobox";
 import { ActionHint } from "./hint";
 import { Dialog } from "@base-ui/react/dialog";
@@ -42,6 +42,7 @@ import {
   Toggle,
   ProfileLabel,
   InheritedField,
+  SettingLabel,
   OverrideFilter,
   Note,
 } from "./shared";
@@ -867,6 +868,7 @@ function Membership({
   const bundle = record.page === "bundles" ? record.item : undefined;
   const [purpose, setPurpose] = useState<BundlePurpose>(bundle?.purpose ?? "block");
   const initialCap = String(bundle?.hot_max_mib ?? "");
+  const capId = useId();
   const [cap, setCap] = useState(initialCap);
   const [source, setSource] = useState("");
   const [options, setOptions] = useState<Record<string, BundleFeed>>({});
@@ -901,7 +903,8 @@ function Membership({
   const members = selected.map((feed) => options[feed] ?? bundle?.feeds?.find((m) => m.feed === feed) ?? { feed });
   const current = members.find((m) => m.feed === source) ?? members[0];
   const edgeBundle = purpose === "block" || purpose === "allow";
-  const format = current && data.feeds.find((f) => f.id === current.feed)?.format;
+  const sourceFeed = current && data.feeds.find((f) => f.id === current.feed);
+  const format = sourceFeed?.format;
   const types = format === "hosts" ? ["dns"] : format === "adblock" ? ["dns", "ip", "browser"] : ["dns", "ip"];
   function updateSource(patch: Partial<BundleFeed>) {
     if (current?.feed) setOptions({ ...options, [current.feed]: { ...current, ...patch } });
@@ -1001,10 +1004,11 @@ function Membership({
     filter: (b: Bundle) => boolean,
     value: string[],
     setValue: (next: string[]) => void,
+    help: string,
   ) {
     return (
       <div className="field">
-        {title}
+        <SettingLabel label={title} help={help} />
         <MembershipChoices
           title={title}
           edited={!cancelNew && changedList(saved, value)}
@@ -1119,16 +1123,18 @@ function Membership({
       {profile ? (
         (!filtered || bundlesChanged) && (
           <Section title="Filtering bundles" icon={icons.bundles}>
-            {bundleField("Allow bundles", profile.allow ?? [], (b) => b.purpose === "allow", allowed, setAllowed)}
-            {bundleField("Block bundles", initial, (b) => b.purpose === "block" && !trials.includes(b.id), selected, select)}
+            {bundleField("Allow bundles", profile.allow ?? [], (b) => b.purpose === "allow", allowed, setAllowed,
+              "An allow rule takes priority when the same name also matches a block bundle. Answer checks can still block a returned address.")}
+            {bundleField("Block bundles", initial, (b) => b.purpose === "block" && !trials.includes(b.id), selected, select,
+              "Matching requests are blocked using this profile’s block response. Use a trial first to see which queries would be affected.")}
             {bundleField(
               "Trial bundles",
               profile.trial_bundles ?? [],
               (b) => eligible.includes(b.id) || trials.includes(b.id),
               trials,
               setTrials,
+              "Count matches without blocking requests. Open the profile overview to review matching queries before enforcing a bundle.",
             )}
-            <p>Trials count matches without blocking requests.</p>
           </Section>
         )
       ) : (
@@ -1155,14 +1161,15 @@ function Membership({
             {purpose === "reference" && (
               <p>These lists flag potential mistakes in block feeds. They never allow a domain on their own.</p>
             )}
-            {purpose === "ids" && <p>All original Suricata rules are included automatically.</p>}
+            {purpose === "ids" && <p>Each feed’s rule handling determines which Suricata signatures are published.</p>}
           </Section>
           {purpose !== "ids" && (edgeBundle || current) && (
             <SettingsGroup title="Advanced" icon={icons.settings}>
               {edgeBundle && (
-                <label className="field">
-                  Memory cap (MiB)
-                  <input
+                <div className="field">
+                  <SettingLabel label="Memory cap (MiB)" htmlFor={capId}
+                    help="Limit the memory this bundle can use on each gateway. Leave blank to apply only the gateway’s overall bundle budget." />
+                  <input id={capId}
                     type="number"
                     min="1"
                     placeholder="No cap"
@@ -1170,7 +1177,7 @@ function Membership({
                     {...editMark(!cancelNew && cap !== initialCap)}
                     onChange={(e) => setCap(e.target.value)}
                   />
-                </label>
+                </div>
               )}
 
               {current && (
@@ -1194,7 +1201,7 @@ function Membership({
                     />
                   </div>
                   <div className="field">
-                    Rule types
+                    <SettingLabel label="Rule types" help="Choose which kinds of rules from this feed go into the bundle. Other bundles using the same feed keep their own selection." />
                     <MembershipChoices
                       title="Rule types"
                       options={types.map((id, i) => ({ id, name: ["DNS", "IP", "Browser"][i] ?? id }))}
@@ -1206,14 +1213,16 @@ function Membership({
                     {format === "suricata" && (
                       <small>
                         {publishesIds(purpose)
-                          ? "Suricata (IDS) rules are included automatically in a separate file."
+                          ? sourceFeed?.idsMode === "drop"
+                            ? "This feed ignores original Suricata (IDS) signatures."
+                            : "Suricata (IDS) rules are published in a separate file."
                           : "Only extracted DNS and IP rules are available for this bundle."}
                       </small>
                     )}
                   </div>
                   {purpose === "block" && (
                     <div className="field">
-                      Storage
+                      <SettingLabel label="Storage" help="Memory avoids disk reads. Disk uses less memory. Automatic keeps frequently matched entries in memory within the bundle’s cap." />
                       <Choice
                         label="Storage"
                         value={current.tier ?? "hot"}
@@ -1249,6 +1258,7 @@ function Membership({
           )}
           <InheritedField
             label="Query log"
+            help="Choose which future requests appear in Queries. Existing records stay until their retention period ends."
             source={view.source("query_log")}
             baseline={inheritedLog}
             reset={log ? () => setLog("") : undefined}
@@ -1262,7 +1272,6 @@ function Membership({
               options={Object.entries(QUERY_LOG).map(([key, entry]) => [key, entry.label])}
             />
           </InheritedField>
-          <p>Applies to future queries. Existing records stay in the log.</p>
         </Section>
       )}
       {profile && <ProfilePolicy policy={rules} data={data} filtered={filtered} />}
@@ -1270,7 +1279,7 @@ function Membership({
         <SettingsGroup title="Routing and lookups" icon={Route} open={filtered}>
           {data.zones.length > 0 && (
             <div className="field">
-              Forward zones
+              <SettingLabel label="Forward zones" help="Send names under these domains to their own upstream groups. Other names use the profile’s usual group." />
               <MembershipChoices
                 title="Forward zones"
                 options={data.zones}
@@ -1281,7 +1290,7 @@ function Membership({
             </div>
           )}
           <div className="field">
-            Before answering
+            <SettingLabel label="Before answering" help="The gateway waits for a verdict within its time limit. A block verdict can stop the request before the device receives an answer." />
             <MembershipChoices
               ordered
               title="Before answering"
@@ -1292,7 +1301,7 @@ function Membership({
             />
           </div>
           <div className="field">
-            After answering
+            <SettingLabel label="After answering" help="Core checks the name after the device receives its answer. A match can raise an alert, but the reply has already been sent." />
             <MembershipChoices
               ordered
               title="After answering"
@@ -1302,7 +1311,6 @@ function Membership({
               edited={!cancelNew && changedList(after, providers("after_answer"))}
             />
           </div>
-          <p>Inline checks can change the reply. Background checks run after the client receives it.</p>
         </SettingsGroup>
       )}
       {profile && !cancelNew && !filtered && <DnsAddresses data={data} name={savedDns} />}

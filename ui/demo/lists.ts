@@ -6,7 +6,8 @@
 import { feedIntentView, feedView, providerIntentView, providerView } from "../src/test/feed-core";
 import type { Alert, FeedDef, FeedProviderDef } from "../src/api/types";
 import { connections, queueStatus } from "./connections";
-import { HELD_CHANGE, HELD_ENTRIES, LISTED, SEEDED_ENTRIES, feedEntries, hex, iso, pageByKey, startBuild, type DemoState } from "./seed";
+import type { RunRow } from "../src/api/schema";
+import { capturedStatus, HELD_CHANGE, HELD_ENTRIES, LISTED, SEEDED_ENTRIES, feedEntries, hex, iso, pageByKey, startBuild, type DemoState } from "./seed";
 
 interface Answer {
   status: number;
@@ -290,6 +291,24 @@ function findings(s: DemoState, now: number) {
   ].filter((r) => inCommon(r.feed));
 }
 
+function manualFeed(s: DemoState, f: FeedDef, now: number) {
+  const id = f.id ?? "";
+  const saved = capturedStatus(s, id);
+  const history = s.fixtures[`/feeds/${id}/runs`] as { items: RunRow[] } | undefined;
+  const edits = s.manualRuns.get(id) ?? [];
+  const runs = [...edits, ...(history?.items ?? (saved?.latest_run ? [saved.latest_run] : []))];
+  const latest = runs[0];
+  const changed = edits[0]?.confirmed_at ?? saved?.last_change ?? null;
+  const status = {
+    ...saved, feed: id, name: f.name, manual: true, enabled: f.enabled !== false,
+    latest_run: latest ?? null, version: latest?.version ?? null, last_change: changed,
+    saved_at: edits[0]?.updated_at ?? saved?.saved_at ?? null,
+    since_last_change_s: changed ? Math.max(0, Math.floor((now - Date.parse(changed)) / 1000)) : null,
+    totals: edits[0]?.total ?? saved?.totals ?? { dns: 0, ip: 0, browser: 0 }, hits_24h: hits(s, id, now),
+  };
+  return { status, runs };
+}
+
 export function lists(s: DemoState, method: string, path: string, seg: string[], q: URLSearchParams, body: unknown, now: number, publish: () => void): Answer | null {
   const l = listsOf(s);
   // A bundle save may have taken a new feed in: its alert is resolved by then.
@@ -343,11 +362,7 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
       return status ? ok(status) : notFound("SQS queue");
     }
     if (path === "/feed-status") {
-      const known = (s.fixtures["/feed-status"] as { items: Record<string, unknown>[] }).items;
-      const extra = s.feeds
-        .filter((f) => !known.some((k) => k.feed === f.id))
-        .map((f) => (f.provider ? feedStatus(s, f, now).status : { ...known[0], feed: f.id, name: f.name, totals: { browser: 0, dns: feedEntries(s, f), ip: 0 } }));
-      return ok(page([...known, ...extra].map((st: Record<string, unknown>) => ({ ...st, hits_24h: hits(s, String(st.feed), now) }))));
+      return ok(page(s.feeds.map((f) => f.provider ? feedStatus(s, f, now).status : manualFeed(s, f, now).status)));
     }
     const checked = seg[0] === "feeds" && seg.length === 3 ? s.feeds.find((f) => f.id === seg[1] && f.provider) : undefined;
     if (checked) {
@@ -357,16 +372,9 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
     if (seg[0] === "feeds" && seg.length >= 3 && (seg[2] === "status" || seg[2] === "runs")) {
       const f = s.feeds.find((x) => x.id === seg[1]);
       if (!f) return null;
-      if (!f.provider) {
-        // Every manual list reads the captured one's status and updates (demo/api.ts `fixture`).
-        if (seg[2] === "status") return ok({ ...(s.fixtures["/feeds/manual-block/status"] as object), totals: { browser: 0, dns: feedEntries(s, f), ip: 0 }, hits_24h: hits(s, f.id ?? "", now) });
-        if (seg.length !== 4) return null;
-        const run = (s.fixtures["/feeds/manual-block/runs"] as { items: { id: number }[] }).items.find((r) => String(r.id) === seg[3]);
-        return run ? ok({ run, policy_drops: [] }) : notFound("update");
-      }
-      const view = feedStatus(s, f, now);
+      const view = f.provider ? feedStatus(s, f, now) : manualFeed(s, f, now);
       if (seg[2] === "status") return ok(view.status);
-      if (seg.length === 3) return ok(page(view.runs));
+      if (seg.length === 3) return ok(page<unknown>(view.runs));
       const run = view.runs.find((r) => String(r.id) === seg[3]);
       return run ? ok({ run, policy_drops: [] }) : notFound("update");
     }
@@ -388,6 +396,7 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
     }
     if (f.system) return { status: 403, body: { error: { code: "forbidden", message: `feed "${f.id}" is a system feed` } } };
     s.feeds.splice(i, 1);
+    s.manualRuns.delete(f.id ?? "");
     // A feed created again with its id starts from its defaults, not from what this one set.
     Reflect.deleteProperty(l.intents, `feeds/${f.id}`);
     dropFeeds(s, new Set([f.id]), now);

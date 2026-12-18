@@ -4,19 +4,19 @@ import { ChevronDown, Eraser, FlaskConical, Plus, X } from "lucide-react";
 import { encryptedGroupProblem, lookupGroupProblem } from "../src/features/network/references";
 import { isIpAddress } from "../src/lib/ip";
 import { Action, ActionHint, OrderButtons, QuickActions } from "./actions";
-import { interval, Activity, QueryList, Choice, Section, TestResult } from "./shared";
+import { interval, Activity, QueryList, Choice, Section, SettingLabel, TestResult } from "./shared";
 import { ruleId, type DnsRule, type Entry, type Values } from "./catalog";
 import type { UpstreamProtocol } from "../src/api/schema";
 import { lookupsOf, rangeLabel, recent, type Data } from "./model";
 import type { DetailProps } from "./inventory";
 
 const conditions = {
-  rcode: ["Response code", "NOERROR, NXDOMAIN, SERVFAIL or REFUSED"],
-  ede: ["Extended DNS error", "Codes such as 15, 16 or none"],
-  ede_text: ["Error text contains", "Text to match"],
-  answers_in: ["All addresses in", "IP addresses or CIDRs"],
-  cname_suffix: ["CNAME ends in", "Domain suffixes"],
-  soa: ["Authority SOA", ""],
+  rcode: ["Response code", "NOERROR, NXDOMAIN, SERVFAIL or REFUSED", "Match the status returned by the lookup server. For example, NXDOMAIN means the server reported that the name does not exist."],
+  ede: ["Extended DNS error", "Codes such as 15, 16 or none", "Some servers include an extra reason code. For example, 15 means blocked. Use none to match a reply without an extended error."],
+  ede_text: ["Error text contains", "Text to match", "Look for this phrase in the extra explanation sent with an extended DNS error."],
+  answers_in: ["All addresses in", "IP addresses or CIDRs", "Every address in the answer must match a listed address or network. This can identify a provider’s block page."],
+  cname_suffix: ["CNAME ends in", "Domain suffixes", "Match an alias in the reply that points to one of these domains or a subdomain."],
+  soa: ["Authority SOA", "", "Check whether the authority section contains a Start of Authority record. This can help distinguish a missing name from a filtered reply."],
 } as const;
 type Condition = keyof typeof conditions;
 const keys = Object.keys(conditions) as Condition[];
@@ -152,7 +152,7 @@ export function VerdictRules({ rules, change }: { rules: DnsRule[]; change: (rul
             {active === rule.id && (
               <div className="rule-edit" id={"rule-" + rule.id}>
                 <div className="field">
-                  Verdict
+                  <SettingLabel label="Verdict" help="Block reports a threat. Clean reports no threat. Unknown means this provider cannot decide. The profile determines whether a verdict can stop a request." />
                   <Choice
                     label="Verdict"
                     value={rule.verdict}
@@ -167,11 +167,11 @@ export function VerdictRules({ rules, change }: { rules: DnsRule[]; change: (rul
                 {keys
                   .filter((key) => rule.when[key] !== undefined)
                   .map((key) => {
-                    const [label, hint] = conditions[key];
+                    const [label, hint, help] = conditions[key];
                     return (
                       <div className="field" key={key}>
                         <div className="condition-head">
-                          {label}
+                          <SettingLabel label={label} help={help} />
                           <button className="icon" type="button" aria-label={"Remove " + label} onClick={() => condition(key)}>
                             <X />
                           </button>

@@ -86,7 +86,7 @@ export type Field = {
 type Spec = { columns: [string, string, string]; defaults: Values; fields: Field[]; description: string };
 const enabled: Field = { key: "enabled", label: "Enabled", type: "toggle" };
 const proxy: Field = { key: "proxy", label: "Proxy", ref: "proxies", optional: true };
-const trust: Field = { key: "trust", label: "Trust store", ref: "stores", optional: true };
+const trust: Field = { key: "trust", label: "Trust store", help: "Select the certificate authorities Picket trusts for this connection. Mozilla roots uses the standard public authorities.", ref: "stores", optional: true };
 const group: Field = { key: "group", label: "Upstream group", ref: "groups" };
 const encrypted = (v: Values) => ["DoH", "DoT"].includes(String(v.transport));
 const category: Field = { key: "category", label: "Category", options: ["Security", "Privacy", "Mixed"] };
@@ -147,24 +147,22 @@ export const specs: Record<Area, Spec> = {
       { key: "branch", label: "Branch", optional: true, placeholder: "Use repository default", when: (v) => v.source === "GitHub" },
       {
         key: "pattern",
-        label: "File patterns",
+        label: "File patterns", help: "A pattern selects files for future checks. For example, lists/*.txt matches files directly in lists, while lists/**/*.txt also searches subfolders.",
         type: "patterns",
         section: "File selection",
-        hint: "Use * within a folder or ** across folders.",
         when: (v) => v.source === "GitHub",
       },
       {
         key: "omit",
-        label: "Exclusions",
+        label: "Exclusions", help: "A matching exclusion wins even when a file matches a selection pattern. Changing a pattern leaves existing feeds in place.",
         type: "patterns",
         optional: true,
         section: "File selection",
-        hint: "Excluded files take priority over matches.",
         when: (v) => v.source === "GitHub",
       },
-      { key: "trigger", label: "Schedule" },
+      { key: "trigger", label: "Schedule", help: "Dynamic learns when feeds usually change. SQS checks when a queue message arrives. Fixed schedules and cron expressions use UTC." },
       { key: "cron", label: "Cron expression", when: (v) => v.trigger === "Cron" },
-      { key: "queue", label: "SQS queue", ref: "queues", when: (v) => v.trigger === "SQS" },
+      { key: "queue", label: "SQS queue", help: "A message in this queue prompts Core to check the provider for new or updated files.", ref: "queues", when: (v) => v.trigger === "SQS" },
       ...authFields(() => true),
     ],
   },
@@ -177,8 +175,8 @@ export const specs: Record<Area, Spec> = {
       category,
       { ...group, optional: true, empty: "Individual upstreams", when: dns },
       { key: "servers", label: "DNS servers", many: true, ref: "upstreams", when: (v) => dns(v) && !v.group },
-      { key: "qtype", label: "DNS lookup type", options: ["A", "AAAA"], when: dns },
-      { key: "test", label: "Self-test name", optional: true, when: dns, section: "Self-test" },
+      { key: "qtype", label: "DNS lookup type", help: "The record type Picket asks this provider for. Query types under Lookup scope control which client requests trigger a check.", options: ["A", "AAAA"], when: dns },
+      { key: "test", label: "Self-test name", help: "Use a domain with a known result. The test compares the provider’s reply with the expected verdict.", optional: true, when: dns, section: "Self-test" },
       {
         key: "expected",
         label: "Expected verdict",
@@ -186,7 +184,7 @@ export const specs: Record<Area, Spec> = {
         when: (v) => dns(v) && !!v.test,
         section: "Self-test",
       },
-      { key: "schedule", label: "Schedule (UTC)", when: (v) => dns(v) && !!v.test, section: "Self-test" },
+      { key: "schedule", label: "Schedule (UTC)", help: "Sets when Core runs the self-test. This schedule does not limit checks triggered by client requests.", when: (v) => dns(v) && !!v.test, section: "Self-test" },
       {
         key: "url",
         label: "HTTPS URL",
@@ -195,14 +193,14 @@ export const specs: Record<Area, Spec> = {
         when: http,
       },
       { key: "method", label: "HTTP method", options: ["GET", "POST"], when: http },
-      { key: "path", label: "Verdict path", hint: "JSONPath, e.g. $.risk_score", when: http },
+      { key: "path", label: "Verdict path", help: "Select the value in the JSON reply that Picket will compare with your Block if and Clean if conditions.", hint: "JSONPath, e.g. $.risk_score", when: http },
       { key: "block", label: "Block if", hint: "For example, >= 7", optional: true, when: http },
       { key: "clean", label: "Clean if", hint: "For example, < 4", optional: true, when: http },
       ...authFields(http),
       {
         ...group,
         key: "dnsGroup",
-        label: "Resolve host through",
+        label: "Resolve host through", help: "Choose the DNS servers used to find the lookup service itself. The name being checked is sent to the service over HTTPS.",
         optional: true,
         empty: "Automatic",
         when: (v) => http(v) && !v.proxy,
@@ -228,7 +226,7 @@ export const specs: Record<Area, Spec> = {
       },
       {
         key: "qtypes",
-        label: "Query types",
+        label: "Query types", help: "Run this provider only for these client request types. An empty selection stops checks for all query types.",
         section: "Lookup scope",
         many: true,
         optional: true,
@@ -237,7 +235,7 @@ export const specs: Record<Area, Spec> = {
       },
       {
         key: "include_bundles",
-        label: "Only check names in",
+        label: "Only check names in", help: "Limit checks to names matched by one of these bundles. Leave empty to check all eligible names.",
         section: "Lookup scope",
         type: "bundles",
         many: true,
@@ -246,7 +244,7 @@ export const specs: Record<Area, Spec> = {
       },
       {
         key: "exclude_bundles",
-        label: "Skip names in",
+        label: "Skip names in", help: "Skip this provider for matching names. An exclusion wins if a name is also in a bundle selected above.",
         section: "Lookup scope",
         type: "bundles",
         many: true,
@@ -263,7 +261,7 @@ export const specs: Record<Area, Spec> = {
       { key: "transport", label: "Protocol", options: ["DoT", "DoH", "UDP", "TCP"] },
       { key: "ip", label: "IP address" },
       { key: "port", label: "Port", type: "number", min: 1, max: 65535 },
-      { key: "host", label: "TLS hostname", when: encrypted },
+      { key: "host", label: "TLS hostname", help: "The DNS name on the server certificate. Picket connects to the configured IP address and checks the certificate against this name.", when: encrypted },
       { key: "path", label: "Request path", when: (v) => v.transport === "DoH" },
       { ...trust, when: encrypted },
     ],
@@ -273,9 +271,9 @@ export const specs: Record<Area, Spec> = {
     description: "Group DNS servers for profiles, lookups and forwarding.",
     defaults: { members: [] },
     fields: [
-      { key: "strategy", label: "Strategy", options: ["Fastest", "Failover"] },
+      { key: "strategy", label: "Strategy", help: "Fastest favours the server that has been responding most quickly. Failover tries servers in the order shown.", options: ["Fastest", "Failover"] },
       { key: "members", label: "Upstreams", ref: "upstreams", many: true },
-      { key: "optimistic", label: "Optimistic caching", type: "toggle" },
+      { key: "optimistic", label: "Optimistic caching", help: "Use an expired answer immediately while refreshing it in the background. The gateway’s cache settings limit how long an expired answer remains available.", type: "toggle" },
       proxy,
     ],
   },
@@ -283,14 +281,14 @@ export const specs: Record<Area, Spec> = {
     columns: ["group", "fallback", "zone"],
     description: "Route a domain and its subdomains to a specific upstream group.",
     defaults: { fallback: "None", group: "cloudflare" },
-    fields: [{ key: "zone", label: "Domain" }, group, { key: "fallback", label: "Fallback", options: ["None", "Default"] }],
+    fields: [{ key: "zone", label: "Domain" }, group, { key: "fallback", label: "Fallback", help: "If this zone’s group is down, None returns a DNS failure. Default sends the name to the profile’s usual upstream group, which could expose private names.", options: ["None", "Default"] }],
   },
   stores: {
     columns: ["roots", "certificates", "updated"],
     description: "Choose the roots trusted for encrypted connections.",
     defaults: { roots: "Yes" },
     fields: [
-      { key: "roots", label: "Include Mozilla roots", type: "toggle" },
+      { key: "roots", label: "Include Mozilla roots", help: "Trust the standard public certificate authorities alongside any you add. Turn this off to trust only your own certificates.", type: "toggle" },
       { key: "certificates", label: "Additional CA certificates (PEM)", type: "textarea", optional: true },
     ],
   },
@@ -306,10 +304,10 @@ export const specs: Record<Area, Spec> = {
         placeholder: "192.0.2.10:443 or [2001:db8::1]:443",
         hint: "DNS names aren’t supported here.",
       },
-      { key: "core", label: "Reachable from Core", type: "toggle" },
-      { key: "reach", label: "Gateway access", options: ["No gateways", "All gateways", "Selected gateways"] },
+      { key: "core", label: "Reachable from Core", help: "Enable this if Core can connect to the proxy. Core needs access to use it for feed downloads or SQS.", type: "toggle" },
+      { key: "reach", label: "Gateway access", help: "Choose which gateways can use this proxy. Their routing settings determine which requests go through it.", options: ["No gateways", "All gateways", "Selected gateways"] },
       { key: "reachableEdges", label: "Gateways", when: (v) => v.reach === "Selected gateways" },
-      { key: "certificate", label: "Client certificate (PEM)", type: "textarea", when: tunnel },
+      { key: "certificate", label: "Client certificate (PEM)", help: "The proxy uses this certificate to verify Picket’s identity. Select the matching private key below.", type: "textarea", when: tunnel },
       { key: "clientKey", label: "Private key", ref: "secrets", when: tunnel },
       {
         key: "secret",
@@ -337,7 +335,7 @@ export const specs: Record<Area, Spec> = {
     description: "This preview discards secret values when you save.",
     defaults: { kind: genericCredential },
     fields: [
-      { key: "kind", label: "Secret type", options: [genericCredential, "UniFi"] },
+      { key: "kind", label: "Secret type", help: "A generic credential stores a single value. A UniFi secret also holds the console address and certificate verification settings.", options: [genericCredential, "UniFi"] },
       { key: "url", label: "Console URL", type: "url", when: unifi, hint: "Use the HTTPS address of a single-site console." },
       { key: "value", label: "Secret value", type: "secret" },
       { ...trust, optional: false, empty: "Select a trust store", when: (v) => unifi(v) && v.trust !== undefined },

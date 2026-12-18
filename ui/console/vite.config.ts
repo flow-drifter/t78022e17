@@ -52,6 +52,7 @@ function fixtures() {
     "/bundle-status",
     "/feed-status",
     "/feeds/manual-block/status",
+    "/feeds/manual-block/runs",
     "/feed-providers/hagezi",
     "/settings",
     "/alerts/{wire_mismatch}/evidence",

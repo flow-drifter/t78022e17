@@ -254,7 +254,7 @@ try {
   await page.keyboard.press("Escape");
   await at(".segments button").filter({ hasText: "All" }).click();
   const allAlerts = await at(".grid tbody tr").count();
-  assert.equal(allAlerts, 20);
+  assert.equal(allAlerts, 21);
   assert.equal(await at("h1").innerText(), "Alerts");
   await byLabel("Toggle navigation").click();
   await page.setViewportSize({ width: 990, height: 626 });
@@ -371,6 +371,7 @@ try {
   await choose("DNS profile", "Kids");
   assert.equal(await conflictHeading.count(), 0);
   await multi.click();
+  await at(".multi-options input:focus").waitFor();
   assert.equal(await multiOption("Kids").count(), 0);
   assert.equal(await page.evaluate(() => document.body.hasAttribute("data-scroll-locked")), false);
   await closeMulti();

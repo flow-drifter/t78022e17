@@ -206,12 +206,17 @@ try {
   assert.equal(await at(".workspace tbody tr").count(), 8);
   await click("Cancel");
   await tab("Records");
+  await click("Add");
+  await field("Rule").fill("||review.example^");
+  await click("Apply Changes");
+  const manualRow = at(".workspace tbody tr").filter({ hasText: "Manual block" });
+  assert.match(await manualRow.innerText(), /Just now/);
   await at(".records tbody input").first().check();
   await at(".records tbody button").last().click();
   await tab("Settings");
   await click("Import");
   await choose("Mode", "Replace");
-  const rules = "||new.example^\n||other.example^";
+  const rules = "||new.example^\n/review[.]example/";
   await field("One rule per line").fill(rules);
   assert.equal(await field("Choose file").count(), 0);
   await click("File");
@@ -226,6 +231,12 @@ try {
   await click("Replace rules");
   await tab("Records");
   assert.match(await at(".records").innerText(), /new.example/);
+  for (const [term, expected] of [["review[.]example", "/review[.]example/"], ["new[.]example", "||new.example^"]]) {
+    await field("Search records").fill(term);
+    assert.equal(await at(".records tbody tr").count(), 1);
+    assert.ok((await at(".records tbody").innerText()).includes(expected));
+  }
+  await field("Search records").fill("");
   await at(".records tbody .icon").first().dblclick();
   assert.equal(await at(".records tbody tr").count(), 2);
   assert.equal(await at(".inline-footer").count(), 0);
@@ -465,7 +476,7 @@ try {
   await page.reload();
   const evidence = at('[data-panel="Recorded evidence"]');
   assert.match(await evidence.innerText(), /Living room TV/);
-  assert.equal(await evidence.locator("code").innerText(), "||malware-c2[.]example[.]org^");
+  assert.equal(await evidence.locator("code").innerText(), "||malware-c2.example.org^");
   assert.doesNotMatch(await evidence.innerText(), /Raised|run 3|Raw DNS response/);
   const events = evidence.locator(".check-history li");
   assert.equal(await events.count(), 6);
@@ -489,6 +500,10 @@ try {
   assert.equal(saved.evidence.items[0].match.feedName, "HaGeZi Threat Intelligence");
   await followLink("View query");
   await at(".inspector").getByText("Recorded decision").waitFor();
+  const flagged = "malware-c2[.]example[.]org";
+  const domainCell = at(".workspace td").filter({ hasText: flagged }).first();
+  assert.equal(await domainCell.getAttribute("title"), flagged);
+  assert.equal(await domainCell.locator(".name").getAttribute("title"), flagged);
   await page.goBack();
   await page.waitForURL(alertLink);
   await events.first().getByRole("link").click();
@@ -499,7 +514,7 @@ try {
   await row("kids-console reached");
   await click("Check lists");
   assert.match(await evidence.innerText(), /Allowed/);
-  assert.equal(await evidence.locator(".rule-check code").first().innerText(), "||telemetry[.]badcdn[.]example^");
+  assert.equal(await evidence.locator(".rule-check code").first().innerText(), "||telemetry.badcdn.example^");
   await row("fails DNSSEC validation");
   assert.match(await evidence.innerText(), /RRSIG/);
   await row("decode of a logged answer");

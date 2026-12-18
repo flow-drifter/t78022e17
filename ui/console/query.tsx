@@ -1,3 +1,4 @@
+import { escapeControl, prettyJson } from "../src/lib/text";
 import { useState } from "react";
 import { Timer, ShieldBan, ShieldCheck, RotateCcwClock, SearchCheck } from "lucide-react";
 import { traceOf } from "../demo/trace";
@@ -48,8 +49,8 @@ function TimingRow({
     <details className={"timing-row " + tone}>
       <summary>
         <span>
-          <strong>{title}</strong>
-          {outcome && <small>{outcome}</small>}
+          <strong>{escapeControl(title)}</strong>
+          {outcome && <small>{escapeControl(outcome)}</small>}
         </span>
         <span className="timing-track" aria-hidden>
           {wait != null && wait < start && <i style={{ left: pos(wait), width: pos(start - wait) }} />}
@@ -61,7 +62,7 @@ function TimingRow({
         <span>
           Start +{time(start)} · Finish +{time(end)}
         </span>
-        <pre>{JSON.stringify(record, null, 2)}</pre>
+        <pre>{prettyJson(record)}</pre>
       </div>
     </details>
   );
@@ -152,7 +153,7 @@ export function QueryTimeline({ log, lookups }: { log: Log; lookups: { id: strin
               if (s.queued_us == null || s.start_us == null || s.end_us == null)
                 return (
                   <p key={s.provider}>
-                    {providerName(s.provider)} · {words(s.outcome)}
+                    {escapeControl(providerName(s.provider) ?? s.provider)} · {words(s.outcome)}
                   </p>
                 );
               const start = Math.max(s.queued_us, s.start_us);
@@ -285,7 +286,7 @@ export function QueryActions({ log, ctx }: { log: Log; ctx: DetailProps }) {
                 }}
               >
                 <p>Add this rule to {feed.name} for the name and its subdomains. Recorded queries stay unchanged.</p>
-                <code className="rule">{data.display(line)}</code>
+                <code className="rule">{escapeControl(line)}</code>
                 <p>Profiles using this {action} rule</p>
                 <div>
                   {reach.profiles.map(({ profile: p }) => (
@@ -339,7 +340,7 @@ export function CurrentLists({ ctx, profile, log }: {
             </div>
             {result.matches.map((m, i) => (
               <code key={i} className="rule">
-                {ctx.data.display(m.rule)}
+                {escapeControl(m.rule)}
               </code>
             ))}
           </div>

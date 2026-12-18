@@ -1,3 +1,4 @@
+import type { FeedStatusPage, RunRow, TypeCounts } from "../src/api/schema";
 import { required } from "./required";
 // Seeded demo data (DESIGN §10): a small household-and-office install with enough going on to
 // review the UI without a core: three edges (one offline), profiles, devices, a day of
@@ -80,6 +81,7 @@ export interface DemoState {
   profiles: ProfileDef[];
   bundles: DemoBundle[];
   feeds: FeedDef[];
+  manualRuns: Map<string, RunRow[]>;
   /** How an admin ended a feed's held update: accepted or discarded, and when. */
   ended: Record<string, { how: "accepted" | "discarded"; at: number }>;
   devices: SeenDevice[];
@@ -260,14 +262,34 @@ export const HELD_CHANGE = {
 };
 export const HELD_ENTRIES = SEEDED_ENTRIES + HELD_CHANGE.added - HELD_CHANGE.removed;
 
-/** How many DNS entries the update a feed had applied at `at` has: each provider feed the same until its held update is accepted, a captured manual list its own, and any other the two of the captured file it shows. */
+export function capturedStatus(s: DemoState, id: string) {
+  return (s.fixtures["/feed-status"] as FeedStatusPage).items.find((row) => row.feed === id);
+}
+
+export function recordManualRun(s: DemoState, feed: string, now: number, added: TypeCounts, removed: TypeCounts = {}) {
+  const rows = s.manualRuns.get(feed) ?? [];
+  const saved = capturedStatus(s, feed);
+  const id = (rows[0]?.id ?? saved?.latest_run?.id ?? 0) + 1;
+  const before = rows[0]?.total ?? saved?.totals;
+  const count = (type: keyof TypeCounts) => (before?.[type] ?? 0) + (added[type] ?? 0) - (removed[type] ?? 0);
+  const at = iso(now);
+  const blob = hex(`file:${feed}:${id}`);
+  rows.unshift({
+    id, feed_id: feed, kind: "save", status: "accepted", blob, version: blob.slice(0, 16),
+    confirmed_at: at, updated_at: at, downloaded_at: at, added, removed, policy_dropped: {},
+    total: { dns: count("dns"), ip: count("ip"), browser: count("browser") },
+  });
+  s.manualRuns.set(feed, rows);
+}
+
 export function feedEntries(s: DemoState, f: FeedDef, at = Infinity): number {
   if (f.provider) {
     const ended = s.ended[f.id ?? ""];
     return ended?.how === "accepted" && ended.at <= at ? HELD_ENTRIES : SEEDED_ENTRIES;
   }
-  const captured = (s.fixtures["/feed-status"] as { items: { feed: string; totals: { dns: number } }[] }).items;
-  return captured.find((x) => x.feed === f.id)?.totals.dns ?? 2;
+  const id = f.id ?? "";
+  const latest = s.manualRuns.get(id)?.find((row) => Date.parse(row.confirmed_at ?? "") <= at);
+  return latest?.total.dns ?? capturedStatus(s, id)?.totals.dns ?? 0;
 }
 
 /** How long each stage of a change takes in the demo. */
@@ -543,9 +565,13 @@ export function seed(fixtures: Fixtures, now = Date.now(), consoleIcon?: string)
   // The offline edge missed the last change: core names it, the edge has not applied it.
   config["e-cabin"] = { id: hex("config:1"), namedAt: now - 2 * HOUR, activeAt: null };
 
-  const state: DemoState = { startedAt: now, fixtures, unifi, edges, profiles, bundles, feeds, ended: {}, devices, logs, alerts, config, configSeq: 1, extension: placeholderBuilds };
-  for (const b of bundles) b.built = bundleEntries(state, b);
+  const state: DemoState = { startedAt: now, fixtures, unifi, edges, profiles, bundles, feeds, manualRuns: new Map(), ended: {}, devices, logs, alerts, config, configSeq: 1, extension: placeholderBuilds };
   attachLogWatcher(state);
-  initInvestigate(state, now);
+  const { rules } = initInvestigate(state, now);
+  // The two kids' lists are generated here and have no captured runs.
+  for (const id of ["kids-video", "kids-social"]) {
+    recordManualRun(state, id, now - 24 * HOUR, { dns: rules.filter((r) => r.feed === id).length });
+  }
+  for (const b of bundles) b.built = bundleEntries(state, b);
   return state;
 }

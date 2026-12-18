@@ -100,7 +100,8 @@ export function EmptyOverrides({ showAll }: { showAll: () => void }) {
   );
 }
 
-export function SettingLabel({ label, help, htmlFor }: { label: string; help: string; htmlFor?: string }) {
+export function SettingLabel({ label, help, htmlFor }: { label: string; help?: string; htmlFor?: string }) {
+  if (!help) return htmlFor ? <label htmlFor={htmlFor}>{label}</label> : label;
   return (
     <span className="setting-label">
       {htmlFor ? <label htmlFor={htmlFor}>{label}</label> : label}

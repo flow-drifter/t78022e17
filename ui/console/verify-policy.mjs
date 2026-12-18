@@ -32,7 +32,17 @@ try {
   assert.equal(await field("IPv6 DNS").innerText(), "Reject");
   await button("Enforce");
   await expand("Advanced");
-  await field("Grace after DNS expiry (seconds)").fill("456");
+  const help = field("Help for Allow addresses from DNS answers");
+  const toggle = field("Allow addresses from DNS answers");
+  const checked = await toggle.getAttribute("aria-checked");
+  await help.focus();
+  await p.keyboard.press("Enter");
+  await p.locator(".setting-explanation").filter({ hasText: "grace period" }).waitFor();
+  await p.keyboard.press("Escape");
+  await p.locator(".setting-explanation").waitFor({ state: "hidden" });
+  assert.equal(await toggle.getAttribute("aria-checked"), checked);
+  assert.ok(await help.evaluate((button) => document.activeElement === button));
+  assert.equal(await field("Grace after DNS expiry (seconds)").count(), 0);
   await field("Confirm access before answering").click();
   assert.doesNotMatch(await panel.innerText(), /When the set is full/);
   await save();
@@ -41,6 +51,11 @@ try {
   assert.equal(await repaired.count(), 0);
   await p.locator(".segments button").filter({ hasText: "Resolved" }).click();
   assert.match(await repaired.innerText(), /Operational/);
+  const gap = p.locator(".workspace tbody tr").filter({ hasText: "DNS protection interrupted" });
+  assert.match(await gap.innerText(), /Security/);
+  await gap.locator("td:first-child > a").click();
+  assert.match(await panel.innerText(), /warning.*75 seconds.*Protection lost.*Protection restored/s);
+  await button("Close details");
   await repaired.locator("td:first-child > a").click();
   assert.match(await panel.innerText(), /recreated the missing UniFi rule/);
   assert.match(await panel.innerText(), /PicketEdge:DNS:Guest Wi-Fi:IPv4/);
@@ -54,7 +69,7 @@ try {
   assert.doesNotMatch(await panel.innerText(), /cleanup pending|Review cleanup|Picket marker|IPv4|IPv6|DNS protection|View alert/);
   await show(home + "/settings");
   await expand("Advanced");
-  assert.equal(await field("Grace after DNS expiry (seconds)").inputValue(), "456");
+  assert.equal(await field("Confirm access before answering").getAttribute("aria-checked"), "true");
   await button("Off");
   assert.doesNotMatch(await panel.innerText(), /Advanced/);
   await button("Cancel");
@@ -62,6 +77,18 @@ try {
   assert.doesNotMatch(await panel.innerText(), /cleanup pending/);
   await show("networks/1db0981e-6823-4a8a-91b3-00ff8c683d43");
   assert.match(await panel.innerText(), /Assignment pending/);
+
+  const grace = p.getByLabel("Grace after DNS expiry (seconds)", { exact: true });
+  const globalSettings = new URL("../../target/console/Picket.html#settings/firewall/grace-after-dns-expiry-seconds", import.meta.url);
+  await p.goto(globalSettings.href);
+  await p.locator('input[aria-label="Grace after DNS expiry (seconds)"]:focus').waitFor();
+  assert.equal(await grace.inputValue(), "120");
+  await grace.fill("456");
+  await button("Apply Changes");
+  await p.locator(".toast").filter({ hasText: "Changes saved" }).waitFor();
+  await show(home + "/settings");
+  await p.goto(globalSettings.href);
+  assert.equal(await grace.inputValue(), "456");
 
   await show("groups/quad9/settings");
   await expand("Failover order");
@@ -152,7 +179,10 @@ try {
   assert.deepEqual(await switchSpacing(), [12, 16, 16]);
   assert.match(await panel.innerText(), /3 signatures/);
   await expand("Rule handling");
-  assert.match(await panel.innerText(), /Suricata .IDS.*Keep originals/s);
+  const signatures = "Suricata (IDS) rules";
+  assert.equal(await field(signatures).innerText(), "Replace");
+  await select(signatures, "Aggregate");
+  await field("Expire missing Suricata (IDS) rules after").fill("14d");
   assert.doesNotMatch(await panel.innerText(), /Browser rules/);
   await select("DNS rules", "Ignore");
   await select("IP rules", "Ignore");
@@ -160,7 +190,15 @@ try {
   await show("feeds/local-ids");
   await show("feeds/community-ids/settings");
   await expand("Rule handling");
-  assert.match(await panel.innerText(), /DNS rules.*Ignore.*IP rules.*Ignore.*Keep originals/s);
+  assert.match(await panel.innerText(), /DNS rules.*Ignore.*IP rules.*Ignore.*Suricata .*Aggregate/s);
+  assert.equal(await field("Expire missing Suricata (IDS) rules after").inputValue(), "14d");
+  await select(signatures, "Ignore");
+  await save();
+  await show("feeds/local-ids");
+  await show("feeds/community-ids/settings");
+  await expand("Rule handling");
+  assert.equal(await field(signatures).innerText(), "Ignore");
+  assert.equal(await field("Expire missing Suricata (IDS) rules after").count(), 0);
   await show("feeds/local-ids/settings");
   assert.match(await panel.innerText(), /Suricata .IDS.*Keep originals/s);
   assert.doesNotMatch(await panel.innerText(), /Rule handling|Update thresholds/);

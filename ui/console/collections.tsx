@@ -547,6 +547,7 @@ function table(data: Data, page: List, range: TimeSpan): Table {
       rows: logs.map((l) => {
         const { device, trial } = required(sources.get(l.id), "query source");
         const stamp = timestamp(l.ts);
+        const domain = data.display(l.qname);
         const lookup = [];
         if (lookupsOf(l).length) lookup.push("inline");
         if (l.async_waterfall?.spans.length) lookup.push("background");
@@ -573,9 +574,9 @@ function table(data: Data, page: List, range: TimeSpan): Table {
           ].join(" "),
           cells: [
             cell(
-              l.qname,
+              domain,
               <div className="query-name">
-                {name(data.display(l.qname), <Globe />).text}
+                {name(domain, <Globe />).text}
                 <small>{stamp}</small>
               </div>,
             ),

@@ -13,7 +13,7 @@ import { required } from "./required";
 import type { Alert, LogRecord } from "../src/api/types";
 import { attention } from "./attention";
 import { captureQueries, deviceIdOf, deviceMacOf, mac } from "./unifi";
-import { BUILD_MS, EMMA, KIDS, LISTED, areaOfKind, compareKeyDesc, hex, iso, logCursorKey, observeDemoLogs, pageByKey, startBuild, type DemoBundle, type DemoState } from "./seed";
+import { capturedStatus, recordManualRun, BUILD_MS, EMMA, KIDS, LISTED, areaOfKind, compareKeyDesc, hex, iso, logCursorKey, observeDemoLogs, pageByKey, startBuild, type DemoBundle, type DemoState } from "./seed";
 import { getEvidencePerAlert, onEvidenceCapChange } from "./system";
 import { lookupsOf } from "./trace";
 
@@ -35,8 +35,6 @@ const HOUR = 60 * MIN;
 /** How long an online edge takes to confirm a revoke, and core to raise a resolved alert whose condition holds. */
 const ACK_MS = 6 * SEC;
 const RERAISE_MS = 8 * SEC;
-/** The feed run the seeded bundles were built from (demo/api.ts `bundleStatus`). */
-const SEEDED_RUN = 3;
 
 interface Allow extends Rec {
   edge: string;
@@ -101,8 +99,6 @@ interface Investigate {
   results: Rec[];
   queue: Rec[];
   rules: Rule[];
-  /** When each manual list gained a rule: a new run of the feed each time. */
-  appends: Record<string, number[]>;
   /** Independently stored per-alert evidence copies captured at log insertion time. */
   evidence: Map<number, AlertEvidenceStore>;
   nextEvidenceId: number;
@@ -432,7 +428,7 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
   const first = s.profiles.find((p) => p.id === "default");
   if (first && (first.lookup_providers ?? []).length === 0) first.lookup_providers = [{ provider: "q9", timing: "before_answer", include_bundles: [], exclude_bundles: [] }] as typeof first.lookup_providers;
 
-  const inv: Investigate = { allows, history, reraise: new Map(), results, queue, rules, appends: {}, evidence: new Map(), nextEvidenceId: 1 };
+  const inv: Investigate = { allows, history, reraise: new Map(), results, queue, rules, evidence: new Map(), nextEvidenceId: 1 };
   for (const a of s.alerts) ensureAlertStore(inv, s, a, s.logs);
   observeDemoLogs(s, (added) => captureLogsForAlerts(inv, s, added));
   onEvidenceCapChange(s, (cap) => {
@@ -758,9 +754,13 @@ function evidence(inv: Investigate, s: DemoState, a: Alert, q: URLSearchParams) 
 }
 
 /** The run of each feed a bundle's build holds: a rule added to a list is in the bundle once it is built again. */
-function feedRuns(inv: Investigate, b: DemoBundle, built: boolean) {
+function feedRuns(s: DemoState, b: DemoBundle, built: boolean) {
   const feeds = built ? Object.keys(b.built) : (b.def.feeds ?? []).map((f) => f.feed ?? "");
-  return Object.fromEntries(feeds.map((f) => [f, SEEDED_RUN + (inv.appends[f] ?? []).filter((at) => !built || at + BUILD_MS <= b.builtAt).length]));
+  return Object.fromEntries(feeds.map((id) => {
+    const latest = s.manualRuns.get(id)?.find((run) => !built || Date.parse(run.confirmed_at ?? "") + BUILD_MS <= b.builtAt);
+    const baseline = capturedStatus(s, id)?.latest_run?.id ?? (s.feeds.find((f) => f.id === id)?.provider ? 3 : 0);
+    return [id, latest?.id ?? baseline];
+  }));
 }
 
 /** What a block bundle answers when the rule decides. */
@@ -770,7 +770,7 @@ function blockOutcome(r: Rule): unknown {
 }
 
 /** `GET bundles/{id}/explain`: the bundle's rules as its lists stand now, each list by the bundle's kind. */
-function explain(inv: Investigate, b: DemoBundle, q: URLSearchParams) {
+function explain(s: DemoState, inv: Investigate, b: DemoBundle, q: URLSearchParams) {
   const name = (q.get("name") ?? "").toLowerCase().replace(/\.$/, "");
   const feeds = new Set((b.def.feeds ?? []).map((f) => f.feed ?? ""));
   const hits = inv.rules.filter((r) => feeds.has(r.feed) && under(name, r.name));
@@ -793,7 +793,7 @@ function explain(inv: Investigate, b: DemoBundle, q: URLSearchParams) {
     name,
     outcome,
     step: winner ? (winner.does === "rewrite" ? "rewrite" : "network") : null,
-    feed_runs: feedRuns(inv, b, false),
+    feed_runs: feedRuns(s, b, false),
     matches: hits.map((r) => ({ feed: r.feed, rule: r.text, line: r.line, role: r === winner ? "decisive" : "overridden", format: "adblock", rule_type: "dns", value: name })),
   };
 }
@@ -804,22 +804,22 @@ function appendLines(s: DemoState, inv: Investigate, feed: string, body: unknown
   if (!f) return refuse(404, "not_found", "no such feed");
   if (f.provider) return refuse(409, "conflict", "only a manual list can be edited");
   const lines = Array.isArray((body as { lines?: unknown } | undefined)?.lines) ? ((body as { lines: unknown[] }).lines.filter((l) => typeof l === "string") as string[]) : [];
-  let changed = false;
+  let added = 0;
   for (const text of lines) {
     const m = /^(@@)?\|\|([a-z0-9_.-]+)\^$/i.exec(text.trim());
     if (!m?.[2]) return refuse(422, "invalid", `the demo adds only rules of the form ||name^ or @@||name^, not ${text}`);
     if (inv.rules.some((r) => r.feed === feed && r.text === text.trim())) continue;
     const last = Math.max(0, ...inv.rules.filter((r) => r.feed === feed).map((r) => r.line));
     inv.rules.push({ feed, text: text.trim(), line: last + 1, name: m[2].toLowerCase(), does: m[1] ? "allow" : "block" });
-    changed = true;
+    added++;
   }
-  if (changed) {
-    (inv.appends[feed] ??= []).push(now);
+  if (added) {
+    recordManualRun(s, feed, now, { dns: added });
     for (const b of s.bundles) {
       if ((b.def.feeds ?? []).some((x) => x.feed === feed)) startBuild(s, b, now);
     }
   }
-  return ok({ version: hex(`file:${feed}:${(inv.appends[feed] ?? []).length}`, 16), changed });
+  return ok({ version: (s.manualRuns.get(feed)?.[0] ?? capturedStatus(s, feed)?.latest_run)?.version, changed: added > 0 });
 }
 
 /** A record's detail with what the Investigate pages read beside it: every bundle version the profile used, and when a cached answer was received. */
@@ -928,19 +928,18 @@ export function withInvestigate(inner: Inner): Inner {
 
     if (seg[0] === "bundles" && seg.length === 3 && method === "GET") {
       const b = s.bundles.find((x) => x.def.id === seg[1]);
-      if (b && seg[2] === "explain") return ok(explain(inv, b, q));
+      if (b && seg[2] === "explain") return ok(explain(s, inv, b, q));
       if (b && seg[2] === "status") {
         const a = pass();
-        return a.status === 200 ? ok({ ...(a.body as Rec), feed_runs: feedRuns(inv, b, true) }) : a;
+        return a.status === 200 ? ok({ ...(a.body as Rec), feed_runs: feedRuns(s, b, true) }) : a;
       }
     }
     if (method === "GET" && path === "/bundle-status") {
       const a = pass();
       if (a.status !== 200 || !Array.isArray(a.body)) return a;
-      const own = inv;
       return ok((a.body as Rec[]).map((st) => {
         const b = s.bundles.find((x) => x.def.id === st.bundle);
-        return b ? { ...st, feed_runs: feedRuns(own, b, true) } : st;
+        return b ? { ...st, feed_runs: feedRuns(s, b, true) } : st;
       }));
     }
     // The hold ends with the decision, and its alert with it.

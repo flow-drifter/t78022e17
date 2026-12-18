@@ -142,6 +142,30 @@ describe("a feed's updates", () => {
     }
   });
 
+  it("keeps each manual feed's latest edit consistent across status, runs, Explain and the next build", () => {
+    const { request } = demo();
+    const status = (id: string) => request<Schemas["FeedStatus"]>("GET", `/feeds/${id}/status`).body;
+    const canaries = status("canaries");
+    expect(canaries.latest_run).toMatchObject({ feed_id: "canaries", id: 1 });
+    const before = status("manual-block");
+    const append = () => request("POST", "/feeds/manual-block/file/lines", { lines: ["||new.example^"] }, 1000);
+    expect(append().body).toMatchObject({ changed: true });
+    expect(append().body).toMatchObject({ changed: false });
+    const updated = status("manual-block");
+    const run = updated.latest_run;
+    expect(run).toMatchObject({ id: 8, feed_id: "manual-block", added: { dns: 1 }, total: { dns: 3 } });
+    expect(updated.last_change).not.toEqual(before.last_change);
+    expect(updated.last_change).toEqual(run?.confirmed_at);
+    const statuses = request<Schemas["FeedStatusPage"]>("GET", "/feed-status").body.items;
+    expect(statuses.find((f) => f.feed === "manual-block")).toEqual(updated);
+    expect(request("GET", "/feeds/manual-block/runs/8").body).toMatchObject({ run });
+    expect(request<{ items: Schemas["RunRow"][] }>("GET", "/feeds/manual-block/runs").body.items.map((r) => r.id)).toEqual([8, 7, 2]);
+    expect(request("GET", "/bundles/block-common/explain?name=new.example").body).toMatchObject({ feed_runs: { "manual-block": 8 } });
+    expect(request("GET", "/bundles/block-common/status", undefined, 4000).body).toMatchObject({ feed_runs: { "manual-block": 8 } });
+    expect(status("canaries")).toEqual(canaries);
+    expect(request("GET", "/feeds/canaries/runs/7").status).toBe(404);
+  });
+
   it("open for every feed that lists them", () => {
     const { state, request } = demo();
     for (const f of state.feeds) {
@@ -205,7 +229,7 @@ describe("a bundle's figures", () => {
     expect(status(3_100).feed_runs["manual-block"]).toBe(run);
     // That build ended before this append, though nothing read it: its figures are kept.
     append("two.example", 6_000);
-    expect(read(request, 6_100)).toMatchObject({ keys: before - 184_000 + 73_990, building: true });
+    expect(read(request, 6_100)).toMatchObject({ keys: before + 1 - 184_000 + 73_990, building: true });
     expect(status(6_100).feed_runs["manual-block"]).toBe(run + 1);
     expect(status(9_000).feed_runs["manual-block"]).toBe(run + 2);
   });

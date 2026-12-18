@@ -24,9 +24,13 @@ Links in the tables open the old demo on localhost. This pass checked the old ro
 | [Preset catalogue](http://localhost:5173/feed-providers?presets=all) | Keep preset dropdowns in the editors. Omit the separate catalogue. |
 | [Editors](http://localhost:5173/new/feed) and [password](http://localhost:5173/settings/password) | Hide internal IDs and support lookup by ID. Keep the editable profile DNS name and necessary external identifiers. Remove the demo password minimum. |
 
-**Implemented in the demo.** The five [profile firewall settings](http://localhost:5173/profiles/default/settings/firewall) now appear under [Networks](http://localhost:5173/networks) → Settings → Advanced when the firewall is active. The acknowledgement timeout stays on the gateway. Production still needs a network policy model and enforcement changes.
+**Implemented in the demo.** Four [profile firewall settings](http://localhost:5173/profiles/default/settings/firewall) now appear under [Networks](http://localhost:5173/networks) → Settings → Advanced when the firewall is active. Set one grace period after DNS expiry under Manage → Settings → Destination firewall. The acknowledgement timeout stays on the gateway. Production still needs a network policy model and enforcement changes.
 
-[Queries](http://localhost:5173/queries) now keeps the search, filters, exact range, zoom and selection in the address bar. [Traffic alerts](http://localhost:5173/alerts/108) with stored evidence have a separate tab with a copy count, paging, JSON download and a current list check. Download the original response bytes when the selected copy includes them.
+[Queries](http://localhost:5173/queries) now keeps the search, filters, exact range, zoom and selection in the address bar. [Traffic alerts](http://localhost:5173/alerts/108) with stored evidence have a separate tab with a copy count, paging, JSON download and a current list check. Export evidence includes each available original DNS response as Base64 in the JSON file.
+
+### Original Suricata signatures
+
+The demo offers Replace, Aggregate and Ignore for downloaded Suricata signatures, separately from extracted DNS and IP rules. Manual lists retain their originals. Core currently supports modes for DNS, IP and browser entries. Add a signature mode and apply the selected expiry when generating bundle downloads. Test mixed Block bundles and IDS-only bundles, including cases where all signature sources are ignored.
 
 ### Lookup provider backoff
 

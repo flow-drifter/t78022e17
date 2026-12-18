@@ -1,12 +1,16 @@
 import { useId, useState } from "react";
 import { ListFilter, ShieldCheck } from "lucide-react";
-import type { FeedDef, FeedFormat, Modes } from "../src/api/schema";
+import type { FeedDef, FeedFormat, ModeSpec, Modes } from "../src/api/schema";
 import { feedDefaults } from "../src/test/feed-core";
 import { parseDuration } from "../src/lib/format";
 import { Choice, SettingLabel, SettingsGroup, Toggle } from "./shared";
 
-type Settings = Pick<FeedDef, "update_gates" | "modes" | "format_options">;
-const types = { dns: "DNS", ip: "IP", browser: "Browser" };
+// The fourth output mode is proposed for Core. Keep it local to the preview.
+export type FeedModes = Modes & { suricata?: ModeSpec };
+type Settings = Pick<FeedDef, "update_gates" | "format_options"> & {
+  modes?: FeedModes;
+};
+const types = { dns: "DNS", ip: "IP", browser: "Browser", suricata: "Suricata (IDS)" };
 
 function initial(feed?: FeedDef): Settings {
   const { update_gates, modes, format_options } = feed ?? {};
@@ -15,8 +19,9 @@ function initial(feed?: FeedDef): Settings {
 
 export function ruleModes(format: FeedFormat, selected: Settings["modes"]) {
   const defaults = feedDefaults(format, false) as Settings;
-  const available = (Object.keys(types) as (keyof Modes)[]).filter((type) =>
-    type === "dns" || (type === "ip" ? format !== "hosts" : format === "adblock"));
+  const available = (Object.keys(types) as (keyof typeof types)[]).filter((type) =>
+    type === "dns" || (type === "ip" && format !== "hosts") ||
+    (type === "browser" && format === "adblock") || (type === "suricata" && format === "suricata"));
   return { available, modes: { ...defaults.modes, ...selected }, types };
 }
 
@@ -27,8 +32,7 @@ export function useFeedPolicy(feed: FeedDef | undefined, format: FeedFormat, dow
   const gates = { ...defaults.update_gates, ...draft.update_gates };
   const { modes, available } = ruleModes(format, draft.modes);
   const limit = Number((100 * (gates.max_change_ratio ?? 0.5)).toFixed(8));
-  const active = available.filter((k) => modes[k]?.mode !== "drop").map((k) => types[k]);
-  if (format === "suricata") active.push("IDS");
+  const active = available.filter((k) => modes[k]?.mode !== "drop").map((k) => k === "suricata" ? "IDS" : types[k]);
 
   function changes() {
     if (downloaded) {
@@ -87,7 +91,9 @@ export function useFeedPolicy(feed: FeedDef | undefined, format: FeedFormat, dow
         const mode = modes[key]?.mode ?? "replace";
         return <div className="field" key={key}>
           <SettingLabel label={types[key] + " rules"}
-            help="Replace uses only the latest list. Aggregate keeps missing rules until they expire. Ignore skips this rule type." />
+            help={key === "suricata"
+              ? "Controls the original signatures published in .rules files. Replace uses the latest signatures, Aggregate keeps missing ones until expiry, and Ignore omits them. DNS and IP rules are independent."
+              : "Replace uses only the latest list. Aggregate keeps missing rules until they expire. Ignore skips this rule type."} />
           <Choice label={types[key] + " rules"} value={mode}
             options={[["replace", "Replace"], ["aggregate", "Aggregate"], ["drop", "Ignore"]]}
             onChange={(value) => set({ ...draft, modes: { ...draft.modes, [key]: { mode: value } } })} />
@@ -100,7 +106,6 @@ export function useFeedPolicy(feed: FeedDef | undefined, format: FeedFormat, dow
           </div>}
         </div>;
       })}
-      {signatures}
     </SettingsGroup>
   </>;
   return { fields, formatFields: <>{subdomains}{!downloaded && signatures}</>, changes,
