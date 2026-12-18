@@ -132,7 +132,8 @@ export function BundleHolds({ bundle, d }: { bundle: BundleDef; d: BundleDetail 
                                 st.narrowed_subtrees > 0 ? `${formatNumber(st.narrowed_subtrees)} narrowed subtrees` : "",
                                 omitted > 0 ? `${formatNumber(omitted)} omitted entries` : "",
                               ].filter(Boolean);
-                              return ` ${formatNumber(st.rules)} rules (${formatNumber(st.exact_domains + st.subs_domains + st.subs_only_domains)} domains, ${formatNumber(st.ipv4_cidrs + st.ipv6_cidrs)} IP CIDRs; SIDs ${st.base_sid}–${st.end_sid}${notes.length > 0 ? `; ${notes.join(", ")}` : ""}).`;
+                              const noteSuffix = notes.length > 0 ? `; ${notes.join(", ")}` : "";
+                              return ` ${formatNumber(st.rules)} rules (${formatNumber(st.exact_domains + st.subs_domains + st.subs_only_domains)} domains, ${formatNumber(st.ipv4_cidrs + st.ipv6_cidrs)} IP CIDRs; SIDs ${st.base_sid}–${st.end_sid}${noteSuffix}).`;
                             })()
                           : " Waiting for its first build."}
                       </span>

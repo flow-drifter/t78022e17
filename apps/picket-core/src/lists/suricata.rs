@@ -52,7 +52,6 @@ use serde::{Deserialize, Serialize};
 use crate::config::model::{BundleDef, BundlePurpose};
 use crate::scheduler::{BoxFuture, HeavyJob, Step};
 use crate::state::SharedState;
-use crate::store::StoreError;
 use crate::store::keys::{KeyRegistry, KeySetView, KeyWalk, ShardRunWalk};
 
 /// Minimum Suricata engine version required by generated dataset rules (`match subdomain`).
@@ -785,16 +784,64 @@ fn for_each_v6_cidr(mut first: u128, last: u128, mut f: impl FnMut(Ipv6Addr, u32
     }
 }
 
-/// Renders `picket-<bundle>.rules` deterministically (no build timestamp) and returns the rule
-/// text and total emitted rules.
-fn render_rules_file(
+struct DomainProto {
+    proto: &'static str,
+    dst_net: &'static str,
+    label: &'static str,
+    flow_opt: &'static str,
+    buf_kw: &'static str,
+    lowercase: bool,
+    sid_offset: u32,
+}
+
+// DNS uses `$HOME_NET any -> any any` so client queries to LAN resolvers (including Picket
+// edge) and rogue external resolvers are both inspected, matching ET Open convention.
+const DOMAIN_PROTOS: [DomainProto; 4] = [
+    DomainProto {
+        proto: "dns",
+        dst_net: "any",
+        label: "DNS",
+        flow_opt: "",
+        buf_kw: "dns.query;",
+        lowercase: true,
+        sid_offset: 0,
+    },
+    DomainProto {
+        proto: "tls",
+        dst_net: "$EXTERNAL_NET",
+        label: "TLS SNI",
+        flow_opt: "flow:to_server,established; ",
+        buf_kw: "tls.sni;",
+        lowercase: true,
+        sid_offset: 3,
+    },
+    DomainProto {
+        proto: "quic",
+        dst_net: "$EXTERNAL_NET",
+        label: "QUIC SNI",
+        flow_opt: "flow:to_server; ",
+        buf_kw: "quic.sni;",
+        lowercase: true,
+        sid_offset: 6,
+    },
+    DomainProto {
+        proto: "http",
+        dst_net: "$EXTERNAL_NET",
+        label: "HTTP host",
+        flow_opt: "flow:to_server,established; ",
+        buf_kw: "http.host;",
+        lowercase: false,
+        sid_offset: 9,
+    },
+];
+
+fn render_domain_rules(
+    out: &mut String,
     bundle: &str,
     purpose: BundlePurpose,
     base_sid: u32,
     datasets: [(DatasetKind, DatasetMeta); 3],
-    v4_chunks: &[Vec<String>],
-    v6_chunks: &[Vec<String>],
-) -> (String, u64) {
+) -> u64 {
     let is_allow = purpose == BundlePurpose::Allow;
     let verb = if is_allow { "allow" } else { "block" };
     let purpose_tag = purpose.as_str();
@@ -803,71 +850,9 @@ fn render_rules_file(
     } else {
         "flowbits:isnotset,picket.allow.name;"
     };
-    let ip_dedup_fb = dataset_name(bundle, "ip");
-    let ip_flowbit = if is_allow {
-        "flowbits:set,picket.allow.ip; flowbits:noalert;".to_string()
-    } else {
-        format!(
-            "flowbits:isnotset,picket.allow.ip; flowbits:isnotset,{ip_dedup_fb}; flowbits:set,{ip_dedup_fb};"
-        )
-    };
-
-    let mut out = String::new();
-    out.push_str(&format!(
-        "# Picket generated Suricata rules for bundle {bundle} ({purpose_tag})\n"
-    ));
-    out.push_str(&format!(
-        "# Requires Suricata >= {MIN_SURICATA_VERSION} (dataset match subdomain)\n"
-    ));
-    out.push_str(&format!(
-        "# SID block: {base_sid}..{}\n",
-        base_sid + SID_BLOCK_SIZE - 1
-    ));
-    if is_allow {
-        out.push_str(
-            "# Note: flowbits are flow-scoped (not transaction-scoped); an allow match on a\n\
-             # multiplexed flow (e.g., TCP DNS or HTTP keep-alive) suppresses later Picket name\n\
-             # alerts on that same flow until the flow expires.\n",
-        );
-    }
-
     let mut rules = 0u64;
-
-    // Protocol definitions: (proto, dst_net, label, flow_opt, buffer, needs_to_lowercase, sid_base_offset)
-    // DNS uses `$HOME_NET any -> any any` so client queries to LAN resolvers (including Picket
-    // edge) and rogue external resolvers are both inspected, matching ET Open convention.
-    let protos: [(&str, &str, &str, &str, &str, bool, u32); 4] = [
-        ("dns", "any", "DNS", "", "dns.query;", true, 0),
-        (
-            "tls",
-            "$EXTERNAL_NET",
-            "TLS SNI",
-            "flow:to_server,established; ",
-            "tls.sni;",
-            true,
-            3,
-        ),
-        (
-            "quic",
-            "$EXTERNAL_NET",
-            "QUIC SNI",
-            "flow:to_server; ",
-            "quic.sni;",
-            true,
-            6,
-        ),
-        (
-            "http",
-            "$EXTERNAL_NET",
-            "HTTP host",
-            "flow:to_server,established; ",
-            "http.host;",
-            false,
-            9,
-        ),
-    ];
-
-    for (proto, dst_net, proto_label, flow_opt, buf_kw, lowercase, proto_off) in protos {
+    for p in &DOMAIN_PROTOS {
+        let lc = if p.lowercase { "to_lowercase; " } else { "" };
         for (kind, meta) in datasets {
             if meta.count == 0 {
                 continue;
@@ -876,26 +861,52 @@ fn render_rules_file(
             let file = format!("picket-{bundle}-{}.lst", kind.file_suffix());
             let memcap = dataset_memcap_mib(meta.count, meta.decoded_bytes);
             let hashsize = dataset_hashsize(meta.count);
-            let sid = base_sid + proto_off + kind.sid_offset();
-            let lc = if lowercase { "to_lowercase; " } else { "" };
+            let sid = base_sid + p.sid_offset + kind.sid_offset();
             let dp = if kind == DatasetKind::Subs {
                 "dotprefix; "
             } else {
                 ""
             };
-            let match_sub = if matches!(kind, DatasetKind::Subs | DatasetKind::SubsOnly) {
-                ",match subdomain"
-            } else {
+            let match_sub = if kind == DatasetKind::Exact {
                 ""
+            } else {
+                ",match subdomain"
             };
             out.push_str(&format!(
-                "alert {proto} $HOME_NET any -> {dst_net} any (msg:\"Picket [{bundle}] {proto_label} {verb} ({})\"; {flow_opt}{buf_kw} {lc}{dp}dataset:isset,{ds},type string{match_sub},load {file},memcap {memcap}mb,hashsize {hashsize}; {name_flowbit} metadata:picket_bundle {bundle}, picket_purpose {purpose_tag}; requires: version >= {MIN_SURICATA_VERSION}; sid:{sid}; rev:1;)\n",
+                "alert {} $HOME_NET any -> {} any (msg:\"Picket [{bundle}] {} {verb} ({})\"; {}{} {lc}{dp}dataset:isset,{ds},type string{match_sub},load {file},memcap {memcap}mb,hashsize {hashsize}; {name_flowbit} metadata:picket_bundle {bundle}, picket_purpose {purpose_tag}; requires: version >= {MIN_SURICATA_VERSION}; sid:{sid}; rev:1;)\n",
+                p.proto,
+                p.dst_net,
+                p.label,
                 kind.label(),
+                p.flow_opt,
+                p.buf_kw,
             ));
             rules += 1;
         }
     }
+    rules
+}
 
+fn render_ip_rules(
+    out: &mut String,
+    bundle: &str,
+    purpose: BundlePurpose,
+    base_sid: u32,
+    v4_chunks: &[Vec<String>],
+    v6_chunks: &[Vec<String>],
+) -> u64 {
+    let is_allow = purpose == BundlePurpose::Allow;
+    let verb = if is_allow { "allow" } else { "block" };
+    let purpose_tag = purpose.as_str();
+    let ip_dedup_fb = dataset_name(bundle, "ip");
+    let ip_flowbit = if is_allow {
+        "flowbits:set,picket.allow.ip; flowbits:noalert;".to_string()
+    } else {
+        format!(
+            "flowbits:isnotset,picket.allow.ip; flowbits:isnotset,{ip_dedup_fb}; flowbits:set,{ip_dedup_fb};"
+        )
+    };
+    let mut rules = 0u64;
     let mut ip_idx = 0usize;
     for (fam_label, chunks) in [("IPv4", v4_chunks), ("IPv6", v6_chunks)] {
         for (chunk_no, chunk) in chunks.iter().enumerate() {
@@ -913,8 +924,41 @@ fn render_rules_file(
             rules += 1;
         }
     }
+    rules
+}
 
-    (out, rules)
+/// Renders `picket-<bundle>.rules` deterministically (no build timestamp) and returns the rule
+/// text and total emitted rules.
+fn render_rules_file(
+    bundle: &str,
+    purpose: BundlePurpose,
+    base_sid: u32,
+    datasets: [(DatasetKind, DatasetMeta); 3],
+    v4_chunks: &[Vec<String>],
+    v6_chunks: &[Vec<String>],
+) -> (String, u64) {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "# Picket generated Suricata rules for bundle {bundle} ({})\n",
+        purpose.as_str()
+    ));
+    out.push_str(&format!(
+        "# Requires Suricata >= {MIN_SURICATA_VERSION} (dataset match subdomain)\n"
+    ));
+    out.push_str(&format!(
+        "# SID block: {base_sid}..{}\n",
+        base_sid + SID_BLOCK_SIZE - 1
+    ));
+    if purpose == BundlePurpose::Allow {
+        out.push_str(
+            "# Note: flowbits are flow-scoped (not transaction-scoped); an allow match on a\n\
+             # multiplexed flow (e.g., TCP DNS or HTTP keep-alive) suppresses later Picket name\n\
+             # alerts on that same flow until the flow expires.\n",
+        );
+    }
+    let domain_rules = render_domain_rules(&mut out, bundle, purpose, base_sid, datasets);
+    let ip_rules = render_ip_rules(&mut out, bundle, purpose, base_sid, v4_chunks, v6_chunks);
+    (out, domain_rules + ip_rules)
 }
 
 /// Hashing `Write` adapter so `.tar.gz` bytes are hashed as they stream to disk (O(1) RAM).
@@ -1050,11 +1094,13 @@ fn ensure_sid_block(tx: &rusqlite::Transaction<'_>, bundle: &str) -> Result<u32>
     bail!("all {MAX_SID_BLOCKS} Suricata SID blocks in 1,000,000–1,999,999 are allocated");
 }
 
-fn map_store_err(reg: &KeyRegistry, view: &Arc<KeySetView>, e: StoreError) -> anyhow::Error {
-    if e.is_damage() && Arc::ptr_eq(view, &reg.view(&view.bundle)) {
-        reg.found_damage(&view.bundle, &e);
-    }
-    anyhow::Error::new(e).context(format!("Suricata key set read for bundle {}", view.bundle))
+fn map_store_res<T>(reg: &KeyRegistry, view: &Arc<KeySetView>, r: crate::store::Result<T>) -> Result<T> {
+    r.inspect_err(|e| {
+        if e.is_damage() && Arc::ptr_eq(view, &reg.view(&view.bundle)) {
+            reg.found_damage(&view.bundle, e);
+        }
+    })
+    .with_context(|| format!("Suricata key set read for bundle {}", view.bundle))
 }
 
 /// Removes a bundle's generated Suricata archive and metadata row (and optionally its SID block
@@ -1398,7 +1444,7 @@ impl SuricataJob {
         let datasets = TempDatasets::new(super::dir(&self.state.data_dir), &self.bundle);
 
         if has_key_shards {
-            let walk = view.walk("").map_err(|e| map_store_err(&reg, &view, e))?;
+            let walk = map_store_res(&reg, &view, view.walk(""))?;
             self.view = Some(view);
             Ok(SPhase::WalkKeys {
                 walk,
@@ -1435,7 +1481,7 @@ impl SuricataJob {
         let (walk, emitter, datasets, done) = tokio::task::spawn_blocking(move || {
             let mut n = 0usize;
             while n < KEYS_PER_STEP {
-                match walk.pull().map_err(|e| map_store_err(&reg, &view, e))? {
+                match map_store_res(&reg, &view, walk.pull())? {
                     Some((rev_key, rec)) => {
                         let flags = picket_bundle::Value::from_stored(rec.value).flags();
                         emitter.push(rev_key, flags, &mut datasets)?;
@@ -1502,13 +1548,11 @@ impl SuricataJob {
                         IpShardId::V6
                     };
                     next_shard += 1;
-                    let walk = view
-                        .walk_runs_of(shard)
-                        .map_err(|e| map_store_err(&reg, &view, e))?;
+                    let walk = map_store_res(&reg, &view, view.walk_runs_of(shard))?;
                     active = Some((shard, walk));
                 }
                 if let Some((shard, ref mut walk)) = active {
-                    match walk.pull().map_err(|e| map_store_err(&reg, &view, e))? {
+                    match map_store_res(&reg, &view, walk.pull())? {
                         Some(run) => {
                             classify_run(shard, run, purpose, skip_ips, &mut ips, &mut emitter.stats);
                             processed += 1;
@@ -1638,7 +1682,7 @@ impl SuricataJob {
                 if already_present {
                     return Ok((stats, rel, digest, false));
                 }
-                fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o644))?;
+                fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o640))?;
                 fs::rename(&temp_path, &final_path).with_context(|| {
                     format!("replace {} with {}", final_path.display(), temp_path.display())
                 })?;
