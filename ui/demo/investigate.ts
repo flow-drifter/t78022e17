@@ -796,19 +796,30 @@ function explain(inv: Investigate, b: DemoBundle, q: URLSearchParams) {
   };
 }
 
-/** `POST feeds/{id}/file/lines`: the list gains the lines as one new run, and every bundle holding it is built again. */
+/**
+ * `POST feeds/{id}/file/lines`: the list gains the lines as one new run, and every bundle holding
+ * it is built again. The whole batch is checked first, so a refused one changes nothing.
+ */
 function appendLines(s: DemoState, inv: Investigate, feed: string, body: unknown, now: number): Answer {
   const f = s.feeds.find((x) => x.id === feed);
   if (!f) return refuse(404, "not_found", "no such feed");
   if (f.provider) return refuse(409, "conflict", "only a manual list can be edited");
   const lines = Array.isArray((body as { lines?: unknown } | undefined)?.lines) ? ((body as { lines: unknown[] }).lines.filter((l) => typeof l === "string") as string[]) : [];
+  const parsed: { text: string; m: RegExpExecArray }[] = [];
+  for (const line of lines) {
+    const text = line.trim();
+    const m = /^(@@)?\|\|([a-z0-9_.-]+)\^$/i.exec(text);
+    if (!m) return refuse(422, "invalid", `the demo adds only rules of the form ||name^ or @@||name^, not ${line}`);
+    parsed.push({ text, m });
+  }
+  const mine = inv.rules.filter((r) => r.feed === feed);
+  const texts = new Set(mine.map((r) => r.text));
+  let last = mine.reduce((n, r) => Math.max(n, r.line), 0);
   let changed = false;
-  for (const text of lines) {
-    const m = /^(@@)?\|\|([a-z0-9_.-]+)\^$/i.exec(text.trim());
-    if (!m) return refuse(422, "invalid", `the demo adds only rules of the form ||name^ or @@||name^, not ${text}`);
-    if (inv.rules.some((r) => r.feed === feed && r.text === text.trim())) continue;
-    const last = Math.max(0, ...inv.rules.filter((r) => r.feed === feed).map((r) => r.line));
-    inv.rules.push({ feed, text: text.trim(), line: last + 1, name: m[2].toLowerCase(), does: m[1] ? "allow" : "block" });
+  for (const { text, m } of parsed) {
+    if (texts.has(text)) continue;
+    texts.add(text);
+    inv.rules.push({ feed, text, line: ++last, name: m[2].toLowerCase(), does: m[1] ? "allow" : "block" });
     changed = true;
   }
   if (changed) {

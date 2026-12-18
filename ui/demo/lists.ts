@@ -79,19 +79,71 @@ function listsOf(s: DemoState): Lists {
   return l;
 }
 
-/** A pattern of `files` or `exclude` (modules/download/glob.rs): `*` within a folder, `**` across folders. */
-function glob(pattern: string): RegExp {
-  const literal = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const body = pattern
-    .split(/(\\.|\*\*|\*)/)
-    .map((part) => (part === "**" ? ".*" : part === "*" ? "[^/]*" : /^\\.$/.test(part) ? literal(part.slice(1)) : literal(part)))
-    .join("");
-  return new RegExp(`^${body}$`);
+/** The longest pattern core matches (crates/picket-provider-sdk/src/download/glob.rs `MAX_PATTERN`). */
+const MAX_PATTERN = 512;
+
+/** A pattern segment: `**`, or its characters with null for each `*`. */
+type GlobSeg = "**" | (string | null)[];
+
+/** A pattern's segments, with `\*` and `\\` read as literals (any other `\` is itself). */
+function globSegs(pattern: string): GlobSeg[] {
+  const segs: (string | null)[][] = [[]];
+  for (let i = 0; i < pattern.length; i++) {
+    const c = pattern[i];
+    const cur = segs[segs.length - 1];
+    if (c === "\\" && (pattern[i + 1] === "*" || pattern[i + 1] === "\\")) cur.push(pattern[++i]);
+    else if (c === "/") segs.push([]);
+    else cur.push(c === "*" ? null : c);
+  }
+  return segs.map((t) => (t.length === 2 && t[0] === null && t[1] === null ? "**" : t));
+}
+
+/** One path segment against a pattern segment, `*` any run: one backtrack point, so never exponential. */
+function globSeg(p: (string | null)[], s: string): boolean {
+  let pi = 0;
+  let si = 0;
+  let star = -1;
+  let mark = 0;
+  while (si < s.length) {
+    // Past the pattern's end `p[pi]` is undefined: neither a character nor a `*`.
+    if (p[pi] === s[si]) {
+      pi++;
+      si++;
+    } else if (p[pi] === null) {
+      star = pi++;
+      mark = si;
+    } else if (star >= 0) {
+      pi = star + 1;
+      si = ++mark;
+    } else return false;
+  }
+  while (p[pi] === null) pi++;
+  return pi === p.length;
+}
+
+/**
+ * Whether a pattern of `files` or `exclude` matches the path, as core matches it
+ * (crates/picket-provider-sdk/src/download/glob.rs): `*` within a segment, `**` as a whole segment
+ * across any number of them. One row of states per pattern segment, so a pattern takes at most
+ * path segments × pattern segments steps.
+ */
+export function globMatches(pattern: string, path: string): boolean {
+  if (new TextEncoder().encode(pattern).length > MAX_PATTERN) return false;
+  if (!pattern.includes("*")) return pattern === path;
+  const s = path.split("/");
+  // `next[j]`: the pattern segments after this one match the path segments from `j` on.
+  let next = s.map(() => false).concat(true);
+  let cur = next.map(() => false);
+  for (const seg of globSegs(pattern).reverse()) {
+    for (let j = s.length; j >= 0; j--) cur[j] = seg === "**" ? next[j] || (j < s.length && cur[j + 1]) : j < s.length && next[j + 1] && globSeg(seg, s[j]);
+    [next, cur] = [cur, next];
+  }
+  return next[0];
 }
 
 /** Whether the provider's `files` select the file and no `exclude` entry takes it out. */
 function selects(p: FeedProviderDef, file: string): boolean {
-  const any = (patterns: string[]) => patterns.some((x) => glob(x).test(file));
+  const any = (patterns: string[]) => patterns.some((x) => globMatches(x, file));
   return any((p.files ?? []).map((f) => f.match ?? "")) && !any(p.exclude ?? []);
 }
 
