@@ -182,6 +182,45 @@ describe("adding feeds to a bundle", () => {
     const table2 = await screen.findByRole("table", { name: "Bundle feeds" }, T);
     await waitFor(() => expect(within(table2).getByText("Newer content waits for the next build")).toBeInTheDocument(), T);
   });
+
+  it("sends base_revision on bundle feed edits and retries on 409 intent_changed without losing a concurrent edit", async () => {
+    const user = userEvent.setup();
+    const rev1 = "11111111111111111111111111111111";
+    const rev2 = "22222222222222222222222222222222";
+    const rev3 = "33333333333333333333333333333333";
+    let bundle: Rec = { purpose: "block", feeds: [{ feed: "manual-block" }], hot_max_mib: null, id: "b-ads", max_shard_keys: 1_000_000, name: "Ads", revision: rev1 };
+    let putCount = 0;
+    const { calls } = core([
+      { method: "GET", path: "/bundles", pure: true, body: () => ({ items: [bundle], next_cursor: null }) },
+      { method: "GET", path: "/bundles/b-ads", pure: true, body: () => bundle },
+      {
+        method: "PUT",
+        path: "/bundles/b-ads",
+        body: (c: Call) => {
+          putCount++;
+          if (putCount === 1) {
+            // Another operator added hagezi-light between our GET and PUT.
+            bundle = { ...bundle, feeds: [{ feed: "manual-block" }, { feed: "hagezi-light" }], revision: rev2 };
+            return reply(409, { error: { code: "intent_changed", message: "this bundle changed since its settings were read" } });
+          }
+          expect(c.query.get("base_revision")).toBe(rev2);
+          bundle = { ...(c.body as Rec), revision: rev3 };
+          return { id: "b-ads", entity: bundle, warnings: [] };
+        },
+      },
+    ]);
+    renderApp("/bundles/b-ads");
+    const candidates = await screen.findByRole("table", { name: "Feeds that can be added" }, T);
+    await user.click(within(candidates).getByRole("button", { name: "Add OISD small" }));
+    await user.click(screen.getByRole("button", { name: "Save feeds" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(2), T);
+    expect(mutations(calls)[0]!.query.get("base_revision")).toBe(rev1);
+    expect(mutations(calls)[1]!.query.get("base_revision")).toBe(rev2);
+    expect(mutations(calls)[1]!.body).toMatchObject({
+      id: "b-ads",
+      feeds: [{ feed: "manual-block" }, { feed: "hagezi-light" }, { feed: "oisd-small" }],
+    });
+  });
 });
 
 describe("the built stage of a followed change (#148)", () => {

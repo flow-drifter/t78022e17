@@ -229,6 +229,15 @@ pub struct LookupSaveQuery {
     pub clear_cached_verdicts: Option<bool>,
 }
 
+pub(crate) fn parse_revision(param: &str, value: Option<&str>) -> ApiResult<Option<[u8; 16]>> {
+    match value {
+        None => Ok(None),
+        Some(r) => crate::config::layers::parse_revision(r).map(Some).ok_or_else(|| {
+            ApiError::bad_request(format!("{param}: 32 hex digits, a revision core returned"))
+        }),
+    }
+}
+
 /// `PUT profiles/{id}`'s and `PUT edges/{id}`'s (#71) query string.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 pub struct IntentSaveQuery {
@@ -240,14 +249,26 @@ pub struct IntentSaveQuery {
 
 impl IntentSaveQuery {
     pub(crate) fn opts(&self) -> ApiResult<crate::config::SaveOpts> {
-        let base_revision = match &self.base_revision {
-            None => None,
-            Some(r) => Some(crate::config::layers::parse_revision(r).ok_or_else(|| {
-                ApiError::bad_request("base_revision: 32 hex digits, a revision core returned")
-            })?),
-        };
         Ok(crate::config::SaveOpts {
-            base_revision,
+            base_revision: parse_revision("base_revision", self.base_revision.as_deref())?,
+            ..Default::default()
+        })
+    }
+}
+
+/// `PUT bundles/{id}`'s query string.
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+pub struct BundleSaveQuery {
+    /// The `revision` of the bundle (`GET bundles/{id}`) the body was composed from. The save is
+    /// refused with `409 intent_changed` unless the bundle still has it, so nothing written since
+    /// that read is lost. Left out, the save is unconditional.
+    pub base_revision: Option<String>,
+}
+
+impl BundleSaveQuery {
+    pub(crate) fn opts(&self) -> ApiResult<crate::config::SaveOpts> {
+        Ok(crate::config::SaveOpts {
+            base_revision: parse_revision("base_revision", self.base_revision.as_deref())?,
             ..Default::default()
         })
     }
@@ -430,6 +451,20 @@ fn entity_routes(r: EntityRoute) -> Routes {
                   peer: Option<axum::Extension<PeerAddr>>,
                   ApiPath(id): ApiPath<String>,
                   ApiQuery(q): ApiQuery<IntentSaveQuery>,
+                  ApiJson(body): ApiJson<Value>| async move {
+                let opts = q.opts()?;
+                update_entity(s, kind, actor(peer), id, opts, body).await
+            },
+        ),
+        EntityKind::Bundle => routes.route(
+            put.query::<BundleSaveQuery>().err(
+                "409",
+                "`intent_changed`: base_revision no longer matches the bundle; read it again. Nothing changed.",
+            ),
+            move |State(s): State<SharedState>,
+                  peer: Option<axum::Extension<PeerAddr>>,
+                  ApiPath(id): ApiPath<String>,
+                  ApiQuery(q): ApiQuery<BundleSaveQuery>,
                   ApiJson(body): ApiJson<Value>| async move {
                 let opts = q.opts()?;
                 update_entity(s, kind, actor(peer), id, opts, body).await

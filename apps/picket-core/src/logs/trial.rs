@@ -48,7 +48,10 @@ use super::record::Rec;
 use super::replay::{self, BundleAt, CandKey, ClientCtx, Value};
 use crate::state::SharedState;
 
-/// Waiting (record, bundle) rows, at most (README §2 Bounded). A policy choice: one hour of a
+/// Trial bundles one profile may run at once: [`check`] checks a record against at most this
+/// many, and [`crate::config::validate`] refuses more.
+pub const MAX_TRIAL_BUNDLES: usize = 64;
+/// Waiting (record, bundle) rows, at most. A policy choice: one hour of a
 /// busy network's allowed queries for one bundle; past it a record is checked without the
 /// bundles that have no head yet, and counted (`analysis_skipped{work="trial_pending"}`).
 pub const MAX_PENDING: i64 = 100_000;
@@ -295,7 +298,14 @@ pub fn check(env: &Env<'_>, r: &Rec, stored: &[WouldBlock]) -> anyhow::Result<Tr
         .profile
         .as_deref()
         .and_then(|p| env.model.profiles.get(p))
-        .map(|profile| profile.trial_bundles.iter().take(64).cloned().collect())
+        .map(|profile| {
+            profile
+                .trial_bundles
+                .iter()
+                .take(MAX_TRIAL_BUNDLES)
+                .cloned()
+                .collect()
+        })
         .unwrap_or_default();
     // A stored result stands even when its bundle left the list since (checked once).
     for wb in stored {
