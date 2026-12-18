@@ -96,8 +96,8 @@ describe("what an edge's status says, in words", () => {
   it("totals the lookup providers checked before answering", () => {
     const profiles = [{ id: "a", lookup_providers: [{ provider: "q9", timing: "before_answer" }, { provider: "slow", timing: "after_answer" }] }, { id: "b", lookup_providers: [{ provider: "q9" }, { provider: "other" }] }];
     const providers = [{ id: "q9", cache: { max_mib: 8 } }, { id: "slow", cache: { max_mib: 64 } }, { id: "other" }];
-    expect(verdictTotal(profiles as never, providers as never)).toBe(10);
-    expect(verdictTotal(undefined, providers as never)).toBeNull();
+    expect(verdictTotal(profiles as never, providers)).toBe(10);
+    expect(verdictTotal(undefined, providers)).toBeNull();
     expect(KEY_RE.test(KEY_B)).toBe(true);
     expect(KEY_RE.test("SHA256:short")).toBe(false);
   });

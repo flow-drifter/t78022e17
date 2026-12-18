@@ -48,6 +48,14 @@ updates:
           - '*'
         update-types:
           - major
+    ignore:
+      # netlink-packet-core 1.0 breaks picket-edge-helper and is incompatible with rtnetlink 0.24,
+      # netlink-packet-route 0.34 and netlink-proto 0.14, which still require 0.9: two versions
+      # fail cargo deny (multiple-versions). Lift once rtnetlink, netlink-packet-route and
+      # netlink-proto move to 1.0.
+      - dependency-name: netlink-packet-core
+        versions:
+          - ">= 0.10"
   # Kept in its own entry rather than the shared `directories` list above so any failure in the
   # nested fixture workspace (which uses relative path dependencies outside its directory) cannot
   # stop updates for the other Cargo workspaces.
