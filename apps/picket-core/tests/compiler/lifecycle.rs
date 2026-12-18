@@ -813,3 +813,151 @@ async fn a_build_without_an_edge_bundle_clears_the_shard_rows() {
     }
     assert_eq!(shards().await, 0, "no shard rows of the old head");
 }
+
+/// #920: `common::settled` catches up bundles whose recorded feed runs lag behind empty/no-op
+/// feed runs so unrelated config commits do not rebuild system bundles or change edge manifests,
+/// while deliberately failing bundles settle without an unbounded rebuild loop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn settled_catches_up_system_bundles_and_bounds_failing_builds() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    let edge = common::edge::FakeEdge::registered(&c, "settled-check").await;
+    settled(&c).await;
+
+    let system = ["allow-common", "block-common", "warn-common"];
+    let model = c.state.config.model().await.unwrap();
+    let rows = c
+        .state
+        .db
+        .read(|db| Ok::<_, anyhow::Error>(picket_core::compiler::store::build_rows(db)?))
+        .await
+        .unwrap();
+    let mut before = std::collections::BTreeMap::new();
+    for id in system {
+        let row = rows
+            .get(id)
+            .unwrap_or_else(|| panic!("missing build row for {id}"));
+        assert_eq!(row.status, "ok", "{id}");
+        let spec = picket_core::compiler::spec::Spec::of(&model.bundles[id], &model);
+        let runs = picket_core::compiler::spec::snapshot(&c.state.entries, &spec).runs;
+        assert!(!runs.is_empty(), "{id} should have member feeds");
+        for (feed, run) in &runs {
+            assert!(
+                *run >= 1,
+                "{id}: feed {feed} should have completed its startup run"
+            );
+            assert_eq!(
+                row.feed_runs.get(feed).copied().unwrap_or(0),
+                *run,
+                "{id} recorded run for {feed} should match snapshot after settled"
+            );
+        }
+        before.insert(id, (row.head_id.clone(), row.attempt));
+    }
+
+    let (code, etag_before, manifest_before) = edge.manifest(None).await;
+    assert_eq!(code, 200);
+
+    // An unrelated configuration commit must leave the system bundle heads and edge manifest intact.
+    put_entity(
+        &c,
+        "lookup-providers",
+        "unrelated",
+        json!({
+            "id": "unrelated",
+            "name": "Unrelated",
+            "module": "http_json",
+            "config": {
+                "url": "https://lookup.example/{domain}",
+                "verdict": {"path": "$.risk", "block_if": ">= 7"}
+            }
+        }),
+    )
+    .await;
+    settled(&c).await;
+
+    let rows_after = c
+        .state
+        .db
+        .read(|db| Ok::<_, anyhow::Error>(picket_core::compiler::store::build_rows(db)?))
+        .await
+        .unwrap();
+    for id in system {
+        let row = &rows_after[id];
+        assert_eq!(
+            (row.head_id.clone(), row.attempt),
+            before[id],
+            "unrelated commit must not rebuild {id}"
+        );
+    }
+    let (code, etag_after, manifest_after) = edge.manifest(None).await;
+    assert_eq!(code, 200);
+    assert_eq!(etag_after, etag_before);
+    assert_eq!(manifest_after, manifest_before);
+
+    // A bundle whose initial build deliberately fails stays failed and settles without retry loops.
+    manual_feed(&c, "f-fail", json!({})).await;
+    c.state
+        .compiler
+        .fail_next_build("b-fail", "deliberate first failure");
+    put_entity(
+        &c,
+        "bundles",
+        "b-fail",
+        json!({"id": "b-fail", "name": "b-fail", "feeds": [{"feed": "f-fail"}]}),
+    )
+    .await;
+    settled(&c).await;
+    let st = status_of(&c, "b-fail").await;
+    assert_eq!(
+        (st["status"].as_str(), st["attempt"].as_i64()),
+        (Some("failed"), Some(1)),
+        "{st}"
+    );
+
+    // A previously ok bundle that falls behind a no-op feed run and then fails on catch-up is
+    // requested at most once by `settled`.
+    manual_feed(&c, "f-behind", json!({})).await;
+    put_entity(
+        &c,
+        "bundles",
+        "b-behind",
+        json!({"id": "b-behind", "name": "b-behind", "feeds": [{"feed": "f-behind"}]}),
+    )
+    .await;
+    settled(&c).await;
+    let ok_attempt = status_of(&c, "b-behind").await["attempt"].as_i64().unwrap();
+    save(&c, "f-behind", "").await;
+    idle(&c).await;
+    let model = c.state.config.model().await.unwrap();
+    let spec = picket_core::compiler::spec::Spec::of(&model.bundles["b-behind"], &model);
+    let snap_run = picket_core::compiler::spec::snapshot(&c.state.entries, &spec).runs["f-behind"];
+    let recorded_run = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(
+                picket_core::compiler::store::build_row(db, "b-behind")?
+                    .unwrap()
+                    .feed_runs
+                    .get("f-behind")
+                    .copied()
+                    .unwrap_or(0),
+            )
+        })
+        .await
+        .unwrap();
+    assert!(
+        recorded_run < snap_run,
+        "empty save should advance f-behind without marking b-behind dirty"
+    );
+    c.state
+        .compiler
+        .fail_next_build("b-behind", "deliberate catch-up failure");
+    settled(&c).await;
+    let st = status_of(&c, "b-behind").await;
+    assert_eq!(
+        (st["status"].as_str(), st["attempt"].as_i64()),
+        (Some("failed"), Some(ok_attempt + 1)),
+        "{st}"
+    );
+}
