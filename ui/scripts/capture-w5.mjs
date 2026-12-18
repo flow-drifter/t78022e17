@@ -131,6 +131,21 @@ function withoutDisk(captures) {
   return captures;
 }
 
+/** The absolute path of a CLI the script runs, found on PATH once at the start. */
+function tool(name) {
+  for (const dir of (process.env.PATH ?? "").split(path.delimiter)) {
+    const p = path.join(dir, name);
+    try {
+      fs.accessSync(p, fs.constants.X_OK);
+      return p;
+    } catch {
+      /* not here */
+    }
+  }
+  throw new Error(`${name} isn't on PATH`);
+}
+const OPENSSL = tool("openssl");
+
 const [bin, workArg, outFile] = process.argv.slice(2);
 // Absolute, as core reports its data directory as it was given.
 const work = path.resolve(workArg);
@@ -393,8 +408,8 @@ async function listClients(edge, opts, clients) {
 async function fakeEdge(name, clients = []) {
   const key = path.join(work, `${name}.key`);
   const cert = path.join(work, `${name}.crt`);
-  execFileSync("openssl", ["genpkey", "-algorithm", "ed25519", "-out", key]);
-  execFileSync("openssl", ["req", "-x509", "-new", "-key", key, "-subj", `/CN=${name}`, "-days", "30", "-out", cert]);
+  execFileSync(OPENSSL, ["genpkey", "-algorithm", "ed25519", "-out", key]);
+  execFileSync(OPENSSL, ["req", "-x509", "-new", "-key", key, "-subj", `/CN=${name}`, "-days", "30", "-out", cert]);
   const spki = crypto.createPublicKey(fs.readFileSync(key)).export({ type: "spki", format: "der" });
   const fp = "SHA256:" + crypto.createHash("sha256").update(spki).digest("base64").replace(/=+$/, "");
   const edge = await ok("POST", "/edges", { name, key: fp });
@@ -742,7 +757,7 @@ const csr = async () => {
   for (const listener of LISTENERS) {
     const k = path.join(work, `${listener}.key`);
     const c = path.join(work, `${listener}.csr`);
-    execFileSync("openssl", ["req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", k, "-subj", `/CN=${listener}`, "-out", c], { stdio: "ignore" });
+    execFileSync(OPENSSL, ["req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", k, "-subj", `/CN=${listener}`, "-out", c], { stdio: "ignore" });
     const b = Buffer.from(JSON.stringify({ csr_pem: fs.readFileSync(c, "utf8"), listener }));
     const r = await req({ ...edgeOpts, method: "POST", path: "/v1/csr", headers: { "content-type": "application/json", "content-length": String(b.length) } }, b);
     if (r.status !== 200) throw new Error(`POST /v1/csr (${listener}): ${r.status} ${r.buf.toString().slice(0, 300)}`);
