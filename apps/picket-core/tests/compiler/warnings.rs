@@ -200,6 +200,8 @@ async fn a_lowered_budget_keeps_the_current_config() {
     let e = common::edge::FakeEdge::registered(&c, "e1").await;
     save(&c, "manual-block", "||blocked.example^\n").await;
     let h = build(&c, "block-common").await.unwrap();
+    // The system bundles' startup builds end first: a manifest naming one would replace `before`.
+    common::settled(&c).await;
     c.state.edges.publisher.render(&c.state, None).await.unwrap();
     let before = c.state.edges.publisher.current(&e.id).unwrap();
     assert_eq!(before.manifest.bundles.get("block-common"), Some(&h));
@@ -265,6 +267,10 @@ async fn a_lowered_budget_keeps_the_current_config() {
         Some("open")
     );
     set_budget(64).await;
+    // A configuration commit rebuilds the system bundles that are behind their feeds' first runs.
+    // With the hold lifted, such a build publishes a new manifest, which could land between the
+    // view and the publisher's copy that `served_view` compares it with.
+    common::settled(&c).await;
     c.state.edges.publisher.render(&c.state, None).await.unwrap();
     let after = c.state.edges.publisher.current(&e.id).unwrap();
     assert_ne!(after.id, before.id);
