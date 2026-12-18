@@ -116,13 +116,17 @@ pub fn fwd_rules(family: Family, guards: &[String], pairs: &[IfName]) -> Vec<Str
 }
 
 /// The `PICKET-DNS6` jumps for one redirect interface: IPv6 port 53 (`INPUT` and `FORWARD`
-/// hooks). Port 853 (DoT/DoQ) is handled in UniFi's zone firewall policies so administrator DoT
-/// `ALLOW` policies ordered ahead of Picket's rules work identically on IPv4 and IPv6.
-pub fn dns6_rules(iface: &str) -> Vec<String> {
-    vec![
+/// hooks), plus forwarded TCP port 853 (`block_dot == true`) whenever UniFi's managed zone
+/// firewall policy is not verified to cover `:853`.
+pub fn dns6_rules(iface: &str, block_dot: bool) -> Vec<String> {
+    let mut v = vec![
         format!("-i {iface} -p udp -m udp --dport 53 -j {DNS6}"),
         format!("-i {iface} -p tcp -m tcp --dport 53 -j {DNS6}"),
-    ]
+    ];
+    if block_dot {
+        v.push(format!("-i {iface} -p tcp -m tcp --dport 853 -j {DNS6}"));
+    }
+    v
 }
 
 /// What the plan is asked for.
@@ -132,6 +136,9 @@ pub struct Want<'a> {
     pub interfaces: &'a [(String, FwMode)],
     /// Redirect interfaces that get the IPv6 DNS reject (IPv6 with `redirect.ipv6: false`).
     pub dns6: &'a [String],
+    /// Include forwarded IPv6 TCP `:853` in `PICKET-DNS6` (true by default; false only while
+    /// UniFi's managed `PicketEdge:DNS-Ext:*` policies are verified armed across all zones).
+    pub dns6_block_dot: bool,
     /// `disable` in force: remove every jump, change nothing else.
     pub disabled: bool,
     /// The networks' subnets and source sets, for network-specific blocks.
@@ -458,13 +465,13 @@ pub fn plan(t: &Table, w: &Want<'_>) -> Plan {
     if !w.disabled && w.family == Family::V6 {
         let (input, forward) = layout::DNS6_HOOKS;
         for iface in w.dns6 {
-            for hook in [input, forward] {
+            for (hook, block_dot) in [(input, false), (forward, w.dns6_block_dot)] {
                 if t.has_chain(hook) {
                     wants
                         .entry(hook.to_string())
                         .or_default()
                         .top
-                        .extend(dns6_rules(iface));
+                        .extend(dns6_rules(iface, block_dot));
                 } else {
                     p.problems.push(format!("dns6_hook_missing:{hook}"));
                 }
@@ -586,13 +593,13 @@ pub fn plan(t: &Table, w: &Want<'_>) -> Plan {
     if !w.disabled && w.family == Family::V6 {
         let (input, forward) = layout::DNS6_HOOKS;
         for iface in w.dns6 {
-            let hooks = [input, forward];
+            let hooks = [(input, false), (forward, w.dns6_block_dot)];
             let all_ok = hooks
                 .iter()
-                .all(|h| dns6_rules(iface).iter().all(|r| first_in(h, r)));
+                .all(|(h, block_dot)| dns6_rules(iface, *block_dot).iter().all(|r| first_in(h, r)));
             let any_present = hooks
                 .iter()
-                .any(|h| dns6_rules(iface).iter().any(|r| present(h, r)));
+                .any(|(h, block_dot)| dns6_rules(iface, *block_dot).iter().any(|r| present(h, r)));
             let state = if all_ok {
                 ObjState::Ok
             } else if any_present {
@@ -602,7 +609,7 @@ pub fn plan(t: &Table, w: &Want<'_>) -> Plan {
             };
             p.states.push((Obj::Dns6(iface.clone()), state));
             // In place, but only a reject every query meets protects: nothing ahead of the hooks
-            // may accept the network's port-53 traffic. That needs the network's own subnets
+            // may accept the network's DNS/DoT traffic. That needs the network's own subnets
             // (link-local alone would prove too much) and `PICKET-DNS6` holding the reject.
             let dns6_chain_ok = p
                 .states
@@ -614,14 +621,23 @@ pub fn plan(t: &Table, w: &Want<'_>) -> Plan {
                 64,
             )));
             // What [`dns6_rules`] rejects at each hook.
-            let dns = [(nat::Proto::Udp, 53), (nat::Proto::Tcp, 53)];
+            let input_dns = [(nat::Proto::Udp, 53), (nat::Proto::Tcp, 53)];
+            let forward_dns_dot = [
+                (nat::Proto::Udp, 53),
+                (nat::Proto::Tcp, 53),
+                (nat::Proto::Tcp, 853),
+            ];
+            let forward_dns: &[(nat::Proto, u16)] = if w.dns6_block_dot {
+                &forward_dns_dot
+            } else {
+                &input_dns
+            };
             let reached = state == ObjState::Ok
                 && dns6_chain_ok
                 && w.scopes.unverified.is_none()
                 && w.scopes.subnets.contains_key(iface.as_str())
-                && [("INPUT", input), ("FORWARD", forward)]
-                    .iter()
-                    .all(|(from, hook)| nat::hook_reached(t, Family::V6, iface, &subnets, from, hook, &dns));
+                && nat::hook_reached(t, Family::V6, iface, &subnets, "INPUT", input, &input_dns)
+                && nat::hook_reached(t, Family::V6, iface, &subnets, "FORWARD", forward, forward_dns);
             p.dns6_reached.push((iface.clone(), reached));
         }
     }
@@ -689,8 +705,8 @@ mod tests {
                 "-P INPUT ACCEPT\n-P FORWARD ACCEPT\n-N PICKET-DNS6\n-N {input}\n-N {forward}\n\
 -A INPUT -j {input}\n-A FORWARD -j {forward}\n"
             );
-            for hook in [input, forward] {
-                for r in dns6_rules("br0") {
+            for (hook, block_dot) in [(input, false), (forward, true)] {
+                for r in dns6_rules("br0", block_dot) {
                     text.push_str(&format!("-A {hook} {r}\n"));
                 }
             }
@@ -709,6 +725,7 @@ mod tests {
                 family: Family::V6,
                 interfaces: &[],
                 dns6: &dns6,
+                dns6_block_dot: true,
                 disabled: false,
                 scopes,
             };
@@ -736,6 +753,7 @@ mod tests {
             family: Family::V4,
             interfaces: &ifs,
             dns6: &[],
+            dns6_block_dot: true,
             disabled: false,
             scopes: &Scopes::default(),
         };
@@ -762,6 +780,7 @@ mod tests {
             family: Family::V4,
             interfaces: &ifs,
             dns6: &[],
+            dns6_block_dot: true,
             disabled: true,
             scopes: &Scopes::default(),
         };
@@ -779,6 +798,7 @@ mod tests {
             family: Family::V6,
             interfaces: &[],
             dns6: &[],
+            dns6_block_dot: true,
             disabled: false,
             scopes: &Scopes::default(),
         };

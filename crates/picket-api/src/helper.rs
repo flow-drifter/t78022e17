@@ -207,6 +207,12 @@ pub struct ApplyRequest {
     /// networks. An interface is in at most one.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub redirect: Vec<RedirectCheck>,
+    /// True when UniFi's managed `PicketEdge:DNS-Ext:*` firewall policies are armed across all
+    /// zones and handle IPv4/IPv6 `:853` (DoT/DoQ), so `PICKET-DNS6` omits `:853/tcp` and admin
+    /// DoT `ALLOW` policies in UniFi apply symmetrically to IPv4 and IPv6. Defaults to `false`
+    /// (fail-closed: `PICKET-DNS6` rejects IPv6 `:853/tcp` independently of UniFi).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unifi_dot_managed: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

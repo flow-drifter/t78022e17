@@ -146,6 +146,7 @@ fn entry_is_owned(entry: &TrackedResource, live: &FirewallPolicy) -> bool {
 
 #[derive(Clone, Debug)]
 struct DesiredPolicy {
+    kind: PolicyKind,
     logical_key: String,
     marker: String,
     src_zone_id: String,
@@ -160,6 +161,7 @@ impl DesiredPolicy {
         let kind = PolicyKind::GatewayDns;
         let ports = [53u16];
         Self {
+            kind,
             logical_key: kind.logical_key(&zone.id),
             marker: kind.marker(&zone.id),
             src_zone_id: zone.id.clone(),
@@ -180,6 +182,7 @@ impl DesiredPolicy {
         let kind = PolicyKind::ExternalDns;
         let ports = [53u16, 853u16];
         Self {
+            kind,
             logical_key: kind.logical_key(&zone.id),
             marker: kind.marker(&zone.id),
             src_zone_id: zone.id.clone(),
@@ -199,6 +202,7 @@ impl DesiredPolicy {
     fn external_dpi_dns(zone: &FirewallZone, external_zone_id: &str, app_ids: &[u64]) -> Self {
         let kind = PolicyKind::ExternalDpiDns;
         Self {
+            kind,
             logical_key: kind.logical_key(&zone.id),
             marker: kind.marker(&zone.id),
             src_zone_id: zone.id.clone(),
@@ -281,123 +285,111 @@ fn port_policy_request(
     }
 }
 
+fn field_eq_ci(v: &Value, expected: &str) -> bool {
+    v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(expected))
+}
+
+fn port_filter_matches(live: &FirewallPolicy, want_ports: &BTreeSet<u16>) -> bool {
+    let Some(proto) = live.ip_protocol_scope.protocol_filter.as_ref() else {
+        return false;
+    };
+    if !field_eq_ci(&proto["type"], "PRESET") || !field_eq_ci(&proto["preset"]["name"], "TCP_UDP") {
+        return false;
+    }
+    let Some(tf) = live.destination.traffic_filter.as_ref() else {
+        return false;
+    };
+    let pf = &tf["portFilter"];
+    if !field_eq_ci(&tf["type"], "PORT")
+        || !field_eq_ci(&pf["type"], "PORTS")
+        || pf["matchOpposite"].as_bool().unwrap_or(false)
+    {
+        return false;
+    }
+    let Some(items) = pf["items"].as_array() else {
+        return false;
+    };
+    let mut live_ports = BTreeSet::new();
+    for item in items {
+        let Some(port) = item["value"].as_u64().and_then(|v| u16::try_from(v).ok()) else {
+            return false;
+        };
+        if !field_eq_ci(&item["type"], "PORT_NUMBER") {
+            return false;
+        }
+        live_ports.insert(port);
+    }
+    &live_ports == want_ports
+}
+
+fn dpi_filter_matches(live: &FirewallPolicy, want_apps: &BTreeSet<u64>) -> bool {
+    if live
+        .ip_protocol_scope
+        .protocol_filter
+        .as_ref()
+        .is_some_and(|v| !v.is_null())
+    {
+        return false;
+    }
+    let Some(tf) = live.destination.traffic_filter.as_ref() else {
+        return false;
+    };
+    if !field_eq_ci(&tf["type"], "APPLICATION") {
+        return false;
+    }
+    let Some(ids) = tf["applicationFilter"]["applicationIds"].as_array() else {
+        return false;
+    };
+    let mut live_apps = BTreeSet::new();
+    for id in ids {
+        let Some(n) = id.as_u64() else {
+            return false;
+        };
+        live_apps.insert(n);
+    }
+    &live_apps == want_apps
+}
+
 /// Checks whether a live UniFi firewall policy semantically matches `want` so steady-state
 /// passes perform zero writes regardless of benign controller JSON normalization.
 fn policy_matches_desired(live: &FirewallPolicy, want: &DesiredPolicy) -> bool {
-    if !live.enabled
-        || live.name != want.request.name
-        || live.description != want.request.description
-        || !live.logging_enabled
-        || !live.action.kind.eq_ignore_ascii_case("REJECT")
-        || live.source.zone_id != want.src_zone_id
-        || live.source.traffic_filter.as_ref().is_some_and(|v| !v.is_null())
-        || live.destination.zone_id != want.dst_zone_id
-        || !live
+    let core_ok = live.enabled
+        && live.name == want.request.name
+        && live.description == want.request.description
+        && live.logging_enabled
+        && live.action.kind.eq_ignore_ascii_case("REJECT")
+        && live.source.zone_id == want.src_zone_id
+        && !live.source.traffic_filter.as_ref().is_some_and(|v| !v.is_null())
+        && live.destination.zone_id == want.dst_zone_id
+        && live
             .ip_protocol_scope
             .ip_version
-            .eq_ignore_ascii_case("IPV4_AND_IPV6")
-    {
+            .eq_ignore_ascii_case("IPV4_AND_IPV6");
+    if !core_ok {
         return false;
     }
-    if live
+    let has_state_filter = live
         .connection_state_filter
         .as_ref()
-        .is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty))
+        .is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty));
+    let non_always_schedule = live
+        .schedule
+        .as_ref()
+        .filter(|v| !v.is_null())
+        .is_some_and(|sched| !field_eq_ci(&sched["mode"], "ALWAYS"));
+    if has_state_filter || non_always_schedule {
+        return false;
+    }
+    if let Some(want_ports) = &want.expected_ports
+        && !port_filter_matches(live, want_ports)
     {
         return false;
     }
-    if let Some(sched) = live.schedule.as_ref().filter(|v| !v.is_null())
-        && !sched["mode"]
-            .as_str()
-            .is_some_and(|m| m.eq_ignore_ascii_case("ALWAYS"))
+    if let Some(want_apps) = &want.expected_dpi_apps
+        && !dpi_filter_matches(live, want_apps)
     {
         return false;
     }
-
-    if let Some(want_ports) = &want.expected_ports {
-        let Some(proto) = live.ip_protocol_scope.protocol_filter.as_ref() else {
-            return false;
-        };
-        if !proto["type"]
-            .as_str()
-            .is_some_and(|t| t.eq_ignore_ascii_case("PRESET"))
-            || !proto["preset"]["name"]
-                .as_str()
-                .is_some_and(|n| n.eq_ignore_ascii_case("TCP_UDP"))
-        {
-            return false;
-        }
-        let Some(tf) = live.destination.traffic_filter.as_ref() else {
-            return false;
-        };
-        if !tf["type"]
-            .as_str()
-            .is_some_and(|t| t.eq_ignore_ascii_case("PORT"))
-        {
-            return false;
-        }
-        let pf = &tf["portFilter"];
-        if !pf["type"]
-            .as_str()
-            .is_some_and(|t| t.eq_ignore_ascii_case("PORTS"))
-            || pf["matchOpposite"].as_bool().unwrap_or(false)
-        {
-            return false;
-        }
-        let Some(items) = pf["items"].as_array() else {
-            return false;
-        };
-        let mut live_ports = BTreeSet::new();
-        for item in items {
-            if !item["type"]
-                .as_str()
-                .is_some_and(|t| t.eq_ignore_ascii_case("PORT_NUMBER"))
-            {
-                return false;
-            }
-            let Some(port) = item["value"].as_u64().and_then(|v| u16::try_from(v).ok()) else {
-                return false;
-            };
-            live_ports.insert(port);
-        }
-        if &live_ports != want_ports {
-            return false;
-        }
-    }
-
-    if let Some(want_apps) = &want.expected_dpi_apps {
-        if live
-            .ip_protocol_scope
-            .protocol_filter
-            .as_ref()
-            .is_some_and(|v| !v.is_null())
-        {
-            return false;
-        }
-        let Some(tf) = live.destination.traffic_filter.as_ref() else {
-            return false;
-        };
-        if !tf["type"]
-            .as_str()
-            .is_some_and(|t| t.eq_ignore_ascii_case("APPLICATION"))
-        {
-            return false;
-        }
-        let Some(ids) = tf["applicationFilter"]["applicationIds"].as_array() else {
-            return false;
-        };
-        let mut live_apps = BTreeSet::new();
-        for id in ids {
-            let Some(n) = id.as_u64() else {
-                return false;
-            };
-            live_apps.insert(n);
-        }
-        if &live_apps != want_apps {
-            return false;
-        }
-    }
-
     true
 }
 
@@ -784,6 +776,10 @@ pub struct Outcome {
     pub live_names: BTreeMap<String, String>,
     /// Pass 2 alert-only untracked `PicketEdge:` firewall policies.
     pub untracked: Vec<UntrackedResource>,
+    /// True iff every non-Gateway, non-External zone currently has its owned (non-released)
+    /// `ExternalDns` (`:53, :853` IPv4+IPv6) policy verified and ordered cleanly. Used to gate
+    /// omitting `:853/tcp` from `PICKET-DNS6` in `picket-edge-helper`.
+    pub external_dot_armed: bool,
     /// Whether the pass should be retried soon.
     pub retry: bool,
 }
@@ -830,6 +826,472 @@ async fn refresh_live_ownership(
     Ok(())
 }
 
+struct LoadedSite {
+    integration_site_id: String,
+    gateway_id: String,
+    external_id: String,
+    target_zones: Vec<FirewallZone>,
+    dpi_disabled: Option<bool>,
+    live_policies: Vec<FirewallPolicy>,
+}
+
+enum LoadResult {
+    Ready(LoadedSite),
+    Unsupported(String),
+    Error(ControllerError),
+}
+
+fn validate_zones(zones: &[FirewallZone]) -> Result<(), ControllerError> {
+    let mut zone_ids = BTreeSet::new();
+    for (i, z) in zones.iter().enumerate() {
+        if !is_object_id(&z.id) {
+            return Err(ControllerError::new(
+                code::INCOMPATIBLE,
+                format!("firewall zone {i} has an invalid id"),
+            ));
+        }
+        if !zone_ids.insert(z.id.as_str()) {
+            return Err(ControllerError::new(
+                code::INCOMPATIBLE,
+                format!("firewall zone {} is listed twice", crate::diag::cap(&z.id)),
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn load_reconcile_inputs(client: &ControllerClient, legacy_site_name: &str) -> LoadResult {
+    let integration_site_id = match resolve_integration_site_id(client, legacy_site_name).await {
+        Ok(Some(id)) => id,
+        Ok(None) => {
+            return LoadResult::Unsupported(
+                "this UniFi controller does not expose Integration API v1 firewall policies".into(),
+            );
+        }
+        Err(e) => return LoadResult::Error(e),
+    };
+    let zones = match fetch_all_pages::<FirewallZone>(
+        client,
+        |offset, limit| firewall_zones_path(&integration_site_id, offset, limit),
+        MAX_ZONES,
+    )
+    .await
+    {
+        Ok(Some(z)) => z,
+        Ok(None) => {
+            return LoadResult::Unsupported(
+                "this UniFi controller does not expose zone-based firewall zones".into(),
+            );
+        }
+        Err(e) => return LoadResult::Error(e),
+    };
+    if let Err(e) = validate_zones(&zones) {
+        return LoadResult::Error(e);
+    }
+    let (Some(gateway), Some(external)) = (
+        find_system_zone(&zones, "Gateway"),
+        find_system_zone(&zones, "External"),
+    ) else {
+        return LoadResult::Unsupported(
+            "this UniFi controller has no Gateway or External firewall zone".into(),
+        );
+    };
+    let gateway_id = gateway.id.clone();
+    let external_id = external.id.clone();
+    let dpi_disabled = check_dpi_disabled(client, legacy_site_name).await;
+    let live_policies = match list_firewall_policies(client, &integration_site_id).await {
+        Ok(Some(p)) => p,
+        Ok(None) => {
+            return LoadResult::Unsupported(
+                "this UniFi controller does not expose Integration API v1 firewall policies".into(),
+            );
+        }
+        Err(e) => return LoadResult::Error(e),
+    };
+    let mut target_zones: Vec<FirewallZone> = zones
+        .into_iter()
+        .filter(|z| z.id != gateway_id && z.id != external_id)
+        .collect();
+    target_zones.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+    LoadResult::Ready(LoadedSite {
+        integration_site_id,
+        gateway_id,
+        external_id,
+        target_zones,
+        dpi_disabled,
+        live_policies,
+    })
+}
+
+fn build_desired_policies(
+    target_zones: &[FirewallZone],
+    gateway_id: &str,
+    external_id: &str,
+    dpi_app_ids: Option<&[u64]>,
+) -> Vec<DesiredPolicy> {
+    let mut desired = Vec::with_capacity(target_zones.len() * 3);
+    for zone in target_zones {
+        desired.push(DesiredPolicy::gateway_dns(zone, gateway_id));
+        desired.push(DesiredPolicy::external_dns(zone, external_id));
+    }
+    if let Some(ids) = dpi_app_ids {
+        for zone in target_zones {
+            desired.push(DesiredPolicy::external_dpi_dns(zone, external_id, ids));
+        }
+    }
+    desired
+}
+
+struct ReconcileCtx<'a> {
+    client: &'a ControllerClient,
+    gate: &'a dyn Gate,
+    integration_site_id: &'a str,
+    legacy_site_name: &'a str,
+    tracked: Vec<TrackedResource>,
+    live_by_id: BTreeMap<String, FirewallPolicy>,
+    owned_by_pair: BTreeMap<(String, String), Vec<String>>,
+    armed_ext_zones: BTreeSet<String>,
+    ordered_ext_zones: BTreeSet<String>,
+    first_error: Option<ControllerError>,
+    retry: bool,
+    aborted: bool,
+    wrote_any: bool,
+}
+
+impl<'a> ReconcileCtx<'a> {
+    fn record_error(&mut self, e: ControllerError) {
+        if is_pass_abort_error(&e) {
+            self.aborted = true;
+        }
+        self.first_error.get_or_insert(e);
+        self.retry = true;
+    }
+
+    fn record_local_error(&mut self, e: ControllerError) {
+        self.first_error.get_or_insert(e);
+        self.retry = true;
+    }
+
+    async fn refresh_if_wrote(&mut self) -> bool {
+        if !self.wrote_any {
+            return true;
+        }
+        match refresh_live_ownership(
+            self.client,
+            self.integration_site_id,
+            &mut self.live_by_id,
+            &mut self.tracked,
+        )
+        .await
+        {
+            Ok(()) => true,
+            Err(e) => {
+                self.record_error(e);
+                false
+            }
+        }
+    }
+
+    fn find_or_adopt_tracked(&mut self, want: &DesiredPolicy) -> Result<Option<usize>, ()> {
+        if let Some(idx) = self
+            .tracked
+            .iter()
+            .position(|t| t.logical_key == want.logical_key && !t.released)
+        {
+            return Ok(Some(idx));
+        }
+        let matches: Vec<&FirewallPolicy> = self
+            .live_by_id
+            .values()
+            .filter(|p| !p.metadata.is_system_defined() && is_owned_live(p, &want.marker))
+            .collect();
+        match matches.as_slice() {
+            [one] => {
+                self.tracked.push(TrackedResource {
+                    logical_key: want.logical_key.clone(),
+                    kind: ResourceKind::FirewallPolicy,
+                    unifi_id: one.id.clone(),
+                    name: Some(one.name.clone()),
+                    site: Some(self.legacy_site_name.to_owned()),
+                    marker: Some(want.marker.clone()),
+                    released: false,
+                    extra: BTreeMap::new(),
+                });
+                Ok(Some(self.tracked.len() - 1))
+            }
+            [] => Ok(None),
+            _ => {
+                self.record_local_error(ControllerError::new(
+                    code::INCOMPATIBLE,
+                    format!(
+                        "multiple firewall policies carry marker [{}]; remove duplicates in UniFi",
+                        want.marker
+                    ),
+                ));
+                Err(())
+            }
+        }
+    }
+
+    async fn repair_tracked_policy(&mut self, idx: usize, want: &DesiredPolicy) -> Option<String> {
+        let id = self.tracked[idx].unifi_id.clone();
+        let drifted = self
+            .live_by_id
+            .get(&id)
+            .is_some_and(|live| !policy_matches_desired(live, want));
+        if !drifted {
+            return Some(id);
+        }
+        if !self.refresh_if_wrote().await {
+            return None;
+        }
+        if self.tracked[idx].released || !self.live_by_id.contains_key(&id) {
+            return None;
+        }
+        let still_drifted = self
+            .live_by_id
+            .get(&id)
+            .is_some_and(|live| !policy_matches_desired(live, want));
+        if !still_drifted {
+            return Some(id);
+        }
+        let body = match encode_json("firewall policy", &want.request) {
+            Ok(v) => v,
+            Err(e) => {
+                self.record_local_error(e);
+                return None;
+            }
+        };
+        let path = firewall_policies_path(self.integration_site_id, Some(&id));
+        match send_json(self.client, self.gate, Method::PUT, &path, Some(&body)).await {
+            Ok(v) => {
+                self.wrote_any = true;
+                if let Ok(updated) = serde_json::from_value::<FirewallPolicy>(v)
+                    && updated.id == id
+                {
+                    self.tracked[idx].name = Some(updated.name.clone());
+                    self.live_by_id.insert(id.clone(), updated);
+                }
+                Some(id)
+            }
+            Err(e) => {
+                self.record_error(e);
+                None
+            }
+        }
+    }
+
+    async fn create_managed_policy(&mut self, want: &DesiredPolicy) -> Option<String> {
+        let body = match encode_json("firewall policy", &want.request) {
+            Ok(v) => v,
+            Err(e) => {
+                self.record_local_error(e);
+                return None;
+            }
+        };
+        let path = firewall_policies_path(self.integration_site_id, None);
+        let reply = match send_json(self.client, self.gate, Method::POST, &path, Some(&body)).await {
+            Ok(v) => v,
+            Err(e) => {
+                self.record_error(e);
+                return None;
+            }
+        };
+        self.wrote_any = true;
+        match serde_json::from_value::<FirewallPolicy>(reply) {
+            Ok(created) if is_object_id(&created.id) => {
+                let id = created.id.clone();
+                self.tracked.push(TrackedResource {
+                    logical_key: want.logical_key.clone(),
+                    kind: ResourceKind::FirewallPolicy,
+                    unifi_id: id.clone(),
+                    name: Some(created.name.clone()),
+                    site: Some(self.legacy_site_name.to_owned()),
+                    marker: Some(want.marker.clone()),
+                    released: false,
+                    extra: BTreeMap::new(),
+                });
+                self.live_by_id.insert(id.clone(), created);
+                Some(id)
+            }
+            _ => {
+                self.record_local_error(ControllerError::new(
+                    code::INCOMPATIBLE,
+                    "firewall policy create reply had no valid id",
+                ));
+                None
+            }
+        }
+    }
+
+    async fn reconcile_desired_policies(&mut self, desired: &[DesiredPolicy]) {
+        for want in desired {
+            if self.aborted {
+                break;
+            }
+            if self
+                .tracked
+                .iter()
+                .any(|t| t.logical_key == want.logical_key && t.released)
+            {
+                continue;
+            }
+            let Ok(existing_idx) = self.find_or_adopt_tracked(want) else {
+                continue;
+            };
+            let managed_id = match existing_idx {
+                Some(idx) => self.repair_tracked_policy(idx, want).await,
+                None => self.create_managed_policy(want).await,
+            };
+            if let Some(id) = managed_id {
+                self.owned_by_pair
+                    .entry((want.src_zone_id.clone(), want.dst_zone_id.clone()))
+                    .or_default()
+                    .push(id);
+                if want.kind == PolicyKind::ExternalDns {
+                    self.armed_ext_zones.insert(want.src_zone_id.clone());
+                }
+            }
+        }
+    }
+
+    fn preserve_incomplete_dpi_policies(
+        &mut self,
+        target_zones: &[FirewallZone],
+        external_id: &str,
+        keep_keys: &mut BTreeSet<String>,
+    ) {
+        for zone in target_zones {
+            let key = PolicyKind::ExternalDpiDns.logical_key(&zone.id);
+            if let Some(entry) = self.tracked.iter().find(|t| t.logical_key == key && !t.released) {
+                self.owned_by_pair
+                    .entry((zone.id.clone(), external_id.to_owned()))
+                    .or_default()
+                    .push(entry.unifi_id.clone());
+            }
+            keep_keys.insert(key);
+        }
+    }
+
+    async fn delete_obsolete_policy(&mut self, id: &str) {
+        if !self.refresh_if_wrote().await {
+            return;
+        }
+        if self.tracked.iter().any(|t| t.unifi_id == id && t.released) {
+            return;
+        }
+        if !self.live_by_id.contains_key(id) {
+            self.tracked.retain(|t| t.unifi_id != id);
+            return;
+        }
+        let path = firewall_policies_path(self.integration_site_id, Some(id));
+        match send_json(self.client, self.gate, Method::DELETE, &path, None).await {
+            Ok(_) => {
+                self.wrote_any = true;
+                self.live_by_id.remove(id);
+                self.tracked.retain(|t| t.unifi_id != id);
+            }
+            Err(e) if e.code == code::NOT_FOUND => {
+                self.live_by_id.remove(id);
+                self.tracked.retain(|t| t.unifi_id != id);
+            }
+            Err(e) => self.record_error(e),
+        }
+    }
+
+    async fn sweep_obsolete_policies(&mut self, keep_keys: &BTreeSet<String>) {
+        let obsolete_ids: Vec<String> = self
+            .tracked
+            .iter()
+            .filter(|t| !t.released && !keep_keys.contains(&t.logical_key))
+            .map(|t| t.unifi_id.clone())
+            .collect();
+        for id in obsolete_ids {
+            if self.aborted {
+                break;
+            }
+            self.delete_obsolete_policy(&id).await;
+        }
+    }
+
+    async fn reconcile_pair_ordering(
+        &mut self,
+        src_zone: &str,
+        dst_zone: &str,
+        managed_ids: &[String],
+    ) -> bool {
+        let path = firewall_policy_ordering_path(self.integration_site_id, src_zone, dst_zone);
+        let reply = match self.client.call(Method::GET, &path, None, MAX_META_BYTES).await {
+            Ok(r) => r,
+            Err(e) => {
+                self.record_error(e);
+                return false;
+            }
+        };
+        let env: FirewallPolicyOrderingEnvelope = match decode(&path, &reply) {
+            Ok(v) => v,
+            Err(e) => {
+                self.record_local_error(e);
+                return false;
+            }
+        };
+        let policy_refs: BTreeMap<String, &FirewallPolicy> =
+            self.live_by_id.iter().map(|(k, v)| (k.clone(), v)).collect();
+        let planned = match plan_ordering(&env.ordered_firewall_policy_ids, managed_ids, &policy_refs) {
+            Ok(p) => p,
+            Err(e) => {
+                self.record_local_error(e);
+                return false;
+            }
+        };
+        let Some(new_order) = planned else {
+            return true;
+        };
+        let body = match encode_json(
+            "policy ordering",
+            &FirewallPolicyOrderingEnvelope {
+                ordered_firewall_policy_ids: new_order,
+            },
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                self.record_local_error(e);
+                return false;
+            }
+        };
+        match send_json(self.client, self.gate, Method::PUT, &path, Some(&body)).await {
+            Ok(_) => {
+                self.wrote_any = true;
+                true
+            }
+            Err(e) => {
+                self.record_error(e);
+                false
+            }
+        }
+    }
+
+    async fn reconcile_policy_ordering(&mut self, external_id: &str) {
+        let pairs: Vec<((String, String), Vec<String>)> = self
+            .owned_by_pair
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for ((src_zone, dst_zone), managed_ids) in pairs {
+            if self.aborted {
+                break;
+            }
+            if self
+                .reconcile_pair_ordering(&src_zone, &dst_zone, &managed_ids)
+                .await
+                && dst_zone == external_id
+            {
+                self.ordered_ext_zones.insert(src_zone);
+            }
+        }
+    }
+}
+
 /// Reconciles managed UniFi Zone-Based Firewall DNS/DoT/DoH block policies for one site.
 ///
 /// `existing_tracked` holds the `ResourceKind::FirewallPolicy` entries currently recorded for
@@ -846,92 +1308,24 @@ pub async fn reconcile(
         ..Default::default()
     };
 
-    let integration_site_id = match resolve_integration_site_id(client, legacy_site_name).await {
-        Ok(Some(id)) => id,
-        Ok(None) => {
-            out.unsupported =
-                Some("this UniFi controller does not expose Integration API v1 firewall policies".into());
+    let site = match load_reconcile_inputs(client, legacy_site_name).await {
+        LoadResult::Ready(s) => s,
+        LoadResult::Unsupported(msg) => {
+            out.unsupported = Some(msg);
             return out;
         }
-        Err(e) => {
+        LoadResult::Error(e) => {
             out.error = Some(e);
             out.retry = true;
             return out;
         }
     };
-
-    let zones = match fetch_all_pages::<FirewallZone>(
-        client,
-        |offset, limit| firewall_zones_path(&integration_site_id, offset, limit),
-        MAX_ZONES,
-    )
-    .await
-    {
-        Ok(Some(z)) => z,
-        Ok(None) => {
-            out.unsupported = Some("this UniFi controller does not expose zone-based firewall zones".into());
-            return out;
-        }
-        Err(e) => {
-            out.error = Some(e);
-            out.retry = true;
-            return out;
-        }
-    };
-    let mut zone_ids = BTreeSet::new();
-    for (i, z) in zones.iter().enumerate() {
-        if !is_object_id(&z.id) {
-            out.error = Some(ControllerError::new(
-                code::INCOMPATIBLE,
-                format!("firewall zone {i} has an invalid id"),
-            ));
-            out.retry = true;
-            return out;
-        }
-        if !zone_ids.insert(z.id.as_str()) {
-            out.error = Some(ControllerError::new(
-                code::INCOMPATIBLE,
-                format!("firewall zone {} is listed twice", crate::diag::cap(&z.id)),
-            ));
-            out.retry = true;
-            return out;
-        }
-    }
-
-    let (Some(gateway), Some(external)) = (
-        find_system_zone(&zones, "Gateway"),
-        find_system_zone(&zones, "External"),
-    ) else {
-        out.unsupported = Some("this UniFi controller has no Gateway or External firewall zone".into());
-        return out;
-    };
-
-    out.dpi_disabled = check_dpi_disabled(client, legacy_site_name).await;
-
-    let mut live_policies = match list_firewall_policies(client, &integration_site_id).await {
-        Ok(Some(p)) => p,
-        Ok(None) => {
-            out.unsupported =
-                Some("this UniFi controller does not expose Integration API v1 firewall policies".into());
-            return out;
-        }
-        Err(e) => {
-            out.error = Some(e);
-            out.retry = true;
-            return out;
-        }
-    };
+    out.dpi_disabled = site.dpi_disabled;
     out.read_ok = true;
-
-    let mut target_zones: Vec<&FirewallZone> = zones
-        .iter()
-        .filter(|z| z.id != gateway.id && z.id != external.id)
-        .collect();
-    target_zones.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
 
     // DPI lookup failures or missing app names never block deterministic port rules (A & B) and
     // never delete/weaken existing Rule C policies for active zones.
-    let (dpi_app_ids, dpi_error) = if target_zones.is_empty() {
+    let (dpi_app_ids, dpi_error) = if site.target_zones.is_empty() {
         (None, None)
     } else {
         match resolve_dpi_dns_app_ids(client).await {
@@ -940,26 +1334,23 @@ pub async fn reconcile(
         }
     };
 
-    // Reconcile deterministic Rules A & B across every zone first, then DPI Rule C.
-    let mut desired: Vec<DesiredPolicy> = Vec::with_capacity(target_zones.len() * 3);
-    for zone in &target_zones {
-        desired.push(DesiredPolicy::gateway_dns(zone, &gateway.id));
-        desired.push(DesiredPolicy::external_dns(zone, &external.id));
-    }
-    if let Some(ref ids) = dpi_app_ids {
-        for zone in &target_zones {
-            desired.push(DesiredPolicy::external_dpi_dns(zone, &external.id, ids));
-        }
-    }
+    let desired = build_desired_policies(
+        &site.target_zones,
+        &site.gateway_id,
+        &site.external_id,
+        dpi_app_ids.as_deref(),
+    );
 
     let mut tracked: Vec<TrackedResource> = existing_tracked
         .iter()
         .filter(|r| r.kind == ResourceKind::FirewallPolicy)
         .cloned()
         .collect();
-
-    let mut live_by_id: BTreeMap<String, FirewallPolicy> =
-        live_policies.iter().map(|p| (p.id.clone(), p.clone())).collect();
+    let live_by_id: BTreeMap<String, FirewallPolicy> = site
+        .live_policies
+        .into_iter()
+        .map(|p| (p.id.clone(), p))
+        .collect();
     tracked.retain_mut(|entry| {
         let Some(live) = live_by_id.get(&entry.unifi_id) else {
             return false;
@@ -971,329 +1362,42 @@ pub async fn reconcile(
         true
     });
 
-    // Owned (non-released) policy IDs per `(src_zone_id, dst_zone_id)` in preferred order.
-    let mut owned_by_pair: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
-    let mut first_error: Option<ControllerError> = dpi_error;
-    if first_error.is_some() {
-        out.retry = true;
-    }
-    let mut aborted = false;
-    let mut wrote_any = false;
+    let mut ctx = ReconcileCtx {
+        client,
+        gate,
+        integration_site_id: &site.integration_site_id,
+        legacy_site_name,
+        tracked,
+        live_by_id,
+        owned_by_pair: BTreeMap::new(),
+        armed_ext_zones: BTreeSet::new(),
+        ordered_ext_zones: BTreeSet::new(),
+        retry: dpi_error.is_some(),
+        first_error: dpi_error,
+        aborted: false,
+        wrote_any: false,
+    };
 
-    for want in &desired {
-        if tracked
-            .iter()
-            .any(|t| t.logical_key == want.logical_key && t.released)
-        {
-            continue;
-        }
+    ctx.reconcile_desired_policies(&desired).await;
 
-        // Resolve existing tracked entry, or adopt an exact unique marker match (crash recovery).
-        let existing_idx = match tracked
-            .iter()
-            .position(|t| t.logical_key == want.logical_key && !t.released)
-        {
-            Some(idx) => Some(idx),
-            None => {
-                let matches: Vec<&FirewallPolicy> = live_by_id
-                    .values()
-                    .filter(|p| !p.metadata.is_system_defined() && is_owned_live(p, &want.marker))
-                    .collect();
-                match matches.as_slice() {
-                    [one] => {
-                        tracked.push(TrackedResource {
-                            logical_key: want.logical_key.clone(),
-                            kind: ResourceKind::FirewallPolicy,
-                            unifi_id: one.id.clone(),
-                            name: Some(one.name.clone()),
-                            site: Some(legacy_site_name.to_owned()),
-                            marker: Some(want.marker.clone()),
-                            released: false,
-                            extra: BTreeMap::new(),
-                        });
-                        Some(tracked.len() - 1)
-                    }
-                    [] => None,
-                    _ => {
-                        first_error.get_or_insert_with(|| {
-                            ControllerError::new(
-                                code::INCOMPATIBLE,
-                                format!(
-                                    "multiple firewall policies carry marker [{}]; remove duplicates in UniFi",
-                                    want.marker
-                                ),
-                            )
-                        });
-                        out.retry = true;
-                        continue;
-                    }
-                }
-            }
-        };
-
-        let managed_id = if let Some(idx) = existing_idx {
-            let id = tracked[idx].unifi_id.clone();
-            let needs_put = live_by_id
-                .get(&id)
-                .is_some_and(|live| !policy_matches_desired(live, want));
-            if needs_put {
-                // Re-check live ownership if earlier writes ran in this pass so we never
-                // overwrite a policy an administrator took over mid-pass.
-                if wrote_any {
-                    if let Err(e) =
-                        refresh_live_ownership(client, &integration_site_id, &mut live_by_id, &mut tracked)
-                            .await
-                    {
-                        let abort = is_pass_abort_error(&e);
-                        first_error.get_or_insert(e);
-                        out.retry = true;
-                        if abort {
-                            aborted = true;
-                            break;
-                        }
-                        continue;
-                    }
-                    if tracked[idx].released || !live_by_id.contains_key(&id) {
-                        continue;
-                    }
-                }
-                if live_by_id
-                    .get(&id)
-                    .is_some_and(|live| !policy_matches_desired(live, want))
-                {
-                    let body = match encode_json("firewall policy", &want.request) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            first_error.get_or_insert(e);
-                            out.retry = true;
-                            continue;
-                        }
-                    };
-                    let path = firewall_policies_path(&integration_site_id, Some(&id));
-                    match send_json(client, gate, Method::PUT, &path, Some(&body)).await {
-                        Ok(v) => {
-                            wrote_any = true;
-                            if let Ok(updated) = serde_json::from_value::<FirewallPolicy>(v)
-                                && updated.id == id
-                            {
-                                tracked[idx].name = Some(updated.name.clone());
-                                live_by_id.insert(id.clone(), updated);
-                            }
-                        }
-                        Err(e) => {
-                            let abort = is_pass_abort_error(&e);
-                            first_error.get_or_insert(e);
-                            out.retry = true;
-                            if abort {
-                                aborted = true;
-                                break;
-                            }
-                            continue;
-                        }
-                    }
-                }
-            }
-            Some(id)
-        } else {
-            let body = match encode_json("firewall policy", &want.request) {
-                Ok(v) => v,
-                Err(e) => {
-                    first_error.get_or_insert(e);
-                    out.retry = true;
-                    continue;
-                }
-            };
-            let path = firewall_policies_path(&integration_site_id, None);
-            match send_json(client, gate, Method::POST, &path, Some(&body)).await {
-                Ok(v) => {
-                    wrote_any = true;
-                    match serde_json::from_value::<FirewallPolicy>(v) {
-                        Ok(created) if is_object_id(&created.id) => {
-                            let id = created.id.clone();
-                            tracked.push(TrackedResource {
-                                logical_key: want.logical_key.clone(),
-                                kind: ResourceKind::FirewallPolicy,
-                                unifi_id: id.clone(),
-                                name: Some(created.name.clone()),
-                                site: Some(legacy_site_name.to_owned()),
-                                marker: Some(want.marker.clone()),
-                                released: false,
-                                extra: BTreeMap::new(),
-                            });
-                            live_by_id.insert(id.clone(), created);
-                            Some(id)
-                        }
-                        _ => {
-                            first_error.get_or_insert_with(|| {
-                                ControllerError::new(
-                                    code::INCOMPATIBLE,
-                                    "firewall policy create reply had no valid id",
-                                )
-                            });
-                            out.retry = true;
-                            continue;
-                        }
-                    }
-                }
-                Err(e) => {
-                    let abort = is_pass_abort_error(&e);
-                    first_error.get_or_insert(e);
-                    out.retry = true;
-                    if abort {
-                        aborted = true;
-                        break;
-                    }
-                    continue;
-                }
-            }
-        };
-
-        if let Some(id) = managed_id {
-            owned_by_pair
-                .entry((want.src_zone_id.clone(), want.dst_zone_id.clone()))
-                .or_default()
-                .push(id);
-        }
-    }
-
-    // When DPI lookup was incomplete, preserve existing tracked Rule C policies for active zones
-    // out of the obsolete deletion sweep and keep them in ordering above Block All.
     let mut keep_keys: BTreeSet<String> = desired.iter().map(|d| d.logical_key.clone()).collect();
     if dpi_app_ids.is_none() {
-        for zone in &target_zones {
-            let key = PolicyKind::ExternalDpiDns.logical_key(&zone.id);
-            if let Some(entry) = tracked.iter().find(|t| t.logical_key == key && !t.released) {
-                owned_by_pair
-                    .entry((zone.id.clone(), external.id.clone()))
-                    .or_default()
-                    .push(entry.unifi_id.clone());
-            }
-            keep_keys.insert(key);
-        }
+        ctx.preserve_incomplete_dpi_policies(&site.target_zones, &site.external_id, &mut keep_keys);
+    }
+    if !ctx.aborted {
+        ctx.sweep_obsolete_policies(&keep_keys).await;
+    }
+    if !ctx.aborted {
+        ctx.reconcile_policy_ordering(&site.external_id).await;
     }
 
-    // Delete obsolete tracked policies (e.g. for a removed zone), re-verifying live ownership if
-    // earlier mutations ran in this pass.
-    if !aborted {
-        let obsolete_ids: Vec<String> = tracked
-            .iter()
-            .filter(|t| !t.released && !keep_keys.contains(&t.logical_key))
-            .map(|t| t.unifi_id.clone())
-            .collect();
-        for id in obsolete_ids {
-            if wrote_any {
-                if let Err(e) =
-                    refresh_live_ownership(client, &integration_site_id, &mut live_by_id, &mut tracked).await
-                {
-                    let abort = is_pass_abort_error(&e);
-                    first_error.get_or_insert(e);
-                    out.retry = true;
-                    if abort {
-                        aborted = true;
-                        break;
-                    }
-                    continue;
-                }
-                if tracked.iter().any(|t| t.unifi_id == id && t.released) {
-                    continue;
-                }
-                if !live_by_id.contains_key(&id) {
-                    tracked.retain(|t| t.unifi_id != id);
-                    continue;
-                }
-            }
-            let path = firewall_policies_path(&integration_site_id, Some(&id));
-            match send_json(client, gate, Method::DELETE, &path, None).await {
-                Ok(_) => {
-                    wrote_any = true;
-                    live_by_id.remove(&id);
-                    tracked.retain(|t| t.unifi_id != id);
-                }
-                Err(e) if e.code == code::NOT_FOUND => {
-                    live_by_id.remove(&id);
-                    tracked.retain(|t| t.unifi_id != id);
-                }
-                Err(e) => {
-                    let abort = is_pass_abort_error(&e);
-                    first_error.get_or_insert(e);
-                    out.retry = true;
-                    if abort {
-                        aborted = true;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    // Enforce ordering per `(src_zone, dst_zone)` pair unless an auth/transport error aborted the
-    // pass. Ordering failures (including 404 or missing owned IDs) are surfaced and retried.
-    if !aborted {
-        let policy_refs: BTreeMap<String, &FirewallPolicy> =
-            live_by_id.iter().map(|(k, v)| (k.clone(), v)).collect();
-        for ((src_zone, dst_zone), managed_ids) in &owned_by_pair {
-            let path = firewall_policy_ordering_path(&integration_site_id, src_zone, dst_zone);
-            let reply = match client.call(Method::GET, &path, None, MAX_META_BYTES).await {
-                Ok(r) => r,
-                Err(e) => {
-                    let abort = is_pass_abort_error(&e);
-                    first_error.get_or_insert(e);
-                    out.retry = true;
-                    if abort {
-                        break;
-                    }
-                    continue;
-                }
-            };
-            let env: FirewallPolicyOrderingEnvelope = match decode(&path, &reply) {
-                Ok(v) => v,
-                Err(e) => {
-                    first_error.get_or_insert(e);
-                    out.retry = true;
-                    continue;
-                }
-            };
-            let planned = match plan_ordering(&env.ordered_firewall_policy_ids, managed_ids, &policy_refs) {
-                Ok(p) => p,
-                Err(e) => {
-                    first_error.get_or_insert(e);
-                    out.retry = true;
-                    continue;
-                }
-            };
-            if let Some(new_order) = planned {
-                let body = match encode_json(
-                    "policy ordering",
-                    &FirewallPolicyOrderingEnvelope {
-                        ordered_firewall_policy_ids: new_order,
-                    },
-                ) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        first_error.get_or_insert(e);
-                        out.retry = true;
-                        continue;
-                    }
-                };
-                if let Err(e) = send_json(client, gate, Method::PUT, &path, Some(&body)).await {
-                    let abort = is_pass_abort_error(&e);
-                    first_error.get_or_insert(e);
-                    out.retry = true;
-                    if abort {
-                        break;
-                    }
-                    continue;
-                }
-                wrote_any = true;
-            }
-        }
-    }
-
-    if wrote_any && let Ok(Some(refreshed)) = list_firewall_policies(client, &integration_site_id).await {
-        live_policies = refreshed;
+    let live_policies = if ctx.wrote_any
+        && let Ok(Some(refreshed)) = list_firewall_policies(client, &site.integration_site_id).await
+    {
+        refreshed
     } else {
-        live_policies = live_by_id.into_values().collect();
-    }
+        ctx.live_by_id.into_values().collect()
+    };
 
     out.live_names = live_policies
         .iter()
@@ -1309,9 +1413,16 @@ pub async fn reconcile(
             site: Some(legacy_site_name.to_owned()),
         })
         .collect();
-    out.untracked = find_untracked_resources(ManagedOwner::Edge, &[], &live_resources, &tracked);
-    out.tracked = tracked;
-    out.error = first_error;
+    out.untracked = find_untracked_resources(ManagedOwner::Edge, &[], &live_resources, &ctx.tracked);
+    out.tracked = ctx.tracked;
+    out.external_dot_armed = !ctx.aborted
+        && !site.target_zones.is_empty()
+        && site
+            .target_zones
+            .iter()
+            .all(|z| ctx.armed_ext_zones.contains(&z.id) && ctx.ordered_ext_zones.contains(&z.id));
+    out.retry = ctx.retry;
+    out.error = ctx.first_error;
     out
 }
 

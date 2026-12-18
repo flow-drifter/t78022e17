@@ -576,85 +576,23 @@ impl<B: Backend> Engine<B> {
         desired: &BTreeMap<String, Vec<String>>,
         t: &Table,
     ) -> Option<String> {
-        let has_chain = t.chain(BYPASS).is_some();
-        let want_rules = [
+        const WANT_RULES: [&str; 2] = [
             "-p udp -m udp --dport 53 -j ACCEPT",
             "-p tcp -m tcp --dport 53 -j ACCEPT",
         ];
-        let chain_ok = t.chain(BYPASS).is_some_and(|c| {
-            c.rules.len() == want_rules.len()
-                && c.rules
-                    .iter()
-                    .zip(want_rules)
-                    .all(|(r, w)| r.args_text().is_some_and(|a| a.trim() == w))
-        });
-
-        // Collect existing jumps to BYPASS across every chain in `t`.
-        let mut existing_jumps: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for c in &t.chains {
-            if c.name == BYPASS {
-                continue;
-            }
-            let jumps: Vec<String> = c
-                .rules
-                .iter()
-                .filter(|r| r.target_name() == Some(BYPASS))
-                .filter_map(Rule::args_text)
-                .collect();
-            if !jumps.is_empty() {
-                existing_jumps.insert(c.name.clone(), jumps);
-            }
-        }
-
+        let existing_jumps = bypass_existing_jumps(t);
         let mut text = format!("*{table_name}\n");
         if self.dns_bypass && !desired.is_empty() {
-            let mut all_chains_ok = true;
-            for (cname, want_jumps) in desired {
-                let Some(c) = t.chain(cname) else {
-                    all_chains_ok = false;
-                    break;
-                };
-                let cur_count = existing_jumps.get(cname).map_or(0, Vec::len);
-                let top_matches = c.rules.len() >= want_jumps.len()
-                    && c.rules
-                        .iter()
-                        .zip(want_jumps)
-                        .all(|(r, w)| r.args_text().is_some_and(|a| a.trim() == w));
-                if !top_matches || cur_count != want_jumps.len() {
-                    all_chains_ok = false;
-                    break;
-                }
-            }
-            let extra_chains = existing_jumps.keys().any(|k| !desired.contains_key(k));
-            if all_chains_ok && !extra_chains && chain_ok {
+            if bypass_desired_in_place(t, desired, &existing_jumps, &WANT_RULES) {
                 return None;
             }
-            text.push_str(&format!(":{BYPASS} - [0:0]\n-F {BYPASS}\n"));
-            for r in want_rules {
-                text.push_str(&format!("-A {BYPASS} {r}\n"));
-            }
-            for (cname, jumps) in &existing_jumps {
-                for j in jumps {
-                    text.push_str(&format!("-D {cname} {j}\n"));
-                }
-            }
-            for (cname, want_jumps) in desired {
-                for j in want_jumps.iter().rev() {
-                    text.push_str(&format!("-I {cname} 1 {j}\n"));
-                }
-            }
+            append_bypass_install(&mut text, desired, &existing_jumps, &WANT_RULES);
         } else {
+            let has_chain = t.chain(BYPASS).is_some();
             if !has_chain && existing_jumps.is_empty() {
                 return None;
             }
-            for (cname, jumps) in &existing_jumps {
-                for j in jumps {
-                    text.push_str(&format!("-D {cname} {j}\n"));
-                }
-            }
-            if has_chain {
-                text.push_str(&format!(":{BYPASS} - [0:0]\n-F {BYPASS}\n-X {BYPASS}\n"));
-            }
+            append_bypass_remove(&mut text, &existing_jumps, has_chain);
         }
         text.push_str("COMMIT\n");
         Some(text)
@@ -1034,6 +972,90 @@ struct NatRead {
     failed: BTreeMap<Family, String>,
     restored: bool,
     bypass_changed: BTreeSet<Family>,
+}
+
+fn bypass_existing_jumps(t: &Table) -> BTreeMap<String, Vec<String>> {
+    let mut existing = BTreeMap::new();
+    for c in &t.chains {
+        if c.name == BYPASS {
+            continue;
+        }
+        let jumps: Vec<String> = c
+            .rules
+            .iter()
+            .filter(|r| r.target_name() == Some(BYPASS))
+            .filter_map(Rule::args_text)
+            .collect();
+        if !jumps.is_empty() {
+            existing.insert(c.name.clone(), jumps);
+        }
+    }
+    existing
+}
+
+fn bypass_chain_matches(t: &Table, want_rules: &[&str]) -> bool {
+    t.chain(BYPASS).is_some_and(|c| {
+        c.rules.len() == want_rules.len()
+            && c.rules
+                .iter()
+                .zip(want_rules)
+                .all(|(r, w)| r.args_text().is_some_and(|a| a.trim() == *w))
+    })
+}
+
+fn bypass_desired_in_place(
+    t: &Table,
+    desired: &BTreeMap<String, Vec<String>>,
+    existing_jumps: &BTreeMap<String, Vec<String>>,
+    want_rules: &[&str],
+) -> bool {
+    if !bypass_chain_matches(t, want_rules) || existing_jumps.keys().any(|k| !desired.contains_key(k)) {
+        return false;
+    }
+    desired.iter().all(|(cname, want_jumps)| {
+        let cur_count = existing_jumps.get(cname).map_or(0, Vec::len);
+        cur_count == want_jumps.len()
+            && t.chain(cname).is_some_and(|c| {
+                c.rules.len() >= want_jumps.len()
+                    && c.rules
+                        .iter()
+                        .zip(want_jumps)
+                        .all(|(r, w)| r.args_text().is_some_and(|a| a.trim() == w))
+            })
+    })
+}
+
+fn append_bypass_deletes(text: &mut String, existing_jumps: &BTreeMap<String, Vec<String>>) {
+    for (cname, jumps) in existing_jumps {
+        for j in jumps {
+            text.push_str(&format!("-D {cname} {j}\n"));
+        }
+    }
+}
+
+fn append_bypass_install(
+    text: &mut String,
+    desired: &BTreeMap<String, Vec<String>>,
+    existing_jumps: &BTreeMap<String, Vec<String>>,
+    want_rules: &[&str],
+) {
+    text.push_str(&format!(":{BYPASS} - [0:0]\n-F {BYPASS}\n"));
+    for r in want_rules {
+        text.push_str(&format!("-A {BYPASS} {r}\n"));
+    }
+    append_bypass_deletes(text, existing_jumps);
+    for (cname, want_jumps) in desired {
+        for j in want_jumps.iter().rev() {
+            text.push_str(&format!("-I {cname} 1 {j}\n"));
+        }
+    }
+}
+
+fn append_bypass_remove(text: &mut String, existing_jumps: &BTreeMap<String, Vec<String>>, has_chain: bool) {
+    append_bypass_deletes(text, existing_jumps);
+    if has_chain {
+        text.push_str(&format!(":{BYPASS} - [0:0]\n-F {BYPASS}\n-X {BYPASS}\n"));
+    }
 }
 
 fn desired_redirect_keys(checks: &[RedirectCheck]) -> BTreeMap<(Family, String), u16> {
@@ -1760,6 +1782,7 @@ impl<B: Backend> Engine<B> {
             family: f,
             interfaces,
             dns6,
+            dns6_block_dot: !self.desired.unifi_dot_managed,
             disabled: self.disabled,
             scopes: &scopes,
         };

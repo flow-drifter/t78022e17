@@ -3960,10 +3960,16 @@ mod nat_rules {
             untracked.detail.as_ref().unwrap()["resources"][0]["unifi_id"],
             "fp-orphan-edge"
         );
-        // Orphan policy must not be auto-deleted.
+        // Orphan policy must not be auto-deleted; all zones' ExternalDns policies are armed so
+        // `unifi_dot_managed` is active on the firewall client.
         assert!(firewall_policies(&f).iter().any(|p| p["id"] == "fp-orphan-edge"));
+        assert!(
+            r.edge.fw.unifi_dot_managed(),
+            "unifi_dot_managed must be true while all zones' ExternalDns policies are armed"
+        );
 
-        // Revoking controller_authority clears the edge's DNS firewall conditions.
+        // Revoking controller_authority clears the edge's DNS firewall conditions and reverts
+        // `unifi_dot_managed` to false (fail-closed IPv6 :853).
         let m_revoke = core.set_config(&doc(json!({
             "secrets": {"id": env},
             "unifi": {"controller": f.config()},
@@ -3973,9 +3979,11 @@ mod nat_rules {
         core.changed(&m_revoke);
         assert!(
             wait_until(T, || {
-                !r.edge.conditions.snapshot().iter().any(|c| {
-                    c.kind == "unifi_nat" && c.key.as_deref().is_some_and(|k| k.starts_with("dns_firewall_"))
-                })
+                !r.edge.fw.unifi_dot_managed()
+                    && !r.edge.conditions.snapshot().iter().any(|c| {
+                        c.kind == "unifi_nat"
+                            && c.key.as_deref().is_some_and(|k| k.starts_with("dns_firewall_"))
+                    })
             })
             .await,
             "{:?}",
@@ -3983,7 +3991,8 @@ mod nat_rules {
         );
         r.shutdown().await;
 
-        // Controller without Integration API v1 (404) raises `dns_firewall_unsupported`.
+        // Controller without Integration API v1 (404) raises `dns_firewall_unsupported` and keeps
+        // `unifi_dot_managed` false (fail-closed IPv6 :853).
         let core2 = MockCore::start().await;
         let d2 = dirs();
         let f2 = with_nat(vec![]).await;
@@ -4007,6 +4016,10 @@ mod nat_rules {
             .await,
             "{:?}",
             r2.edge.conditions.snapshot()
+        );
+        assert!(
+            !r2.edge.fw.unifi_dot_managed(),
+            "unsupported controller must keep unifi_dot_managed false"
         );
         r2.shutdown().await;
     }
@@ -4042,6 +4055,10 @@ mod nat_rules {
         let out_dpi_500 = dns_firewall::reconcile(&c, "default", &[], &AlwaysGate).await;
         assert!(out_dpi_500.read_ok);
         assert!(out_dpi_500.error.is_some() && out_dpi_500.retry);
+        assert!(
+            out_dpi_500.external_dot_armed,
+            "deterministic ExternalDns policies armed across all zones despite DPI 500"
+        );
         assert_eq!(
             out_dpi_500.tracked.len(),
             8,
@@ -4110,6 +4127,10 @@ mod nat_rules {
         let c_iso = client(&f_iso.config());
         let out_iso = dns_firewall::reconcile(&c_iso, "default", &[], &AlwaysGate).await;
         assert!(out_iso.read_ok && out_iso.error.is_some() && out_iso.retry);
+        assert!(
+            !out_iso.external_dot_armed,
+            "missing Dmz ExternalDns must keep external_dot_armed false (fail-closed IPv6 :853)"
+        );
         // 3 healthy zones (Hotspot, Internal, Vpn) * 3 = 9 policies armed despite Dmz 400.
         assert_eq!(out_iso.tracked.len(), 9, "{:?}", out_iso.tracked);
         let (before_int, _) = f_iso.with(|st| {

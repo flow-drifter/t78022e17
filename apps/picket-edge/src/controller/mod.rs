@@ -588,6 +588,7 @@ impl Worker {
         self.dns_fw_seen = None;
         self.dns_fw_backoff = self.t.retry;
         self.dns_fw_dpi_disabled = false;
+        self.edge.fw.set_unifi_dot_managed(false);
         Ok(())
     }
 
@@ -617,6 +618,7 @@ impl Worker {
             self.built = None;
             // Nothing can read: a deadline left in the past would wake the worker without end.
             self.next_read = None;
+            self.edge.fw.set_unifi_dot_managed(false);
             self.set_condition(Some(&e));
             return;
         }
@@ -629,6 +631,7 @@ impl Worker {
             self.set_nat_condition(&BTreeMap::new(), &BTreeMap::new());
             self.dns_fw_untracked.clear();
             self.dns_fw_dpi_disabled = false;
+            self.edge.fw.set_unifi_dot_managed(false);
             self.set_dns_fw_condition(None, false, None);
             self.dns_fw_due = None;
             self.dns_fw_seen = None;
@@ -774,6 +777,7 @@ impl Worker {
         if !granted(&cfg, req.authority.as_ref()) {
             self.dns_fw_untracked.clear();
             self.dns_fw_dpi_disabled = false;
+            self.edge.fw.set_unifi_dot_managed(false);
             if self.set_dns_fw_condition(None, false, None) {
                 self.edge.heartbeat_now.notify_one();
             }
@@ -797,6 +801,9 @@ impl Worker {
             .await;
         let gate = DnsFirewallGate(Arc::clone(&self.edge), cfg.clone());
         let out = dns_firewall::reconcile(&client, &site.name, &existing, &gate).await;
+        self.edge
+            .fw
+            .set_unifi_dot_managed(out.read_ok && out.external_dot_armed);
         if out.read_ok {
             if !self.edge.state.is_trial() {
                 self.sync_dns_firewall_ledger(&cfg, Some(&site.name), &out.tracked, &out.live_names)

@@ -162,6 +162,7 @@ fn iptables_text_and_everything_on_it() {
                             family,
                             interfaces: &ifs,
                             dns6: d,
+                            dns6_block_dot: true,
                             disabled: false,
                             scopes: &scopes,
                         },

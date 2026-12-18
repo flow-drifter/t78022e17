@@ -915,11 +915,31 @@ fn ipv6_dns_reject_installed_with_ipv6_false() {
         "first in the hook: {input:#?}"
     );
     let fwd = g.chain(Family::V6, "UBIOS_FORWARD_USER_HOOK");
-    assert_eq!(fwd.len(), 4);
+    assert_eq!(fwd.len(), 6);
     assert!(
-        !fwd.iter().any(|r| r.contains("--dport 853")),
-        "IPv6 :853 is left to UniFi zone firewall policies so admin DoT ALLOW rules work: {fwd:#?}"
+        fwd.contains(&"-i br0 -p tcp -m tcp --dport 853 -j PICKET-DNS6".to_string()),
+        "IPv6 :853 must stay blocked by PICKET-DNS6 by default (fail-closed): {fwd:#?}"
     );
+    // When UniFi's managed PicketEdge:DNS-Ext:* policies handle :853 (`unifi_dot_managed: true`),
+    // PICKET-DNS6 omits :853/tcp so admin DoT ALLOW rules work identically on IPv4 and IPv6,
+    // while keeping :53 rejects and full IPv6 coverage intact.
+    r.unifi_dot_managed = true;
+    let resp = g.apply(&r);
+    assert!(resp.rules_ok, "{resp:?}");
+    assert!(resp.conditions.redirect_missing.is_empty(), "{resp:?}");
+    let fwd_managed = g.chain(Family::V6, "UBIOS_FORWARD_USER_HOOK");
+    assert_eq!(fwd_managed.len(), 4);
+    assert!(
+        !fwd_managed.iter().any(|x| x.contains("--dport 853")),
+        "IPv6 :853 must be omitted when unifi_dot_managed is true: {fwd_managed:#?}"
+    );
+    // Reverting unifi_dot_managed to false restores :853/tcp fail-closed protection immediately.
+    r.unifi_dot_managed = false;
+    let resp = g.apply(&r);
+    assert!(resp.rules_ok, "{resp:?}");
+    let fwd_restored = g.chain(Family::V6, "UBIOS_FORWARD_USER_HOOK");
+    assert_eq!(fwd_restored.len(), 6);
+    assert!(fwd_restored.contains(&"-i br0 -p tcp -m tcp --dport 853 -j PICKET-DNS6".to_string()));
     assert!(
         !g.b.table(Family::V4, TableName::Filter)
             .chains

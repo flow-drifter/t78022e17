@@ -194,6 +194,7 @@ fn kernel_inner() {
             },
         ],
         redirect: vec![],
+        unifi_dot_managed: false,
     };
     let r = e.apply(&req_lo_eth9).unwrap();
     assert!(r.rules_ok, "{r:?}");
@@ -362,9 +363,9 @@ fn kernel_inner() {
     assert!(r.rules_ok, "{r:?}");
     assert_eq!(rules(&b, Family::V6, DNS6), chain_rules(Family::V6, DNS6, &[]));
     let input = rules(&b, Family::V6, INPUT_HOOK);
-    assert_eq!(&input[..2], &dns6_rules("eth9")[..], "{input:#?}");
+    assert_eq!(&input[..2], &dns6_rules("eth9", false)[..], "{input:#?}");
     let fwd6 = rules(&b, Family::V6, FORWARD_HOOK);
-    assert_eq!(&fwd6[..2], &dns6_rules("eth9")[..], "{fwd6:#?}");
+    assert_eq!(&fwd6[..3], &dns6_rules("eth9", true)[..], "{fwd6:#?}");
     assert!(
         !rules(&b, Family::V4, INPUT_HOOK)
             .iter()
@@ -761,6 +762,7 @@ fn kernel_grants() {
             },
         ],
         redirect: vec![],
+        unifi_dot_managed: false,
     };
     let r = e.apply(&both).unwrap();
     assert!(r.rules_ok, "{r:?}");
@@ -992,6 +994,7 @@ fn unifi_layouts() {
             },
         ],
         redirect: vec![],
+        unifi_dot_managed: false,
     };
     let r = e.apply(&lan).unwrap();
     assert!(r.rules_ok, "{r:?}");

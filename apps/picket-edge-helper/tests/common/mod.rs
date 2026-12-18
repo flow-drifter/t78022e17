@@ -146,6 +146,7 @@ pub fn req(list: &[(&str, FwMode)]) -> ApplyRequest {
     ApplyRequest {
         interfaces: ifs(list),
         redirect: vec![],
+        unifi_dot_managed: false,
     }
 }
 

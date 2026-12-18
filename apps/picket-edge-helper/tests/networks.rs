@@ -553,6 +553,7 @@ fn a_network_is_not_active_while_its_guards_are_missing() {
         family: x.f,
         interfaces: &ifs,
         dns6: &[],
+        dns6_block_dot: true,
         disabled: false,
         scopes: &scopes,
     };
