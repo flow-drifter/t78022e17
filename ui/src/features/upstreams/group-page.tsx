@@ -48,8 +48,8 @@ import { UPSTREAMS_FOLLOW } from "./upstream-page";
 
 export const groupFollowKey = (id: string) => `upstream-group:${id}`;
 
-/** Core's built-in group: profiles start on it, and core refuses to delete it (config/system.rs). */
-export const SYSTEM_GROUP = "cloudflare";
+/** Core's built-in groups, which core refuses to delete (config/system.rs): profiles start on `cloudflare`. */
+const SYSTEM_GROUPS: readonly string[] = ["cloudflare", "cloudflare-security"];
 
 type Strategy = NonNullable<UpstreamGroupDef["strategy"]>;
 
@@ -589,7 +589,7 @@ function useGroupDelete(saved: UpstreamGroupDef | undefined, hasPreset: boolean,
     consumers: consumersFrom([profiles, zones, ...queries], () => groupUsers(id, profiles.data ?? [], zones.data ?? [], namers)),
     effect: hasPreset ? "Its members from the preset go with it; its own upstreams stay, only no longer asked through this group." : "Its upstreams stay; they are only no longer asked through this group.",
     none: "Nothing uses it, so nothing changes for any device or lookup.",
-    fixed: id === SYSTEM_GROUP ? "built in" : undefined,
+    fixed: SYSTEM_GROUPS.includes(id) ? "built in" : undefined,
     run: () => {
       const follow = followConfigChange(UPSTREAMS_FOLLOW, `Upstream group ${name} deleted`, edges);
       return remove.mutateAsync(id).then(
@@ -727,7 +727,7 @@ function GroupFormBody({
   const proxyId = (live.value("proxy") as string | null | undefined) ?? null;
   const proxies = useEntities("proxies");
   const proxyDef = proxies.data?.find((p) => p.id === proxyId);
-  const system = saved?.id === SYSTEM_GROUP;
+  const system = SYSTEM_GROUPS.includes(saved?.id ?? "");
   const del = useGroupDelete(saved, !!presetRefOf(view?.stored), { namers, queries }, () => {
     guard.allowNext();
     onDeleted?.();

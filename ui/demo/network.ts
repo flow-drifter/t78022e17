@@ -9,7 +9,7 @@ import { diagLog } from "./diagnostics";
 import { createHash, X509Certificate } from "node:crypto";
 import type { Settings } from "../src/api/types";
 import { hex, iso, type DemoState } from "./seed";
-import { NetStore, SYSTEM_GROUP, viewOf } from "../src/test/net-model";
+import { NetStore, SECURITY_GROUP, SYSTEM_GROUP, viewOf } from "../src/test/net-model";
 
 interface Answer {
   status: number;
@@ -46,10 +46,11 @@ interface Network {
 }
 
 /**
- * The demo's upstreams and groups, as intents (decision record 0220): the system Cloudflare group;
- * Quad9 from its preset over DoT with its IPv6 members left out and an upstream of the admin's own
- * (Quad9's ECS resolver, from the Quad9 preset with its address and TLS name set here), which the
- * q9 lookup provider asks; and the home router as a plain group of its own.
+ * The demo's upstreams and groups, as intents (decision record 0220): the system Cloudflare and
+ * Cloudflare Security groups; Quad9 from its preset over DoT with its IPv6 members left out and an
+ * upstream of the admin's own (Quad9's ECS resolver, from the Quad9 preset with its address and TLS
+ * name set here), which the q9 lookup provider asks; and the home router as a plain group of its
+ * own.
  */
 function demoNet(): NetStore {
   return new NetStore(
@@ -57,7 +58,7 @@ function demoNet(): NetStore {
       { id: "quad9-ecs", name: "Quad9 with ECS", preset: { id: "quad9", params: {} }, ip: "9.9.9.11", tls_host: "dns11.quad9.net" },
       { id: "router", name: "Home router", protocol: "udp", ip: "192.168.1.1", port: 53, operator: "lan" },
     ],
-    [SYSTEM_GROUP, { id: "quad9", name: "Quad9", preset: { id: "quad9", params: {} }, exclude: ["v6a", "v6b"], upstreams: ["quad9-ecs"] }, { id: "lan", name: "Home router", upstreams: ["router"], strategy: "failover" }],
+    [SYSTEM_GROUP, SECURITY_GROUP, { id: "quad9", name: "Quad9", preset: { id: "quad9", params: {} }, exclude: ["v6a", "v6b"], upstreams: ["quad9-ecs"] }, { id: "lan", name: "Home router", upstreams: ["router"], strategy: "failover" }],
   );
 }
 

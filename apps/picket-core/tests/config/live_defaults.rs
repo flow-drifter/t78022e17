@@ -200,6 +200,29 @@ async fn providers_inherit_from_defaults_and_presets() {
         );
     }
 
+    // Cloudflare's malware-blocking resolver: its preset says what the answers mean, and the
+    // system group of the same id gives the servers.
+    ok(
+        &c,
+        Method::POST,
+        "/lookup-providers",
+        json!({"id": "cfs", "name": "Cloudflare Security", "module": "dns",
+        "preset": {"id": "cloudflare-security", "params": {}},
+        "config": {"servers": {"group": "cloudflare-security"}}}),
+    )
+    .await;
+    let (_, v) = get(&c, "/lookup-providers/cfs/resolved").await;
+    assert_eq!(v["effective"]["category"], "security", "{v}");
+    assert_eq!(
+        v["effective"]["config"]["rules"],
+        json!([{"id": "blocked", "when": {"ede": [15, 16, 17]}, "verdict": "block"}])
+    );
+    assert_eq!(
+        v["effective"]["config"]["self_test"]["name"],
+        "malware.testcategory.com"
+    );
+    assert_eq!(v["chain"][1]["title"], "Cloudflare Security");
+
     // A draft's view changes nothing.
     let (st, v) = send(
         &c,
@@ -271,9 +294,9 @@ async fn upstreams_and_groups_inherit_from_presets() {
         .iter()
         .map(|p| p["id"].as_str().unwrap())
         .collect();
-    assert_eq!(ids, ["cloudflare", "quad9", "nextdns"]);
+    assert_eq!(ids, ["cloudflare", "cloudflare-security", "quad9", "nextdns"]);
     let (_, presets) = get(&c, "/upstream-presets").await;
-    assert_eq!(presets.as_array().unwrap().len(), 3);
+    assert_eq!(presets.as_array().unwrap().len(), 4);
     // A standalone upstream from a preset, with an override.
     ok(
         &c,
@@ -451,6 +474,27 @@ async fn upstreams_and_groups_inherit_from_presets() {
     let (_, g) = get(&c, "/upstream-groups/cloudflare").await;
     assert_eq!(g["preset"]["id"], "cloudflare");
     assert_eq!(g["members"].as_array().unwrap().len(), 5);
+    // So does the system `cloudflare-security` group its own preset: Cloudflare's
+    // malware-blocking resolvers, run by the same operator.
+    let (_, g) = get(&c, "/upstream-groups/cloudflare-security").await;
+    assert_eq!(g["preset"]["id"], "cloudflare-security");
+    assert_eq!(g["members"].as_array().unwrap().len(), 5);
+    let (_, u) = get(&c, "/upstreams/cloudflare-security--doh-v4a").await;
+    assert_eq!(
+        (
+            u["ip"].as_str(),
+            u["tls_host"].as_str(),
+            u["path"].as_str(),
+            u["operator"].as_str()
+        ),
+        (
+            Some("1.1.1.2"),
+            Some("security.cloudflare-dns.com"),
+            Some("/dns-query"),
+            Some("cloudflare")
+        ),
+        "{u}"
+    );
     // Removing a group's preset removes its members: a provider left asking it is refused.
     let (st, v) = send(
         &c,

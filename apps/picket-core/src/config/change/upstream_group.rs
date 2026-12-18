@@ -3,8 +3,8 @@
 //! its preset's members are built again in the model.
 //!
 //! - **Validation.** The intent resolves against the code defaults and the preset it names.
-//!   Saves are checked against that preset ([`Handler::PRESETS`]). `cloudflare` is a system
-//!   object.
+//!   Saves are checked against that preset ([`Handler::PRESETS`]). `cloudflare` and
+//!   `cloudflare-security` are system objects.
 //! - **Storage.** The `upstream_groups` row; its preset's members are not stored.
 //! - **Sets off.** The configuration objects of the edges whose profiles and zones use it
 //!   ([`crate::edges::effects`]), and core's shared references ([`crate::config::shared`]).

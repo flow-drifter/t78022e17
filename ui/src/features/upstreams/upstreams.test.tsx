@@ -8,7 +8,7 @@ import userEvent from "@testing-library/user-event";
 import fixtures from "@/test/fixtures/core.json";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import { netCore } from "@/test/net-core";
-import { SYSTEM_GROUP } from "@/test/net-model";
+import { SECURITY_GROUP, SYSTEM_GROUP } from "@/test/net-model";
 import { renderApp } from "@/test/render";
 import { clearFollows } from "@/features/rollout/follow";
 import { crosscheckConflicts, encryptedGroupProblem, forwardingGroupProblem, forwardingUpstreams, groupTransport, groupUsers, lookupGroupProblem, upstreamUsers, zoneUsers } from "@/features/network/references";
@@ -423,6 +423,16 @@ describe("an upstream group", () => {
     expect(within(users).getByRole("link", { name: "lan.example" })).toHaveAttribute("href", "/forward-zones/lan");
     // What a change reaches, before saving.
     expect(within(form).getByText(/get their answers through it\./)).toBeInTheDocument();
+  });
+
+  it("the built-in Cloudflare Security group offers no delete either; its members are Cloudflare's malware-blocking resolvers", async () => {
+    core([], { groups: [SECURITY_GROUP] });
+    renderApp("/upstream-groups/cloudflare-security");
+    const form = await screen.findByRole("form", { name: "Edit upstream group" }, T);
+    expect(within(form).queryByRole("button", { name: /Delete/ })).toBeNull();
+    expect(within(form).getByText("Built in: it can be changed, not deleted.")).toBeInTheDocument();
+    expect(await within(form).findByText("Cloudflare Security DoT 1.1.1.2", undefined, T)).toBeInTheDocument();
+    expect(within(form).getByText("Cloudflare Security DoH 1.1.1.2")).toBeInTheDocument();
   });
 
   it("inherits from its preset: the chain, its members read-only with Leave out, its own upstreams, and the strategy with Reset (#12)", async () => {
