@@ -8,6 +8,7 @@
 //! Readers take a lock-free snapshot ([`StateStore::get`]); writers serialise through
 //! [`StateStore::update`]. A trial keeps changes in memory until the updater confirms it.
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -96,10 +97,25 @@ pub struct State {
     /// create goes out.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub unifi_nat: std::collections::BTreeMap<String, picket_api::unifi_nat::NatRule>,
+    /// Redirect targets whose plain DNS listeners must stay open until the helper confirms every
+    /// managed redirect moved off them (restored on restart so handover survives a crash).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dns_held_targets: Vec<SocketAddr>,
+    /// Plain DNS listeners held for `dns_held_targets`, restored on restart if still needed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dns_retained: Vec<RetainedDns>,
     /// Fields this release doesn't know, kept as they were: an edge rolled back to N−1 and
     /// forward again keeps what N wrote (README §2 Compatibility).
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// A plain DNS listener kept bound across a port move until UniFi redirects leave it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetainedDns {
+    pub id: String,
+    pub bind: String,
+    pub local: SocketAddr,
 }
 
 /// Only overlap a completed read. A limited read may cover less than the

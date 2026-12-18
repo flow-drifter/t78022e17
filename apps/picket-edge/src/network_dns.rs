@@ -441,10 +441,46 @@ pub fn candidates(cfg: &EdgeConfig, ing: &Ingress, listeners: &[ListenerStatus])
     out
 }
 
+/// The redirect endpoints proven now, and whether every redirected network and family is: its
+/// ingress verified by a fresh read, the helper's last report proving its redirect reaches the
+/// listener the config names now ([`redirect_proven`]) with no port-53 conntrack flush pending,
+/// and that listener answering at its target (`probed`). A port only some networks or families
+/// reach is returned with `false`, keeping previously held ports open until all move.
+pub fn proven_redirects(
+    cfg: &EdgeConfig,
+    ing: &Ingress,
+    helper: &HelperConditions,
+    listeners: &[ListenerStatus],
+    probed: &BTreeSet<SocketAddr>,
+) -> (BTreeSet<SocketAddr>, bool) {
+    let mut endpoints = BTreeSet::new();
+    let mut all = !cfg.dns_cleanup_pending;
+    for p in policies(cfg).filter(|p| p.redirect) {
+        let Ok(l) = ing.verified(&p.network) else {
+            all = false;
+            continue;
+        };
+        for f in p.redirected() {
+            let cov = coverage(helper, &l.interface, *f);
+            match target(cfg, listeners, l, *f) {
+                Some(t)
+                    if probed.contains(&t)
+                        && cov.is_some_and(|d| redirect_proven(cfg, d) && !d.conntrack_pending) =>
+                {
+                    endpoints.insert(t);
+                }
+                _ => all = false,
+            }
+        }
+    }
+    (endpoints, all)
+}
+
 /// How often ingress is re-resolved without a change notice.
 const EVERY: Duration = Duration::from_secs(10);
 
-/// Keeps the helper's networks on the current ingress, and the targets redirects may reach probed.
+/// Keeps the helper's networks on the current ingress, probes redirect targets, and retains
+/// previous plain DNS listeners until the helper confirms every redirect has moved off them.
 pub async fn run(edge: Arc<Edge>) -> anyhow::Result<()> {
     let mut inventory = edge.dns.interfaces.subscribe_changes();
     let mut last_reported = report(&edge);
@@ -468,6 +504,7 @@ pub async fn run(edge: Arc<Edge>) -> anyhow::Result<()> {
             next_probe = tokio::time::Instant::now() + EVERY;
             n
         } else {
+            sync_handover(&edge, None).await;
             false
         };
         let current = report(&edge);
@@ -477,6 +514,61 @@ pub async fn run(edge: Arc<Edge>) -> anyhow::Result<()> {
                 edge.heartbeat_now.notify_one();
             }
         }
+    }
+}
+
+/// Whether `cfg` still needs previous plain DNS listeners held for redirects or pending rule
+/// removals.
+pub(crate) fn retains_redirect_ports(cfg: &EdgeConfig) -> bool {
+    policies(cfg).any(|p| p.redirect) || cfg.dns_cleanup_pending
+}
+
+/// Synchronises held/retained plain DNS listeners with the active config and helper proof.
+/// When `newly_probed` is provided, those targets are held and persisted before they can be
+/// reported to Core so a second port change before confirmation keeps every reported target open.
+async fn sync_handover(edge: &Edge, newly_probed: Option<&BTreeSet<SocketAddr>>) {
+    let active = edge.active();
+    let Some(cfg) = active.config.as_ref().map(|c| &c.policy) else {
+        return;
+    };
+    if !retains_redirect_ports(cfg) {
+        edge.dns.listeners.clear_held_targets();
+        edge.dns.listeners.release_unheld(edge).await;
+        edge.dns.listeners.persist_retained(edge).await;
+        return;
+    }
+    if let Some(probed) = newly_probed
+        && !probed.is_empty()
+    {
+        edge.dns.listeners.add_held_targets(probed);
+        edge.dns.listeners.persist_retained(edge).await;
+    }
+    let st = edge.fw.state.load();
+    let helper_ready = st.connected
+        && edge.fw.needed()
+        && st.apply_error.is_none()
+        && !st.conditions.helper_disabled
+        && !st.conditions.dns_bypass;
+    if !helper_ready {
+        return;
+    }
+    let listeners = edge.dns.listeners.status();
+    let probed_store = edge.dns.listeners.proven_targets();
+    let effective_probed: &BTreeSet<SocketAddr> = newly_probed.unwrap_or(&probed_store);
+    let (confirmed, all_moved) = proven_redirects(
+        cfg,
+        &edge.fw.ingress(),
+        &st.conditions,
+        &listeners,
+        effective_probed,
+    );
+    if all_moved {
+        edge.dns.listeners.set_confirmed_handover(confirmed);
+        edge.dns.listeners.release_unheld(edge).await;
+        edge.dns.listeners.persist_retained(edge).await;
+    } else if !confirmed.is_empty() {
+        edge.dns.listeners.note_confirmed_targets(&confirmed);
+        edge.dns.listeners.persist_retained(edge).await;
     }
 }
 
@@ -532,8 +624,11 @@ async fn step_inner(edge: &Arc<Edge>) -> bool {
         edge.dns.listeners.probe.notify_one();
         return false;
     }
+    // Hold newly probed targets before advertising them to Core, and release obsolete ports once
+    // every redirect is confirmed on the replacement.
+    sync_handover(edge, Some(&proven)).await;
     if edge.dns.listeners.set_proven_targets(proven) {
-        // Redirects follow the target core knows, and DNS fails until they do.
+        // Redirects follow the target core knows.
         edge.heartbeat_now.notify_one();
         return true;
     }
@@ -785,6 +880,7 @@ mod tests {
             family: family.into(),
             coverage: if port.is_some() { "redirect" } else { "missing" }.into(),
             listener: port.map(|port| ListenerTarget { port }),
+            conntrack_pending: false,
             reason: None,
         }
     }
@@ -1139,5 +1235,73 @@ mod tests {
         assert_eq!(new_rows.len(), 1);
         assert_eq!(new_rows[0].generation, "gen-2");
         r.shutdown().await;
+    }
+
+    #[test]
+    fn proven_redirects_wait_for_all_families_conntrack_flush_and_cleanup() {
+        let ing = link10();
+        let l = [bound("[::]:5353", "[::]:5353")];
+        let t4: SocketAddr = "192.168.10.1:5353".parse().unwrap();
+        let t6: SocketAddr = "[fd10::1]:5353".parse().unwrap();
+        let probed = BTreeSet::from([t4, t6]);
+
+        let c = cfg(
+            vec![pol("n10", true, Ipv6Dns::Redirect, FwMode::Off)],
+            "[::]:5353",
+        );
+        // Only IPv4 moved to 5353, IPv6 still on 53 -> not all moved.
+        let partial = helper(vec![
+            cov("br10", "ipv4", Some(5353)),
+            cov("br10", "ipv6", Some(53)),
+        ]);
+        assert_eq!(
+            proven_redirects(&c, &ing, &partial, &l, &probed),
+            (BTreeSet::from([t4]), false)
+        );
+
+        // Both moved to 5353, but IPv4 conntrack flush still pending -> not all moved.
+        let ct_pending = helper(vec![
+            DnsCoverage {
+                conntrack_pending: true,
+                ..cov("br10", "ipv4", Some(5353))
+            },
+            cov("br10", "ipv6", Some(5353)),
+        ]);
+        assert_eq!(
+            proven_redirects(&c, &ing, &ct_pending, &l, &probed),
+            (BTreeSet::from([t6]), false)
+        );
+
+        // Both moved and flushed -> all moved.
+        let both = helper(vec![
+            cov("br10", "ipv4", Some(5353)),
+            cov("br10", "ipv6", Some(5353)),
+        ]);
+        assert_eq!(
+            proven_redirects(&c, &ing, &both, &l, &probed),
+            (probed.clone(), true)
+        );
+
+        // Cleanup pending for a removed network holds release until cleared.
+        let mut pending = c.clone();
+        pending.dns_cleanup_pending = true;
+        assert_eq!(
+            proven_redirects(&pending, &ing, &both, &l, &probed),
+            (probed.clone(), false)
+        );
+
+        // With IPv6 rejected on a dual-stack listener, moving IPv4 alone completes handover.
+        let reject_v6 = cfg(vec![pol("n10", true, Ipv6Dns::Reject, FwMode::Off)], "[::]:5353");
+        let h_reject = helper(vec![
+            cov("br10", "ipv4", Some(5353)),
+            DnsCoverage {
+                coverage: "reject".into(),
+                ..cov("br10", "ipv6", None)
+            },
+        ]);
+        assert_eq!(
+            proven_redirects(&reject_v6, &ing, &h_reject, &l, &BTreeSet::from([t4])),
+            (BTreeSet::from([t4]), true)
+        );
     }
 }

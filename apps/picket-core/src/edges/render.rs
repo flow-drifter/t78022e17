@@ -128,6 +128,7 @@ pub struct EdgeState {
     pub unifi_issued: Option<std::sync::Arc<crate::unifi::Issued>>,
     /// The edge's networks as it applies them now (`crate::unifi::nat::applied`).
     pub unifi_networks: Vec<picket_api::unifi_nat::AppliedNetwork>,
+    pub dns_cleanup_pending: bool,
 }
 
 impl EdgeState {
@@ -673,6 +674,7 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
         networks: state.unifi_networks.clone(),
         controller: state.unifi_controller.clone(),
     };
+    cfg.dns_cleanup_pending = state.dns_cleanup_pending;
     // The key's revision binds it to this config: the envelope travels apart, and a newer key
     // must not reach the controller an older config names.
     if let Some(c) = cfg.unifi.controller.as_mut() {
@@ -824,7 +826,8 @@ fn api_key_revision(c: &picket_api::unifi::ControllerConfig, state: &EdgeState) 
 pub(super) fn withdraw_networks(cfg: &mut EdgeConfig, state: &EdgeState) -> bool {
     let same_controller =
         cfg.unifi.generation() == state.unifi_controller.as_ref().map(|c| c.generation.as_str());
-    let before = cfg.unifi.networks.clone();
+    let before = (cfg.dns_cleanup_pending, cfg.unifi.networks.clone());
+    cfg.dns_cleanup_pending = state.dns_cleanup_pending;
     for n in &mut cfg.unifi.networks {
         let mut keep = picket_api::unifi_nat::AppliedNetwork {
             network: n.network.clone(),
@@ -842,7 +845,7 @@ pub(super) fn withdraw_networks(cfg: &mut EdgeConfig, state: &EdgeState) -> bool
         }
         *n = keep;
     }
-    before != cfg.unifi.networks
+    before != (cfg.dns_cleanup_pending, cfg.unifi.networks.clone())
 }
 
 /// The offer and request follow the same rules even when the policy cannot be published.
@@ -1938,12 +1941,14 @@ mod tests {
             network: "iot".into(),
             ..lan.clone()
         });
+        s.dns_cleanup_pending = true;
         let h = held(&s);
         let kept = AppliedNetwork {
             destination: FwMode::Off,
             ..lan.clone()
         };
         assert_eq!(h.config.unifi.networks, [kept]);
+        assert!(h.config.dns_cleanup_pending);
         assert_ne!(old.config_id, h.manifest.config);
         // Another controller with the same ids, or its profile taken away.
         let none = AppliedNetwork {

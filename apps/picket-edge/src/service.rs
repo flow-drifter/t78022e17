@@ -358,8 +358,11 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
     let log_control = Arc::new(LogControl::default());
 
     let core_ready = local.core_url.is_some() && local.core_key.is_some();
-    // The UniFi assignment the last run stored applies from the start, under its own lease.
-    let assignment = crate::assignment::Assignments::load(&layout, &state.get());
+    // The UniFi assignment and any retained plain DNS listeners the last run stored apply from
+    // the start.
+    let initial_state = state.get();
+    let assignment = crate::assignment::Assignments::load(&layout, &initial_state);
+    dns.listeners.seed_from_state(&initial_state);
     let initial_assignment_slot = assignment.slot();
     let local_core_url = local.core_url.as_ref().map(|u| u.text.clone());
     let origins = Arc::new(crate::gateway::origin::Origins::new(local.gateway_origin.clone()));
@@ -592,12 +595,6 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
         sup.spawn("unifi-networks", Kind::Background, move || {
             crate::network_dns::run(Arc::clone(&e))
         });
-        if let Some(w) = edge.local.unifi_webhook.clone() {
-            let c = Arc::clone(&edge.controller);
-            sup.spawn("unifi-webhook", Kind::Background, move || {
-                crate::controller::webhook::run(Arc::clone(&c), w.clone())
-            });
-        }
         {
             let c = Arc::clone(&edge.conditions);
             let clk = Arc::clone(&edge.clock);
@@ -719,6 +716,7 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
         match t.check(&edge) {
             Ok(t) => {
                 confirm_on_admin.send_replace(t.bound_listeners == 0);
+                edge.dns.listeners.allow_webhook();
                 crate::dns::spawn(&edge, client.clone(), t.bound_listeners);
                 let e = Arc::clone(&edge);
                 sup.spawn("offline-handoff", Kind::Critical, move || {
@@ -738,6 +736,7 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
             Err(e) => tracing::error!("withholding DNS and readiness until rollback: {e}"),
         }
     } else {
+        edge.dns.listeners.allow_webhook();
         spawn_core(&edge, client, tuning.convergence, tuning.session);
     }
 
@@ -824,6 +823,7 @@ impl Running {
             reason = "best-effort channel send; receiver may have dropped"
         )]
         let _ = self.shutdown.send(true);
+        self.edge.dns.listeners.stop_all().await;
         if tokio::time::timeout(Duration::from_secs(20), self.shipper)
             .await
             .is_err()

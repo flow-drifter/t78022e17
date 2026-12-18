@@ -27,20 +27,27 @@ impl BundleManager {
     /// The updater has synced the binaries. Keep the activation lock until it
     /// closes the socket on failure or restarts this service.
     pub(crate) async fn handoff(&self, edge: &Arc<Edge>, mut stream: UnixStream) -> Result<()> {
-        let guard = Arc::clone(&self.lock).lock_owned().await;
-        // Convergence publishes the new config under the activation lock,
-        // then saves its file and state entry immediately after releasing it.
-        if let Some(hash) = edge.active().config_hash.clone() {
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                while !edge.state.get().configs.iter().any(|c| c.hash == hash) {
+        // Convergence publishes a new config under the activation lock and persists
+        // it right after, and assignment transitions clear the stored lease while
+        // fetching or staging a replacement. Drop the activation lock while waiting
+        // so an in-flight pre-staged activation can finish and persist its pair.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let (guard, digest) = loop {
+            let guard = Arc::clone(&self.lock).lock_owned().await;
+            let source = Arc::clone(edge);
+            let res = tokio::task::spawn_blocking(move || policy(&source, true)).await?;
+            match res {
+                Ok(digest) => break (guard, digest),
+                Err(err) => {
+                    let waiting = should_wait_for_disk(edge);
+                    drop(guard);
+                    if !waiting || tokio::time::Instant::now() >= deadline {
+                        return Err(err);
+                    }
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 }
-            })
-            .await
-            .context("active configuration has not reached disk")?;
-        }
-        let source = Arc::clone(edge);
-        let digest = tokio::task::spawn_blocking(move || policy(&source, true)).await??;
+            }
+        };
         let listeners = crate::dns::listeners::bound_mask(edge)
             .await
             .context("listeners have not reconciled the active policy")?;
@@ -64,6 +71,16 @@ impl BundleManager {
     pub(crate) fn in_trial(&self) -> bool {
         self.trial.load(Relaxed)
     }
+}
+
+fn should_wait_for_disk(edge: &Edge) -> bool {
+    if edge.assignment.in_flight() {
+        return true;
+    }
+    edge.active()
+        .config_hash
+        .as_ref()
+        .is_some_and(|hash| !edge.state.get().configs.iter().any(|c| c.hash == *hash))
 }
 
 /// Check the choice a restart would make, even if a failed write left the
@@ -108,11 +125,11 @@ fn check_restart(edge: &Edge, active: &ActiveState) -> Result<()> {
                 continue;
             }
         }
-        selected = Some((sc.hash, target));
+        selected = Some((sc, target));
         break;
     }
-    let (_, target) = selected
-        .filter(|(hash, _)| hash == config)
+    let (selected_sc, target) = selected
+        .filter(|(sc, _)| sc.hash == *config)
         .context("offline startup would not select the active configuration")?;
 
     // A degraded boot retains the requested maps even when a bundle is absent
@@ -139,6 +156,25 @@ fn check_restart(edge: &Edge, active: &ActiveState) -> Result<()> {
                 "stored fallback for bundle {name} changed"
             );
         }
+    }
+    if let Some(generation) = target.policy.unifi.generation() {
+        // Deliberately require a usable live assignment AND matching usable disk pair before
+        // starting an update: offline startup must be able to enforce the active UniFi config,
+        // rather than rebooting into a failed-fetch / expired-lease state without a valid pair.
+        let synced = edge.clock.synced();
+        let now = crate::assignment::Now::read();
+        let live = edge
+            .assignment
+            .usable_in(active, synced, now)
+            .map_err(|why| anyhow::anyhow!("active UniFi assignment is not usable ({why})"))?;
+        let stored = crate::assignment::Assignments::load(&edge.layout, &state);
+        let disk_held = stored
+            .usable(Some(generation), Some(&selected_sc.object), synced, now)
+            .map_err(|why| anyhow::anyhow!("stored UniFi assignment is not usable offline ({why})"))?;
+        ensure!(
+            disk_held.lease == live.lease,
+            "stored UniFi assignment differs from the active assignment"
+        );
     }
     Ok(())
 }
@@ -187,7 +223,17 @@ pub(crate) fn policy(edge: &Edge, check_disk: bool) -> Result<[u8; 32]> {
         }
     }
     let verdicts: BTreeMap<_, _> = sets.iter().map(|(name, set)| (name, set.head.as_ref())).collect();
-    let bytes = serde_json::to_vec(&(config, heads, verdicts))?;
+    let assignment = active
+        .config
+        .as_ref()
+        .and_then(|c| c.policy.unifi.generation())
+        .and_then(|generation| {
+            let held = edge.assignment.held_in(&active)?;
+            (held.assignment.generation == generation
+                && held.paired.grants_under(active.config_version.as_deref()))
+            .then(|| held.lease.id.clone())
+        });
+    let bytes = serde_json::to_vec(&(config, heads, verdicts, assignment.as_deref()))?;
     Ok(*blake3::hash(&bytes).as_bytes())
 }
 

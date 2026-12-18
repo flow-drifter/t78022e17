@@ -888,6 +888,10 @@ fn evaluate(
                     .get(&b.edge)
                     .map(|def| crate::unifi::nat::applied(unifi, m, def))
                     .unwrap_or_default(),
+                dns_cleanup_pending: m
+                    .edges
+                    .get(&b.edge)
+                    .is_some_and(|def| crate::unifi::nat::cleanup_pending(unifi, m, def)),
                 ..Default::default()
             };
             let r = crate::edges::render::render(m, &b.edge, &state)

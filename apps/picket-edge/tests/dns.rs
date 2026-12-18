@@ -5308,10 +5308,109 @@ async fn move_to_free_port(env: &Env, cfg: &mut Value) -> u16 {
     }
 }
 
-/// A port change closes the old port as the new one opens. The new one is probed and reported at
-/// once: redirects can't follow it before that, so clients have no DNS until then.
+fn set_helper_redirect(h: &crate::helperkit::Helper, iface: &str, port: u16) {
+    {
+        let mut st = h.b.st();
+        if !st.addrs.iter().any(|a| a.ifname == iface && a.addr.is_ipv4()) {
+            st.addrs.push(picket_edge_helper::iptables::nat::IfAddr {
+                ifname: iface.to_owned(),
+                addr: std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1)),
+                prefix: 24,
+            });
+        }
+    }
+    let nat_rules = format!(
+        "-P PREROUTING ACCEPT\n\
+         -P INPUT ACCEPT\n\
+         -P OUTPUT ACCEPT\n\
+         -P POSTROUTING ACCEPT\n\
+         -N UBIOS_PREROUTING_JUMP\n\
+         -N UBIOS_DNAT_USER\n\
+         -A PREROUTING -j UBIOS_PREROUTING_JUMP\n\
+         -A UBIOS_PREROUTING_JUMP -j UBIOS_DNAT_USER\n\
+         -A UBIOS_DNAT_USER -i {iface} -p udp -m udp --dport 53 -j DNAT --to-destination 192.0.2.1:{port}\n\
+         -A UBIOS_DNAT_USER -i {iface} -p tcp -m tcp --dport 53 -j DNAT --to-destination 192.0.2.1:{port}\n"
+    );
+    h.b.set_table(
+        picket_edge_helper::iptables::Family::V4,
+        picket_edge_helper::iptables::TableName::Nat,
+        &nat_rules,
+    );
+}
+
+fn free_dualstack_port_excluding(exclude: &[u16]) -> u16 {
+    loop {
+        let udp = std::net::UdpSocket::bind("[::]:0").unwrap();
+        let at = udp.local_addr().unwrap();
+        if !exclude.contains(&at.port()) && std::net::TcpListener::bind(at).is_ok() {
+            return at.port();
+        }
+    }
+}
+
+fn free_dualstack_port() -> u16 {
+    free_dualstack_port_excluding(&[])
+}
+
+async fn post_webhook_hint(addr: std::net::SocketAddr, token: &str) -> Option<u16> {
+    use http_body_util::Full;
+    let tcp = tokio::net::TcpStream::connect(addr).await.ok()?;
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tcp))
+        .await
+        .ok()?;
+    tokio::spawn(conn);
+    let req = http::Request::builder()
+        .method(http::Method::POST)
+        .uri(picket_edge::controller::webhook::PATH)
+        .header(http::header::HOST, "edge")
+        .header(http::header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Full::new(bytes::Bytes::from_static(b"{}")))
+        .unwrap();
+    let resp = tokio::time::timeout(Duration::from_secs(2), sender.send_request(req))
+        .await
+        .ok()?
+        .ok()?;
+    Some(resp.status().as_u16())
+}
+
+async fn assert_dns_answers_udp_and_tcp(addr: std::net::SocketAddr, name: &str) {
+    assert_eq!(udp_q(addr, &Q::new(name, 1)).await.rcode, 0, "UDP on {addr}");
+    let replies = tcp(addr, &[Q::new(name, 1).bytes()]).await;
+    assert_eq!(replies.len(), 1, "TCP on {addr}");
+    assert_eq!(parse(&replies[0]).rcode, 0, "TCP on {addr}");
+}
+
+async fn udp_probe_brief(addr: std::net::SocketAddr, q: &[u8]) -> Option<Vec<u8>> {
+    let s = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    s.send_to(q, addr).await.unwrap();
+    let mut buf = vec![0u8; 4096];
+    match tokio::time::timeout(Duration::from_millis(250), s.recv_from(&mut buf)).await {
+        Ok(Ok((n, _))) => Some(buf[..n].to_vec()),
+        _ => None,
+    }
+}
+
+async fn assert_port_closed(addr: std::net::SocketAddr) {
+    assert!(
+        wait_until(T, || {
+            std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_err()
+        })
+        .await,
+        "TCP on {addr} must close"
+    );
+    assert!(
+        udp_probe_brief(addr, &Q::new("closed.example", 1).bytes())
+            .await
+            .is_none(),
+        "UDP on {addr} must close"
+    );
+}
+
+/// Moving the plain DNS port keeps the previous UDP and TCP listener answering until the helper
+/// confirms the managed redirect moved and flushed port-53 conntrack, while probing and reporting
+/// the replacement immediately.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_moved_listener_closes_its_old_port_and_is_reported_at_once() {
+async fn a_moved_listener_keeps_old_port_until_redirect_and_conntrack_confirm() {
     let h = crate::helperkit::start();
     let up = FakeUpstream::plain(ok_upstream()).await;
     let mut cfg = one_upstream(&up, "udp");
@@ -5319,29 +5418,53 @@ async fn a_moved_listener_closes_its_old_port_and_is_reported_at_once() {
     cfg["unifi"] = json!({"networks": [{"network": picket_edge::testkit::NETWORK, "redirect": true}]});
     let env = start(cfg.clone(), |t| {
         t.firewall.socket = h.path.clone();
-        // Only a new target sends a heartbeat within this test.
         t.session.heartbeat = Duration::from_secs(60);
-        // The watchdog's query to a port that closes meanwhile holds up the probe until it times out.
         t.dns.watchdog_every = Duration::from_secs(60);
     })
     .await;
-    // At the network's gateway address.
     let target = |port: u16| std::net::SocketAddr::from(([127, 255, 255, 254], port));
     let core = &env.core;
     let reported = |port| {
         let at = Some(target(port));
         wait_until(T, move || {
             core.with(|s| {
-                let mut families = s
-                    .heartbeats
+                s.heartbeats
                     .iter()
-                    .flat_map(|hb| hb.unifi_networks.iter().flat_map(|n| &n.families));
-                families.any(|f| f.target == at)
+                    .flat_map(|hb| hb.unifi_networks.iter().flat_map(|n| &n.families))
+                    .any(|f| f.target == at)
             })
         })
     };
     let old = move_to_free_port(&env, &mut cfg).await;
     assert!(reported(old).await);
+    let iface = core
+        .with(|s| {
+            s.heartbeats
+                .iter()
+                .rev()
+                .find_map(|hb| hb.unifi_networks.iter().find_map(|n| n.interface.clone()))
+        })
+        .unwrap();
+    set_helper_redirect(&h, &iface, old);
+    assert!(
+        wait_until(T, || {
+            env.edge()
+                .fw
+                .state
+                .load()
+                .conditions
+                .dns_coverage
+                .iter()
+                .any(|d| {
+                    d.interface == iface
+                        && d.coverage == "redirect"
+                        && d.listener.map(|l| l.port) == Some(old)
+                })
+        })
+        .await
+    );
+
+    // Move to a new port while the helper still sees the redirect on `old`.
     let new = move_to_free_port(&env, &mut cfg).await;
     let opened = std::time::Instant::now();
     assert!(reported(new).await);
@@ -5350,11 +5473,38 @@ async fn a_moved_listener_closes_its_old_port_and_is_reported_at_once() {
         "{:?}",
         opened.elapsed()
     );
-    assert_eq!(udp_q(target(new), &Q::new("x.example", 1)).await.rcode, 0);
+    // Both old and new ports answer UDP and TCP during handover.
+    assert_dns_answers_udp_and_tcp(target(new), "new.example").await;
+    assert_dns_answers_udp_and_tcp(target(old), "old.example").await;
+
+    // Move helper DNAT to `new` while `conntrack -D` fails: `conntrack_pending` keeps `old` open.
+    h.b.st().conntrack_fail = true;
+    set_helper_redirect(&h, &iface, new);
     assert!(
-        udp(target(old), &Q::new("x.example", 1).bytes()).await.is_none(),
-        "the old port is closed"
+        wait_until(T, || {
+            env.edge()
+                .fw
+                .state
+                .load()
+                .conditions
+                .dns_coverage
+                .iter()
+                .any(|d| {
+                    d.interface == iface
+                        && d.coverage == "redirect"
+                        && d.listener.map(|l| l.port) == Some(new)
+                        && d.conntrack_pending
+                })
+        })
+        .await,
+        "helper must report conntrack_pending while flush fails"
     );
+    assert_dns_answers_udp_and_tcp(target(old), "still-pinned.example").await;
+
+    // Allow conntrack flush to succeed: `old` closes promptly once `conntrack_pending` clears.
+    h.b.st().conntrack_fail = false;
+    assert_port_closed(target(old)).await;
+    assert_dns_answers_udp_and_tcp(target(new), "after-close.example").await;
     env.shutdown().await;
 }
 
@@ -5452,4 +5602,623 @@ async fn helper_network_status_change_wakes_heartbeat_immediately() {
         sent.elapsed()
     );
     env.shutdown().await;
+}
+
+/// Configured DNS listeners always have TCP port priority over the optional UniFi webhook,
+/// including across restarts, wildcard overlaps (`[::]` / `0.0.0.0`), and runtime port moves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn webhook_yields_tcp_port_to_dns_on_restart_and_runtime_moves() {
+    let token = "w".repeat(40);
+    let up = FakeUpstream::plain(ok_upstream()).await;
+
+    // 1. Restart with wildcard `[::]:<p>` DNS overlapping `127.0.0.1:<p>` webhook -> DNS wins.
+    let port_conflict = free_dualstack_port();
+    let webhook_addr: std::net::SocketAddr = format!("127.0.0.1:{port_conflict}").parse().unwrap();
+    let d = dirs();
+    let core = MockCore::start().await;
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["listeners"] = json!([{"id": "lan-dns", "proto": "dns", "bind": format!("[::]:{port_conflict}")}]);
+    let id = core.set_config(&cfg);
+    write_edge_json(
+        &d.config,
+        Some(&core),
+        json!({"unifi_webhook": {"listen": webhook_addr.to_string(), "token": token}}),
+    );
+    let r = service::start(
+        Options {
+            config: Some(d.config.clone()),
+            data_dir: Some(d.data.clone()),
+            runtime_dir: d.run.clone(),
+        },
+        tuning(&d),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert!(
+        wait_until(T, || crate::support::live(&r.edge, &id)
+            && r.edge.dns.listeners.all_bound()
+            && r.edge
+                .state
+                .get()
+                .configs
+                .iter()
+                .any(|c| c.hash == core.config_id()))
+        .await
+    );
+    assert_dns_answers_udp_and_tcp(webhook_addr, "first.example").await;
+    r.shutdown().await;
+
+    // Restart from disk offline with the same overlapping webhook config: DNS must still win.
+    let r2 = service::start(
+        Options {
+            config: Some(d.config.clone()),
+            data_dir: Some(d.data.clone()),
+            runtime_dir: d.run.clone(),
+        },
+        tuning(&d),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert!(wait_until(T, || r2.edge.dns.listeners.all_bound()).await);
+    assert_dns_answers_udp_and_tcp(webhook_addr, "after-restart.example").await;
+    r2.shutdown().await;
+
+    // 2. Non-overlapping bind (`0.0.0.0:<p>` DNS vs `[::1]:<p>` webhook): both bind and work.
+    let port_split = free_dualstack_port();
+    let dns4_addr: std::net::SocketAddr = format!("127.0.0.1:{port_split}").parse().unwrap();
+    let hook6_addr: std::net::SocketAddr = format!("[::1]:{port_split}").parse().unwrap();
+    let d_split = dirs();
+    let mut cfg_split = one_upstream(&up, "udp");
+    cfg_split["listeners"] =
+        json!([{"id": "lan-dns", "proto": "dns", "bind": format!("0.0.0.0:{port_split}")}]);
+    let id_split = core.set_config(&cfg_split);
+    write_edge_json(
+        &d_split.config,
+        Some(&core),
+        json!({"unifi_webhook": {"listen": hook6_addr.to_string(), "token": token}}),
+    );
+    let r_split = service::start(
+        Options {
+            config: Some(d_split.config.clone()),
+            data_dir: Some(d_split.data.clone()),
+            runtime_dir: d_split.run.clone(),
+        },
+        tuning(&d_split),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert!(
+        wait_until(T, || crate::support::live(&r_split.edge, &id_split)
+            && r_split.edge.dns.listeners.all_bound())
+        .await
+    );
+    assert_dns_answers_udp_and_tcp(dns4_addr, "split.example").await;
+    let mut split_hook_up = false;
+    for _ in 0..60 {
+        if post_webhook_hint(hook6_addr, &token).await == Some(202) {
+            split_hook_up = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        split_hook_up,
+        "non-overlapping IPv6 loopback webhook must bind alongside 0.0.0.0 DNS"
+    );
+    r_split.shutdown().await;
+
+    // 3. Runtime move onto webhook port makes webhook yield; moving away lets webhook resume.
+    let port_a = free_dualstack_port();
+    let port_b = free_dualstack_port_excluding(&[port_a]);
+    let hook_b: std::net::SocketAddr = format!("127.0.0.1:{port_b}").parse().unwrap();
+    let d_move = dirs();
+    let mut cfg_move = one_upstream(&up, "udp");
+    cfg_move["listeners"] = json!([{"id": "lan-dns", "proto": "dns", "bind": format!("[::]:{port_a}")}]);
+    let id_a = core.set_config(&cfg_move);
+    write_edge_json(
+        &d_move.config,
+        Some(&core),
+        json!({"unifi_webhook": {"listen": hook_b.to_string(), "token": token}}),
+    );
+    let r_move = service::start(
+        Options {
+            config: Some(d_move.config.clone()),
+            data_dir: Some(d_move.data.clone()),
+            runtime_dir: d_move.run.clone(),
+        },
+        tuning(&d_move),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert!(
+        wait_until(T, || crate::support::live(&r_move.edge, &id_a)
+            && r_move.edge.dns.listeners.all_bound())
+        .await
+    );
+    let mut hook_up = false;
+    for _ in 0..40 {
+        if post_webhook_hint(hook_b, &token).await == Some(202) {
+            hook_up = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(hook_up, "webhook should serve while DNS is on port A");
+
+    // Move DNS onto port B: webhook yields immediately and DNS takes port B.
+    cfg_move["listeners"] = json!([{"id": "lan-dns", "proto": "dns", "bind": format!("[::]:{port_b}")}]);
+    let id_b = core.set_config(&cfg_move);
+    core.changed(&id_b);
+    assert!(
+        wait_until(T, || crate::support::live(&r_move.edge, &id_b)
+            && r_move.edge.dns.listeners.all_bound()
+            && r_move
+                .edge
+                .dns
+                .listeners
+                .local_addrs("lan-dns")
+                .first()
+                .map(|a| a.port())
+                == Some(port_b))
+        .await,
+        "DNS must take port B from webhook"
+    );
+    assert_dns_answers_udp_and_tcp(hook_b, "took-from-hook.example").await;
+
+    // Move DNS onto port C: port B closes and webhook re-binds port B.
+    let port_c = free_dualstack_port_excluding(&[port_a, port_b]);
+    cfg_move["listeners"] = json!([{"id": "lan-dns", "proto": "dns", "bind": format!("[::]:{port_c}")}]);
+    let id_c = core.set_config(&cfg_move);
+    core.changed(&id_c);
+    assert!(
+        wait_until(T, || crate::support::live(&r_move.edge, &id_c)
+            && r_move
+                .edge
+                .dns
+                .listeners
+                .local_addrs("lan-dns")
+                .first()
+                .map(|a| a.port())
+                == Some(port_c))
+        .await
+    );
+    let mut hook_resumed = false;
+    for _ in 0..60 {
+        if post_webhook_hint(hook_b, &token).await == Some(202) {
+            hook_resumed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(hook_resumed, "webhook must resume on port B after DNS moves away");
+    r_move.shutdown().await;
+}
+
+/// If a replacement plain DNS port fails to bind, the previous listener stays open answering UDP
+/// and TCP, watchdog pipeline coverage and self-test remain active on it, and reverting promotes
+/// it back hitlessly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_replacement_bind_keeps_previous_listener_and_watchdog_working() {
+    use picket_api::session::condition_kind::LISTENER_FAILED;
+    use picket_edge::dns::listeners::ListenerState;
+
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["listeners"] = json!([{"id": "lan-dns", "proto": "dns", "bind": "[::]:0"}]);
+    let env = start(cfg.clone(), |t| {
+        t.dns.watchdog_every = Duration::from_secs(60);
+        t.dns.listener_stale = Duration::from_millis(200);
+    })
+    .await;
+    let port_a = move_to_free_port(&env, &mut cfg).await;
+    let target = |port: u16| std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    assert_dns_answers_udp_and_tcp(target(port_a), "initial.example").await;
+
+    // Occupy port B externally so replacement bind fails.
+    let blocker = std::net::TcpListener::bind("[::]:0").unwrap();
+    let port_b = blocker.local_addr().unwrap().port();
+    cfg["listeners"][0]["bind"] = json!(format!("[::]:{port_b}"));
+    env.set_config(&cfg).await;
+    assert!(
+        wait_until(T, || {
+            env.edge()
+                .dns
+                .listeners
+                .status()
+                .iter()
+                .any(|s| s.bind == format!("[::]:{port_b}") && s.state == ListenerState::Failed)
+                && env.edge().conditions.is_set(LISTENER_FAILED, Some("lan-dns"))
+        })
+        .await
+    );
+    assert!(!env.edge().dns.listeners.all_bound());
+    // Previous listener keeps serving UDP + TCP and stays watched by the watchdog.
+    assert_dns_answers_udp_and_tcp(target(port_a), "fallback.example").await;
+    assert!(env.edge().watchdog.in_pipeline_mode());
+    assert_eq!(
+        env.edge().dns.listeners.self_test_target().map(|a| a.port()),
+        Some(port_a)
+    );
+    assert!(
+        picket_edge::dns::pipeline::self_test(env.edge()).await,
+        "watchdog self-test must pass against fallback listener"
+    );
+
+    // Reverting to port A promotes the live fallback back into `bound` hitlessly.
+    cfg["listeners"][0]["bind"] = json!(format!("[::]:{port_a}"));
+    env.set_config(&cfg).await;
+    assert!(
+        wait_until(T, || {
+            env.edge().dns.listeners.all_bound()
+                && !env.edge().conditions.is_set(LISTENER_FAILED, Some("lan-dns"))
+                && env.edge().dns.listeners.retained_addrs().is_empty()
+        })
+        .await
+    );
+    assert_dns_answers_udp_and_tcp(target(port_a), "reverted.example").await;
+
+    // Fail replacement bind again, verify watchdog detects a stalled fallback listener, then
+    // verify freeing port B drops the fallback once port B binds.
+    cfg["listeners"][0]["bind"] = json!(format!("[::]:{port_b}"));
+    env.set_config(&cfg).await;
+    assert!(wait_until(T, || !env.edge().dns.listeners.retained_addrs().is_empty()).await);
+    assert!(env.edge().dns.listeners.stall_tasks_for_test("lan-dns").await > 0);
+    assert!(
+        wait_until(T, || {
+            env.edge()
+                .dns
+                .listeners
+                .stale_listener(Duration::from_millis(200))
+                .is_some()
+        })
+        .await,
+        "stalled fallback listener must be caught by watchdog liveness"
+    );
+    drop(blocker);
+    assert!(
+        wait_until(T, || {
+            env.edge().dns.listeners.all_bound() && env.edge().dns.listeners.retained_addrs().is_empty()
+        })
+        .await
+    );
+    assert_dns_answers_udp_and_tcp(target(port_b), "bound-b.example").await;
+    assert_port_closed(target(port_a)).await;
+    env.shutdown().await;
+}
+
+/// Rapid moves A -> B -> C before confirmation keep every reported target answering, and
+/// exceeding the retained cap evicts only unconfirmed intermediate ports, never the confirmed
+/// redirect port.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rapid_port_moves_keep_reported_targets_and_never_evict_confirmed_port() {
+    use picket_edge::dns::listeners::MAX_RETAINED_LISTENERS;
+
+    let h = crate::helperkit::start();
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["listeners"] = json!([{"id": "lan-dns", "proto": "dns", "bind": "[::]:0"}]);
+    cfg["unifi"] = json!({"networks": [{"network": picket_edge::testkit::NETWORK, "redirect": true}]});
+    let env = start(cfg.clone(), |t| {
+        t.firewall.socket = h.path.clone();
+        t.session.heartbeat = Duration::from_secs(60);
+        t.dns.watchdog_every = Duration::from_secs(60);
+    })
+    .await;
+    let target = |port: u16| std::net::SocketAddr::from(([127, 255, 255, 254], port));
+    let core = &env.core;
+    let wait_reported = |port| {
+        let at = Some(target(port));
+        wait_until(T, move || {
+            core.with(|s| {
+                s.heartbeats
+                    .iter()
+                    .flat_map(|hb| hb.unifi_networks.iter().flat_map(|n| &n.families))
+                    .any(|f| f.target == at)
+            })
+        })
+    };
+
+    // Confirm redirect on port A.
+    let port_a = move_to_free_port(&env, &mut cfg).await;
+    assert!(wait_reported(port_a).await);
+    let iface = core
+        .with(|s| {
+            s.heartbeats
+                .iter()
+                .rev()
+                .find_map(|hb| hb.unifi_networks.iter().find_map(|n| n.interface.clone()))
+        })
+        .unwrap();
+    set_helper_redirect(&h, &iface, port_a);
+    assert!(
+        wait_until(T, || {
+            env.edge()
+                .fw
+                .state
+                .load()
+                .conditions
+                .dns_coverage
+                .iter()
+                .any(|d| {
+                    d.interface == iface
+                        && d.coverage == "redirect"
+                        && d.listener.map(|l| l.port) == Some(port_a)
+                })
+        })
+        .await
+    );
+
+    // Move A -> B (reported to Core, unconfirmed), then B -> C before confirmation.
+    let port_b = move_to_free_port(&env, &mut cfg).await;
+    assert!(wait_reported(port_b).await);
+    let port_c = move_to_free_port(&env, &mut cfg).await;
+    assert!(wait_reported(port_c).await);
+
+    // All three (A, B, C) must answer UDP and TCP.
+    assert_dns_answers_udp_and_tcp(target(port_a), "a.example").await;
+    assert_dns_answers_udp_and_tcp(target(port_b), "b.example").await;
+    assert_dns_answers_udp_and_tcp(target(port_c), "c.example").await;
+
+    // Push past MAX_RETAINED_LISTENERS without confirming any new port.
+    let mut last_port = port_c;
+    for _ in 0..(MAX_RETAINED_LISTENERS + 3) {
+        last_port = move_to_free_port(&env, &mut cfg).await;
+        assert!(wait_reported(last_port).await);
+    }
+    assert!(
+        env.edge().dns.listeners.retained_addrs().len() <= MAX_RETAINED_LISTENERS,
+        "retained listeners must stay bounded"
+    );
+    // Confirmed redirect port A must never be evicted.
+    assert_dns_answers_udp_and_tcp(target(port_a), "a-still-protected.example").await;
+    assert_dns_answers_udp_and_tcp(target(last_port), "latest.example").await;
+
+    // Confirm the final port: A and all retained ports close promptly.
+    set_helper_redirect(&h, &iface, last_port);
+    assert!(
+        wait_until(T, || env.edge().dns.listeners.retained_addrs().is_empty()).await,
+        "all obsolete retained ports must close once final port confirms"
+    );
+    assert_port_closed(target(port_a)).await;
+    assert_port_closed(target(port_b)).await;
+    env.shutdown().await;
+}
+
+/// Restarting mid-handover restores the retained listener (serving UDP + TCP under configured
+/// runtime limits), releases it once handover completes, and never leaves an obsolete retained
+/// port open after restart or failed persistence when redirection ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retained_listener_survives_restart_enforces_limits_and_recovers_failed_persistence() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestorePerms(std::path::PathBuf, std::fs::Permissions);
+    impl Drop for RestorePerms {
+        fn drop(&mut self) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort test cleanup restoring directory permissions"
+            )]
+            let _ = std::fs::set_permissions(&self.0, self.1.clone());
+        }
+    }
+
+    let h = crate::helperkit::start();
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let d = dirs();
+    let core = MockCore::start().await;
+    let mut cfg = one_upstream(&up, "udp");
+    let port_a = free_dualstack_port();
+    cfg["listeners"] = json!([{"id": "lan-dns", "proto": "dns", "bind": format!("[::]:{port_a}")}]);
+    cfg["limits"] = json!({"client_qps": 1, "client_inflight": 64});
+    cfg["unifi"] = json!({"networks": [{"network": picket_edge::testkit::NETWORK, "redirect": true}]});
+    let id_a = core.set_config(&cfg);
+    write_edge_json(&d.config, Some(&core), json!({}));
+
+    let make_tuning = |max_conns: usize| {
+        let mut t = tuning(&d);
+        t.firewall.socket = h.path.clone();
+        t.session.heartbeat = Duration::from_secs(60);
+        t.dns.watchdog_every = Duration::from_secs(60);
+        t.dns.listener_limits.max_connections = max_conns;
+        t
+    };
+    let r1 = service::start(
+        Options {
+            config: Some(d.config.clone()),
+            data_dir: Some(d.data.clone()),
+            runtime_dir: d.run.clone(),
+        },
+        make_tuning(64),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    let target = |port: u16| std::net::SocketAddr::from(([127, 255, 255, 254], port));
+    assert!(
+        wait_until(T, || crate::support::live(&r1.edge, &id_a)
+            && core.with(|s| {
+                s.heartbeats
+                    .iter()
+                    .flat_map(|hb| hb.unifi_networks.iter().flat_map(|n| &n.families))
+                    .any(|f| f.target == Some(target(port_a)))
+            }))
+        .await
+    );
+    let iface = core
+        .with(|s| {
+            s.heartbeats
+                .iter()
+                .rev()
+                .find_map(|hb| hb.unifi_networks.iter().find_map(|n| n.interface.clone()))
+        })
+        .unwrap();
+    set_helper_redirect(&h, &iface, port_a);
+    assert!(
+        wait_until(T, || {
+            r1.edge.fw.state.load().conditions.dns_coverage.iter().any(|d| {
+                d.interface == iface && d.coverage == "redirect" && d.listener.map(|l| l.port) == Some(port_a)
+            })
+        })
+        .await
+    );
+
+    // Move to port B (new config saved to disk), but helper has NOT moved redirects yet.
+    let port_b = free_dualstack_port_excluding(&[port_a]);
+    cfg["listeners"] = json!([{"id": "lan-dns", "proto": "dns", "bind": format!("[::]:{port_b}")}]);
+    let id_b = core.set_config(&cfg);
+    let cfg_b_hash = core.config_id();
+    core.changed(&id_b);
+    assert!(
+        wait_until(T, || {
+            crate::support::live(&r1.edge, &id_b)
+                && r1.edge.state.get().configs.first().map(|c| c.hash.as_str()) == Some(cfg_b_hash.as_str())
+                && r1
+                    .edge
+                    .state
+                    .get()
+                    .dns_retained
+                    .iter()
+                    .any(|r| r.local.port() == port_a)
+        })
+        .await,
+        "state.json must record retained port A before restart"
+    );
+    r1.shutdown().await;
+
+    // 1. Restart mid-handover with max_connections = 2 (leaving room for network_dns's TCP probe
+    // on port B): port A must be restored and enforce both client_qps and max_connections.
+    let r2 = service::start(
+        Options {
+            config: Some(d.config.clone()),
+            data_dir: Some(d.data.clone()),
+            runtime_dir: d.run.clone(),
+        },
+        make_tuning(2),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert!(
+        wait_until(T, || {
+            r2.edge.dns.listeners.all_bound()
+                && r2
+                    .edge
+                    .dns
+                    .listeners
+                    .retained_addrs()
+                    .iter()
+                    .any(|a| a.port() == port_a)
+        })
+        .await,
+        "restart mid-handover must restore retained port A"
+    );
+    assert_dns_answers_udp_and_tcp(target(port_b), "restarted-b.example").await;
+    assert_dns_answers_udp_and_tcp(target(port_a), "restarted-a.example").await;
+
+    // Verify restored retained listener enforces configured runtime `client_qps = 1`
+    // (burst = max(5 * qps, MIN_BURST = 300)).
+    let mut refused_rate = false;
+    for i in 0..320 {
+        let m = udp_q(target(port_a), &Q::new(&format!("rl-{}.example", i % 3), 1)).await;
+        if m.rcode == 5 {
+            refused_rate = true;
+            break;
+        }
+    }
+    assert!(refused_rate, "restored retained listener must enforce client_qps");
+
+    // Verify restored retained listener enforces configured `max_connections = 2`.
+    // Exchanging one query on each held stream guarantees the listener accepted and admitted it
+    // before we open the third connection.
+    let open_admitted_tcp = |name: &'static str| async move {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let mut s = tokio::net::TcpStream::connect(target(port_a)).await.unwrap();
+        let q = Q::new(name, 1).bytes();
+        let mut frame = (q.len() as u16).to_be_bytes().to_vec();
+        frame.extend_from_slice(&q);
+        s.write_all(&frame).await.unwrap();
+        let mut len = [0u8; 2];
+        s.read_exact(&mut len).await.unwrap();
+        let mut reply = vec![0u8; usize::from(u16::from_be_bytes(len))];
+        s.read_exact(&mut reply).await.unwrap();
+        s
+    };
+    let held_1 = open_admitted_tcp("hold1.example").await;
+    let held_2 = open_admitted_tcp("hold2.example").await;
+    let third = tokio::net::TcpStream::connect(target(port_a)).await;
+    let third_rejected = match third {
+        Err(_) => true,
+        Ok(mut s) => {
+            use tokio::io::AsyncReadExt as _;
+            let mut b = [0u8; 1];
+            tokio::time::timeout(Duration::from_millis(500), s.read(&mut b))
+                .await
+                .is_ok_and(|r| matches!(r, Ok(0) | Err(_)))
+        }
+    };
+    assert!(
+        third_rejected,
+        "restored retained listener must enforce max_connections"
+    );
+    drop((held_1, held_2));
+
+    // 2. Make data dir read-only while redirection ends (failed persistence on release).
+    let orig_perms = std::fs::metadata(&d.data).unwrap().permissions();
+    let perm_guard = RestorePerms(d.data.clone(), orig_perms);
+    std::fs::set_permissions(&d.data, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    cfg["unifi"] = json!({"networks": []});
+    let id_off = core.set_config(&cfg);
+    core.changed(&id_off);
+    assert!(
+        wait_until(T, || {
+            r2.edge.active().object_id.as_deref() == Some(id_off.as_str())
+                && r2.edge.dns.listeners.retained_addrs().is_empty()
+        })
+        .await,
+        "retained port A must close in memory even if state.json write fails; active_obj={:?} want={id_off} retained={:?}",
+        r2.edge.active().object_id,
+        r2.edge.dns.listeners.retained_addrs(),
+    );
+    assert_port_closed(target(port_a)).await;
+    // Disk state.json still holds stale retained entries from before read-only failure.
+    let stale_disk = picket_edge::state::StateStore::load(&d.data.join("state.json"))
+        .unwrap()
+        .get();
+    assert!(
+        !stale_disk.dns_retained.is_empty(),
+        "disk state.json should still contain stale retained entries while unwritable"
+    );
+
+    // Keep disk stale across shutdown, restore permissions, and persist the redirect-off config
+    // on disk (simulating a restart with stale dns_retained while active config has no redirects).
+    r2.shutdown().await;
+    drop(perm_guard);
+    let r3 = service::start(
+        Options {
+            config: Some(d.config.clone()),
+            data_dir: Some(d.data.clone()),
+            runtime_dir: d.run.clone(),
+        },
+        make_tuning(64),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert!(
+        wait_until(T, || {
+            crate::support::live(&r3.edge, &id_off)
+                && r3.edge.dns.listeners.retained_addrs().is_empty()
+                && r3.edge.state.get().dns_held_targets.is_empty()
+                && r3.edge.state.get().dns_retained.is_empty()
+        })
+        .await,
+        "restart with stale retained entries must close/skip obsolete port and clear state.json"
+    );
+    assert_port_closed(target(port_a)).await;
+    r3.shutdown().await;
 }

@@ -2811,3 +2811,238 @@ async fn granted_allow_arriving_with_renewed_lease_is_made_not_refused() {
     );
     env.r.shutdown().await;
 }
+
+async fn serve_keeping_table(
+    edge: &Edge,
+    client: SocketAddr,
+    ingress: Option<u32>,
+    proto: Proto,
+    name: &str,
+) -> Heard {
+    let msg = Q::new(name, 1).bytes();
+    let out = pipeline::serve(
+        edge,
+        Inbound {
+            msg: &msg,
+            client,
+            ingress,
+            local: None,
+            listener: "lan-dns",
+            udp_payload: 1232,
+            proto,
+            named_profile: None,
+            extension: false,
+            internal: false,
+            admitted: Admitted::Here,
+        },
+    )
+    .await;
+    if out.named_refused {
+        return Heard::Forbidden;
+    }
+    if out.close {
+        return Heard::Closed;
+    }
+    let m = parse(&out.reply.expect("a reply"));
+    if m.rcode == 5 {
+        Heard::Refused
+    } else if m.ede_codes().contains(&15) {
+        Heard::Blocked
+    } else {
+        assert_eq!(m.rcode, 0, "{name}");
+        Heard::Answered
+    }
+}
+
+/// A known MAC arriving on an unknown ingress (new VLAN) reaches `UnknownNetwork` and requests a
+/// rate-limited on-demand interface refresh instead of waiting for the 30 s periodic read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unknown_network_for_known_mac_requests_rate_limited_interface_refresh() {
+    let env = start().await;
+    let mut a = assignment();
+    a.networks[1].profile = Some("kids".into());
+    env.assign(&a, 3600).await;
+    let edge = env.edge();
+    assert!(
+        wait_until(T, || edge.dns.interfaces.report().is_some()).await,
+        "initial interface dump completes"
+    );
+    let mut complete = edge.dns.interfaces.subscribe_complete_inventory();
+    let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+    // Table currently knows only LAN (br10), not a newly added VLAN on link 999.
+    edge.dns.interfaces.set(Table {
+        names: HashMap::from([(LAN, "br10".into())]),
+        addrs: HashMap::from([(ip("192.168.10.1"), LAN)]),
+        nets: vec![("192.168.10.1/24".parse().unwrap(), LAN)],
+        ..Default::default()
+    });
+    edge.neighbours.replace_on(&[
+        (ip("198.51.100.5"), mac(1), 999),
+        (ip("192.168.20.5"), mac(1), IOT),
+    ]);
+    // Wait past the 2 s on-demand rate limit after `set()` updated `last_attempt_ms`
+    // (still ~28 s ahead of the 30 s periodic refresh).
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    complete.mark_unchanged();
+
+    // Known MAC on unknown ingress link -> UnknownNetwork -> triggers on-demand refresh immediately.
+    let c999 = SocketAddr::new(ip("198.51.100.5"), 53_000);
+    assert_eq!(
+        serve_keeping_table(edge, c999, Some(999), Proto::Udp, "newvlan.example").await,
+        Heard::Refused
+    );
+    assert_eq!(
+        env.record("q", "newvlan.example").await["refusal"],
+        "unknown_network"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), complete.changed())
+            .await
+            .is_ok(),
+        "UnknownNetwork must trigger an on-demand interface refresh before the 30 s periodic tick"
+    );
+
+    // A second miss immediately after is rate-limited (no immediate back-to-back dump).
+    edge.dns.interfaces.set(Table {
+        names: HashMap::from([(LAN, "br10".into())]),
+        addrs: HashMap::from([(ip("192.168.10.1"), LAN)]),
+        nets: vec![("192.168.10.1/24".parse().unwrap(), LAN)],
+        ..Default::default()
+    });
+    complete.mark_unchanged();
+    assert_eq!(
+        serve_keeping_table(edge, c999, Some(999), Proto::Udp, "newvlan2.example").await,
+        Heard::Refused
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(400), complete.changed())
+            .await
+            .is_err(),
+        "on-demand refresh must remain rate-limited"
+    );
+
+    // Once the refreshed table includes the new VLAN (IOT / br20), the client resolves cleanly.
+    edge.dns.interfaces.set(table());
+    let c20 = SocketAddr::new(ip("192.168.20.5"), 53_000);
+    assert_eq!(
+        serve_keeping_table(edge, c20, Some(IOT), Proto::Udp, "vlan-ready.example").await,
+        Heard::Answered
+    );
+    assert_eq!(env.record("q", "vlan-ready.example").await["profile"], "kids");
+    env.r.shutdown().await;
+}
+
+/// A client's IPv6 link-local address on another VLAN is not mistaken for the edge's own same
+/// link-local address on `br10`, and `explain` accepts the ingress link via `%zone` or `--interface`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ipv6_link_local_ownership_is_scoped_and_explain_accepts_ingress() {
+    let env = start().await;
+    let mut a = assignment();
+    a.networks[1].profile = Some("kids".into());
+    env.assign(&a, 3600).await;
+    let edge = Arc::clone(env.edge());
+    let v6_ll: std::net::Ipv6Addr = "fe80::1".parse().unwrap();
+
+    // Edge owns fe80::1 on br10 (LAN) and br30 (30), NOT on br20 (IOT).
+    let mut t = table();
+    t.names.insert(30, "br30".into());
+    t.addrs.insert(IpAddr::V6(v6_ll), LAN);
+    t.link_local_links
+        .insert(v6_ll, std::collections::HashSet::from([LAN, 30]));
+    edge.dns.interfaces.set(t);
+    // Client with MAC 2 (home profile) uses fe80::1 on br20 (IOT).
+    edge.neighbours.replace_on(&[(IpAddr::V6(v6_ll), mac(2), IOT)]);
+    let client_unscoped = SocketAddr::new(IpAddr::V6(v6_ll), 53_000);
+
+    // UDP query from fe80::1 arriving on br20 is identified as client mac(2), not the edge.
+    assert_eq!(
+        serve_keeping_table(&edge, client_unscoped, Some(IOT), Proto::Udp, "ll-udp.example").await,
+        Heard::Answered
+    );
+    let rec = env.record("q", "ll-udp.example").await;
+    assert_eq!(rec["profile"], "home");
+    assert_eq!(rec["network"], "iot");
+
+    // Scoped stream peer [fe80::1%20]:53000 extracts ingress via peer_ingress and also succeeds.
+    let scoped = SocketAddr::V6(std::net::SocketAddrV6::new(v6_ll, 53_000, 0, IOT));
+    assert_eq!(picket_edge::dns::assigned::peer_ingress(&scoped), Some(IOT));
+    assert_eq!(
+        serve_keeping_table(&edge, scoped, Some(IOT), Proto::Dot, "ll-dot.example").await,
+        Heard::Answered
+    );
+    assert_eq!(env.record("q", "ll-dot.example").await["profile"], "home");
+
+    // On br10 (where the edge owns fe80::1) and without ingress scope, fe80::1 stays local
+    // (fail closed without gateway origin proof).
+    assert_eq!(
+        serve_keeping_table(&edge, client_unscoped, Some(LAN), Proto::Udp, "ll-own.example").await,
+        Heard::Refused
+    );
+    assert_eq!(
+        env.record("q", "ll-own.example").await["refusal"],
+        "gateway_unverified"
+    );
+    // Over DoT with no profile named, a refused query closes the connection (and logs gateway_unverified).
+    assert_eq!(
+        serve_keeping_table(&edge, client_unscoped, None, Proto::Dot, "ll-unscoped.example").await,
+        Heard::Closed
+    );
+    assert_eq!(
+        env.record("q", "ll-unscoped.example").await["refusal"],
+        "gateway_unverified"
+    );
+
+    // `explain` without ingress fails closed; with %br20, %20, or interface: "br20" it resolves.
+    let unscoped = picket_edge::dns::explain::explain(
+        Arc::clone(&edge),
+        json!({"name": "example.com", "client": "fe80::1"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unscoped["decision"], "refused");
+    assert_eq!(unscoped["refusal"], "gateway_unverified");
+
+    for args in [
+        json!({"name": "example.com", "client": "fe80::1%br20"}),
+        json!({"name": "example.com", "client": "fe80::1%20"}),
+        json!({"name": "example.com", "client": "fe80::1", "interface": "br20"}),
+        json!({"name": "example.com", "client": "fe80::1", "interface": "20"}),
+        json!({"name": "example.com", "client": "fe80::1%br20", "interface": "br20"}),
+    ] {
+        let ex = picket_edge::dns::explain::explain(Arc::clone(&edge), args.clone())
+            .await
+            .unwrap_or_else(|e| panic!("explain {args} failed: {e:?}"));
+        assert_eq!(ex["profile"], "home", "{args} -> {ex}");
+        assert_eq!(ex["network"], "iot", "{args} -> {ex}");
+        assert_eq!(ex["ingress"], IOT, "{args} -> {ex}");
+        assert_eq!(ex["interface"], "br20", "{args} -> {ex}");
+    }
+
+    let own_ex = picket_edge::dns::explain::explain(
+        Arc::clone(&edge),
+        json!({"name": "example.com", "client": "fe80::1%br10"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(own_ex["decision"], "refused");
+    assert_eq!(own_ex["refusal"], "gateway_unverified");
+
+    // Bad ingress arguments are rejected with bad_args.
+    for bad in [
+        json!({"name": "example.com", "client": "192.168.10.5%br10"}),
+        json!({"name": "example.com", "client": "fe80::1%"}),
+        json!({"name": "example.com", "client": "fe80::1%no-such-if"}),
+        json!({"name": "example.com", "client": "fe80::1%999"}),
+        json!({"name": "example.com", "client": "fe80::1", "interface": "no-such-if"}),
+        json!({"name": "example.com", "client": "fe80::1", "interface": "999"}),
+        json!({"name": "example.com", "client": "fe80::1", "interface": "0"}),
+        json!({"name": "example.com", "client": "fe80::1%br10", "interface": "br20"}),
+    ] {
+        let err = picket_edge::dns::explain::explain(Arc::clone(&edge), bad.clone())
+            .await
+            .expect_err(&format!("expected bad_args for {bad}"));
+        assert_eq!(err.code, "bad_args", "{bad} -> {err:?}");
+    }
+
+    env.r.shutdown().await;
+}

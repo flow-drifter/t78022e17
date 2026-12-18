@@ -1684,10 +1684,12 @@ impl Convergence {
         // together atomically.
         let mut staged_assignment = None;
         let mut staged_assignment_failed = false;
+        let mut assignment_transition = None;
         if config_changed
             && let Some(target_gen) = config.policy.unifi.generation()
             && let Some(lease) = f.assignment.as_ref()
         {
+            assignment_transition = Some(edge.assignment.begin_transition());
             match crate::assignment::prepare_for_activation(
                 &edge,
                 &self.client,
@@ -1733,6 +1735,7 @@ impl Convergence {
             assignment: staged_assignment,
         };
         let outcome = edge.hooks.activator().activate(&edge, &target).await;
+        drop(assignment_transition);
         let done = matches!(outcome, Activation::Active);
         match outcome {
             Activation::Active => {

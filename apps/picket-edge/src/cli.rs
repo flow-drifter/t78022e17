@@ -107,9 +107,12 @@ pub enum Cmd {
         name: String,
         #[arg(long = "type")]
         qtype: Option<String>,
-        /// The client address to explain the name for.
-        #[arg(long, value_name = "IP")]
-        client: Option<std::net::IpAddr>,
+        /// The client address to explain the name for (IPv6 link-local may carry `%IFACE`).
+        #[arg(long, value_name = "IP[%IFACE]", value_parser = parse_explain_client)]
+        client: Option<String>,
+        /// Ingress interface name or index for the client query (needed for link-local IPv6).
+        #[arg(long, value_name = "IFACE")]
+        interface: Option<String>,
         /// Named profile DNS name (as in a DoH path or DoT name).
         #[arg(long)]
         profile: Option<String>,
@@ -194,6 +197,10 @@ pub enum SecretsKeyCmd {
 pub enum AllowsCmd {
     List,
     Revoke { id: String },
+}
+
+fn parse_explain_client(raw: &str) -> std::result::Result<String, String> {
+    crate::dns::explain::parse_client(raw).map(|_| raw.to_owned())
 }
 
 /// The binary's entry point.
@@ -297,12 +304,19 @@ async fn dispatch(cmd: Cmd) -> Result<()> {
             name,
             qtype,
             client,
+            interface,
             profile,
         } => {
             let v = remote(
                 &common,
                 "explain",
-                json!({"name": name, "type": qtype, "client": client, "profile": profile}),
+                json!({
+                    "name": name,
+                    "type": qtype,
+                    "client": client,
+                    "interface": interface,
+                    "profile": profile,
+                }),
                 "explain",
             )
             .await?;
@@ -1068,6 +1082,36 @@ mod tests {
         assert!(
             Cli::try_parse_from(["picket-edge", "explain", "x.example", "--client", "not-an-ip"]).is_err()
         );
+        assert!(
+            Cli::try_parse_from([
+                "picket-edge",
+                "explain",
+                "x.example",
+                "--client",
+                "192.0.2.5%br10"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["picket-edge", "explain", "x.example", "--client", "fe80::1%"]).is_err()
+        );
+        let c = Cli::parse_from([
+            "picket-edge",
+            "explain",
+            "x.example",
+            "--client",
+            "fe80::1%br20",
+            "--interface",
+            "br20",
+        ]);
+        assert!(matches!(
+            c.cmd,
+            Cmd::Explain {
+                client: Some(ref cl),
+                interface: Some(ref iface),
+                ..
+            } if cl == "fe80::1%br20" && iface == "br20"
+        ));
         let c = Cli::parse_from(["picket-edge", "update", "--check"]);
         assert!(matches!(c.cmd, Cmd::Update { check: true, .. }));
         let c = Cli::parse_from(["picket-edge", "key"]);

@@ -45,7 +45,10 @@
 //! Profile selection from the assignment is the DNS path's ([`Assignments::usable`]).
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicI64, AtomicUsize,
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
+};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -223,6 +226,18 @@ pub struct Assignments {
     boot_id: Option<String>,
     /// Complete controller reads started in this boot (`(read_id, started_boot_s)`), in memory only.
     boot_reads: Mutex<VecDeque<(String, i64)>>,
+    /// Count of in-flight assignment fetch/persist/activation transitions whose durable pair on
+    /// disk may temporarily lag memory; update handoff waits while non-zero.
+    in_flight: AtomicUsize,
+}
+
+/// Guard keeping [`Assignments::in_flight`] non-zero for the duration of a fetch/save transition.
+pub(crate) struct TransitionGuard<'a>(&'a Assignments);
+
+impl Drop for TransitionGuard<'_> {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Release);
+    }
 }
 
 impl Default for Assignments {
@@ -233,6 +248,7 @@ impl Default for Assignments {
             base: AtomicI64::new(i64::MIN),
             boot_id: None,
             boot_reads: Mutex::new(VecDeque::new()),
+            in_flight: AtomicUsize::new(0),
         }
     }
 }
@@ -446,6 +462,15 @@ impl Assignments {
         self.slot.load().store(h.map(Arc::new));
         self.changed.notify_one();
     }
+
+    pub(crate) fn begin_transition(&self) -> TransitionGuard<'_> {
+        self.in_flight.fetch_add(1, AcqRel);
+        TransitionGuard(self)
+    }
+
+    pub(crate) fn in_flight(&self) -> bool {
+        self.in_flight.load(Acquire) > 0
+    }
 }
 
 /// A lease the edge can hold: an id, and an end after its read no later than the longest
@@ -511,6 +536,7 @@ async fn drop_held(edge: &Edge) -> Result<()> {
     if edge.assignment.held().is_none() && edge.state.get().unifi_assignment.is_none() {
         return Ok(());
     }
+    let _transition = edge.assignment.begin_transition();
     edge.assignment.store(None);
     let saved = edge
         .state
@@ -578,6 +604,7 @@ pub async fn converge(
         let stored = st.unifi_assignment.as_ref() == Some(lease)
             && st.unifi_assignment_paired.as_ref() == Some(&paired);
         if !stored || h.lease != *lease || h.paired != paired {
+            let _transition = edge.assignment.begin_transition();
             let (l, p) = (lease.clone(), paired.clone());
             let floor = edge.assignment.floor_mark(Now::read());
             let saved = edge
@@ -622,6 +649,7 @@ pub async fn converge(
         return Ok(());
     }
     // The held one bridges the fetch only for this generation and a config it was paired with.
+    let _transition = edge.assignment.begin_transition();
     if held
         .is_some_and(|h| h.assignment.generation != generation || !h.paired.grants_under(active.as_deref()))
     {

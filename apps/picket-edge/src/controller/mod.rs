@@ -1928,8 +1928,8 @@ impl dns_firewall::Gate for DnsFirewallGate {
     }
 }
 
-/// Runs the worker. The webhook listener, when `edge.json` enables one, is its own task
-/// ([`webhook::run`]).
+/// Runs the worker. The webhook listener, when `edge.json` enables one, is managed alongside the
+/// DNS listeners ([`webhook::serve_until`]).
 pub async fn run(edge: Arc<Edge>, t: Timing) -> anyhow::Result<()> {
     Worker::new(edge, t).run().await
 }
