@@ -41,8 +41,8 @@ function groups(open: Alert[]): Schemas["AlertGroup"][] {
 function countsOf(open: Alert[]): Schemas["AlertCounts"] {
   const counts = { total: open.length, by_area: { traffic: 0, lists: 0, health: 0 } as Record<string, number>, by_severity: { info: 0, warning: 0, critical: 0 } as Record<string, number>, by_kind: {} as Record<string, number> };
   for (const a of open) {
-    counts.by_area[a.area] += 1;
-    counts.by_severity[a.severity] += 1;
+    counts.by_area[a.area] = (counts.by_area[a.area] ?? 0) + 1;
+    counts.by_severity[a.severity] = (counts.by_severity[a.severity] ?? 0) + 1;
     counts.by_kind[a.kind] = (counts.by_kind[a.kind] ?? 0) + 1;
   }
   return counts;

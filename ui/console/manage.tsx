@@ -1,3 +1,4 @@
+import { timestamp, relativeTime } from "./time";
 import { EndpointHealth, Failover, ServerList } from "./upstreams";
 import { validateConnection, ProxyHealth, QueueHealth } from "./connections";
 import { ProviderFiles, ProviderOverview } from "./providers";
@@ -11,6 +12,8 @@ import { Database, Plus, X, Settings, FlaskConical, ListFilter, KeyRound, ListOr
 import { icons } from "./icons";
 import { MAX_TTL_S, scopeRefusal } from "../src/features/lookup-providers/policy";
 import { derFingerprint, rootCertificate } from "../src/lib/pem";
+import { escapeControl } from "../src/lib/text";
+import { required } from "../demo/required";
 import { pemProblem } from "../src/lib/pem";
 import { isIpAddress } from "../src/lib/ip";
 import { useDraftId, Duplicate, DeleteResource, InlineEdit, MembershipChoices, NameCard } from "./actions";
@@ -106,7 +109,7 @@ function PatternRows({
       {rows.map((row, i) => (
         <div className="row" key={i}>
           <input
-            aria-label={field.label + " " + (i + 1)}
+            aria-label={`${field.label} ${(i + 1)}`}
             {...editMark(!!saved && !saved.includes(row))}
             spellCheck={false}
             value={row}
@@ -125,7 +128,7 @@ function PatternRows({
               replace(i, ...(overwrite ? lines : [row, ...lines]));
             }}
           />
-          <button type="button" className="icon" aria-label={"Remove " + label + " " + (i + 1)} onClick={() => replace(i)}>
+          <button type="button" className="icon" aria-label={`Remove ${label} ${(i + 1)}`} onClick={() => replace(i)}>
             <X />
           </button>
         </div>
@@ -141,7 +144,7 @@ function PatternRows({
 function fileSummary(values: Values) {
   const count = (key: "pattern" | "omit", label: string) => {
     const n = values[key]?.filter((v) => v.trim()).length ?? 0;
-    return n + " " + label + (n === 1 ? "" : "s");
+    return `${n} ${label}${(n === 1 ? "" : "s")}`;
   };
   return count("pattern", "pattern") + " · " + count("omit", "exclusion");
 }
@@ -220,7 +223,7 @@ export function CatalogEditor({
   const included = members.filter((m) => !m.left_out).map((m) => m.slot);
   function update(key: string, value?: string | string[]) {
     const next = { ...own };
-    if (value === undefined) delete next[key];
+    if (value === undefined) Reflect.deleteProperty(next, key);
     else next[key] = value;
     if (key === "trigger" && value === undefined) {
       delete next.cron;
@@ -238,7 +241,7 @@ export function CatalogEditor({
     if (key === "module" && value !== "dns") delete next.preset;
     if (key === "source") {
       if (value === "GitHub") next.pattern = ["*.txt"];
-      for (const field of ["preset", "url", "repo", "branch"]) delete next[field];
+      for (const field of ["preset", "url", "repo", "branch"]) Reflect.deleteProperty(next, field);
     }
     if (key === "serviceProtocol" || key === "configuration") delete next.exclude;
     if (key === "preset") {
@@ -277,7 +280,7 @@ export function CatalogEditor({
     const values = { ...own };
     for (const field of definitions) {
       if (field.when && !field.when(draft)) {
-        delete values[field.key];
+        Reflect.deleteProperty(values, field.key);
         continue;
       }
       const value = draft[field.key];
@@ -297,7 +300,7 @@ export function CatalogEditor({
       }
       if ((field.key === "schedule" || field.key === "cron") && !parseCron(String(value)))
         throw Error("Enter a valid five-field UTC schedule.");
-      if (field.ref && value && ![value].flat().every((k) => data[field.ref!].some((r) => r.id === k)))
+      if (field.ref && value && ![value].flat().every((k) => data[required(field.ref, "reference")].some((r) => r.id === k)))
         throw Error("Select an existing " + field.label + ".");
       if (typeof value === "string" && Object.hasOwn(own, field.key)) {
         if (field.key === "branch" && !value.trim()) delete values.branch;
@@ -362,7 +365,7 @@ export function CatalogEditor({
           <MembershipChoices
             title={f.label}
             options={data.edges.map((e) => ({ id: e.id, name: e.name, label: <GatewayLabel data={data} edge={e.id} /> }))}
-            selected={(draft.reachableEdges as string[]) ?? []}
+            selected={(draft.reachableEdges as string[] | undefined) ?? []}
             select={change}
             edited={edited}
           />
@@ -420,7 +423,7 @@ export function CatalogEditor({
                   !(f.ref === "secrets" && r.values.kind === "UniFi") &&
                   !(f.key === "dnsGroup" && routeProblem(data, r.id, [], true)),
               )
-            : f.options!.map((id) => ({ id, name: id }));
+            : (f.options ?? []).map((id) => ({ id, name: id }));
       const options: [string, string][] = rows.map((r) => [r.id, r.name]);
       if (f.optional) options.unshift(["", f.empty ?? (f.ref === "stores" ? "Mozilla roots" : "None")]);
       return (
@@ -431,7 +434,7 @@ export function CatalogEditor({
               title={f.label}
               ordered={f.key === "servers"}
               options={rows}
-              selected={(draft[f.key] as string[]) ?? []}
+              selected={(draft[f.key] as string[] | undefined) ?? []}
               select={change}
               edited={edited}
               summary={draft[f.key]?.length ? undefined : f.empty}
@@ -448,7 +451,7 @@ export function CatalogEditor({
               inherited={f.optional ? undefined : (f.empty ?? "Choose…")}
             />
           ) : (
-            <Note>Create a record in {catalogPages[f.ref!]} first.</Note>
+            <Note>Create a record in {catalogPages[required(f.ref, "reference")]} first.</Note>
           )}
           {extraServers && value && <small>These servers can also receive queries sent to this group.</small>}
         </div>
@@ -513,7 +516,7 @@ export function CatalogEditor({
     const inherited = baseline[f.key];
     const saved = Array.isArray(inherited)
       ? inherited.map((k) => (f.type === "bundles" ? (data.bundles.find((b) => b.id === k)?.name ?? k) : k)).join(", ") ||
-        f.empty!
+        (f.empty ?? "None")
       : inherited || f.empty || (f.key === "trust" ? "Mozilla roots" : "Not set");
     return (
       <InheritedField
@@ -545,11 +548,11 @@ export function CatalogEditor({
           (() => {
             set(initial);
             setRules(item?.rules);
-            setName(item!.name);
+            setName(item?.name ?? "");
           })
         }
         apply={save}
-        submit={item ? "Apply Changes" : "Create " + kind}
+        submit={item ? "Apply Changes" : "Create " + (kind ?? "record")}
       >
         {showOverrides && <OverrideFilter title={catalogPages[page]} count={overrideCount} ctx={ctx} />}
         {kind && (!filtered || (item && name !== item.name)) && (
@@ -561,7 +564,7 @@ export function CatalogEditor({
                   <code>{item.values.module}</code>
                 </div>
               ) : (
-                control(fields.find((f) => f.key === "module")!)
+                control(required(fields.find((f) => f.key === "module"), "module field"))
               ))}
           </NameCard>
         )}
@@ -572,7 +575,7 @@ export function CatalogEditor({
               <PresetFields
                 page={page}
                 values={own}
-                source={page === "providers" && control(fields.find((f) => f.key === "source")!)}
+                source={page === "providers" && control(required(fields.find((f) => f.key === "source"), "source field"))}
                 edited={!!item && different("preset")}
                 select={(value) => update("preset", value)}
               >
@@ -620,12 +623,12 @@ export function CatalogEditor({
               <InheritedField
                 label="Preset servers"
                 source={"Preset · " + presetLabel(page, own)}
-                baseline={"All " + members.length + " servers"}
+                baseline={`All ${members.length} servers`}
                 reset={excludedServers ? () => update("exclude") : undefined}
               >
                 <MembershipChoices
                   title="Preset servers"
-                  summary={included.length + " of " + members.length + " included"}
+                  summary={`${included.length} of ${members.length} included`}
                   options={members.map(({ slot, upstream }) => ({ id: slot, name: upstream.name }))}
                   selected={included}
                   edited={!!item && different("exclude")}
@@ -653,7 +656,7 @@ export function CatalogEditor({
             <InheritedField
               label="Order and conditions"
               source={sources.rules}
-              baseline={presetRules.length + " rules"}
+              baseline={`${presetRules.length} rules`}
               reset={customRules ? () => setRules(undefined) : undefined}
             >
               <VerdictRules key={String(draft.preset)} rules={customRules ?? presetRules} change={setRules} />
@@ -721,7 +724,7 @@ export function CatalogDetails(props: Props) {
   const { data, go } = ctx;
   const [editing, setEditing] = useState(false);
   if (item.owner) {
-    const owner = data.groups.find((g) => g.id === item.owner)!;
+    const owner = required(data.groups.find((g) => g.id === item.owner), "upstream group");
     return (
       <>
       <EndpointHealth values={item.values} />
@@ -776,10 +779,10 @@ export function CatalogDetails(props: Props) {
                 {page === "proxies" && <ProxyHealth item={item} ctx={ctx} />}
                 {page === "stores" && (
                   <Section title="Certificates" action={!!item.certificates?.length && <small>Expires</small>}>
-                    {item.certificates?.map(({ name, expires }, index) => (
+                    {item.certificates?.map((cert, index) => (
                       <div className="certificate-row" key={index}>
-                        <bdi>{name}</bdi>
-                        <time dateTime={expires}>{new Date(expires).toLocaleDateString("en-GB", { dateStyle: "medium" })}</time>
+                        <bdi>{cert ? escapeControl(cert.subject.replace(/^.*(?:^|, )CN=/, "")) : `Certificate ${index + 1}`}</bdi>
+                        {cert ? timestamp(cert.not_after, new Date(cert.not_after).toLocaleDateString("en-GB", { dateStyle: "medium" })) : <small>Requires Core</small>}
                       </div>
                     ))}
                     {item.values.roots === "Yes" && <p>{item.certificates?.length ? "Also includes Mozilla roots." : "Mozilla roots only."}</p>}
@@ -819,7 +822,7 @@ export function CatalogDetails(props: Props) {
                     <FactList
                       rows={[
                         ["Revision", item.values.revision],
-                        ["Updated", item.values.updated],
+                        ["Updated", typeof item.values.updated === "string" ? relativeTime(item.values.updated) : "—"],
                       ]}
                     />
                   </Section>

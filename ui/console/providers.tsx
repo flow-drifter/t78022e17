@@ -1,11 +1,13 @@
+import { timestamp } from "./time";
 import { CheckResults } from "./checks";
+import { escapeControl } from "../src/lib/text";
 import { useState } from "react";
 import { ChevronDown, Funnel, RefreshCw, Search, X } from "lucide-react";
 import type { FeedFormat } from "../src/api/schema";
 import { acceptsFeed, formatNames, formatOptions } from "./feed-files";
 import { glob } from "../demo/lists";
 import { nextRuns } from "../src/lib/cron";
-import { providerFailure, queryTime, profileBundles } from "./model";
+import { providerFailure, profileBundles } from "./model";
 import type { Entry } from "./catalog";
 import type { DetailProps } from "./inventory";
 import { ActionHint, QuickActions } from "./actions";
@@ -19,7 +21,7 @@ function listing({ item, ctx: { data, demo } }: Props) {
   const include = (item.values.pattern ?? []).map(glob),
     exclude = (item.values.omit ?? []).map(glob);
   const paths = github ? demo.listing(item).keys() : ["response"];
-  return [...new Set([...paths, ...feeds.map((f) => f.file!)])].sort().map((path) => {
+  return [...new Set([...paths, ...feeds.flatMap((f) => f.file ?? [])])].sort().map((path) => {
     const feed = feeds.find((f) => f.file === path);
     const inUse = feed && data.bundles.some((b) => b.feeds?.some((f) => f.feed === feed.id));
     const state = inUse
@@ -46,10 +48,10 @@ export function ProviderOverview(props: Props) {
   const enabled = item.values.enabled !== "No";
   const cron = item.values.trigger === "Cron" ? nextRuns(String(item.values.cron), 1)?.[0] : undefined;
   const upcoming = cron
-    ? queryTime(+cron)
+    ? timestamp(+cron)
     : item.values.trigger === "SQS"
       ? "On queue message"
-      : queryTime((last ? Date.parse(last.t) : at) + 35 * 60000);
+      : timestamp((last ? Date.parse(last.t) : at) + 35 * 60000);
   const pending = rows.filter((r) => r.state === "New" || r.state === "Matched").length;
   return (
     <CheckResults
@@ -141,7 +143,7 @@ export function ProviderFiles(props: Props & { editing: boolean }) {
   function apply() {
     try {
       demo.updateFiles(item.id, paths, action, formats, action === "add" ? target : undefined);
-      changed(paths.length + " file" + (paths.length === 1 ? "" : "s") + " updated");
+      changed(`${paths.length} file${(paths.length === 1 ? "" : "s")} updated`);
       selectFiles([]);
     } catch (e) {
       fail((e as Error).message);
@@ -167,7 +169,7 @@ export function ProviderFiles(props: Props & { editing: boolean }) {
           <button
             className="text-link"
             title="File actions"
-            aria-label={"File actions (" + paths.length + " selected)"}
+            aria-label={`File actions (${paths.length} selected)`}
             aria-expanded={expanded}
             onClick={() => expand(!expanded)}
           >
@@ -213,9 +215,9 @@ export function ProviderFiles(props: Props & { editing: boolean }) {
             {action === "add" && detected.length > 0 && <p>Detected · {detected.join(", ")}</p>}
             {action === "add" && ambiguous.map(({ path }) => (
               <div key={path} className="field">
-                {path}
+                {escapeControl(path)}
                 <Choice
-                  label={"Format for " + path}
+                  label={"Format for " + escapeControl(path)}
                   inherited="Choose format…"
                   options={formatOptions}
                   value={formats.get(path) ?? ""}
@@ -308,7 +310,7 @@ export function ProviderFiles(props: Props & { editing: boolean }) {
               <td>
                 <input
                   type="checkbox"
-                  aria-label={"Select " + path}
+                  aria-label={"Select " + escapeControl(path)}
                   checked={paths.includes(path)}
                   onChange={() => selectFiles(toggle(paths, path))}
                 />
@@ -316,10 +318,10 @@ export function ProviderFiles(props: Props & { editing: boolean }) {
               <td>
                 {feed ? (
                   <a className="rule-text blue" title={"Open " + feed.name} {...go.link("feeds", feed.id)}>
-                    {path}
+                    {escapeControl(path)}
                   </a>
                 ) : (
-                  path
+                  escapeControl(path)
                 )}
               </td>
               <td className={state === "New" ? "blue" : state === "In use" ? "green" : "muted"}>{state}</td>

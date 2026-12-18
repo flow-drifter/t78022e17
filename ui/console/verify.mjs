@@ -141,7 +141,7 @@ try {
   await tip.waitFor();
   await page.mouse.move(0, 0);
   await tip.waitFor({ state: "hidden" });
-  await laptop.locator("a").focus();
+  await laptop.locator("td:first-child > a").focus();
   await page.keyboard.press("Tab");
   assert.ok(await warning.evaluate((el) => el === document.activeElement));
   await tip.waitFor();
@@ -658,7 +658,7 @@ try {
     if (outcome === "Allowed") {
       const observed = new Set();
       for (let i = 0; i < 10 && observed.size < 2; i++) {
-        if (i) await at(".grid tbody a").nth(i).click();
+        if (i) await at(".grid tbody td:first-child > a").nth(i).click();
         const value = await cache.innerText();
         observed.add(value);
         await tab("Timeline");
@@ -734,7 +734,7 @@ try {
   assert.match(await panel(), /No background checks recorded/);
   assert.doesNotMatch(await panel(), /Request waterfall/);
   assert.equal(await at(".timing-total.red").count(), 1);
-  await at(".grid tbody a").nth(1).click();
+  await at(".grid tbody td:first-child > a").nth(1).click();
   assert.ok(page.url().includes("/timeline"));
   assert.equal(await at(".timing-total.red").count(), 1);
   assert.equal(await at(".timing-row.inline").count(), 0);
@@ -788,7 +788,7 @@ try {
   await row("living-room-tv was blocked");
   const relatedAlert = page.url();
   assert.deepEqual(await at(".inspector .linkrow > small").allTextContents(), ["Gateway", "Client", "Profile", "Feed", "Query"]);
-  await at(".inspector .linkrow").filter({ hasText: "malware-c2.example.org" }).click();
+  await at(".inspector .linkrow").filter({ hasText: "malware-c2[.]example[.]org" }).click();
   assert.match(await panel(), /Recorded decision/);
   await viewAlert.click();
   assert.equal(page.url(), relatedAlert);
@@ -830,7 +830,7 @@ try {
   await button("Ignore files");
   await nav("alerts");
   assert.equal(await openCount(), initial - 3);
-  await row("update.files-cdn");
+  await row("update[.]files-cdn");
   await confirm("Add to manual block feed", "Add rule");
   assert.match(await panel(), /Rule added/);
   await button("Delete");

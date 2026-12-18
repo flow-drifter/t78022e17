@@ -339,7 +339,7 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
     const connection = connections(seg);
     if (connection) return connection;
     if (seg[0] === "sqs-queues" && seg[2] === "status" && seg.length === 3) {
-      const status = queueStatus(s, seg[1], l.providers, now);
+      const status = queueStatus(s, seg[1] ?? "", l.providers, now);
       return status ? ok(status) : notFound("SQS queue");
     }
     if (path === "/feed-status") {
@@ -374,8 +374,8 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
   }
   if (seg[0] === "feeds" && seg.length === 2 && (method === "PUT" || method === "DELETE")) {
     const i = s.feeds.findIndex((f) => f.id === seg[1]);
-    if (i < 0) return notFound("feed");
     const f = s.feeds[i];
+    if (!f) return notFound("feed");
     if (method === "PUT") {
       // The body is the feed's intent (#70): what it runs with is resolved as core resolves it;
       // its provider and file are core's to keep.
@@ -428,7 +428,7 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
         for (const b of s.bundles) if ((b.def.feeds ?? []).some((x) => x.feed === f.id)) startBuild(s, b, now);
       }
       publish();
-      return ok({ run: 12, state: "accepted", accepted_as: 13, gate: null, reason: null, resolution: { how: "accepted", by: "admin", run: 13, at: iso(s.ended[f.id].at) } });
+      return ok({ run: 12, state: "accepted", accepted_as: 13, gate: null, reason: null, resolution: { how: "accepted", by: "admin", run: 13, at: iso(done?.at ?? now) } });
     }
     if (done?.how === "accepted") return { status: 409, body: { error: { code: "conflict", message: "update 12 no longer waits" } } };
     s.ended[f.id] = done ?? { how: "discarded", at: now };

@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { Fragment, useState } from "react";
+import { timestamp } from "./time";
 import { nextRuns } from "../src/lib/cron";
 import { Choice, editMark } from "./shared";
 
@@ -36,8 +37,8 @@ export function Schedule({
   const [manual, setManual] = useState<string>();
   const cron = value.trim();
   const timed = /^([0-5]?\d) ([01]?\d|2[0-3]) \* \* (\*|[0-6])$/.exec(cron);
-  const at = timed ? pad(timed[2]) + ":" + pad(timed[1]) : "04:00";
-  const day = timed && timed[3] !== "*" ? timed[3] : "1";
+  const at = timed ? pad(timed[2] ?? "0") + ":" + pad(timed[1] ?? "0") : "04:00";
+  const day = timed && timed[3] !== "*" ? timed[3] ?? "1" : "1";
   const scheduled = !trigger || trigger === "Cron";
   function selection() {
     if (trigger && trigger !== "Cron") return trigger;
@@ -53,7 +54,7 @@ export function Schedule({
   function setTime(time: string, weekday: string) {
     if (!time) return;
     const [hour, minute] = time.split(":");
-    onChange(Number(minute) + " " + Number(hour) + " * * " + weekday, "Cron");
+    onChange(`${Number(minute)} ${Number(hour)} * * ${weekday}`, "Cron");
   }
   function select(id: string) {
     setManual(undefined);
@@ -108,7 +109,7 @@ export function Schedule({
           {!runs
             ? "Use five fields in UTC, e.g. 0 4 * * *"
             : runs.length
-              ? "Next " + runs.map((d) => date.format(d).replace(",", "")).join(" · ") + " UTC"
+              ? <>Next {runs.map((d, i) => <Fragment key={+d}>{i > 0 && " · "}{timestamp(+d, date.format(d).replace(",", ""))}</Fragment>)} UTC</>
               : "No runs in the next two years."}
         </small>
       )}

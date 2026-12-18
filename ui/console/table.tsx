@@ -136,7 +136,7 @@ function FilterChoices({
           value={search}
           onChange={(e) => setSearch(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === "Enter" && results.length === 1 && !e.nativeEvent.isComposing) choose(results[0]!.id);
+            if (e.key === "Enter" && results.length === 1 && results[0] && !e.nativeEvent.isComposing) choose(results[0].id);
           }}
         />
       </label>
@@ -156,7 +156,7 @@ export function FilterPanel({
   onChange: (kind: FilterKind, id: string) => void;
   clear: () => void;
 }) {
-  const [current, show] = useState(() => groups.find(({ kind }) => selected[kind]?.length)?.kind ?? groups[0]!.kind);
+  const [current, show] = useState(() => groups.find(({ kind }) => selected[kind]?.length)?.kind ?? groups[0]?.kind);
   return (
     <div className="filter-panel">
       <button className="text-link reset-filters" onClick={clear}>
@@ -167,7 +167,7 @@ export function FilterPanel({
           {groups.map(({ kind }) => (
             <button key={kind} aria-pressed={current === kind} onClick={() => show(kind)}>
               {capitalise(kind === "device" || kind === "profile" || kind === "trial" ? pluralOf(kind) : kind)}
-              {!!selected[kind]?.length && <span>{selected[kind]?.length}</span>}
+              {!!selected[kind]?.length && <span>{selected[kind].length}</span>}
             </button>
           ))}
         </div>

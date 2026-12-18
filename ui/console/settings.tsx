@@ -101,7 +101,7 @@ export function SystemSettings({ ctx, section }: { ctx: Omit<DetailProps, "nameD
   }, [section]);
   function update(key: string, next: Change) {
     const changes = { ...edits };
-    if (stored.includes(key) ? String(next) === read(settings, key) : next === null) delete changes[key];
+    if (stored.includes(key) ? String(next) === read(settings, key) : next === null) Reflect.deleteProperty(changes, key);
     else changes[key] = next;
     setEdits(changes);
   }
@@ -111,11 +111,11 @@ export function SystemSettings({ ctx, section }: { ctx: Omit<DetailProps, "nameD
       for (const { path, key, type } of fields) {
         const edit = edits[path];
         if (edit === undefined) continue;
-        const value = edit === null ? null : type === "days" ? edit + "d" : type ? edit : Number(edit);
+        const value = edit === null ? null : type === "days" ? `${edit}d` : type ? edit : Number(edit);
         const group = (patch[id] ??= {});
         // The demo API still exposes one duration per record type. Keep its count limits independent.
         if (id === "retention" && key === "query_logs") {
-          for (const field of Object.keys(settings.retention!)) {
+          for (const field of Object.keys(settings.retention ?? {})) {
             if (field !== "feed_checks" && field !== "raw_downloads_previous") group[field] = value;
           }
         } else if (key === "audit.enabled") group.audit = { enabled: value };

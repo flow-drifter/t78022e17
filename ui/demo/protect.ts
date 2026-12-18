@@ -138,7 +138,8 @@ function trialMetric(s: DemoState, q: URLSearchParams, now: number) {
     for (const w of wouldBlocks(s, r)) {
       const key = `${r.profile}\n${w.bundle}`;
       const line = lines.get(key) ?? { profile: r.profile ?? "", bundle: w.bundle, points: Array.from({ length: n }, (_, k): [number, number] => [start + k * step, 0]) };
-      line.points[i][1] += 1;
+      const point = line.points[i];
+      if (point) point[1] += 1;
       lines.set(key, line);
     }
   }
@@ -218,8 +219,8 @@ export function protect(s: DemoState, method: string, path: string, seg: string[
     return { status: 201, body: { id, entity: created, warnings: [] } };
   }
   const i = s.profiles.findIndex((x) => x.id === seg[1]);
-  if (seg.length !== 2 || i < 0) return method === "PUT" || method === "DELETE" ? { status: 404, body: { error: { code: "not_found", message: "no such profile" } } } : null;
   const before = s.profiles[i];
+  if (seg.length !== 2 || !seg[1] || !before) return method === "PUT" || method === "DELETE" ? { status: 404, body: { error: { code: "not_found", message: "no such profile" } } } : null;
   if (method === "PUT") {
     // The body is the profile's intent (#71): it is kept, and the profile runs with what it resolves to.
     // Kept only once the save is taken: a refused one changes nothing, its view included.

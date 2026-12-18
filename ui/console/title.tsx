@@ -7,7 +7,8 @@ import type { List } from "./model";
 // A title edit saves just the name, leaving unrelated Settings drafts untouched.
 function renameAction(page: List, id: string, { data, demo }: DetailProps) {
   if (page === "clients" || page === "unifi") {
-    const device = data[page].find((d) => d.id === id)!;
+    const device = data[page].find((d) => d.id === id);
+    if (!device) return;
     if ("standalone" in device) {
       const edgeId = device.standalone.id;
       return (name: string) => demo.saveEdge(edgeId, { ...demo.edgeView(edgeId).stored, name });
@@ -65,7 +66,8 @@ export function RecordTitle({
       </button>
     );
   function save(enter: boolean) {
-    const next = text!.trim();
+    if (!rename || text == null) return;
+    const next = text.trim();
     if (!next) {
       if (enter) warn("Enter a name.");
       else finish(false);
@@ -73,7 +75,7 @@ export function RecordTitle({
     }
     if (next !== saved && (enter || text !== name)) {
       try {
-        rename!(next);
+        rename(next);
       } catch (e) {
         warn((e as Error).message);
         return;

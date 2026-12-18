@@ -1,3 +1,4 @@
+import { timestamp, relativeTime } from "./time";
 import { groupBy } from "./group";
 import { NO_DEFAULT } from "../demo/unifi";
 import type { Duplicable } from "./layers";
@@ -33,8 +34,6 @@ import {
   profileOptions,
 } from "./shared";
 import {
-  queryTime,
-  age,
   asClient,
   mainBinding,
   online,
@@ -298,7 +297,7 @@ function DeviceAccess({ d, ctx, edge }: { d: Station; ctx: DetailProps; edge?: D
             <Section title="Additional profiles" icon={ListPlus}>
               {additional}
               <p>Allow the device to request these profiles by name over DoH or DoT.</p>
-              {!profile && inherited && network && (
+              {!profile && inherited && (
                 <div className="chips">
                   <small>From network</small>
                   {inheritedProfiles.map((b) => (
@@ -399,15 +398,15 @@ export function DeviceDetails({ d, ctx }: { d: Station; ctx: DetailProps }) {
                             title="Find in Queries"
                             {...go.link("queries", undefined, a.target)}
                           >
-                            {a.target} <ArrowUpRight />
+                            {data.display(a.target)} <ArrowUpRight />
                           </a>
                         ) : (
-                          <strong>{a.target}</strong>
+                          <strong>{data.display(a.target)}</strong>
                         )}
                         <small>
                           {a.kind.toUpperCase()} {a.profile && <ProfileLabel id={a.profile} data={data} go={go} />}
                         </small>
-                        <small>Expires {queryTime(a.expires_at)}</small>
+                        <small>Expires {timestamp(a.expires_at)}</small>
                       </div>
                       {a.revoke_pending ? (
                         <small>Revocation pending</small>
@@ -423,7 +422,7 @@ export function DeviceDetails({ d, ctx }: { d: Station; ctx: DetailProps }) {
                           }}
                         >
                           <p>
-                            Access to {a.target} for {d.name} ends when the gateway receives the request.
+                            Access to {data.display(a.target)} for {d.name} ends when the gateway receives the request.
                           </p>
                         </Action>
                       )}
@@ -441,11 +440,11 @@ export function DeviceDetails({ d, ctx }: { d: Station; ctx: DetailProps }) {
                           "Assigned by",
                           refusal === "group_conflict"
                             ? "Conflicting client groups"
-                            : p?.selected === "network_profile"
+                            : p.selected === "network_profile"
                               ? "Network default"
-                              : p?.selected === "device_tag"
+                              : p.selected === "device_tag"
                                 ? "Device tag"
-                                : p?.selected === "group_profile"
+                                : p.selected === "group_profile"
                                   ? "Client group"
                                   : "—",
                         ],
@@ -455,7 +454,7 @@ export function DeviceDetails({ d, ctx }: { d: Station; ctx: DetailProps }) {
                 {(!!d.effective[0]?.named.profiles.length || refusal === "default_none") && (
                   <details className="access-source">
                     <summary>How profiles are assigned</summary>
-                    {net && p?.selected === "network_profile" && !!inheritedProfiles.length && (
+                    {net && p.selected === "network_profile" && !!inheritedProfiles.length && (
                       <p>
                         {net.name} supplies{" "}
                         {inheritedProfiles.map((b) => (
@@ -507,7 +506,7 @@ export function DeviceDetails({ d, ctx }: { d: Station; ctx: DetailProps }) {
                           ["Uplink", <Connection d={d} />] as const,
                         ]
                       : []),
-                    ["Last seen", age(d.last_seen)],
+                    ["Last seen", relativeTime(d.last_seen)],
                   ]}
                 />
               </Section>
@@ -529,14 +528,14 @@ export function DeviceDetails({ d, ctx }: { d: Station; ctx: DetailProps }) {
               )}
               {activity}
               <Section title="Recent queries">
-                <QueryList go={go} logs={logs} scope={(served ? "served:" : "device:") + d.id} />
+                <QueryList data={data} go={go} logs={logs} scope={(served ? "served:" : "device:") + d.id} />
               </Section>
               <Section title="Most requested">
                 <FactList
                   rows={[...groupBy(logs, (l) => l.qname)]
                     .sort(([, a], [, b]) => b.length - a.length)
                     .slice(0, 5)
-                    .map(([k, v]) => [k, v.length])}
+                    .map(([k, v]) => [data.display(k), v.length])}
                 />
               </Section>
             </>,
@@ -567,7 +566,8 @@ function NetworkAccess({ n, ctx, rule }: { n: Net; ctx: DetailProps; rule?: Data
   const { data, demo, changed } = ctx;
   const [draft, setDraft] = useState<DemoPolicy | undefined>(rule?.policy);
   const firewall = { ...firewallDefaults, ...draft?.firewall };
-  const savedFirewall = { ...firewallDefaults, ...(rule?.policy as DemoPolicy | undefined)?.firewall };
+  const savedPolicy: DemoPolicy | undefined = rule?.policy;
+  const savedFirewall = { ...firewallDefaults, ...savedPolicy?.firewall };
   const configure = (changes: ProfileFirewall) => draft && setDraft({ ...draft, firewall: { ...firewall, ...changes } });
   const policyChanged =
     rule?.editable &&
@@ -669,7 +669,7 @@ function NetworkAccess({ n, ctx, rule }: { n: Net; ctx: DetailProps; rule?: Data
         </Note>
       )}
       {preview && (
-        <Section title={"Affected devices · " + preview.changes.length} icon={icons.clients}>
+        <Section title={`Affected devices · ${preview.changes.length}`} icon={icons.clients}>
           {preview.changes.map((c) => {
             const device = data.stations.find((d) => d.edge === n.edge && d.mac === c.id);
             return (
@@ -720,7 +720,7 @@ function NetworkAccess({ n, ctx, rule }: { n: Net; ctx: DetailProps; rule?: Data
               {(["off", "monitor", "enforce"] as const).map((destination) => (
                 <button type="button" key={destination} aria-pressed={(draft.destination ?? "off") === destination}
                   onClick={() => setDraft({ ...draft, destination })}>
-                  {destination[0].toUpperCase() + destination.slice(1)}
+                  {destination.charAt(0).toUpperCase() + destination.slice(1)}
                 </button>
               ))}
             </div>
@@ -815,7 +815,7 @@ export function NetworkDetails({ n, ctx }: { n: Net; ctx: DetailProps }) {
               {alerts.map((alert) => (
                 <Note key={alert.id} title="Network alert" severity={alert.severity === "info" ? undefined : alert.severity}
                   action={<AlertLink alert={alert} go={go} />}>
-                  {alert.title}
+                  {alert.name}
                 </Note>
               ))}
               <Section title="Network status">
@@ -833,7 +833,7 @@ export function NetworkDetails({ n, ctx }: { n: Net; ctx: DetailProps }) {
                   ]}
                 />
               </Section>
-              <Section title={"Client devices · " + devices.length}>
+              <Section title={`Client devices · ${devices.length}`}>
                 <StationList go={go} list={devices} />
               </Section>
             </>,

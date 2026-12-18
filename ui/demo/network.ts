@@ -7,7 +7,8 @@ import { intents } from "./intents";
 import { edgeIntentView } from "../src/test/local-core";
 import { demoRetentionH } from "./system";
 import { diagLog } from "./diagnostics";
-import { createHash, X509Certificate } from "node:crypto";
+import { certificateSummary } from "./certificate-summary";
+import { createHash } from "node:crypto";
 import type { Settings } from "../src/api/types";
 import { hex, iso, type DemoState } from "./seed";
 import { NetStore, SYSTEM_GROUP, viewOf } from "../src/test/net-model";
@@ -151,10 +152,7 @@ function readCertificates(pem: string, mozillaRoots = false): { certificates: Re
   if ("refusal" in read) return read;
   try {
     return {
-      certificates: read.blocks.map((b) => {
-        const c = new X509Certificate(b);
-        return { subject: c.subject.replace(/\n/g, ", "), issuer: c.issuer.replace(/\n/g, ", "), not_before: new Date(c.validFrom).toISOString(), not_after: new Date(c.validTo).toISOString(), ca: c.ca };
-      }),
+      certificates: read.blocks.map(certificateSummary),
     };
   } catch {
     return { refusal: "a block that isn't an X.509 certificate" };
@@ -411,10 +409,10 @@ export function withNetwork(inner: Inner, publish: (s: DemoState, now: number) =
       // Upstreams and groups with live defaults (#12): the store's, resolved as core resolves them.
       if (path === "/upstreams") return ok(page(n.net.allUpstreams()));
       if (path === "/upstream-groups") return ok(page(n.net.allGroups()));
-      if (seg[0] === "upstreams" && seg.length === 2) return n.net.upstream(seg[1]) ? ok(n.net.upstream(seg[1])) : refuse(404, "not_found", "no such upstream");
-      if (seg[0] === "upstream-groups" && seg.length === 2) return n.net.group(seg[1]) ? ok(n.net.group(seg[1])) : refuse(404, "not_found", "no such upstream group");
-      if (seg[0] === "upstreams" && seg[2] === "resolved") return n.net.upstreamView(seg[1]) ? ok(n.net.upstreamView(seg[1])) : refuse(404, "not_found", "no such upstream");
-      if (seg[0] === "upstream-groups" && seg[2] === "resolved") return n.net.groupView(seg[1]) ? ok(n.net.groupView(seg[1])) : refuse(404, "not_found", "no such upstream group");
+      if (seg[0] === "upstreams" && seg.length === 2) return n.net.upstream(seg[1] ?? "") ? ok(n.net.upstream(seg[1] ?? "")) : refuse(404, "not_found", "no such upstream");
+      if (seg[0] === "upstream-groups" && seg.length === 2) return n.net.group(seg[1] ?? "") ? ok(n.net.group(seg[1] ?? "")) : refuse(404, "not_found", "no such upstream group");
+      if (seg[0] === "upstreams" && seg[2] === "resolved") return n.net.upstreamView(seg[1] ?? "") ? ok(n.net.upstreamView(seg[1] ?? "")) : refuse(404, "not_found", "no such upstream");
+      if (seg[0] === "upstream-groups" && seg[2] === "resolved") return n.net.groupView(seg[1] ?? "") ? ok(n.net.groupView(seg[1] ?? "")) : refuse(404, "not_found", "no such upstream group");
       if (path === "/trust-stores") return ok(page(n.trustStores));
       if (seg[0] === "trust-stores" && seg.length === 2) {
         const t = n.trustStores.find((x) => x.id === seg[1]);
@@ -424,7 +422,7 @@ export function withNetwork(inner: Inner, publish: (s: DemoState, now: number) =
       if (a.status !== 200) return a;
       if (path === "/edges") return ok(page((a.body as { items: Rec[] }).items.map((e) => withConditions(e, now))));
       if (seg[0] === "edges" && seg.length === 2) return ok(withConditions(a.body as Rec, now));
-      if (seg[0] === "edges" && seg[2] === "status") return ok(withReports(s, seg[1], a.body as Rec, now));
+      if (seg[0] === "edges" && seg[2] === "status") return ok(withReports(s, seg[1] ?? "", a.body as Rec, now));
       if (path === "/settings") return ok(settingsView(s, n, a.body as { settings: Rec; stored: string[] }, now));
       if (path === "/identity") return ok({ ...(a.body as Rec), lanca_fingerprint: n.root.fingerprint, lanca_zones: n.root.zones });
       if (path === "/metrics" && q.get("edge")) return ok(edgeMetrics(a.body as Parameters<typeof edgeMetrics>[0]));
@@ -446,7 +444,7 @@ export function withNetwork(inner: Inner, publish: (s: DemoState, now: number) =
       if (method === "DELETE" && seg.length === 2) {
         const i = n.trustStores.findIndex((x) => x.id === seg[1]);
         if (i < 0) return refuse(404, "not_found", "no such trust store");
-        if (users(seg[1]).length > 0) return refuse(409, "conflict", `trust store "${seg[1]}" is used: choose another trust store there first`);
+        if (users(seg[1] ?? "").length > 0) return refuse(409, "conflict", `trust store "${seg[1]}" is used: choose another trust store there first`);
         n.trustStores.splice(i, 1);
         return ok({ id: seg[1], entity: null, warnings: [] });
       }
@@ -503,6 +501,7 @@ export function withNetwork(inner: Inner, publish: (s: DemoState, now: number) =
       const i = n.pending.findIndex((p) => p.key_path === seg[2]);
       if (i < 0) return refuse(404, "not_found", "no such pending key");
       const [p] = n.pending.splice(i, 1);
+      if (!p) return refuse(404, "not_found", "no such pending key");
       if (method === "DELETE") return ok({});
       if (method === "POST" && seg[3] === "approve") {
         return addEdge((body as { name?: string }).name ?? "", p.key);
@@ -516,13 +515,13 @@ export function withNetwork(inner: Inner, publish: (s: DemoState, now: number) =
       if (!e) return refuse(404, "not_found", `no edge "${seg[1]}"`);
       const kind = seg[2] === "update" ? "install_now" : "flush_dns";
       if (kind === "install_now") {
-        const running = RUNNING[seg[1]] ?? OFFERED;
+        const running = RUNNING[seg[1] ?? ""] ?? OFFERED;
         if (running > OFFERED && (body as { downgrade?: boolean } | null)?.downgrade !== true) {
           return refuse(409, "conflict", `the edge runs ${running}, newer than the release core offers (${OFFERED}); installing the older release is a downgrade and must be asked for as one (downgrade: true)`);
         }
       }
       const request_id = hex(`${kind}:${seg[1]}:${now}`, 16);
-      n.requests[seg[1]] = [...(n.requests[seg[1]] ?? []).filter((r) => r.kind !== kind), request(kind, "pending", now, { request_id })];
+      n.requests[seg[1] ?? ""] = [...(n.requests[seg[1] ?? ""] ?? []).filter((r) => r.kind !== kind), request(kind, "pending", now, { request_id })];
       return ok({ request_id });
     }
 
@@ -532,7 +531,7 @@ export function withNetwork(inner: Inner, publish: (s: DemoState, now: number) =
       // The body is the edge's intent (#71): it is kept, and the edge runs with what it resolves to,
       // its settings' objects whole (an edit of one field keeps the others). The log retention is core's.
       const intent = { ...(body as Record<string, unknown>), id: e.def.id };
-      intents(s, "edges").set(e.def.id ?? seg[1], intent);
+      intents(s, "edges").set(e.def.id ?? seg[1] ?? "", intent);
       const runs = edgeIntentView(intent, demoRetentionH(s)).effective as Record<string, unknown>;
       e.def = { ...e.def, ...runs, id: e.def.id, status: e.def.status } as typeof e.def;
       republish();

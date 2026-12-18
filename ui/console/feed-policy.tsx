@@ -26,7 +26,7 @@ export function useFeedPolicy(feed: FeedDef | undefined, format: FeedFormat, dow
   const defaults = feedDefaults(format, !downloaded) as Settings;
   const gates = { ...defaults.update_gates, ...draft.update_gates };
   const { modes, available } = ruleModes(format, draft.modes);
-  const limit = Number((100 * gates.max_change_ratio!).toFixed(8));
+  const limit = Number((100 * (gates.max_change_ratio ?? 0.5)).toFixed(8));
   const active = available.filter((k) => modes[k]?.mode !== "drop").map((k) => types[k]);
   if (format === "suricata") active.push("IDS");
 
@@ -66,10 +66,10 @@ export function useFeedPolicy(feed: FeedDef | undefined, format: FeedFormat, dow
 
   const fields = downloaded && <>
     <SettingsGroup title="Update thresholds" icon={ShieldCheck}
-      summary={Number.isFinite(limit) ? "Hold over " + limit + "%" : undefined}>
+      summary={Number.isFinite(limit) ? `Hold over ${limit}%` : undefined}>
       <div className="field">
         <SettingLabel label="Change limit (%)" htmlFor={id + "limit"}
-          help={"Picket adds up additions and removals for each rule type. It holds an update if the count exceeds this share of the previous total and is over " + gates.min_change_allowance + " changes."} />
+          help={"Picket adds up additions and removals for each rule type. It holds an update if the count exceeds this share of the previous total and is over " + String(gates.min_change_allowance) + " changes."} />
         <input id={id + "limit"} type="number" required step="any" min={0} max={100}
           value={Number.isFinite(limit) ? limit : ""}
           onChange={(e) => set({ ...draft, update_gates: { ...draft.update_gates, max_change_ratio: e.target.valueAsNumber / 100 } })} />

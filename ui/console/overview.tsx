@@ -1,8 +1,10 @@
+import { required } from "../demo/required";
+import { timestamp, relativeTime } from "./time";
 import { useState } from "react";
 import { DecisionFilters } from "./table";
 import { ArrowUpRight } from "lucide-react";
 import { AlertIcon, Activity, ChangeChart, Section } from "./shared";
-import { age, names, feedCount, tickTime, type TimeSpan, history, sampleRandom, recent, type Data, type Go } from "./model";
+import { names, feedCount, tickTime, type TimeSpan, history, sampleRandom, recent, type Data, type Go } from "./model";
 
 // Split each illustrative day into four staggered updates. Use the
 // same events for every window, and keep proposed changes to held updates out.
@@ -26,7 +28,8 @@ function recordChanges(data: Data, range: TimeSpan) {
         added -= a;
         removed -= r;
         if (time < start || time >= to) continue;
-        const point = points[Math.floor(((time - start) * points.length) / span)]!;
+        const point = points[Math.floor(((time - start) * points.length) / span)];
+        if (!point) continue;
         point.added += a;
         point.removed += r;
       }
@@ -38,7 +41,7 @@ function recordChanges(data: Data, range: TimeSpan) {
 export function Overview({ data, go, range }: { data: Data; go: Go; range: TimeSpan }) {
   const [selected, select] = useState<string[]>([]);
   const logs = recent(data.queries, range);
-  const visible = selected.length ? logs.filter((log) => selected.includes(names[log.decision])) : logs;
+  const visible = selected.length ? logs.filter((log) => selected.includes(names[log.decision] ?? log.decision)) : logs;
   const scope = selected.length ? "decisions:" + selected.join(",") : "";
   const changes = recordChanges(data, range);
   const open = data.alerts.filter((a) => a.state === "open");
@@ -59,7 +62,7 @@ export function Overview({ data, go, range }: { data: Data; go: Go; range: TimeS
             range={range}
             size="large"
             figures={
-              <DecisionFilters figures decisions={logs.map((log) => names[log.decision])} selected={selected} onChange={select} />
+              <DecisionFilters figures decisions={logs.map((log) => names[log.decision] ?? log.decision)} selected={selected} onChange={select} />
             }
           />
         </Section>
@@ -70,7 +73,7 @@ export function Overview({ data, go, range }: { data: Data; go: Go; range: TimeS
           action={
             open.length > 0 ? (
               <a className="text-link" {...go.link("alerts")}>
-                {open.length === 1 ? "View 1 alert" : "View all " + open.length + " alerts"} <ArrowUpRight />
+                {open.length === 1 ? "View 1 alert" : `View all ${open.length} alerts`} <ArrowUpRight />
               </a>
             ) : (
               <small>No open alerts</small>
@@ -79,10 +82,10 @@ export function Overview({ data, go, range }: { data: Data; go: Go; range: TimeS
         >
           {open.slice(0, 4).map((a) => (
             <a key={a.id} className="attention" {...go.link("alerts", a.id)}>
-              <AlertIcon severity={a.severity} />
+              <AlertIcon severity={a.severity} state={a.state} />
               <span>
-                {a.title}
-                <small>{age(a.last_seen)}</small>
+                {a.name}
+                <small>{relativeTime(a.last_seen)}</small>
               </span>
             </a>
           ))}
@@ -99,16 +102,16 @@ export function Overview({ data, go, range }: { data: Data; go: Go; range: TimeS
         >
           <div className="large">
             <ChangeChart
-              key={range.from + "-" + range.to}
+              key={`${range.from}-${range.to}`}
               series={changes}
               label={"Record changes across all feeds"}
               range={range}
             />
             <div className={range.hours ? "ticks" : "ticks zoomed"}>
               {[0, 12, 24, 36].map((i) => (
-                <span key={i}>{windowTime(changes[i]!.time)}</span>
+                <span key={i}>{timestamp(required(changes[i], "chart point").time, windowTime(required(changes[i], "chart point").time))}</span>
               ))}
-              <span>{range.hours ? "Now" : windowTime(range.to)}</span>
+              <span>{timestamp(range.to, range.hours ? "Now" : windowTime(range.to))}</span>
             </div>
           </div>
           <small className="sample-label">Illustrative updates across all {data.feeds.length} feeds</small>

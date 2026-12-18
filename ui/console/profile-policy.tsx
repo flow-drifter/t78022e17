@@ -135,7 +135,7 @@ export function ProfilePolicy({
           {field(
             "block_response",
             "Block response",
-            BLOCK_RESPONSE[defaults.block_response.type].label,
+            BLOCK_RESPONSE[defaults.block_response.type]?.label ?? "Default",
             <>
               {choice("block_response.type", "Block response", BLOCK_RESPONSE)}
               {v.block_response.type === "custom_ip" && (
@@ -178,7 +178,7 @@ export function ProfilePolicy({
           {field(
             "ttl",
             "Answer lifetime (seconds)",
-            defaults.ttl.min + "–" + defaults.ttl.max,
+            `${defaults.ttl.min}–${defaults.ttl.max}`,
             <div className="ttl-fields">
               {number("ttl.min", "Minimum", 604800)}
               {number("ttl.max", "Maximum", 604800)}
@@ -187,13 +187,13 @@ export function ProfilePolicy({
           {field(
             "response_checks",
             "Answer checks",
-            RESPONSE_CHECKS[defaults.response_checks].label,
+            RESPONSE_CHECKS[defaults.response_checks]?.label ?? "Default",
             choice("response_checks", "Answer checks", RESPONSE_CHECKS),
           )}
           {field(
             "private_reverse",
             "Private reverse lookups",
-            PRIVATE_REVERSE[defaults.private_reverse].label,
+            PRIVATE_REVERSE[defaults.private_reverse]?.label ?? "Default",
             choice("private_reverse", "Private reverse lookups", PRIVATE_REVERSE),
           )}
           {show("private_reverse") && <p>Applies when no forward zone matches the private address.</p>}
@@ -207,7 +207,7 @@ export function ProfilePolicy({
             "Security",
             <MembershipChoices
               title="Feed categories"
-              options={feedCategories.map((id) => ({ id, name: id[0].toUpperCase() + id.slice(1) }))}
+              options={feedCategories.map((id) => ({ id, name: id.charAt(0).toUpperCase() + id.slice(1) }))}
               selected={alerts.feed_categories}
               select={(ids) => edit("traffic_alerts.feed_categories", ids)}
               edited={changed("traffic_alerts.feed_categories")}

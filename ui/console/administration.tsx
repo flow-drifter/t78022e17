@@ -1,3 +1,4 @@
+import { timestamp } from "./time";
 import { escapeControl } from "../src/lib/text";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Clock, Download, Funnel, FingerprintPattern, KeyRound, Search } from "lucide-react";
@@ -5,7 +6,6 @@ import { CopyValue } from "./copy";
 import { PROCESSES, SEVERITIES, WINDOWS, WINDOW_SECONDS } from "../src/features/diagnostics/search";
 import { InlineEdit } from "./actions";
 import type { DetailProps } from "./inventory";
-import { queryTime } from "./model";
 import { saveFile } from "./recovery";
 import { alertTone, Choice, GatewayLabel, InheritedField, Pop, Toggle, editMark } from "./shared";
 import { capitalise, DataTable, FilterPanel, limit, toggle, type FilterGroup, type Selections } from "./table";
@@ -35,7 +35,7 @@ export function Administration({ ctx }: { ctx: Context }) {
           Admin password
         </h2>
         <p>Use made-up passwords. This preview discards them and keeps you signed in.</p>
-        {changedAt > 0 && <small>Last simulated change · {queryTime(changedAt)}</small>}
+        {changedAt > 0 && <small>Last simulated change · {timestamp(changedAt)}</small>}
         <InlineEdit
           dirty={Object.values(fields).some(Boolean)}
           cancel={() => setFields(blank)}
@@ -185,7 +185,7 @@ export function Diagnostics({ ctx, source = "core", search }: { ctx: Context; so
     (l) =>
       (!levels.length || levels.includes(l.severity)) &&
       (!components.length || components.includes(l.target)) &&
-      [l.text, l.target, l.severity].some((part) => part?.toLowerCase().includes(needle)),
+      [l.text, l.target, l.severity].some((part) => part.toLowerCase().includes(needle)),
   );
   const start = offset >= rows.length ? 0 : offset;
   const scroll = useRef<HTMLDivElement>(null);
@@ -306,7 +306,7 @@ export function Diagnostics({ ctx, source = "core", search }: { ctx: Context; so
             <tbody>
               {rows.slice(start, start + limit).map((l) => (
                 <tr key={l.id}>
-                  <td>{queryTime(l.at)}</td>
+                  <td>{timestamp(l.at)}</td>
                   <td className={logTone[l.severity]}>{capitalise(l.severity)}</td>
                   <td>
                     {escapeControl(l.text)}

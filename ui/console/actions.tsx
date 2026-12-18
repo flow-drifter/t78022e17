@@ -1,3 +1,4 @@
+import { required } from "../demo/required";
 import { useFeedPolicy } from "./feed-policy";
 import { hasDraft } from "./drafts";
 import { creation, isArea, type Area } from "./catalog";
@@ -10,9 +11,9 @@ import { feedCategories, usesReference } from "./safety";
 import { acceptsFeed, formatNames, formatOptions, exampleRule, importedSource, parseList, downloadList } from "./feed-files";
 import { slugFromName } from "../src/lib/ids";
 import type { BundleFeed, Category, FeedFormat, BundlePurpose } from "../src/api/schema";
-import { useEffect, useId, useState, type ReactElement, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Combobox } from "@base-ui/react/combobox";
-import { Tooltip } from "@base-ui/react/tooltip";
+import { ActionHint } from "./hint";
 import { Dialog } from "@base-ui/react/dialog";
 import { COLOURS, nextColour, trialChoices, valuesOf, type ProfileColour } from "../src/features/profiles/model";
 import { PROFILE_COLOUR, QUERY_LOG } from "../src/lib/terms";
@@ -65,30 +66,7 @@ export function UnavailableAction({ reason, children }: { reason: ReactNode; chi
   );
 }
 
-export function ActionHint({
-  hint,
-  children,
-  disabled = false,
-}: {
-  hint: ReactNode;
-  children: ReactElement;
-  disabled?: boolean;
-}) {
-  const description = useId();
-  if (!hint) return children;
-  return (
-    <Tooltip.Root disableHoverablePopup>
-      <Tooltip.Trigger aria-describedby={description} delay={200} closeOnClick={!disabled} render={children} />
-      <Tooltip.Portal>
-        <Tooltip.Positioner className="action-hint" side="bottom" align="center" sideOffset={6} collisionPadding={10}>
-          <Tooltip.Popup id={description} role="tooltip" className="popup action-description">
-            {hint}
-          </Tooltip.Popup>
-        </Tooltip.Positioner>
-      </Tooltip.Portal>
-    </Tooltip.Root>
-  );
-}
+export { ActionHint };
 
 export function Action({
   label,
@@ -492,7 +470,7 @@ function ExportRules({ feed, ctx }: { feed: Feed; ctx: DetailProps }) {
     <>
       <p>
         {partial
-          ? "Sample only. The demo includes " + available.length + " of " + total.toLocaleString() + " active records."
+          ? `Sample only. The demo includes ${available.length} of ${total.toLocaleString()} active records.`
           : "Download " + countLabel(available.length, "rule") + " from " + feed.name + "."}
       </p>
       {feed.source !== undefined && <p>The original format keeps comments and spacing. JSON includes rules only.</p>}
@@ -585,10 +563,11 @@ export function FeedSettings({ feed, ctx, cancelNew }: { feed?: Feed; ctx: Detai
       cancel={
         cancelNew ??
         (() => {
+          if (!feed) return;
           handling.reset();
-          set(feed!.name);
-          toggle(feed!.enabled !== false);
-          setCategory(feed!.category ?? "mixed");
+          set(feed.name);
+          toggle(feed.enabled !== false);
+          setCategory(feed.category ?? "mixed");
           resetTransfer();
         })
       }
@@ -731,8 +710,8 @@ export function OrderButtons<T>({
         disabled={target < 0 || target >= items.length}
         onClick={() => {
           const next = [...items];
-          next.splice(index, 1);
-          next.splice(target, 0, items[index]);
+          const moved = next.splice(index, 1);
+          next.splice(target, 0, ...moved);
           move(next, target);
         }}
       >
@@ -790,7 +769,7 @@ export function MembershipChoices({
         <div className="choice multi-choice" data-label={title}>
           <span className={expanded ? "chips" : "chips collapsed"}>
             {ordered && chosen.length > 1
-              ? chosen.length + " providers"
+              ? `${chosen.length} providers`
               : (summary ?? (
                   <>
                     {" "}
@@ -812,7 +791,7 @@ export function MembershipChoices({
                     ))}
                     {chosen.length > limit && (
                       <button type="button" className="show-tags" aria-expanded={expanded} onClick={() => expand(!expanded)}>
-                        {expanded ? "Show fewer" : "+" + (chosen.length - limit) + " more"}
+                        {expanded ? "Show fewer" : `+${(chosen.length - limit)} more`}
                       </button>
                     )}
                   </>
@@ -834,7 +813,8 @@ export function MembershipChoices({
               <Combobox.Empty>No matching {title.toLowerCase()}</Combobox.Empty>
               <Combobox.List aria-label={title}>
                 {(id: string) => {
-                  const o = byId.get(id)!;
+                  const o = byId.get(id);
+            if (!o) return null;
                   return (
                     <Combobox.Item className="option" key={id} value={id} aria-label={o.name}>
                       <MultiCheck />
@@ -893,7 +873,7 @@ function Membership({
   const [upstream, setUpstream] = useState(profile?.upstream_group ?? "");
   const [zones, setZones] = useState(profile?.forward_zones ?? []);
   const providers = (timing: string) =>
-    (profile?.lookup_providers ?? []).filter((l) => l.timing === timing).map((l) => l.provider!);
+    (profile?.lookup_providers ?? []).filter((l) => l.timing === timing).flatMap((l) => l.provider ?? []);
   const [before, setBefore] = useState(providers("before_answer"));
   const [after, setAfter] = useState(providers("after_answer"));
   const attachments = [...before, ...after].map((provider) => ({
@@ -910,13 +890,13 @@ function Membership({
   const originalLog = view?.stored.query_log ?? "";
   const [log, setLog] = useState<string>(originalLog);
   const inherited = view?.inherited.query_log;
-  const inheritedLog = inherited ? QUERY_LOG[inherited].label : "Not set";
+  const inheritedLog = (inherited && QUERY_LOG[inherited]?.label) || "Not set";
   const [name, set] = ctx.nameDraft;
   const savedDns = profile?.dns_name ?? id;
   const [typedDns, setDns] = useState<string>();
   const dnsName = typedDns ?? (cancelNew ? slugFromName(name, 63) : savedDns);
   const renaming = !!profile && !cancelNew && dnsName !== savedDns;
-  const initial = profile?.block ?? bundle?.feeds?.map((f) => f.feed!) ?? [];
+  const initial = profile?.block ?? bundle?.feeds?.flatMap((f) => f.feed ?? []) ?? [];
   const [selected, select] = useState(initial);
   const members = selected.map((feed) => options[feed] ?? bundle?.feeds?.find((m) => m.feed === feed) ?? { feed });
   const current = members.find((m) => m.feed === source) ?? members[0];
@@ -1132,7 +1112,7 @@ function Membership({
             </div>
           )}
           {bundle && !cancelNew && ["allow", "block"].includes(purpose) && (
-            <p>Changes affect {usedBy.length === 1 ? "one profile" : usedBy.length + " profiles"} using this bundle.</p>
+            <p>Changes affect {usedBy.length === 1 ? "one profile" : `${usedBy.length} profiles`} using this bundle.</p>
           )}
         </NameCard>
       )}
@@ -1199,9 +1179,9 @@ function Membership({
                     Source feed
                     <Choice
                       label="Source feed"
-                      value={current.feed!}
+                      value={current.feed ?? ""}
                       options={selected.map((id) => {
-                        const f = data.feeds.find((f) => f.id === id)!;
+                        const f = required(data.feeds.find((f) => f.id === id), "source feed");
                         return [
                           id,
                           <span className="row">
@@ -1217,7 +1197,7 @@ function Membership({
                     Rule types
                     <MembershipChoices
                       title="Rule types"
-                      options={types.map((id, i) => ({ id, name: ["DNS", "IP", "Browser"][i]! }))}
+                      options={types.map((id, i) => ({ id, name: ["DNS", "IP", "Browser"][i] ?? id }))}
                       selected={current.rule_types?.filter((type) => types.includes(type)) ?? types}
                       select={(ids) =>
                         updateSource({ rule_types: ids.length === types.length ? null : (ids as BundleFeed["rule_types"]) })

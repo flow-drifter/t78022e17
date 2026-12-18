@@ -1,3 +1,5 @@
+import { escapeControl } from "../src/lib/text";
+import { required } from "../demo/required";
 import { SQS_QUEUES } from "../demo/connections";
 import { defaultSafety, sampleOverlaps, usesReference, type SafetySettings, type Overlap } from "./safety";
 import type { FeedFormat } from "../src/api/schema";
@@ -5,7 +7,7 @@ import { acceptsFeed, appendSource, ruleValue, sourceRows, writeSource, parseLis
 import { groupServers, layerFor } from "./layers";
 import { isProfileId } from "../src/lib/ids";
 import { lookupsOf as sampleLookups } from "../demo/trace";
-import type { AsyncWaterfall, Explanation, Chart, IdentityInfo, JobsView, EdgeView } from "../src/api/schema";
+import type { AsyncWaterfall, Explanation, Chart, IdentityInfo, JobsView } from "../src/api/schema";
 import fixtures from "virtual:review-data";
 import { uniFi, gatewayOf, ids as networkIds } from "../demo/unifi";
 import { creation, ruleId, catalogPages, specs, initialCatalog, entry, trustStore, type Entry, type Area } from "./catalog";
@@ -88,7 +90,7 @@ type ProfileSettings = ProfileDef & { dns_name?: string };
 export type Profile = ProfileSettings & { id: string; name: string };
 export const isDnsLabel = (label: string) => /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(label);
 export type Net = NetworkView & { id: string; name: string };
-export const countLabel = (n: number, singular: string) => n + " " + singular + (n === 1 ? "" : "s");
+export const countLabel = (n: number, singular: string) => `${n} ${singular}${(n === 1 ? "" : "s")}`;
 export const fmt = (n: number) => n.toLocaleString("en-US");
 export function age(t?: string | number | null, at = now) {
   if (!t) return "—";
@@ -96,10 +98,10 @@ export function age(t?: string | number | null, at = now) {
   return minutes < 1
     ? "Just now"
     : minutes < 60
-      ? minutes + "m ago"
+      ? `${minutes}m ago`
       : minutes < 1440
-        ? Math.floor(minutes / 60) + "h ago"
-        : Math.floor(minutes / 1440) + "d ago";
+        ? `${Math.floor(minutes / 60)}h ago`
+        : `${Math.floor(minutes / 1440)}d ago`;
 }
 const stamp = new Intl.DateTimeFormat("en-GB", {
   day: "2-digit",
@@ -147,7 +149,7 @@ export const profileBundles = (p: Profile) => [...(p.block ?? []), ...(p.allow ?
 export type TimeSpan = { from: number; to: number; hours?: number };
 export const preset = (hours: number, to = now): TimeSpan => ({ from: to - hours * 3600000, to, hours });
 export const shortestRange = 60_000;
-export const rangeLabel = ({ hours }: TimeSpan) => (hours === 1 ? "Last hour" : hours ? "Last " + hours + " hours" : "Custom");
+export const rangeLabel = ({ hours }: TimeSpan) => (hours === 1 ? "Last hour" : hours ? `Last ${hours} hours` : "Custom");
 export const tickTime = (range: TimeSpan) => (range.to - range.from < 3600000 ? queryTime : windowTime);
 export const recent = (logs: Log[], { from, to }: TimeSpan) =>
   logs.filter((l) => {
@@ -248,13 +250,13 @@ export function session() {
     provider: community.provider,
     file: "response",
   });
-  (sample["/bundles"] as BundleDefPage).items.find((b) => b.id === "ids-common")!.feeds = [
+  required((sample["/bundles"] as BundleDefPage).items.find((b) => b.id === "ids-common"), "IDS bundle").feeds = [
     { feed: ids.id }, { feed: community.id },
   ];
   const state = seed(sample, now);
   // The Block bundle also uses the extracted records. The simulator tracks built DNS counts.
-  const common = state.bundles.find((b) => b.def.id === "block-common")!;
-  common.def.feeds!.push({ feed: ids.id, rule_types: ["dns", "ip"] });
+  const common = required(state.bundles.find((b) => b.def.id === "block-common"), "block bundle");
+  (common.def.feeds ??= []).push({ feed: ids.id, rule_types: ["dns", "ip"] });
   common.built[ids.id] = ids.rules.filter((r) => r.name || r.recordKind === "regex").length;
   // The proposed policy covers both names and addresses with the same switch.
   for (const p of state.profiles) if (p.temporary_allows?.self_service) p.temporary_allows.ips = true;
@@ -284,7 +286,7 @@ export function session() {
   });
   const investigation = initInvestigate(state);
   const security = state.alerts.find((a) => a.kind === "category_blocked" && a.state === "open" &&
-    (a.details as { name?: string })?.name === "malware-c2.example.org");
+    (a.details as { name?: string } | null)?.name === "malware-c2.example.org");
   if (security) {
     security.title = "living-room-tv was blocked from malware-c2.example.org by a security feed";
     // Only this example includes a captured reply. Other copies may have just the logged answer.
@@ -293,6 +295,19 @@ export function session() {
     if (copy) Object.assign(copy.record, {
       response: "EjSBgAABAAEAAAAACm1hbHdhcmUtYzIHZXhhbXBsZQNvcmcAAAEAAcAMAAEAAQAAADwABAAAAAA=",
     });
+  }
+  // Keep the original query, rule and evidence for matching and export. Only
+  // defang domains identified by security feeds or security lookup alerts.
+  const threats = new Set<string>();
+  for (const alert of state.alerts) {
+    if (alert.type !== "security" || !["category_blocked", "category_answered"].includes(alert.kind)) continue;
+    const details = alert.details as { name?: string; qname?: string; domain?: string } | null;
+    const domain = details?.name ?? details?.qname ?? details?.domain;
+    if (domain?.includes(".")) threats.add(domain.toLowerCase());
+  }
+  function display(text: string) {
+    return escapeControl(text).replace(/(?<![\w-])[\w-]+(?:\.[\w-]+)+/g, (host) =>
+      threats.has(host.toLowerCase()) ? host.replaceAll(".", "[.]") : host);
   }
   for (const source of [ids, community]) {
     source.rules.forEach((rule, i) => investigation.rules.push({ ...rule, feed: source.id, line: i + 1 }));
@@ -321,7 +336,7 @@ export function session() {
       kind: "guard_missing",
       edge: def.id,
       dedupe_key: "guard_missing:" + def.id,
-      title: "Picket Guard is not installed on " + def.name,
+      title: "Picket Guard is not installed on " + (def.name ?? def.id),
       type: "operational",
       area: "health",
       severity: "warning",
@@ -345,9 +360,9 @@ export function session() {
     }),
   );
   // Give the existing Kids CNAME rewrite its own recorded decisions.
-  const source = state.logs.find((l) => l.profile === "kids" && !l.refusal && l.device)!;
+  const source = required(state.logs.find((l) => l.profile === "kids" && !l.refusal && l.device), "Kids query");
   const rewrites: Log[] = [19, 72, 245, 605, 990].map((minutes, i) => ({
-    ...source, id: "rewrite-" + i, seq: 30000 + i, ts: new Date(now - minutes * 60000).toISOString(),
+    ...source, id: `rewrite-${i}`, seq: 30000 + i, ts: new Date(now - minutes * 60000).toISOString(),
     qname: "search.example.com", qtype: "A", decision: "rewrite", rcode: "NOERROR",
     reason: { kind: "rewrite", bundle: "block-kids", key: "search.example.com" },
     answers: ["safe.search.example.com"], cname: ["safe.search.example.com"], targets: [],
@@ -381,25 +396,25 @@ export function session() {
     };
   // Match the JSON request boundary. A reset removes the key from stored intent.
   function profileBody(profile: ProfileSettings) {
-    return Object.fromEntries(Object.entries(profile).filter(([, value]) => value !== undefined));
+    return Object.fromEntries(Object.entries<unknown>(profile).filter(([, value]) => value !== undefined));
   }
-  function api<T>(path: string, method = "GET", body?: unknown, params = new URLSearchParams()): T {
+  function api(path: string, method = "GET", body?: unknown, params = new URLSearchParams()): unknown {
     const reply = handle(state, method, path, params, body, Date.now());
     if (reply.status >= 400) throw new Error((reply.body as { error: { message: string } }).error.message);
-    return reply.body as T;
+    return reply.body;
   }
-  function request<T>(path: string, body?: unknown, method = body ? "POST" : "GET"): T {
+  function request(path: string, body?: unknown, method = body ? "POST" : "GET"): unknown {
     const [resource = "", query] = path.split("?");
     const answer = uniFi(state, method, ["unifi", ...resource.split("/")], new URLSearchParams(query), body, now);
     if (answer.status >= 400) throw new Error((answer.body as { error: { message: string } }).error.message);
-    return structuredClone(answer.body) as T;
+    return structuredClone(answer.body);
   }
   const overlaps = new Map<string, Overlap[]>();
-  const core = api<IdentityInfo>("/identity");
+  const core = api("/identity") as IdentityInfo;
   const activePairs = new Set<string>();
   // The sample alerts predate any edits. Keep their names and matched rules at seed time.
-  const initialBuilds = api<BundleStatus[]>("/bundle-status");
-  const initialClients = request<Station[]>("clients");
+  const initialBuilds = api("/bundle-status") as BundleStatus[];
+  const initialClients = request("clients") as Station[];
   const initialProfiles = new Map(state.profiles.map((p) => [p.id, p.name]));
   const initialRules = new Map(Object.entries(LISTED).map(([name, match]) => {
     const build = initialBuilds.find((b) => b.bundle === match.bundle);
@@ -446,6 +461,7 @@ export function session() {
       }
       const id = Math.max(...state.alerts.map((a) => a.id), 0) + 1;
       const r = examples[0];
+      if (!r) continue;
       const target = state.bundles.find((b) => b.def.id === r.by_bundle)?.def;
       const warning = key.startsWith("safety_finding:");
       const source = warning
@@ -458,7 +474,7 @@ export function session() {
         area: "lists",
         type: "operational",
         severity: "info",
-        title: warning ? source + " overlaps " + target?.name : target?.name + " overrides " + source,
+        title: warning ? `${source} overlaps ${target?.name}` : `${target?.name} overrides ${source}`,
         feed: warning ? r.feed : null,
         bundle: warning ? null : r.bundle,
         first_seen: at,
@@ -496,12 +512,12 @@ export function session() {
     { at: detected, change: "raised", detail: null },
     { at: restored, change: "resolved", detail: null },
   ]);
-  const checks = api<import("../src/api/schema").DnssecResultPage>("/dnssec/results").items.toSorted((a, b) =>
+  const checks = (api("/dnssec/results") as import("../src/api/schema").DnssecResultPage).items.toSorted((a, b) =>
     b.at.localeCompare(a.at),
   );
   const catalog = initialCatalog(
     fixtures,
-    api<{ items: FeedProviderDef[] }>("/feed-providers").items,
+    (api("/feed-providers") as { items: FeedProviderDef[] }).items,
     fixtures["/lookup-providers/q9"] as LookupProviderDef,
   );
   for (const alert of state.alerts) {
@@ -521,7 +537,7 @@ export function session() {
     c.pin_sha256 = hex("demo-console-" + c.edge);
     const name = state.edges.find((e) => e.def.id === c.edge)?.def.name;
     catalog.secrets.push(
-      entry(c.api_key_secret, name + " console", {
+      entry(c.api_key_secret, `${name} console`, {
         kind: "UniFi",
         url: c.url,
         pin: c.pin_sha256,
@@ -555,11 +571,11 @@ export function session() {
   // Give each preset rule a stable identity for this offline session, including after a reset.
   const presetIds = new Map<string, string>();
   function layer(page: Area, values: Entry["values"], id: string) {
-    const layer = layerFor(page, values, api);
+    const layer = layerFor(page, values, (...args) => api(...args) as ResolvedView);
     for (const rule of layer.rules) {
       const key = [id, values.preset, rule.id].join("/");
-      if (!presetIds.has(key)) presetIds.set(key, ruleId());
-      rule.id = presetIds.get(key)!;
+      rule.id = presetIds.get(key) ?? ruleId();
+      presetIds.set(key, rule.id);
     }
     return layer;
   }
@@ -585,7 +601,7 @@ export function session() {
     fields: Pick<(typeof state.alerts)[number], "kind" | "title" | "dedupe_key" | "details" | "feed" | "feed_provider">,
   ) {
     const id = Math.max(...state.alerts.map((a) => a.id)) + 1;
-    const at = checks[0]!.t;
+    const at = required(checks[0], "failed check").t;
     alertChecks.set(id, checks.slice());
     state.alerts.push({
       ...fields, id, type: "operational", area: "health", severity: "warning", state: "open",
@@ -593,14 +609,14 @@ export function session() {
     });
     investigation.history.set(id, [{ at, change: "raised", detail: null }]);
   }
-  const rejectedChecks = api<{ items: CheckView[] }>("/feeds/hagezi-fake/checks").items;
-  rejectedChecks[0] = { ...rejectedChecks[0]!, ok: false, error: rejection.reason };
+  const rejectedChecks = (api("/feeds/hagezi-fake/checks") as { items: CheckView[] }).items;
+  rejectedChecks[0] = { ...required(rejectedChecks[0], "rejected feed check"), ok: false, error: rejection.reason };
   failureAlert(rejectedChecks, {
     kind: "feed_held", dedupe_key: "feed_held:hagezi-fake", feed: "hagezi-fake",
     title: "HaGeZi Fake · Update rejected", details: rejection,
   });
   for (const provider of catalog.providers) {
-    const rows = api<{ items: ProviderCheckView[] }>("/feed-providers/" + provider.id + "/checks").items;
+    const rows = (api("/feed-providers/" + provider.id + "/checks") as { items: ProviderCheckView[] }).items;
     // Three checks 35 minutes apart cross the default one-hour provider alert threshold.
     if (provider.id === "partner-threats" && rows[2]) {
       const error = "Download timed out after 30 seconds.";
@@ -630,15 +646,10 @@ export function session() {
   catalog.providers.push(entry(community.provider, "Community IDS", {
     source: "HTTP", enabled: "Yes", url: "https://ids.example/community.rules", pattern: ["response"], omit: [],
   }));
-  checkHistory.set(community.provider, api<{ items: CheckView[] }>("/feeds/" + community.id + "/checks").items.map(
+  checkHistory.set(community.provider, (api("/feeds/" + community.id + "/checks") as { items: CheckView[] }).items.map(
     ({ id, t, ok, duration_ms }) => ({ id, t, ok, duration_ms, cause: "trigger" }),
   ));
-  const providerPaths = api<{ items: { file: string }[] }>(
-    "/feed-providers/hagezi/listing",
-    "GET",
-    undefined,
-    new URLSearchParams({ q: "/" }),
-  ).items.map((r) => r.file);
+  const providerPaths = (api("/feed-providers/hagezi/listing", "GET", undefined, new URLSearchParams({ q: "/" })) as { items: { file: string }[] }).items.map((r) => r.file);
   // Simulate Core's detection results for the offline listing. Unknown files have no inferred format.
   const samples = new Map<string, FeedFormat | undefined>([
     ["examples/community.rules", "suricata"],
@@ -660,7 +671,7 @@ export function session() {
   const feedFiles = (id: string) => state.feeds.filter((f) => f.provider === id);
   function checkFeedLimit(id: string, count: number) {
     if (!count) return;
-    const limit = api<import("../src/api/schema").SettingsView>("/settings").settings.feeds?.max_per_provider;
+    const limit = (api("/settings") as import("../src/api/schema").SettingsView).settings.feeds?.max_per_provider;
     if (limit == null) return;
     const remaining = Math.max(0, limit - feedFiles(id).length);
     if (count > remaining)
@@ -680,7 +691,7 @@ export function session() {
     }
   >();
   function lookupUsers(id: string) {
-    return resolved("lookups").filter(({ values: v }) => v.include_bundles.includes(id) || v.exclude_bundles.includes(id));
+    return resolved("lookups").filter(({ values: v }) => v.include_bundles?.includes(id) || v.exclude_bundles?.includes(id));
   }
   function dependencies(page: Area, id: string) {
     const names: string[] = [];
@@ -694,10 +705,10 @@ export function session() {
           names.push(row.name);
     }
     if (page === "secrets")
-      for (const e of state.edges) if (state.unifi.controllers[e.def.id!]?.api_key_secret === id) names.push(e.def.name!);
-    if (page === "groups" && api<import("../src/api/schema").SettingsView>("/settings").settings.dnssec?.group === id)
+      for (const e of state.edges) if (e.def.id && state.unifi.controllers[e.def.id]?.api_key_secret === id) names.push(e.def.name ?? e.def.id);
+    if (page === "groups" && (api("/settings") as import("../src/api/schema").SettingsView).settings.dnssec?.group === id)
       names.push("DNSSEC audit");
-    if (page === "providers") for (const f of state.feeds) if (f.provider === id) names.push(f.name!);
+    if (page === "providers") for (const f of state.feeds) if (f.provider === id && f.name) names.push(f.name);
     for (const p of state.profiles)
       if (
         (page === "groups" && p.upstream_group === id) ||
@@ -705,7 +716,7 @@ export function session() {
           (p.lookup_providers?.some((l) => l.provider === id) || p.traffic_alerts?.lookup_providers?.includes(id))) ||
         (page === "zones" && p.forward_zones?.includes(id))
       )
-        names.push(p.name!);
+        names.push(required(p.name, "profile name"));
     return names;
   }
   function presetServers() {
@@ -713,9 +724,9 @@ export function session() {
     const counts = new Map<string, number>();
     for (const server of servers) counts.set(server.name, (counts.get(server.name) ?? 0) + 1);
     for (const server of servers) {
-      if (counts.get(server.name)! > 1) {
-        const group = catalog.groups.find((g) => g.id === server.owner)!;
-        server.name = group.name + " · " + server.name;
+      if ((counts.get(server.name) ?? 0) > 1) {
+        const group = catalog.groups.find((g) => g.id === server.owner);
+        if (group) server.name = group.name + " · " + server.name;
       }
     }
     return servers;
@@ -769,10 +780,11 @@ export function session() {
       checkHistory.set(id, rows);
     },
     updateFiles(id: string, paths: string[], action: "add" | "ignore" | "remove", formats: Map<string, FeedFormat>, bundle?: string) {
-      const provider = catalog.providers.find((p) => p.id === id)!;
+      const provider = catalog.providers.find((p) => p.id === id);
+      if (!provider) throw Error("The provider no longer exists.");
       const patterns = new Set(provider.values.pattern);
       const omit = new Set(provider.values.omit);
-      const selected = feedFiles(id).filter((f) => paths.includes(f.file!));
+      const selected = feedFiles(id).filter((f) => f.file && paths.includes(f.file));
       const newFiles = paths.filter((path) => !selected.some((f) => f.file === path));
       if (action === "add") {
         if ([...omit].some((pattern) => pattern.includes("*") && paths.some((file) => glob(pattern).test(file))))
@@ -786,7 +798,7 @@ export function session() {
         const target = bundle && state.bundles.find((b) => b.def.id === bundle);
         if (bundle && (!target || [...selected, ...additions].some((f) => !acceptsFeed(target.def.purpose, f.format))))
           throw Error("Choose a compatible bundle.");
-        const ids = selected.map((f) => f.id!);
+        const ids = selected.map((f) => required(f.id, "feed ID"));
         for (const { file, format } of additions) {
           const key = crypto.randomUUID();
           const name = provider.name + " · " + file;
@@ -809,7 +821,7 @@ export function session() {
         for (const f of selected) f.enabled = true;
         if (target) {
           const b = target;
-          b.def.feeds = [...new Set([...(b.def.feeds ?? []).map((m) => m.feed!), ...ids])].map(
+          b.def.feeds = [...new Set([...(b.def.feeds ?? []).map((m) => m.feed), ...ids])].map(
             (feed) => b.def.feeds?.find((m) => m.feed === feed) ?? { feed },
           );
           startBuild(state, b, Date.now());
@@ -819,7 +831,7 @@ export function session() {
           throw Error("Remove feeds in use separately so you can review their bundles.");
         for (const file of paths) omit.add(file);
         for (const f of selected) {
-          if (action === "remove") this.remove("feeds", f.id!);
+          if (action === "remove") this.remove("feeds", required(f.id, "feed ID"));
           else f.enabled = false;
         }
       }
@@ -832,21 +844,21 @@ export function session() {
     rebuild(id: string) {
       startBuild(
         state,
-        state.bundles.find((b) => b.def.id === id)!,
+        required(state.bundles.find((b) => b.def.id === id), "bundle"),
         Date.now(),
       );
     },
     access: { idle: 60, lifetime: 720, changedAt: 0 },
     queueHealth(item: Entry) {
       if (!SQS_QUEUES.some((q) => q.id === item.id && q.queue_url === item.values.url)) return;
-      return api<import("../src/api/schema").QueueStatus>("/sqs-queues/" + item.id + "/status");
+      return api("/sqs-queues/" + item.id + "/status") as import("../src/api/schema").QueueStatus;
     },
     logs(source: string, process: string, since: number) {
       const q = new URLSearchParams({ process, from: new Date(since).toISOString() });
       const path = source === "core" ? "/diagnostics/core" : "/diagnostics/edges/" + source;
       const records: import("../src/api/schema").DiagRecord[] = [];
       for (;;) {
-        const result = api<import("../src/api/schema").DiagPage>(path, "GET", undefined, q);
+        const result = api(path, "GET", undefined, q) as import("../src/api/schema").DiagPage;
         records.push(...result.items);
         if (!result.next_cursor) return records;
         q.set("cursor", result.next_cursor);
@@ -866,17 +878,17 @@ export function session() {
           name: String(values.test),
           expected: String(values.expected),
           passed: values.expected === "block",
-          at: queryTime(Date.now()),
+          at: new Date().toISOString(),
         },
       });
     },
     clearLookup(id: string, edge: string) {
-      lookupStatus.set(id, { ...lookupStatus.get(id), flush: { edge, at: queryTime(Date.now()) } });
+      lookupStatus.set(id, { ...lookupStatus.get(id), flush: { edge, at: new Date().toISOString() } });
     },
     layer,
     connect,
     saveEntry(page: Area, item: Entry, create: boolean, rotate = false) {
-      const values = { ...item.values, updated: queryTime(Date.now()) };
+      const values = { ...item.values, updated: new Date().toISOString() };
       checkName(page, item.name, item.id);
       if (page === "secrets") {
         const previous = catalog.secrets.find((s) => s.id === item.id);
@@ -905,8 +917,8 @@ export function session() {
       });
       return {
         core,
-        jobs: api<JobsView>("/jobs"),
-        chart: api<Chart>("/metrics", "GET", undefined, params),
+        jobs: api("/jobs") as JobsView,
+        chart: api("/metrics", "GET", undefined, params) as Chart,
       };
     },
     saveSettings(patch: object, nextSafety: SafetySettings) {
@@ -916,17 +928,17 @@ export function session() {
     },
     // Simulate the edge accepting an exact-name grant. Preserve the recorded block.
     grant(log: Log, minutes: number) {
-      const client = request<Station[]>("clients").find((c) => c.edge === log.edge && c.mac === log.device);
+      const client = (request("clients") as Station[]).find((c) => c.edge === log.edge && c.mac === log.device);
       if (!client || !canGrant(client, log.profile)) throw Error("Temporary allows are off for this device.");
       if (!Number.isInteger(minutes) || minutes < 1 || minutes > MAX_ALLOW_HOURS * 60)
-        throw Error("Choose a duration between one minute and " + MAX_ALLOW_HOURS + " hours.");
+        throw Error(`Choose a duration between one minute and ${MAX_ALLOW_HOURS} hours.`);
       const created = Date.now();
       investigation.allows.push({
         edge: log.edge,
         device: log.device ?? null,
         source_addr: log.source_addr,
         profile: log.profile ?? null,
-        allow_id: "demo-" + created,
+        allow_id: `demo-${created}`,
         kind: "dns",
         target: log.qname.replace(/\.$/, ""),
         state: "active",
@@ -946,9 +958,9 @@ export function session() {
     },
     followQuery() {
       // Replay a sample at the current time without altering the historical record.
-      const sample = replay[sequence++ % replay.length]!;
+      const sample = required(replay[sequence++ % replay.length], "sample request");
       const timestamp = Date.now();
-      const row = { ...sample, id: "live-" + sequence, seq: 40000 + sequence, ts: new Date(timestamp).toISOString() };
+      const row = { ...sample, id: `live-${sequence}`, seq: 40000 + sequence, ts: new Date(timestamp).toISOString() };
       row.trials = wouldBlocks(state, row);
       const warm = flushed.get(row.edge);
       if (warm && row.upstream && row.decision === "allow") {
@@ -957,16 +969,16 @@ export function session() {
         warm.add(key);
       }
       queries.unshift(row);
-      while (Date.parse(queries.at(-1)!.ts) < timestamp - 3 * day) queries.pop();
+      while (Date.parse(queries.at(-1)?.ts ?? "") < timestamp - 3 * day) queries.pop();
       return timestamp + 1;
     },
     evidence(id: string) {
       const path = "/alerts/" + id + "/evidence";
       const params = new URLSearchParams({ limit: "500" });
-      const view = api<EvidenceView>(path, "GET", undefined, params);
+      const view = api(path, "GET", undefined, params) as EvidenceView;
       while (view.next_cursor) {
         params.set("cursor", view.next_cursor);
-        const next = api<EvidenceView>(path, "GET", undefined, params);
+        const next = api(path, "GET", undefined, params) as EvidenceView;
         view.items.push(...next.items);
         view.answers.push(...next.answers);
         view.next_cursor = next.next_cursor;
@@ -984,15 +996,16 @@ export function session() {
       return { ...view, items };
     },
     read() {
-      const clients = request<Station[]>("clients");
-      const managed = request<Station[]>("devices");
+      const clients = request("clients") as Station[];
+      const managed = request("devices") as Station[];
       const stations = clients.concat(managed);
-      const networks = request<Net[]>("networks");
+      const networks = request("networks") as Net[];
       const profiles = [...state.profiles] as Profile[];
-      const status = request<StatusView>("status");
-      const policies = request<PolicyRow[]>("network-policies");
+      const status = request("status") as StatusView;
+      const policies = request("network-policies") as PolicyRow[];
       const feeds = state.feeds.map((f) => {
-        const status = api<FeedStatus>("/feeds/" + f.id + "/status");
+        const id = required(f.id, "feed ID");
+        const status = api("/feeds/" + id + "/status") as FeedStatus;
         const check = f.provider && f.id === "partner-threats" ? providerChecks(f.provider) : undefined;
         const failedCheck = check?.last?.ok === false ? check.last : undefined;
         if (failedCheck) {
@@ -1019,7 +1032,7 @@ export function session() {
         }
         // The shared simulator seeds DNS counts only. Include browser rules in one sample feed.
         if (f.id === "partner-threats") status.totals.browser = 120;
-        const added = merged.get(f.id!);
+        const added = merged.get(id);
         if (added) {
           const totals = sourceTotals(added);
           for (const kind of ["dns", "ip", "browser"] as const) status.totals[kind] = (status.totals[kind] ?? 0) + totals[kind];
@@ -1029,12 +1042,13 @@ export function session() {
           ...f,
           failedCheck,
           providerName: catalog.providers.find((p) => p.id === f.provider)?.name,
-          id: f.id!,
-          name: f.name!,
+          id,
+          name: required(f.name, "feed name"),
+          format: required(f.format, "feed format"),
           status,
           source: f.provider || f.format === "misp-warninglist" ? undefined :
-            files.get(f.id!) ?? source.map((r) => r.text + "\n").join(""),
-          recordVersion: investigation.appends[f.id!]?.length ?? 0,
+            files.get(id) ?? source.map((r) => r.text + "\n").join(""),
+          recordVersion: investigation.appends[id]?.length ?? 0,
           idsRules: f.format === "suricata" ? source.length : undefined,
           mispType: source[0]?.mispType,
           recordKinds: new Map(source.map((r) => [r.text, r.recordKind])),
@@ -1043,19 +1057,20 @@ export function session() {
       });
       const { downloads } = (sample["/identity"] as IdentityInfo).services;
       const suricata = new Set(feeds.filter((f) => f.format === "suricata").map((f) => f.id));
-      const builds = api<BundleStatus[]>("/bundle-status");
+      const builds = api("/bundle-status") as BundleStatus[];
       const bundles = state.bundles.map(({ def: b }) => {
-        const build = builds.find((x) => x.bundle === b.id)!;
+        const id = required(b.id, "bundle ID");
+        const build = required(builds.find((x) => x.bundle === id), "bundle status");
         // Simulate the rules_file path that core supplies independently of rule_types.
-        const idsFile = publishesIds(b.purpose ?? "block") && b.feeds?.some((m) => suricata.has(m.feed!));
+        const idsFile = publishesIds(b.purpose ?? "block") && b.feeds?.some((m) => m.feed && suricata.has(m.feed));
         const stats = build.stats as { hot_keys: number; cold_keys: number; edge_mem_bytes: number; cold_page_bytes: number };
         return {
           ...b,
-          id: b.id!,
-          name: b.name!,
+          id,
+          name: required(b.name, "bundle name"),
           purpose: b.purpose ?? "block",
           build,
-          rulesUrl: downloads && idsFile ? downloads + "/lists/" + encodeURIComponent(b.id!) + ".rules" : null,
+          rulesUrl: downloads && idsFile ? downloads + "/lists/" + encodeURIComponent(id) + ".rules" : null,
           keys: stats.hot_keys + stats.cold_keys,
           ram: stats.edge_mem_bytes,
           disk: stats.cold_page_bytes,
@@ -1065,7 +1080,7 @@ export function session() {
       const browserBundles = new Set(
         bundles
           .filter((b) =>
-            b.feeds?.some((m) => browserFeeds.has(m.feed!) && (m.rule_types == null || m.rule_types.includes("browser"))),
+            b.feeds?.some((m) => m.feed && browserFeeds.has(m.feed) && (m.rule_types == null || m.rule_types.includes("browser"))),
           )
           .map((b) => b.id),
       );
@@ -1075,12 +1090,7 @@ export function session() {
         const count = unassigned(provider).length;
         if (count)
           alert.title =
-            catalog.providers.find((p) => p.id === provider)?.name +
-            " · " +
-            count +
-            " new feed" +
-            (count === 1 ? "" : "s") +
-            " to review";
+            `${catalog.providers.find((p) => p.id === provider)?.name} · ${count} new feed${(count === 1 ? "" : "s")} to review`;
         else alert.state = "resolved";
       }
       for (const alert of state.alerts) {
@@ -1095,23 +1105,24 @@ export function session() {
         .map((a) => ({
           ...a,
           id: String(a.id),
-          name: a.title,
+          name: display(a.title),
           checks: alertChecks.get(a.id),
           overlaps: overlaps.get(a.dedupe_key),
-          history: api<AlertDetail>("/alerts/" + a.id).history,
+          history: (api(`/alerts/${a.id}`) as AlertDetail).history,
         }))
         .sort((a, b) => severityRank[b.severity] - severityRank[a.severity] || Date.parse(b.last_seen) - Date.parse(a.last_seen));
       const edges = state.edges.map(({ def, online, lastSeen }) => {
-        const gateway = managed.find((d) => d.edge === def.id && "is_gateway" in d && d.is_gateway);
+        const id = required(def.id, "edge ID");
+        const gateway = managed.find((d) => d.edge === id && "is_gateway" in d && d.is_gateway);
         return {
           ...def,
-          id: def.id!,
-          name: def.name!,
+          id,
+          name: required(def.name, "edge name"),
           online,
-          connection: status.edges.find((e) => e.edge === def.id),
-          guard: guardReport(def.id!, online),
+          connection: status.edges.find((e) => e.edge === id),
+          guard: guardReport(id, online),
           lastSeen,
-          gatewayId: gateway?.id ?? gatewayOf(state, def.id) ?? def.id!,
+          gatewayId: gateway?.id ?? gatewayOf(state, id) ?? id,
           gateway,
         };
       });
@@ -1130,10 +1141,11 @@ export function session() {
       const lookups = resolved("lookups");
       return {
         ...catalog,
+        display,
         identity: core,
         version: core.version,
         safety,
-        settings: api<import("../src/api/schema").SettingsView>("/settings"),
+        settings: api("/settings") as import("../src/api/schema").SettingsView,
         providers: resolved("providers"),
         groups: resolved("groups"),
         lookups,
@@ -1214,11 +1226,11 @@ export function session() {
       checkName("unifi", name);
       const id = crypto.randomUUID();
       const intent = { id, name, key };
-      const { effective } = api<ResolvedView>("/edge-drafts/resolve", "POST", intent);
+      const { effective } = api("/edge-drafts/resolve", "POST", intent) as ResolvedView;
       intents(state, "edges").set(id, intent);
       const status = { conditions: [], edge: id, last_seen: null, online: false, alert_after_s: 300, offline_since: null };
       state.edges.push({
-        def: { ...(effective as EdgeDef), ...intent, status, created_at: new Date().toISOString() } as EdgeView,
+        def: { ...(effective as EdgeDef), ...intent, status, created_at: new Date().toISOString() },
         online: false,
         lastSeen: 0,
       });
@@ -1233,7 +1245,7 @@ export function session() {
       if (proxy) throw Error("Remove this gateway from " + proxy.name + " before deleting it.");
       // Forget this controller's inventory and bindings, keeping the query history.
       state.edges = state.edges.filter((e) => e.def.id !== id);
-      delete state.unifi.controllers[id];
+      Reflect.deleteProperty(state.unifi.controllers, id);
       state.unifi.bindings = state.unifi.bindings.filter((b) => b.edge !== id);
       intents(state, "edges").delete(id);
       for (const a of state.alerts) {
@@ -1253,32 +1265,32 @@ export function session() {
       });
     },
     createFeed(f: FeedDef & { id: string }) {
-      checkName("feeds", f.name!);
+      checkName("feeds", required(f.name, "feed name"));
       if (f.provider) checkFeedLimit(f.provider, 1);
       state.feeds.push({ ...f, system: false });
       captured.push({ feed: f.id, totals: { dns: 0 } });
     },
     createBundle(def: BundleDef & { id: string }) {
-      checkName("bundles", def.name!);
+      checkName("bundles", required(def.name, "bundle name"));
       const b = { def, head: hex(def.id), builtAt: Date.now(), named: {}, active: {}, built: {} };
       state.bundles.push(b);
       refreshChecks();
       startBuild(state, b, Date.now());
     },
     feedSettings(id: string) {
-      return api<ResolvedView>("/feeds/" + id + "/resolved").stored as FeedDef;
+      return (api("/feeds/" + id + "/resolved") as ResolvedView).stored as FeedDef;
     },
     editFeed(id: string, changes: FeedDef) {
       if (changes.name !== undefined) checkName("feeds", changes.name, id);
       const path = "/feeds/" + id;
-      const view = api<ResolvedView>(path + "/resolved");
+      const view = api(path + "/resolved") as ResolvedView;
       api(path, "PUT", { ...(view.stored as object), ...changes });
       refreshChecks();
     },
     profileView(id: string) {
       const view = id
-        ? api<ResolvedView>("/profiles/" + id + "/resolved")
-        : api<ResolvedView>("/profile-drafts/resolve", "POST", {});
+        ? api("/profiles/" + id + "/resolved") as ResolvedView
+        : api("/profile-drafts/resolve", "POST", {}) as ResolvedView;
       return settingsView<ProfileDef>(view);
     },
     editProfile(id: string, changes: ProfileSettings) {
@@ -1289,7 +1301,7 @@ export function session() {
       api("/profiles/" + id, "PUT", profileBody(next));
       if (wasEnabled && !state.profiles.find((p) => p.id === id)?.temporary_allows?.self_service) {
         // Simulate policy activation on connected edges. IP allows only carry a device, not a profile.
-        const clients = request<Station[]>("clients");
+        const clients = request("clients") as Station[];
         for (const a of investigation.allows) {
           if (a.state !== "active" || !state.edges.some((e) => e.def.id === a.edge && e.online)) continue;
           const client = clients.find((c) => c.edge === a.edge && c.mac === a.device);
@@ -1309,7 +1321,7 @@ export function session() {
       // can free up its DNS name while its original group still exists.
       let id = profile.dns_name;
       for (let i = 2; id === "none" || !isProfileId(id) || state.profiles.some((p) => p.id === id); i++) {
-        const suffix = "-" + i;
+        const suffix = `-${i}`;
         id = profile.dns_name.slice(0, 63 - suffix.length).replace(/-+$/, "") + suffix;
       }
       api("/profiles", "POST", profileBody({ ...profile, id }));
@@ -1318,7 +1330,7 @@ export function session() {
     },
     editBundle(id: string, name: string, changes?: Pick<BundleDef, "feeds" | "hot_max_mib">) {
       checkName("bundles", name, id);
-      const def = state.bundles.find((b) => b.def.id === id)!.def;
+      const def = required(state.bundles.find((b) => b.def.id === id), "bundle").def;
       api("/bundles/" + id, "PUT", { ...def, ...changes, name });
       refreshChecks();
     },
@@ -1330,7 +1342,7 @@ export function session() {
           const i = captured.findIndex((f) => f.feed === id);
           if (i >= 0) captured.splice(i, 1);
           investigation.rules = investigation.rules.filter((r) => r.feed !== id);
-          delete investigation.appends[id];
+          Reflect.deleteProperty(investigation.appends, id);
           merged.delete(id);
           files.delete(id);
           refreshChecks();
@@ -1349,10 +1361,10 @@ export function session() {
     explain(bundle: string, l: { qname: string; qtype: string; source_addr?: string }) {
       const params = new URLSearchParams({ name: l.qname, qtype: l.qtype });
       if (l.source_addr) params.set("source_addr", l.source_addr);
-      return api<Explanation>("/bundles/" + bundle + "/explain", "GET", undefined, params);
+      return api("/bundles/" + bundle + "/explain", "GET", undefined, params) as Explanation;
     },
     importRules(feed: string, rules: ImportedRule[], replace: boolean, source?: string) {
-      const { provider, format } = state.feeds.find((f) => f.id === feed)!;
+      const { provider, format } = required(state.feeds.find((f) => f.id === feed), "feed");
       if (provider && replace) throw Error("Provider feeds only support merging.");
       const previous = investigation.rules.filter((r) => r.feed === feed);
       const known = new Set(previous.map((r) => r.text));
@@ -1374,7 +1386,7 @@ export function session() {
           files.set(feed, appendSource(base, writeSource(added, format, { ...file, header: file.header.replace(/^\ufeff/, "") })));
         }
       }
-      const total = api<FeedStatus>("/feeds/" + feed + "/status").totals.dns ?? 0;
+      const total = (api("/feeds/" + feed + "/status") as FeedStatus).totals.dns ?? 0;
       if (replace) investigation.rules = investigation.rules.filter((r) => r.feed !== feed);
       let line = replace ? 0 : previous.reduce((max, r) => Math.max(max, r.line), 0);
       for (const rule of entries) investigation.rules.push({ ...rule, feed, line: ++line });
@@ -1393,8 +1405,8 @@ export function session() {
     },
     addRule(feed: string, text: string) {
       const row = captured.find((r) => r.feed === feed);
-      const previous = api<FeedStatus>("/feeds/" + feed + "/status").totals.dns ?? 0;
-      const saved = api<{ changed: boolean }>("/feeds/" + feed + "/file/lines", "POST", { lines: [text] });
+      const previous = (api("/feeds/" + feed + "/status") as FeedStatus).totals.dns ?? 0;
+      const saved = api("/feeds/" + feed + "/file/lines", "POST", { lines: [text] }) as { changed: boolean };
       if (saved.changed) {
         const file = files.get(feed);
         if (file !== undefined) files.set(feed, appendSource(file, text));
@@ -1405,15 +1417,15 @@ export function session() {
       }
     },
     edgeView(id: string) {
-      const view = api<ResolvedView>("/edges/" + id + "/resolved");
+      const view = api("/edges/" + id + "/resolved") as ResolvedView;
       return settingsView<EdgeDef>(view);
     },
     saveEdge(id: string, draft: EdgeDef, applyDevice?: () => void) {
       if (draft.name !== undefined) checkName("unifi", draft.name, id);
       // The certificate service isn't in the offline build. Use the same
       // draft resolver as the demo API and retain just the overrides.
-      const edge = state.edges.find((e) => e.def.id === id)!;
-      const view = api<ResolvedView>("/edge-drafts/resolve", "POST", draft);
+      const edge = required(state.edges.find((e) => e.def.id === id), "edge");
+      const view = api("/edge-drafts/resolve", "POST", draft) as ResolvedView;
       // Validate and resolve the whole edge before committing either half of a gateway edit.
       applyDevice?.();
       intents(state, "edges").set(id, { ...draft, id });
@@ -1428,8 +1440,8 @@ export function session() {
       }
     },
     decideUpdate(feed: { id: string; status: FeedStatus }, action: "accept" | "discard") {
-      const run = feed.status.pending_update!;
-      api("/feeds/" + feed.id + "/runs/" + run.run + "/" + action, "POST", { blob: run.blob });
+      const run = required(feed.status.pending_update, "pending update");
+      api(`/feeds/${feed.id}/runs/${run.run}/${action}`, "POST", { blob: run.blob });
     },
     assign(d: Station, profile: string, allowed: string[]) {
       request("writes", {
@@ -1458,7 +1470,7 @@ export function session() {
             delete: extras.filter((b) => !allowed.includes(b.profile)).map((b) => b.id),
           }
         : { delete: n.bindings.map((b) => b.id) };
-      const result = request<PreviewView>("preview", change).edges.find((e) => e.edge === n.edge);
+      const result = (request("preview", change) as PreviewView).edges.find((e) => e.edge === n.edge);
       if (!result) throw new Error("The demo did not return a preview for this gateway.");
       return { changes: result.changes, save: () => request("bindings?read_id=" + encodeURIComponent(result.read_id), change) };
     },

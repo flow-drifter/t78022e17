@@ -1,3 +1,4 @@
+import { fullTime } from "./time";
 import { useState } from "react";
 import { Popover } from "@base-ui/react/popover";
 import { Check, ChevronDown, Clock3 } from "lucide-react";
@@ -68,7 +69,7 @@ function CustomRange({ range, apply }: Props) {
         To
         <input {...limits} value={end} onChange={(e) => setEnd(e.target.value)} />
       </label>
-      <small className={valid ? "" : "amber"}>Choose at least one minute within the last 72 hours. Times are local.</small>
+      <small className={valid ? "" : "amber"}>Choose at least one minute within the last 72 hours.</small>
       <div className="row">
         <Popover.Close className="action secondary">Cancel</Popover.Close>
         <button className="action primary" disabled={!valid}>
@@ -97,7 +98,7 @@ export function TimePicker({ range, apply }: Props) {
         if (v) setEditing(false);
       }}
     >
-      <Popover.Trigger className="period" aria-label="Time range" title={interval}>
+      <Popover.Trigger className="period" aria-label="Time range" title={fullTime(range.from) + " – " + fullTime(range.to)}>
         <Clock3 />
         {rangeLabel(range)}
         {!range.hours && <span>{interval}</span>}

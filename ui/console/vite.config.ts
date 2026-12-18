@@ -1,3 +1,5 @@
+import { certificateSummary } from "../demo/certificate-summary";
+import { HOME_CA_PEM } from "../demo/home-ca";
 import fs from "node:fs";
 import path from "node:path";
 import { defineConfig } from "vite";
@@ -84,12 +86,16 @@ export default defineConfig({
         if (id === "\0no-archives") return "export const placeholderBuilds=()=>[]";
         if (id === "\0no-certificates") return "export const withNetwork=inner=>inner";
         if (id === "\0review-data") {
-          const empty = placeholderBuilds()[0].view.sha256;
+          const empty = placeholderBuilds()[0]?.view.sha256;
+          const certificates = Object.fromEntries(
+            [...HOME_CA_PEM.matchAll(/-----BEGIN CERTIFICATE-----([^-]+)-----END CERTIFICATE-----/g)]
+              .map(([pem, body = ""]) => [body.replace(/\s/g, ""), certificateSummary(pem)]),
+          );
           const extensions = packagedBuilds(path.resolve("../browser-extension/dist")).map(({ view, body }) => ({
             ...view,
             href: view.sha256 === empty ? null : "data:application/octet-stream;base64," + body.toString("base64"),
           }));
-          return `export const extensions = ${JSON.stringify(extensions)}; export default ${JSON.stringify(fixtures())}`;
+          return `export const certificates = ${JSON.stringify(certificates)}; export const extensions = ${JSON.stringify(extensions)}; export default ${JSON.stringify(fixtures())}`;
         }
       },
     },
@@ -109,7 +115,7 @@ export default defineConfig({
         const script = assets.find((a) => a.type === "chunk");
         if (!script || css?.type !== "asset") throw new Error("Missing review assets");
         const license = fs.readFileSync(path.resolve("console/Inter-LICENSE"), "utf8");
-        const doc = `<!doctype html><html lang="en" data-theme="dark"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Picket · DNS console</title><style>/* ${license} */${css.source}</style></head><body><div id="root"></div><script>${script.code.replace(/<\/script/gi, "<\\/script")}</script></body></html>`;
+        const doc = `<!doctype html><html lang="en" data-theme="dark"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Picket · DNS console</title><style>/* ${license} */${typeof css.source === "string" ? css.source : new TextDecoder().decode(css.source)}</style></head><body><div id="root"></div><script>${script.code.replace(/<\/script/gi, "<\\/script")}</script></body></html>`;
         this.emitFile({ type: "asset", fileName: "Picket.html", source: doc });
       },
     },

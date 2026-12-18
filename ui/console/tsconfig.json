@@ -4,6 +4,7 @@
   "compilerOptions": {
     "types": ["vite/client", "node"],
     "paths": { "@/*": ["../src/*"] },
+    "noUncheckedIndexedAccess": true,
     "noUncheckedSideEffectImports": true,
     "jsx": "react-jsx",
     "resolveJsonModule": true,

@@ -1,3 +1,5 @@
+import { required } from "../demo/required";
+import type { CertificateSummary } from "../src/api/schema";
 import { SQS_QUEUES } from "../demo/connections";
 import { HOME_CA_PEM } from "../demo/home-ca";
 import { readCertificates } from "./certificates";
@@ -54,7 +56,7 @@ export type Entry = {
   intent?: Values;
   owner?: string;
   rules?: DnsRule[];
-  certificates?: ReturnType<typeof readCertificates>;
+  certificates?: (CertificateSummary | null)[];
 };
 export type Catalog = Record<Area, Entry[]>;
 export type Field = {
@@ -372,16 +374,17 @@ export function initialCatalog(
   providers: FeedProviderDef[],
   lookup: LookupProviderDef,
 ): Catalog {
+  const queue = required(SQS_QUEUES[0], "demo queue");
   return {
     providers: providers.map((p) => {
       const c = p.config as Record<string, string>;
-      return entry(p.id!, p.name!, {
+      return entry(required(p.id, "provider ID"), required(p.name, "provider name"), {
         source: p.module === "github" ? "GitHub" : "HTTP",
         enabled: yes(p.enabled),
         ...(p.preset
           ? { preset: (p.preset as { id: string }).id }
           : p.module === "github"
-            ? { repo: c.owner + "/" + c.repo, branch: c.branch || "main" }
+            ? { repo: `${c.owner}/${c.repo}`, branch: c.branch || "main" }
             : { url: c.url ?? "" }),
         pattern: p.files?.length ? p.files.map((f) => f.match) : ["*.txt"],
         omit: p.exclude ?? [],
@@ -399,12 +402,12 @@ export function initialCatalog(
     ],
     groups: [
       ...(fixtures["/upstream-groups"] as { items: UpstreamGroupDef[] }).items.map((g) =>
-        entry(g.id!, g.name!, { preset: (g.preset as { id: string }).id, members: [] }),
+        entry(required(g.id, "group ID"), required(g.name, "group name"), { preset: (g.preset as { id: string }).id, members: [] }),
       ),
       entry("quad9", "Quad9", { strategy: "Failover", members: ["quad9-dot", "quad9-secondary"] }),
     ],
     lookups: [
-      entry(lookup.id!, "Quad9", { module: lookup.module!, preset: (lookup.preset as { id: string }).id, group: "quad9" }),
+      entry(required(lookup.id, "lookup ID"), "Quad9", { module: required(lookup.module, "lookup module"), preset: (lookup.preset as { id: string }).id, group: "quad9" }),
     ],
     zones: [],
     stores: [trustStore(entry("home-ca", "Home CA", { roots: "No", certificates: HOME_CA_PEM }))],
@@ -419,8 +422,8 @@ export function initialCatalog(
     ],
     secrets: [entry("partner-key", "Partner key", { kind: genericCredential, revision: "1" })],
     queues: [
-      entry(SQS_QUEUES[0]!.id, "Partner events", {
-        url: SQS_QUEUES[0]!.queue_url,
+      entry(queue.id, "Partner events", {
+        url: queue.queue_url,
         access: "EXAMPLEPARTNERKEY01",
         secret: "partner-key",
       }),

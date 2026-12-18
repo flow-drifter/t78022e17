@@ -122,14 +122,14 @@ export function DeviceArt({ device: d, size = 32 }: { device: DeviceAppearance; 
             [73, 35],
             [66, 42],
           ].map(([x, y]) => (
-            <circle key={x + ":" + y} cx={x} cy={y} r="3" fill="#373e4b" />
+            <circle key={`${x}:${y}`} cx={x} cy={y} r="3" fill="#373e4b" />
           ))}
           <path d="M32 25H56L52 35H36Z" fill="#535d70" />
         </g>
       ) : kind === "Virtual machine" ? (
         <>
           {[6, 0].map((n, i) => (
-            <g key={n} transform={"translate(" + -n + " " + n + ")"}>
+            <g key={n} transform={`translate(${-n} ${n})`}>
               <rect
                 x="17"
                 y="14"
@@ -152,7 +152,7 @@ export function DeviceArt({ device: d, size = 32 }: { device: DeviceAppearance; 
           <rect x="9" y="39" width="13" height="14" rx="3" fill="#20354c" />
           <circle cx="15.5" cy="46" r="3.5" fill="#42c8ff" />
           {Array.from({ length: kind === "Gateway" ? 3 : 6 }, (_, i) => (
-            <g key={i} transform={"translate(" + (71 - 9 * i) + " 42)"}>
+            <g key={i} transform={`translate(${(71 - 9 * i)} 42)`}>
               <rect width="7" height="8" fill="#233147" />
               <rect width="4" height="2" fill="#27c996" />
             </g>

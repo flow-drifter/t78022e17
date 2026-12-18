@@ -51,7 +51,7 @@ export function layerFor(page: Area, v: Values, resolve: Resolve) {
       const value = path
         .split(".")
         .reduce<unknown>((node, k) => (node as Record<string, unknown> | undefined)?.[k], view.inherited);
-      const display = Array.isArray(value) ? value : typeof value === "boolean" ? yes(value) : String(value ?? "");
+      const display = Array.isArray(value) ? value : typeof value === "boolean" ? yes(value) : typeof value === "string" || typeof value === "number" ? String(value) : "";
       baseline[key] = display;
       sources[key] = view.provenance[path]?.source === "preset" ? "Preset · " + label : "Picket default";
     }
@@ -73,8 +73,8 @@ export function layerFor(page: Area, v: Values, resolve: Resolve) {
     });
     for (const key of ["blockTTL", "cleanTTL"]) {
       const seconds = Number(baseline[key]);
-      baseline[key] = seconds && seconds % 86400 === 0 ? seconds / 86400 + "d"
-        : seconds && seconds % 3600 === 0 ? seconds / 3600 + "h" : seconds + "s";
+      baseline[key] = seconds && seconds % 86400 === 0 ? `${seconds / 86400}d`
+        : seconds && seconds % 3600 === 0 ? `${seconds / 3600}h` : `${seconds}s`;
     }
     if (v.module === "dns") {
       fields(view, {
@@ -85,7 +85,7 @@ export function layerFor(page: Area, v: Values, resolve: Resolve) {
       });
       baseline.expected ||= "block";
       baseline.schedule ||= "0 * * * *";
-      const config = (view.inherited as { config: { rules: DnsRule[] } }).config;
+      const config = (view.inherited as { config: { rules: (Omit<DnsRule, "when"> & { when: Record<string, string | number | boolean | (string | number)[]> })[] } }).config;
       rules = config.rules.map((rule) => ({
         id: rule.id,
         verdict: rule.verdict,
@@ -95,7 +95,7 @@ export function layerFor(page: Area, v: Values, resolve: Resolve) {
       }));
       sources.rules = preset ? "Preset · " + presetLabel(page, v) : "Picket default";
     } else {
-      const schema = lookupModules.find((m) => m.id === v.module)!.config_schema as {
+      const schema = lookupModules.find((m) => m.id === v.module)?.config_schema as {
         properties: { method: { default: string } };
       };
       baseline.method = schema.properties.method.default;
@@ -112,7 +112,7 @@ export function layerFor(page: Area, v: Values, resolve: Resolve) {
     if (github) {
       if (!baseline.branch) sources.branch = "Repository default";
       const config = (view.inherited as { config: { owner?: string } }).config;
-      if (config.owner) baseline.repo = config.owner + "/" + baseline.repo;
+      if (config.owner) baseline.repo = config.owner + "/" + String(baseline.repo);
     }
     fields(view, { trigger: "trigger.kind" });
     const trigger = (view.inherited as { trigger?: { cron?: string } }).trigger;
@@ -142,12 +142,12 @@ export function groupServers(id: string, v: Values): Entry[] {
     name: String(u.name),
     owner: id,
     values: {
-      preset: v.preset,
+      preset: v.preset ?? "",
       transport: protocols[String(u.protocol) as keyof typeof protocols],
       ip: String(u.ip),
       port: String(u.port),
       host: String(u.tls_host),
-      path: String(u.path ?? ""),
+      path: typeof u.path === "string" ? u.path : "",
     },
   }));
 }

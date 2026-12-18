@@ -89,7 +89,7 @@ function linesOf(written: Written[], startedAt: number, now: number) {
 function linesPage(written: Written[], s: DemoState, q: URLSearchParams, now: number): Answer {
   const least = SEVERITIES.indexOf((q.get("severity") ?? "trace") as Severity);
   const text = (q.get("q") ?? "").toLowerCase();
-  const [from, to] = [q.get("from"), q.get("to")].map((t) => (t ? Date.parse(t) : null));
+  const [from = null, to = null] = [q.get("from"), q.get("to")].map((t) => (t ? Date.parse(t) : null));
   const items = linesOf(written, s.startedAt, now).filter(
     (l) =>
       SEVERITIES.indexOf(l.severity) >= least &&
@@ -118,7 +118,7 @@ export function diagnostics(s: DemoState, seg: string[], q: URLSearchParams, now
     if (!e) return { status: 404, body: { error: { code: "not_found", message: "no such edge" } } };
     if (!e.online) return { status: 503, body: { error: { code: "offline", message: "the edge isn't connected" } } };
     const process = (q.get("process") ?? "edge") as Process;
-    return linesPage([...EDGE[process], ...(process === "edge" ? (OWN[seg[2]] ?? []) : [])], s, q, now);
+    return linesPage([...EDGE[process], ...(process === "edge" ? (OWN[seg[2] ?? ""] ?? []) : [])], s, q, now);
   }
   return null;
 }

@@ -22,10 +22,11 @@ export function settingIndex(data: Data) {
   const index = new Map<string, SettingHit>();
   function add(page: Page, item: Target | undefined, label: string, aliases = "", field = label, section?: string) {
     const key = page + "/" + label;
-    if (!index.has(key)) index.set(key, {
+    const hit = index.get(key) ?? {
       page, name: label, field, aliases, id: section, targets: item ? [] : undefined,
-    });
-    if (item) index.get(key)!.targets!.push(item);
+    };
+    if (item) (hit.targets ??= []).push(item);
+    index.set(key, hit);
   }
   for (const section of settingsSections) {
     for (const f of section.fields) add("settings", undefined, f.label, f.includes, f.label, section.id);
@@ -51,7 +52,7 @@ export function settingIndex(data: Data) {
     if (!f.provider) continue;
     add("feeds", f, "Change limit (%)", "Update thresholds Update gates");
     add("feeds", f, "Confirmation delay");
-    const { available, modes, types } = ruleModes(f.format ?? "adblock", f.modes);
+    const { available, modes, types } = ruleModes(f.format, f.modes);
     for (const key of available) {
       add("feeds", f, types[key] + " rules", key === "dns" ? "Rule handling" : "");
       if (modes[key]?.mode === "aggregate") add("feeds", f, "Expire missing " + types[key] + " rules after");

@@ -1,3 +1,4 @@
+import { required } from "./required";
 // The demo's Investigate area (DESIGN §10, area 1): what Alerts, an alert's page and its evidence,
 // Temporary allows, the DNSSEC audit, a query record's context and Check a name read and change,
 // in core's shapes. It is called before the other areas' modules and passes on what is not its own.
@@ -183,7 +184,7 @@ function addRecords(s: DemoState, now: number, like: { device: string; qname: st
 }
 
 function attachDeviceContext(s: DemoState, a: Alert, records: LogRecord[]) {
-  const firstContext = records.length ? s.unifi.contexts.get(records[0].id) : undefined;
+  const firstContext = records[0] ? s.unifi.contexts.get(records[0].id) : undefined;
   if (firstContext) s.unifi.alerts.set(a.id, firstContext);
   // A feed replay raises one occurrence for the batch, anchored at its first answer.
   // Live blocks raise a separate occurrence for each request.
@@ -207,8 +208,8 @@ function alertHistory(s: DemoState) {
     if (copied.length > 0 && a.kind !== "category_answered") {
       raises = copied;
       a.count = copied.length;
-      a.first_seen = iso(copied[0]);
-      a.last_seen = iso(copied[copied.length - 1]);
+      a.first_seen = iso(required(copied[0], "first alert occurrence"));
+      a.last_seen = iso(required(copied.at(-1), "last alert occurrence"));
     } else {
       const first = Date.parse(a.first_seen);
       const last = Date.parse(a.last_seen);
@@ -227,7 +228,7 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
   const tv = "a4:83:e7:01:02:03";
   const tvRecords = addRecords(s, now, { device: tv, qname: "malware-c2.example.org", decision: "block", bundle: "block-common", minutesAgo: [14, 22, 31, 40] });
   const blocked = s.alerts.find((a) => a.kind === "category_blocked");
-  if (blocked) {
+  if (blocked && tvRecords[0]) {
     blocked.details = { source_addr: "192.168.1.21", device: tv, domain: "malware-c2.example.org", name: "malware-c2.example.org", edge: "e-home", profile: "default", feeds: [{ category: "security", feed: "hagezi-tif" }], record: tvRecords[0].id };
     blocked.dedupe_key = `category_blocked:${tv}:malware-c2.example.org`;
     blocked.last_seen = tvRecords[0].ts;
@@ -255,6 +256,7 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
 
   // A name a device reached that a list has blocked since: the alert that offers "Add to manual block feed".
   const answered = addRecords(s, now, { device: KIDS, qname: "telemetry.badcdn.example", decision: "allow", minutesAgo: [24 * 60 + 10, 48 * 60 + 10] });
+  const earlier = required(answered[1], "answered request");
   // The answers the DNSSEC audit checked.
   addRecords(s, now, { device: EMMA, qname: "www.dnssec-failed.example", decision: "allow", minutesAgo: [52, 58] });
   s.alerts.push(
@@ -266,7 +268,7 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
         title: "kids-console reached telemetry.badcdn.example, which a feed lists since",
         edge: "e-home",
         count: 2,
-        details: { by: "feed", answered_at: answered[1].ts, source_addr: answered[1].source_addr, device: KIDS, domain: "telemetry.badcdn.example", name: "telemetry.badcdn.example", edge: "e-home", profile: "kids", feeds: [{ category: "security", feed: "hagezi-tif" }], record: answered[1].id },
+        details: { by: "feed", answered_at: earlier.ts, source_addr: earlier.source_addr, device: KIDS, domain: "telemetry.badcdn.example", name: "telemetry.badcdn.example", edge: "e-home", profile: "kids", feeds: [{ category: "security", feed: "hagezi-tif" }], record: earlier.id },
       },
       10 * MIN,
       10 * MIN,
@@ -542,7 +544,7 @@ function insertOrderedEvidence(rows: StoredEvidence[], entry: StoredEvidence): v
   let hi = rows.length;
   while (lo < hi) {
     const mid = (lo + hi) >>> 1;
-    if (compareEvictionOrder(rows[mid], entry) <= 0) lo = mid + 1;
+    if (compareEvictionOrder(required(rows[mid], "query"), entry) <= 0) lo = mid + 1;
     else hi = mid;
   }
   rows.splice(lo, 0, entry);
@@ -805,7 +807,7 @@ function appendLines(s: DemoState, inv: Investigate, feed: string, body: unknown
   let changed = false;
   for (const text of lines) {
     const m = /^(@@)?\|\|([a-z0-9_.-]+)\^$/i.exec(text.trim());
-    if (!m) return refuse(422, "invalid", `the demo adds only rules of the form ||name^ or @@||name^, not ${text}`);
+    if (!m?.[2]) return refuse(422, "invalid", `the demo adds only rules of the form ||name^ or @@||name^, not ${text}`);
     if (inv.rules.some((r) => r.feed === feed && r.text === text.trim())) continue;
     const last = Math.max(0, ...inv.rules.filter((r) => r.feed === feed).map((r) => r.line));
     inv.rules.push({ feed, text: text.trim(), line: last + 1, name: m[2].toLowerCase(), does: m[1] ? "allow" : "block" });
@@ -952,7 +954,7 @@ export function withInvestigate(inner: Inner): Inner {
       }
       return a;
     }
-    if (method === "POST" && seg[0] === "feeds" && seg[2] === "file" && seg[3] === "lines") return appendLines(s, inv, seg[1], body, now);
+    if (method === "POST" && seg[0] === "feeds" && seg[2] === "file" && seg[3] === "lines") return appendLines(s, inv, seg[1] ?? "", body, now);
 
     if (method === "GET" && seg[0] === "logs" && seg.length === 2) {
       const a = pass();

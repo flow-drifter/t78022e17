@@ -7,7 +7,7 @@ import { FactList, LinkRow, Section, SettingsGroup } from "./shared";
 
 function endpoint(v: Values) {
   const ip = String(v.ip ?? "");
-  return v.transport + " · " + (ip.includes(":") ? "[" + ip + "]" : ip) + ":" + v.port;
+  return `${String(v.transport)} · ${(ip.includes(":") ? "[" + ip + "]" : ip)}:${String(v.port)}`;
 }
 
 // Captured examples belong to the endpoint. A newly entered address has no history.
@@ -42,7 +42,7 @@ export function EndpointHealth({ values }: { values: Values }) {
     <FactList rows={[["Endpoint", endpoint(values)]]} />
     {sample ? <FactList rows={[
       ["Queries", fmt(sample[0])], ["Errors", <span className={sample[1] ? "amber" : "green"}>{fmt(sample[1])}</span>],
-      ["Median response", sample[2] + " ms"],
+      ["Median response", `${sample[2]} ms`],
     ]} /> : <p>No recorded queries for this endpoint.</p>}
   </Section>;
 }
@@ -57,7 +57,7 @@ export function ServerList({ item, ctx }: { item: Entry; ctx: DetailProps }) {
   const failover = item.values.strategy === "Failover";
   return <Section title={failover ? "Failover order" : "Endpoint health"} action={<small>Last 24 hours</small>}>
     {ordered.map((s, i) => <LinkRow key={s.id} page="upstreams" go={ctx.go} id={s.id}
-      label={(failover ? (i + 1) + ". " : "") + s.name} meta={health(s.values)} />)}
+      label={(failover ? `${(i + 1)}. ` : "") + s.name} meta={health(s.values)} />)}
   </Section>;
 }
 
@@ -66,7 +66,7 @@ export function Failover({ preset, values, upstreams, change }: {
 }) {
   const servers = standalone(values, upstreams);
   if (values.strategy !== "Failover" || preset.length + servers.length < 2) return null;
-  return <SettingsGroup title="Failover order" icon={ListOrdered} summary={preset.length + servers.length + " servers"}>
+  return <SettingsGroup title="Failover order" icon={ListOrdered} summary={`${preset.length + servers.length} servers`}>
     <p>{preset.length ? "Preset servers run first in their fixed order. " : ""}Try each server in order until one answers.</p>
     {preset.map((name, index) => <div className="provider-order" key={name}><span>{index + 1}. {name}</span></div>)}
     {servers.map(({ id, name }, index) => <div key={id} className="provider-order">

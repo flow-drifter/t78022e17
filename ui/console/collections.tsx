@@ -1,3 +1,5 @@
+import { required } from "../demo/required";
+import { timestamp, relativeTime } from "./time";
 import { bundlesOf, feedState, FEED_STATE } from "../src/features/feeds/state";
 import { NO_DEFAULT } from "../demo/unifi";
 import { capitalise, DecisionFilters, FilterPanel, DataTable, limit, toggle, type FilterKind, type FilterGroup, type Selections } from "./table";
@@ -20,8 +22,6 @@ import {
 import {
   lookupsOf,
   asClient,
-  age,
-  queryTime,
   shortestRange,
   servedForClients,
   fmt,
@@ -71,8 +71,10 @@ import { buildState, edgeBuild } from "./details";
 interface Cell {
   key: string | number;
   text: ReactNode;
+  time?: boolean;
 }
 const cell = (key: string | number, text: ReactNode = key): Cell => ({ key, text });
+const timeCell = (key: string | number, text: ReactNode): Cell => ({ key, text, time: typeof text !== "string" });
 type Row = {
   id: string;
   search: string;
@@ -144,7 +146,10 @@ function table(data: Data, page: List, range: TimeSpan): Table {
       groups,
       rows: data[page].map((item) => {
         const preset = withPreset ? presetLabel(page, item.values) : "";
-        const cells = spec.columns.map((k) => cell(value(item, k)));
+        const cells = spec.columns.map((k) => {
+          const field = value(item, k);
+          return k === "updated" && item.values.updated ? timeCell(field, relativeTime(field)) : cell(field);
+        });
         return {
           id: item.id,
           search: [item.name, item.id, preset, ...cells.map((c) => c.key)].join(" "),
@@ -206,7 +211,7 @@ function table(data: Data, page: List, range: TimeSpan): Table {
               cell(-1, "—"),
               cell(-1, "—"),
               cell(-1, "—"),
-              cell(e.lastSeen / 1000, age(e.lastSeen / 1000)),
+              timeCell(e.lastSeen / 1000, relativeTime(e.lastSeen / 1000)),
             ],
           };
         }
@@ -271,12 +276,12 @@ function table(data: Data, page: List, range: TimeSpan): Table {
             isGateway || clients
               ? cell(isGateway ? "—" : network || "—")
               : cell(network || "—", <GatewayLabel data={data} edge={d.edge} />),
-            cell(location(d) + (d.uplink?.port ?? ""), <Connection d={d} />),
+            cell(location(d) + String(d.uplink?.port ?? ""), <Connection d={d} />),
 
             cell(requests.length, <Activity logs={requests} range={range} size="mini" />),
             cell(requests.length),
             cell(requests.filter((l) => l.decision === "block").length),
-            cell(d.last_seen ?? 0, age(d.last_seen)),
+            timeCell(d.last_seen ?? 0, relativeTime(d.last_seen)),
           ],
         };
       }),
@@ -418,7 +423,7 @@ function table(data: Data, page: List, range: TimeSpan): Table {
             cell(f.category ?? "mixed", categoryName(f.category)),
             cell(count, fmt(count)),
             cell(f.status.hits_24h.decisive),
-            cell(updated ?? "", age(updated)),
+            timeCell(updated ?? "", relativeTime(updated)),
           ],
         };
       }),
@@ -457,7 +462,7 @@ function table(data: Data, page: List, range: TimeSpan): Table {
         return {
           id: b.id,
           search: [b.name, b.id, b.purpose, ...(b.feeds ?? []).map((f) => f.feed)].join(" "),
-          values: { feed: (b.feeds ?? []).map((f) => f.feed!) },
+          values: { feed: (b.feeds ?? []).map((f) => f.feed ?? "") },
           tags: [edge || b.purpose === "ids" ? purpose(b.purpose) : "Other"],
           cells: [
             name(b.name, <icons.bundles />),
@@ -465,7 +470,7 @@ function table(data: Data, page: List, range: TimeSpan): Table {
             cell(b.feeds?.length || 0),
             cell(edge ? b.keys : -1, edge ? fmt(b.keys) : "—"),
             cell(edge ? b.ram : -1, edge ? memory(b.ram) : "—"),
-            cell(b.build.built_at ?? "", age(b.build.built_at)),
+            timeCell(b.build.built_at ?? "", relativeTime(b.build.built_at)),
             cell(status.label, <State attention={status.tone === "red"} tone={status.tone}>{status.label}</State>),
           ],
         };
@@ -495,7 +500,7 @@ function table(data: Data, page: List, range: TimeSpan): Table {
       return device;
     };
     const sources = new Map(data.queries.map((log) => {
-      const trial = (log.trials ?? []).map((hit) => log.profile + "/" + hit.bundle);
+      const trial = (log.trials ?? []).map((hit) => `${log.profile}/${hit.bundle}`);
       for (const key of trial) trials.add(key);
       return [log.id, { device: source(log), trial }];
     }));
@@ -540,8 +545,8 @@ function table(data: Data, page: List, range: TimeSpan): Table {
       ],
       filters: [],
       rows: logs.map((l) => {
-        const { device, trial } = sources.get(l.id)!;
-        const timestamp = queryTime(l.ts);
+        const { device, trial } = required(sources.get(l.id), "query source");
+        const stamp = timestamp(l.ts);
         const lookup = [];
         if (lookupsOf(l).length) lookup.push("inline");
         if (l.async_waterfall?.spans.length) lookup.push("background");
@@ -570,8 +575,8 @@ function table(data: Data, page: List, range: TimeSpan): Table {
             cell(
               l.qname,
               <div className="query-name">
-                {name(l.qname, <Globe />).text}
-                <small>{timestamp}</small>
+                {name(data.display(l.qname), <Globe />).text}
+                <small>{stamp}</small>
               </div>,
             ),
             cell(l.decision, <Outcome l={l} />),
@@ -582,7 +587,7 @@ function table(data: Data, page: List, range: TimeSpan): Table {
             cell(l.profile ?? "", <ProfileLabel id={l.profile} data={data} />),
             cell(l.qtype),
             cell(l.proto.toUpperCase()),
-            cell(l.ts, timestamp),
+            timeCell(l.ts, stamp),
           ],
         };
       }),
@@ -610,12 +615,12 @@ function table(data: Data, page: List, range: TimeSpan): Table {
       search: [a.title, a.type, a.severity, a.area, a.kind].join(" "),
       tags: [a.state === "open" ? "Open" : "Resolved"],
       cells: [
-        name(a.title, <AlertIcon severity={a.severity} />),
+        name(a.name, <AlertIcon severity={a.severity} state={a.state} />),
         cell(a.state, <State tone={a.state === "open" ? "amber" : "gray"}>{a.state === "open" ? "Open" : "Resolved"}</State>),
         cell(a.type, capitalise(a.type)),
         cell(a.area, capitalise(a.area)),
         cell(severityRank[a.severity], capitalise(a.severity)),
-        cell(a.last_seen, age(a.last_seen)),
+        timeCell(a.last_seen, relativeTime(a.last_seen)),
       ],
     })),
   };
@@ -681,10 +686,10 @@ export function Collection({
   const exact = page === "queries" && search.startsWith("name:");
   const lookup = page === "queries" && data.lookups.find((p) => search === "lookup:" + p.id);
   const gateway = page === "queries" && data.managed.find((d) => "is_gateway" in d && d.is_gateway && search === "served:" + d.id);
-  const term = (exact ? search.slice(5) : search).trim().toLowerCase();
+  const term = (exact ? search.slice(5) : search).trim().toLowerCase().replaceAll("[.]", ".");
   const filterLabel = gateway
     ? "Clients via " + gateway.name
-    : lookup ? "Lookup provider · " + lookup.name : exact ? term : search;
+    : lookup ? "Lookup provider · " + lookup.name : data.display(exact ? term : search);
   const activeGroups = useMemo(() => groups.filter(({ kind }) => selected[kind]?.length), [groups, selected]);
   const [hide, setHide] = useState<number[]>([]);
   const [sort, setSort] = useState({ col: initial ?? -1, desc: initial !== undefined });
@@ -712,8 +717,8 @@ export function Collection({
         .filter((r) => !segments.length || r.tags.some((tag) => segments.includes(tag)))
         .sort((a, b) => {
           if (sort.col < 0) return 0;
-          const x = a.cells[sort.col]!.key,
-            y = b.cells[sort.col]!.key;
+          const x = a.cells[sort.col]?.key ?? "",
+            y = b.cells[sort.col]?.key ?? "";
           return (
             (sort.desc ? -1 : 1) *
             (typeof x === "number" && typeof y === "number"
@@ -753,12 +758,15 @@ export function Collection({
     const observer = new ResizeObserver(([e]) => {
       if (e) measure(e.contentRect.width);
     });
-    observer.observe(frame.current!);
+    if (frame.current) observer.observe(frame.current);
     return () => observer.disconnect();
   }, []);
   const optional = visible.filter((c) => c.priority > 1).sort((a, b) => b.priority - a.priority);
   const minimum = () => visible.reduce((sum, c) => sum + c.width, 0);
-  while (minimum() > width - 18 && optional.length) visible.splice(visible.indexOf(optional.shift()!), 1);
+  for (const column of optional) {
+    if (minimum() <= width - 18) break;
+    visible.splice(visible.indexOf(column), 1);
+  }
   const min = minimum();
   const folded = (index: number) => !hide.includes(index) && !visible.some((c) => c.i === index);
   const inlineType = page === "unifi" && folded(1),
@@ -769,7 +777,7 @@ export function Collection({
     const exported = new Date().toISOString();
     const criteria: Record<string, unknown> = {};
     for (const { kind } of activeGroups) {
-      const ids = selected[kind]!;
+      const ids = selected[kind] ?? [];
       criteria[kind] = kind === "trial" ? ids.map((id) => {
         const [profile, bundle] = id.split("/");
         return { profile, bundle };
@@ -787,7 +795,7 @@ export function Collection({
       queries: filtered.map(({ log, values }) => ({
         ...log,
         device_id: values?.device?.[0],
-        lookups: lookupsOf(log!),
+        lookups: log ? lookupsOf(log) : [],
       })),
     };
     saveFile("picket-queries-" + exported.replaceAll(":", "-") + ".json", JSON.stringify(snapshot, null, 2), "application/json");
@@ -800,7 +808,7 @@ export function Collection({
   const searchChip = term && (
     <button
       className="clear-filter"
-      aria-label={"Clear filter " + (lookup || gateway ? filterLabel : search)}
+      aria-label={"Clear filter " + filterLabel}
       onClick={() => {
         updateScope("", selected);
         reset();
@@ -825,7 +833,7 @@ export function Collection({
       <div className="toolbar">
         {page === "queries" ? (
           <DecisionFilters
-            decisions={matches.map((row) => row.tags[0]!)}
+            decisions={matches.map((row) => required(row.tags[0], "query outcome"))}
             selected={segments}
             onChange={(next) => {
               updateScope(search, { ...selected, decision: next });
@@ -914,7 +922,7 @@ export function Collection({
               <button
                 key={kind + ":" + key}
                 className="clear-filter"
-                aria-label={"Clear " + kind + " filter" + (selected[kind]!.length > 1 ? " " + (option?.text ?? key) : "")}
+                aria-label={"Clear " + kind + " filter" + ((selected[kind]?.length ?? 0) > 1 ? " " + (option?.text ?? key) : "")}
                 onClick={() => changeFilter(kind, key)}
               >
                 {missingStation ? <DeviceLabel device={missingStation} /> : (option?.chip ?? option?.label ?? key)}
@@ -968,7 +976,7 @@ export function Collection({
         >
           <colgroup>
             {visible.map(({ i, width }) => (
-              <col key={i} style={{ width: (width / min) * 100 + "%" }} />
+              <col key={i} style={{ width: `${(width / min) * 100}%` }} />
             ))}
           </colgroup>
           <thead>
@@ -1002,28 +1010,33 @@ export function Collection({
                   if (!(e.target as Element).closest("a, button")) select(r.id);
                 }}
               >
-                {visible.map(({ i, right }) => (
+                {visible.map(({ i, right }) => {
+                  const value = required(r.cells[i], "table cell");
+                  return (
                   <td
                     key={i}
                     className={right ? "right" : ""}
-                    title={String(typeof r.cells[i]!.text === "string" ? r.cells[i]!.text : r.cells[i]!.key)}
+                    title={value.time ? undefined : String(typeof value.text === "string" ? value.text : value.key)}
                   >
                     {i === 0 ? (
                       <a {...rowLink(r.id)}>
-                        {r.cells[i]!.text}
+                        {value.text}
                         {inlineFeedStatus && r.values?.status?.includes("Needs attention") && (
-                          <small className="folded-device">{r.cells[1]!.text}</small>
+                          <small className="folded-device">{r.cells[1]?.text}</small>
                         )}
-                        {inlineType && <small className="folded-device">{r.cells[1]!.text}</small>}
-                        {inlineGuard && r.cells[2]!.key !== "—" && (
-                          <small className="folded-device">Guard · {r.cells[2]!.text}</small>
+                        {inlineType && <small className="folded-device">{r.cells[1]?.text}</small>}
+                        {inlineGuard && r.cells[2]?.key !== "—" && (
+                          <small className="folded-device">Guard · {r.cells[2]?.text}</small>
                         )}
                       </a>
+                    ) : value.time ? (
+                      <a {...rowLink(r.id)} tabIndex={-1}>{value.text}</a>
                     ) : (
-                      r.cells[i]!.text
+                      value.text
                     )}
                   </td>
-                ))}
+                  );
+                })}
               </tr>
             ))}
           </tbody>

@@ -48,7 +48,7 @@ function signature(text: string): ImportedRule | undefined {
   const header = text.slice(0, start).trim().toLowerCase().split(/\s+/);
   const [action, protocol] = header;
   const arrow = header.findIndex((part) => ["->", "<>", "<-"].includes(part));
-  if (!/^(alert|drop|reject(?:src|dst|both)?|pass)$/.test(action!) || arrow < 4 || arrow + 3 > header.length) return;
+  if (!/^(alert|drop|reject(?:src|dst|both)?|pass)$/.test(action ?? "") || arrow < 4 || arrow + 3 > header.length) return;
   const rule: ImportedRule = { text, name: "", does: "block", recordKind: "source" };
   if (action === "pass" || header[arrow] !== "->") return rule;
   const src = header.slice(2, arrow).join(" ");
@@ -75,9 +75,9 @@ function parseRule(text: string, format: FeedFormat, mispType?: string): Importe
     if (/^\/.+\/$/.test(text)) return { ...base, recordKind: "regex" };
     if (/##.+/.test(text)) return { ...base, recordKind: "browser" };
     const adblock = /^(@@)?\|\|([a-z0-9_.-]+)\^(?:\$dnsrewrite=NOERROR;CNAME;([a-z0-9_.-]+))?$/i.exec(text);
-    if (adblock && domain.test(adblock[2]!)) {
+    if (adblock?.[2] && domain.test(adblock[2])) {
       const cname = adblock[3];
-      return { text, name: adblock[2]!.toLowerCase(), does: cname ? "rewrite" : adblock[1] ? "allow" : "block", cname };
+      return { text, name: adblock[2].toLowerCase(), does: cname ? "rewrite" : adblock[1] ? "allow" : "block", cname };
     }
   }
   if (format !== "hosts" && address(text)) return { ...base, recordKind: "ip" };
@@ -164,16 +164,22 @@ export function parseList(input: string, format: FeedFormat, target?: Feed, repl
   let lines: string[];
   let mispType: string | undefined;
   if (kind === "json-export") {
-    const { picket_feed_export, entries } = JSON.parse(input);
+    const json: unknown = JSON.parse(input);
+    if (!json || typeof json !== "object" || !("picket_feed_export" in json) || !("entries" in json))
+      throw Error("Choose a valid Picket JSON export.");
+    const { picket_feed_export, entries } = json;
     if (picket_feed_export !== 1 || !Array.isArray(entries) ||
-      !entries.every((e) => typeof e?.raw === "string" && !/[\r\n]/.test(e.raw)))
+      !entries.every((e: unknown): e is { raw: string } => !!e && typeof e === "object" && "raw" in e && typeof e.raw === "string" && !/[\r\n]/.test(e.raw)))
       throw Error("Choose a valid Picket JSON export.");
     lines = entries.map((e) => e.raw);
     mispType = declared?.misp_type;
   } else if (format === "misp-warninglist") {
     if (kind !== "misp-export" && kind !== "misp-list") throw Error("Choose a MISP warning list in JSON format.");
-    const { type, list } = JSON.parse(input);
-    if (!Array.isArray(list) || !list.every((line) => typeof line === "string" && !/[\r\n]/.test(line)))
+    const json: unknown = JSON.parse(input);
+    if (!json || typeof json !== "object" || !("list" in json) || !("type" in json) || typeof json.type !== "string")
+      throw Error("Choose a MISP warning list in JSON format.");
+    const { type, list } = json;
+    if (!Array.isArray(list) || !list.every((line: unknown): line is string => typeof line === "string" && !/[\r\n]/.test(line)))
       throw Error("The warning list must contain single-line strings.");
     lines = list;
     mispType = type;
@@ -191,7 +197,7 @@ export function parseList(input: string, format: FeedFormat, target?: Feed, repl
     if (!mispType && (!text || isComment(text, format))) continue;
     const value = ruleValue(text, format);
     const rule = value.trim() && parseRule(value, format, mispType);
-    if (!rule) throw Error("Unsupported " + format + " rule on line " + (i + 1) + ". No changes made.");
+    if (!rule) throw Error(`Unsupported ${format} rule on line ${(i + 1)}. No changes made.`);
     rules.set(value, rule);
   }
   // A manual list can have all its rules commented out.
@@ -217,7 +223,7 @@ export function downloadList(feed: Feed, rules: string[], json: boolean, partial
         marker + " name: " + name,
         marker + " format: " + format,
         marker + " format_options: " + JSON.stringify(format_options),
-        marker + " category: " + category,
+        marker + " category: " + (category ?? "mixed"),
         "",
         feed.source ?? rules.join("\n") + "\n",
       ].join("\n");

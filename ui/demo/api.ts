@@ -1,3 +1,4 @@
+import { required } from "./required";
 // The demo's stand-in for core's UI API (DESIGN §10): answers `/api/ui/v1/*` from the seeded
 // state, applies the changes the validated journeys make (profiles, a bundle's
 // feeds) and lets them travel to the edges over a few seconds, the way a real save is
@@ -149,11 +150,12 @@ function edgeStatus(s: DemoState, id: string, template: Record<string, unknown>)
   const e = s.edges.find((x) => x.def.id === id);
   if (!e) return null;
   const c = s.config[id];
+  if (!c) return null;
   const named = [
     ...s.bundles.map((b) => ({
       kind: "bundle",
       target: b.def.id ?? "",
-      id: b.named[id],
+      id: required(b.named[id], "named bundle"),
       named_at: iso(b.builtAt),
       active_at: b.active[id] === b.named[id] ? iso(b.builtAt + APPLY_MS) : null,
       lag_s: 9,
@@ -246,7 +248,8 @@ function decisionLines(records: LogRecord[], q: URLSearchParams, now: number) {
       for (const r of records) {
         if (r.decision !== d) continue;
         const i = Math.floor((Date.parse(r.ts) / 1000 - start) / step);
-        if (i >= 0 && i < buckets) points[i][1] += 1;
+        const point = points[i];
+        if (point) point[1] += 1;
       }
       return { name: "decisions", labels: { decision: d }, edge: null, points };
     }),
@@ -363,7 +366,7 @@ function fixture(s: DemoState, path: string, q: URLSearchParams): Answer | null 
   if (path in fx) return ok(fx[path]);
   // A detail read of a seeded object: the captured object of the same kind, for its shape.
   const m = /^\/([a-z-]+)\/([^/]+)(\/.*)?$/.exec(path);
-  if (m && FIXTURE_ID[m[1]]) {
+  if (m?.[1] && FIXTURE_ID[m[1]]) {
     const alt = `/${m[1]}/${FIXTURE_ID[m[1]]}${m[3] ?? ""}`;
     if (alt in fx) return ok(fx[alt]);
   }
@@ -425,13 +428,13 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
       return e ? ok(edgeView(e, s)) : notFound("edge");
     }
     if (seg[0] === "edges" && seg[2] === "status") {
-      const st = edgeStatus(s, seg[1], s.fixtures["/edges/e-cacc845b/status"] as Record<string, unknown>);
+      const st = edgeStatus(s, seg[1] ?? "", s.fixtures["/edges/e-cacc845b/status"] as Record<string, unknown>);
       return st ? ok(st) : notFound("edge");
     }
     // Profiles and edges with live defaults (#71): what each sets here, what it inherits.
     if (seg[0] === "profiles" && seg[2] === "resolved") {
       const p = s.profiles.find((x) => x.id === seg[1]);
-      const intent = intents(s, "profiles").get(seg[1]);
+      const intent = intents(s, "profiles").get(seg[1] ?? "");
       if (!p) return notFound("profile");
       // What it runs with is what a read of it answers (its `system` included).
       if (intent) return ok({ ...profileIntentView({ ...intent, system: p.system }), effective: p });
@@ -440,7 +443,7 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
     if (seg[0] === "edges" && seg[2] === "resolved") {
       const e = s.edges.find((x) => x.def.id === seg[1]);
       if (!e) return notFound("edge");
-      const intent = intents(s, "edges").get(seg[1]);
+      const intent = intents(s, "edges").get(seg[1] ?? "");
       const runs = edgeView(e, s) as Record<string, unknown>;
       const { status: _status, gateway_id: _gateway, ...def } = runs;
       return ok(intent ? { ...edgeIntentView(intent, demoRetentionH(s)), effective: def } : edgeResolvedView(runs));
@@ -454,16 +457,16 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
     if (named && !deviceMacOf(s, named)) return { status: 400, body: { error: { code: "bad_request", message: "device: no edge's UniFi controller lists a device with this ID" } } };
     if (path === "/devices") return ok({ items: devicesOf(s).map((d) => ({ ...d, id: deviceIdOf(s, d.mac) })), total: s.devices.length, complete: true, next_cursor: null });
     if (seg[0] === "devices" && seg.length === 2) {
-      const mac = deviceMacOf(s, seg[1]);
+      const mac = deviceMacOf(s, seg[1] ?? "");
       if (!mac) return notFound("device");
       const seen = devicesOf(s).find((x) => x.key === mac) ?? { key: mac, mac, macs: [mac], addresses: [], queries: 0, blocked: 0 };
       return ok({ ...seen, id: seg[1] });
     }
     if (seg[0] === "devices" && seg[2] === "protection") {
-      const mac = deviceMacOf(s, seg[1]);
+      const mac = deviceMacOf(s, seg[1] ?? "");
       return mac ? ok(protectionOf(s, mac, q, now)) : notFound("device");
     }
-    if (seg[0] === "profiles" && seg[2] === "reach") return ok(reachOf(s, seg[1], now));
+    if (seg[0] === "profiles" && seg[2] === "reach") return ok(reachOf(s, seg[1] ?? "", now));
     if (path === "/feeds") return ok(page(s.feeds));
     if (seg[0] === "feeds" && seg.length === 2) {
       const f = s.feeds.find((x) => x.id === seg[1]);

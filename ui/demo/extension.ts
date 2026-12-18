@@ -53,9 +53,9 @@ export function packagedBuilds(dist: string): DemoBuild[] {
   }
   const packaged = entries.flatMap((e) => {
     const m = NAME.exec(e.name);
-    if (!e.isFile() || !m || m[1].includes("..")) return [];
+    if (!e.isFile() || !m?.[1] || !m[2] || m[1].includes("..")) return [];
     try {
-      return [build(m[2].split(".")[0], m[1], e.name, readFileSync(path.join(dist, e.name)))];
+      return [build(m[2].split(".")[0] ?? "", m[1], e.name, readFileSync(path.join(dist, e.name)))];
     } catch {
       return [];
     }

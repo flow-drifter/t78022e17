@@ -929,7 +929,7 @@ input::placeholder {
   padding: 0;
   margin: 7px 0;
 }
-.name > .lucide:is(.amber, .red, .blue),
+.name > .lucide:is(.amber, .red, .blue, .gray),
 .linkrow > .lucide:is(.amber, .green) {
   color: var(--tone);
 }
@@ -1015,6 +1015,8 @@ input::placeholder {
   inset: 0;
   z-index: 1;
 }
+/* Keep timestamp hover targets above the stretched link, with the same row destination. */
+.grid tbody tr[aria-selected] time,
 .grid tbody tr[aria-selected] button {
   position: relative;
   z-index: 2;
@@ -1522,19 +1524,20 @@ a:hover .profile {
 .tab-body[data-panel="Recorded evidence"] .list-foot {
   padding: 0 0 10px;
 }
-.evidence-record,
-.evidence-links {
+.evidence-record {
   display: flex;
   justify-content: space-between;
   align-items: baseline;
   gap: 8px;
   overflow-wrap: anywhere;
-}
-.evidence-record {
   margin-bottom: 10px;
 }
-.evidence-links {
-  flex-wrap: wrap;
+.edge-fields small + .rule,
+.rule-check > div + .rule,
+.facts + .rule,
+.rule + .rule,
+.section > :is(.facts, .rule) + p,
+.facts + .check-history {
   margin-top: 12px;
 }
 .rule {
@@ -2607,7 +2610,6 @@ a:hover .profile {
 /* Actions and modal editors */
 .editor-head,
 .editor-footer,
-.event,
 .inheritance,
 .edge-group summary {
   display: flex;
@@ -2622,13 +2624,13 @@ a:hover .profile {
   margin: 9px 0;
 }
 .quick-actions {
-  padding: 15px;
+  padding: 16px;
 }
 .quick-actions > div {
   display: flex;
   gap: 7px;
   flex-wrap: wrap;
-  margin-top: 13px;
+  margin-top: 12px;
 }
 .quick-actions .action {
   min-width: 0;
@@ -2681,6 +2683,10 @@ a:hover .profile {
   z-index: 110;
   pointer-events: none;
 }
+.time-hint {
+  white-space: pre-line;
+  font-variant-numeric: tabular-nums;
+}
 .action-description {
   line-height: 1.5;
   max-width: min(275px, 100vw - 20px);
@@ -2712,10 +2718,6 @@ a:hover .profile {
 }
 .primary.destructive:hover {
   background: #cc3849;
-}
-.event {
-  padding-top: 11px;
-  color: var(--muted);
 }
 .editor {
   position: fixed;
@@ -4104,6 +4106,13 @@ a:hover .profile {
 .check-history li + li, .check-history .list-foot {
   border-top: 1px solid var(--soft);
 }
+.check-history ol:last-child li:last-child {
+  padding-bottom: 0;
+}
+.check-history li.row time {
+  color: var(--muted);
+}
+.check-history li.row,
 .check-history li .row {
   justify-content: space-between;
   flex-wrap: wrap;

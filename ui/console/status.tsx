@@ -1,6 +1,8 @@
+import { required } from "../demo/required";
+import { timestamp, relativeTime } from "./time";
 import { useMemo, type ReactNode } from "react";
 import { ChevronDown, Cpu, HardDrive, ListChecks, ScrollText, TriangleExclamationPoint, type LucideIcon } from "lucide-react";
-import { age, fmt, windowTime, type Data, type Session } from "./model";
+import { fmt, windowTime, type Data, type Session } from "./model";
 import { delivery } from "./delivery";
 import { ChartBars, FactList } from "./shared";
 
@@ -29,7 +31,7 @@ function StatusRow({
 }
 
 const size = (bytes?: number | null) =>
-  bytes == null ? "—" : bytes >= 2 ** 30 ? (bytes / 2 ** 30).toFixed(1) + " GiB" : Math.round(bytes / 2 ** 20) + " MiB";
+  bytes == null ? "—" : bytes >= 2 ** 30 ? (bytes / 2 ** 30).toFixed(1) + " GiB" : `${Math.round(bytes / 2 ** 20)} MiB`;
 
 // Keep the high-volume metrics request local to this page.
 export function SystemStatus({ demo, data }: { demo: Session; data: Data }) {
@@ -43,7 +45,7 @@ export function SystemStatus({ demo, data }: { demo: Session; data: Data }) {
         <StatusRow icon={Cpu} title="Picket Core" summary={"v" + core.version}>
           <FactList
             rows={[
-              ...(core.started_at ? [["Started", age(core.started_at)] as const] : []),
+              ...(core.started_at ? [["Started", relativeTime(core.started_at)] as const] : []),
               ["CPU (one core)", cpu == null ? "—" : (cpu / (chart.step_s * 10)).toFixed(1) + "%"],
               ["Memory", size(latest("core_rss"))],
             ]}
@@ -68,7 +70,7 @@ export function SystemStatus({ demo, data }: { demo: Session; data: Data }) {
           {gap && (
             <p>
               {last
-                ? "Last complete interval ended " + windowTime(last.end) + ". Stripes mark missing readings."
+                ? <>Last complete interval ended {timestamp(last.end)}. Stripes mark missing readings.</>
                 : "No complete readings in the last 24 hours."}
             </p>
           )}
@@ -91,13 +93,13 @@ export function SystemStatus({ demo, data }: { demo: Session; data: Data }) {
                 points={points.map((p) => ({ ...p, parts: p.total === null ? [] : [["gold", p.total, "Lost"]] }))}
               />
               <div className="ticks">
-                <span>{windowTime(points[0].time)}</span>
-                <span>{windowTime(points.at(-1)!.end)}</span>
+                <span>{timestamp(required(points[0], "first point").time, windowTime(required(points[0], "first point").time))}</span>
+                <span>{timestamp(required(points.at(-1), "last point").end, windowTime(required(points.at(-1), "last point").end))}</span>
               </div>
             </>
           )}
         </StatusRow>
-        <StatusRow icon={ListChecks} title="Background jobs" summary={jobs.light_depth + jobs.heavy_depth + " waiting"}>
+        <StatusRow icon={ListChecks} title="Background jobs" summary={`${jobs.light_depth + jobs.heavy_depth} waiting`}>
           <FactList
             rows={[
               ["Light jobs waiting", jobs.light_depth],
@@ -113,7 +115,7 @@ export function SystemStatus({ demo, data }: { demo: Session; data: Data }) {
               ["Disk capacity", size(latest("core_disk_size"))],
               ...chart.series
                 .filter((s) => s.name === "db_bytes")
-                .map((s) => ["Database · " + s.labels.db, size(s.points.at(-1)?.[1])] as const),
+                .map((s) => ["Database · " + (s.labels.db ?? "Unknown"), size(s.points.at(-1)?.[1])] as const),
             ]}
           />
         </StatusRow>

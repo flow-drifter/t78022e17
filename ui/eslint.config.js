@@ -126,7 +126,14 @@ export default tseslint.config(
     },
   },
   {
+    files: ["console/verify*.mjs"],
+    extends: [js.configs.recommended],
+    languageOptions: { ecmaVersion: 2023, globals: { ...globals.node, ...globals.browser } },
+    rules: { "no-restricted-syntax": ["error", ...htmlSinks] },
+  },
+  {
     files: ["console/**/*.{ts,tsx}"],
+    extends: [...tseslint.configs.strictTypeChecked],
     languageOptions: {
       globals: globals.browser,
       parserOptions: { projectService: true, tsconfigRootDir: import.meta.dirname },
@@ -135,6 +142,9 @@ export default tseslint.config(
     rules: {
       "no-restricted-syntax": ["error", ...htmlSinks, ...safetyBans],
       "react-hooks/rules-of-hooks": "error",
+      "react-hooks/exhaustive-deps": "error",
+      "@typescript-eslint/no-confusing-void-expression": ["error", { ignoreArrowShorthand: true }],
+      "@typescript-eslint/restrict-template-expressions": ["error", { allowNumber: true }],
       "@typescript-eslint/no-floating-promises": "error",
     },
   },

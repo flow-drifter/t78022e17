@@ -1,3 +1,4 @@
+import { relativeTime } from "./time";
 import { KEY_RE } from "../src/features/edges/facts";
 import { icons } from "./icons";
 import { useState, type ReactNode, type ComponentProps } from "react";
@@ -14,7 +15,7 @@ import {
   KeyRound,
 } from "lucide-react";
 import { at } from "../src/test/layers";
-import { age, queryTime, type GuardReport, type Data } from "./model";
+import { type GuardReport, type Data } from "./model";
 import { DeviceArt } from "./art";
 import { Action, QuickActions, NameField, InlineEdit } from "./actions";
 import {
@@ -118,7 +119,7 @@ export function NewEdge({ ctx, cancel }: { ctx: DetailProps; cancel: () => void 
     <>
       <InlineEdit
         dirty
-        unsaved={request ? name !== (request.claimed_name ?? "") : !!(name || key)}
+        unsaved={request ? name !== (request.claimed_name) : !!(name || key)}
         submit={request ? "Approve edge" : "Add edge"}
         cancel={cancel}
         apply={add}
@@ -147,8 +148,8 @@ export function NewEdge({ ctx, cancel }: { ctx: DetailProps; cancel: () => void 
             <>
               <FactList
                 rows={[
-                  ["Reported address", request.addr ?? "Unknown"],
-                  ["Last request", age(request.last_seen)],
+                  ["Reported address", request.addr || "Unknown"],
+                  ["Last request", relativeTime(request.last_seen)],
                 ]}
               />
               <code className="rule">{request.key}</code>
@@ -192,7 +193,8 @@ export function EdgeSettings({
 }) {
   const { data, demo, changed, overridesOnly } = ctx;
   const { id } = edge;
-  const { stored, inherited, source } = demo.edgeView(edge.id);
+  const view = demo.edgeView(edge.id);
+  const { stored, inherited } = view;
 
   const [draft, set] = useState(stored);
   // A controller-managed gateway has an independent UniFi alias.
@@ -225,8 +227,8 @@ export function EdgeSettings({
     const root = next as Record<string, unknown>;
     const group = leaf ? ((root[parent] ??= {}) as Record<string, unknown>) : root;
     if (value === undefined) {
-      delete group[leaf ?? parent];
-      if (leaf && !Object.keys(group).length) delete root[parent];
+      Reflect.deleteProperty(group, leaf ?? parent);
+      if (leaf && !Object.keys(group).length) Reflect.deleteProperty(root, parent);
     } else group[leaf ?? parent] = value;
     set(next);
   }
@@ -243,7 +245,7 @@ export function EdgeSettings({
         const n = Number(raw);
         const unlimited = key === "logging.ssd_spool_max_mib" && (raw === "" || raw === null);
         if (!unlimited && (raw === "" || !Number.isInteger(n) || n < min || n > max)) {
-          throw Error(label + " must be a whole number from " + min + " to " + max + ".");
+          throw Error(`${label} must be a whole number from ${min} to ${max}.`);
         }
         const [parent, leaf] = key.split(".") as [string, string?];
         const root = next as Record<string, unknown>;
@@ -266,6 +268,9 @@ export function EdgeSettings({
     setReplace(false);
     changed("Changes saved");
   }
+  function fieldText(value: unknown, fallback = "") {
+    return typeof value === "string" || typeof value === "number" || typeof value === "boolean" ? String(value) : fallback;
+  }
   function renderSetting([key, label, min, max]: Setting) {
     const override = at(draft, key);
     const baseline = at(inherited, key);
@@ -276,8 +281,8 @@ export function EdgeSettings({
         inline
         key={key}
         label={label}
-        source={source(key)}
-        baseline={typeof baseline === "boolean" ? (baseline ? "On" : "Off") : String(baseline ?? "No cap")}
+        source={view.source(key)}
+        baseline={typeof baseline === "boolean" ? (baseline ? "On" : "Off") : fieldText(baseline, "No cap")}
         reset={override !== undefined ? () => edit(key) : undefined}
       >
         {min === undefined ? (
@@ -289,7 +294,7 @@ export function EdgeSettings({
             type="number"
             min={min}
             max={max}
-            value={String(value ?? "")}
+            value={fieldText(value)}
             onChange={(e) => edit(key, e.target.value)}
           />
         )}
@@ -300,7 +305,7 @@ export function EdgeSettings({
     const before = at(stored, key);
     const after = at(draft, key);
     if (before === undefined || after === undefined) return before !== after;
-    return String(before ?? "") !== String(after ?? "");
+    return fieldText(before) !== fieldText(after);
   }
   const nameField = <NameField label="Edge name" saved={stored.name ?? ""} name={name} set={setName} />;
   const dirty = clear || replace || name !== stored.name || fields.some(([key]) => isEdited(key));
@@ -322,7 +327,7 @@ export function EdgeSettings({
         <OverrideFilter title="Picket edge" count={count} ctx={ctx} />
         {overridesOnly &&
           overrides.map(({ title, settings }) => (
-            <Section key={title} title={title} icon={sections[title]!.icon}>
+            <Section key={title} title={title} icon={sections[title]?.icon}>
               {settings.map(renderSetting)}
             </Section>
           ))}
@@ -475,7 +480,7 @@ function GuardDetails({ edge, ctx }: Props) {
         <FactList
           rows={[
             ["Version", report.version],
-            ["Last self-test", <span title={queryTime(report.checkedAt)}>{age(report.checkedAt / 1000)}</span>],
+            ["Last self-test", relativeTime(report.checkedAt / 1000)],
             ["Repairs", report.repairs],
           ]}
         />
@@ -494,13 +499,13 @@ export function EdgeDetails({ edge, ctx }: Props) {
           <FactList
             rows={[
               ...(edge.gateway && edge.gateway.name !== edge.name ? [["Edge name", edge.name] as const] : []),
-              ["Last seen", age(edge.lastSeen / 1000)],
+              ["Last seen", relativeTime(edge.lastSeen / 1000)],
             ]}
           />
         </Section>
       ) : edge.lastSeen ? (
         <OfflineNotice edge={edge.id} ctx={ctx}>
-          Picket edge {edge.name} last reported {age(edge.lastSeen / 1000)}. Settings may be out of date.
+          Picket edge {edge.name} last reported {relativeTime(edge.lastSeen / 1000)}. Settings may be out of date.
         </OfflineNotice>
       ) : (
         <Note>Waiting for the first report from this edge.</Note>

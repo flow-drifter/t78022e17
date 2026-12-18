@@ -1,4 +1,3 @@
-import { escapeControl } from "../src/lib/text";
 import { useState } from "react";
 import { Timer, ShieldBan, ShieldCheck, RotateCcwClock, SearchCheck } from "lucide-react";
 import { traceOf } from "../demo/trace";
@@ -10,7 +9,7 @@ import type { DetailProps } from "./inventory";
 import { lookupId, names, MAX_ALLOW_HOURS, type Log } from "./model";
 
 const time = (us: number) =>
-  us < 1000 ? Math.round(us) + " µs" : (us / 1000).toLocaleString("en-US", { maximumFractionDigits: 2 }) + " ms";
+  us < 1000 ? `${Math.round(us)} µs` : (us / 1000).toLocaleString("en-US", { maximumFractionDigits: 2 }) + " ms";
 const operations: Record<string, string> = {
   admission: "Admission and profile",
   query_filter: "Query filter",
@@ -44,7 +43,7 @@ function TimingRow({
   tone?: string;
   wait?: number;
 }) {
-  const pos = (us: number) => (100 * us) / scale + "%";
+  const pos = (us: number) => `${(100 * us) / scale}%`;
   return (
     <details className={"timing-row " + tone}>
       <summary>
@@ -201,7 +200,7 @@ function TemporaryAllow({ log, ctx }: { log: Log; ctx: DetailProps }) {
     <Action
       label="Allow temporarily"
       icon={<Timer />}
-      title={"Allow " + name + " temporarily?"}
+      title={"Allow " + data.display(name) + " temporarily?"}
       hint="Lift this block for one client until the chosen duration expires."
       submit="Allow temporarily"
       apply={() => {
@@ -219,11 +218,22 @@ function TemporaryAllow({ log, ctx }: { log: Log; ctx: DetailProps }) {
           onChange={setMinutes}
           options={[1, 5, 15, 30, 60, 240, 480, 1440, 2880, MAX_ALLOW_HOURS * 60].map((n) => [
             String(n),
-            n === 1 ? "1 minute" : n < 60 ? n + " minutes" : n === 60 ? "1 hour" : n / 60 + " hours",
+            n === 1 ? "1 minute" : n < 60 ? `${n} minutes` : n === 60 ? "1 hour" : `${n / 60} hours`,
           ])}
         />
       </div>
     </Action>
+  );
+}
+
+export function CheckLists({ checking, toggle }: { checking: boolean; toggle: () => void }) {
+  return (
+    <ActionHint hint="Show current allow and block matches for this name in the recorded profile. The original decision stays unchanged.">
+      <button className="action secondary" aria-pressed={checking} onClick={toggle}>
+        <SearchCheck />
+        Check lists
+      </button>
+    </ActionHint>
   );
 }
 
@@ -253,7 +263,7 @@ export function QueryActions({ log, ctx }: { log: Log; ctx: DetailProps }) {
         {log.decision === "block" && <TemporaryAllow log={log} ctx={ctx} />}
         {action &&
           (saved ? (
-            <UnavailableAction reason={"Already in " + feed?.name}>{icon}Rule added</UnavailableAction>
+            <UnavailableAction reason={"Already in " + (feed?.name ?? "feed")}>{icon}Rule added</UnavailableAction>
           ) : disabled ? (
             <UnavailableAction reason={disabled}>
               {icon}
@@ -267,7 +277,7 @@ export function QueryActions({ log, ctx }: { log: Log; ctx: DetailProps }) {
                 label={label}
                 hint={`Review a rule to ${block ? "block" : "allow"} this name and its subdomains for all profiles using ${feed.name}.`}
                 icon={icon}
-                title={(block ? "Block " : "Allow ") + name + "?"}
+                title={(block ? "Block " : "Allow ") + data.display(name) + "?"}
                 submit={block ? "Add block rule" : "Add allow rule"}
                 apply={() => {
                   demo.addRule(feed.id, line);
@@ -275,7 +285,7 @@ export function QueryActions({ log, ctx }: { log: Log; ctx: DetailProps }) {
                 }}
               >
                 <p>Add this rule to {feed.name} for the name and its subdomains. Recorded queries stay unchanged.</p>
-                <code className="rule">{line}</code>
+                <code className="rule">{data.display(line)}</code>
                 <p>Profiles using this {action} rule</p>
                 <div>
                   {reach.profiles.map(({ profile: p }) => (
@@ -294,12 +304,7 @@ export function QueryActions({ log, ctx }: { log: Log; ctx: DetailProps }) {
             )
           ))}
         {profile && (
-          <ActionHint hint="Show current allow and block matches for this name in the recorded profile. The original decision stays unchanged.">
-            <button className="action secondary" aria-pressed={checking} onClick={() => check(!checking)}>
-              <SearchCheck />
-              Check lists
-            </button>
-          </ActionHint>
+          <CheckLists checking={checking} toggle={() => check(!checking)} />
         )}
         <ActionHint hint="Filter the query log to this exact name across devices in the selected time range.">
           <a className="action secondary" {...go.link("queries", undefined, "name:" + log.qname)}>
@@ -334,7 +339,7 @@ export function CurrentLists({ ctx, profile, log }: {
             </div>
             {result.matches.map((m, i) => (
               <code key={i} className="rule">
-                {escapeControl(m.rule)}
+                {ctx.data.display(m.rule)}
               </code>
             ))}
           </div>

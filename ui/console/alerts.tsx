@@ -1,3 +1,4 @@
+import { timestamp, relativeTime } from "./time";
 import { escapeControl } from "../src/lib/text";
 import { CheckResults } from "./checks";
 import { useState } from "react";
@@ -5,14 +6,14 @@ import { CloudDownload, Network, Download, ArrowUpRight, Check, ShieldBan, Rotat
 import { ActionHint, Action, HeldActions, QuickActions, UnavailableAction } from "./actions";
 import { Pagination } from "./table";
 import { saveFile } from "./recovery";
-import { CurrentLists } from "./query";
-import { queryTime, matchesUpdate, age, fmt, type Data } from "./model";
+import { CheckLists, CurrentLists } from "./query";
+import { matchesUpdate, fmt, type Data } from "./model";
 import {
   FeedLink,
   Panels,
   Outcome,
   AlertIcon,
-  alertTone,
+  alertColour,
   DeviceLabel,
   GatewayLabel,
   Section,
@@ -25,8 +26,9 @@ import type { DetailProps } from "./inventory";
 
 function Overlap({ alert, ctx }: { alert: Data["alerts"][number]; ctx: DetailProps }) {
   const { data, go } = ctx;
-  const findings = alert.overlaps!;
+  const findings = alert.overlaps ?? [];
   const first = findings[0];
+  if (!first) return null;
   const warning = alert.kind === "safety_finding";
   function side(title: string, feedId?: string | null, bundleId?: string | null) {
     const feed = data.feeds.find((f) => f.id === feedId);
@@ -60,11 +62,11 @@ function Overlap({ alert, ctx }: { alert: Data["alerts"][number]; ctx: DetailPro
         </p>
         {findings.slice(0, 5).map((f, i) => (
           <LinkRow
-            key={f.value + i}
+            key={`${f.value}-${i}`}
             page="queries"
             go={go}
             search={"name:" + f.value}
-            label={f.value}
+            label={data.display(f.value)}
             meta="Queries"
             icon={<Globe />}
           />
@@ -82,17 +84,65 @@ type Evidence = ReturnType<DetailProps["demo"]["evidence"]>;
 export function AlertInspector(props: AlertProps) {
   const { alert, ctx } = props;
   const evidence = ctx.demo.evidence(alert.id);
-  const overview = <AlertOverview {...props} />;
-  if (!evidence.items.length && !evidence.answers.length && !evidence.examples.length) return overview;
+  const hasEvidence = !!(evidence.items.length || evidence.answers.length || evidence.examples.length);
   return (
     <Panels
       tab={ctx.tab}
       setTab={ctx.setTab}
       items={[
-        ["Overview", overview],
-        ["Recorded evidence", <RecordedEvidence {...props} evidence={evidence} />],
+        ["Overview", <AlertOverview {...props} />],
+        [hasEvidence ? "Recorded evidence" : "History", <>
+          {hasEvidence && <RecordedEvidence {...props} evidence={evidence} />}
+          <AlertHistory {...props} evidence={evidence} />
+        </>],
       ]}
     />
+  );
+}
+
+function AlertHistory({ alert, ctx, evidence }: AlertProps & { evidence: Evidence }) {
+  const edge = ctx.data.edges.find((e) => e.id === alert.edge);
+  const [offset, setOffset] = useState(0);
+  const events = alert.history.toReversed();
+  const pageSize = 6;
+  const logs = ctx.go.link("diagnostics", edge?.online ? edge.id : "core",
+    edge ? (edge.online ? "" : edge.id) : alert.feed_provider || alert.feed || "");
+  return (
+    <Section title="History" action={<a className="text-link" {...logs}>View logs <ArrowUpRight size={14} /></a>}>
+      <FactList rows={[
+        ["First seen", relativeTime(alert.first_seen)],
+        ["Occurrences", alert.count],
+        ["Type", alert.type === "security" ? "Security" : "Operational"],
+      ]} />
+      <div className="check-history">
+        <ol>
+          {events.slice(offset, offset + pageSize).map((entry, i) => {
+            // Live block events share the query time. Replays happen at feed update time.
+            const matches = alert.kind === "category_blocked" && entry.change === "raised"
+              ? evidence.items.filter((q) => q.ts === entry.at) : [];
+            const query = matches.length === 1 && ctx.data.queries.find((q) => q.id === matches[0]?.id);
+            let label = "Reopened";
+            if (entry.change === "resolved") label = alert.kind === "dns_redirect_repaired" ? "Repair verified" : "Resolved";
+            if (entry.change === "raised") {
+              label = offset + i === events.length - 1 ? "Alert opened" : "Detected again";
+              if (alert.kind === "dns_redirect_repaired") label = "Redirect missing";
+              if (alert.kind === "category_blocked") label = "Blocked query";
+              if (alert.kind === "category_answered") label = "Feed match";
+            }
+            return (
+              <li key={offset + i} className="row">
+                {query ? <a className="text-link" {...ctx.go.link("queries", query.id)}>
+                  {label} <ArrowUpRight size={14} />
+                </a> : label}
+                {relativeTime(entry.at)}
+              </li>
+            );
+          })}
+        </ol>
+        {events.length > pageSize && <Pagination count={events.length} total={events.length} start={offset}
+          setPage={setOffset} pageSize={pageSize} noun="events" />}
+      </div>
+    </Section>
   );
 }
 
@@ -104,16 +154,12 @@ function RecordedEvidence({ alert, ctx, evidence }: AlertProps & { evidence: Evi
   const profile = ctx.data.profiles.find((p) => p.id === record?.profile);
   const live = record && ctx.data.queries.some((q) => q.id === record.id);
   const match = record?.match;
-  const response = record?.response ? Uint8Array.from(atob(record.response), (c) => c.charCodeAt(0)) : undefined;
   function download() {
-    saveFile("picket-alert-" + alert.id + ".json", JSON.stringify({ alert, evidence }, null, 2), "application/json");
+    saveFile("picket-alert-" + alert.id + ".json", JSON.stringify({ alert: { ...alert, name: alert.title }, evidence }, null, 2), "application/json");
   }
   return (
     <>
-      <Section title="Recorded evidence" action={
-        <button className="text-link" onClick={download}><Download size={14} /> Export JSON</button>
-      }>
-        <p>Saved with this alert, even after the query log expires.</p>
+      <Section title="Recorded evidence">
         {record && (
           <>
             {items.length > 1 && (
@@ -122,8 +168,8 @@ function RecordedEvidence({ alert, ctx, evidence }: AlertProps & { evidence: Evi
             )}
             <div className="evidence-record">
               <div>
-                <h3>{record.qname}</h3>
-                <small>{queryTime(record.ts)} · {record.qtype}</small>
+                <h3>{ctx.data.display(record.qname)}</h3>
+                <small>{timestamp(record.ts)} · {record.qtype}</small>
               </div>
               <Outcome l={record} />
             </div>
@@ -132,45 +178,40 @@ function RecordedEvidence({ alert, ctx, evidence }: AlertProps & { evidence: Evi
               ...(record.clientName ? [["Source IP", record.source_addr] as const] : []),
               ["Profile", record.profileName ?? record.profile],
               ["Response", record.rcode],
-              ["Answer", record.answers.join(", ") || "—"],
+              ["Answer", record.answers.map(ctx.data.display).join(", ") || "—"],
               ...(match ? [
                 ["Block bundle", match.bundleName] as const,
-                ["Matching feed", match.feedName + (match.run ? " · run " + match.run : "")] as const,
+                ["Matching feed", match.feedName] as const,
               ] : []),
             ]} />
-            {match && <code className="rule">{escapeControl(match.rule)}</code>}
-            {response && (
-              <button className="text-link" onClick={() =>
-                saveFile("picket-" + record.id + ".dns", response, "application/dns-message")}>
-                <Download size={14} /> Raw DNS response · {response.length} bytes
-              </button>
-            )}
-            <div className="evidence-links">
-              {live ? (
-                <a className="text-link" {...ctx.go.link("queries", record.id)}>
-                  View query <ArrowUpRight size={14} />
-                </a>
-              ) : <small>The original query is no longer in the log.</small>}
-              {profile && (
-                <button className="text-link" aria-pressed={checking} onClick={() => check(!checking)}>
-                  {checking ? "Hide current lists" : "Check lists today"}
-                </button>
-              )}
-            </div>
+            {match && <code className="rule">{ctx.data.display(match.rule)}</code>}
+            {!live && <p>The original query is no longer in the log.</p>}
           </>
         )}
+        <p>Evidence stays with this alert when the query log expires.</p>
       </Section>
       {answers.map((answer) => (
         <Section key={answer.answer_id} title={answer.source === "validator" ? "DNSSEC validator" : "Recorded answer"}>
-          {answer.records.map((line, i) => <code className="rule" key={i}>{line}</code>)}
+          {answer.records.map((line, i) => <code className="rule" key={i}>{ctx.data.display(line)}</code>)}
         </Section>
       ))}
       {examples.map((example, i) => (
         <Section key={i} title="Answer mismatch">
-          <small>{queryTime(example.at)}</small>
-          <FactList rows={[["Query", (example.record as { qname?: string }).qname], ["Mismatch", example.kind]]} />
+          <small>{relativeTime(example.at)}</small>
+          <FactList rows={[["Query", ctx.data.display((example.record as { qname?: string }).qname ?? "")], ["Mismatch", example.kind]]} />
         </Section>
       ))}
+      <QuickActions>
+        {live && (
+          <ActionHint hint="Open the original request in Queries.">
+            <a className="action secondary" {...ctx.go.link("queries", record.id)}><Globe /> View query</a>
+          </ActionHint>
+        )}
+        {profile && <CheckLists checking={checking} toggle={() => check(!checking)} />}
+        <ActionHint hint="Download the alert and all retained evidence as a JSON file. Captured DNS replies are included as Base64.">
+          <button type="button" className="action secondary" onClick={download}><Download /> Export evidence</button>
+        </ActionHint>
+      </QuickActions>
       {record && profile && checking && <CurrentLists ctx={ctx} profile={profile} log={record} />}
     </>
   );
@@ -179,7 +220,7 @@ function RecordedEvidence({ alert, ctx, evidence }: AlertProps & { evidence: Evi
 function AlertOverview({ alert: a, ctx }: AlertProps) {
   const { data, demo, changed, go } = ctx;
   const open = a.state === "open";
-  const d = a.details as {
+  const d = (a.details ?? {}) as {
     name?: string;
     qname?: string;
     profile?: string;
@@ -201,23 +242,23 @@ function AlertOverview({ alert: a, ctx }: AlertProps) {
   const edge = data.edges.find((e) => e.id === a.edge);
   const feed = data.feeds.find((f) => f.id === a.feed);
   const bundle = data.bundles.find((b) => b.id === a.bundle);
-  const device = data.clients.find((c) => c.mac === d?.device);
-  const profile = data.profiles.find((p) => p.id === d?.profile);
-  const domain = d?.name || d?.qname;
-  const suggestion = d?.add_to_manual_block;
+  const device = data.clients.find((c) => c.mac === d.device);
+  const profile = data.profiles.find((p) => p.id === d.profile);
+  const domain = d.name || d.qname;
+  const suggestion = d.add_to_manual_block;
   const saved = suggestion && data.rules.some((r) => r.feed === suggestion.feed && r.text === suggestion.line);
   const held = feed && matchesUpdate(a, feed, feed.status.pending_update?.run) && feed.status.pending_update;
-  const rejected = feed && d?.status === "rejected" && matchesUpdate(a, feed, feed.status.latest_run?.id)
+  const rejected = feed && d.status === "rejected" && matchesUpdate(a, feed, feed.status.latest_run?.id)
     ? feed.status.latest_run : undefined;
   const guidance: Record<string, string> = {
     guard_missing:
       "Install Picket Guard on this gateway. Check that its self-test passes and the status changes to Enforcing. Resolving this alert alone leaves the gateway unprotected by Guard.",
     edge_offline:
       "Check power and connectivity at the site, then check when the edge last reported. Resolving this alert won’t reconnect the edge. The demo raises it again after eight seconds if still offline.",
-    category_blocked: d?.feeds?.some((f) => f.category === "security")
+    category_blocked: d.feeds?.some((f) => f.category === "security")
       ? "A security feed blocked this DNS request. Review the recorded reply and check the device for repeated attempts."
       : "The request was blocked. Check the query and the matching feed before deciding whether the device needs attention.",
-    category_answered: d?.unrecorded_answers
+    category_answered: d.unrecorded_answers
       ? "No full query was retained. Review the provider’s suggested rule before applying it."
       : "Check the device and its DNS profile. The feed now lists the requested domain.",
     dnssec_bogus: "Check the domain’s signatures and compare recent queries for validation failures.",
@@ -233,10 +274,10 @@ function AlertOverview({ alert: a, ctx }: AlertProps) {
     changed(action === "delete" ? "Alert deleted" : action === "resolve" ? "Alert resolved" : "Alert reopened");
   }
   const relatedFeeds = data.feeds.filter(
-    (f) => f.id !== feed?.id && (d?.feeds?.some((m) => m.feed === f.id) || f.id === suggestion?.feed),
+    (f) => f.id !== feed?.id && (d.feeds?.some((m) => m.feed === f.id) || f.id === suggestion?.feed),
   );
-  const query = domain && !d?.unrecorded_answers ? domain : undefined;
-  const recorded = query && d?.record && data.queries.find((q) => q.id === d.record);
+  const query = domain && !d.unrecorded_answers ? domain : undefined;
+  const recorded = query && d.record && data.queries.find((q) => q.id === d.record);
   const provider = open && a.kind === "feed_added" && data.providers.find((p) => p.id === a.feed_provider);
   const failedProvider = a.kind === "feed_provider_down" && data.providers.find((p) => p.id === a.feed_provider);
   const links = [
@@ -271,8 +312,8 @@ function AlertOverview({ alert: a, ctx }: AlertProps) {
   return (
     <>
       <div className="identity">
-        <div className={"emblem " + (open ? alertTone[a.severity] : "green")}>
-          {open ? <AlertIcon severity={a.severity} /> : <Check />}
+        <div className={"emblem " + alertColour(a)}>
+          <AlertIcon severity={a.severity} state={a.state} />
         </div>
         <div>
           <h2>{a.name}</h2>
@@ -280,19 +321,19 @@ function AlertOverview({ alert: a, ctx }: AlertProps) {
             <State tone={open ? "amber" : "green"}>
               {open ? "Open" : a.resolved_by_hand ? "Resolved" : "Cleared automatically"}
             </State>{" "}
-            · {a.severity} · {age(a.last_seen)}
+            · {a.severity} · {relativeTime(a.last_seen)}
           </div>
         </div>
       </div>
       {a.kind === "edge_activation_failed" && (
         <Section title="Application failure">
-          <p>{d.reason}</p>
+          <p>{escapeControl(d.reason ?? "")}</p>
           <p>{open ? "Check the gateway logs for the failed change." : "The gateway later confirmed the settings were active."}</p>
         </Section>
       )}
       {repaired && (
         <Section title="Action taken">
-          <code className="rule">{d.rule}</code>
+          <code className="rule">{escapeControl(d.rule ?? "")}</code>
           <p>Picket recreated the missing UniFi rule and verified the redirect for TCP and UDP on port 53.</p>
           <small>Some DNS requests may have bypassed filtering before the repair.</small>
         </Section>
@@ -303,16 +344,16 @@ function AlertOverview({ alert: a, ctx }: AlertProps) {
           rows={a.checks}
           failure={rejected ? "Rejected" : "Failed"}
           facts={[
-            ["Checked", queryTime(a.last_seen)],
+            ["Checked", relativeTime(a.last_seen)],
             ...(rejected?.parse ? [
-              ["Run", String(rejected.id)] as const,
+              ["Feed update", `#${rejected.id}`] as const,
               ["Unreadable lines", fmt(rejected.parse.errors ?? 0) + " of " + fmt(rejected.parse.rule_lines ?? 0)] as const,
             ] : []),
           ]}
           details={<>
             {rejected?.parse?.error_samples?.map((line) => (
               <div className="rejected-line" key={line.line_no}>
-                <small>Line {line.line_no} · {line.reason}</small>
+                <small>Line {line.line_no} · {escapeControl(line.reason)}</small>
                 <code className="rule">{escapeControl(line.text)}</code>
               </div>
             ))}
@@ -321,9 +362,9 @@ function AlertOverview({ alert: a, ctx }: AlertProps) {
               : "Open the provider and select Check now. A successful check clears this alert."}</p>}
           </>}
         />
-      ) : a.kind === "feed_held" && d?.status === "held" ? (
-        <Section title={held ? "Review held update" : "Update at time of alert"} action={<small>Run {d.run}</small>}>
-          {(d.changes ?? (held ? held.changes : []))?.map((c) => (
+      ) : a.kind === "feed_held" && d.status === "held" ? (
+        <Section title={held ? "Review held update" : "Update at time of alert"} action={d.run && <small>Feed update #{d.run}</small>}>
+          {(d.changes ?? (held ? held.changes : [])).map((c) => (
             <div key={c.rule_type}>
               <div className="figures">
                 <div>
@@ -351,9 +392,9 @@ function AlertOverview({ alert: a, ctx }: AlertProps) {
           <Section title="Recommended action">
             <p>{guidance[a.kind]}</p>
             {a.kind === "feed_added" &&
-              d?.skipped?.map((path) => (
+              d.skipped?.map((path) => (
                 <code key={path} className="rule">
-                  {path}
+                  {escapeControl(path)}
                 </code>
               ))}
             {saved && <p className="green">Rule added to manual block feed</p>}
@@ -375,7 +416,7 @@ function AlertOverview({ alert: a, ctx }: AlertProps) {
             </a>
           </ActionHint>
         )}
-        {held && feed && <HeldActions feed={feed} ctx={ctx} />}
+        {held && <HeldActions feed={feed} ctx={ctx} />}
         {open && suggestion && !saved && (
           <Action
             label="Add to manual block feed"
@@ -388,7 +429,7 @@ function AlertOverview({ alert: a, ctx }: AlertProps) {
               changed("Rule added to manual block feed");
             }}
           >
-            <code className="rule">{escapeControl(suggestion.line)}</code>
+            <code className="rule">{data.display(suggestion.line)}</code>
             <p>
               This covers the domain and its subdomains for all profiles using this feed. Resolve the alert separately after
               review.
@@ -401,7 +442,7 @@ function AlertOverview({ alert: a, ctx }: AlertProps) {
         <Overlap alert={a} ctx={ctx} />
       ) : (
         links.length > 0 && (
-          <Section title={links.length === 1 ? links[0]! : "Related items"}>
+          <Section title={links.length === 1 ? links[0] : "Related items"}>
             {failedProvider && (
               <LinkRow {...related} page="providers" id={failedProvider.id} label={failedProvider.name} icon={<CloudDownload />} />
             )}
@@ -422,47 +463,13 @@ function AlertOverview({ alert: a, ctx }: AlertProps) {
             {relatedFeeds.map((f) => (
               <FeedLink key={f.id} feed={f} {...related} />
             ))}
-            {recorded && <LinkRow {...related} page="queries" id={recorded.id} label={query} icon={<Globe />} />}
+            {recorded && <LinkRow {...related} page="queries" id={recorded.id} label={data.display(query)} icon={<Globe />} />}
             {a.edge && !edge && <p>Edge removed</p>}
             {a.feed && !feed && <p>Feed removed</p>}
             {a.bundle && !bundle && <p>Bundle removed</p>}
           </Section>
         )
       )}
-      <Section
-        title="History"
-        action={
-          <a
-            className="text-link"
-            {...go.link(
-              "diagnostics",
-              edge?.online ? edge.id : "core",
-              edge ? (edge.online ? "" : edge.id) : a.feed_provider || a.feed || "",
-            )}
-          >
-            View logs <ArrowUpRight size={14} />
-          </a>
-        }
-      >
-        <FactList
-          rows={[
-            ["First seen", age(a.first_seen)],
-            ["Occurrences", a.count],
-            ["Type", a.type],
-          ]}
-        />
-        {a.history
-          .slice()
-          .reverse()
-          .map((entry, i) => (
-            <div className="event" key={i}>
-              {repaired
-                ? entry.change === "resolved" ? "Repair verified" : "Redirect missing"
-                : entry.change[0]?.toUpperCase() + entry.change.slice(1).replaceAll("_", " ")}
-              <small>{repaired ? queryTime(entry.at) : age(entry.at)}</small>
-            </div>
-          ))}
-      </Section>
       <div className="delete-row">
         <Action danger label="Delete" title="Delete this alert?" submit="Delete alert" apply={() => change("delete")}>
           <p>{a.name}</p>

@@ -41,10 +41,12 @@ try {
   assert.equal(await repaired.count(), 0);
   await p.locator(".segments button").filter({ hasText: "Resolved" }).click();
   assert.match(await repaired.innerText(), /Operational/);
-  await repaired.locator("a").click();
+  await repaired.locator("td:first-child > a").click();
   assert.match(await panel.innerText(), /recreated the missing UniFi rule/);
   assert.match(await panel.innerText(), /PicketEdge:DNS:Guest Wi-Fi:IPv4/);
+  await panel.getByRole("tab", { name: "History" }).click();
   assert.match(await panel.innerText(), /Repair verified/);
+  await panel.getByRole("tab", { name: "Overview" }).click();
   assert.equal(await panel.locator(".quick-actions").count(), 0);
   await panel.locator(".linkrow").filter({ hasText: "Guest Wi-Fi" }).click();
   await p.waitForURL("**#" + guest);

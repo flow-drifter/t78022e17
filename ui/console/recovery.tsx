@@ -21,7 +21,7 @@ export function LanCA({ ctx }: { ctx: Pick<DetailProps, "demo" | "data" | "chang
   const [zones, setZones] = useState(ca.zones.join(", "));
   const [review, confirm] = useState(false);
   const [hash, setHash] = useState("");
-  const bytes = "Picket preview root " + ca.version + " for " + ca.zones.join(", ") + ". Sample only.";
+  const bytes = `Picket preview root ${ca.version} for ${ca.zones.join(", ")}. Sample only.`;
   useEffect(() => {
     let current = true;
     void derFingerprint(new TextEncoder().encode(bytes)).then((f) => {

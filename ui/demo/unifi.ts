@@ -1,3 +1,4 @@
+import { required } from "./required";
 // Simulated controllers, one per connected edge. All writes, including policy previews, stay in
 // this demo instance.
 import type {
@@ -55,8 +56,8 @@ export function seedUniFi(devices: SeenDevice[], now: number, consoleIcon?: stri
     [home]: controller(home, "https://console.example"),
     [cabin]: controller(cabin, "https://cabin.example"),
   };
-  const base = { edge: home, generation: controllers[home].generation };
-  const atCabin = { edge: cabin, generation: controllers[cabin].generation };
+  const base = { edge: home, generation: required(controllers[home], "home controller").generation };
+  const atCabin = { edge: cabin, generation: required(controllers[cabin], "cabin controller").generation };
   const networks: NetworkView[] = [
     { ...base, id: ids.main, name: "Home", vlan: 1, subnets: ["192.0.2.1/24"], ipv6_pd: true, enabled: true, bindings: [] },
     { ...base, id: ids.guests, name: "Guest Wi-Fi", vlan: 20, subnets: ["198.51.100.1/24"], enabled: true, bindings: [] },
@@ -173,7 +174,7 @@ export function captureQueries(s: DemoState) {
       other.uplink?.port === link.port && other.uplink.switch_mac === link.switch_mac)
       .map(other => ({ name: other.name, mac: other.mac, device: isDevice(other) }));
     u.contexts.set(r.id, {
-      ...facts, ...link, site: sites[d.edge].id, edge: r.edge, record: r.id, at: r.ts, source_addr: r.source_addr, profile: r.profile,
+      ...facts, ...link, site: required(sites[d.edge], "site").id, edge: r.edge, record: r.id, at: r.ts, source_addr: r.source_addr, profile: r.profile,
       name: d.name, icon: client?.icon, device: !client, wired: !!link?.switch_mac, identity: "observed", location: located, confidence: located,
       located_at: link ? r.ts : null, resolved_at: r.ts, membership: [...d.profiles, ...d.allowed], membership_at: r.ts, flags: [], neighbours,
       parents: parentsOf(u, link),
@@ -224,7 +225,7 @@ function policies(s: DemoState, status: StatusView, now: number): PolicyRow[] {
         status: suspended || e.state !== "active" ? null : { ...policy, redirect, families: (["ipv4","ipv6"] as const).map(family => ({
           family, destination: policy.destination === "off" ? "off" : "active",
           dns: redirect && family === "ipv6" && policy.ipv6 === "reject" ? "reject" : dns,
-          target: redirect && family === "ipv4" ? n.subnets?.[0].split("/")[0] + ":5340" : null,
+          target: redirect && family === "ipv4" ? n.subnets?.[0]?.split("/")[0] + ":5340" : null,
         })) },
       } satisfies PolicyRow;
     });
@@ -425,7 +426,7 @@ function saveBindings(u: Inventory, change: BindingChanges, now: number): Answer
 }
 
 export function uniFi(s: DemoState, method: string, seg: string[], q: URLSearchParams, body: unknown, now: number): Answer {
-  const u = s.unifi, [, resource, id] = seg;
+  const u = s.unifi, [, resource = "", id] = seg;
   const status = delivery(s, now);
   if (method === "GET") return readInventory(s, resource, id, q, status, now);
   if (resource === "controllers" && id) return configureController(s, method, id, body, now, q.get("revision"));

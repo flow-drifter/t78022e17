@@ -1,3 +1,4 @@
+import { required } from "./required";
 // Seeded demo data (DESIGN §10): a small household-and-office install with enough going on to
 // review the UI without a core: three edges (one offline), profiles, devices, a day of
 // queries, a held feed update, new feeds to review and open alerts. Times are relative to the
@@ -306,7 +307,7 @@ function feed(template: FeedDef, id: string, name: string, provider: string | nu
 }
 
 type Rand = () => number;
-const pick = <T>(rand: Rand, xs: T[]) => xs[Math.floor(rand() * xs.length)];
+const pick = <T>(rand: Rand, xs: T[]) => required(xs[Math.floor(rand() * xs.length)], "sample choice");
 type Sample = { qname: string; decision: "allow" | "block" | "servfail" | "refused"; reason: unknown; answers: string[] };
 
 function sampleQuery(rand: Rand, kids: boolean): Sample {
@@ -315,10 +316,10 @@ function sampleQuery(rand: Rand, kids: boolean): Sample {
   let decision: "allow" | "block" | "servfail" = "allow";
   let reason: unknown = null;
   if (roll < 0.22) {
-    const candidates = Object.keys(LISTED).filter((n) => LISTED[n].bundle === "block-common" || kids);
+    const candidates = Object.keys(LISTED).filter((n) => LISTED[n]?.bundle === "block-common" || kids);
     qname = pick(rand, candidates);
     decision = "block";
-    reason = { step: 3, bundle: LISTED[qname].bundle, key: qname, kind: "subs", stage: "query" };
+    reason = { step: 3, bundle: required(LISTED[qname], "sample rule").bundle, key: qname, kind: "subs", stage: "query" };
   } else if (roll < 0.25 && kids) {
     qname = "videos.example.tv";
     reason = { step: 1, kind: "temp_allow", stage: "query", allow_id: "a-19" };
@@ -398,6 +399,7 @@ export function seed(fixtures: Fixtures, now = Date.now(), consoleIcon?: string)
   const edgeT = items<EdgeView>("/edges")[0];
   const profileT = items<ProfileDef>("/profiles")[0];
   const feedT = items<FeedDef>("/feeds").find((f) => f.id === "manual-block") ?? items<FeedDef>("/feeds")[0];
+  if (!edgeT || !profileT || !feedT) throw Error("Incomplete demo fixtures");
   const bundleDefs = items<BundleDef>("/bundles");
 
   const edges = [

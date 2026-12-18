@@ -1,3 +1,5 @@
+import { required } from "../demo/required";
+import { timestamp } from "./time";
 import { newKind } from "./catalog";
 import { useId, useRef, useState, type ReactNode } from "react";
 import { DeviceArt } from "./art";
@@ -27,12 +29,12 @@ import {
   Shuffle,
   ChartGantt,
   FileSearch,
+  RotateCcwClock,
   Settings,
   Network,
 } from "lucide-react";
 import {
   buckets,
-  queryTime,
   tickTime,
   shortestRange,
   rangeLabel,
@@ -71,7 +73,7 @@ export function OverrideFilter({
       onClick={ctx.toggleOverrides}
     >
       {ctx.overridesOnly ? <X size={14} /> : <Funnel size={14} />}
-      {count === 1 ? "1 override" : count + " overrides"}
+      {count === 1 ? "1 override" : `${count} overrides`}
     </button>
   );
   return title ? (
@@ -313,6 +315,7 @@ const panelIcons = {
   Overview: Binoculars,
   Timeline: ChartGantt,
   "Recorded evidence": FileSearch,
+  History: RotateCcwClock,
   Activity: ChartColumn,
   Records: List,
   File,
@@ -332,7 +335,7 @@ export function Panels({
   return (
     <Tabs.Root
       className="detail-tabs"
-      value={items.some(([n]) => n === tab) ? tab : items[0]![0]}
+      value={items.some(([n]) => n === tab) ? tab : items[0]?.[0] ?? ""}
       onValueChange={(v) => setTab(String(v))}
     >
       <Tabs.List className="tabs" aria-label="Details">
@@ -419,7 +422,7 @@ export function profileOptions(data: Data): [string, ReactNode][] {
 export function ProfileLabel({ data, id, go }: { data: Data; id?: string | null; go?: Go }) {
   const p = data.profiles.find((x) => x.id === id);
   if (!p) return <span className="muted">—</span>;
-  const chip = <span className={"profile " + p.colour}>{p.name}</span>;
+  const chip = <span className={"profile " + (p.colour ?? "")}>{p.name}</span>;
   return go ? (
     <a {...go.link("profiles", p.id)}>
       {chip}
@@ -481,7 +484,7 @@ export function TestResult({
 }) {
   return (
     <Section title="Last test · Demo" action={<span className={passed ? "green" : "red"}>{outcome}</span>}>
-      <p>{target} · {at}</p>
+      <p>{target} · {timestamp(at)}</p>
       {children}
     </Section>
   );
@@ -493,7 +496,7 @@ export function Section({
   action,
   children,
 }: {
-  title: string;
+  title: ReactNode;
   icon?: LucideIcon;
   action?: ReactNode;
   children: ReactNode;
@@ -610,14 +613,20 @@ export function FeedLink({ feed, go, showType }: { feed: Feed; go: Go; showType?
 
 export const alertTone = { critical: "red", warning: "amber", info: "blue" } as const;
 
-export function AlertIcon({ severity, size }: { severity: Alert["severity"]; size?: number }) {
+type AlertAppearance = { severity: Alert["severity"]; state?: Alert["state"] };
+
+export function alertColour({ severity, state }: AlertAppearance) {
+  return state === "resolved" ? "gray" : alertTone[severity];
+}
+
+export function AlertIcon({ severity, state, size }: AlertAppearance & { size?: number }) {
   const Icon = severity === "info" ? Bell : TriangleExclamationPoint;
-  return <Icon aria-hidden className={alertTone[severity]} size={size} />;
+  return <Icon aria-hidden className={alertColour({ severity, state })} size={size} />;
 }
 
 export function AlertLink({ alert, go }: { alert?: Alert; go: Go }) {
   return alert ? (
-    <a className="text-link" title={alert.title} {...go.link("alerts", alert.id)}>
+    <a className="text-link" title={alert.name} {...go.link("alerts", alert.id)}>
       View alert <ArrowUpRight aria-hidden />
     </a>
   ) : null;
@@ -664,7 +673,7 @@ function linkType(page: Page) {
   if (page === "clients") return "Client";
   if (page === "queries") return "Query";
   const name = newKind(page);
-  return name && name[0].toUpperCase() + name.slice(1);
+  return name && name.charAt(0).toUpperCase() + name.slice(1);
 }
 
 export function LinkRow({
@@ -723,7 +732,7 @@ function BarStack({ peak, values }: { peak: number; values: ChartPart[] }) {
   const total = values.reduce((sum, [, count]) => sum + count, 0);
   if (!total) return null;
   return (
-    <div className="bar-stack" style={{ height: (total / peak) * 100 + "%" }}>
+    <div className="bar-stack" style={{ height: `${(total / peak) * 100}%` }}>
       {values.map(
         ([colour, count], i) =>
           count > 0 && <span key={colour} style={{ background: `var(--${colour})`, flex: count, order: i === 0 ? 1 : 0 }} />,
@@ -761,7 +770,8 @@ export function ChartBars({
     ]
       .filter(Boolean)
       .join(", ");
-  if (!points.length) return <p>Data unavailable</p>;
+  const first = points[0];
+  if (!first) return <p>Data unavailable</p>;
   const lo = Math.min(anchor ?? -1, hover ?? -1);
   const hi = Math.max(anchor ?? -1, hover ?? -1);
   const selectable = !!zoom;
@@ -776,8 +786,9 @@ export function ChartBars({
   function select(a: number, b: number) {
     if (!zoom) return;
     const { range } = zoom;
-    const start = points[Math.min(a, b)]!.time;
-    const end = points[Math.max(a, b)]!.end!;
+    const start = points[Math.min(a, b)]?.time;
+    const end = points[Math.max(a, b)]?.end;
+    if (start == null || end == null) return;
     // Keep the smallest selection centred on the chosen bars and inside the current window.
     const duration = Math.max(shortestRange, end - start);
     const from = Math.max(range.from, Math.min(range.to - duration, (start + end - duration) / 2));
@@ -792,7 +803,7 @@ export function ChartBars({
       aria-valuemin={mini ? undefined : 1}
       aria-valuemax={mini ? undefined : points.length}
       aria-valuenow={mini ? undefined : (hover ?? 0) + 1}
-      aria-valuetext={mini ? undefined : describe(point ?? points[0]!)}
+      aria-valuetext={mini ? undefined : describe(point ?? first)}
       tabIndex={mini ? undefined : 0}
       title={mini ? summary : undefined}
       data-zoom={selectable || undefined}
@@ -867,15 +878,15 @@ export function ChartBars({
       {!mini && !point && points.every((p) => p.total === 0) && (
         <small className="chart-empty">{unit === "Changes" ? "No record changes" : "No queries recorded"}</small>
       )}
-      {point && (
+      {point && hover !== null && (
         <div
           className="chart-tip"
           aria-hidden="true"
-          data-side={hover! < points.length / 2 ? "right" : "left"}
-          style={{ "--position": ((hover! + 0.5) / points.length) * 100 + "%" } as React.CSSProperties}
+          data-side={hover < points.length / 2 ? "right" : "left"}
+          style={{ "--position": `${((hover + 0.5) / points.length) * 100}%` } as React.CSSProperties}
         >
-          {lo >= 0 && hi > lo ? (
-            interval({ ...points[lo]!, end: points[hi]!.end })
+          {lo >= 0 && hi > lo && points[lo] && points[hi] ? (
+            interval({ ...points[lo], end: points[hi].end })
           ) : (
             <>
               <strong>{interval(point)}</strong>
@@ -1000,9 +1011,9 @@ export function Activity(props: ActivityProps) {
   const ticks = (
     <div className={range.hours ? "ticks" : "ticks zoomed"}>
       {[0, 1, 2, 3].map((i) => (
-        <span key={i}>{time(points[(i * points.length) / 4]!.time)}</span>
+        <span key={i}>{timestamp(required(points[(i * points.length) / 4], "chart point").time, time(required(points[(i * points.length) / 4], "chart point").time))}</span>
       ))}
-      <span>{range.hours ? "Now" : time(range.to)}</span>
+      <span>{timestamp(range.to, range.hours ? "Now" : time(range.to))}</span>
     </div>
   );
   if (timeline)
@@ -1034,7 +1045,7 @@ export function Activity(props: ActivityProps) {
           {size === "lookup" ? (
             <div title="Average duration of timed provider calls, excluding cached results">
               <small>Avg. time</small>
-              <strong>{props.meanMs === null ? "—" : Number(props.meanMs.toFixed(1)) + " ms"}</strong>
+              <strong>{props.meanMs === null ? "—" : `${Number(props.meanMs.toFixed(1))} ms`}</strong>
             </div>
           ) : (
             <div>
@@ -1051,7 +1062,7 @@ export function Activity(props: ActivityProps) {
     </div>
   );
 }
-export function QueryList({ logs, go, scope }: { logs: Log[]; go: Go; scope?: string }) {
+export function QueryList({ data, logs, go, scope }: { data: Data; logs: Log[]; go: Go; scope?: string }) {
   return (
     <>
       {logs.slice(0, 6).map((l) => (
@@ -1062,8 +1073,8 @@ export function QueryList({ logs, go, scope }: { logs: Log[]; go: Go; scope?: st
           id={l.id}
           label={
             <>
-              <span className="domain">{l.qname}</span>
-              <small className="query-stamp">{queryTime(l.ts)}</small>
+              <span className="domain">{data.display(l.qname)}</span>
+              <small className="query-stamp">{timestamp(l.ts)}</small>
             </>
           }
           meta={<Outcome l={l} />}

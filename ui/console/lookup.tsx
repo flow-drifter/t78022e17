@@ -1,3 +1,4 @@
+import { timestamp } from "./time";
 import { useState } from "react";
 import { ChevronDown, Eraser, FlaskConical, Plus, X } from "lucide-react";
 import { encryptedGroupProblem, lookupGroupProblem } from "../src/features/network/references";
@@ -16,7 +17,7 @@ const conditions = {
   answers_in: ["All addresses in", "IP addresses or CIDRs"],
   cname_suffix: ["CNAME ends in", "Domain suffixes"],
   soa: ["Authority SOA", ""],
-};
+} as const;
 type Condition = keyof typeof conditions;
 const keys = Object.keys(conditions) as Condition[];
 
@@ -35,7 +36,7 @@ export function routeProblem(data: Data, group: string, servers: string[], encry
 }
 
 function address(text: string) {
-  const [ip, bits, ...rest] = text.split("/");
+  const [ip = "", bits, ...rest] = text.split("/");
   return (
     !rest.length &&
     isIpAddress(ip) &&
@@ -69,7 +70,7 @@ export function validateLookup(data: Data, v: Values, rules: DnsRule[]) {
   if (v.test && !domain(String(v.test))) throw Error("Enter a valid self-test name.");
   for (const [i, rule] of rules.entries()) {
     const fail = (message: string) => {
-      throw Error("Rule " + (i + 1) + " — " + message);
+      throw Error(`Rule ${(i + 1)} — ${message}`);
     };
     if (!Object.keys(rule.when).length) fail("Add a condition.");
     for (const key of keys) {
@@ -110,7 +111,7 @@ function ruleSummary({ when }: DnsRule) {
         return label ? label + " (EDE " + v + ")" : "EDE " + v;
       }
       if (k === "rcode") return v;
-      return conditions[k][0] + " " + v;
+      return `${conditions[k][0]} ${v}`;
     });
   return parts.join(" · ") || "New rule";
 }
@@ -124,7 +125,7 @@ export function VerdictRules({ rules, change }: { rules: DnsRule[]; change: (rul
         const patch = (delta: Partial<DnsRule>) => change(rules.map((r, n) => (n === i ? { ...r, ...delta } : r)));
         const condition = (key: Condition, value?: string) => {
           const when = { ...rule.when };
-          if (value === undefined) delete when[key];
+          if (value === undefined) Reflect.deleteProperty(when, key);
           else when[key] = value;
           patch({ when });
         };
@@ -146,7 +147,7 @@ export function VerdictRules({ rules, change }: { rules: DnsRule[]; change: (rul
                 </span>
                 <small>{rule.verdict}</small>
               </button>
-              {rules.length > 1 && <OrderButtons items={rules} index={i} name={"rule " + (i + 1)} move={change} />}
+              {rules.length > 1 && <OrderButtons items={rules} index={i} name={`rule ${(i + 1)}`} move={change} />}
             </div>
             {active === rule.id && (
               <div className="rule-edit" id={"rule-" + rule.id}>
@@ -182,13 +183,13 @@ export function VerdictRules({ rules, change }: { rules: DnsRule[]; change: (rul
                               ["true", "Present"],
                               ["false", "Absent"],
                             ]}
-                            value={rule.when[key]!}
+                            value={rule.when[key] ?? ""}
                             onChange={(v) => condition(key, v)}
                           />
                         ) : (
                           <input
                             aria-label={label}
-                            value={rule.when[key]}
+                            value={rule.when[key] ?? ""}
                             placeholder={hint}
                             onChange={(e) => condition(key, e.target.value)}
                           />
@@ -281,7 +282,7 @@ export function LookupOverview({ item, ctx }: { item: Entry; ctx: DetailProps })
       <LookupActions item={item} ctx={ctx} />
       {logs.length > 0 && (
         <Section title="Recent queries">
-          <QueryList logs={logs.slice(0, 3)} go={go} scope={"lookup:" + id} />
+          <QueryList data={data} logs={logs.slice(0, 3)} go={go} scope={"lookup:" + id} />
         </Section>
       )}
     </>
@@ -346,7 +347,7 @@ function LookupActions({ item, ctx }: { item: Entry; ctx: DetailProps }) {
       )}
       {flush && (
         <p role="status">
-          Cache cleared (demo) · {flush.edge ? data.edge(flush.edge) : "Core and all gateways"} · {flush.at}
+          Cache cleared (demo) · {flush.edge ? data.edge(flush.edge) : "Core and all gateways"} · {timestamp(flush.at)}
         </p>
       )}
     </>

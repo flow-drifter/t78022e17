@@ -1,3 +1,4 @@
+import { relativeTime } from "./time";
 import { Cable } from "lucide-react";
 import { ActionHint, QuickActions, UnavailableAction } from "./actions";
 import { isIpAddress } from "../src/lib/ip";
@@ -5,7 +6,7 @@ import { pemProblem } from "../src/lib/pem";
 import type { Area, Entry, Values } from "./catalog";
 import type { DetailProps } from "./inventory";
 import { FactList, GatewayLabel, LinkRow, Section, TestResult } from "./shared";
-import { age, queryTime, type Data } from "./model";
+import { type Data } from "./model";
 import { icons } from "./icons";
 
 export function validateConnection(page: Area, id: string, values: Values, data: Data) {
@@ -19,7 +20,7 @@ export function validateConnection(page: Area, id: string, values: Values, data:
     const queue = /^https:\/\/sqs\.[a-z0-9-]{1,32}\.amazonaws\.com\/\d{12}\/([A-Za-z0-9_-]+(?:\.fifo)?)$/.exec(
       String(values.url),
     );
-    if (!queue || queue[1]!.length > 80)
+    if (!queue?.[1] || queue[1].length > 80)
       throw Error("Use a queue URL like https://sqs.eu-west-1.amazonaws.com/123456789012/lists.");
     if (!values.accessSecret && !/^[a-zA-Z0-9]{16,128}$/.test(String(values.access)))
       throw Error("Use 16–128 letters or numbers for the access key ID, or choose a secret.");
@@ -28,7 +29,7 @@ export function validateConnection(page: Area, id: string, values: Values, data:
   const endpoint = /^(?:\[([:\da-fA-F.]+)\]|([\d.]+)):(\d{1,5})$/.exec(String(values.address));
   if (
     !endpoint ||
-    !isIpAddress(endpoint[1] ?? endpoint[2]!) ||
+    !isIpAddress(endpoint[1] ?? endpoint[2] ?? "") ||
     (endpoint[1] && !endpoint[1].includes(":")) ||
     Number(endpoint[3]) < 1 ||
     Number(endpoint[3]) > 65535
@@ -64,7 +65,7 @@ export function ProxyHealth({ item, ctx }: Props) {
   const last = demo.proxyTests.get(item.id);
   function test() {
     demo.proxyTests.set(item.id, {
-      at: queryTime(Date.now()),
+      at: new Date().toISOString(),
       reachable: gateways.filter((e) => e.online).map((e) => e.id),
       skipped: gateways.filter((e) => !e.online).map((e) => e.id),
     });
@@ -95,10 +96,10 @@ export function ProxyHealth({ item, ctx }: Props) {
       </QuickActions>
       {last && (
         <TestResult
-          target={v.protocol + " · " + v.address}
+          target={`${String(v.protocol)} · ${String(v.address)}`}
           at={last.at}
           passed
-          outcome={last.reachable.length + Number(core) + " reachable"}
+          outcome={`${last.reachable.length + Number(core)} reachable`}
         >
           <FactList
             rows={[
@@ -124,8 +125,8 @@ export function QueueHealth({ item, ctx }: Props) {
           <>
             <FactList
               rows={[
-                ["Last poll", status?.last_receive_at ? age(status.last_receive_at, Date.now()) : "Waiting"],
-                ["Last message", status?.last_message_at ? age(status.last_message_at, Date.now()) : "None"],
+                ["Last poll", status?.last_receive_at ? relativeTime(status.last_receive_at, Date.now()) : "Waiting"],
+                ["Last message", status?.last_message_at ? relativeTime(status.last_message_at, Date.now()) : "None"],
                 ["Received", status?.received ?? 0],
                 ["Matched", status?.matched ?? 0],
                 ["Unmatched", status?.unmatched ?? 0],

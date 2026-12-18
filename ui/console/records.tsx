@@ -1,4 +1,4 @@
-import { escapeControl } from "../src/lib/text";
+import { required } from "../demo/required";
 import { useMemo, useRef, useState, type ReactNode } from "react";
 import { Check, ChevronDown, Funnel, Pencil, Plus, Search, Trash, X } from "lucide-react";
 import { InlineEdit } from "./actions";
@@ -19,17 +19,17 @@ function browse(feed: Feed, lines: SourceRow[], types: string[], query: string, 
     if (lines[i]?.comment) return "Comment";
     if (feed.format === "suricata") return "IDS";
     if (feed.provider) return i < dns ? "DNS" : i < dns + ip ? "IP" : "Browser";
-    const record = feed.recordKinds.get(ruleValue(lines[i]!.text, feed.format!));
+    const record = feed.recordKinds.get(ruleValue(lines[i]?.text ?? "", feed.format));
     return record === "ip" ? "IP" : record === "browser" ? "Browser" : "DNS";
   };
   function text(i: number) {
-    if (i < lines.length) return lines[i]!.text;
-    if (feed.format === "suricata") return "Sample signature " + (i + 1);
-    if (i < dns) return "||" + feed.id + "-" + (i + 1) + ".example^";
+    if (i < lines.length) return lines[i]?.text ?? "";
+    if (feed.format === "suricata") return `Sample signature ${(i + 1)}`;
+    if (i < dns) return `||${feed.id}-${(i + 1)}.example^`;
     if (i < dns + ip) return "192.0.2.0/24";
-    return "example.org##.promo-" + (i - dns - ip + 1);
+    return `example.org##.promo-${(i - dns - ip + 1)}`;
   }
-  const term = query.trim().toLowerCase();
+  const term = query.trim().toLowerCase().replaceAll("[.]", ".");
   const matches: number[] = [];
   const filtering = types.length > 0 || !!term;
   if (filtering) {
@@ -44,7 +44,7 @@ function browse(feed: Feed, lines: SourceRow[], types: string[], query: string, 
     total,
     page: (start: number) =>
       Array.from({ length: Math.min(limit, count - start) }, (_, offset) => {
-        const i = filtering ? matches[start + offset]! : start + offset;
+        const i = filtering ? required(matches[start + offset], "matching line") : start + offset;
         return { i, type: kind(i), text: text(i) };
       }),
   };
@@ -53,7 +53,7 @@ function browse(feed: Feed, lines: SourceRow[], types: string[], query: string, 
 export function FeedRecords({ feed, ctx, children }: { feed: Feed; ctx: DetailProps; children: ReactNode }) {
   const misp = feed.format === "misp-warninglist";
   const editable = !feed.provider && (!misp || !!feed.mispType);
-  const file = useMemo(() => feed.source === undefined ? undefined : sourceRows(feed.source, feed.format!), [feed.source, feed.format]);
+  const file = useMemo(() => feed.source === undefined ? undefined : sourceRows(feed.source, feed.format), [feed.source, feed.format]);
   const saved = useMemo<SourceRow[]>(() => file?.rows ??
     ctx.data.rules.filter((r) => r.feed === feed.id).map((r) => ({ text: r.text })), [file, ctx.data.rules, feed.id]);
   const [draft, setDraft] = useState<{ base: SourceRow[]; lines: SourceRow[] }>();
@@ -93,8 +93,9 @@ export function FeedRecords({ feed, ctx, children }: { feed: Feed; ctx: DetailPr
     select([]);
     changePage(Math.floor(i / limit) * limit);
     const next = lines.slice();
-    const prefix = next[i]?.prefix;
-    if (prefix) next[i] = { ...next[i]!, prefix: "" };
+    const existing = next[i];
+    const prefix = existing?.prefix;
+    if (existing && prefix) next[i] = { ...existing, prefix: "" };
     next.splice(i, 0, { text: "", prefix });
     change(next);
     edit(i);
@@ -111,13 +112,13 @@ export function FeedRecords({ feed, ctx, children }: { feed: Feed; ctx: DetailPr
   }
   function apply() {
     if (!draft || !editable) return;
-    if (draft.base.length !== saved.length || draft.base.some((line, i) => saved[i]?.text !== line.text || saved[i]?.comment !== line.comment))
+    if (draft.base.length !== saved.length || draft.base.some((line, i) => saved[i]?.text !== line.text || saved[i].comment !== line.comment))
       throw Error("This list changed. Cancel and review the latest records first.");
     const active = (rows: SourceRow[]) => rows.filter((row) => !row.comment)
-      .map((row) => misp ? row.text : ruleValue(row.text.trim(), feed.format!));
+      .map((row) => misp ? row.text : ruleValue(row.text.trim(), feed.format));
     const values = active(lines);
-    const input = file ? writeSource(lines, feed.format!, file) : JSON.stringify({ type: feed.mispType, list: values });
-    const rules = values.length ? parseList(input, feed.format!, feed, true) : [];
+    const input = file ? writeSource(lines, feed.format, file) : JSON.stringify({ type: feed.mispType, list: values });
+    const rules = values.length ? parseList(input, feed.format, feed, true) : [];
     // Imported files may already repeat a rule. Keep those lines intact.
     const existing = new Map<string, number>();
     for (const value of active(saved)) existing.set(value, (existing.get(value) ?? 0) + 1);
@@ -233,9 +234,9 @@ export function FeedRecords({ feed, ctx, children }: { feed: Feed; ctx: DetailPr
           <tbody>
             {rows.map(({ i, type, text }) => {
               const active = editing === i;
-              const display = escapeControl(text);
+              const display = ctx.data.display(text);
               const line = lines[i];
-              const update = (patch: Partial<SourceRow>) => change(lines.with(i, { ...line!, ...patch }));
+              const update = (patch: Partial<SourceRow>) => change(lines.with(i, { ...required(line, "record"), ...patch }));
               return (
                 <tr key={i} aria-selected={selected.includes(i)}>
                   {editable && (
@@ -256,7 +257,7 @@ export function FeedRecords({ feed, ctx, children }: { feed: Feed; ctx: DetailPr
                           required={!line?.comment}
                           aria-label={line?.comment ? "Comment text" : "Rule"}
                           value={text}
-                          placeholder={line?.comment ? "Comment" : misp ? feed.mispType : exampleRule(feed.format ?? "adblock")}
+                          placeholder={line?.comment ? "Comment" : misp ? feed.mispType : exampleRule(feed.format)}
                           onChange={(e) => update({ text: e.target.value })}
                         />
                         {file && (

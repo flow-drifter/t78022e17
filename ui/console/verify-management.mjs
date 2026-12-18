@@ -213,6 +213,7 @@ try {
       .first()
       .click();
     await row("Edge Cabin is offline");
+    await page.getByRole("tab", { name: "History" }).click();
     await followLink("View logs");
     assert.equal(await field("Search logs").inputValue(), "e-cabin");
     await nav("Feeds");
@@ -1569,6 +1570,15 @@ try {
   await save();
   await page.getByRole("tab", { name: "Overview" }).click();
   assert.deepEqual(await bundle.locator("bdi").allTextContents(), ["Home CA"]);
+  // Alter a signature byte. Only Core can inspect this unfamiliar certificate.
+  const other = pem.replace(/([A-Za-z0-9])(?=[\w+/]{6}={0,2}\s*-----END)/, (c) => c === "A" ? "B" : "A");
+  assert.notEqual(other, pem);
+  await edit();
+  await fill(certificates, pem + "\n" + other);
+  await save();
+  await page.getByRole("tab", { name: "Overview" }).click();
+  assert.deepEqual(await bundle.locator("bdi").allTextContents(), ["Home CA", "Certificate 2"]);
+  assert.match(await bundle.last().innerText(), /Requires Core/);
   await edit();
   await btn("Delete");
   await btn("Delete trust store");

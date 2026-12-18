@@ -1,3 +1,4 @@
+import { required } from "../demo/required";
 import { hasDraft, useDiscardPrompt } from "./drafts";
 import { canDuplicate } from "./layers";
 import { RecordTitle } from "./title";
@@ -78,6 +79,7 @@ const modes = new Map([
   ["files", "Files"],
   ["timeline", "Timeline"],
   ["evidence", "Recorded evidence"],
+  ["history", "History"],
   ["assignments", "Assignments"],
 ]);
 const tabPaths = new Map([...modes].map(([path, label]) => [label, path]));
@@ -136,7 +138,7 @@ function pathOf({ filters, from, page, id, search, tab, field, overrides, create
   }
   const mode = tab && tabPaths.get(tab);
   const path = create ? (from ? [page, from, "duplicate"] : ["new", page]) : [page, id, mode, field];
-  return "#" + path.filter(Boolean).join("/") + (params.size ? "?" + params : "");
+  return "#" + path.filter(Boolean).join("/") + (params.size ? "?" + params.toString() : "");
 }
 // Let the browser handle new tabs, new windows and the link context menu.
 function link(href: string, activate: () => void): LinkProps {
@@ -155,7 +157,7 @@ function Finder({ data, range, go, close }: { data: Data; range: TimeSpan; go: G
   const settings = useMemo(() => settingIndex(data), [data]);
   const [chosen, choose] = useState<SettingHit>();
   const [object, setObject] = useState("");
-  const needle = chosen ? "" : term.trim().toLowerCase();
+  const needle = chosen ? "" : term.trim().toLowerCase().replaceAll("[.]", ".");
   const compact = needle.replaceAll("-", "");
   const uuid = /^[a-f0-9]{32}$/.test(compact) ? compact : undefined;
   const results: { page: Page; name: string; id?: string; search?: string; rule?: number; field?: string; setting?: SettingHit }[] = [];
@@ -188,7 +190,7 @@ function Finder({ data, range, go, close }: { data: Data; range: TimeSpan; go: G
       ...(Object.keys(catalogPages) as Area[]),
     ] as const) {
       for (const item of data[page]) {
-        const fields = [item.name, item.id];
+        const fields = [item.name.replaceAll("[.]", "."), item.id];
         if ("dns_name" in item && item.dns_name) fields.push(item.dns_name);
         if ("mac" in item) fields.push(item.mac, ...(item.ips ?? []));
         if ("hostname" in item && item.hostname) fields.push(item.hostname);
@@ -269,7 +271,7 @@ function Finder({ data, range, go, close }: { data: Data; range: TimeSpan; go: G
             onKeyDown={(e) => {
               const t = e.target as HTMLElement;
               if (e.key === "ArrowUp" || e.key === "ArrowDown") e.preventDefault();
-              if (e.key === "ArrowDown") (t.nextElementSibling as HTMLElement)?.focus();
+              if (e.key === "ArrowDown") (t.nextElementSibling as HTMLElement | null)?.focus();
               if (e.key === "ArrowUp") (t.previousElementSibling?.matches("a,button") ? t.previousElementSibling as HTMLElement : input.current)?.focus();
             }}
           >
@@ -282,7 +284,7 @@ function Finder({ data, range, go, close }: { data: Data; range: TimeSpan; go: G
                   <Icon size={16} /><span>{name}</span><small>{pages[page]} ›</small>
                 </button>
               );
-              const detail = field ? pages[page] : search ? (range.hours ? "Last " + range.hours + "h" : "Custom") : id ? pages[page] : "Page";
+              const detail = field ? pages[page] : search ? (range.hours ? `Last ${range.hours}h` : "Custom") : id ? pages[page] : "Page";
               const feed = page === "feeds" && id && data.feeds.find((f) => f.id === id);
               const alert = page === "alerts" && id && data.alerts.find((a) => a.id === id);
               const device = id && (page === "clients" || page === "unifi") && data[page].find((d) => d.id === id);
@@ -299,14 +301,14 @@ function Finder({ data, range, go, close }: { data: Data; range: TimeSpan; go: G
                       {feed ? (
                         <FeedIcon feed={feed} />
                       ) : alert ? (
-                        <AlertIcon severity={alert.severity} size={16} />
+                        <AlertIcon severity={alert.severity} state={alert.state} size={16} />
                       ) : (
                         <Icon size={16} />
                       )}
-                      {page === "profiles" && id ? <ProfileLabel data={data} id={id} /> : <span>{name}</span>}
+                      {page === "profiles" && id ? <ProfileLabel data={data} id={id} /> : <span>{page === "queries" ? data.display(name) : name}</span>}
                     </>
                   )}
-                  <small>{rule ? "Verdict rule " + rule : detail}</small>
+                  <small>{rule ? `Verdict rule ${rule}` : detail}</small>
                 </a>
               );
             })}
@@ -325,21 +327,25 @@ function hasTable(page: Page): page is List {
 function confirmLeavingRoot() {
   return window.confirm("Leave without downloading the replacement root? Devices still need it to trust the new certificates.");
 }
+function navigationIndex(state: unknown) {
+  if (state && typeof state === "object" && "picketIndex" in state && typeof state.picketIndex === "number")
+    return state.picketIndex;
+}
+
 function App() {
   const [finder, setFinder] = useState(false);
   const [mobileNav, setMobileNav] = useState(false);
   const [searchRun, startSearch] = useState(0);
   const [signedOut, setSignedOut] = useState(false);
   const [demo, setDemo] = useState(session);
-  const [rev, refresh] = useState(0);
-  const data = useMemo(() => demo.read(), [demo, rev]);
+  const [data, refresh] = useState(() => demo.read());
   useEffect(() => {
     // Only refresh while a pending demo action can change the visible result.
     const next = demo.nextChange();
     if (next === undefined) return;
-    const timer = setTimeout(() => refresh((x) => x + 1), Math.max(0, next - Date.now()) + 50);
+    const timer = setTimeout(() => refresh(demo.read()), Math.max(0, next - Date.now()) + 50);
     return () => clearTimeout(timer);
-  }, [demo, rev]);
+  }, [demo, data]);
   const [route, setRoute] = useState<Route>(() =>
     window.location.hash
       ? readRoute()
@@ -381,7 +387,7 @@ function App() {
   const historyIndex = useRef<number>(0);
   useLayoutEffect(() => {
     if (window.self !== window.top) return;
-    historyIndex.current = history.state?.picketIndex ?? 0;
+    historyIndex.current = navigationIndex(history.state) ?? 0;
     history.replaceState({ picketIndex: historyIndex.current }, "");
   }, []);
   useLayoutEffect(() => {
@@ -399,7 +405,7 @@ function App() {
     const timer = setInterval(() => {
       const end = demo.followQuery();
       setWindow(({ period }) => ({ period: preset(period.hours ?? 24, end) }));
-      refresh((n) => n + 1);
+      refresh(demo.read());
     }, 3000);
     return () => clearInterval(timer);
   }, [demo, follow, following]);
@@ -417,8 +423,9 @@ function App() {
   const isList = hasTable(page);
   const found = isList && id && data[page].find((d) => d.id === id);
   const selected = !!found || !!create;
-  const createTitle = newKind(page) ? "New " + newKind(page) : "";
-  const heading = found && "name" in found && list !== "alerts" ? found.name : titles[list];
+  const kind = newKind(page);
+  const createTitle = kind ? "New " + kind : "";
+  const heading = found && "name" in found && list !== "alerts" ? (list === "queries" ? data.display(found.name) : found.name) : titles[list];
   const active = data.alerts.filter((a) => a.state === "open").length;
   const index = ids.indexOf(id || "");
   const showClock = activityPages.includes(page);
@@ -473,7 +480,7 @@ function App() {
     },
   );
   function changed(label: string) {
-    refresh((x) => x + 1);
+    refresh(demo.read());
     say(label);
   }
   function panelOpener() {
@@ -520,19 +527,20 @@ function App() {
     body.scrollTop = saved.top;
   }, [id]);
   function cycle(step: number) {
-    if (index >= 0 && ids[index + step]) selectRow(ids[index + step], true);
+    const next = ids[index + step];
+    if (index >= 0 && next) selectRow(next, true);
   }
   useEffect(() => {
     function beforeUnload(event: BeforeUnloadEvent) {
       if (!pendingRoot && !hasDraft()) return;
       event.preventDefault();
-      event.returnValue = true;
     }
     function onPop(event: PopStateEvent) {
       // A manually entered hash creates an entry without application state.
-      const index: number = event.state?.picketIndex ?? historyIndex.current + 1;
+      const previousIndex = navigationIndex(event.state);
+      const index = previousIndex ?? historyIndex.current + 1;
       if (index === historyIndex.current) return;
-      if (event.state?.picketIndex == null) history.replaceState({ picketIndex: index }, "");
+      if (previousIndex === undefined) history.replaceState({ picketIndex: index }, "");
       const next = readRoute();
       if (
         (pendingRoot && next.page !== "ca" && !confirmLeavingRoot()) ||
@@ -583,7 +591,7 @@ function App() {
       if (!root || !field || !revealSetting(root, field)) say("This setting is unavailable for the current configuration.");
     });
     return () => cancelAnimationFrame(frame);
-  }, [page, id, tab, route.field, signedOut, searchRun]);
+  }, [page, id, tab, route.field, route.overrides, signedOut, searchRun, data]);
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
   }, [theme]);
@@ -660,7 +668,7 @@ function App() {
     overridesOnly: !!route.overrides,
     toggleOverrides: () => navigate({ ...route, field: undefined, overrides: !route.overrides }, true),
   };
-  const draftTitle = ctx.copyFrom ? "Duplicate " + newKind(page) : createTitle;
+  const draftTitle = ctx.copyFrom && kind ? "Duplicate " + kind : createTitle;
   function phoneSections(entries: [string, Page[]][]) {
     return entries.map(([group, items]) => (
       <section key={group}>
@@ -729,7 +737,7 @@ function App() {
         >
           <Search />
           <span>Search Picket</span>
-          <kbd>{navigator.platform.startsWith("Mac") ? <Command /> : "Ctrl"} K</kbd>
+          <kbd>{navigator.userAgent.includes("Macintosh") ? <Command /> : "Ctrl"} K</kbd>
         </button>
         <div className="top-actions">
           <span className="demo" title="Offline sample data. Reload to reset edits.">
@@ -771,10 +779,12 @@ function App() {
                       onClick={() =>
                         guard(() => {
                           setFollow(false);
-                          setDemo(session());
+                          const next = session();
+                          setDemo(next);
+                          refresh(next.read());
                           resetPanel((v) => v + 1);
                           setTab("Overview");
-                          changed("Demo data restored");
+                          say("Demo data restored");
                         })
                       }
                     >
@@ -866,7 +876,7 @@ function App() {
               (el.compareDocumentPosition(e.target) & Node.DOCUMENT_POSITION_FOLLOWING) &&
               el.offsetWidth && el.getBoundingClientRect().left < edge
             );
-            if (previous) return previous.focus();
+            if (previous) { previous.focus(); return; }
           }
           aside.querySelector<HTMLButtonElement>('[aria-label="Close details"]')?.focus();
         }}
@@ -951,15 +961,7 @@ function App() {
         <aside className="inspector" tabIndex={-1} ref={panel} aria-label={create ? draftTitle : titles[list]}>
           <InspectorContent
             key={
-              page +
-              ":" +
-              id +
-              ":" +
-              route.from +
-              ":" +
-              reset +
-              ":" +
-              (page === "unifi" && data.edges.find((e) => e.gatewayId === id)?.connection?.controller.generation)
+              `${page}:${id}:${route.from}:${reset}:${(page === "unifi" && data.edges.find((e) => e.gatewayId === id)?.connection?.controller.generation)}`
             }
             page={list}
             id={id}
@@ -989,7 +991,7 @@ function App() {
     </div>
   );
 }
-createRoot(document.getElementById("root")!).render(<App />);
+createRoot(required(document.getElementById("root"), "root element")).render(<App />);
 
 function DependencyPanel({ request, context, close }: {
   request: Dependency;
@@ -998,7 +1000,7 @@ function DependencyPanel({ request, context, close }: {
 }) {
   const [child, createDependency] = useState<Dependency>();
   const panel = useRef<HTMLDivElement>(null);
-  const title = "New " + newKind(request.page);
+  const title = "New " + required(newKind(request.page), "resource type");
   function dismiss() {
     if (!panel.current?.querySelector("[data-unsaved]") || window.confirm("Discard unsaved changes?")) close();
   }
@@ -1053,7 +1055,7 @@ function InspectorContent({
         {create ? (
           <strong>{createTitle}</strong>
         ) : (
-          <RecordTitle page={page} id={id!} saved={heading} ctx={ctx}>
+          <RecordTitle page={page} id={required(id, "record ID")} saved={heading} ctx={ctx}>
             {page === "profiles" ? <ProfileLabel data={ctx.data} id={id} /> : heading}
           </RecordTitle>
         )}
@@ -1067,7 +1069,7 @@ function InspectorContent({
         }
       >
         {!create ? (
-          <Details page={page} id={id!} ctx={ctx} />
+          <Details page={page} id={required(id, "record ID")} ctx={ctx} />
         ) : page === "unifi" ? (
           <NewEdge ctx={ctx} cancel={dismiss} />
         ) : page === "feeds" ? (

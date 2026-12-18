@@ -37,7 +37,7 @@ try {
     assert.match(await tab.locator(".panel-head").innerText(), new RegExp(term));
     await tab.getByLabel("Close details").click();
     await tab.getByRole("button", { name: "Clear " + key + " filter" }).waitFor();
-    assert.deepEqual(await tab.locator(".grid tbody a").allInnerTexts(), await at(".grid tbody a").allInnerTexts());
+    assert.deepEqual(await tab.locator(".grid tbody td:first-child > a").allInnerTexts(), await at(".grid tbody td:first-child > a").allInnerTexts());
     await tab.close();
     assert.equal(await at(".inspector").count(), 0);
   }

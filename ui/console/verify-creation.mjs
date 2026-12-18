@@ -1,12 +1,15 @@
 // Exercise the same forms when opened directly and from a parent draft.
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { chromium, firefox } from "playwright-core";
 import { HOME_CA_PEM } from "../demo/home-ca.ts";
 
 const browser = await (process.argv.includes("--firefox") ? firefox : chromium).launch();
 try {
-  const page = await browser.newPage();
+  const page = await browser.newPage({ timezoneId: "Australia/Brisbane" });
   const errors = [];
   page.on("pageerror", (e) => errors.push(e.message));
   page.setDefaultTimeout(5000);
@@ -103,26 +106,98 @@ try {
   await open("alerts/102");
   await button("Close details").click();
   await page.locator(".segments button").filter({ hasText: "Resolved" }).click();
-  await page.locator(".workspace tbody tr").filter({ hasText: "apply saved settings" }).locator("a").click();
+  const icons = page.locator(".workspace tbody .name svg");
+  assert.ok(await icons.count() > 1);
+  assert.equal(await page.locator(".workspace tbody .name svg.gray").count(), await icons.count());
+  const resolved = page.locator(".workspace tbody tr").filter({ hasText: "apply saved settings" });
+  const lastSeen = resolved.locator("time");
+  await lastSeen.hover();
+  const tooltip = page.locator(".time-hint");
+  const exact = new Date(await lastSeen.getAttribute("datetime"));
+  const title = await tooltip.innerText();
+  const brisbane = new Date(exact.getTime() + 10 * 3600000);
+  assert.ok(title.includes(brisbane.toISOString().slice(11, 19) + "\n"));
+  assert.ok(title.endsWith(exact.toISOString().slice(11, 19) + " UTC"));
+  assert.doesNotMatch(title, /local/);
+  const tab = page.context().waitForEvent("page");
+  await lastSeen.click({ button: "middle" });
+  const opened = await tab;
+  await opened.locator(".inspector").waitFor();
+  assert.ok(opened.url().endsWith(await resolved.locator("td:first-child > a").getAttribute("href")));
+  await opened.close();
+  await resolved.locator("td:first-child > a").click();
+  const icon = resolved.locator(".name svg").first();
+  const detailIcon = panel.locator(".identity svg");
+  assert.equal(await detailIcon.getAttribute("class"), await icon.getAttribute("class"));
+  const colour = (svg) => svg.evaluate((el) => getComputedStyle(el).color);
+  assert.equal(await colour(detailIcon), await colour(icon));
   assert.match(await panel.innerText(), /port was in use.*confirmed the settings were active/s);
+  await page.getByRole("tab", { name: "History" }).click();
+  const history = panel.locator(".check-history time");
+  assert.deepEqual(await history.allInnerTexts(), ["2h ago", "3h ago"]);
+  await history.last().hover();
+  await page.locator(".time-hint").filter({ hasText: exact.toISOString().slice(11, 19) + " UTC" }).waitFor();
+  assert.equal(await tooltip.innerText(), title);
   await open("alerts/102");
   assert.match(await panel.innerText(), /blocked .* by a security feed/);
+  assert.equal(await panel.locator(".identity svg.gray").count(), 0);
   await page.getByRole("tab", { name: "Recorded evidence" }).click();
-  const download = page.waitForEvent("download");
-  await button("Raw DNS response · 56 bytes").click();
-  const packet = await readFile(await (await download).path());
+  const relative = panel.locator(".facts time").first();
+  await relative.hover();
+  await tooltip.waitFor();
+  assert.ok((await tooltip.innerText()).includes(new Date(await relative.getAttribute("datetime")).toISOString().slice(11, 19) + " UTC"));
+  await button("Export evidence").hover();
+  await page.getByRole("tooltip").filter({ hasText: "JSON file" }).waitFor();
+  assert.equal(await panel.locator(".quick-actions .action").count(), 3);
+  const json = page.waitForEvent("download");
+  await button("Export evidence").click();
+  const exported = JSON.parse(await readFile(await (await json).path(), "utf8"));
+  const packet = Buffer.from(exported.evidence.items[0].response, "base64");
   assert.equal(packet.length, 56);
   assert.equal(packet.readUInt16BE(6), 1);
   assert.equal(packet.subarray(12, 36).toString("ascii"), "\x0amalware-c2\x07example\x03org\x00");
   assert.equal(packet.readUInt32BE(52), 0);
-  const json = page.waitForEvent("download");
-  await button("Export JSON").click();
-  const exported = JSON.parse(await readFile(await (await json).path(), "utf8"));
   assert.equal(exported.evidence.items[0].response, packet.toString("base64"));
   await button("Next page").click();
   assert.equal(await button("Raw DNS response · 56 bytes").count(), 0);
   assert.deepEqual(errors, []);
   console.log("Blocked security domain and retained DNS bytes passed");
+
+  // Exercise untrusted data through the real standalone build, without app test hooks.
+  const dir = await mkdtemp(join(tmpdir(), "picket-evidence-"));
+  try {
+    const file = pathToFileURL(join(dir, "fixture.html"));
+    const html = await readFile(new URL("../../target/console/Picket.html", import.meta.url), "utf8");
+    await writeFile(file, html
+      .replaceAll("CN=Home CA", "CN=Home\u202e\u200b CA")
+      .replaceAll(packet.toString("base64"), "invalid-base64!"));
+    await page.goto(file.href + "#stores/home-ca");
+    assert.equal(await panel.locator(".certificate-row bdi").first().innerText(), "Home\\u{202e}\\u{200b} CA");
+    await page.goto(file.href + "#alerts/102/evidence");
+    await panel.getByText("malware-c2[.]example[.]org", { exact: true }).first().waitFor();
+    const download = page.waitForEvent("download");
+    await button("Export evidence").click();
+    const raw = JSON.parse(await readFile(await (await download).path(), "utf8"));
+    assert.equal(raw.evidence.items[0].response, "invalid-base64!");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+
+  await page.addInitScript(() => Object.defineProperty(navigator, "clipboard", { value: { writeText: async () => {} } }));
+  await page.clock.install();
+  await page.goto(new URL("../../target/console/Picket.html#browser", import.meta.url).href);
+  const copy = page.getByRole("button", { name: "Copy subscription URL" });
+  const feedback = page.locator(".subscription [role=status]");
+  await copy.click();
+  await feedback.getByText("Copied").waitFor();
+  await page.clock.fastForward(3000);
+  await copy.click();
+  await page.clock.fastForward(2000);
+  assert.equal(await feedback.innerText(), "Copied");
+  await page.clock.fastForward(2100);
+  assert.equal(await feedback.innerText(), "");
+  assert.deepEqual(errors, []);
+  console.log("Certificate controls, malformed DNS bytes and repeated copy feedback passed");
 } finally {
   await browser.close();
 }

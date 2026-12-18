@@ -1,4 +1,5 @@
-import { escapeControl } from "../src/lib/text";
+import { required } from "../demo/required";
+import { timestamp, relativeTime } from "./time";
 import { FeedRecords } from "./records";
 import { checksFor } from "./safety";
 import { icons } from "./icons";
@@ -14,13 +15,11 @@ import { bundlesToExplain, isAddress, previewFromLists, wireName, type PreviewIn
 import { ArrowUpRight, ListFilter, Earth, RefreshCw, Search } from "lucide-react";
 import { QueryActions, QueryTimeline } from "./query";
 import {
-  age,
   fmt,
   feedCount,
   history,
   memory,
   purpose,
-  queryTime,
   isPolicyRefusal,
   policy,
   profileBundles,
@@ -71,7 +70,7 @@ function checkName({ demo, data }: DetailProps, profile: Profile, input: string)
     name.split(".").some((label) => !/^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$/.test(label))
   )
     return ["Invalid name", "Enter a domain such as ads.example.net."];
-  const explanations: PreviewInput["explanations"] = Object.create(null);
+  const explanations: PreviewInput["explanations"] = Object.create(null) as PreviewInput["explanations"];
   for (const id of bundlesToExplain(profile)) {
     if (data.bundles.some((b) => b.id === id)) explanations[id] = demo.explain(id, { qname: name, qtype: "A" });
   }
@@ -87,7 +86,7 @@ function checkName({ demo, data }: DetailProps, profile: Profile, input: string)
     case "local":
       return ["Local answer", decision.answer];
     case "forward":
-      return ["Forwarded", "Matches the " + steps.find((s) => s.step === "forward_zone")?.note + " zone."];
+      return ["Forwarded", "Matches the " + (steps.find((s) => s.step === "forward_zone")?.note ?? "forwarding") + " zone."];
     case "unknown":
       return ["Unknown", "Couldn’t check " + bundle(decision.bundle) + "."];
     case "none": {
@@ -129,7 +128,8 @@ function DomainCheck({ run }: { run: (name: string) => [string, string] }) {
         className="profile-check"
         onSubmit={(event) => {
           event.preventDefault();
-          setResult(run(String(new FormData(event.currentTarget).get("domain"))));
+          const domain = new FormData(event.currentTarget).get("domain");
+          if (typeof domain === "string") setResult(run(domain));
         }}
       >
         <input
@@ -221,7 +221,7 @@ export function ProfileDetails({ p, ctx }: { p: Profile; ctx: DetailProps }) {
               </Section>
               <TrialSummary p={p} ctx={ctx} logs={logs} />
               <Section title="Recent queries">
-                <QueryList logs={logs} go={go} scope={"profile:" + p.id} />
+                <QueryList data={data} logs={logs} go={go} scope={"profile:" + p.id} />
               </Section>
               <ProfileCheck key={p.id} p={p} ctx={ctx} />
             </>,
@@ -252,6 +252,8 @@ export function ProfileDetails({ p, ctx }: { p: Profile; ctx: DetailProps }) {
 function Trend({ f }: { f: Feed }) {
   const [days, setDays] = useState(30);
   const series = history(f.id, feedCount(f), days);
+  const start = series[0], middle = series[Math.floor(days / 2)], end = series.at(-1);
+  if (!start || !middle || !end) return null;
   const day = (t: number) => new Date(t).toLocaleDateString("en-GB", { month: "short", day: "numeric" });
   return (
     <Section
@@ -270,11 +272,11 @@ function Trend({ f }: { f: Feed }) {
         />
       }
     >
-      <ChangeChart key={days} series={series} label={"Illustrative changes over " + days + " days"} />
+      <ChangeChart key={days} series={series} label={`Illustrative changes over ${days} days`} />
       <div className="ticks">
-        <span>{day(series[0]!.time)}</span>
-        <span>{day(series[Math.floor(days / 2)]!.time)}</span>
-        <span>Today</span>
+        <span>{timestamp(start.time, day(start.time))}</span>
+        <span>{timestamp(middle.time, day(middle.time))}</span>
+        <span>{timestamp(end.time, "Today")}</span>
       </div>
       <p>Illustrative daily history for this design. The current total comes from the demo.</p>
     </Section>
@@ -351,7 +353,7 @@ export function FeedDetails({ f, ctx }: { f: Feed; ctx: DetailProps }) {
               {f.enabled && (rejected || f.failedCheck) && (
                 <Note
                   severity="critical"
-                  title={(rejected ? "Update rejected" : "Download failed") + " · " + age(s.last_check)}
+                  title={<>{rejected ? "Update rejected" : "Download failed"} · {relativeTime(s.last_check)}</>}
                   action={<AlertLink alert={failure} go={go} />}
                 >
                   {rejected?.error ?? f.failedCheck?.error} The previous version is still in use.
@@ -361,7 +363,7 @@ export function FeedDetails({ f, ctx }: { f: Feed; ctx: DetailProps }) {
                 <>
                   <Note
                     severity="warning"
-                    title={"Update held · " + age(pending.since)}
+                    title={<>Update held · {relativeTime(pending.since)}</>}
                     action={<AlertLink alert={heldAlert} go={go} />}
                   >
                     <p>
@@ -466,16 +468,16 @@ export function BundleDetails({ b, ctx }: { b: Bundle; ctx: DetailProps }) {
                   <div className="under">
                     <State tone={status.tone}>{status.label}</State>
                     {b.build.built_at && (
-                      <span title={queryTime(b.build.built_at)}>
+                      <span>
                         {" · "}
                         {b.build.building || b.build.error ? "Last built " : ""}
-                        {age(b.build.built_at)}
+                        {relativeTime(b.build.built_at)}
                       </span>
                     )}
                   </div>
                 </div>
               </div>
-              {b.build.error && <Note severity="warning">{String(b.build.error)}</Note>}
+              {b.build.error && <Note severity="warning">{b.build.error}</Note>}
               <Section title="Latest build" action={<small>{purpose(b.purpose)}</small>}>
                 {edgeBuild(b) ? (
                   <>
@@ -492,7 +494,7 @@ export function BundleDetails({ b, ctx }: { b: Bundle; ctx: DetailProps }) {
                     <FactList
                       rows={[
                         ["Disk-backed pages", memory(b.disk)],
-                        ["Memory cap", b.hot_max_mib ? b.hot_max_mib + " MiB" : "None"],
+                        ["Memory cap", b.hot_max_mib ? `${b.hot_max_mib} MiB` : "None"],
                       ]}
                     />
                     <RuleBreakdown count={b.keys} />
@@ -567,7 +569,7 @@ export function BundleDetails({ b, ctx }: { b: Bundle; ctx: DetailProps }) {
                       id={id}
                       label={name}
                       icon={<icons.lookups />}
-                      meta={values.exclude_bundles.includes(b.id) ? "Skip" : "Include"}
+                      meta={values.exclude_bundles?.includes(b.id) ? "Skip" : "Include"}
                     />
                   ))}
                   {!providers.length && <p>No providers use this bundle.</p>}
@@ -622,7 +624,7 @@ function Record({ l, ctx }: { l: Log; ctx: DetailProps }) {
             <Outcome l={l} />
           </h2>
           <div className="under">
-            {queryTime(l.ts)} · {l.qtype}
+            {timestamp(l.ts)} · {l.qtype}
           </div>
         </div>
       </div>
@@ -639,7 +641,7 @@ function Record({ l, ctx }: { l: Log; ctx: DetailProps }) {
             ["Gateway", <GatewayLabel data={data} edge={l.edge} go={go} />],
             ["Profile", <ProfileLabel data={data} id={l.profile} go={go} />],
             ["Response", l.rcode],
-            ["Answer", l.answers?.join(", ") || "—"],
+            ["Answer", l.answers.map(data.display).join(", ") || "—"],
             ["Cached answer", cachedAnswer(l.upstream)],
           ]}
         />
@@ -656,14 +658,14 @@ function Record({ l, ctx }: { l: Log; ctx: DetailProps }) {
         {feed && rule.bundle === bundle && (
           <>
             <FeedLink feed={feed} go={go} showType />
-            <code className="rule">{escapeControl(rule.rule)}</code>
+            <code className="rule">{data.display(rule.rule)}</code>
           </>
         )}
       </Section>
       {l.trials?.map((hit) => (
         <Section key={hit.bundle} title="Trial match" action={<small>Would block</small>}>
           {data.bundles.find((b) => b.id === hit.bundle)?.name ?? "Removed bundle"}
-          <code className="rule">{escapeControl(hit.rule)}</code>
+          <code className="rule">{data.display(hit.rule)}</code>
         </Section>
       ))}
       {check && (
@@ -673,10 +675,10 @@ function Record({ l, ctx }: { l: Log; ctx: DetailProps }) {
               [
                 "Domain result · " + check.qtype,
                 <State tone={check.outcome === "bogus" ? "red" : check.outcome === "secure" ? "green" : "muted"}>
-                  {check.outcome[0].toUpperCase() + check.outcome.slice(1)}
+                  {check.outcome.charAt(0).toUpperCase() + check.outcome.slice(1)}
                 </State>,
               ],
-              ["Checked", queryTime(check.at)],
+              ["Checked", timestamp(check.at)],
               ["Validator group", data.groups.find((g) => g.id === check.group)?.name ?? check.group ?? "—"],
             ]}
           />
@@ -698,24 +700,24 @@ function Record({ l, ctx }: { l: Log; ctx: DetailProps }) {
 }
 export function Details({ page, id, ctx }: { page: List; id: string; ctx: DetailProps }) {
   const { data } = ctx;
-  if (isArea(page)) return <CatalogDetails page={page} item={data[page].find((r) => r.id === id)!} ctx={ctx} />;
+  if (isArea(page)) return <CatalogDetails page={page} item={required(data[page].find((r) => r.id === id), "selected record")} ctx={ctx} />;
   switch (page) {
     case "clients":
     case "unifi": {
-      const d = data[page].find((d) => d.id === id)!;
+      const d = required(data[page].find((d) => d.id === id), "selected record");
       return "standalone" in d ? <StandaloneGateway edge={d.standalone} ctx={ctx} /> : <DeviceDetails d={d} ctx={ctx} />;
     }
     case "networks":
-      return <NetworkDetails n={data.networks.find((n) => n.id === id)!} ctx={ctx} />;
+      return <NetworkDetails n={required(data.networks.find((n) => n.id === id), "selected record")} ctx={ctx} />;
     case "profiles":
-      return <ProfileDetails p={data.profiles.find((p) => p.id === id)!} ctx={ctx} />;
+      return <ProfileDetails p={required(data.profiles.find((p) => p.id === id), "selected record")} ctx={ctx} />;
     case "feeds":
-      return <FeedDetails f={data.feeds.find((f) => f.id === id)!} ctx={ctx} />;
+      return <FeedDetails f={required(data.feeds.find((f) => f.id === id), "selected record")} ctx={ctx} />;
     case "bundles":
-      return <BundleDetails b={data.bundles.find((b) => b.id === id)!} ctx={ctx} />;
+      return <BundleDetails b={required(data.bundles.find((b) => b.id === id), "selected record")} ctx={ctx} />;
     case "queries":
-      return <Record l={data.queries.find((l) => l.id === id)!} ctx={ctx} />;
+      return <Record l={required(data.queries.find((l) => l.id === id), "selected record")} ctx={ctx} />;
     case "alerts":
-      return <AlertInspector alert={data.alerts.find((a) => a.id === id)!} ctx={ctx} />;
+      return <AlertInspector alert={required(data.alerts.find((a) => a.id === id), "selected record")} ctx={ctx} />;
   }
 }
