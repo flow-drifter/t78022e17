@@ -260,6 +260,11 @@ pub fn parse_partition_name(name: &str) -> Option<Timestamp> {
     Offset::UTC.to_timestamp(dt).ok()
 }
 
+/// The hour a partition's `-wal` or `-shm` file stands for, if it is one.
+fn parse_sidecar_name(name: &str) -> Option<Timestamp> {
+    parse_partition_name(name.strip_suffix("-wal").or_else(|| name.strip_suffix("-shm"))?)
+}
+
 /// The start of `t`'s hour.
 pub fn hour_start(t: &Timestamp) -> Timestamp {
     // Truncated in whole seconds: `Timestamp::round` would round half up (11:42 → 12:00).
@@ -316,6 +321,25 @@ impl LogStore {
         }
         out.sort();
         Ok(out)
+    }
+
+    /// Every hour with a file on disk, oldest first: its partition, or a `-wal` or `-shm` file
+    /// that a crash, or a reader opening the partition as [`Self::delete`] removed it, left
+    /// without one.
+    pub fn hours_on_disk(&self) -> Result<Vec<Timestamp>> {
+        let mut out = BTreeSet::new();
+        let rd = match std::fs::read_dir(&self.dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        for ent in rd {
+            let name = ent?.file_name().to_string_lossy().into_owned();
+            if let Some(h) = parse_partition_name(&name).or_else(|| parse_sidecar_name(&name)) {
+                out.insert(h);
+            }
+        }
+        Ok(out.into_iter().collect())
     }
 
     /// Deletes a whole partition with its WAL and SHM (retention, storage.md §4).
