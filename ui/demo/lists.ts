@@ -158,14 +158,19 @@ function reconcile(s: DemoState) {
   s.alerts = s.alerts.map((a) => (a.kind === "feed_added" && a.feed && a.state === "open" && !waiting.has(a.feed) ? ({ ...a, state: "resolved" } as Alert) : a));
 }
 
-/** Forgets what was decided on deleted feeds' updates, and takes the feeds out of the bundles that use them: each is built again without them. */
-function dropFeeds(s: DemoState, ids: Set<string | undefined>, now: number) {
+/**
+ * Forgets what was decided on deleted feeds' updates, and takes the feeds out of the bundles that
+ * use them: each is built again without them, and core names the edges the new configuration
+ * once those builds are published. True when it started a build.
+ */
+function dropFeeds(s: DemoState, ids: Set<string | undefined>, now: number): boolean {
   for (const id of ids) Reflect.deleteProperty(s.ended, id ?? "");
-  for (const b of s.bundles) {
-    if (!(b.def.feeds ?? []).some((x) => ids.has(x.feed))) continue;
+  const using = s.bundles.filter((b) => (b.def.feeds ?? []).some((x) => ids.has(x.feed)));
+  for (const b of using) {
     b.def = { ...b.def, feeds: (b.def.feeds ?? []).filter((x) => !ids.has(x.feed)) };
-    startBuild(s, b, now);
+    startBuild(s, b, now, true);
   }
+  return using.length > 0;
 }
 
 function providerStatus(s: DemoState, l: Lists, p: FeedProviderDef, now: number) {
@@ -443,12 +448,12 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
     s.feeds.splice(i, 1);
     // A feed created again with its id starts from its defaults, not from what this one set.
     Reflect.deleteProperty(l.intents, `feeds/${f.id}`);
-    dropFeeds(s, new Set([f.id]), now);
+    const built = dropFeeds(s, new Set([f.id]), now);
     const p = l.providers.find((x) => x.id === f.provider);
     if (p && f.file) p.exclude = [...(p.exclude ?? []), f.file.includes("*") ? f.file.replace(/[\\*]/g, "\\$&") : f.file];
     if (p) keepSelection(l, p);
     reconcile(s);
-    publish();
+    if (!built) publish();
     return ok({ id: f.id, entity: null, warnings: [] });
   }
   if (provider && method === "PUT" && seg.length === 2) {
@@ -461,11 +466,11 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
     const ids = new Set(gone.map((f) => f.id));
     s.feeds = s.feeds.filter((f) => !ids.has(f.id));
     for (const id of ids) Reflect.deleteProperty(l.intents, `feeds/${id}`);
-    dropFeeds(s, ids, now);
+    const built = dropFeeds(s, ids, now);
     l.providers = l.providers.map((p) => (p.id === provider.id ? next : p));
     l.intents[`feed-providers/${provider.id ?? ""}`] = intent;
     reconcile(s);
-    publish();
+    if (!built) publish();
     return ok({ id: provider.id, entity: next, warnings: [], feeds_deleted: [...ids] });
   }
   // An admin ends the held update (API-NEEDS A-7): accept applies exactly the download reviewed.

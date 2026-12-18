@@ -1,13 +1,13 @@
 // `npm run demo`: the UI against seeded data instead of a core (DESIGN §10). A Vite plugin, used
-// only in demo mode, that answers the UI API from memory and accepts the events WebSocket. For
+// only in demo mode, that answers the UI API from memory and serves the events WebSocket. For
 // screenshots and manual review; never part of the build core embeds.
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
 import path from "node:path";
-import type { Plugin } from "vite";
-import { handle } from "./api";
+import type { HttpServer, Plugin } from "vite";
+import { handle, uiEvents } from "./api";
 import { packagedBuilds } from "./extension";
 import { rootFile } from "./network";
 import { seed, type DemoState } from "./seed";
@@ -115,21 +115,57 @@ function middleware(state: DemoState, icon: Buffer, iconId: string) {
   };
 }
 
+/** How often the demo sends the events its builds give. */
+const EVENTS_MS = 500;
+
+/** One unmasked WebSocket text frame (RFC 6455 §5.2), as a server sends it. */
+function textFrame(text: string): Buffer {
+  const payload = Buffer.from(text, "utf8");
+  const n = payload.length;
+  // FIN and the text opcode, then the length: in 7 bits, or 126 and 16 bits, or 127 and 64 bits.
+  if (n < 126) return Buffer.concat([Buffer.from([0x81, n]), payload]);
+  if (n <= 0xffff) {
+    const head = Buffer.from([0x81, 126, 0, 0]);
+    head.writeUInt16BE(n, 2);
+    return Buffer.concat([head, payload]);
+  }
+  const head = Buffer.from([0x81, 127, 0, 0, 0, 0, 0, 0, 0, 0]);
+  head.writeBigUInt64BE(BigInt(n), 2);
+  return Buffer.concat([head, payload]);
+}
+
 /**
  * Accepts the UI's events socket and keeps it open while the page is there, so the page shows
- * "Live". The demo sends no events; what the page sends is read and dropped, and the socket is
- * closed when the page ends the connection or it fails. Other upgrades (Vite's own) are left alone.
+ * "Live", and sends it the events core would send as the demo's builds end (demo/api.ts
+ * `uiEvents`). What the page sends is read and dropped, and the socket is closed when the page
+ * ends the connection or it fails. Other upgrades (Vite's own) are left alone.
  */
-function acceptEvents(req: IncomingMessage, socket: Duplex) {
-  if (!req.url?.startsWith(`${PREFIX}/events`)) return;
-  const key = req.headers["sec-websocket-key"];
-  if (typeof key !== "string") return socket.destroy();
-  const accept = createHash("sha1").update(key + WS_GUID).digest("base64");
-  // eslint-disable-next-line no-restricted-syntax -- a network socket, not a document
-  socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
-  socket.on("end", () => socket.end());
-  socket.on("error", () => socket.destroy());
-  socket.resume();
+function serveEvents(state: DemoState, httpServer: HttpServer | null) {
+  if (!httpServer) return;
+  const sockets = new Set<Duplex>();
+  httpServer.on("upgrade", (req: IncomingMessage, socket: Duplex) => {
+    if (!req.url?.startsWith(`${PREFIX}/events`)) return;
+    const key = req.headers["sec-websocket-key"];
+    if (typeof key !== "string") return socket.destroy();
+    const accept = createHash("sha1").update(key + WS_GUID).digest("base64");
+    // eslint-disable-next-line no-restricted-syntax -- a network socket, not a document
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    sockets.add(socket);
+    socket.on("end", () => socket.end());
+    socket.on("close", () => sockets.delete(socket));
+    socket.on("error", () => socket.destroy());
+    socket.resume();
+  });
+  const timer = setInterval(() => {
+    for (const event of uiEvents(state)) {
+      const frame = textFrame(JSON.stringify(event));
+      // eslint-disable-next-line no-restricted-syntax -- a network socket, not a document
+      for (const socket of sockets) if (socket.writable) socket.write(frame);
+    }
+  }, EVENTS_MS);
+  // The dev server exits on its own; the timer goes with it.
+  timer.unref();
+  httpServer.on("close", () => clearInterval(timer));
 }
 
 export function picketDemo(): Plugin {
@@ -149,11 +185,11 @@ export function picketDemo(): Plugin {
     name: "picket-demo",
     configureServer(server) {
       server.middlewares.use(middleware(state, icon, iconId));
-      server.httpServer?.on("upgrade", acceptEvents);
+      serveEvents(state, server.httpServer);
     },
     configurePreviewServer(server) {
       server.middlewares.use(middleware(state, icon, iconId));
-      server.httpServer?.on("upgrade", acceptEvents);
+      serveEvents(state, server.httpServer);
     },
   };
 }

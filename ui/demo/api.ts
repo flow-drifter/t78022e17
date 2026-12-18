@@ -11,7 +11,7 @@ import { lists, safetyChecks } from "./lists";
 import { protect, wouldBlocks } from "./protect";
 import { withSession } from "./session";
 import { demoRetentionH, withRevisions, withSettingsVersion, withSystem } from "./system";
-import { APPLY_MS, LISTED, PUBLISH_MS, hex, iso, lastSeenOf, logCursorKey, pageByKey, settleBuild, startBuild, type DemoBundle, type DemoState } from "./seed";
+import { APPLY_MS, LISTED, PUBLISH_MS, hex, iso, lastSeenOf, logCursorKey, pageByKey, publishConfig, settleBuild, startBuild, type DemoBundle, type DemoState } from "./seed";
 import { rolloutFromNamed, rolloutItem } from "../src/test/rollout";
 import { lookupsOf, traceOf } from "./trace";
 import { deviceIdOf, deviceMacOf, gatewayOf, uniFi } from "./unifi";
@@ -107,12 +107,6 @@ function settle(s: DemoState, now: number) {
   }
 }
 
-/** A configuration change: core names a new configuration for every edge; online edges apply it shortly. */
-function publishConfig(s: DemoState, now: number) {
-  s.configSeq += 1;
-  for (const e of s.edges) s.config[e.def.id ?? ""] = { id: hex(`config:${s.configSeq}`), namedAt: now, activeAt: null };
-}
-
 /** A bundle's entries as its build stored them: shards in memory, none on disk. */
 function bundleShards(b: DemoBundle) {
   const keys = Object.values(b.built).reduce((n, x) => n + x, 0);
@@ -136,7 +130,7 @@ function bundleStatus(s: DemoState, b: DemoBundle, now: number, detail: boolean)
     built_at: iso(b.builtAt),
     bundle: b.def.id,
     error: null,
-    feed_runs: Object.fromEntries(Object.keys(b.built).map((f) => [f, 3])),
+    feed_runs: b.runs,
     head: b.head,
     open_alerts: 0,
     stats: { ...captured?.stats, entries_read: keys, hot_keys: keys, hot_bytes: bytes, edge_mem_bytes: bytes, shards: shards.length },
@@ -382,29 +376,45 @@ function fixture(s: DemoState, path: string, q: URLSearchParams): Answer | null 
  * area's (demo/system.ts) around everything else. Each answers what is its own and passes on the rest.
  */
 export function handle(s: DemoState, method: string, rawPath: string, q: URLSearchParams, body: unknown, now = Date.now()): Answer {
-  const before = { ...s.config };
+  // What earlier changes set off by now comes first, so the effects below are this request's own.
+  settle(s, now);
+  const before = { config: { ...s.config }, builds: new Map(s.bundles.map((b) => [b, b.next])) };
   const a = withSession(withInvestigate(withRevisions(withSettingsVersion(withNetwork(withSystem(rest), publishConfig)))))(s, method, rawPath, q, body, now);
   return method === "GET" ? a : withEffects(s, rawPath, before, a);
 }
 
 /**
- * A configuration write's answer with what the change sets in motion (`Effects`): the edges it named
- * a new configuration for, and the revision their statuses report from then on. A bundle's save has
- * none: it reaches the edges with its build, not with a configuration.
+ * A configuration write's answer with what the change sets in motion (`Effects`): the bundles it
+ * builds again, the edges it names a new configuration for (now, or once those builds are
+ * published) and the revision their statuses report from then on. A bundle's save has none: it
+ * reaches the edges with its build, not with a configuration.
  */
-function withEffects(s: DemoState, path: string, before: DemoState["config"], a: Answer): Answer {
-  const changed = Object.entries(s.config).filter(([edge, c]) => c.id !== before[edge]?.id);
+function withEffects(s: DemoState, path: string, before: { config: DemoState["config"]; builds: Map<DemoBundle, DemoBundle["next"]> }, a: Answer): Answer {
+  const changed = Object.entries(s.config).filter(([edge, c]) => c.id !== before.config[edge]?.id);
   const outcome = Array.isArray((a.body as { warnings?: unknown } | undefined)?.warnings) && !path.startsWith("/bundles");
   if (a.status >= 300 || !(outcome || (path === "/settings" && changed.length > 0))) return a;
+  const builds = s.bundles.filter((b) => b.next && b.next !== before.builds.get(b));
+  const edges = s.edges.map((e) => e.def.id ?? "").filter((edge) => changed.some(([x]) => x === edge) || builds.some((b) => Object.hasOwn(b.named, edge)));
   const effects: components["schemas"]["Effects"] = {
-    builds: [],
-    edges: changed.map(([edge]) => edge),
+    builds: builds.map((b) => b.def.id ?? ""),
+    edges,
     edge_configs: Object.fromEntries(changed.map(([edge, c]) => [edge, c.id])),
     blocked: {},
-    none: changed.length === 0,
-    revision: s.configSeq,
+    none: builds.length === 0 && edges.length === 0,
+    // A change that waits for its builds is in the configuration named once they are published.
+    revision: changed.length === 0 && builds.length > 0 ? s.configSeq + 1 : s.configSeq,
   };
   return { ...a, body: { ...(a.body as object), effects } };
+}
+
+/**
+ * The UI events core has sent by `now` that the demo has not yet (demo/plugin.ts sends them on the
+ * events socket): a `bundle_version` for each build that ended, so a page showing the bundle
+ * reads it again.
+ */
+export function uiEvents(s: DemoState, now = Date.now()): components["schemas"]["UiEventFrame"][] {
+  settle(s, now);
+  return s.builtSince.splice(0).map((b) => ({ type: "bundle_version", data: { bundle: b.def.id ?? "", head: b.head, published: true, stats: bundleStatus(s, b, now, false).stats } }));
 }
 
 function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams, body: unknown, now: number): Answer {
@@ -486,19 +496,6 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
       if (!b) return notFound("bundle");
       if (seg.length === 2) return ok(b.def);
       if (seg[2] === "status") return ok(bundleStatus(s, b, now, true));
-      if (seg[2] === "explain") {
-        const name = (q.get("name") ?? "").toLowerCase().replace(/\.$/, "");
-        const l = LISTED[name];
-        const hit = l && l.bundle === b.def.id && (b.def.feeds ?? []).some((f) => f.feed === l.feed);
-        return ok({
-          bundle: b.def.id,
-          name,
-          outcome: hit ? "block" : "none",
-          step: hit ? "block" : null,
-          feed_runs: Object.fromEntries((b.def.feeds ?? []).map((f) => [f.feed ?? "", 3])),
-          matches: hit ? [{ feed: l.feed, rule: l.rule, line: l.line, role: "decisive", format: "adblock", rule_type: "dns", value: name }] : [],
-        });
-      }
       if (seg[2] === "safety-findings") return ok({ alerts: [], counts: { warn: 0, allow: 0, complete: true }, findings: page([]) });
     }
     if (path === "/logs") return ok(searchLogs(s, q));
