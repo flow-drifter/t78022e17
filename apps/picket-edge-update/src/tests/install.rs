@@ -134,7 +134,7 @@ fn rerun_from_bin_current_is_a_no_op() {
         &w.sys,
         &crate::install::InstallOptions {
             force: false,
-            src_dir: w.real("/data/picket/bin/1.4.0"),
+            src_dir: Path::new("/data/picket/bin/1.4.0").to_path_buf(),
             version: "1.4.0".into(),
         },
     )
@@ -181,16 +181,16 @@ fn repair_replaces_a_symlinked_unit_and_a_corrupted_binary() {
     w.install("1.4.0", false).unwrap();
     let accounts = w.unit_text(ACCOUNTS).unwrap();
     std::fs::write(w.real("/acc.service"), &accounts).unwrap();
-    std::fs::remove_file(w.real("/etc/systemd/system/picket-accounts.service")).unwrap();
+    std::fs::remove_file(w.real("/etc/systemd/system/picket-edge-accounts.service")).unwrap();
     std::os::unix::fs::symlink(
         w.real("/acc.service"),
-        w.real("/etc/systemd/system/picket-accounts.service"),
+        w.real("/etc/systemd/system/picket-edge-accounts.service"),
     )
     .unwrap();
     std::fs::write(w.real("/data/picket/bin/1.4.0/picket-edge-helper"), "corrupt").unwrap();
     w.sys.clear_calls();
     w.install("1.4.0", false).unwrap();
-    let p = w.real("/etc/systemd/system/picket-accounts.service");
+    let p = w.real("/etc/systemd/system/picket-edge-accounts.service");
     assert!(std::fs::symlink_metadata(&p).unwrap().file_type().is_file());
     assert_eq!(std::fs::read_to_string(&p).unwrap(), accounts);
     assert_eq!(
@@ -376,7 +376,18 @@ fn retires_unlisted_units_but_not_core_or_masks_and_deletes_a_leftover_snapshot(
         .systemctl(&["enable", "picket-unifi-guard-check.timer"])
         .unwrap();
     w.sys.set_active("picket-unifi-guard-check.timer", "active");
-    std::os::unix::fs::symlink("/dev/null", w.real("/etc/systemd/system/picket-gone.service")).unwrap();
+    w.write_unit(
+        "picket-relay.service",
+        "[Service]\nExecStart=/usr/bin/picket-relay\n[Install]\nWantedBy=multi-user.target\n",
+    );
+    w.sys.systemctl(&["enable", "picket-relay.service"]).unwrap();
+    w.sys.set_active("picket-relay.service", "active");
+    w.write_unit("picket-accounts.service", "[Service]\nExecStart=/usr/bin/true\n");
+    std::os::unix::fs::symlink(
+        "/dev/null",
+        w.real("/etc/systemd/system/picket-edge-gone.service"),
+    )
+    .unwrap();
     std::fs::create_dir_all(w.real("/data/picket/bin/.units-prev/units")).unwrap();
     std::fs::create_dir_all(w.real("/data/picket/bin/.units-prev.tmp")).unwrap();
     w.sys.clear_calls();
@@ -393,7 +404,10 @@ fn retires_unlisted_units_but_not_core_or_masks_and_deletes_a_leftover_snapshot(
     assert!(w.exists("/etc/systemd/system/picket-unifi-guard.service"));
     assert!(w.exists("/etc/systemd/system/picket-unifi-guard-check.service"));
     assert!(w.exists("/etc/systemd/system/picket-unifi-guard-check.timer"));
-    assert!(w.exists("/etc/systemd/system/picket-gone.service"));
+    assert!(w.exists("/etc/systemd/system/picket-relay.service"));
+    assert_eq!(w.sys.state("picket-relay.service"), "active");
+    assert!(w.exists("/etc/systemd/system/picket-accounts.service"));
+    assert!(w.exists("/etc/systemd/system/picket-edge-gone.service"));
     assert!(!w.snapshot_exists());
     assert!(!w.exists("/data/picket/bin/.units-prev.tmp"));
 }
@@ -489,7 +503,7 @@ fn data_dir_or_ssd_dir_overlapping_root_owned_paths_is_refused() {
 fn a_data_dir_under_a_directory_another_user_can_change_is_refused() {
     for loose in ["owned", "writable"] {
         let w = World::new();
-        std::fs::create_dir_all(w.real("/srv/edge")).unwrap();
+        crate::testing::mkdir_mode(&w.root, "/srv/edge", 0o755);
         if loose == "owned" {
             w.sys.set_owner("/srv/edge", 880, 880);
         } else {
@@ -609,7 +623,7 @@ fn unit_dir_accepts_stock_root_group_parents_without_weakening_other_checks() {
 
     // Configurable data_dir parents remain strictly checked (0775 root:root is still refused).
     let w = World::new();
-    std::fs::create_dir_all(w.real("/srv/group-writable")).unwrap();
+    crate::testing::mkdir_mode(&w.root, "/srv/group-writable", 0o755);
     set_mode(&w, "/srv/group-writable", 0o775);
     set_data_dir(&w, "/srv/group-writable/picket");
     let e = w.install("1.4.0", false).unwrap_err().to_string();
@@ -638,11 +652,10 @@ fn set_data_dir(w: &World, data_dir: &str) {
 #[test]
 fn a_data_dir_through_a_link_into_a_directory_another_user_can_change_is_refused() {
     let w = World::new();
-    std::fs::create_dir_all(w.real("/etc/systemd/system")).unwrap();
-    std::fs::create_dir_all(w.real("/home/picket")).unwrap();
+    crate::testing::mkdir_mode(&w.root, "/home/picket", 0o755);
     w.sys.set_owner("/home/picket", 880, 880);
     std::os::unix::fs::symlink("/etc/systemd/system", w.real("/home/picket/anchor")).unwrap();
-    std::fs::create_dir_all(w.real("/srv")).unwrap();
+    crate::testing::mkdir_mode(&w.root, "/srv", 0o755);
     std::os::unix::fs::symlink("/home/picket/anchor", w.real("/srv/state-link")).unwrap();
     set_data_dir(&w, "/srv/state-link/picket.service.d");
     let e = w.install("1.4.0", false).unwrap_err().to_string();
@@ -665,7 +678,7 @@ fn a_data_dir_through_a_link_into_a_directory_another_user_can_change_is_refused
 #[test]
 fn a_data_dir_behind_root_only_links_installs_with_missing_parents() {
     let w = World::new();
-    std::fs::create_dir_all(w.real("/vol/a")).unwrap();
+    crate::testing::mkdir_mode(&w.root, "/vol/a", 0o755);
     std::os::unix::fs::symlink("vol/a", w.real("/state-link")).unwrap();
     std::os::unix::fs::symlink("/state-link", w.real("/via-link")).unwrap();
     set_data_dir(&w, "/via-link/new/deep/var");
@@ -696,7 +709,7 @@ fn a_data_dir_behind_a_link_loop_is_refused() {
 #[test]
 fn a_data_dir_too_many_levels_deep_is_refused_before_creating_anything() {
     let w = World::new();
-    std::fs::create_dir_all(w.real("/srv")).unwrap();
+    crate::testing::mkdir_mode(&w.root, "/srv", 0o755);
     set_data_dir(&w, &format!("/srv/{}var", "a/".repeat(64)));
     let e = w.install("1.4.0", false).unwrap_err().to_string();
     assert!(e.contains("too many links or levels deep"), "{e}");
@@ -710,7 +723,7 @@ fn a_data_dir_too_many_levels_deep_is_refused_before_creating_anything() {
 fn a_data_dir_through_a_link_to_a_non_utf8_name_is_refused() {
     use std::os::unix::ffi::OsStrExt;
     let w = World::new();
-    std::fs::create_dir_all(w.real("/vol")).unwrap();
+    crate::testing::mkdir_mode(&w.root, "/vol", 0o755);
     std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(b"vol/\xff"), w.real("/state-link")).unwrap();
     set_data_dir(&w, "/state-link/new/var");
     let e = w.install("1.4.0", false).unwrap_err().to_string();
@@ -775,7 +788,7 @@ fn an_existing_data_dir_keeps_its_mode_and_owner() {
 
     // The same for a parent on the way to a custom `data_dir`.
     let w = World::new();
-    std::fs::create_dir_all(w.real("/srv/private")).unwrap();
+    crate::testing::mkdir_mode(&w.root, "/srv/private", 0o755);
     std::fs::write(
         w.real("/srv/private").join(std::ffi::OsStr::from_bytes(not_utf8)),
         "",
@@ -1337,7 +1350,7 @@ mod ssd {
         // the resolved-data overlap warning without preparing the SSD, and neither `install` nor
         // `units` emits `ReadWritePaths=-{VOL}`.
         let w = World::new();
-        std::fs::create_dir_all(w.real(format!("{VOL}/.srv/picket/var"))).unwrap();
+        crate::testing::mkdir_mode(&w.root, format!("{VOL}/.srv/picket/var"), 0o755);
         w.sys.set_owner("/state-link/var", 880, 880);
         std::os::unix::fs::symlink(
             format!("{}/.srv/picket", VOL.trim_start_matches('/')),
@@ -1542,11 +1555,9 @@ fn a_rerun_reloads_and_restarts_units_an_interrupted_install_wrote() {
 }
 
 /// `install` copies only from a directory nobody but root can change, and never through a link,
-/// so picket-edge can't swap in its own picket-edge-update for the next update to run as root
-/// (security.md §3; edge-unifi.md §2).
+/// so picket-edge can't swap in its own picket-edge-update for the next update to run as root.
 #[test]
 fn a_source_directory_others_can_change_is_refused() {
-    use std::os::unix::fs::PermissionsExt;
     let install_from = |w: &World, src: &Path| {
         crate::install::install(
             &w.root,
@@ -1559,41 +1570,56 @@ fn a_source_directory_others_can_change_is_refused() {
         )
     };
     let w = World::new();
-    // The fake keeps owners by path; install checks the resolved one.
-    let parent = std::fs::canonicalize(w.src.path()).unwrap();
-    let src = parent.join("picket-edge-1.4.0");
-    std::fs::create_dir(&src).unwrap();
+    let parent = Path::new("/stage");
+    let src = Path::new("/stage/picket-edge-1.4.0");
     for b in crate::release::BINARIES {
-        std::fs::write(src.join(b), format!("#!{b} 1.4.0\n")).unwrap();
+        w.write_src_binary(src, b, format!("#!{b} 1.4.0\n"));
     }
-    let refused = |w: &World, why: &str| {
-        let e = install_from(w, &src).unwrap_err().to_string();
+    let refused = |w: &World, path: &Path, why: &str| {
+        let e = install_from(w, path).unwrap_err().to_string();
         assert!(e.contains(why), "{e}");
         assert!(!w.exists("/data/picket/bin"), "nothing changed: {e}");
     };
 
     // Owned by picket (the edge's own releases/<version>/, say), or under such a directory.
-    w.sys.set_owner(src.to_str().unwrap(), 880, 880);
-    refused(&w, "owned by uid 880");
-    w.sys.set_owner(src.to_str().unwrap(), 0, 0);
-    w.sys.set_owner(parent.to_str().unwrap(), 880, 880);
-    refused(&w, "owned by uid 880");
-    w.sys.set_owner(parent.to_str().unwrap(), 0, 0);
-    // Writable by its group.
-    std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o775)).unwrap();
-    refused(&w, "writable by group or others");
-    std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o755)).unwrap();
+    w.sys.set_owner("/stage/picket-edge-1.4.0", 880, 880);
+    refused(&w, src, "owned by uid 880");
+    w.sys.set_owner("/stage/picket-edge-1.4.0", 0, 0);
+    w.sys.set_owner("/stage", 880, 880);
+    refused(&w, src, "owned by uid 880");
+    w.sys.set_owner("/stage", 0, 0);
+    // Unsafe ancestor mode (group-writable, non-sticky).
+    std::fs::set_permissions(w.real(parent), std::fs::Permissions::from_mode(0o775)).unwrap();
+    refused(&w, src, "writable by group or others");
+    std::fs::set_permissions(w.real(parent), std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Unsafe source directory mode (group-writable).
+    std::fs::set_permissions(w.real(src), std::fs::Permissions::from_mode(0o775)).unwrap();
+    refused(&w, src, "writable by group or others");
+    std::fs::set_permissions(w.real(src), std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Unsafe binary owner and mode.
+    let bin_logical = "/stage/picket-edge-1.4.0/picket-edge-update";
+    let bin_real = w.real(bin_logical);
+    w.sys.set_owner(bin_logical, 880, 880);
+    refused(&w, src, "owned by uid 880");
+    w.sys.set_owner(bin_logical, 0, 0);
+    std::fs::set_permissions(&bin_real, std::fs::Permissions::from_mode(0o664)).unwrap();
+    refused(&w, src, "writable by group or others");
+    std::fs::set_permissions(&bin_real, std::fs::Permissions::from_mode(0o755)).unwrap();
     // A binary that is a link, even to the right content.
-    std::fs::write(w.real("/elsewhere"), "#!picket-edge-update 1.4.0\n").unwrap();
-    std::fs::remove_file(src.join("picket-edge-update")).unwrap();
-    std::os::unix::fs::symlink(w.real("/elsewhere"), src.join("picket-edge-update")).unwrap();
-    refused(&w, "picket-edge-update");
+    crate::testing::write_mode(w.real("/elsewhere"), "#!picket-edge-update 1.4.0\n", 0o755);
+    std::fs::remove_file(&bin_real).unwrap();
+    std::os::unix::fs::symlink(w.real("/elsewhere"), &bin_real).unwrap();
+    refused(&w, src, "picket-edge-update");
+    // A symlink through an unsafe ancestor directory is refused too.
+    std::fs::remove_file(&bin_real).unwrap();
+    w.write_src_binary(src, "picket-edge-update", "#!picket-edge-update 1.4.0\n");
+    crate::testing::mkdir_mode(&w.root, "/unsafe-hop", 0o775);
+    std::os::unix::fs::symlink("/stage/picket-edge-1.4.0", w.real("/unsafe-hop/link")).unwrap();
+    refused(&w, Path::new("/unsafe-hop/link"), "writable by group or others");
 
     // A root-only directory, under a sticky world-writable one like /tmp, is fine.
-    std::fs::remove_file(src.join("picket-edge-update")).unwrap();
-    std::fs::write(src.join("picket-edge-update"), "#!picket-edge-update 1.4.0\n").unwrap();
-    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o1777)).unwrap();
-    install_from(&w, &src).unwrap();
+    std::fs::set_permissions(w.real(parent), std::fs::Permissions::from_mode(0o1777)).unwrap();
+    install_from(&w, src).unwrap();
     assert_eq!(w.current().as_deref(), Some("1.4.0"));
 }
 

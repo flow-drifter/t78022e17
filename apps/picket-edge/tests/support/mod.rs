@@ -123,6 +123,7 @@ impl ClientCertVerifier for AnyClient {
 
 /// A config GET's If-None-Match and the signal that lets its response through.
 pub type ConfigFetch = (Option<String>, oneshot::Sender<()>);
+type LogPost = (Vec<serde_json::Value>, oneshot::Sender<()>);
 
 /// What the mock recorded and what it serves.
 #[derive(Default)]
@@ -143,6 +144,7 @@ pub struct MockState {
     /// Each config fetch's `If-None-Match` header.
     pub fetches: Vec<Option<String>>,
     config_steps: Option<mpsc::UnboundedSender<ConfigFetch>>,
+    log_steps: Option<mpsc::UnboundedSender<LogPost>>,
     /// Status codes for the next log posts (default 200).
     pub log_script: VecDeque<u16>,
     /// The default log status once the script is empty.
@@ -405,6 +407,18 @@ impl MockCore {
         id
     }
 
+    /// Hands `POST /v1/logs` batches to the test before acknowledging them.
+    pub fn step_log_posts(&self) -> mpsc::UnboundedReceiver<LogPost> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.with(|s| s.log_steps = Some(tx));
+        rx
+    }
+
+    /// Stops holding `POST /v1/logs` batches; later ones are acknowledged immediately.
+    pub fn resume_log_posts(&self) {
+        self.with(|s| s.log_steps = None);
+    }
+
     /// Hands config GETs to the test before responding to them.
     pub fn step_config_fetches(&self) -> mpsc::UnboundedReceiver<ConfigFetch> {
         let (tx, rx) = mpsc::unbounded_channel();
@@ -524,21 +538,32 @@ async fn handle(
         {
             return Ok(resp(400, ""));
         }
-        let code = {
+        let (code, steps) = {
             let mut s = st.lock().unwrap();
-            s.log_script.pop_front().unwrap_or(s.log_default)
+            (
+                s.log_script.pop_front().unwrap_or(s.log_default),
+                s.log_steps.clone(),
+            )
         };
         if code != 200 {
             return Ok(resp(code, ""));
         }
-        let mut s = st.lock().unwrap();
-        s.log_batches += 1;
+        let mut parsed = Vec::new();
         let mut max = 0;
         for l in text.lines() {
             let v: serde_json::Value = serde_json::from_str(l).unwrap();
             max = max.max(v["seq"].as_u64().unwrap_or(0));
-            s.logs.push(v);
+            parsed.push(v);
         }
+        if let Some(steps) = steps {
+            let (tx, rx) = oneshot::channel();
+            if steps.send((parsed.clone(), tx)).is_ok() {
+                drop(rx.await);
+            }
+        }
+        let mut s = st.lock().unwrap();
+        s.log_batches += 1;
+        s.logs.extend(parsed);
         return Ok(resp(200, format!(r#"{{"acked":{{"boot":"x","seq":{max}}}}}"#)));
     }
     if let Some(key) = path.strip_prefix("/objects/") {

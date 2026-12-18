@@ -410,6 +410,7 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
         fetch_now,
         heartbeat_now: Notify::new(),
         secrets,
+        update_result: tuning.update_result.clone(),
         stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     });
 
@@ -490,12 +491,9 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
     // `active.json` (edge.md §2): the bundle heads a start from disk runs with.
     edge.bundles.load_record(&edge);
 
-    // The install id bookkeeping must precede any handoff (edge.md §14).
-    if let Err(e) = update::record_startup_install_id(state, tuning.update_result.as_deref()) {
-        tracing::warn!(
-            "recording the completed install id: {}",
-            crate::diag::cap_chain(&e)
-        );
+    // Record terminal install IDs and release blocks before any handoff.
+    if let Err(e) = update::record_startup_results(state, tuning.update_result.as_deref()) {
+        tracing::warn!("recording startup update results: {}", crate::diag::cap_chain(&e));
     }
 
     // Logging: the shipper drains the buffer; core when set up.

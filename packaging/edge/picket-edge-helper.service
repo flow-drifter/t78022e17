@@ -2,8 +2,8 @@
 # The next install or update overwrites edits: use a drop-in instead.
 [Unit]
 Description=Picket edge firewall helper
-Wants=picket-accounts.service
-After=picket-accounts.service
+Wants=picket-edge-accounts.service
+After=picket-edge-accounts.service
 Before=picket-edge.service network-online.target
 RequiresMountsFor=/data/picket {{DATA_DIR}} /data/picket/helper
 StartLimitIntervalSec=0

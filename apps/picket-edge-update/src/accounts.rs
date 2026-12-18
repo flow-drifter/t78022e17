@@ -15,8 +15,8 @@ pub const HELPER_GID: u32 = 881;
 
 /// `<config_dir>/sysusers.conf`: system users and groups with fixed IDs, no home, no login shell.
 pub const SYSUSERS_CONF: &str = "\
-# Picket's system accounts (edge-unifi.md §2 step 3), written by `picket-edge-update install`.
-# picket-accounts.service applies this at every boot, since a firmware upgrade wipes /etc/passwd.
+# Picket's system accounts, written by `picket-edge-update install`.
+# picket-edge-accounts.service applies this at every boot, since a firmware upgrade wipes /etc/passwd.
 # The IDs are fixed, outside UniFi OS's own allocations (0-132 and 966-999), so the files under
 # /data keep their owners.
 g picket 880

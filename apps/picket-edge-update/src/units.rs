@@ -1,5 +1,5 @@
-//! The unit files this version writes (edge-unifi.md §2 step 5), compiled in from `packaging/edge/`
-//! (build-and-test.md §1), and the `picket-*` units installed in `/etc/systemd/system`.
+//! The unit files this version writes, compiled in from `packaging/edge/`, and the
+//! `picket-edge*` units installed in `/etc/systemd/system`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -8,17 +8,17 @@ use crate::api::{UNITS_FORMAT, UnitsOutput};
 use crate::fsx::{Dir, ReadError, Root};
 use crate::platform::{Settings, UNIT_DIR};
 
-pub const ACCOUNTS: &str = "picket-accounts.service";
+pub const ACCOUNTS: &str = "picket-edge-accounts.service";
 pub const EDGE: &str = "picket-edge.service";
 pub const HELPER: &str = "picket-edge-helper.service";
 pub const UPDATE_PATH: &str = "picket-edge-update.path";
-/// The updater's own service: nothing here ever starts, stops or restarts it (edge.md §14).
+/// The updater's own service: nothing here ever starts, stops or restarts it.
 pub const UPDATE_SERVICE: &str = "picket-edge-update.service";
 
 const TEMPLATES: [(&str, &str); 5] = [
     (
         ACCOUNTS,
-        include_str!("../../../packaging/edge/picket-accounts.service"),
+        include_str!("../../../packaging/edge/picket-edge-accounts.service"),
     ),
     (EDGE, include_str!("../../../packaging/edge/picket-edge.service")),
     (
@@ -87,12 +87,12 @@ pub fn units_output(settings: &Settings) -> UnitsOutput {
     }
 }
 
-/// A `picket-*.service`, `picket-*.path` or `picket-*.timer` file name (edge.md §14 step 3), in
-/// the characters systemd allows in a unit name (ASCII letters, digits and `:-_.\`, plus one `@`
-/// before an instance, as in `picket-x@y.service`), at most 255 bytes. Refused: a template
-/// (`picket-x@.service`), since its instances are what run and no update step could start,
-/// restart or retire them through it; `picket-core*`, which is core's ([`is_managed_name`]); and
-/// `..`.
+/// A `picket-edge*.service`, `picket-edge*.path` or `picket-edge*.timer` file name, in the
+/// characters systemd allows in a unit name (ASCII letters, digits and `:-_.\`, plus one `@`
+/// before an instance, as in `picket-edge-x@y.service` or `picket-edge@y.service`), at most 255
+/// bytes. Refused: a template (`picket-edge-x@.service`), since its instances are what run and no
+/// update step could start, restart or retire them through it; non-edge `picket-*` units
+/// ([`is_managed_name`]); and `..`.
 pub fn is_release_unit_name(name: &str) -> bool {
     let Some(stem) = name
         .strip_suffix(".service")
@@ -101,11 +101,7 @@ pub fn is_release_unit_name(name: &str) -> bool {
     else {
         return false;
     };
-    let Some(rest) = stem.strip_prefix("picket-") else {
-        return false;
-    };
     name.len() <= 255
-        && !rest.is_empty()
         && is_managed_name(name)
         && !name.contains("..")
         && name.bytes().filter(|&b| b == b'@').count() <= 1
@@ -116,7 +112,7 @@ pub fn is_release_unit_name(name: &str) -> bool {
 }
 
 /// Parses and checks a release's `units` output: a format this updater knows, release unit
-/// names only, both update units present, no NUL in any text (edge.md §14 step 3).
+/// names only, both update units present, no NUL in any text.
 pub fn parse_units_output(bytes: &[u8]) -> Result<BTreeMap<String, String>, String> {
     let out: UnitsOutput = serde_json::from_slice(bytes).map_err(|e| format!("not units JSON: {e}"))?;
     if out.format != UNITS_FORMAT {
@@ -128,7 +124,7 @@ pub fn parse_units_output(bytes: &[u8]) -> Result<BTreeMap<String, String>, Stri
     for (name, text) in &out.units {
         if !is_release_unit_name(name) {
             return Err(format!(
-                "{name:?} isn't a picket-*.service, .path or .timer file name"
+                "{name:?} isn't a picket-edge*.service, .path or .timer file name"
             ));
         }
         if text.contains('\0') {
@@ -202,7 +198,7 @@ impl Installed {
     }
 }
 
-/// Unit types systemd knows, for recognising `picket-*` units to retire.
+/// Unit types systemd knows, for recognising `picket-edge*` units to retire.
 const UNIT_SUFFIXES: [&str; 11] = [
     ".service",
     ".socket",
@@ -217,17 +213,19 @@ const UNIT_SUFFIXES: [&str; 11] = [
     ".scope",
 ];
 
-/// A `picket-*` unit file name the updater manages. `picket-core*` (core's own units) and
-/// `picket-unifi-guard*` (the standalone UniFi egress guard) are excluded because they are never
-/// part of an edge release and must not be stopped or removed by edge installs or upgrades.
+/// A `picket-edge*` unit file name the updater manages. Only units in the `picket-edge`
+/// namespace (`picket-edge.<type>`, `picket-edge-<suffix>.<type>`, or `picket-edge@<inst>.<type>`)
+/// are managed, so sibling components such as `picket-core*`, `picket-unifi-guard*`, and any
+/// future `picket-*` components are never stopped or removed by edge installs or updates.
 pub fn is_managed_name(name: &str) -> bool {
-    name.starts_with("picket-")
-        && !name.starts_with("picket-core")
-        && !name.starts_with("picket-unifi-guard")
-        && UNIT_SUFFIXES
-            .iter()
-            .any(|s| name.ends_with(s) && name.len() > s.len() + "picket-".len())
-        && !name.contains('/')
+    !name.contains('/')
+        && UNIT_SUFFIXES.iter().any(|s| {
+            name.strip_suffix(s).is_some_and(|stem| {
+                stem == "picket-edge"
+                    || stem.strip_prefix("picket-edge-").is_some_and(|r| !r.is_empty())
+                    || stem.starts_with("picket-edge@")
+            })
+        })
 }
 
 /// Opens the unit directory.
@@ -235,7 +233,7 @@ pub fn open_unit_dir(root: &Root) -> std::io::Result<Dir> {
     Dir::open(root, UNIT_DIR)
 }
 
-/// Every managed `picket-*` unit file in `/etc/systemd/system`: regular files and symlinks
+/// Every managed `picket-edge*` unit file in `/etc/systemd/system`: regular files and symlinks
 /// (masks included), but not directories (drop-ins, `.wants`) and not aliases that `enable`
 /// created (symlinks to another unit in the same directory).
 pub fn scan_installed(dir: &Dir) -> crate::error::Result<BTreeMap<String, Installed>> {
@@ -373,10 +371,7 @@ mod tests {
         // StartLimitIntervalSec=0 belongs in [Unit] (security.md §3, edge-firewall.md §4); the
         // helper and edge want the accounts oneshot and start after it (edge-unifi.md §2 step 3),
         // and the helper starts before the edge (edge-firewall.md §4).
-        for (name, wants) in [
-            (EDGE, "picket-accounts.service"),
-            (HELPER, "picket-accounts.service"),
-        ] {
+        for (name, wants) in [(EDGE, ACCOUNTS), (HELPER, ACCOUNTS)] {
             let unit = section_entries(units[name].as_bytes(), "Unit");
             let has = |k: &str, v: &str| {
                 unit.iter()
@@ -425,33 +420,40 @@ mod tests {
     fn unit_names() {
         for ok in [
             "picket-edge.service",
+            "picket-edge-accounts.service",
             "picket-edge-update.path",
-            "picket-x.timer",
-            "picket-a_b.c.service",
+            "picket-edge-x.timer",
+            "picket-edge-a_b.c.service",
             // Every other character systemd allows in a unit name, and instances.
-            "picket-a:b.service",
-            "picket-a\\x2db.service",
-            "picket-a@b.service",
-            "picket-a@b.timer",
-            "picket-@b.service",
+            "picket-edge-a:b.service",
+            "picket-edge-a\\x2db.service",
+            "picket-edge-a@b.service",
+            "picket-edge-a@b.timer",
+            "picket-edge@b.service",
         ] {
             assert!(is_release_unit_name(ok), "{ok}");
         }
         for bad in [
             "picket-.service",
+            "picket-edge-.service",
+            "picket-edgeproxy.service",
+            "picket-accounts.service",
+            "picket-x.timer",
+            "picket-relay.service",
             "edge.service",
             "picket-edge.socket",
             "picket-edge",
             "../picket-edge.service",
-            "picket-a/b.service",
-            "picket-a..b.service",
+            "picket-edge-a/b.service",
+            "picket-edge-a..b.service",
             // A template: no unit to start, restart or retire (its instances are what run).
-            "picket-a@.service",
-            "picket-a@.timer",
-            "picket-a@b@c.service",
-            "picket-a b.service",
-            "picket-a%i.service",
-            "picket-a\nb.service",
+            "picket-edge@.service",
+            "picket-edge-a@.service",
+            "picket-edge-a@.timer",
+            "picket-edge-a@b@c.service",
+            "picket-edge-a b.service",
+            "picket-edge-a%i.service",
+            "picket-edge-a\nb.service",
             "picket-core.service",
             "picket-unifi-guard.service",
             "picket-unifi-guard-check.timer",
@@ -459,12 +461,21 @@ mod tests {
         ] {
             assert!(!is_release_unit_name(bad), "{bad}");
         }
-        assert!(is_managed_name("picket-old.socket"));
+        assert!(is_managed_name("picket-edge.service"));
+        assert!(is_managed_name("picket-edge-accounts.service"));
+        assert!(is_managed_name("picket-edge-old.socket"));
+        assert!(is_managed_name("picket-edge@inst.service"));
+        assert!(!is_managed_name("picket-edge-.service"));
+        assert!(!is_managed_name("picket-edgeproxy.service"));
+        assert!(!is_managed_name("picket-accounts.service"));
+        assert!(!is_managed_name("picket-old.socket"));
         assert!(!is_managed_name("picket-core.service"));
         assert!(!is_managed_name("picket-core-init.service"));
         assert!(!is_managed_name("picket-unifi-guard.service"));
         assert!(!is_managed_name("picket-unifi-guard-check.service"));
         assert!(!is_managed_name("picket-unifi-guard-check.timer"));
+        assert!(!is_managed_name("picket-relay.service"));
+        assert!(!is_managed_name("picket-relay-check.timer"));
         assert!(!is_managed_name("picket-edge.service.d"));
         assert!(!is_managed_name("picket.service"));
     }
@@ -546,29 +557,34 @@ mod tests {
         std::fs::create_dir_all(ud.join("picket-edge.service.d")).unwrap();
         std::fs::create_dir_all(ud.join("multi-user.target.wants")).unwrap();
         std::fs::write(ud.join("picket-edge.service"), "[Unit]\n").unwrap();
+        std::fs::write(ud.join("picket-edge-accounts.service"), "[Unit]\n").unwrap();
+        std::fs::write(ud.join("picket-accounts.service"), "[Unit]\n").unwrap();
         std::fs::write(ud.join("picket-core.service"), "[Unit]\n").unwrap();
         std::fs::write(ud.join("picket-unifi-guard.service"), "[Unit]\n").unwrap();
         std::fs::write(ud.join("picket-unifi-guard-check.service"), "[Unit]\n").unwrap();
         std::fs::write(ud.join("picket-unifi-guard-check.timer"), "[Unit]\n").unwrap();
+        std::fs::write(ud.join("picket-relay.service"), "[Unit]\n").unwrap();
         std::fs::write(ud.join("other.service"), "[Unit]\n").unwrap();
-        std::os::unix::fs::symlink("/dev/null", ud.join("picket-masked.service")).unwrap();
+        std::os::unix::fs::symlink("/dev/null", ud.join("picket-edge-masked.service")).unwrap();
         std::os::unix::fs::symlink(
             "/etc/systemd/system/picket-edge.service",
-            ud.join("picket-alias.service"),
+            ud.join("picket-edge-alias.service"),
         )
         .unwrap();
-        std::os::unix::fs::symlink("/data/picket/old.service", ud.join("picket-linked.service")).unwrap();
+        std::os::unix::fs::symlink("/data/picket/old.service", ud.join("picket-edge-linked.service"))
+            .unwrap();
         let dir = open_unit_dir(&Root::new(tmp.path())).unwrap();
         let got = scan_installed(&dir).unwrap();
         assert_eq!(
             got.keys().map(String::as_str).collect::<Vec<_>>(),
             [
+                "picket-edge-accounts.service",
+                "picket-edge-linked.service",
+                "picket-edge-masked.service",
                 "picket-edge.service",
-                "picket-linked.service",
-                "picket-masked.service"
             ]
         );
-        assert!(got["picket-masked.service"].is_mask());
+        assert!(got["picket-edge-masked.service"].is_mask());
         assert!(got["picket-edge.service"].is_file_with("[Unit]\n"));
     }
 }

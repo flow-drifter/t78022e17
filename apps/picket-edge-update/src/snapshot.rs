@@ -1,4 +1,4 @@
-//! `bin/.units-prev/`, the rollback snapshot (edge.md §14 step 3): each current `picket-*` unit
+//! `bin/.units-prev/`, the rollback snapshot: each current `picket-edge*` unit
 //! file byte for byte, the version `bin/current` points at, each unit's enabled and active state,
 //! and the boot ID. Written under a temporary name and renamed into place; a snapshot still under
 //! its temporary name is deleted, since nothing had changed yet (Interrupted update).

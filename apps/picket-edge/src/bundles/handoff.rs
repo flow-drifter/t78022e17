@@ -314,7 +314,7 @@ impl Trial {
     }
 
     fn confirmed(&self) -> Result<bool> {
-        Ok(crate::update::read_result(&self.result)?.is_some_and(|r| {
+        Ok(crate::update::read_results(&self.result)?.into_iter().any(|r| {
             r.result_id == self.id
                 && r.version == picket_api::release_version()
                 && r.outcome == picket_api::session::Outcome::Ok

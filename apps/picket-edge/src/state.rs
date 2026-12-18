@@ -47,6 +47,17 @@ pub struct State {
     /// Other completed `install_now` ids, most recently recorded first, at most
     /// [`KEEP_INSTALL_IDS`]. Core may offer them again after a restore (#184).
     pub installs_seen: Vec<String>,
+    /// Updater `result_id`s already imported that are still present in `bin/update-result.json`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub results_seen: Vec<String>,
+    /// Local `transfer_id`s whose updater result has already been imported, newest first, at most
+    /// [`KEEP_TRANSFER_IDS`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub transfers_seen: Vec<u64>,
+    /// The `transfer_id` that earned the current `applied.install_now` acknowledgement, when it
+    /// came from a local transfer handoff rather than `AppliedNothing` or a terminal result.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub install_transfer_id: Option<u64>,
     pub firmware: FirmwareState,
     /// The activation attempt under way (#56, [`crate::oom`]): one found at start ended with the
     /// process.
@@ -139,17 +150,21 @@ impl TopologyCursor {
 
 /// How many earlier `install_now` ids `state.json` remembers.
 pub const KEEP_INSTALL_IDS: usize = 8;
+/// How many recent local `transfer_id`s `state.json` remembers so an in-flight handoff does
+/// not overwrite state after its own result was already imported.
+pub const KEEP_TRANSFER_IDS: usize = 32;
 
 impl State {
     /// Records `applied` as the request ids last applied; an `install_now` id it replaces is
     /// remembered in `installs_seen`.
     pub fn set_applied(&mut self, applied: Applied) {
-        if applied.install_now != self.applied.install_now
-            && let Some(old) = self.applied.install_now.take()
-        {
-            self.installs_seen
-                .retain(|i| *i != old && Some(i) != applied.install_now.as_ref());
-            self.remember_install(old);
+        if applied.install_now != self.applied.install_now {
+            if let Some(old) = self.applied.install_now.take() {
+                self.installs_seen
+                    .retain(|i| *i != old && Some(i) != applied.install_now.as_ref());
+                self.remember_install(old);
+            }
+            self.install_transfer_id = None;
         }
         self.applied = applied;
     }
@@ -159,6 +174,13 @@ impl State {
         let mut applied = self.applied.clone();
         applied.install_now = Some(id);
         self.set_applied(applied);
+        self.install_transfer_id = None;
+    }
+
+    /// Records `id` as acknowledged by a durable local transfer handoff (`transfer_id`).
+    pub(crate) fn set_install_transfer(&mut self, id: String, transfer_id: u64) {
+        self.set_install(id);
+        self.install_transfer_id = Some(transfer_id);
     }
 
     fn remember_install(&mut self, id: String) {
@@ -171,9 +193,36 @@ impl State {
     pub(crate) fn record_install_result(&mut self, id: String) {
         if self.applied.install_now.is_none() {
             self.set_install(id);
-        } else if self.applied.install_now.as_ref() != Some(&id) && !self.installs_seen.contains(&id) {
+        } else if self.applied.install_now.as_ref() == Some(&id) {
+            self.install_transfer_id = None;
+        } else if !self.installs_seen.contains(&id) {
             self.remember_install(id);
         }
+    }
+
+    pub fn has_seen_result(&self, id: &str) -> bool {
+        self.update.as_ref().is_some_and(|u| u.result_id == id) || self.results_seen.iter().any(|r| r == id)
+    }
+
+    pub fn has_seen_transfer(&self, id: u64) -> bool {
+        self.transfers_seen.contains(&id)
+    }
+
+    pub(crate) fn record_result_seen(&mut self, id: String, transfer_id: Option<u64>) {
+        self.results_seen.retain(|r| r != &id);
+        self.results_seen.insert(0, id);
+        if let Some(tid) = transfer_id {
+            self.transfers_seen.retain(|&t| t != tid);
+            self.transfers_seen.insert(0, tid);
+            self.transfers_seen.truncate(KEEP_TRANSFER_IDS);
+        }
+    }
+
+    /// Drop imported `result_id`s that are no longer retained in `bin/update-result.json`,
+    /// keeping `results_seen` bounded to the file's contents without forgetting long-lived
+    /// blocking failures that outlive newer retryable outcomes.
+    pub(crate) fn retain_results_seen(&mut self, keep: impl Fn(&str) -> bool) {
+        self.results_seen.retain(|r| keep(r));
     }
 }
 

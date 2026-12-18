@@ -31,7 +31,7 @@ pub enum Outcome {
     Failed,
 }
 
-/// `bin/update-result.json`, written by the updater (`root:picket`, 0640).
+/// One updater outcome in `bin/update-result.json`, written by the updater (`root:picket`, 0640).
 ///
 /// `at` is kept as the RFC 3339 string (microseconds, `Z`) that `picket_api::time::micros`
 /// writes and reads.
@@ -40,6 +40,8 @@ pub enum Outcome {
 pub struct UpdateResult {
     pub result_id: String,
     pub request_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transfer_id: Option<u64>,
     pub outcome: Outcome,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stage: Option<String>,
@@ -69,6 +71,17 @@ pub mod stage {
 /// No durable handoff took place. The same request may try again.
 pub fn retryable(stage: Option<&str>) -> bool {
     matches!(stage, Some(stage::STAGE | stage::LOCKED))
+}
+
+/// Block repeated attempts after rollback or failed manifest authentication.
+/// Transport and storage failures can succeed on a later attempt.
+pub fn blocks_reinstall(outcome: Outcome, stage: Option<&str>, version: &str) -> bool {
+    outcome == Outcome::Failed
+        && matches!(
+            stage,
+            Some(stage::READINESS | stage::UNITS | stage::ROLLBACK | stage::VERIFY)
+        )
+        && is_release_version(version)
 }
 
 /// Output of `picket-edge-update units`: `{"format": 1, "units": {"<file name>": "<text>"}}`.
@@ -286,10 +299,14 @@ mod tests {
         #[test]
         fn update_result() {
             let (s, ts) = at();
-            for (outcome, stage) in [(Outcome::Ok, None), (Outcome::Failed, Some(stage::ROLLBACK))] {
+            for (outcome, stage, transfer_id) in [
+                (Outcome::Ok, None, Some(42)),
+                (Outcome::Failed, Some(stage::ROLLBACK), None),
+            ] {
                 let ours = UpdateResult {
                     result_id: "00f1e2d3c4b5a697".into(),
                     request_id: Some("req-7".into()),
+                    transfer_id,
                     outcome,
                     stage: stage.map(Into::into),
                     version: "1.5.0".into(),
@@ -298,6 +315,7 @@ mod tests {
                 let theirs = api::UpdateResult {
                     result_id: "00f1e2d3c4b5a697".into(),
                     request_id: Some("req-7".into()),
+                    transfer_id,
                     outcome: match outcome {
                         Outcome::Ok => picket_api::session::Outcome::Ok,
                         Outcome::Failed => picket_api::session::Outcome::Failed,
@@ -313,6 +331,26 @@ mod tests {
                 assert_eq!(back, theirs);
                 let back: UpdateResult = serde_json::from_str(&b).unwrap();
                 assert_eq!(back, ours);
+            }
+            for st in [
+                None,
+                Some(stage::STAGE),
+                Some(stage::VERIFY),
+                Some(stage::UNITS),
+                Some(stage::READINESS),
+                Some(stage::ROLLBACK),
+                Some(stage::LOCKED),
+                Some(stage::SUPERSEDED),
+                Some(stage::PENDING),
+            ] {
+                for (o, ao) in [
+                    (Outcome::Ok, picket_api::session::Outcome::Ok),
+                    (Outcome::Failed, picket_api::session::Outcome::Failed),
+                ] {
+                    for v in ["1.5.0", "", "bad"] {
+                        assert_eq!(blocks_reinstall(o, st, v), api::blocks_reinstall(ao, st, v));
+                    }
+                }
             }
         }
 

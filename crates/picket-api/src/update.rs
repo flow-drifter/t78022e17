@@ -23,12 +23,14 @@ pub struct Pending {
     pub downgrade_from: Option<String>,
 }
 
-/// `bin/update-result.json`, written by the updater (`root:picket`, 0640).
+/// One updater outcome in `bin/update-result.json` (`root:picket`, 0640).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UpdateResult {
     pub result_id: String,
     pub request_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transfer_id: Option<u64>,
     pub outcome: Outcome,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stage: Option<String>,
@@ -55,6 +57,17 @@ pub mod stage {
 /// No durable handoff took place. The same request may try again.
 pub fn retryable(stage: Option<&str>) -> bool {
     matches!(stage, Some(stage::STAGE | stage::LOCKED))
+}
+
+/// Block repeated attempts after rollback or failed manifest authentication.
+/// Transport and storage failures can succeed on a later attempt.
+pub fn blocks_reinstall(outcome: Outcome, stage: Option<&str>, version: &str) -> bool {
+    outcome == Outcome::Failed
+        && matches!(
+            stage,
+            Some(stage::READINESS | stage::UNITS | stage::ROLLBACK | stage::VERIFY)
+        )
+        && is_release_version(version)
 }
 
 /// Output of `picket-edge-update units`: `{"format": 1, "units": {"<file name>": "<text>"}}`.

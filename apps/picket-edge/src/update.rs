@@ -1,6 +1,7 @@
 //! Decide which install requests to honor, remember completed handoffs across restarts,
 //! and import the updater result. [`crate::release`] handles the transfer.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,14 +12,15 @@ use picket_api::edge_config::{InstallNow, ReleaseOffer};
 use picket_api::logs::event_kind;
 use picket_api::session::{Outcome, UpdateOutcome};
 use picket_api::time::Timestamp;
-use picket_api::update::{UpdateResult, compare_versions, is_release_version, retryable, stage};
+use picket_api::update::{UpdateResult, compare_versions, is_release_version, retryable};
 
 use crate::edge::Edge;
 use crate::fsutil;
 use crate::logs::{Delivery, DropReason, event_record, fields};
-use crate::state::StateStore;
+use crate::state::{State, StateStore};
 
 const MAX_RESULT: u64 = 64 << 10;
+const MAX_RESULTS_READ: usize = 64;
 
 /// What to do about the config object's `release.install_now`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,28 +76,48 @@ pub fn is_downgrade_from(req: &InstallNow, running: &str) -> bool {
     req.downgrade_from.as_deref() == Some(running)
 }
 
-/// Reads `bin/update-result.json` leniently: a valid result with a malformed or empty version is
-/// still accepted (its version reported as best we can), its `at` clamped to our clock. Returns
-/// `None` when there is no file or it carries no usable `result_id` / `outcome`.
-pub fn read_result(path: &Path) -> Result<Option<UpdateResult>> {
+/// Reads every retained result in `bin/update-result.json` leniently, in chronological order
+/// (oldest first, deduplicated by `result_id`). Returns an empty vec when there is no file or it
+/// carries no usable result.
+pub fn read_results(path: &Path) -> Result<Vec<UpdateResult>> {
     let (bytes, mtime) = match std::fs::metadata(path) {
         Ok(m) => (fsutil::read_bounded(path, MAX_RESULT)?, m.modified().ok()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
     };
     let v: serde_json::Value = match serde_json::from_slice(&bytes) {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!("{} isn't valid JSON: {}", path.display(), crate::diag::cap(e));
-            return Ok(None);
+            return Ok(Vec::new());
         }
     };
-    Ok(parse_result(&v, mtime.and_then(|t| Timestamp::try_from(t).ok())))
+    Ok(parse_results(&v, mtime.and_then(|t| Timestamp::try_from(t).ok())))
 }
 
 fn clean(s: &str, max: usize) -> String {
     let t: String = s.chars().filter(|c| c.is_ascii_graphic() || *c == ' ').collect();
     crate::diag::truncate(t.trim(), max)
+}
+
+pub fn parse_results(v: &serde_json::Value, mtime: Option<Timestamp>) -> Vec<UpdateResult> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(prev) = v.get("previous").and_then(serde_json::Value::as_array) {
+        for item in prev.iter().take(MAX_RESULTS_READ) {
+            if let Some(r) = parse_result(item, mtime)
+                && seen.insert(r.result_id.clone())
+            {
+                out.push(r);
+            }
+        }
+    }
+    if let Some(latest) = parse_result(v, mtime)
+        && seen.insert(latest.result_id.clone())
+    {
+        out.push(latest);
+    }
+    out
 }
 
 pub fn parse_result(v: &serde_json::Value, mtime: Option<Timestamp>) -> Option<UpdateResult> {
@@ -124,6 +146,10 @@ pub fn parse_result(v: &serde_json::Value, mtime: Option<Timestamp>) -> Option<U
         .and_then(|x| x.as_str())
         .filter(|s| picket_api::ids::is_id64(s))
         .map(str::to_owned);
+    let transfer_id = v
+        .get("transfer_id")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|&id| id != 0);
     let now = Timestamp::now();
     let at = v
         .get("at")
@@ -134,6 +160,7 @@ pub fn parse_result(v: &serde_json::Value, mtime: Option<Timestamp>) -> Option<U
     Some(UpdateResult {
         result_id,
         request_id,
+        transfer_id,
         outcome,
         stage,
         version,
@@ -144,27 +171,74 @@ pub fn parse_result(v: &serde_json::Value, mtime: Option<Timestamp>) -> Option<U
 /// Block repeated attempts after rollback or failed manifest authentication.
 /// Transport and storage failures can succeed on a later attempt.
 fn blocks_reinstall(r: &UpdateResult) -> bool {
-    r.outcome == Outcome::Failed
-        && matches!(
-            r.stage.as_deref(),
-            Some(stage::READINESS | stage::UNITS | stage::ROLLBACK | stage::VERIFY)
-        )
-        && is_release_version(&r.version)
+    picket_api::update::blocks_reinstall(r.outcome, r.stage.as_deref(), &r.version)
 }
 
-/// A pending file starts a transfer. Only a terminal result can acknowledge a
-/// request whose durable handoff the previous process did not record.
-pub fn record_startup_install_id(state: &StateStore, result_path: Option<&Path>) -> Result<()> {
-    let cur = state.get();
-    if let Some(id) = result_path
-        .and_then(|p| read_result(p).ok().flatten())
-        .filter(|r| cur.update.as_ref().is_none_or(|u| u.result_id != r.result_id))
-        .filter(|r| !retryable(r.stage.as_deref()))
-        .and_then(|r| r.request_id)
-    {
-        state.update(|s| s.record_install_result(id))?;
+/// True when `version` is blocked either by persisted `rollback_from` or by an unimported
+/// terminal failure still waiting in `bin/update-result.json`.
+pub fn blocks_version(state: &State, result_path: Option<&Path>, version: &str) -> bool {
+    if state.rollback_from.as_deref() == Some(version) {
+        return true;
     }
-    Ok(())
+    let Some(path) = result_path else {
+        return false;
+    };
+    let Ok(results) = read_results(path) else {
+        return false;
+    };
+    results
+        .iter()
+        .any(|r| !state.has_seen_result(&r.result_id) && blocks_reinstall(r) && r.version == version)
+}
+
+/// Async wrapper around [`blocks_version`] so callers do not block tokio workers on flash I/O.
+pub async fn blocks_version_async(edge: &Arc<Edge>, version: &str) -> bool {
+    let state = edge.state.get();
+    if state.rollback_from.as_deref() == Some(version) {
+        return true;
+    }
+    let Some(path) = edge.update_result.clone() else {
+        return false;
+    };
+    let version = version.to_owned();
+    tokio::task::spawn_blocking(move || blocks_version(&state, Some(&path), &version))
+        .await
+        .unwrap_or(false)
+}
+
+/// Record unimported terminal install IDs and release blocks at startup before any handoff,
+/// leaving `results_seen` unchanged for unimported results so `import_loop` still emits their log
+/// events, while pruning stale `results_seen` IDs no longer present in `bin/update-result.json`.
+pub fn record_startup_results(state: &StateStore, result_path: Option<&Path>) -> Result<()> {
+    let Some(results) = result_path.and_then(|p| read_results(p).ok()) else {
+        return Ok(());
+    };
+    if results.is_empty() {
+        return Ok(());
+    }
+    let cur = state.get();
+    let present: HashSet<String> = results.iter().map(|r| r.result_id.clone()).collect();
+    let needs_prune = cur.results_seen.iter().any(|id| !present.contains(id));
+    let pending: Vec<UpdateResult> = results
+        .into_iter()
+        .filter(|r| !cur.has_seen_result(&r.result_id))
+        .collect();
+    if pending.is_empty() && !needs_prune {
+        return Ok(());
+    }
+    state.update(|s| {
+        for r in pending {
+            if blocks_reinstall(&r) {
+                s.rollback_from = Some(r.version.clone());
+            }
+            if !retryable(r.stage.as_deref())
+                && let Some(id) = r.request_id
+            {
+                s.record_install_result(id);
+            }
+        }
+        s.retain_results_seen(|id| present.contains(id));
+    })
 }
 
 /// Re-acknowledge a completed request without another install. Core can
@@ -175,11 +249,11 @@ pub fn replayed(offer: Option<&ReleaseOffer>, seen: &[String]) -> Option<String>
 }
 
 /// Imports updater results: at start and every few seconds (the updater writes its result once
-/// the new edge is up, so it appears shortly after start), a result whose `result_id` isn't the
-/// latest outcome's is logged as `update_ok` / `update_failed` with `ts` = its `at` (so a
-/// re-import past the retention window is dropped as too old). Once the event is acked or fsynced
-/// into the spool, the outcome is saved in `state.json`; a stop in between imports it again
-/// under a new `(boot, seq)` and core drops the repeat by its `result_id`.
+/// the new edge is up, so it appears shortly after start), every retained result whose `result_id`
+/// has not yet been seen is logged oldest-first as `update_ok` / `update_failed` with `ts` = its
+/// `at` (so a re-import past the retention window is dropped as too old). Once an event is acked
+/// or fsynced into the spool, the outcome and `result_id` are saved in `state.json`; a stop in
+/// between imports it again under a new `(boot, seq)` and core drops the repeat by its `result_id`.
 pub async fn import_loop(edge: Arc<Edge>, result_path: PathBuf, every: Duration) -> Result<()> {
     loop {
         if let Err(e) = import_once(&edge, &result_path).await {
@@ -189,75 +263,115 @@ pub async fn import_loop(edge: Arc<Edge>, result_path: PathBuf, every: Duration)
     }
 }
 
-/// One import attempt. Returns the delivery when it logged an event.
+/// One import pass over all unimported results in `result_path` (oldest first). Returns the last
+/// delivery when it logged at least one event.
 pub async fn import_once(edge: &Arc<Edge>, result_path: &Path) -> Result<Option<Delivery>> {
     let p = result_path.to_path_buf();
-    let Some(r) = tokio::task::spawn_blocking(move || read_result(&p)).await?? else {
-        return Ok(None);
-    };
-    let cur = edge.state.get();
-    if cur.update.as_ref().is_some_and(|u| u.result_id == r.result_id) {
+    let results = tokio::task::spawn_blocking(move || read_results(&p)).await??;
+    if results.is_empty() {
         return Ok(None);
     }
-    let kind = match r.outcome {
-        Outcome::Ok => event_kind::UPDATE_OK,
-        Outcome::Failed => event_kind::UPDATE_FAILED,
-    };
-    let mut f = fields(&[
-        ("result_id", r.result_id.clone().into()),
-        ("version", r.version.clone().into()),
-    ]);
-    if let Some(s) = &r.stage {
-        f.insert("stage".into(), s.clone().into());
-    }
-    let receipt = edge.logs.emit_at_with_receipt(event_record(kind, f), r.at);
-    // Bounded: if the record can't leave the buffer (the spool can't be written), try again in
-    // a later round; core drops a repeat by its result_id.
-    let delivery = tokio::time::timeout(Duration::from_secs(300), receipt)
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or(Delivery::Dropped(DropReason::BufferFull));
-    let final_ = match delivery {
-        Delivery::Acked | Delivery::Spooled => true,
-        // Core refused it, or it is past retention: importing again can't help. Save it, so
-        // `hello`/heartbeats carry the outcome and the import doesn't loop.
-        Delivery::Dropped(DropReason::Rejected | DropReason::TooOld) => true,
-        // Not delivered (buffer full, shutdown): try again next round.
-        Delivery::Dropped(_) => false,
-    };
-    if final_ {
+    let present: Arc<HashSet<String>> = Arc::new(results.iter().map(|r| r.result_id.clone()).collect());
+    let mut last_delivery = None;
+    let mut any_reopened = false;
+    for r in results {
+        if edge.state.get().has_seen_result(&r.result_id) {
+            continue;
+        }
+        let kind = match r.outcome {
+            Outcome::Ok => event_kind::UPDATE_OK,
+            Outcome::Failed => event_kind::UPDATE_FAILED,
+        };
+        let mut f = fields(&[
+            ("result_id", r.result_id.clone().into()),
+            ("version", r.version.clone().into()),
+        ]);
+        if let Some(s) = &r.stage {
+            f.insert("stage".into(), s.clone().into());
+        }
+        let receipt = edge.logs.emit_at_with_receipt(event_record(kind, f), r.at);
+        // Bounded: if the record can't leave the buffer (the spool can't be written), stop here
+        // and try again in a later round; core drops a repeat by its result_id.
+        let delivery = tokio::time::timeout(Duration::from_secs(300), receipt)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(Delivery::Dropped(DropReason::BufferFull));
+        last_delivery = Some(delivery);
+        let final_ = match delivery {
+            Delivery::Acked | Delivery::Spooled => true,
+            // Core refused it, or it is past retention: importing again can't help. Save it, so
+            // `hello`/heartbeats carry the outcome and the import doesn't loop.
+            Delivery::Dropped(DropReason::Rejected | DropReason::TooOld) => true,
+            // Not delivered (buffer full, shutdown): stop to preserve order and retry next round.
+            Delivery::Dropped(_) => false,
+        };
+        if !final_ {
+            break;
+        }
         let outcome = UpdateOutcome {
             result_id: r.result_id.clone(),
             outcome: r.outcome,
             version: r.version.clone(),
             at: r.at,
         };
+        let result_id = r.result_id.clone();
+        let transfer_id = r.transfer_id;
         let block = blocks_reinstall(&r).then(|| r.version.clone());
         let retry = retryable(r.stage.as_deref());
+        let request_id = r.request_id.clone();
+        let present_for_update = Arc::clone(&present);
         let reopened = edge
             .state
             .update_async(move |s| {
+                if let Some(prev) = &s.update
+                    && present_for_update.contains(&prev.result_id)
+                {
+                    s.record_result_seen(prev.result_id.clone(), None);
+                }
                 s.update = Some(outcome);
+                s.record_result_seen(result_id, transfer_id);
+                s.retain_results_seen(|id| present_for_update.contains(id));
                 if let Some(v) = block {
                     s.rollback_from = Some(v);
                 }
-                if let Some(id) = r.request_id {
+                if let Some(id) = request_id {
                     if retry {
-                        // Interrupted activation may need the sender again. The
-                        // next offer must still pass the normal downgrade checks.
-                        return s.applied.install_now.take_if(|current| *current == id).is_some();
+                        // Reopen only if this retryable failure belongs to the transfer that
+                        // earned the current acknowledgement; an older delayed result must leave
+                        // a newer transfer's acknowledgement intact.
+                        if s.applied.install_now.as_deref() == Some(id.as_str())
+                            && transfer_id.is_some()
+                            && s.install_transfer_id == transfer_id
+                        {
+                            s.applied.install_now = None;
+                            s.install_transfer_id = None;
+                            return true;
+                        }
+                        return false;
                     }
                     s.record_install_result(id);
                 }
                 false
             })
             .await?;
-        if reopened {
-            edge.fetch_now.notify_one();
-        }
+        any_reopened |= reopened;
     }
-    Ok(Some(delivery))
+    if edge
+        .state
+        .get()
+        .results_seen
+        .iter()
+        .any(|id| !present.contains(id))
+    {
+        edge.state
+            .update_async(move |s| s.retain_results_seen(|id| present.contains(id)))
+            .await?;
+    }
+    if any_reopened {
+        edge.fetch_now.notify_one();
+    }
+    Ok(last_delivery)
 }
 
 #[cfg(test)]
@@ -399,7 +513,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        record_startup_install_id(&state, Some(&result)).unwrap();
+        record_startup_results(&state, Some(&result)).unwrap();
         assert_eq!(
             state.get().applied.install_now.as_deref(),
             Some("1111111111111111")
@@ -419,14 +533,18 @@ mod tests {
                 .to_string(),
             )
             .unwrap();
-            record_startup_install_id(&state, Some(&result)).unwrap();
+            record_startup_results(&state, Some(&result)).unwrap();
             assert_eq!(
                 state.get().applied.install_now.as_deref(),
                 Some("1111111111111111")
             );
             assert_eq!(state.get().installs_seen.is_empty(), stage != "readiness");
+            assert_eq!(
+                state.get().rollback_from.as_deref(),
+                (stage == "readiness").then_some("1.2.0")
+            );
         }
-        record_startup_install_id(&state, Some(&result)).unwrap();
+        record_startup_results(&state, Some(&result)).unwrap();
         assert_eq!(state.get().installs_seen, ["2222222222222222"]);
         // Core still offers the completed request. Acknowledge it without another handoff.
         let id = replayed(
@@ -441,7 +559,7 @@ mod tests {
             r#"{"result_id":"r1","request_id":"1111111111111111","outcome":"ok","version":"1.1.0"}"#,
         )
         .unwrap();
-        record_startup_install_id(&state, Some(&result)).unwrap();
+        record_startup_results(&state, Some(&result)).unwrap();
         assert_eq!(
             state.get().applied.install_now.as_deref(),
             Some("2222222222222222")
