@@ -9,7 +9,7 @@
 [Unit]
 Description=Picket edge updater
 RequiresMountsFor=/data/picket {{DATA_DIR}}
-After=picket-accounts.service
+After=picket-edge-accounts.service
 StartLimitIntervalSec=10s
 StartLimitBurst=5
 

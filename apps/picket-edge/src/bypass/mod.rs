@@ -4095,6 +4095,7 @@ pub(crate) mod tests {
             fetch_now: Arc::new(tokio::sync::Notify::new()),
             heartbeat_now: tokio::sync::Notify::new(),
             secrets,
+            update_result: None,
             stopping: Arc::new(AtomicBool::new(false)),
         });
         // br0's network, its clients under profile `lan`.

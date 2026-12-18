@@ -1502,6 +1502,10 @@ impl Convergence {
     async fn apply_release(&self, offer: &ReleaseOffer) -> Result<()> {
         let edge = &self.edge;
         let state = edge.state.get();
+        let blocked = crate::update::blocks_version_async(edge, &offer.version).await;
+        let rollback_from = blocked
+            .then_some(offer.version.as_str())
+            .or(state.rollback_from.as_deref());
         let decision = match crate::update::replayed(Some(offer), &state.installs_seen) {
             // An old request offered again (a restored core): answered, never installed twice.
             Some(id) => InstallDecision::AppliedNothing(id),
@@ -1509,21 +1513,25 @@ impl Convergence {
                 Some(offer),
                 state.applied.install_now.as_deref(),
                 edge.local.updates_enabled,
-                state.rollback_from.as_deref(),
+                rollback_from,
                 picket_api::release_version(),
             ),
         };
+        let mut try_auto = true;
         let ack = match decision {
             InstallDecision::Ignore => None,
             InstallDecision::AppliedNothing(id) => Some(id),
             InstallDecision::HandOff(r) => {
+                // While an install_now request is waiting, do not let an automatic update
+                // claim the slot without carrying the request_id.
+                try_auto = false;
                 if let Err(e) = edge.hooks.handoff().hand_off(edge, &r, offer).await {
                     tracing::warn!("install_now {}: {}", r.id, crate::diag::cap_chain(&e));
                 }
                 None
             }
         };
-        if crate::release::auto_due(edge, offer, state.rollback_from.as_deref()) {
+        if try_auto && crate::release::auto_due(edge, offer, rollback_from) {
             match tokio::fs::try_exists(edge.layout.releases_dir().join("pending.json")).await {
                 Ok(true) => {}
                 Ok(false) => {

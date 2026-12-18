@@ -10,7 +10,7 @@
 #   scripts/check-packages.sh core-lifecycle  C: install, init, restart, reinstall, remove, purge (root)
 #   scripts/check-packages.sh core-reboot     C reboot: real reboot in a booted Debian 13 (trixie)
 #                                             systemd-nspawn container on the host's kernel:
-#                                             RequiresMountsFor, picket-accounts, boot ordering, serving,
+#                                             RequiresMountsFor, picket-edge-accounts, boot ordering, serving,
 #                                             edge DNS filtering, and host diagnostic checks (root)
 #   scripts/check-packages.sh edge-install    D: the edge release on a host set up as a UniFi gateway (root)
 #   scripts/check-packages.sh edge-update     E1: signed updates, refusal, rollback, interruption (root)
@@ -1061,7 +1061,7 @@ edge_tarball() {
 }
 
 # The units install writes.
-EDGE_UNITS="picket-accounts.service picket-edge-helper.service picket-edge.service picket-edge-update.service picket-edge-update.path"
+EDGE_UNITS="picket-edge-accounts.service picket-edge-helper.service picket-edge.service picket-edge-update.service picket-edge-update.path"
 
 edge_preflight() {
 	for id in 880 881; do
@@ -1248,7 +1248,7 @@ wait_result() { # request id, seconds -> the result JSON on stdout
 	i=0
 	while [ "$i" -lt "$2" ]; do
 		r=$(as_root cat /data/picket/bin/update-result.json 2>/dev/null || true)
-		if printf '%s' "$r" | grep -q "\"request_id\": *\"$1\""; then
+		if [ -n "$r" ] && [ "$(field "$r" request_id 2>/dev/null || true)" = "$1" ]; then
 			printf '%s' "$r"
 			return 0
 		fi
@@ -1854,7 +1854,7 @@ assemble_edge() {
 # static .mount units (triggered solely by RequiresMountsFor= after a deliberate 2-second delay),
 # removes picket and picket-helper from /etc/{passwd,shadow,group,gshadow}, and performs Boot 2.
 # Verifies host-to-guest diagnostic paths (`systemctl -M`, `systemd-run -M`, `journalctl --directory`),
-# boot ordering, RequiresMountsFor, picket-accounts recreation, permissions, core API/UI serving,
+# boot ordering, RequiresMountsFor, picket-edge-accounts recreation, permissions, core API/UI serving,
 # and edge DNS filtering after the real reboot.
 
 guest_run() {
@@ -2004,7 +2004,7 @@ collect_reboot_evidence() {
 	if as_root machinectl show "$machine" >/dev/null 2>&1; then
 		as_root systemctl -M "$machine" --failed --no-pager > "$ev/guest-failed.txt" 2>&1 || true
 		for u in "$core_mount_unit" "$edge_mount_unit" picket-core-init.service picket-core.service \
-			picket-accounts.service picket-edge-helper.service picket-edge.service \
+			picket-edge-accounts.service picket-edge-helper.service picket-edge.service \
 			picket-edge-update.path picket-edge-update.service test-mount-delay.service test-e2-upstream.service test-e2-lan.service test-e2-controller.service; do
 			safe=$(printf '%s' "$u" | tr '\\/' '__')
 			as_root systemctl -M "$machine" status --no-pager --full "$u" > "$ev/status-$safe.txt" 2>&1 || true
@@ -2172,7 +2172,7 @@ Options=bind
 EOF
 
 	# Remove picket and picket-helper from /etc/{passwd,shadow,group,gshadow} so Boot 2 proves
-	# picket-accounts.service recreates them from /data/picket/etc/sysusers.conf before the edge units start.
+	# picket-edge-accounts.service recreates them from /data/picket/etc/sysusers.conf before the edge units start.
 	as_root python3 -I - "$rootfs" <<-'EOF'
 		import os, sys
 		rootfs = sys.argv[1]
@@ -2225,7 +2225,7 @@ verify_reboot_mounts_and_order() { # mode: mounts | order
 		em = show(edge_mount)
 		c_init = show("picket-core-init.service")
 		core = show("picket-core.service")
-		acct = show("picket-accounts.service")
+		acct = show("picket-edge-accounts.service")
 		helper = show("picket-edge-helper.service")
 		edge = show("picket-edge.service")
 		upath = show("picket-edge-update.path")
@@ -2271,7 +2271,7 @@ verify_reboot_mounts_and_order() { # mode: mounts | order
 		    edge_start = ts(edge, "ExecMainStartTimestampMonotonic")
 		    assert cm_done <= c_init_cond, f"core mount ({cm_done}) after core-init condition ({c_init_cond})"
 		    assert cm_done <= core_start, f"core mount ({cm_done}) after core start ({core_start})"
-		    assert em_done <= acct_start, f"edge mount ({em_done}) after picket-accounts ({acct_start})"
+		    assert em_done <= acct_start, f"edge mount ({em_done}) after picket-edge-accounts ({acct_start})"
 		    assert em_done <= helper_start, f"edge mount ({em_done}) after helper ({helper_start})"
 		    assert em_done <= edge_start, f"edge mount ({em_done}) after edge ({edge_start})"
 		elif mode == "order":
@@ -2284,10 +2284,10 @@ verify_reboot_mounts_and_order() { # mode: mounts | order
 		    c_init_cond = ts(c_init, "ConditionTimestampMonotonic")
 		    core_start = ts(core, "ExecMainStartTimestampMonotonic")
 		    assert c_init_cond <= core_start, f"core-init ({c_init_cond}) after core ({core_start})"
-		    # picket-accounts ran and finished before helper and edge; helper ready before edge.
+		    # picket-edge-accounts ran and finished before helper and edge; helper ready before edge.
 		    assert acct.get("ActiveState") == "active" and acct.get("SubState") == "exited", \
-		        f"picket-accounts state={acct.get('ActiveState')}/{acct.get('SubState')}"
-		    assert acct.get("Result") == "success", f"picket-accounts Result={acct.get('Result')}"
+		        f"picket-edge-accounts state={acct.get('ActiveState')}/{acct.get('SubState')}"
+		    assert acct.get("Result") == "success", f"picket-edge-accounts Result={acct.get('Result')}"
 		    assert helper.get("ActiveState") == "active" and helper.get("SubState") == "running", \
 		        f"helper state={helper.get('ActiveState')}/{helper.get('SubState')}"
 		    assert edge.get("ActiveState") == "active" and edge.get("SubState") == "running", \
@@ -2297,8 +2297,8 @@ verify_reboot_mounts_and_order() { # mode: mounts | order
 		    helper_start = ts(helper, "ExecMainStartTimestampMonotonic")
 		    helper_done = ts(helper, "ActiveEnterTimestampMonotonic")
 		    edge_start = ts(edge, "ExecMainStartTimestampMonotonic")
-		    assert acct_done <= helper_start, f"picket-accounts ({acct_done}) after helper start ({helper_start})"
-		    assert acct_done <= edge_start, f"picket-accounts ({acct_done}) after edge start ({edge_start})"
+		    assert acct_done <= helper_start, f"picket-edge-accounts ({acct_done}) after helper start ({helper_start})"
+		    assert acct_done <= edge_start, f"picket-edge-accounts ({acct_done}) after edge start ({edge_start})"
 		    assert helper_done <= edge_start, f"helper ready ({helper_done}) after edge start ({edge_start})"
 		else:
 		    raise SystemExit(f"unknown mode: {mode}")
@@ -2410,7 +2410,7 @@ core_reboot() {
 	check "boot 2: host drives Debian 13 (trixie) guest via systemctl -M and systemd-run -M" verify_reboot_host_control
 	check "boot 2: core active and answering" guest_wait_core 90
 	check "boot 2: RequiresMountsFor mounted separate ext4 state directories before services" verify_reboot_mounts_and_order mounts
-	check "boot 2: boot ordering (picket-accounts before helper and edge; core-init skipped; core active)" verify_reboot_mounts_and_order order
+	check "boot 2: boot ordering (picket-edge-accounts before helper and edge; core-init skipped; core active)" verify_reboot_mounts_and_order order
 	check "boot 2: accounts and permissions intact (picket-core, recreated picket 880 and picket-helper 881)" guest_run /bin/sh -c "
 		set -eu
 		getent passwd picket-core | awk -F: '\$3 < 1000 && \$6 == \"/var/lib/picket-core\" && \$7 == \"/usr/sbin/nologin\" { ok = 1 } END { exit !ok }'

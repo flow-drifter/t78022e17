@@ -596,7 +596,17 @@ fn missing_tail(first: OsString, pending: VecDeque<Step>) -> Option<Vec<OsString
 }
 
 pub fn resolve_dir(root: &Root, logical: &Path) -> io::Result<Dir> {
-    match resolve_dir_inner(root, logical, false, &mut |_| Ok(()))? {
+    resolve_existing_dir_checked(root, logical, &mut |_| Ok(()))
+}
+
+/// Like [`resolve_dir`], calling `check` on every directory opened along the walk (`root`'s `/`
+/// included) and through any symlink target before anything inside it is opened.
+pub fn resolve_existing_dir_checked(
+    root: &Root,
+    logical: &Path,
+    check: &mut dyn FnMut(&Dir) -> io::Result<()>,
+) -> io::Result<Dir> {
+    match resolve_dir_inner(root, logical, false, check)? {
         ResolvedDir::Open(d) => Ok(d),
         ResolvedDir::Missing(..) => unreachable!("allow_missing is false"),
     }
@@ -799,6 +809,38 @@ mod tests {
         assert_eq!(
             resolve_dir(&root, Path::new("relative")).unwrap_err().kind(),
             io::ErrorKind::InvalidInput
+        );
+        // resolve_existing_dir_checked visits every opened directory (including through links)
+        // and stops on check error or missing leaf.
+        let mut visited = Vec::new();
+        let d = resolve_existing_dir_checked(&root, Path::new("/srv"), &mut |dir| {
+            visited.push(dir.logical().to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(d.logical(), Path::new("/volume/uuid-1/.srv"));
+        assert_eq!(
+            visited,
+            vec![
+                PathBuf::from("/"),
+                PathBuf::from("/volume"),
+                PathBuf::from("/volume/uuid-1"),
+                PathBuf::from("/volume/uuid-1/.srv"),
+            ]
+        );
+        let err = resolve_existing_dir_checked(&root, Path::new("/srv"), &mut |dir| {
+            if dir.logical() == Path::new("/volume") {
+                return Err(io::Error::other("refused /volume"));
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("refused /volume"), "{err}");
+        assert_eq!(
+            resolve_existing_dir_checked(&root, Path::new("/volume/missing"), &mut |_| Ok(()))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
         );
     }
 }

@@ -3,7 +3,7 @@ name: packages
 # with a manifest of SHA-256s (A), their contents and the real UI served from the release binary
 # (B), core's install lifecycle on the runner's systemd plus a real reboot in a booted Debian 13
 # (trixie) systemd-nspawn container on the host's Ubuntu kernel covering RequiresMountsFor,
-# picket-accounts, boot ordering, serving, edge DNS filtering and host diagnostic checks (C), and
+# picket-edge-accounts, boot ordering, serving, edge DNS filtering and host diagnostic checks (C), and
 # the edge release installed (D) and updated with a test signing key (E1) on both x86_64 and arm64
 # (ubuntu-24.04-arm, which also runs C reboot on Debian 13 arm64). A repackages copies as the next
 # patch version, with both edge releases signed by a key made for the run and compiled into every

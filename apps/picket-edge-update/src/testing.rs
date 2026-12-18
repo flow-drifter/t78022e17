@@ -765,22 +765,61 @@ pub struct World {
     pub layout: Layout,
 }
 
+/// Creates `logical` and any missing parents inside `root`, setting newly created components and
+/// the final directory to `mode` so fixtures are independent of the process umask without
+/// overwriting permissions a test intentionally changed on an existing ancestor.
+pub fn mkdir_mode(root: &Root, logical: impl AsRef<Path>, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut cur = root.real("/");
+    let rel = logical.as_ref().strip_prefix("/").unwrap_or(logical.as_ref());
+    let parts: Vec<_> = rel.components().collect();
+    for (idx, part) in parts.iter().enumerate() {
+        cur.push(part);
+        let created = std::fs::symlink_metadata(&cur).is_err();
+        if created {
+            std::fs::create_dir(&cur).unwrap();
+        }
+        if created || idx + 1 == parts.len() {
+            std::fs::set_permissions(&cur, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+    }
+}
+
+/// Writes `bytes` to `path` with explicit `mode`, independent of the process umask.
+pub fn write_mode(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(&path, bytes).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
 impl World {
     pub fn new() -> World {
+        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let root = Root::new(tmp.path());
         let layout = LAYOUT;
-        for d in ["etc/systemd/system", "volume1", "run/systemd/system", "usr/lib"] {
-            std::fs::create_dir_all(tmp.path().join(d)).unwrap();
+        for d in [
+            "/etc/systemd/system",
+            "/volume1",
+            "/run/systemd/system",
+            "/usr/lib",
+            "/data/udapi-config/ubios-udapi-server",
+            "/src",
+        ] {
+            mkdir_mode(&root, d, 0o755);
         }
-        std::fs::write(tmp.path().join("etc/passwd"), "root:x:0:0::/root:/bin/sh\n").unwrap();
-        std::fs::write(tmp.path().join("etc/group"), "root:x:0:\n").unwrap();
-        std::fs::create_dir_all(tmp.path().join("data/udapi-config/ubios-udapi-server")).unwrap();
-        std::fs::write(
+        write_mode(
+            tmp.path().join("etc/passwd"),
+            "root:x:0:0::/root:/bin/sh\n",
+            0o644,
+        );
+        write_mode(tmp.path().join("etc/group"), "root:x:0:\n", 0o644);
+        write_mode(
             tmp.path().join("usr/lib/version"),
             "UCGF.ipq9574.v6.0.17.1a2b3c4.250430.1720\n",
-        )
-        .unwrap();
+            0o644,
+        );
         let sys = FakeSystem::new(tmp.path(), &layout);
         let w = World {
             src: tempfile::tempdir().unwrap(),
@@ -798,34 +837,47 @@ impl World {
         self.root.real(logical)
     }
 
+    /// Logical path of the unpacked release source directory inside `self.root`.
+    pub fn src_dir(&self) -> &'static Path {
+        Path::new("/src")
+    }
+
+    /// Writes a source binary inside `self.root` at `logical_dir/<name>` with mode `0o755`.
+    pub fn write_src_binary(&self, logical_dir: impl AsRef<Path>, name: &str, bytes: impl AsRef<[u8]>) {
+        if !self.exists(&logical_dir) {
+            mkdir_mode(&self.root, &logical_dir, 0o755);
+        }
+        write_mode(self.real(logical_dir.as_ref().join(name)), bytes, 0o755);
+    }
+
     /// `edge.json` with this world's release key (and an optional `ssd_dir`).
     pub fn write_edge_json(&self, ssd_dir: Option<&str>) {
+        mkdir_mode(&self.root, self.layout.config_dir, 0o755);
         let dir = self.real(self.layout.config_dir);
-        std::fs::create_dir_all(&dir).unwrap();
         let ssd = ssd_dir
             .map(|s| format!("\"{s}\""))
             .unwrap_or_else(|| "null".into());
-        std::fs::write(
+        write_mode(
             dir.join("edge.json"),
             format!(
                 "{{\"core_url\": \"https://192.168.1.20:7443\", \"ssd_dir\": {ssd}, \"release_keys\": [\"{}\"], \"data_dir\": \"{}\"}}\n",
                 self.keys.pub_b64, self.layout.default_data_dir
             ),
-        )
-        .unwrap();
+            0o640,
+        );
     }
 
     /// Runs `install` of `version` from a source directory holding its three binaries.
     pub fn install(&self, version: &str, force: bool) -> crate::error::Result<InstallReport> {
         for b in BINARIES {
-            std::fs::write(self.src.path().join(b), format!("#!{b} {version}\n")).unwrap();
+            self.write_src_binary(self.src_dir(), b, format!("#!{b} {version}\n"));
         }
         install(
             &self.root,
             &self.sys,
             &InstallOptions {
                 force,
-                src_dir: self.src.path().to_path_buf(),
+                src_dir: self.src_dir().to_path_buf(),
                 version: version.into(),
             },
         )
@@ -949,6 +1001,13 @@ impl World {
     pub fn result(&self) -> Option<UpdateResult> {
         let b = std::fs::read(self.real(Path::new(self.layout.bin_dir).join("update-result.json"))).ok()?;
         serde_json::from_slice(&b).ok()
+    }
+
+    pub fn results(&self) -> Vec<UpdateResult> {
+        let Ok(bin) = crate::fsx::Dir::open(&self.root, self.layout.bin_dir) else {
+            return Vec::new();
+        };
+        crate::result::read_all(&bin)
     }
 
     pub fn current(&self) -> Option<String> {

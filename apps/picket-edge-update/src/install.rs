@@ -33,8 +33,8 @@ use crate::update::{CURRENT, read_current};
 pub struct InstallOptions {
     /// `--force`: install over a newer `bin/current` (a manual downgrade).
     pub force: bool,
-    /// The directory holding the three binaries: the unpacked tarball, or `bin/<version>/`
-    /// itself when re-run from `bin/current`.
+    /// Logical path under `root` holding the three binaries: the unpacked tarball, or
+    /// `bin/<version>/` itself when re-run from `bin/current`.
     pub src_dir: PathBuf,
     /// The version being installed: this binary's.
     pub version: String,
@@ -64,7 +64,7 @@ pub fn install(root: &Root, sys: &dyn System, opts: &InstallOptions) -> Result<I
     if !is_release_version(&opts.version) {
         crate::bail!("{:?} isn't a release version", opts.version);
     }
-    let mut source = open_source(sys, &opts.src_dir)?;
+    let mut source = open_source(root, sys, &opts.src_dir)?;
     check_host(root)?;
     let layout = LAYOUT;
     // Read before the lock, which lives in bin/ (created below if missing), so a bad edge.json
@@ -290,35 +290,26 @@ impl Owed {
 /// The release's three binaries, opened before anything changes, from a directory nobody but
 /// root can change, and never through a link. Otherwise picket-edge could swap in its own
 /// picket-edge-update (say the tarball was unpacked in its `releases/<version>/`) for the next
-/// update to run as root (security.md §3). Every directory up to `/` must be root's and writable
-/// by root alone, or sticky like `/tmp`; each binary root's and writable by root alone.
+/// update to run as root. Every directory from `root`'s `/` to `src_dir` (and through any symlink
+/// target along the way) must be root's and writable by root alone, or sticky like `/tmp`; each
+/// binary root's and writable by root alone.
 struct Source {
     files: Vec<(&'static str, File)>,
 }
 
-fn open_source(sys: &dyn System, src_dir: &Path) -> Result<Source> {
+fn open_source(root: &Root, sys: &dyn System, src_dir: &Path) -> Result<Source> {
     let advice = "install copies the binaries only from a directory nobody but root can change: \
                   unpack the tarball as root into a new directory such as /root/picket-edge \
                   (with `tar --no-same-owner`) and run install from there";
-    let dir_path =
-        std::fs::canonicalize(src_dir).with_context(|| format!("can't resolve {}", src_dir.display()))?;
-    let mut p = dir_path.clone();
-    loop {
-        let meta = std::fs::symlink_metadata(&p).with_context(|| p.display().to_string())?;
-        check_root_only(sys, &meta, &p, true).map_err(|why| Error::msg(format!("{why}; {advice}")))?;
-        if !p.pop() {
-            break;
-        }
-    }
-    let dir = Dir::open(&Root::system(), &dir_path)
-        .with_context(|| format!("can't open {}", dir_path.display()))?;
-    let (opened, checked) = (dir.metadata()?, std::fs::symlink_metadata(&dir_path)?);
-    if (opened.dev(), opened.ino()) != (checked.dev(), checked.ino()) {
-        crate::bail!("{} changed while install checked it", dir_path.display());
-    }
+    let dir = fsx::resolve_existing_dir_checked(root, src_dir, &mut |d| {
+        let meta = d.metadata()?;
+        check_root_only(sys, &meta, d.logical(), true)
+            .map_err(|why| std::io::Error::other(format!("{why}; {advice}")))
+    })
+    .with_context(|| format!("can't open {}", src_dir.display()))?;
     let mut files = Vec::new();
     for b in BINARIES {
-        let path = dir_path.join(b);
+        let path = dir.logical_at(b);
         let (file, meta) = dir
             .open_regular(b)
             .map_err(|e| Error::msg(format!("can't open {}: {e}", path.display())))?;
@@ -435,7 +426,7 @@ fn prune(bin: &Dir, keep: &[&str], rep: &mut InstallReport) {
     }
 }
 
-/// Step 5: write the units as files, retire unlisted `picket-*` units, delete a leftover
+/// Step 5: write the units as files, retire unlisted `picket-edge*` units, delete a leftover
 /// snapshot, reload, enable. Returns the units whose files changed, in this run or a run cut
 /// short before it made their restarts ([`OWED`]).
 fn write_units(
@@ -460,7 +451,7 @@ fn write_units(
         enabled_state.insert(name.clone(), st);
     }
 
-    // Retire every picket-* unit this version doesn't list (never its own service; masks stay).
+    // Retire every picket-edge* unit this version doesn't list (never its own service; masks stay).
     let retired: Vec<&String> = installed
         .iter()
         .filter(|(n, e)| !new_units.contains_key(*n) && !e.is_mask() && n.as_str() != UPDATE_SERVICE)

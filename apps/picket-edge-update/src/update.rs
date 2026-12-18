@@ -106,6 +106,17 @@ impl PendingFile {
             _ => (None, String::new()),
         }
     }
+
+    fn transfer_id(&self) -> Option<u64> {
+        match &self.state {
+            PendingState::Valid(p) if p.transfer_id != 0 => Some(p.transfer_id),
+            _ => None,
+        }
+    }
+}
+
+fn nonzero_transfer(id: u64) -> Option<u64> {
+    (id != 0).then_some(id)
 }
 
 struct Run<'a> {
@@ -177,13 +188,13 @@ pub fn run(env: &Env) -> Result<RunEnd> {
 impl Run<'_> {
     fn locked(&self) -> Result<RunEnd> {
         self.delete_leftovers();
-        let existing = result::read(&self.bin);
+        let existing = result::read_all(&self.bin);
 
         // Interrupted update: recover from bin/.units-prev/ first.
         match snapshot::read(&self.bin) {
             Ok(None) => {}
             Ok(Some(snap)) => {
-                if let Some(end) = self.recover(&snap, existing.as_ref())? {
+                if let Some(end) = self.recover(&snap, &existing)? {
                     return Ok(end);
                 }
             }
@@ -194,11 +205,13 @@ impl Run<'_> {
                 ));
                 let pending = self.open_data().map(|d| read_pending(&d));
                 let (request_id, version) = pending.as_ref().map(PendingFile::ids).unwrap_or_default();
+                let transfer_id = pending.as_ref().and_then(PendingFile::transfer_id);
                 let r = self.write_result(
                     &self.result_id,
                     Outcome::Failed,
                     Some(stage::ROLLBACK),
                     request_id,
+                    transfer_id,
                     version,
                 );
                 self.delete_pending(pending.as_ref())?;
@@ -232,11 +245,11 @@ impl Run<'_> {
             PendingState::Valid(p) => p.clone(),
         };
 
-        // Only then: a request the existing result already carries is done.
+        // Only then: a request an existing terminal result already carries is done.
         if let Some(id) = &pending.request_id
             && existing
-                .as_ref()
-                .is_some_and(|r| r.request_id.as_ref() == Some(id) && !api::retryable(r.stage.as_deref()))
+                .iter()
+                .any(|r| r.request_id.as_ref() == Some(id) && !api::retryable(r.stage.as_deref()))
         {
             log(&format!("request {id} already has a result; nothing to do"));
             self.delete_pending(Some(&pending_file))?;
@@ -367,7 +380,14 @@ impl Run<'_> {
 
         // Success: the result first, so a failed or interrupted snapshot delete can't later
         // trigger a rollback (see `recover`).
-        let r = self.write_result(&self.result_id, Outcome::Ok, None, request_id, version.clone());
+        let r = self.write_result(
+            &self.result_id,
+            Outcome::Ok,
+            None,
+            request_id,
+            pending_file.transfer_id(),
+            version.clone(),
+        );
         if self.unrecorded.get() {
             // Until the edge can see this run's success it has only a trial.
             // Preserve the snapshot and request for interrupted-run recovery.
@@ -434,7 +454,7 @@ impl Run<'_> {
         read_current(&self.bin)
     }
 
-    /// Records every current `picket-*` unit, `bin/current`, the enabled and active states and
+    /// Records every current `picket-edge*` unit, `bin/current`, the enabled and active states and
     /// the boot ID, and returns the snapshot with the units an admin masked.
     fn take_snapshot(
         &self,
@@ -635,26 +655,38 @@ impl Run<'_> {
             snap.manifest.version
         ));
         let (request_id, version) = (snap.manifest.request_id.clone(), snap.manifest.version.clone());
+        let transfer_id = nonzero_transfer(snap.manifest.transfer_id);
         match self.roll_back(snap, true) {
             Ok(()) => {
-                let end = self.finish(pending, Outcome::Failed, Some(failed_stage), request_id, version)?;
+                let r = self.write_result(
+                    &self.result_id,
+                    Outcome::Failed,
+                    Some(failed_stage),
+                    request_id,
+                    transfer_id,
+                    version,
+                );
+                self.delete_pending(Some(pending))?;
                 if let Err(e) = self.forget_snapshot(snap) {
                     log(&e.to_string());
                 }
-                Ok(end)
+                Ok(RunEnd::Result(r))
             }
             Err(e) => {
                 log(&format!(
                     "rollback failed: {e}; keeping {} for the next run",
                     snapshot::NAME
                 ));
-                self.finish(
-                    pending,
+                let r = self.write_result(
+                    &self.result_id,
                     Outcome::Failed,
                     Some(stage::ROLLBACK),
                     request_id,
+                    transfer_id,
                     version,
-                )
+                );
+                self.delete_pending(Some(pending))?;
+                Ok(RunEnd::Result(r))
             }
         }
     }
@@ -696,9 +728,9 @@ impl Run<'_> {
         Ok(duplicate.then_some(RunEnd::Duplicate))
     }
 
-    fn recover(&self, snap: &Snapshot, existing: Option<&UpdateResult>) -> Result<Option<RunEnd>> {
+    fn recover(&self, snap: &Snapshot, existing: &[UpdateResult]) -> Result<Option<RunEnd>> {
         let m = &snap.manifest;
-        let recorded = existing.filter(|r| r.result_id == m.result_id);
+        let recorded = existing.iter().find(|r| r.result_id == m.result_id);
         if let Some(r) = recorded
             && (r.outcome == Outcome::Ok || r.stage.as_deref() != Some(stage::ROLLBACK))
         {
@@ -730,6 +762,7 @@ impl Run<'_> {
                     Outcome::Failed,
                     Some(stage::ROLLBACK),
                     m.request_id.clone(),
+                    nonzero_transfer(m.transfer_id),
                     m.version.clone(),
                 );
             }
@@ -938,28 +971,31 @@ impl Run<'_> {
         }
     }
 
-    /// Writes `bin/update-result.json` (`root:picket`, 0640), retrying with backoff.
-    /// If the write still fails, keep `pending.json` and exit non-zero. On the
-    /// next run a snapshot without a matching result triggers rollback before
-    /// the updater tries the pending request again.
+    /// Writes `bin/update-result.json` (`root:picket`, 0640), preserving earlier results in its
+    /// bounded `previous` list and retrying with backoff. If the write still fails, keep
+    /// `pending.json` and exit non-zero. On the next run a snapshot without a matching result
+    /// triggers rollback before the updater tries the pending request again.
     fn write_result(
         &self,
         result_id: &str,
         outcome: Outcome,
         failed_stage: Option<&str>,
         request_id: Option<String>,
+        transfer_id: Option<u64>,
         version: String,
     ) -> UpdateResult {
         let r = UpdateResult {
             result_id: result_id.to_owned(),
             request_id,
+            transfer_id,
             outcome,
             stage: failed_stage.map(String::from),
             version,
             at: api::format_rfc3339_micros(self.sys.now()),
         };
+        let file = result::append(result::read_all(&self.bin), r.clone());
         let written = self.sd.retry(&format!("write {}", result::NAME), || {
-            result::write(&self.bin, self.sys, &r, self.gid).map_err(Into::into)
+            result::write_file(&self.bin, self.sys, &file, self.gid).map_err(Into::into)
         });
         match written {
             Ok(()) => log(&format!(
@@ -992,7 +1028,14 @@ impl Run<'_> {
         request_id: Option<String>,
         version: String,
     ) -> Result<RunEnd> {
-        let r = self.write_result(&self.result_id, outcome, failed_stage, request_id, version);
+        let r = self.write_result(
+            &self.result_id,
+            outcome,
+            failed_stage,
+            request_id,
+            pending.transfer_id(),
+            version,
+        );
         self.delete_pending(Some(pending))?;
         Ok(RunEnd::Result(r))
     }
