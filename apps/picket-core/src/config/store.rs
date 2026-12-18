@@ -579,7 +579,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
             });
         }
         let mut st = conn.prepare(
-            r#"SELECT id, name, system, "purpose", max_shard_keys, hot_max_mib, description, suricata_rules FROM bundles"#,
+            r#"SELECT id, name, system, "purpose", max_shard_keys, hot_max_mib, description, suricata_rules, trial_profile FROM bundles"#,
         )?;
         let rows = st.query_map([], |r| {
             Ok(BundleDef {
@@ -591,6 +591,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                 hot_max_mib: r.get::<_, Option<i64>>(5)?.and_then(|v| u32::try_from(v).ok()),
                 description: r.get(6)?,
                 suricata_rules: r.get::<_, i64>(7)? != 0,
+                trial_profile: r.get(8)?,
                 feeds: vec![],
             })
         })?;

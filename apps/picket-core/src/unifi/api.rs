@@ -665,29 +665,68 @@ async fn list_bindings(
     ))
 }
 
-/// Every binding edit must name the inventory shown in the preview.
+/// Every binding edit must name the state its preview was worked out from.
 #[derive(Deserialize, JsonSchema)]
 struct Reviewed {
-    /// The edge's controller read from the preview. Use an empty value only for removal without a
-    /// current snapshot.
-    read_id: String,
+    /// The edge's `token` from the preview (`EdgePreview.token`).
+    token: String,
 }
 
 impl Reviewed {
-    fn check(&self, read_id: &str) -> CoreResult<()> {
-        if self.read_id != read_id {
+    /// The edge the token is of.
+    fn edge(&self) -> &str {
+        self.token.rsplit_once(':').map_or("", |(edge, _)| edge)
+    }
+
+    fn check(&self, token: &str) -> CoreResult<()> {
+        if self.token != token {
             return Err(CoreError::ConflictCode(
                 "snapshot_changed",
-                "The inventory has changed. Preview again before saving.".into(),
+                "The inventory or the assignments have changed. Preview again before saving.".into(),
             ));
         }
         Ok(())
     }
 }
 
-/// Saves every change of `body`, or none. They are worked out as the preview works them out, so
-/// what is stored is what it showed; the transaction then refuses if anything they were worked
-/// out from has changed meanwhile.
+/// What a preview of `edge`'s bindings was worked out from, as one value: the edge, then a hash of
+/// its controller generation, the read of its snapshot (empty without one) and each of its
+/// bindings, inactive ones included. Another edge's state doesn't enter it. The edge comes first
+/// so that a save whose bindings are gone meanwhile still finds the edge to check.
+fn state_token(edge: &str, generation: Option<&str>, read_id: &str, bindings: &[&Binding]) -> String {
+    let mut bindings: Vec<_> = bindings
+        .iter()
+        .map(|b| {
+            (
+                &b.id,
+                &b.generation,
+                &b.object,
+                &b.profile,
+                b.additional,
+                &b.name_at_bind,
+                &b.created_at,
+                &b.updated_at,
+            )
+        })
+        .collect();
+    bindings.sort();
+    let state = serde_json::to_vec(&(edge, generation, read_id, bindings)).unwrap_or_default();
+    format!("{edge}:{}", blake3::hash(&state).to_hex())
+}
+
+/// [`state_token`] of `edge` in `inputs`: what its preview returns and its save must send back.
+pub fn preview_token(inputs: &Inputs, edge: &str) -> String {
+    let bindings: Vec<&Binding> = inputs.bindings.iter().filter(|b| b.edge == edge).collect();
+    state_token(
+        edge,
+        inputs.generation(edge),
+        &snapshot_read(inputs, edge),
+        &bindings,
+    )
+}
+
+/// Saves every change of `body`, or none. They are worked out as the preview works them out, from
+/// the state its token names; the transaction refuses unless the edge still has that state.
 async fn save_bindings(
     State(s): State<SharedState>,
     ApiQuery(reviewed): ApiQuery<Reviewed>,
@@ -696,22 +735,23 @@ async fn save_bindings(
     body.check_size()?;
     let model = s.config.model().await?;
     let inputs = super::inputs(&s).await?;
-    let edge = body.edge(&inputs)?;
-    reviewed.check(&snapshot_read(&inputs, &edge))?;
+    let edge = reviewed.edge().to_owned();
+    reviewed.check(&preview_token(&inputs, &edge))?;
+    if body.edge(&inputs)? != edge {
+        return Err(CoreError::Invalid("changes of exactly one edge: the one the token names".into()).into());
+    }
     let applied = apply(&body, &model, &inputs, &s.clock.now_ts())?;
-    let of_edge =
-        |all: &[Binding]| -> Vec<Binding> { all.iter().filter(|b| b.edge == edge).cloned().collect() };
-    let (before, after) = (of_edge(&inputs.bindings), of_edge(&applied.bindings));
-    let generation = inputs.generation(&edge).map(str::to_owned);
-    let (id, upserted, delete) = (edge.clone(), applied.upserted.clone(), body.delete);
+    let before: Vec<&Binding> = inputs.bindings.iter().filter(|b| b.edge == edge).collect();
+    let after: Vec<Binding> = applied
+        .bindings
+        .iter()
+        .filter(|b| b.edge == edge && applied.upserted.contains(&b.id))
+        .cloned()
+        .collect();
+    let existing: BTreeSet<String> = before.iter().map(|b| b.id.clone()).collect();
+    let (id, delete) = (edge.clone(), body.delete);
     s.db.write(move |c| {
         let tx = c.transaction()?;
-        if store::generation(&tx, &id)? != generation {
-            return Err(CoreError::ConflictCode(
-                "controller_changed",
-                "the UniFi controller changed meanwhile: check the bindings again".into(),
-            ));
-        }
         // An inactive binding can outlive its controller's snapshot: it is removed against an
         // empty read.
         let current: Option<String> = rusqlite::OptionalExtension::optional(tx.query_row(
@@ -719,21 +759,21 @@ async fn save_bindings(
             [&id],
             |r| r.get(0),
         ))?;
-        reviewed.check(current.as_deref().unwrap_or_default())?;
-        if store::bindings(&tx, Some(&id))? != before {
-            return Err(CoreError::ConflictCode(
-                "snapshot_changed",
-                "The assignments have changed. Preview again before saving.".into(),
-            ));
-        }
+        let bindings = store::bindings(&tx, Some(&id))?;
+        reviewed.check(&state_token(
+            &id,
+            store::generation(&tx, &id)?.as_deref(),
+            current.as_deref().unwrap_or_default(),
+            &bindings.iter().collect::<Vec<_>>(),
+        ))?;
         for d in &delete {
             store::delete_binding(&tx, d)?;
         }
-        for b in after.iter().filter(|b| upserted.contains(&b.id)) {
+        for b in &after {
             if !store::profile_exists(&tx, &b.profile)? {
                 return Err(CoreError::Invalid(format!("profile: no profile {:?}", b.profile)));
             }
-            if before.iter().any(|x| x.id == b.id) {
+            if existing.contains(&b.id) {
                 store::update_binding(&tx, b)?;
             } else {
                 check_limit(tx.query_row("SELECT count(*) FROM unifi_bindings", [], |r| r.get(0))?)?;
@@ -1074,7 +1114,7 @@ impl BindingChanges {
         match (edges.pop_first(), edges.is_empty()) {
             (Some(edge), true) => Ok(edge.to_owned()),
             _ => Err(CoreError::Invalid(
-                "changes of exactly one edge: read_id names that edge's read".into(),
+                "changes of exactly one edge: the token names that edge's preview".into(),
             )),
         }
     }
@@ -1110,8 +1150,12 @@ pub struct PreviewOutcome {
 /// One edge's part of a preview.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct EdgePreview {
-    /// The read behind the affected device list. Send as read_id when saving.
+    /// The read behind the affected device list (empty without one).
     pub read_id: String,
+    /// What this preview was worked out from: the edge, its controller generation and read, and
+    /// all of its bindings. Send it as `token` to save these changes; the save is refused
+    /// (`409 snapshot_changed`) if any of them changed meanwhile.
+    pub token: String,
     pub edge: String,
     /// The assignment issued now, and the one the change would issue.
     pub before: Option<String>,
@@ -1295,6 +1339,7 @@ pub fn preview(body: &BindingChanges, model: &Model, inputs: &Inputs, now: &str)
         }
         edges.push(EdgePreview {
             read_id: snapshot_read(inputs, edge),
+            token: preview_token(inputs, edge),
             edge: edge.clone(),
             before: was.map(|i| i.lease.id),
             after: will.map(|i| i.lease.id),
@@ -2185,8 +2230,8 @@ pub fn routes() -> Routes {
             .query::<Reviewed>()
             .body::<BindingChanges>()
             .ok::<Vec<BindingView>>()
-            .err("409", "`no_controller` (the edge has none), `no_snapshot`, `object_missing`, `network_disabled` (a disabled or WAN network), `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `has_additional` (a network's own profile removed before its additional ones), `too_many_bindings`, `too_many_networks` (an edge redirects at most 64, each with a profile of its own), `controller_changed` or `snapshot_changed` (the controller, its snapshot or the edge's bindings changed meanwhile: preview again). Nothing changed.")
-            .err("422", "`invalid`: an unknown edge, profile or binding id, an `id` of another network's binding or given twice, or changes of no edge or several. Nothing changed."),
+            .err("409", "`no_controller` (the edge has none), `no_snapshot`, `object_missing`, `network_disabled` (a disabled or WAN network), `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `has_additional` (a network's own profile removed before its additional ones), `too_many_bindings`, `too_many_networks` (an edge redirects at most 64, each with a profile of its own), `controller_changed` (a binding names another controller), `snapshot_changed` (the edge's controller, snapshot or bindings are no longer those `token` names: preview again). Nothing changed.")
+            .err("422", "`invalid`: an unknown edge, profile or binding id, an `id` of another network's binding or given twice, or changes of no edge, of several or of another edge than the token names. Nothing changed."),
             save_bindings,
         )
         .route(

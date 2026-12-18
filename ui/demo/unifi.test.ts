@@ -63,7 +63,7 @@ describe("UniFi demo", () => {
     expect(names).toContain("Build VM");
     expect(names).not.toContain("Kids console");
     expect(clients()).toEqual(before);
-    const url = "/unifi/bindings?read_id=" + encodeURIComponent(result.edges[0].read_id);
+    const url = "/unifi/bindings?token=" + encodeURIComponent(result.edges[0].token);
     expect(request("POST", url, { upsert: [duplicate] }).status).toBe(409);
     expect(request("POST", url, { upsert: [change] }).status).toBe(200);
     expect(request("POST", url, { delete: [binding.id] }).status).toBe(409);
@@ -75,7 +75,8 @@ describe("UniFi demo", () => {
     const { get, request, home } = demo();
     const guests = () => get<BindingView[]>("bindings").filter(b => b.object === ids.guests);
     const add = (profile: string) => ({ generation: home().controller.generation, edge: "e-home", object: ids.guests, profile, additional: true });
-    const url = () => "/unifi/bindings?read_id=" + encodeURIComponent(home().last_complete_read!.read_id);
+    // The demo's token is its read: the save sends what a preview would give.
+    const url = () => "/unifi/bindings?token=" + encodeURIComponent(home().last_complete_read!.read_id);
     // One refused change refuses the set.
     expect(request("POST", url(), { upsert: [add("kids"), add("guests")] }).status).toBe(409);
     expect(guests().map(b => b.profile)).toEqual(["guests"]);

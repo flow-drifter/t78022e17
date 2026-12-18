@@ -1243,12 +1243,17 @@ async fn assign(inst: &Instance) -> Result<()> {
             || async { read().await.is_some() },
         )
         .await?;
-        let read = read().await.context("the edge's read is gone")?;
+        // A save sends back the token of the preview of the same change.
+        let change = json!({"upsert": [{"edge": e.id, "generation": controller["generation"],
+                "object": c["network"], "profile": "default"}]});
+        let preview = a.send(reqwest::Method::POST, "/unifi/preview", &change).await?;
+        let token = preview["edges"][0]["token"]
+            .as_str()
+            .context("the preview gives no token")?;
         a.send(
             reqwest::Method::POST,
-            &format!("/unifi/bindings?read_id={read}"),
-            &json!({"upsert": [{"edge": e.id, "generation": controller["generation"],
-                    "object": c["network"], "profile": "default"}]}),
+            &format!("/unifi/bindings?token={token}"),
+            &change,
         )
         .await?;
     }

@@ -572,12 +572,15 @@ async fn a_moved_network_keeps_its_dns_while_the_edges_config_is_held() {
     let (_, status) = get(&c, "/unifi/status").await;
     let binding = json!({"id": bindings[0]["id"], "edge": id, "profile": "late",
         "object": bindings[0]["object"], "generation": status["edges"][0]["controller"]["generation"]});
-    let read = status["edges"][0]["site"]["read_id"].as_str().unwrap();
+    let change = json!({"upsert": [binding]});
+    let (_, preview) =
+        common::unifi::send_ui(&c, reqwest::Method::POST, "/unifi/preview", Some(change.clone())).await;
+    let token = preview["edges"][0]["token"].as_str().unwrap();
     let (st, v) = common::unifi::send_ui(
         &c,
         reqwest::Method::POST,
-        &format!("/unifi/bindings?read_id={read}"),
-        Some(json!({"upsert": [binding]})),
+        &format!("/unifi/bindings?token={token}"),
+        Some(change),
     )
     .await;
     assert!(st.is_success(), "{v}");
