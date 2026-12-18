@@ -540,6 +540,107 @@ fn edges_add_registers_an_edge() {
 }
 
 #[test]
+fn edges_add_is_refused_while_an_accepted_recovery_waits() {
+    use picket_core::recovery;
+
+    let (d, _, _, _) = init_dir();
+    let dir = d.path();
+    let path = dir.to_str().unwrap();
+    let fp = picket_api::ids::fingerprint_spki(b"pending recovery edge key");
+
+    // Seed a pending edge so the test checks both `edges` and `edge_pending` stay untouched.
+    rusqlite::Connection::open(dir.join("core.db"))
+        .unwrap()
+        .execute(
+            "INSERT INTO edge_pending(key_sha256, first_seen, last_seen, claimed_name)
+             VALUES (?1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'ucg-fiber')",
+            [&fp],
+        )
+        .unwrap();
+
+    let scratch = tempfile::tempdir().unwrap();
+    let archive = scratch.path().join("instance.tar.zst");
+    for (cmd, arg) in [("backup", "--output"), ("recover", "--archive")] {
+        let out = run_bin(&[cmd, "--data-dir", path, arg, archive.to_str().unwrap()]);
+        assert!(out.status.success(), "{}", stderr(&out));
+    }
+    let op = recovery::read_state(dir)
+        .unwrap()
+        .current
+        .expect("accepted recovery recorded");
+    assert_eq!(op.phase, recovery::Phase::Accepted);
+
+    let db_before = fs::read(dir.join("core.db")).unwrap();
+    let refused = run_bin(&[
+        "edges",
+        "add",
+        "--data-dir",
+        path,
+        "--name",
+        "ucg-fiber",
+        "--key",
+        &fp,
+    ]);
+    assert_eq!(refused.status.code(), Some(78), "{}", stderr(&refused));
+    assert!(stdout(&refused).is_empty(), "{}", stdout(&refused));
+    let err = stderr(&refused);
+    assert!(err.contains(&op.id), "{err}");
+    assert!(err.contains("Start core"), "{err}");
+
+    assert_eq!(fs::read(dir.join("core.db")).unwrap(), db_before);
+    let conn = rusqlite::Connection::open(dir.join("core.db")).unwrap();
+    let edges: i64 = conn
+        .query_row("SELECT count(*) FROM edges", [], |r| r.get(0))
+        .unwrap();
+    let pending: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM edge_pending WHERE key_sha256 = ?1",
+            [&fp],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(edges, 0);
+    assert_eq!(pending, 1);
+    drop(conn);
+
+    // Once the accepted recovery is installed and confirmed, `edges add` succeeds.
+    {
+        let _lock = instance::lock_data_dir(dir).unwrap();
+        let at = recovery::at_start(dir).unwrap();
+        assert_eq!(at.unconfirmed.as_deref(), Some(op.id.as_str()));
+        recovery::confirm_start(dir, &at).unwrap();
+    }
+    let added = run_bin(&[
+        "edges",
+        "add",
+        "--data-dir",
+        path,
+        "--name",
+        "ucg-fiber",
+        "--key",
+        &fp,
+    ]);
+    assert_eq!(added.status.code(), Some(0), "{}", stderr(&added));
+    let id = stdout(&added).trim().to_string();
+    assert!(id.starts_with("e-"), "{id}");
+    let conn = rusqlite::Connection::open(dir.join("core.db")).unwrap();
+    let (name, key): (String, String) = conn
+        .query_row("SELECT name, key_sha256 FROM edges WHERE id = ?1", [&id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!((name.as_str(), key.as_str()), ("ucg-fiber", fp.as_str()));
+    let pending_after: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM edge_pending WHERE key_sha256 = ?1",
+            [&fp],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(pending_after, 0);
+}
+
+#[test]
 fn the_binary_stops_cleanly_on_sigterm() {
     // systemd and the container entry point stop core with SIGTERM; a clean stop exits 0, so
     // `Restart=on-failure` and Docker's on-failure policy leave it stopped.
