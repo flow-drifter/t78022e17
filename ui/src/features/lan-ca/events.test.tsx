@@ -137,7 +137,8 @@ describe("what each edge serves", () => {
     expect(screen.getByRole("button", { name: /Change zones/ })).toBeEnabled();
     await user.click(screen.getByRole("button", { name: /Change zones/ }));
     const dialog = await screen.findByRole("alertdialog", undefined, T);
-    expect(within(within(dialog).getByRole("list", { name: "Certificates not from the current root now" })).getByRole("listitem")).toHaveTextContent("DNS over TLS on e1: edge offline");
+    const behind = within(dialog).getByRole("list", { name: "Certificates not from the current root now" });
+    expect(within(behind).getAllByRole("listitem").map((li) => li.textContent)).toEqual(["DNS over HTTPS on e1: edge offline", "DNS over TLS on e1: edge offline"]);
     expect(dialog).toHaveTextContent("an offline one when it reconnects");
   });
 
@@ -152,7 +153,9 @@ describe("what each edge serves", () => {
   });
 
   it("lanca_served reads the LAN CA view again, so an edge's progress shows without polling; an edge's status events read nothing of it", async () => {
-    const two: SettingsView = { ...ROTATING, lanca: { ...ROTATING.lanca, listeners: [...ROTATING.lanca.listeners, { ...ROTATING.lanca.listeners[0]!, listener: "doh" }] } };
+    // The edge's DoT and DoH, both on the replaced root.
+    const two = ROTATING;
+    expect(two.lanca.listeners.map((l) => [l.listener, l.state])).toEqual([["doh", "other_root"], ["dot", "other_root"]]);
     let state: SettingsView = two;
     const { calls } = mockApi([{ method: "GET", path: "/settings", body: () => state }]);
     const { queryClient } = renderApp("/lan-ca");
@@ -170,7 +173,7 @@ describe("what each edge serves", () => {
     await pause(300);
     expect(gets(calls, "/settings")).toHaveLength(n);
     // The edge's DoH now serves a certificate from the current root.
-    state = { ...two, lanca: { ...two.lanca, listeners: [two.lanca.listeners[0]!, { ...two.lanca.listeners[1]!, state: "current", root: two.lanca.fingerprint }] } };
+    state = { ...two, lanca: { ...two.lanca, listeners: two.lanca.listeners.map((l) => (l.listener === "doh" ? { ...l, state: "current" as const, root: two.lanca.fingerprint } : l)) } };
     const frame = capturedEvent("lanca_served");
     expect(frame.data).toEqual({ edges: [ROTATING.lanca.listeners[0]!.edge_id], edges_truncated: false, reports: 1 });
     act(() => socket().emit(frame));
@@ -218,7 +221,7 @@ describe("what each edge serves", () => {
     await waitFor(() => expect(queryClient.isFetching()).toBe(0), T);
     await pause(100);
     expect(gets(calls, "/settings").length).toBeGreaterThan(1);
-    expect(settingsNow(queryClient)?.lanca.listeners.map((l) => l.state)).toEqual(["current"]);
+    expect(settingsNow(queryClient)?.lanca.listeners.map((l) => l.state)).toEqual(["current", "current"]);
     expect(within(rowOf("TLS")).getByText("Current root")).toBeInTheDocument();
   });
 });

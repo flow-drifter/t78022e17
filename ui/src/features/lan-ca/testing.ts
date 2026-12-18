@@ -1,6 +1,6 @@
 // What the LAN CA tests share: core's settings views in each state of a rotation, its captured
 // answers and `lanca` events, the test's event socket, and the steps of a zones change. The
-// views' `lanca.listeners` follow #160 (test/core-w5.ts says how they were brought to it).
+// views are captured with one edge whose DoT and DoH follow the rotation (test/core-w5.ts).
 import { screen } from "@testing-library/react";
 import type userEvent from "@testing-library/user-event";
 import type { QueryClient, QueryKey } from "@tanstack/react-query";

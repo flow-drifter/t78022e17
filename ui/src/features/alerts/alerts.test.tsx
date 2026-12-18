@@ -5,7 +5,7 @@ import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event";
 import { alertsRoute, mockApi, mutations, type Call, reply } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
-import { W5 } from "@/test/core-w5";
+import { KNOWN_DEVICES, W5 } from "@/test/core-w5";
 import { applyEvent } from "@/api/events";
 import { ALERT_PAGES_GAP_MS, qk } from "@/api/queries";
 import { alertFrame } from "@/test/events";
@@ -633,6 +633,7 @@ describe("an alert's page", () => {
   const routes = [
     { method: "GET", path: `/alerts/${id}`, body: detail },
     { method: "GET", path: `/alerts/${id}/evidence`, body: W5["/alerts/{category_blocked}/evidence"] },
+    KNOWN_DEVICES,
   ];
 
   const selfTestAlert = {
@@ -741,8 +742,9 @@ describe("an alert's page", () => {
     mockApi(routes);
     renderApp(`/alerts/${id}`);
     const who = (await screen.findByRole("heading", { name: "Who asked for what" }, T)).closest("section") as HTMLElement;
-    expect(within(who).getByRole("link", { name: "tablet" })).toHaveAttribute("href", expect.stringMatching(/^\/devices\/c-tablet\?edge=/));
-    expect(within(who).getByRole("link", { name: "Its queries" }).getAttribute("href")).toContain("device=c-tablet");
+    // The device by the name its controller gives it, once core's list of them is read.
+    expect(await within(who).findByRole("link", { name: "tablet" }, T)).toHaveAttribute("href", expect.stringMatching(/^\/devices\/c-tablet\?edge=/));
+    expect(within(who).getByRole("link", { name: "View surrounding queries" }).getAttribute("href")).toContain("device=c-tablet");
     expect(within(who).getByRole("link", { name: "p1" })).toHaveAttribute("href", "/profiles/p1");
     expect(within(who).getByRole("link", { name: "Queries for this name" }).getAttribute("href")).toContain("name=ads.example");
     const check = within(who).getByRole("link", { name: "Check it against today's lists" }).getAttribute("href")!;
@@ -761,12 +763,13 @@ describe("an alert's page", () => {
 
   it("opens a replay on the recorded edge around the original query, even across midnight", async () => {
     const details = { ...(detail.alert.details as object), edge: "east", answered_at: "2026-11-21T23:58:10.500Z", assignment: "rev-at-answer", selected: "group_profile", network: "lab-at-answer" };
-    mockApi([{ method: "GET", path: `/alerts/${id}`, body: { ...detail, alert: { ...detail.alert, edge: null, details } } }]);
+    mockApi([{ method: "GET", path: `/alerts/${id}`, body: { ...detail, alert: { ...detail.alert, edge: null, details } } }, KNOWN_DEVICES]);
     renderApp(`/alerts/${id}`);
     const who = (await screen.findByRole("heading", { name: "Who asked for what" }, T)).closest("section")!;
     expect(who).toHaveTextContent("rev-at-answer");
     expect(who).toHaveTextContent("Its own profile");
     expect(who).toHaveTextContent("lab-at-answer");
+    await within(who).findByRole("link", { name: "tablet" }, T);
     for (const name of ["tablet", "View surrounding queries", "Queries for this name"]) {
       const href = within(who).getByRole("link", { name }).getAttribute("href")!;
       expect(Object.fromEntries(new URL(href, location.href).searchParams)).toMatchObject({
@@ -795,7 +798,7 @@ describe("an alert's page", () => {
     renderApp(`/alerts/${id}`);
     const who = (await screen.findByRole("heading", { name: "Who asked for what" }, T)).closest("section") as HTMLElement;
     expect(within(who).queryByRole("link", { name: "192.0.2.10" })).toBeNull();
-    const its = within(who).getByRole("link", { name: "Its queries (by its address)" }).getAttribute("href")!;
+    const its = within(who).getByRole("link", { name: "View surrounding queries (by its address)" }).getAttribute("href")!;
     expect(its).toContain("source=192.0.2.10");
     expect(its).not.toContain("device=");
     const fix = screen.getByRole("heading", { name: "What you can do" }).closest("section") as HTMLElement;

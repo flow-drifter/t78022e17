@@ -7,6 +7,7 @@ import type { EdgeView } from "@/api/types";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import { areaOfKind } from "@/test/alerts";
 import { renderApp } from "@/test/render";
+import { KNOWN_DEVICES } from "@/test/core-w5";
 import fixtures from "@/test/fixtures/core.json";
 import { watchedFromCore, watchedWords } from "@/features/attention/watched";
 
@@ -58,6 +59,7 @@ describe("Overview", () => {
           };
         },
       },
+      KNOWN_DEVICES,
     ]);
     renderApp("/");
     const totals = await screen.findByRole("group", { name: "Totals" }, T);
@@ -68,7 +70,7 @@ describe("Overview", () => {
     // The top lists: core's captured `top` answers (blocked names, allowed names, devices).
     expect(await screen.findByRole("link", { name: "malware.example" }, T)).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "www.example.com" })).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "tablet" })).toBeInTheDocument();
+    expect(await screen.findByRole("link", { name: "tablet" }, T)).toBeInTheDocument();
   });
 
   it("says a total was not recorded or could not be read, never zero", async () => {

@@ -4,13 +4,12 @@ import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { picketDemo } from "./demo/plugin";
+import { coreProxy, coreTarget } from "./dev/core-proxy";
 
-// `npm run dev` proxies the API (and the UI WebSocket) to a running picket-core.
-// PICKET_CORE_DEV_URL defaults to a local test instance (pipelines.md §9).
-const coreUrl = process.env.PICKET_CORE_DEV_URL ?? "https://127.0.0.1:8443";
-
-// `npm run demo` (mode "demo") serves seeded data instead of proxying to a core (demo/plugin.ts).
-export default defineConfig(({ mode }) => ({
+// `npm run dev` proxies the API (and the UI WebSocket) to a running picket-core
+// (dev/core-proxy.ts). `npm run demo` (mode "demo") serves seeded data instead
+// (demo/plugin.ts). Builds and tests don't read PICKET_CORE_DEV_URL.
+export default defineConfig(({ command, mode }) => ({
   plugins: [react(), tailwindcss(), ...(mode === "demo" ? [picketDemo()] : [])],
   resolve: {
     alias: { "@": path.resolve(__dirname, "src") },
@@ -24,40 +23,17 @@ export default defineConfig(({ mode }) => ({
     chunkSizeWarningLimit: 1500,
     sourcemap: false,
   },
-  server: mode === "demo" ? {} : {
-    proxy: {
-      "/api/ui/v1/events": {
-        target: coreUrl,
-        ws: true,
-        secure: false,
-        changeOrigin: true,
-        configure: (proxy) => {
-          // Core checks that the WebSocket's Origin is its own (core.md §12).
-          proxy.on("proxyReqWs", (req) => req.setHeader("origin", coreUrl));
-        },
-      },
-      "/api": {
-        target: coreUrl,
-        secure: false,
-        changeOrigin: true,
-        configure: (proxy) => {
-          // Core refuses a mutation, signing in included, whose Origin isn't its own (core.md §12).
-          // Its session cookie comes back through the proxy: browsers keep a Secure cookie for
-          // http://localhost.
-          proxy.on("proxyReq", (req) => {
-            if (req.getHeader("origin")) req.setHeader("origin", coreUrl);
-          });
-        },
-      },
-    },
-  },
+  server:
+    command === "serve" && mode !== "demo" && mode !== "test"
+      ? { proxy: coreProxy(coreTarget(process.env.PICKET_CORE_DEV_URL)) }
+      : {},
   test: {
     environment: "jsdom",
     globals: false,
     setupFiles: ["./src/test/setup.ts"],
     css: false,
     restoreMocks: true,
-    include: ["src/**/*.test.{ts,tsx}", "demo/**/*.test.ts"],
+    include: ["src/**/*.test.{ts,tsx}", "demo/**/*.test.ts", "dev/**/*.test.ts"],
     // Whole-app tests wait up to 8 s per step under a loaded machine; CI's shared runner (the Rust
     // job runs beside this one) took over 15 s for the longest flows.
     testTimeout: 45_000,

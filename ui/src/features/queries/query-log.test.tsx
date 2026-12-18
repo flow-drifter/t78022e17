@@ -8,7 +8,7 @@ import { focusManager, type InfiniteData } from "@tanstack/react-query";
 import { resync } from "@/api/events";
 import { mockApi, type Call } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
-import { W5, recordDetail, recordId } from "@/test/core-w5";
+import { KNOWN_DEVICES, W5, recordDetail, recordId } from "@/test/core-w5";
 import { b64bytes, captureDownloads } from "@/test/downloads";
 
 const T = { timeout: 8000 };
@@ -960,7 +960,7 @@ describe("live and paused", () => {
 describe("a record (GET logs/{id})", () => {
   it("opens over the list with the record in the URL, and says first what was decided and why", async () => {
     const user = userEvent.setup();
-    mockApi();
+    mockApi([KNOWN_DEVICES]);
     const { router } = renderApp("/queries");
     const sheet = await openRecord(user, "ads.example");
     expect(router.state.location.search.record).toBe(recordId(2));
@@ -972,7 +972,7 @@ describe("a record (GET logs/{id})", () => {
     const at = within(sheet).getByRole("heading", { name: "At the time" }).closest("section") as HTMLElement;
     expect(within(at).getByRole("link", { name: "Bundle: b1" })).toHaveAttribute("href", "/bundles/b1");
     expect(within(at).getByRole("link", { name: "Profile: p1" })).toHaveAttribute("href", "/profiles/p1");
-    expect(within(at).getByRole("link", { name: "Device: tablet" })).toHaveAttribute("href", "/devices/c-tablet");
+    expect(await within(at).findByRole("link", { name: "Device: tablet" }, T)).toHaveAttribute("href", "/devices/c-tablet");
     expect(within(at).getByText("step 3 · b1 · subs")).toBeInTheDocument();
     // The actions on the name, and how a temporary allow is made.
     expect(within(sheet).getByRole("button", { name: /Allow permanently/ })).toBeEnabled();
