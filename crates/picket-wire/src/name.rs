@@ -402,12 +402,6 @@ impl<'a> NameRef<'a> {
         picket_api::names::push_adguard_text(out, self.labels());
     }
 
-    /// True when no label holds a byte other than `a-z`, `0-9`, `-` and `_` (rules.md §3), so
-    /// the AdGuard text form is the name itself.
-    pub fn is_ordinary(self) -> bool {
-        self.labels().all(picket_api::names::is_ordinary_label)
-    }
-
     /// The reversed-label form for bundle lookups (bundles.md §6).
     pub fn reversed(self) -> ReversedName {
         let mut starts = [0u8; MAX_LABELS];
@@ -625,11 +619,6 @@ impl ReversedName {
         usize::from(self.n)
     }
 
-    /// True when some label holds a `.` byte.
-    pub fn has_dotted_label(&self) -> bool {
-        self.dirty
-    }
-
     /// The key for the suffix made of the last `n` labels (`1 ≤ n ≤` the label count), or
     /// `None` when one of those labels holds a `.` byte.
     pub fn suffix(&self, n: usize) -> Option<&[u8]> {
@@ -682,7 +671,6 @@ mod tests {
         assert_eq!(q.num_labels(), 3);
         assert_eq!(q.log_text(), "a\\046b.evil.example");
         assert_eq!(q.adguard_text(), "a\\.b.evil.example");
-        assert!(!q.as_name().is_ordinary());
         let back = QName::from_text(&q.log_text()).unwrap();
         assert_eq!(back, q);
         let back2 = QName::from_text(&q.adguard_text()).unwrap();
@@ -728,7 +716,6 @@ mod tests {
         // A suffix that includes a dotted label matches no key (rules.md §3).
         let d = QName::from_labels([&b"x"[..], b"a.b", b"example", b"org"]).unwrap();
         let r = d.reversed();
-        assert!(r.has_dotted_label());
         assert_eq!(r.suffix(2), Some(&b"org.example"[..]));
         assert_eq!(r.suffix(3), None);
         assert_eq!(r.suffix(4), None);

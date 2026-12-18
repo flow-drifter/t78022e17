@@ -6,15 +6,12 @@
 //! as AdGuard Home's private reverse DNS uses: RFC 1918, 100.64.0.0/10, loopback, link-local,
 //! "this network", the documentation ranges, the limited broadcast address, `::`, `::1`,
 //! `fe80::/10`, ULA `fc00::/7` and `2001:db8::/32`.
-//!
-//! [`reverse_name`] goes the other way: the name a PTR query for an address asks (edge.md §12:
-//! the extension's PTR probe).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use smallvec::SmallVec;
 
-use crate::name::{NameRef, QName};
+use crate::name::NameRef;
 
 const V4_PRIVATE: &[(Ipv4Addr, u8)] = &[
     (Ipv4Addr::new(0, 0, 0, 0), 8),
@@ -137,38 +134,6 @@ pub fn reverse_prefix(name: NameRef<'_>) -> Option<(IpAddr, u8)> {
     }
 }
 
-/// The address of a full reverse name (4 octets or 32 nibbles), as a PTR query names it.
-pub fn parse_reverse(name: NameRef<'_>) -> Option<IpAddr> {
-    match reverse_prefix(name)? {
-        (ip @ IpAddr::V4(_), 32) | (ip @ IpAddr::V6(_), 128) => Some(ip),
-        _ => None,
-    }
-}
-
-/// The reverse name of an address: `1.2.3.4` → `4.3.2.1.in-addr.arpa`, an IPv6 address as its 32
-/// nibbles, least significant first, under `ip6.arpa`. An IPv4-mapped IPv6 address keeps its
-/// `ip6.arpa` form.
-pub fn reverse_name(ip: IpAddr) -> QName {
-    let text = match ip {
-        IpAddr::V4(v4) => {
-            let [a, b, c, d] = v4.octets();
-            format!("{d}.{c}.{b}.{a}.in-addr.arpa")
-        }
-        IpAddr::V6(v6) => {
-            let mut s = String::with_capacity(72);
-            for byte in v6.octets().iter().rev() {
-                for nibble in [byte & 0x0F, byte >> 4] {
-                    s.push(char::from_digit(u32::from(nibble), 16).unwrap_or('0'));
-                    s.push('.');
-                }
-            }
-            s.push_str("ip6.arpa");
-            s
-        }
-    };
-    QName::from_text(&text).unwrap_or_else(|_| QName::root())
-}
-
 /// The longest address prefix whose reverse zone `name` is at or below: the octet or nibble
 /// labels right above `in-addr.arpa` or `ip6.arpa`, read from the right while they parse (at
 /// most 4 or 32). Labels further left (`_dns-sd._udp`, an RFC 2317 `0/25`, anything) are names
@@ -219,6 +184,38 @@ pub fn is_private_reverse(name: NameRef<'_>) -> bool {
 mod tests {
     use super::*;
     use crate::name::QName;
+
+    /// The reverse name of an address: `1.2.3.4` → `4.3.2.1.in-addr.arpa`, an IPv6 address as its 32
+    /// nibbles, least significant first, under `ip6.arpa`. An IPv4-mapped IPv6 address keeps its
+    /// `ip6.arpa` form.
+    fn reverse_name(ip: IpAddr) -> QName {
+        let text = match ip {
+            IpAddr::V4(v4) => {
+                let [a, b, c, d] = v4.octets();
+                format!("{d}.{c}.{b}.{a}.in-addr.arpa")
+            }
+            IpAddr::V6(v6) => {
+                let mut s = String::with_capacity(72);
+                for byte in v6.octets().iter().rev() {
+                    for nibble in [byte & 0x0F, byte >> 4] {
+                        s.push(char::from_digit(u32::from(nibble), 16).unwrap_or('0'));
+                        s.push('.');
+                    }
+                }
+                s.push_str("ip6.arpa");
+                s
+            }
+        };
+        QName::from_text(&text).unwrap_or_else(|_| QName::root())
+    }
+
+    /// The address of a full reverse name (4 octets or 32 nibbles), as a PTR query names it.
+    fn parse_reverse(name: NameRef<'_>) -> Option<IpAddr> {
+        match reverse_prefix(name)? {
+            (ip @ IpAddr::V4(_), 32) | (ip @ IpAddr::V6(_), 128) => Some(ip),
+            _ => None,
+        }
+    }
 
     fn n(s: &str) -> QName {
         QName::from_text(s).unwrap()

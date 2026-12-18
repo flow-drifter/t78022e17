@@ -1,8 +1,8 @@
 //! A stored `q` record as the analysis and the query-log API read it back from its partition
 //! (storage.md §3 `events`, api.md §5), and the values replay checks in it (core.md §6).
 //!
-//! Partitions are read by the columns they have ([`super::partition::Partition::select_list`]):
-//! a column an older partition lacks reads as its default.
+//! Partitions are read by the columns they have ([`select_sql_from`]): a column an older
+//! partition lacks reads as its default.
 
 use std::net::IpAddr;
 use std::time::{Instant, SystemTime};

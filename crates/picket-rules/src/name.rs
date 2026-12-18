@@ -106,22 +106,6 @@ impl RuleName {
     pub fn reversed(&self) -> String {
         reverse_dotted(&self.0)
     }
-
-    /// True when this name equals `other` or is a subdomain of it, by whole labels.
-    pub fn is_within(&self, other: &RuleName) -> bool {
-        let a = self.0.as_bytes();
-        let b = other.0.as_bytes();
-        if a == b {
-            return true;
-        }
-        a.len() > b.len()
-            && a.ends_with(b)
-            && a.len()
-                .checked_sub(b.len())
-                .and_then(|i| i.checked_sub(1))
-                .and_then(|i| a.get(i))
-                == Some(&b'.')
-    }
 }
 
 impl fmt::Debug for RuleName {
@@ -244,10 +228,6 @@ fn adguard_label_ok(label: &str) -> bool {
 /// not all digits. An ASCII name comes back as written: urlfilter keeps the value's case, compares
 /// it case-sensitively (`@@…$dnsrewrite=` and AdGuard Home's CNAME-to-itself check) and answers
 /// with it. A non-ASCII name comes back as its A-label form (rules.md §1).
-pub fn validate_rewrite_host(name: &str) -> Option<String> {
-    validate_rewrite_host_with(name, false).ok().flatten()
-}
-
 pub(crate) fn validate_rewrite_host_with(name: &str, strict: bool) -> Result<Option<String>, NameError> {
     // Rewrite fields require a non-absolute hostname. PTR and the root target of SRV/SVCB
     // handle their trailing dots in the RR-specific parser.
@@ -435,16 +415,10 @@ mod tests {
         assert!(!labels_within(&q.as_labels(), &n));
         assert!(text_within("a.evil.example", "evil.example"));
         assert!(!text_within("aevil.example", "evil.example"));
-        assert!(
-            RuleName::parse("a.b.c")
-                .unwrap()
-                .is_within(&RuleName::parse("b.c").unwrap())
-        );
-        assert!(
-            !RuleName::parse("ab.c")
-                .unwrap()
-                .is_within(&RuleName::parse("b.c").unwrap())
-        );
+    }
+
+    fn validate_rewrite_host(name: &str) -> Option<String> {
+        validate_rewrite_host_with(name, false).ok().flatten()
     }
 
     #[test]

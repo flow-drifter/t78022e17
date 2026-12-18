@@ -4,8 +4,8 @@
 //! gets the running release's ([`LOG_SCHEMA`]). Log schema changes only add tables and nullable
 //! or defaulted columns, so any release reads and writes any partition by the columns both know:
 //! a table or column the partition lacks reads as empty or its default, and writes leave it out
-//! ([`Partition::insert`], [`Partition::select_list`]). A newer partition is never a reason to
-//! exit.
+//! ([`Partition::insert`], [`super::record::select_sql_from`]). A newer partition is never a
+//! reason to exit.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -431,23 +431,6 @@ impl Partition {
         self.conn.prepare_cached(&sql)?.execute(params.as_slice())?;
         Ok(true)
     }
-
-    /// A SELECT list for `wanted` columns of `table`: each column the partition lacks is
-    /// replaced by its default (`NULL` unless given) under its own name, so callers read every
-    /// partition alike.
-    pub fn select_list(&self, table: &str, wanted: &[(&str, &str)]) -> String {
-        wanted
-            .iter()
-            .map(|(col, default)| {
-                if self.has_column(table, col) {
-                    quote_ident(col)
-                } else {
-                    format!("{} AS {}", default, quote_ident(col))
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
-    }
 }
 
 /// The column names of `table` (`PRAGMA table_info`).
@@ -558,15 +541,10 @@ mod tests {
         }
         let op = Partition::open(&old).unwrap();
         assert!(!op.has_column("events", "trial_check"));
-        let list = op.select_list("events", &[("seq", "0"), ("trial_check", "NULL")]);
-        let (seq, tc): (i64, Option<String>) = op
-            .conn
-            .query_row(&format!("SELECT {list} FROM events"), [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .unwrap();
-        assert_eq!(seq, 1);
-        assert!(tc.is_none());
+        let recs = crate::logs::record::load(&op, "", &[]).unwrap();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].seq, 1);
+        assert!(recs[0].trial_check.is_none());
         // A newer partition is fine too.
         op.conn.execute_batch("PRAGMA user_version = 99").unwrap();
         assert_eq!(Partition::open(&old).unwrap().schema_version, 99);

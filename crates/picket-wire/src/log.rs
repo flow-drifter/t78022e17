@@ -10,11 +10,6 @@ use picket_api::logs::{Decision, MatchKind};
 use crate::answer::AnswerFacts;
 use crate::name::WireName;
 
-/// The largest `answer` wire logged; a larger answer isn't sent and records referencing it are
-/// `truncated`.
-pub const ANSWER_WIRE_MAX: usize = 4096;
-/// The largest `response` logged.
-pub const RESPONSE_MAX: usize = 2048;
 /// The most entries in `answers` and in `targets`.
 pub const PREVIEW_MAX: usize = 4;
 
@@ -28,16 +23,6 @@ pub fn answer_id(wire: &[u8]) -> u64 {
 /// An `answer` record id as the log writes it: 16 lowercase hex characters.
 pub fn answer_id_text(id: u64) -> String {
     format!("{id:016x}")
-}
-
-/// True when an answer wire is small enough to log.
-pub fn answer_fits(wire: &[u8]) -> bool {
-    wire.len() <= ANSWER_WIRE_MAX
-}
-
-/// True when a reply the edge made is small enough to log as `response`.
-pub fn response_fits(reply: &[u8]) -> bool {
-    reply.len() <= RESPONSE_MAX
 }
 
 /// An IP as log text, as Go's `net.IP.String()` writes it (AdGuard Home's form, rules.md §1):
@@ -189,13 +174,5 @@ mod tests {
         assert_eq!(text, picket_api::ids::short_id(&picket_api::ids::object_id(wire)));
         assert_ne!(answer_id(b"other"), id);
         assert_eq!(answer_id_text(1), "0000000000000001");
-    }
-
-    #[test]
-    fn limits() {
-        assert!(answer_fits(&[0; 4096]));
-        assert!(!answer_fits(&[0; 4097]));
-        assert!(response_fits(&[0; 2048]));
-        assert!(!response_fits(&[0; 2049]));
     }
 }

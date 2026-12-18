@@ -154,16 +154,16 @@ pub fn diff_runs(old: &[Run], new: &[Run]) -> (Vec<Run>, Vec<Run>) {
     (deletes, upserts)
 }
 
-/// The value at an address from a run list.
-pub fn value_at(runs: &[Run], addr: u128) -> Option<Value> {
-    let i = runs.partition_point(|r| r.first <= addr);
-    let r = runs.get(i.checked_sub(1)?)?;
-    (addr <= r.last).then_some(r.value)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The value at an address from a run list.
+    fn value_at(runs: &[Run], addr: u128) -> Option<Value> {
+        let i = runs.partition_point(|r| r.first <= addr);
+        let r = runs.get(i.checked_sub(1)?)?;
+        (addr <= r.last).then_some(r.value)
+    }
 
     fn rule(s: &str, flags: Flags) -> IpRuleInput {
         IpRuleInput {

@@ -7,7 +7,7 @@
 //! not; and, as a quirk of that text test, `a.tracker.xtracker.com` is exempt too: it holds
 //! `.tracker.` and ends with `tracker.com`.
 //!
-//! - [`entity_covers`] is that test given a [`PublicSuffixList`]: on the text form for patterns and
+//! - [`entity_covers_trie`] is that test given a [`PublicSuffixTrie`]: on the text form for patterns and
 //!   for ordinary names (rules.md §3), by whole labels for keyed rules on names with unusual bytes.
 //! - [`EntityExpansion`] is what the compiler ships in `rich.json` so the edge, which has no public
 //!   suffix list, decides the same: the entity's `prefix.S` domains for every ICANN suffix `S`
@@ -25,19 +25,8 @@ use crate::modifiers::NameSemantics;
 use crate::psl::{PublicSuffixList, PublicSuffixTrie, SuffixRule};
 
 /// True when the entity `prefix` (`tracker` for `tracker.*`, normalised) covers the name, by
-/// urlfilter's `matchWildcard` (see the module docs). `labels` are the wire labels (most specific
-/// first), `text` the name's AdGuard text form.
-pub fn entity_covers(
-    prefix: &str,
-    labels: &[&[u8]],
-    text: &str,
-    sem: NameSemantics,
-    list: &PublicSuffixList,
-) -> bool {
-    entity_covers_trie(prefix, labels, text, sem, list.trie())
-}
-
-/// Zero-allocation [`entity_covers`] directly against a lookup-only [`PublicSuffixTrie`].
+/// urlfilter's `matchWildcard` (see the module docs), against a lookup-only [`PublicSuffixTrie`].
+/// `labels` are the wire labels (most specific first), `text` the name's AdGuard text form.
 pub fn entity_covers_trie(
     prefix: &str,
     labels: &[&[u8]],
@@ -331,7 +320,7 @@ impl EntityExpansion {
             .collect()
     }
 
-    /// True when the entity covers the name ([`entity_covers`] with the expansion's rules); an
+    /// True when the entity covers the name ([`entity_covers_trie`] with the expansion's rules); an
     /// unexpanded entity covers none (callers fail safe on [`EntityExpansion::is_expanded`]).
     pub fn covers(&self, labels: &[&[u8]], text: &str, sem: NameSemantics) -> bool {
         match &self.list {
@@ -545,6 +534,19 @@ impl<'a> EntityExpander<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// True when the entity `prefix` (`tracker` for `tracker.*`, normalised) covers the name, by
+    /// urlfilter's `matchWildcard` (see the module docs). `labels` are the wire labels (most specific
+    /// first), `text` the name's AdGuard text form.
+    fn entity_covers(
+        prefix: &str,
+        labels: &[&[u8]],
+        text: &str,
+        sem: NameSemantics,
+        list: &PublicSuffixList,
+    ) -> bool {
+        entity_covers_trie(prefix, labels, text, sem, list.trie())
+    }
 
     fn bundled() -> PublicSuffixList {
         let path = concat!(

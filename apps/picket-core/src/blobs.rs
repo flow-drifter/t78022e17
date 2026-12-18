@@ -220,15 +220,6 @@ pub fn remove(data_dir: &Path, b3: &str) {
     }
 }
 
-fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-}
-
 /// Moves the finished file `tmp` (under `staging/`, synced) into the store at `dst`, one of
 /// blob `b3`'s paths, and makes it durable ([`make_durable`]).
 fn place(data_dir: &Path, b3: &str, tmp: &Path, dst: &Path) -> Result<()> {
@@ -517,69 +508,6 @@ pub fn copy_in(data_dir: &Path, src: &Path, expected: &str, max: u64) -> Result<
         }
         drop(out);
         place(data_dir, expected, &tmp, &dst)?;
-        Ok(total)
-    })();
-    if result.is_err() {
-        #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result
-}
-
-/// [`copy_in`] for a feed file: the store gets its gzip form, unless it has the bytes already
-/// ([`text_matches`]: a stored copy whose text fails its hash is replaced). Returns the text's
-/// size.
-pub fn copy_in_text(data_dir: &Path, src: &Path, expected: &str, max: u64) -> Result<u64> {
-    use std::io::{Read, Write};
-    let dst = gz_path(data_dir, expected)?;
-    let have = text_matches(data_dir, expected, max);
-    let staging = data_dir.join("staging");
-    crate::util::ensure_dir(&staging)?;
-    let tmp = staging.join(format!(
-        "blob-{}-{}.tmp",
-        &expected[..16],
-        crate::util::random_hex(8)
-    ));
-    let result = (|| -> Result<u64> {
-        let mut input = std::fs::File::open(src).with_context(|| format!("open {}", src.display()))?;
-        let mut enc = match have {
-            true => None,
-            false => Some(flate2::write::GzEncoder::new(
-                std::io::BufWriter::with_capacity(64 * 1024, create_private(&tmp)?),
-                flate2::Compression::default(),
-            )),
-        };
-        let mut hasher = blake3::Hasher::new();
-        let mut buf = vec![0u8; 64 * 1024];
-        let mut total = 0u64;
-        loop {
-            let n = input.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            total += n as u64;
-            if total > max {
-                bail!("{} is larger than {max} bytes", src.display());
-            }
-            hasher.update(&buf[..n]);
-            if let Some(e) = enc.as_mut() {
-                e.write_all(&buf[..n])?;
-            }
-        }
-        if hasher.finalize().to_hex().as_str() != expected {
-            bail!("{} changed while it was copied", src.display());
-        }
-        if let Some(e) = enc {
-            let f = e
-                .finish()?
-                .into_inner()
-                .map_err(std::io::IntoInnerError::into_error)?;
-            f.sync_all()?;
-            drop(f);
-            place(data_dir, expected, &tmp, &dst)?;
-        } else {
-            make_durable(data_dir, expected)?;
-        }
         Ok(total)
     })();
     if result.is_err() {
@@ -994,9 +922,6 @@ mod tests {
         assert_eq!(fsync_hook::take(), expect(&t3), "put, new");
         put(&tx, jiff::Timestamp::now(), d.path(), kind::DOWNLOAD, text).unwrap();
         assert_eq!(fsync_hook::take(), expect(&t3), "put, reused");
-        std::fs::write(&src, text).unwrap();
-        copy_in_text(d.path(), &src, &t3, 1 << 20).unwrap();
-        assert_eq!(fsync_hook::take(), expect(&t3), "copy_in_text");
     }
 
     /// CodeRabbit review: a store replaced under the same path (a second start in this process
@@ -1285,61 +1210,6 @@ mod tests {
             .read_to_string(&mut back)
             .unwrap();
         assert_eq!(back, text);
-
-        // Copied in from a file, and compressed from a staged file.
-        let src = d.path().join("src.txt");
-        let other = "b.example\n".repeat(300);
-        std::fs::write(&src, &other).unwrap();
-        let o3 = picket_api::ids::object_id(other.as_bytes());
-        assert_eq!(
-            copy_in_text(d.path(), &src, &o3, 1 << 20).unwrap(),
-            other.len() as u64
-        );
-        assert_eq!(
-            copy_in_text(d.path(), &src, &o3, 1 << 20).unwrap(),
-            other.len() as u64
-        );
-        // A damaged stored copy is replaced by the verified one (#278).
-        std::fs::write(gz_path(d.path(), &o3).unwrap(), b"damaged").unwrap();
-        assert_eq!(
-            copy_in_text(d.path(), &src, &o3, 1 << 20).unwrap(),
-            other.len() as u64
-        );
-        let mut back = String::new();
-        open_text(d.path(), &o3)
-            .unwrap()
-            .read_to_string(&mut back)
-            .unwrap();
-        assert_eq!(back, other);
-        assert!(
-            copy_in_text(d.path(), &src, &b3, 1 << 20).is_err(),
-            "another file's hash"
-        );
-        assert!(copy_in_text(d.path(), &src, &o3, 16).is_err(), "past the cap");
-        assert!(
-            copy_in_text(d.path(), &src, "short", 1 << 20).is_err(),
-            "invalid short id"
-        );
-        assert!(
-            copy_in_text(
-                d.path(),
-                &src,
-                "../../etc/passwd000000000000000000000000000000000000000000000000",
-                1 << 20
-            )
-            .is_err(),
-            "invalid traversal id"
-        );
-        register(
-            &tx,
-            &o3,
-            kind::MANUAL_FILE,
-            other.len() as u64,
-            &crate::clock::host_now_ts(),
-        )
-        .unwrap();
-        assert_eq!(read(&tx, d.path(), &o3).unwrap().unwrap(), other.as_bytes());
-        assert_eq!(std::fs::read_dir(d.path().join("staging")).unwrap().count(), 0);
 
         // The same bytes under another kind first: the plain file serves both.
         let plain = put(&tx, jiff::Timestamp::now(), d.path(), kind::BUNDLE, b"same bytes").unwrap();

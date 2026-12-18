@@ -263,14 +263,6 @@ pub fn class_mnemonic(c: u16) -> Option<&'static str> {
     CLASSES.iter().find(|(n, _)| *n == c).map(|(_, s)| *s)
 }
 
-/// A class from its mnemonic (ASCII case-insensitive) or `CLASSnnn`.
-pub fn class_from_text(s: &str) -> Option<u16> {
-    if let Some((n, _)) = CLASSES.iter().find(|(_, m)| m.eq_ignore_ascii_case(s)) {
-        return Some(*n);
-    }
-    parse_numbered(s, "CLASS")
-}
-
 fn parse_numbered(s: &str, prefix: &str) -> Option<u16> {
     let head = s.get(..prefix.len())?;
     if !head.eq_ignore_ascii_case(prefix) {
@@ -405,19 +397,12 @@ mod tests {
         for &(n, m) in RCODES {
             assert_eq!(rcode_from_text(m), Some(n), "{m}");
         }
-        for &(n, m) in CLASSES {
-            assert_eq!(class_from_text(m), Some(n), "{m}");
-        }
     }
 
     #[test]
     fn class_tables() {
         assert_eq!(ClassText(1).to_string(), "IN");
         assert_eq!(ClassText(42).to_string(), "CLASS42");
-        assert_eq!(class_from_text("ch"), Some(3));
-        assert_eq!(class_from_text("CLASS42"), Some(42));
-        assert_eq!(class_from_text("CLASS"), None);
-        assert_eq!(class_from_text("XX"), None);
     }
 
     #[test]

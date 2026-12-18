@@ -779,8 +779,7 @@ impl BundleMatcher {
     /// Gives the matcher the public suffix list, so `$denyallow` entities (`tracker.*`) decide as
     /// in urlfilter ([`crate::entity`]); each entity is expanded once, as the compiler expands it
     /// for the edge, and shared by every rule naming it. Without it a block or rewrite rule naming
-    /// an entity doesn't apply ([`BundleMatcher::rules_with_unexpanded_entities`]). Core passes
-    /// its bundled list.
+    /// an entity doesn't apply. Core passes its bundled list.
     pub fn with_public_suffix_list(mut self, list: &PublicSuffixList) -> BundleMatcher {
         let mut cache: HashMap<String, EntityExpansion> = HashMap::new();
         let mut expand = |ents: &mut Vec<EntityExpansion>| {
@@ -802,7 +801,8 @@ impl BundleMatcher {
 
     /// The rules naming a `$denyallow` entity that isn't expanded (no public suffix list given):
     /// a block or rewrite among them doesn't apply rather than block every name (fail safe,
-    /// review round 2, CC4); the caller counts them.
+    /// review round 2, CC4).
+    #[cfg(test)]
     pub fn rules_with_unexpanded_entities(&self) -> Vec<usize> {
         let own = self
             .rich

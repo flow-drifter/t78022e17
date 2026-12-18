@@ -2,8 +2,8 @@
 //!
 //! Each database file has **one writer connection owned by a writer thread** (closures are sent
 //! over a bounded channel and their results come back on a oneshot) plus a **small read pool**.
-//! WAL lets readers run while the writer commits. Large writes go in chunks
-//! ([`Db::write_chunked`]) so other writers interleave (≈ 50k rows per chunk, core.md §3).
+//! WAL lets readers run while the writer commits. Large writes go in chunks so other writers
+//! interleave (≈ 50k rows per chunk).
 //!
 //! ```ignore
 //! let n: i64 = db.read(|c| Ok(c.query_row("SELECT count(*) FROM edges", [], |r| r.get(0))?)).await?;
@@ -380,36 +380,6 @@ impl Db {
         });
         matches!(tokio::time::timeout(timeout, fut).await, Ok(Ok(())))
     }
-
-    /// Writes `items` in chunks of `chunk` rows, one transaction per chunk, so other writers
-    /// run between chunks. `f` gets each chunk inside its transaction.
-    pub async fn write_chunked<I, F>(&self, items: Vec<I>, chunk: usize, f: F) -> Result<()>
-    where
-        I: Send + 'static,
-        F: Fn(&rusqlite::Transaction<'_>, &[I]) -> Result<()> + Send + Sync + 'static,
-    {
-        let f = Arc::new(f);
-        let chunk = chunk.max(1);
-        let mut items = items;
-        while !items.is_empty() {
-            let rest = if items.len() > chunk {
-                items.split_off(chunk)
-            } else {
-                Vec::new()
-            };
-            let batch = std::mem::replace(&mut items, rest);
-            let f = f.clone();
-            self.write(move |c| {
-                let tx = c.transaction()?;
-                f(&tx, &batch)?;
-                tx.commit()?;
-                Ok::<_, anyhow::Error>(())
-            })
-            .await?;
-            tokio::task::yield_now().await;
-        }
-        Ok(())
-    }
 }
 
 fn open_reader(opts: &DbOptions) -> Result<Connection> {
@@ -626,30 +596,5 @@ mod tests {
         let r: Result<(), anyhow::Error> = db.write(|_| panic!("boom")).await;
         assert!(r.is_err());
         assert!(db.ping(Duration::from_secs(2)).await);
-    }
-
-    #[tokio::test]
-    async fn chunked() {
-        let (_d, db) = db();
-        db.write(|c| {
-            c.execute_batch("CREATE TABLE t(x INTEGER)")?;
-            Ok::<_, anyhow::Error>(())
-        })
-        .await
-        .unwrap();
-        db.write_chunked((0..1000).collect::<Vec<i64>>(), 128, |tx, rows| {
-            let mut st = tx.prepare_cached("INSERT INTO t VALUES (?1)")?;
-            for r in rows {
-                st.execute([r])?;
-            }
-            Ok(())
-        })
-        .await
-        .unwrap();
-        let n: i64 = db
-            .read(|c| Ok::<_, anyhow::Error>(c.query_row("SELECT count(*) FROM t", [], |r| r.get(0))?))
-            .await
-            .unwrap();
-        assert_eq!(n, 1000);
     }
 }

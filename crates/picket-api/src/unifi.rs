@@ -933,17 +933,6 @@ impl Assignment {
             .ok()
             .map(|i| &self.devices[i])
     }
-
-    /// The one routed network whose subnets hold `addr` (a routed client's trusted mapping);
-    /// `None` when none or several do.
-    pub fn network_for_addr(&self, addr: IpAddr) -> Option<&NetworkAssignment> {
-        let mut found = self
-            .networks
-            .iter()
-            .filter(|n| n.routed && n.subnets.iter().any(|s| subnet_contains(s, addr)));
-        let one = found.next()?;
-        found.next().is_none().then_some(one)
-    }
 }
 
 /// `addr/len` with the address and prefix length (`192.168.1.1/24`).
@@ -953,24 +942,6 @@ pub fn parse_subnet(s: &str) -> Option<(IpAddr, u8)> {
     let len: u8 = l.parse().ok()?;
     let max = if addr.is_ipv4() { 32 } else { 128 };
     (len <= max).then_some((addr, len))
-}
-
-/// Whether the subnet `s` (`192.168.1.1/24`) holds `addr`. A malformed subnet holds nothing.
-pub fn subnet_contains(s: &str, addr: IpAddr) -> bool {
-    let Some((net, len)) = parse_subnet(s) else {
-        return false;
-    };
-    match (net, addr) {
-        (IpAddr::V4(n), IpAddr::V4(a)) => {
-            let mask = u32::MAX.checked_shl(32 - u32::from(len)).unwrap_or(0);
-            u32::from(n) & mask == u32::from(a) & mask
-        }
-        (IpAddr::V6(n), IpAddr::V6(a)) => {
-            let mask = u128::MAX.checked_shl(128 - u32::from(len)).unwrap_or(0);
-            u128::from(n) & mask == u128::from(a) & mask
-        }
-        _ => false,
-    }
 }
 
 fn text(what: &str, s: &str) -> Result<(), String> {
@@ -1689,30 +1660,26 @@ mod tests {
         );
         assert_eq!(pick(Source::Unresolved, None), Err(R::UnresolvedIdentity));
         assert_eq!(pick(Source::Unresolved, Some("home")), Err(R::UnresolvedIdentity));
-        // Routed clients: the routed network that alone holds the address.
-        let routed = |ip: &str| Source::Routed {
-            network: a.network_for_addr(ip.parse().unwrap()).map(|n| n.id.as_str()),
-        };
+        // Routed clients: the routed network the edge placed them on.
         assert_eq!(
-            pick(routed("10.8.9.5"), None),
+            pick(
+                Source::Routed {
+                    network: Some("overlap")
+                },
+                None
+            ),
             Ok(("home".into(), S::RoutedNetwork))
         );
         assert_eq!(
-            pick(routed("10.8.0.5"), None),
+            pick(Source::Routed { network: None }, None),
             Err(R::UnknownNetwork),
-            "two networks hold it"
-        );
-        assert_eq!(
-            pick(routed("192.168.1.77"), None),
-            Err(R::UnknownNetwork),
-            "a LAN address is no routed client's"
+            "no one routed network holds the address"
         );
         assert_eq!(
             pick(Source::Routed { network: Some("lan") }, None),
             Err(R::UnresolvedIdentity),
             "a LAN client needs its link-layer identity"
         );
-        assert_eq!(pick(routed("172.16.0.1"), None), Err(R::UnknownNetwork));
         // The gateway, for a query it sent itself: its tag profile, like any device.
         assert_eq!(
             pick(local("lan", "dd:00:00:00:00:06"), Some("infra")),
@@ -1735,14 +1702,6 @@ mod tests {
 
     #[test]
     fn subnets() {
-        assert!(subnet_contains(
-            "192.168.1.1/24",
-            "192.168.1.200".parse().unwrap()
-        ));
-        assert!(!subnet_contains("192.168.1.1/24", "192.168.2.1".parse().unwrap()));
-        assert!(subnet_contains("fd00::1/64", "fd00::abcd".parse().unwrap()));
-        assert!(subnet_contains("0.0.0.0/0", "8.8.8.8".parse().unwrap()));
-        assert!(!subnet_contains("fd00::1/64", "192.168.1.1".parse().unwrap()));
         assert!(parse_subnet("192.168.1.1/33").is_none());
         assert!(parse_subnet("192.168.1.1").is_none());
     }

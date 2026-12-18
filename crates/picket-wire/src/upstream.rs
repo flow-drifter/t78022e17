@@ -10,7 +10,6 @@
 
 use crate::EDGE_UDP_PAYLOAD;
 use crate::name::NameRef;
-use crate::reply::OPT_FIXED;
 use crate::types::{edns_code, rtype};
 use crate::wire::{Out, WriteError};
 
@@ -34,20 +33,6 @@ pub struct QueryParams {
 /// A random query ID.
 pub fn random_query_id() -> u16 {
     rand::random()
-}
-
-/// The length of the query [`write_query`] writes for this name and padding choice.
-pub fn query_len(qname: NameRef<'_>, pad: bool) -> usize {
-    let unpadded = 12usize
-        .saturating_add(qname.wire_len())
-        .saturating_add(4)
-        .saturating_add(OPT_FIXED);
-    if pad {
-        let with_header = unpadded.saturating_add(4);
-        with_header.saturating_add(pad_len(with_header))
-    } else {
-        unpadded
-    }
 }
 
 /// Zero bytes that bring `len` up to a multiple of [`PAD_BLOCK`].
@@ -107,6 +92,21 @@ pub fn write_query(
 mod tests {
     use super::*;
     use crate::name::QName;
+    use crate::reply::OPT_FIXED;
+
+    /// The length of the query [`write_query`] writes for this name and padding choice.
+    fn query_len(qname: NameRef<'_>, pad: bool) -> usize {
+        let unpadded = 12usize
+            .saturating_add(qname.wire_len())
+            .saturating_add(4)
+            .saturating_add(OPT_FIXED);
+        if pad {
+            let with_header = unpadded.saturating_add(4);
+            with_header.saturating_add(pad_len(with_header))
+        } else {
+            unpadded
+        }
+    }
 
     #[test]
     fn padded_to_128() {
