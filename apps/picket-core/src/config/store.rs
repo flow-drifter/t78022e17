@@ -579,7 +579,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
             });
         }
         let mut st = conn.prepare(
-            r#"SELECT id, name, system, "purpose", max_shard_keys, hot_max_mib, description FROM bundles"#,
+            r#"SELECT id, name, system, "purpose", max_shard_keys, hot_max_mib, description, suricata_rules FROM bundles"#,
         )?;
         let rows = st.query_map([], |r| {
             Ok(BundleDef {
@@ -590,6 +590,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                 max_shard_keys: u64::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
                 hot_max_mib: r.get::<_, Option<i64>>(5)?.and_then(|v| u32::try_from(v).ok()),
                 description: r.get(6)?,
+                suricata_rules: r.get::<_, i64>(7)? != 0,
                 feeds: vec![],
             })
         })?;
@@ -916,11 +917,11 @@ pub fn write_feed_provider(tx: &Transaction<'_>, p: &FeedProviderDef) -> Result<
 
 pub fn write_bundle(tx: &Transaction<'_>, b: &BundleDef) -> Result<()> {
     tx.execute(
-        r#"INSERT INTO bundles(id, name, system, "purpose", max_shard_keys, hot_max_mib, description)
-           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        r#"INSERT INTO bundles(id, name, system, "purpose", max_shard_keys, hot_max_mib, description, suricata_rules)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
            ON CONFLICT(id) DO UPDATE SET name = excluded.name, "purpose" = excluded."purpose",
               max_shard_keys = excluded.max_shard_keys, hot_max_mib = excluded.hot_max_mib,
-              description = excluded.description"#,
+              description = excluded.description, suricata_rules = excluded.suricata_rules"#,
         params![
             b.id,
             b.name,
@@ -928,7 +929,8 @@ pub fn write_bundle(tx: &Transaction<'_>, b: &BundleDef) -> Result<()> {
             b.purpose.as_str(),
             i64::try_from(b.max_shard_keys).unwrap_or(i64::MAX),
             b.hot_max_mib.map(i64::from),
-            b.description
+            b.description,
+            i64::from(b.suricata_rules),
         ],
     )?;
     tx.execute("DELETE FROM bundle_feeds WHERE bundle_id = ?1", [&b.id])?;

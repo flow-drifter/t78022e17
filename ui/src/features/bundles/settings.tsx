@@ -21,13 +21,14 @@ export const BUNDLE_LABELS: Record<string, string> = {
   id: "Id",
   purpose: "Purpose",
   feeds: "Feeds",
+  suricata_rules: "Generated Suricata ruleset",
   hot_max_mib: "Memory cap on an edge",
   max_shard_keys: "Entries per shard",
 };
 
 const RULE_TYPES = ["dns", "ip", "browser"] as const;
 
-function specs(v: BundleDef): Record<"purpose" | "cap" | "shard", SettingSpec> {
+function specs(v: BundleDef): Record<"purpose" | "suricata_rules" | "cap" | "shard", SettingSpec> {
   const purpose = v.purpose ?? "block";
   return {
     purpose: {
@@ -39,6 +40,16 @@ function specs(v: BundleDef): Record<"purpose" | "cap" | "shard", SettingSpec> {
         </>
       ),
       control: { kind: "select", options: options(BUNDLE_PURPOSE) },
+    },
+    suricata_rules: {
+      path: "suricata_rules",
+      label: BUNDLE_LABELS.suricata_rules ?? "Generated Suricata ruleset",
+      help:
+        purpose === "allow"
+          ? "Publish a Suricata 8.0.7+ dataset archive (/lists/<id>.suricata.tar.gz) that sets flow-scoped Picket allow flowbits so Picket block rulesets do not alert on these names and IPs (note: multiplexed flows like TCP DNS or HTTP keep-alive keep the allow bit until the flow expires)."
+          : "Publish a Suricata 8.0.7+ dataset archive (/lists/<id>.suricata.tar.gz) with alert rules for DNS, TLS SNI, QUIC SNI, HTTP host, and IP indicators.",
+      control: { kind: "switch", on: "Published as a Suricata 8.0.7+ dataset archive", off: "Not published" },
+      applies: purpose === "block" || purpose === "allow" ? APPLIES : notApplicable("Block and allow bundles only."),
     },
     cap: {
       path: "hot_max_mib",
@@ -67,6 +78,17 @@ const DESCRIPTION: SettingSpec = {
 /** Name, description, id (while creating) and purpose. */
 export function BundleBasics({ api }: { api: BundleForm }) {
   const s = specs(api.v);
+  // Clear `suricata_rules` when switching away from block/allow so the hidden field cannot cause
+  // a save refusal on core.
+  const purposeApi: BundleForm = {
+    ...api,
+    set: (path, value) => {
+      api.set(path, value);
+      if (path === "purpose" && value !== "block" && value !== "allow" && api.v.suricata_rules) {
+        api.set("suricata_rules", false);
+      }
+    },
+  };
   return (
     <FormSection title="Basics">
       {api.creating ? (
@@ -75,7 +97,8 @@ export function BundleBasics({ api }: { api: BundleForm }) {
         <Setting api={api} spec={{ path: "name", label: "Name", own: true, help: "What people call the bundle. Its id never changes.", control: { kind: "text" } }} />
       )}
       <Setting api={api} spec={DESCRIPTION} />
-      <Setting api={api} spec={s.purpose} />
+      <Setting api={purposeApi} spec={s.purpose} />
+      <Setting api={api} spec={s.suricata_rules} />
     </FormSection>
   );
 }
