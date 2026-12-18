@@ -909,6 +909,38 @@ async fn an_edge_boot_stays_while_retained_records_reference_it() {
     assert_eq!(boots, vec!["current", "event", "example", "last-hour", "skewed"]);
 }
 
+/// #977: a `-wal` or `-shm` file left without its partition (a crash, or a reader that opened
+/// the partition as retention deleted it) goes once its hour is past the log window; one whose
+/// hour is still inside the window stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn orphaned_partition_sidecars_age_out() {
+    let c = common::start_core(Some(serde_json::json!({"web": {"tls": "off"}}))).await;
+    c.state.clock.pin(true);
+    let store = picket_core::logs::LogStore::new(&c.state.data_dir);
+    std::fs::create_dir_all(store.dir()).unwrap();
+    // Each file alone on its hour: either suffix by itself names an orphan.
+    let sidecar = |hours_ago: i64, suffix: &str| {
+        let at = Timestamp::now() - jiff::SignedDuration::from_hours(hours_ago);
+        let db = store.path_for(&picket_core::logs::partition::hour_start(&at));
+        std::path::PathBuf::from(format!("{}{suffix}", db.display()))
+    };
+    let old = [sidecar(80, "-wal"), sidecar(81, "-shm")];
+    let recent = [sidecar(2, "-wal"), sidecar(3, "-shm")];
+    for p in old.iter().chain(&recent) {
+        std::fs::write(p, b"").unwrap();
+    }
+    run_retention(&c).await;
+    assert_eq!(c.state.scheduler.heavy.stats().failed, 0);
+    assert!(
+        old.iter().all(|p| !p.exists()),
+        "orphaned files past the window are deleted"
+    );
+    assert!(
+        recent.iter().all(|p| p.exists()),
+        "orphaned files inside the window stay"
+    );
+}
+
 /// #196: a pass walks every candidate boot, a chunk per step. The oldest 1,000 (a whole chunk)
 /// are kept by a retained partition's records; the five superseded after them, which nothing
 /// references, still go (a pass used to stop at the chunk that deleted nothing). Later passes
