@@ -198,10 +198,12 @@ async fn served_view(c: &Core, edge: &str) -> Value {
 async fn a_lowered_budget_keeps_the_current_config() {
     let c = core().await;
     let e = common::edge::FakeEdge::registered(&c, "e1").await;
+    // Core's startup work ends first. A system feed's first run landing after the build below
+    // (`canaries` is also in `block-common`) would replace `h`, and a system bundle's first build
+    // would publish a manifest that replaces `before`.
+    common::settled(&c).await;
     save(&c, "manual-block", "||blocked.example^\n").await;
     let h = build(&c, "block-common").await.unwrap();
-    // The system bundles' startup builds end first: a manifest naming one would replace `before`.
-    common::settled(&c).await;
     c.state.edges.publisher.render(&c.state, None).await.unwrap();
     let before = c.state.edges.publisher.current(&e.id).unwrap();
     assert_eq!(before.manifest.bundles.get("block-common"), Some(&h));
