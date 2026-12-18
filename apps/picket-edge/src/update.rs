@@ -263,6 +263,76 @@ pub async fn import_loop(edge: Arc<Edge>, result_path: PathBuf, every: Duration)
     }
 }
 
+async fn deliver_result_event(edge: &Arc<Edge>, r: &UpdateResult) -> Delivery {
+    let kind = match r.outcome {
+        Outcome::Ok => event_kind::UPDATE_OK,
+        Outcome::Failed => event_kind::UPDATE_FAILED,
+    };
+    let mut f = fields(&[
+        ("result_id", r.result_id.clone().into()),
+        ("version", r.version.clone().into()),
+    ]);
+    if let Some(s) = &r.stage {
+        f.insert("stage".into(), s.clone().into());
+    }
+    let receipt = edge.logs.emit_at_with_receipt(event_record(kind, f), r.at);
+    // Bounded: if the record can't leave the buffer (the spool can't be written), stop here
+    // and try again in a later round; core drops a repeat by its result_id.
+    tokio::time::timeout(Duration::from_secs(300), receipt)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(Delivery::Dropped(DropReason::BufferFull))
+}
+
+fn delivery_settled(delivery: Delivery) -> bool {
+    match delivery {
+        Delivery::Acked | Delivery::Spooled => true,
+        // Core refused it, or it is past retention: importing again can't help. Save it, so
+        // `hello`/heartbeats carry the outcome and the import doesn't loop.
+        Delivery::Dropped(DropReason::Rejected | DropReason::TooOld) => true,
+        // Not delivered (buffer full, shutdown): stop to preserve order and retry next round.
+        Delivery::Dropped(_) => false,
+    }
+}
+
+fn apply_imported_result(s: &mut State, r: &UpdateResult, present: &HashSet<String>) -> bool {
+    if let Some(prev) = &s.update
+        && present.contains(&prev.result_id)
+    {
+        s.record_result_seen(prev.result_id.clone(), None);
+    }
+    s.update = Some(UpdateOutcome {
+        result_id: r.result_id.clone(),
+        outcome: r.outcome,
+        version: r.version.clone(),
+        at: r.at,
+    });
+    s.record_result_seen(r.result_id.clone(), r.transfer_id);
+    s.retain_results_seen(|id| present.contains(id));
+    if blocks_reinstall(r) {
+        s.rollback_from = Some(r.version.clone());
+    }
+    let Some(id) = &r.request_id else {
+        return false;
+    };
+    if !retryable(r.stage.as_deref()) {
+        s.record_install_result(id.clone());
+        return false;
+    }
+    // Reopen only if this retryable failure belongs to the transfer that earned the current
+    // acknowledgement; an older delayed result must leave a newer transfer's acknowledgement intact.
+    if s.applied.install_now.as_deref() == Some(id.as_str())
+        && r.transfer_id.is_some()
+        && s.install_transfer_id == r.transfer_id
+    {
+        s.applied.install_now = None;
+        s.install_transfer_id = None;
+        return true;
+    }
+    false
+}
+
 /// One import pass over all unimported results in `result_path` (oldest first). Returns the last
 /// delivery when it logged at least one event.
 pub async fn import_once(edge: &Arc<Edge>, result_path: &Path) -> Result<Option<Delivery>> {
@@ -278,84 +348,16 @@ pub async fn import_once(edge: &Arc<Edge>, result_path: &Path) -> Result<Option<
         if edge.state.get().has_seen_result(&r.result_id) {
             continue;
         }
-        let kind = match r.outcome {
-            Outcome::Ok => event_kind::UPDATE_OK,
-            Outcome::Failed => event_kind::UPDATE_FAILED,
-        };
-        let mut f = fields(&[
-            ("result_id", r.result_id.clone().into()),
-            ("version", r.version.clone().into()),
-        ]);
-        if let Some(s) = &r.stage {
-            f.insert("stage".into(), s.clone().into());
-        }
-        let receipt = edge.logs.emit_at_with_receipt(event_record(kind, f), r.at);
-        // Bounded: if the record can't leave the buffer (the spool can't be written), stop here
-        // and try again in a later round; core drops a repeat by its result_id.
-        let delivery = tokio::time::timeout(Duration::from_secs(300), receipt)
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or(Delivery::Dropped(DropReason::BufferFull));
+        let delivery = deliver_result_event(edge, &r).await;
         last_delivery = Some(delivery);
-        let final_ = match delivery {
-            Delivery::Acked | Delivery::Spooled => true,
-            // Core refused it, or it is past retention: importing again can't help. Save it, so
-            // `hello`/heartbeats carry the outcome and the import doesn't loop.
-            Delivery::Dropped(DropReason::Rejected | DropReason::TooOld) => true,
-            // Not delivered (buffer full, shutdown): stop to preserve order and retry next round.
-            Delivery::Dropped(_) => false,
-        };
-        if !final_ {
+        if !delivery_settled(delivery) {
             break;
         }
-        let outcome = UpdateOutcome {
-            result_id: r.result_id.clone(),
-            outcome: r.outcome,
-            version: r.version.clone(),
-            at: r.at,
-        };
-        let result_id = r.result_id.clone();
-        let transfer_id = r.transfer_id;
-        let block = blocks_reinstall(&r).then(|| r.version.clone());
-        let retry = retryable(r.stage.as_deref());
-        let request_id = r.request_id.clone();
         let present_for_update = Arc::clone(&present);
-        let reopened = edge
+        any_reopened |= edge
             .state
-            .update_async(move |s| {
-                if let Some(prev) = &s.update
-                    && present_for_update.contains(&prev.result_id)
-                {
-                    s.record_result_seen(prev.result_id.clone(), None);
-                }
-                s.update = Some(outcome);
-                s.record_result_seen(result_id, transfer_id);
-                s.retain_results_seen(|id| present_for_update.contains(id));
-                if let Some(v) = block {
-                    s.rollback_from = Some(v);
-                }
-                if let Some(id) = request_id {
-                    if retry {
-                        // Reopen only if this retryable failure belongs to the transfer that
-                        // earned the current acknowledgement; an older delayed result must leave
-                        // a newer transfer's acknowledgement intact.
-                        if s.applied.install_now.as_deref() == Some(id.as_str())
-                            && transfer_id.is_some()
-                            && s.install_transfer_id == transfer_id
-                        {
-                            s.applied.install_now = None;
-                            s.install_transfer_id = None;
-                            return true;
-                        }
-                        return false;
-                    }
-                    s.record_install_result(id);
-                }
-                false
-            })
+            .update_async(move |s| apply_imported_result(s, &r, &present_for_update))
             .await?;
-        any_reopened |= reopened;
     }
     if edge
         .state
