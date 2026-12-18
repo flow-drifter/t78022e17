@@ -337,6 +337,18 @@ fn der_matches(der: &[u8], names: &[String], now: Option<Timestamp>) -> bool {
     have == names
 }
 
+/// The first name `der` covers that a URL can carry: a DNS name, not a wildcard.
+fn first_dns_name(der: &[u8]) -> Option<String> {
+    let (_, cert) = x509_parser::parse_x509_certificate(der).ok()?;
+    let san = cert.subject_alternative_name().ok()??;
+    san.value.general_names.iter().find_map(|g| match g {
+        x509_parser::extensions::GeneralName::DNSName(n) if !n.starts_with('*') => {
+            Some(n.to_ascii_lowercase())
+        }
+        _ => None,
+    })
+}
+
 /// Builds a rustls key from PEM chain + key text.
 pub fn certified_key(
     chain_pem: &str,
@@ -683,7 +695,16 @@ pub fn bind_services(state: &SharedState, any_port: bool) -> Result<BoundService
             #[expect(clippy::let_underscore_must_use, reason = "OnceLock: first setter wins")]
             let _ = state.web_cert.set(swap.clone());
         }
-        Some(_) => {}
+        Some((_, swap)) => {
+            let name = swap
+                .0
+                .load()
+                .cert
+                .first()
+                .and_then(|c| first_dns_name(c.as_ref()));
+            #[expect(clippy::let_underscore_must_use, reason = "OnceLock: first setter wins")]
+            let _ = state.web_file_name.set(name);
+        }
     }
     let tls = tls.map(|(c, _)| c);
     let admin_addr = admin.local_addr()?;
@@ -736,9 +757,9 @@ pub struct ServiceUrls {
 /// `web.tls`). A port bound to one address is named by that address; a port on every address by
 /// the host the browser used. Over TLS, a browser that came by name has the HTTPS ports named by
 /// that name: every HTTPS port presents the certificate it was checked against, and an address
-/// may be one the certificate doesn't cover. One that came by address gets core's name with the
-/// LAN CA's certificate, which covers names alone. Nothing before the ports start, or without a
-/// usable `Host`.
+/// may be one the certificate doesn't cover. One that came by address gets a name the certificate
+/// covers: core's with the LAN CA's certificate, the first DNS name of the operator's, and an
+/// address only when that names none. Nothing before the ports start, or without a usable `Host`.
 pub fn service_urls(state: &SharedState, authority: Option<&str>, tls: bool) -> ServiceUrls {
     let (Some(running), Some(host)) = (
         state.services.get(),
@@ -750,7 +771,7 @@ pub fn service_urls(state: &SharedState, authority: Option<&str>, tls: bool) -> 
         .then(|| match host.parse::<IpAddr>() {
             Err(_) => Some(host.clone()),
             Ok(_) if state.web_cert.get().is_some() => state.settings().web_names().into_iter().next(),
-            Ok(_) => None,
+            Ok(_) => state.web_file_name.get().cloned().flatten(),
         })
         .flatten();
     let url = |scheme: &str, at: SocketAddr, name: Option<&String>| {
@@ -820,6 +841,23 @@ mod tests {
             assert_eq!(der_matches(&ending, &names, at), !synced, "synced={synced}");
             assert!(!der_matches(&good, &["other.home.arpa".into()], at));
         }
+    }
+
+    /// A link carries the operator's certificate's first plain DNS name: never a wildcard, and
+    /// none from a certificate of addresses alone.
+    #[test]
+    fn a_file_certificate_names_its_first_plain_dns_name() {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let der = |names: &[&str]| {
+            let names = names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+            let p = rcgen::CertificateParams::new(names).unwrap();
+            p.self_signed(&key).unwrap().der().to_vec()
+        };
+        assert_eq!(
+            first_dns_name(&der(&["*.example.test", "Core.Example.Test", "192.0.2.10"])),
+            Some("core.example.test".into())
+        );
+        assert_eq!(first_dns_name(&der(&["192.0.2.10"])), None);
     }
 
     async fn connect_from(src: [u8; 4], addr: SocketAddr) -> tokio::net::TcpStream {

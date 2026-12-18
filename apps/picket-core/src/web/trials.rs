@@ -10,9 +10,11 @@
 //! | `DELETE profiles/{id}/trials/{bundle}` | the trial ends |
 //!
 //! A bundle a start creates records the profile it was made for (`BundleDef::trial_profile`).
-//! When a promotion or a stop ends a trial of it, it is deleted unless something else in the
-//! configuration names it; kept, it becomes an ordinary bundle. A bundle made otherwise is never
-//! deleted here. None of these changes what a profile enforces, but keeping.
+//! When a promotion or a stop ends that profile's trial of it, it is deleted unless something else
+//! in the configuration names it; otherwise, or when the trial is kept, it becomes an ordinary
+//! bundle. A bundle made otherwise, or for another profile, is never deleted here. None of these
+//! changes what a profile enforces, but keeping. A profile whose stored intent can't be read is
+//! refused (`409 intent_unreadable`), as a read-modify-write of it would drop what it sets.
 
 use std::sync::Arc;
 
@@ -58,7 +60,7 @@ pub struct TrialOutcome {
     pub bundle: String,
     /// A promotion's block bundle.
     pub into: Option<String>,
-    /// The trial's bundle was deleted: a start created it and nothing else names it.
+    /// The trial's bundle was deleted: this profile's start created it and nothing else names it.
     pub deleted: bool,
     /// The profile's revision now, for its next conditional save (`base_revision`).
     pub revision: String,
@@ -86,14 +88,15 @@ fn new_bundle_id(m: &Model, feed: &str) -> String {
     }
 }
 
-/// `p`'s intent with `block` and `trial_bundles` replaced, as a save takes it.
+/// `p`'s intent with `block` and `trial_bundles` replaced, as a save takes it; `p` has a readable
+/// one.
 fn profile_body(p: &ProfileDef, block: &[String], trial: &[String]) -> Value {
     let mut body = profile_live::managed_of(p);
-    body.insert("block".into(), json!(block));
-    body.insert("trial_bundles".into(), json!(trial));
     if let Value::Object(stored) = profile_live::stored_of(p) {
         body.extend(stored);
     }
+    body.insert("block".into(), json!(block));
+    body.insert("trial_bundles".into(), json!(trial));
     Value::Object(body)
 }
 
@@ -123,6 +126,22 @@ async fn run(
                 .profiles
                 .get(&profile)
                 .ok_or_else(|| CoreError::NotFound(format!("no profile {profile:?}")))?;
+            // As a profile save checks them, before anything else is looked at.
+            if p.stored.as_ref().is_some_and(|stored| !stored.is_object()) {
+                return Err(CoreError::ConflictCode(
+                    "intent_unreadable",
+                    format!("profile {profile:?}'s stored settings can't be read; save it whole first"),
+                ));
+            }
+            if opts
+                .base_revision
+                .is_some_and(|base| profile_live::revision(p) != base)
+            {
+                return Err(CoreError::ConflictCode(
+                    "intent_changed",
+                    "this profile changed since its settings were read: read it again and act on what it holds now".into(),
+                ));
+            }
             let (mut block, mut trial) = (p.edge.block.clone(), p.trial_bundles.clone());
             let bundle = match &action {
                 Action::Start { feed } => {
@@ -151,7 +170,6 @@ async fn run(
             };
             if let Action::Keep { .. } = action {
                 block.push(bundle.clone());
-                tx.execute("UPDATE bundles SET trial_profile = NULL WHERE id = ?1", [&bundle])?;
             }
             apply(
                 EntityKind::Profile,
@@ -189,17 +207,23 @@ async fn run(
                 }
                 _ => None,
             };
-            let deleted = matches!(action, Action::Promote { .. } | Action::Stop { .. }) && {
-                let m = load()?;
-                m.bundles.get(&bundle).is_some_and(|b| b.trial_profile.is_some())
-                    && refs::of(&m, EntityKind::Bundle, &bundle).used_by.is_empty()
-            };
+            // The end of the trial a bundle was created for: it goes, or stays as an ordinary one.
+            let owned = !matches!(action, Action::Start { .. })
+                && before
+                    .bundles
+                    .get(&bundle)
+                    .is_some_and(|b| b.trial_profile.as_deref() == Some(profile.as_str()));
+            let deleted = owned
+                && !matches!(action, Action::Keep { .. })
+                && refs::of(&load()?, EntityKind::Bundle, &bundle).used_by.is_empty();
             if deleted {
                 apply(
                     EntityKind::Bundle,
                     Op::Delete(bundle.clone()),
                     SaveOpts::default(),
                 )?;
+            } else if owned {
+                tx.execute("UPDATE bundles SET trial_profile = NULL WHERE id = ?1", [&bundle])?;
             }
             let after = load()?;
             let revision = after

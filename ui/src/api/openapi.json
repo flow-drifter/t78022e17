@@ -2023,7 +2023,7 @@
           },
           "trial_profile": {
             "default": null,
-            "description": "The profile whose feed trial created this bundle (`POST profiles/{id}/trials`), null for\nany other: promoting or stopping a trial of it deletes it unless something else names it\n(read-only).",
+            "description": "The profile whose feed trial created this bundle (`POST profiles/{id}/trials`), null for\nany other. When that trial ends, the bundle is deleted unless something else names it; kept,\nor still named elsewhere, it becomes an ordinary bundle (read-only).",
             "type": [
               "string",
               "null"
@@ -21092,7 +21092,7 @@
             "type": "string"
           },
           "deleted": {
-            "description": "The trial's bundle was deleted: a start created it and nothing else names it.",
+            "description": "The trial's bundle was deleted: this profile's start created it and nothing else names it.",
             "type": "boolean"
           },
           "effects": {

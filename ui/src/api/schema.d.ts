@@ -977,8 +977,8 @@ export type BundleDef = {
     system?: boolean;
     /**
      * The profile whose feed trial created this bundle (`POST profiles/{id}/trials`), null for
-     * any other: promoting or stopping a trial of it deletes it unless something else names it
-     * (read-only).
+     * any other. When that trial ends, the bundle is deleted unless something else names it; kept,
+     * or still named elsewhere, it becomes an ordinary bundle (read-only).
      */
     trial_profile?: string | null;
 };
@@ -9478,7 +9478,7 @@ export type TrialOutcome = {
      */
     bundle: string;
     /**
-     * The trial's bundle was deleted: a start created it and nothing else names it.
+     * The trial's bundle was deleted: this profile's start created it and nothing else names it.
      */
     deleted: boolean;
     /**

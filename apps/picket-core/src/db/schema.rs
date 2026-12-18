@@ -736,8 +736,8 @@ CREATE TABLE manual_files (
 
 -- incarnation: drawn when the row is created and kept while it is edited, so a build tells a
 -- bundle deleted and created again with its id from the one it read (#168). trial_profile: the
--- profile whose feed trial created the bundle (#664); ending that trial deletes it unless
--- something else names it.
+-- profile whose feed trial created the bundle (#664); ending that trial deletes it, or clears
+-- this when something else names it.
 CREATE TABLE bundles (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,

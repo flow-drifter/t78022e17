@@ -1228,8 +1228,8 @@ pub struct BundleDef {
     /// System bundles can be edited but not deleted (read-only).
     pub system: bool,
     /// The profile whose feed trial created this bundle (`POST profiles/{id}/trials`), null for
-    /// any other: promoting or stopping a trial of it deletes it unless something else names it
-    /// (read-only).
+    /// any other. When that trial ends, the bundle is deleted unless something else names it; kept,
+    /// or still named elsewhere, it becomes an ordinary bundle (read-only).
     pub trial_profile: Option<String>,
 }
 

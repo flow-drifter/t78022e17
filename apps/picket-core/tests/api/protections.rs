@@ -2435,9 +2435,9 @@ async fn declared_addresses_are_hosts_but_never_in_the_certificate() {
 }
 
 /// With the operator's certificate (`web.tls = file`) for a name and the service ports bound to
-/// one address, the links name the HTTPS ports by the name the browser used, which the
-/// certificate covers, rather than by the bind address it doesn't. A browser that came by address
-/// keeps the bind address; a public downloads URL still wins.
+/// one address, the links name the HTTPS ports by a name the certificate covers rather than by
+/// the bind address it doesn't: the name the browser came by, or the certificate's own when it
+/// came by address. A public downloads URL still wins.
 #[tokio::test(flavor = "multi_thread")]
 async fn file_certificate_links_use_the_name_it_covers() {
     let ca_key = rcgen::KeyPair::generate().unwrap();
@@ -2495,8 +2495,8 @@ async fn file_certificate_links_use_the_name_it_covers() {
     }
     let by_address = urls("127.0.0.1");
     assert_eq!(
-        by_address.downloads,
-        Some(format!("https://127.0.0.1:{downloads}"))
+        (&by_address.downloads, &by_address.metrics),
+        (&named.downloads, &named.metrics)
     );
     let r = ui(&c, reqwest::Method::PUT, "/api/ui/v1/settings")
         .json(&json!({"downloads": {"public_url": "https://files.example"}}))

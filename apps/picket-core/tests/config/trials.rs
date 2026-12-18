@@ -187,6 +187,13 @@ async fn a_trial_starts_without_enforcing_and_stops_without_leftovers() {
         (StatusCode::NOT_FOUND, &json!("not_found")),
         "{v}"
     );
+    // A stop sent again with the revision it read is stale, not a trial gone.
+    let (st, v) = send(&c, Method::DELETE, &path, None).await;
+    assert_eq!(
+        (st, &v["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("intent_changed")),
+        "{v}"
+    );
     // A trial started again never takes the id, and so the results, of the one that ended.
     assert_ne!(start(&c, "ads").await["bundle"], json!(trial));
 }
@@ -291,8 +298,56 @@ async fn ending_a_trial_keeps_bundles_used_elsewhere_or_made_by_hand() {
             .await
         };
         assert_eq!((st, &out["deleted"]), (StatusCode::OK, &json!(false)), "{out}");
-        assert_eq!(bundle(&c, &trial).await["trial_profile"], "kids");
+        // It stays as an ordinary bundle: no later trial's end deletes it.
+        assert!(bundle(&c, &trial).await["trial_profile"].is_null());
         assert_eq!(lists(&c, "kids").await.1, json!([]));
         assert_eq!(lists(&c, "teens").await.0, json!([trial]));
     }
+
+    // Another profile's trial of it never deletes a bundle kids' trial created.
+    let trial = start(&c, "ads").await["bundle"].as_str().unwrap().to_owned();
+    put_entity(
+        &c,
+        "profiles",
+        "teens",
+        json!({"id": "teens", "name": "Teens", "trial_bundles": [trial]}),
+    )
+    .await;
+    let path = format!("/profiles/teens/trials/{trial}");
+    let (st, out) = send(&c, Method::DELETE, &path, None).await;
+    assert_eq!((st, &out["deleted"]), (StatusCode::OK, &json!(false)), "{out}");
+    assert_eq!(bundle(&c, &trial).await["trial_profile"], "kids");
+    assert_eq!(lists(&c, "kids").await.1, json!([trial]));
+}
+
+/// A profile whose stored intent can't be read is refused: rewriting it would drop what it sets.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_profile_with_an_unreadable_intent_starts_no_trial() {
+    let c = setup().await;
+    c.state
+        .db
+        .write(|db| {
+            db.execute(
+                "UPDATE profiles SET intent_json = '{broken' WHERE id = 'kids'",
+                [],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let before = bundle_ids(&c).await;
+    let (st, v) = send(
+        &c,
+        Method::POST,
+        "/profiles/kids/trials",
+        Some(json!({"feed": "ads"})),
+    )
+    .await;
+    assert_eq!(
+        (st, &v["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("intent_unreadable")),
+        "{v}"
+    );
+    assert_eq!(bundle_ids(&c).await, before);
+    assert_eq!(lists(&c, "kids").await, (json!(["base"]), json!([])));
 }

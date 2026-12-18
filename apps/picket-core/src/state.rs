@@ -109,6 +109,9 @@ pub struct AppState {
     /// The managed web certificate the web port serves (`web.tls = managed`), swapped when it is
     /// re-issued ([`crate::web::refresh_web_cert`]).
     pub web_cert: std::sync::OnceLock<Arc<crate::web::SwapCert>>,
+    /// The first DNS name of the operator's certificate (`web.tls = file`) this run serves, for
+    /// the service URLs given to a browser that came by address.
+    pub web_file_name: std::sync::OnceLock<Option<String>>,
     /// The HTTP ports this run listens on ([`crate::web::start`]), for the service URLs the UI API
     /// gives: a saved port or bind address applies only at the next start.
     pub services: std::sync::OnceLock<crate::web::Services>,
