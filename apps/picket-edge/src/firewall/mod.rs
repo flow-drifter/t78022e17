@@ -236,6 +236,15 @@ impl View {
     /// The view of `cfg`, taking its interfaces and redirect checks from its UniFi network
     /// policies on the networks `ingress` resolves ([`crate::network_dns`]).
     pub fn with(cfg: &EdgeConfig, ingress: &crate::network_dns::Ingress) -> View {
+        View::with_dot_managed(cfg, ingress, false)
+    }
+
+    /// Like [`View::with`], also setting [`ApplyRequest::unifi_dot_managed`].
+    pub fn with_dot_managed(
+        cfg: &EdgeConfig,
+        ingress: &crate::network_dns::Ingress,
+        unifi_dot_managed: bool,
+    ) -> View {
         let (interfaces, redirect) = crate::network_dns::apply_parts(cfg, ingress);
         let cap_s = cfg
             .profiles
@@ -255,7 +264,11 @@ impl View {
                 .iter()
                 .map(|i: &InterfaceMode| (i.name.clone(), i.mode))
                 .collect(),
-            apply: ApplyRequest { interfaces, redirect },
+            apply: ApplyRequest {
+                interfaces,
+                redirect,
+                unifi_dot_managed,
+            },
             cap_s,
             active: false,
             ack_wait_ms: cfg.firewall.ack_wait_ms,
@@ -1017,6 +1030,9 @@ pub struct FwClient {
     /// Held while `view` is derived from `live_cfg` and `ingress` and stored, so a view derived
     /// from a superseded config or resolution is never stored after a newer one.
     publish: Mutex<()>,
+    /// True only while UniFi's managed `PicketEdge:DNS-Ext:*` policies are verified armed across
+    /// all zones, gating removal of IPv6 `:853/tcp` from `PICKET-DNS6`.
+    unifi_dot_managed: AtomicBool,
 }
 
 /// What waiting for the shadow map's seed came to.
@@ -1164,6 +1180,7 @@ impl FwClient {
             ingress: ArcSwap::from_pointee(crate::network_dns::Ingress::default()),
             live_cfg: arc_swap::ArcSwapOption::empty(),
             publish: Mutex::new(()),
+            unifi_dot_managed: AtomicBool::new(false),
             needed: AtomicBool::new(false),
             wake: Notify::new(),
             fast_tx: ftx,
@@ -1262,6 +1279,37 @@ impl FwClient {
         self.ingress.load_full()
     }
 
+    /// Whether UniFi's managed `PicketEdge:DNS-Ext:*` policies are currently verified armed
+    /// across all zones (gating `PICKET-DNS6` `:853/tcp` removal in the helper).
+    pub fn unifi_dot_managed(&self) -> bool {
+        self.unifi_dot_managed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Updates whether UniFi's managed firewall policies cover external `:853`, re-applying to
+    /// the helper when the active request changes.
+    pub fn set_unifi_dot_managed(&self, managed: bool) {
+        let _publish = self.publishing();
+        let prev = self
+            .unifi_dot_managed
+            .swap(managed, std::sync::atomic::Ordering::AcqRel);
+        if prev == managed {
+            return;
+        }
+        let cur = self.view.load_full();
+        let Some(cfg) = self.live_cfg.load_full().filter(|_| cur.active) else {
+            return;
+        };
+        let mut v = View::with_dot_managed(&cfg, &self.ingress.load(), managed);
+        v.active = true;
+        if v.apply == cur.apply && v.unresolved == cur.unresolved {
+            return;
+        }
+        self.view.store(Arc::new(v));
+        if self.needed() {
+            self.apply_now.notify_one();
+        }
+    }
+
     /// Looks the live config's networks up again: when that changes what the helper enforces,
     /// its rules go out again.
     pub fn refresh_ingress(&self, assignments: &Assignments) {
@@ -1271,7 +1319,7 @@ impl FwClient {
             return;
         };
         self.resolve(&cfg, assignments);
-        let mut v = View::with(&cfg, &self.ingress.load());
+        let mut v = View::with_dot_managed(&cfg, &self.ingress.load(), self.unifi_dot_managed());
         v.active = true;
         if v.apply == cur.apply && v.unresolved == cur.unresolved {
             return;
@@ -1609,7 +1657,11 @@ impl FwClient {
             {
                 let _publish = self.publishing();
                 if !self.view.load().active || !self.needed() {
-                    self.view.store(Arc::new(View::with(cfg, &self.ingress.load())));
+                    self.view.store(Arc::new(View::with_dot_managed(
+                        cfg,
+                        &self.ingress.load(),
+                        self.unifi_dot_managed(),
+                    )));
                 }
             }
             self.set_needed(true);
@@ -1620,7 +1672,11 @@ impl FwClient {
         }
         if !self.needed() {
             let _publish = self.publishing();
-            self.view.store(Arc::new(View::with(cfg, &self.ingress.load())));
+            self.view.store(Arc::new(View::with_dot_managed(
+                cfg,
+                &self.ingress.load(),
+                self.unifi_dot_managed(),
+            )));
             return Ok(());
         }
         // From a helper config to one without: the helper must ack an `apply` with no
@@ -1643,7 +1699,11 @@ impl FwClient {
                 }
                 {
                     let _publish = self.publishing();
-                    self.view.store(Arc::new(View::with(cfg, &self.ingress.load())));
+                    self.view.store(Arc::new(View::with_dot_managed(
+                        cfg,
+                        &self.ingress.load(),
+                        self.unifi_dot_managed(),
+                    )));
                     self.live_cfg.store(Some(Arc::new(cfg.clone())));
                 }
                 self.retire_unprotected_interfaces(&BTreeSet::new());
@@ -1660,7 +1720,7 @@ impl FwClient {
     pub fn config_active(&self, cfg: &EdgeConfig, assignments: &Assignments) {
         let publish = self.publishing();
         self.resolve(cfg, assignments);
-        let mut v = View::with(cfg, &self.ingress.load());
+        let mut v = View::with_dot_managed(cfg, &self.ingress.load(), self.unifi_dot_managed());
         v.active = true;
         self.live_cfg.store(Some(Arc::new(cfg.clone())));
         let needed = v.needed;

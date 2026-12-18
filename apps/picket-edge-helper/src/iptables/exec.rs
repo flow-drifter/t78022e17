@@ -390,6 +390,7 @@ mod tests {
             family: super::super::Family::V4,
             interfaces: &[],
             dns6: &[],
+            dns6_block_dot: true,
             disabled: false,
             scopes: &super::super::layout::Scopes::default(),
         };

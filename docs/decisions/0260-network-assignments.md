@@ -74,16 +74,25 @@ connected yet has no assignment and refuses DNS.
 There is no switch for controller writes, and no reduced mode for a key that may only read: Picket
 keeps redirects, groups and tags in UniFi, so such a key is refused as a wrong one is.
 
-## A network's profile redirects its DNS
+## A network's profile redirects its DNS; non-Picket DNS fails closed
 
-A network with a DNS profile has its port 53 redirected to Picket, and one without is left to UniFi
-(#853). Earlier, redirection was a setting per network: off, checked against an administrator's own
-rule, or managed by Picket. Off with a profile filtered only devices that asked Picket by
-themselves, and a redirect without a profile only cut DNS off, so the profile already says which is
-wanted. Checking a rule Picket doesn't own left two ways to set up the same redirect.
+A network with a DNS profile has its port 53 redirected to Picket (#853). Earlier, redirection was
+a setting per network: off, checked against an administrator's own rule, or managed by Picket. Off
+with a profile filtered only devices that asked Picket by themselves, and a redirect without a
+profile only cut DNS off, so the profile already says which networks get a DNAT rule. Checking a
+rule Picket doesn't own left two ways to set up the same redirect.
 
-Redirecting every network was rejected: Picket refuses DNS on a network without a profile, so
-connecting a controller would have cut all of them off at once.
+Since #930, non-Picket DNS fails closed by default across the controller as soon as an edge
+connects and holds Core's write authority (superseding the earlier choice to leave unassigned
+networks on UniFi DNS): setup does not require DNS, so `picket-edge` immediately creates and
+maintains zone-wide UniFi Zone-Based Firewall `REJECT` policies blocking direct Gateway `:53`,
+external `:53, :853`, and DPI `"DNS over HTTPS (DoH)"` / `"DNS over TLS"` for every non-Gateway,
+non-External zone (`Internal`, `Vpn`, `Dmz`, `Hotspot`, and custom zones), with UniFi Flow logging
+enabled. Unassigned networks therefore fail closed until given a profile, and routed VPN/Teleport
+zones are blocked from direct DNS as a safeguard until dedicated VPN DNS redirection is
+implemented. Administrators can still allow targeted DoH/DoT bypasses in UniFi by placing an
+`ALLOW` policy ahead of Picket's rules (and use `picket-edge-helper dns-bypass on` for emergency
+local `:53` recovery).
 
 Tests need no UniFi gateway. `picket-test-edge` (`apps/picket-edge`, feature `testkit`) is the same
 edge with the kernel's interface and neighbour tables replaced by one LAN on the loopback link, and

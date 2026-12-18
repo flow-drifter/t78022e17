@@ -56,7 +56,7 @@ const SELF_RESTORE_WINDOW: Duration = Duration::from_millis(100);
 const MAX_LIST_SET_DEPTH: usize = 4;
 /// Most member sets inspected across a `list:set` expansion.
 const MAX_LIST_SET_MEMBERS: usize = 64;
-/// The nat chain of the local DNS bypass ([`Engine::dns_bypass`]).
+/// The nat and scoped filter chain of the local DNS bypass ([`Engine::dns_bypass`]).
 pub const BYPASS: &str = "PICKET-DNSBYPASS";
 /// The DNSFILTER check reads the nat table at least this often even without a redirect
 /// (edge-unifi.md §7: "at start and every minute").
@@ -472,17 +472,26 @@ impl<B: Backend> Engine<B> {
         self.response(rep)
     }
 
-    /// `dns-bypass on|off` (local recovery, root only): with it on, every port-53 packet skips
-    /// the nat table's `PREROUTING` rules (UniFi's DNS redirects, Picket's managed ones
-    /// included) through `PICKET-DNSBYPASS`, kept first in both families; off removes it. Needs
-    /// neither core nor the controller, and no redirect check passes while it is on.
+    /// `dns-bypass on|off` (local recovery, root only): with it on, port-53 traffic skips the
+    /// nat table's `PREROUTING` rules (UniFi's DNS redirects, Picket's managed ones included),
+    /// suspends `PICKET-DNS6`, and accepts non-WAN client `:53` traffic in the filter table
+    /// (`INPUT` per non-WAN interface and non-WAN zone→External chains, leaving WAN-in drops and
+    /// inter-VLAN isolation intact) through `PICKET-DNSBYPASS` in both families; off removes it.
+    /// Needs neither core nor the controller, and no redirect or IPv6 reject check passes while
+    /// it is on.
     pub fn dns_bypass(&mut self, on: bool) -> ApplyResponse {
         self.dns_bypass = on;
         self.persist_due = true;
+        if on {
+            // Removing PICKET-DNS6 intentionally during bypass must not count as drift repair on off.
+            self.last_ok.retain(|k, _| !k.starts_with("dns6"));
+        }
         self.last_emitted = None;
         let rep = self.pass(Mode::Apply);
         if on {
-            tracing::warn!("DNS bypass on: port-53 traffic skips every nat rule until `dns-bypass off`");
+            tracing::warn!(
+                "DNS bypass on: port-53 traffic skips nat rules and is accepted for non-WAN ingress/egress until `dns-bypass off`"
+            );
         } else {
             tracing::info!("DNS bypass off");
         }
@@ -501,59 +510,89 @@ impl<B: Backend> Engine<B> {
         true
     }
 
+    /// Keeps scoped `PICKET-DNSBYPASS` jumps in `f`'s filter table (per non-WAN interface in
+    /// `INPUT` and at the top of each non-WAN zone→External chain) while the bypass is on, and
+    /// removes every `PICKET-DNSBYPASS` jump/chain while it is off. Returns `Some(true)` if
+    /// restored successfully, `Some(false)` if restore failed, or `None` if no change was needed.
+    fn sync_filter_bypass(&self, f: Family, t: &Table, pending: &mut Vec<String>) -> Option<bool> {
+        let text = self.filter_bypass_fix(t)?;
+        match self.b.restore(f, &text) {
+            Ok(()) => Some(true),
+            Err(e) => {
+                pending.push(format!("bypass_filter{}:{}", f.digit(), e.code()));
+                Some(false)
+            }
+        }
+    }
+
     /// The nat restore that brings `t` to the bypass wanted, or None when it is there already.
     fn bypass_fix(&self, t: &Table) -> Option<String> {
-        let jump = format!("-j {BYPASS}");
-        let pre = t.chain("PREROUTING");
-        // Every jump to the chain, by the text that deletes it.
-        let jumps: Vec<String> = pre
-            .map(|c| {
-                c.rules
+        let mut desired: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        if self.dns_bypass && t.chain("PREROUTING").is_some() {
+            desired.insert("PREROUTING".into(), vec![format!("-j {BYPASS}")]);
+        }
+        self.bypass_fix_map("nat", &desired, t)
+    }
+
+    /// The filter restore that brings `t` to the scoped non-WAN bypass wanted, or None when it is
+    /// there already. Never installs unconditional `INPUT` or `FORWARD` jumps (preserving WAN-in
+    /// blocks and inter-VLAN isolation).
+    fn filter_bypass_fix(&self, t: &Table) -> Option<String> {
+        let mut desired: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        if self.dns_bypass {
+            let mut targets = layout::non_wan_dns_bypass_targets(t);
+            for r in &self.desired.redirect {
+                for iface in &r.interfaces {
+                    if !targets.wan_ifaces.contains(iface) {
+                        targets.input_ifaces.insert(iface.clone());
+                    }
+                }
+            }
+            for (iface, _) in &self.desired.interfaces {
+                if !targets.wan_ifaces.contains(iface) {
+                    targets.input_ifaces.insert(iface.clone());
+                }
+            }
+            if t.chain("INPUT").is_some() && !targets.input_ifaces.is_empty() {
+                let jumps: Vec<String> = targets
+                    .input_ifaces
                     .iter()
-                    .filter(|r| r.target_name() == Some(BYPASS))
-                    .filter_map(Rule::args_text)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let first = pre
-            .and_then(|c| c.rules.first())
-            .and_then(Rule::args_text)
-            .is_some_and(|r| r.trim() == jump);
-        let has_chain = t.chain(BYPASS).is_some();
-        let want_rules = [
+                    .map(|iface| format!("-i {iface} -j {BYPASS}"))
+                    .collect();
+                desired.insert("INPUT".into(), jumps);
+            }
+            for ext_chain in targets.ext_chains {
+                if t.chain(&ext_chain).is_some() {
+                    desired.insert(ext_chain, vec![format!("-j {BYPASS}")]);
+                }
+            }
+        }
+        self.bypass_fix_map("filter", &desired, t)
+    }
+
+    fn bypass_fix_map(
+        &self,
+        table_name: &str,
+        desired: &BTreeMap<String, Vec<String>>,
+        t: &Table,
+    ) -> Option<String> {
+        const WANT_RULES: [&str; 2] = [
             "-p udp -m udp --dport 53 -j ACCEPT",
             "-p tcp -m tcp --dport 53 -j ACCEPT",
         ];
-        let chain_ok = t.chain(BYPASS).is_some_and(|c| {
-            c.rules.len() == want_rules.len()
-                && c.rules
-                    .iter()
-                    .zip(want_rules)
-                    .all(|(r, w)| r.args_text().is_some_and(|a| a.trim() == w))
-        });
-        let mut text = String::from("*nat\n");
-        if self.dns_bypass {
-            if first && jumps.len() == 1 && chain_ok {
+        let existing_jumps = bypass_existing_jumps(t);
+        let mut text = format!("*{table_name}\n");
+        if self.dns_bypass && !desired.is_empty() {
+            if bypass_desired_in_place(t, desired, &existing_jumps, &WANT_RULES) {
                 return None;
             }
-            text.push_str(&format!(":{BYPASS} - [0:0]\n"));
-            for r in want_rules {
-                text.push_str(&format!("-A {BYPASS} {r}\n"));
-            }
-            for j in &jumps {
-                text.push_str(&format!("-D PREROUTING {j}\n"));
-            }
-            text.push_str(&format!("-I PREROUTING 1 {jump}\n"));
+            append_bypass_install(&mut text, desired, &existing_jumps, &WANT_RULES);
         } else {
-            if !has_chain && jumps.is_empty() {
+            let has_chain = t.chain(BYPASS).is_some();
+            if !has_chain && existing_jumps.is_empty() {
                 return None;
             }
-            for j in &jumps {
-                text.push_str(&format!("-D PREROUTING {j}\n"));
-            }
-            if has_chain {
-                text.push_str(&format!(":{BYPASS} - [0:0]\n-X {BYPASS}\n"));
-            }
+            append_bypass_remove(&mut text, &existing_jumps, has_chain);
         }
         text.push_str("COMMIT\n");
         Some(text)
@@ -626,7 +665,7 @@ impl<B: Backend> Engine<B> {
                 }
             }
         }
-        if !dns6.is_empty() {
+        if !self.dns_bypass && !dns6.is_empty() {
             k.insert(internal_key(Family::V6, &Obj::Chain(DNS6), None));
             for i in dns6 {
                 k.insert(internal_key(Family::V6, &Obj::Dns6(i), None));
@@ -935,6 +974,90 @@ struct NatRead {
     bypass_changed: BTreeSet<Family>,
 }
 
+fn bypass_existing_jumps(t: &Table) -> BTreeMap<String, Vec<String>> {
+    let mut existing = BTreeMap::new();
+    for c in &t.chains {
+        if c.name == BYPASS {
+            continue;
+        }
+        let jumps: Vec<String> = c
+            .rules
+            .iter()
+            .filter(|r| r.target_name() == Some(BYPASS))
+            .filter_map(Rule::args_text)
+            .collect();
+        if !jumps.is_empty() {
+            existing.insert(c.name.clone(), jumps);
+        }
+    }
+    existing
+}
+
+fn bypass_chain_matches(t: &Table, want_rules: &[&str]) -> bool {
+    t.chain(BYPASS).is_some_and(|c| {
+        c.rules.len() == want_rules.len()
+            && c.rules
+                .iter()
+                .zip(want_rules)
+                .all(|(r, w)| r.args_text().is_some_and(|a| a.trim() == *w))
+    })
+}
+
+fn bypass_desired_in_place(
+    t: &Table,
+    desired: &BTreeMap<String, Vec<String>>,
+    existing_jumps: &BTreeMap<String, Vec<String>>,
+    want_rules: &[&str],
+) -> bool {
+    if !bypass_chain_matches(t, want_rules) || existing_jumps.keys().any(|k| !desired.contains_key(k)) {
+        return false;
+    }
+    desired.iter().all(|(cname, want_jumps)| {
+        let cur_count = existing_jumps.get(cname).map_or(0, Vec::len);
+        cur_count == want_jumps.len()
+            && t.chain(cname).is_some_and(|c| {
+                c.rules.len() >= want_jumps.len()
+                    && c.rules
+                        .iter()
+                        .zip(want_jumps)
+                        .all(|(r, w)| r.args_text().is_some_and(|a| a.trim() == w))
+            })
+    })
+}
+
+fn append_bypass_deletes(text: &mut String, existing_jumps: &BTreeMap<String, Vec<String>>) {
+    for (cname, jumps) in existing_jumps {
+        for j in jumps {
+            text.push_str(&format!("-D {cname} {j}\n"));
+        }
+    }
+}
+
+fn append_bypass_install(
+    text: &mut String,
+    desired: &BTreeMap<String, Vec<String>>,
+    existing_jumps: &BTreeMap<String, Vec<String>>,
+    want_rules: &[&str],
+) {
+    text.push_str(&format!(":{BYPASS} - [0:0]\n-F {BYPASS}\n"));
+    for r in want_rules {
+        text.push_str(&format!("-A {BYPASS} {r}\n"));
+    }
+    append_bypass_deletes(text, existing_jumps);
+    for (cname, want_jumps) in desired {
+        for j in want_jumps.iter().rev() {
+            text.push_str(&format!("-I {cname} 1 {j}\n"));
+        }
+    }
+}
+
+fn append_bypass_remove(text: &mut String, existing_jumps: &BTreeMap<String, Vec<String>>, has_chain: bool) {
+    append_bypass_deletes(text, existing_jumps);
+    if has_chain {
+        text.push_str(&format!(":{BYPASS} - [0:0]\n-F {BYPASS}\n-X {BYPASS}\n"));
+    }
+}
+
 fn desired_redirect_keys(checks: &[RedirectCheck]) -> BTreeMap<(Family, String), u16> {
     checks
         .iter()
@@ -1139,10 +1262,11 @@ impl<B: Backend> Engine<B> {
                         let cov = self.redirect_cov.get(&f).map(Result::as_ref);
                         (cov.unwrap_or(Ok(&NONE_PROVEN)), "redirect")
                     };
-                    // While the bypass is wanted no redirect counts, even one read back in place
-                    // (its insertion may have failed): the recovery promises none is reported.
+                    // While the bypass is wanted neither redirect nor IPv6 reject coverage counts,
+                    // even if read back in place (insertion may have failed): recovery promises
+                    // none is reported while bypass is active.
                     let (coverage, reason) = match proven {
-                        _ if self.dns_bypass && kind == "redirect" => (
+                        _ if self.dns_bypass => (
                             "missing",
                             Some(
                                 "the local DNS bypass is on (picket-edge-helper dns-bypass off)".to_string(),
@@ -1469,7 +1593,11 @@ impl<B: Backend> Engine<B> {
         let addresses_read = self.refresh_pass_addrs(mode, now, &interfaces, &dns6, &mut rep.pending);
         let mut restored = false;
         for f in Family::BOTH {
-            let fam_dns6 = if f == Family::V6 { dns6.as_slice() } else { &[] };
+            let fam_dns6 = if f == Family::V6 && !self.dns_bypass {
+                dns6.as_slice()
+            } else {
+                &[]
+            };
             restored |= self.reconcile_filter_family(f, now, &interfaces, fam_dns6, &mut rep, &mut tables_ok);
         }
 
@@ -1607,7 +1735,7 @@ impl<B: Backend> Engine<B> {
         rep: &mut PassReport,
         tables_ok: &mut bool,
     ) -> bool {
-        let table = match self.read(f, TableName::Filter) {
+        let mut table = match self.read(f, TableName::Filter) {
             Ok(t) => t,
             Err(code) => {
                 *tables_ok = false;
@@ -1619,6 +1747,34 @@ impl<B: Backend> Engine<B> {
                 return false;
             }
         };
+        let mut bypass_restored = false;
+        if let Some(ok) = self.sync_filter_bypass(f, &table, &mut rep.pending) {
+            bypass_restored = true;
+            if !ok {
+                *tables_ok = false;
+            }
+            match self.read(f, TableName::Filter) {
+                Ok(again) => {
+                    if self.filter_bypass_fix(&again).is_some() {
+                        *tables_ok = false;
+                        let tag = format!("bypass_filter{}:", f.digit());
+                        if !rep.pending.iter().any(|p| p.starts_with(&tag)) {
+                            rep.pending.push(format!("{tag}unconfirmed"));
+                        }
+                    }
+                    table = again;
+                }
+                Err(code) => {
+                    *tables_ok = false;
+                    rep.pending.push(format!("save{}:{code}", f.digit()));
+                    self.unverified(
+                        f,
+                        format!("the {} filter table can't be read ({code})", f.label()),
+                    );
+                    return true;
+                }
+            }
+        }
         self.account_counters(f, &table);
         self.dnsfilter_filter.insert(f, layout::dnsfilter_active(&table));
         let scopes = self.scopes(f, &table, now);
@@ -1626,12 +1782,14 @@ impl<B: Backend> Engine<B> {
             family: f,
             interfaces,
             dns6,
+            dns6_block_dot: !self.desired.unifi_dot_managed,
             disabled: self.disabled,
             scopes: &scopes,
         };
         let first = plan::plan(&table, &want);
         let mut last = first.clone();
-        let (restored, unverified) = self.apply_filter_restores(f, &want, &mut last, &mut rep.pending);
+        let (plan_restored, unverified) = self.apply_filter_restores(f, &want, &mut last, &mut rep.pending);
+        let restored = bypass_restored || plan_restored;
         if !last.all_ok() || last.restore.is_some() {
             *tables_ok = false;
         }

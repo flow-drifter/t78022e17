@@ -56,6 +56,7 @@ fuzz_target!(|data: &[u8]| {
                     family,
                     interfaces: &ifs,
                     dns6: d,
+                    dns6_block_dot: true,
                     disabled,
                     scopes: &scopes,
                 },

@@ -916,7 +916,30 @@ fn ipv6_dns_reject_installed_with_ipv6_false() {
     );
     let fwd = g.chain(Family::V6, "UBIOS_FORWARD_USER_HOOK");
     assert_eq!(fwd.len(), 6);
-    assert!(fwd.contains(&"-i br0 -p tcp -m tcp --dport 853 -j PICKET-DNS6".to_string()));
+    assert!(
+        fwd.contains(&"-i br0 -p tcp -m tcp --dport 853 -j PICKET-DNS6".to_string()),
+        "IPv6 :853 must stay blocked by PICKET-DNS6 by default (fail-closed): {fwd:#?}"
+    );
+    // When UniFi's managed PicketEdge:DNS-Ext:* policies handle :853 (`unifi_dot_managed: true`),
+    // PICKET-DNS6 omits :853/tcp so admin DoT ALLOW rules work identically on IPv4 and IPv6,
+    // while keeping :53 rejects and full IPv6 coverage intact.
+    r.unifi_dot_managed = true;
+    let resp = g.apply(&r);
+    assert!(resp.rules_ok, "{resp:?}");
+    assert!(resp.conditions.redirect_missing.is_empty(), "{resp:?}");
+    let fwd_managed = g.chain(Family::V6, "UBIOS_FORWARD_USER_HOOK");
+    assert_eq!(fwd_managed.len(), 4);
+    assert!(
+        !fwd_managed.iter().any(|x| x.contains("--dport 853")),
+        "IPv6 :853 must be omitted when unifi_dot_managed is true: {fwd_managed:#?}"
+    );
+    // Reverting unifi_dot_managed to false restores :853/tcp fail-closed protection immediately.
+    r.unifi_dot_managed = false;
+    let resp = g.apply(&r);
+    assert!(resp.rules_ok, "{resp:?}");
+    let fwd_restored = g.chain(Family::V6, "UBIOS_FORWARD_USER_HOOK");
+    assert_eq!(fwd_restored.len(), 6);
+    assert!(fwd_restored.contains(&"-i br0 -p tcp -m tcp --dport 853 -j PICKET-DNS6".to_string()));
     assert!(
         !g.b.table(Family::V4, TableName::Filter)
             .chains
@@ -1899,6 +1922,35 @@ fn the_local_dns_bypass_skips_every_redirect_until_off() {
         assert_eq!(pre.rules[0].0, "-j PICKET-DNSBYPASS", "first in {f:?}");
         let bypass = t.chains.iter().find(|c| c.name == "PICKET-DNSBYPASS").unwrap();
         assert_eq!(bypass.rules.len(), 2);
+
+        let ft = g.b.table(f, TableName::Filter);
+        let input = ft.chains.iter().find(|c| c.name == "INPUT").unwrap();
+        assert!(
+            input.rules.iter().any(|r| r.0 == "-i br0 -j PICKET-DNSBYPASS"),
+            "missing br0 INPUT bypass in {f:?}: {:?}",
+            input.rules
+        );
+        assert!(
+            !input
+                .rules
+                .iter()
+                .any(|r| r.0 == "-j PICKET-DNSBYPASS" || r.0.contains("eth4")),
+            "INPUT must never install unconditional or WAN bypass in {f:?}: {:?}",
+            input.rules
+        );
+        let fwd = ft.chains.iter().find(|c| c.name == "FORWARD").unwrap();
+        assert!(
+            !fwd.rules.iter().any(|r| r.0.contains("PICKET-DNSBYPASS")),
+            "FORWARD must never install unconditional bypass in {f:?}: {:?}",
+            fwd.rules
+        );
+        let lan_wan = ft.chains.iter().find(|c| c.name == "UBIOS_LAN_WAN_USER").unwrap();
+        assert_eq!(
+            lan_wan.rules[0].0, "-j PICKET-DNSBYPASS",
+            "first in {f:?} LAN->WAN"
+        );
+        let fbypass = ft.chains.iter().find(|c| c.name == "PICKET-DNSBYPASS").unwrap();
+        assert_eq!(fbypass.rules.len(), 2);
     }
     // Something put above it moves it back to the top; nothing is duplicated.
     let mut t = g.b.table(Family::V4, TableName::Nat);
@@ -1921,17 +1973,19 @@ fn the_local_dns_bypass_skips_every_redirect_until_off() {
     assert!(!a.conditions.dns_bypass);
     assert!(a.conditions.redirect_missing.is_empty(), "{:?}", a.conditions);
     for f in [Family::V4, Family::V6] {
-        assert!(
-            !g.b.table(f, TableName::Nat)
-                .chains
-                .iter()
-                .any(|c| c.name == "PICKET-DNSBYPASS" || c.rules.iter().any(|r| r.0.contains("DNSBYPASS")))
-        );
+        for tbl in [TableName::Nat, TableName::Filter] {
+            assert!(
+                !g.b.table(f, tbl).chains.iter().any(
+                    |c| c.name == "PICKET-DNSBYPASS" || c.rules.iter().any(|r| r.0.contains("DNSBYPASS"))
+                ),
+                "leftover bypass in {f:?} {tbl:?}"
+            );
+        }
     }
 }
 
-/// `dns-bypass off` whose removal fails in one family is retried at the very next pass, not a
-/// minute later, even with no redirect to check.
+/// `dns-bypass off` whose removal fails in filter and nat tables is retried at the very next pass,
+/// not a minute later, even with no redirect to check.
 #[test]
 fn a_failed_bypass_removal_is_retried_at_the_next_pass() {
     let mut g = unifi("filter-block-all-reject.rules");
@@ -1939,15 +1993,16 @@ fn a_failed_bypass_removal_is_retried_at_the_next_pass() {
     g.b.set_table(Family::V6, TableName::Nat, &fx("nat6-redirect-present.rules"));
     g.apply(&lan());
     g.e.dns_bypass(true);
-    let has_bypass = |g: &Env, f: Family| {
-        g.b.table(f, TableName::Nat)
+    let has_bypass = |g: &Env, f: Family, tbl: TableName| {
+        g.b.table(f, tbl)
             .chains
             .iter()
             .any(|c| c.name == "PICKET-DNSBYPASS" || c.rules.iter().any(|r| r.0.contains("DNSBYPASS")))
     };
-    assert!(has_bypass(&g, Family::V4) && has_bypass(&g, Family::V6));
-    // Every nat restore of this pass fails.
-    for _ in 0..2 {
+    assert!(has_bypass(&g, Family::V4, TableName::Nat) && has_bypass(&g, Family::V6, TableName::Nat));
+    assert!(has_bypass(&g, Family::V4, TableName::Filter) && has_bypass(&g, Family::V6, TableName::Filter));
+    // Every filter and nat bypass restore of this pass fails (2 filter + 2 nat).
+    for _ in 0..4 {
         g.b.st().restore_errors.push_back(ExecError::Timeout);
     }
     let a = g.e.dns_bypass(false);
@@ -1956,13 +2011,15 @@ fn a_failed_bypass_removal_is_retried_at_the_next_pass() {
         "{:?}",
         a.pending
     );
-    assert!(has_bypass(&g, Family::V4) || has_bypass(&g, Family::V6));
+    assert!(has_bypass(&g, Family::V4, TableName::Nat) || has_bypass(&g, Family::V6, TableName::Nat));
+    assert!(has_bypass(&g, Family::V4, TableName::Filter) || has_bypass(&g, Family::V6, TableName::Filter));
     g.e.pass(Mode::Reassert);
-    assert!(!has_bypass(&g, Family::V4) && !has_bypass(&g, Family::V6));
+    assert!(!has_bypass(&g, Family::V4, TableName::Nat) && !has_bypass(&g, Family::V6, TableName::Nat));
+    assert!(!has_bypass(&g, Family::V4, TableName::Filter) && !has_bypass(&g, Family::V6, TableName::Filter));
 }
 
-/// While the bypass is wanted, a redirect read back in place (the bypass couldn't be put first)
-/// is never reported as coverage.
+/// While the bypass is wanted, neither a redirect nor an IPv6 reject read back in place (when
+/// bypass insertion fails) is reported as coverage.
 #[test]
 fn no_redirect_is_reported_while_the_bypass_is_wanted() {
     let mut g = unifi("filter-block-all-reject.rules");
@@ -1971,7 +2028,7 @@ fn no_redirect_is_reported_while_the_bypass_is_wanted() {
     let mut r = lan();
     r.redirect = vec![redirect(true)];
     assert!(g.apply(&r).conditions.redirect_missing.is_empty());
-    for _ in 0..2 {
+    for _ in 0..4 {
         g.b.st().restore_errors.push_back(ExecError::Timeout);
     }
     let a = g.e.dns_bypass(true);
@@ -1987,6 +2044,163 @@ fn no_redirect_is_reported_while_the_bypass_is_wanted() {
             .all(|d| d.coverage == "missing" && d.reason.as_deref().is_some_and(|w| w.contains("bypass"))),
         "{:?}",
         a.conditions.dns_coverage
+    );
+}
+
+/// `dns-bypass on` installs scoped `PICKET-DNSBYPASS` jumps in filter `INPUT` (per non-WAN
+/// interface) and non-WAN zone→External chains (`UBIOS_LAN_WAN_USER`, `UBIOS_DMZ_WAN_USER`),
+/// suspends `PICKET-DNS6`, never accepts WAN (`eth4`) or inter-VLAN (`UBIOS_DMZ_LAN_USER`) `:53`,
+/// and clears IPv6 `reject` coverage until `dns-bypass off`.
+#[test]
+fn dns_bypass_bypasses_ipv6_reject_and_filter_dns_blocks() {
+    let mut g = unifi("filter-block-all-reject.rules");
+    g.b.set_table(
+        Family::V6,
+        TableName::Filter,
+        &fx("ucgf-6.0.19/filter6-block-all-reject-flow-only.rules"),
+    );
+    g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
+    let mut r = lan();
+    r.redirect = vec![redirect(false)];
+    let before = g.apply(&r);
+    assert!(
+        before
+            .conditions
+            .dns_coverage
+            .iter()
+            .any(|d| d.family == "ipv6" && d.coverage == "reject"),
+        "{:?}",
+        before.conditions.dns_coverage
+    );
+    let on = g.e.dns_bypass(true);
+    assert!(on.conditions.dns_bypass);
+    assert!(
+        on.conditions
+            .dns_coverage
+            .iter()
+            .all(|d| d.coverage == "missing" && d.reason.as_deref().is_some_and(|w| w.contains("bypass"))),
+        "{:?}",
+        on.conditions.dns_coverage
+    );
+    let v6 = g.b.table(Family::V6, TableName::Filter);
+    let input = v6.chains.iter().find(|c| c.name == "INPUT").unwrap();
+    assert!(input.rules.iter().any(|r| r.0 == "-i br0 -j PICKET-DNSBYPASS"));
+    assert!(input.rules.iter().any(|r| r.0 == "-i br99 -j PICKET-DNSBYPASS"));
+    assert!(
+        !input
+            .rules
+            .iter()
+            .any(|r| r.0.contains("eth4") || r.0 == "-j PICKET-DNSBYPASS")
+    );
+    for untouched in [
+        "FORWARD",
+        "UBIOS_WAN_IN_USER",
+        "UBIOS_WAN_LAN_USER",
+        "UBIOS_WAN_WAN_USER",
+        "UBIOS_DMZ_LAN_USER",
+        "UBIOS_LAN_DMZ_USER",
+        "UBIOS_LAN_LAN_USER",
+    ] {
+        let c = v6.chains.iter().find(|c| c.name == untouched).unwrap();
+        assert!(
+            !c.rules.iter().any(|r| r.0.contains("PICKET-DNSBYPASS")),
+            "chain {untouched} must never be opened by dns-bypass: {:?}",
+            c.rules
+        );
+    }
+    for ext in ["UBIOS_LAN_WAN_USER", "UBIOS_DMZ_WAN_USER"] {
+        let c = v6.chains.iter().find(|c| c.name == ext).unwrap();
+        assert_eq!(
+            c.rules[0].0, "-j PICKET-DNSBYPASS",
+            "expected bypass first in {ext}"
+        );
+    }
+    assert!(
+        !v6.chains.iter().any(|c| c.name == DNS6),
+        "PICKET-DNS6 must be suspended while dns-bypass is on"
+    );
+
+    let off = g.e.dns_bypass(false);
+    assert!(!off.conditions.dns_bypass);
+    assert!(
+        off.conditions
+            .dns_coverage
+            .iter()
+            .any(|d| d.family == "ipv6" && d.coverage == "reject"),
+        "{:?}",
+        off.conditions.dns_coverage
+    );
+    let v6_after = g.b.table(Family::V6, TableName::Filter);
+    assert!(
+        !v6_after
+            .chains
+            .iter()
+            .any(|c| c.name == "PICKET-DNSBYPASS" || c.rules.iter().any(|r| r.0.contains("PICKET-DNSBYPASS")))
+    );
+}
+
+/// A UniFi DPI DoH/DoT policy (`-m dpi32 --cat-app ...`) with NFLOG ordered above a
+/// network-specific `Block All` keeps `Enforce` mode active; placing the same `dpi32` policy below
+/// the network's block causes `Enforce` mode to withhold its jump (cannot copy `dpi32` into guards).
+#[test]
+fn dpi32_policy_above_network_block_keeps_enforce_active_and_below_withholds() {
+    let base = fx("filter-block-all-reject.rules");
+    let dpi_nflog = "-A UBIOS_LAN_WAN_USER -m dpi32 --cat-app 20,197 --cat-app 20,199 -m limit --limit 50/sec --limit-burst 100 -j NFLOG --nflog-prefix \"00000000-0000-4000-8000-000000000009;FIREWALL_POLICY;REJECT\" --nflog-group 1 --nflog-threshold 16\n";
+    let dpi_reject = "-A UBIOS_LAN_WAN_USER -m dpi32 --cat-app 20,197 --cat-app 20,199 -m comment --comment 00000001095216670480 -j REJECT --reject-with icmp-port-unreachable\n";
+    let net_block_log = "-A UBIOS_LAN_WAN_USER -s 192.0.2.0/24 -m conntrack --ctstate NEW -m limit --limit 50/sec --limit-burst 100 -m comment --comment \"FIREWALL_POLICY 20000 Block Net\" -j NFLOG --nflog-prefix \"[FIREWALL_POLICY-R-20000]\" --nflog-group 1\n";
+    let net_block = "-A UBIOS_LAN_WAN_USER -s 192.0.2.0/24 -m comment --comment \"FIREWALL_POLICY 20000 Block Net\" -j REJECT --reject-with icmp-port-unreachable\n";
+
+    let insert_before_catchall = |extra: &str| {
+        let needle = "-A UBIOS_LAN_WAN_USER -m conntrack --ctstate NEW -m limit --limit 50/sec --limit-burst 100 -m comment --comment \"FIREWALL_POLICY 30000 Block All\"";
+        assert!(base.contains(needle));
+        base.replacen(needle, &format!("{extra}{needle}"), 1)
+    };
+
+    let above_table = insert_before_catchall(&format!("{dpi_nflog}{dpi_reject}{net_block_log}{net_block}"));
+    let mut g = unifi("filter-block-all-reject.rules");
+    g.b.set_table(Family::V4, TableName::Filter, &above_table);
+    g.b.st().addrs.retain(|a| a.ifname != "br10");
+    g.b.st().addrs.push(picket_edge_helper::iptables::nat::IfAddr {
+        ifname: "br10".into(),
+        addr: "192.0.2.1".parse().unwrap(),
+        prefix: 24,
+    });
+    let r = req(&[("br10", FwMode::Enforce)]);
+    let resp = g.apply(&r);
+    let net = resp
+        .conditions
+        .fw_networks
+        .iter()
+        .find(|n| n.interface == "br10" && n.family == "ipv4")
+        .unwrap();
+    assert_eq!(net.state, "active", "{net:?}");
+    assert_eq!(
+        net.block.as_deref(),
+        Some("FIREWALL_POLICY 20000 Block Net"),
+        "{net:?}"
+    );
+    assert!(
+        resp.conditions.fw_layout_unknown.is_empty(),
+        "{:?}",
+        resp.conditions
+    );
+
+    let below_table = insert_before_catchall(&format!("{net_block_log}{net_block}{dpi_nflog}{dpi_reject}"));
+    g.b.set_table(Family::V4, TableName::Filter, &below_table);
+    let resp_below = g.apply(&r);
+    let net_below = resp_below
+        .conditions
+        .fw_networks
+        .iter()
+        .find(|n| n.interface == "br10" && n.family == "ipv4")
+        .unwrap();
+    assert_eq!(net_below.state, "unavailable", "{net_below:?}");
+    assert!(
+        net_below
+            .reason
+            .as_deref()
+            .is_some_and(|why| why.contains("dpi32")),
+        "{net_below:?}"
     );
 }
 

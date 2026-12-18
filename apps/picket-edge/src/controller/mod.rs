@@ -41,6 +41,7 @@
 
 pub mod cleanup;
 pub mod client;
+pub mod dns_firewall;
 pub mod hints;
 pub mod nat;
 pub mod ports;
@@ -353,10 +354,21 @@ pub struct Worker {
     nat_due: Option<Instant>,
     nat_seen: Option<(Vec<NatIntent>, Vec<NatRule>, Option<ControllerAuthority>)>,
     nat_backoff: Duration,
-    /// The `unifi_nat` keys held.
+    /// The `unifi_nat` keys held for NAT redirects.
     nat_held: BTreeSet<String>,
     /// Untracked `PicketEdge:` NAT rules found on the last live controller read (alert-only).
     nat_untracked: Vec<UntrackedResource>,
+    /// When the next managed DNS firewall policy pass is due, the authority it last ran under,
+    /// and its retry delay.
+    dns_fw_due: Option<Instant>,
+    dns_fw_seen: Option<Option<ControllerAuthority>>,
+    dns_fw_backoff: Duration,
+    /// The `unifi_nat` keys held for managed DNS firewall policies (disjoint from `nat_held`).
+    dns_fw_held: BTreeSet<String>,
+    /// Last known DPI-disabled status (preserved if a transient `rest/setting` read fails).
+    dns_fw_dpi_disabled: bool,
+    /// Untracked `PicketEdge:` firewall policies found on the last pass (alert-only).
+    dns_fw_untracked: Vec<UntrackedResource>,
     /// Write results not yet in `state.json` (a save failed): saved before any other write.
     unsaved: BTreeMap<String, WriteResult>,
 }
@@ -405,6 +417,12 @@ impl Worker {
             nat_backoff: t.retry,
             nat_held: BTreeSet::new(),
             nat_untracked: Vec::new(),
+            dns_fw_due: None,
+            dns_fw_seen: None,
+            dns_fw_backoff: t.retry,
+            dns_fw_held: BTreeSet::new(),
+            dns_fw_dpi_disabled: false,
+            dns_fw_untracked: Vec::new(),
             unsaved: BTreeMap::new(),
         }
     }
@@ -566,6 +584,11 @@ impl Worker {
         self.built = Some((cfg, hash));
         self.backoff = self.t.retry;
         self.next_read = Some(Instant::now());
+        self.dns_fw_due = None;
+        self.dns_fw_seen = None;
+        self.dns_fw_backoff = self.t.retry;
+        self.dns_fw_dpi_disabled = false;
+        self.edge.fw.set_unifi_dot_managed(false);
         Ok(())
     }
 
@@ -595,6 +618,7 @@ impl Worker {
             self.built = None;
             // Nothing can read: a deadline left in the past would wake the worker without end.
             self.next_read = None;
+            self.edge.fw.set_unifi_dot_managed(false);
             self.set_condition(Some(&e));
             return;
         }
@@ -605,6 +629,12 @@ impl Worker {
             // edge only reports, with every heartbeat, the creates core may not have heard of.
             self.nat_untracked.clear();
             self.set_nat_condition(&BTreeMap::new(), &BTreeMap::new());
+            self.dns_fw_untracked.clear();
+            self.dns_fw_dpi_disabled = false;
+            self.edge.fw.set_unifi_dot_managed(false);
+            self.set_dns_fw_condition(None, false, None);
+            self.dns_fw_due = None;
+            self.dns_fw_seen = None;
             let st = self.edge.state.get();
             if !st.applied.controller_nat.is_empty() || st.applied.controller_nat_rules != st.unifi_nat {
                 let wal = st.unifi_nat.clone();
@@ -657,6 +687,12 @@ impl Worker {
             }
             if self.nat_due.is_some_and(|n| Instant::now() >= n) {
                 self.nat_pass(&req).await;
+            }
+            if self.dns_fw_seen.as_ref().is_none_or(|a| *a != req.authority) {
+                self.dns_fw_due = Some(Instant::now());
+            }
+            if self.dns_fw_due.is_some_and(|n| Instant::now() >= n) {
+                self.dns_fw_pass(&req).await;
             }
         }
         self.prune().await;
@@ -730,6 +766,256 @@ impl Worker {
             self.nat_backoff = self.t.retry;
             self.nat_due = Some(now + every);
         }
+    }
+
+    /// One pass reconciling managed UniFi Zone-Based Firewall policies blocking non-Picket DNS,
+    /// DoT, DoQ, and DoH across every non-Gateway/non-External zone ([`dns_firewall`]).
+    async fn dns_fw_pass(&mut self, req: &ControllerRequests) {
+        let (Some(client), Some((cfg, _))) = (self.client.clone(), self.built.clone()) else {
+            return;
+        };
+        if !granted(&cfg, req.authority.as_ref()) {
+            self.dns_fw_untracked.clear();
+            self.dns_fw_dpi_disabled = false;
+            self.edge.fw.set_unifi_dot_managed(false);
+            if self.set_dns_fw_condition(None, false, None) {
+                self.edge.heartbeat_now.notify_one();
+            }
+            self.dns_fw_seen = Some(req.authority.clone());
+            self.dns_fw_due = None;
+            return;
+        }
+        let Some(last) = self.last.clone() else {
+            self.soon();
+            self.dns_fw_due = None;
+            self.dns_fw_seen = None;
+            return;
+        };
+        let Some(site) = last.site.as_ref() else {
+            self.dns_fw_due = None;
+            self.dns_fw_seen = None;
+            return;
+        };
+        let existing = self
+            .load_matching_ledger_firewall_policies(&cfg, Some(&site.name))
+            .await;
+        let gate = DnsFirewallGate(Arc::clone(&self.edge), cfg.clone());
+        let out = dns_firewall::reconcile(&client, &site.name, &existing, &gate).await;
+        self.edge
+            .fw
+            .set_unifi_dot_managed(out.read_ok && out.external_dot_armed);
+        if out.read_ok {
+            if !self.edge.state.is_trial() {
+                self.sync_dns_firewall_ledger(&cfg, Some(&site.name), &out.tracked, &out.live_names)
+                    .await;
+            }
+            self.dns_fw_untracked = out.untracked;
+        }
+        if let Some(disabled) = out.dpi_disabled {
+            self.dns_fw_dpi_disabled = disabled;
+        }
+        let err = out.error.as_ref().filter(|e| e.code != code::NOT_GRANTED);
+        let changed = self.set_dns_fw_condition(out.unsupported.as_deref(), self.dns_fw_dpi_disabled, err);
+        if changed {
+            self.edge.heartbeat_now.notify_one();
+        }
+        self.dns_fw_seen = Some(req.authority.clone());
+        let every = Duration::from_secs(u64::from(cfg.refresh_s)).max(self.t.min_refresh);
+        let now = Instant::now();
+        if out.retry {
+            self.dns_fw_due = Some(now + self.dns_fw_backoff);
+            self.dns_fw_backoff = (self.dns_fw_backoff * 2).min(every);
+        } else {
+            self.dns_fw_backoff = self.t.retry;
+            self.dns_fw_due = Some(now + every);
+        }
+    }
+
+    /// Loads tracked/released `FirewallPolicy` entries from `unifi-state.json` when the ledger
+    /// matches `cfg`'s controller origin and `site`.
+    async fn load_matching_ledger_firewall_policies(
+        &self,
+        cfg: &ControllerConfig,
+        site: Option<&str>,
+    ) -> Vec<TrackedResource> {
+        let path = self.edge.layout.unifi_state_json();
+        let expected_origin = picket_unifi::client::Origin::parse(&cfg.url).ok();
+        let expected_site = site.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            let Ok(ledger) = StateLedger::load(&path, ManagedOwner::Edge) else {
+                return Vec::new();
+            };
+            if let (Some(want), Some(have)) = (
+                expected_origin.as_ref(),
+                ledger
+                    .controller_url
+                    .as_deref()
+                    .and_then(|u| picket_unifi::client::Origin::parse(u).ok()),
+            ) && want != &have
+            {
+                return Vec::new();
+            }
+            if expected_site.is_some() && ledger.site.is_some() && ledger.site != expected_site {
+                return Vec::new();
+            }
+            ledger
+                .resources
+                .into_iter()
+                .filter(|r| r.kind == ResourceKind::FirewallPolicy)
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// Persists the edge's tracked and released UniFi DNS firewall policies to
+    /// `data_dir/unifi-state.json` atomically without clobbering `NatRule` or other entries.
+    async fn sync_dns_firewall_ledger(
+        &self,
+        cfg: &ControllerConfig,
+        site: Option<&str>,
+        desired_policies: &[TrackedResource],
+        live_names: &BTreeMap<String, String>,
+    ) {
+        let path = self.edge.layout.unifi_state_json();
+        let url = cfg.url.clone();
+        let generation = cfg.generation.clone();
+        let site = site.map(str::to_owned);
+        let desired_policies = desired_policies.to_vec();
+        let live_names = live_names.clone();
+
+        let res = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let mut ledger = match StateLedger::load(&path, ManagedOwner::Edge) {
+                Ok(l) => l,
+                Err(e) => {
+                    tracing::warn!(
+                        "preserving {}: refusing to overwrite unreadable/unsupported ledger ({e})",
+                        path.display()
+                    );
+                    return Ok(());
+                }
+            };
+            if !ledger_matches_controller(&ledger, &url, site.as_deref()) {
+                tracing::warn!(
+                    "preserving {}: recorded controller/site differs from active controller; run cleanup-unifi against the previous controller first",
+                    path.display()
+                );
+                return Ok(());
+            }
+            let existing_extras: HashMap<(String, Option<String>), BTreeMap<String, serde_json::Value>> =
+                ledger
+                    .resources
+                    .iter()
+                    .filter(|r| r.kind == ResourceKind::FirewallPolicy)
+                    .map(|r| ((r.unifi_id.clone(), r.site.clone()), r.extra.clone()))
+                    .collect();
+            let desired_ids: HashSet<String> = desired_policies.iter().map(|r| r.unifi_id.clone()).collect();
+            let mut merged: Vec<TrackedResource> = ledger
+                .resources
+                .into_iter()
+                .filter_map(|mut r| {
+                    if r.kind != ResourceKind::FirewallPolicy {
+                        return Some(r);
+                    }
+                    if desired_ids.contains(&r.unifi_id) {
+                        return None;
+                    }
+                    let name = live_names.get(&r.unifi_id)?;
+                    r.name = Some(name.clone());
+                    Some(r)
+                })
+                .collect();
+            for mut entry in desired_policies {
+                if let Some(extra) = existing_extras.get(&(entry.unifi_id.clone(), entry.site.clone())) {
+                    entry.extra = extra.clone();
+                }
+                merged.push(entry);
+            }
+            ledger.controller_url = Some(url);
+            ledger.controller_generation = Some(generation);
+            ledger.site = site;
+            ledger.resources = merged;
+            ledger.sort_entries();
+            ledger.save_or_remove_atomic(&path, 0o640)?;
+            Ok(())
+        })
+        .await;
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::warn!("writing unifi-state.json: {}", crate::diag::cap_chain(&e));
+            }
+            Err(e) => {
+                tracing::warn!("unifi-state.json task failed: {e}");
+            }
+        }
+    }
+
+    /// Updates `unifi_nat` conditions owned by the managed DNS firewall policy reconciler.
+    /// Returns whether the set of active DNS firewall condition keys changed.
+    fn set_dns_fw_condition(
+        &mut self,
+        unsupported: Option<&str>,
+        dpi_disabled: bool,
+        err: Option<&ControllerError>,
+    ) -> bool {
+        let mut next: BTreeMap<&'static str, serde_json::Value> = BTreeMap::new();
+        if let Some(msg) = unsupported {
+            next.insert(
+                "dns_firewall_unsupported",
+                serde_json::json!({ "detail": crate::diag::truncate(msg, 256) }),
+            );
+        }
+        if dpi_disabled {
+            next.insert(
+                "dns_firewall_dpi_disabled",
+                serde_json::json!({
+                    "detail": "UniFi Deep Packet Inspection (DPI) is disabled; DoH firewall policies cannot inspect encrypted DNS until DPI is enabled"
+                }),
+            );
+        }
+        if let Some(e) = err {
+            next.insert(
+                "dns_firewall_failed",
+                serde_json::json!({
+                    "code": e.code,
+                    "detail": crate::diag::truncate(&e.detail, 256),
+                }),
+            );
+        }
+        if !self.dns_fw_untracked.is_empty() {
+            let resources: Vec<_> = self
+                .dns_fw_untracked
+                .iter()
+                .take(16)
+                .map(|u| {
+                    serde_json::json!({
+                        "kind": u.kind.as_str(),
+                        "unifi_id": crate::diag::cap(&u.unifi_id),
+                        "name": crate::diag::truncate(&u.name, 64),
+                    })
+                })
+                .collect();
+            next.insert(
+                "dns_firewall_untracked",
+                serde_json::json!({
+                    "count": self.dns_fw_untracked.len(),
+                    "resources": resources,
+                }),
+            );
+        }
+        let next_keys: BTreeSet<String> = next.keys().map(|k| (*k).to_owned()).collect();
+        let changed = next_keys != self.dns_fw_held;
+        for k in std::mem::take(&mut self.dns_fw_held) {
+            if !next.contains_key(k.as_str()) {
+                self.edge.conditions.clear(UNIFI_NAT, Some(&k));
+            }
+        }
+        for (k, detail) in next {
+            self.edge.conditions.set(UNIFI_NAT, Some(k), Some(detail));
+            self.dns_fw_held.insert(k.to_owned());
+        }
+        changed
     }
 
     /// Loads tracked/released NAT rule `_id`s from `unifi-state.json` when the ledger belongs to
@@ -833,6 +1119,13 @@ impl Worker {
                     return Ok(());
                 }
             };
+            if !ledger_matches_controller(&ledger, &url, site.as_deref()) {
+                tracing::warn!(
+                    "preserving {}: recorded controller/site differs from active controller; run cleanup-unifi against the previous controller first",
+                    path.display()
+                );
+                return Ok(());
+            }
             let existing_nat_extras: HashMap<(String, Option<String>), BTreeMap<String, serde_json::Value>> =
                 ledger
                     .resources
@@ -1245,6 +1538,9 @@ impl Worker {
             self.reverify(&inv).await;
             self.last = Some(Arc::new(inv.clone()));
             self.last_at = Some(Instant::now());
+            if self.dns_fw_due.is_none() {
+                self.dns_fw_due = Some(Instant::now());
+            }
             if let Some(ref nat_rules) = live_nat {
                 self.reconcile_live_nat_after_read(&cfg, &inv, nat_rules).await;
             }
@@ -1514,6 +1810,37 @@ impl nat::Store for StateStore<'_> {
             ));
         }
         Ok(())
+    }
+}
+
+/// Whether `ledger` can be updated for `(url, site)` without clobbering resources tracked on a
+/// different controller origin or site. Empty ledgers always match.
+fn ledger_matches_controller(ledger: &StateLedger, url: &str, site: Option<&str>) -> bool {
+    if ledger.resources.is_empty() {
+        return true;
+    }
+    if let Some(recorded_url) = ledger.controller_url.as_deref() {
+        let want = picket_unifi::client::Origin::parse(url).ok();
+        let have = picket_unifi::client::Origin::parse(recorded_url).ok();
+        if want.is_none() || have.is_none() || want != have {
+            return false;
+        }
+    }
+    if let (Some(want_site), Some(have_site)) = (site, ledger.site.as_deref())
+        && want_site != have_site
+    {
+        return false;
+    }
+    true
+}
+
+/// Write-authority gate for managed DNS firewall policies ([`may_write`]).
+struct DnsFirewallGate(Arc<Edge>, ControllerConfig);
+
+#[async_trait::async_trait]
+impl dns_firewall::Gate for DnsFirewallGate {
+    async fn may_write(&self) -> Result<(), ControllerError> {
+        may_write(&self.0, &self.1, None).await
     }
 }
 

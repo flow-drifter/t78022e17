@@ -100,6 +100,7 @@ pub(crate) struct Apply {
     interfaces: Vec<Interface>,
     #[serde(deserialize_with = "redirects")]
     redirect: Vec<Redirect>,
+    unifi_dot_managed: bool,
 }
 
 impl Apply {
@@ -124,6 +125,7 @@ impl Apply {
                     ipv6: r.ipv6,
                 })
                 .collect(),
+            unifi_dot_managed: self.unifi_dot_managed,
         };
         Desired::from_request(&r)
     }

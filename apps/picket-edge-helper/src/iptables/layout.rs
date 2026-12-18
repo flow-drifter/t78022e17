@@ -573,6 +573,70 @@ fn one_chain<'a>(t: &Table, candidates: impl Iterator<Item = (&'a Spec, bool)>) 
     }
 }
 
+fn is_wan_in_chain(chain: &str) -> bool {
+    chain
+        .strip_prefix("UBIOS_")
+        .and_then(|s| s.strip_suffix("_IN_USER"))
+        .is_some_and(is_external_zone)
+}
+
+/// Non-WAN client ingress interfaces, WAN ingress interfaces, and non-WAN zone→External chains
+/// discovered from UniFi's `UBIOS_FORWARD_IN_USER` dispatch table for scoped `dns-bypass` filter
+/// recovery (never matches WAN ingress and never touches inter-VLAN chains).
+#[derive(Clone, Debug, Default)]
+pub struct FilterBypassTargets {
+    pub input_ifaces: std::collections::BTreeSet<String>,
+    pub wan_ifaces: std::collections::BTreeSet<String>,
+    pub ext_chains: std::collections::BTreeSet<String>,
+}
+
+/// Discovers trusted non-WAN ingress interfaces and zone→External chains from `t`.
+pub fn non_wan_dns_bypass_targets(t: &Table) -> FilterBypassTargets {
+    let mut out = FilterBypassTargets::default();
+    let Some(fwd) = t.chain(UNIFI_FORWARD_IN) else {
+        return out;
+    };
+    for r in &fwd.rules {
+        let Some(spec) = r.spec() else { continue };
+        let Some(in_if) = spec.in_if.as_ref().filter(|n| !n.neg) else {
+            continue;
+        };
+        let Some(zone_chain) = spec.target_name() else {
+            continue;
+        };
+        if !t.has_chain(zone_chain) || OUR_CHAINS.contains(&zone_chain) {
+            continue;
+        }
+        let is_wan = is_wan_in_chain(zone_chain)
+            || spec
+                .comment()
+                .is_some_and(|c| c.contains("zone External") || c.contains("zone WAN"));
+        if is_wan {
+            out.wan_ifaces.insert(in_if.val.clone());
+            continue;
+        }
+        out.input_ifaces.insert(in_if.val.clone());
+        if let Some(zc) = t.chain(zone_chain) {
+            for zr in &zc.rules {
+                let Some(zs) = zr.spec() else { continue };
+                if !non_local_dst(zs) {
+                    continue;
+                }
+                if let Some(ext) = zs.target_name()
+                    && t.has_chain(ext)
+                    && !OUR_CHAINS.contains(&ext)
+                {
+                    out.ext_chains.insert(ext.to_owned());
+                }
+            }
+        }
+    }
+    for w in &out.wan_ifaces {
+        out.input_ifaces.remove(w);
+    }
+    out
+}
+
 /// UniFi: the zone→External chain of `iface`. Fails closed: `UBIOS_FORWARD_IN_USER` must send
 /// all of the interface's traffic to one zone chain (a jump on `-i <if>` alone, and no jump
 /// for some of it to another), and that zone chain must send what leaves UniFi's networks to

@@ -93,6 +93,40 @@ stayed unchanged throughout. IPv6 connectivity was unavailable for this
 test, so only rule placement was checked for that family. These observations
 cover one installation. Check effective rules on other releases.
 
+## Integration API v1 firewall policies and DPI DNS blocking
+
+Checked on UniFi OS 6.0.19 with UniFi Network 10.6.109 using the same `X-API-KEY` header under
+`/proxy/network/integration/v1`:
+
+- **Site IDs:** `GET /integration/v1/sites` returns paginated sites whose `id` is a UUID and whose
+  `internalReference` matches the legacy/v2 site slug (`default`).
+- **Zones and DPI apps:** `GET /integration/v1/sites/{siteId}/firewall/zones` returns system zones
+  (`Internal`, `External`, `Gateway`, `Vpn`, `Dmz`, `Hotspot`, `metadata.origin: "SYSTEM_DEFINED"`)
+  and custom zones. `GET /integration/v1/dpi/applications` lists DPI application IDs by name
+  including `"DNS over HTTPS (DoH)"` and `"DNS over TLS"`. The site DPI toggle is readable at
+  `GET /api/s/<site>/rest/setting` under `key == "dpi"` (`enabled`).
+- **Policy CRUD and strict `PUT` schema:** `POST /integration/v1/sites/{siteId}/firewall/policies`
+  returns `201` with `id`, `index`, and `metadata`, accepting `action: {"type": "REJECT"}` for
+  both `PORT` and `APPLICATION` destination filters across `Internal`, `Vpn`, `Dmz`, and `Hotspot`
+  zones (`IPV4_AND_IPV6`, `loggingEnabled: true`). `PUT .../policies/{id}` returns `200` on a
+  clean request body but rejects response-only fields (`id`, `index`, `metadata`) with HTTP `400`
+  (`api.request.unknown-property`). `DELETE .../policies/{id}` returns `200`.
+- **Ordering and admin `ALLOW` bypasses:** `GET`/`PUT .../firewall/policies/ordering` (query params
+  `sourceFirewallZoneId`, `destinationFirewallZoneId`) orders user-defined IDs in
+  `beforeSystemDefined` and `afterSystemDefined`. Newly `POST`ed policies append to the end of
+  `beforeSystemDefined`. Placing an administrator `ALLOW` policy for one external resolver ahead
+  of Picket's `PORT` (`53, 853`) and `APPLICATION` (DoH/DoT) `REJECT` policies restored both DoT
+  and DoH to that resolver while keeping DoT and DoH to other resolvers rejected.
+- **Effective iptables, DPI behavior, and logging:** Policies appeared in both IPv4 and IPv6
+  `UBIOS_<ZONE>_LOCAL_USER` and `UBIOS_<ZONE>_WAN_USER` chains ~4–6 s after API write. The
+  `APPLICATION` policy emitted `-m dpi32 --cat-app ... -j REJECT` and requires omitting
+  `connectionStateFilter` (all states) so DPI can inspect TLS ClientHello/SNI on established TCP
+  streams; SNI-based DoH resolvers were rejected and logged in UniFi Flows (`nflog-group 1`),
+  whereas IP-literal DoH (no SNI) was not matched by `dpi32` and requires `Enforce` destination
+  mode. Because `dpi32` is not in the helper's `PURE_MODULES`, Picket orders its DPI policies
+  above any enabled zone-wide or per-network `Block All` catch-all so they never enter
+  `PICKET-FWD` guards.
+
 ## Access required for verification
 
 Use a protected key limited to the selected sites. Read access must cover site

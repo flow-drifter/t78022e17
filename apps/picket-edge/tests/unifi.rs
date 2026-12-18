@@ -2169,6 +2169,7 @@ mod nat_rules {
         let core = MockCore::start().await;
         let d = dirs();
         let f = with_nat(vec![]).await;
+        f.with(|s| s.sites[0].enable_zone_firewall());
         let mut t = tuning(&d);
         // Long periodic interval so only explicit `heartbeat_now` wakeups arrive during the test.
         t.session.heartbeat = Duration::from_secs(600);
@@ -3503,6 +3504,772 @@ mod nat_rules {
             })
             .await
         );
+        r2.shutdown().await;
+    }
+
+    async fn with_zone_firewall() -> Fixture {
+        let mut s = site("s1", "default", "admin");
+        s.nat = Some(vec![]);
+        s.enable_zone_firewall();
+        Fixture::start(vec![s], Duration::ZERO).await
+    }
+
+    fn firewall_policies(f: &Fixture) -> Vec<Value> {
+        f.with(|s| s.sites[0].firewall_policies.clone())
+    }
+
+    /// Connecting a UniFi controller with write authority arms zone-wide DNS/DoT/DoH block
+    /// policies immediately across every non-Gateway/non-External zone even with zero network
+    /// profiles or NAT intents, persists them in `unifi-state.json`, and performs zero writes in
+    /// steady state.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dns_firewall_arms_immediately_on_connect_without_profiles_and_is_idempotent() {
+        use picket_unifi::ledger::{ManagedOwner, ResourceKind, StateLedger};
+
+        let core = MockCore::start().await;
+        let d = dirs();
+        let f = with_zone_firewall().await;
+        let mut t = tuning(&d);
+        t.controller.min_refresh = Duration::from_millis(100);
+        let (r, env) = integrated(&core, &d, &f, t).await;
+
+        let m = core.set_config(&doc(json!({
+            "secrets": {"id": env},
+            "unifi": {"controller": f.config()},
+            "controller_authority": grant("gen1"),
+            "controller_nat": [],
+            "controller_nat_rules": [],
+        })));
+        core.changed(&m);
+
+        let state_path = d.data.join("unifi-state.json");
+        // 4 non-Gateway/non-External zones (Internal, Vpn, Dmz, Hotspot) * 3 policies = 12.
+        assert!(
+            wait_until(T, || {
+                StateLedger::load(&state_path, ManagedOwner::Edge).is_ok_and(|l| {
+                    l.resources
+                        .iter()
+                        .filter(|res| res.kind == ResourceKind::FirewallPolicy)
+                        .count()
+                        == 12
+                })
+            })
+            .await,
+            "policies={:?}, conds={:?}",
+            firewall_policies(&f),
+            r.edge.conditions.snapshot()
+        );
+
+        let policies = firewall_policies(&f);
+        assert_eq!(policies.len(), 12);
+        for p in &policies {
+            let name = p["name"].as_str().unwrap();
+            assert!(name.starts_with("PicketEdge:"), "{name}");
+            assert!(name.chars().count() <= 32, "{name}");
+            assert_eq!(p["enabled"], true);
+            assert_eq!(p["loggingEnabled"], true);
+            assert_eq!(p["action"]["type"], "REJECT");
+            assert_eq!(p["ipProtocolScope"]["ipVersion"], "IPV4_AND_IPV6");
+            assert!(p.get("connectionStateFilter").is_none(), "{p}");
+            assert!(
+                p["description"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("PicketEdge:DNSFW["),
+                "{p}"
+            );
+        }
+        // Gateway rule blocks :53 only (never :853 or :9853).
+        let gw_internal = policies
+            .iter()
+            .find(|p| p["name"] == "PicketEdge:DNS-GW:Internal")
+            .unwrap();
+        assert_eq!(gw_internal["destination"]["zoneId"], "zone-gateway");
+        assert_eq!(
+            gw_internal["destination"]["trafficFilter"]["portFilter"]["items"],
+            json!([{"type": "PORT_NUMBER", "value": 53}])
+        );
+        // External port rule blocks :53 and :853 TCP/UDP.
+        let ext_vpn = policies
+            .iter()
+            .find(|p| p["name"] == "PicketEdge:DNS-Ext:Vpn")
+            .unwrap();
+        assert_eq!(ext_vpn["destination"]["zoneId"], "zone-external");
+        assert_eq!(
+            ext_vpn["destination"]["trafficFilter"]["portFilter"]["items"],
+            json!([
+                {"type": "PORT_NUMBER", "value": 53},
+                {"type": "PORT_NUMBER", "value": 853}
+            ])
+        );
+        // External DPI rule blocks DoH + DoT apps with all protocols / all states.
+        let app_internal = policies
+            .iter()
+            .find(|p| p["name"] == "PicketEdge:DNS-App:Internal")
+            .unwrap();
+        assert_eq!(app_internal["destination"]["zoneId"], "zone-external");
+        assert!(app_internal["ipProtocolScope"].get("protocolFilter").is_none());
+        assert_eq!(
+            app_internal["destination"]["trafficFilter"]["applicationFilter"]["applicationIds"],
+            json!([1_310_917, 1_310_919])
+        );
+        assert!(
+            !r.edge.conditions.snapshot().iter().any(|c| c.kind == "unifi_nat"),
+            "{:?}",
+            r.edge.conditions.snapshot()
+        );
+
+        // Force an actual second periodic firewall reconciliation pass (via short refresh_s /
+        // min_refresh) and verify steady state performs zero controller writes and zero ledger
+        // rewrites (identical bytes and mtime).
+        let writes_after_initial = f.writes_seen().len();
+        let reads_before = f.reads_of("/firewall/policies");
+        let ledger_before = std::fs::read(&state_path).unwrap();
+        let mtime_before = std::fs::metadata(&state_path).unwrap().modified().unwrap();
+        let mut fast_cfg = f.config();
+        fast_cfg.refresh_s = 0;
+        let m2 = core.set_config(&doc(json!({
+            "secrets": {"id": env},
+            "unifi": {"controller": fast_cfg},
+            "controller_authority": grant("gen1"),
+            "controller_nat": [],
+            "controller_nat_rules": [],
+        })));
+        core.changed(&m2);
+        assert!(
+            wait_until(T, || f.reads_of("/firewall/policies") > reads_before).await,
+            "expected a second steady-state firewall policy read"
+        );
+        // Wait for one more periodic tick so any stray write/save would land.
+        let reads_second = f.reads_of("/firewall/policies");
+        assert!(
+            wait_until(T, || f.reads_of("/firewall/policies") > reads_second).await,
+            "expected periodic steady-state firewall reconciliation"
+        );
+        assert_eq!(
+            f.writes_seen().len(),
+            writes_after_initial,
+            "steady state must make zero controller writes: {:?}",
+            f.writes_seen()
+        );
+        assert_eq!(std::fs::read(&state_path).unwrap(), ledger_before);
+        assert_eq!(
+            std::fs::metadata(&state_path).unwrap().modified().unwrap(),
+            mtime_before,
+            "steady-state ledger save must skip disk writes (mtime unchanged)"
+        );
+
+        r.shutdown().await;
+    }
+
+    /// Ordering preserves admin DoH/DoT `ALLOW` policies ahead of Picket's rules while placing
+    /// Picket's rules above any broad `Block All` catch-all; drift is repaired in place via `PUT`,
+    /// admin-edited policies are marked `released: true`, deleted zones are cleaned up, and a lost
+    /// `POST` (502) is adopted on retry without duplicating.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dns_firewall_ordering_drift_release_zone_removal_and_lost_create() {
+        use picket_edge::controller::dns_firewall;
+        use picket_unifi::ledger::{ManagedOwner, ResourceKind, StateLedger};
+
+        let f = with_zone_firewall().await;
+        // Force multi-page pagination and seed an admin DoH/DoT ALLOW + a Block All catch-all.
+        f.with(|st| {
+            st.integration_page_cap = Some(2);
+            let s = &mut st.sites[0];
+            s.firewall_zones.as_mut().unwrap().push(json!({
+                "id": "zone-iot",
+                "name": "IoT",
+                "networkIds": [],
+                "metadata": {"origin": "USER_DEFINED"}
+            }));
+            s.firewall_policies.push(json!({
+                "id": "admin-allow-doh",
+                "enabled": true,
+                "name": "Allow Test Resolver",
+                "description": "",
+                "index": 10_000,
+                "action": {"type": "ALLOW", "allowReturnTraffic": false},
+                "source": {"zoneId": "zone-internal"},
+                "destination": {
+                    "zoneId": "zone-external",
+                    "trafficFilter": {"type": "IP_ADDRESS", "ipAddressFilter": {"items": [{"type": "IP_ADDRESS", "value": "198.51.100.53"}]}}
+                },
+                "ipProtocolScope": {"ipVersion": "IPV4_AND_IPV6"},
+                "loggingEnabled": false,
+                "metadata": {"origin": "USER_DEFINED"}
+            }));
+            s.firewall_policies.push(json!({
+                "id": "admin-block-all",
+                "enabled": true,
+                "name": "Block All",
+                "description": "",
+                "index": 10_001,
+                "action": {"type": "REJECT"},
+                "source": {"zoneId": "zone-internal"},
+                "destination": {"zoneId": "zone-external"},
+                "ipProtocolScope": {"ipVersion": "IPV4_AND_IPV6"},
+                "loggingEnabled": true,
+                "metadata": {"origin": "USER_DEFINED"}
+            }));
+            s.firewall_policy_ordering.insert(
+                ("zone-internal".into(), "zone-external".into()),
+                (vec!["admin-allow-doh".into(), "admin-block-all".into()], vec![]),
+            );
+        });
+
+        struct AlwaysGate;
+        #[async_trait::async_trait]
+        impl dns_firewall::Gate for AlwaysGate {
+            async fn may_write(&self) -> Result<(), ControllerError> {
+                Ok(())
+            }
+        }
+
+        let c = client(&f.config());
+        let out1 = dns_firewall::reconcile(&c, "default", &[], &AlwaysGate).await;
+        assert!(out1.read_ok && out1.error.is_none(), "{out1:?}");
+        // 5 target zones (Internal, Vpn, Dmz, Hotspot, IoT) * 3 = 15 managed policies.
+        assert_eq!(out1.tracked.len(), 15);
+        assert!(out1.untracked.is_empty());
+
+        // Verify Internal -> External ordering is: [admin-allow-doh, DNS-Ext, DNS-App, admin-block-all].
+        let ext_id = out1
+            .tracked
+            .iter()
+            .find(|r| r.logical_key == "dns_fw:external_dns:zone-internal")
+            .unwrap()
+            .unifi_id
+            .clone();
+        let app_id = out1
+            .tracked
+            .iter()
+            .find(|r| r.logical_key == "dns_fw:external_dpi_dns:zone-internal")
+            .unwrap()
+            .unifi_id
+            .clone();
+        let (before, after) = f.with(|st| {
+            st.sites[0]
+                .firewall_policy_ordering
+                .get(&("zone-internal".into(), "zone-external".into()))
+                .cloned()
+                .unwrap()
+        });
+        assert_eq!(
+            before,
+            vec![
+                "admin-allow-doh",
+                ext_id.as_str(),
+                app_id.as_str(),
+                "admin-block-all"
+            ]
+        );
+        assert!(after.is_empty());
+
+        // Steady-state second pass: zero writes!
+        let writes_before = f.writes_seen().len();
+        let out2 = dns_firewall::reconcile(&c, "default", &out1.tracked, &AlwaysGate).await;
+        assert!(out2.read_ok && out2.error.is_none());
+        assert_eq!(f.writes_seen().len(), writes_before);
+
+        // Drift on DNS-GW:Internal (loggingEnabled toggled off) + admin takeover on DNS-Ext:Internal
+        // (prefix stripped) + IoT zone deleted.
+        let gw_id = out2
+            .tracked
+            .iter()
+            .find(|r| r.logical_key == "dns_fw:gateway_dns:zone-internal")
+            .unwrap()
+            .unifi_id
+            .clone();
+        f.with(|st| {
+            let s = &mut st.sites[0];
+            for p in &mut s.firewall_policies {
+                if p["id"] == gw_id {
+                    p["loggingEnabled"] = json!(false);
+                }
+                if p["id"] == ext_id {
+                    p["name"] = json!("Admin Managed External DNS");
+                }
+            }
+            s.firewall_zones
+                .as_mut()
+                .unwrap()
+                .retain(|z| z["id"] != "zone-iot");
+        });
+
+        let out3 = dns_firewall::reconcile(&c, "default", &out2.tracked, &AlwaysGate).await;
+        assert!(out3.read_ok && out3.error.is_none(), "{out3:?}");
+        // IoT's 3 policies deleted -> 12 remain (including the 1 released policy).
+        assert_eq!(out3.tracked.len(), 12);
+        assert!(out3.untracked.is_empty(), "{:?}", out3.untracked);
+        // Drift repaired via PUT.
+        let gw_after = firewall_policies(&f)
+            .into_iter()
+            .find(|p| p["id"] == gw_id)
+            .unwrap();
+        assert_eq!(gw_after["loggingEnabled"], true);
+        // Released policy left untouched and not duplicated.
+        let ext_tracked = out3.tracked.iter().find(|r| r.unifi_id == ext_id).unwrap();
+        assert!(ext_tracked.released);
+        let ext_after = firewall_policies(&f)
+            .into_iter()
+            .find(|p| p["id"] == ext_id)
+            .unwrap();
+        assert_eq!(ext_after["name"], "Admin Managed External DNS");
+        assert!(
+            !firewall_policies(&f)
+                .iter()
+                .any(|p| p["name"] == "PicketEdge:DNS-Ext:Internal"),
+            "released slot must not be duplicated while live"
+        );
+
+        // Lost POST reply (502 after store) on a newly added custom zone: next pass adopts by
+        // unique marker without creating a duplicate.
+        f.with(|st| {
+            st.lose_firewall_policy_create = true;
+            st.sites[0].firewall_zones.as_mut().unwrap().push(json!({
+                "id": "zone-guest",
+                "name": "Guest",
+                "networkIds": [],
+                "metadata": {"origin": "USER_DEFINED"}
+            }));
+        });
+        let out4 = dns_firewall::reconcile(&c, "default", &out3.tracked, &AlwaysGate).await;
+        assert!(out4.error.is_some() && out4.retry);
+        let out5 = dns_firewall::reconcile(&c, "default", &out4.tracked, &AlwaysGate).await;
+        assert!(out5.read_ok && out5.error.is_none(), "{out5:?}");
+        assert_eq!(out5.tracked.len(), 15);
+        let guest_gw_count = firewall_policies(&f)
+            .iter()
+            .filter(|p| p["name"] == "PicketEdge:DNS-GW:Guest")
+            .count();
+        assert_eq!(guest_gw_count, 1, "lost create must adopt without duplicating");
+
+        // Verify StateLedger round-trip preserves FirewallPolicy entries cleanly.
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("unifi-state.json");
+        let mut ledger = StateLedger::new(ManagedOwner::Edge);
+        ledger.resources = out5.tracked;
+        ledger.save_atomic(&path, 0o640).unwrap();
+        let loaded = StateLedger::load(&path, ManagedOwner::Edge).unwrap();
+        assert_eq!(
+            loaded
+                .resources
+                .iter()
+                .filter(|r| r.kind == ResourceKind::FirewallPolicy)
+                .count(),
+            15
+        );
+    }
+
+    /// DPI disabled, untracked `PicketEdge:` firewall policies, missing Integration API (404), and
+    /// unauthorized write gating all surface accurate conditions without unsafe writes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dns_firewall_conditions_dpi_disabled_untracked_unsupported_and_authority_gate() {
+        let core = MockCore::start().await;
+        let d = dirs();
+        let f = with_zone_firewall().await;
+        f.with(|st| {
+            let s = &mut st.sites[0];
+            // Disable DPI in rest/setting.
+            for setting in &mut s.settings {
+                if setting["key"] == "dpi" {
+                    setting["enabled"] = json!(false);
+                }
+            }
+            // Seed an untracked PicketEdge firewall policy and a PicketGuard firewall policy.
+            s.firewall_policies.push(json!({
+                "id": "fp-orphan-edge",
+                "enabled": true,
+                "name": "PicketEdge:DNS-GW:Orphan",
+                "description": "PicketEdge:DNSFW[gw:zone-orphan]",
+                "action": {"type": "REJECT"},
+                "source": {"zoneId": "zone-internal"},
+                "destination": {"zoneId": "zone-gateway"},
+                "ipProtocolScope": {"ipVersion": "IPV4_AND_IPV6"},
+                "loggingEnabled": true,
+                "metadata": {"origin": "USER_DEFINED"}
+            }));
+            s.firewall_policies.push(json!({
+                "id": "fp-guard",
+                "enabled": true,
+                "name": "PicketGuard:Block GW",
+                "description": "guard",
+                "action": {"type": "BLOCK"},
+                "source": {"zoneId": "zone-internal"},
+                "destination": {"zoneId": "zone-external"},
+                "ipProtocolScope": {"ipVersion": "IPV4_AND_IPV6"},
+                "loggingEnabled": true,
+                "metadata": {"origin": "USER_DEFINED"}
+            }));
+        });
+
+        // Connect the controller WITHOUT `controller_authority` first so we verify an
+        // unauthorized edge completes inventory reads without mutating firewall policies.
+        write_edge_json(&d.config, Some(&core), json!({}));
+        core.set_config(&doc(json!({})));
+        let r = start(&d, tuning(&d)).await;
+        assert!(wait_until(T, || core.edge_secrets_key().is_some()).await);
+        let env = core.seal_secrets(&core.edge_secrets_key().unwrap(), &[("unifi_key", "r1", KEY)]);
+        let m_no_auth = core.set_config(&doc(json!({
+            "secrets": {"id": env},
+            "unifi": {"controller": f.config()},
+            "controller_nat": [],
+            "controller_nat_rules": [],
+        })));
+        core.changed(&m_no_auth);
+        assert!(wait_until(T, || core.with(|s| s.inventories.iter().any(|i| i.complete))).await);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            f.writes_seen().is_empty(),
+            "unauthorized edge must not write firewall policies: {:?}",
+            f.writes_seen()
+        );
+
+        // Grant controller_authority -> policies arm, DPI-disabled and untracked conditions fire.
+        let m = core.set_config(&doc(json!({
+            "secrets": {"id": env},
+            "unifi": {"controller": f.config()},
+            "controller_authority": grant("gen1"),
+            "controller_nat": [],
+            "controller_nat_rules": [],
+        })));
+        core.changed(&m);
+
+        assert!(
+            wait_until(T, || {
+                let snap = r.edge.conditions.snapshot();
+                snap.iter()
+                    .any(|c| c.kind == "unifi_nat" && c.key.as_deref() == Some("dns_firewall_dpi_disabled"))
+                    && snap
+                        .iter()
+                        .any(|c| c.kind == "unifi_nat" && c.key.as_deref() == Some("dns_firewall_untracked"))
+            })
+            .await,
+            "{:?}",
+            r.edge.conditions.snapshot()
+        );
+        let untracked = r
+            .edge
+            .conditions
+            .snapshot()
+            .into_iter()
+            .find(|c| c.kind == "unifi_nat" && c.key.as_deref() == Some("dns_firewall_untracked"))
+            .unwrap();
+        assert_eq!(untracked.detail.as_ref().unwrap()["count"], 1);
+        assert_eq!(
+            untracked.detail.as_ref().unwrap()["resources"][0]["unifi_id"],
+            "fp-orphan-edge"
+        );
+        // Orphan policy must not be auto-deleted; all zones' ExternalDns policies are armed so
+        // `unifi_dot_managed` is active on the firewall client.
+        assert!(firewall_policies(&f).iter().any(|p| p["id"] == "fp-orphan-edge"));
+        assert!(
+            r.edge.fw.unifi_dot_managed(),
+            "unifi_dot_managed must be true while all zones' ExternalDns policies are armed"
+        );
+
+        // Revoking controller_authority clears the edge's DNS firewall conditions and reverts
+        // `unifi_dot_managed` to false (fail-closed IPv6 :853).
+        let m_revoke = core.set_config(&doc(json!({
+            "secrets": {"id": env},
+            "unifi": {"controller": f.config()},
+            "controller_nat": [],
+            "controller_nat_rules": [],
+        })));
+        core.changed(&m_revoke);
+        assert!(
+            wait_until(T, || {
+                !r.edge.fw.unifi_dot_managed()
+                    && !r.edge.conditions.snapshot().iter().any(|c| {
+                        c.kind == "unifi_nat"
+                            && c.key.as_deref().is_some_and(|k| k.starts_with("dns_firewall_"))
+                    })
+            })
+            .await,
+            "{:?}",
+            r.edge.conditions.snapshot()
+        );
+        r.shutdown().await;
+
+        // Controller without Integration API v1 (404) raises `dns_firewall_unsupported` and keeps
+        // `unifi_dot_managed` false (fail-closed IPv6 :853).
+        let core2 = MockCore::start().await;
+        let d2 = dirs();
+        let f2 = with_nat(vec![]).await;
+        let (r2, env2) = integrated(&core2, &d2, &f2, tuning(&d2)).await;
+        let m2 = core2.set_config(&doc(json!({
+            "secrets": {"id": env2},
+            "unifi": {"controller": f2.config()},
+            "controller_authority": grant("gen1"),
+            "controller_nat": [],
+            "controller_nat_rules": [],
+        })));
+        core2.changed(&m2);
+        assert!(
+            wait_until(T, || {
+                r2.edge
+                    .conditions
+                    .snapshot()
+                    .iter()
+                    .any(|c| c.kind == "unifi_nat" && c.key.as_deref() == Some("dns_firewall_unsupported"))
+            })
+            .await,
+            "{:?}",
+            r2.edge.conditions.snapshot()
+        );
+        assert!(
+            !r2.edge.fw.unifi_dot_managed(),
+            "unsupported controller must keep unifi_dot_managed false"
+        );
+        r2.shutdown().await;
+    }
+
+    /// DPI catalogue failures (5xx, 404, or partial app matches) never block deterministic Rules A
+    /// and B and never delete or weaken existing Rule C policies; a per-zone 400 failure isolates
+    /// that zone without blocking remaining zones or ordering; controller replacement preserves
+    /// previous controller ledger entries; and an unconfirmed update trial defers firewall writes
+    /// until confirmed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dns_firewall_dpi_faults_zone_isolation_controller_switch_and_trial_mode() {
+        use picket_edge::controller::dns_firewall;
+        use picket_edge_update::release::{HANDOFF, Handoff};
+        use picket_edge_update::snapshot::NAME as SNAPSHOT_NAME;
+        use picket_edge_update::update::READY_FILE;
+        use picket_unifi::ledger::{ManagedOwner, ResourceKind, StateLedger, TrackedResource};
+
+        struct AlwaysGate;
+        #[async_trait::async_trait]
+        impl dns_firewall::Gate for AlwaysGate {
+            async fn may_write(&self) -> Result<(), ControllerError> {
+                Ok(())
+            }
+        }
+
+        // 1. DPI endpoint 500 on fresh controller: Rules A & B still arm for all 4 zones (8 rules),
+        // error is reported and retry is set.
+        let f = with_zone_firewall().await;
+        f.with(|st| {
+            st.fail.insert("dpi/applications".into(), 500);
+        });
+        let c = client(&f.config());
+        let out_dpi_500 = dns_firewall::reconcile(&c, "default", &[], &AlwaysGate).await;
+        assert!(out_dpi_500.read_ok);
+        assert!(out_dpi_500.error.is_some() && out_dpi_500.retry);
+        assert!(
+            out_dpi_500.external_dot_armed,
+            "deterministic ExternalDns policies armed across all zones despite DPI 500"
+        );
+        assert_eq!(
+            out_dpi_500.tracked.len(),
+            8,
+            "all 4 zones get Rules A & B despite DPI 500"
+        );
+
+        // 2. Restore DPI -> all 12 policies (including Rule C) arm cleanly.
+        f.with(|st| {
+            st.fail.remove("dpi/applications");
+        });
+        let out_full = dns_firewall::reconcile(&c, "default", &out_dpi_500.tracked, &AlwaysGate).await;
+        assert!(out_full.read_ok && out_full.error.is_none(), "{out_full:?}");
+        assert_eq!(out_full.tracked.len(), 12);
+
+        // 3. Partial DPI catalogue (only DoT present, DoH missing) AND 404 after arming:
+        // existing Rule C policies must NOT be deleted or weakened, while error + retry are set.
+        let writes_before = f.writes_seen().len();
+        f.with(|st| {
+            st.dpi_applications = Some(vec![json!({"id": 1_310_917, "name": "DNS over TLS"})]);
+        });
+        let out_partial = dns_firewall::reconcile(&c, "default", &out_full.tracked, &AlwaysGate).await;
+        assert!(out_partial.read_ok && out_partial.error.is_some() && out_partial.retry);
+        assert_eq!(
+            out_partial.tracked.len(),
+            12,
+            "partial DPI lookup must preserve Rule C"
+        );
+        assert_eq!(
+            f.writes_seen().len(),
+            writes_before,
+            "partial DPI lookup must not PUT or DELETE existing Rule C policies"
+        );
+
+        f.with(|st| {
+            st.fail.insert("dpi/applications".into(), 404);
+        });
+        let out_404 = dns_firewall::reconcile(&c, "default", &out_partial.tracked, &AlwaysGate).await;
+        assert!(out_404.read_ok && out_404.error.is_some() && out_404.retry);
+        assert_eq!(out_404.tracked.len(), 12, "DPI 404 must preserve existing Rule C");
+        assert_eq!(f.writes_seen().len(), writes_before);
+
+        // 4. Per-zone 400 failure on `zone-dmz` must NOT prevent `Hotspot`, `Internal`, or `Vpn`
+        // from receiving all 3 policies AND ordering above Block All.
+        let f_iso = with_zone_firewall().await;
+        f_iso.with(|st| {
+            st.refuse_firewall_policy_zone = Some("zone-dmz".into());
+            let s = &mut st.sites[0];
+            s.firewall_policies.push(json!({
+                "id": "admin-block-all",
+                "enabled": true,
+                "name": "Block All",
+                "description": "",
+                "index": 10_000,
+                "action": {"type": "REJECT"},
+                "source": {"zoneId": "zone-internal"},
+                "destination": {"zoneId": "zone-external"},
+                "ipProtocolScope": {"ipVersion": "IPV4_AND_IPV6"},
+                "loggingEnabled": true,
+                "metadata": {"origin": "USER_DEFINED"}
+            }));
+            s.firewall_policy_ordering.insert(
+                ("zone-internal".into(), "zone-external".into()),
+                (vec!["admin-block-all".into()], vec![]),
+            );
+        });
+        let c_iso = client(&f_iso.config());
+        let out_iso = dns_firewall::reconcile(&c_iso, "default", &[], &AlwaysGate).await;
+        assert!(out_iso.read_ok && out_iso.error.is_some() && out_iso.retry);
+        assert!(
+            !out_iso.external_dot_armed,
+            "missing Dmz ExternalDns must keep external_dot_armed false (fail-closed IPv6 :853)"
+        );
+        // 3 healthy zones (Hotspot, Internal, Vpn) * 3 = 9 policies armed despite Dmz 400.
+        assert_eq!(out_iso.tracked.len(), 9, "{:?}", out_iso.tracked);
+        let (before_int, _) = f_iso.with(|st| {
+            st.sites[0]
+                .firewall_policy_ordering
+                .get(&("zone-internal".into(), "zone-external".into()))
+                .cloned()
+                .unwrap()
+        });
+        assert_eq!(
+            before_int.last().map(String::as_str),
+            Some("admin-block-all"),
+            "Internal rules must still be ordered above Block All despite Dmz 400: {before_int:?}"
+        );
+
+        // 5. Controller origin mismatch preserves previous controller's tracked ledger IDs, AND
+        // trial mode defers firewall policy writes until trial confirmation.
+        use picket_edge::controller::ControllerRequests;
+        let core = MockCore::start().await;
+        let d = dirs();
+        let f_trial = with_zone_firewall().await;
+
+        // First boot (confirmed, no controller_authority): persist secrets & config so the trial
+        // restart can pass offline readiness without having written any firewall policies yet.
+        write_edge_json(&d.config, Some(&core), json!({}));
+        core.set_config(&doc(json!({})));
+        let r1 = start(&d, tuning(&d)).await;
+        assert!(wait_until(T, || core.edge_secrets_key().is_some()).await);
+        let env = core.seal_secrets(&core.edge_secrets_key().unwrap(), &[("unifi_key", "r1", KEY)]);
+        let m1 = core.set_config(&doc(json!({
+            "secrets": {"id": env},
+            "unifi": {"controller": f_trial.config()},
+        })));
+        core.changed(&m1);
+        assert!(wait_until(T, || core.with(|s| s.inventories.iter().any(|i| i.complete))).await);
+        let active_cfg_hash = r1.edge.active().config_hash.clone().unwrap();
+        assert!(
+            wait_until(T, || {
+                r1.edge
+                    .state
+                    .get()
+                    .configs
+                    .iter()
+                    .any(|c| c.hash == active_cfg_hash)
+            })
+            .await
+        );
+        assert!(f_trial.writes_seen().is_empty());
+        r1.shutdown().await;
+
+        // Pre-seed a ledger belonging to a DIFFERENT controller origin and verify it is preserved.
+        let state_path = d.data.join("unifi-state.json");
+        let mut old_ledger = StateLedger::new(ManagedOwner::Edge);
+        old_ledger.controller_url = Some("https://127.0.0.1:1".into());
+        old_ledger.site = Some("default".into());
+        old_ledger.record_resource(TrackedResource {
+            logical_key: "dns_fw:gateway_dns:zone-internal".into(),
+            kind: ResourceKind::FirewallPolicy,
+            unifi_id: "fp-old-controller".into(),
+            name: Some("PicketEdge:DNS-GW:Internal".into()),
+            site: Some("default".into()),
+            marker: Some("gw:zone-internal".into()),
+            released: false,
+            extra: BTreeMap::new(),
+        });
+        old_ledger.save_atomic(&state_path, 0o640).unwrap();
+
+        // Enter an unconfirmed update trial before restarting the edge.
+        let run_id = "2222333344445555";
+        std::fs::create_dir_all(d.data.join(SNAPSHOT_NAME)).unwrap();
+        let current_link = d.data.join("current");
+        if std::fs::symlink_metadata(&current_link).is_err() {
+            std::os::unix::fs::symlink(picket_api::release_version(), &current_link).unwrap();
+        }
+        let policy_bytes = serde_json::to_vec(&(
+            &active_cfg_hash,
+            BTreeMap::<&str, (&str, bool)>::new(),
+            BTreeMap::<&str, &str>::new(),
+        ))
+        .unwrap();
+        let handoff = Handoff {
+            version: picket_api::release_version().to_owned(),
+            result_id: run_id.into(),
+            policy: *blake3::hash(&policy_bytes).as_bytes(),
+            bound_listeners: 1,
+        };
+        std::fs::write(d.data.join(HANDOFF), serde_json::to_vec(&handoff).unwrap()).unwrap();
+
+        let m2 = core.set_config(&doc(json!({
+            "secrets": {"id": env},
+            "unifi": {"controller": f_trial.config()},
+            "controller_authority": grant("gen1"),
+        })));
+        core.changed(&m2);
+
+        let mut t = tuning(&d);
+        let result_path = d.data.join("trial-fw-result.json");
+        t.update_result = Some(result_path.clone());
+        let r2 = start(&d, t).await;
+        assert!(r2.edge.state.is_trial(), "edge must be in unconfirmed trial");
+        assert!(
+            wait_until(T, || d.data.join(READY_FILE).exists()).await,
+            "trial candidate should pass offline readiness"
+        );
+        r2.edge.controller.set_requests(ControllerRequests {
+            writes: Vec::new(),
+            refresh: None,
+            authority: Some(picket_api::unifi::ControllerAuthority {
+                generation: "gen1".into(),
+            }),
+            nat: Vec::new(),
+            nat_rules: Vec::new(),
+        });
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(
+            f_trial.writes_seen().is_empty() && firewall_policies(&f_trial).is_empty(),
+            "trial mode must make zero firewall policy writes: {:?}",
+            f_trial.writes_seen()
+        );
+
+        // Confirm the trial -> firewall policies arm on f_trial, while old controller's ledger
+        // remains preserved rather than clobbered.
+        let confirmed = json!({
+            "outcome": "ok",
+            "result_id": run_id,
+            "version": picket_api::release_version(),
+        });
+        std::fs::write(&result_path, confirmed.to_string()).unwrap();
+        assert!(
+            wait_until(T, || !r2.edge.state.is_trial()
+                && firewall_policies(&f_trial).len() == 12)
+            .await,
+            "firewall policies must arm immediately after trial confirmation"
+        );
+        let preserved = StateLedger::load(&state_path, ManagedOwner::Edge).unwrap();
+        assert_eq!(preserved.controller_url.as_deref(), Some("https://127.0.0.1:1"));
+        assert_eq!(preserved.resources.len(), 1);
+        assert_eq!(preserved.resources[0].unifi_id, "fp-old-controller");
+
         r2.shutdown().await;
     }
 }
