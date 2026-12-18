@@ -506,6 +506,51 @@ async fn a_hosts_line_with_several_names_round_trips_through_both_exports() {
     }
 }
 
+/// A Suricata rule with several addresses is one short rule per address in both exports: each
+/// holds its own address and no other, and importing one gives the same entries.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_suricata_rule_with_several_addresses_round_trips_through_both_exports() {
+    let c = core_with(None).await;
+    create_feed(
+        &c,
+        json!({"id": "src", "name": "ET", "format": "suricata", "category": "security"}),
+    )
+    .await;
+    let msg = "x".repeat(2048);
+    save(
+        &c,
+        "src",
+        &format!(
+            "alert ip [192.0.2.1,192.0.2.2] any -> [192.0.2.2,198.51.100.0/24] any (msg:\"{msg}\"; sid:2024001; rev:2;)\n\
+             alert ip $HOME_NET any -> 203.0.113.5 any (msg:\"one\"; sid:7; rev:1;)\n"
+        ),
+    )
+    .await;
+    runs_done(&c, "src", 1).await;
+    let src = entries(&c, "src");
+    let raws: Vec<&str> = src.iter().map(|e| e.1.as_str()).collect();
+    assert_eq!(
+        raws,
+        [
+            "alert ip $HOME_NET any -> 203.0.113.5 any (msg:\"one\"; sid:7; rev:1;)",
+            "alert ip 192.0.2.1 any -> any any (sid:2024001; rev:2;)",
+            "alert ip 192.0.2.2 any -> any any (sid:2024001; rev:2;)",
+            "alert ip any any -> 198.51.100.0/24 any (sid:2024001; rev:2;)",
+        ]
+    );
+    for (id, export) in [
+        ("json", "/feeds/src/export"),
+        ("file", "/feeds/src/export?as=file"),
+    ] {
+        let body = get(&c, export).await.bytes().await.unwrap().to_vec();
+        assert!(body.len() < 2048, "{export}: {} bytes", body.len());
+        let (st, v) = import(&c, &format!("/feeds/import?id={id}"), body).await;
+        assert_eq!(st, StatusCode::CREATED, "{v}");
+        runs_done(&c, id, 1).await;
+        assert_eq!(entries(&c, id), src, "{export}");
+    }
+}
+
 /// A MISP warninglist: both exports imported with their `misp_type` and `picket_first_seen`
 /// dates; an empty feed's export too; a bad date is a parse error of its value, a key not in
 /// `list` ignored.

@@ -2,7 +2,8 @@
 //!
 //! Core keeps the rules as written and serves them per bundle (`/lists/<bundle>.rules`). This
 //! module copies the rules Picket can express as ordinary entries, each with the rule as its raw
-//! text:
+//! text (a rule with several addresses gives each address a short rule of its own,
+//! [`address_lines`]):
 //!
 //! - **Names.** A rule whose only condition is one `content` (or one `pcre`) on a name buffer
 //!   (`dns.query`, `tls.sni`, `http.host`, or a content with the legacy `http_host` modifier),
@@ -113,55 +114,94 @@ fn syntax() -> Line {
     Line::Items(vec![Item::Error(ErrorReason::Syntax)])
 }
 
+/// A rule's header fields: `action proto src sport dir dst dport`.
+type Header = [String; 7];
+
+/// A rule split into its header fields and options; `None` when it isn't a rule.
+fn split_rule(text: &str) -> Option<(Header, Vec<(String, String)>)> {
+    let open = text.find('(')?;
+    let header = text.get(..open)?;
+    let body = text.get(open.saturating_add(1)..)?.trim_end().strip_suffix(')')?;
+    let head: [String; 7] = header_fields(header).try_into().ok()?;
+    let [action, _, _, _, dir, _, _] = &head;
+    let action = action.to_ascii_lowercase();
+    if !matches!(dir.as_str(), "->" | "<>" | "=>")
+        || (action != "pass" && !BLOCK_ACTIONS.contains(&action.as_str()))
+    {
+        return None;
+    }
+    Some((head, split_options(body)))
+}
+
 /// Reads one non-comment line of a `suricata` file (module docs).
 pub(crate) fn suricata_line(text: &str, strict: bool) -> Line {
-    let Some(open) = text.find('(') else {
+    let Some(([action, _, src, _, _, dst, _], options)) = split_rule(text) else {
         return syntax();
     };
-    let (Some(header), Some(rest)) = (text.get(..open), text.get(open.saturating_add(1)..)) else {
-        return syntax();
-    };
-    let Some(body) = rest.trim_end().strip_suffix(')') else {
-        return syntax();
-    };
-    let head = header_fields(header);
-    let [action, _proto, src, _sport, dir, dst, _dport] = head.as_slice() else {
-        return syntax();
-    };
-    if !matches!(dir.as_str(), "->" | "<>" | "=>") {
-        return syntax();
-    }
-    let (src, dst) = (src.as_str(), dst.as_str());
-    let action = action.to_ascii_lowercase();
-    if action != "pass" && !BLOCK_ACTIONS.contains(&action.as_str()) {
-        return syntax();
-    }
-    let options = split_options(body);
-    if action == "pass" {
+    if action.eq_ignore_ascii_case("pass") {
         return unconverted();
     }
     let Some(rule) = read_options(&options) else {
         return unconverted();
     };
-    let addrs: Vec<IpRange> = [src, dst]
-        .iter()
-        .filter_map(|g| literal_addresses(g))
-        .flatten()
-        .collect();
     match rule.matchers.as_slice() {
-        [] if !addrs.is_empty() => {
-            let mut seen = BTreeSet::new();
-            Line::Items(
+        [] => match addresses(&src, &dst) {
+            addrs if addrs.is_empty() => unconverted(),
+            addrs => Line::Items(
                 addrs
                     .into_iter()
-                    .filter(|r| seen.insert(r.to_text()))
-                    .map(|r| Item::Rule(ip_indicator(r)))
+                    .map(|(_, range)| Item::Rule(ip_indicator(range)))
                     .collect(),
-            )
-        }
-        [_, ..] if !has_literal(src) && !has_literal(dst) => name_rules(&rule, strict),
+            ),
+        },
+        [_, ..] if !has_literal(&src) && !has_literal(&dst) => name_rules(&rule, strict),
         _ => unconverted(),
     }
+}
+
+/// The literal addresses of a rule's source and destination groups, each range once, where it
+/// first appears, and whether that is the destination.
+fn addresses(src: &str, dst: &str) -> Vec<(bool, IpRange)> {
+    let mut seen = BTreeSet::new();
+    [(false, src), (true, dst)]
+        .into_iter()
+        .filter_map(|(dst, group)| Some((dst, literal_addresses(group)?)))
+        .flat_map(|(dst, addrs)| addrs.into_iter().map(move |range| (dst, range)))
+        .filter(|(_, range)| seen.insert(range.to_text()))
+        .collect()
+}
+
+/// The text each rule of a rule with several addresses keeps, for each of its header's addresses
+/// in the order [`suricata_line`] gives their rules (read only for a line that gives several): the
+/// rule for that address alone (written as its entry's key, so it reads back whatever the feed
+/// wrote, such as a zone), with its action, direction,
+/// `gid`, `sid` and `rev` and nothing else (`alert ip any any -> 192.0.2.1 any (sid:1; rev:2;)`).
+/// The whole rule in every one would take space growing with the square of the line; the other
+/// options don't change what Picket reads. The rules share the rule's `sid`, so each still names
+/// the rule it came from.
+pub(crate) fn address_lines(text: &str) -> Option<Vec<String>> {
+    let ([action, _, src, _, dir, dst, _], options) = split_rule(text)?;
+    let ids: String = ["gid", "sid", "rev"]
+        .iter()
+        .filter_map(|k| {
+            let (_, v) = options.iter().find(|(n, _)| n.eq_ignore_ascii_case(k))?;
+            let n: u32 = v.trim().parse().ok()?;
+            Some(format!("{k}:{n}; "))
+        })
+        .collect();
+    let lines = addresses(&src, &dst)
+        .into_iter()
+        .map(|(on_dst, range)| {
+            let address = range.to_text();
+            let (s, d) = if on_dst {
+                ("any", address.as_str())
+            } else {
+                (address.as_str(), "any")
+            };
+            format!("{action} ip {s} any {dir} {d} any ({})", ids.trim_end())
+        })
+        .collect();
+    Some(lines)
 }
 
 /// True when an address group holds a literal address, negated or not: its addresses narrow
