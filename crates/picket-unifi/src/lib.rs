@@ -32,6 +32,8 @@ pub use client::{ApiKey, Client, Reply, Timeouts, Trust};
 pub mod code {
     pub const UNREACHABLE: &str = "unreachable";
     pub const TIMEOUT: &str = "timeout";
+    /// A write went out and no reply came: the controller may have made it.
+    pub const NO_REPLY: &str = "no_reply";
     pub const TLS_UNTRUSTED: &str = "tls_untrusted";
     pub const UNAUTHORIZED: &str = "unauthorized";
     pub const FORBIDDEN: &str = "forbidden";

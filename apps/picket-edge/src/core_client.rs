@@ -500,10 +500,14 @@ impl CoreClient {
     }
 
     /// `POST /v1/unifi/inventory`: the edge's read of its controller, gzip JSON (#729). `Ok`
-    /// once core answers 200; [`ClientError::Status`] 400/413 means core can't take this read.
-    pub async fn post_unifi_inventory(&self, gz_body: Bytes) -> Result<(), ClientError> {
-        self.post_gzip_json(paths::UNIFI_INVENTORY, gz_body).await?;
-        Ok(())
+    /// with core's acknowledgement once it answers 200; [`ClientError::Status`] 400/413 means
+    /// core can't take this read.
+    pub async fn post_unifi_inventory(
+        &self,
+        gz_body: Bytes,
+    ) -> Result<picket_api::unifi::InventoryAck, ClientError> {
+        let body = self.post_gzip_json(paths::UNIFI_INVENTORY, gz_body).await?;
+        serde_json::from_slice(&body).map_err(|e| ClientError::Invalid(crate::diag::cap(e)))
     }
 
     /// `POST /v1/unifi/topology`: one site's timestamped topology, gzip JSON (#729). `Ok` with

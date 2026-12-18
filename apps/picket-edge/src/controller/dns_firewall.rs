@@ -748,6 +748,7 @@ fn is_pass_abort_error(e: &ControllerError) -> bool {
             | code::UNCONFIRMED
             | code::UNREACHABLE
             | code::TIMEOUT
+            | code::NO_REPLY
             | code::UNAUTHORIZED
             | code::FORBIDDEN
             | code::TLS_UNTRUSTED

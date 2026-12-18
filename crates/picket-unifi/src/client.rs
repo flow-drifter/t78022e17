@@ -328,12 +328,22 @@ impl Client {
         .filter(|a| !local || a.ip().is_loopback())
         .take(4)
         .collect();
+        self.connect_any(addrs).await
+    }
+
+    /// A connection to the first of `addrs` that completes a trusted handshake. Another address
+    /// may present the trusted certificate (a stale record): the key goes only after a trusted
+    /// handshake, and an untrusted one is the error reported.
+    async fn connect_any(&self, addrs: Vec<std::net::SocketAddr>) -> Result<SendRequest<Full<Bytes>>, Error> {
         let mut last = Error::new(code::UNREACHABLE, "no address for the controller");
         for a in addrs {
             match self.handshake(a).await {
                 Ok(sender) => return Ok(sender),
-                Err(e) if e.code == code::TLS_UNTRUSTED => return Err(e),
-                Err(e) => last = e,
+                Err(e) => {
+                    if e.code == code::TLS_UNTRUSTED || last.code != code::TLS_UNTRUSTED {
+                        last = e;
+                    }
+                }
             }
         }
         Err(last)
@@ -393,6 +403,7 @@ impl Client {
 
     /// Sends one request and reads its reply, at most `max` bytes. A GET that fails on a reused
     /// connection is sent once more on a fresh one; a write never is (it may have been applied).
+    /// A write whose reply doesn't come is `no_reply`: it may have been made.
     pub async fn call(
         &self,
         method: Method,
@@ -403,6 +414,16 @@ impl Client {
         let mut slot = self.conn.lock().await;
         let reused = slot.take().filter(|s| !s.is_closed() && s.is_ready());
         let retry = method == Method::GET;
+        let lost = |e: Error| {
+            if retry {
+                e
+            } else {
+                Error::new(
+                    code::NO_REPLY,
+                    format!("no reply to the write ({e}); it may have been made"),
+                )
+            }
+        };
         let resp = match reused {
             Some(mut s) => match tokio::time::timeout(
                 self.timeouts.response,
@@ -412,8 +433,8 @@ impl Client {
             {
                 Ok(Ok(r)) => Some((r, s)),
                 _ if retry => None,
-                Ok(Err(e)) => return Err(Error::new(code::UNREACHABLE, e)),
-                Err(_) => return Err(Error::new(code::TIMEOUT, "no reply in time")),
+                Ok(Err(e)) => return Err(lost(Error::new(code::UNREACHABLE, e))),
+                Err(_) => return Err(lost(Error::new(code::TIMEOUT, "no reply in time"))),
             },
             None => None,
         };
@@ -428,8 +449,8 @@ impl Client {
                 .await
                 {
                     Ok(Ok(r)) => (r, s),
-                    Ok(Err(e)) => return Err(Error::new(code::UNREACHABLE, e)),
-                    Err(_) => return Err(Error::new(code::TIMEOUT, "no reply in time")),
+                    Ok(Err(e)) => return Err(lost(Error::new(code::UNREACHABLE, e))),
+                    Err(_) => return Err(lost(Error::new(code::TIMEOUT, "no reply in time"))),
                 }
             }
         };
@@ -657,6 +678,27 @@ mod tests {
         }
         assert!(client("https://192.0.2.1", roots()).is_ok());
         assert!(client("https://192.0.2.1", Trust::Pin([0; 32])).is_ok());
+    }
+
+    /// An address that presents another certificate leaves the next one to try; with none
+    /// trusted, the untrusted certificate is the error. Nothing is sent before a trusted handshake.
+    #[cfg(feature = "testkit")]
+    #[tokio::test]
+    async fn an_untrusted_address_leaves_the_next_to_try() {
+        use crate::testkit::Server;
+        let other = Server::start(vec![], std::time::Duration::ZERO).await;
+        let ours = Server::start(vec![], std::time::Duration::ZERO).await;
+        let client = Client::new(&ours.url(), "k", Trust::Pin(ours.leaf_sha256), "test/1").unwrap();
+        assert!(client.connect_any(vec![other.addr, ours.addr]).await.is_ok());
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        for addrs in [vec![other.addr, closed], vec![closed, other.addr]] {
+            let e = client.connect_any(addrs).await.unwrap_err();
+            assert_eq!(e.code, code::TLS_UNTRUSTED, "{e}");
+        }
+        assert!(other.with(|s| s.requests.is_empty()));
     }
 
     #[test]

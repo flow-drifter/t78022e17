@@ -20,7 +20,8 @@
 //!   or reported as a gap; it stays where it was while either list fails for a moment, so the
 //!   next read covers the interval again.
 //! - **Gaps** are explicit: past [`MAX_HISTORY_PAGES`] pages the older part is `truncated`, a
-//!   controller without the event list makes the interval `unsupported`, one without a readable
+//!   controller without the event list makes the interval `unsupported` (`forbidden` when it
+//!   refuses it), one without a readable
 //!   timeline `ports_unsupported`, `ports_forbidden` or `ports_unrecognised`, and an edge away
 //!   for longer than the backfill leaves `backfill_bound`.
 //! - **Port events first**: the controller's topology can show a client or device on its old
@@ -29,6 +30,9 @@
 //!   event's place, and the snapshot is sent once it agrees (with the name, network and
 //!   addresses a port event doesn't carry) or the lag has passed and it still disagrees.
 //!   A MAC that leaves while held back may get no snapshot departure.
+//! - **Roams during a read**: a wireless place that a wireless event after the read started
+//!   contradicts (the client roamed or left after the active list was read) is held back the
+//!   same way ([`roamed`]), until the next read.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -108,6 +112,8 @@ fn history_event(w: &LogEntry, kind: TopologyKind, now_ms: i64) -> Option<Topolo
 #[derive(Debug, Default)]
 pub struct History {
     pub events: Vec<TopologyEvent>,
+    /// Where the read started: what history [`batch`] drops reaches back to.
+    pub since_ms: i64,
     /// The interval read in full.
     pub covered: Option<(i64, i64)>,
     pub gaps: Vec<TopologyGap>,
@@ -128,6 +134,7 @@ pub async fn read_history(
     let mut malformed = false;
     let mut out = History {
         supported: true,
+        since_ms,
         ..Default::default()
     };
     let mut oldest = now_ms;
@@ -141,17 +148,24 @@ pub async fn read_history(
             .await?;
         let list = match super::client::decode::<LogPage>(&path, &reply) {
             Ok(l) => l.data,
-            Err(e) if e.code == code::NOT_FOUND => {
+            Err(e) => {
+                // Missing or refused is no moment's failure: the interval is a gap, and the
+                // cursor moves on.
+                let reason = match e.code.as_str() {
+                    code::NOT_FOUND => "unsupported",
+                    code::FORBIDDEN | code::UNAUTHORIZED => "forbidden",
+                    _ => return Err(e),
+                };
                 return Ok(History {
+                    since_ms,
                     gaps: vec![TopologyGap {
                         from_ms: since_ms,
                         to_ms: now_ms,
-                        reason: "unsupported".into(),
+                        reason: reason.into(),
                     }],
                     ..Default::default()
                 });
             }
-            Err(e) => return Err(e),
         };
         let n = list.len();
         let mut fresh = false;
@@ -324,7 +338,10 @@ pub fn history_start(cursor: Option<crate::state::HistoryCursor>, now_ms: i64) -
                 reason: "backfill_bound".into(),
             }),
         ),
-        Some(c) if c.caught_up => ((c.through_ms - TOPOLOGY_OVERLAP_MS).max(floor), None),
+        Some(c) if c.caught_up => {
+            let from = (c.through_ms - TOPOLOGY_OVERLAP_MS).max(floor);
+            (c.resume_ms.map_or(from, |r| r.max(from)), None)
+        }
         Some(c) => (c.through_ms, None),
     }
 }
@@ -339,6 +356,7 @@ pub fn combine(since_ms: i64, now_ms: i64, list: Option<History>, ports: Ports) 
     let ports_cov = (readable && ports.reached > ports_from).then_some((ports_from, ports.reached));
     let mut out = History {
         supported: readable,
+        since_ms,
         ..Default::default()
     };
     let mut list_cov = None;
@@ -414,6 +432,58 @@ pub fn stale(
     out
 }
 
+/// The wireless places of `now` that a wireless event between the read's start (`from_ms`) and
+/// its snapshot (`at_ms`) contradicts (module docs): the client roamed or left after the active
+/// list was read. Each with the place core keeps for it from the latest such event (`None`: it
+/// left).
+pub fn roamed(
+    now: &BTreeMap<String, Place>,
+    events: &[TopologyEvent],
+    from_ms: i64,
+    at_ms: i64,
+) -> BTreeMap<String, Option<Place>> {
+    let mut latest: BTreeMap<&str, &TopologyEvent> = BTreeMap::new();
+    for e in events {
+        if e.source != TopologySource::History
+            || e.device
+            || e.wired != Some(false)
+            || !(from_ms..=at_ms).contains(&e.at_ms)
+        {
+            continue;
+        }
+        // The last of one time wins, as core orders them.
+        let l = latest.entry(e.mac.as_str()).or_insert(e);
+        if e.at_ms >= l.at_ms {
+            *l = e;
+        }
+    }
+    let mut out = BTreeMap::new();
+    for (m, e) in latest {
+        let Some(p) = now.get(m).filter(|p| p.wired == Some(false)) else {
+            continue;
+        };
+        let left = e.kind == TopologyKind::Disconnected;
+        let differs = |event: Option<&String>, place: Option<&String>| event.is_some() && event != place;
+        if !left
+            && e.uplink.ap_mac == p.uplink.ap_mac
+            && !differs(e.uplink.essid.as_ref(), p.uplink.essid.as_ref())
+            && !differs(e.network.as_ref(), p.network.as_ref())
+        {
+            continue;
+        }
+        let kept = (!left).then(|| Place {
+            device: false,
+            name: None,
+            network: e.network.clone(),
+            wired: Some(false),
+            uplink: e.uplink.clone(),
+            ips: vec![],
+        });
+        out.insert(m.to_owned(), kept);
+    }
+    out
+}
+
 /// One site's batch from its snapshot events and history, within [`MAX_TOPOLOGY_EVENTS`]: past
 /// it the oldest history goes, and the interval it held becomes a `truncated` gap.
 pub fn batch(
@@ -443,16 +513,25 @@ pub fn batch(
         let room = MAX_TOPOLOGY_EVENTS - t.events.len();
         if h.events.len() > room {
             h.events.sort_by_key(|e| std::cmp::Reverse(e.at_ms));
+            let newest = h.events.first().map_or(h.since_ms, |e| e.at_ms);
             h.events.truncate(room);
-            if let Some((from, to)) = h.covered {
-                let kept_from = h.events.last().map_or(to, |e| e.at_ms).clamp(from, to);
-                h.gaps.push(TopologyGap {
-                    from_ms: from,
-                    to_ms: kept_from,
-                    reason: "truncated".into(),
-                });
-                h.covered = Some((kept_from, to));
-            }
+            // Dropped, with or without an interval read in full: no event there is complete.
+            let (from, kept_from) = match h.covered {
+                Some((from, to)) => {
+                    let kept_from = h.events.last().map_or(to, |e| e.at_ms).clamp(from, to);
+                    h.covered = Some((kept_from, to));
+                    (from, kept_from)
+                }
+                None => (
+                    h.since_ms,
+                    h.events.last().map_or(newest, |e| e.at_ms).max(h.since_ms),
+                ),
+            };
+            h.gaps.push(TopologyGap {
+                from_ms: from,
+                to_ms: kept_from,
+                reason: "truncated".into(),
+            });
         }
         if let Some((from, to)) = h.covered {
             t.history_from_ms = Some(from);
@@ -645,6 +724,7 @@ mod tests {
         crate::state::HistoryCursor {
             through_ms,
             caught_up: true,
+            resume_ms: None,
         }
     }
 
@@ -669,12 +749,46 @@ mod tests {
                 crate::state::HistoryCursor {
                     through_ms,
                     caught_up: false,
+                    resume_ms: None,
                 },
             );
             cursor = serde_json::from_slice(&serde_json::to_vec(&cursor).unwrap()).unwrap();
             let saved = crate::state::TopologyCursor::get(cursor.as_ref(), "g", "s");
             assert_eq!(history_start(saved, now), (through_ms, None));
         }
+        // A read after a completed one that stops inside the overlap: the next goes on from where
+        // it stopped, not from the overlap's start again, until one passes the end.
+        let mut cursor = None;
+        crate::state::TopologyCursor::advance(&mut cursor, "g", "s", complete(c));
+        let mut from = c - TOPOLOGY_OVERLAP_MS;
+        for step in [60_000, 120_000] {
+            assert_eq!(
+                history_start(crate::state::TopologyCursor::get(cursor.as_ref(), "g", "s"), now).0,
+                from
+            );
+            let partial = crate::state::HistoryCursor {
+                through_ms: from + step,
+                caught_up: false,
+                resume_ms: None,
+            };
+            crate::state::TopologyCursor::advance(&mut cursor, "g", "s", partial);
+            cursor = serde_json::from_slice(&serde_json::to_vec(&cursor).unwrap()).unwrap();
+            from += step;
+        }
+        let saved = crate::state::TopologyCursor::get(cursor.as_ref(), "g", "s").unwrap();
+        assert_eq!(
+            (saved.through_ms, saved.caught_up),
+            (c, true),
+            "the acknowledged end stays"
+        );
+        assert_eq!(history_start(Some(saved), now).0, from);
+        crate::state::TopologyCursor::advance(&mut cursor, "g", "s", complete(c + 1));
+        assert_eq!(
+            history_start(crate::state::TopologyCursor::get(cursor.as_ref(), "g", "s"), now).0,
+            c + 1 - TOPOLOGY_OVERLAP_MS,
+            "a read past the end overlaps it again"
+        );
+
         let old = now - TOPOLOGY_BACKFILL_MS - 5;
         let (since, gap) = history_start(Some(complete(old)), now);
         assert_eq!(since, now - TOPOLOGY_BACKFILL_MS);
@@ -705,12 +819,20 @@ mod tests {
         let mut events: Vec<_> = (0..n).map(ev).collect();
         events[0] = port_ev("p:lost", 1000, "02:00:00:00:00:01", Some(8));
         let h = History {
-            events,
+            events: events.clone(),
+            since_ms: 500,
             covered: Some((500, 1000 + n)),
             gaps: vec![],
             supported: true,
         };
-        let t = batch("b1".into(), "g1", "s1", Some(("r", 5, snap)), Some(h), None);
+        let t = batch(
+            "b1".into(),
+            "g1",
+            "s1",
+            Some(("r", 5, snap.clone())),
+            Some(h),
+            None,
+        );
         assert_eq!(t.events.len(), MAX_TOPOLOGY_EVENTS);
         let tracker = Tracker::default();
         assert!(
@@ -721,6 +843,23 @@ mod tests {
         assert_eq!(t.history_from_ms, Some(kept_from));
         assert_eq!(t.gaps.len(), 1);
         assert_eq!((t.gaps[0].from_ms, t.gaps[0].to_ms), (500, kept_from));
+        assert!(t.check().is_ok(), "{:?}", t.check());
+        // Without an interval read in full (no port timeline) the dropped part is a gap too.
+        let h = History {
+            events,
+            since_ms: 500,
+            covered: None,
+            gaps: vec![],
+            supported: false,
+        };
+        let t = batch("b2".into(), "g1", "s1", Some(("r", 5, snap)), Some(h), None);
+        assert_eq!(t.history_from_ms, None);
+        let g: Vec<_> = t
+            .gaps
+            .iter()
+            .map(|g| (g.from_ms, g.to_ms, g.reason.as_str()))
+            .collect();
+        assert_eq!(g, [(500, kept_from, "truncated")]);
         assert!(t.check().is_ok(), "{:?}", t.check());
     }
 
@@ -755,6 +894,7 @@ mod tests {
                 wired: Some(false),
                 ..port_ev("h:wifi", 2_500, "aa:00:00:00:00:02", None)
             }],
+            since_ms: since,
             covered: Some((since, now)),
             gaps: vec![],
             supported: true,
@@ -968,6 +1108,107 @@ mod tests {
 
     /// A new controller generation reusing the site id starts from nothing: no snapshot base,
     /// no history cursor, so nothing the old controller said is diffed against or resumed.
+    /// A wireless client that roamed or left after the active list was read is held back with
+    /// the place its event gives; an event before the read, or one that agrees, holds nothing.
+    #[test]
+    fn a_roam_during_the_read_holds_back_the_snapshot() {
+        let wifi = |ap: &str| Place {
+            device: false,
+            name: Some("phone".into()),
+            network: Some("n1".into()),
+            wired: Some(false),
+            uplink: Uplink {
+                ap_mac: Some(ap.into()),
+                essid: Some("home".into()),
+                ..Default::default()
+            },
+            ips: vec![],
+        };
+        let now = BTreeMap::from([
+            ("aa:00:00:00:00:01".to_owned(), wifi("f0:00:00:00:00:01")),
+            ("aa:00:00:00:00:02".to_owned(), wifi("f0:00:00:00:00:01")),
+            ("aa:00:00:00:00:03".to_owned(), wifi("f0:00:00:00:00:01")),
+            ("aa:00:00:00:00:04".to_owned(), wifi("f0:00:00:00:00:01")),
+        ]);
+        let ev = |mac: &str, at: i64, kind: TopologyKind, ap: Option<&str>| TopologyEvent {
+            key: format!("h:{mac}:{at}"),
+            at_ms: at,
+            mac: mac.into(),
+            kind,
+            source: TopologySource::History,
+            network: Some("n1".into()),
+            wired: Some(false),
+            uplink: Uplink {
+                ap_mac: ap.map(Into::into),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (start, at) = (1_000, 2_000);
+        let events = [
+            // Roamed during the read, then roamed again.
+            ev(
+                "aa:00:00:00:00:01",
+                1_200,
+                TopologyKind::Roamed,
+                Some("f0:00:00:00:00:09"),
+            ),
+            ev(
+                "aa:00:00:00:00:01",
+                1_500,
+                TopologyKind::Roamed,
+                Some("f0:00:00:00:00:02"),
+            ),
+            // Left during the read.
+            ev("aa:00:00:00:00:02", 1_300, TopologyKind::Disconnected, None),
+            // Before the read started.
+            ev(
+                "aa:00:00:00:00:03",
+                900,
+                TopologyKind::Roamed,
+                Some("f0:00:00:00:00:02"),
+            ),
+            // As the snapshot has it.
+            ev(
+                "aa:00:00:00:00:04",
+                1_400,
+                TopologyKind::Connected,
+                Some("f0:00:00:00:00:01"),
+            ),
+            // Two at one time: the last counts, as core orders them.
+            ev(
+                "aa:00:00:00:00:03",
+                1_600,
+                TopologyKind::Connected,
+                Some("f0:00:00:00:00:01"),
+            ),
+            ev("aa:00:00:00:00:03", 1_600, TopologyKind::Disconnected, None),
+            // Another network on the same access point.
+            TopologyEvent {
+                network: Some("n2".into()),
+                ..ev(
+                    "aa:00:00:00:00:05",
+                    1_700,
+                    TopologyKind::Connected,
+                    Some("f0:00:00:00:00:01"),
+                )
+            },
+        ];
+        let mut now = now;
+        now.insert("aa:00:00:00:00:05".to_owned(), wifi("f0:00:00:00:00:01"));
+        let held = roamed(&now, &events, start, at);
+        assert_eq!(held.len(), 4, "{held:?}");
+        assert_eq!(held["aa:00:00:00:00:03"], None);
+        assert_eq!(
+            held["aa:00:00:00:00:05"].as_ref().unwrap().network.as_deref(),
+            Some("n2")
+        );
+        let moved = held["aa:00:00:00:00:01"].as_ref().unwrap();
+        assert_eq!(moved.uplink.ap_mac.as_deref(), Some("f0:00:00:00:00:02"));
+        assert_eq!(moved.wired, Some(false));
+        assert_eq!(held["aa:00:00:00:00:02"], None, "it left");
+    }
+
     #[test]
     fn another_generation_has_no_base_or_cursor() {
         let mut t = Tracker::default();
@@ -998,8 +1239,8 @@ mod tests {
         crate::state::TopologyCursor::advance(&mut c, "g1", "s1", complete(100));
         crate::state::TopologyCursor::advance(&mut c, "g1", "s1", complete(50));
         assert_eq!(
-            crate::state::TopologyCursor::get(c.as_ref(), "g1", "s1"),
-            Some(complete(100)),
+            crate::state::TopologyCursor::get(c.as_ref(), "g1", "s1").map(|c| (c.through_ms, c.caught_up)),
+            Some((100, true)),
             "never back"
         );
         assert_eq!(crate::state::TopologyCursor::get(c.as_ref(), "g2", "s1"), None);

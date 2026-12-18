@@ -476,9 +476,17 @@ fn merge_client(e: &mut ClientInfo, c: &WClient, active: bool) -> Result<(), Con
         e.wired = w;
     }
     e.last_seen = e.last_seen.max(c.last_seen);
-    let mut ips: BTreeSet<IpAddr> = e.ips.iter().copied().collect();
+    // An active client has the addresses the active list gives it now: its known record's
+    // reservation or last address may be another device's.
+    let mut ips: BTreeSet<IpAddr> = if active {
+        BTreeSet::new()
+    } else {
+        e.ips.iter().copied().collect()
+    };
     ips.extend(addr(c.ip.as_deref()));
-    ips.extend(addr(c.fixed_ip.as_deref()));
+    if !active {
+        ips.extend(addr(c.fixed_ip.as_deref()));
+    }
     ips.extend(c.last_ipv6.iter().filter_map(|a| addr(Some(a))));
     e.ips = ips.into_iter().take(MAX_ADDRESSES).collect();
     if active {
@@ -749,6 +757,31 @@ mod tests {
         assert_eq!(read(1), (true, Some(8)));
         assert_eq!(read(5), (true, Some(8)), "provisioning");
         assert_eq!(read(0), (false, Some(7)), "offline");
+    }
+
+    /// An active client has the addresses the active list gives it; its known record's
+    /// reservation and last addresses count only while it is offline.
+    #[test]
+    fn an_active_client_has_only_its_live_addresses() {
+        let known = WClient {
+            ip: Some("192.168.1.20".into()),
+            fixed_ip: Some("192.168.1.30".into()),
+            last_ipv6: vec!["fd00::20".into()],
+            ..Default::default()
+        };
+        let mut offline = ClientInfo::default();
+        merge_client(&mut offline, &known, false).unwrap();
+        let ips = |c: &ClientInfo| c.ips.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(ips(&offline), ["192.168.1.20", "192.168.1.30", "fd00::20"]);
+        let live = WClient {
+            ip: Some("192.168.1.40".into()),
+            fixed_ip: Some("192.168.1.30".into()),
+            last_ipv6: vec!["fd00::40".into()],
+            ..Default::default()
+        };
+        let mut active = offline.clone();
+        merge_client(&mut active, &live, true).unwrap();
+        assert_eq!(ips(&active), ["192.168.1.40", "fd00::40"]);
     }
 
     #[test]

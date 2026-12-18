@@ -143,6 +143,9 @@ pub struct State {
     pub copy_nat_create: bool,
     /// The next list read after a create fails (500).
     pub fail_read_after_create: bool,
+    /// The next write (not a GET) is made, and its connection closed without a reply (the
+    /// answer lost on the way).
+    pub lose_write_reply: bool,
     /// Every NAT list read is answered with this, 200.
     pub nat_list_reply: Option<Value>,
     /// One response per window, with a missing response simulating a stalled request.
@@ -1073,7 +1076,7 @@ impl Server {
                             tokio::time::sleep(delay).await;
                             let r = handle(req, &st).await;
                             inf.fetch_sub(1, SeqCst);
-                            Ok::<_, std::convert::Infallible>(r)
+                            r.ok_or("the reply is lost")
                         }
                     });
                     #[expect(clippy::let_underscore_must_use, reason = "the client may hang up")]
@@ -1103,7 +1106,8 @@ impl Server {
     }
 }
 
-async fn handle(req: Request<Incoming>, st: &Mutex<State>) -> Response<Full<Bytes>> {
+/// `None`: the connection closes without a reply ([`State::lose_write_reply`]).
+async fn handle(req: Request<Incoming>, st: &Mutex<State>) -> Option<Response<Full<Bytes>>> {
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
     let query = req.uri().query().unwrap_or("").to_owned();
@@ -1115,9 +1119,14 @@ async fn handle(req: Request<Incoming>, st: &Mutex<State>) -> Response<Full<Byte
         .ok()
         .and_then(|b| serde_json::from_slice(&b.to_bytes()).ok())
         .unwrap_or(Value::Null);
+    let mut lost = false;
     let answer = {
         let mut s = st.lock().unwrap();
         s.log(&method, &path, &query);
+        if method != Method::GET && s.lose_write_reply {
+            s.lose_write_reply = false;
+            lost = true;
+        }
         if authorised
             && method == Method::GET
             && path.ends_with("/ports/history/timeline")
@@ -1132,10 +1141,15 @@ async fn handle(req: Request<Incoming>, st: &Mutex<State>) -> Response<Full<Byte
     let Some((status, body)) = answer else {
         return std::future::pending().await;
     };
+    if lost {
+        return None;
+    }
     let body = body.map_or_else(Vec::new, |v| serde_json::to_vec(&v).unwrap());
-    Response::builder()
-        .status(status)
-        .header("content-type", "application/json")
-        .body(Full::new(Bytes::from(body)))
-        .unwrap()
+    Some(
+        Response::builder()
+            .status(status)
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(body)))
+            .unwrap(),
+    )
 }

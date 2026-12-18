@@ -17,7 +17,8 @@
 //! - **Inventory** goes to core whole (`POST /v1/unifi/inventory`, gzip JSON) over the edge's
 //!   own session client, complete or not: core builds assignments only from complete reads, and
 //!   takes an incomplete one for status. `applied.controller_refresh` names a refresh request once
-//!   a read it started was sent.
+//!   core stored a read it started as the snapshot; one core kept its older snapshot over is
+//!   retried as an incomplete read is.
 //! - **Writes** ([`mod@write`]) are made once each, in manifest order, and reported in
 //!   `applied.controller_writes` until the manifest drops them. A write asked under another
 //!   controller generation than the config in force waits (core's manifest can run ahead of the
@@ -369,6 +370,8 @@ pub struct Worker {
     dns_fw_dpi_disabled: bool,
     /// Untracked `PicketEdge:` firewall policies found on the last pass (alert-only).
     dns_fw_untracked: Vec<UntrackedResource>,
+    /// Creates without an id that no rule answers to yet ([`nat::Context::absent`]).
+    nat_absent: BTreeMap<String, i64>,
     /// Write results not yet in `state.json` (a save failed): saved before any other write.
     unsaved: BTreeMap<String, WriteResult>,
 }
@@ -423,6 +426,7 @@ impl Worker {
             dns_fw_held: BTreeSet::new(),
             dns_fw_dpi_disabled: false,
             dns_fw_untracked: Vec::new(),
+            nat_absent: BTreeMap::new(),
             unsaved: BTreeMap::new(),
         }
     }
@@ -727,9 +731,12 @@ impl Worker {
             site: last.site.as_ref().map(|s| s.name.clone()),
             generation: cfg.generation.clone(),
             now: jiff::Timestamp::now().as_second(),
+            boot: crate::assignment::Now::read().boot,
+            absent: std::mem::take(&mut self.nat_absent),
         };
         let store = StateStore(Arc::clone(&self.edge), cfg.clone(), req);
         let out = nat::reconcile(&client, &ctx, &req.nat, &req.nat_rules, &st.unifi_nat, &store).await;
+        self.nat_absent.clone_from(&out.absent);
         if out.read_ok {
             if !self.edge.state.is_trial() {
                 self.sync_unifi_state_ledger(&cfg, ctx.site.as_deref(), &out.rules, &out.live_descriptions)
@@ -1367,6 +1374,16 @@ impl Worker {
                             })),
                             d.created,
                         ),
+                        // Core couldn't confirm its grant before a request, which wasn't sent:
+                        // the write waits for the next pass, as above (a merge stopped between
+                        // its requests goes on from there).
+                        Err(e) if e.code == code::UNCONFIRMED => {
+                            tracing::debug!("a controller write waits: {}", e.detail);
+                            let id = w.id.clone();
+                            self.save_state(move |s| s.unifi_writes_started.retain(|x| *x != id))
+                                .await;
+                            break;
+                        }
                         Err(e) => failed(e),
                     }
                 }
@@ -1541,31 +1558,38 @@ impl Worker {
             if self.dns_fw_due.is_none() {
                 self.dns_fw_due = Some(Instant::now());
             }
+            // The redirects are checked after each complete read, whatever asked for it.
+            self.nat_due = Some(Instant::now());
             if let Some(ref nat_rules) = live_nat {
                 self.reconcile_live_nat_after_read(&cfg, &inv, nat_rules).await;
             }
         }
-        let sent = match body {
+        // Whether core took it, and whether it replaced the snapshot with it.
+        let (sent, stored) = match body {
             Ok(body) => match core.post_unifi_inventory(body).await {
-                Ok(()) => true,
+                Ok(ack) => (true, ack.stored),
                 Err(ClientError::Status(s @ (400 | 413))) => {
                     tracing::warn!("core refused the controller read ({s}); reading again later");
-                    false
+                    (false, false)
                 }
                 Err(e) => {
                     tracing::debug!("sending the controller read: {e}");
-                    false
+                    (false, false)
                 }
             },
             Err(e) => {
                 tracing::warn!("encoding the controller read: {}", crate::diag::cap(e));
-                false
+                (false, false)
             }
         };
         let now = Instant::now();
         let every = Duration::from_secs(u64::from(cfg.refresh_s)).max(self.t.min_refresh);
         if inv.complete && sent {
             self.send_topology(&core, batches).await;
+        }
+        // A complete read core kept its older snapshot over (it lacks a capability that one had)
+        // answers no refresh: it is retried as an incomplete one is.
+        if inv.complete && stored {
             self.backoff = self.t.retry;
             self.next_read = Some(now + every);
             if let Some(r) = refresh {
@@ -1695,7 +1719,11 @@ impl Worker {
             let ports = self
                 .topology
                 .pending_ports(generation, &site.id, &b.events, now_ms);
-            let held = topology::stale(&places, Some(&ports), at_ms);
+            let mut held = topology::stale(&places, Some(&ports), at_ms);
+            let started_ms = inv.started_at.as_millisecond();
+            for (m, p) in topology::roamed(&places, &b.events, started_ms, at_ms) {
+                held.entry(m).or_insert(p);
+            }
             b.events.retain(|e| {
                 e.source != picket_api::unifi::TopologySource::Snapshot || !held.contains_key(&e.mac)
             });
@@ -1707,6 +1735,7 @@ impl Worker {
                 cursor: cursor.map(|through_ms| crate::state::HistoryCursor {
                     through_ms,
                     caught_up: through_ms >= now_ms,
+                    resume_ms: None,
                 }),
             });
         }
