@@ -87,13 +87,15 @@ type GlobSeg = "**" | (string | null)[];
 
 /** A pattern's segments, with `\*` and `\\` read as literals (any other `\` is itself). */
 function globSegs(pattern: string): GlobSeg[] {
-  const segs: (string | null)[][] = [[]];
+  let cur: (string | null)[] = [];
+  const segs = [cur];
   for (let i = 0; i < pattern.length; i++) {
     const c = pattern[i];
-    const cur = segs[segs.length - 1];
     if (c === "\\" && (pattern[i + 1] === "*" || pattern[i + 1] === "\\")) cur.push(pattern[++i]);
-    else if (c === "/") segs.push([]);
-    else cur.push(c === "*" ? null : c);
+    else if (c === "/") {
+      cur = [];
+      segs.push(cur);
+    } else cur.push(c === "*" ? null : c);
   }
   return segs.map((t) => (t.length === 2 && t[0] === null && t[1] === null ? "**" : t));
 }

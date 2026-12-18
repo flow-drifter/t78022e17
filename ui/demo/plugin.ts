@@ -30,7 +30,10 @@ function readBody(req: IncomingMessage): Promise<Body> {
     let size = 0;
     req.on("data", (c: Buffer) => {
       size += c.length;
-      if (size <= BODY_LIMIT) return void chunks.push(c);
+      if (size <= BODY_LIMIT) {
+        chunks.push(c);
+        return;
+      }
       chunks.length = 0;
       resolve("too_large");
     });

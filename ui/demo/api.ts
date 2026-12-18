@@ -523,7 +523,7 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
       if (span === null) return badWindow;
       const device = deviceMacOf(s, q.get("device"));
       const profile = q.get("profile");
-      const records = inWindow(s, q, span, now).filter((r) => (device ? r.device === device : profile ? r.profile === profile : true));
+      const records = inWindow(s, q, span, now).filter((r) => (device ? r.device === device : !profile || r.profile === profile));
       const d = decisionLines(records, span, now);
       const devices = new Map<string, { key: string; queries: number; blocked: number }>();
       for (const r of records) {
