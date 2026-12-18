@@ -123,17 +123,14 @@ function textFrame(text: string): Buffer {
   const payload = Buffer.from(text, "utf8");
   const n = payload.length;
   // FIN and the text opcode, then the length: in 7 bits, or 126 and 16 bits, or 127 and 64 bits.
-  const head = Buffer.alloc(n < 126 ? 2 : n < 0x1_0000 ? 4 : 10);
-  head[0] = 0x81;
-  if (n < 126) {
-    head[1] = n;
-  } else if (n < 0x1_0000) {
-    head[1] = 126;
+  if (n < 126) return Buffer.concat([Buffer.from([0x81, n]), payload]);
+  if (n <= 0xffff) {
+    const head = Buffer.from([0x81, 126, 0, 0]);
     head.writeUInt16BE(n, 2);
-  } else {
-    head[1] = 127;
-    head.writeBigUInt64BE(BigInt(n), 2);
+    return Buffer.concat([head, payload]);
   }
+  const head = Buffer.from([0x81, 127, 0, 0, 0, 0, 0, 0, 0, 0]);
+  head.writeBigUInt64BE(BigInt(n), 2);
   return Buffer.concat([head, payload]);
 }
 
