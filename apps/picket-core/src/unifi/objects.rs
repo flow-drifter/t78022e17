@@ -223,12 +223,11 @@ pub async fn reconcile(state: &AppState, model: &Model, inputs: &Inputs) -> Core
             continue;
         };
         let (e, generation) = (edge.clone(), c.generation.clone());
-        let (reads, multi_site, deletions, recent) = state
+        let (reads, deletions, recent) = state
             .db
             .read(move |db| {
                 Ok::<_, crate::error::CoreError>((
                     store::last_reads(db, &e)?,
-                    store::multi_site_since_complete(db, &e)?,
                     store::deletions(db, &e, &generation)?,
                     store::recent_writes(db, &e, &generation, now)?,
                 ))
@@ -239,9 +238,11 @@ pub async fn reconcile(state: &AppState, model: &Model, inputs: &Inputs) -> Core
         };
         let inv = &snap.inventory;
         let want = plan(inv, &caps, model, &deletions);
-        // The newest request for the same change decides when to ask again, and the newest the edge
-        // answered whether it failed.
-        let last = |op: &WriteOp| recent.iter().find(|w| &w.op == op);
+        // The newest non-expired request for the same change decides when to ask again, and the
+        // newest the edge answered whether it failed. Explicitly expired writes (from a profile
+        // delete/recreate) release their slot so a recreated profile does not wait out WRITE_TTL_S;
+        // a late edge acknowledgement flips the row to accepted/verified and stops reissuing.
+        let last = |op: &WriteOp| recent.iter().find(|w| &w.op == op && w.state != "expired");
         let answered = |op: &WriteOp| {
             recent
                 .iter()
@@ -252,7 +253,7 @@ pub async fn reconcile(state: &AppState, model: &Model, inputs: &Inputs) -> Core
             .filter_map(|op| answered(op).filter(|w| w.state == "failed").map(|w| (op, w)))
             .collect();
         alerts.extend(problems(edge, inv, model, &deletions, &failed));
-        let usable = super::api::recent_read(&c, multi_site, reads.1.as_ref(), now).is_ok()
+        let usable = super::api::recent_read(&c, reads.1.as_ref(), now).is_ok()
             && !snap.ahead_of(now)
             && snap.expires_at(&c) > now.as_second();
         let ops: Vec<WriteOp> = want

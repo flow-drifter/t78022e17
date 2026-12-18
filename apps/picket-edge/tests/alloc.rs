@@ -749,7 +749,9 @@ fn the_profile_choice_allocates_nothing_after_decoding() {
             );
         }
         assert_eq!(
-            picket_edge::assignment::have(&edge).as_deref(),
+            picket_edge::assignment::have(&edge)
+                .as_ref()
+                .map(|l| l.id.as_str()),
             Some(id.as_str()),
             "the stored assignment is the one in use"
         );

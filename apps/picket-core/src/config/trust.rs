@@ -296,20 +296,41 @@ pub fn fingerprint(der: &[u8]) -> String {
 /// keyed by store and certificate fingerprint. An unused store calls for none; a store whose
 /// certificates don't read is a configuration error, not an alert.
 pub fn expiry_alerts(m: &Model, now: jiff::Timestamp) -> Vec<crate::alerts::RaiseSpec> {
+    expiry_alerts_with_controllers(m, &[], now)
+}
+
+/// Like [`expiry_alerts`], also counting UniFi controllers whose `trust_store` names a store so a
+/// certificate used only by a UniFi controller raises the normal expiry warning and expired alert.
+pub fn expiry_alerts_with_controllers(
+    m: &Model,
+    controllers: &[crate::unifi::Controller],
+    now: jiff::Timestamp,
+) -> Vec<crate::alerts::RaiseSpec> {
     use crate::alerts::{RaiseSpec, Severity};
     let now = now.as_second();
     let soon = now.saturating_add(EXPIRY_WARNING_DAYS * 86_400);
     let mut out = Vec::new();
     for (id, store) in &m.trust_stores {
-        let used_by = super::refs::of(m, super::model::EntityKind::TrustStore, id).used_by;
-        if used_by.is_empty() {
-            continue;
-        }
-        let Ok(certs) = parse(&store.pem) else { continue };
-        let users: Vec<serde_json::Value> = used_by
+        let mut users: Vec<serde_json::Value> = super::refs::of(m, super::model::EntityKind::TrustStore, id)
+            .used_by
             .iter()
             .map(|u| serde_json::json!({"kind": u.kind, "id": u.id, "name": u.name}))
             .collect();
+        for c in controllers
+            .iter()
+            .filter(|c| c.trust_store.as_deref() == Some(id.as_str()))
+        {
+            let name = m.edges.get(&c.edge).map(|e| e.name.as_str());
+            users.push(serde_json::json!({
+                "kind": "unifi_controller",
+                "id": c.edge,
+                "name": name,
+            }));
+        }
+        if users.is_empty() {
+            continue;
+        }
+        let Ok(certs) = parse(&store.pem) else { continue };
         for c in &certs {
             let (kind, severity, verb) = if c.not_after <= now {
                 (EXPIRED_KIND, Severity::Critical, "expired")
@@ -356,10 +377,12 @@ pub fn reconcile_in(
     ch: &mut crate::alerts::Changes,
 ) -> rusqlite::Result<()> {
     use std::collections::BTreeMap;
-    let wanted: BTreeMap<String, crate::alerts::RaiseSpec> = expiry_alerts(m, now)
-        .into_iter()
-        .map(|s| (s.dedupe_key.clone(), s))
-        .collect();
+    let controllers = crate::unifi::store::controllers(tx)?;
+    let wanted: BTreeMap<String, crate::alerts::RaiseSpec> =
+        expiry_alerts_with_controllers(m, &controllers, now)
+            .into_iter()
+            .map(|s| (s.dedupe_key.clone(), s))
+            .collect();
     let open: BTreeMap<String, serde_json::Value> = {
         let mut st = tx.prepare(
             "SELECT dedupe_key, details_json FROM alerts WHERE state = 'open' AND kind IN (?1, ?2)",

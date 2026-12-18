@@ -752,6 +752,11 @@ impl Worker {
         let (Some(client), Some((cfg, _))) = (self.client.clone(), self.built.clone()) else {
             return;
         };
+        if !granted(&cfg, req.authority.as_ref()) {
+            self.nat_seen = Some((req.nat.clone(), req.nat_rules.clone(), req.authority.clone()));
+            self.nat_due = None;
+            return;
+        }
         // The site's path name comes from a complete read (one is due on start).
         let Some(last) = self.last.clone() else {
             if self.next_read.is_none() {
@@ -1604,6 +1609,18 @@ impl Worker {
             batches.clear();
         }
         self.set_condition(inv.error.as_ref());
+        if inv
+            .error
+            .as_ref()
+            .is_some_and(|e| e.code == picket_api::unifi::MULTI_SITE)
+        {
+            // A controller reporting multiple sites invalidates any cached single-site state
+            // immediately so writes, NAT and DNS firewall passes cannot act on stale site info.
+            self.last = None;
+            self.last_at = None;
+            self.nat_due = None;
+            self.dns_fw_due = None;
+        }
         if inv.complete {
             self.edge.assignment.record_boot_read(&inv.read_id, started_boot);
             self.remember_devices(&inv);

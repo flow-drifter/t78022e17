@@ -10335,6 +10335,10 @@ export type WriteView = {
      */
     edge: string;
     error?: ControllerError | null;
+    /**
+     * The controller generation this write was requested under.
+     */
+    generation: string;
     id: string;
     op: WriteOp;
     reported_at?: string | null;

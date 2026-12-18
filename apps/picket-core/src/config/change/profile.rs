@@ -70,11 +70,14 @@ impl Handler for Profile {
     }
 
     fn write(tx: &Transaction<'_>, m: &Model, id: &str) -> Result<()> {
-        write_profile(tx, &m.profiles[id])
+        write_profile(tx, &m.profiles[id])?;
+        crate::unifi::store::expire_unwanted_writes(tx)?;
+        Ok(())
     }
 
     fn delete_rows(tx: &Transaction<'_>, _now: jiff::Timestamp, id: &str) -> Result<()> {
         tx.execute("DELETE FROM profiles WHERE id = ?1", [id])?;
+        crate::unifi::store::expire_unwanted_writes(tx)?;
         Ok(())
     }
 }

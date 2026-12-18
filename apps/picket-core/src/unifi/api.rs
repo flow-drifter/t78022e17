@@ -170,6 +170,7 @@ pub fn check_controller(edge: &str, b: &ControllerBody, model: &Model, now: &str
         refresh_s,
         max_age_s,
         updated_at: now.to_owned(),
+        multi_site_refused: false,
     })
 }
 
@@ -210,9 +211,11 @@ async fn put_controller(
     ApiQuery(edit): ApiQuery<ControllerEdit>,
     ApiJson(body): ApiJson<ControllerBody>,
 ) -> ApiResult<Json<ControllerView>> {
-    let now = s.clock.now_ts();
+    let now_ts = s.clock.now();
+    let now = crate::util::ts(&now_ts);
     let e = edge.clone();
-    let (c, model) =
+    let alerts = s.alerts.clone();
+    let (c, model, ch) =
         s.db.write(move |db| {
             let tx = db.transaction()?;
             let model = crate::config::store::load_model(&tx)?;
@@ -228,10 +231,14 @@ async fn put_controller(
             }
             let checked = check_controller(&e, &body, &model, &now)?;
             let c = store::put_controller(&tx, &checked)?;
+            let mut ch = crate::alerts::Changes::default();
+            crate::config::trust::reconcile_in(&tx, &alerts, &model, now_ts, &mut ch)?;
             tx.commit()?;
-            Ok::<_, CoreError>((c, model))
+            alerts.committed(&ch);
+            Ok::<_, CoreError>((c, model, ch))
         })
         .await?;
+    s.alerts.announce(ch);
     s.edges.publisher.trigger(Some(&edge));
     Ok(Json(controller_view(&c, &model)))
 }
@@ -328,7 +335,7 @@ pub struct AssignmentWaiting {
     pub previous_until: Option<String>,
 }
 
-fn waiting(s: &AppState, edge: &str, issued: &super::Issued) -> Option<AssignmentWaiting> {
+fn waiting(s: &AppState, edge: &str, c: &Controller, issued: &super::Issued) -> Option<AssignmentWaiting> {
     let (served, decision) = s.edges.publisher.served(edge);
     let (served, held) = (served?, decision.held?);
     let profiles = super::lacking(&issued.assignment, &served.config);
@@ -340,7 +347,7 @@ fn waiting(s: &AppState, edge: &str, issued: &super::Issued) -> Option<Assignmen
             .assignment
             .as_ref()
             .filter(|l| l.id != issued.lease.id)
-            .map(|l| ts_of(l.expires_at.saturating_sub(super::HANDOVER_S))),
+            .map(|l| ts_of(super::handover_at(l, c.max_age_s))),
     })
 }
 
@@ -391,11 +398,7 @@ async fn status(State(s): State<SharedState>) -> ApiResult<Json<StatusView>> {
                 .collect::<rusqlite::Result<_>>()?;
             let mut reads = BTreeMap::new();
             for e in edges {
-                let r = (
-                    store::last_reads(c, &e)?,
-                    store::multi_site_since_complete(c, &e)?,
-                );
-                reads.insert(e, r);
+                reads.insert(e.clone(), store::last_reads(c, &e)?);
             }
             Ok::<_, CoreError>((reads, store::edge_states(c)?, names))
         })
@@ -429,22 +432,28 @@ async fn status(State(s): State<SharedState>) -> ApiResult<Json<StatusView>> {
                 freshness,
             };
             let issued = super::issue(&inputs, &model, def);
-            let (applied, applied_at) = states
+            let (applied, applied_lease, applied_at) = states
                 .get(&def.id)
-                .map(|st| (st.3.clone(), st.4.clone()))
+                .map(|st| {
+                    (
+                        st.applied_id.clone(),
+                        st.applied_lease.clone(),
+                        st.applied_at.clone(),
+                    )
+                })
                 .unwrap_or_default();
             let state = match &issued {
                 None => AssignmentState::Missing,
                 Some(i) if i.lease.expires_at <= now.as_second() => AssignmentState::Expired,
-                Some(i) if applied.as_deref() == Some(i.lease.id.as_str()) => AssignmentState::Active,
+                Some(i) if super::lease_applied(applied_lease.as_ref(), &i.lease) => AssignmentState::Active,
                 Some(_) => AssignmentState::Pending,
             };
-            let ((last, complete), multi_site) = reads.remove(&c.edge).unwrap_or_default();
+            let (last, complete) = reads.remove(&c.edge).unwrap_or_default();
             Some(EdgeStatus {
                 edge: def.id.clone(),
                 name: def.name.clone(),
                 controller: controller_view(c, &model),
-                ready: recent_read(c, multi_site, complete.as_ref(), now).is_ok(),
+                ready: recent_read(c, complete.as_ref(), now).is_ok(),
                 last_read: last.map(read_view),
                 last_complete_read: complete.map(read_view),
                 site,
@@ -454,7 +463,7 @@ async fn status(State(s): State<SharedState>) -> ApiResult<Json<StatusView>> {
                 applied,
                 applied_at,
                 state,
-                waiting: issued.as_ref().and_then(|i| waiting(&s, &def.id, i)),
+                waiting: issued.as_ref().and_then(|i| waiting(&s, &def.id, c, i)),
             })
         })
         .collect();
@@ -1551,6 +1560,8 @@ pub struct WriteActivation {
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct WriteView {
     pub id: String,
+    /// The controller generation this write was requested under.
+    pub generation: String,
     /// The edge whose controller it was sent to.
     pub edge: String,
     pub op: WriteOp,
@@ -1634,13 +1645,13 @@ fn write_view(
             active: current
                 && verified_at.is_some_and(|v| {
                     let snap = inputs.snapshots.get(&e.id);
-                    let applied = states.get(&e.id).and_then(|st| st.3.as_deref());
+                    let applied = states.get(&e.id).and_then(|st| st.applied_lease.as_ref());
                     let current_issued = issued
                         .entry(e.id.clone())
                         .or_insert_with(|| super::issue(inputs, model, e));
                     current_issued.as_ref().is_some_and(|i| {
                         i.lease.expires_at > now.as_second()
-                            && applied == Some(i.lease.id.as_str())
+                            && super::lease_applied(applied, &i.lease)
                             && i.observed_at >= v
                             && snap.is_some_and(|x| x.read_id == i.read_id && w.op.confirmed_by(&x.inventory))
                     })
@@ -1650,6 +1661,7 @@ fn write_view(
         .collect();
     WriteView {
         id: w.id,
+        generation: w.generation,
         edge: w.edge,
         op: w.op,
         requested_at: w.requested_at,
@@ -1782,18 +1794,17 @@ async fn list_writes(
     ))
 }
 
-/// `multi_site`: a read since the newest complete one reported more than one site
-/// ([`store::multi_site_since_complete`]).
+/// Checks whether `c` is ready to accept writes: not under a multi-site refusal and backed by a
+/// recent complete read.
 pub(super) fn recent_read<'a>(
     c: &Controller,
-    multi_site: bool,
     complete: Option<&'a store::ReadRow>,
     now: jiff::Timestamp,
 ) -> CoreResult<&'a store::ReadRow> {
     // A controller that now lists more than one site is no longer one Picket supports: the
     // snapshot keeps its lease, but nothing new is written until a supported read succeeds,
     // whatever other reads fail meanwhile.
-    if multi_site {
+    if c.multi_site_refused {
         return Err(CoreError::ConflictCode(
             "multi_site_unsupported",
             "the controller's latest read lists more than one site; Picket supports only single-site controllers"
@@ -1838,18 +1849,13 @@ async fn create_write(
         .into());
     }
     let e = body.edge.clone();
-    let ((_, complete), multi_site) =
-        s.db.read(move |c| {
-            Ok::<_, CoreError>((
-                store::last_reads(c, &e)?,
-                store::multi_site_since_complete(c, &e)?,
-            ))
-        })
-        .await?;
+    let (_, complete) =
+        s.db.read(move |c| store::last_reads(c, &e).map_err(CoreError::from))
+            .await?;
     // What a recent complete read of this controller found: one from before a
     // reconciliation stopped, or from another controller (its reads are gone), says nothing.
     let now = inputs.now;
-    let complete = recent_read(&c, multi_site, complete.as_ref(), now)?;
+    let complete = recent_read(&c, complete.as_ref(), now)?;
     let Some(snap) = inputs
         .snapshots
         .get(&body.edge)
@@ -2391,6 +2397,7 @@ mod tests {
                 refresh_s: 300,
                 max_age_s: 3600,
                 updated_at: now_s.clone(),
+                multi_site_refused: false,
             },
         );
         inputs.snapshots.insert("e1".into(), snap);
@@ -2398,13 +2405,14 @@ mod tests {
         let mut states = BTreeMap::new();
         states.insert(
             "e1".into(),
-            (
-                Some(now_s.clone()),
-                None,
-                Some(now_s.clone()),
-                Some(expected_issued.lease.id.clone()),
-                None,
-            ),
+            store::EdgeStateRow {
+                assignment_id: Some(now_s.clone()),
+                read_id: None,
+                observed_at: Some(now_s.clone()),
+                applied_id: Some(expected_issued.lease.id.clone()),
+                applied_lease: Some(expected_issued.lease.clone()),
+                applied_at: None,
+            },
         );
         let mk = |id: &str, name: &str, verified: bool| store::WriteRow {
             id: id.into(),

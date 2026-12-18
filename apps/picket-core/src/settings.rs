@@ -621,10 +621,19 @@ pub fn release_keys() -> Vec<String> {
 // Storage
 
 /// Settings whose default is more open than what an admin may have set: the resolver core asks
-/// (system DNS), and the group the DNSSEC audit sends every audited name to (#72: Cloudflare's by
-/// default, where an admin may have chosen a resolver of their own to keep those names). A stored
-/// row of one that can't be read must never fall back to its default: [`unreadable_fail_closed`].
-pub const FAIL_CLOSED: &[&str] = &["resolver", "dnssec.group"];
+/// (system DNS), the group the DNSSEC audit sends every audited name to (Cloudflare's by default,
+/// where an admin may have chosen a resolver of their own to keep those names), and the service
+/// bind addresses (`None` binds every interface, where an admin may have bound a specific address).
+/// A stored row of one that can't be read must never fall back to its default:
+/// [`unreadable_fail_closed`].
+pub const FAIL_CLOSED: &[&str] = &[
+    "resolver",
+    "dnssec.group",
+    "web.bind",
+    "downloads.bind",
+    "metrics.bind",
+    "edge_api.bind",
+];
 
 /// The [`FAIL_CLOSED`] settings whose stored row can't be read (not JSON, or not a value of its
 /// type): the shared references refuse to load while any is, so core's resolver builds no client
@@ -656,8 +665,8 @@ pub fn unreadable_fail_closed(conn: &Connection) -> Result<Vec<String>> {
 mod fail_closed_tests {
     use super::*;
 
-    /// A stored resolver or DNSSEC audit group that can't be read is reported, never its open
-    /// default.
+    /// A stored resolver, DNSSEC audit group, or bind address that can't be read is reported, never
+    /// its open default.
     #[test]
     fn unreadable_resolvers_are_reported() {
         let c = Connection::open_in_memory().unwrap();
@@ -665,11 +674,22 @@ mod fail_closed_tests {
             .unwrap();
         assert!(unreadable_fail_closed(&c).unwrap().is_empty());
         c.execute_batch(
-            "INSERT INTO settings VALUES ('web.bind', '{oops'), ('resolver', '42'),
+            "INSERT INTO settings VALUES ('web.bind', '{oops'), ('downloads.bind', '\"not-an-ip\"'),
+             ('metrics.bind', '123'), ('edge_api.bind', 'true'), ('resolver', '42'),
              ('dnssec.audit.enabled', 'nope'), ('dnssec.group', '42')",
         )
         .unwrap();
-        assert_eq!(unreadable_fail_closed(&c).unwrap(), ["dnssec.group", "resolver"]);
+        assert_eq!(
+            unreadable_fail_closed(&c).unwrap(),
+            [
+                "dnssec.group",
+                "downloads.bind",
+                "edge_api.bind",
+                "metrics.bind",
+                "resolver",
+                "web.bind",
+            ]
+        );
     }
 }
 

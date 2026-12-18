@@ -400,7 +400,7 @@ pub fn report(edge: &Edge) -> Vec<NetworkStatus> {
 
 /// [`report`] evaluated against a specific [`crate::edge::ActiveState`] so the reported controller
 /// generation always belongs to the same active state as the policy being reported.
-pub(crate) fn report_in(edge: &Edge, active: &crate::edge::ActiveState) -> Vec<NetworkStatus> {
+pub fn report_in(edge: &Edge, active: &crate::edge::ActiveState) -> Vec<NetworkStatus> {
     let Some(cfg) = active.config.as_ref() else {
         return Vec::new();
     };

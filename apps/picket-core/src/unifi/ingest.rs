@@ -193,10 +193,16 @@ pub async fn inventory(
             );
         }
     }
+    let is_multi_site = inv
+        .error
+        .as_ref()
+        .is_some_and(|e| e.code == picket_api::unifi::MULTI_SITE);
     match store(&state, &peer.edge_id, &peer.fingerprint, inv).await {
         Ok(Some(ack)) => {
-            if ack.stored {
+            if ack.stored || is_multi_site {
                 state.edges.publisher.trigger(Some(&peer.edge_id));
+            }
+            if ack.stored {
                 let (dir, edge) = (state.data_dir.join("unifi-icons"), peer.edge_id.clone());
                 let listed =
                     tokio::task::spawn_blocking(move || super::icons::list_uploads(&dir, &edge, &uploads))
@@ -308,6 +314,15 @@ pub async fn store(
             };
             let (stored, lost, enriched) = store_complete_site(&tx, &ctx, &inv, &mut ch)?;
             ack.stored = stored;
+            if inv
+                .error
+                .as_ref()
+                .is_some_and(|e| e.code == picket_api::unifi::MULTI_SITE)
+            {
+                super::store::set_multi_site_refused(&tx, &edge, true)?;
+            } else if stored {
+                super::store::set_multi_site_refused(&tx, &edge, false)?;
+            }
             super::store::prune_reads(&tx, &edge)?;
             record_read_alert(&tx, &ctx, &inv, lost, &mut ch)?;
             tx.commit()?;

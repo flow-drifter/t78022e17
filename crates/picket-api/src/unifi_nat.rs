@@ -42,6 +42,8 @@ pub const MAX_APPLIED_NETWORKS: usize = MAX_NETWORK_POLICIES + MAX_REDIRECTED_NE
 pub const MAX_NAT_INTENTS: usize = 2 * MAX_REDIRECTED_NETWORKS;
 /// Most rules Picket created that one manifest lists ([`NatRule`]), and one report carries.
 pub const MAX_NAT_RULES: usize = 512;
+/// Most conflicting administrator NAT rule ids reported per intent in [`NatResult::conflicts`].
+pub const MAX_NAT_CONFLICTS: usize = 16;
 /// The port DNS clients send to; the only destination port the managed rule matches.
 pub const DNS_PORT: u16 = 53;
 /// The description prefix of a NAT rule Picket creates (`PicketEdge:DNS[<16-hex-marker>]` = 32

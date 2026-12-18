@@ -178,9 +178,9 @@ pub struct Have {
     /// so core takes it as the approved edge's own; `None` while the edge has no usable key.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secrets_key: Option<EdgeSecretsKey>,
-    /// The UniFi assignment the edge applies now (#729), by id; `None` while it applies none.
+    /// The UniFi assignment lease the edge applies now (#729); `None` while it applies none.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub assignment: Option<String>,
+    pub assignment: Option<crate::unifi::AssignmentLease>,
 }
 
 /// An edge's hybrid secrets key, public half (decision record 0131).

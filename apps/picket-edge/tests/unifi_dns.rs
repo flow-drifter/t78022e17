@@ -1058,7 +1058,12 @@ async fn assignments_that_stop_granting_end_their_allows() {
 
     // A lease that lapses while held: refused at its end, allows revoked, conflicts cleared.
     let id = env.assign(&assignment(), 8).await;
-    assert_eq!(picket_edge::assignment::have(&edge).as_deref(), Some(id.as_str()));
+    assert_eq!(
+        picket_edge::assignment::have(&edge)
+            .as_ref()
+            .map(|l| l.id.as_str()),
+        Some(id.as_str())
+    );
     edge.allows
         .upsert(allow("own", 1, "kids", "192.168.10.5"))
         .unwrap();

@@ -166,13 +166,19 @@ impl Published {
     }
 
     /// A replacement edge may need to fetch the previous policy from scratch.
-    /// Keep its exact targets and sealed envelope when updating the manifest.
+    /// Keep its exact targets and sealed envelope when updating the manifest, dropping the
+    /// envelope when `config` no longer references any secret (e.g. after removing a replaced
+    /// UniFi controller).
     fn with_manifest(
         &self,
         mut manifest: Manifest,
         decision: Decision,
         config: EdgeConfig,
     ) -> Option<Candidate> {
+        let keep_secrets = super::render::config_has_secrets(&config);
+        if !keep_secrets {
+            manifest.secrets = None;
+        }
         let config_bytes = picket_api::ids::canonical_json(&serde_json::to_value(&config).ok()?);
         picket_api::edge_limits::check_object(&config_bytes).ok()?;
         manifest.config = picket_api::ids::object_id(&config_bytes);
@@ -185,17 +191,29 @@ impl Published {
                 config_bytes,
                 config_id: manifest.config.clone(),
                 manifest,
-                secrets: self.wanted_secrets.clone(),
+                secrets: if keep_secrets {
+                    self.wanted_secrets.clone()
+                } else {
+                    BTreeMap::new()
+                },
                 missing_heads: self.missing_heads.clone(),
                 missing_verdict_sets: self.missing_verdict_sets.clone(),
-                missing_secrets: self.missing_secrets.clone(),
-                unavailable_secrets: self.unavailable_secrets.clone(),
+                missing_secrets: if keep_secrets {
+                    self.missing_secrets.clone()
+                } else {
+                    Vec::new()
+                },
+                unavailable_secrets: if keep_secrets {
+                    self.unavailable_secrets.clone()
+                } else {
+                    Vec::new()
+                },
                 retire: Vec::new(),
             },
             manifest_bytes,
             manifest_id,
-            envelope: self.envelope.clone(),
-            waiting_for_key: self.waiting_for_key,
+            envelope: keep_secrets.then(|| self.envelope.clone()).flatten(),
+            waiting_for_key: keep_secrets && self.waiting_for_key,
             config_revision: self.config_revision,
             decision,
         })
@@ -709,7 +727,19 @@ impl Publisher {
                 .controller_nat_rules
                 .clone_from(&es.requests.controller_nat_rules);
             let mut config = (*p.config).clone();
-            if super::render::withdraw_networks(&mut config, es) || manifest != p.manifest {
+            let mut config_changed = super::render::withdraw_networks(&mut config, es);
+            // A held config cannot keep polling a replaced or removed controller while Core
+            // rejects its uploads under the new generation.
+            if let Some(held_c) = &config.unifi.controller
+                && es.unifi_controller.as_ref().is_none_or(|now| {
+                    held_c.generation != now.generation
+                        || !super::render::same_controller_identity(held_c, now)
+                })
+            {
+                config.unifi.controller = None;
+                config_changed = true;
+            }
+            if config_changed || manifest != p.manifest {
                 if let Some(c) = p.with_manifest(manifest, decision.clone(), config) {
                     return Some(c);
                 }
@@ -867,6 +897,7 @@ impl Publisher {
             web_listener: shared.web_listener,
             core_ips: shared.core_ips.clone(),
             unifi_controller,
+            previous_unifi_controller: None,
             unifi_issued,
             unifi_networks: crate::unifi::nat::applied(&shared.unifi, &shared.model, def),
             dns_cleanup_pending: crate::unifi::nat::cleanup_pending(&shared.unifi, &shared.model, def),
@@ -912,8 +943,16 @@ impl Publisher {
                 }
             };
             if let Err(e) = store_assignment(state, edge, &mut es).await {
+                let conflict = matches!(e, CoreError::Conflict(_));
                 tracing::warn!(edge, error = %e, "storing the UniFi assignment failed");
                 failed = Some(e);
+                // On a storage error, skip publication for this edge so we never withdraw a valid
+                // lease; on a controller-generation conflict, continue rendering to withdraw the
+                // invalid lease.
+                if !conflict {
+                    self.record_refresh_failure(edge, &def.key, state.clock.instant());
+                    continue;
+                }
             }
             if let Some(decision) = unsupported_edge(&es, def) {
                 self.hold(state, def, &es, None, decision, &mut retire);
@@ -949,57 +988,28 @@ impl Publisher {
             es.bundle_heads = resolved.heads.clone();
             let decision = Decision::of_budget(&def.key, current.is_some(), &resolved);
             budgets.push((edge.clone(), resolved));
-            let rendered = match (&decision.held, current.as_ref()) {
-                // Over its budgets (a bundle new to the edge, or the verdict directories): its
-                // config and targets stay as they are, and the decision says why; its secrets,
-                // release offer and requests still go out (#154).
-                (Some(_), Some(p)) => {
-                    es.requests.assignment.clone_from(&held_lease);
-                    keep(&model, edge, (*p.config).clone(), p.targets(), &es)
-                }
-                // Its first policy waits, but an update can still go out.
-                (Some(_), None) => {
-                    changed.extend(self.hold(state, def, &es, None, decision, &mut retire));
+            let mut cand = match self.build_edge_candidate(
+                RenderCtx {
+                    state,
+                    model: &model,
+                    shared: &shared,
+                    def,
+                    current: current.as_deref(),
+                },
+                decision,
+                held_lease,
+                &mut es,
+                &mut retire,
+            ) {
+                Ok(EdgeBuild::Candidate(cand)) => cand,
+                Ok(EdgeBuild::Held(cand)) => {
+                    changed.extend(cand);
                     continue;
                 }
-                (None, _) => render(&model, edge, &es),
-            };
-            // A hold retires only obsolete installs. Other requests stay with their policy.
-            let built = match rendered {
-                Ok(r) => {
-                    let retiring: Vec<_> = r.retire.iter().map(|x| (edge.clone(), x.clone())).collect();
-                    candidate(edge, r, &shared, current.as_deref(), decision.clone())
-                        .inspect(|_| retire.extend(retiring))
+                Err(e) => {
+                    failed = Some(e);
+                    continue;
                 }
-                Err(e) => Err(e),
-            };
-            let mut cand = match built {
-                Ok(cand) => cand,
-                Err(e) => match Held::of_render(&e) {
-                    // The edge keeps its policy, and the decision says why.
-                    Some(held) => {
-                        tracing::warn!(edge, error = %e, "keeping the previous edge configuration");
-                        es.requests.assignment = held_lease;
-                        changed.extend(self.hold(
-                            state,
-                            def,
-                            &es,
-                            current.as_deref(),
-                            Decision {
-                                held: Some(held),
-                                ..decision
-                            },
-                            &mut retire,
-                        ));
-                        continue;
-                    }
-                    None => {
-                        tracing::warn!(edge, error = %e, "rendering edge configuration failed");
-                        self.record_refresh_failure(edge, &def.key, state.clock.instant());
-                        failed = Some(CoreError::Other(e.into()));
-                        continue;
-                    }
-                },
             };
             // A config held back keeps the revision it was rendered at.
             cand.config_revision = match &cand.decision.held {
@@ -1007,29 +1017,8 @@ impl Publisher {
                 None => Some(revision),
             };
             if let Some(p) = current.filter(|p| p.id == cand.manifest_id) {
-                // The same manifest; what it lacks may be known better now (one read back at start),
-                // and the revision it holds may be newer.
-                let r = &cand.r;
-                let now = (
-                    &r.missing_heads,
-                    &r.missing_verdict_sets,
-                    &r.missing_secrets,
-                    &r.unavailable_secrets,
-                    &r.secrets,
-                    cand.waiting_for_key,
-                    cand.config_revision,
-                );
-                let was = (
-                    &p.missing_heads,
-                    &p.missing_verdict_sets,
-                    &p.missing_secrets,
-                    &p.unavailable_secrets,
-                    &p.wanted_secrets,
-                    p.waiting_for_key,
-                    p.config_revision,
-                );
-                let metadata_changed = now != was;
-                self.refresh_unchanged(state, &p, cand, metadata_changed);
+                let changed_meta = metadata_changed(&p, &cand);
+                self.refresh_unchanged(state, &p, cand, changed_meta);
                 continue;
             }
             // Its decision is recorded when the manifest is swapped in, after the commit.
@@ -1078,6 +1067,72 @@ impl Publisher {
             self.publish(state, changed, retire).await?;
         }
         failed.map_or(Ok(()), Err)
+    }
+
+    /// Renders or holds one edge's candidate manifest.
+    fn build_edge_candidate(
+        &self,
+        ctx: RenderCtx<'_>,
+        decision: Decision,
+        held_lease: Option<picket_api::unifi::AssignmentLease>,
+        es: &mut EdgeState,
+        retire: &mut Vec<(String, super::render::Retire)>,
+    ) -> CoreResult<EdgeBuild> {
+        let edge = &ctx.def.id;
+        let rendered = match (&decision.held, ctx.current) {
+            // Over its budgets (a bundle new to the edge, or the verdict directories): its
+            // config and targets stay as they are, and the decision says why; its secrets,
+            // release offer and requests still go out (#154).
+            (Some(_), Some(p)) => {
+                es.requests.assignment.clone_from(&held_lease);
+                keep(ctx.model, edge, (*p.config).clone(), p.targets(), es)
+            }
+            // Its first policy waits, but an update can still go out.
+            (Some(_), None) => {
+                return Ok(EdgeBuild::Held(
+                    self.hold(ctx.state, ctx.def, es, None, decision, retire),
+                ));
+            }
+            (None, _) => {
+                es.previous_unifi_controller = ctx.current.and_then(|p| p.config.unifi.controller.clone());
+                render(ctx.model, edge, es)
+            }
+        };
+        // A hold retires only obsolete installs. Other requests stay with their policy.
+        let built = match rendered {
+            Ok(r) => {
+                let retiring: Vec<_> = r.retire.iter().map(|x| (edge.clone(), x.clone())).collect();
+                candidate(edge, r, ctx.shared, ctx.current, decision.clone())
+                    .inspect(|_| retire.extend(retiring))
+            }
+            Err(e) => Err(e),
+        };
+        match built {
+            Ok(cand) => Ok(EdgeBuild::Candidate(cand)),
+            Err(e) => match Held::of_render(&e) {
+                // The edge keeps its policy, and the decision says why.
+                Some(held) => {
+                    tracing::warn!(edge, error = %e, "keeping the previous edge configuration");
+                    es.requests.assignment = held_lease;
+                    Ok(EdgeBuild::Held(self.hold(
+                        ctx.state,
+                        ctx.def,
+                        es,
+                        ctx.current,
+                        Decision {
+                            held: Some(held),
+                            ..decision
+                        },
+                        retire,
+                    )))
+                }
+                None => {
+                    tracing::warn!(edge, error = %e, "rendering edge configuration failed");
+                    self.record_refresh_failure(edge, &ctx.def.key, ctx.state.clock.instant());
+                    Err(CoreError::Other(e.into()))
+                }
+            },
+        }
     }
 
     /// A fresh decision can belong to a new device even when the bytes match.
@@ -1476,6 +1531,42 @@ impl Publisher {
     }
 }
 
+struct RenderCtx<'a> {
+    state: &'a SharedState,
+    model: &'a crate::config::Model,
+    shared: &'a SharedInputs,
+    def: &'a crate::config::model::EdgeDef,
+    current: Option<&'a Published>,
+}
+
+enum EdgeBuild {
+    Candidate(Candidate),
+    Held(Option<Candidate>),
+}
+
+fn metadata_changed(p: &Published, cand: &Candidate) -> bool {
+    let r = &cand.r;
+    let now = (
+        &r.missing_heads,
+        &r.missing_verdict_sets,
+        &r.missing_secrets,
+        &r.unavailable_secrets,
+        &r.secrets,
+        cand.waiting_for_key,
+        cand.config_revision,
+    );
+    let was = (
+        &p.missing_heads,
+        &p.missing_verdict_sets,
+        &p.missing_secrets,
+        &p.unavailable_secrets,
+        &p.wanted_secrets,
+        p.waiting_for_key,
+        p.config_revision,
+    );
+    now != was
+}
+
 /// Decides `r`'s envelope, sealing a new one when its secrets changed, and fills its manifest.
 /// `Err(RenderError::TooLarge)` when the edge would refuse the envelope or the finished manifest
 /// (decision record 0130), and `Err(RenderError::CannotSeal)` when its secrets can't be sealed to
@@ -1494,7 +1585,7 @@ fn candidate(
     let key = shared.keys.get(edge);
     let cur_env = current.and_then(|p| p.envelope.clone());
     let plan = plan_envelope(&r, key, cur_env.as_deref());
-    let envelope = match (plan, key) {
+    let envelope = match (&plan, key) {
         (EnvelopePlan::Keep, _) => cur_env,
         (EnvelopePlan::Seal, Some(key)) => {
             let sealed = seal(edge, key, &r.secrets, &shared.secrets)?;
@@ -1509,6 +1600,49 @@ fn candidate(
         }
         _ => None,
     };
+    // When keeping the previous envelope while the controller key is readable or unavailable,
+    // never publish a controller config whose key revision disagrees with the kept envelope or
+    // gives a new controller its predecessor's key. An absent controller secret goes out with an
+    // empty revision as before.
+    if plan == EnvelopePlan::Keep
+        && let Some(c) = r.config.unifi.controller.as_ref()
+        && let Some(sec) = crate::unifi::controller_secret(c)
+        && (r.secrets.contains_key(&sec) || r.unavailable_secrets.contains(&sec))
+    {
+        let env_rev = envelope.as_ref().and_then(|e| e.revisions.get(&sec));
+        let matches_env = !c.api_key_revision.is_empty() && env_rev == Some(&c.api_key_revision);
+        if !matches_env {
+            let reusable = current
+                .and_then(|p| p.config.unifi.controller.as_ref())
+                .filter(|prev| {
+                    prev.generation == c.generation
+                        && super::render::same_controller_identity(prev, c)
+                        && !prev.api_key_revision.is_empty()
+                        && env_rev == Some(&prev.api_key_revision)
+                })
+                .map(|prev| prev.api_key_revision.clone());
+            if let Some(rev) = reusable {
+                if let Some(ctrl) = r.config.unifi.controller.as_mut() {
+                    ctrl.api_key_revision = rev;
+                }
+                let value =
+                    serde_json::to_value(&r.config).map_err(|e| RenderError::Serialize(e.to_string()))?;
+                let config_bytes = picket_api::ids::canonical_json(&value);
+                picket_api::edge_limits::check_object(&config_bytes).map_err(too_large)?;
+                let config_id = picket_api::ids::object_id(&config_bytes);
+                r.config_bytes = config_bytes;
+                r.config_id = config_id.clone();
+                r.manifest.config = config_id;
+            } else {
+                return Err(RenderError::CannotSeal {
+                    edge: edge.to_owned(),
+                    reason:
+                        "cannot seal the UniFi controller API key while another required secret is unavailable"
+                            .into(),
+                });
+            }
+        }
+    }
     let waiting_for_key = matches!(plan_envelope(&r, key, None), EnvelopePlan::WaitingForKey);
     r.manifest.secrets = envelope.as_ref().map(|e| SecretsRef {
         id: e.id.clone(),
@@ -2388,5 +2522,136 @@ mod tests {
             p.decision_for("e1", "fp1", t0 + RETRY_AFTER + Duration::from_secs(1)),
             CachedDecision::Ready(None, _)
         ));
+    }
+
+    /// #748 items 3 & 9: When `EnvelopePlan::Keep` retains the existing envelope because another
+    /// required secret is unavailable, `candidate` never publishes a new `api_key_revision` with
+    /// an old envelope and never allows a replacement controller to receive its predecessor's key.
+    #[test]
+    fn candidate_keeps_controller_key_revision_and_envelope_consistent() {
+        let k = EdgeKey {
+            id: "k1".into(),
+            public: picket_api::envelope::PublicKey::new(
+                [7; picket_api::envelope::X25519_PUBLIC_LEN],
+                [7; picket_api::envelope::ML_KEM_768_PUBLIC_LEN],
+            ),
+        };
+        let mut shared = SharedInputs {
+            secrets: BTreeMap::new(),
+            keys: BTreeMap::from([("e1".into(), k)]),
+            bundle_heads: BTreeMap::new(),
+            head_sizes: BTreeMap::new(),
+            needed: BTreeSet::new(),
+            overlay_parts: BTreeMap::new(),
+            verdict_sets: BTreeMap::new(),
+            verdict_directories: 0,
+            verdict_overlays: BTreeMap::new(),
+            release: None,
+            lanca_root: String::new(),
+            web_listener: None,
+            core_ips: Vec::new(),
+            unifi: crate::unifi::Inputs::default(),
+            model: Arc::new(crate::config::Model::default()),
+        };
+        shared.secrets.insert(
+            "unifi_key".into(),
+            Read::Value {
+                value: "new-secret".into(),
+                revision: "r2".into(),
+            },
+        );
+        shared.secrets.insert(
+            "other_sec".into(),
+            Read::Unavailable("external secret source unreachable".into()),
+        );
+
+        let make_ctrl = |url: &str, generation: &str, rev: &str| picket_api::unifi::ControllerConfig {
+            generation: generation.into(),
+            url: url.into(),
+            api_key: format!("{}unifi_key}}", picket_lookup::secrets::SECRET_PREFIX),
+            api_key_revision: rev.into(),
+            ..Default::default()
+        };
+
+        let mut cur_cfg = EdgeConfig::default();
+        cur_cfg.unifi.controller = Some(make_ctrl("https://192.0.2.1", "g1", "r1"));
+        let cur_env = Arc::new(sealed("k1", &[("unifi_key", "r1"), ("other_sec", "o1")]));
+        let current = Published {
+            edge: "e1".into(),
+            id: "1".repeat(64),
+            bytes: Bytes::new(),
+            published_at: String::new(),
+            manifest: Manifest::default(),
+            config_id: "2".repeat(64),
+            config_bytes: Bytes::new(),
+            config_published_at: String::new(),
+            config_revision: None,
+            config: Arc::new(cur_cfg),
+            wanted_secrets: cur_env.revisions.clone(),
+            envelope: Some(Arc::clone(&cur_env)),
+            waiting_for_key: false,
+            missing_heads: Vec::new(),
+            missing_verdict_sets: Vec::new(),
+            missing_secrets: Vec::new(),
+            unavailable_secrets: Vec::new(),
+        };
+
+        // 1. Same controller & generation with external rotation (r1 -> r2) while other_sec is
+        //    unavailable: candidate keeps cur_env (r1) and reverts api_key_revision to r1 so the
+        //    published config and envelope remain consistent.
+        let mut r_same_gen = rendered(&[("unifi_key", "r2")], &["other_sec"]);
+        r_same_gen.config.unifi.controller = Some(make_ctrl("https://192.0.2.1", "g1", "r2"));
+        let cand = candidate("e1", r_same_gen, &shared, Some(&current), Decision::default()).unwrap();
+        assert_eq!(
+            cand.r.config.unifi.controller.as_ref().unwrap().api_key_revision,
+            "r1",
+            "must revert api_key_revision to match the kept envelope"
+        );
+        assert_eq!(cand.envelope.as_ref().unwrap().revisions["unifi_key"], "r1");
+        assert_eq!(
+            cand.r.manifest.config,
+            picket_api::ids::object_id(&cand.r.config_bytes)
+        );
+
+        // 2. Rotated generation (g1 -> g2) while other_sec is unavailable: cannot seal r2 and must
+        //    not publish (g2, r2) with old envelope r1 -> returns CannotSeal so publisher holds.
+        let mut r_new_gen = rendered(&[("unifi_key", "r2")], &["other_sec"]);
+        r_new_gen.config.unifi.controller = Some(make_ctrl("https://192.0.2.1", "g2", "r2"));
+        let err = candidate("e1", r_new_gen, &shared, Some(&current), Decision::default())
+            .err()
+            .expect("new generation with unsealable key must not publish mismatched envelope");
+        assert!(matches!(err, RenderError::CannotSeal { .. }), "{err}");
+
+        // 3. Replacement controller (url1 -> url2, g1 -> g2) while unifi_key itself is unavailable:
+        //    must return CannotSeal and never send predecessor's sealed key to replacement console.
+        let mut r_replaced = rendered(&[], &["unifi_key", "other_sec"]);
+        r_replaced.config.unifi.controller = Some(make_ctrl("https://192.0.2.2", "g2", ""));
+        let err = candidate("e1", r_replaced, &shared, Some(&current), Decision::default())
+            .err()
+            .expect("replacement controller must not reuse predecessor's key");
+        assert!(matches!(err, RenderError::CannotSeal { .. }), "{err}");
+
+        // 4. Absent controller secret alongside another already-sealed secret ("nothing changed"
+        //    EnvelopePlan::Keep): must still publish with an empty api_key_revision instead of
+        //    freezing the edge with CannotSeal.
+        let mut cur_absent_cfg = EdgeConfig::default();
+        cur_absent_cfg.unifi.controller = Some(make_ctrl("https://192.0.2.1", "g1", ""));
+        let cur_other_env = Arc::new(sealed("k1", &[("other_sec", "o1")]));
+        let current_other = Published {
+            config: Arc::new(cur_absent_cfg),
+            wanted_secrets: cur_other_env.revisions.clone(),
+            envelope: Some(Arc::clone(&cur_other_env)),
+            ..current
+        };
+        let mut r_absent = rendered(&[("other_sec", "o1")], &[]);
+        r_absent.missing_secrets.push("unifi_key".into());
+        r_absent.config.unifi.controller = Some(make_ctrl("https://192.0.2.1", "g1", ""));
+        let cand = candidate("e1", r_absent, &shared, Some(&current_other), Decision::default())
+            .expect("absent controller key must not block policy updates while another secret is sealed");
+        assert_eq!(
+            cand.r.config.unifi.controller.as_ref().unwrap().api_key_revision,
+            ""
+        );
+        assert_eq!(cand.envelope.as_ref().unwrap().revisions["other_sec"], "o1");
     }
 }

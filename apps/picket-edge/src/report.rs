@@ -5,19 +5,18 @@ use picket_api::time::Timestamp;
 
 use crate::convergence::have_configs;
 use crate::dns::interfaces::ReportStamp;
-use crate::edge::Edge;
+use crate::edge::{ActiveState, Edge};
 use crate::hooks::HelperSnapshot;
+use crate::state::State;
 use crate::sysinfo;
 
-/// `have`: the config, bundle heads and verdict-set heads on disk, active first then previous,
-/// plus what is in progress and the newest fetched ETag.
-pub fn have(edge: &Edge) -> Have {
-    let state = edge.state.get();
-    let active = edge.active();
+/// `have` built from one captured `active` and `state` snapshot so `have.config` and
+/// `have.assignment` always come from the same active state across config activation.
+pub fn have_in(edge: &Edge, active: &ActiveState, state: &State) -> Have {
     let conv = edge.convergence.load();
     let hp = edge.hooks.have();
     Have {
-        config: have_configs(&active, &state),
+        config: have_configs(active, state),
         bundles: hp.bundles(),
         verdict_sets: hp.verdict_sets(),
         release: Some(picket_api::release_version().to_owned()),
@@ -46,8 +45,16 @@ pub fn have(edge: &Edge) -> Have {
         }),
         secrets: edge.secrets.have(),
         secrets_key: edge.secrets.report(),
-        assignment: crate::assignment::have(edge),
+        assignment: crate::assignment::have_in(edge, active),
     }
+}
+
+/// `have`: the config, bundle heads and verdict-set heads on disk, active first then previous,
+/// plus what is in progress and the newest fetched ETag.
+pub fn have(edge: &Edge) -> Have {
+    let state = edge.state.get();
+    let active = edge.active();
+    have_in(edge, &active, &state)
 }
 
 /// The first message of a session.
@@ -58,6 +65,7 @@ pub fn hello(edge: &Edge) -> Hello {
 pub(crate) fn hello_stamped(edge: &Edge) -> (Hello, ReportStamp) {
     let (mem_total, mem_available) = sysinfo::meminfo();
     let state = edge.state.get();
+    let active = edge.active();
     let (interfaces, stamp) = edge.dns.interfaces.report_stamped();
     let hello = Hello {
         edge_version: picket_api::release_version().to_owned(),
@@ -69,7 +77,7 @@ pub(crate) fn hello_stamped(edge: &Edge) -> (Hello, ReportStamp) {
         mem_available,
         lookup_modules: edge.dns.lookups.module_ids(),
         updates_enabled: edge.local.updates_enabled,
-        have: have(edge),
+        have: have_in(edge, &active, &state),
         boot: edge.boot.clone(),
         starts: state.starts,
         conditions: edge.conditions.snapshot(),
@@ -111,6 +119,7 @@ pub async fn heartbeat(edge: &Edge, helper_cpu: &mut HelperCpu) -> Heartbeat {
     .await
     .unwrap_or_default();
     let state = edge.state.get();
+    let active = edge.active();
     let status = edge.log_control.status.load();
     let (_, mem_available) = sysinfo::meminfo();
     Heartbeat {
@@ -146,9 +155,9 @@ pub async fn heartbeat(edge: &Edge, helper_cpu: &mut HelperCpu) -> Heartbeat {
         },
         disk: edge.storage.disk_snapshot(),
         fw: helper.fw,
-        versions: edge.active().versions.as_deref().cloned(),
+        versions: active.versions.as_deref().cloned(),
         ready_version: state.ready_version.clone(),
-        have: have(edge),
+        have: have_in(edge, &active, &state),
         conditions: edge.conditions.snapshot(),
         applied: state.applied.clone(),
         update: state.update.clone(),
@@ -157,7 +166,7 @@ pub async fn heartbeat(edge: &Edge, helper_cpu: &mut HelperCpu) -> Heartbeat {
         interfaces: None,
         host: Some(picket_api::host::this_host()),
         diag_log: Some(edge.storage.diag_log()),
-        unifi_networks: crate::network_dns::report(edge),
+        unifi_networks: crate::network_dns::report_in(edge, &active),
     }
 }
 

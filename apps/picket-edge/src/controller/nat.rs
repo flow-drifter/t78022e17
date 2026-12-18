@@ -932,11 +932,16 @@ async fn one(
         res.marker = Some(m.clone());
     }
     // Administrators' rules on the same traffic (Picket's own rules for other keys never are).
-    let others: Vec<&Rule> = rules
+    let mut others: Vec<&Rule> = rules
         .iter()
         .filter(|r| !ours.contains(&r.id) && r.touches(&intent.network, intent.family))
         .collect();
-    res.conflicts = others.iter().map(|r| r.id.clone()).collect();
+    others.sort_by(|a, b| a.id.cmp(&b.id));
+    res.conflicts = others
+        .iter()
+        .take(picket_api::unifi_nat::MAX_NAT_CONFLICTS)
+        .map(|r| r.id.clone())
+        .collect();
     if !res.conflicts.is_empty() {
         res.error = labelled(&others);
         res.state = NatState::Conflict;
@@ -1328,5 +1333,61 @@ mod tests {
         let untracked = find_untracked(&rules, &tracked, Some("default"));
         let ids: Vec<&str> = untracked.iter().map(|u| u.unifi_id.as_str()).collect();
         assert_eq!(ids, vec!["orphan1", "orphan2"]);
+    }
+
+    #[tokio::test]
+    async fn conflicts_are_capped_at_max_nat_conflicts() {
+        struct NoopStore;
+        #[async_trait]
+        impl Store for NoopStore {
+            fn reserved(&self, _rule: &NatRule) -> bool {
+                false
+            }
+            async fn save(&self, _local: &BTreeMap<String, NatRule>) -> Result<(), String> {
+                Ok(())
+            }
+            async fn may_write(&self) -> Result<(), ControllerError> {
+                Ok(())
+            }
+        }
+        let client = ControllerClient::new(
+            &picket_api::unifi::ControllerConfig {
+                generation: "g1".into(),
+                url: "https://127.0.0.1:1".into(),
+                api_key: "secret".into(),
+                api_key_revision: "r1".into(),
+                mozilla_roots: true,
+                ..Default::default()
+            },
+            "secret",
+        )
+        .unwrap();
+        let i = intent(Some("192.0.2.1:53"));
+        // Seed 25 conflicting admin rules in reverse order to verify both sorting and capping at 16.
+        let mut rules: Vec<Rule> = (0..25)
+            .rev()
+            .map(|idx| {
+                rule(json!({
+                    "_id": format!("adminrule{:02}", idx),
+                    "type": "DNAT",
+                    "description": format!("Admin rule {idx}"),
+                }))
+            })
+            .collect();
+        let ctx = Context {
+            site: Some("default".into()),
+            generation: "g1".into(),
+            now: 1_700_000_000,
+            boot: 100,
+            absent: BTreeMap::new(),
+        };
+        let mut out = Outcome::default();
+        let res = one(&client, &ctx, "default", &i, &mut rules, &mut out, &NoopStore).await;
+        assert_eq!(res.state, NatState::Conflict);
+        assert_eq!(res.conflicts.len(), picket_api::unifi_nat::MAX_NAT_CONFLICTS);
+        let expected: Vec<String> = (0..picket_api::unifi_nat::MAX_NAT_CONFLICTS)
+            .map(|idx| format!("adminrule{:02}", idx))
+            .collect();
+        assert_eq!(res.conflicts, expected);
     }
 }

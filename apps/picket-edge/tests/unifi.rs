@@ -1181,8 +1181,8 @@ async fn the_assignment_is_verified_stored_and_leased() {
         wait_until(T, || core.with(|s| s.heartbeats.last().is_some_and(|h| h
             .have
             .assignment
-            .as_deref()
-            == Some(id.as_str()))))
+            .as_ref()
+            .is_some_and(|l| l.id == id && l.expires_at == now + 3600))))
         .await,
         "reported in use"
     );
@@ -5047,6 +5047,269 @@ mod nat_rules {
             "unknown MAC discovered via shared-IP LinkChanged must trigger a follow-up retry read (reads={}, before={reads_before})",
             f.reads_of("/stat/sta")
         );
+        r.shutdown().await;
+    }
+
+    /// #768: After a multi-site read and authority revocation, the edge makes zero controller
+    /// writes, NAT changes, or DNS firewall changes (even while later reads fail), keeps reading
+    /// for recovery, and resumes once a single-site read succeeds and authority is restored.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn multi_site_read_stops_writes_nat_and_dns_firewall_until_recovery() {
+        let core = MockCore::start().await;
+        let d = dirs();
+        let f = with_zone_firewall().await;
+        write_edge_json(&d.config, Some(&core), json!({}));
+        core.set_config(&doc(json!({})));
+        let r = start(&d, tuning(&d)).await;
+        assert!(wait_until(T, || core.edge_secrets_key().is_some()).await);
+        let env = core.seal_secrets(&core.edge_secrets_key().unwrap(), &[("unifi_key", "r1", KEY)]);
+
+        // Start in single-site mode with controller_authority so the edge completes read 1 and
+        // arms managed DNS firewall policies.
+        let m1 = core.set_config(&doc(json!({
+            "secrets": {"id": env},
+            "unifi": {"controller": f.config()},
+            "controller_authority": grant("gen1"),
+            "controller_nat": [],
+            "controller_nat_rules": [],
+        })));
+        core.changed(&m1);
+        assert!(
+            wait_until(T, || core.with(|s| s.inventories.iter().any(|i| i.complete))
+                && !firewall_policies(&f).is_empty())
+            .await,
+            "initial single-site read and DNS firewall policies should succeed"
+        );
+
+        // Controller now reports two sites -> edge sends multi_site_unsupported read, clears cached
+        // site, and Core revokes controller_authority while withholding writes/NAT.
+        let second_site = f.with(|st| {
+            let mut s2 = st.sites[0].clone();
+            s2.id = "site2".into();
+            s2.name = "branch".into();
+            s2
+        });
+        f.with(|st| st.sites.push(second_site));
+        let m_trigger_ms = core.set_config(&doc(json!({
+            "secrets": {"id": env},
+            "unifi": {"controller": f.config()},
+            "controller_authority": grant("gen1"),
+            "controller_refresh": "0123456789abcdef",
+            "controller_nat": [],
+            "controller_nat_rules": [],
+        })));
+        core.changed(&m_trigger_ms);
+        assert!(
+            wait_until(T, || core.with(|s| s.inventories.iter().any(|i| {
+                i.error
+                    .as_ref()
+                    .is_some_and(|e| e.code == picket_api::unifi::MULTI_SITE)
+            })))
+            .await,
+            "edge must report multi_site_unsupported"
+        );
+
+        // Simulate Core withholding authority (and keep a queued write + NAT intent in memory to
+        // verify the edge refuses to act on them without authority).
+        let m_refused = core.set_config(&doc(json!({
+            "secrets": {"id": env},
+            "unifi": {"controller": f.config()},
+            "controller_writes": [{
+                "id": "w-ms-1",
+                "generation": "gen1",
+                "site": "site1",
+                "op": {"rename_client": {"mac": "aa:bb:cc:dd:ee:01", "name": "Blocked"}}
+            }],
+            "controller_nat": [{
+                "key": "k-ms-1",
+                "generation": "gen1",
+                "edge": "edge-1",
+                "network": "net1",
+                "family": "ipv4",
+                "target": "192.0.2.1:53"
+            }],
+            "controller_nat_rules": [],
+        })));
+        core.changed(&m_refused);
+        assert!(
+            wait_until(T, || !r.edge.fw.unifi_dot_managed()).await,
+            "revoking authority must drop managed DNS firewall state"
+        );
+        let writes_at_refusal = f.writes_seen().len();
+        let inv_count_at_refusal = core.with(|s| s.inventories.len());
+        // Wait for at least one further recovery read attempt while still multi-site, verifying
+        // reads keep running while zero mutating calls are sent to the controller.
+        let m_probe_ms = core.set_config(&doc(json!({
+            "secrets": {"id": env},
+            "unifi": {"controller": f.config()},
+            "controller_refresh": "1111111111111111",
+            "controller_writes": [{
+                "id": "w-ms-1",
+                "generation": "gen1",
+                "site": "site1",
+                "op": {"rename_client": {"mac": "aa:bb:cc:dd:ee:01", "name": "Blocked"}}
+            }],
+            "controller_nat": [{
+                "key": "k-ms-1",
+                "generation": "gen1",
+                "edge": "edge-1",
+                "network": "net1",
+                "family": "ipv4",
+                "target": "192.0.2.1:53"
+            }],
+            "controller_nat_rules": [],
+        })));
+        core.changed(&m_probe_ms);
+        assert!(
+            wait_until(T, || core.with(|s| s.inventories.len() > inv_count_at_refusal)).await,
+            "controller reads must remain active for recovery"
+        );
+        assert_eq!(
+            f.writes_seen().len(),
+            writes_at_refusal,
+            "no writes, NAT or DNS firewall mutations may occur while multi-site refusal holds: {:?}",
+            f.writes_seen()
+        );
+
+        // Return controller to single-site mode -> edge recovers with a complete read, then Core
+        // restores authority and the queued write executes.
+        f.with(|st| st.sites.truncate(1));
+        let inv_before_recovery = core.with(|s| s.inventories.len());
+        let m_recover_read = core.set_config(&doc(json!({
+            "secrets": {"id": env},
+            "unifi": {"controller": f.config()},
+            "controller_refresh": "2222222222222222",
+            "controller_nat": [],
+            "controller_nat_rules": [],
+        })));
+        core.changed(&m_recover_read);
+        assert!(
+            wait_until(T, || core.with(|s| s
+                .inventories
+                .iter()
+                .skip(inv_before_recovery)
+                .any(|i| i.complete)))
+            .await,
+            "edge must complete a recovery read once single-site returns"
+        );
+        let m_ok = core.set_config(&doc(json!({
+            "secrets": {"id": env},
+            "unifi": {"controller": f.config()},
+            "controller_authority": grant("gen1"),
+            "controller_writes": [{
+                "id": "w-ms-1",
+                "generation": "gen1",
+                "site": "site1",
+                "op": {"rename_client": {"mac": "aa:bb:cc:dd:ee:01", "name": "Recovered"}}
+            }],
+            "controller_nat": [],
+            "controller_nat_rules": [],
+        })));
+        core.changed(&m_ok);
+        assert!(
+            wait_until(T, || {
+                r.edge
+                    .state
+                    .get()
+                    .applied
+                    .controller_writes
+                    .contains_key("w-ms-1")
+                    && r.edge.fw.unifi_dot_managed()
+            })
+            .await,
+            "queued write and managed DNS firewall must resume once authority is restored"
+        );
+        r.shutdown().await;
+    }
+
+    /// #809 (#738 items 50 & 80): `report::have` and `report::have_in` obtain config and
+    /// assignment from the exact same `ActiveState` snapshot across config activation so a status
+    /// report can never combine the previous config with the new assignment.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn report_have_pairs_config_and_assignment_across_activation() {
+        let core = MockCore::start().await;
+        let d = dirs();
+        write_edge_json(&d.config, Some(&core), json!({}));
+        core.set_config(&doc(json!({})));
+        let r = start(&d, tuning(&d)).await;
+        let fp = r.edge.identity.fp_path();
+
+        let make_assignment = |generation: &str, site: &str| {
+            let a = picket_api::unifi::Assignment {
+                site: site.into(),
+                generation: generation.into(),
+                ..Default::default()
+            };
+            let bytes = a.canonical_bytes();
+            let id = picket_api::ids::object_id(&bytes);
+            core.with(|s| s.objects.insert(format!("assignments/{fp}/{id}.json"), bytes));
+            id
+        };
+        let asgn1 = make_assignment("g1", "s1");
+        let asgn2 = make_assignment("g2", "s2");
+        let now = jiff::Timestamp::now().as_second();
+        let lease1 = json!({"id": asgn1, "observed_at": now - 10, "expires_at": now + 3600, "read_id": "r1"});
+        let lease2 = json!({"id": asgn2, "observed_at": now - 5, "expires_at": now + 7200, "read_id": "r2"});
+
+        let m1 = core.set_config(&doc(json!({
+            "unifi": {"controller": {"generation": "g1"}},
+            "assignment": lease1,
+        })));
+        core.changed(&m1);
+        assert!(
+            wait_until(T, || {
+                picket_edge::assignment::have(&r.edge)
+                    .as_ref()
+                    .is_some_and(|l| l.id == asgn1 && l.read_id.as_deref() == Some("r1"))
+            })
+            .await,
+            "initial config and assignment 1 should activate"
+        );
+
+        let active_before = r.edge.active();
+        let state_before = r.edge.state.get();
+        let cfg1 = active_before.config_version.clone().unwrap();
+
+        // Activate config 2 paired with assignment 2 (new generation).
+        let m2 = core.set_config(&doc(json!({
+            "unifi": {"controller": {"generation": "g2"}},
+            "assignment": lease2,
+        })));
+        core.changed(&m2);
+        assert!(
+            wait_until(T, || {
+                let active = r.edge.active();
+                active.config_version.as_deref() != Some(cfg1.as_str())
+                    && picket_edge::assignment::have(&r.edge)
+                        .as_ref()
+                        .is_some_and(|l| l.id == asgn2 && l.read_id.as_deref() == Some("r2"))
+            })
+            .await,
+            "config 2 and assignment 2 should activate together"
+        );
+        let cfg2 = r.edge.active().config_version.clone().unwrap();
+        assert_ne!(cfg1, cfg2);
+
+        // A report built from `active_before` after activation must still pair cfg1 with asgn1,
+        // never combining previous config cfg1 with new assignment asgn2.
+        let before_have = picket_edge::report::have_in(&r.edge, &active_before, &state_before);
+        assert_eq!(
+            before_have.config.first().map(String::as_str),
+            Some(cfg1.as_str())
+        );
+        assert_eq!(
+            before_have.assignment.as_ref().map(|l| l.id.as_str()),
+            Some(asgn1.as_str())
+        );
+
+        // Current report pairs cfg2 with asgn2.
+        let after_have = picket_edge::report::have(&r.edge);
+        assert_eq!(after_have.config.first().map(String::as_str), Some(cfg2.as_str()));
+        assert_eq!(
+            after_have.assignment.as_ref().map(|l| l.id.as_str()),
+            Some(asgn2.as_str())
+        );
+
         r.shutdown().await;
     }
 }

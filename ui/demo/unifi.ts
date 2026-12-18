@@ -287,7 +287,7 @@ function write(u: Inventory, { op, generation, edge }: WriteBody, status: Status
     made = { set_profiles: { kind: isDevice(d) ? "device_tag" : "client_group", mac, profile, allowed: d.allowed } };
   }
   u.revision++;
-  const receipt: WriteView = { id, edge, op: made, state: "verified", requested_at: iso(now), verified_at: iso(now),
+  const receipt: WriteView = { id, generation, edge, op: made, state: "verified", requested_at: iso(now), verified_at: iso(now),
     activation: status.edges.filter(e => e.edge === edge).map(e => ({ edge: e.edge, active: e.state === "active" })) };
   u.writes.unshift(receipt);
   return ok(receipt, 202);

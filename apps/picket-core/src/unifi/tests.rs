@@ -142,6 +142,7 @@ fn controller(edge: &str) -> Controller {
         refresh_s: 300,
         max_age_s: 3600,
         updated_at: String::new(),
+        multi_site_refused: false,
     }
 }
 
