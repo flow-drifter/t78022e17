@@ -609,6 +609,7 @@ dependencies = [
  "base64",
  "blake3",
  "jiff",
+ "picket-helper-api",
  "picket-provider-sdk",
  "rand",
  "schemars",
@@ -647,6 +648,15 @@ dependencies = [
  "picket-api",
  "picket-bundle",
  "picket-rules",
+]
+
+[[package]]
+name = "picket-helper-api"
+version = "0.1.0"
+dependencies = [
+ "schemars",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

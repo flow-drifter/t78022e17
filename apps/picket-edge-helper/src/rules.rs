@@ -8,15 +8,15 @@
 
 use std::collections::BTreeSet;
 
-use picket_api::edge_config::FwMode;
-use picket_api::helper::{ApplyRequest, IfName, InterfaceMode, RedirectCheck};
+use picket_helper_api::FwMode;
+use picket_helper_api::helper::{ApplyRequest, IfName, InterfaceMode, RedirectCheck};
 use serde::{Deserialize, Serialize};
 
 /// Most protected or redirect interfaces in one `apply`: core refuses more at save time
-/// (`picket_api::edge_limits`, decision record 0130).
-pub const MAX_INTERFACES: usize = picket_api::edge_limits::FIREWALL_INTERFACES;
+/// (`picket_helper_api::FIREWALL_INTERFACES`, decision record 0130).
+pub const MAX_INTERFACES: usize = picket_helper_api::FIREWALL_INTERFACES;
 /// `IFNAMSIZ` - 1.
-pub const MAX_IFNAME: usize = picket_api::helper::IfName::MAX;
+pub const MAX_IFNAME: usize = picket_helper_api::helper::IfName::MAX;
 pub const RULES_FILE: &str = "rules.json";
 /// Largest `rules.json` read back (a full `apply` fits a 1 MiB frame).
 pub const RULES_MAX: u64 = 4 << 20;
@@ -33,9 +33,9 @@ pub struct Desired {
     pub unifi_dot_managed: bool,
 }
 
-/// A kernel interface name, safe to put in an iptables rule ([`picket_api::helper::IfName`]).
+/// A kernel interface name, safe to put in an iptables rule ([`picket_helper_api::helper::IfName`]).
 pub fn valid_ifname(s: &str) -> bool {
-    picket_api::helper::IfName::valid(s)
+    picket_helper_api::helper::IfName::valid(s)
 }
 
 pub(crate) fn truncate(s: &str) -> String {
@@ -123,7 +123,7 @@ impl Desired {
     }
 
     /// The interfaces whose traffic meets Picket's chains (`enforce` and `monitor`), sorted: each
-    /// has its own kernel sets of per-device entries ([`picket_api::helper::sets::pair_set`]).
+    /// has its own kernel sets of per-device entries ([`picket_helper_api::helper::sets::pair_set`]).
     pub fn pair_interfaces(&self) -> Vec<IfName> {
         pair_interfaces(self.interfaces.iter().map(|(n, m)| (n.as_str(), *m)))
     }

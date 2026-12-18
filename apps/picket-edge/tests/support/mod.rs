@@ -370,7 +370,7 @@ impl MockCore {
     }
 
     /// The secrets key the edge reported last (`have.secrets_key`), if any.
-    pub fn edge_secrets_key(&self) -> Option<[u8; 32]> {
+    pub fn edge_secrets_key(&self) -> Option<picket_api::envelope::PublicKey> {
         self.with(|s| {
             s.heartbeats
                 .iter()
@@ -384,7 +384,11 @@ impl MockCore {
 
     /// Seals `values` (name → (revision, value)) for edge `e-01` to `key` and serves the
     /// envelope; returns its id.
-    pub fn seal_secrets(&self, key: &[u8; 32], values: &[(&str, &str, &str)]) -> String {
+    pub fn seal_secrets(
+        &self,
+        key: &picket_api::envelope::PublicKey,
+        values: &[(&str, &str, &str)],
+    ) -> String {
         let revs = values
             .iter()
             .map(|(n, r, _)| (n.to_string(), r.to_string()))

@@ -16,13 +16,14 @@ path = "src/lib.rs"
 # The in-memory backend (`fake`) for tests: picket-edge-helper's and picket-edge's integration
 # tests and fuzz/helper turn it on; the shipped helper doesn't carry it.
 testkit = []
+package-ci = ["picket-helper-api/package-ci"]
 
 [[bin]]
 name = "picket-edge-helper"
 path = "src/main.rs"
 
 [dependencies]
-picket-api.workspace = true
+picket-helper-api.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 clap.workspace = true
@@ -36,12 +37,11 @@ serde_json.workspace = true
 ipnet.workspace = true
 netlink-sys.workspace = true
 netlink-packet-core.workspace = true
-notify.workspace = true
 sd-notify.workspace = true
-rustix = { workspace = true, features = ["process", "net"] }
+rustix = { workspace = true, features = ["event", "pipe", "process", "net"] }
 
 [dev-dependencies]
-picket-api = { workspace = true, features = ["testkit"] }
+picket-helper-api = { workspace = true, features = ["testkit"] }
 tempfile.workspace = true
 stats_alloc.workspace = true
 # the in-memory backend for this crate's integration tests (feature `testkit` above)

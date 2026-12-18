@@ -36,6 +36,12 @@ mod tests {
             assert_eq!(format_micros(&t), r.micros, "{}", r.name);
             assert_eq!(format_secs(&t), r.secs, "{}", r.name);
             assert_eq!(clamp_to_now(t, t), t, "{}", r.name);
+            if r.nanos >= 0 {
+                let secs = u64::try_from(r.nanos / 1_000_000_000).unwrap();
+                let nanos = u32::try_from(r.nanos % 1_000_000_000).unwrap();
+                let st = std::time::UNIX_EPOCH + std::time::Duration::new(secs, nanos);
+                assert_eq!(picket_helper_api::format_rfc3339_secs(st), r.secs, "{}", r.name);
+            }
         }
     }
 

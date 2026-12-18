@@ -20,8 +20,6 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
 use common::{fx, lan, redirect, req};
-use picket_api::edge_config::FwMode;
-use picket_api::helper::RulesRepaired;
 use picket_edge_helper::engine::{self, Cmd, Engine};
 use picket_edge_helper::fake::FakeBackend;
 use picket_edge_helper::fast;
@@ -33,6 +31,8 @@ use picket_edge_helper::rules::Desired;
 use picket_edge_helper::server::{self, Server, ServerConfig};
 use picket_edge_helper::shared::{Mailbox, Shared};
 use picket_edge_helper::watch::{LockWatch, watch_udapi};
+use picket_helper_api::FwMode;
+use picket_helper_api::helper::RulesRepaired;
 use tokio::sync::{oneshot, watch as tokio_watch};
 
 const WAN: &str = "UBIOS_LAN_WAN_USER";
@@ -439,7 +439,7 @@ fn udapi_state_atomic_replace_triggers_repair() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lock_and_state_burst_never_causes_busy_on_disable() {
-    let dir = tempfile::tempdir_in(picket_api::socket_test_base()).unwrap();
+    let dir = tempfile::tempdir_in(picket_helper_api::socket_test_base()).unwrap();
     let sock = dir.path().join("helper.sock");
     let lock_path = dir.path().join("xtables.lock");
     let state_path = dir.path().join("ubios-udapi-server.state");

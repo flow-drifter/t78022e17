@@ -6,7 +6,7 @@ use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::edge_config::FwMode;
+use crate::FwMode;
 
 /// Protocol version checked at `hello`; a mismatch makes the edge refuse to start.
 pub const PROTO_VERSION: u32 = 3;

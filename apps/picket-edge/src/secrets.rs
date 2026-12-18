@@ -1,8 +1,9 @@
 //! The edge's secrets (#122; decision record 0131): the key core seals them to, the envelope
 //! that carries them, and the values the lookup clients use.
 //!
-//! - **Key:** an X25519 key in `identity/secrets.key`, made at first start ([`crate::identity`]).
-//!   The edge reports its public half over its authenticated session (`have.secrets_key`); core
+//! - **Key:** a hybrid X25519 + ML-KEM-768 key pair in `identity/secrets.key`, made at first
+//!   start ([`crate::identity`]).
+//!   The edge reports both public keys over its authenticated session (`have.secrets_key`); core
 //!   seals the edge's envelopes to it and to nothing else. `picket-edge secrets-key rotate` makes
 //!   a new one and keeps the one before, so the envelope core sent before it learns the new key
 //!   still opens.
@@ -267,7 +268,7 @@ mod tests {
     fn opens_only_its_own_envelopes_and_never_shows_values() {
         let (logs, _rx) = crate::logs::LogProducer::new("b".into(), Default::default());
         let k = KeyPair::generate().unwrap();
-        let public = *k.public();
+        let public = k.public().clone();
         let s = EdgeSecrets::new(keys(k), false, Conditions::new(logs));
         let revs = BTreeMap::from([("tok".to_string(), "r1".to_string())]);
         let vals = BTreeMap::from([("tok".to_string(), "s3cret-value".to_string())]);
@@ -294,7 +295,7 @@ mod tests {
     fn a_rotated_key_still_opens_what_was_sealed_to_the_one_before() {
         let (logs, _rx) = crate::logs::LogProducer::new("b".into(), Default::default());
         let old = KeyPair::generate().unwrap();
-        let old_public = *old.public();
+        let old_public = old.public().clone();
         let s = EdgeSecrets::new(keys(KeyPair::generate().unwrap()), false, Conditions::new(logs));
         s.set_keys(SecretsKeys {
             current: Some(KeyPair::generate().unwrap()),

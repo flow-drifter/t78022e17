@@ -871,7 +871,11 @@ async fn update_survives_an_incompatible_cached_policy_and_a_sealing_failure() {
     drop(ws);
 
     let mut h = hello("unsealable");
-    h["have"]["secrets_key"] = json!({"id":envelope::key_id(&[0;32]),"public":"A".repeat(43)});
+    let unsealable = envelope::PublicKey::new(
+        [0; envelope::X25519_PUBLIC_LEN],
+        [0; envelope::ML_KEM_768_PUBLIC_LEN],
+    );
+    h["have"]["secrets_key"] = json!(unsealable.to_report());
     let (ws, _) = edge.session(h).await;
     let request = held_install(&c, &edge, HeldReason::CannotSeal, before["config"].as_str()).await;
     assert_eq!(edge.manifest(None).await.2["secrets"], before["secrets"]);
@@ -922,7 +926,11 @@ async fn a_held_policy_delivers_revocations_until_acknowledged() {
     drop(ws);
 
     let mut h = hello("unsealable");
-    h["have"]["secrets_key"] = json!({"id":envelope::key_id(&[0;32]),"public":"A".repeat(43)});
+    let unsealable = envelope::PublicKey::new(
+        [0; envelope::X25519_PUBLIC_LEN],
+        [0; envelope::ML_KEM_768_PUBLIC_LEN],
+    );
+    h["have"]["secrets_key"] = json!(unsealable.to_report());
     let (mut ws, _) = edge.session(h).await;
     publisher.render(&c.state, None).await.unwrap();
     assert_eq!(

@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use picket_api::helper::{
+use picket_helper_api::helper::{
     DeleteRequest, DumpRequest, EnsureRequest, HelloRequest, HelloResponse, HelperError, MAX_FRAME,
     PROTO_VERSION, SetFull, SetStatus, StatusResponse, error_code, kind, sets,
 };
@@ -411,7 +411,7 @@ impl<B: Backend> Server<B> {
         &self,
         id: Option<u64>,
         kind: &str,
-        job: impl FnOnce(oneshot::Sender<picket_api::helper::EnsureResponse>) -> Job,
+        job: impl FnOnce(oneshot::Sender<picket_helper_api::helper::EnsureResponse>) -> Job,
     ) -> Vec<u8> {
         let (tx, rx) = oneshot::channel();
         if let Err(e) = self.fast.submit(job(tx)) {
@@ -448,7 +448,7 @@ impl<B: Backend> Server<B> {
                     id,
                     &HelloResponse {
                         proto_version: PROTO_VERSION,
-                        helper_version: picket_api::release_version().into(),
+                        helper_version: picket_helper_api::release_version().into(),
                         sets: s.sets,
                         interfaces: s.interfaces,
                         rules_ok: s.rules_ok,
@@ -704,7 +704,9 @@ pub async fn feed_watchdog<B: Backend + ?Sized>(
 }
 
 /// The interfaces with per-device sets among `interfaces` (the rules in force).
-fn protected(interfaces: &[picket_api::helper::InterfaceMode]) -> Vec<picket_api::helper::IfName> {
+fn protected(
+    interfaces: &[picket_helper_api::helper::InterfaceMode],
+) -> Vec<picket_helper_api::helper::IfName> {
     crate::rules::pair_interfaces(interfaces.iter().map(|i| (i.name.as_str(), i.mode)))
 }
 

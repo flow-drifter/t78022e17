@@ -21,7 +21,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use picket_api::helper::{
+use picket_helper_api::helper::{
     DumpEntry, DumpRequest, DumpResponse, HelperError, IfName, MAX_DUMP_LIMIT, error_code, sets,
 };
 

@@ -183,14 +183,16 @@ pub struct Have {
     pub assignment: Option<String>,
 }
 
-/// An edge's secrets key, public half (decision record 0131).
+/// An edge's hybrid secrets key, public half (decision record 0131).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EdgeSecretsKey {
-    /// BLAKE3 of the 32 public bytes, as an object id.
+    /// BLAKE3 of the X25519 (32 B) and ML-KEM-768 (1,184 B) public key bytes, as an object id.
     pub id: String,
-    /// The X25519 public key, base64 without padding.
-    pub public: String,
+    /// The X25519 public key (32 bytes), base64 without padding.
+    pub x25519: String,
+    /// The ML-KEM-768 encapsulation key (1,184 bytes), base64 without padding.
+    pub mlkem768: String,
 }
 
 /// How far the edge is with the newest config object it knows of (#119). Written by the edge's

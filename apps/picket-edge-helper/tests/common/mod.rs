@@ -5,13 +5,13 @@
 
 use std::sync::Arc;
 
-use picket_api::edge_config::FwMode;
-use picket_api::helper::{ApplyRequest, ApplyResponse, IfName, InterfaceMode, RedirectCheck};
 use picket_edge_helper::engine::Engine;
 use picket_edge_helper::fake::FakeBackend;
 use picket_edge_helper::iptables::exec::parse_ip_addr_json;
 use picket_edge_helper::iptables::{Family, TableName};
 use picket_edge_helper::shared::{Mailbox, Pending, Shared};
+use picket_helper_api::FwMode;
+use picket_helper_api::helper::{ApplyRequest, ApplyResponse, IfName, InterfaceMode, RedirectCheck};
 
 pub fn fx(name: &str) -> String {
     let p = format!("{}/../../fixtures/unifi/{name}", env!("CARGO_MANIFEST_DIR"));
@@ -165,7 +165,7 @@ pub fn lan_pairs() -> Vec<IfName> {
 
 /// The kernel set of `picket4`/`picket6` entries granted on `iface`.
 pub fn pair(v4: bool, iface: &str) -> String {
-    picket_api::helper::sets::pair_set(v4, &ifn(iface))
+    picket_helper_api::helper::sets::pair_set(v4, &ifn(iface))
 }
 
 pub fn redirect(ipv6: bool) -> RedirectCheck {

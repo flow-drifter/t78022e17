@@ -240,7 +240,9 @@ assemble() {
 		if [ "$pair" = 1 ]; then
 			check "core built (release, UI embedded)" cargo_release_build -p picket-core --features picket-api/package-ci
 			check "edge and test edge built (release)" build_edge --features picket-api/package-ci
-			check "edge helper built (release)" cargo_release_build -p picket-edge-helper --features picket-api/package-ci
+			# Unqualified `package-ci`: picket-edge-helper lists itself in [dev-dependencies],
+			# so `picket-edge-helper/package-ci` would only apply to the dev-dependency.
+			check "edge helper built (release)" cargo_release_build -p picket-edge-helper --features package-ci
 			check "edge updater built (release)" cargo_release_build -p picket-edge-update --features picket-edge-update/package-ci
 		else
 			check "core built (release, UI embedded)" cargo_release_build -p picket-core
@@ -662,7 +664,7 @@ cross_releases() (
 	peer_dir=$CARGO_TARGET_DIR/$target/release
 	strip_tool=$triple-strip
 	for bin in picket-edge picket-edge-helper picket-edge-update; do
-		if [ "$bin" = picket-edge-update ]; then feature="package-ci"; else feature="picket-api/package-ci"; fi
+		if [ "$bin" = picket-edge-update ] || [ "$bin" = picket-edge-helper ]; then feature="package-ci"; else feature="picket-api/package-ci"; fi
 		cargo_release_build --target "$target" -p "$bin" --features "$feature" || return 1
 	done
 	check_edge_elf "$peer_dir" "$peer_arch" || return 1

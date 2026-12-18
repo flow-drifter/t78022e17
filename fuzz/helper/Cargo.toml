@@ -15,7 +15,7 @@ members = ["."]
 [dependencies]
 libfuzzer-sys = "0.4"
 picket-edge-helper = { path = "../../apps/picket-edge-helper", features = ["testkit"] }
-picket-api = { path = "../../crates/picket-api" }
+picket-helper-api = { path = "../../crates/picket-helper-api" }
 bytes = "1.12"
 tokio-util = { version = "0.7.20", features = ["codec"] }
 
