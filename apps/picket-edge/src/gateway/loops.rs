@@ -218,12 +218,24 @@ pub fn find(cfg: &EdgeConfig, ctx: &Context) -> Vec<String> {
         .filter_map(|l| Some((l.proto, l.bind.parse().ok()?)))
         .collect();
     let zone_groups: HashSet<&str> = cfg.forward_zones.values().map(|z| z.group.as_str()).collect();
-    let profile_groups: HashSet<&str> = cfg
+    let default_lookup_group = cfg
+        .upstream_groups
+        .contains_key("cloudflare")
+        .then_some("cloudflare")
+        .or_else(|| cfg.upstream_groups.keys().next().map(String::as_str));
+    let mut general_groups: HashSet<&str> = cfg
         .profiles
         .values()
         .map(|p| p.upstream_group.as_str())
         .filter(|g| !g.is_empty())
         .collect();
+    for p in cfg.lookup_providers.values() {
+        if p.proxy.is_none()
+            && let Some(g) = p.dns_group.as_deref().or(default_lookup_group)
+        {
+            general_groups.insert(g);
+        }
+    }
 
     let mut out = Vec::new();
     let any_fwd = any_forwarder_hits_picket(ctx, &own);
@@ -242,7 +254,7 @@ pub fn find(cfg: &EdgeConfig, ctx: &Context) -> Vec<String> {
         let zone_only = !refs.is_empty()
             && refs
                 .iter()
-                .all(|(gid, _)| zone_groups.contains(gid) && !profile_groups.contains(gid));
+                .all(|(gid, _)| zone_groups.contains(gid) && !general_groups.contains(gid));
         let proto = listener_proto_for(u.protocol);
         let to = SocketAddr::new(u.ip, u.port);
         if let Some(w) = why_direct(ctx, &own, proto, to)
@@ -324,59 +336,75 @@ fn parse_dnsmasq_addr(spec: &str) -> Option<SocketAddr> {
     Some(SocketAddr::new(ip.parse::<IpAddr>().ok()?.to_canonical(), port))
 }
 
-/// Forwarders in dnsmasq config text: `server=[/domain/…/][ip[#port][@…]|#]` and `local=/domain/…/`.
-pub fn parse_dnsmasq(text: &str) -> Vec<Forwarder> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        let (is_local, val) = if let Some(v) = line.strip_prefix("server=") {
-            (false, v.trim())
-        } else if let Some(v) = line.strip_prefix("local=") {
-            (true, v.trim())
-        } else {
-            continue;
-        };
-        if let Some(rest) = val.strip_prefix('/') {
-            let Some((domains_part, target_part)) = rest.rsplit_once('/') else {
-                continue;
-            };
-            let target = if is_local || target_part.is_empty() {
-                ForwardTarget::Local
-            } else if target_part == "#" {
-                ForwardTarget::UseDefault
-            } else if let Some(addr) = parse_dnsmasq_addr(target_part) {
-                ForwardTarget::Addr(addr)
-            } else {
-                continue;
-            };
-            if domains_part.is_empty() {
-                out.push(Forwarder {
-                    scope: ForwardScope::Unqualified,
-                    target,
-                });
-            } else {
-                for raw in domains_part.split('/') {
-                    let scope = if raw.is_empty() {
-                        ForwardScope::Unqualified
-                    } else if raw == "#" {
-                        ForwardScope::Default
-                    } else {
-                        let d = norm_domain(raw);
-                        if d.is_empty() {
-                            ForwardScope::Unqualified
-                        } else {
-                            ForwardScope::Domain(d)
-                        }
-                    };
-                    out.push(Forwarder { scope, target });
-                }
-            }
-        } else if !is_local && let Some(addr) = parse_dnsmasq_addr(val) {
+fn parse_dnsmasq_target(is_local: bool, target_part: &str) -> Option<ForwardTarget> {
+    if is_local || target_part.is_empty() {
+        Some(ForwardTarget::Local)
+    } else if target_part == "#" {
+        Some(ForwardTarget::UseDefault)
+    } else {
+        parse_dnsmasq_addr(target_part).map(ForwardTarget::Addr)
+    }
+}
+
+fn parse_dnsmasq_scope(raw: &str) -> ForwardScope {
+    if raw.is_empty() {
+        return ForwardScope::Unqualified;
+    }
+    if raw == "#" {
+        return ForwardScope::Default;
+    }
+    let d = norm_domain(raw);
+    if d.is_empty() {
+        ForwardScope::Unqualified
+    } else {
+        ForwardScope::Domain(d)
+    }
+}
+
+fn parse_dnsmasq_line(line: &str, out: &mut Vec<Forwarder>) {
+    let line = line.trim();
+    let (is_local, val) = if let Some(v) = line.strip_prefix("server=") {
+        (false, v.trim())
+    } else if let Some(v) = line.strip_prefix("local=") {
+        (true, v.trim())
+    } else {
+        return;
+    };
+    let Some(rest) = val.strip_prefix('/') else {
+        if !is_local && let Some(addr) = parse_dnsmasq_addr(val) {
             out.push(Forwarder {
                 scope: ForwardScope::Default,
                 target: ForwardTarget::Addr(addr),
             });
         }
+        return;
+    };
+    let Some((domains_part, target_part)) = rest.rsplit_once('/') else {
+        return;
+    };
+    let Some(target) = parse_dnsmasq_target(is_local, target_part) else {
+        return;
+    };
+    if domains_part.is_empty() {
+        out.push(Forwarder {
+            scope: ForwardScope::Unqualified,
+            target,
+        });
+        return;
+    }
+    for raw in domains_part.split('/') {
+        out.push(Forwarder {
+            scope: parse_dnsmasq_scope(raw),
+            target,
+        });
+    }
+}
+
+/// Forwarders in dnsmasq config text: `server=[/domain/…/][ip[#port][@…]|#]` and `local=/domain/…/`.
+pub fn parse_dnsmasq(text: &str) -> Vec<Forwarder> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        parse_dnsmasq_line(line, &mut out);
     }
     out
 }
@@ -447,11 +475,13 @@ fn check_with_interfaces(
     if !explicit.is_empty() {
         return Err(format!("resolver loop: {}", explicit.join("; ")));
     }
-    if !interfaces.has_inventory() {
-        return Err("interface inventory is not available yet".into());
+    let snap = interfaces.snapshot();
+    let local = snap.last_table().addrs.keys().copied().collect();
+    check_with_local(cfg, local)?;
+    if !snap.is_fresh_complete() {
+        return Err("interface inventory is not fresh and complete yet".into());
     }
-    let local = interfaces.snapshot().last_table().addrs.keys().copied().collect();
-    check_with_local(cfg, local)
+    Ok(())
 }
 
 /// Async counterpart to [`check`]: reads host resolver files on a blocking worker thread so
@@ -892,5 +922,60 @@ mod tests {
         let reason = check_with_interfaces(&ifs, &wild).unwrap_err();
         assert!(reason.contains("resolver loop:"), "{reason}");
         assert!(reason.contains("\"local_ip\""), "{reason}");
+
+        // A truncated or stale table still catches known local loops immediately, but refuses to
+        // clear a host-dependent config whose upstreams miss the uncertain table.
+        let remote = cfg(&["0.0.0.0:5300"], &[("remote", "198.51.100.9", 5300)]);
+        assert!(check_with_interfaces(&ifs, &remote).is_ok());
+
+        let mut trunc = Table::default();
+        trunc.addrs.insert(ip("192.0.2.5"), 2);
+        ifs.set_with_local_uncertainty(trunc, true);
+        let reason = check_with_interfaces(&ifs, &wild).unwrap_err();
+        assert!(reason.contains("resolver loop:"), "{reason}");
+        let reason = check_with_interfaces(&ifs, &remote).unwrap_err();
+        assert!(reason.contains("interface inventory"), "{reason}");
+
+        let mut fresh = Table::default();
+        fresh.addrs.insert(ip("192.0.2.5"), 2);
+        ifs.set(fresh);
+        ifs.mark_unavailable();
+        let reason = check_with_interfaces(&ifs, &remote).unwrap_err();
+        assert!(reason.contains("interface inventory"), "{reason}");
+    }
+
+    #[test]
+    fn direct_lookup_provider_default_group_is_not_zone_only() {
+        use picket_api::edge_config::{ForwardZone, LookupProviderConfig, UpstreamGroup};
+        let mut c = cfg(&["0.0.0.0:5300"], &[("local_dns", "192.168.1.1", 53)]);
+        c.upstream_groups.insert(
+            "only_zone".into(),
+            UpstreamGroup {
+                upstreams: vec!["local_dns".into()],
+                ..Default::default()
+            },
+        );
+        c.forward_zones.insert(
+            "corp".into(),
+            ForwardZone {
+                zone: "corp.example".into(),
+                group: "only_zone".into(),
+                ..Default::default()
+            },
+        );
+        let mut x = ctx();
+        // Dnsmasq forwards `other.example` to Picket, NOT `corp.example`.
+        x.forwarders = parse_dnsmasq("server=1.1.1.1\nserver=/other.example/192.168.1.1#5300\n");
+        assert!(
+            find(&c, &x).is_empty(),
+            "without lookup providers, `only_zone` is exempt from unrelated domain forwarders"
+        );
+        // Adding a direct HTTP lookup provider inherits the first group (`only_zone`) for
+        // provider hostname resolution, so it is no longer zone-only.
+        c.lookup_providers
+            .insert("lp".into(), LookupProviderConfig::default());
+        let f = find(&c, &x);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert!(f[0].contains("forwards to this edge"), "{f:?}");
     }
 }

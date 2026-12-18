@@ -548,16 +548,15 @@ fn active_redirect_networks<'a>(
     helper_conditions: &HelperConditions,
     state: &crate::state::State,
 ) -> Vec<&'a str> {
-    let active_gen = cfg.unifi.controller.as_ref().map(|c| c.generation.as_str());
     let rule_active = |r: &picket_api::unifi_nat::NatRule| {
         use picket_api::unifi_nat::RuleState;
-        let gen_ok = active_gen.is_none_or(|g| r.generation.is_empty() || r.generation == g);
-        gen_ok
-            && match r.state {
-                RuleState::Owned => true,
-                RuleState::Unknown | RuleState::Creating => r.rule_id.is_some(),
-                RuleState::Removed | RuleState::Unproven | RuleState::Released => false,
-            }
+        // Conservatively include unresolved creates (`Creating` / `Unknown`) and earlier
+        // generations: a redirect whose POST reply was lost or whose controller was replaced may
+        // still be redirecting client traffic on the gateway.
+        matches!(
+            r.state,
+            RuleState::Owned | RuleState::Creating | RuleState::Unknown
+        )
     };
     policies(cfg)
         .filter(|p| p.redirect)
@@ -1011,22 +1010,6 @@ mod tests {
         let mut st = crate::state::State::default();
         // Configured redirects that were never active (and non-active rule states) are omitted.
         assert!(active_redirect_networks(&c, &ing, &empty_conds, &st).is_empty());
-        st.unifi_nat.insert(
-            "0123456789abcdef".into(),
-            NatRule {
-                marker: "0123456789abcdef".into(),
-                key: "k20".into(),
-                generation: String::new(),
-                edge: "e1".into(),
-                network: "n20".into(),
-                family: Family::Ipv4,
-                rule_id: None,
-                state: RuleState::Creating,
-                remove: false,
-                error: None,
-                at: 1,
-            },
-        );
         st.applied.controller_nat_rules.insert(
             "fedcba9876543210".into(),
             NatRule {
@@ -1045,21 +1028,22 @@ mod tests {
         );
         assert!(active_redirect_networks(&c, &ing, &empty_conds, &st).is_empty());
 
-        // Helper reporting `redirect` activates n10; an `Owned` NAT rule activates n20.
+        // Helper reporting `redirect` activates n10; an unresolved `Creating` NAT rule (even
+        // without rule_id or from an earlier generation) conservatively activates n20.
         let conds = helper(vec![cov("br10", "ipv4", Some(53))]);
         assert_eq!(active_redirect_networks(&c, &ing, &conds, &st), vec!["n10"]);
 
-        st.applied.controller_nat_rules.insert(
-            "aaaaaaaaaaaaaaaa".into(),
+        st.unifi_nat.insert(
+            "0123456789abcdef".into(),
             NatRule {
-                marker: "aaaaaaaaaaaaaaaa".into(),
+                marker: "0123456789abcdef".into(),
                 key: "k20".into(),
-                generation: String::new(),
+                generation: "old-gen".into(),
                 edge: "e1".into(),
                 network: "n20".into(),
                 family: Family::Ipv4,
-                rule_id: Some("r-live".into()),
-                state: RuleState::Owned,
+                rule_id: None,
+                state: RuleState::Creating,
                 remove: false,
                 error: None,
                 at: 1,

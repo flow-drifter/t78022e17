@@ -448,7 +448,7 @@ impl Client {
                         return Ok(reply);
                     }
                 }
-                Err(_) if retry => {}
+                Err(e) if retry && e.code == code::UNREACHABLE => {}
                 Err(e) => return Err(e),
             }
         }
@@ -847,60 +847,100 @@ mod tests {
         );
     }
 
+    async fn read_some(s: &tokio::net::TcpStream, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            s.readable().await?;
+            match s.try_read(buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                other => return other,
+            }
+        }
+    }
+
+    async fn write_bytes(s: &tokio::net::TcpStream, mut data: &[u8]) -> std::io::Result<()> {
+        while !data.is_empty() {
+            s.writable().await?;
+            match s.try_write(data) {
+                Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::WriteZero)),
+                Ok(n) => data = &data[n..],
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    #[derive(Clone, Copy)]
+    enum ReusedFault {
+        DropMidBody,
+        StallBeforeHeaders,
+    }
+
+    async fn handle_mock_conn(
+        s: tokio::net::TcpStream,
+        conn_no: usize,
+        fault: ReusedFault,
+        hits: Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::Ordering;
+        let mut req_no = 0usize;
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = read_some(&s, &mut buf).await {
+            if n == 0 {
+                break;
+            }
+            req_no += 1;
+            hits.fetch_add(1, Ordering::SeqCst);
+            if conn_no == 1 && req_no == 2 {
+                match fault {
+                    ReusedFault::DropMidBody => {
+                        let _ =
+                            write_bytes(&s, b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n{\"ok\"").await;
+                    }
+                    ReusedFault::StallBeforeHeaders => {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                }
+                break;
+            }
+            let body = br#"{"ok":true}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                body.len()
+            );
+            if write_bytes(&s, resp.as_bytes()).await.is_err() || write_bytes(&s, body).await.is_err() {
+                break;
+            }
+        }
+    }
+
+    async fn start_reused_fault_server(
+        fault: ReusedFault,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let task = tokio::spawn(async move {
+            let mut conn_no = 0usize;
+            while let Ok((s, _)) = listener.accept().await {
+                conn_no += 1;
+                tokio::spawn(handle_mock_conn(s, conn_no, fault, Arc::clone(&hits_bg)));
+            }
+        });
+        (addr, hits, task)
+    }
+
     #[tokio::test]
     async fn reused_get_lost_during_body_retries_once_and_write_never_retries() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        async fn start_drop_server() -> (
-            std::net::SocketAddr,
-            Arc<AtomicUsize>,
-            tokio::task::JoinHandle<()>,
-        ) {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let hits = Arc::new(AtomicUsize::new(0));
-            let hits_bg = Arc::clone(&hits);
-            let task = tokio::spawn(async move {
-                let mut conn_no = 0usize;
-                while let Ok((mut s, _)) = listener.accept().await {
-                    conn_no += 1;
-                    let c = conn_no;
-                    let hits = Arc::clone(&hits_bg);
-                    tokio::spawn(async move {
-                        let mut req_no = 0usize;
-                        let mut buf = [0u8; 4096];
-                        while let Ok(n) = s.read(&mut buf).await {
-                            if n == 0 {
-                                break;
-                            }
-                            req_no += 1;
-                            hits.fetch_add(1, Ordering::SeqCst);
-                            if c == 1 && req_no == 2 {
-                                // Drop the reused connection mid-body after sending 200 OK headers.
-                                let _ = s
-                                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n{\"ok\"")
-                                    .await;
-                                break;
-                            }
-                            let body = br#"{"ok":true}"#;
-                            let resp = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
-                                body.len()
-                            );
-                            if s.write_all(resp.as_bytes()).await.is_err() || s.write_all(body).await.is_err()
-                            {
-                                break;
-                            }
-                        }
-                    });
-                }
-            });
-            (addr, hits, task)
-        }
+        use std::sync::atomic::Ordering;
 
         // GET on a reused connection dropped mid-body retries once on a fresh connection.
-        let (addr, hits, task) = start_drop_server().await;
+        let (addr, hits, task) = start_reused_fault_server(ReusedFault::DropMidBody).await;
         let client = Client::new(&format!("http://{addr}"), "k", Trust::Loopback, "test/1").unwrap();
         let first: serde_json::Value = client.get("/a", MAX_SMALL).await.unwrap();
         assert_eq!(first["ok"], true);
@@ -914,7 +954,7 @@ mod tests {
         task.abort();
 
         // POST on a reused connection dropped mid-body must never retry automatically.
-        let (addr, hits, task) = start_drop_server().await;
+        let (addr, hits, task) = start_reused_fault_server(ReusedFault::DropMidBody).await;
         let client = Client::new(&format!("http://{addr}"), "k", Trust::Loopback, "test/1").unwrap();
         let _: serde_json::Value = client.get("/warm", MAX_SMALL).await.unwrap();
         let reply = client
@@ -934,5 +974,26 @@ mod tests {
             "POST must not replay automatically"
         );
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn reused_get_response_head_timeout_does_not_retry() {
+        use std::sync::atomic::Ordering;
+
+        let (addr, hits, stall_task) = start_reused_fault_server(ReusedFault::StallBeforeHeaders).await;
+        let mut client = Client::new(&format!("http://{addr}"), "k", Trust::Loopback, "test/1").unwrap();
+        client.timeouts.response = Duration::from_millis(120);
+        let _: serde_json::Value = client.get("/warm", MAX_SMALL).await.unwrap();
+        let err = client
+            .get::<serde_json::Value>("/slow", MAX_SMALL)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, code::TIMEOUT);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            2,
+            "response-head TIMEOUT on reused GET must not retry"
+        );
+        stall_task.abort();
     }
 }

@@ -1300,6 +1300,39 @@ impl Worker {
         true
     }
 
+    /// Checks whether a write can run now, must wait for a fresh complete read, or fails locally
+    /// without contacting the controller.
+    fn write_gate(
+        &mut self,
+        w: &picket_api::unifi::ControllerWrite,
+        recent: bool,
+    ) -> Result<Option<ControllerError>, ()> {
+        if let Err(e) = write::check(w) {
+            return Ok(Some(e));
+        }
+        match &self.last {
+            // Wait for a complete read (one is due on start).
+            None => {
+                if self.next_read.is_none() {
+                    self.soon();
+                }
+                Err(())
+            }
+            // Reads have been failing for a while: what it found may be gone. Wait
+            // for the retries already due to succeed.
+            Some(_) if !recent => Err(()),
+            Some(l) if !write::supported(&w.op, &l.capabilities) => Ok(Some(ControllerError::new(
+                code::UNSUPPORTED,
+                "the controller has no client groups or device tags for this write",
+            ))),
+            Some(l) if l.site.as_ref().is_none_or(|s| s.id != w.site) => Ok(Some(ControllerError::new(
+                code::NOT_FOUND,
+                "the write's site isn't the one this edge reads",
+            ))),
+            Some(_) => Ok(None),
+        }
+    }
+
     /// Makes the manifest's writes not yet acted on, coalescing the heartbeat wake to at most one
     /// notification when the pass finishes so a multi-write batch does not exhaust Core's
     /// early-heartbeat budget.
@@ -1339,30 +1372,8 @@ impl Worker {
                 continue;
             }
             // Gates first, with nothing sent: the write itself, then what the controller can do.
-            let gate = if let Err(e) = write::check(w) {
-                Some(e)
-            } else {
-                match &self.last {
-                    // Wait for a complete read (one is due on start).
-                    None => {
-                        if self.next_read.is_none() {
-                            self.soon();
-                        }
-                        break;
-                    }
-                    // Reads have been failing for a while: what it found may be gone. Wait
-                    // for the retries already due to succeed.
-                    Some(_) if !recent => break,
-                    Some(l) if !write::supported(&w.op, &l.capabilities) => Some(ControllerError::new(
-                        code::UNSUPPORTED,
-                        "the controller has no client groups or device tags for this write",
-                    )),
-                    Some(l) if l.site.as_ref().is_none_or(|s| s.id != w.site) => Some(ControllerError::new(
-                        code::NOT_FOUND,
-                        "the write's site isn't the one this edge reads",
-                    )),
-                    Some(_) => None,
-                }
+            let Ok(gate) = self.write_gate(w, recent) else {
+                break;
             };
             let res = match gate {
                 Some(e) => failed(e),

@@ -18,20 +18,21 @@ from PIL import Image
 LIMIT = 256 * 1024
 ORIGIN = "https://static.ui.com/fingerprint/"
 # A catalogue key Picket looks up (crates/picket-unifi/src/icons.rs).
-KEY = r"(custom|product|model)/[A-Za-z0-9._-]{1,128}|fingerprint/[1-9][0-9]{0,9}"
+KEY = r"(custom|product|model)/[A-Za-z0-9._-]{1,128}|fingerprint/[1-9]\d{0,9}"
 MAX_FINGERPRINT = 0xFFFF_FFFF
+_INVALID_UPLOADS = "invalid uploads list"
 
 
 def valid_fingerprint(fid):
     return (
         isinstance(fid, str)
-        and re.fullmatch(r"[1-9][0-9]{0,9}", fid) is not None
+        and re.fullmatch(r"[1-9]\d{0,9}", fid, re.ASCII) is not None
         and int(fid) <= MAX_FINGERPRINT
     )
 
 
 def valid_key(key):
-    if not isinstance(key, str) or re.fullmatch(KEY, key) is None:
+    if not isinstance(key, str) or re.fullmatch(KEY, key, re.ASCII) is None:
         return False
     if key.startswith("fingerprint/"):
         return int(key.split("/", 1)[1]) <= MAX_FINGERPRINT
@@ -122,6 +123,19 @@ def fingerprints(listed):
     }
 
 
+def _product_icon_and_model(device):
+    if not isinstance(device, dict):
+        return None, None
+    icon_obj = device.get("icon")
+    icon = icon_obj.get("id") if isinstance(icon_obj, dict) else None
+    if not isinstance(icon, str) or not re.fullmatch("[0-9a-f-]{1,64}", icon):
+        return None, None
+    unifi = device.get("unifi")
+    network = unifi.get("network") if isinstance(unifi, dict) else None
+    model = network.get("model") if isinstance(network, dict) else None
+    return icon, model if isinstance(model, str) and valid_key("model/" + model) else None
+
+
 def products(listed):
     """Each product's icon, under its icon id and the model a controller reports for it."""
     if not isinstance(listed, dict):
@@ -131,39 +145,39 @@ def products(listed):
         raise ValueError("invalid product catalogue")
     images = {}
     for device in devices:
-        if not isinstance(device, dict):
-            continue
-        icon_obj = device.get("icon")
-        icon = icon_obj.get("id") if isinstance(icon_obj, dict) else None
-        if not isinstance(icon, str) or not re.fullmatch("[0-9a-f-]{1,64}", icon):
+        icon, model = _product_icon_and_model(device)
+        if icon is None:
             continue
         keys = images.setdefault(f"{ORIGIN}ui/icons/{icon}_129x129.png", ["product/" + icon])
-        unifi = device.get("unifi")
-        network = unifi.get("network") if isinstance(unifi, dict) else None
-        model = network.get("model") if isinstance(network, dict) else None
-        if isinstance(model, str) and valid_key("model/" + model):
+        if model is not None:
             keys.append("model/" + model)
     return images
+
+
+def _is_allowed_upload(key, url):
+    if not (valid_key(key) and key.startswith("custom/")):
+        return False
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname or ""
+    return (
+        parts.scheme == "https"
+        and parts.netloc == host
+        and (host == "ui.com" or host.endswith(".ui.com"))
+    )
 
 
 def uploads(listed):
     """The uploaded icons Core listed for each edge: only from ui.com, where the controller keeps them."""
     if not isinstance(listed, dict):
-        raise ValueError("invalid uploads list")
+        raise ValueError(_INVALID_UPLOADS)
     images = {}
     for edge in listed.values():
         if not isinstance(edge, dict):
-            raise ValueError("invalid uploads list")
+            raise ValueError(_INVALID_UPLOADS)
         for key, url in edge.items():
             if not isinstance(key, str) or not isinstance(url, str):
-                raise ValueError("invalid uploads list")
-            parts = urllib.parse.urlsplit(url)
-            host = parts.hostname or ""
-            if (
-                valid_key(key) and key.startswith("custom/")
-                and parts.scheme == "https" and parts.netloc == host
-                and (host == "ui.com" or host.endswith(".ui.com"))
-            ):
+                raise ValueError(_INVALID_UPLOADS)
+            if _is_allowed_upload(key, url):
                 images.setdefault(url, []).append(key)
     return images
 

@@ -266,6 +266,7 @@ pub enum LocalMembership {
 pub struct Snapshot {
     table: Arc<Table>,
     fresh: bool,
+    local_addrs_truncated: bool,
     simulated: bool,
 }
 
@@ -273,6 +274,11 @@ impl Snapshot {
     /// True when this snapshot reflects a current, unexpired successful refresh.
     pub fn available(&self) -> bool {
         self.fresh
+    }
+
+    /// True when this snapshot is fresh and did not omit local addresses beyond [`MAX_ENTRIES`].
+    pub fn is_fresh_complete(&self) -> bool {
+        self.fresh && !self.local_addrs_truncated
     }
 
     /// True when `ip` is the directed broadcast address of an IPv4 subnet in this snapshot's
@@ -510,8 +516,6 @@ pub struct Interfaces {
     /// Counts the complete (`!local_addrs_truncated`) tables published, so bypass re-checks
     /// resume expansions deferred while local membership was uncertain.
     complete_inventory: watch::Sender<u64>,
-    /// Flipped to `true` once the first usable interface table has been stored.
-    ready: watch::Sender<bool>,
     /// Incremented on every refresh outcome (success, truncated, or failure), strictly after
     /// releasing `state.write()`.
     changes: watch::Sender<u64>,
@@ -535,14 +539,12 @@ impl Interfaces {
 
     fn with_clock(clock: Monotonic, simulated: bool) -> Arc<Self> {
         let (complete_inventory, _) = watch::channel(0);
-        let (ready, _) = watch::channel(false);
         let (changes, _) = watch::channel(0);
         Arc::new(Self {
             state: RwLock::new(State::default()),
             clock,
             refresh_now: Notify::new(),
             complete_inventory,
-            ready,
             changes,
             simulated,
         })
@@ -637,11 +639,6 @@ impl Interfaces {
     }
 
     fn notify_complete(&self, local_addrs_truncated: bool) {
-        self.ready.send_if_modified(|r| {
-            let was = *r;
-            *r = true;
-            !was
-        });
         if !local_addrs_truncated {
             self.complete_inventory.send_modify(|n| *n = n.wrapping_add(1));
         }
@@ -699,6 +696,7 @@ impl Interfaces {
         let st = self.read();
         Snapshot {
             fresh: st.is_fresh(self.clock.elapsed_ms()),
+            local_addrs_truncated: st.local_addrs_truncated,
             table: Arc::clone(&st.table),
             simulated: self.simulated,
         }
@@ -740,22 +738,30 @@ impl Interfaces {
         !st.local_addrs_truncated && st.is_fresh(self.clock.elapsed_ms())
     }
 
-    /// True once at least one usable interface table has been stored.
+    /// True when the interface table is currently fresh and complete (ready for host-dependent
+    /// startup and loop checks).
     pub fn has_inventory(&self) -> bool {
-        *self.ready.borrow()
+        self.has_fresh_complete_local_table()
     }
 
-    /// Waits up to `limit` for the first interface refresh outcome (success or failure), returning
-    /// whether a usable interface table is now stored.
+    /// Waits up to `limit` for a fresh, complete interface table to be stored (retrying past
+    /// transient failed refreshes within the budget), returning whether one is now available.
     pub async fn first_read(&self, limit: Duration) -> bool {
-        if self.has_inventory() || *self.changes.borrow() > 0 {
-            return self.has_inventory();
+        if self.has_fresh_complete_local_table() {
+            return true;
         }
-        let mut rx = self.changes.subscribe();
-        tokio::time::timeout(limit, rx.wait_for(|&n| n > 0))
-            .await
-            .is_ok_and(|r| r.is_ok())
-            && self.has_inventory()
+        let mut rx = self.complete_inventory.subscribe();
+        let wait = async {
+            loop {
+                if self.has_fresh_complete_local_table() {
+                    return true;
+                }
+                if rx.changed().await.is_err() {
+                    return self.has_fresh_complete_local_table();
+                }
+            }
+        };
+        tokio::time::timeout(limit, wait).await.unwrap_or(false)
     }
 
     /// Subscribes to notifications emitted whenever a fresh, complete local-address table is

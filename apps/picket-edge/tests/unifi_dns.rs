@@ -2573,18 +2573,18 @@ async fn startup_loop_detection_waits_for_first_interface_inventory() {
     assert!(ifs.first_read(Duration::from_secs(2)).await);
     assert!(ifs.has_inventory());
 
-    // A failed first interface read also wakes `first_read` promptly with `false` so startup does
-    // not block for the full wait budget.
-    let failed_ifs = picket_edge::dns::interfaces::Interfaces::new();
-    let bg_fail = Arc::clone(&failed_ifs);
+    // A transient failed refresh does not abort `first_read` early: it keeps waiting within the
+    // budget until a fresh complete table arrives.
+    let retry_ifs = picket_edge::dns::interfaces::Interfaces::new();
+    let bg_retry = Arc::clone(&retry_ifs);
     tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        bg_retry.mark_unavailable();
         tokio::time::sleep(Duration::from_millis(30)).await;
-        bg_fail.mark_unavailable();
+        bg_retry.set(table());
     });
-    let t0 = std::time::Instant::now();
-    assert!(!failed_ifs.first_read(Duration::from_secs(2)).await);
-    assert!(t0.elapsed() < Duration::from_secs(1));
-    assert!(!failed_ifs.has_inventory());
+    assert!(retry_ifs.first_read(Duration::from_secs(2)).await);
+    assert!(retry_ifs.has_inventory());
 
     // A normal start with default host `Interfaces::new()` spawns `dns-interfaces` before
     // `start_from_disk`, so the first interface inventory is ready by the time `start` returns.
@@ -2638,6 +2638,18 @@ async fn failed_interface_refresh_clears_stale_proven_targets() {
         })
         .await,
         "lan ingress must resolve on the fresh interface table"
+    );
+
+    // Wait for `network_dns::run`'s initial activation-triggered probe pass to complete before
+    // seeding the target, so an earlier pass cannot race and overwrite our seeded target.
+    let sentinel: std::net::SocketAddr = "192.0.2.1:5353".parse().unwrap();
+    edge.dns
+        .listeners
+        .set_proven_targets(std::collections::BTreeSet::from([sentinel]));
+    edge.dns.listeners.probe.notify_one();
+    assert!(
+        wait_until(T, || edge.dns.listeners.proven_targets().is_empty()).await,
+        "initial network_dns probe pass must settle before seeding the failure test target"
     );
 
     // Seed a proven target, then mark interfaces unavailable and verify the live `network_dns`
