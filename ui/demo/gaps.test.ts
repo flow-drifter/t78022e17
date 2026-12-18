@@ -168,11 +168,11 @@ describe("a bundle's figures", () => {
     const before = read(request, 0);
     expect([total(0), chart(0).at(-1)]).toEqual([184_000, 184_000]);
     request("POST", "/feeds/hagezi-pro/runs/12/accept", undefined, 1_000);
-    expect([total(1_000), chart(1_000).at(-1), chart(1_000)[0]]).toEqual([114_470, 114_470, 184_000]);
+    expect([total(1_000), chart(1_000).at(-1), chart(1_000)[0]]).toEqual([73_990, 73_990, 184_000]);
     const runs = request<{ items: Schemas["RunRow"][] }>("GET", "/feeds/hagezi-pro/runs", undefined, 1_000).body.items;
-    expect(runs.map((r) => [r.id, r.total!.dns])).toEqual([[13, 114_470], [12, 114_470], [11, 184_000]]);
+    expect(runs.map((r) => [r.id, r.total!.dns])).toEqual([[13, 73_990], [12, 73_990], [11, 184_000]]);
     expect(read(request, 1_000)).toEqual({ ...before, building: true });
-    expect(read(request, 60_000)).toEqual({ ...before, keys: before.keys - 184_000 + 114_470 });
+    expect(read(request, 60_000)).toEqual({ ...before, keys: before.keys - 184_000 + 73_990 });
   });
 
   it("lose a deleted feed's entries only once the bundle is built again, whichever page deletes it", () => {
@@ -205,7 +205,7 @@ describe("a bundle's figures", () => {
     expect(status(3_100).feed_runs["manual-block"]).toBe(run);
     // That build ended before this append, though nothing read it: its figures are kept.
     append("two.example", 6_000);
-    expect(read(request, 6_100)).toMatchObject({ keys: before - 184_000 + 114_470, building: true });
+    expect(read(request, 6_100)).toMatchObject({ keys: before - 184_000 + 73_990, building: true });
     expect(status(6_100).feed_runs["manual-block"]).toBe(run + 1);
     expect(status(9_000).feed_runs["manual-block"]).toBe(run + 2);
   });

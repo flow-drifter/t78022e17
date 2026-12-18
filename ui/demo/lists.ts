@@ -6,7 +6,7 @@
 import { feedIntentView, feedView, providerIntentView, providerView } from "../src/test/feed-core";
 import type { Alert, FeedDef, FeedProviderDef } from "../src/api/types";
 import { connections, queueStatus } from "./connections";
-import { HELD_ENTRIES, LISTED, SEEDED_ENTRIES, feedEntries, hex, iso, pageByKey, startBuild, type DemoState } from "./seed";
+import { HELD_CHANGE, HELD_ENTRIES, LISTED, SEEDED_ENTRIES, feedEntries, hex, iso, pageByKey, startBuild, type DemoState } from "./seed";
 
 interface Answer {
   status: number;
@@ -80,7 +80,7 @@ function listsOf(s: DemoState): Lists {
 }
 
 /** A pattern of `files` or `exclude` (modules/download/glob.rs): `*` within a folder, `**` across folders. */
-function glob(pattern: string): RegExp {
+export function glob(pattern: string): RegExp {
   const literal = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const body = pattern
     .split(/(\\.|\*\*|\*)/)
@@ -203,7 +203,8 @@ function feedStatus(s: DemoState, f: FeedDef, now: number) {
   const day = checksOf(f.provider, now).filter((c) => Date.parse(c.t) >= now - 24 * HOUR);
   const parse = (kept: number) => ({ ...((template.latest_run?.parse ?? {}) as object), lines: kept + 212, rule_lines: kept, kept, errors: 0, entries: { browser: 0, dns: kept, ip: 0 } });
   const applied = { ...template.latest_run, parse: parse(total.dns), id: 11, feed_id: f.id, status: "accepted", gate: null, error: null, source_run: null, total, added: { browser: 0, dns: 310, ip: 0 }, removed: { browser: 0, dns: 120, ip: 0 }, downloaded_at: iso(now - 26 * HOUR), confirmed_at: iso(now - 3 * HOUR), updated_at: iso(now - 26 * HOUR) };
-  const heldRun = { ...applied, parse: parse(HELD_ENTRIES), id: 12, status: "held", gate: "change_ratio", error: "70310 dns changes (+390 −69920) against 184000 entries, over the limit of 36800", added: { browser: 0, dns: 390, ip: 0 }, removed: { browser: 0, dns: 69_920, ip: 0 }, total: { browser: 0, dns: HELD_ENTRIES, ip: 0 }, downloaded_at: iso(now - 2 * HOUR), confirmed_at: null, updated_at: iso(now - 2 * HOUR) };
+  const { added, removed, previous, limit } = HELD_CHANGE;
+  const heldRun = { ...applied, parse: parse(HELD_ENTRIES), id: 12, status: "held", gate: "change_ratio", error: `${added + removed} dns changes (+${added} −${removed}) against ${previous} entries, over the limit of ${limit}`, added: { browser: 0, dns: added, ip: 0 }, removed: { browser: 0, dns: removed, ip: 0 }, total: { browser: 0, dns: HELD_ENTRIES, ip: 0 }, downloaded_at: iso(now - 2 * HOUR), confirmed_at: null, updated_at: iso(now - 2 * HOUR) };
   const ended = s.ended[f.id ?? ""];
   const resolution = ended ? { how: ended.how, by: "admin", run: ended.how === "accepted" ? 13 : 12, at: iso(ended.at) } : null;
   const accepted = ended?.how === "accepted" ? [{ ...heldRun, id: 13, status: "accepted", gate: null, error: null, source_run: 12, resolution, updated_at: iso(ended.at) }] : [];
@@ -218,9 +219,9 @@ function feedStatus(s: DemoState, f: FeedDef, now: number) {
           since: heldRun.downloaded_at,
           downloaded_at: heldRun.downloaded_at,
           blob: hex("hagezi-pro-12"),
-          changes: [{ rule_type: "dns", added: 390, removed: 69_920, previous: 184_000, limit: 36_800 }],
+          changes: [{ rule_type: "dns", ...HELD_CHANGE }],
           in_use: { run: 11, at: applied.confirmed_at, total },
-          next: { kind: "judged_again", ways: ["same_content", "close_download"], earliest: iso(now - 2 * HOUR + 24 * HOUR), explanation: "" },
+          next: { kind: "judged_again", ways: ["same_content", "close_download"], earliest: iso(now - HOUR), explanation: "" },
           actions: ["accept", "discard", "check_now"],
           accept: null,
           regate_queued: false,

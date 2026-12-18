@@ -1,0 +1,104 @@
+import { useState } from "react";
+import { ChevronDown, Download, ListFilter, Puzzle } from "lucide-react";
+import { extensions } from "virtual:review-data";
+import { CopyValue } from "../src/features/network/copy";
+import { BROWSER_LIST_VARIANTS } from "../src/lib/terms";
+import { Choice, profileOptions } from "./shared";
+import type { Data } from "./model";
+
+function BrowserLists({ data }: { data: Data }) {
+  const [selected, select] = useState(() => data.profiles.find((p) => data.browserLists(p))?.id);
+  const [variant, setVariant] = useState<(typeof BROWSER_LIST_VARIANTS)[number]>(BROWSER_LIST_VARIANTS[0]);
+  const profile = data.profiles.find((p) => p.id === selected) ?? data.profiles[0];
+  if (!profile) return <p>Create a profile to get a browser list.</p>;
+  const lists = data.browserLists(profile);
+  return (
+    <>
+      <div className="browser-controls">
+        <Choice label="Profile" value={profile.id} options={profileOptions(data)} onChange={select} />
+        {lists && (
+          <div className="segments" role="group" aria-label="Browser list">
+            {BROWSER_LIST_VARIANTS.map((v) => (
+              <button key={v.kind} aria-pressed={variant.kind === v.kind} onClick={() => setVariant(v)} title={v.name}>
+                {v.kind === "all" ? "Full" : "DNS-pruned"}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+      {lists ? (
+        <div className="subscription">
+          <p>{variant.who} Example URL for a content blocker.</p>
+          <CopyValue key={lists[variant.kind]} value={lists[variant.kind]} label="Copy subscription URL" />
+        </div>
+      ) : (
+        <p>This profile’s allow and block bundles contain no browser rules.</p>
+      )}
+    </>
+  );
+}
+
+export function BrowserIntegration({ data }: { data: Data }) {
+  return (
+    <div className="browser-integration">
+      <section>
+        <h2>
+          <Puzzle /> Picket extension
+        </h2>
+        <p>Shows why a page was blocked and lets you request temporary access. Browser lists work without it.</p>
+        {extensions.map(({ browser, file, version, sha256, href }) => {
+          const brave = browser === "brave";
+          const name = brave ? "Brave" : "Firefox";
+          return (
+            <div className="extension-build" key={file}>
+              <div>
+                <strong>{name}</strong>
+                {href ? (
+                  <>
+                    <small>
+                      v{version} · {brave ? "ZIP" : "Unsigned XPI"}
+                    </small>
+                    <a className="text-link" download={file} href={href} aria-label={"Download for " + name}>
+                      <Download /> Download
+                    </a>
+                  </>
+                ) : (
+                  <small>Build unavailable</small>
+                )}
+              </div>
+              {href && (
+                <details name="install">
+                  <summary>
+                    Installation and checksum <ChevronDown size={14} />
+                  </summary>
+                  <p>Verify the SHA-256 before installing.</p>
+                  <code>{sha256}</code>
+                  {brave ? (
+                    <p>
+                      Unzip the download into a permanent folder. Open brave://extensions, enable Developer mode, choose Load
+                      unpacked and select the folder.
+                    </p>
+                  ) : (
+                    <p>
+                      Use Firefox ESR 128+, Developer Edition or Nightly. Standard Firefox requires a signed extension. Create a
+                      dedicated profile in about:profiles. In that profile only, set xpinstall.signatures.required to false in
+                      about:config. This disables signature checks for every add-on in the profile. Keep only Picket and your
+                      content blocker there. In about:addons, use the gear menu to install the XPI from file.
+                    </p>
+                  )}
+                  <p>Enter your Picket edge’s DoH address in the extension options.</p>
+                </details>
+              )}
+            </div>
+          );
+        })}
+      </section>
+      <section>
+        <h2>
+          <ListFilter /> Browser lists
+        </h2>
+        <BrowserLists data={data} />
+      </section>
+    </div>
+  );
+}

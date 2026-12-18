@@ -44,6 +44,7 @@ function answerSteps(r: LogRecord, first: number): Step[] {
 
 function filterOutcome(r: LogRecord) {
   if (r.decision === "block") return "block";
+  if (r.decision === "rewrite") return "rewrite";
   return r.reason ? "allow" : "pass";
 }
 

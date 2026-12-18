@@ -3,7 +3,7 @@
 // that failed, the port that can't open); others repeat, so a narrow window has lines too. An
 // offline edge's lines can't be read, as with core.
 import type { components } from "../src/api/schema";
-import { iso, lastSeenOf, pageByKey, type DemoState } from "./seed";
+import { HELD_CHANGE, iso, lastSeenOf, pageByKey, type DemoState } from "./seed";
 
 type Schemas = components["schemas"];
 type Severity = Schemas["DiagSeverity"];
@@ -26,7 +26,7 @@ const CORE: Written[] = [
   { every: 35, severity: "debug", target: "picket_core::feeds::check", text: "feed provider check provider=hagezi cause=trigger feeds=6" },
   { every: 47, severity: "info", target: "picket_core::feeds::sqs", text: "SQS messages queue=lists messages=1 providers=1" },
   { every: 360, severity: "info", target: "picket_core::retention", text: "log partition deleted (retention)" },
-  { ago: 120, severity: "warn", target: "picket_core::feeds::ingest", text: "feed run held feed=hagezi-pro run=12 gate=change_ratio added=390 removed=69920" },
+  { ago: 120, severity: "warn", target: "picket_core::feeds::ingest", text: `feed run held feed=hagezi-pro run=12 gate=change_ratio added=${HELD_CHANGE.added} removed=${HELD_CHANGE.removed}` },
   { ago: 192, severity: "warn", target: "picket_core::edges::hub", text: "edge session ended edge=e-cabin error=connection timed out" },
   { ago: 267, severity: "warn", target: "picket_core::feeds::check", text: "feed provider check failed provider=hagezi error=github: 503 Service Unavailable" },
   { ago: 300, severity: "info", target: "picket_core::edges::publish", text: "edge manifest published edge=e-home" },

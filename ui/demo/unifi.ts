@@ -10,6 +10,9 @@ import type { Answer } from "./api";
 import { intents } from "./intents";
 import type { DemoState } from "./seed";
 
+// The full group name cannot collide with a profile ID. It represents an
+// explicit refusal while keeping the network's DNS redirect in effect.
+export const NO_DEFAULT = "Picket:Default:none";
 const home = "e-home";
 const office = "e-office";
 const cabin = "e-cabin";
@@ -130,13 +133,14 @@ function access(d: Station, bindings: BindingView[], revision: string, edge = ho
   if (device && d.adoption === "pending") return { ...base, ordinary: { refusal: "pending_adoption" }, named: { profiles: [], refusal: "pending_adoption" } };
   const network = device ? [] : bindings.filter(b => b.state === "active" && b.object === d.network_id);
   const profile = network.find(b => !b.additional)?.profile;
+  const selected = profiles.length ? (device ? "device_tag" : "group_profile") : "network_profile";
   let ordinary: EffectiveView["ordinary"];
   if (profiles.length > 1) ordinary = { refusal: device ? "tag_conflict" : "group_conflict" };
-  else if (profiles.length) ordinary = { profile: profiles[0], selected: device ? "device_tag" : "group_profile" };
-  else if (profile) ordinary = { profile, selected: "network_profile" };
+  else if ((profiles[0] ?? profile) === NO_DEFAULT) ordinary = { refusal: "default_none", selected };
+  else if (profiles.length || profile) ordinary = { profile: profiles[0] ?? profile, selected };
   else ordinary = { refusal: device ? "device_untagged" : "network_unassigned" };
   const inherited = profiles.length || !profile ? [] : network.map(b => b.profile);
-  const named = [...new Set([...inherited, ...profiles, ...allowed])].sort((a, b) => a.localeCompare(b));
+  const named = [...new Set([...inherited, ...profiles, ...allowed])].filter(id => id !== NO_DEFAULT).sort((a, b) => a.localeCompare(b));
   return { ...base, ordinary, named: { profiles: named, refusal: named.length ? null : ordinary.refusal } };
 }
 

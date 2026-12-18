@@ -1,0 +1,103 @@
+import { useId, useState } from "react";
+import { ListFilter, ShieldCheck } from "lucide-react";
+import type { FeedDef, FeedFormat, Modes } from "../src/api/schema";
+import { feedDefaults } from "../src/test/feed-core";
+import { parseDuration } from "../src/lib/format";
+import { Choice, SettingLabel, SettingsGroup, Toggle } from "./shared";
+
+type Settings = Pick<FeedDef, "update_gates" | "modes" | "format_options">;
+const types = { dns: "DNS", ip: "IP", browser: "Browser" };
+
+function initial(feed?: FeedDef): Settings {
+  const { update_gates, modes, format_options } = feed ?? {};
+  return { update_gates, modes, format_options };
+}
+
+export function useFeedPolicy(feed: FeedDef | undefined, format: FeedFormat, downloaded: boolean) {
+  const id = useId();
+  const [draft, set] = useState(() => initial(feed));
+  const defaults = feedDefaults(format, !downloaded) as Settings;
+  const gates = { ...defaults.update_gates, ...draft.update_gates };
+  const modes = { ...defaults.modes, ...draft.modes };
+  const limit = Number((100 * gates.max_change_ratio!).toFixed(8));
+  const available = (Object.keys(types) as (keyof Modes)[]).filter((type) =>
+    type === "dns" || (type === "ip" ? format !== "hosts" : format === "adblock"));
+  const active = available.filter((k) => modes[k]?.mode !== "drop").map((k) => types[k]);
+  if (format === "suricata") active.push("IDS");
+
+  function changes() {
+    if (downloaded) {
+      const wait = parseDuration(gates.confirm_after);
+      if (wait === null || wait > 7 * 86400) throw Error("Enter a confirmation delay of up to 7 days, e.g. 1h.");
+      for (const key of available) {
+        const expiry = modes[key]?.expire_after;
+        if (!expiry) continue;
+        const seconds = parseDuration(expiry);
+        if (!seconds || seconds < 3600 || seconds > 366 * 86400) throw Error(types[key] + " expiry must be between 1h and 366d.");
+      }
+    }
+    if (feed) return draft;
+    // A new feed can change source and format before it is saved.
+    return {
+      update_gates: downloaded ? draft.update_gates : undefined,
+      modes: downloaded ? Object.fromEntries(available.filter((k) => draft.modes?.[k]).map((k) => [k, draft.modes?.[k]])) : undefined,
+      format_options: format === "plain" ? draft.format_options : undefined,
+    };
+  }
+
+  const subdomains = format === "plain" && (
+    <Toggle label="Include subdomains"
+      help="A rule for example.org also matches names like news.example.org. Turn this off to match only the exact name."
+      value={draft.format_options?.domains_as === "subdomains"}
+      onChange={(on) => set({ ...draft, format_options: { ...draft.format_options, domains_as: on ? "subdomains" : "exact" } })} />
+  );
+  const signatures = format === "suricata" && (
+    <div className="meta-row">
+      <SettingLabel label="Suricata (IDS)"
+        help="Picket publishes the original signatures in the bundle’s .rules file. DNS and IP settings affect only the rules Picket extracts from those signatures." />
+      <span>Keep originals</span>
+    </div>
+  );
+
+  const fields = downloaded && <>
+    <SettingsGroup title="Update thresholds" icon={ShieldCheck}
+      summary={Number.isFinite(limit) ? "Hold over " + limit + "%" : undefined}>
+      <div className="field">
+        <SettingLabel label="Change limit (%)" htmlFor={id + "limit"}
+          help={"Picket adds up additions and removals for each rule type. It holds an update if the count exceeds this share of the previous total and is over " + gates.min_change_allowance + " changes."} />
+        <input id={id + "limit"} type="number" required step="any" min={0} max={100}
+          value={Number.isFinite(limit) ? limit : ""}
+          onChange={(e) => set({ ...draft, update_gates: { ...draft.update_gates, max_change_ratio: e.target.valueAsNumber / 100 } })} />
+      </div>
+      <div className="field">
+        <SettingLabel label="Confirmation delay" htmlFor={id + "confirm"}
+          help="After this delay, a check that finds the same or sufficiently similar content can confirm a held update. Time alone does not release it." />
+        <input id={id + "confirm"} required value={gates.confirm_after} placeholder="1h"
+          onChange={(e) => set({ ...draft, update_gates: { ...draft.update_gates, confirm_after: e.target.value } })} />
+        <small>Use minutes, hours or days, up to 7d.</small>
+      </div>
+    </SettingsGroup>
+    <SettingsGroup title="Rule handling" icon={ListFilter} summary={active.join(" · ") || "Ignore all"}>
+      {available.map((key) => {
+        const mode = modes[key]?.mode ?? "replace";
+        return <div className="field" key={key}>
+          <SettingLabel label={types[key] + " rules"}
+            help="Replace uses only the latest list. Aggregate keeps missing rules until they expire. Ignore skips this rule type." />
+          <Choice label={types[key] + " rules"} value={mode}
+            options={[["replace", "Replace"], ["aggregate", "Aggregate"], ["drop", "Ignore"]]}
+            onChange={(value) => set({ ...draft, modes: { ...draft.modes, [key]: { mode: value } } })} />
+          {mode === "aggregate" && <div className="field">
+            <SettingLabel label={"Expire missing " + types[key] + " rules after"} htmlFor={id + key}
+              help="The countdown starts with the first accepted update that omits a rule. Leave blank to keep missing rules indefinitely." />
+            <input id={id + key} value={modes[key]?.expire_after ?? ""} placeholder="Never"
+              onChange={(e) => set({ ...draft, modes: { ...draft.modes, [key]: { mode, expire_after: e.target.value || null } } })} />
+            <small>Use 1h to 366d, or leave blank.</small>
+          </div>}
+        </div>;
+      })}
+      {signatures}
+    </SettingsGroup>
+  </>;
+  return { fields, formatFields: <>{subdomains}{!downloaded && signatures}</>, changes,
+    dirty: JSON.stringify(initial(feed)) !== JSON.stringify(draft), reset: () => set(initial(feed)) };
+}

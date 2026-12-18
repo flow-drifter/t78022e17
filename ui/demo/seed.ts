@@ -3,6 +3,7 @@
 // queries, a held feed update, new feeds to review and open alerts. Times are relative to the
 // moment the demo starts, so ranges and "last seen" read naturally.
 import type { Alert, BundleDef, EdgeView, FeedDef, LogRecord, ProfileDef, SeenDevice } from "../src/api/types";
+import { feedDefaults } from "../src/test/feed-core";
 import { placeholderBuilds, type DemoBuild } from "./extension";
 import { STEPS_US } from "./trace";
 import { homePolicies, mac, ordinaryAccess, seedUniFi } from "./unifi";
@@ -249,7 +250,14 @@ export function lastSeenOf(e: DemoEdge, now = Date.now()): string | null {
 
 /** The DNS entries of a provider feed's seeded update, and of the smaller one held for HaGeZi Pro (demo/lists.ts `feedStatus`). */
 export const SEEDED_ENTRIES = 184_000;
-export const HELD_ENTRIES = 114_470;
+const providerGates = feedDefaults("adblock", false).update_gates as NonNullable<FeedDef["update_gates"]>;
+export const HELD_CHANGE = {
+  previous: SEEDED_ENTRIES,
+  added: 390,
+  removed: 110_400,
+  limit: Math.floor(SEEDED_ENTRIES * providerGates.max_change_ratio!),
+};
+export const HELD_ENTRIES = SEEDED_ENTRIES + HELD_CHANGE.added - HELD_CHANGE.removed;
 
 /** How many DNS entries the update a feed had applied at `at` has: each provider feed the same until its held update is accepted, a captured manual list its own, and any other the two of the captured file it shows. */
 export function feedEntries(s: DemoState, f: FeedDef, at = Infinity): number {
@@ -294,7 +302,7 @@ export function startBuild(s: DemoState, b: DemoBundle, now: number) {
 }
 
 function feed(template: FeedDef, id: string, name: string, provider: string | null, category: "security" | "privacy" | "mixed"): FeedDef {
-  return { ...template, id, name, provider, category, system: false, safety_check_against: null, rule_policy: provider ? { redirects: null, client_rules: null, browser_changes: null } : template.rule_policy, file: provider ? `adblock/${id.replace(`${provider}-`, "")}.txt` : null } as FeedDef;
+  return { ...template, id, name, provider, category, update_gates: provider ? { ...providerGates } : template.update_gates, system: false, safety_check_against: null, rule_policy: provider ? { redirects: null, client_rules: null, browser_changes: null } : template.rule_policy, file: provider ? `adblock/${id.replace(`${provider}-`, "")}.txt` : null } as FeedDef;
 }
 
 type Rand = () => number;
@@ -507,7 +515,7 @@ export function seed(fixtures: Fixtures, now = Date.now(), consoleIcon?: string)
     }) as Alert;
   const alerts = [
     alert({ kind: "edge_offline", severity: "critical", title: "Edge Cabin is offline", edge: "e-cabin" }, 3 * HOUR + 10 * MIN),
-    alert({ kind: "feed_held", severity: "warning", title: "An update of HaGeZi Pro is held: it would remove 38% of its entries", feed: "hagezi-pro", feed_provider: "hagezi", details: { run: 12, status: "held", gate: "change_ratio" } }, 2 * HOUR),
+    alert({ kind: "feed_held", severity: "warning", title: "An update of HaGeZi Pro is held: it would remove 60% of its entries", feed: "hagezi-pro", feed_provider: "hagezi", details: { run: 12, status: "held", gate: "change_ratio", changes: [{ rule_type: "dns", ...HELD_CHANGE }] } }, 2 * HOUR),
     alert({ kind: "category_blocked", severity: "warning", title: "living-room-tv was blocked from malware-c2.example.org by a feed its profile alerts on", edge: "e-home", count: 4 }, 40 * MIN),
     alert({ kind: "feed_added", severity: "info", title: "New feed from HaGeZi: adblock/ultimate.txt", feed_provider: "hagezi", feed: "hagezi-ultimate" }, 9 * HOUR),
     alert({ kind: "feed_added", severity: "info", title: "New feed from HaGeZi: adblock/fake.txt", feed_provider: "hagezi", feed: "hagezi-fake" }, 9 * HOUR),

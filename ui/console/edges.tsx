@@ -1,0 +1,558 @@
+import { KEY_RE } from "../src/features/edges/facts";
+import { icons } from "./icons";
+import { useState, type ReactNode, type ComponentProps } from "react";
+import {
+  ArrowUpRight,
+  Eraser,
+  ServerCog,
+  ChevronDown,
+  Gauge,
+  Database,
+  BrickWallShield,
+  ScrollText,
+  MemoryStick,
+  KeyRound,
+} from "lucide-react";
+import { at } from "../src/test/layers";
+import { age, queryTime, type GuardReport, type Data } from "./model";
+import { DeviceArt } from "./art";
+import { Action, QuickActions, NameField, InlineEdit } from "./actions";
+import {
+  AlertLink,
+  Choice,
+  OfflineNotice,
+  editMark,
+  FactList,
+  Section,
+  LinkRow,
+  State,
+  Panels,
+  Toggle,
+  Note,
+  OverrideFilter,
+  InheritedField,
+} from "./shared";
+import type { DetailProps } from "./inventory";
+
+type Edge = Data["edges"][number];
+type Props = { edge: Edge; ctx: DetailProps };
+type Setting = [string, string, number?, number?];
+// Same numeric ranges as the edge settings form. Each row edits one leaf
+// of the stored draft so the remaining settings continue to inherit.
+const sections: Record<string, { icon: typeof ServerCog; description: string; settings: Setting[] }> = {
+  General: {
+    icon: ServerCog,
+    description: "Only Picket releases offered by core are eligible for automatic installation.",
+    settings: [["auto_update", "Install Picket edge updates automatically"]],
+  },
+  "Limits per device": {
+    icon: Gauge,
+    description: "Limit the traffic a single device can send to this edge.",
+    settings: [
+      ["limits.client_qps", "Queries per second", 1, 100000],
+      ["limits.client_inflight", "Simultaneous queries", 1, 4096],
+      ["limits.max_rrset_records", "Records per answer set", 0, 1024],
+    ],
+  },
+  "Answer cache": {
+    icon: Database,
+    description: "Control how long saved answers stay available and when to refresh them.",
+    settings: [
+      ["cache.size_mib", "Cache size (MiB)", 1, 1024],
+      ["cache.stale_max_s", "Keep expired answers (seconds)", 0, 604800],
+      ["cache.stale_ttl_s", "Expired answer TTL (seconds)", 1, 3600],
+      ["cache.prefetch_min_hits", "Uses before prefetch", 1, 1000000],
+    ],
+  },
+  "Destination firewall": {
+    icon: BrickWallShield,
+    description: "Set how long DNS waits for the firewall before returning an answer.",
+    settings: [["firewall.ack_wait_ms", "Wait for acknowledgement (ms)", 0, 2000]],
+  },
+  "Query log delivery": {
+    icon: ScrollText,
+    description: "Choose how this edge batches records and buffers them when core is unavailable.",
+    settings: [
+      ["logging.batch_max", "Records per batch", 1, 1000],
+      ["logging.spool_after_s", "Write to disk after (seconds)", 1, 3600],
+      ["logging.spool_max_mib", "Spool limit (MiB)", 1, 1048576],
+      ["logging.ssd_spool_max_mib", "SSD limit (MiB, blank for no cap)", 1, 1048576],
+      ["logging.query_waterfall", "Keep query timing details"],
+    ],
+  },
+  Memory: {
+    icon: MemoryStick,
+    description: "Set the memory budget for filtering data on this edge.",
+    settings: [
+      ["bundle_budget_mib", "Bundles (MiB)", 16, 65536],
+      ["overlay_budget_mib", "Changes since build (MiB)", 1, 4096],
+      ["verdict_budget_mib", "Lookup verdicts (MiB)", 1, 4096],
+    ],
+  },
+  "Replace the key": {
+    icon: KeyRound,
+    description: "Replace the demo fingerprint when a machine has been reinstalled.",
+    settings: [],
+  },
+};
+const fields = Object.values(sections).flatMap((s) => s.settings);
+
+export function NewEdge({ ctx, cancel }: { ctx: DetailProps; cancel: () => void }) {
+  const { demo, changed, go } = ctx;
+  const [name, setName] = useState("");
+  const [key, setKey] = useState("");
+  const pending = demo.pendingEdges();
+  const fingerprint = key.trim().replace(/=$/, "");
+  const request = pending.find((p) => p.key === fingerprint);
+  function add() {
+    if (!name.trim()) throw Error("Enter the edge name.");
+    if (!KEY_RE.test(key.trim()))
+      throw Error("Enter SHA256: followed by the 43-character fingerprint printed by picket-edge key.");
+    const id = demo.addEdge(name.trim(), fingerprint);
+    changed("Edge registered");
+    go("unifi", id);
+  }
+  return (
+    <>
+      <InlineEdit
+        dirty
+        unsaved={request ? name !== (request.claimed_name ?? "") : !!(name || key)}
+        submit={request ? "Approve edge" : "Add edge"}
+        cancel={cancel}
+        apply={add}
+      >
+        <Section title="Picket edge" icon={ServerCog}>
+          {!!pending.length && (
+            <div className="field">
+              Registration
+              <Choice
+                label="Registration"
+                value={request?.key ?? ""}
+                options={[
+                  ["", "Enter fingerprint"],
+                  ...pending.map((p) => [p.key, p.claimed_name || p.addr || p.key] as [string, string]),
+                ]}
+                onChange={(value) => {
+                  const selected = pending.find((p) => p.key === value);
+                  setName(selected?.claimed_name ?? "");
+                  setKey(selected?.key ?? "");
+                }}
+              />
+            </div>
+          )}
+          <NameField name={name} set={setName} />
+          {request ? (
+            <>
+              <FactList
+                rows={[
+                  ["Reported address", request.addr ?? "Unknown"],
+                  ["Last request", age(request.last_seen)],
+                ]}
+              />
+              <code className="rule">{request.key}</code>
+            </>
+          ) : (
+            <NameField label="Key fingerprint" name={key} set={setKey} />
+          )}
+          <p>
+            Check the fingerprint against <code>picket-edge key</code> on the gateway. A new edge inherits Picket defaults.
+          </p>
+        </Section>
+      </InlineEdit>
+      {request && (
+        <div className="delete-row">
+          <Action
+            label="Dismiss request"
+            danger
+            title="Dismiss registration request?"
+            submit="Dismiss"
+            apply={() => {
+              demo.dismissEdge(request.key);
+              changed("Registration request dismissed");
+              cancel();
+            }}
+          >
+            <p>This removes the pending request without registering the gateway.</p>
+          </Action>
+        </div>
+      )}
+    </>
+  );
+}
+export function EdgeSettings({
+  edge,
+  ctx,
+  device,
+  children,
+}: Props & {
+  device?: Pick<ComponentProps<typeof InlineEdit>, "dirty" | "apply" | "cancel">;
+  children?: ReactNode;
+}) {
+  const { data, demo, changed, overridesOnly } = ctx;
+  const { id } = edge;
+  const { stored, inherited, source } = demo.edgeView(edge.id);
+
+  const [draft, set] = useState(stored);
+  // A controller-managed gateway has an independent UniFi alias.
+  const [edgeName, setEdgeName] = useState(stored.name ?? "");
+  const [name, setName] = edge.gateway ? ([edgeName, setEdgeName] as const) : ctx.nameDraft;
+  const [clear, setClear] = useState(false);
+  const [replace, setReplace] = useState(false);
+  const policyCount = stored.unifi?.networks?.length ?? 0;
+  const policyLabel = `${policyCount} network ${policyCount === 1 ? "policy" : "policies"}`;
+  const current = edge.connection?.controller.api_key_secret ?? "";
+  const [secret, selectSecret] = useState(current);
+  const choices = data.secrets.filter(
+    (s) => s.values.kind === "UniFi" && !data.edges.some((e) => e.id !== id && e.connection?.controller.api_key_secret === s.id),
+  );
+  const connectionChanged = secret !== current;
+  const lastRead = edge.connection?.last_read;
+  const missing = Object.entries(lastRead?.capabilities ?? {})
+    .filter(([, available]) => !available)
+    .map(([key]) => key.replaceAll("_", " "));
+  const overrides = Object.entries(sections)
+    .map(([title, { settings }]) => ({
+      title,
+      settings: settings.filter(([key]) => at(draft, key) !== undefined),
+    }))
+    .filter((group) => group.settings.length > 0);
+  const count = overrides.reduce((total, group) => total + group.settings.length, 0);
+  function edit(key: string, value?: string | boolean) {
+    const next = structuredClone(draft);
+    const [parent, leaf] = key.split(".") as [string, string?];
+    const root = next as Record<string, unknown>;
+    const group = leaf ? ((root[parent] ??= {}) as Record<string, unknown>) : root;
+    if (value === undefined) {
+      delete group[leaf ?? parent];
+      if (leaf && !Object.keys(group).length) delete root[parent];
+    } else group[leaf ?? parent] = value;
+    set(next);
+  }
+  function save() {
+    const next = structuredClone(draft);
+    next.name = name.trim();
+    if (!next.name) {
+      throw Error("Enter the edge name.");
+    }
+    for (const { settings: items } of Object.values(sections)) {
+      for (const [key, label, min, max] of items) {
+        const raw = at(draft, key);
+        if (raw === undefined || min === undefined || max === undefined) continue;
+        const n = Number(raw);
+        const unlimited = key === "logging.ssd_spool_max_mib" && (raw === "" || raw === null);
+        if (!unlimited && (raw === "" || !Number.isInteger(n) || n < min || n > max)) {
+          throw Error(label + " must be a whole number from " + min + " to " + max + ".");
+        }
+        const [parent, leaf] = key.split(".") as [string, string?];
+        const root = next as Record<string, unknown>;
+        const group = leaf ? (root[parent] as Record<string, unknown>) : root;
+        group[leaf ?? parent] = unlimited ? null : n;
+      }
+    }
+    if (clear) next.unifi = { ...next.unifi, networks: [] };
+    if (replace) next.key = "SHA256:" + btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32)))).slice(0, 43);
+    if (dirty) demo.saveEdge(edge.id, next, device?.dirty ? device.apply : undefined);
+    else if (device?.dirty) device.apply();
+    if (connectionChanged)
+      demo.connect(
+        id,
+        choices.find((s) => s.id === secret),
+      );
+    set(next);
+    setName(next.name);
+    setClear(false);
+    setReplace(false);
+    changed("Gateway settings saved");
+  }
+  function renderSetting([key, label, min, max]: Setting) {
+    const override = at(draft, key);
+    const baseline = at(inherited, key);
+    const value = override === undefined ? baseline : override;
+    const edited = isEdited(key);
+    return (
+      <InheritedField
+        inline
+        key={key}
+        label={label}
+        source={source(key)}
+        baseline={typeof baseline === "boolean" ? (baseline ? "On" : "Off") : String(baseline ?? "No cap")}
+        reset={override !== undefined ? () => edit(key) : undefined}
+      >
+        {min === undefined ? (
+          <Toggle inline label={label} edited={edited} value={Boolean(value)} onChange={(v) => edit(key, v)} />
+        ) : (
+          <input
+            aria-label={label}
+            {...editMark(edited)}
+            type="number"
+            min={min}
+            max={max}
+            value={String(value ?? "")}
+            onChange={(e) => edit(key, e.target.value)}
+          />
+        )}
+      </InheritedField>
+    );
+  }
+  function isEdited(key: string) {
+    const before = at(stored, key);
+    const after = at(draft, key);
+    if (before === undefined || after === undefined) return before !== after;
+    return String(before ?? "") !== String(after ?? "");
+  }
+  const nameField = <NameField label="Edge name" saved={stored.name ?? ""} name={name} set={setName} />;
+  const dirty = clear || replace || name !== stored.name || fields.some(([key]) => isEdited(key));
+  return (
+    <>
+      <InlineEdit
+        dirty={dirty || connectionChanged || !!device?.dirty}
+        cancel={() => {
+          device?.cancel();
+          selectSecret(current);
+          set(stored);
+          setName(stored.name ?? "");
+          setClear(false);
+          setReplace(false);
+        }}
+        apply={save}
+      >
+        {(!overridesOnly || device?.dirty) && children}
+        <OverrideFilter title="Picket edge" count={count} ctx={ctx} />
+        {overridesOnly &&
+          overrides.map(({ title, settings }) => (
+            <Section key={title} title={title} icon={sections[title]!.icon}>
+              {settings.map(renderSetting)}
+            </Section>
+          ))}
+        {overridesOnly && name !== stored.name && (
+          <Section title="Pending change" icon={ServerCog}>
+            {nameField}
+          </Section>
+        )}
+        {Object.entries(sections).map(([title, { icon: Icon, description, settings }]) => (
+          <details key={title} hidden={overridesOnly} className="section edge-group" open={!device && title === "General"}>
+            <summary>
+              <Icon size={16} />
+              {title}
+              <ChevronDown size={15} />
+            </summary>
+            <p>{description}</p>
+            <div className="edge-fields">
+              {!overridesOnly && title === "General" && nameField}
+              {!overridesOnly && settings.map(renderSetting)}
+              {title === "General" && (
+                <>
+                  <div className="field">
+                    <div className="meta-row">
+                      <span>UniFi controller</span>
+                      {current && !connectionChanged && (
+                        <State tone={data.active(id) ? "green" : "gray"}>{data.active(id) ? "Connected" : "Unavailable"}</State>
+                      )}
+                    </div>
+                    <Choice
+                      label="UniFi controller"
+                      value={secret}
+                      edited={connectionChanged}
+                      onChange={selectSecret}
+                      options={[["", "Not connected"], ...choices.map((s) => [s.id, s.name] as [string, string])]}
+                    />
+                    {connectionChanged || dirty || device?.dirty ? (
+                      <button type="button" className="text-link" disabled>
+                        {secret ? "Edit secret" : "Manage secrets"} <ArrowUpRight />
+                      </button>
+                    ) : (
+                      <a className="text-link" {...ctx.go.link("secrets", secret || undefined, "", secret ? "Settings" : undefined)}>
+                        {secret ? "Edit secret" : "Manage secrets"} <ArrowUpRight />
+                      </a>
+                    )}
+                  </div>
+                  {connectionChanged && current && (
+                    <Note severity="warning">
+                      {secret
+                        ? "Confirm assignments and policies in Networks after the controller changes."
+                        : "Disconnecting removes this controller’s inventory from view. Reconnecting requires confirmation in Networks."}
+                    </Note>
+                  )}
+                  {!connectionChanged && lastRead?.error && (
+                    <Note severity="warning">{lastRead.error.detail || lastRead.error.code}</Note>
+                  )}
+                  {!connectionChanged && !lastRead?.error && missing.length > 0 && (
+                    <Note severity="warning">UniFi could not provide {missing.join(", ")}.</Note>
+                  )}
+                  {policyCount > 0 && (
+                    <label className="risk">
+                      <input type="checkbox" checked={clear} onChange={(e) => setClear(e.target.checked)} />
+                      Clear {policyLabel} on save
+                    </label>
+                  )}
+                  {clear && (
+                    <Note severity="warning">
+                      Redirected networks will reject IPv6 DNS and stop destination access. UniFi blocks stay in place.
+                    </Note>
+                  )}
+                </>
+              )}
+              {title === "Query log delivery" && (
+                <div className="meta-row">
+                  <span>Retention set by core</span>
+                  {edge.logging?.retention_h} hours
+                </div>
+              )}
+              {title === "Replace the key" && (
+                <>
+                  <small>Current demo fingerprint</small>
+                  <code className="rule">{edge.key}</code>
+                  <label className="risk">
+                    <input type="checkbox" checked={replace} onChange={(e) => setReplace(e.target.checked)} />
+                    Replace with a new demo fingerprint on save
+                  </label>
+                </>
+              )}
+            </div>
+          </details>
+        ))}
+        {(clear || replace) && (
+          <p className="settings-error red">
+            Saving will{" "}
+            {[clear && "clear " + policyLabel, replace && "replace the demo fingerprint"].filter(Boolean).join(" and ")}.
+          </p>
+        )}
+      </InlineEdit>
+      {!overridesOnly && <EdgeActions edge={edge} ctx={ctx} />}
+    </>
+  );
+}
+function EdgeActions({ edge, ctx }: Props) {
+  const networks = ctx.data.networks.filter((n) => n.edge === edge.id);
+  return (
+    <div className="delete-row">
+      <Action
+        label="Delete edge"
+        deletesRecord
+        danger
+        title={"Delete " + edge.name + "?"}
+        submit="Delete edge"
+        apply={() => {
+          ctx.demo.removeEdge(edge.id);
+          ctx.go("unifi");
+          ctx.changed("Edge removed");
+        }}
+      >
+        <p>The demo will forget the edge and its controller inventory. Recorded queries stay in the log.</p>
+        {networks.length > 0 && (
+          <p>
+            Check for redirects on {networks.map((n) => n.name).join(", ")} before removing the edge. A running edge refuses DNS
+            when its assignment expires.
+          </p>
+        )}
+      </Action>
+    </div>
+  );
+}
+export function GuardStatus({ report }: { report: GuardReport }) {
+  return (
+    <State attention={report.status === "Not installed"} tone={report.status === "Enforcing" ? "green" : report.status === "Not installed" ? "amber" : "gray"}>
+      {report.status}
+    </State>
+  );
+}
+
+function GuardDetails({ edge, ctx }: Props) {
+  const report = edge.guard;
+  const alert = ctx.data.alerts.find((a) => a.edge === edge.id && a.kind === "guard_missing" && a.state === "open");
+  if (report.status === "Not installed")
+    return (
+      <Note severity="warning" title="Picket Guard · Not installed" action={<AlertLink alert={alert} go={ctx.go} />}>
+        <p>Install Picket Guard on this gateway to enforce outbound traffic rules.</p>
+      </Note>
+    );
+  return (
+    <Section title="Picket Guard" action={<GuardStatus report={report} />}>
+      {report.status === "Enforcing" ? (
+        <FactList
+          rows={[
+            ["Version", report.version],
+            ["Last self-test", <span title={queryTime(report.checkedAt)}>{age(report.checkedAt / 1000)}</span>],
+            ["Repairs", report.repairs],
+          ]}
+        />
+      ) : (
+        <p>{edge.online ? "No Guard report received." : "Guard status cannot be verified."}</p>
+      )}
+    </Section>
+  );
+}
+export function EdgeDetails({ edge, ctx }: Props) {
+  const networks = ctx.data.networks.filter((n) => n.edge === edge.id);
+  return (
+    <>
+      {edge.online ? (
+        <Section title="Picket edge" action={<State tone="green">Online</State>}>
+          <FactList
+            rows={[
+              ...(edge.gateway && edge.gateway.name !== edge.name ? [["Edge name", edge.name] as const] : []),
+              ["Last seen", age(edge.lastSeen / 1000)],
+            ]}
+          />
+        </Section>
+      ) : edge.lastSeen ? (
+        <OfflineNotice edge={edge.id} ctx={ctx}>
+          Picket edge {edge.name} last reported {age(edge.lastSeen / 1000)}. Settings may be out of date.
+        </OfflineNotice>
+      ) : (
+        <Note>Waiting for the first report from this edge.</Note>
+      )}
+      {edge.online && (
+        <QuickActions>
+          <Action
+            icon={<Eraser />}
+            label="Flush cache"
+            title="Flush the DNS answer cache?"
+            submit="Flush cache"
+            apply={() => {
+              ctx.demo.flushCache(edge.id);
+              ctx.changed("DNS answer cache flushed on " + edge.name + " · Demo");
+            }}
+          >
+            {edge.name} will fetch fresh answers on the next request. Recorded queries and lookup provider caches are unchanged.
+          </Action>
+        </QuickActions>
+      )}
+      <GuardDetails edge={edge} ctx={ctx} />
+      <a className="text-link" {...ctx.go.link("diagnostics", edge.id)}>
+        View logs <ArrowUpRight size={14} />
+      </a>
+      {networks.length > 0 && (
+        <Section title="Networks">
+          {networks.map((n) => (
+            <LinkRow key={n.id} go={ctx.go} page="networks" id={n.id} label={n.name} icon={<icons.networks />} />
+          ))}
+        </Section>
+      )}
+    </>
+  );
+}
+export function StandaloneGateway({ edge, ctx }: Props) {
+  return (
+    <Panels
+      tab={ctx.tab}
+      setTab={ctx.setTab}
+      items={[
+        [
+          "Overview",
+          <>
+            <div className="identity">
+              <DeviceArt device={{ name: edge.name, model: "Gateway" }} size={66} />
+              <div>
+                <h2>Gateway</h2>
+                <div className="under">No UniFi controller</div>
+              </div>
+            </div>
+            <EdgeDetails edge={edge} ctx={ctx} />
+          </>,
+        ],
+        ["Settings", <EdgeSettings edge={edge} ctx={ctx} />],
+      ]}
+    />
+  );
+}

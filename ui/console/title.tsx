@@ -1,0 +1,113 @@
+import { useRef, useState, type ReactNode } from "react";
+import { Pencil } from "lucide-react";
+import { isArea, newKind } from "./catalog";
+import type { DetailProps } from "./inventory";
+import type { List } from "./model";
+
+// A title edit saves just the name, leaving unrelated Settings drafts untouched.
+function renameAction(page: List, id: string, { data, demo }: DetailProps) {
+  if (page === "clients" || page === "unifi") {
+    const device = data[page].find((d) => d.id === id)!;
+    if ("standalone" in device) {
+      const edgeId = device.standalone.id;
+      return (name: string) => demo.saveEdge(edgeId, { ...demo.edgeView(edgeId).stored, name });
+    }
+    if (data.active(device.edge)) return (name: string) => demo.rename(device, name);
+  }
+  if (page === "profiles") return (name: string) => demo.editProfile(id, { name });
+  if (page === "feeds") return (name: string) => demo.editFeed(id, { name });
+  if (page === "bundles") return (name: string) => demo.editBundle(id, name);
+  if (page === "upstreams" && data.upstreams.some((u) => u.id === id && u.owner)) return;
+  if (isArea(page) && newKind(page)) return (name: string) => demo.renameEntry(page, id, name);
+}
+
+export function RecordTitle({
+  page,
+  id,
+  saved,
+  ctx,
+  children,
+}: {
+  page: List;
+  id: string;
+  saved: string;
+  ctx: DetailProps;
+  children: ReactNode;
+}) {
+  const rename = renameAction(page, id, ctx);
+  const [name, setName] = ctx.nameDraft;
+  const [text, edit] = useState<string>();
+  const [error, warn] = useState("");
+  const trigger = useRef<HTMLButtonElement>(null);
+  if (!rename)
+    return (
+      <strong className={page === "queries" ? "query-title" : undefined} title={saved}>
+        {children}
+      </strong>
+    );
+  function finish(restoreFocus: boolean) {
+    edit(undefined);
+    warn("");
+    if (restoreFocus) requestAnimationFrame(() => trigger.current?.focus({ preventScroll: true }));
+  }
+  if (text === undefined)
+    return (
+      <button
+        type="button"
+        ref={trigger}
+        className="title-rename"
+        aria-label={"Rename " + saved}
+        title={"Rename " + saved}
+        onClick={() => edit(name)}
+      >
+        <Pencil aria-hidden size={13} />
+        <strong>{children}</strong>
+      </button>
+    );
+  function save(enter: boolean) {
+    const next = text!.trim();
+    if (!next) {
+      if (enter) warn("Enter a name.");
+      else finish(false);
+      return;
+    }
+    if (next !== saved && (enter || text !== name)) {
+      try {
+        rename!(next);
+      } catch (e) {
+        warn((e as Error).message);
+        return;
+      }
+      ctx.changed("Renamed to " + next);
+    }
+    if (enter || text !== name) setName(next);
+    finish(enter);
+  }
+  return (
+    <div className="title-edit">
+      <Pencil aria-hidden size={13} />
+      <input
+        aria-label="Rename"
+        maxLength={100}
+        value={text}
+        autoFocus
+        onFocus={(e) => e.currentTarget.select()}
+        aria-invalid={!!error}
+        onChange={(e) => {
+          edit(e.target.value);
+          warn("");
+        }}
+        onBlur={() => save(false)}
+        onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing) return;
+          if (e.key === "Escape" || e.key === "Enter") {
+            e.preventDefault();
+            if (e.key === "Escape") finish(true);
+            else save(true);
+          }
+        }}
+      />
+      {error && <span role="alert">{error}</span>}
+    </div>
+  );
+}

@@ -1,0 +1,982 @@
+import { hasDraft, useDiscardPrompt } from "./drafts";
+import { canDuplicate } from "./layers";
+import { RecordTitle } from "./title";
+import type { DetailProps } from "./inventory";
+import { NewEdge } from "./edges";
+import { NewProfile, FeedSettings, NewBundle } from "./actions";
+import { useEffect, useLayoutEffect, useState, useRef, useMemo } from "react";
+import { createRoot } from "react-dom/client";
+import { Menu } from "@base-ui/react/menu";
+import { Dialog } from "@base-ui/react/dialog";
+import {
+  ChevronDown,
+  PanelLeftOpen,
+  LogOut,
+  Moon,
+  Plus,
+  PanelLeft,
+  PanelLeftClose,
+  Rows3,
+  Sun,
+  X,
+  RotateCcw,
+  Check,
+  Command,
+  Search,
+} from "lucide-react";
+import { catalogPages, type Area, isArea, newKind } from "./catalog";
+import { CatalogEditor } from "./manage";
+import { LanCA, Backup } from "./recovery";
+import { BrowserIntegration } from "./browser";
+import { IdsIntegration } from "./ids";
+import { SystemStatus } from "./status";
+import { SystemSettings, settingsSections } from "./settings";
+import { Settings2 } from "lucide-react";
+import { icons } from "./icons";
+import { Brand } from "./art";
+import { Details } from "./details";
+import { Collection, type ListFilters } from "./collections";
+import { filterKinds } from "./table";
+import { Overview } from "./overview";
+import { pages, session, recent, preset, type TimeSpan, type Data, type Page, type List, type Go, type LinkProps, type SelectTab } from "./model";
+import { readQueryWindow, TimePicker, writeQueryWindow } from "./period";
+import { DeviceLabel, ProfileLabel, FeedIcon, AlertIcon, Toggle } from "./shared";
+import { Administration, Diagnostics } from "./administration";
+import "./styles.css";
+
+const groups: [string, Page[]][] = [
+  ["Workspace", ["overview", "queries", "alerts"]],
+  ["Network", ["clients", "unifi", "networks"]],
+  ["Protection", ["profiles", "feeds", "bundles"]],
+];
+const titles = {
+  ...catalogPages,
+  clients: "Client details",
+  unifi: "Device details",
+  networks: "Network details",
+  queries: "Query details",
+  alerts: "Alert details",
+  profiles: "Profile details",
+  feeds: "Feed details",
+  bundles: "Bundle details",
+};
+const activityPages: Page[] = ["overview", "clients", "unifi", "profiles", "queries", "lookups"];
+const phoneLinks: Page[] = ["overview", "queries", "alerts", "clients", "unifi"];
+const moreLinks = groups.flatMap(([, items]) => items).filter((p) => !phoneLinks.includes(p));
+const sections: [string, Page[]][] = [
+  ["Protection", ["providers", "lookups", "browser", "ids"]],
+  ["DNS", ["upstreams", "groups", "zones", "stores", "ca"]],
+  ["System", ["health", "diagnostics", "settings", "admin", "backup", "proxies", "secrets", "queues"]],
+];
+const modes = new Map([
+  ["settings", "Settings"],
+  ["activity", "Activity"],
+  ["records", "Records"],
+  ["files", "Files"],
+  ["timeline", "Timeline"],
+  ["evidence", "Recorded evidence"],
+  ["assignments", "Assignments"],
+]);
+const tabPaths = new Map([...modes].map(([path, label]) => [label, path]));
+type Route = {
+  page: Page;
+  id?: string;
+  search: string;
+  filters?: ListFilters;
+  from?: string;
+  tab?: string;
+  overrides?: boolean;
+  create?: boolean;
+};
+// Links from a chart or an inspector and filters chosen in Queries share one route state.
+function queryScope(search: string, filters: ListFilters = {}) {
+  if (search.startsWith("decisions:")) return { search: "", filters: { ...filters, decision: search.slice(10).split(",") } };
+  if (search.startsWith("device:")) return { search: "", filters: { ...filters, device: [search.slice(7)] } };
+  if (search.startsWith("profile:")) return { search: "", filters: { ...filters, profile: [search.slice(8)] } };
+  if (search.startsWith("trial:")) return { search: "", filters: { ...filters, trial: [search.slice(6)] } };
+  return { search, filters };
+}
+function readRoute(): Route {
+  const [path = "", query] = window.location.hash.slice(1).split("?");
+  const [page = "", id, mode] = path.split("/");
+  const params = new URLSearchParams(query);
+  const search = params.get("q") || "";
+  const filters: ListFilters = {};
+  for (const key of [...filterKinds, "quick", "decision"] as const) {
+    if (params.has(key)) filters[key] = params.getAll(key);
+  }
+  return {
+    page: Object.hasOwn(pages, page) ? (page as Page) : "clients",
+    id,
+    tab: modes.get(mode ?? ""),
+    overrides: params.has("overrides"),
+    ...(page === "queries" ? queryScope(search, filters) : { search, filters }),
+    from: params.has("create") ? (params.get("from") ?? undefined) : undefined,
+    create: !!newKind(page) && !id && params.has("create"),
+  };
+}
+function pathOf({ filters, from, page, id, search, tab, overrides, create }: Route, period: TimeSpan, zoom?: TimeSpan) {
+  const params = new URLSearchParams();
+  if (create) params.set("create", "1");
+  if (create && from) params.set("from", from);
+  if (overrides) params.set("overrides", "1");
+  if (search) params.set("q", search);
+  for (const [kind, selected] of Object.entries(filters ?? {})) {
+    for (const value of selected) params.append(kind, value);
+  }
+  if (page === "queries" || (!create && (zoom || period.hours !== 24) && activityPages.includes(page))) {
+    writeQueryWindow(params, period, zoom);
+  }
+  const mode = tab && tabPaths.get(tab);
+  return "#" + page + (id ? "/" + id : "") + (mode ? "/" + mode : "") + (params.size ? "?" + params : "");
+}
+// Let the browser handle new tabs, new windows and the link context menu.
+function link(href: string, activate: () => void): LinkProps {
+  return {
+    href,
+    onClick(event) {
+      if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      activate();
+    },
+  };
+}
+function Finder({ data, range, go, close }: { data: Data; range: TimeSpan; go: Go; close: () => void }) {
+  const input = useRef<HTMLInputElement>(null);
+  const [term, setTerm] = useState("");
+  const needle = term.trim().toLowerCase();
+  const compact = needle.replaceAll("-", "");
+  const uuid = /^[a-f0-9]{32}$/.test(compact) ? compact : undefined;
+  const results: { page: Page; name: string; id?: string; search?: string; rule?: number }[] = [];
+  for (const [page, name] of Object.entries(pages))
+    if (
+      name.toLowerCase().includes(needle) ||
+      (page === "admin" && "password session instance identity".includes(needle)) ||
+      (page === "diagnostics" && "logs".includes(needle)) ||
+      (page === "ids" && "suricata rules".includes(needle)) ||
+      (page === "browser" && ["browser lists", "browser extension", "brave", "firefox"].some((alias) => alias.includes(needle)))
+    )
+      results.push({ page: page as Page, name });
+  if (needle) {
+    for (const { id, name, fields } of settingsSections)
+      if ([name, ...fields.map((f) => f.label)].join(" ").toLowerCase().includes(needle))
+        results.push({ page: "settings", id, name });
+    for (const page of [
+      "clients",
+      "unifi",
+      "networks",
+      "profiles",
+      "feeds",
+      "bundles",
+      "alerts",
+      ...(Object.keys(catalogPages) as Area[]),
+    ] as const) {
+      for (const item of data[page]) {
+        const fields = [item.name, item.id];
+        if ("dns_name" in item && item.dns_name) fields.push(item.dns_name);
+        if ("mac" in item) fields.push(item.mac, ...(item.ips ?? []));
+        if ("hostname" in item && item.hostname) fields.push(item.hostname);
+        if ("subnets" in item) fields.push(...(item.subnets ?? []));
+        if (uuid && item.id.toLowerCase().replaceAll("-", "") === uuid) {
+          results.unshift({ page, id: item.id, name: item.name });
+        } else if (fields.join(" ").toLowerCase().includes(needle)) results.push({ page, id: item.id, name: item.name });
+      }
+    }
+    if (uuid) {
+      for (const { id, name, effectiveRules } of data.lookups) {
+        const index = effectiveRules.findIndex((rule) => rule.id === uuid);
+        if (index >= 0) results.unshift({ page: "lookups", id, name, rule: index + 1 });
+      }
+    }
+    if (!uuid) results.sort((a, b) => Number(b.name.toLowerCase() === needle) - Number(a.name.toLowerCase() === needle));
+    // Keep Enter on a direct inventory hit, and keep the query action visible for broad matches.
+    results.splice(results.length ? 1 : 0, 0, {
+      page: "queries",
+      name: `Search Queries for “${term.trim()}”`,
+      search: term.trim(),
+    });
+    const domains = new Set(recent(data.queries, range).map((q) => q.qname));
+    for (const name of domains) {
+      if (name.toLowerCase() !== needle && name.toLowerCase().includes(needle))
+        results.push({ page: "queries", name, search: name });
+    }
+  }
+  return (
+    <Dialog.Root
+      open
+      onOpenChange={(value) => {
+        if (!value) close();
+      }}
+    >
+      <Dialog.Portal>
+        <Dialog.Backdrop className="scrim" />
+        <Dialog.Popup className="finder popup" initialFocus={input}>
+          <Dialog.Title className="sr">Search Picket</Dialog.Title>
+          <div className="find-input">
+            <Search size={19} />
+            <input
+              ref={input}
+              aria-label="Search everywhere"
+              placeholder="Search pages, devices, queries and IP addresses"
+              value={term}
+              onChange={(e) => setTerm(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  e.currentTarget.parentElement?.nextElementSibling?.querySelector("a")?.click();
+                }
+                if (e.key === "ArrowDown") {
+                  e.preventDefault();
+                  e.currentTarget.parentElement?.nextElementSibling?.querySelector("a")?.focus();
+                }
+              }}
+            />
+            <Dialog.Close className="icon" aria-label="Close search">
+              <X />
+            </Dialog.Close>
+          </div>
+          <div
+            className="matches"
+            onKeyDown={(e) => {
+              const t = e.target as HTMLElement;
+              if (e.key === "ArrowUp" || e.key === "ArrowDown") e.preventDefault();
+              if (e.key === "ArrowDown") (t.nextElementSibling as HTMLElement)?.focus();
+              if (e.key === "ArrowUp") ((t.previousElementSibling as HTMLElement) || input.current)?.focus();
+            }}
+          >
+            {results.map(({ page, name, id, search, rule }) => {
+              const Icon = icons[page];
+              const detail = search ? (range.hours ? "Last " + range.hours + "h" : "Custom") : id ? pages[page] : "Page";
+              const feed = page === "feeds" && id && data.feeds.find((f) => f.id === id);
+              const alert = page === "alerts" && id && data.alerts.find((a) => a.id === id);
+              const device = id && (page === "clients" || page === "unifi") && data[page].find((d) => d.id === id);
+              return (
+                <a
+                  key={page + (id ?? name)}
+                  className={search && search === term.trim() ? "query-action" : undefined}
+                  {...go.link(page, id, search, rule ? "Settings" : undefined)}
+                >
+                  {device ? (
+                    <DeviceLabel device={device} />
+                  ) : (
+                    <>
+                      {feed ? (
+                        <FeedIcon feed={feed} />
+                      ) : alert ? (
+                        <AlertIcon severity={alert.severity} size={16} />
+                      ) : (
+                        <Icon size={16} />
+                      )}
+                      {page === "profiles" && id ? <ProfileLabel data={data} id={id} /> : <span>{name}</span>}
+                    </>
+                  )}
+                  <small>{rule ? "Verdict rule " + rule : detail}</small>
+                </a>
+              );
+            })}
+          </div>
+        </Dialog.Popup>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
+}
+function isManagement(page: Page) {
+  return sections.some(([, items]) => items.includes(page));
+}
+function hasTable(page: Page): page is List {
+  return Object.hasOwn(titles, page);
+}
+function confirmLeavingRoot() {
+  return window.confirm("Leave without downloading the replacement root? Devices still need it to trust the new certificates.");
+}
+function App() {
+  const [finder, setFinder] = useState(false);
+  const [mobileNav, setMobileNav] = useState(false);
+  const [searchRun, startSearch] = useState(0);
+  const [signedOut, setSignedOut] = useState(false);
+  const [demo, setDemo] = useState(session);
+  const [rev, refresh] = useState(0);
+  const data = useMemo(() => demo.read(), [demo, rev]);
+  useEffect(() => {
+    // Only refresh while a pending demo action can change the visible result.
+    const next = demo.nextChange();
+    if (next === undefined) return;
+    const timer = setTimeout(() => refresh((x) => x + 1), Math.max(0, next - Date.now()) + 50);
+    return () => clearTimeout(timer);
+  }, [demo, rev]);
+  const [route, setRoute] = useState<Route>(() =>
+    window.location.hash
+      ? readRoute()
+      : {
+          page: "clients",
+          id: window.innerWidth >= 720 ? data.clients.find((d) => d.name === "Family tablet")?.id : undefined,
+          search: "",
+        },
+  );
+  const { page, id, search, create } = route;
+  const [theme, setTheme] = useState("dark");
+  const inManagement = isManagement(page);
+  const [manageMode, setManageMode] = useState<"labels" | "icons" | "hidden">();
+  const showManage = manageMode ? manageMode !== "hidden" : inManagement;
+  const [desktopRail, setDesktopRail] = useState(false);
+  const [tabletRail, setTabletRail] = useState(true);
+  const [narrow, setNarrow] = useState(() => matchMedia("(max-width: 1160px)").matches);
+  useEffect(() => {
+    const media = matchMedia("(max-width: 1160px)");
+    const resize = () => setNarrow(media.matches);
+    media.addEventListener("change", resize);
+    return () => media.removeEventListener("change", resize);
+  }, []);
+  const rail = narrow ? tabletRail : desktopRail;
+  const setRail = narrow ? setTabletRail : setDesktopRail;
+  const manageNav = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    if (showManage) manageNav.current?.querySelector('[aria-current="page"]')?.scrollIntoView({ block: "nearest" });
+  }, [page, showManage, manageMode]);
+  const [compact, setCompact] = useState(false);
+
+  const [{ period, zoom }, setWindow] = useState<{ period: TimeSpan; zoom?: TimeSpan }>(() =>
+    activityPages.includes(page) ? readQueryWindow() : { period: preset(24) },
+  );
+  const setZoom = (zoom?: TimeSpan) => setWindow({ period, zoom });
+  const currentPath = pathOf(route, period, zoom);
+  useLayoutEffect(() => {
+    if (page === "queries" && window.self === window.top && location.hash !== currentPath)
+      history.replaceState(null, "", currentPath);
+  }, [page, currentPath]);
+  const range = zoom ?? period;
+  const [follow, setFollow] = useState(false);
+  const following = follow && page === "queries" && !id && !signedOut && !zoom;
+  useEffect(() => {
+    if (!following) {
+      if (follow) setFollow(false);
+      return;
+    }
+    const timer = setInterval(() => {
+      const end = demo.followQuery();
+      setWindow(({ period }) => ({ period: preset(period.hours ?? 24, end) }));
+      refresh((n) => n + 1);
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [demo, follow, following]);
+  const tab = route.tab || "Overview";
+  const tabRoute = (tab: string) => ({ ...route, overrides: false, tab: tab === "Overview" ? undefined : tab });
+  const setTab: SelectTab = Object.assign((tab: string) => navigate(tabRoute(tab), true), {
+    link: (tab: string) => routeLink(tabRoute(tab), true),
+  });
+  const [reset, resetPanel] = useState(0);
+  const [toast, say] = useState("");
+  const [ids, setIds] = useState<string[]>([]);
+  const panel = useRef<HTMLElement>(null);
+
+  const list = page as List;
+  const isList = hasTable(page);
+  const found = isList && id && data[page].find((d) => d.id === id);
+  const selected = !!found || !!create;
+  const createTitle = newKind(page) ? "New " + newKind(page) : "";
+  const heading = found && "name" in found && list !== "alerts" ? found.name : titles[list];
+  const active = data.alerts.filter((a) => a.state === "open").length;
+  const index = ids.indexOf(id || "");
+  const showClock = activityPages.includes(page);
+
+  const { guard, dialog } = useDiscardPrompt();
+  const pendingRoot = page === "ca" && demo.ca.needsDownload;
+  function leavesEditor(next: Route) {
+    return (
+      page !== next.page || (page !== "settings" && (id !== next.id || !!create !== !!next.create || route.from !== next.from))
+    );
+  }
+  function navigate(next: Route, replace = false, freshSearch = false) {
+    const commit = () => commitRoute(next, replace, freshSearch);
+    if (leavesEditor(next)) guard(commit);
+    else commit();
+  }
+  function commitRoute(next: Route, replace: boolean, freshSearch: boolean) {
+    if (pendingRoot && next.page !== "ca" && !confirmLeavingRoot()) return;
+    if (freshSearch) startSearch((n) => n + 1);
+    if (page !== next.page && (!inManagement || !isManagement(next.page))) setManageMode(undefined);
+    setRoute(next);
+
+    // Embedded previews can have an opaque origin. They still support in-memory navigation.
+    if (window.self !== window.top) return;
+    if (!window.location.hash) window.history.replaceState(null, "", currentPath);
+    const path = pathOf(next, period, zoom);
+    if (path !== window.location.hash) window.history[replace ? "replaceState" : "pushState"](null, "", path);
+  }
+  function routeLink(next: Route, replace = false) {
+    return link(pathOf(next, period, zoom), () => navigate(next, replace));
+  }
+  function destination([page, id, search = "", tab]: Parameters<Go>): Route {
+    return { page, id, tab, ...(page === "queries" ? queryScope(search) : { search }) };
+  }
+  function openDestination(next: Route) {
+    const byName = next.page === "queries" && !next.id && next.search.startsWith("name:");
+    navigate(next, false, finder || byName);
+    if (finder) setFinder(false);
+    if (mobileNav) setMobileNav(false);
+  }
+  const go: Go = Object.assign(
+    (...args: Parameters<Go>) => openDestination(destination(args)),
+    {
+      link: (...args: Parameters<Go>) => {
+        const next = destination(args);
+        return link(pathOf(next, period, zoom), () => openDestination(next));
+      },
+    },
+  );
+  function changed(label: string) {
+    refresh((x) => x + 1);
+    say(label);
+  }
+  function panelOpener() {
+    return document.querySelector<HTMLElement>(create ? ".page-heading .action" : ".workspace tr[aria-selected=true] a");
+  }
+  function dismiss() {
+    const opener = panelOpener();
+    guard(() => {
+      const next = ctx.copyFrom
+        ? { page, search, filters: route.filters, id: ctx.copyFrom.id, tab: "Settings" }
+        : { page, search, filters: route.filters };
+      commitRoute(next, true, false);
+      requestAnimationFrame(() => opener?.focus({ preventScroll: true }));
+    });
+  }
+  // Remount the editor for fresh record values, but keep the user's place in the inspector.
+  function activeBody() {
+    return panel.current?.querySelector<HTMLElement>(".tab-body:not([inert]):not([hidden]), .panel-body:not(:has(.detail-tabs))");
+  }
+  const position = useRef<{ top: number; section?: string; groups: boolean[] } | null>(null);
+  function rowRoute(nextId: string): Route {
+    return { ...route, create: false, from: undefined, id: nextId, tab: found ? route.tab : undefined };
+  }
+  function selectRow(nextId: string, replace = false) {
+    if (nextId === id) return;
+    const body = activeBody();
+    if (body && found) {
+      position.current = {
+        top: body.scrollTop,
+        section: body.dataset.panel,
+        groups: Array.from(body.querySelectorAll<HTMLDetailsElement>(".edge-group"), (group) => group.open),
+      };
+    }
+    navigate(rowRoute(nextId), replace);
+  }
+  useLayoutEffect(() => {
+    const saved = position.current;
+    position.current = null;
+    const body = activeBody();
+    if (!saved || !body || body.dataset.panel !== saved.section) return;
+    body.querySelectorAll<HTMLDetailsElement>(".edge-group").forEach((group, i) => {
+      group.open = saved.groups[i] ?? group.open;
+    });
+    body.scrollTop = saved.top;
+  }, [id]);
+  function cycle(step: number) {
+    if (index >= 0 && ids[index + step]) selectRow(ids[index + step], true);
+  }
+  useEffect(() => {
+    function beforeUnload(event: BeforeUnloadEvent) {
+      if (!pendingRoot && !hasDraft()) return;
+      event.preventDefault();
+      event.returnValue = true;
+    }
+    function onPop() {
+      const next = readRoute();
+      if (
+        (pendingRoot && next.page !== "ca" && !confirmLeavingRoot()) ||
+        (leavesEditor(next) && hasDraft() && !window.confirm("Discard unsaved changes?"))
+      ) {
+        window.history.pushState(null, "", currentPath);
+        return;
+      }
+      if (activityPages.includes(next.page) && !next.create) {
+        setFollow(false);
+        setWindow(readQueryWindow());
+      }
+      setManageMode(undefined);
+      setRoute(next);
+    }
+    window.addEventListener("popstate", onPop);
+    window.addEventListener("beforeunload", beforeUnload);
+    return () => {
+      window.removeEventListener("popstate", onPop);
+      window.removeEventListener("beforeunload", beforeUnload);
+    };
+  });
+  useEffect(() => {
+    document.title = (signedOut ? "Signed out" : pages[page]) + " · Picket";
+    if (panel.current) {
+      panel.current.scrollTop = 0;
+      if (create) panel.current.querySelector("input")?.focus();
+      else
+        panel.current.querySelector<HTMLButtonElement>('[aria-label="Close details"]')?.focus({ preventScroll: true });
+    }
+  }, [id, page, signedOut, create]);
+  useEffect(() => {
+    if (panel.current) {
+      panel.current.scrollTop = 0;
+      panel.current.querySelector(".tab-body:not([inert])")?.scrollTo(0, 0);
+    }
+  }, [tab]);
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+  }, [theme]);
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => say(""), 3000);
+    return () => clearTimeout(t);
+  }, [toast]);
+  useEffect(() => {
+    if (signedOut) return;
+    function key(e: KeyboardEvent) {
+      if (document.querySelector("[role=dialog],.floating") || (e.target as HTMLElement).closest(".floating,[role=dialog]"))
+        return;
+      if (e.defaultPrevented) return;
+      // The inspector overlays the table. Shift+Tab from its first control should
+      // return to the selected row without visiting the pager underneath it.
+      if (e.key === "Tab" && e.shiftKey && panel.current?.querySelector("button") === e.target) {
+        const opener = panelOpener();
+        if (opener && opener.getBoundingClientRect().left < panel.current.getBoundingClientRect().left) {
+          e.preventDefault();
+          opener.focus();
+        }
+      }
+      const typing = (e.target as HTMLElement).matches("input,textarea");
+      if (((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") || (e.key === "/" && !typing)) {
+        e.preventDefault();
+        setFinder(true);
+        return;
+      }
+      if (e.key === "Escape") {
+        const form = (e.target as HTMLElement).closest<HTMLFormElement>("form[data-unsaved]");
+        if (form) guard(() => form.reset());
+        else if (selected) dismiss();
+      }
+      if (typing || (e.target as HTMLElement).closest("[role=tab],.inline-edit")) return;
+      if (selected && !panel.current?.querySelector(".inline-footer") && ["ArrowDown", "ArrowUp"].includes(e.key)) {
+        e.preventDefault();
+        cycle(e.key === "ArrowUp" ? -1 : 1);
+      }
+    }
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  });
+  if (signedOut) {
+    return (
+      <main className="console signed-out">
+        <section>
+          <Brand />
+          <h1>Logged out of Picket</h1>
+          <p>This is a local demo. No password is required.</p>
+          <button autoFocus className="primary full" onClick={() => setSignedOut(false)}>
+            Log back in as Admin
+          </button>
+        </section>
+      </main>
+    );
+  }
+
+  const ctx = {
+    data,
+    go,
+    range,
+    resetZoom: zoom ? () => setZoom(undefined) : undefined,
+    tab,
+    setTab,
+    demo,
+    changed,
+    copyFrom:
+      create && route.from && canDuplicate(page)
+        ? data[page].find((p) => p.id === route.from && !("owner" in p && p.owner))
+        : undefined,
+    duplicate: (from: string) => routeLink({ page, create: true, search, filters: route.filters, from }),
+    overridesOnly: !!route.overrides,
+    toggleOverrides: () => navigate({ ...route, overrides: !route.overrides }, true),
+  };
+  const draftTitle = ctx.copyFrom ? "Duplicate " + newKind(page) : createTitle;
+  function phoneSections(entries: [string, Page[]][]) {
+    return entries.map(([group, items]) => (
+      <section key={group}>
+        <h3 className="menu-group-title">{group}</h3>
+        {items.map((p) => {
+          const Icon = icons[p];
+          return (
+            <a key={p} className="option" aria-current={page === p ? "page" : undefined} {...go.link(p)}>
+              <Icon size={17} />
+              {pages[p]}
+            </a>
+          );
+        })}
+      </section>
+    ));
+  }
+  function navItem(p: Page) {
+    const Icon = icons[p];
+    const label = p === "alerts" ? `Alerts, ${active} open` : pages[p];
+    return (
+      <a
+        className={phoneLinks.includes(p) ? "navlink" : "navlink overflow-link"}
+        key={p}
+        {...go.link(p)}
+        title={label}
+        aria-label={label}
+        aria-current={p === page ? "page" : undefined}
+      >
+        <Icon />
+        <span>{pages[p]}</span>
+        {p === "alerts" && active > 0 && <b>{active}</b>}
+      </a>
+    );
+  }
+  function navigation(entries: [string, Page[]][]) {
+    return entries.map(([name, items]) => (
+      <div key={name} className="nav-group">
+        <h3>{name}</h3>
+        {items.map(navItem)}
+      </div>
+    ));
+  }
+  return (
+    <div className={["console", rail ? "rail" : "", compact ? "compact" : "", selected ? "inspecting" : ""].join(" ")}>
+      <header className="top">
+        <a className="brand" {...go.link("overview")}>
+          <Brand />
+          Picket
+        </a>
+        <button
+          className="icon collapse"
+          title="Toggle navigation"
+          aria-label="Toggle navigation"
+          aria-expanded={!rail}
+          onClick={() => setRail(!rail)}
+        >
+          {rail ? <PanelLeft /> : <PanelLeftClose />}
+        </button>
+        <div className="separator" />
+        <button
+          className="global"
+          onClick={() => {
+            setFinder(true);
+          }}
+          aria-label="Search Picket"
+        >
+          <Search />
+          <span>Search Picket</span>
+          <kbd>{navigator.platform.startsWith("Mac") ? <Command /> : "Ctrl"} K</kbd>
+        </button>
+        <div className="top-actions">
+          <span className="demo" title="Offline sample data. Reload to reset edits.">
+            Demo
+          </span>
+          <div className="separator" />
+          <button
+            className="icon"
+            aria-label="Switch theme"
+            title="Switch theme"
+            onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
+          >
+            {theme === "dark" ? <Sun /> : <Moon />}
+          </button>
+          <Menu.Root modal={false}>
+            <Menu.Trigger className="avatar" aria-label="Account menu" title="Admin">
+              A
+            </Menu.Trigger>
+            <Menu.Portal>
+              <Menu.Positioner className="floating" align="end" sideOffset={8} collisionPadding={8}>
+                <Menu.Popup className="popup account-menu">
+                  <Menu.Group>
+                    <Menu.GroupLabel className="account-label">
+                      <strong>Admin</strong>
+                      <small>Picket v{data.version}</small>
+                    </Menu.GroupLabel>
+                    <Menu.CheckboxItem className="option" checked={compact} onCheckedChange={setCompact}>
+                      <Rows3 size={16} />
+                      Compact rows
+                      <span className="switch" data-checked={compact || undefined} aria-hidden="true">
+                        <span />
+                      </span>
+                    </Menu.CheckboxItem>
+                    <Menu.LinkItem className="option" {...go.link("admin")}>
+                      <icons.admin size={16} /> Administration
+                    </Menu.LinkItem>
+                    <Menu.Item
+                      className="option"
+                      onClick={() =>
+                        guard(() => {
+                          setFollow(false);
+                          setDemo(session());
+                          resetPanel((v) => v + 1);
+                          setTab("Overview");
+                          changed("Demo data restored");
+                        })
+                      }
+                    >
+                      <RotateCcw size={16} />
+                      Reset demo data
+                    </Menu.Item>
+                    <Menu.Item className="option" onClick={() => guard(() => setSignedOut(true))}>
+                      <LogOut size={16} />
+                      Log out
+                    </Menu.Item>
+                  </Menu.Group>
+                </Menu.Popup>
+              </Menu.Positioner>
+            </Menu.Portal>
+          </Menu.Root>
+        </div>
+      </header>
+      <nav className="sidebar" aria-label="Main navigation">
+        {navigation(groups)}
+        <button
+          className="navlink manage-link overflow-link"
+          title="Manage"
+          aria-label="Manage"
+          aria-expanded={showManage}
+          aria-controls={showManage ? "management" : undefined}
+          aria-current={inManagement ? "location" : undefined}
+          onClick={() => setManageMode(showManage ? "hidden" : "labels")}
+        >
+          <Settings2 />
+          <span>Manage</span>
+        </button>
+        <Dialog.Root open={mobileNav} onOpenChange={setMobileNav}>
+          <Dialog.Trigger className={"nav-more" + (!phoneLinks.includes(page) ? " current" : "")}>
+            More <ChevronDown size={14} />
+          </Dialog.Trigger>
+          <Dialog.Portal>
+            <Dialog.Popup className="mobile-nav">
+              <div className="mobile-nav-heading">
+                <Dialog.Title>Navigation</Dialog.Title>
+                <Dialog.Close className="icon" aria-label="Close navigation">
+                  <X size={19} />
+                </Dialog.Close>
+              </div>
+              <nav className="manage-menu" aria-label="More pages">
+                {phoneSections([["Workspace", moreLinks], ...sections])}
+              </nav>
+            </Dialog.Popup>
+          </Dialog.Portal>
+        </Dialog.Root>
+      </nav>
+      {showManage && (
+        <nav ref={manageNav} id="management" aria-label="Manage" className={"manage-nav " + (manageMode ?? "auto")}>
+          <div className="manage-heading">
+            <strong>Manage</strong>
+            <button
+              className="icon shrink-nav"
+              aria-label="Collapse Manage"
+              title="Collapse Manage"
+              onClick={() => setManageMode("icons")}
+            >
+              <PanelLeftClose size={16} />
+            </button>
+            <button
+              className="icon expand-nav"
+              aria-label="Expand Manage"
+              title="Expand Manage"
+              onClick={() => setManageMode("labels")}
+            >
+              <PanelLeftOpen size={16} />
+            </button>
+          </div>
+          <div className="manage-groups">{navigation(sections)}</div>
+        </nav>
+      )}
+      <main
+        className="workspace"
+        key={page}
+        onFocusCapture={(e) => {
+          const aside = panel.current;
+          if (!aside || !e.target.matches(":focus-visible")) return;
+          const edge = aside.getBoundingClientRect().left;
+          if (e.target.getBoundingClientRect().left < edge) return;
+          const backwards =
+            e.relatedTarget instanceof Node &&
+            (e.target.compareDocumentPosition(e.relatedTarget) & Node.DOCUMENT_POSITION_FOLLOWING);
+          if (backwards) {
+            const controls = e.currentTarget.querySelectorAll<HTMLElement>("button:enabled, a[href], [tabindex='0']");
+            const previous = Array.from(controls).findLast((el) =>
+              (el.compareDocumentPosition(e.target) & Node.DOCUMENT_POSITION_FOLLOWING) &&
+              el.offsetWidth && el.getBoundingClientRect().left < edge
+            );
+            if (previous) return previous.focus();
+          }
+          aside.querySelector<HTMLButtonElement>('[aria-label="Close details"]')?.focus();
+        }}
+      >
+        {page !== "settings" && (
+          <div className="page-heading">
+            <h1>{pages[page]}</h1>
+            {isList && page !== "queries" && <span className="counter">{data[page].length}</span>}
+            {createTitle && (
+              <a
+                className="action secondary"
+                aria-label={createTitle}
+                title={createTitle}
+                {...routeLink({ page, search, filters: route.filters, create: true })}
+              >
+                <Plus /> <span>{createTitle}</span>
+              </a>
+            )}
+            {page === "queries" && (
+              <Toggle
+                label="Follow"
+                value={following}
+                onChange={(on) => {
+                  if (on) {
+                    if (id) navigate({ page, search, filters: route.filters });
+                    setWindow({ period: preset(range.hours ?? 24, Date.now()) });
+                  }
+                  setFollow(on);
+                }}
+              />
+            )}
+            {showClock && (
+              <TimePicker
+                range={range}
+                apply={(next) => {
+                  setFollow(false);
+                  setWindow({ period: next });
+                }}
+              />
+            )}
+          </div>
+        )}
+        {page === "settings" ? (
+          <SystemSettings key={reset} ctx={ctx} section={id} />
+        ) : page === "ca" ? (
+          <LanCA key={reset} ctx={ctx} />
+        ) : page === "backup" ? (
+          <Backup data={data} />
+        ) : page === "browser" ? (
+          <BrowserIntegration data={data} />
+        ) : page === "admin" ? (
+          <Administration key={reset} ctx={ctx} />
+        ) : page === "diagnostics" ? (
+          <Diagnostics key={[reset, id, search].join("-")} ctx={ctx} source={id} search={search} />
+        ) : page === "ids" ? (
+          <IdsIntegration data={data} id={id} go={go} />
+        ) : page === "health" ? (
+          <SystemStatus demo={demo} data={data} />
+        ) : page === "overview" ? (
+          <Overview data={data} range={range} go={go} />
+        ) : (
+          <Collection
+            key={searchRun}
+            rowLink={(id) => link(pathOf(rowRoute(id), period, zoom), () => selectRow(id))}
+            page={page}
+            data={data}
+            range={range}
+            following={following}
+            pause={() => setFollow(false)}
+            onZoom={setZoom}
+            zoomed={!!zoom}
+            id={id}
+            select={(id) => id ? selectRow(id) : navigate({ page, search, filters: route.filters })}
+            search={search}
+            filters={route.filters}
+            updateScope={(search, filters) => navigate({ ...route, search, filters }, true)}
+            order={setIds}
+          />
+        )}
+      </main>
+      {selected && (
+        <aside className="inspector" tabIndex={-1} ref={panel} aria-label={create ? draftTitle : titles[list]}>
+          <InspectorContent
+            key={
+              page +
+              ":" +
+              id +
+              ":" +
+              route.from +
+              ":" +
+              reset +
+              ":" +
+              (page === "unifi" && data.edges.find((e) => e.gatewayId === id)?.connection?.controller.generation)
+            }
+            page={list}
+            id={id}
+            createTitle={create ? draftTitle : ""}
+            heading={heading}
+            context={ctx}
+            dismiss={dismiss}
+          />
+        </aside>
+      )}
+      {dialog}
+      {finder && (
+        <Finder
+          data={data}
+          range={range}
+          go={go}
+          close={() => setFinder(false)}
+        />
+      )}
+      {toast && (
+        <div role="status" className="toast">
+          <Check size={16} />
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+}
+createRoot(document.getElementById("app")!).render(<App />);
+
+function InspectorContent({
+  page,
+  id,
+  heading,
+  createTitle,
+  context,
+  dismiss,
+}: {
+  page: List;
+  id?: string;
+  heading: string;
+  createTitle: string;
+  context: Omit<DetailProps, "nameDraft">;
+  dismiss: () => void;
+}) {
+  const create = !!createTitle;
+  const ctx: DetailProps = {
+    ...context,
+    nameDraft: useState(create ? (context.copyFrom ? context.copyFrom.name + " copy" : "") : heading),
+  };
+  return (
+    <>
+      {" "}
+      <div className="panel-head">
+        {create ? (
+          <strong>{createTitle}</strong>
+        ) : (
+          <RecordTitle page={page} id={id!} saved={heading} ctx={ctx}>
+            {page === "profiles" ? <ProfileLabel data={ctx.data} id={id} /> : heading}
+          </RecordTitle>
+        )}
+        <button className="icon" aria-label="Close details" onClick={dismiss}>
+          <X />
+        </button>
+      </div>
+      <div
+        className={
+          create || (page === "upstreams" && ctx.data.upstreams.some((u) => u.id === id && u.owner)) ? "tab-body" : "panel-body"
+        }
+      >
+        {!create ? (
+          <Details page={page} id={id!} ctx={ctx} />
+        ) : page === "unifi" ? (
+          <NewEdge ctx={ctx} cancel={dismiss} />
+        ) : page === "feeds" ? (
+          <FeedSettings ctx={ctx} cancelNew={dismiss} />
+        ) : page === "bundles" ? (
+          <NewBundle ctx={ctx} cancel={dismiss} />
+        ) : isArea(page) ? (
+          <CatalogEditor ctx={ctx} page={page} cancelNew={dismiss} />
+        ) : (
+          <NewProfile ctx={ctx} cancel={dismiss} />
+        )}
+      </div>
+    </>
+  );
+}
