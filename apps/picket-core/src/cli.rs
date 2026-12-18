@@ -721,7 +721,19 @@ fn edges_add(
     key: &str,
     modules: &crate::modules::Catalogues,
 ) -> Result<(), ExitError> {
-    let (_lock, _) = lock_offline(data_dir)?;
+    let (_lock, journal) = lock_offline(data_dir)?;
+    // Installing an accepted recovery replaces `edges` with the backup's, so an edge added here
+    // would disappear on the next start (docs/decisions/0240-instance-backup-and-restart-recovery.md).
+    if let Some(op) = journal
+        .current
+        .as_ref()
+        .filter(|op| op.phase == crate::recovery::Phase::Accepted)
+    {
+        return Err(ExitError::config(format!(
+            "instance recovery {} is accepted and waiting to be installed. Start core to install it before adding an edge",
+            op.id
+        )));
+    }
     // core.db only, with the data directory as the last workspace, as for `passwd`.
     crate::db::schema::check_core_using(data_dir, &[data_dir.to_path_buf()])?;
     let key = crate::edges::normalize_key(key).map_err(|e| ExitError::new(2, e.to_string()))?;
