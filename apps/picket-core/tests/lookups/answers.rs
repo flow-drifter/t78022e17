@@ -1114,3 +1114,155 @@ async fn provider_alerts_each_device_and_keep_unrecorded_answers_apart() {
     }
     assert!(alert(unrecorded("second.example")).await.is_none());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_alert_store_does_not_count_refused_answer_alerts() {
+    let s = Setup::new(
+        http_json(json!({})),
+        json!({"id": "kids", "name": "Kids"}),
+        by_name(),
+    )
+    .await;
+    stop_workers(&s.c).await;
+    let generation = s.generation("q9");
+    let name = "bad.capped.example";
+    insert_block(&s.c, name, &generation).await;
+    picket_core::lookups::answered::pass(&s.c.state).await.unwrap();
+
+    // Fill the category_answered per-kind cap so Alerts::raise_in refuses the new alert.
+    s.c.state
+        .db
+        .write(|c| {
+            c.execute(
+                "WITH RECURSIVE seq(n) AS (
+                     SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < ?1
+                 )
+                 INSERT INTO alerts(
+                     type, severity, kind, dedupe_key, title, details_json,
+                     first_seen, last_seen, count, state
+                 )
+                 SELECT
+                     'security', 'warning', 'category_answered',
+                     'category_answered:cap-' || n, 'cap', '{}',
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 1, 'resolved'
+                 FROM seq",
+                [picket_core::alerts::MAX_PER_KIND],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+
+    let rec = answer_in_partition(&s.c, &s.edge.id, 1, name);
+    let info = picket_core::lookups::ingest::QueryInfo::of(&rec, false);
+    let applied =
+        picket_core::lookups::ingest::apply(&s.c.state, &s.edge.id, &s.edge.fingerprint, vec![info], vec![])
+            .await
+            .unwrap()
+            .expect("the edge key holds");
+    assert_eq!(
+        applied.alerts, 0,
+        "refused alert must not increment applied.alerts"
+    );
+    assert_eq!(s.c.state.alerts.dropped(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_to_store_query_does_not_raise_answer_alert() {
+    let s = Setup::new(
+        http_json(json!({})),
+        json!({"id": "kids", "name": "Kids"}),
+        by_name(),
+    )
+    .await;
+    let generation = s.generation("q9");
+    let name = "bad.unstored.example";
+    insert_block(&s.c, name, &generation).await;
+    picket_core::lookups::answered::pass(&s.c.state).await.unwrap();
+
+    // Direct apply with stored = false raises no alert.
+    let q_rec: picket_api::logs::QueryRecord = serde_json::from_value(s.query(name)).unwrap();
+    let mut unstored = picket_core::lookups::ingest::QueryInfo::of(&q_rec, false);
+    unstored.stored = false;
+    let applied = picket_core::lookups::ingest::apply(
+        &s.c.state,
+        &s.edge.id,
+        &s.edge.fingerprint,
+        vec![unstored],
+        vec![],
+    )
+    .await
+    .unwrap()
+    .expect("the edge key holds");
+    assert_eq!(applied.alerts, 0);
+    assert!(
+        s.c.state
+            .alerts
+            .get_by_key(&s.ans_key("unstored.example"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // End-to-end log ingest: force seq 500 to fail partition storage while seq 501 stores.
+    let now = Timestamp::now();
+    let hour = picket_core::logs::partition::hour_start(&now);
+    let store = picket_core::logs::LogStore::new(&s.c.state.data_dir);
+    let part = store.open(&hour, true).unwrap().unwrap();
+    part.conn
+        .execute_batch(
+            "CREATE TRIGGER fail_seq_500 BEFORE INSERT ON events WHEN NEW.seq = 500
+             BEGIN SELECT RAISE(ABORT, 'injected store failure'); END;",
+        )
+        .unwrap();
+    drop(part);
+
+    let mut q_fail = s.query("bad.failonly.example");
+    q_fail["seq"] = json!(500);
+    q_fail["ts"] = json!(picket_api::time::format_micros(&now));
+    insert_block(&s.c, "bad.failonly.example", &generation).await;
+    picket_core::lookups::answered::pass(&s.c.state).await.unwrap();
+
+    let mut q_ok = s.query(name);
+    q_ok["seq"] = json!(501);
+    q_ok["ts"] = json!(picket_api::time::format_micros(&now));
+
+    let resp = s.edge.post_logs(&[q_fail, q_ok.clone()]).await;
+    assert_eq!(resp.status(), 200, "{}", resp.text().await.unwrap());
+    let part = store.open(&hour, false).unwrap().unwrap();
+    let stored_500: i64 = part
+        .conn
+        .query_row("SELECT count(*) FROM events WHERE seq = 500", [], |r| r.get(0))
+        .unwrap();
+    let stored_501: i64 = part
+        .conn
+        .query_row("SELECT count(*) FROM events WHERE seq = 501", [], |r| r.get(0))
+        .unwrap();
+    drop(part);
+    assert_eq!(stored_500, 0, "seq 500 must fail to store");
+    assert_eq!(stored_501, 1, "seq 501 must store");
+
+    // No alert linking to the unstored query; alert raised for the stored query.
+    assert!(
+        s.c.state
+            .alerts
+            .get_by_key(&s.ans_key("failonly.example"))
+            .await
+            .unwrap()
+            .is_none(),
+        "must not raise alert linking to a query that failed to reach storage"
+    );
+    let ok_alert =
+        s.c.state
+            .alerts
+            .get_by_key(&s.ans_key("unstored.example"))
+            .await
+            .unwrap()
+            .expect("stored query must raise alert");
+    assert_eq!(ok_alert.count, 1);
+
+    // Resending the stored query as a duplicate stays idempotent and keeps stored = true.
+    let resp2 = s.edge.post_logs(&[q_ok]).await;
+    assert_eq!(resp2.status(), 200, "{}", resp2.text().await.unwrap());
+    assert_eq!(s.alert_count(&s.ans_key("unstored.example")).await, 1);
+}

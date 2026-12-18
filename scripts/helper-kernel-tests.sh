@@ -34,7 +34,7 @@ summary=${GITHUB_STEP_SUMMARY:-/dev/null}
 # UniFi layouts: comment, conntrack, limit, set, udp, NFLOG, REJECT). Loaded here because a
 # module never loads from inside the test's user namespace.
 common_modules="x_tables nf_conntrack xt_conntrack xt_comment xt_limit xt_tcpudp xt_set xt_NFLOG
-nfnetlink_log nf_reject_ipv4 nf_reject_ipv6 ip_set ip_set_hash_ip ip_set_hash_net ip_set_hash_netnet"
+nfnetlink_log nf_reject_ipv4 nf_reject_ipv6 ip_set ip_set_hash_ip ip_set_hash_net ip_set_hash_netnet veth"
 legacy_modules="ip_tables iptable_filter ip6_tables ip6table_filter ipt_REJECT ip6t_REJECT"
 nft_modules="nf_tables nft_compat nft_reject nft_reject_inet"
 
@@ -120,6 +120,8 @@ use_backend() {
 }
 
 command -v unshare >/dev/null || { echo "unshare is missing: install util-linux" >&2; exit 1; }
+command -v nsenter >/dev/null || { echo "nsenter is missing: install util-linux" >&2; exit 1; }
+command -v ip >/dev/null || { echo "ip is missing: install iproute2" >&2; exit 1; }
 restrict=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
 if [ "$(id -u)" -ne 0 ] && [ -f "$restrict" ] && [ "$(cat "$restrict")" != 0 ]; then
     # Ubuntu 24.04 refuses `unshare -r` to unprivileged users by default.

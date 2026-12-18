@@ -660,47 +660,72 @@ async fn handle(
             None => resp(404, ""),
         });
     }
-    if path == picket_api::edge_api::paths::UNIFI_INVENTORY {
+    if path == picket_api::edge_api::paths::UNIFI_INVENTORY
+        || path == picket_api::edge_api::paths::UNIFI_TOPOLOGY
+    {
+        if req.method() != http::Method::POST {
+            return Ok(resp(405, ""));
+        }
+        let ct_ok = req
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| {
+                v.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case("application/json")
+            });
+        let gz_ok = req
+            .headers()
+            .get(header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("gzip"));
+        if !ct_ok || !gz_ok {
+            return Ok(resp(400, ""));
+        }
         let body = req
             .into_body()
             .collect()
             .await
             .map(|b| b.to_bytes())
             .unwrap_or_default();
-        let mut text = String::new();
+        if body.len() > picket_api::unifi::MAX_INVENTORY_BYTES {
+            return Ok(resp(413, ""));
+        }
+        let mut raw = Vec::new();
+        let limit = picket_api::unifi::MAX_INVENTORY_BYTES as u64 + 1;
         if flate2::read::GzDecoder::new(&body[..])
-            .read_to_string(&mut text)
+            .take(limit)
+            .read_to_end(&mut raw)
             .is_err()
         {
             return Ok(resp(400, ""));
         }
-        let Ok(inv) = serde_json::from_str::<picket_api::unifi::Inventory>(&text) else {
-            return Ok(resp(400, ""));
-        };
-        let mut s = st.lock().unwrap();
-        let kept = inv.complete && s.keep_snapshot > 0;
-        s.keep_snapshot -= u32::from(kept);
-        let ack = serde_json::json!({"read_id": inv.read_id, "stored": inv.complete && !kept});
-        s.inventories.push(inv);
-        return Ok(resp(200, ack.to_string()));
-    }
-    if path == picket_api::edge_api::paths::UNIFI_TOPOLOGY {
-        let body = req
-            .into_body()
-            .collect()
-            .await
-            .map(|b| b.to_bytes())
-            .unwrap_or_default();
-        let mut text = String::new();
-        if flate2::read::GzDecoder::new(&body[..])
-            .read_to_string(&mut text)
-            .is_err()
-        {
-            return Ok(resp(400, ""));
+        if raw.len() > picket_api::unifi::MAX_INVENTORY_BYTES {
+            return Ok(resp(413, ""));
         }
-        let Ok(t) = serde_json::from_str::<picket_api::unifi::Topology>(&text) else {
+        if path == picket_api::edge_api::paths::UNIFI_INVENTORY {
+            let Ok(inv) = serde_json::from_slice::<picket_api::unifi::Inventory>(&raw) else {
+                return Ok(resp(400, ""));
+            };
+            if inv.check().is_err() {
+                return Ok(resp(422, ""));
+            }
+            let mut s = st.lock().unwrap();
+            let kept = inv.complete && s.keep_snapshot > 0;
+            s.keep_snapshot -= u32::from(kept);
+            let ack = serde_json::json!({"read_id": inv.read_id, "stored": inv.complete && !kept});
+            s.inventories.push(inv);
+            return Ok(resp(200, ack.to_string()));
+        }
+        let Ok(t) = serde_json::from_slice::<picket_api::unifi::Topology>(&raw) else {
             return Ok(resp(400, ""));
         };
+        if t.check().is_err() {
+            return Ok(resp(422, ""));
+        }
         let mut s = st.lock().unwrap();
         if s.topology_fail > 0 {
             s.topology_fail -= 1;

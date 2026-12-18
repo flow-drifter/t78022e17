@@ -575,17 +575,16 @@ fn apply_snapshot_in(
     Ok(())
 }
 
-/// True while `fingerprint` is `edge`'s registered key, read in `tx`: a report from a key
-/// replaced, or an edge deleted, by a commit before this one changes nothing (api.md §1).
-pub(crate) fn key_holds(tx: &Transaction<'_>, edge: &str, fingerprint: &str) -> rusqlite::Result<bool> {
-    Ok(tx
-        .query_row(
-            "SELECT 1 FROM edges WHERE id = ?1 AND key_sha256 = ?2",
-            params![edge, fingerprint],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some())
+/// True while `fingerprint` is `edge`'s registered key: a report from a key replaced, or an edge
+/// deleted, by a commit before this one changes nothing.
+pub(crate) fn key_holds(c: &rusqlite::Connection, edge: &str, fingerprint: &str) -> rusqlite::Result<bool> {
+    Ok(c.query_row(
+        "SELECT 1 FROM edges WHERE id = ?1 AND key_sha256 = ?2",
+        params![edge, fingerprint],
+        |_| Ok(()),
+    )
+    .optional()?
+    .is_some())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1092,14 +1091,10 @@ pub async fn on_heartbeat(
     let now_s = crate::util::ts(&now);
     hb.ts = picket_api::time::clamp_to_now(hb.ts, now);
     clamp_conditions(&mut hb.conditions, now);
-    if hb
+    let has_conflict = hb
         .conditions
         .iter()
-        .any(|c| c.kind == crate::unifi::CONFLICT_CONDITION)
-    {
-        let had = state.edges.hub.live(&edge.id).conditions;
-        crate::unifi::conflict_refresh(state, &edge.id, &had, &hb.conditions).await;
-    }
+        .any(|c| c.kind == crate::unifi::CONFLICT_CONDITION);
     // The interface report, when this heartbeat carries one, is merged into its own field: the
     // heartbeat replaces the last one whole, and most say nothing about interfaces.
     let interfaces = take_interfaces(&mut hb.interfaces, now);
@@ -1134,6 +1129,17 @@ pub async fn on_heartbeat(
             }
         });
         crate::lanca::rotation::note_cert_roots(state, &edge.id, sid, &hb.cert_roots, false);
+        if has_conflict {
+            crate::unifi::conflict_refresh(
+                state,
+                &edge.id,
+                sid,
+                &edge.fingerprint,
+                &prev.conditions,
+                &hb.conditions,
+            )
+            .await;
+        }
         return Ok(true);
     }
     // What to save with this heartbeat: its own report, else one an unstored heartbeat brought.
@@ -1308,6 +1314,17 @@ pub async fn on_heartbeat(
     store_lags(state, &edge.id, &fx.lags).await;
     fw_drift_gauges(state, &edge.id, &hb.conditions).await;
     crate::lanca::rotation::note_cert_roots(state, &edge.id, sid, &hb.cert_roots, false);
+    if has_conflict {
+        crate::unifi::conflict_refresh(
+            state,
+            &edge.id,
+            sid,
+            &edge.fingerprint,
+            &prev.conditions,
+            &hb.conditions,
+        )
+        .await;
+    }
     edge_status_event(state, &edge.id, "heartbeat");
     Ok(true)
 }

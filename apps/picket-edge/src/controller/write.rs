@@ -234,12 +234,14 @@ async fn send_now(
         Err(e) if e.code == code::NO_REPLY => return Ok(Value::Null),
         Err(e) => return Err(e),
     };
-    // A successful response head is acceptance. If the body was cut,
+    // A successful response head is acceptance. If the body was cut, empty or malformed,
     // require independent read-back and never infer the new object's id.
-    if r.status.is_success() && !r.body.as_ref().is_ok_and(|b| !b.is_empty()) {
-        return Ok(Value::Null);
+    if !r.status.is_success() {
+        return decode(path, &r);
     }
-    let v: Value = decode(path, &r)?;
+    let Ok(v) = decode::<Value>(path, &r) else {
+        return Ok(Value::Null);
+    };
     if let Some(meta) = v.get("meta") {
         let meta: Meta = serde_json::from_value(meta.clone()).unwrap_or_default();
         meta.check(path).map_err(error)?;

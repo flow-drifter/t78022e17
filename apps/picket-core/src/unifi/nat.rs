@@ -632,7 +632,7 @@ pub struct PolicyRow {
     pub generation: Option<String>,
     /// Whether `PUT unifi/network-policies` takes a change of it.
     pub editable: bool,
-    /// The saved policy can only be removed because the network is missing, disabled or routed.
+    /// The saved policy can only be removed because the controller has no complete read yet or the network is missing, disabled or routed.
     pub off_only: bool,
     /// Why it isn't editable, or why its DNS can't be redirected, when so.
     pub reason: Option<String>,
@@ -746,11 +746,20 @@ fn fit(
         off_only: false,
         reason: Some(r.to_owned()),
     };
+    let off_only = |r: &str| Fit {
+        editable: has_policy,
+        off_only: has_policy,
+        reason: Some(if has_policy {
+            format!("{r}: its policy can only be turned off")
+        } else {
+            r.to_owned()
+        }),
+    };
     if inputs.controller(edge).is_none() {
         return no("the edge has no UniFi controller");
     }
     if !inputs.snapshots.contains_key(edge) {
-        return no("no complete read of the edge's controller yet");
+        return off_only("no complete read of the edge's controller yet");
     }
     let Some(n) = network else {
         return Fit {
@@ -760,15 +769,6 @@ fn fit(
                 "the network isn't in the edge's latest read: its policy can only be turned off".into(),
             ),
         };
-    };
-    let off_only = |r: &str| Fit {
-        editable: has_policy,
-        off_only: has_policy,
-        reason: Some(if has_policy {
-            format!("{r}: its policy can only be turned off")
-        } else {
-            r.to_owned()
-        }),
     };
     if !n.enabled {
         return off_only("the network is disabled in UniFi");

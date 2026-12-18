@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 const MAC1: &str = "aa:00:00:00:00:01";
 const MAC2: &str = "aa:00:00:00:00:02";
+const GW_MAC: &str = "dd:00:00:00:00:01";
 
 /// Makes `r` a record from `mac`. Its `device` stays `tablet`.
 fn integrated(r: &mut Value, mac: &str) {
@@ -37,41 +38,61 @@ fn would_blocks(s: &Setup, at: Timestamp) -> Vec<(i64, String)> {
 }
 
 /// A trial bundle's `$ctag` and `$client` rules are replayed with the profile and MAC each record
-/// was served with.
+/// was served with, across profiles and verified local gateway records.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn trial_replays_each_record_with_its_own_client_and_profile() {
     let s = Setup::new(None).await;
+    // Attach `trial-b` to `p2` as well so `$ctag=picket_p1` and `$ctag=picket_p2` are both
+    // exercised against records served under each profile.
+    put_entity(
+        &s.c,
+        "profiles",
+        "p2",
+        json!({"id": "p2", "name": "p2", "trial_bundles": ["b1", "trial-b"]}),
+    )
+    .await;
     save(
         &s.c,
         "f-trial",
         &format!(
-            "||tagged.example^$ctag=picket_p1\n||other.example^$ctag=picket_p2\n||mac.example^$client='{MAC1}'\n"
+            "||tagged.example^$ctag=picket_p1\n||other.example^$ctag=picket_p2\n||mac.example^$client='{MAC1}'\n||gw.example^$client='{GW_MAC}'\n"
         ),
     )
     .await;
     build(&s.c, "trial-b").await.expect("trial head");
     let versions = json!({"config": short(&s.config), "bundles": {"b1": short(&s.b1)}});
     let now = Timestamp::now() - jiff::SignedDuration::from_secs(30);
-    let rec = |seq: u64, qname: &str, mac: &str| {
+    let rec = |seq: u64, profile: &str, qname: &str, mac: &str| {
         let mut r = s.q("b-i", seq, now, qname, "allow", Value::Null);
+        r["profile"] = json!(profile);
         r["versions"] = versions.clone();
         integrated(&mut r, mac);
         r
     };
-    // A proven local gateway has an address key and no ingress MAC.
-    let mut gateway = s.q("b-i", 6, now, "tagged.example", "allow", Value::Null);
-    gateway["versions"] = versions.clone();
-    gateway["selected"] = json!("device_tag");
-    gateway["device_key"] = json!("addr:127.0.0.1");
-    gateway["source_addr"] = json!("127.0.0.1");
-    gateway["device"] = json!("127.0.0.1");
+    // A verified local gateway carries its own MAC identity (`mac:<gw_mac>`) without a network.
+    let gw_rec = |seq: u64, profile: &str, qname: &str| {
+        let mut gateway = s.q("b-i", seq, now, qname, "allow", Value::Null);
+        gateway["profile"] = json!(profile);
+        gateway["versions"] = versions.clone();
+        gateway["selected"] = json!("device_tag");
+        gateway["assignment"] = json!("f".repeat(64));
+        gateway["mac"] = json!(GW_MAC);
+        gateway["device"] = json!(GW_MAC);
+        gateway["device_key"] = json!(format!("mac:{GW_MAC}"));
+        gateway["source_addr"] = json!("127.0.0.1");
+        gateway
+    };
     s.post(vec![
-        rec(1, "tagged.example", MAC1),
-        rec(2, "tagged.example", MAC2),
-        rec(3, "other.example", MAC1),
-        rec(4, "mac.example", MAC1),
-        rec(5, "mac.example", MAC2),
-        gateway,
+        rec(1, "p1", "tagged.example", MAC1),
+        rec(2, "p1", "tagged.example", MAC2),
+        rec(3, "p1", "other.example", MAC1),
+        rec(4, "p1", "mac.example", MAC1),
+        rec(5, "p1", "mac.example", MAC2),
+        gw_rec(6, "p1", "tagged.example"),
+        gw_rec(7, "p1", "gw.example"),
+        rec(8, "p2", "other.example", MAC2),
+        rec(9, "p2", "tagged.example", MAC1),
+        rec(10, "p1", "gw.example", MAC1),
     ])
     .await;
     s.drain().await;
@@ -82,6 +103,8 @@ async fn trial_replays_each_record_with_its_own_client_and_profile() {
             (2, "tagged.example".to_string()),
             (4, "mac.example".to_string()),
             (6, "tagged.example".to_string()),
+            (7, "gw.example".to_string()),
+            (8, "other.example".to_string()),
         ],
         "only the records the edge itself would have matched"
     );

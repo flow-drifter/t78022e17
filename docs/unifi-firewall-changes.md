@@ -41,7 +41,11 @@ An edit made during a repair can also shift the jump. There is no fixed
 upper bound on this interval if reads or updates keep failing.
 
 When a deny must take effect immediately, arrange local management access
-and complete the following steps.
+and complete the following steps. These steps stop new connections from
+using Picket's temporary permissions; already-established connections can
+continue under conntrack (`RELATED,ESTABLISHED` rules in UniFi's zone
+chains and `PICKET-FWD`) until they close or their tracked states are
+cleared.
 
 1. Run `picket-edge-helper disable` on the edge. This affects every network.
    Confirm the helper reports disabled, there are no pending removals and
@@ -54,4 +58,7 @@ and complete the following steps.
 
 For a change affecting only selected networks, switch those networks to
 Monitor first. Wait until the edge confirms the change and verify the
-accepting jumps are gone. Restore Enforce after updating UniFi.
+accepting jumps are gone. Restore Enforce after updating UniFi, then wait
+for the edge to confirm the change, check there are no pending repairs and
+verify `fw_networks` reports `active` with the expected block and guard
+count in both address families before relying on enforcement.

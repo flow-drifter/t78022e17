@@ -3,6 +3,7 @@
 import io
 from pathlib import Path
 import runpy
+import tempfile
 import unittest
 
 from PIL import Image
@@ -60,3 +61,60 @@ class UnifiIcons(unittest.TestCase):
         payload = data.getvalue()
         with self.assertRaises(ValueError):
             self.thumbnail(payload)
+
+    def test_rejects_zero_padded_zero_and_out_of_range_fingerprints(self):
+        self.assertEqual(
+            self.importer["fingerprints"]({"dev_ids": {
+                "0": {},
+                "007": {},
+                "7": {},
+                "4294967295": {},
+                "4294967296": {},
+            }}),
+            {
+                "https://static.ui.com/fingerprint/0/7_129x129.png": ["fingerprint/7"],
+                "https://static.ui.com/fingerprint/0/4294967295_129x129.png": ["fingerprint/4294967295"],
+            },
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            fp_dir = Path(tmp) / "fingerprint"
+            fp_dir.mkdir()
+            for name in ("0.png", "007.png", "7.png", "4294967295.png", "4294967296.png"):
+                (fp_dir / name).write_bytes(b"img")
+            stored = []
+            self.importer["import_images"](Path(tmp), lambda key, _data: stored.append(key))
+            self.assertEqual(stored, ["fingerprint/4294967295", "fingerprint/7"])
+
+    def test_malformed_catalogues_uploads_and_index_raise_value_error(self):
+        for bad in ([], None, {}, {"dev_ids": []}, {"dev_ids": "x"}):
+            with self.subTest(fingerprints=bad), self.assertRaises(ValueError):
+                self.importer["fingerprints"](bad)
+
+        for bad in ([], None, {}, {"devices": {}}, {"devices": "x"}):
+            with self.subTest(products=bad), self.assertRaises(ValueError):
+                self.importer["products"](bad)
+
+        # Malformed entries inside an otherwise valid product list are skipped safely.
+        self.assertEqual(
+            self.importer["products"]({"devices": [
+                "not-a-dict",
+                {"icon": "not-a-dict"},
+                {"icon": {"id": "1ec2-aa"}, "unifi": "not-a-dict"},
+                {"icon": {"id": "1ec2-bb"}, "unifi": {"network": "not-a-dict"}},
+            ]}),
+            {
+                "https://static.ui.com/fingerprint/ui/icons/1ec2-aa_129x129.png": ["product/1ec2-aa"],
+                "https://static.ui.com/fingerprint/ui/icons/1ec2-bb_129x129.png": ["product/1ec2-bb"],
+            },
+        )
+
+        for bad in ([], None, {"e1": []}, {"e1": {"custom/a": 123}}):
+            with self.subTest(uploads=bad), self.assertRaises(ValueError):
+                self.importer["uploads"](bad)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for raw in (b"[]", b"null", b'{"custom/a": 123}'):
+                path = Path(tmp) / "index.json"
+                path.write_bytes(raw)
+                with self.subTest(index=raw), self.assertRaises(ValueError):
+                    self.importer["load_index"](path)

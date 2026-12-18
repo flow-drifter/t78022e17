@@ -548,6 +548,10 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
         sup.spawn("storage", Kind::Background, move || Arc::clone(&s).run());
         let c = Arc::clone(clock);
         sup.spawn("clock", Kind::Background, move || Arc::clone(&c).run());
+        {
+            let ifs = Arc::clone(&edge.dns.interfaces);
+            sup.spawn("dns-interfaces", Kind::Background, move || Arc::clone(&ifs).run());
+        }
         if watch_neighbours {
             let n = Arc::clone(&edge.neighbours);
             sup.spawn("neighbours", Kind::Background, move || Arc::clone(&n).run());

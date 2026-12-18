@@ -2887,7 +2887,7 @@ impl BundleManager {
         }
         // Only after a pending revert: a target refused here doesn't keep the revert from going
         // on, since each retry runs the revert first.
-        if let Err(reason) = crate::gateway::loops::check(edge, &t.config.policy) {
+        if let Err(reason) = crate::gateway::loops::check_async(edge, &t.config.policy).await {
             return crate::gateway::loops::activation_failure(&t.config.policy, reason);
         }
         self.set_progress(|p| {

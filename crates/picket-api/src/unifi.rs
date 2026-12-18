@@ -935,6 +935,13 @@ impl Assignment {
             .ok()
             .map(|i| &self.devices[i])
     }
+
+    /// The assignment's sole gateway row: none when it lists none or several.
+    pub fn gateway(&self) -> Option<&DeviceAssignment> {
+        let mut rows = self.devices.iter().filter(|d| d.is_gateway);
+        let first = rows.next()?;
+        rows.next().is_none().then_some(first)
+    }
 }
 
 /// `addr/len` with the address and prefix length (`192.168.1.1/24`).
@@ -1341,6 +1348,9 @@ pub fn who<'a>(a: &'a Assignment, source: Source<'_>) -> Who<'a> {
         },
         Source::Local { network, mac } => {
             if let Some(d) = a.device(mac) {
+                if d.is_gateway && a.gateway().is_none() {
+                    return Who::Refused(R::GatewayUnverified);
+                }
                 return Who::Device(d);
             }
             match network.and_then(|i| a.network(i)) {
@@ -1800,6 +1810,84 @@ mod tests {
         assert_eq!(a.id(), b.id());
         b.clients[0].profiles.push("school".into());
         assert_ne!(a.id(), b.id());
+    }
+
+    #[test]
+    fn multiple_gateways_refuse_local_origin_selection() {
+        let mut a = assignment();
+        let gw1 = "dd:00:00:00:00:01";
+        let gw2 = "dd:00:00:00:00:02";
+        let sw = "dd:00:00:00:00:03";
+        a.devices = vec![
+            DeviceAssignment {
+                mac: gw1.into(),
+                adoption: Adoption::Adopted,
+                is_gateway: true,
+                profiles: vec!["infra".into()],
+                allowed: vec!["ops".into()],
+            },
+            DeviceAssignment {
+                mac: sw.into(),
+                adoption: Adoption::Adopted,
+                is_gateway: false,
+                profiles: vec!["infra".into()],
+                allowed: vec![],
+            },
+        ];
+        // A single gateway selects its own tag profile.
+        let one = effective(
+            &a,
+            Source::Local {
+                network: None,
+                mac: gw1,
+            },
+        );
+        assert_eq!(
+            one.ordinary,
+            Ok(Choice {
+                profile: "infra".into(),
+                selected: crate::logs::Selected::DeviceTag,
+            })
+        );
+        assert_eq!(one.named, Ok(vec!["infra".into(), "ops".into()]));
+
+        // Two gateway rows prevent unique local-origin selection: both gateways are refused,
+        // while non-gateway devices keep their tag profile.
+        a.devices.insert(
+            1,
+            DeviceAssignment {
+                mac: gw2.into(),
+                adoption: Adoption::Adopted,
+                is_gateway: true,
+                profiles: vec!["infra".into()],
+                allowed: vec!["ops".into()],
+            },
+        );
+        for gw in [gw1, gw2] {
+            let eff = effective(
+                &a,
+                Source::Local {
+                    network: None,
+                    mac: gw,
+                },
+            );
+            assert_eq!(eff.ordinary, Err(crate::logs::Refusal::GatewayUnverified));
+            assert_eq!(eff.named, Err(crate::logs::Refusal::GatewayUnverified));
+        }
+        let non_gw = effective(
+            &a,
+            Source::Local {
+                network: None,
+                mac: sw,
+            },
+        );
+        assert_eq!(
+            non_gw.ordinary,
+            Ok(Choice {
+                profile: "infra".into(),
+                selected: crate::logs::Selected::DeviceTag,
+            })
+        );
     }
 
     #[test]

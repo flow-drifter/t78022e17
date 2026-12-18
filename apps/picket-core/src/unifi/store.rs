@@ -36,17 +36,22 @@ pub struct InputRows {
     pub approvals: super::nat::Approvals,
 }
 
+/// Everything a render pass reads, from an already-open transaction or connection.
+pub fn load_inputs_from(c: &Connection) -> CoreResult<InputRows> {
+    Ok(InputRows {
+        controllers: controllers(c)?,
+        snapshots: snapshots(c)?,
+        bindings: bindings(c, None)?,
+        nat_targets: super::nat::load_targets(c)?,
+        nat_rules: super::nat::load_rules(c)?,
+        approvals: super::nat::load_approvals(c)?,
+    })
+}
+
 /// Everything a render pass reads, from one snapshot of the database.
 pub fn load_inputs(c: &Connection) -> CoreResult<InputRows> {
     let tx = c.unchecked_transaction()?;
-    let out = InputRows {
-        controllers: controllers(&tx)?,
-        snapshots: snapshots(&tx)?,
-        bindings: bindings(&tx, None)?,
-        nat_targets: super::nat::load_targets(&tx)?,
-        nat_rules: super::nat::load_rules(&tx)?,
-        approvals: super::nat::load_approvals(&tx)?,
-    };
+    let out = load_inputs_from(&tx)?;
     tx.commit()?;
     Ok(out)
 }
@@ -1163,8 +1168,10 @@ fn verify_by_snapshot(tx: &Transaction<'_>, id: &str) -> rusqlite::Result<()> {
     };
     if w.op.confirmed_by(&inv) {
         tx.execute(
-            "UPDATE unifi_writes SET state = 'verified', verified_read_id = ?2, verified_observed_at = ?3
-             WHERE write_id = ?1 AND verified_read_id IS NULL",
+            "UPDATE unifi_writes
+                SET state = 'verified', verified_read_id = ?2, verified_observed_at = ?3,
+                    error_code = NULL, error_detail = NULL
+              WHERE write_id = ?1 AND verified_read_id IS NULL",
             params![w.id, read_id, observed_at],
         )?;
     }
@@ -1203,8 +1210,10 @@ pub fn verify_writes(
     for w in rows {
         if made_before(w.written_at, started_at) && w.op.confirmed_by(inv) {
             n += tx.execute(
-                "UPDATE unifi_writes SET state = 'verified', verified_read_id = ?2, verified_observed_at = ?3
-                 WHERE write_id = ?1",
+                "UPDATE unifi_writes
+                    SET state = 'verified', verified_read_id = ?2, verified_observed_at = ?3,
+                        error_code = NULL, error_detail = NULL
+                  WHERE write_id = ?1",
                 params![w.id, read_id, observed_at],
             )?;
         }

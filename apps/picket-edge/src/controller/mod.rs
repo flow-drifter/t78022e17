@@ -337,8 +337,8 @@ pub struct Worker {
     known_v4: HashMap<String, BTreeSet<std::net::Ipv4Addr>>,
     /// And its IPv6 addresses.
     known_v6: HashMap<String, BTreeSet<std::net::Ipv6Addr>>,
-    /// When a read for a new IPv6 address was last set.
-    last_v6: Option<Instant>,
+    /// Pacing of reads triggered by new IPv6 addresses.
+    v6: hints::V6,
     /// Pacing of DNS refusals.
     refusals: hints::Refusals,
     /// MACs the neighbour table showed that the last read didn't know.
@@ -374,6 +374,8 @@ pub struct Worker {
     nat_absent: BTreeMap<String, i64>,
     /// Write results not yet in `state.json` (a save failed): saved before any other write.
     unsaved: BTreeMap<String, WriteResult>,
+    /// Startup interrupted-write recovery succeeded (or found nothing left from an earlier run).
+    interrupted_recovered: bool,
 }
 
 /// Wakes `heartbeat_now` once when dropped if any controller write result was persisted.
@@ -406,7 +408,7 @@ impl Worker {
             known_macs: HashSet::new(),
             known_v4: HashMap::new(),
             known_v6: HashMap::new(),
-            last_v6: None,
+            v6: hints::V6::default(),
             refusals: hints::Refusals::default(),
             pending_macs: BTreeSet::new(),
             retried_macs: HashSet::new(),
@@ -428,6 +430,7 @@ impl Worker {
             dns_fw_untracked: Vec::new(),
             nat_absent: BTreeMap::new(),
             unsaved: BTreeMap::new(),
+            interrupted_recovered: false,
         }
     }
 
@@ -458,23 +461,34 @@ impl Worker {
         }
     }
 
-    /// Writes marked started that have no result: the edge stopped during them.
-    async fn recover_interrupted(&self) {
+    /// Writes marked started that have no result: the edge stopped during them. Retries across
+    /// steps if saving `state.json` fails at startup, until recovery succeeds.
+    async fn recover_interrupted(&mut self) -> bool {
+        if self.interrupted_recovered {
+            return true;
+        }
         let st = self.edge.state.get();
         if st.unifi_writes_started.is_empty() {
-            return;
+            self.interrupted_recovered = true;
+            return true;
         }
-        self.save_state(|s| {
-            for id in std::mem::take(&mut s.unifi_writes_started) {
-                s.applied.controller_writes.entry(id).or_insert_with(|| {
-                    failed(ControllerError::new(
-                        code::INTERRUPTED,
-                        "the edge stopped during the write; read the controller before retrying",
-                    ))
-                });
-            }
-        })
-        .await;
+        let saved = self
+            .save_state(|s| {
+                for id in std::mem::take(&mut s.unifi_writes_started) {
+                    s.applied.controller_writes.entry(id).or_insert_with(|| {
+                        failed(ControllerError::new(
+                            code::INTERRUPTED,
+                            "the edge stopped during the write; read the controller before retrying",
+                        ))
+                    });
+                }
+            })
+            .await;
+        if saved {
+            self.interrupted_recovered = true;
+            self.edge.heartbeat_now.notify_one();
+        }
+        saved
     }
 
     fn on_neighbour(&mut self, ev: Result<NeighbourEvent, broadcast::error::RecvError>) {
@@ -528,8 +542,7 @@ impl Worker {
     fn soon_v6(&mut self) {
         let now = Instant::now();
         let earliest = (now + self.t.coalesce).max(self.last_read.map_or(now, |l| l + self.t.min_gap));
-        let at = hints::v6_deadline(self.last_v6, now, earliest);
-        self.last_v6 = Some(at);
+        let at = self.v6.schedule(earliest);
         self.next_read = Some(self.next_read.map_or(at, |n| n.min(at)));
     }
 
@@ -559,6 +572,7 @@ impl Worker {
             self.built = None;
             self.client = None;
             self.next_read = None;
+            self.v6.clear_pending();
             self.last = None;
             return Ok(());
         };
@@ -615,6 +629,7 @@ impl Worker {
 
     /// One pass: config, triggers, writes, then a read when one is due.
     pub async fn step(&mut self) {
+        let _ = self.recover_interrupted().await;
         let cfg = self.config();
         let connected = cfg.is_some();
         if let Err(e) = self.sync_client(cfg) {
@@ -622,6 +637,7 @@ impl Worker {
             self.built = None;
             // Nothing can read: a deadline left in the past would wake the worker without end.
             self.next_read = None;
+            self.v6.clear_pending();
             self.edge.fw.set_unifi_dot_managed(false);
             self.set_condition(Some(&e));
             return;
@@ -721,7 +737,9 @@ impl Worker {
         };
         // The site's path name comes from a complete read (one is due on start).
         let Some(last) = self.last.clone() else {
-            self.soon();
+            if self.next_read.is_none() {
+                self.soon();
+            }
             self.nat_due = None;
             // Due again once a complete read is at hand, even with nothing else changed.
             self.nat_seen = None;
@@ -793,7 +811,9 @@ impl Worker {
             return;
         }
         let Some(last) = self.last.clone() else {
-            self.soon();
+            if self.next_read.is_none() {
+                self.soon();
+            }
             self.dns_fw_due = None;
             self.dns_fw_seen = None;
             return;
@@ -1296,6 +1316,9 @@ impl Worker {
         let Some((cfg, _)) = self.built.clone() else {
             return;
         };
+        if !self.recover_interrupted().await {
+            return;
+        }
         let mut wrote = false;
         // The site and capabilities as a recent complete read of this controller found them.
         let every = Duration::from_secs(u64::from(cfg.refresh_s)).max(self.t.min_refresh);
@@ -1322,7 +1345,9 @@ impl Worker {
                 match &self.last {
                     // Wait for a complete read (one is due on start).
                     None => {
-                        self.soon();
+                        if self.next_read.is_none() {
+                            self.soon();
+                        }
                         break;
                     }
                     // Reads have been failing for a while: what it found may be gone. Wait
@@ -1511,7 +1536,9 @@ impl Worker {
         };
         let refresh = self.refresh.clone();
         let pending: Vec<String> = std::mem::take(&mut self.pending_macs).into_iter().collect();
-        self.last_read = Some(Instant::now());
+        let read_start = Instant::now();
+        self.last_read = Some(read_start);
+        self.v6.on_read(read_start);
         let read_id = picket_api::ids::new_id64();
         let started_boot = crate::assignment::Now::read().boot;
         let clock_synced = self.edge.clock.synced();

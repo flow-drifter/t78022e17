@@ -950,10 +950,9 @@ impl Sorted {
             .entry(hour)
             .or_default()
             .push(q.q.attempt_id.clone().map(|aid| (aid, q_ts)));
-        self.lookup_q
-            .entry(hour)
-            .or_default()
-            .push(crate::lookups::ingest::QueryInfo::of(&q.q, q.response.is_some()));
+        let mut info = crate::lookups::ingest::QueryInfo::of(&q.q, q.response.is_some());
+        info.stored = false;
+        self.lookup_q.entry(hour).or_default().push(info);
         self.by_hour.entry(hour).or_default().push(event_row(edge, q));
     }
 }
@@ -996,7 +995,7 @@ impl QueriesStored {
             for &i in &out.retained_traces {
                 qs[i].waterfall = true;
             }
-            for i in &out.stored {
+            for i in out.stored.iter().chain(&out.duplicate_indices) {
                 if let Some(q) = qs.get_mut(*i) {
                     q.stored = true;
                 }

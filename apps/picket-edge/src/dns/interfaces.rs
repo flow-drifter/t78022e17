@@ -510,6 +510,11 @@ pub struct Interfaces {
     /// Counts the complete (`!local_addrs_truncated`) tables published, so bypass re-checks
     /// resume expansions deferred while local membership was uncertain.
     complete_inventory: watch::Sender<u64>,
+    /// Flipped to `true` once the first usable interface table has been stored.
+    ready: watch::Sender<bool>,
+    /// Incremented on every refresh outcome (success, truncated, or failure), strictly after
+    /// releasing `state.write()`.
+    changes: watch::Sender<u64>,
     /// A fixed table stands in for the kernel's ([`crate::testkit`]).
     simulated: bool,
 }
@@ -520,7 +525,7 @@ impl Interfaces {
     }
 
     /// A fixed table in place of the kernel's, whose loopback addresses are LAN clients.
-    #[cfg(feature = "testkit")]
+    #[cfg(any(test, feature = "testkit"))]
     pub fn simulated(table: Table) -> Arc<Self> {
         let s = Self::with_clock(Monotonic::Std(Instant::now()), true);
         s.set(table);
@@ -530,11 +535,15 @@ impl Interfaces {
 
     fn with_clock(clock: Monotonic, simulated: bool) -> Arc<Self> {
         let (complete_inventory, _) = watch::channel(0);
+        let (ready, _) = watch::channel(false);
+        let (changes, _) = watch::channel(0);
         Arc::new(Self {
             state: RwLock::new(State::default()),
             clock,
             refresh_now: Notify::new(),
             complete_inventory,
+            ready,
+            changes,
             simulated,
         })
     }
@@ -628,9 +637,15 @@ impl Interfaces {
     }
 
     fn notify_complete(&self, local_addrs_truncated: bool) {
+        self.ready.send_if_modified(|r| {
+            let was = *r;
+            *r = true;
+            !was
+        });
         if !local_addrs_truncated {
             self.complete_inventory.send_modify(|n| *n = n.wrapping_add(1));
         }
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     /// Starts a refresh: gives its deadline, which also bounds the current mappings from here on.
@@ -646,9 +661,12 @@ impl Interfaces {
     /// Records a failed refresh: the mappings and the reported inventory are unavailable until a
     /// refresh succeeds. The last table stays for the exclusions read from it.
     pub fn mark_unavailable(&self) {
-        let mut st = self.write();
-        let now = self.clock.elapsed_ms();
-        st.fail(now);
+        {
+            let mut st = self.write();
+            let now = self.clock.elapsed_ms();
+            st.fail(now);
+        }
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     /// Publishes what a refresh read, or fails the refresh when `deadline_ms` has passed.
@@ -660,6 +678,8 @@ impl Interfaces {
         let now = self.clock.elapsed_ms();
         if now > deadline_ms {
             st.fail(now);
+            drop(st);
+            self.changes.send_modify(|n| *n = n.wrapping_add(1));
             anyhow::bail!(
                 "interface dump finished {} ms past its deadline",
                 now - deadline_ms
@@ -720,10 +740,34 @@ impl Interfaces {
         !st.local_addrs_truncated && st.is_fresh(self.clock.elapsed_ms())
     }
 
+    /// True once at least one usable interface table has been stored.
+    pub fn has_inventory(&self) -> bool {
+        *self.ready.borrow()
+    }
+
+    /// Waits up to `limit` for the first interface refresh outcome (success or failure), returning
+    /// whether a usable interface table is now stored.
+    pub async fn first_read(&self, limit: Duration) -> bool {
+        if self.has_inventory() || *self.changes.borrow() > 0 {
+            return self.has_inventory();
+        }
+        let mut rx = self.changes.subscribe();
+        tokio::time::timeout(limit, rx.wait_for(|&n| n > 0))
+            .await
+            .is_ok_and(|r| r.is_ok())
+            && self.has_inventory()
+    }
+
     /// Subscribes to notifications emitted whenever a fresh, complete local-address table is
     /// published (strictly after releasing `state.write()`).
     pub fn subscribe_complete_inventory(&self) -> watch::Receiver<u64> {
         self.complete_inventory.subscribe()
+    }
+
+    /// Subscribes to notifications emitted on every refresh outcome (published or failed),
+    /// strictly after releasing `state.write()`.
+    pub fn subscribe_changes(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
     }
 
     /// Classifies whether `ip` is known to be one of the edge's own addresses, verified not to be

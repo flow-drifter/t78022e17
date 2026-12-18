@@ -468,8 +468,7 @@ pub fn requests_of(v: &serde_json::Value) -> Requests {
     let list = |k: &str| {
         r.and_then(|f| f.get(k))
             .and_then(serde_json::Value::as_array)
-            .cloned()
-            .unwrap_or_default()
+            .map_or(&[][..], Vec::as_slice)
     };
     for i in list("controller_nat")
         .iter()
@@ -757,8 +756,9 @@ pub async fn secrets_from_disk(edge: &Edge) {
     }
 }
 
-/// How long a start from disk waits for the SSD's first check. It takes well under a second on
-/// a mounted drive, and DNS and the core session wait with it.
+/// How long an ordinary start from disk waits for the SSD's first check and the first interface
+/// read. Both finish well under a second on a healthy host, and DNS and the core session wait
+/// with them.
 const FIRST_SSD_CHECK: Duration = Duration::from_secs(2);
 
 /// Runs the newest stored config the activator accepts and returns the running config's ID.
@@ -771,7 +771,10 @@ pub async fn start_from_disk(edge: &Edge) -> Option<String> {
     } else {
         FIRST_SSD_CHECK
     };
-    edge.storage.first_check(limit).await;
+    tokio::join!(
+        edge.storage.first_check(limit),
+        edge.dns.interfaces.first_read(limit),
+    );
     secrets_from_disk(edge).await;
     let layout = edge.layout.clone();
     let state = edge.state.get();
@@ -2409,5 +2412,39 @@ mod tests {
             unusable_stored(&layout, &state),
             vec![hashes[3].clone(), hashes[1].clone()]
         );
+    }
+
+    #[test]
+    fn manifest_nat_arrays_are_bounded_before_deserializing() {
+        let mut intents = vec![serde_json::json!({"bad": true}); picket_api::unifi_nat::MAX_NAT_INTENTS];
+        intents.push(serde_json::json!({
+            "key": "k-past-limit",
+            "generation": "g1",
+            "network": "lan",
+            "family": "ipv4",
+            "target": "192.168.1.1:53"
+        }));
+        let mut rules = vec![serde_json::json!({"bad": true}); picket_api::unifi_nat::MAX_NAT_RULES];
+        rules.push(serde_json::json!({
+            "marker": "0123456789abcdef",
+            "key": "k-past-limit",
+            "generation": "g1",
+            "edge": "e1",
+            "network": "lan",
+            "family": "ipv4",
+            "state": "owned",
+            "at": 1
+        }));
+        let f = manifest_with(
+            b"{}",
+            serde_json::json!({
+                "requests": {
+                    "controller_nat": intents,
+                    "controller_nat_rules": rules
+                }
+            }),
+        );
+        assert!(f.requests.controller.nat.is_empty());
+        assert!(f.requests.controller.nat_rules.is_empty());
     }
 }

@@ -1750,13 +1750,14 @@ async fn retro_match_alerts_each_device_on_its_edge() {
         async move { ok }
     })
     .await;
-    let then = Timestamp::now() - jiff::SignedDuration::from_mins(150);
+    let then =
+        picket_core::logs::partition::hour_start(&(Timestamp::now() - jiff::SignedDuration::from_mins(150)));
     // An edge's record of `mac` from `addr`, its device named `tablet` on both.
-    let integrated = |seq: u64, mac: &str, addr: &str| {
+    let integrated = |seq: u64, offset_s: i64, mac: &str, addr: &str| {
         let mut r = s.q(
             "b-d",
             seq,
-            then + jiff::SignedDuration::from_secs(seq as i64),
+            then + jiff::SignedDuration::from_secs(offset_s),
             "late.example",
             "allow",
             Value::Null,
@@ -1768,8 +1769,8 @@ async fn retro_match_alerts_each_device_on_its_edge() {
         r["device_key"] = json!(format!("mac:{mac}"));
         r
     };
-    let first = integrated(1, "aa:00:00:00:00:01", "192.0.2.10");
-    let second = integrated(2, "aa:00:00:00:00:02", "192.0.2.11");
+    let first = integrated(1, 10, "aa:00:00:00:00:01", "192.0.2.10");
+    let second = integrated(2, 2, "aa:00:00:00:00:02", "192.0.2.11");
     let mut anonymous = s.q(
         "b-d",
         3,
@@ -1780,7 +1781,7 @@ async fn retro_match_alerts_each_device_on_its_edge() {
     );
     anonymous["source_addr"] = json!("192.0.2.99");
     anonymous.as_object_mut().unwrap().remove("device");
-    let mut elsewhere = integrated(4, "aa:00:00:00:00:01", "192.0.2.10");
+    let mut elsewhere = integrated(4, 4, "aa:00:00:00:00:01", "192.0.2.10");
     elsewhere["versions"]["config"] = json!(short(&config2));
     s.post(vec![first, second, anonymous]).await;
     let r = e2.post_logs(&[elsewhere]).await;
@@ -1801,17 +1802,17 @@ async fn retro_match_alerts_each_device_on_its_edge() {
     assert_eq!(hits, 4);
     let e1 = s.edge.id.clone();
     let expected = [
-        (e1.clone(), format!("{e1}/mac:aa:00:00:00:00:01"), 1),
-        (e1.clone(), format!("{e1}/mac:aa:00:00:00:00:02"), 2),
-        (e1.clone(), "192.0.2.99".to_string(), 3),
-        (e2.id.clone(), format!("{}/mac:aa:00:00:00:00:01", e2.id), 4),
+        (e1.clone(), format!("{e1}/mac:aa:00:00:00:00:01"), 1i64, 10i64),
+        (e1.clone(), format!("{e1}/mac:aa:00:00:00:00:02"), 2, 2),
+        (e1.clone(), "192.0.2.99".to_string(), 3, 3),
+        (e2.id.clone(), format!("{}/mac:aa:00:00:00:00:01", e2.id), 4, 4),
     ];
     let n: i64 = s
         .scalar_core("SELECT count(*) FROM alerts WHERE kind = 'category_answered'")
         .await;
     assert_eq!(n, 4, "one alert per edge and device");
     let mut ids = Vec::new();
-    for (edge, device, seq) in &expected {
+    for (edge, device, seq, offset_s) in &expected {
         let key = picket_core::alerts::category_answered_key(
             picket_core::alerts::AnsweredBy::Feed("f-sec"),
             Some((edge, device)),
@@ -1821,16 +1822,16 @@ async fn retro_match_alerts_each_device_on_its_edge() {
         assert_eq!(a["count"], 1, "{key}");
         assert_eq!(a["edge"], json!(edge));
         assert_eq!(a["details"]["edge"], json!(edge));
-        let at = ts(then + jiff::SignedDuration::from_secs(*seq));
+        let at = ts(then + jiff::SignedDuration::from_secs(*offset_s));
         assert_eq!(a["details"]["answered_at"], json!(at), "{key}");
         let id = a["id"].as_i64().unwrap();
         picket_core::logs::evidence::run_backfill(&s.c.state, id)
             .await
             .unwrap();
-        ids.push((id, *seq, edge.clone(), device.clone()));
+        ids.push((id, *seq, *offset_s, edge.clone(), device.clone()));
     }
     // Each alert's evidence is its own device's record on its edge, nothing else.
-    for (id, seq, edge, _) in &ids {
+    for (id, seq, _, edge, _) in &ids {
         let copies: String = s
             .scalar_core(&format!(
                 "SELECT group_concat(json_extract(record_json, '$.edge') || '#' || json_extract(record_json, '$.seq'))
@@ -1839,7 +1840,29 @@ async fn retro_match_alerts_each_device_on_its_edge() {
             .await;
         assert_eq!(copies, format!("{edge}#{seq}"), "alert {id}");
     }
-    // The logs go: each alert keeps its own record's context; the device-free one has none.
+    // A late-arriving earlier query for e1/mac1 matched on a subsequent delayed-feed pass
+    // replaces that alert's original context (at, source_addr, answered_at) with the earlier one.
+    let earlier_first = integrated(5, 1, "aa:00:00:00:00:01", "192.0.2.12");
+    s.post(vec![earlier_first]).await;
+    s.drain().await;
+    let late_hits = picket_core::logs::analysis::drain_retro(&s.c.state)
+        .await
+        .unwrap();
+    assert_eq!(late_hits, 1);
+    let first_key = picket_core::alerts::category_answered_key(
+        picket_core::alerts::AnsweredBy::Feed("f-sec"),
+        Some((&e1, &format!("{e1}/mac:aa:00:00:00:00:01"))),
+        "late.example",
+    );
+    let updated = s.alert(&first_key).await.unwrap();
+    assert_eq!(updated["count"], 2, "{updated}");
+    assert_eq!(
+        updated["details"]["answered_at"],
+        json!(ts(then + jiff::SignedDuration::from_secs(1))),
+        "{updated}"
+    );
+    ids[0].2 = 1;
+    // The logs go: each alert keeps its earliest matched record's context; the device-free one has none.
     for (hour, path) in picket_core::logs::LogStore::new(&s.c.state.data_dir)
         .list()
         .unwrap()
@@ -1847,7 +1870,7 @@ async fn retro_match_alerts_each_device_on_its_edge() {
         let _ = hour;
         std::fs::remove_file(path).unwrap();
     }
-    for (id, seq, edge, device) in &ids {
+    for (id, seq, offset_s, edge, device) in &ids {
         let (st, v) = get(&s.c, &format!("/alerts/{id}")).await;
         assert_eq!(st, 200, "{v}");
         let ctx = &v["device_context"];
@@ -1856,7 +1879,13 @@ async fn retro_match_alerts_each_device_on_its_edge() {
             continue;
         }
         assert_eq!(ctx["edge"], json!(edge));
-        assert_eq!(ctx["at"], json!(ts(then + jiff::SignedDuration::from_secs(*seq))));
+        assert_eq!(
+            ctx["at"],
+            json!(ts(then + jiff::SignedDuration::from_secs(*offset_s)))
+        );
         assert_eq!(format!("{edge}/{}", ctx["device_key"].as_str().unwrap()), *device);
+        if *seq == 1 {
+            assert_eq!(ctx["source_addr"], json!("192.0.2.12"), "{v}");
+        }
     }
 }

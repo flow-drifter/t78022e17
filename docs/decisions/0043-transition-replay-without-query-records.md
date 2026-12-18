@@ -109,7 +109,9 @@ What the operator is told, in the choices' help (decision record 0002):
   needs the client address and enough identity to reproduce the original decision.
   Edges send the device key
   for `$client` and the assignment revision. `$ctag` follows from the profile. They omit the
-  duplicate MAC, display name and network. These fields serve internal replay only. See
+  duplicate MAC, display name and network. Core uses these fields for internal replay—and keeps
+  them in alert evidence copies if replay raises `transition_false_allow` or
+  `transition_false_block` (below)—never in the query log or external requests. See
   [what external services can receive](0042-checks-without-query-records.md#internal-processing-and-external-privacy).
 - **Retention.** Held until the window is checked, at most for `query_logs` retention (a window with
   false blocks keeps its blocked records that long, for a late mixed-state reclassification), where
