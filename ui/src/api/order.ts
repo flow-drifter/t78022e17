@@ -28,6 +28,12 @@ export function ordered<T extends object>(fn: (signal: AbortSignal) => Promise<T
   };
 }
 
+/** Marks a response object at the current point in the page's order (e.g. when a mutation answers). */
+export function stampOrder<T extends object>(v: T): T {
+  sent.set(v, nextOrder());
+  return v;
+}
+
 /** When the read that answered `data` was sent (0: not an `ordered` read). */
 export function readOrder(data: object | null | undefined): number {
   return data ? (sent.get(data) ?? 0) : 0;

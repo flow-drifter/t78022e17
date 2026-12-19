@@ -1,10 +1,11 @@
 // Feeds, feed providers, bundles, browser lists, trials and reference bundles. (Lists area.)
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient, type Query } from "@tanstack/react-query";
 import { client, request, unwrap } from "../http";
-import { ordered } from "../order";
+import { ordered, stampOrder } from "../order";
 import { fetchAllPages } from "../entities";
 import type {
   ApplyFilesRequest,
+  BundleDetail,
   BundleSafetyFindings,
   FeedDailySummary,
   FeedStatus,
@@ -145,12 +146,18 @@ export function useProviderStatuses() {
   });
 }
 
-export function useProviderStatus(id: string | undefined) {
+export function useProviderStatus(
+  id: string | undefined,
+  refetchInterval?: number | false | ((query: Query<ProviderStatus>) => number | false | undefined),
+) {
   return useQuery({
     queryKey: qk.provider(id ?? "", "status"),
-    queryFn: ({ signal }) =>
+    queryFn: ordered((signal) =>
       unwrap(client.GET("/api/ui/v1/feed-providers/{id}/status", { params: { path: { id: id ?? "" } }, signal })),
+    ),
+    structuralSharing: false,
     enabled: Boolean(id),
+    refetchInterval,
   });
 }
 
@@ -212,12 +219,18 @@ export function useBundleStatuses() {
   });
 }
 
-export function useBundleDetail(id: string | undefined) {
+export function useBundleDetail(
+  id: string | undefined,
+  refetchInterval?: number | false | ((query: Query<BundleDetail>) => number | false | undefined),
+) {
   return useQuery({
     queryKey: qk.bundle(id ?? "", "status"),
-    queryFn: ({ signal }) =>
+    queryFn: ordered((signal) =>
       unwrap(client.GET("/api/ui/v1/bundles/{id}/status", { params: { path: { id: id ?? "" } }, signal })),
+    ),
+    structuralSharing: false,
     enabled: Boolean(id),
+    refetchInterval,
   });
 }
 
@@ -306,7 +319,8 @@ export function useTrialResults(
 export function useCheckProviderNow() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (id: string) => unwrap(client.POST("/api/ui/v1/feed-providers/{id}/check", { params: { path: { id } } })),
+    mutationFn: async (id: string) =>
+      stampOrder(await unwrap(client.POST("/api/ui/v1/feed-providers/{id}/check", { params: { path: { id } } }))),
     onSettled: () => {
       invalidateProviders(qc);
       void qc.invalidateQueries({ queryKey: ["feeds"] });
@@ -453,7 +467,8 @@ export function useImportFeed() {
 export function useBuildBundleNow() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (id: string) => unwrap(client.POST("/api/ui/v1/bundles/{id}/build", { params: { path: { id } } })),
+    mutationFn: async (id: string) =>
+      stampOrder(await unwrap(client.POST("/api/ui/v1/bundles/{id}/build", { params: { path: { id } } }))),
     onSettled: () => {
       void qc.invalidateQueries({ queryKey: ["bundles"] });
       void qc.invalidateQueries({ queryKey: qk.jobs });

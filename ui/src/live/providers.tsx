@@ -1,4 +1,5 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
   ArrowRight,
@@ -12,8 +13,10 @@ import {
   X,
 } from "lucide-react";
 import { errorMessage } from "@/api/errors";
+import { readOrder } from "@/api/order";
 import { useSecrets } from "@/api/queries/core";
 import { useDeleteEntity, useEntities, useModifyEntity, useSaveEntity } from "@/api/queries/entities";
+import { qk } from "@/api/queries/keys";
 import {
   useApplyProviderFiles,
   useCheckProviderNow,
@@ -32,13 +35,17 @@ import type {
   ApplyFileAdd,
   ApplyFilesRequest,
   BundleDef,
+  CheckNow,
   FeedDef,
   FeedProviderDef,
+  Page,
+  ProviderCheckView,
   ProviderFile,
   ProviderStatus,
   SkippedCounts,
 } from "@/api/types";
 import { FEED_FORMATS, moduleFormats } from "@/lib/feed-formats";
+import { parseTime, timeOrder } from "@/lib/format";
 import { slugFromName } from "@/lib/ids";
 import { CHECK_TRIGGER } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
@@ -61,7 +68,7 @@ import {
   UnavailableAction,
   type PanelItem,
 } from "../../console/primitives";
-import { fmt, type Go, type LinkProps, type SelectTab } from "../../console/routes";
+import { fmt, queryTime, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import { bundleAcceptsFormat, feedFormatLabel } from "./download-url";
 import { useLiveSession } from "./provider";
@@ -72,6 +79,8 @@ import { mapWriteError } from "./write-feedback";
 const LISTING_PAGE_LIMIT = 50;
 const SKIPPED_PAGE_LIMIT = 50;
 const MAX_PROBE_BATCH = 50;
+const CHECK_POLL_MS = 3000;
+const MAX_TIMEOUT_MS = 2_147_483_647;
 
 function skippedTotal(skipped: SkippedCounts | undefined): number {
   if (!skipped) return 0;
@@ -104,12 +113,252 @@ function skippedSummaryParts(skipped: SkippedCounts): string[] {
   return parts;
 }
 
+type ProviderCheckResult = "started" | "queued" | "scheduled";
+
+interface ProviderCheckAsk {
+  phase: ProviderCheckResult;
+  origin: ProviderCheckResult;
+  at: string | null;
+  answered: number;
+  preClickLastCheck: string | null;
+  baselineCheckId: number | null;
+  anchoredLastCheck: string | null | undefined;
+  sawRunning: boolean;
+  ended?: {
+    failed: boolean;
+    settledLastCheck: string | null;
+  };
+}
+
+type ProviderCheckProgress =
+  | { state: "scheduled"; at: string | null }
+  | { state: "queued" }
+  | { state: "checking"; origin: ProviderCheckResult }
+  | { state: "completed"; settledLastCheck: string | null }
+  | { state: "failed"; settledLastCheck: string | null };
+
+function parseCheckResult(result: string): ProviderCheckResult {
+  if (result === "started" || result === "queued") return result;
+  return "scheduled";
+}
+
+function isStatusLatestCheckFailed(status: ProviderStatus): boolean {
+  if (!status.failing_since) return false;
+  return !status.last_ok || timeOrder(status.last_check, status.last_ok) > 0;
+}
+
+function providerCheckNotification(res: CheckNow): string {
+  const kind = parseCheckResult(res.result);
+  if (kind === "started") return "Provider check started";
+  if (kind === "queued") return "Provider check queued behind the running check";
+  return res.at && parseTime(res.at) ? `Provider check scheduled for ${queryTime(res.at)}` : "Provider check scheduled";
+}
+
+function settleProviderCheck(ask: ProviderCheckAsk, status: ProviderStatus): ProviderCheckAsk {
+  return {
+    ...ask,
+    ended: {
+      failed: isStatusLatestCheckFailed(status),
+      settledLastCheck: status.last_check ?? null,
+    },
+  };
+}
+
+function deferProviderCheck(ask: ProviderCheckAsk, status: ProviderStatus): ProviderCheckAsk {
+  return {
+    ...ask,
+    phase: "scheduled",
+    at: status.next_check ?? null,
+    anchoredLastCheck: status.last_check ?? null,
+    sawRunning: false,
+  };
+}
+
+function advanceProviderCheck(ask: ProviderCheckAsk, status: ProviderStatus | undefined): ProviderCheckAsk {
+  if (ask.ended || !status || readOrder(status) <= ask.answered) return ask;
+  const lastCheck = status.last_check ?? null;
+  const anchored = ask.anchoredLastCheck;
+
+  if (ask.phase === "started") {
+    if (status.checking) {
+      return anchored === undefined ? { ...ask, anchoredLastCheck: lastCheck } : ask;
+    }
+    const baseline = anchored === undefined ? ask.preClickLastCheck : anchored;
+    const advanced = lastCheck !== null && timeOrder(lastCheck, baseline) > 0;
+    if (advanced || !status.next_check) return settleProviderCheck(ask, status);
+    return deferProviderCheck(ask, status);
+  }
+
+  if (ask.phase === "queued") {
+    if (status.checking) {
+      if (anchored === undefined) return { ...ask, anchoredLastCheck: lastCheck };
+      if (!ask.sawRunning && lastCheck !== null && timeOrder(lastCheck, anchored) > 0) {
+        return { ...ask, anchoredLastCheck: lastCheck, sawRunning: true };
+      }
+      return ask;
+    }
+    if (ask.sawRunning) {
+      const baseline = anchored === undefined ? ask.preClickLastCheck : anchored;
+      const advanced = lastCheck !== null && timeOrder(lastCheck, baseline) > 0;
+      if (advanced || !status.next_check) return settleProviderCheck(ask, status);
+      return deferProviderCheck(ask, status);
+    }
+    return status.next_check ? deferProviderCheck(ask, status) : settleProviderCheck(ask, status);
+  }
+
+  // phase === "scheduled"
+  if (status.checking) {
+    if (!ask.sawRunning || anchored === undefined) {
+      return { ...ask, sawRunning: true, anchoredLastCheck: anchored === undefined ? lastCheck : anchored };
+    }
+    return ask;
+  }
+
+  if (ask.at && parseTime(ask.at)) {
+    const reachedScheduled = lastCheck !== null && timeOrder(lastCheck, ask.at) >= 0;
+    const pastAnchor = anchored === undefined || (lastCheck !== null && timeOrder(lastCheck, anchored) > 0);
+    if (reachedScheduled && pastAnchor) return settleProviderCheck(ask, status);
+    if (ask.sawRunning) {
+      return status.next_check ? deferProviderCheck(ask, status) : settleProviderCheck(ask, status);
+    }
+    return anchored === undefined ? { ...ask, anchoredLastCheck: lastCheck } : ask;
+  }
+
+  if (anchored === undefined) return { ...ask, anchoredLastCheck: lastCheck };
+  if (lastCheck !== null && timeOrder(lastCheck, anchored) > 0) return settleProviderCheck(ask, status);
+  if (ask.sawRunning) {
+    return status.next_check ? deferProviderCheck(ask, status) : settleProviderCheck(ask, status);
+  }
+  return ask;
+}
+
+function progressOfProviderCheck(ask: ProviderCheckAsk): ProviderCheckProgress {
+  if (ask.ended) {
+    return ask.ended.failed
+      ? { state: "failed", settledLastCheck: ask.ended.settledLastCheck }
+      : { state: "completed", settledLastCheck: ask.ended.settledLastCheck };
+  }
+  if (ask.sawRunning) return { state: "checking", origin: ask.origin };
+  if (ask.phase === "queued") return { state: "queued" };
+  return { state: "scheduled", at: ask.at };
+}
+
+function providerCheckPollMs(
+  ask: ProviderCheckAsk | null,
+  providerEnabled: boolean | undefined,
+  status: ProviderStatus | undefined,
+): number | false {
+  if (!ask || providerEnabled === false || status?.enabled === false) return false;
+  const next = advanceProviderCheck(ask, status);
+  if (next.ended) return false;
+  if (next.sawRunning || next.phase === "queued") return CHECK_POLL_MS;
+  const atMs = parseTime(next.at)?.getTime() ?? null;
+  if (atMs === null) return CHECK_POLL_MS;
+  return Math.max(CHECK_POLL_MS, Math.min(atMs - Date.now(), MAX_TIMEOUT_MS));
+}
+
+function matchedProviderCheck(
+  ask: ProviderCheckAsk,
+  checks: readonly ProviderCheckView[],
+  settledLastCheck: string | null,
+): ProviderCheckView | undefined {
+  const cutoff = ask.anchoredLastCheck === undefined ? ask.preClickLastCheck : ask.anchoredLastCheck;
+  const fresh = checks.filter((c) => {
+    if (cutoff !== null) return timeOrder(c.t, cutoff) > 0;
+    if (ask.baselineCheckId !== null) return c.id > ask.baselineCheckId;
+    return true;
+  });
+  if (fresh.length === 0) return undefined;
+  if (settledLastCheck) {
+    const exact = fresh.find((c) => c.t === settledLastCheck);
+    if (exact) return exact;
+  }
+  return fresh[0];
+}
+
+function useProviderCheck(providerId: string, providerEnabled: boolean | undefined) {
+  const qc = useQueryClient();
+  const { notify } = useLiveSession();
+  const checkNow = useCheckProviderNow();
+  const [ask, setAsk] = useState<ProviderCheckAsk | null>(null);
+  const [error, setError] = useState("");
+  const reqIdRef = useRef(0);
+
+  const statusQuery = useProviderStatus(providerId, (query) =>
+    providerCheckPollMs(ask, providerEnabled, query.state.data),
+  );
+  const status = statusQuery.data;
+  const nextAsk = ask ? advanceProviderCheck(ask, status) : null;
+  if (nextAsk && nextAsk !== ask) {
+    setAsk(nextAsk);
+  }
+  const activeAsk = nextAsk;
+  const progress = activeAsk ? progressOfProviderCheck(activeAsk) : null;
+
+  const settledAnswered = activeAsk?.ended ? activeAsk.answered : null;
+  useEffect(() => {
+    if (settledAnswered === null) return;
+    void qc.invalidateQueries({ queryKey: qk.providerStatus });
+    void qc.invalidateQueries({ queryKey: qk.provider(providerId, "checks") });
+    void qc.invalidateQueries({ queryKey: qk.provider(providerId, "listing") });
+    void qc.invalidateQueries({ queryKey: qk.provider(providerId, "skipped") });
+    void qc.invalidateQueries({ queryKey: ["feeds"] });
+    void qc.invalidateQueries({ queryKey: qk.config("feeds") });
+    void qc.invalidateQueries({ queryKey: qk.review });
+  }, [providerId, qc, settledAnswered]);
+
+  async function requestCheck() {
+    const reqId = ++reqIdRef.current;
+    const preClickLastCheck = status?.last_check ?? null;
+    const cachedChecks = qc.getQueryData<Page<ProviderCheckView>>(qk.provider(providerId, "checks"));
+    const baselineCheckId = cachedChecks?.items[0]?.id ?? null;
+    setError("");
+    try {
+      const res = await checkNow.mutateAsync(providerId);
+      if (reqId !== reqIdRef.current) return;
+      const result = parseCheckResult(res.result);
+      setAsk({
+        phase: result,
+        origin: result,
+        at: res.at ?? null,
+        answered: readOrder(res),
+        preClickLastCheck,
+        baselineCheckId,
+        anchoredLastCheck: undefined,
+        sawRunning: result === "started",
+      });
+      notify(providerCheckNotification(res));
+    } catch (e) {
+      if (reqId !== reqIdRef.current) return;
+      setAsk(null);
+      setError(mapWriteError(e).message);
+    }
+  }
+
+  function dismiss() {
+    reqIdRef.current += 1;
+    setAsk(null);
+    setError("");
+  }
+
+  return {
+    statusQuery,
+    ask: activeAsk,
+    progress,
+    error,
+    pending: checkNow.isPending,
+    requestCheck,
+    dismiss,
+  };
+}
+
 function providerStatusBadge(
   provider: FeedProviderDef,
   status: ProviderStatus | undefined,
+  progress?: ProviderCheckProgress | null,
 ): { label: string; tone: string } {
   if (provider.enabled === false) return { label: "Disabled", tone: "gray" };
-  if (status?.checking) return { label: "Checking", tone: "blue" };
+  if (status?.checking || progress?.state === "checking") return { label: "Checking", tone: "blue" };
   if (status?.failing_since) return { label: "Failing", tone: "red" };
   if (status?.paused_until) return { label: "Paused", tone: "amber" };
   return { label: "Enabled", tone: "green" };
@@ -602,39 +851,107 @@ function skippedBannerTitle(skippedCount: number, hitLimitCount: number): string
   return `${fmt(skippedCount)} selected ${skippedCount === 1 ? "file" : "files"} waiting for feeds`;
 }
 
+function ProviderCheckStatusNote({
+  ask,
+  progress,
+  checks,
+  onDismiss,
+}: {
+  ask: ProviderCheckAsk;
+  progress: ProviderCheckProgress;
+  checks: readonly ProviderCheckView[];
+  onDismiss: () => void;
+}) {
+  const dismissButton = (
+    <button type="button" className="text-link" onClick={onDismiss}>
+      Dismiss
+    </button>
+  );
+
+  if (progress.state === "scheduled") {
+    const hasValidTime = Boolean(progress.at && parseTime(progress.at));
+    return (
+      <div role="status" aria-label="Provider check status">
+        <Note title="Check scheduled" action={dismissButton}>
+          {hasValidTime && progress.at ? (
+            <p>
+              Scheduled for {timestamp(progress.at)}. Core waits for the minimum interval or provider cooldown before
+              starting the check.
+            </p>
+          ) : (
+            <p>Scheduled to run once the minimum interval or provider cooldown ends.</p>
+          )}
+        </Note>
+      </div>
+    );
+  }
+
+  if (progress.state === "queued") {
+    return (
+      <div role="status" aria-label="Provider check status">
+        <Note title="Check queued">
+          <p>A check is already running. Another check is queued to run when it finishes.</p>
+        </Note>
+      </div>
+    );
+  }
+
+  if (progress.state === "checking") {
+    let body = "Checking this provider for new files and updates now.";
+    if (progress.origin === "queued") body = "The queued check is running now.";
+    else if (progress.origin === "scheduled") body = "The scheduled check is running now.";
+    return (
+      <div role="status" aria-label="Provider check status">
+        <Note title="Check in progress">
+          <p>{body}</p>
+        </Note>
+      </div>
+    );
+  }
+
+  const matched = matchedProviderCheck(ask, checks, progress.settledLastCheck);
+  const failed = matched ? !matched.ok : progress.state === "failed";
+  if (failed) {
+    return (
+      <div role="status" aria-label="Provider check status">
+        <Note severity="critical" title="Check failed" action={dismissButton}>
+          <p>{matched?.error ? escapeControl(matched.error) : "The provider check failed."}</p>
+        </Note>
+      </div>
+    );
+  }
+
+  return (
+    <div role="status" aria-label="Provider check status">
+      <Note title="Check finished" action={dismissButton}>
+        <p>The provider check completed.</p>
+      </Note>
+    </div>
+  );
+}
+
 function ProviderOverviewTab({
   provider,
   status,
+  check,
   go,
   onOpenFiles,
 }: {
   provider: FeedProviderDef & { id: string };
   status: ProviderStatus | undefined;
+  check: ReturnType<typeof useProviderCheck>;
   go: Go;
   onOpenFiles: () => void;
 }) {
-  const { notify } = useLiveSession();
   const checksQuery = useProviderChecks(provider.id);
   const feedsQuery = useEntities("feeds");
-  const checkNow = useCheckProviderNow();
-  const [checkError, setCheckError] = useState("");
 
-  const badge = providerStatusBadge(provider, status);
+  const badge = providerStatusBadge(provider, status, check.progress);
   const ownedFeeds = (feedsQuery.data ?? []).filter((f) => f.provider === provider.id);
   const checks = checksQuery.data?.items ?? [];
   const skipped = status?.skipped;
   const skippedCount = skippedTotal(skipped);
   const hitLimitCount = skippedLimitTotal(skipped);
-
-  async function handleCheckNow() {
-    setCheckError("");
-    try {
-      await checkNow.mutateAsync(provider.id);
-      notify("Provider check started");
-    } catch (e) {
-      setCheckError(mapWriteError(e).message);
-    }
-  }
 
   return (
     <>
@@ -643,10 +960,29 @@ function ProviderOverviewTab({
         <span> · {escapeControl(provider.module ?? "—")}</span>
       </Identity>
 
-      {checkError && (
-        <Note severity="warning" title="Could not start check">
-          <p>{checkError}</p>
-        </Note>
+      {check.error && (
+        <div role="alert">
+          <Note
+            severity="warning"
+            title="Could not start check"
+            action={
+              <button type="button" className="text-link" onClick={check.dismiss}>
+                Dismiss
+              </button>
+            }
+          >
+            <p>{check.error}</p>
+          </Note>
+        </div>
+      )}
+
+      {check.ask && check.progress && (
+        <ProviderCheckStatusNote
+          ask={check.ask}
+          progress={check.progress}
+          checks={checks}
+          onDismiss={check.dismiss}
+        />
       )}
 
       {status?.paused_until && (
@@ -693,14 +1029,20 @@ function ProviderOverviewTab({
             <RefreshCw /> Check now
           </UnavailableAction>
         ) : (
-          <ActionHint hint="Check this provider for new files and updates now.">
+          <ActionHint
+            hint={
+              status?.checking
+                ? "A check is already running. Request another check to run when it finishes."
+                : "Check this provider for new files and updates now."
+            }
+          >
             <button
               type="button"
               className="action secondary"
-              disabled={Boolean(status?.checking) || checkNow.isPending}
-              onClick={() => void handleCheckNow()}
+              disabled={check.pending}
+              onClick={() => void check.requestCheck()}
             >
-              <RefreshCw /> {status?.checking ? "Checking…" : "Check now"}
+              <RefreshCw /> Check now
             </button>
           </ActionHint>
         )}
@@ -1486,11 +1828,12 @@ export function LiveProviderInspector({
   const feedsQuery = useEntities("feeds");
   const bundlesQuery = useEntities("bundles");
   const modulesQuery = useDownloadModules();
-  const statusQuery = useProviderStatus(providerId);
 
   const provider = providersQuery.data?.find(
     (p): p is FeedProviderDef & { id: string } => p.id === providerId,
   );
+  const check = useProviderCheck(providerId, provider?.enabled);
+  const statusQuery = check.statusQuery;
   const mod = modulesQuery.data?.find((m) => m.id === provider?.module);
   const listsFiles = statusQuery.data?.lists_files ?? false;
   const allowedFormats = useMemo(
@@ -1526,6 +1869,7 @@ export function LiveProviderInspector({
           <ProviderOverviewTab
             provider={provider}
             status={statusQuery.data}
+            check={check}
             go={go}
             onOpenFiles={() => setTab("Files")}
           />
