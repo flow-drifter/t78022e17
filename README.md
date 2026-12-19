@@ -1,6 +1,6 @@
 # Picket
 
-> **The live web console is in active rollout.** Core embeds the console and serves its data. Forward zones and some actions are still missing. See the [live parity audit](ui/console/LIVE-PARITY.md) for known gaps and verification results. The [offline demo](ui/README.md) uses simulated data.
+> **The live web console is in active rollout.** Core embeds the console and serves its data. See the [live parity audit](ui/console/LIVE-PARITY.md) for the original findings and follow-up work. The [offline demo](ui/README.md) uses simulated data.
 
 A self-hosted DNS filtering system. **picket-edge** is a *network edge*: it provides DNS
 filtering for the devices on a network. It does not have to route their traffic, and its optional

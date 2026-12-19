@@ -6,6 +6,19 @@ Core, 25 rendered a live page and Forward zones rendered a placeholder. A page
 opening says nothing about whether all its actions persist. The release restriction
 stays in place until the outstanding checks below are complete.
 
+## Progress since the audit
+
+The tables below record the findings at `6811b958`. Follow the linked issues
+for current status. By `b07f5ea0`, Forward zones had a live editor (#1057)
+and the layout tests rejected placeholders on all 26 routes. The embedded
+Core test saves a zone assignment, reloads the profile and verifies that
+**Check a name** identifies the expected upstream group (#1058). This checks
+the saved policy preview. Testing DNS traffic through an Edge remains part of #1006.
+
+Other changes include live feed imports and run details (#1065, #1070),
+UniFi write confirmation and activation status (#1062), and separate
+extension and DNS addresses (#1012, #1031).
+
 ## Former screens
 
 This covers all 53 `page()` entries in the old `ui/src/routes`. The four redirects
@@ -13,7 +26,7 @@ for singular trial, query log, upstream groups and forward zones follow the same
 dispositions as their destinations. These are feature mappings, not URL aliases.
 Live routes use paths, while the separate offline file uses hashes.
 
-| Previous routes | Live destination and disposition | Outstanding work |
+| Previous routes | Live destination at the audit revision | Follow-up work |
 | --- | --- | --- |
 | `/`, `/system`, `/system/queues` | Overview and System status (`/health`). DNS activity, record changes, devices, alerts, resources and queue trends replace the detailed job dashboard. SQS configuration is separate. | Check long windows, absent samples and cutoffs with #1021. |
 | `/system/diagnostics` | Diagnostics by Core or Edge. Search, follow and export remain. | Edge retention boundaries in #1050. |
@@ -83,7 +96,7 @@ partially retired test is not evidence of a completed live interaction.
   activation, DNS traffic, external providers and recovery. Record the terminal
   state of each action or an explicit retirement. Keep #932 open until then.
 
-## API inventory
+## API inventory at `6811b958`
 
 The baseline had 167 paths and 214 operations. The audited schema has 179 paths
 and 226 operations. All baseline method and path pairs remain. A plus marks a new
