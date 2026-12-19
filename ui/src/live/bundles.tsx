@@ -1,8 +1,12 @@
-import { useMemo, useRef, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { ArrowUpRight, Layers, Plus, RefreshCw, Search, Trash2, X } from "lucide-react";
 import { errorMessage } from "@/api/errors";
+import { JOB_KIND, useConnection, useJobReports, type JobReport } from "@/api/events";
 import { client, unwrap } from "@/api/http";
+import { readOrder } from "@/api/order";
 import { useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries/entities";
+import { qk } from "@/api/queries/keys";
 import {
   useBuildBundleNow,
   useBundleDetail,
@@ -22,6 +26,7 @@ import type {
   ProfileDef,
 } from "@/api/types";
 import { validateBundleCheckInput } from "@/features/check/preview";
+import { formatSeconds } from "@/lib/format";
 import { slugFromName } from "@/lib/ids";
 import { BUNDLE_PURPOSE, BUILD_STATE, failedBuildEffect } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
@@ -65,11 +70,124 @@ const PURPOSE_OPTIONS: { value: BundlePurpose; label: string }[] = [
 ];
 
 const MEMBER_RULE_TYPES: readonly ("dns" | "ip" | "browser")[] = ["dns", "ip", "browser"];
+const BUILD_POLL_MS = 3000;
 
-function bundleBuildBadge(status: Pick<BundleStatus, "status" | "building" | "behind_feeds"> | undefined): {
+interface BundleBuildAsk {
+  id: number;
+  answered: number | null;
+  attempt: number | null;
+  ended?: Extract<BundleBuildProgress, { state: "done" | "failed" }>;
+}
+
+type BundleBuildProgress =
+  | { state: "queued" }
+  | { state: "running" }
+  | { state: "done"; ms: number | null }
+  | { state: "failed"; error: string | null; previous: BundleDetail["previous"] };
+
+function buildDurationMs(stats: unknown): number | null {
+  if (!stats || typeof stats !== "object") return null;
+  const value = (stats as Record<string, unknown>).duration_ms;
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function bundleBuildOver(ask: BundleBuildAsk, status: BundleDetail | undefined): boolean {
+  if (!status || ask.answered === null || ask.attempt === null) return false;
+  return readOrder(status) > ask.answered && status.attempt > ask.attempt && !status.building;
+}
+
+function evaluateBundleBuild(
+  ask: BundleBuildAsk,
+  report: JobReport | undefined,
+  status: BundleDetail | undefined,
+): BundleBuildProgress | null {
+  if (ask.answered === null) return null;
+  if (ask.ended) return ask.ended;
+  if (status && bundleBuildOver(ask, status)) {
+    if (status.status === "failed") {
+      return { state: "failed", error: status.error ?? null, previous: status.previous };
+    }
+    return { state: "done", ms: buildDurationMs(status.stats) };
+  }
+  if (report?.phase === "start") {
+    return { state: "running" };
+  }
+  return { state: "queued" };
+}
+
+function useBundleBuild(bundleId: string) {
+  const qc = useQueryClient();
+  const { notify } = useLiveSession();
+  const buildNow = useBuildBundleNow();
+  const live = useConnection() === "open";
+  const [ask, setAsk] = useState<BundleBuildAsk | null>(null);
+  const [error, setError] = useState("");
+  const reqIdRef = useRef(0);
+
+  const report = useJobReports(ask?.id ?? null, (j) => j.kind === JOB_KIND.build && j.target === bundleId).at(-1);
+  const detailQuery = useBundleDetail(bundleId, (query) =>
+    ask !== null && ask.answered !== null && !ask.ended && !live && !bundleBuildOver(ask, query.state.data)
+      ? BUILD_POLL_MS
+      : false,
+  );
+  const detail = detailQuery.data;
+  const progress = ask ? evaluateBundleBuild(ask, report, detail) : null;
+
+  if (ask && !ask.ended && (progress?.state === "done" || progress?.state === "failed")) {
+    setAsk({ ...ask, ended: progress });
+  }
+
+  const settledAskId = ask?.ended ? ask.id : null;
+  useEffect(() => {
+    if (settledAskId === null) return;
+    void qc.invalidateQueries({ queryKey: qk.bundleStatus });
+    void qc.invalidateQueries({ queryKey: qk.bundle(bundleId, "versions") });
+    void qc.invalidateQueries({ queryKey: qk.bundle(bundleId, "safety") });
+    void qc.invalidateQueries({ queryKey: qk.safety_findings_by_reference });
+  }, [bundleId, qc, settledAskId]);
+
+  async function requestBuild() {
+    const reqId = ++reqIdRef.current;
+    setError("");
+    setAsk({ id: reqId, answered: null, attempt: null });
+    try {
+      const res = await buildNow.mutateAsync(bundleId);
+      if (reqId !== reqIdRef.current) return;
+      const answered = readOrder(res);
+      setAsk((prev) => (prev?.id === reqId ? { ...prev, answered, attempt: res.attempt } : prev));
+      notify("Bundle build queued");
+    } catch (e) {
+      if (reqId !== reqIdRef.current) return;
+      setAsk(null);
+      setError(mapWriteError(e).message);
+    }
+  }
+
+  function dismiss() {
+    reqIdRef.current += 1;
+    setAsk(null);
+    setError("");
+  }
+
+  return {
+    detailQuery,
+    progress,
+    error,
+    pending: buildNow.isPending,
+    requestBuild,
+    dismiss,
+  };
+}
+
+function bundleBuildBadge(
+  status: Pick<BundleStatus, "status" | "building" | "behind_feeds"> | undefined,
+  progress?: BundleBuildProgress | null,
+): {
   label: string;
   tone: string;
 } {
+  if (progress?.state === "queued") return { label: "Queued", tone: "blue" };
+  if (progress?.state === "running") return { label: BUILD_STATE.building?.label ?? "Building", tone: "blue" };
   if (!status) return { label: "—", tone: "gray" };
   if (status.building) return { label: BUILD_STATE.building?.label ?? "Building", tone: "blue" };
   if (status.status === "failed") return { label: BUILD_STATE.failed?.label ?? "Build failed", tone: "red" };
@@ -716,11 +834,61 @@ function BundleSettingsPanel({
   );
 }
 
+function BundleBuildStatusNote({
+  progress,
+  onDismiss,
+}: Readonly<{
+  progress: BundleBuildProgress;
+  onDismiss: () => void;
+}>) {
+  const dismissButton = (
+    <button type="button" className="text-link" onClick={onDismiss}>
+      Dismiss
+    </button>
+  );
+
+  let note: ReactNode;
+  if (progress.state === "queued") {
+    note = (
+      <Note title="Build queued">
+        <p>Build request accepted and waiting for its turn.</p>
+      </Note>
+    );
+  } else if (progress.state === "running") {
+    note = (
+      <Note title="Build in progress">
+        <p>Building this bundle now.</p>
+      </Note>
+    );
+  } else if (progress.state === "failed") {
+    note = (
+      <Note severity="critical" title="Build failed" action={dismissButton}>
+        <p>{progress.error ? escapeControl(progress.error) : "The requested bundle build failed."}</p>
+        <p>{failedBuildEffect(progress.previous)}</p>
+      </Note>
+    );
+  } else {
+    const took = progress.ms === null ? "" : ` in ${formatSeconds(progress.ms / 1000)}`;
+    note = (
+      <Note title="Build finished" action={dismissButton}>
+        <p>Bundle build completed{took}.</p>
+      </Note>
+    );
+  }
+
+  return (
+    <output style={{ display: "block" }} aria-label="Bundle build status">
+      {note}
+    </output>
+  );
+}
+
 function BundleOverviewTab({
   bundle,
   detail,
   detailError,
   status,
+  build,
   feeds,
   bundles,
   profiles,
@@ -730,19 +898,17 @@ function BundleOverviewTab({
   detail: BundleDetail | undefined;
   detailError: unknown;
   status: BundleStatus | undefined;
+  build: ReturnType<typeof useBundleBuild>;
   feeds: readonly FeedDef[];
   bundles: readonly BundleDef[];
   profiles: readonly ProfileDef[];
   go: Go;
 }) {
-  const { notify } = useLiveSession();
-  const buildNow = useBuildBundleNow();
   const isReference = bundle.purpose === "reference";
   const refFindingsQuery = useSafetyFindingsByReference(isReference);
-  const [buildError, setBuildError] = useState("");
 
   const effectiveStatus = detail ?? status;
-  const badge = bundleBuildBadge(effectiveStatus);
+  const badge = bundleBuildBadge(effectiveStatus, build.progress);
   const headVersion = effectiveStatus?.head ? escapeControl(effectiveStatus.head.slice(0, 16)) : "—";
   const behindFeeds = effectiveStatus?.behind_feeds ?? [];
   const memberFeeds = (bundle.feeds ?? [])
@@ -755,16 +921,7 @@ function BundleOverviewTab({
     Boolean(p.id && (p.trial_bundles ?? []).includes(bundle.id)),
   );
   const refSummary = isReference ? (refFindingsQuery.data ?? []).find((r) => r.bundle === bundle.id) : undefined;
-
-  async function handleBuildNow() {
-    setBuildError("");
-    try {
-      await buildNow.mutateAsync(bundle.id);
-      notify("Bundle build started");
-    } catch (e) {
-      setBuildError(mapWriteError(e).message);
-    }
-  }
+  const showLastBuildError = Boolean(effectiveStatus?.error) && build.progress?.state !== "failed";
 
   const showSuricataLink =
     bundle.suricata_rules ||
@@ -786,16 +943,28 @@ function BundleOverviewTab({
         </Note>
       )}
 
-      {effectiveStatus?.error && (
+      {build.error && (
+        <div role="alert">
+          <Note
+            severity="warning"
+            title="Could not start build"
+            action={
+              <button type="button" className="text-link" onClick={build.dismiss}>
+                Dismiss
+              </button>
+            }
+          >
+            <p>{build.error}</p>
+          </Note>
+        </div>
+      )}
+
+      {build.progress && <BundleBuildStatusNote progress={build.progress} onDismiss={build.dismiss} />}
+
+      {showLastBuildError && effectiveStatus?.error && (
         <Note severity="warning" title="Last build error">
           <p>{escapeControl(effectiveStatus.error)}</p>
           {detail && <p>{failedBuildEffect(detail.previous)}</p>}
-        </Note>
-      )}
-
-      {buildError && (
-        <Note severity="warning" title="Could not start build">
-          <p>{buildError}</p>
         </Note>
       )}
 
@@ -827,12 +996,18 @@ function BundleOverviewTab({
 
       {!isReference && (
         <QuickActions>
-          <ActionHint hint="Rebuild this bundle using its current source feeds.">
+          <ActionHint
+            hint={
+              effectiveStatus?.building
+                ? "A build is already running or queued. Request another build to run after it finishes."
+                : "Rebuild this bundle using its current source feeds."
+            }
+          >
             <button
               type="button"
               className="action secondary"
-              disabled={Boolean(effectiveStatus?.building) || buildNow.isPending}
-              onClick={() => void handleBuildNow()}
+              disabled={build.pending}
+              onClick={() => void build.requestBuild()}
             >
               <RefreshCw /> Build now
             </button>
@@ -947,7 +1122,8 @@ export function LiveBundleInspector({
   const feedsQuery = useEntities("feeds");
   const profilesQuery = useEntities("profiles");
   const statusesQuery = useBundleStatuses();
-  const detailQuery = useBundleDetail(bundleId);
+  const build = useBundleBuild(bundleId);
+  const detailQuery = build.detailQuery;
 
   const bundles = bundlesQuery.data ?? [];
   const bundle = bundles.find((b): b is BundleDef & { id: string } => b.id === bundleId);
@@ -989,6 +1165,7 @@ export function LiveBundleInspector({
             detail={detail}
             detailError={detailQuery.error}
             status={status}
+            build={build}
             feeds={feedsQuery.data ?? []}
             bundles={bundles}
             profiles={profilesQuery.data ?? []}

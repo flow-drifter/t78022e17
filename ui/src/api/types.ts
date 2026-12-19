@@ -16,6 +16,7 @@ export type AlertEvidenceSnapshot = S["AlertEvidenceSnapshot"];
 export type Attention = S["Attention"];
 /** One alert kind as core's catalogue describes it (`GET alert-kinds`, A-9): its area, how it resolves, what it is raised from. */
 export type AlertKindView = S["AlertKindView"];
+export type BuildQueued = S["BuildQueued"];
 export type BundleDef = S["BundleDef"];
 export type BundleFeed = S["BundleFeed"];
 export type BundleStatus = S["BundleStatus"];
@@ -45,6 +46,7 @@ export type TrialPromote = S["TrialPromote"];
 export type TrialOutcome = S["TrialOutcome"];
 export type Chart = S["Chart"];
 export type ChartLine = S["Line"];
+export type CheckNow = S["CheckNow"];
 export type CheckView = S["CheckView"];
 export type ConfigChange = S["ConfigChange"];
 export type ControllerBody = S["ControllerBody"];
