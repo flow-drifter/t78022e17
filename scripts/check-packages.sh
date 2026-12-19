@@ -886,7 +886,7 @@ EOF
 	# The UI's files are public; the API needs a session (decision 0009).
 	check "the API refuses a request without a session" test "$(core_status "$base/api/ui/v1/session")" = 401
 	check "sign in as admin (POST /api/ui/v1/session)" sign_in "$base" "$data/initial-password"
-	check "packaged download modules" check_modules download-modules "${PICKET_DOWNLOAD_IDS:-alphamountain_threat_1000 github http}"
+	check "packaged download modules" check_modules download-modules "${PICKET_DOWNLOAD_IDS:-alphamountain_threat_1000 github http misp}"
 	check "packaged lookup modules" check_modules lookup-modules "${PICKET_LOOKUP_IDS:-dns http_json}"
 	ui="$out/ui/dist"
 	check "GET / is ui/dist/index.html" same_body "$base/" "$ui/index.html"

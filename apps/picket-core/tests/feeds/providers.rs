@@ -2283,6 +2283,8 @@ async fn a_file_added_without_settings_takes_its_modules_defaults() {
     );
     assert_eq!(module("http")["default_feed"], json!({"format": "adblock"}));
     assert_eq!(module("github")["default_feed"], json!({"format": "adblock"}));
+    assert_eq!(module("misp")["formats"], json!(["plain"]));
+    assert_eq!(module("misp")["default_feed"], json!({"format": "plain"}));
 
     let delete = |id: &'static str| {
         let c = &c;

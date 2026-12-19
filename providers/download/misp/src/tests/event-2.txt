@@ -1,0 +1,21 @@
+# MISP event 5e6b322a-9f80-4e2f-9f2a-1c0d2b3a4f01, converted by picket
+# picket-first-seen: 2026-10-01T00:00:00Z
+evil.example
+# picket-first-seen: 2026-11-01T08:00:00Z
+*.evil.example
+# picket-first-seen: 2026-12-17T06:00:00Z
+*.objdomain.example
+192.0.2.0/24
+objdomain.example
+# picket-first-seen: 2026-12-18T12:00:00Z
+*.dropper.example
+198.51.100.7
+2001:db8::5
+c2.evil.example
+dropper.example
+# picket-first-seen: 2026-12-19T09:30:00Z
+198.51.100.64
+2001:db8:1821:631::a
+2001:db8:f001:e100:8e26:2d02:1878:0
+203.0.113.253
+# attributes 17, kept 11 as 14 lines; skipped: deleted 2, other types 1, not for IDS 1, unreadable 2

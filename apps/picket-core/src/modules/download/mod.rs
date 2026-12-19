@@ -4,14 +4,16 @@ pub use picket_download::*;
 pub use picket_download_alphamountain as alphamountain_threat_1000;
 pub use picket_download_github as github;
 pub use picket_download_http as http;
+pub use picket_download_misp as misp;
 
-pub const MODULE_IDS: &[&str] = &["alphamountain_threat_1000", "github", "http"];
+pub const MODULE_IDS: &[&str] = &["alphamountain_threat_1000", "github", "http", "misp"];
 
 pub fn all_modules() -> Vec<std::sync::Arc<dyn DownloadModule>> {
     vec![
         std::sync::Arc::new(alphamountain_threat_1000::Module),
         std::sync::Arc::new(github::Module),
         std::sync::Arc::new(http::Module),
+        std::sync::Arc::new(misp::Module),
     ]
 }
 /// The light-lane key of all feed provider checks together, and its share: half the lane, so
@@ -45,7 +47,7 @@ mod tests {
         let r = builtin();
         let ids: Vec<&str> = r.ids().collect();
         assert_eq!(ids, MODULE_IDS);
-        assert_eq!(ids, vec!["alphamountain_threat_1000", "github", "http"]);
+        assert_eq!(ids, vec!["alphamountain_threat_1000", "github", "http", "misp"]);
         for id in &ids {
             assert_eq!(r.get(id).unwrap().id(), *id);
         }
@@ -55,6 +57,7 @@ mod tests {
         assert!(r.get("github").unwrap().lists_files());
         assert!(!r.get("http").unwrap().lists_files());
         assert!(!r.get("alphamountain_threat_1000").unwrap().lists_files());
+        assert!(r.get("misp").unwrap().lists_files());
         assert!(r.get("manual").is_none());
     }
 

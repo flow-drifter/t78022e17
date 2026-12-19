@@ -11,6 +11,7 @@ members = [
     "providers/download/alphamountain_threat_1000",
     "providers/download/github",
     "providers/download/http",
+    "providers/download/misp",
     "providers/lookup/dns",
     "providers/lookup/http_json",
     "crates/picket-api",
@@ -83,6 +84,7 @@ picket-download = { path = "crates/picket-download" }
 picket-download-alphamountain = { path = "providers/download/alphamountain_threat_1000" }
 picket-download-github = { path = "providers/download/github" }
 picket-download-http = { path = "providers/download/http" }
+picket-download-misp = { path = "providers/download/misp" }
 picket-lookup-dns = { path = "providers/lookup/dns" }
 picket-lookup-http-json = { path = "providers/lookup/http_json" }
 picket-lookup = { path = "crates/picket-lookup" }
