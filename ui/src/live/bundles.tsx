@@ -21,7 +21,7 @@ import type {
   FeedDef,
   ProfileDef,
 } from "@/api/types";
-import { isAddress, wireName } from "@/features/check/preview";
+import { validateBundleCheckInput } from "@/features/check/preview";
 import { slugFromName } from "@/lib/ids";
 import { BUNDLE_PURPOSE, BUILD_STATE, failedBuildEffect } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
@@ -345,9 +345,9 @@ function BundleCheckName({
 
   async function runCheck(e: React.SyntheticEvent<HTMLFormElement>) {
     e.preventDefault();
-    const cleaned = wireName(input) ?? input.trim();
-    if (!cleaned || (!isAddress(cleaned) && cleaned.length > 253)) {
-      setError("Enter a domain name or IP address.");
+    const cleaned = validateBundleCheckInput(input);
+    if (!cleaned) {
+      setError("Enter a valid domain name (such as ads.example.net) or IP address.");
       setChecked(null);
       return;
     }
@@ -371,7 +371,7 @@ function BundleCheckName({
     }
   }
 
-  const normalizedInput = wireName(input) ?? input.trim();
+  const normalizedInput = validateBundleCheckInput(input);
   const result = checked && checked.head === head && checked.name === normalizedInput ? checked.res : null;
   const builtNotice = result ? explainBuiltMessage(result.built) : null;
   const decisive = result?.matches.find((m) => m.role === "decisive");

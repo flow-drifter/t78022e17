@@ -1,5 +1,5 @@
 import { useMemo, useState, type ReactNode } from "react";
-import { MonitorSmartphone, Network, Plus, Route, ShieldCheck, X } from "lucide-react";
+import { Copy, MonitorSmartphone, Network, Plus, Route, ShieldCheck, Radar, X } from "lucide-react";
 import { ApiError, StaleEntity, errorMessage } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
 import { useDeleteEntity, useEntities, useProfileResolved, useSaveEntity } from "@/api/queries/entities";
@@ -7,18 +7,48 @@ import { useLogTotals, useProfileReach } from "@/api/queries/telemetry";
 import { useUnifiProfileUsage } from "@/api/queries/unifi";
 import type {
   BundleDef,
+  FeedDef,
   ForwardZoneDef,
+  LookupProviderDef,
   ProfileDef,
   ProfileUsage,
   ResolvedView,
   UpstreamGroupDef,
 } from "@/api/types";
-import { COLOURS, valuesOf, withoutSystem } from "@/features/profiles/model";
+import { mergeIntents } from "@/features/lists/inherit";
+import { withValueAt } from "@/features/lists/value";
+import {
+  COLOURS,
+  PROFILE_LAYERS,
+  bodyOf,
+  copyOf,
+  inheritIn,
+  inheritedValues,
+  nextColour,
+  overridesOf,
+  profileWarnings,
+  validateProfile,
+  valuesOf,
+  withOverride,
+  withoutSystem,
+  type Attachment,
+  type ProfileColour,
+  type ProfileValues,
+} from "@/features/profiles/model";
 import { metricsRangeParams } from "@/features/status/metrics";
 import { parseDuration } from "@/lib/format";
 import { isProfileId, profileIdFromName } from "@/lib/ids";
 import { deepEqual } from "@/lib/merge";
-import { ZONE_FALLBACK, label as termLabel } from "@/lib/terms";
+import {
+  BLOCK_RESPONSE,
+  LOOKUP_TIMING,
+  PRIVATE_REVERSE,
+  PROFILE_COLOUR,
+  QUERY_LOG,
+  RESPONSE_CHECKS,
+  ZONE_FALLBACK,
+  label as termLabel,
+} from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import {
   Action,
@@ -34,16 +64,21 @@ import {
   SettingInput,
   SettingLabel,
   State,
-  Toggle,
 } from "../../console/primitives";
 import { CREATE_ID, fmt, lowerLabel, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { rangeLabel, type TimeSpan } from "../../console/time-span";
 import { encodeClientKey } from "./clients";
 import { LiveDecisionSummary, LiveTopDomainsSection } from "./edge-telemetry";
 import { encodeUnifiDeviceId } from "./edges";
-import { encodeNetworkKey } from "./networks";
-import { useLiveSession } from "./provider";
 import { shouldSelectLiveRow } from "./helpers";
+import { encodeNetworkKey } from "./networks";
+import { ProfileCheckName } from "./profile-check";
+import {
+  OrderedBundleField,
+  ProfileDnsPolicySections,
+  ProfileLookupProvidersField,
+} from "./profile-policy";
+import { useLiveSession } from "./provider";
 import { ClippedRangeNote, RangeErrorNote } from "./time-range";
 import { LiveBundleTrialCard } from "./trials";
 import { mapWriteError } from "./write-feedback";
@@ -51,8 +86,29 @@ import { mapWriteError } from "./write-feedback";
 const MAX_ALLOW_S = 72 * 3600;
 const MIN_ALLOW_S = 60;
 
-function validateMaxDuration(raw: string): string | null {
-  const trimmed = raw.trim();
+const LEAF_ERROR_KEYS: Record<string, readonly string[]> = {
+  ttl: ["ttl", "ttl.min", "ttl.max"],
+  block_response: [
+    "block_response",
+    "block_response.type",
+    "block_response.ipv4",
+    "block_response.ipv6",
+    "block_response.ttl",
+  ],
+  temporary_allows: [
+    "temporary_allows",
+    "temporary_allows.self_service",
+    "temporary_allows.ips",
+    "temporary_allows.max_duration",
+  ],
+};
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+
+function validateMaxDuration(raw: string | null): string | null {
+  const trimmed = (raw ?? "").trim();
   if (trimmed === "0" || trimmed === "0s") return null;
   const s = parseDuration(trimmed);
   if (s == null || !Number.isFinite(s)) {
@@ -61,6 +117,22 @@ function validateMaxDuration(raw: string): string | null {
   if (s > 0 && s < MIN_ALLOW_S) return "Minimum non-zero temporary allow duration is 1 minute (1m).";
   if (s > MAX_ALLOW_S) return "Maximum temporary allow duration is 72 hours (72h).";
   return null;
+}
+
+function uniqueProfileId(baseSlug: string, existing: readonly ProfileDef[]): string {
+  const takenIds = new Set(existing.map((p) => (p.id ?? "").toLowerCase()));
+  const takenDns = new Set(existing.map((p) => (p.dns_name ?? p.id ?? "").toLowerCase()));
+  const seed = isProfileId(baseSlug) ? baseSlug : "profile-copy";
+  if (!takenIds.has(seed) && !takenDns.has(seed)) return seed;
+  for (let n = 2; n < 1000; n += 1) {
+    const suffix = `-${n}`;
+    const prefix = seed.slice(0, Math.max(1, 63 - suffix.length)).replace(/-+$/, "") || "profile";
+    const candidate = `${prefix}${suffix}`;
+    if (isProfileId(candidate) && !takenIds.has(candidate) && !takenDns.has(candidate)) {
+      return candidate;
+    }
+  }
+  return `${seed.slice(0, 54)}-${Date.now().toString(36).slice(-6)}`;
 }
 
 function formatProfileRowQueries(
@@ -79,6 +151,16 @@ function formatProfileRowQueries(
 function formatOptionalMetric(value: number | undefined, isPending: boolean): string {
   if (value !== undefined) return fmt(value);
   return isPending ? "…" : "—";
+}
+
+function formatBlockResponseSummary(br: ProfileValues["block_response"]): string {
+  const label = termLabel(BLOCK_RESPONSE, br.type);
+  const ttl = br.ttl ?? 0;
+  if (br.type === "custom_ip") {
+    const addrs = [br.ipv4, br.ipv6].filter((a): a is string => Boolean(a)).map(escapeControl);
+    return addrs.length > 0 ? `${label} (${addrs.join(", ")}) · ${ttl}s` : `${label} · ${ttl}s`;
+  }
+  return `${label} · ${ttl}s`;
 }
 
 function ProfilesTableRow({
@@ -282,7 +364,7 @@ export function LiveProfilesPage({
   );
 }
 
-function ProfileAssignmentsPanel({ usage, go }: { usage: ProfileUsage | undefined; go: Go }) {
+function ProfileAssignmentsPanel({ usage, go }: Readonly<{ usage: ProfileUsage | undefined; go: Go }>) {
   if (!usage || (usage.bindings.length === 0 && usage.members.length === 0)) {
     return (
       <Section title="Assignments">
@@ -333,85 +415,47 @@ function ProfileAssignmentsPanel({ usage, go }: { usage: ProfileUsage | undefine
   );
 }
 
-function isPlainObject(v: unknown): v is Record<string, unknown> {
-  return v !== null && typeof v === "object" && !Array.isArray(v);
-}
-
-function buildProfileStoredBody(
-  baseStored: Record<string, unknown>,
-  fields: {
-    id: string;
-    name: string;
-    dns_name: string;
-    colour: ProfileDef["colour"];
-    upstream_group: string;
-    block: string[];
-    allow: string[];
-    forward_zones: string[];
-    selfService: boolean;
-    allowIps: boolean;
-    maxDuration: string;
-  },
-  initialAllows: { self_service: boolean; ips: boolean; max_duration: string },
+function buildProfilePayload(
+  values: ProfileValues,
+  savedProfile: ProfileDef | undefined,
 ): ProfileDef {
-  const out: Record<string, unknown> = {
-    ...baseStored,
-    id: fields.id,
-    name: fields.name,
-    dns_name: fields.dns_name,
-    colour: fields.colour,
-    upstream_group: fields.upstream_group,
-    block: fields.block,
-    allow: fields.allow,
-    forward_zones: fields.forward_zones,
-  };
-  const existingTa = isPlainObject(baseStored.temporary_allows) ? { ...baseStored.temporary_allows } : {};
-  const nextTa: Record<string, unknown> = { ...existingTa };
-  if (fields.selfService !== initialAllows.self_service || Object.hasOwn(existingTa, "self_service")) {
-    nextTa.self_service = fields.selfService;
+  const rawBody = bodyOf(values, savedProfile);
+  if (rawBody.block_response && rawBody.block_response.type !== "custom_ip") {
+    rawBody.block_response = {
+      type: rawBody.block_response.type,
+      ttl: rawBody.block_response.ttl,
+    };
   }
-  if (fields.allowIps !== initialAllows.ips || Object.hasOwn(existingTa, "ips")) {
-    nextTa.ips = fields.allowIps;
-  }
-  if (fields.maxDuration !== initialAllows.max_duration || Object.hasOwn(existingTa, "max_duration")) {
-    nextTa.max_duration = fields.maxDuration;
-  }
-  if (Object.keys(nextTa).length > 0) {
-    out.temporary_allows = nextTa;
-  } else {
-    Reflect.deleteProperty(out, "temporary_allows");
-  }
-  return out;
+  return rawBody;
 }
 
-function validateProfileSubmission(input: {
-  isNew: boolean;
-  finalId: string;
-  trimmedName: string;
-  upstreamGroup: string;
-  maxDuration: string;
-}): Record<string, string> {
-  const errs: Record<string, string> = {};
-  if (!input.trimmedName) errs.name = "Profile name is required.";
-  if (input.isNew) {
-    if (input.finalId === "none" || input.finalId.endsWith("-all")) {
-      errs.id = "The profile ID 'none' and IDs ending in '-all' are reserved.";
-    } else if (!isProfileId(input.finalId)) {
-      errs.id = "Use lowercase letters, digits and hyphens.";
-    }
-    if (!input.upstreamGroup.trim()) {
-      errs.upstream_group = "Select an upstream group.";
-    }
+function validateProfileSubmission(
+  values: ProfileValues,
+  options: {
+    isNew: boolean;
+    existingProfiles: readonly ProfileDef[];
+  },
+): Record<string, string> {
+  const otherProfiles = options.existingProfiles.filter((p) => p.id !== values.id);
+  const errs = validateProfile(values, {
+    creating: options.isNew,
+    existingIds: options.existingProfiles.map((p) => p.id ?? "").filter(Boolean),
+    existingDnsNames: otherProfiles.map((p) => p.dns_name ?? p.id ?? "").filter(Boolean),
+  });
+  if (options.isNew && (values.id === "none" || values.id.endsWith("-all"))) {
+    errs.id = "The profile ID 'none' and IDs ending in '-all' are reserved.";
   }
-  const durErr = validateMaxDuration(input.maxDuration);
+  if (options.isNew && errs.id && values.dns_name === values.id && errs.dns_name) {
+    Reflect.deleteProperty(errs, "dns_name");
+  }
+  const durErr = validateMaxDuration(values.temporary_allows.max_duration);
   if (durErr) errs["temporary_allows.max_duration"] = durErr;
   return errs;
 }
 
 async function composeProfileUpdate(
   finalId: string,
-  fieldPayload: Parameters<typeof buildProfileStoredBody>[1],
-  initialAllows: Parameters<typeof buildProfileStoredBody>[2],
+  mineBody: ProfileDef,
   baseRevision: string | null,
   baseStored: unknown,
   forceOverwrite: boolean,
@@ -424,14 +468,15 @@ async function composeProfileUpdate(
   }
   const currentStored = withoutSystem(current.stored);
   const currentRevision = current.revision ?? null;
-  if (!forceOverwrite && (!currentRevision || currentRevision !== baseRevision || !deepEqual(currentStored, baseStored))) {
+  if (
+    !forceOverwrite &&
+    (!currentRevision || currentRevision !== baseRevision || !deepEqual(currentStored, baseStored))
+  ) {
     throw new StaleEntity(current);
   }
-  const composedBody = buildProfileStoredBody(
-    isPlainObject(currentStored) ? currentStored : {},
-    fieldPayload,
-    initialAllows,
-  );
+  const composedBody = forceOverwrite
+    ? mergeIntents(baseStored, mineBody, currentStored, PROFILE_LAYERS)
+    : mineBody;
   return {
     body: composedBody,
     revision: forceOverwrite ? (currentRevision ?? undefined) : (baseRevision ?? undefined),
@@ -441,17 +486,12 @@ async function composeProfileUpdate(
 interface ProfileDraft {
   baseRevision: string | null;
   baseStored: unknown;
-  baseAllows: { self_service: boolean; ips: boolean; max_duration: string };
-  name: string;
-  dnsName: string;
-  colour: string;
-  upstreamGroup: string | null;
-  blockBundles: string[];
-  allowBundles: string[];
-  forwardZones: string[];
-  selfService: boolean;
-  allowIps: boolean;
-  maxDuration: string;
+  values: ProfileValues;
+}
+
+interface DuplicateSeed {
+  source: ProfileDef;
+  stored: unknown;
 }
 
 function formatZoneOptionMeta(zone: ForwardZoneDef, groupName: string): string {
@@ -568,157 +608,217 @@ function ProfileForwardZonesField({
   );
 }
 
+function buildInitialValues(params: {
+  isNew: boolean;
+  duplicateFrom?: DuplicateSeed;
+  effectiveSource: Partial<ProfileDef> | undefined;
+  loadedStored: unknown;
+  existingProfiles: readonly ProfileDef[];
+  groups: readonly UpstreamGroupDef[];
+}): ProfileValues {
+  const { isNew, duplicateFrom, effectiveSource, loadedStored, existingProfiles, groups } = params;
+  if (duplicateFrom) {
+    const copied = copyOf(duplicateFrom.source);
+    const freshId = uniqueProfileId(copied.id || profileIdFromName(copied.name ?? ""), existingProfiles);
+    const overrides = overridesOf(withoutSystem(duplicateFrom.stored));
+    return valuesOf(
+      {
+        ...copied,
+        id: freshId,
+        dns_name: freshId,
+        colour: nextColour(existingProfiles),
+        upstream_group: copied.upstream_group || groups[0]?.id || "",
+      },
+      overrides,
+    );
+  }
+  if (isNew) {
+    return valuesOf({
+      colour: nextColour(existingProfiles),
+      upstream_group: groups[0]?.id ?? "",
+    });
+  }
+  return valuesOf(effectiveSource, overridesOf(loadedStored));
+}
+
 function ProfileEditorForm({
   profile,
   resolved,
   onReloadResolved,
   isNew,
+  duplicateFrom,
+  existingProfiles,
   groups,
   bundles,
   zones,
   zonesPending,
   zonesError,
   onRetryZones,
+  providers,
+  providersPending,
+  providersError,
+  onRetryProviders,
+  onDuplicate,
   go,
   dismiss,
-}: {
+}: Readonly<{
   profile: ProfileDef | undefined;
   resolved: ResolvedView | undefined;
   onReloadResolved?: () => void;
   isNew: boolean;
+  duplicateFrom?: DuplicateSeed;
+  existingProfiles: readonly ProfileDef[];
   groups: UpstreamGroupDef[];
   bundles: BundleDef[];
   zones: ForwardZoneDef[];
   zonesPending: boolean;
   zonesError: unknown;
   onRetryZones: () => void;
+  providers: LookupProviderDef[];
+  providersPending: boolean;
+  providersError: unknown;
+  onRetryProviders: () => void;
+  onDuplicate?: () => void;
   go: Go;
   dismiss: () => void;
-}) {
+}>) {
   const { notify } = useLiveSession();
   const saveProfile = useSaveEntity("profiles");
   const deleteProfile = useDeleteEntity("profiles");
+
   const effectiveSource = useMemo<Partial<ProfileDef> | undefined>(
     () => (isPlainObject(resolved?.effective) ? resolved.effective : profile),
     [resolved?.effective, profile],
   );
-  const vals = useMemo(() => valuesOf(effectiveSource), [effectiveSource]);
   const loadedStored = useMemo(() => withoutSystem(resolved?.stored), [resolved?.stored]);
   const loadedRevision = resolved?.revision ?? null;
-  const savedMaxDuration = vals.temporary_allows.max_duration ?? "1d";
+  const defaults = useMemo(() => inheritedValues(resolved), [resolved]);
 
-  const [id, setId] = useState(vals.id);
+  const initialValues = useMemo(
+    () =>
+      buildInitialValues({
+        isNew,
+        duplicateFrom,
+        effectiveSource,
+        loadedStored,
+        existingProfiles,
+        groups,
+      }),
+    [isNew, duplicateFrom, effectiveSource, loadedStored, existingProfiles, groups],
+  );
+
   const [idTouched, setIdTouched] = useState(false);
+  const [dnsTouched, setDnsTouched] = useState(false);
   const [draft, setDraft] = useState<ProfileDraft | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [conflict, setConflict] = useState<string | null>(null);
 
-  function patchDraft(patch: Partial<Omit<ProfileDraft, "baseRevision" | "baseStored" | "baseAllows">>) {
+  const activeValues = useMemo(() => {
+    const base = draft?.values ?? initialValues;
+    const effectiveUpstream =
+      draft !== null
+        ? base.upstream_group
+        : base.upstream_group || (isNew ? (groups[0]?.id ?? "") : "");
+    return effectiveUpstream === base.upstream_group
+      ? base
+      : { ...base, upstream_group: effectiveUpstream };
+  }, [draft, initialValues, isNew, groups]);
+
+  const dirty = isNew || (draft !== null && !deepEqual(activeValues, initialValues));
+  const identityWarnings = useMemo(
+    () => profileWarnings(activeValues, isNew ? undefined : initialValues),
+    [activeValues, isNew, initialValues],
+  );
+
+  function clearErrorsFor(keys: readonly string[]) {
+    setFieldErrors((prev) => {
+      let next = prev;
+      for (const k of keys) {
+        if (Object.hasOwn(next, k)) {
+          if (next === prev) next = { ...prev };
+          Reflect.deleteProperty(next, k);
+        }
+      }
+      return next;
+    });
+  }
+
+  function updateValues(updater: (cur: ProfileValues) => ProfileValues, clearKeys: readonly string[] = []) {
+    if (clearKeys.length > 0) clearErrorsFor(clearKeys);
     setDraft((prev) => {
       const base: ProfileDraft = prev ?? {
         baseRevision: loadedRevision,
         baseStored: loadedStored,
-        baseAllows: {
-          self_service: vals.temporary_allows.self_service,
-          ips: vals.temporary_allows.ips,
-          max_duration: savedMaxDuration,
-        },
-        name: vals.name,
-        dnsName: vals.dns_name,
-        colour: vals.colour,
-        upstreamGroup: null,
-        blockBundles: vals.block,
-        allowBundles: vals.allow,
-        forwardZones: vals.forward_zones,
-        selfService: vals.temporary_allows.self_service,
-        allowIps: vals.temporary_allows.ips,
-        maxDuration: savedMaxDuration,
+        values: activeValues,
       };
-      return { ...base, ...patch };
+      return { ...base, values: updater(base.values) };
     });
   }
 
-  const name = draft?.name ?? vals.name;
-  const dnsName = draft?.dnsName ?? vals.dns_name;
-  const colour = draft?.colour ?? vals.colour;
-  const upstreamGroup = draft?.upstreamGroup ?? (isNew ? (groups[0]?.id ?? "") : vals.upstream_group);
-  const blockBundles = draft?.blockBundles ?? vals.block;
-  const allowBundles = draft?.allowBundles ?? vals.allow;
-  const forwardZones = draft?.forwardZones ?? vals.forward_zones;
-  const selfService = draft?.selfService ?? vals.temporary_allows.self_service;
-  const allowIps = draft?.allowIps ?? vals.temporary_allows.ips;
-  const maxDuration = draft?.maxDuration ?? savedMaxDuration;
+  function errorKeysForPolicy(path: string): readonly string[] {
+    const top = path.split(".")[0] ?? path;
+    return LEAF_ERROR_KEYS[top] ?? [path, top];
+  }
 
-  const dirty =
-    isNew ||
-    (draft !== null &&
-      (name !== vals.name ||
-        dnsName !== vals.dns_name ||
-        colour !== vals.colour ||
-        upstreamGroup !== vals.upstream_group ||
-        JSON.stringify(blockBundles) !== JSON.stringify(vals.block) ||
-        JSON.stringify(allowBundles) !== JSON.stringify(vals.allow) ||
-        JSON.stringify(forwardZones) !== JSON.stringify(vals.forward_zones) ||
-        selfService !== vals.temporary_allows.self_service ||
-        allowIps !== vals.temporary_allows.ips ||
-        maxDuration !== savedMaxDuration));
+  function editPolicy(path: string, nextValue: unknown) {
+    updateValues((cur) => withOverride(withValueAt(cur, path, nextValue), path, true), errorKeysForPolicy(path));
+  }
+
+  function resetPolicy(path: string) {
+    updateValues((cur) => inheritIn(cur, [path], defaults), errorKeysForPolicy(path));
+  }
 
   async function submit(forceOverwrite = false) {
     setFieldErrors({});
     setConflict(null);
-    const finalId = (isNew ? id : vals.id).trim().toLowerCase();
-    const trimmedName = name.trim();
-    const trimmedDns = (dnsName.trim() || finalId).toLowerCase();
-    const errs = validateProfileSubmission({ isNew, finalId, trimmedName, upstreamGroup, maxDuration });
+    const finalId = (isNew ? activeValues.id : initialValues.id).trim().toLowerCase();
+    const trimmedName = activeValues.name.trim();
+    const trimmedDns = (activeValues.dns_name.trim() || (isNew ? finalId : "")).toLowerCase();
+    const rawDuration = (activeValues.temporary_allows.max_duration ?? "").trim();
+    const normalizedDuration = rawDuration === "0" ? "0s" : rawDuration;
+
+    const normalized: ProfileValues = {
+      ...activeValues,
+      id: finalId,
+      name: trimmedName,
+      dns_name: trimmedDns,
+      temporary_allows: {
+        ...activeValues.temporary_allows,
+        max_duration: normalizedDuration,
+      },
+    };
+
+    const errs = validateProfileSubmission(normalized, {
+      isNew,
+      existingProfiles,
+    });
     if (Object.keys(errs).length > 0) {
       setFieldErrors(errs);
       throw new Error("Fix the highlighted fields before saving.");
     }
 
-    const normalizedDuration = maxDuration.trim() === "0" ? "0s" : maxDuration.trim();
-    const fieldPayload = {
-      id: finalId,
-      name: trimmedName,
-      dns_name: trimmedDns,
-      colour: colour as ProfileDef["colour"],
-      upstream_group: upstreamGroup,
-      block: blockBundles,
-      allow: allowBundles,
-      forward_zones: forwardZones,
-      selfService,
-      allowIps,
-      maxDuration: normalizedDuration,
-    };
     const baseRevision = draft?.baseRevision ?? loadedRevision;
     const baseStored = draft ? draft.baseStored : loadedStored;
-    const initialAllows = draft?.baseAllows ?? {
-      self_service: vals.temporary_allows.self_service,
-      ips: vals.temporary_allows.ips,
-      max_duration: savedMaxDuration,
-    };
+    const mineBody = buildProfilePayload(
+      normalized,
+      isNew ? undefined : effectiveSource,
+    );
 
     try {
       if (isNew) {
-        const body = buildProfileStoredBody({}, fieldPayload, initialAllows);
-        await saveProfile.mutateAsync({ body });
+        await saveProfile.mutateAsync({ body: mineBody });
         setDraft(null);
-        notify("Profile created");
+        notify(duplicateFrom ? "Profile duplicated" : "Profile created");
         go("profiles", finalId);
         return;
       }
       if (!forceOverwrite && !baseRevision) {
         throw new Error("Profile revision is unavailable; reload before saving.");
       }
-      const placeholderBody = buildProfileStoredBody(
-        isPlainObject(baseStored) ? baseStored : {},
-        fieldPayload,
-        initialAllows,
-      );
       await saveProfile.mutateAsync({
         id: finalId,
-        body: placeholderBody,
-        compose: () =>
-          composeProfileUpdate(finalId, fieldPayload, initialAllows, baseRevision, baseStored, forceOverwrite),
+        body: mineBody,
+        compose: () => composeProfileUpdate(finalId, mineBody, baseRevision, baseStored, forceOverwrite),
       });
       setDraft(null);
       notify("Profile saved");
@@ -733,83 +833,121 @@ function ProfileEditorForm({
     }
   }
 
-  const groupOptions = groups.map((g) => ({ value: g.id ?? "", label: g.name || g.id || "" }));
-  const blockOptions = bundles.filter((b) => (b.purpose ?? "block") === "block");
-  const allowOptions = bundles.filter((b) => b.purpose === "allow");
+  const groupOptions = useMemo(
+    () => groups.map((g) => ({ value: g.id ?? "", label: escapeControl(g.name || g.id || "") })),
+    [groups],
+  );
+  const blockOptions = useMemo(
+    () => bundles.filter((b) => (b.purpose ?? "block") === "block"),
+    [bundles],
+  );
+  const allowOptions = useMemo(
+    () => bundles.filter((b) => b.purpose === "allow"),
+    [bundles],
+  );
+  const colourOptions = useMemo(
+    () => COLOURS.map((c) => ({ value: c, label: PROFILE_COLOUR[c].label })),
+    [],
+  );
+
+  let sectionTitle = "Profile settings";
+  if (duplicateFrom) sectionTitle = "Duplicate profile";
+  else if (isNew) sectionTitle = "New profile";
 
   return (
     <>
-      <Section title={isNew ? "New profile" : "Profile settings"}>
-        {conflict && (
-          <Note severity="warning" title="Profile changed elsewhere">
-            <p>{conflict}</p>
-            <div className="live-banner-actions">
-              {onReloadResolved && (
-                <button
-                  type="button"
-                  className="action secondary"
-                  onClick={() => {
-                    onReloadResolved();
-                    setDraft(null);
-                    setFieldErrors({});
-                    setConflict(null);
-                  }}
-                >
-                  Reload
-                </button>
-              )}
-              <button type="button" className="action primary" onClick={() => void submit(true)}>
-                Save mine over it
+      {conflict && (
+        <Note severity="warning" title="Profile changed elsewhere">
+          <p>{conflict}</p>
+          <div className="live-banner-actions">
+            {onReloadResolved && (
+              <button
+                type="button"
+                className="action secondary"
+                onClick={() => {
+                  onReloadResolved();
+                  setDraft(null);
+                  setFieldErrors({});
+                  setConflict(null);
+                }}
+              >
+                Reload
               </button>
-            </div>
-          </Note>
-        )}
-        <InlineEdit
-          dirty={dirty}
-          cancel={() => {
-            if (isNew) {
-              dismiss();
-              return;
-            }
-            setDraft(null);
-            setFieldErrors({});
-            setConflict(null);
-          }}
-          apply={() => submit(false)}
-          submit={isNew ? "Create profile" : "Apply Changes"}
-        >
+            )}
+            <button type="button" className="action primary" onClick={() => void submit(true)}>
+              Save mine over it
+            </button>
+          </div>
+        </Note>
+      )}
+      <InlineEdit
+        dirty={dirty}
+        cancel={() => {
+          if (isNew) {
+            dismiss();
+            return;
+          }
+          setDraft(null);
+          setFieldErrors({});
+          setConflict(null);
+        }}
+        apply={() => submit(false)}
+        submit={isNew ? "Create profile" : "Apply Changes"}
+      >
+        <Section title={sectionTitle}>
           <label className="field">
             Name
             <SettingInput
               aria-label="Profile name"
-              value={name}
+              value={activeValues.name}
               placeholder="Kids"
               onChange={(e) => {
                 const next = e.target.value;
-                if (isNew && !idTouched) {
-                  const slug = profileIdFromName(next);
-                  setId(slug);
-                  patchDraft({ name: next, dnsName: slug });
-                } else {
-                  patchDraft({ name: next });
-                }
+                updateValues(
+                  (cur) => {
+                    if (!isNew) return { ...cur, name: next };
+                    const derivedSlug = duplicateFrom
+                      ? uniqueProfileId(profileIdFromName(next), existingProfiles)
+                      : profileIdFromName(next);
+                    const nextId = idTouched ? cur.id : derivedSlug;
+                    const nextDns = dnsTouched ? cur.dns_name : nextId;
+                    return { ...cur, name: next, id: nextId, dns_name: nextDns };
+                  },
+                  ["name", "id", "dns_name"],
+                );
               }}
             />
-            {fieldErrors.name && <span className="field-error">{fieldErrors.name}</span>}
+            {fieldErrors.name && (
+              <span className="field-error" role="alert">
+                {fieldErrors.name}
+              </span>
+            )}
           </label>
           {isNew ? (
             <label className="field">
               Immutable profile ID (used in Picket:Default:&lt;id&gt; and Picket:Allow:&lt;id&gt;)
               <SettingInput
                 aria-label="Profile ID"
-                value={id}
+                value={activeValues.id}
                 placeholder="kids"
                 onChange={(e) => {
                   setIdTouched(true);
-                  setId(e.target.value);
+                  const nextId = e.target.value;
+                  updateValues(
+                    (cur) => ({
+                      ...cur,
+                      id: nextId,
+                      dns_name: dnsTouched ? cur.dns_name : nextId,
+                    }),
+                    ["id", "dns_name"],
+                  );
                 }}
               />
-              {fieldErrors.id && <span className="field-error">{fieldErrors.id}</span>}
+              {fieldErrors.id && (
+                <span className="field-error" role="alert">
+                  {fieldErrors.id}
+                </span>
+              )}
             </label>
           ) : (
             <FactList
@@ -818,8 +956,8 @@ function ProfileEditorForm({
                   label: "Immutable ID",
                   value: (
                     <>
-                      <code>Picket:Default:{escapeControl(vals.id)}</code> ·{" "}
-                      <code>Picket:Allow:{escapeControl(vals.id)}</code>
+                      <code>Picket:Default:{escapeControl(initialValues.id)}</code> ·{" "}
+                      <code>Picket:Allow:{escapeControl(initialValues.id)}</code>
                     </>
                   ),
                 },
@@ -830,128 +968,149 @@ function ProfileEditorForm({
             DNS name (for DoH / DoT endpoint)
             <SettingInput
               aria-label="DNS name"
-              value={dnsName}
-              onChange={(e) => patchDraft({ dnsName: e.target.value })}
+              value={activeValues.dns_name}
+              onChange={(e) => {
+                setDnsTouched(true);
+                updateValues((cur) => ({ ...cur, dns_name: e.target.value }), ["dns_name"]);
+              }}
             />
-            {fieldErrors.dns_name && <span className="field-error">{fieldErrors.dns_name}</span>}
+            {fieldErrors.dns_name && (
+              <span className="field-error" role="alert">
+                {fieldErrors.dns_name}
+              </span>
+            )}
           </label>
+          {identityWarnings.basics && (
+            <Note severity="warning">
+              <p>{identityWarnings.basics}</p>
+            </Note>
+          )}
           <div className="field">
             Colour
             <Choice
               label="Profile colour"
-              value={colour}
-              options={COLOURS.map((c) => ({ value: c, label: c }))}
-              onChange={(v) => patchDraft({ colour: v })}
+              value={activeValues.colour}
+              options={colourOptions}
+              onChange={(v) => updateValues((cur) => ({ ...cur, colour: v as ProfileColour }))}
             />
           </div>
+        </Section>
+
+        <Section title="DNS routing & lookups">
           {groupOptions.length > 0 && (
             <div className="field">
               Upstream group
               <Choice
                 label="Upstream group"
-                value={upstreamGroup}
+                value={activeValues.upstream_group}
                 options={groupOptions}
-                onChange={(v) => patchDraft({ upstreamGroup: v })}
+                onChange={(v) => updateValues((cur) => ({ ...cur, upstream_group: v }), ["upstream_group"])}
               />
-              {fieldErrors.upstream_group && <span className="field-error">{fieldErrors.upstream_group}</span>}
+              {fieldErrors.upstream_group && (
+                <span className="field-error" role="alert">
+                  {fieldErrors.upstream_group}
+                </span>
+              )}
             </div>
           )}
           {groupOptions.length === 0 && fieldErrors.upstream_group && (
-            <span className="field-error">{fieldErrors.upstream_group}</span>
+            <span className="field-error" role="alert">
+              {fieldErrors.upstream_group}
+            </span>
           )}
           <ProfileForwardZonesField
-            forwardZones={forwardZones}
+            forwardZones={activeValues.forward_zones}
             zones={zones}
             groups={groups}
             zonesPending={zonesPending}
             zonesError={zonesError}
             onRetryZones={onRetryZones}
             fieldError={fieldErrors.forward_zones}
-            onChange={(next) => {
-              patchDraft({ forwardZones: next });
-              setFieldErrors((prev) => {
-                if (!Object.hasOwn(prev, "forward_zones")) return prev;
-                const copy = { ...prev };
-                Reflect.deleteProperty(copy, "forward_zones");
-                return copy;
-              });
-            }}
+            onChange={(next) =>
+              updateValues((cur) => ({ ...cur, forward_zones: next }), ["forward_zones"])
+            }
             go={go}
           />
-          {blockOptions.length > 0 && (
-            <fieldset className="field">
-              <legend>Block bundles</legend>
-              {blockOptions.map((b) => {
-                const bid = b.id ?? "";
-                const checked = blockBundles.includes(bid);
-                return (
-                  <label key={bid} className="row">
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={(e) =>
-                        patchDraft({
-                          blockBundles: e.target.checked
-                            ? [...blockBundles, bid]
-                            : blockBundles.filter((x) => x !== bid),
-                        })
-                      }
-                    />
-                    <span>{escapeControl(b.name || bid)}</span>
-                  </label>
-                );
-              })}
-            </fieldset>
-          )}
-          {allowOptions.length > 0 && (
-            <fieldset className="field">
-              <legend>Allow bundles</legend>
-              {allowOptions.map((b) => {
-                const bid = b.id ?? "";
-                const checked = allowBundles.includes(bid);
-                return (
-                  <label key={bid} className="row">
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={(e) =>
-                        patchDraft({
-                          allowBundles: e.target.checked
-                            ? [...allowBundles, bid]
-                            : allowBundles.filter((x) => x !== bid),
-                        })
-                      }
-                    />
-                    <span>{escapeControl(b.name || bid)}</span>
-                  </label>
-                );
-              })}
-            </fieldset>
-          )}
-          <Toggle
-            label="Allow self-service temporary allows"
-            value={selfService}
-            onChange={(v) => patchDraft({ selfService: v })}
+          <ProfileLookupProvidersField
+            values={activeValues}
+            defaults={defaults}
+            providers={providers}
+            providersPending={providersPending}
+            providersError={providersError}
+            onRetryProviders={onRetryProviders}
+            bundles={bundles}
+            fieldErrors={fieldErrors}
+            onChangeAttachments={(next: Attachment[]) =>
+              updateValues((cur) => ({ ...cur, lookup_providers: next }), [
+                "lookup_providers",
+                "lookup_providers.include_bundles",
+                "lookup_providers.exclude_bundles",
+                "trial_bundles",
+              ])
+            }
+            onEditBudget={(next) => editPolicy("before_answer_budget_ms", next)}
+            onResetBudget={() => resetPolicy("before_answer_budget_ms")}
+            go={go}
           />
-          <Toggle
-            label="Allow temporary IP address bypasses"
-            value={allowIps}
-            onChange={(v) => patchDraft({ allowIps: v })}
-          />
-          <label className="field">
-            Maximum temporary allow duration (1m–72h, or 0 to deny)
-            <SettingInput
-              aria-label="Maximum temporary allow duration"
-              value={maxDuration}
-              placeholder="1d"
-              onChange={(e) => patchDraft({ maxDuration: e.target.value })}
-            />
-            {fieldErrors["temporary_allows.max_duration"] && (
-              <span className="field-error">{fieldErrors["temporary_allows.max_duration"]}</span>
+        </Section>
+
+        {(blockOptions.length > 0 ||
+          allowOptions.length > 0 ||
+          activeValues.block.length > 0 ||
+          activeValues.allow.length > 0) && (
+          <Section title="Filtering bundles">
+            {(blockOptions.length > 0 || activeValues.block.length > 0) && (
+              <OrderedBundleField
+                legend="Block bundles"
+                help="Checked in order. The first bundle that blocks or rewrites a name decides the reply."
+                selected={activeValues.block}
+                bundles={blockOptions}
+                blockedIds={activeValues.trial_bundles}
+                blockedNote="On trial"
+                fieldError={fieldErrors.block}
+                onChange={(next) => updateValues((cur) => ({ ...cur, block: next }), ["block"])}
+              />
             )}
-          </label>
-        </InlineEdit>
-      </Section>
+            {(allowOptions.length > 0 || activeValues.allow.length > 0) && (
+              <OrderedBundleField
+                legend="Allow bundles"
+                help="Checked before block bundles. Any matching allow rule overrides block lists."
+                selected={activeValues.allow}
+                bundles={allowOptions}
+                fieldError={fieldErrors.allow}
+                onChange={(next) => updateValues((cur) => ({ ...cur, allow: next }), ["allow"])}
+              />
+            )}
+          </Section>
+        )}
+
+        <ProfileDnsPolicySections
+          values={activeValues}
+          defaults={defaults}
+          providers={providers}
+          fieldErrors={fieldErrors}
+          onEdit={editPolicy}
+          onReset={resetPolicy}
+        />
+      </InlineEdit>
+
+      {!isNew && onDuplicate && (
+        <div className="delete-row">
+          <button
+            type="button"
+            className="action text-link"
+            disabled={dirty}
+            title={
+              dirty
+                ? "Apply or cancel changes before duplicating"
+                : "Copy this profile's settings into a new profile with a fresh ID"
+            }
+            onClick={onDuplicate}
+          >
+            <Copy size={15} /> Duplicate profile
+          </button>
+        </div>
+      )}
 
       {!isNew && profile && !profile.system && (
         <div className="delete-row">
@@ -962,7 +1121,7 @@ function ProfileEditorForm({
             submit="Delete profile"
             apply={async () => {
               try {
-                await deleteProfile.mutateAsync(vals.id);
+                await deleteProfile.mutateAsync(initialValues.id);
                 go("profiles");
                 notify("Profile deleted");
               } catch (e) {
@@ -971,8 +1130,8 @@ function ProfileEditorForm({
             }}
           >
             <p>
-              Delete <strong>{escapeControl(vals.name || vals.id)}</strong>? Core refuses deletion while any network
-              binding still references this profile.
+              Delete <strong>{escapeControl(initialValues.name || initialValues.id)}</strong>? Core refuses deletion while any
+              network binding still references this profile.
             </p>
           </Action>
         </div>
@@ -1057,6 +1216,7 @@ function ProfileActivitySection({
 function ProfileSettingsTabContent({
   profileId,
   profile,
+  existingProfiles,
   resolvedQuery,
   groups,
   bundles,
@@ -1064,11 +1224,17 @@ function ProfileSettingsTabContent({
   zonesPending,
   zonesError,
   onRetryZones,
+  providers,
+  providersPending,
+  providersError,
+  onRetryProviders,
+  onDuplicate,
   go,
   dismiss,
 }: Readonly<{
   profileId: string;
   profile: ProfileDef;
+  existingProfiles: readonly ProfileDef[];
   resolvedQuery: ReturnType<typeof useProfileResolved>;
   groups: UpstreamGroupDef[];
   bundles: BundleDef[];
@@ -1076,6 +1242,11 @@ function ProfileSettingsTabContent({
   zonesPending: boolean;
   zonesError: unknown;
   onRetryZones: () => void;
+  providers: LookupProviderDef[];
+  providersPending: boolean;
+  providersError: unknown;
+  onRetryProviders: () => void;
+  onDuplicate: () => void;
   go: Go;
   dismiss: () => void;
 }>) {
@@ -1099,12 +1270,18 @@ function ProfileSettingsTabContent({
       resolved={resolvedQuery.data}
       onReloadResolved={() => void resolvedQuery.refetch()}
       isNew={false}
+      existingProfiles={existingProfiles}
       groups={groups}
       bundles={bundles}
       zones={zones}
       zonesPending={zonesPending}
       zonesError={zonesError}
       onRetryZones={onRetryZones}
+      providers={providers}
+      providersPending={providersPending}
+      providersError={providersError}
+      onRetryProviders={onRetryProviders}
+      onDuplicate={onDuplicate}
       go={go}
       dismiss={dismiss}
     />
@@ -1154,6 +1331,40 @@ function ProfileForwardZonesSection({
   );
 }
 
+function ProfileLookupProvidersSection({
+  attachments,
+  providers,
+  go,
+}: Readonly<{
+  attachments: readonly NonNullable<ProfileDef["lookup_providers"]>[number][];
+  providers: readonly LookupProviderDef[];
+  go: Go;
+}>) {
+  if (attachments.length === 0) return null;
+  const byId = new Map(providers.map((p) => [p.id ?? "", p]));
+  return (
+    <Section title="Lookup providers">
+      {attachments.map((a, idx) => {
+        const pid = a.provider ?? "";
+        if (!pid) return null;
+        const provider = byId.get(pid);
+        const phase = termLabel(LOOKUP_TIMING, a.timing ?? "before_answer");
+        return (
+          <LinkRow
+            key={`${pid}:${idx}`}
+            go={go}
+            page="lookups"
+            id={pid}
+            label={escapeControl(provider?.name || pid)}
+            meta={`${idx + 1} · ${phase}`}
+            icon={<Radar size={16} />}
+          />
+        );
+      })}
+    </Section>
+  );
+}
+
 function ProfileActiveTrials({
   profile,
   bundles,
@@ -1193,7 +1404,7 @@ export function LiveProfileInspector({
   onRangeChange,
   go,
   dismiss,
-}: {
+}: Readonly<{
   profileId: string;
   tab: string;
   setTab: SelectTab;
@@ -1201,45 +1412,64 @@ export function LiveProfileInspector({
   onRangeChange: (next: TimeSpan) => void;
   go: Go;
   dismiss: () => void;
-}) {
+}>) {
   const isNew = profileId === "new";
+  const [duplicateFrom, setDuplicateFrom] = useState<DuplicateSeed | null>(null);
   const profilesQuery = useEntities("profiles");
   const resolvedQuery = useProfileResolved(isNew ? undefined : profileId);
   const groupsQuery = useEntities("upstream-groups");
   const bundlesQuery = useEntities("bundles");
+  const feedsQuery = useEntities("feeds");
   const zonesQuery = useEntities("forward-zones");
+  const providersQuery = useEntities("lookup-providers");
   const usageQuery = useUnifiProfileUsage(isNew ? undefined : profileId);
 
-  const profile = isNew ? undefined : profilesQuery.data?.find((p) => p.id === profileId);
+  const profiles = useMemo(() => profilesQuery.data ?? [], [profilesQuery.data]);
+  const profile = isNew ? undefined : profiles.find((p) => p.id === profileId);
   const usage = isNew ? undefined : usageQuery.data?.find((u) => u.profile === profileId);
-  const groups = groupsQuery.data ?? [];
-  const bundles = bundlesQuery.data ?? [];
-  const zones = zonesQuery.data ?? [];
+  const groups = useMemo(() => groupsQuery.data ?? [], [groupsQuery.data]);
+  const bundles = useMemo(() => bundlesQuery.data ?? [], [bundlesQuery.data]);
+  const feeds: FeedDef[] = useMemo(() => feedsQuery.data ?? [], [feedsQuery.data]);
+  const zones = useMemo(() => zonesQuery.data ?? [], [zonesQuery.data]);
+  const providers = useMemo(() => providersQuery.data ?? [], [providersQuery.data]);
   const retryZones = () => void zonesQuery.refetch();
+  const retryProviders = () => void providersQuery.refetch();
 
-  if (isNew) {
+  if (isNew || duplicateFrom) {
     return (
       <>
         <div className="panel-head">
-          <strong>New profile</strong>
-          <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
+          <strong>{duplicateFrom ? "Duplicate profile" : "New profile"}</strong>
+          <button
+            type="button"
+            className="icon"
+            aria-label="Close details"
+            onClick={duplicateFrom ? () => setDuplicateFrom(null) : dismiss}
+          >
             <X />
           </button>
         </div>
         <div className="panel-body">
           <div className="tab-body">
             <ProfileEditorForm
+              key={duplicateFrom ? `dup:${duplicateFrom.source.id ?? ""}` : "new"}
               profile={undefined}
               resolved={undefined}
               isNew
+              duplicateFrom={duplicateFrom ?? undefined}
+              existingProfiles={profiles}
               groups={groups}
               bundles={bundles}
               zones={zones}
               zonesPending={zonesQuery.isPending}
               zonesError={zonesQuery.error}
               onRetryZones={retryZones}
+              providers={providers}
+              providersPending={providersQuery.isPending}
+              providersError={providersQuery.error}
+              onRetryProviders={retryProviders}
               go={go}
-              dismiss={dismiss}
+              dismiss={duplicateFrom ? () => setDuplicateFrom(null) : dismiss}
             />
           </div>
         </div>
@@ -1286,6 +1516,7 @@ export function LiveProfileInspector({
   }
 
   const title = escapeControl(profile.name || profileId);
+  const effectiveVals = valuesOf(profile);
   const overview = (
     <>
       <Identity icon={<ShieldCheck size={22} />} title={title}>
@@ -1297,20 +1528,39 @@ export function LiveProfileInspector({
           rows={[
             { label: "UniFi default group/tag", value: <code>Picket:Default:{escapeControl(profileId)}</code> },
             { label: "UniFi allow group/tag", value: <code>Picket:Allow:{escapeControl(profileId)}</code> },
-            { label: "DNS name", value: escapeControl(profile.dns_name || profileId) },
-            { label: "Upstream group", value: escapeControl(profile.upstream_group || "—") },
-            { label: "Forward zones", value: fmt(profile.forward_zones?.length ?? 0) },
-            { label: "Block bundles", value: fmt(profile.block?.length ?? 0) },
-            { label: "Allow bundles", value: fmt(profile.allow?.length ?? 0) },
+            { label: "DNS name", value: escapeControl(effectiveVals.dns_name || profileId) },
+            { label: "Upstream group", value: escapeControl(effectiveVals.upstream_group || "—") },
+            { label: "Query log", value: termLabel(QUERY_LOG, effectiveVals.query_log) },
+            { label: "Block response", value: formatBlockResponseSummary(effectiveVals.block_response) },
+            { label: "Answer TTL", value: `${effectiveVals.ttl.min ?? 0}–${effectiveVals.ttl.max ?? 0} s` },
+            { label: "Answer checks", value: termLabel(RESPONSE_CHECKS, effectiveVals.response_checks) },
+            { label: "Private reverse lookups", value: termLabel(PRIVATE_REVERSE, effectiveVals.private_reverse) },
+            { label: "Forward zones", value: fmt(effectiveVals.forward_zones.length) },
+            { label: "Lookup providers", value: fmt(effectiveVals.lookup_providers.length) },
+            { label: "Block bundles", value: fmt(effectiveVals.block.length) },
+            { label: "Allow bundles", value: fmt(effectiveVals.allow.length) },
             {
               label: "Self-service temporary allows",
-              value: profile.temporary_allows?.self_service
-                ? `Enabled (max ${escapeControl(profile.temporary_allows.max_duration ?? "1d")})`
+              value: effectiveVals.temporary_allows.self_service
+                ? `Enabled (max ${escapeControl(effectiveVals.temporary_allows.max_duration ?? "1d")})`
                 : "Disabled",
             },
           ]}
         />
       </Section>
+      <ProfileCheckName
+        key={profileId}
+        profile={profile}
+        zones={zones}
+        zonesPending={zonesQuery.isPending}
+        zonesError={zonesQuery.error}
+        groups={groups}
+        bundles={bundles}
+        feeds={feeds}
+        providers={providers}
+        providersPending={providersQuery.isPending}
+        providersError={providersQuery.error}
+      />
       <ProfileForwardZonesSection
         zoneIds={profile.forward_zones ?? []}
         zones={zones}
@@ -1318,8 +1568,13 @@ export function LiveProfileInspector({
         zonesPending={zonesQuery.isPending}
         go={go}
       />
+      <ProfileLookupProvidersSection
+        attachments={profile.lookup_providers ?? []}
+        providers={providers}
+        go={go}
+      />
       <ProfileActivitySection profileId={profileId} range={range} onRangeChange={onRangeChange} />
-      <ProfileActiveTrials profile={profile} bundles={bundles} profiles={profilesQuery.data ?? []} />
+      <ProfileActiveTrials profile={profile} bundles={bundles} profiles={profiles} />
     </>
   );
 
@@ -1327,6 +1582,7 @@ export function LiveProfileInspector({
     <ProfileSettingsTabContent
       profileId={profileId}
       profile={profile}
+      existingProfiles={profiles}
       resolvedQuery={resolvedQuery}
       groups={groups}
       bundles={bundles}
@@ -1334,6 +1590,19 @@ export function LiveProfileInspector({
       zonesPending={zonesQuery.isPending}
       zonesError={zonesQuery.error}
       onRetryZones={retryZones}
+      providers={providers}
+      providersPending={providersQuery.isPending}
+      providersError={providersQuery.error}
+      onRetryProviders={retryProviders}
+      onDuplicate={() => {
+        const effective = isPlainObject(resolvedQuery.data?.effective)
+          ? (resolvedQuery.data.effective as ProfileDef)
+          : profile;
+        setDuplicateFrom({
+          source: effective,
+          stored: resolvedQuery.data?.stored ?? profile,
+        });
+      }}
       go={go}
       dismiss={dismiss}
     />

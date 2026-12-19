@@ -3,7 +3,7 @@
 // pipeline.rs); core's query preview (API-NEEDS A-16, #183) is to answer the same table.
 import { describe, expect, it } from "vitest";
 import type { Explanation, ForwardZoneDef, ProfileDef } from "@/api/types";
-import { answersWithRecords, bundlesToExplain, headline, isAddress, isLocalZone, outcomeName, previewFromLists, underZone, wireName, type Built, type LookupScope, type Preview } from "./preview";
+import { answersWithRecords, bundlesToExplain, headline, isAddress, isLocalZone, outcomeName, previewFromLists, underZone, validateBundleCheckInput, validateDomainInput, wireName, type Built, type LookupScope, type Preview } from "./preview";
 
 const explained = (
   outcome: unknown,
@@ -303,5 +303,42 @@ describe("what is asked", () => {
     expect(outcomeName({ rewrite: { cname: "x" } })).toBe("rewrite");
     expect(outcomeName({ host_mapping: ["192.0.2.1"] })).toBe("host_mapping");
     expect(outcomeName(null)).toBe("other");
+  });
+
+  it("validates domain names strictly and allows strict IP literals only for bundle checks", () => {
+    expect(validateDomainInput(" Ads.Example.NET. ")).toBe("ads.example.net");
+    expect(validateDomainInput("_dmarc.example.net")).toBe("_dmarc.example.net");
+    expect(validateDomainInput("bücher.example")).toBe("xn--bcher-kva.example");
+    expect(validateDomainInput(`${"a".repeat(63)}.example.net`)).toBe(`${"a".repeat(63)}.example.net`);
+
+    const badDomains = [
+      "",
+      "   ",
+      "www..example.net",
+      ".example.net",
+      "example.net..",
+      "-bad.example.net",
+      "bad-.example.net",
+      `${"a".repeat(64)}.example.net`,
+      `${"a".repeat(63)}.${"b".repeat(63)}.${"c".repeat(63)}.${"d".repeat(62)}`,
+      "http://ads.example.net",
+      "ads.example.net/path",
+      "bücher.example:8080",
+      "192.0.2.1",
+      "999.999.999.999",
+      "2001:db8::1",
+      "[2001:db8::1]",
+    ];
+    for (const bad of badDomains) {
+      expect(validateDomainInput(bad), `domain should be rejected: ${bad}`).toBeNull();
+    }
+
+    expect(validateBundleCheckInput("ads.example.net")).toBe("ads.example.net");
+    expect(validateBundleCheckInput("192.0.2.1")).toBe("192.0.2.1");
+    expect(validateBundleCheckInput("2001:db8::1")).toBe("2001:db8::1");
+    expect(validateBundleCheckInput("[2001:db8::1]")).toBe("2001:db8::1");
+    for (const bad of ["www..example.net", "foo/bar", "999.999.999.999", "01.2.3.4", "2001:db8:::1", `${"a".repeat(64)}.example.net`]) {
+      expect(validateBundleCheckInput(bad), `bundle check should reject: ${bad}`).toBeNull();
+    }
   });
 });
