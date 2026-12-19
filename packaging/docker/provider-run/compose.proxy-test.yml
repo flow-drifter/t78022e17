@@ -1,7 +1,9 @@
 # The runner image behind a proxy (#324). The runner sits on `inside`, a network with no route out;
 # its only way to the list server, on `outside`, is one of the two proxies on both networks: an
 # HTTP CONNECT proxy and a SOCKS5 proxy. proxy-test.sh runs `check` through each, and once without
-# a proxy, which must fail.
+# a proxy, which must fail. Docker picks both networks' subnets and the containers' addresses, so
+# the test works next to any other network on the host; proxy-test.sh reads each proxy's address
+# on `inside` once it is up.
 #
 # To try the image behind a real proxy instead: put its address in a cfg.json's `proxy`, run
 # `check` with this file's `runner` service (or a plain `docker run` on the proxy's network), and
@@ -41,10 +43,7 @@ services:
     volumes:
       - ./test-proxy.py:/srv/test-proxy.py:ro
       - ./port-open.py:/srv/port-open.py:ro
-    networks:
-      inside:
-        ipv4_address: 172.31.250.10
-      outside: {}
+    networks: [inside, outside]
 
   socks-proxy:
     <<: *python
@@ -56,10 +55,7 @@ services:
     volumes:
       - ./test-proxy.py:/srv/test-proxy.py:ro
       - ./port-open.py:/srv/port-open.py:ro
-    networks:
-      inside:
-        ipv4_address: 172.31.250.11
-      outside: {}
+    networks: [inside, outside]
 
   runner:
     image: ${IMAGE:?}
@@ -71,9 +67,6 @@ services:
 networks:
   inside:
     internal: true
-    ipam:
-      config:
-        - subnet: 172.31.250.0/24
   outside: {}
 
 volumes:

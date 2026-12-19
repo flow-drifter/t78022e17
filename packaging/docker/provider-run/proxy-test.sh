@@ -34,14 +34,27 @@ openssl x509 -req -in "$tls/server.csr" -CA "$tls/ca.pem" -CAkey "$tls/ca.key" -
     -days 1 -extfile "$tls/ext" -out "$tls/server.pem" 2>/dev/null
 chmod -R a+rX "$work"
 
+compose up --detach --wait lists connect-proxy socks-proxy
+
+# Docker picks the subnets, so a proxy's address on `inside` is known only once it is up. The
+# runner's config needs it as a number: Picket takes no host name for a proxy. The network is
+# named after the project, which COMPOSE_PROJECT_NAME can change, so read it from the container.
+inside_address() {
+    service=$1
+    docker inspect -f '{{(index .NetworkSettings.Networks (printf "%s_inside" (index .Config.Labels "com.docker.compose.project"))).IPAddress}}' \
+        "$(compose ps -q "$service")"
+}
+connect=$(inside_address connect-proxy):3128
+socks=$(inside_address socks-proxy):1080
+
 # One config per route: the `http` module, the test CA as the provider's trust store.
-python3 - "$work" <<'PY'
+python3 - "$work" "$connect" "$socks" <<'PY'
 import json, pathlib, sys
 work = pathlib.Path(sys.argv[1])
 ca = (work / "tls/ca.pem").read_text()
 proxies = {
-    "http": {"id": "http", "name": "HTTP CONNECT", "protocol": "http", "address": "172.31.250.10:3128"},
-    "socks5": {"id": "socks5", "name": "SOCKS5", "protocol": "socks5", "address": "172.31.250.11:1080"},
+    "http": {"id": "http", "name": "HTTP CONNECT", "protocol": "http", "address": sys.argv[2]},
+    "socks5": {"id": "socks5", "name": "SOCKS5", "protocol": "socks5", "address": sys.argv[3]},
     "direct": None,
 }
 for name, proxy in proxies.items():
@@ -57,9 +70,7 @@ for name, proxy in proxies.items():
 PY
 chmod a+r "$work"/cfg/*
 
-compose up --detach --wait lists connect-proxy socks-proxy
-
-for route in "http 172.31.250.10:3128 (proxy http)" "socks5 172.31.250.11:1080 (proxy socks5)"; do
+for route in "http $connect (proxy http)" "socks5 $socks (proxy socks5)"; do
     kind=${route%% *}
     out=$(compose run --rm runner check --module http --config "/cfg/$kind.json")
     printf '%s\n' "$out"
