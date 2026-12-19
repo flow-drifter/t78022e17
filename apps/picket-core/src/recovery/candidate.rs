@@ -22,7 +22,8 @@ use std::path::Path;
 use anyhow::Context;
 use rusqlite::{Connection, OpenFlags, params};
 
-use super::archive::{self, Kind, Limits, Manifest, Refusal, Unpacked};
+use super::archive::{self, Kind, Limits, Manifest, Refusal, Unpacked, diagnostic_id};
+use crate::util::sanitize_for_message;
 
 fn invalid(m: impl Into<String>) -> Refusal {
     Refusal::Invalid(m.into())
@@ -169,7 +170,10 @@ fn validate_in(
         ));
     }
     if let Some(why) = crate::instance::unsupported_release(&marker.confirmed_release) {
-        return Err(invalid(format!("the backup's {why}")));
+        return Err(invalid(format!(
+            "the backup's {}",
+            sanitize_for_message(&why, 512)
+        )));
     }
     let identity = crate::identity::Identity::load(&data.join(crate::identity::IDENTITY_DIR))
         .map_err(|e| invalid(format!("the backup's identity is unusable: {e:#}")))?;
@@ -206,8 +210,8 @@ fn validate_in(
             let provider: Option<String> = r.get(0)?;
             let name: String = r.get(1)?;
             let label = || match &provider {
-                Some(id) => format!("provider {id} secret {name}"),
-                None => format!("secret {name}"),
+                Some(id) => format!("provider {} secret {}", diagnostic_id(id), diagnostic_id(&name)),
+                None => format!("secret {}", diagnostic_id(&name)),
             };
             let Some(stored) = r.get::<_, Option<Vec<u8>>>(2)? else {
                 return Err(invalid(format!(
@@ -237,12 +241,21 @@ fn validate_in(
             i.severity == crate::config::validate::Severity::Error
                 && (i.code.starts_with("unknown_") || i.code == "bad_config")
         })
-        .map(|i| format!("{} {}: {}", i.entity, i.id, i.message))
+        .take(10)
+        .map(|i| {
+            // The validator's explanation can itself name a module or referenced entity.
+            format!(
+                "{} {}: {}",
+                i.entity,
+                diagnostic_id(&i.id),
+                sanitize_for_message(&i.message, 512)
+            )
+        })
         .collect();
     if !problems.is_empty() {
         return Err(invalid(format!(
             "this picket-core can't run the backup's configuration: {}",
-            problems.into_iter().take(10).collect::<Vec<_>>().join("; ")
+            problems.join("; ")
         )));
     }
     drop(c);
@@ -304,7 +317,7 @@ fn index_rows(c: &Connection, index_path: &Path, entries: u64) -> Result<(), Ref
                        AND f.size != b.size)
          LIMIT 1",
     )? {
-        return Err(invalid(format!("the backup lacks blob {b}, or holds it at another size")));
+        return Err(invalid(format!("the backup lacks blob {}, or holds it at another size", diagnostic_id(&b))));
     }
     // A blob of any kind but a feed file's is kept as its plain file, which edges are served.
     if let Some(b) = first(
@@ -374,7 +387,7 @@ fn index_rows(c: &Connection, index_path: &Path, entries: u64) -> Result<(), Ref
                     _ => {
                         return Err(invalid(format!(
                             "the backup lacks key-set file bundles/{dir}/{}, or holds another file under its name",
-                            f.file
+                            diagnostic_id(&f.file)
                         )));
                     }
                 }
@@ -410,7 +423,8 @@ fn plain_names(c: &Connection, entries: u64) -> Result<(), Refusal> {
         let (dir, file): (i64, String) = (r.get(0)?, r.get(1)?);
         if !archive::plain_name(&file) {
             return Err(invalid(format!(
-                "the backup's feed store {dir} names a segment {file:?}, which isn't a plain file name"
+                "the backup's feed store {dir} names a segment \"{}\", which isn't a plain file name",
+                diagnostic_id(&file)
             )));
         }
     }
@@ -423,8 +437,8 @@ fn plain_names(c: &Connection, entries: u64) -> Result<(), Refusal> {
             .map_err(|e| invalid(format!("a bundle_store row of the backup is unreadable: {e}")))?;
         if let Some(f) = files.iter().find(|f| !archive::plain_name(&f.file)) {
             return Err(invalid(format!(
-                "the backup's key set {dir} names a file {:?}, which isn't a plain file name",
-                f.file
+                "the backup's key set {dir} names a file \"{}\", which isn't a plain file name",
+                diagnostic_id(&f.file)
             )));
         }
     }

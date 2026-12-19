@@ -686,6 +686,22 @@ fn invalid(m: impl Into<String>) -> Refusal {
     Refusal::Invalid(m.into())
 }
 
+/// Unvalidated identifiers can contain arbitrary text. Keep at most 128 escaped bytes
+/// plus the ellipsis, without splitting a character or escape in stderr or recovery history.
+pub(super) fn diagnostic_id(id: &str) -> String {
+    let mut text = String::new();
+    for ch in id.chars() {
+        let start = text.len();
+        text.extend(ch.escape_debug());
+        if text.len() > 128 {
+            text.truncate(start);
+            text.push_str("...");
+            break;
+        }
+    }
+    text
+}
+
 impl From<io::Error> for Refusal {
     fn from(e: io::Error) -> Self {
         Refusal::Other(e.into())
@@ -991,11 +1007,12 @@ impl<R: Read> Ustar<R> {
             String::from_utf8(decode_ustar_path(&raw)).map_err(|_| invalid("an entry's name isn't UTF-8"))?;
         if !matches!(raw[156], TYPE_REGULAR | 0 | TYPE_CONTINUOUS) {
             return Err(invalid(format!(
-                "{name}: only regular files belong in a backup (links, directories, extensions and special files are refused)"
+                "{}: only regular files belong in a backup (links, directories, extensions and special files are refused)",
+                diagnostic_id(&name)
             )));
         }
         let size = parse_size(&raw[124..136])
-            .map_err(|e| invalid(format!("{name}: its size is unreadable: {e}")))?;
+            .map_err(|e| invalid(format!("{}: its size is unreadable: {e}", diagnostic_id(&name))))?;
         self.left = size.saturating_add((512 - size % 512) % 512);
         Ok(Some(UstarEntry { name, size }))
     }
@@ -1020,7 +1037,8 @@ fn read_manifest<R: Read>(
 ) -> Result<Manifest, Refusal> {
     if name != MANIFEST {
         return Err(invalid(format!(
-            "not a backup: its first entry is {name}, not {MANIFEST}"
+            "not a backup: its first entry is {}, not {MANIFEST}",
+            diagnostic_id(name)
         )));
     }
     if size > MAX_MANIFEST {
@@ -1036,7 +1054,7 @@ fn read_manifest<R: Read>(
 
 /// An entry's path under `data/` and what it holds, when a backup holds that path.
 fn data_path(name: &str) -> Result<(&str, Kind), Refusal> {
-    let not_held = || invalid(format!("{name}: not a path a backup holds"));
+    let not_held = || invalid(format!("{}: not a path a backup holds", diagnostic_id(name)));
     let rel = name
         .strip_prefix(DATA)
         .and_then(|r| r.strip_prefix('/'))
@@ -1181,7 +1199,7 @@ fn check_manifest(body: &[u8], limits: &Limits) -> Result<Manifest, Refusal> {
         return Err(invalid(format!(
             "the backup was made by picket-core {} with core.db schema version {}; this picket-core ({}) \
              restores schema version {} only and never migrates a database. Restore it with the release that made it",
-            m.core_version,
+            diagnostic_id(&m.core_version),
             m.core_schema,
             picket_api::release_version(),
             crate::db::schema::CORE.version
@@ -1201,7 +1219,7 @@ fn check_manifest(body: &[u8], limits: &Limits) -> Result<Manifest, Refusal> {
         if classify(&f.path) != Some(Kind::Listed) {
             return Err(invalid(format!(
                 "the manifest lists {}, which a backup doesn't hold",
-                f.path
+                diagnostic_id(&f.path)
             )));
         }
         if !seen.insert(f.path.as_str()) {
@@ -1422,6 +1440,10 @@ mod tests {
         let reg = TYPE_REGULAR;
         let l = Limits::default();
         assert!(refusal(src.path(), &[("data/core.db", b"db", reg)], &l).contains("first entry"));
+        assert_eq!(
+            refusal(src.path(), &[("bad\nentry", b"db", reg)], &l),
+            "not a backup: its first entry is bad\\nentry, not manifest.json"
+        );
         assert!(
             refusal(
                 src.path(),

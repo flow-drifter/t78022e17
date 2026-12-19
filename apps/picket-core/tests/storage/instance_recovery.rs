@@ -679,6 +679,64 @@ fn walkdir(d: &Path) -> Vec<PathBuf> {
     out
 }
 
+#[test]
+fn recovery_bounds_and_escapes_secret_identifiers() {
+    use picket_core::config::{SecretsKey, secrets};
+
+    const VALUE: &str = "synthetic-secret-value";
+    let (source, _, _, _) = common::init_dir();
+    let (target, _, _, _) = common::init_dir();
+    let origin = recovery::backup::Origin {
+        data_dir: source.path().to_owned(),
+        store_root: source.path().to_owned(),
+        core: None,
+    };
+    let refused = |reason: &str| {
+        let mut bytes = Vec::new();
+        recovery::backup::snapshot(&origin)
+            .unwrap()
+            .write(&mut bytes)
+            .unwrap();
+        let out = recover_dir(target.path(), &bytes);
+        assert_eq!(out.status.code(), Some(1));
+        let state = recovery::read_state(target.path()).unwrap();
+        assert_eq!(state.recent[0].phase, recovery::Phase::Rejected);
+        assert_eq!(state.recent[0].error.as_deref(), Some(reason));
+        assert_eq!(
+            String::from_utf8(out.stderr).unwrap(),
+            format!("picket-core: the backup was refused; nothing changed: {reason}\n")
+        );
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(VALUE));
+    };
+
+    let c = rusqlite::Connection::open(source.path().join("core.db")).unwrap();
+    let name = format!("admin\n{}", "é".repeat(1024));
+    c.execute(
+        "INSERT INTO secrets(name, value_enc, revision, updated_at) VALUES (?1, ?2, '1', 'now')",
+        rusqlite::params![name, VALUE.as_bytes()],
+    )
+    .unwrap();
+    refused(&format!(
+        "the backup's secret admin\\n{}... doesn't open with its secrets.key",
+        "é".repeat(60)
+    ));
+
+    // Opening the first row must still use its full, unescaped name to reach the provider row.
+    let key = SecretsKey::load(source.path()).unwrap().unwrap();
+    let sealed = secrets::seal(Some(&key), &name, VALUE).unwrap();
+    c.execute("UPDATE secrets SET value_enc = ?1", [sealed]).unwrap();
+    c.execute(
+        "INSERT INTO provider_secrets(provider_id, name, value_enc, version, updated_at)
+         VALUES (?1, ?2, zeroblob(65536), 1, 'now')",
+        rusqlite::params![format!("p\r{}", "x".repeat(1024)), "refresh\u{1b}\t\\n"],
+    )
+    .unwrap();
+    refused(&format!(
+        "the backup's provider p\\r{}... secret refresh\\u{{1b}}\\t\\\\n is larger than core stores one",
+        "x".repeat(125)
+    ));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn provider_secrets_in_recovery_are_checked_without_administrator_secrets() {
     use picket_core::config::SecretsKey;
@@ -776,6 +834,40 @@ async fn invalid_backups_are_refused_and_change_nothing() {
         "missing module",
         repack(&d, &m, |_| {}),
         "can't run the backup's configuration",
+    ));
+    // These identifiers can reach a refusal before their format has been checked.
+    let raw = format!("bad\n{}", "x".repeat(4096));
+    let shown = format!("bad\\n{}...", "x".repeat(123));
+    for (what, sql) in [
+        ("provider id", "UPDATE feed_providers SET id = ?1, module = ?1"),
+        (
+            "blob id",
+            "INSERT INTO blobs(blake3, kind, size, created_at) VALUES (?1, 'bundle', 1, 'now')",
+        ),
+        ("segment name", "UPDATE feed_segments SET file = ?1"),
+        (
+            "key-set name",
+            "UPDATE bundle_store SET files_json = json_set(files_json, '$[0].file', ?1)
+             WHERE damaged IS NULL AND json_array_length(files_json) > 0",
+        ),
+        (
+            "damaged key-set name",
+            "UPDATE bundle_store SET damaged = 'test', files_json = json_set(files_json, '$[0].file', ?1)
+             WHERE json_array_length(files_json) > 0",
+        ),
+    ] {
+        let (d, m) = fresh(what);
+        rusqlite::Connection::open(d.join("data/core.db"))
+            .unwrap()
+            .execute(sql, [&raw])
+            .unwrap();
+        cases.push((what, repack(&d, &m, |_| {}), &shown));
+    }
+    let (d, m) = fresh("manifest-path");
+    cases.push((
+        "manifest path",
+        repack(&d, &m, |m| m.files[0].path.clone_from(&raw)),
+        &shown,
     ));
     // Another release's schema.
     let (d, m) = fresh("schema");
@@ -952,6 +1044,12 @@ async fn invalid_backups_are_refused_and_change_nothing() {
             done.error.as_deref().is_some_and(|e| e.contains(want)),
             "{what}: {done:?}"
         );
+        if want == shown {
+            for message in [stderr.as_ref(), done.error.as_deref().unwrap()] {
+                assert_eq!(message.lines().count(), 1, "{what}");
+                assert!(message.len() < raw.len(), "{what}: unbounded diagnostic");
+            }
+        }
         let kept_feeds: i64 = rusqlite::Connection::open(target.path().join("core.db"))
             .unwrap()
             .query_row("SELECT count(*) FROM feeds", [], |r| r.get(0))
