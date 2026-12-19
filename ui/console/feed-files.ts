@@ -181,7 +181,7 @@ const EXPORT_HEADER_LINES = [
 ] as const;
 
 function matchesExportHeaderLine(line: string, index: number, prefix: string): boolean {
-  if ((line[0] !== "!" && line[0] !== "#") || line[1] !== " ") return false;
+  if (!line.startsWith("! ") && !line.startsWith("# ")) return false;
   const rest = line.slice(2);
   return index === 0 ? rest === prefix : rest.startsWith(prefix);
 }
