@@ -1,0 +1,131 @@
+import { ListOrdered } from "lucide-react";
+import { OrderButtons } from "./actions";
+import type { Entry, Values } from "./catalog";
+import { proxyAllows } from "./connections";
+import { groupServers, presetsFor } from "./layers";
+import type { DetailProps } from "./inventory";
+import { fmt } from "./model";
+import { Choice, FactList, GatewayLabel, LinkRow, Section, SettingsGroup } from "./shared";
+
+function endpoint(v: Values) {
+  const ip = String(v.ip ?? "");
+  return `${String(v.transport)} · ${(ip.includes(":") ? "[" + ip + "]" : ip)}:${String(v.port)}`;
+}
+
+// Captured examples belong to the endpoint. A newly entered address has no history.
+const observations: Record<string, [number, number, number]> = {
+  "DoT · 9.9.9.9:853": [84, 0, 11.2],
+  "DoT · 149.112.112.112:853": [14, 2, 36.8],
+  "DoT · 1.1.1.1:853": [144, 0, 8.4],
+  "DoT · 1.0.0.1:853": [71, 0, 12.5],
+  "DoT · [2606:4700:4700::1111]:853": [32, 0, 14.1],
+  "DoT · [2606:4700:4700::1001]:853": [27, 1, 19.3],
+  "DoH · 1.1.1.1:443": [53, 0, 10.6],
+};
+
+function observation(v: Values) {
+  const key = endpoint(v);
+  if (!Object.hasOwn(observations, key)) return;
+  const quad9 = v.ip === "9.9.9.9" || v.ip === "149.112.112.112";
+  const host = v.transport === "DoH" ? "cloudflare-dns.com" : quad9 ? "dns.quad9.net" : "one.one.one.one";
+  if (host === v.host && (v.transport !== "DoH" || v.path === "/dns-query")) return observations[key];
+}
+
+// Only model Internet routes for the demo resolver addresses. A custom resolver
+// could be on a LAN or VPN. Production needs the actual route from each sender.
+const wanAddresses = new Set(presetsFor("groups", {}).flatMap(({ id }) =>
+  groupServers(id, { preset: id, configuration: "example" }).map((s) => s.values.ip),
+));
+
+function sourceFor(ctx: DetailProps) {
+  const [selected, setSource] = ctx.healthSource;
+  const edge = ctx.data.edges.find((e) => e.id === selected);
+  const source = edge?.id ?? "core";
+  const picker = <Choice small label="Health source" value={source} onChange={setSource} options={[
+    ["core", "Picket Core"],
+    ...ctx.data.edges.map((e) => [e.id, <GatewayLabel key={e.id} data={ctx.data} edge={e.id} />] as [string, React.ReactNode]),
+  ]} />;
+  const offline = edge && !edge.online;
+  const missing = source === "e-home" ? "IPv6" : source === "e-office" ? "IPv4" : undefined;
+  function routeFor(proxyId?: Values[string]) {
+    const proxy = ctx.data.proxies.find((p) => p.id === proxyId);
+    function inspect(v: Values) {
+      if (offline) return { state: "Offline" };
+      if (proxyId) {
+        if (!proxy || !proxyAllows(proxy.values, source)) return { state: "Skipped", reason: "Proxy access is disabled." };
+        // The proxy makes the onward connection. Direct samples do not describe this path.
+        return { state: "No data" };
+      }
+      const ipv6 = String(v.ip).includes(":");
+      if (wanAddresses.has(v.ip) && missing === (ipv6 ? "IPv6" : "IPv4"))
+        return { state: "Skipped", reason: `No ${missing} route from this gateway.` };
+      const sample = source === (ipv6 ? "core" : "e-home") ? observation(v) : undefined;
+      if (!sample) return { state: "No data" };
+      const state = sample[1] ? <span className="amber">{sample[1]} {sample[1] === 1 ? "error" : "errors"}</span>
+        : <span className="green">Healthy</span>;
+      return { state, sample };
+    }
+    return { proxy, inspect };
+  }
+  return { picker, routeFor };
+}
+
+type Props = { item: Entry; ctx: DetailProps };
+
+export function EndpointHealth({ item, ctx }: Props) {
+  const { picker, routeFor } = sourceFor(ctx);
+  const groups = ctx.data.groups.filter((g) => g.id === item.owner || g.values.members?.includes(item.id));
+  const routes = new Set(groups.map((g) => g.values.proxy || ""));
+  if (!routes.size) routes.add("");
+  return <Section title="Endpoint health" action={<small>Last 24 hours</small>}>
+    {picker}
+    <FactList rows={[["Endpoint", endpoint(item.values)]]} />
+    {Array.from(routes, (id) => {
+      const { inspect, proxy } = routeFor(id);
+      const { state, sample, reason } = inspect(item.values);
+      return <div key={String(id)}>
+        {(id || routes.size > 1) && <p>{proxy ? `Via ${proxy.name}` : "Direct"}</p>}
+        {sample ? <FactList rows={[
+          ["Queries", fmt(sample[0])], ["Errors", <span className={sample[1] ? "amber" : "green"}>{fmt(sample[1])}</span>],
+          ["Median response", `${sample[2]} ms`],
+        ]} /> : <p>{reason ? `Skipped · ${reason}` : state === "Offline" ? "Gateway offline." : "No recorded queries for this endpoint."}</p>}
+      </div>;
+    })}
+  </Section>;
+}
+
+function standalone(v: Values, upstreams: Entry[]) {
+  return (v.members as string[]).flatMap((id) => upstreams.filter((s) => !s.owner && s.id === id));
+}
+
+export function ServerList({ item, ctx }: Props) {
+  const servers = ctx.data.upstreams;
+  const ordered = [...servers.filter((s) => s.owner === item.id), ...standalone(item.values, servers)];
+  const failover = item.values.strategy === "Failover";
+  const { picker, routeFor } = sourceFor(ctx);
+  const { inspect, proxy } = routeFor(item.values.proxy);
+  const rows = ordered.map((s) => ({ ...s, ...inspect(s.values) }));
+  const reason = rows.find((s) => s.reason)?.reason;
+  return <Section title={failover ? "Failover order" : "Endpoint health"} action={<small>Last 24 hours</small>}>
+    {picker}
+    {proxy && <p>Via {proxy.name}</p>}
+    {reason && <p>{reason}</p>}
+    {rows.map((s, i) => <LinkRow key={s.id} page="upstreams" go={ctx.go} id={s.id}
+      label={<span className="endpoint-name">{failover && `${i + 1}. `}{s.owner ? `${String(s.values.transport)} ${String(s.values.ip)}` : s.name}</span>} meta={s.state} />)}
+  </Section>;
+}
+
+export function Failover({ preset, values, upstreams, change }: {
+  preset: string[]; values: Values; upstreams: Entry[]; change: (ids: string[]) => void;
+}) {
+  const servers = standalone(values, upstreams);
+  if (values.strategy !== "Failover" || preset.length + servers.length < 2) return null;
+  return <SettingsGroup title="Failover order" icon={ListOrdered} summary={`${preset.length + servers.length} servers`}>
+    <p>{preset.length ? "Preset servers run first in their fixed order. " : ""}Try each server in order until one answers.</p>
+    {preset.map((name, index) => <div className="provider-order" key={name}><span>{index + 1}. {name}</span></div>)}
+    {servers.map(({ id, name }, index) => <div key={id} className="provider-order">
+      <span>{preset.length + index + 1}. {name}</span>
+      {servers.length > 1 && <OrderButtons name={name} index={index} items={values.members as string[]} move={change} />}
+    </div>)}
+  </SettingsGroup>;
+}

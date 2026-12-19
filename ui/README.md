@@ -1,59 +1,33 @@
-# Picket web UI
+# Picket web console
 
-The web UI of picket-core uses React, TypeScript, Vite, Tailwind CSS, shadcn/ui
-(Radix), TanStack Query / Router, Recharts, and CodeMirror 6.
-Hey API generates types from the checked-in document. The client uses native `fetch`.
-`npm run build` writes `ui/dist`, which picket-core embeds with rust-embed (debug builds read it from disk).
+The normal build and offline demo use the same React screens in [console](console/README.md).
+They currently run with sample data. Changes stay in memory and reset on reload.
+Do not use real credentials. Core's API still operates independently.
+[Live access](https://github.com/flow-drifter/t78022e17/issues/993) and
+[test restoration](https://github.com/flow-drifter/t78022e17/issues/994) are tracked under
+[the redesign checklist](https://github.com/flow-drifter/t78022e17/issues/932).
 
 ## Commands
 
-Use Node ≥ 26.15.0 (the exact version in the repository’s `.node-version` in CI).
-
-The `typescript-native` alias supplies the TypeScript 7 compiler used by the build and typecheck
-scripts. `typescript` stays on 5.9.3 for the compiler API used by ESLint and Hey API.
-Invoke the compiler through the npm scripts to select it explicitly.
+Use the Node version pinned in the repository's `.node-version`. Run these commands in `ui`.
 
 ```sh
-export PATH=$HOME/.local/opt/node/bin:$PATH
-npm ci            # install the pinned dependencies (package-lock.json)
-npm run lint      # eslint (no warnings allowed)
-npm run typecheck # TypeScript only; build also runs it once
-npm run build     # type-check and build ui/dist
-npm test          # vitest: API client, schema forms, every page and the main flows
-./node_modules/.bin/playwright-core install --only-shell chromium  # install the layout test browser once
-npm run test:layout  # check desktop, tablet and phone layouts in Chromium
-npm run dev       # dev server; proxies /api to PICKET_CORE_DEV_URL
+npm ci
+npm run dev           # Local demo, also available as npm run demo
+npm run build         # Type-check and build ui/dist for Core
+npm run build:console # Self-contained target/console/Picket.html in the repository root
+npm run lint
+npm test -- --maxWorkers=8
+./node_modules/.bin/playwright-core install --only-shell chromium
+npm run test:layout   # Check the built ui/dist under the Core content security policy
+node console/verify-consistency.mjs
+node console/verify-links.mjs
+node console/verify-volume.mjs
 ```
 
-`PICKET_CORE_DEV_URL` defaults to `https://127.0.0.1:8443`; a test instance runs as an ordinary
-user with `picket-core init --data-dir <dir> --web-port 18443 --edge-port 17443` and
-`picket-core run --data-dir <dir>` (the first admin password is in `<dir>/initial-password`).
-
-The proxy verifies core's certificate and host name, except when `PICKET_CORE_DEV_URL` names a
-loopback IP address (`127.0.0.0/8` or `[::1]`): a test instance's managed certificate names core,
-not the loopback address. A name such as `localhost` is always verified. Plain `http://` is
-accepted only for a loopback address. Anything else stops `npm run dev` with a message saying
-what is wrong. Builds, tests and `npm run demo` don't read the setting.
-
-To use a core on another machine, give a name its certificate holds and have Node trust the CA
-that issued it. For core's managed certificate that is its LAN CA root: `lanca/ca.crt` in core's
-data directory, or `/lanca/ca.pem` from its downloads port with its fingerprint checked against
-the LAN CA page's.
-
-```sh
-NODE_EXTRA_CA_CERTS=/path/to/picket-lan-ca.pem PICKET_CORE_DEV_URL=https://core.home.arpa:8443 npm run dev
-```
-
-### Checking side-by-side fields
-
-Use `FieldGrid` from `src/components/patterns/field.tsx` around adjacent fields to align their
-controls when help wraps or an error appears. Add a case to the `forms` table in the
-`side-by-side fields` test in `scripts/layout.test.mjs`. Give the demo path, accessible form
-or dialog name, button name for a dialog, and expected pairs of field labels in reading order.
-For conditional fields, open the relevant state before checking the row.
-
-Run `npm run test:layout`. Chromium checks label and control alignment within one CSS pixel
-at 640 and 1440 px, then checks stacking and horizontal overflow at 390 px.
+The embedded build uses external scripts, styles and fonts. Keep the standalone HTML for offline review.
+The API client, event handling, simulator and shared models retain independent tests.
+See [the console guide](console/README.md) for the remaining browser checks.
 
 ## The API types
 
@@ -73,245 +47,3 @@ CI fails on drift: core's unit test `the_uis_document_is_the_codes` fails while
 
 The version-scoped npm overrides keep Hey API’s generator on patched releases of
 `js-yaml`, `cross-spawn` and `semver`. Remove them when the upstream pins are updated.
-
-Entity forms are rendered from the bundled document's component schemas, so a new field in core
-shows up in the UI after this step without UI code.
-
-## Rules the code keeps
-
-- Text from outside core is React text only; control, bidi and zero-width characters are shown
-  escaped (`SafeText`, `lib/text.ts`). ESLint forbids `dangerouslySetInnerHTML`, `innerHTML`
-  and `eval`.
-- Every mutating request carries `X-Picket-UI: 1` and a JSON body (`api/http.ts`).
-- No inline scripts, no `data:` assets other than images: the build works under core's CSP.
-- Endpoints and chart series core doesn't serve yet are listed in one registry,
-  `src/api/availability.ts`. Only those show "not available yet" while core answers `404` (no such
-  endpoint) or `422 unknown series`; the same answer for anything else is an error, so a typo in a
-  path or series shows. Core's `501` is always "not available yet". A chart leaves out a registered
-  series core doesn't record yet and names it below the chart. Core 826b4d6 (wave 5) serves every
-  endpoint and records every series the screens use, so the registry is empty; add an entry when a
-  screen is built ahead of core again.
-- Every series core records or receives is charted or listed on a page: core's OpenAPI document
-  lists them (`MetricSeries`, from its series registry), and `src/pages/metrics-coverage.test.tsx`
-  renders the metrics pages against a mock core that answers every series with data and fails on
-  a series none of them draws (or lists it as an exception, with why). Charts, tables and figures
-  name the series they draw in `data-rendered` (a derived line, such as `fw.entries ÷ fw.max`,
-  names its sources). Core's drift test keeps `src/api/openapi.json`'s catalog current.
-- Wave-5 screens read core's real shapes through the generated client: the query log (attribution
-  `state` with roles and `by`, the `response` reply, the upstream `answer`, lookups with their
-  `detail` object shown as JSON text as an alert's, trial would-blocks, the checks), `top`, devices (`ptr`/`dhcp_name` are null: core learns no PTR or DHCP
-  names), the device and profile views, trial results with core's own `limits`, alert evidence
-  (copies, counts with their "other" rows, answers, `wire_mismatch` examples; **Download as fuzz
-  case**, an answer's or reply's wire and the whole evidence download as files), lookup modules and
-  presets, a provider's status, Test now (core answers with the self-test's result; its `409`
-  "provider is being reloaded", while core's lookups haven't loaded the last save, shows under
-  the actions with Retry) and flush,
-  temporary allows (paged per state: `active`, `recent`; `revoked` is its own state: the edge
-  acknowledged the revoke and its end isn't logged yet), the DNSSEC queue and results (paged,
-  Bogus by default) and the extension builds. Devices show the MACs core currently knows (`macs`,
-  core 07acc1c: nothing inferred): a device's own (`mac`: its key, or for a device keyed by a
-  client name the first MAC of the client entry with that name now) with the private-MAC and
-  Hyper-V marks, none for a client name no entry has now or whose entry lists none, and an
-  address-keyed device's (`mac` null) as "seen at its address", since it may be another device's;
-  **Add as client** takes the device's own MAC, else its addresses, never a MAC seen at its
-  address, and offers a device keyed by a former client's name under that name. The device and
-  profile views list their allows with their state, as of each edge's last report (core's summary
-  has no `revoke_pending`: the device's page in Client Devices shows a pending revoke); the trial graph follows the
-  edge selector (core 720be97 counts would-blocks per edge). An alert raised from records of
-  several edges (`edge` null where its kind's details show the records had an edge:
-  `category_blocked`, `category_answered`, `dnssec_bogus`, `upstream_disagrees`) says "several
-  edges"; a `category_blocked` alert lists what blocked the query: its feeds (`details.feeds`) or its sync lookup providers (`details.providers`:
-  category, score, reason, verdict cached or fresh, detail).
-- Alert evidence is paged with core's cursor, newest stored first (core c58ba80: the order core
-  stored the copies, not their event times; 100 copies a page, **Load older copies**, core's
-  `total` as the last page read gives it); when every older copy is loaded and core counts more,
-  they were stored after the first page was read, and **Show the newest** reads the pages again
-  from a fresh first page. The counts, examples and rule come with the first page; **Download
-  evidence** reads every page (500 a request) and saves them joined; a read that copies came in
-  during (totals or count differ, or the newest copy changed by the end) is made again, up to 3
-  times, then saved with a warning. An open copy stays open by its record (edge, boot, seq) as
-  newer copies shift the rows. It's read again only when an `alert` event lists its alert (not
-  deleted; core 4e4f53d lists it for new evidence too) or lists only some (`alerts_truncated`), at
-  most every 30 s, the loaded pages in order.
-- Live events (core's `UiEventFrame`): `alert` (coalesced since core a3eb6d5: the alerts changed
-  since the previous one, at most 64 listed) re-reads the alert views and the lists alerts change
-  once per event; `feed_run` (coalesced too: the runs stored, at most 64 listed) the feed
-  statuses, the provider views, every feed's status, checks and schedule (a check changes them
-  without storing a run) and each listed run's feed's runs and entries, and places the run for
-  its feed (a closed editor's cached file marked stale by a later save, an open editor's save
-  result); when the event lists only some (`runs_truncated`), every feed's views, every closed
-  editor's file stale, and an open editor reads its runs;
-  `temp_allow` re-reads the allows lists of the edges it names and the device and profile views; `dnssec` the queue and the results lists of the
-  outcomes it counts (or every outcome's), the newest rows alone past one page, at most one read
-  every 2 s (`refreshPagedLists`: stored results never change); `dnssec_queued` (every other
-  change to the queue: checks queued, joined, retried, waiting, ended, dropped, stamped) the DNSSEC
-  queue;
-  `lanca` (a root `rotated`, naming the `previous` root it replaced) the
-  settings and the identity; `lanca_served` (what an edge's DoT or DoH serves may have changed,
-  sessions starting and ending included) the settings. An instance recovery sends no event: it
-  restarts core, and a page that finds another `dataset` in core's identity when its socket opens
-  again reads everything (as a reconnect or `lagged` does), drops closed editors' cached files,
-  resets an open editor from a file read (a recovered file keeps the backup's save time), and
-  sends its changes with the dataset it loaded with, which core refuses (decision record 0240).
-  Temporary allows, DNSSEC results
-  and the DNSSEC queue poll (60 s) only while the event socket is down, and with a bundle's build
-  status and core's identity read once more when it first opens (`READ_ON_OPEN`: a read answered
-  before core subscribed the socket can miss an event). Each time the socket opens, core's
-  identity `version` is compared with the one the page loaded with; when they differ, a banner
-  offers Reload (never automatic: drafts could be lost).
-- Paged lists (query log, temporary allows, DNSSEC results) keep their rows on an error: a failed
-  refresh shows above them, a failed "Load more" below, with Retry for that page. Polling and the
-  focus refetch read the loaded page while one is loaded; past that (a refetch would read every
-  loaded page again), they read the newest rows alone, a page or more until they meet the loaded
-  ones, and join them, so new rows show and older pages stay. Five pages that meet none replace the
-  list, and "Load older" reads on from them. A reconnect, a return to a stale
-  list and Retry read every loaded page again; after an instance recovery the list starts empty
-  (`usePagedList`, `withNewest` in `api/queries/paged.ts`).
-- The LAN CA page shows the current root (fingerprint, zones, when it was made, DER and PEM),
-  **Edge certificates** (what each edge's DoT and DoH serve now:
-  the current root, another root, no certificate yet, or its edge offline; `lanca.listeners`,
-  read again on `lanca_served`) and the zones, editable: a change is a new root, confirmed after
-  a warning (trusted again on every device; edges re-issue their certificates by themselves; core
-  drops the old root at once and waits for no edge, #160; the confirmation lists those
-  that are offline or not on the current root, and offers the change all the same), sent
-  as `{lanca: {zones, rotate_from}}`, `rotate_from` the root the draft was edited against (core
-  c58ba80 rotates only with it). A dirty draft whose root another change replaced says so (naming
-  the root it replaced, from core's `lanca` event) and offers Reload or Keep my zones; a clean one
-  follows. The done alert names the root replaced. No change is offered while
-  core's clock isn't synchronised (`clock_synced`, said why; the tab reads the settings every 30 s
-  until it is, as core sends no event). Core's `409 lanca_root_changed` (a root replaced
-  meanwhile) shows the root core has now, and **Reload settings**
-  puts the draft on it to decide again; `503 unavailable` (the
-  clock) and `422` (names to move first, with the two-step path; zones core won't take) show in
-  words. An answer lost after core may have committed (no answer, any other
-  5xx) is judged by the settings read again: a new root for the zones shows as done, the same
-  root as not known yet (a later new root for the zones shows as done), none readable says how
-  this browser gets the new root; a `200` naming the same root says nothing changed. The warning
-  and the done alert say devices fail as soon as their edge re-issues, and, with `web.tls`
-  managed, that this browser loses the page on its next connection (install the root now, accept
-  the browser's certificate warning once, read `lanca/ca.crt` in core's data directory, or get it
-  over `downloads.http_port` when set). No other settings form sends the zones, and "Keep my changes" never
-  merges them.
-- Config export and restore: one export and one restore at a time (`409`), a document of at most
-  1 GiB (`413`; a larger file is refused before it is sent), room on the data disk (`507`), and
-  core's `422` (a part too large to export, a malformed document, other `lanca.zones`: change them
-  under LAN CA first, a bad reference with its issues, a newer format) shown in words; a restore
-  lists the secrets still missing a value and core's warnings (a committed restore is always a
-  `200`, its edges' configs that couldn't be rendered yet among the warnings), and everything cached is read
-  again, reads still in flight replaced (on core's answer or its `restore` event, whichever comes
-  first: both carry the restore's `generation`; reconnects and `lagged` do the same). Before sending, the document's top level is read in chunks for `format_version`
-  in any key order (up to 64 MiB; past that, or when it's cut short, the page warns and core
-  checks); a feed export, a non-object or a top level without `format_version` is turned away.
-  The export shows its progress against core's `Content-Length` and Cancel ends it (core frees its
-  export slot); it's held in memory until saved, so very large exports are best downloaded on a
-  desktop browser. Manual files travel as base64 chunk lists.
-- Edit forms compare live data with the value they were edited from: a clean form follows new
-  data, a dirty one keeps its draft and offers Reload or Keep my changes (`lib/merge.ts`; fields
-  core checks together, such as a profile's `block` and `trial_bundles`, merge as one value).
-  Every write to an entity runs in one queue per entity (`serialised` in `api/queries.ts`):
-  read-modify-write actions (Add to bundle…, Enforce, Disable, …) read the entity fresh in their
-  turn, and a form save is sent only while the entity still equals the form's base.
-- A manual feed's file is never in React state or refetched by events: the editor keeps it in
-  CodeMirror, its base is the save its last save returned (version and `saved_at`), and imports
-  and restores are read from the chosen `File` and sent as a `Blob` built once from bounded parts
-  (`lib/import-file.ts`). An import core couldn't take is refused before the file is read: a
-  JSON export up to 32 times the download size cap, anything else (sent as `{"file": …}`) up to
-  the cap itself, read from the settings (core's default, 256 MiB, when they can't be read).
-  Saves are placed by core's save time alone (`pages/manual-line.ts`): every write returns it, a
-  run carries it as `updated_at`, a `feed_run` event as `saved_at`; versions are content hashes
-  and repeat. A page write that ends without a save to wait for (failed, unchanged) has open
-  editors read the runs again. The feed's status gives the file's version without its content
-  (an import's `base_version`) and `manual_retry_at` (a run is coming, or none is).
-- Views that show heavy jobs follow `job` events (System, Build now, a manual save's run) and
-  poll only as a fallback: while the event socket is down, or for what no event covers (a
-  provider check, the light lane). A report can be missed (a reconnect, `lagged`, a `job`
-  event's `dropped`), and those re-read the statuses: a held report of a running job ends once a
-  status read sent after it arrived says the job isn't running (`api/order.ts` orders reports and
-  reads). Build now follows its build from the click, so events that come before the request's
-  answer count, and a status read after the answer that shows no build ends it.
-- Import… sends feed settings only for a file that declares none (core refuses, `422` naming the
-  field, one that differs from an export's) and shows core's issues in the dialog.
-- Every `limit` the UI sends is a constant inside core's bounds (core 07acc1c refuses one outside
-  with 400: 1 to 500, 1 to 100 on `top`). A feed provider's Backtest takes Days (1 to 60, default
-  7) and k (0.1 to 50; blank for each of 1, 2, 3 and 5), bounded by core's document
-  (`queryRange` in `lib/openapi.ts`): a value outside is refused in the form, with the range, and
-  nothing is sent.
-- Device views link `/clients/device?key=…`; core serves the UI document for dotted paths too, so
-  `/clients/device/192.168.1.20` works as well.
-
-## Tests
-
-Every request a test makes is checked against core's OpenAPI document and the rules core adds
-(ids it refuses, the enums its query types take, an import's settings against an export's or the
-feed's): `src/test/contract.ts`. A mock route that answers 2xx to a request core would refuse
-fails the test; a route that answers 4xx, or says it `refuses` (it answers core's `422` itself),
-isn't checked. Query values are checked against the document's parameter schemas (core 720be97
-types them: enums, whole numbers, required ones; core 07acc1c bounds them: every `limit` 1 to 500,
-1 to 100 on `top`, the backtest's `days` 1 to 60 and `k` 0.1 to 50, else 400). The rules beyond
-the document are modelled too: the refusals of `logs`, `top`, `query-summary`, `trial-results`,
-`temp-allows`, `dnssec/*` and the evidence's cursor (400s, among them a cursor core didn't give,
-and 422 for a window past the query-log retention; the evidence's cursor is core c58ba80's, a
-copy's row id), the preset body limit, PUT `settings`' `lanca.zones` (in core's order: `422` for
-zones core won't take, without `lanca.rotate_from` (or with null) or for orphaned names, `409
-lanca_root_changed` for a replaced root, `409 conflict` for a previous root in use, `503` while
-the clock isn't synchronised) and a restore's format (0 and newer ones refused) and zones. For PUT
-`settings`, Test now and the evidence, a mock's error answers are checked too: a status or error
-code core's handler doesn't give there, or not for this request (a `409` whose code the state
-decides), fails the test. So do a restore's answer without its `generation`, and a `lanca`,
-`lanca_served`, `dnssec_queued`, `restore`, `job`, `alert` or `feed_run` frame a test emits in a
-shape core doesn't send, or a coalesced list core wouldn't fill so (64 listed when truncated, every
-change listed otherwise: `src/test/events.ts` builds these frames and `job`'s). A GET route
-marked `pure` (its body function only reads the test's state) answers the rules that need core's
-state, such as the current LAN CA root. Core's manual feed (content-hash versions, save times in writes, runs and `feed_run`
-events, 409s, the run row written when a run ends, `status.busy`, `manual_retry_at`, imports) is
-mocked in `src/test/manual-core.ts`; other stateful mocks live with their tests.
-
-Fixtures are captured from real cores: `src/test/fixtures/core.json` (its `/settings` carries the
-LAN CA view in core c58ba80's shape), and the wave-5 answers in `src/test/fixtures/w5.json`
-(`src/test/core-w5.ts`), captured whole by `scripts/capture-w5.mjs` from a core built from this
-repository, with data (manual feeds, a block and a trial bundle, a profile, a disabled feed
-provider, a lookup provider asking a `quad9` group and a block by it, records posted through the
-edge API by two fake edges, a UniFi controller listing the tablet and two other MACs, devices keyed
-by names no controller lists, a session acknowledging a revoke and reporting its certificates'
-root, a LAN CA rotation with core's refusals, every kind of `limit` and the backtest's `days` and
-`k` out of range, a second core whose clock isn't synchronised, and the UI events core sent
-meanwhile, among them a burst of alerts raised and bulk-deleted whose `alert` events list only
-some). Run it from the repository root with a debug build of core, a new work directory (the
-script empties it) and the output file:
-
-```sh
-cargo build -p picket-core
-node ui/scripts/capture-w5.mjs target/debug/picket-core "$(mktemp -d)" ui/src/test/fixtures/w5.json
-```
-
-It replaces this machine's work directory, network addresses and MACs before it writes the file.
-`src/test/w5-shapes.test.ts` checks every capture against core's OpenAPI document, so a change to
-a captured answer's shape fails until the fixture is captured again. The mock core answers
-GETs from both when a test gives no route of its own; lookup providers with live defaults are
-mocked as intents, resolved from those captured layers, in `src/test/lookup-core.ts`; feed providers
-and feeds (#70) in `src/test/feed-core.ts`, from this release's defaults, the captured download
-modules and the feed presets. Tests of the "not available yet" mechanism register
-endpoints and series for themselves (`src/test/registry.ts`).
-
-## Explore UniFi in the demo
-
-Run `npm run demo` from `ui/`. The demo simulates the controller and keeps
-edits in memory until the server restarts. Use sample values only.
-
-- In **Client Devices**, compare the workstation and VMs on port 7 with
-  the Kids console on port 5. The Family laptop has conflicting groups.
-  Remove Work to see the effect on its DNS access.
-- In **Alerts**, open the security alert for the console and
-  `telemetry.badcdn.example`. Its first matching query was 48 hours before
-  the alert. Select **Compare current location** to see the saved port
-  beside the latest report for that MAC. The original port stays with the
-  alert even if the controller reports a different location.
-- In **Networks**, try assigning a profile to Lab, preview the affected
-  sensor, then check the Home network's IPv4 and IPv6 results.
-- In **UniFi Devices**, compare the new access point awaiting adoption
-  with the gateway's tag and destination checks.
-- In **Profiles**, open Default to review block bundles, blocked replies
-  and assignments across both edges. The edge filter limits the list
-  counts. Edits still affect every assignment of the shared profile.
-  Cabin is offline and has not confirmed activation.
-- Demo writes simulate immediate verification. They never reach UniFi.

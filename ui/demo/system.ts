@@ -1,3 +1,4 @@
+import { required } from "./required";
 // The demo's System area (DESIGN §10, area 5): what Overview, Status, Settings, Secrets, History
 // and the password form read and save, in core's shapes. Settings are kept per stored key the way
 // core keeps them; secrets can be stored and deleted, and a delete is refused while a provider
@@ -237,6 +238,7 @@ function settingsIssues(patch: Rec) {
   const issues: unknown[] = [];
   for (const key of ["web.port", "downloads.port", "downloads.http_port", "metrics.port", "edge_api.port"]) {
     const [section, field] = key.split(".");
+    if (!section || !field) continue;
     const v = (patch[section] as Rec | null | undefined)?.[field];
     if (v === undefined || v === null) continue;
     if (typeof v !== "number" || !Number.isInteger(v) || v < 1 || v > 65_535) issues.push({ severity: "error", entity: "settings", id: key, field: null, code: "bad_setting", message: `${key} must be a port from 1 to 65535` });
@@ -246,7 +248,7 @@ function settingsIssues(patch: Rec) {
 
 /** The secret names a value refers to as `${secret:name}`. */
 function refs(value: unknown, out = new Set<string>()): Set<string> {
-  if (typeof value === "string") for (const m of value.matchAll(/\$\{secret:([^}]*)\}/g)) out.add(m[1]);
+  if (typeof value === "string") for (const m of value.matchAll(/\$\{secret:([^}]*)\}/g)) out.add(m[1] ?? "");
   else if (Array.isArray(value)) for (const v of value) refs(v, out);
   else if (value !== null && typeof value === "object") for (const v of Object.values(value)) refs(v, out);
   return out;
@@ -272,6 +274,14 @@ function line(name: string, labels: Record<string, string>, q: URLSearchParams, 
   const start = Math.floor((now / 1000 - span) / step) * step;
   const n = Math.ceil(span / step);
   return { step, line: { name, labels, edge: null, points: Array.from({ length: n }, (_, i) => [start + i * step, Math.max(0, Math.round(base * shape(i, n)))] as [number, number]) } };
+}
+
+// An edge-filtered chart represents just that gateway's readings.
+function dnsMetric(name: string, q: URLSearchParams, now: number, base: number, shape: (i: number, n: number) => number) {
+  const edge = q.get("edge");
+  if (!edge) return line(name, {}, q, now, base, shape);
+  const phase = edge === "e-home" ? 0 : edge === "e-office" ? 4 : 11;
+  return perEdge(name, edge, q, now, base, (i, n) => shape(i + phase, n));
 }
 
 const flat = (wobble: number, phase = 0) => (i: number) => 1 + Math.sin(i * 0.37 + phase) * wobble;
@@ -363,22 +373,22 @@ const CORE_SERIES: Record<string, (q: URLSearchParams, now: number, s: DemoState
   queue_dropped: (q, now) => [line("queue_dropped", { queue: "attribution", reason: "full" }, q, now, 0, flat(0))],
   queue_depth: (q, now) => QUEUE_ROWS.filter(row => row.lane === "light" || row.id === "heavy")
     .map((row, k) => line("queue_depth", { queue: row.id }, q, now, row.ready + row.in_flight, flat(0.8, k))),
-  "job_ms.p50": (q, now) => ["feed_ingest", "bundle_build"].map((kind, k) => line("job_ms.p50", { kind }, q, now, [900, 2_400][k], flat(0.2, k))),
-  "job_ms.p99": (q, now) => ["feed_ingest", "bundle_build"].map((kind, k) => line("job_ms.p99", { kind }, q, now, [3_800, 9_500][k], flat(0.3, k))),
+  "job_ms.p50": (q, now) => ["feed_ingest", "bundle_build"].map((kind, k) => line("job_ms.p50", { kind }, q, now, [900, 2_400][k] ?? 0, flat(0.2, k))),
+  "job_ms.p99": (q, now) => ["feed_ingest", "bundle_build"].map((kind, k) => line("job_ms.p99", { kind }, q, now, [3_800, 9_500][k] ?? 0, flat(0.3, k))),
   // The totals Overview computes, in proportion to each other.
   queries: (q, now) => [line("queries", {}, q, now, 82, flat(0.3))],
-  cache_hits: (q, now) => [line("cache_hits", {}, q, now, 51, flat(0.3))],
-  cache_misses: (q, now) => [line("cache_misses", {}, q, now, 24, flat(0.3, 1))],
+  cache_hits: (q, now) => [dnsMetric("cache_hits", q, now, 51, flat(0.3))],
+  cache_misses: (q, now) => [dnsMetric("cache_misses", q, now, 24, flat(0.3, 1))],
   "by_decision.block": (q, now) => [line("by_decision.block", {}, q, now, 11, flat(0.4, 2))],
-  "latency_us.p50": (q, now) => [line("latency_us.p50", {}, q, now, 900, flat(0.2))],
-  "latency_us.p99": (q, now) => [line("latency_us.p99", {}, q, now, 14_000, flat(0.3, 1))],
+  "latency_us.p50": (q, now) => [dnsMetric("latency_us.p50", q, now, 900, flat(0.2))],
+  "latency_us.p99": (q, now) => [dnsMetric("latency_us.p99", q, now, 14_000, flat(0.3, 1))],
   stale_served: (q, now) => [line("stale_served", {}, q, now, 1, (i) => (i % 37 === 0 ? 1 : 0))],
-  queries_by_transport: (q, now) => ["udp", "dot", "doh"].map((transport, k) => line("queries_by_transport", { transport }, q, now, [40, 9, 22][k], flat(0.4, k))),
-  "upstream.queries": (q, now) => ["cloudflare--doh-v4a", "cloudflare--dot-v4a"].map((upstream, k) => line("upstream.queries", { upstream }, q, now, [30, 11][k], flat(0.4, k))),
-  "upstream.hedges": (q, now) => ["cloudflare--doh-v4a", "cloudflare--dot-v4a"].map((upstream, k) => line("upstream.hedges", { upstream }, q, now, [1, 2][k], flat(0.9, k))),
-  "upstream.errors": (q, now) => ["cloudflare--doh-v4a", "cloudflare--dot-v4a"].map((upstream, k) => line("upstream.errors", { upstream }, q, now, [0, 1][k], flat(0.9, k))),
-  "upstream.rtt_ms.p50": (q, now) => ["cloudflare--doh-v4a", "cloudflare--dot-v4a"].map((upstream, k) => line("upstream.rtt_ms.p50", { upstream }, q, now, [14, 19][k], flat(0.15, k))),
-  "upstream.rtt_ms.p99": (q, now) => ["cloudflare--doh-v4a", "cloudflare--dot-v4a"].map((upstream, k) => line("upstream.rtt_ms.p99", { upstream }, q, now, [61, 88][k], flat(0.25, k))),
+  queries_by_transport: (q, now) => ["udp", "dot", "doh"].map((transport, k) => line("queries_by_transport", { transport }, q, now, [40, 9, 22][k] ?? 0, flat(0.4, k))),
+  "upstream.queries": (q, now) => ["cloudflare--doh-v4a", "cloudflare--dot-v4a"].map((upstream, k) => line("upstream.queries", { upstream }, q, now, [30, 11][k] ?? 0, flat(0.4, k))),
+  "upstream.hedges": (q, now) => ["cloudflare--doh-v4a", "cloudflare--dot-v4a"].map((upstream, k) => line("upstream.hedges", { upstream }, q, now, [1, 2][k] ?? 0, flat(0.9, k))),
+  "upstream.errors": (q, now) => ["cloudflare--doh-v4a", "cloudflare--dot-v4a"].map((upstream, k) => line("upstream.errors", { upstream }, q, now, [0, 1][k] ?? 0, flat(0.9, k))),
+  "upstream.rtt_ms.p50": (q, now) => ["cloudflare--doh-v4a", "cloudflare--dot-v4a"].map((upstream, k) => line("upstream.rtt_ms.p50", { upstream }, q, now, [14, 19][k] ?? 0, flat(0.15, k))),
+  "upstream.rtt_ms.p99": (q, now) => ["cloudflare--doh-v4a", "cloudflare--dot-v4a"].map((upstream, k) => line("upstream.rtt_ms.p99", { upstream }, q, now, [61, 88][k] ?? 0, flat(0.25, k))),
   "upstream.scrubbed": (q, now) => [line("upstream.scrubbed", { upstream: "cloudflare--doh-v4a", reason: "padding" }, q, now, 30, flat(0.4))],
   // What each feed holds and what its checks found (feeds/metrics.rs); a manual list is not checked.
   feed_records: (q, now, s) =>
@@ -405,7 +415,7 @@ const CORE_SERIES: Record<string, (q: URLSearchParams, now: number, s: DemoState
     s.feeds.map((f) => {
       const made = line("feed_hits", { feed: f.id ?? "", role: "decisive" }, q, now, 0, flat(0));
       for (const r of feedBlocks(s, f.id ?? "")) {
-        const point = made.line.points[Math.floor((Date.parse(r.ts) / 1000 - made.line.points[0][0]) / made.step)];
+        const point = made.line.points[Math.floor((Date.parse(r.ts) / 1000 - required(made.line.points[0], "first metric point")[0]) / made.step)];
         if (point) point[1] += 1;
       }
       return made;
@@ -493,7 +503,7 @@ export function withSystem(inner: Inner): Inner {
         const m = a.body as { step_s: number; series: { name: string }[] };
         const names = (q.get("series") ?? "").split(",").filter((n) => Object.hasOwn(CORE_SERIES, n));
         if (names.length === 0) return a;
-        const made = names.flatMap((n) => CORE_SERIES[n](q, now, s));
+        const made = names.flatMap((n) => CORE_SERIES[n]?.(q, now, s) ?? []);
         return ok({ ...m, series: [...m.series.filter((l) => !names.includes(l.name)), ...made.map((x) => x.line)] });
       }
       return a;
@@ -514,7 +524,7 @@ export function withSystem(inner: Inner): Inner {
     }
 
     if (seg[0] === "secrets" && seg.length === 2) {
-      const name = seg[1];
+      const name = seg[1] ?? "";
       const at = st.secrets.findIndex((x) => x.name === name);
       if (method === "PUT") {
         if (!/^[a-z0-9_-]{1,64}$/.test(name)) return refuse(422, "invalid", "a secret's name is 1 to 64 of a-z, 0-9, - and _");

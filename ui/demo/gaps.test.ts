@@ -142,6 +142,43 @@ describe("a feed's updates", () => {
     }
   });
 
+  it("builds the kids’ bundles from the initial manual runs shown by Explain", () => {
+    const { request } = demo();
+    for (const [id, feeds] of [
+      ["block-kids", ["kids-video", "kids-social"]],
+      ["block-social-trial", ["kids-social"]],
+    ] as const) {
+      const built = request<Schemas["BundleDetail"]>("GET", `/bundles/${id}/status`).body.feed_runs;
+      expect(built).toEqual(Object.fromEntries(feeds.map((feed) => [feed, 1])));
+      expect(request("GET", `/bundles/${id}/explain?name=chat.example.social`).body).toMatchObject({ feed_runs: built });
+      for (const feed of feeds) expect(request("GET", `/feeds/${feed}/runs/1`).status).toBe(200);
+    }
+  });
+
+  it("keeps each manual feed's latest edit consistent across status, runs, Explain and the next build", () => {
+    const { request } = demo();
+    const status = (id: string) => request<Schemas["FeedStatus"]>("GET", `/feeds/${id}/status`).body;
+    const canaries = status("canaries");
+    expect(canaries.latest_run).toMatchObject({ feed_id: "canaries", id: 1 });
+    const before = status("manual-block");
+    const append = () => request("POST", "/feeds/manual-block/file/lines", { lines: ["||new.example^"] }, 1000);
+    expect(append().body).toMatchObject({ changed: true });
+    expect(append().body).toMatchObject({ changed: false });
+    const updated = status("manual-block");
+    const run = updated.latest_run;
+    expect(run).toMatchObject({ id: 8, feed_id: "manual-block", added: { dns: 1 }, total: { dns: 3 } });
+    expect(updated.last_change).not.toEqual(before.last_change);
+    expect(updated.last_change).toEqual(run?.confirmed_at);
+    const statuses = request<Schemas["FeedStatusPage"]>("GET", "/feed-status").body.items;
+    expect(statuses.find((f) => f.feed === "manual-block")).toEqual(updated);
+    expect(request("GET", "/feeds/manual-block/runs/8").body).toMatchObject({ run });
+    expect(request<{ items: Schemas["RunRow"][] }>("GET", "/feeds/manual-block/runs").body.items.map((r) => r.id)).toEqual([8, 7, 2]);
+    expect(request("GET", "/bundles/block-common/explain?name=new.example").body).toMatchObject({ feed_runs: { "manual-block": 8 } });
+    expect(request("GET", "/bundles/block-common/status", undefined, 4000).body).toMatchObject({ feed_runs: { "manual-block": 8 } });
+    expect(status("canaries")).toEqual(canaries);
+    expect(request("GET", "/feeds/canaries/runs/7").status).toBe(404);
+  });
+
   it("open for every feed that lists them", () => {
     const { state, request } = demo();
     for (const f of state.feeds) {
@@ -177,11 +214,11 @@ describe("a bundle's figures", () => {
     const before = read(request, 0);
     expect([total(0), chart(0).at(-1)]).toEqual([184_000, 184_000]);
     request("POST", "/feeds/hagezi-pro/runs/12/accept", undefined, 1_000);
-    expect([total(1_000), chart(1_000).at(-1), chart(1_000)[0]]).toEqual([114_470, 114_470, 184_000]);
+    expect([total(1_000), chart(1_000).at(-1), chart(1_000)[0]]).toEqual([73_990, 73_990, 184_000]);
     const runs = request<{ items: Schemas["RunRow"][] }>("GET", "/feeds/hagezi-pro/runs", undefined, 1_000).body.items;
-    expect(runs.map((r) => [r.id, r.total!.dns])).toEqual([[13, 114_470], [12, 114_470], [11, 184_000]]);
+    expect(runs.map((r) => [r.id, r.total!.dns])).toEqual([[13, 73_990], [12, 73_990], [11, 184_000]]);
     expect(read(request, 1_000)).toEqual({ ...before, building: true });
-    expect(read(request, 60_000)).toEqual({ ...before, keys: before.keys - 184_000 + 114_470 });
+    expect(read(request, 60_000)).toEqual({ ...before, keys: before.keys - 184_000 + 73_990 });
   });
 
   it("lose a deleted feed's entries only once the bundle is built again, whichever page deletes it", () => {
@@ -207,7 +244,7 @@ describe("a bundle's figures", () => {
     expect(status(3_100).feed_runs["manual-block"]).toBe(run);
     // That build ended before this append, though nothing read it: its figures are kept.
     append("two.example", 6_000);
-    expect(read(request, 6_100)).toMatchObject({ keys: before - 184_000 + 114_470, building: true });
+    expect(read(request, 6_100)).toMatchObject({ keys: before + 1 - 184_000 + 73_990, building: true });
     expect(status(6_100).feed_runs["manual-block"]).toBe(run + 1);
     expect(status(9_000).feed_runs["manual-block"]).toBe(run + 2);
   });

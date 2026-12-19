@@ -1,4 +1,3 @@
-import type { Consumer, Consumers } from "@/components/patterns/impact";
 import type { ForwardZoneDef, LookupProviderDef, ProfileDef, Settings, UpstreamDef, UpstreamGroupDef } from "@/api/types";
 import { canonicalIp } from "./addresses";
 
@@ -6,6 +5,9 @@ import { canonicalIp } from "./addresses";
 // serves references itself (API-NEEDS A-6). Core refuses a delete that would leave one of these
 // pointing at nothing (config/store.rs: the model must still validate), so a page shows them where
 // the object is and says "can't delete while used" instead of asking and then failing.
+
+type Consumer = { kind: string; label: string; to: string; params?: Record<string, string>; search?: Record<string, string>; effect: string };
+type Consumers = { state: "known"; items: Consumer[] } | { state: "loading" } | { state: "unknown"; why: string };
 
 type Query<T> = { data: T | undefined; error: unknown };
 

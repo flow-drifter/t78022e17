@@ -1360,7 +1360,13 @@ jobs:
         working-directory: ui
         run: |
           ./node_modules/.bin/playwright-core install --only-shell chromium
+          npm run build
           npm run test:layout
+          npm run build:console
+          for check in console/verify*.mjs; do
+            echo "Running $check"
+            node "$check"
+          done
 
       - *cancel-run
 

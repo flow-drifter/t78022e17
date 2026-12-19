@@ -91,7 +91,7 @@ describe("UniFi demo", () => {
   it("keeps historical evidence when the client moves, is renamed and the record expires", () => {
     const { request, home, clients, state } = demo();
     const device = clients().find(d => d.name === "Kids console")!;
-    const alert = state.alerts.find(a => a.kind === "category_answered" && a.title.includes("kids-console"))!;
+    const alert = state.alerts.find(a => a.kind === "category_answered" && (a.details as { device?: string })?.device === device.mac)!;
     const context = state.unifi.alerts.get(alert.id)!;
     expect(Date.parse(alert.first_seen) - Date.parse(context.at)).toBeGreaterThanOrEqual(48 * 3600000);
     expect(alert.details).toMatchObject({ record: context.record, answered_at: context.at });

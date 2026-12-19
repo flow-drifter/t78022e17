@@ -1,8 +1,11 @@
+import type { FeedStatusPage, RunRow, TypeCounts } from "../src/api/schema";
+import { required } from "./required";
 // Seeded demo data (DESIGN §10): a small household-and-office install with enough going on to
 // review the UI without a core: three edges (one offline), profiles, devices, a day of
 // queries, a held feed update, new feeds to review and open alerts. Times are relative to the
 // moment the demo starts, so ranges and "last seen" read naturally.
-import type { Alert, BundleDef, EdgeView, FeedDef, LogRecord, ProfileDef, SeenDevice } from "../src/api/types";
+import type { Alert, BundleDef, BundleFeed, EdgeView, FeedDef, LogRecord, ProfileDef, SeenDevice } from "../src/api/types";
+import { feedDefaults } from "../src/test/feed-core";
 import { placeholderBuilds, type DemoBuild } from "./extension";
 import { STEPS_US } from "./trace";
 import { homePolicies, mac, ordinaryAccess, seedUniFi } from "./unifi";
@@ -57,8 +60,15 @@ export interface DemoEdge {
 export const EMMA = "3c:22:fb:10:20:30";
 export const KIDS = "7c:bb:8a:44:55:66";
 
+/** An unspecified rule selection includes all types for this feed in this bundle. */
+export function includesDns(source: BundleFeed) {
+  return source.rule_types == null || source.rule_types.includes("dns");
+}
+
 export interface DemoBundle {
   def: BundleDef;
+  /** Generation was enabled and no archive is available yet. Later builds keep the previous download. */
+  suricataPending?: boolean;
   head: string;
   builtAt: number;
   /** The DNS entries the last build read, by feed: the bundle's figures until it is built again. */
@@ -83,10 +93,9 @@ export interface DemoState {
   profiles: ProfileDef[];
   bundles: DemoBundle[];
   feeds: FeedDef[];
+  manualRuns: Map<string, RunRow[]>;
   /** How an admin ended a feed's held update: accepted or discarded, and when. */
   ended: Record<string, { how: "accepted" | "discarded"; at: number }>;
-  /** How many times the demo added lines to each manual list: each time a new run of it (`feedRun`). */
-  appended: Record<string, number>;
   /** Bundles whose build ended since demo/api.ts `uiEvents` last reported them, oldest first. */
   builtSince: DemoBundle[];
   devices: SeenDevice[];
@@ -258,16 +267,43 @@ export function lastSeenOf(e: DemoEdge, now = Date.now()): string | null {
 
 /** The DNS entries of a provider feed's seeded update, and of the smaller one held for HaGeZi Pro (demo/lists.ts `feedStatus`). */
 export const SEEDED_ENTRIES = 184_000;
-export const HELD_ENTRIES = 114_470;
+const providerGates = feedDefaults("adblock", false).update_gates as NonNullable<FeedDef["update_gates"]>;
+export const HELD_CHANGE = {
+  previous: SEEDED_ENTRIES,
+  added: 390,
+  removed: 110_400,
+  limit: Math.floor(SEEDED_ENTRIES * providerGates.max_change_ratio!),
+};
+export const HELD_ENTRIES = SEEDED_ENTRIES + HELD_CHANGE.added - HELD_CHANGE.removed;
 
-/** How many DNS entries the update a feed had applied at `at` has: each provider feed the same until its held update is accepted, a captured manual list its own, and any other the two of the captured file it shows. */
+export function capturedStatus(s: DemoState, id: string) {
+  return (s.fixtures["/feed-status"] as FeedStatusPage).items.find((row) => row.feed === id);
+}
+
+export function recordManualRun(s: DemoState, feed: string, now: number, added: TypeCounts, removed: TypeCounts = {}) {
+  const rows = s.manualRuns.get(feed) ?? [];
+  const saved = capturedStatus(s, feed);
+  const id = (rows[0]?.id ?? saved?.latest_run?.id ?? 0) + 1;
+  const before = rows[0]?.total ?? saved?.totals;
+  const count = (type: keyof TypeCounts) => (before?.[type] ?? 0) + (added[type] ?? 0) - (removed[type] ?? 0);
+  const at = iso(now);
+  const blob = hex(`file:${feed}:${id}`);
+  rows.unshift({
+    id, feed_id: feed, kind: "save", status: "accepted", blob, version: blob.slice(0, 16),
+    confirmed_at: at, updated_at: at, downloaded_at: at, added, removed, policy_dropped: {},
+    total: { dns: count("dns"), ip: count("ip"), browser: count("browser") },
+  });
+  s.manualRuns.set(feed, rows);
+}
+
 export function feedEntries(s: DemoState, f: FeedDef, at = Infinity): number {
   if (f.provider) {
     const ended = s.ended[f.id ?? ""];
     return ended?.how === "accepted" && ended.at <= at ? HELD_ENTRIES : SEEDED_ENTRIES;
   }
-  const captured = (s.fixtures["/feed-status"] as { items: { feed: string; totals: { dns: number } }[] }).items;
-  return captured.find((x) => x.feed === f.id)?.totals.dns ?? 2;
+  const id = f.id ?? "";
+  const latest = s.manualRuns.get(id)?.find((row) => Date.parse(row.confirmed_at ?? "") <= at);
+  return latest?.total.dns ?? capturedStatus(s, id)?.totals.dns ?? 0;
 }
 
 /**
@@ -277,10 +313,8 @@ export function feedEntries(s: DemoState, f: FeedDef, at = Infinity): number {
  */
 export function feedRun(s: DemoState, f: FeedDef): number {
   if (f.provider) return s.ended[f.id ?? ""]?.how === "accepted" ? 13 : 11;
-  const captured = (s.fixtures["/feed-status"] as { items: { feed: string; latest_run: { id: number } }[] }).items;
-  // A manual list without a captured status reads the first one's, as `GET feed-status` does.
-  const run = (captured.find((x) => x.feed === f.id) ?? captured[0]).latest_run.id;
-  return run + (s.appended[f.id ?? ""] ?? 0);
+  const id = f.id ?? "";
+  return s.manualRuns.get(id)?.[0]?.id ?? capturedStatus(s, id)?.latest_run?.id ?? 0;
 }
 
 /** The run of each of the bundle's feeds a build reads now. */
@@ -313,6 +347,7 @@ export function settleBuild(s: DemoState, b: DemoBundle, now: number) {
     b.built = n.built;
     b.runs = n.runs;
     b.builtAt = n.builtAt;
+    b.suricataPending = false;
     s.builtSince.push(b);
   }
   if (now >= n.publishedAt) {
@@ -347,11 +382,11 @@ export function startBuild(s: DemoState, b: DemoBundle, now: number, config = fa
 }
 
 function feed(template: FeedDef, id: string, name: string, provider: string | null, category: "security" | "privacy" | "mixed"): FeedDef {
-  return { ...template, id, name, provider, category, system: false, safety_check_against: null, rule_policy: provider ? { redirects: null, client_rules: null, browser_changes: null } : template.rule_policy, file: provider ? `adblock/${id.replace(`${provider}-`, "")}.txt` : null } as FeedDef;
+  return { ...template, id, name, provider, category, update_gates: provider ? { ...providerGates } : template.update_gates, system: false, safety_check_against: null, rule_policy: provider ? { redirects: null, client_rules: null, browser_changes: null } : template.rule_policy, file: provider ? `adblock/${id.replace(`${provider}-`, "")}.txt` : null } as FeedDef;
 }
 
 type Rand = () => number;
-const pick = <T>(rand: Rand, xs: T[]) => xs[Math.floor(rand() * xs.length)];
+const pick = <T>(rand: Rand, xs: T[]) => required(xs[Math.floor(rand() * xs.length)], "sample choice");
 type Sample = { qname: string; decision: "allow" | "block" | "servfail" | "refused"; reason: unknown; answers: string[] };
 
 function sampleQuery(rand: Rand, kids: boolean): Sample {
@@ -360,10 +395,10 @@ function sampleQuery(rand: Rand, kids: boolean): Sample {
   let decision: "allow" | "block" | "servfail" = "allow";
   let reason: unknown = null;
   if (roll < 0.22) {
-    const candidates = Object.keys(LISTED).filter((n) => LISTED[n].bundle === "block-common" || kids);
+    const candidates = Object.keys(LISTED).filter((n) => LISTED[n]?.bundle === "block-common" || kids);
     qname = pick(rand, candidates);
     decision = "block";
-    reason = { step: 3, bundle: LISTED[qname].bundle, key: qname, kind: "subs", stage: "query" };
+    reason = { step: 3, bundle: required(LISTED[qname], "sample rule").bundle, key: qname, kind: "subs", stage: "query" };
   } else if (roll < 0.25 && kids) {
     qname = "videos.example.tv";
     reason = { step: 1, kind: "temp_allow", stage: "query", allow_id: "a-19" };
@@ -443,6 +478,7 @@ export function seed(fixtures: Fixtures, now = Date.now(), consoleIcon?: string)
   const edgeT = items<EdgeView>("/edges")[0];
   const profileT = items<ProfileDef>("/profiles")[0];
   const feedT = items<FeedDef>("/feeds").find((f) => f.id === "manual-block") ?? items<FeedDef>("/feeds")[0];
+  if (!edgeT || !profileT || !feedT) throw Error("Incomplete demo fixtures");
   const bundleDefs = items<BundleDef>("/bundles");
 
   const edges = [
@@ -560,7 +596,7 @@ export function seed(fixtures: Fixtures, now = Date.now(), consoleIcon?: string)
     }) as Alert;
   const alerts = [
     alert({ kind: "edge_offline", severity: "critical", title: "Edge Cabin is offline", edge: "e-cabin" }, 3 * HOUR + 10 * MIN),
-    alert({ kind: "feed_held", severity: "warning", title: "An update of HaGeZi Pro is held: it would remove 38% of its entries", feed: "hagezi-pro", feed_provider: "hagezi", details: { run: 12, status: "held", gate: "change_ratio" } }, 2 * HOUR),
+    alert({ kind: "feed_held", severity: "warning", title: "An update of HaGeZi Pro is held: it would remove 60% of its entries", feed: "hagezi-pro", feed_provider: "hagezi", details: { run: 12, status: "held", gate: "change_ratio", changes: [{ rule_type: "dns", ...HELD_CHANGE }] } }, 2 * HOUR),
     alert({ kind: "category_blocked", severity: "warning", title: "living-room-tv was blocked from malware-c2.example.org by a feed its profile alerts on", edge: "e-home", count: 4 }, 40 * MIN),
     alert({ kind: "feed_added", severity: "info", title: "New feed from HaGeZi: adblock/ultimate.txt", feed_provider: "hagezi", feed: "hagezi-ultimate" }, 9 * HOUR),
     alert({ kind: "feed_added", severity: "info", title: "New feed from HaGeZi: adblock/fake.txt", feed_provider: "hagezi", feed: "hagezi-fake" }, 9 * HOUR),
@@ -586,12 +622,16 @@ export function seed(fixtures: Fixtures, now = Date.now(), consoleIcon?: string)
   // The offline edge missed the last change: core names it, the edge has not applied it.
   config["e-cabin"] = { id: hex("config:1"), namedAt: now - 2 * HOUR, activeAt: null };
 
-  const state: DemoState = { startedAt: now, fixtures, unifi, edges, profiles, bundles, feeds, ended: {}, appended: {}, builtSince: [], devices, logs, alerts, config, configSeq: 1, extension: placeholderBuilds };
+  const state: DemoState = { startedAt: now, fixtures, unifi, edges, profiles, bundles, feeds, ended: {}, manualRuns: new Map(), builtSince: [], devices, logs, alerts, config, configSeq: 1, extension: placeholderBuilds };
+  attachLogWatcher(state);
+  const { rules } = initInvestigate(state, now);
+  // The first manual runs must predate both the kids’ bundle and the trial build.
+  for (const id of ["kids-video", "kids-social"]) {
+    recordManualRun(state, id, now - 36 * HOUR, { dns: rules.filter((r) => r.feed === id).length });
+  }
   for (const b of bundles) {
     b.built = bundleEntries(state, b);
     b.runs = feedRuns(state, b);
   }
-  attachLogWatcher(state);
-  initInvestigate(state, now);
   return state;
 }

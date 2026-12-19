@@ -3,7 +3,7 @@
 // that failed, the port that can't open); others repeat, so a narrow window has lines too. An
 // offline edge's lines can't be read, as with core.
 import type { components } from "../src/api/schema";
-import { iso, lastSeenOf, pageByKey, type DemoState } from "./seed";
+import { HELD_CHANGE, iso, lastSeenOf, pageByKey, type DemoState } from "./seed";
 
 type Schemas = components["schemas"];
 type Severity = Schemas["DiagSeverity"];
@@ -26,7 +26,7 @@ const CORE: Written[] = [
   { every: 35, severity: "debug", target: "picket_core::feeds::check", text: "feed provider check provider=hagezi cause=trigger feeds=6" },
   { every: 47, severity: "info", target: "picket_core::feeds::sqs", text: "SQS messages queue=lists messages=1 providers=1" },
   { every: 360, severity: "info", target: "picket_core::retention", text: "log partition deleted (retention)" },
-  { ago: 120, severity: "warn", target: "picket_core::feeds::ingest", text: "feed run held feed=hagezi-pro run=12 gate=change_ratio added=390 removed=69920" },
+  { ago: 120, severity: "warn", target: "picket_core::feeds::ingest", text: `feed run held feed=hagezi-pro run=12 gate=change_ratio added=${HELD_CHANGE.added} removed=${HELD_CHANGE.removed}` },
   { ago: 192, severity: "warn", target: "picket_core::edges::hub", text: "edge session ended edge=e-cabin error=connection timed out" },
   { ago: 267, severity: "warn", target: "picket_core::feeds::check", text: "feed provider check failed provider=hagezi error=github: 503 Service Unavailable" },
   { ago: 300, severity: "info", target: "picket_core::edges::publish", text: "edge manifest published edge=e-home" },
@@ -89,7 +89,7 @@ function linesOf(written: Written[], startedAt: number, now: number) {
 function linesPage(written: Written[], s: DemoState, q: URLSearchParams, now: number): Answer {
   const least = SEVERITIES.indexOf((q.get("severity") ?? "trace") as Severity);
   const text = (q.get("q") ?? "").toLowerCase();
-  const [from, to] = [q.get("from"), q.get("to")].map((t) => (t ? Date.parse(t) : null));
+  const [from = null, to = null] = [q.get("from"), q.get("to")].map((t) => (t ? Date.parse(t) : null));
   const items = linesOf(written, s.startedAt, now).filter(
     (l) =>
       SEVERITIES.indexOf(l.severity) >= least &&
@@ -118,7 +118,7 @@ export function diagnostics(s: DemoState, seg: string[], q: URLSearchParams, now
     if (!e) return { status: 404, body: { error: { code: "not_found", message: "no such edge" } } };
     if (!e.online) return { status: 503, body: { error: { code: "offline", message: "the edge isn't connected" } } };
     const process = (q.get("process") ?? "edge") as Process;
-    return linesPage([...EDGE[process], ...(process === "edge" ? (OWN[seg[2]] ?? []) : [])], s, q, now);
+    return linesPage([...EDGE[process], ...(process === "edge" ? (OWN[seg[2] ?? ""] ?? []) : [])], s, q, now);
   }
   return null;
 }

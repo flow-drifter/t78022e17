@@ -1,0 +1,232 @@
+import { Children, useState, type ReactNode } from "react";
+import { ArrowLeft, ArrowRight } from "lucide-react";
+import { ListSearch, MultiCheck } from "./shared";
+import { fmt } from "./model";
+
+export const filterKinds = [
+  "status", "access", "preset", "guard", "lookup", "trial", "device", "profile", "category", "type", "area", "severity", "component", "feed", "bundle",
+] as const;
+export type FilterKind = (typeof filterKinds)[number];
+type FilterOption = { id: string; text: string; label: ReactNode; chip?: ReactNode };
+export type FilterGroup = { kind: FilterKind; options: FilterOption[] };
+export type Selections = Partial<Record<FilterKind, string[]>>;
+export const capitalise = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
+const pluralOf = (kind: FilterKind) =>
+  kind === "status" ? "statuses" : kind === "access" ? "clients" : kind === "category" ? "categories" : kind === "severity" ? "severities" : kind + "s";
+export { toggle } from "./chart-filters";
+export function SelectPage<T extends string | number>({
+  items,
+  selected,
+  onChange,
+}: {
+  items: T[];
+  selected: T[];
+  onChange: (next: T[]) => void;
+}) {
+  const ids = new Set(selected);
+  const count = items.filter((id) => ids.has(id)).length;
+  return (
+    <input
+      type="checkbox"
+      aria-label="Select this page"
+      disabled={!items.length}
+      checked={!!items.length && count === items.length}
+      ref={(el) => {
+        if (el) el.indeterminate = count > 0 && count < items.length;
+      }}
+      onChange={(e) => {
+        const next = new Set(selected);
+        for (const id of items) {
+          if (e.target.checked) next.add(id);
+          else next.delete(id);
+        }
+        onChange([...next]);
+      }}
+    />
+  );
+}
+
+function FilterChoices({
+  kind,
+  options,
+  searchable,
+  value,
+  onChange,
+}: {
+  kind: FilterKind;
+  options: FilterOption[];
+  searchable: boolean;
+  value: string[];
+  onChange: (id: string) => void;
+}) {
+  const [search, setSearch] = useState("");
+  const term = search.trim().toLowerCase();
+  const results = term ? options.filter((o) => o.text.toLowerCase().includes(term)) : options;
+
+  const plural = pluralOf(kind);
+  const choices = (
+    <>
+      {!term && (
+        <button aria-pressed={!value.length} onClick={() => onChange("")}>
+          <MultiCheck /> All {plural}
+        </button>
+      )}
+      {results.map(({ id, label }) => (
+        <button key={id} aria-pressed={value.includes(id)} onClick={() => onChange(id)}>
+          <MultiCheck /> {label}
+        </button>
+      ))}
+      {!results.length && <p role="status">No matching {plural}</p>}
+    </>
+  );
+  return (
+    <div className="filter-list" role="group" aria-label={"Filter by " + kind}>
+      {searchable && <ListSearch
+        label={"Search " + plural}
+        placeholder={kind === "device" ? "Search by name, IP or MAC" : "Search " + plural}
+        value={search}
+        onChange={(e) => setSearch(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && results.length === 1 && results[0] && !e.nativeEvent.isComposing) onChange(results[0].id);
+        }}
+      />}
+      <div className="filter-results">{choices}</div>
+    </div>
+  );
+}
+
+export function FilterPanel({
+  search,
+  groups,
+  selected,
+  onChange,
+  clear,
+}: {
+  search?: ReactNode;
+  groups: FilterGroup[];
+  selected: Selections;
+  onChange: (kind: FilterKind, id: string) => void;
+  clear: () => void;
+}) {
+  const [current, show] = useState(() => groups.find(({ kind }) => selected[kind]?.length)?.kind ?? groups[0]?.kind);
+  return (
+    <div className="filter-panel">
+      {search}
+      <button className="text-link reset-filters" onClick={clear}>
+        Clear all
+      </button>
+      {groups.length > 1 && (
+        <div className="segments" role="group" aria-label="Filter type">
+          {groups.map(({ kind }) => (
+            <button key={kind} aria-pressed={current === kind} onClick={() => show(kind)}>
+              {capitalise(kind === "device" || kind === "profile" || kind === "trial" ? pluralOf(kind) : kind)}
+              {!!selected[kind]?.length && <span>{selected[kind].length}</span>}
+            </button>
+          ))}
+        </div>
+      )}
+      {groups.map(
+        (group) =>
+          group.kind === current && (
+            <FilterChoices
+              key={group.kind}
+              searchable={!search || group.options.length > 6}
+              {...group}
+              value={selected[group.kind] ?? []}
+              onChange={(id) => onChange(group.kind, id)}
+            />
+          ),
+      )}
+    </div>
+  );
+}
+
+export const limit = 50;
+
+type PageRange = {
+  count: number;
+  total: number;
+  start: number;
+  setPage: (start: number) => void;
+  noun: string;
+  action?: ReactNode;
+};
+
+export function Pagination({ count, total, start, setPage, noun, action, pageSize = limit }: PageRange & { pageSize?: number }) {
+  return (
+    <footer className="list-foot">
+      <span role="status">
+        {count > pageSize
+          ? "Showing " + fmt(start + 1) + (pageSize === 1 ? "" : "–" + fmt(Math.min(count, start + pageSize))) + " of "
+          : count > 1
+            ? "Showing all "
+            : "Showing "}
+        {fmt(count)} {count < total && count <= pageSize ? "matching " : ""}
+        {noun}
+      </span>
+      {action}
+      {count > pageSize && (
+        <div className="row">
+          <button
+            type="button"
+            className="icon"
+            aria-label="Previous page"
+            disabled={!start}
+            onClick={() => setPage(start - pageSize)}
+          >
+            <ArrowLeft />
+          </button>
+          <button
+            type="button"
+            aria-label="Next page"
+            className="icon"
+            disabled={start + pageSize >= count}
+            onClick={() => setPage(start + pageSize)}
+          >
+            <ArrowRight />
+          </button>
+        </div>
+      )}
+    </footer>
+  );
+}
+
+// Short inspector lists stay inline. Keep the current page valid when a live
+// update removes the last item on it.
+export function useListPage<T>(rows: T[], noun: string, pageSize: number) {
+  const [offset, setPage] = useState(0);
+  const count = rows.length;
+  const start = Math.min(offset, Math.floor(Math.max(0, count - 1) / pageSize) * pageSize);
+  const pager = count > pageSize && (
+    <Pagination count={count} total={count} start={start} setPage={setPage} pageSize={pageSize} noun={noun} />
+  );
+  return { items: rows.slice(start, start + pageSize), start, pager };
+}
+
+export function RelatedList({ children, noun }: { children: ReactNode; noun: string }) {
+  const { items, pager } = useListPage(Children.toArray(children), noun, 8);
+  return <>{items}{pager}</>;
+}
+
+export function DataTable({
+  label,
+  className,
+  empty,
+  children,
+  ...range
+}: PageRange & {
+  label: string;
+  className: string;
+  empty: ReactNode;
+  children?: ReactNode;
+}) {
+  return (
+    <>
+      <table aria-label={label} className={"grid " + className}>
+        {children}
+      </table>
+      {!range.count && empty}
+      <Pagination {...range} />
+    </>
+  );
+}

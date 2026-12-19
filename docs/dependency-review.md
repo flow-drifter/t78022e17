@@ -115,10 +115,13 @@ rationale (`Cargo.lock` net change: `438 -> 401` packages).
 
 ## 3. UI, Browser Extension, Go Oracle, and Python Dependencies
 
-### `ui/package.json` (current `main`, tracked for redesign cutover in #932)
+### `ui/package.json`
 
-- **Runtime (15):** `react` `19.3.1`, `react-dom` `19.3.1`, `@base-ui/react` `1.9.0`, `lucide-react` `1.91.0` — **keep** across the redesign (`ui/console`). `@tanstack/react-query` `5.108.7`, `@tanstack/react-router` `1.171.0` — **revisit at cutover** (#932; expect to keep Query for async Core API/WebSocket state). `@codemirror/{commands,state,view}` (`[unmapped]` waivers), `radix-ui`, `recharts`, `sonner`, `clsx`, `tailwind-merge`, `class-variance-authority` — **remove at redesign cutover** (#932).
-- **Dev & build (25):** `vite` `8.4.2`, `@vitejs/plugin-react` `6.3.1`, `typescript` `5.9.3`, `typescript-native` (`npm:typescript@7.0.2`), `eslint` `10.17.0`, `@eslint/js` `10.0.1`, `eslint-plugin-react-hooks` `7.1.1`, `@tanstack/eslint-plugin-query` `5.108.7`, `typescript-eslint` `8.75.0`, `globals` `17.15.0`, `@types/{node,react,react-dom}`, `vitest` `5.1.2`, `@vitest/coverage-v8` `5.1.2`, `jsdom` `31.3.0`, `@testing-library/{dom,jest-dom,react,user-event}`, `@hey-api/openapi-ts` `0.99.0`, `playwright-core` `1.66.0` (keep; pin consistency now verified against `scripts/ci-versions.env`); `tailwindcss` `4.3.5`, `@tailwindcss/vite` `4.3.5`, `tw-animate-css` `1.4.0` — **remove at redesign cutover** (#932).
+The console uses React, React DOM, Base UI and Lucide. The API client retains TanStack Query.
+The old router, component and chart libraries, CodeMirror, Tailwind and related build plugins
+were removed with the former screens. See the [UI manifest](../ui/package.json) for the pinned
+build and test dependencies. Review the final live bundle under #1006.
+
 - **npm overrides (3):** `@hey-api/json-schema-ref-parser@1.4.4 -> js-yaml ^4.3.3` and `@hey-api/shared@0.5.0 -> cross-spawn ^7.1.2, semver ^7.8.6` — **monitor** (#675, #676, #938; drop once upstream `@hey-api` bumps).
 
 ### `browser-extension/package.json` & `tools/dependency-health/package.json`
@@ -173,7 +176,7 @@ rationale (`Cargo.lock` net change: `438 -> 401` packages).
 
 ## 7. Linked Issues and Follow-Ups (Ordered by Impact)
 
-1. **#932** — Frontend UI redesign dependency consolidation checklist (retires Tailwind/Radix/CodeMirror/Recharts/Sonner/etc. on cutover).
+1. **#932** — Verify dependencies again when the console connects to live Core.
 2. **#938** — Deferred larger refactors and external housekeeping (`hickory-resolver` -> `CoreDns` `reqwest::dns::Resolve`, `quick_cache` 0.8.0 contention benchmark, `picket-edge-helper` `picket-api` decoupling & `notify` -> `rustix::fs::inotify`, hybrid `X25519 + ML-KEM-768` in `envelope.rs`, SonarQube Cloud `SAFE` markings, `SONAR_TOKEN` GitHub Environment, `#676` `semver` note, and Dependabot `fixtures/provider-workspace` retest).
 3. **#614** — Lockfile/SonarQube Cloud dependency risk audit (non-UI risks closed here; UI overrides tracked in #675, #676, #932, and #938).
 4. **#659** — Hardening `scripts/check-python-deps.py` (resolved in this PR).

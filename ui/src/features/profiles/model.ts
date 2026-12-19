@@ -1,10 +1,4 @@
-// What a profile is, as the Protect area reads and edits it (DESIGN §11 area 2): its values with
-// every default filled in, where each value comes from, the checks core makes (so a save round
-// trip is saved; core's answer stays the authority), the moves between the trial and the block
-// list, who a profile reaches, and how far a trial's figures can be trusted.
-import type { Overridden } from "@/components/patterns/overrides";
-import type { Provenance } from "@/components/patterns/setting-field";
-import type { DataValue } from "@/components/patterns/data-state";
+import type { SchemaProvenance as Provenance } from "@/lib/provenance";
 import type { BundleDef, BundleStatus, ConfigChange, LookupProviderDef, ProfileDef, ResolvedView } from "@/api/types";
 import { formatNumber, parseDuration } from "@/lib/format";
 import { isDnsLabel, isProfileId, profileIdFromName } from "@/lib/ids";
@@ -405,11 +399,11 @@ const LEAF: Record<(typeof PROFILE_LEAVES)[number], { label: string; say: (v: Pr
 };
 
 /** The settings the draft overrides, each with its value and what it would inherit. */
-export function overriddenSettings(v: ProfileValues, inherited: ProfileValues): Overridden[] {
+export function overriddenSettings(v: ProfileValues, inherited: ProfileValues) {
   return v.$overrides.map((path) => {
     const leaf = Object.hasOwn(LEAF, path) ? LEAF[path as keyof typeof LEAF] : undefined;
     const say = leaf?.say ?? ((x: ProfileValues) => valueWords(path, x));
-    return { key: path, label: leaf?.label ?? (isField(path) ? FIELDS[path].label : path), now: say(v), provenance: { source: "override", inherited: say(inherited) } };
+    return { key: path, label: leaf?.label ?? (isField(path) ? FIELDS[path].label : path), now: say(v), provenance: { source: "override" as const, inherited: say(inherited) } };
   });
 }
 
@@ -754,9 +748,9 @@ export const TRIAL_CAPS = { perHour: 200_000, names: 10_000, devices: 5_000, row
 const TRIAL_UNREAD = `With ${formatNumber(TRIAL_CAPS.perHour)} matches or more, core may not have read them all: it reads at most ${formatNumber(TRIAL_CAPS.perHour)} per hour of the log.`;
 
 /** The total as far as it can be trusted: exact below the per-hour read limit, else a lower bound. */
-export function trialTotal(total: number): DataValue {
-  if (total < TRIAL_CAPS.perHour) return { state: "ok", value: total };
-  return { state: "partial", value: total, why: `Core reads at most ${formatNumber(TRIAL_CAPS.perHour)} matches per hour of the log, so with this many the real figure may be higher.` };
+export function trialTotal(total: number) {
+  if (total < TRIAL_CAPS.perHour) return { state: "ok" as const, value: total };
+  return { state: "partial" as const, value: total, why: `Core reads at most ${formatNumber(TRIAL_CAPS.perHour)} matches per hour of the log, so with this many the real figure may be higher.` };
 }
 
 export interface TrialTable {
