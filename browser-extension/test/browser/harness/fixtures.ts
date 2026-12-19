@@ -9,14 +9,14 @@ import { expect, test as base } from '@playwright/test';
 
 import { DETECTION_ON, DETECTION_ON_AFTER_RESTART } from '../../../src/shared/permissions';
 
-import { launch, type BrowserKind, type Session, type Surface, type Tab } from './browsers';
+import { launch, type BrowserKind, type Session } from './browsers';
 import { makeCerts, type TestCerts } from './certs';
 import { FakeEdge } from './edge';
 import { localIpv4, Targets } from './targets';
 import { WAIT_MS } from './time';
 
-export { expect };
-export type { Session, Surface, Tab };
+export { expect } from '@playwright/test';
+export type { Session, Surface, Tab } from './browsers';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 

@@ -108,7 +108,7 @@ function scrub(text) {
   const doc = { v4: (n) => `192.0.2.${200 + n}`, v6: (n) => `2001:db8::${n.toString(16)}`, mac: (n) => `00:00:5e:00:53:${n.toString(16).padStart(2, "0")}` };
   let t = text.replaceAll(work, "/srv/picket-w5");
   for (const [mine, kind] of own) {
-    const escaped = mine.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const escaped = mine.replace(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`);
     const found = new RegExp(`(?<![0-9A-Za-z.:])${escaped}(?![0-9A-Za-z.:])`, "gi");
     if (found.test(t)) t = t.replace(found, doc[kind](++used[kind]));
   }
@@ -692,7 +692,8 @@ const burstIds = await waitFor(
     const ids = [];
     let cursor = null;
     do {
-      const p = await ok("GET", `/alerts?kind=category_blocked&limit=500${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`);
+      const after = cursor ? `&cursor=${encodeURIComponent(cursor)}` : "";
+      const p = await ok("GET", `/alerts?kind=category_blocked&limit=500${after}`);
       for (const a of p.items) if (a.dedupe_key.startsWith("category_blocked:burst-")) ids.push(a.id);
       cursor = p.next_cursor;
     } while (cursor);
@@ -730,7 +731,9 @@ for (const p of [
   "/feed-providers/hagezi/backtest?k=0.05",
 ]) {
   const r = await ui("GET", p);
-  limits[p] = { status: r.status, body: r.status === 200 ? (Array.isArray(r.json) ? r.json : { items: (r.json?.items ?? []).length }) : r.json };
+  let body = r.json;
+  if (r.status === 200 && !Array.isArray(r.json)) body = { items: (r.json?.items ?? []).length };
+  limits[p] = { status: r.status, body };
 }
 keep("limits", limits);
 
@@ -817,7 +820,10 @@ await capture("/settings");
 // The UI events core sent (a few of each type).
 await sleep(1500);
 const byType = {};
-for (const f of uiEvents.frames) (byType[f.type] ??= []).push(f);
+for (const f of uiEvents.frames) {
+  byType[f.type] ??= [];
+  byType[f.type].push(f);
+}
 // With the first truncated `alert` and `feed_run` events (core a3eb6d5: the burst's), raised and deleted.
 const truncated = (f) => f.data?.alerts_truncated === true || f.data?.runs_truncated === true;
 const kept = (fs) => {

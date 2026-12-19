@@ -572,8 +572,11 @@ class BidiSurface implements Surface {
     await this.run(
       ([sel, v]) => {
         const el = document.querySelector(sel);
+        if (el === null) {
+          throw new Error(`no element ${sel}`);
+        }
         if (!(el instanceof HTMLInputElement)) {
-          throw new Error(`no input ${sel}`);
+          throw new TypeError(`${sel} is not an input`);
         }
         el.focus();
         el.value = v;
@@ -587,8 +590,11 @@ class BidiSurface implements Surface {
     await this.run(
       ([sel, v]) => {
         const el = document.querySelector(sel);
+        if (el === null) {
+          throw new Error(`no element ${sel}`);
+        }
         if (!(el instanceof HTMLSelectElement)) {
-          throw new Error(`no select ${sel}`);
+          throw new TypeError(`${sel} is not a select`);
         }
         el.value = v;
         el.dispatchEvent(new Event('input', { bubbles: true }));
@@ -828,7 +834,10 @@ class FirefoxSession implements Session {
  */
 function nativeDnsWrapper(profile: string, resolvConf: string): string {
   const script = path.join(profile, 'native-dns.sh');
-  const q = (v: string): string => `'${v.replaceAll("'", "'\\''")}'`;
+  const q = (v: string): string => {
+    const escaped = v.replaceAll("'", String.raw`'\''`);
+    return `'${escaped}'`;
+  };
   writeFileSync(
     script,
     `#!/bin/sh\nexec unshare -m -- sh -c 'mount --bind "$1" /etc/resolv.conf && shift && exec "$@"' sh ${q(resolvConf)} ${q(firefox.executablePath())} "$@"\n`,

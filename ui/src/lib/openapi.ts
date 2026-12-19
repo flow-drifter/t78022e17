@@ -57,7 +57,8 @@ export function rangeProblem(text: string, r: ParamRange, optional = false, unre
   const t = text.trim();
   const wrong = `${r.integer ? "A whole number" : "A number"} from ${rangeText(r)}.`;
   if (unreadable) return wrong;
-  if (t === "") return optional ? null : `Enter ${r.integer ? "a whole number" : "a number"} from ${rangeText(r)}.`;
+  const what = r.integer ? "a whole number" : "a number";
+  if (t === "") return optional ? null : `Enter ${what} from ${rangeText(r)}.`;
   const n = Number(t);
   if (!Number.isFinite(n) || (r.integer && !Number.isInteger(n)) || n < r.min || n > r.max) return wrong;
   return null;

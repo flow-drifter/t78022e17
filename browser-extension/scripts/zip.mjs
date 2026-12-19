@@ -26,7 +26,7 @@ export function zipEpoch() {
  */
 export function zip(entries, epoch = zipEpoch()) {
   const { time, date } = dosTime(epoch);
-  const sorted = [...entries].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  const sorted = [...entries].sort((a, b) => Number(a.name > b.name) - Number(a.name < b.name));
   /** @type {Buffer[]} */
   const locals = [];
   /** @type {Buffer[]} */

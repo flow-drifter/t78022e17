@@ -208,7 +208,8 @@ export function zoneLabel(zone: Zone, at: Date = new Date()): string {
   } catch {
     // No zone name: the offset alone identifies it.
   }
-  return `${name} (UTC${sign}${hh}${mm ? `:${pad(mm)}` : ""})`;
+  const minutes = mm ? `:${pad(mm)}` : "";
+  return `${name} (UTC${sign}${hh}${minutes})`;
 }
 
 /** An instant as shown: date and time with seconds in the zone. */

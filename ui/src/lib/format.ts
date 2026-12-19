@@ -28,23 +28,25 @@ export function formatSeconds(s: number | null | undefined): string {
   return `${(s / 86400).toFixed(abs < 10 * 86400 ? 1 : 0)} d`;
 }
 
-export function parseTime(t: string | number | null | undefined): Date | null {
+/** A time as core sends it: RFC 3339 text, Unix seconds or milliseconds, or none. */
+export type TimeInput = string | number | null | undefined;
+
+export function parseTime(t: TimeInput): Date | null {
   if (t === null || t === undefined || t === "") return null;
-  const d = typeof t === "number" ? new Date(t < 1e12 ? t * 1000 : t) : new Date(t);
+  const d = new Date(typeof t === "number" && t < 1e12 ? t * 1000 : t);
   return Number.isNaN(d.getTime()) ? null : d;
 }
 
 /** Orders core's timestamps (RFC 3339, microseconds, e.g. save times); null (none, unknown) first. */
-export function timeOrder(a: string | null | undefined, b: string | null | undefined): number {
-  const x = a ?? null;
-  const y = b ?? null;
-  if (x === y) return 0;
-  if (x === null) return -1;
-  if (y === null) return 1;
-  const ms = Date.parse(x) - Date.parse(y);
+export function timeOrder(a: string | null | undefined = null, b: string | null | undefined = null): number {
+  if (a === b) return 0;
+  if (a === null) return -1;
+  if (b === null) return 1;
+  const ms = Date.parse(a) - Date.parse(b);
   if (ms !== 0 && !Number.isNaN(ms)) return Math.sign(ms);
   const frac = (t: string) => (/\.(\d+)/.exec(t)?.[1] ?? "").padEnd(9, "0");
-  return frac(x) < frac(y) ? -1 : frac(x) > frac(y) ? 1 : 0;
+  const [fa, fb] = [frac(a), frac(b)];
+  return Number(fa > fb) - Number(fa < fb);
 }
 
 export function formatTime(t: string | number | null | undefined): string {

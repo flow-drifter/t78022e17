@@ -160,7 +160,7 @@ export async function startDropper(host: string): Promise<{ port: number; stop()
     process.execPath,
     [
       '-e',
-      `const s = require('node:net').createServer(); s.listen({ port: 0, host: ${JSON.stringify(host)}, backlog: 1 }, () => { process.stdout.write(String(s.address().port) + '\\n'); process.kill(process.pid, 'SIGSTOP'); });`,
+      String.raw`const s = require('node:net').createServer(); s.listen({ port: 0, host: ${JSON.stringify(host)}, backlog: 1 }, () => { process.stdout.write(String(s.address().port) + '\n'); process.kill(process.pid, 'SIGSTOP'); });`,
     ],
     { stdio: ['ignore', 'pipe', 'ignore'] },
   );

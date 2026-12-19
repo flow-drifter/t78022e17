@@ -30,7 +30,7 @@
             <button type="submit" id="save">Save and test</button>
           </div>
         </form>
-        <div id="settings-status" class="status" role="status" aria-live="polite" hidden></div>
+        <output id="settings-status" class="status" aria-live="polite" hidden></output>
         <p class="hint">
           This browser must trust the LAN CA root: download it from core's UI. In Firefox, import it under
           Settings → Privacy &amp; Security → Certificates → View Certificates → Authorities.
@@ -59,7 +59,7 @@
           Needs access to the requests of every site. The extension still sends nothing anywhere but the
           edge: a failed request's host name is probed at the edge, which already resolves it.
         </p>
-        <div id="detection-status" class="status" role="status" aria-live="polite" hidden></div>
+        <output id="detection-status" class="status" aria-live="polite" hidden></output>
       </section>
 
       <section>
@@ -86,7 +86,7 @@
           <input id="list-url" type="text" readonly />
           <button type="button" id="copy-url" class="secondary">Copy</button>
         </div>
-        <div id="list-status" class="status" role="status" aria-live="polite" hidden></div>
+        <output id="list-status" class="status" aria-live="polite" hidden></output>
         <h3>Brave</h3>
         <p>
           Open <code>brave://settings/shields/filters</code>, choose <em>Add custom filter list</em> and paste the

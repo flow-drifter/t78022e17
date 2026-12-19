@@ -28,7 +28,7 @@ export function reply(query: Uint8Array, o: ReplyOptions = {}): Uint8Array {
   const id = o.id ?? ((query[0] ?? 0) << 8) | (query[1] ?? 0);
   const flags = ((o.qr ?? true) ? 0x8000 : 0) | 0x0180 | ((o.rcode ?? 0) & 0xf);
   const out: number[] = [...u16(id), ...u16(flags), ...u16(1), ...u16(answers.length), ...u16(authority.length), ...u16(opt ? 1 : 0)];
-  out.push(...query.subarray(12, query.length - 11));
+  out.push(...query.subarray(12, -11));
   for (const rr of [...answers, ...authority]) {
     out.push(0xc0, 0x0c, ...u16(rr.type), ...u16(1), ...u32(rr.ttl ?? 10), ...u16(rr.rdata.length), ...rr.rdata);
   }
@@ -51,7 +51,7 @@ export function dnsResponse(bytes: Uint8Array, status = 200): Response {
 /** The DNS query in a DoH GET URL. */
 export function queryOf(url: string): Uint8Array {
   const param = new URL(url).searchParams.get('dns') ?? '';
-  const b64 = param.replace(/-/g, '+').replace(/_/g, '/');
+  const b64 = param.replaceAll('-', '+').replaceAll('_', '/');
   const bin = atob(b64 + '='.repeat((4 - (b64.length % 4)) % 4));
   return Uint8Array.from(bin, (c) => c.charCodeAt(0));
 }

@@ -6,16 +6,16 @@
 // C0 controls, DEL, C1 controls, and Unicode format characters that change how text reads
 // (bidi embeddings/overrides/isolates, zero-width joiners, BOM, line/paragraph separators).
 // eslint-disable-next-line no-control-regex
-const CONTROL = new RegExp("[\\u0000-\\u001f\\u007f-\\u009f\\u200b-\\u200f\\u2028-\\u202e\\u2060-\\u2069\\ufeff]", "g");
+const CONTROL = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g;
 
-const NAMED: Record<string, string> = { "\n": "\\n", "\r": "\\r", "\t": "\\t" };
+const NAMED: Record<string, string> = { "\n": String.raw`\n`, "\r": String.raw`\r`, "\t": String.raw`\t` };
 
 export function escapeControl(text: string): string {
   return text.replace(CONTROL, (ch) => {
     const named = NAMED[ch];
     if (named) return named;
     const code = ch.charCodeAt(0);
-    return code <= 0xff ? `\\x${code.toString(16).padStart(2, "0")}` : `\\u{${code.toString(16)}}`;
+    return code <= 0xff ? String.raw`\x${code.toString(16).padStart(2, "0")}` : String.raw`\u{${code.toString(16)}}`;
   });
 }
 

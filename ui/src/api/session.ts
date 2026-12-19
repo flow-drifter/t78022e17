@@ -220,7 +220,9 @@ export const session = {
   get: (): SessionState => state,
   subscribe(fn: () => void): () => void {
     listeners.add(fn);
-    return () => void listeners.delete(fn);
+    return () => {
+      listeners.delete(fn);
+    };
   },
   /** A deliberate change of state (a sign-out confirmed, a sign-in): nothing a later read shows undoes it. */
   set(next: SessionState) {

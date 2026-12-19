@@ -12,6 +12,8 @@ interface Named {
 
 export function rolloutItem(n: Named, online: boolean) {
   const applied = !!n.active_at;
+  let reason: string | null = null;
+  if (!applied) reason = online ? "activating" : "offline";
   return {
     kind: n.kind,
     target: n.target,
@@ -21,7 +23,7 @@ export function rolloutItem(n: Named, online: boolean) {
     applied_at: n.active_at ?? null,
     pending_since: applied ? null : n.named_at,
     state: applied ? "applied" : "pending",
-    reason: applied ? null : online ? "activating" : "offline",
+    reason,
     detail: null,
     mixed: false,
   };

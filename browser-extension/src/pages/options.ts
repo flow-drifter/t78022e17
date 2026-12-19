@@ -81,7 +81,8 @@ export function listUrl(kind: ListKind, rawId: string, rawBase: string): UrlChec
     return { ok: false, reason: "Enter core's address." };
   }
   const origin = new URL(base.url).origin;
-  const path = kind === 'bundle' ? `/lists/${id}.txt` : `/lists/profiles/${id}${kind === 'all' ? '-all' : ''}.txt`;
+  const all = kind === 'all' ? '-all' : '';
+  const path = kind === 'bundle' ? `/lists/${id}.txt` : `/lists/profiles/${id}${all}.txt`;
   return { ok: true, url: `${origin}${path}` };
 }
 

@@ -109,7 +109,10 @@ interface Retry {
 
 function hostKey(url: string): string {
   const h = hostOf(url);
-  return h === null ? '' : h.kind === 'ip' ? h.ip : h.name;
+  if (h === null) {
+    return '';
+  }
+  return h.kind === 'ip' ? h.ip : h.name;
 }
 
 /** A URL without its fragment (a navigation's URL as the browser reports it). */

@@ -129,5 +129,6 @@ export async function buildAll() {
 
 if (process.argv[1] !== undefined && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const ver = await buildAll();
-  console.log(`built ${TARGETS.map((t) => `dist/${t}`).join(' and ')} (version ${ver})`);
+  const dirs = TARGETS.map((t) => `dist/${t}`).join(' and ');
+  console.log(`built ${dirs} (version ${ver})`);
 }

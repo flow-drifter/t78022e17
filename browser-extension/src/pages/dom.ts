@@ -49,8 +49,11 @@ export function setText(el: Element, text: string): void {
 /** An element of a given type the page's HTML must hold. */
 export function byId<T extends HTMLElement>(id: string, type: { prototype: T; new (): T }): T {
   const el = document.getElementById(id);
-  if (!(el instanceof type)) {
+  if (el === null) {
     throw new Error(`missing #${id}`);
+  }
+  if (!(el instanceof type)) {
+    throw new TypeError(`#${id} is a ${el.tagName.toLowerCase()} element of the wrong type`);
   }
   return el;
 }

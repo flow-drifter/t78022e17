@@ -105,7 +105,7 @@ export function base64url(bytes: Uint8Array): string {
   for (const b of bytes) {
     bin += String.fromCharCode(b);
   }
-  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return btoa(bin).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
 }
 
 class Reader {
@@ -216,7 +216,7 @@ export function parseReply(buf: Uint8Array, query: Uint8Array): DnsReply {
   r.skipName();
   r.skip(4);
   // The query is header, question, then the 11-byte OPT record.
-  if (!sameQuestion(buf.subarray(qStart, r.pos), query.subarray(12, query.length - 11))) {
+  if (!sameQuestion(buf.subarray(qStart, r.pos), query.subarray(12, -11))) {
     throw new DnsError('question mismatch');
   }
   for (let i = 0; i < an + ns; i++) {

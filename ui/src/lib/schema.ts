@@ -83,7 +83,7 @@ export function resolveRef(ref: string, root: SchemaRoot): JSONSchema | undefine
       .slice(1)
       .split("/")
       .filter(Boolean)
-      .map((p) => decodeURIComponent(p.replace(/~1/g, "/").replace(/~0/g, "~")));
+      .map((p) => decodeURIComponent(p.replaceAll("~1", "/").replaceAll("~0", "~")));
   } catch {
     return undefined;
   }
@@ -114,7 +114,7 @@ export function deref(schema: JSONSchema | undefined, root: SchemaRoot, depth = 
     const resolved = deref(target, root, depth + 1);
     s = { ...resolved, ...siblings, __ref: $ref };
   }
-  if (s.allOf && s.allOf.length === 1) {
+  if (s.allOf?.length === 1) {
     const { allOf, ...rest } = s;
     s = { ...deref(allOf[0], root, depth + 1), ...rest };
   }

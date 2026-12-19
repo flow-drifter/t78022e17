@@ -140,7 +140,8 @@ export function isProbeableIp(host: Extract<Host, { kind: 'ip' }>): boolean {
 
 /** An IP's canonical text (IPv4 dotted, IPv6 RFC 5952, IPv4-mapped as IPv4), or null. */
 export function canonicalIp(text: string): string | null {
-  const h = hostOf(`http://${text.includes(':') ? `[${text}]` : text}/`);
+  const host = text.includes(':') ? `[${text}]` : text;
+  const h = hostOf(`http://${host}/`);
   return h?.kind === 'ip' ? h.ip : null;
 }
 
@@ -168,10 +169,10 @@ export function printable(text: string): string {
   for (const ch of text) {
     const c = ch.codePointAt(0) ?? 0;
     if (c < 0x20 || (c >= 0x7f && c < 0xa0)) {
-      out += `\\x${c.toString(16).padStart(2, '0')}`;
+      out += String.raw`\x${c.toString(16).padStart(2, '0')}`;
     } else if (c === 0x2028 || c === 0x2029 || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)) {
       // Line separators and bidi controls could reorder what the user reads.
-      out += `\\u{${c.toString(16)}}`;
+      out += String.raw`\u{${c.toString(16)}}`;
     } else {
       out += ch;
     }

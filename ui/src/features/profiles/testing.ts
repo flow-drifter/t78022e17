@@ -3,11 +3,11 @@
 // in test/helpers.ts, for every area.
 import fixtures from "@/test/fixtures/core.json";
 import w5 from "@/test/fixtures/w5.json";
-import { T, card, entityStore, impact, optionsOf, page, tab, type Rec } from "@/test/helpers";
+import { entityStore, page, type Rec } from "@/test/helpers";
 import { profileIntentView, profileView } from "@/test/local-core";
 import { mockApi, mutations, type Call, type Route } from "@/test/mock-api";
 
-export { T, card, impact, optionsOf, page, tab, type Rec };
+export { T, card, impact, optionsOf, page, tab, type Rec } from "@/test/helpers";
 
 const fx = fixtures as unknown as Record<string, Rec & { items: Rec[] }>;
 

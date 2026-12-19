@@ -127,13 +127,15 @@ export class Router {
         // A 200 lists the device's active allows; one missing for an entry means nothing was
         // allowed for it (a past `expires_at` only revokes), whatever the status says.
         const found = req.entries.map((e) => allowForEntry(r.value, e));
-        const index = found.findIndex((a) => a === undefined);
+        const index = found.indexOf(undefined);
         const e = req.entries[index];
         if (e !== undefined) {
           const missing = found.filter((a) => a === undefined).length;
           const target = e.kind === 'ip' ? e.ip : e.name;
-          const rest =
-            req.entries.length === 1 ? '' : missing === 1 ? ' The other entries were allowed.' : ` ${String(missing)} entries weren't allowed.`;
+          let rest = '';
+          if (req.entries.length > 1) {
+            rest = missing === 1 ? ' The other entries were allowed.' : ` ${String(missing)} entries weren't allowed.`;
+          }
           return fail({ kind: 'not_applied', index, message: `The edge lists no allow for ${target}, so it is still blocked.${rest}` });
         }
         const created = found.filter((a): a is AllowView => a !== undefined);

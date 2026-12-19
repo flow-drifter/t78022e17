@@ -44,7 +44,10 @@ function stated(schema: JSONSchema | undefined, root: SchemaRoot, depth: number)
   if (depth > MAX_DEPTH) return undefined;
   const c = classify(schema, root);
   const own = c.schema.default;
-  if (c.kind !== "object" || own === null) return own !== undefined ? clone(own) : c.nullable ? null : undefined;
+  if (c.kind !== "object" || own === null) {
+    if (own !== undefined) return clone(own);
+    return c.nullable ? null : undefined;
+  }
   if (own === undefined && c.nullable) return null;
   const out: Record<string, unknown> = {};
   for (const [k, p] of Object.entries(c.schema.properties ?? {})) {
