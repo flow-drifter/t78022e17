@@ -60,7 +60,6 @@ Review against main at `bef3b0f5`. The following gaps affect what an administrat
 | --- | --- |
 | Trials | Bundle trials already have a summary, matching queries and Enforce and Stop. Add the start time and show when the selected range extends beyond observations. Core now supports starting a trial directly from a feed. Reuse the summary for stopping, keeping the trial bundle or adding its feeds to an existing block bundle. Enforce the 64-bundle limit per profile. |
 | Bundle freshness | A successful build can be behind its feeds. Use Core’s `behind_feeds` and the build match from Explain to distinguish the latest list check from published content when they differ. |
-| UniFi assignments | Replace the simulator’s single-edge preview and `read_id` with the current preview token. Confirm every affected network and gateway, then refresh the preview if inventory changes before save. |
 | Firewall delays | Handle `edge_fw_ack_late` in Alerts. Explain that DNS answered before access was confirmed, link to the affected gateway and its logs, and show recovery. Use incident-specific recovery steps when available. |
 | Evidence | Distinguish retained copies from total occurrences. Inform the user when copies were dropped or the evidence changed during export. Keep exported packets intact. |
 | Browser integration | The demo warns once above available extension downloads on HTTP. Verify the same placement with Core’s live packages. |
@@ -94,6 +93,8 @@ These rows include completed examples and the production checks that remain.
 
 
 ### Integration checks for the offline examples
+
+- Keep Networks → Settings scoped to one network on one gateway. Affected devices previews that assignment only. Bulk edits and multi-gateway previews are out of scope. Use the gateway’s preview token in place of `read_id` and refresh a stale preview before saving.
 
 - Use the published Suricata archive’s actual omission and narrowing counts. Hide the notice for full coverage. The example belongs to the first Common blocks archive only.
 - Show a failed redirect cleanup on the affected gateway even after the network disappears. Keep the last confirmed client assignment until the gateway acknowledges a change. Obtain pending and refused grant states from the gateway.
