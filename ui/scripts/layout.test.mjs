@@ -1,4 +1,4 @@
-// Browser layout, CSP, demo isolation, route parity, live Core HTTP/WS integration, navigation,
+// Browser layout, CSP, demo isolation, route coverage, stubbed Core HTTP/WS integration, navigation,
 // theme, responsive, keyboard, touch, and overlay checks against both the embedded live build
 // (ui/dist) and the standalone demo build (ui/dist-demo) served with Core's Content-Security-Policy.
 import assert from "node:assert/strict";
@@ -83,12 +83,17 @@ after(async () => {
   await rm(distDemo, { recursive: true, force: true });
 });
 
-function attachDemoErrorListeners(page) {
+function attachPageErrorListeners(page) {
   const errors = [];
   page.on("pageerror", (error) => errors.push(`pageerror: ${error.message}`));
   page.on("console", (message) => {
     if (message.type() === "error") errors.push(`console: ${message.text()}`);
   });
+  return errors;
+}
+
+function attachDemoErrorListeners(page) {
+  const errors = attachPageErrorListeners(page);
   page.on("request", (request) => {
     if (["fetch", "xhr"].includes(request.resourceType())) errors.push(`unexpected request: ${request.url()}`);
   });
@@ -1153,11 +1158,7 @@ test("live ui/dist excludes demo markers, preserves external assets and licences
   const page = await browser.newPage();
   t.after(() => page.close());
   page.setDefaultTimeout(10_000);
-  const errors = [];
-  page.on("pageerror", (error) => errors.push(error.message));
-  page.on("console", (message) => {
-    if (message.type() === "error") errors.push(message.text());
-  });
+  const errors = attachPageErrorListeners(page);
   await installLiveCoreStub(page, { startSignedIn: false });
 
   for (const width of [1280, 390, 320]) {
@@ -1182,15 +1183,11 @@ test("live ui/dist excludes demo markers, preserves external assets and licences
   assert.deepEqual(errors.filter((e) => !/status of 401 \(Unauthorized\)/.test(e)), []);
 });
 
-test("live ui/dist verifies route parity across all 26 routes, prototype safety, real API traffic, and desktop bounds", async (t) => {
+test("live ui/dist checks 26 routes, unavailable pages, prototype safety, stubbed API traffic and desktop bounds", async (t) => {
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
   t.after(() => page.close());
   page.setDefaultTimeout(10_000);
-  const errors = [];
-  page.on("pageerror", (error) => errors.push(error.message));
-  page.on("console", (message) => {
-    if (message.type() === "error") errors.push(message.text());
-  });
+  const errors = attachPageErrorListeners(page);
   const live = await installLiveCoreStub(page, { startSignedIn: false });
 
   await page.goto(liveURL + "/");
@@ -1198,9 +1195,9 @@ test("live ui/dist verifies route parity across all 26 routes, prototype safety,
   await page.getByLabel("Password").fill("live-secret");
   await page.getByRole("button", { name: "Sign in" }).click();
   await page.getByRole("heading", { name: "Overview", level: 1 }).waitFor();
-  assert.ok(live.requests.includes("POST /session"), "expected real POST /session");
-  assert.ok(live.requests.includes("GET /account"), "expected real GET /account");
-  assert.ok(live.requests.includes("GET /identity"), "expected real GET /identity");
+  assert.ok(live.requests.includes("POST /session"), "expected POST /session");
+  assert.ok(live.requests.includes("GET /account"), "expected GET /account");
+  assert.ok(live.requests.includes("GET /identity"), "expected GET /identity");
   assert.ok(live.sockets.length >= 1, "expected live /api/ui/v1/events WebSocket");
 
   // Verify every registered route renders with the right heading, no demo markers, and clean bounds.
@@ -1440,11 +1437,7 @@ test("live ui/dist populated phone layouts and touch controls fit 320px and 390p
     const page = await browser.newPage({ isMobile: true, hasTouch: true, viewport: { width, height: 844 } });
     t.after(() => page.close());
     page.setDefaultTimeout(10_000);
-    const errors = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    page.on("console", (message) => {
-      if (message.type() === "error") errors.push(message.text());
-    });
+    const errors = attachPageErrorListeners(page);
     const live = await installLiveCoreStub(page, { startSignedIn: true, populated: true });
 
     await verifyPopulatedLivePhoneViewport(page, width);
@@ -1477,11 +1470,7 @@ test("live ui/dist empty states fit 320px and 390px phone viewports separately f
     const page = await browser.newPage({ isMobile: true, hasTouch: true, viewport: { width, height: 844 } });
     t.after(() => page.close());
     page.setDefaultTimeout(10_000);
-    const errors = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    page.on("console", (message) => {
-      if (message.type() === "error") errors.push(message.text());
-    });
+    const errors = attachPageErrorListeners(page);
     await installLiveCoreStub(page, { startSignedIn: true, populated: false });
 
     for (const [routePath, heading, emptyText, hasTable] of emptyScreens) {
@@ -1600,15 +1589,11 @@ test("layoutBoundsViolations fails on clipped status labels and populated live c
   );
 });
 
-test("live ui/dist handles real Core writes, 422 inline errors, theme saves, WS event refresh, API error isolation, keyboard, and logout", async (t) => {
+test("live ui/dist handles stubbed Core writes, 422 inline errors, theme saves, WS event refresh, API error isolation, keyboard, and logout", async (t) => {
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
   t.after(() => page.close());
   page.setDefaultTimeout(10_000);
-  const errors = [];
-  page.on("pageerror", (error) => errors.push(error.message));
-  page.on("console", (message) => {
-    if (message.type() === "error") errors.push(message.text());
-  });
+  const errors = attachPageErrorListeners(page);
   const live = await installLiveCoreStub(page, { startSignedIn: true });
 
   // 1. Administration: Core 422 inline field error, then valid PUT /settings carrying X-Picket-Dataset.
@@ -1987,11 +1972,7 @@ test("Back abandons an active IME composition in demo and live search filters an
   const livePage = await browser.newPage({ viewport: { width: 1280, height: 800 } });
   t.after(() => livePage.close());
   livePage.setDefaultTimeout(10_000);
-  const liveErrors = [];
-  livePage.on("pageerror", (error) => liveErrors.push(error.message));
-  livePage.on("console", (message) => {
-    if (message.type() === "error") liveErrors.push(message.text());
-  });
+  const liveErrors = attachPageErrorListeners(livePage);
   await installLiveCoreStub(livePage, { startSignedIn: true });
 
   await livePage.goto(liveURL + "/diagnostics/core?q=ready");

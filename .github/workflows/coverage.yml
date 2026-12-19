@@ -219,6 +219,10 @@ jobs:
       - name: Unit tests with coverage
         run: npm test -- --coverage
 
+      - name: Verify console coverage includes unexecuted files
+        if: matrix.package == 'ui'
+        run: node scripts/check-coverage.mjs
+
       - name: Upload the report
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

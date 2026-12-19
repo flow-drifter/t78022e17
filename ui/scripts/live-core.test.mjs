@@ -57,7 +57,7 @@ async function startCore(dataDir) {
   };
 }
 
-test("embedded live UI completes first login, short password setup, theme save, settings save, diagnostics, WS events, and logout against real picket-core", async (t) => {
+test("embedded live UI completes first login, short password setup, theme save, settings save, feed edits, diagnostics, WS events, and logout against real picket-core", async (t) => {
   await access(CORE_BIN);
   const tmpBase = path.resolve("../target/tmp");
   await mkdir(tmpBase, { recursive: true });
@@ -292,14 +292,18 @@ test("embedded live UI completes first login, short password setup, theme save, 
   await page.getByRole("heading", { name: "Diagnostics" }).waitFor();
   await page.locator(".log-lines tbody tr").first().waitFor();
   assert.equal(await page.locator('.log-lines tbody .time-trigger[tabindex="0"]').count(), 1);
-  const firstDiagTrigger = page.locator('.log-lines tbody .time-trigger[tabindex="0"]');
-  await firstDiagTrigger.focus();
+  const activeTime = page.locator('.log-lines tbody .time-trigger[tabindex="0"]');
+  await activeTime.focus();
   if ((await page.locator(".log-lines tbody tr").count()) > 1) {
-    await firstDiagTrigger.press("ArrowDown");
+    await activeTime.press("ArrowDown");
     assert.equal(await page.locator('.log-lines tbody tr:nth-child(2) .time-trigger[tabindex="0"]').count(), 1);
   }
-  await page.locator('.log-lines tbody .time-trigger[tabindex="0"]').press("Enter");
-  await page.locator(".time-hint", { hasText: /UTC/ }).waitFor();
+  // Keyboard focus can already open the hint. The previous row's popup may still be closing.
+  if (!(await activeTime.getAttribute("aria-describedby"))) await activeTime.press("Enter");
+  await page.waitForFunction(() => {
+    const id = document.querySelector('.log-lines tbody .time-trigger[tabindex="0"]')?.getAttribute("aria-describedby");
+    return id && document.getElementById(id)?.textContent?.includes("UTC");
+  });
   await page.keyboard.press("Escape");
 
   await page.getByLabel("Search logs", { exact: true }).fill("picket");
@@ -339,7 +343,19 @@ test("embedded live UI completes first login, short password setup, theme save, 
   await page.getByRole("heading", { name: "Networks" }).waitFor();
 
   await page.goto(core.adminUrl + "/feeds");
-  await page.getByText("Feeds is not connected yet").waitFor();
+  // Read the manual feed created through the API, edit it in the console and reload from Core.
+  await page.getByRole("table", { name: "Feeds" }).getByRole("link", { name: "E2E manual" }).click();
+  await page.getByRole("tab", { name: "Records" }).click();
+  const records = page.getByRole("table", { name: "Feed records" });
+  await records.getByText("blocked.example", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "Edit file" }).click();
+  const rules = page.getByRole("textbox", { name: "Manual feed rules", disabled: false });
+  assert.equal(await rules.inputValue(), "blocked.example\n");
+  await rules.fill("blocked.example\nsecond.example\n");
+  await page.getByRole("button", { name: "Save file" }).click();
+  await page.getByText("Feed file saved", { exact: true }).waitFor();
+  await page.reload();
+  await records.getByText("second.example", { exact: true }).waitFor();
 
   await page.goto(core.adminUrl + "/does-not-exist");
   await page.getByRole("heading", { name: "Page not found", level: 1 }).waitFor();
