@@ -719,7 +719,7 @@ pub fn render_ap_guard_config(report_url: &str, report_name: &str, pin_sha256: &
 /// Deterministic `HostKeyAlias` binding an AP's SSH host key to `(mac, device_id)` rather than
 /// its DHCP IP address.
 fn host_key_alias(mac: &str, device_id: Option<&str>) -> String {
-    let mac12: String = mac.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    let mac12: String = mac.chars().filter(char::is_ascii_hexdigit).collect();
     let id_part: String = device_id
         .unwrap_or("none")
         .chars()
@@ -733,7 +733,7 @@ fn host_key_alias(mac: &str, device_id: Option<&str>) -> String {
 }
 
 fn host_key_mac_prefix(mac: &str) -> String {
-    let mac12: String = mac.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    let mac12: String = mac.chars().filter(char::is_ascii_hexdigit).collect();
     format!("picket-ap-{mac12}-")
 }
 
@@ -817,7 +817,7 @@ fn is_placeholder_hostkey_fingerprint(fp: &str) -> bool {
     if cleaned.is_empty() {
         return true;
     }
-    let hex_only: String = cleaned.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    let hex_only: String = cleaned.chars().filter(char::is_ascii_hexdigit).collect();
     hex_only.len() == 32
         && hex_only
             .as_bytes()
@@ -1506,7 +1506,7 @@ async fn fetch_verified_guard_binary(
 
     verify_triplet(&manifest_bytes, &sig_bytes, &bin_bytes)?;
 
-    std::fs::create_dir_all(&cache_dir)?;
+    tokio::fs::create_dir_all(&cache_dir).await?;
     fsutil::atomic_write(&manifest_path, &manifest_bytes, WriteOpts::mode(0o600))?;
     fsutil::atomic_write(&sig_path, &sig_bytes, WriteOpts::mode(0o600))?;
     fsutil::atomic_write(&bin_path, &bin_bytes, WriteOpts::mode(0o600))?;
@@ -1588,7 +1588,7 @@ async fn start_receiver(
     listen: SocketAddr,
     report_url: String,
 ) -> Result<ActiveReceiver> {
-    std::fs::create_dir_all(rep_dir)?;
+    tokio::fs::create_dir_all(rep_dir).await?;
     let identity = load_or_create_listener_tls(base_dir, report_host(&report_url).as_deref())?;
     let pin_sha256 = identity.pin_sha256.clone();
     let tokens = Arc::new(Mutex::new(TokenStore::load(base_dir.join("tokens.json"))?));
@@ -1740,10 +1740,10 @@ fn prune_removed_reports(rep_dir: &Path, active_reports: &BTreeSet<String>) {
     };
     for ent in rd.flatten() {
         let p = ent.path();
-        if p.extension().and_then(|s| s.to_str()) != Some("json") {
+        if p.extension().and_then(std::ffi::OsStr::to_str) != Some("json") {
             continue;
         }
-        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+        let Some(stem) = p.file_stem().and_then(std::ffi::OsStr::to_str) else {
             continue;
         };
         if !active_reports.contains(stem) {
@@ -1770,14 +1770,17 @@ struct ReconcileCtx<'a> {
     backoff: &'a mut BTreeMap<String, BackoffEntry>,
 }
 
-async fn reconcile_once(ctx: &mut ReconcileCtx<'_>, desired: &ApGuardDesired, eligible: &[&ApGuardTarget]) {
-    // When Core has not supplied an authoritative AP target list (controller refused, snapshot
-    // expired, or release-only withdrawal), pause SSH deploys WITHOUT pruning existing host-key
-    // pins, bearer tokens, deploy records, or health reports.
-    if desired.targets.is_none() {
-        return;
-    }
+type FailedCondition = (String, Option<String>, Option<serde_json::Value>);
 
+fn compute_retry_backoff(prev_failures: u32) -> (u32, Instant) {
+    let failures = prev_failures.saturating_add(1);
+    let wait = INITIAL_RETRY_BACKOFF
+        .saturating_mul(1_u32.checked_shl(failures.saturating_sub(1).min(6)).unwrap_or(64))
+        .min(MAX_RETRY_BACKOFF);
+    (failures, Instant::now() + wait)
+}
+
+async fn prune_unadopted_aps(ctx: &mut ReconcileCtx<'_>, eligible: &[&ApGuardTarget]) {
     let active_macs: BTreeSet<&str> = eligible.iter().map(|t| t.mac.as_str()).collect();
     ctx.backoff
         .retain(|k, _| k == "release" || active_macs.contains(k.as_str()));
@@ -1824,44 +1827,267 @@ async fn reconcile_once(ctx: &mut ReconcileCtx<'_>, desired: &ApGuardDesired, el
         }
         ctx.edge.external_health.wake();
     }
+}
 
-    if eligible.is_empty() {
-        ctx.edge
-            .conditions
-            .sync_kinds(Source::ApGuard, &[AP_GUARD_DEPLOY_FAILED], &[]);
+async fn handle_steady_ap(
+    ctx: &mut ReconcileCtx<'_>,
+    target: &ApGuardTarget,
+    target_version: &str,
+    prev: Option<ApDeployRecord>,
+    health: Option<&ExternalHealthEntry>,
+    now_unix: i64,
+    failed_conditions: &mut Vec<FailedCondition>,
+) {
+    ctx.backoff.remove(&target.mac);
+    if let Some(ref rec) = prev
+        && health.is_none()
+        && now_unix.saturating_sub(rec.deployed_at_unix) >= MISSING_REPORT_GRACE_SECS
+    {
+        failed_conditions.push((
+            AP_GUARD_DEPLOY_FAILED.to_owned(),
+            Some(target.mac.clone()),
+            Some(serde_json::json!({
+                "name": target.name,
+                "model": target.model,
+                "version": target_version,
+                "error": format!(
+                    "AP guard deployed but no health report received within {MISSING_REPORT_GRACE_SECS}s"
+                ),
+            })),
+        ));
+    }
+    if !ctx.edge.state.get().applied.ap_guard.contains_key(&target.mac)
+        && let Some(rec) = prev
+    {
+        let mac = target.mac.clone();
+        let restored = ApGuardResult {
+            state: ApGuardDeployState::Deployed,
+            version: rec.version,
+            blake3: rec.blake3,
+            at: Timestamp::from_second(rec.deployed_at_unix).unwrap_or_else(|_| Timestamp::now()),
+            error: None,
+        };
+        if let Err(e) = ctx
+            .edge
+            .state
+            .update_async(move |s| {
+                s.applied.ap_guard.insert(mac, restored);
+            })
+            .await
+        {
+            tracing::warn!(error = %crate::diag::cap_chain(&e), "restoring applied.ap_guard failed");
+        }
+    }
+}
+
+async fn ensure_guard_binary_cached<'a>(
+    ctx: &mut ReconcileCtx<'_>,
+    offer: &GuardReleaseOffer,
+    cache: &'a mut Option<Result<Vec<u8>, String>>,
+    now_mono: Instant,
+) -> Result<&'a [u8], &'a str> {
+    if cache.is_none() {
+        if let Some(b) = ctx.backoff.get("release")
+            && now_mono < b.next_try
+        {
+            *cache = Some(Err(b.last_error.clone()));
+        } else {
+            match fetch_verified_guard_binary(ctx.edge, ctx.base_dir, offer).await {
+                Ok(bytes) => {
+                    ctx.backoff.remove("release");
+                    *cache = Some(Ok(bytes));
+                }
+                Err(e) => {
+                    let err_text = crate::diag::cap_chain(&e);
+                    tracing::warn!(error = %err_text, "AP guard binary download/verify failed");
+                    let prev_failures = ctx.backoff.get("release").map_or(0, |b| b.failures);
+                    let (failures, next_try) = compute_retry_backoff(prev_failures);
+                    ctx.backoff.insert(
+                        "release".to_owned(),
+                        BackoffEntry {
+                            failures,
+                            next_try,
+                            last_error: err_text.clone(),
+                        },
+                    );
+                    *cache = Some(Err(err_text));
+                }
+            }
+        }
+    }
+    match cache.as_ref() {
+        Some(Ok(bytes)) => Ok(bytes.as_slice()),
+        Some(Err(err)) => Err(err.as_str()),
+        None => Err("guard release unavailable"),
+    }
+}
+
+async fn execute_ap_deploy(
+    ctx: &ReconcileCtx<'_>,
+    target: &ApGuardTarget,
+    report_name: &str,
+    binary_bytes: &[u8],
+    ssh_auth: &SshAuth,
+) -> Result<()> {
+    let alias = host_key_alias(&target.mac, target.device_id.as_deref());
+    let live_dev = verify_live_authority_and_device(ctx.edge, target).await?;
+    ensure_verified_host_key(ctx.edge, target, &live_dev, ctx.known_hosts, &alias).await?;
+    let token = ctx
+        .tokens
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .ensure_token(&target.mac, target.device_id.as_deref(), report_name)?;
+    let cfg_json = render_ap_guard_config(ctx.report_url, report_name, ctx.pin_sha256);
+    let cfg_bytes = serde_json::to_vec_pretty(&cfg_json)?;
+    deploy_ap_over_ssh(
+        target,
+        &alias,
+        binary_bytes,
+        &cfg_bytes,
+        &token,
+        ssh_auth,
+        ctx.known_hosts,
+    )
+    .await
+}
+
+async fn record_ap_deploy_outcome(
+    ctx: &mut ReconcileCtx<'_>,
+    target: &ApGuardTarget,
+    offer: &GuardReleaseOffer,
+    outcome: Result<()>,
+    failed_conditions: &mut Vec<FailedCondition>,
+) {
+    let now_ts = Timestamp::now();
+    match outcome {
+        Ok(()) => {
+            tracing::info!(
+                mac = %target.mac,
+                model = %target.model,
+                version = %offer.version,
+                "deployed AP picket-unifi-guard"
+            );
+            ctx.backoff.remove(&target.mac);
+            ctx.deploy_state.by_mac.insert(
+                target.mac.clone(),
+                ApDeployRecord {
+                    device_id: target.device_id.clone(),
+                    version: offer.version.clone(),
+                    blake3: offer.binary_blake3.clone(),
+                    report_url: ctx.report_url.to_owned(),
+                    pin_sha256: ctx.pin_sha256.to_owned(),
+                    deployed_at_unix: now_ts.as_second(),
+                },
+            );
+            if let Err(e) = ctx.deploy_state.save(ctx.state_path) {
+                tracing::warn!(error = %crate::diag::cap_chain(&e), "saving AP guard deploy state failed");
+            }
+            let mac = target.mac.clone();
+            let res = ApGuardResult {
+                state: ApGuardDeployState::Deployed,
+                version: offer.version.clone(),
+                blake3: offer.binary_blake3.clone(),
+                at: now_ts,
+                error: None,
+            };
+            if let Err(e) = ctx
+                .edge
+                .state
+                .update_async(move |s| {
+                    s.applied.ap_guard.insert(mac, res);
+                })
+                .await
+            {
+                tracing::warn!(error = %crate::diag::cap_chain(&e), "saving applied.ap_guard failed");
+            }
+            ctx.edge.external_health.wake();
+            ctx.edge.heartbeat_now.notify_one();
+        }
+        Err(e) => {
+            let err_text = crate::diag::cap_chain(&e);
+            tracing::warn!(
+                mac = %target.mac,
+                model = %target.model,
+                error = %err_text,
+                "AP picket-unifi-guard deploy/update failed"
+            );
+            let prev_failures = ctx.backoff.get(&target.mac).map_or(0, |b| b.failures);
+            let (failures, next_try) = compute_retry_backoff(prev_failures);
+            ctx.backoff.insert(
+                target.mac.clone(),
+                BackoffEntry {
+                    failures,
+                    next_try,
+                    last_error: err_text.clone(),
+                },
+            );
+            failed_conditions.push((
+                AP_GUARD_DEPLOY_FAILED.to_owned(),
+                Some(target.mac.clone()),
+                Some(serde_json::json!({
+                    "name": target.name,
+                    "model": target.model,
+                    "version": offer.version,
+                    "error": err_text,
+                    "failures": failures,
+                })),
+            ));
+            let mac = target.mac.clone();
+            let res = ApGuardResult {
+                state: ApGuardDeployState::Failed,
+                version: offer.version.clone(),
+                blake3: offer.binary_blake3.clone(),
+                at: now_ts,
+                error: Some(err_text),
+            };
+            if let Err(e) = ctx
+                .edge
+                .state
+                .update_async(move |s| {
+                    s.applied.ap_guard.insert(mac, res);
+                })
+                .await
+            {
+                tracing::warn!(error = %crate::diag::cap_chain(&e), "saving applied.ap_guard failed");
+            }
+            ctx.edge.heartbeat_now.notify_one();
+        }
+    }
+}
+
+fn target_still_authorized(edge: &Edge, target: &ApGuardTarget, offer: &GuardReleaseOffer) -> bool {
+    let latest = edge.ap_guard.desired();
+    latest.guard_release.as_ref() == Some(offer)
+        && latest.targets.as_deref().is_some_and(|list| {
+            list.iter().any(|t| {
+                t.connected && t.mac == target.mac && t.device_id == target.device_id && t.ip == target.ip
+            })
+        })
+}
+
+async fn reconcile_once(ctx: &mut ReconcileCtx<'_>, desired: &ApGuardDesired, eligible: &[&ApGuardTarget]) {
+    // When Core has not supplied an authoritative AP target list (controller refused, snapshot
+    // expired, or release-only withdrawal), pause SSH deploys WITHOUT pruning existing host-key
+    // pins, bearer tokens, deploy records, or health reports.
+    if desired.targets.is_none() {
         return;
     }
 
-    let Some(ref offer) = desired.guard_release else {
+    prune_unadopted_aps(ctx, eligible).await;
+
+    let Some(offer) = desired.guard_release.as_ref().filter(|_| !eligible.is_empty()) else {
         ctx.edge
             .conditions
             .sync_kinds(Source::ApGuard, &[AP_GUARD_DEPLOY_FAILED], &[]);
         return;
     };
 
-    let target_version = offer.version.clone();
-    let target_blake3 = offer.binary_blake3.clone();
-
     let mut failed_conditions = Vec::new();
     let mut binary_bytes_cache: Option<Result<Vec<u8>, String>> = None;
     let mut ssh_auth_cache: Option<Result<SshAuth, String>> = None;
 
     for target in eligible {
-        // Offline adopted APs keep their host-key pin, bearer token, deploy state, and report
-        // (so external_health flags them stale if offline > 30m) without triggering SSH retries.
-        if !target.connected {
-            continue;
-        }
-
-        // Re-check current authority before each AP deploy so a withdrawn or updated manifest
-        // stops in-flight SSH immediately.
-        let latest_desired = ctx.edge.ap_guard.desired();
-        if !latest_desired.targets.as_deref().is_some_and(|list| {
-            list.iter().any(|t| {
-                t.connected && t.mac == target.mac && t.device_id == target.device_id && t.ip == target.ip
-            })
-        }) || latest_desired.guard_release.as_ref() != Some(offer)
-        {
+        if !target.connected || !target_still_authorized(ctx.edge, target, offer) {
             continue;
         }
 
@@ -1877,8 +2103,8 @@ async fn reconcile_once(ctx: &mut ReconcileCtx<'_>, desired: &ApGuardDesired, el
 
         if !needs_deploy(
             target,
-            &target_version,
-            &target_blake3,
+            &offer.version,
+            &offer.binary_blake3,
             ctx.report_url,
             ctx.pin_sha256,
             has_token,
@@ -1886,49 +2112,16 @@ async fn reconcile_once(ctx: &mut ReconcileCtx<'_>, desired: &ApGuardDesired, el
             health.as_ref(),
             now_unix,
         ) {
-            ctx.backoff.remove(&target.mac);
-            // If a deployed AP has still sent no health report past the grace window (e.g.
-            // firewall blocking the LAN receiver port), surface an explicit alert instead of
-            // staying silent until the repair cooldown expires.
-            if let Some(ref rec) = prev
-                && health.is_none()
-                && now_unix.saturating_sub(rec.deployed_at_unix) >= MISSING_REPORT_GRACE_SECS
-            {
-                failed_conditions.push((
-                    AP_GUARD_DEPLOY_FAILED.to_owned(),
-                    Some(target.mac.clone()),
-                    Some(serde_json::json!({
-                        "name": target.name,
-                        "model": target.model,
-                        "version": target_version,
-                        "error": format!(
-                            "AP guard deployed but no health report received within {MISSING_REPORT_GRACE_SECS}s"
-                        ),
-                    })),
-                ));
-            }
-            if !ctx.edge.state.get().applied.ap_guard.contains_key(&target.mac)
-                && let Some(rec) = prev
-            {
-                let mac = target.mac.clone();
-                let restored = ApGuardResult {
-                    state: ApGuardDeployState::Deployed,
-                    version: rec.version,
-                    blake3: rec.blake3,
-                    at: Timestamp::from_second(rec.deployed_at_unix).unwrap_or_else(|_| Timestamp::now()),
-                    error: None,
-                };
-                if let Err(e) = ctx
-                    .edge
-                    .state
-                    .update_async(move |s| {
-                        s.applied.ap_guard.insert(mac, restored);
-                    })
-                    .await
-                {
-                    tracing::warn!(error = %crate::diag::cap_chain(&e), "restoring applied.ap_guard failed");
-                }
-            }
+            handle_steady_ap(
+                ctx,
+                target,
+                &offer.version,
+                prev,
+                health.as_ref(),
+                now_unix,
+                &mut failed_conditions,
+            )
+            .await;
             continue;
         }
 
@@ -1942,7 +2135,7 @@ async fn reconcile_once(ctx: &mut ReconcileCtx<'_>, desired: &ApGuardDesired, el
                 Some(serde_json::json!({
                     "name": target.name,
                     "model": target.model,
-                    "version": target_version,
+                    "version": offer.version,
                     "error": b.last_error,
                     "failures": b.failures,
                 })),
@@ -1950,206 +2143,35 @@ async fn reconcile_once(ctx: &mut ReconcileCtx<'_>, desired: &ApGuardDesired, el
             continue;
         }
 
-        // Fetch and verify the signed guard binary lazily (only when a connected AP actually
-        // needs deployment and isn't in backoff), with backoff on release verification failures.
-        if binary_bytes_cache.is_none() {
-            if let Some(b) = ctx.backoff.get("release")
-                && now_mono < b.next_try
-            {
-                binary_bytes_cache = Some(Err(b.last_error.clone()));
-            } else {
-                match fetch_verified_guard_binary(ctx.edge, ctx.base_dir, offer).await {
-                    Ok(bytes) => {
-                        ctx.backoff.remove("release");
-                        binary_bytes_cache = Some(Ok(bytes));
-                    }
-                    Err(e) => {
-                        let err_text = crate::diag::cap_chain(&e);
-                        tracing::warn!(error = %err_text, "AP guard binary download/verify failed");
-                        let prev_failures = ctx.backoff.get("release").map_or(0, |b| b.failures);
-                        let failures = prev_failures.saturating_add(1);
-                        let wait = INITIAL_RETRY_BACKOFF
-                            .saturating_mul(
-                                1_u32.checked_shl(failures.saturating_sub(1).min(6)).unwrap_or(64),
-                            )
-                            .min(MAX_RETRY_BACKOFF);
-                        ctx.backoff.insert(
-                            "release".to_owned(),
-                            BackoffEntry {
-                                failures,
-                                next_try: Instant::now() + wait,
-                                last_error: err_text.clone(),
-                            },
-                        );
-                        binary_bytes_cache = Some(Err(err_text));
-                    }
+        let binary_bytes =
+            match ensure_guard_binary_cached(ctx, offer, &mut binary_bytes_cache, now_mono).await {
+                Ok(bytes) => bytes,
+                Err(err_text) => {
+                    failed_conditions.push((
+                        AP_GUARD_DEPLOY_FAILED.to_owned(),
+                        Some("release".to_owned()),
+                        Some(serde_json::json!({
+                            "version": offer.version,
+                            "error": err_text,
+                        })),
+                    ));
+                    break;
                 }
-            }
-        }
-        let binary_bytes = match binary_bytes_cache.as_ref() {
-            Some(Ok(bytes)) => bytes.as_slice(),
-            Some(Err(err_text)) => {
-                failed_conditions.push((
-                    AP_GUARD_DEPLOY_FAILED.to_owned(),
-                    Some("release".to_owned()),
-                    Some(serde_json::json!({
-                        "version": offer.version,
-                        "error": err_text,
-                    })),
-                ));
-                break;
-            }
-            None => break,
-        };
+            };
 
-        let auth = ssh_auth_cache.get_or_insert_with(|| Err(String::new()));
-        if auth.is_err() && auth.as_ref().err().is_some_and(String::is_empty) {
-            *auth = resolve_ssh_auth(ctx.edge, ctx.cfg)
-                .await
-                .map_err(|e| crate::diag::cap_chain(&e));
-        }
-
-        let alias = host_key_alias(&target.mac, target.device_id.as_deref());
-        let outcome: Result<()> = match auth {
-            Ok(ssh_auth) => match verify_live_authority_and_device(ctx.edge, target).await {
-                Ok(live_dev) => {
-                    match ensure_verified_host_key(ctx.edge, target, &live_dev, ctx.known_hosts, &alias).await
-                    {
-                        Ok(()) => {
-                            let token_res = ctx
-                                .tokens
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .ensure_token(&target.mac, target.device_id.as_deref(), &report_name);
-                            match token_res {
-                                Ok(token) => {
-                                    let cfg_json =
-                                        render_ap_guard_config(ctx.report_url, &report_name, ctx.pin_sha256);
-                                    match serde_json::to_vec_pretty(&cfg_json) {
-                                        Ok(cfg_bytes) => {
-                                            deploy_ap_over_ssh(
-                                                target,
-                                                &alias,
-                                                binary_bytes,
-                                                &cfg_bytes,
-                                                &token,
-                                                ssh_auth,
-                                                ctx.known_hosts,
-                                            )
-                                            .await
-                                        }
-                                        Err(e) => Err(e.into()),
-                                    }
-                                }
-                                Err(e) => Err(e),
-                            }
-                        }
-                        Err(e) => Err(e),
-                    }
-                }
-                Err(e) => Err(e),
-            },
-            Err(msg) => Err(anyhow!("{msg}")),
-        };
-
-        let now_ts = Timestamp::now();
-        match outcome {
-            Ok(()) => {
-                tracing::info!(
-                    mac = %target.mac,
-                    model = %target.model,
-                    version = %target_version,
-                    "deployed AP picket-unifi-guard"
-                );
-                ctx.backoff.remove(&target.mac);
-                ctx.deploy_state.by_mac.insert(
-                    target.mac.clone(),
-                    ApDeployRecord {
-                        device_id: target.device_id.clone(),
-                        version: target_version.clone(),
-                        blake3: target_blake3.clone(),
-                        report_url: ctx.report_url.to_owned(),
-                        pin_sha256: ctx.pin_sha256.to_owned(),
-                        deployed_at_unix: now_ts.as_second(),
-                    },
-                );
-                if let Err(e) = ctx.deploy_state.save(ctx.state_path) {
-                    tracing::warn!(error = %crate::diag::cap_chain(&e), "saving AP guard deploy state failed");
-                }
-                let mac = target.mac.clone();
-                let res = ApGuardResult {
-                    state: ApGuardDeployState::Deployed,
-                    version: target_version.clone(),
-                    blake3: target_blake3.clone(),
-                    at: now_ts,
-                    error: None,
-                };
-                if let Err(e) = ctx
-                    .edge
-                    .state
-                    .update_async(move |s| {
-                        s.applied.ap_guard.insert(mac, res);
-                    })
+        if ssh_auth_cache.is_none() {
+            ssh_auth_cache = Some(
+                resolve_ssh_auth(ctx.edge, ctx.cfg)
                     .await
-                {
-                    tracing::warn!(error = %crate::diag::cap_chain(&e), "saving applied.ap_guard failed");
-                }
-                ctx.edge.external_health.wake();
-                ctx.edge.heartbeat_now.notify_one();
-            }
-            Err(e) => {
-                let err_text = crate::diag::cap_chain(&e);
-                tracing::warn!(
-                    mac = %target.mac,
-                    model = %target.model,
-                    error = %err_text,
-                    "AP picket-unifi-guard deploy/update failed"
-                );
-                let prev_failures = ctx.backoff.get(&target.mac).map_or(0, |b| b.failures);
-                let failures = prev_failures.saturating_add(1);
-                let wait = INITIAL_RETRY_BACKOFF
-                    .saturating_mul(1_u32.checked_shl(failures.saturating_sub(1).min(6)).unwrap_or(64))
-                    .min(MAX_RETRY_BACKOFF);
-                ctx.backoff.insert(
-                    target.mac.clone(),
-                    BackoffEntry {
-                        failures,
-                        next_try: Instant::now() + wait,
-                        last_error: err_text.clone(),
-                    },
-                );
-                failed_conditions.push((
-                    AP_GUARD_DEPLOY_FAILED.to_owned(),
-                    Some(target.mac.clone()),
-                    Some(serde_json::json!({
-                        "name": target.name,
-                        "model": target.model,
-                        "version": target_version,
-                        "error": err_text,
-                        "failures": failures,
-                    })),
-                ));
-                let mac = target.mac.clone();
-                let res = ApGuardResult {
-                    state: ApGuardDeployState::Failed,
-                    version: target_version.clone(),
-                    blake3: target_blake3.clone(),
-                    at: now_ts,
-                    error: Some(err_text),
-                };
-                if let Err(e) = ctx
-                    .edge
-                    .state
-                    .update_async(move |s| {
-                        s.applied.ap_guard.insert(mac, res);
-                    })
-                    .await
-                {
-                    tracing::warn!(error = %crate::diag::cap_chain(&e), "saving applied.ap_guard failed");
-                }
-                ctx.edge.heartbeat_now.notify_one();
-            }
+                    .map_err(|e| crate::diag::cap_chain(&e)),
+            );
         }
+        let outcome = match ssh_auth_cache.as_ref() {
+            Some(Ok(ssh_auth)) => execute_ap_deploy(ctx, target, &report_name, binary_bytes, ssh_auth).await,
+            Some(Err(msg)) => Err(anyhow!("{msg}")),
+            None => Err(anyhow!("SSH credentials unavailable")),
+        };
+        record_ap_deploy_outcome(ctx, target, offer, outcome, &mut failed_conditions).await;
     }
 
     ctx.edge

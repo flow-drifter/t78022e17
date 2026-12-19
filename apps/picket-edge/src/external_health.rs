@@ -302,7 +302,7 @@ fn clean_version(raw: Option<&str>) -> Option<String> {
     let cleaned: String = raw?
         .trim()
         .chars()
-        .filter(|c| c.is_ascii_graphic())
+        .filter(char::is_ascii_graphic)
         .take(MAX_VERSION_CHARS)
         .collect();
     (!cleaned.is_empty()).then_some(cleaned)

@@ -1758,8 +1758,9 @@ check_edge_elf() { # dir, expected_arch
 # picket-unifi-guard also runs on older UniFi OS APs (Debian 11, glibc 2.31), where libpthread
 # and libdl were still separate shared libraries before glibc 2.34 merged them into libc.so.6.
 check_guard_elf() { # dir
+	guard_elf_dir=$1
 	glibc_max=2.31 extra_needed="libpthread.so.0 libdl.so.2" \
-		check_elf_binaries "$1" aarch64 picket-unifi-guard
+		check_elf_binaries "$guard_elf_dir" aarch64 picket-unifi-guard
 }
 
 # Waits until <state.json> reports ready_version == <version>.

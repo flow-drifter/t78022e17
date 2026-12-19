@@ -407,7 +407,7 @@ pub const TESTED_AP_GUARD_MODELS: [&str; 1] = ["UX"];
 pub fn ap_guard_report_name(mac: &str) -> String {
     let compact: String = mac
         .bytes()
-        .filter(|b| b.is_ascii_hexdigit())
+        .filter(u8::is_ascii_hexdigit)
         .map(|b| (b as char).to_ascii_lowercase())
         .collect();
     format!("picket-unifi-guard-ap-{compact}")

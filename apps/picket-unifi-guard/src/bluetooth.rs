@@ -828,29 +828,30 @@ fn block_rfkill_entry(entry: &RfkillBluetoothEntry) -> Result<bool> {
 /// 3. Deauthorize USB Bluetooth devices/interfaces (and unbind `btusb` fallback).
 /// 4. Bring down any remaining UP non-USB `hci*` adapters.
 /// 5. Unload dynamically loaded Bluetooth kernel modules (leaf-first before `bluetooth`).
-pub fn enforce_bluetooth_runtime(
-    paths: BluetoothPaths<'_>,
-    systemd_running: bool,
+fn enforce_bt_services(
     control: &dyn BluetoothControl,
-) -> Result<BluetoothEnforceSummary> {
-    let mut summary = BluetoothEnforceSummary::default();
-    let mut errors = Vec::new();
-
-    if systemd_running {
-        match control.active_services() {
-            Ok(units) => {
-                for unit in units {
-                    match control.stop_service(&unit) {
-                        Ok(()) => summary.services_stopped.push(unit),
-                        Err(err) => errors.push(format!("{err:#}")),
-                    }
+    summary: &mut BluetoothEnforceSummary,
+    errors: &mut Vec<String>,
+) {
+    match control.active_services() {
+        Ok(units) => {
+            for unit in units {
+                match control.stop_service(&unit) {
+                    Ok(()) => summary.services_stopped.push(unit),
+                    Err(err) => errors.push(format!("{err:#}")),
                 }
             }
-            Err(err) => errors.push(format!("{err:#}")),
         }
+        Err(err) => errors.push(format!("{err:#}")),
     }
+}
 
-    match scan_rfkill_bluetooth(paths.sys_class_rfkill) {
+fn enforce_bt_rfkill(
+    sys_class_rfkill: &Path,
+    summary: &mut BluetoothEnforceSummary,
+    errors: &mut Vec<String>,
+) {
+    match scan_rfkill_bluetooth(sys_class_rfkill) {
         Ok(entries) => {
             for entry in entries {
                 match block_rfkill_entry(&entry) {
@@ -862,21 +863,32 @@ pub fn enforce_bluetooth_runtime(
         }
         Err(err) => errors.push(format!("{err:#}")),
     }
+}
 
-    match scan_remoteproc_bluetooth(paths.sys_class_remoteproc) {
+fn enforce_bt_remoteproc(
+    sys_class_remoteproc: &Path,
+    control: &dyn BluetoothControl,
+    summary: &mut BluetoothEnforceSummary,
+    errors: &mut Vec<String>,
+) {
+    match scan_remoteproc_bluetooth(sys_class_remoteproc) {
         Ok(entries) => {
-            for entry in entries {
-                if entry.is_active() {
-                    match control.stop_remoteproc(&entry) {
-                        Ok(()) => summary.remoteproc_stopped.push(entry.name),
-                        Err(err) => errors.push(format!("{err:#}")),
-                    }
+            for entry in entries.into_iter().filter(RemoteprocBluetoothEntry::is_active) {
+                match control.stop_remoteproc(&entry) {
+                    Ok(()) => summary.remoteproc_stopped.push(entry.name),
+                    Err(err) => errors.push(format!("{err:#}")),
                 }
             }
         }
         Err(err) => errors.push(format!("{err:#}")),
     }
+}
 
+fn enforce_bt_usb(
+    paths: BluetoothPaths<'_>,
+    summary: &mut BluetoothEnforceSummary,
+    errors: &mut Vec<String>,
+) {
     match scan_usb_bluetooth(paths.sys_bus_usb_devices, paths.sys_class_bluetooth) {
         Ok(entries) => {
             for entry in entries {
@@ -889,8 +901,15 @@ pub fn enforce_bluetooth_runtime(
         }
         Err(err) => errors.push(format!("{err:#}")),
     }
+}
 
-    match scan_hci_adapters(paths.sys_class_bluetooth) {
+fn enforce_bt_hci(
+    sys_class_bluetooth: &Path,
+    control: &dyn BluetoothControl,
+    summary: &mut BluetoothEnforceSummary,
+    errors: &mut Vec<String>,
+) {
+    match scan_hci_adapters(sys_class_bluetooth) {
         Ok(adapters) => {
             for hci in adapters {
                 match control.is_hci_up(&hci) {
@@ -905,8 +924,15 @@ pub fn enforce_bluetooth_runtime(
         }
         Err(err) => errors.push(format!("{err:#}")),
     }
+}
 
-    match scan_loaded_bluetooth_modules(paths.proc_modules) {
+fn enforce_bt_modules(
+    proc_modules: &Path,
+    control: &dyn BluetoothControl,
+    summary: &mut BluetoothEnforceSummary,
+    errors: &mut Vec<String>,
+) {
+    match scan_loaded_bluetooth_modules(proc_modules) {
         Ok(modules) => {
             for module in modules {
                 match control.unload_module(&module) {
@@ -917,6 +943,24 @@ pub fn enforce_bluetooth_runtime(
         }
         Err(err) => errors.push(format!("{err:#}")),
     }
+}
+
+pub fn enforce_bluetooth_runtime(
+    paths: BluetoothPaths<'_>,
+    systemd_running: bool,
+    control: &dyn BluetoothControl,
+) -> Result<BluetoothEnforceSummary> {
+    let mut summary = BluetoothEnforceSummary::default();
+    let mut errors = Vec::new();
+
+    if systemd_running {
+        enforce_bt_services(control, &mut summary, &mut errors);
+    }
+    enforce_bt_rfkill(paths.sys_class_rfkill, &mut summary, &mut errors);
+    enforce_bt_remoteproc(paths.sys_class_remoteproc, control, &mut summary, &mut errors);
+    enforce_bt_usb(paths, &mut summary, &mut errors);
+    enforce_bt_hci(paths.sys_class_bluetooth, control, &mut summary, &mut errors);
+    enforce_bt_modules(paths.proc_modules, control, &mut summary, &mut errors);
 
     if !errors.is_empty() {
         bail!(
