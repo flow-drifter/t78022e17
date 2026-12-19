@@ -77,7 +77,8 @@ pub async fn update(http: &Http) -> anyhow::Result<u16> {
 }
 
 /// The major version of the release with the largest share in a releases answer; the higher one
-/// on a tie. A release with no share (not rolled out, or rolled back) doesn't count.
+/// on a tie. A release with no share (not rolled out, or rolled back) doesn't count; a version
+/// that doesn't parse still counts, so an unreadable leading release names nothing.
 fn stable_major(body: &[u8]) -> Option<u16> {
     #[derive(Deserialize)]
     struct Releases {
@@ -95,9 +96,14 @@ fn stable_major(body: &[u8]) -> Option<u16> {
         .releases
         .iter()
         .filter(|r| r.fraction > 0.0)
-        .filter_map(|r| Some((r.fraction, r.version.split('.').next()?.parse::<u16>().ok()?)))
+        .map(|r| {
+            (
+                r.fraction,
+                r.version.split('.').next().and_then(|m| m.parse::<u16>().ok()),
+            )
+        })
         .max_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
-        .map(|(_, major)| major)
+        .and_then(|(_, major)| major)
 }
 
 #[cfg(test)]
@@ -136,6 +142,16 @@ mod tests {
             "no share"
         );
         assert_eq!(stable_major(answer(&[("x.1", 1.0)]).as_bytes()), None);
+        assert_eq!(
+            stable_major(answer(&[("65536.0.0.0", 0.995), ("160.0.0.1", 0.005)]).as_bytes()),
+            None,
+            "the leading release doesn't parse: the 0.5% one isn't promoted"
+        );
+        assert_eq!(
+            stable_major(answer(&[("x.1", 0.5), ("160.0.0.1", 0.5)]).as_bytes()),
+            Some(160),
+            "a tie goes to the one that parses"
+        );
         assert_eq!(stable_major(b"<html>"), None);
     }
 
