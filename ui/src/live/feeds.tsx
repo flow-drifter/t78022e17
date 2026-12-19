@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowRight,
@@ -46,6 +46,7 @@ import { slugFromName } from "@/lib/ids";
 import {
   DEFAULT_DOWNLOAD_MIB,
   EMPTY_SOURCE,
+  HEAD_BYTES,
   hasSource,
   importBody,
   importSizeProblem,
@@ -237,62 +238,100 @@ function ImportFeedPanel({
   const [category, setCategory] = useState<Category>(feed?.category ?? "mixed");
   const [replace, setReplace] = useState(false);
   const [source, setSource] = useState<ImportSourceValue>(EMPTY_SOURCE);
+  const [reading, setReading] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const [fileError, setFileError] = useState("");
+  const choiceRef = useRef(0);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   const maxMib = settingsQuery.data?.settings.feeds?.max_download_mib ?? DEFAULT_DOWNLOAD_MIB;
   const cap = { bytes: maxMib * MIB, fromSettings: Boolean(settingsQuery.data) };
+  const loadingBaseVersion = Boolean(feed && !feed.provider) && fileQuery.isFetching;
+
+  function invalidateSource() {
+    choiceRef.current += 1;
+    setReading(false);
+    setSource(EMPTY_SOURCE);
+    setFileError("");
+    if (fileInputRef.current) fileInputRef.current.value = "";
+  }
 
   async function handleFileSelect(file: File | undefined) {
+    const token = ++choiceRef.current;
     setFileError("");
     if (!file) {
+      setReading(false);
       setSource(EMPTY_SOURCE);
       return;
     }
+    // Clear any prior file or pasted text immediately so stale content cannot be imported
+    // while this file is being inspected or if inspection fails.
+    setSource({ file, text: "", info: null });
+    setReading(true);
     try {
       const info = await inspectFile(file);
+      if (choiceRef.current !== token) return;
       const next: ImportSourceValue = { file, text: "", info };
       const sizeProblem = await importSizeProblem(next, cap);
+      if (choiceRef.current !== token) return;
       if (sizeProblem) {
         setSource(EMPTY_SOURCE);
         setFileError(sizeProblem);
+        if (fileInputRef.current) fileInputRef.current.value = "";
         return;
       }
       setSource(next);
     } catch (e) {
+      if (choiceRef.current !== token) return;
       setSource(EMPTY_SOURCE);
       setFileError(errorMessage(e));
+      if (fileInputRef.current) fileInputRef.current.value = "";
+    } finally {
+      if (choiceRef.current === token) setReading(false);
     }
   }
 
   function handleTextChange(text: string) {
+    choiceRef.current += 1;
+    setReading(false);
     setFileError("");
-    setSource(text ? { file: null, text, info: inspectImport(text.slice(0, 64 * 1024), text.length <= 64 * 1024) } : EMPTY_SOURCE);
+    if (fileInputRef.current) fileInputRef.current.value = "";
+    setSource(
+      text
+        ? { file: null, text, info: inspectImport(text.slice(0, HEAD_BYTES), text.length <= HEAD_BYTES) }
+        : EMPTY_SOURCE,
+    );
   }
 
   async function handleImport() {
-    if (!hasSource(source)) throw new Error("Choose a file or paste rules to import.");
-    const sizeProblem = await importSizeProblem(source, cap);
-    if (sizeProblem) throw new Error(sizeProblem);
-
-    const { body, kind } = await importBody(source);
-    const query = buildImportQuery(feed, kind, source.info?.declared, {
-      name,
-      format,
-      category,
-      replace,
-      baseVersion: !feed?.provider ? fileQuery.data?.version : undefined,
-    });
-
+    if (reading || loadingBaseVersion || fileError || !hasSource(source)) {
+      throw new Error("Choose a file or paste rules to import.");
+    }
+    setSubmitting(true);
     try {
+      const sizeProblem = await importSizeProblem(source, cap);
+      if (sizeProblem) throw new Error(sizeProblem);
+
+      const { body, kind } = await importBody(source);
+      const query = buildImportQuery(feed, kind, source.info?.declared, {
+        name,
+        format,
+        category,
+        replace,
+        baseVersion: !feed?.provider && fileQuery.isSuccess ? fileQuery.data.version : undefined,
+      });
+
       const result = await importFeed.mutateAsync({ id: feed?.id, body, query });
       notify(`Imported into ${result.feed}`);
       if (!feed) go("feeds", result.feed);
     } catch (e) {
       throw new Error(mapWriteError(e).message, { cause: e });
+    } finally {
+      setSubmitting(false);
     }
   }
 
-  const ready = hasSource(source) && !fileError && !importFeed.isPending;
+  const ready = hasSource(source) && !reading && !loadingBaseVersion && !fileError && !submitting && !importFeed.isPending;
 
   return (
     <PanelAction
@@ -301,14 +340,16 @@ function ImportFeedPanel({
       title={feed ? `Import into ${escapeControl(feed.name || feed.id)}` : "Import new feed"}
       submit="Import"
       submitDisabled={!ready}
-      onOpen={() => {
-        setOpened(true);
-        setName("");
-        setFormat(feed?.format ?? "adblock");
-        setCategory(feed?.category ?? "mixed");
-        setReplace(false);
-        setSource(EMPTY_SOURCE);
-        setFileError("");
+      onOpenChange={(nextOpen) => {
+        setOpened(nextOpen);
+        invalidateSource();
+        if (nextOpen) {
+          setName("");
+          setFormat(feed?.format ?? "adblock");
+          setCategory(feed?.category ?? "mixed");
+          setReplace(false);
+          if (feed && !feed.provider) void fileQuery.refetch();
+        }
       }}
       apply={handleImport}
     >
@@ -343,8 +384,10 @@ function ImportFeedPanel({
       <label className="field">
         <span>Choose file</span>
         <input
+          ref={fileInputRef}
           type="file"
           aria-label="Import file"
+          disabled={submitting}
           onChange={(e) => {
             void handleFileSelect(e.target.files?.[0]);
           }}
@@ -355,18 +398,20 @@ function ImportFeedPanel({
         <textarea
           rows={8}
           aria-label="Import content"
+          disabled={submitting}
           value={source.text}
           onChange={(e) => handleTextChange(e.target.value)}
           placeholder="||example.org^"
         />
       </label>
       {fileError && <Note severity="warning">{fileError}</Note>}
-      {source.info && (
-        <small>
-          Detected input: {escapeControl(KIND_LABEL[source.info.kind])}
-          {source.file ? ` (${escapeControl(source.file.name)})` : ""}
-        </small>
-      )}
+      <small role="status">
+        {reading
+          ? "Reading file…"
+          : source.info
+            ? `Detected input: ${escapeControl(KIND_LABEL[source.info.kind])}${source.file ? ` (${escapeControl(source.file.name)})` : ""}`
+            : null}
+      </small>
     </PanelAction>
   );
 }
@@ -777,25 +822,45 @@ interface EditorSnapshot {
   version: string | undefined;
 }
 
+function isMissingManualFileError(error: unknown): boolean {
+  return (
+    error instanceof ApiError &&
+    error.status === 404 &&
+    error.code === "not_found" &&
+    error.message === "the feed has no file yet"
+  );
+}
+
 function ManualFileEditorPanel({ feed }: { feed: FeedDef & { id: string } }) {
   const { notify } = useLiveSession();
   const [opened, setOpened] = useState(false);
+  const [loadingOpen, setLoadingOpen] = useState(false);
   const fileQuery = useFeedFile(feed.id, opened && !feed.provider);
   const saveFile = useSaveFeedFile();
   const settingsQuery = useSettings();
   const [snapshot, setSnapshot] = useState<EditorSnapshot | null>(null);
   const [draft, setDraft] = useState<string | null>(null);
+  const openRef = useRef(0);
 
-  const isNewFile = fileQuery.error instanceof ApiError && fileQuery.error.status === 404;
+  const isNewFile = isMissingManualFileError(fileQuery.error);
   const loadError = fileQuery.error && !isNewFile ? fileQuery.error : null;
 
-  // Capture the loaded content and version atomically once per open session after any refetch
-  // settles so a background refresh cannot swap `baseVersion` underneath an operator's draft,
-  // while treating 404 on a new manual feed as an empty initial file.
-  if (opened && !snapshot && !fileQuery.isFetching) {
+  function loadFile() {
+    const token = ++openRef.current;
+    setLoadingOpen(true);
+    void fileQuery.refetch().finally(() => {
+      if (openRef.current === token) setLoadingOpen(false);
+    });
+  }
+
+  // Capture the loaded content and version once per open session after the open refetch settles
+  // so background refreshes cannot swap `baseVersion` underneath an operator's draft, while
+  // treating Core's expected 404 on a new manual feed as an empty initial file and recovering if
+  // an automatic refetch succeeds after an initial load error.
+  if (opened && !snapshot && !loadingOpen && !fileQuery.isFetching && !loadError) {
     if (isNewFile) {
       setSnapshot({ content: "", version: undefined });
-    } else if (fileQuery.data) {
+    } else if (fileQuery.isSuccess) {
       setSnapshot({
         content: fileQuery.data.content,
         version: fileQuery.data.version,
@@ -808,9 +873,9 @@ function ManualFileEditorPanel({ feed }: { feed: FeedDef & { id: string } }) {
   const effectiveText = draft ?? snapshot?.content ?? "";
   const externallyChanged = Boolean(
     snapshot &&
-      fileQuery.data?.version &&
-      snapshot.version &&
-      fileQuery.data.version !== snapshot.version,
+      !loadingOpen &&
+      ((fileQuery.isSuccess && fileQuery.data.version !== snapshot.version) ||
+        (isNewFile && snapshot.version !== undefined)),
   );
 
   async function handleSave() {
@@ -839,18 +904,38 @@ function ManualFileEditorPanel({ feed }: { feed: FeedDef & { id: string } }) {
       icon={<FileCode2 size={15} />}
       title={`Edit ${escapeControl(feed.name || feed.id)}`}
       submit="Save file"
-      submitDisabled={!loaded || Boolean(loadError) || saveFile.isPending}
-      onOpen={() => {
-        setOpened(true);
+      submitDisabled={!loaded || loadingOpen || Boolean(loadError) || saveFile.isPending}
+      onOpenChange={(nextOpen) => {
+        setOpened(nextOpen);
         setSnapshot(null);
         setDraft(null);
-        void fileQuery.refetch();
+        if (nextOpen) {
+          loadFile();
+        } else {
+          openRef.current += 1;
+          setLoadingOpen(false);
+        }
       }}
       apply={handleSave}
     >
-      {fileQuery.isFetching && !loaded && <p>Loading file…</p>}
-      {loadError && (
-        <Note severity="warning" title="Could not load file">
+      {(loadingOpen || fileQuery.isFetching) && !loaded && <p>Loading file…</p>}
+      {!loadingOpen && loadError && (
+        <Note
+          severity="warning"
+          title="Could not load file"
+          action={
+            <button
+              type="button"
+              className="text-link"
+              onClick={() => {
+                if (snapshot) void fileQuery.refetch();
+                else loadFile();
+              }}
+            >
+              Retry
+            </button>
+          }
+        >
           <p>{errorMessage(loadError)}</p>
         </Note>
       )}
@@ -863,11 +948,16 @@ function ManualFileEditorPanel({ feed }: { feed: FeedDef & { id: string } }) {
               type="button"
               className="text-link"
               onClick={() => {
-                setSnapshot({
-                  content: fileQuery.data?.content ?? "",
-                  version: fileQuery.data?.version,
-                });
-                setDraft(null);
+                if (fileQuery.isSuccess) {
+                  setSnapshot({
+                    content: fileQuery.data.content,
+                    version: fileQuery.data.version,
+                  });
+                  setDraft(null);
+                } else if (isNewFile) {
+                  setSnapshot({ content: "", version: undefined });
+                  setDraft(null);
+                }
               }}
             >
               Load latest
@@ -883,7 +973,7 @@ function ManualFileEditorPanel({ feed }: { feed: FeedDef & { id: string } }) {
         <textarea
           rows={14}
           aria-label="Manual feed rules"
-          disabled={!loaded || fileQuery.isError}
+          disabled={!loaded || loadingOpen || Boolean(loadError)}
           value={effectiveText}
           onChange={(e) => setDraft(e.target.value)}
         />
