@@ -1195,8 +1195,10 @@ async fn finish_feeds(
                 json!({"since": since.map(|s| crate::util::ts(&s)), "last_error": error_text}),
             )
             .feed_provider(p.clone());
-            alerts.condition_in(tx, &spec, since, threshold, now, &mut ch)?;
-            let provider_down = crate::alerts::Alerts::is_open_in(tx, &format!("feed_provider_down:{p}"))?;
+            let provider_down = alerts.condition_in(tx, &spec, since, threshold, now, &mut ch)?;
+            if provider_down {
+                alerts.refresh_open_in(tx, &spec, &mut ch)?;
+            }
             // A walk the module couldn't finish (providers.md §3).
             let key = format!("feed_provider_listing_incomplete:{p}");
             if applied.is_some() {
@@ -2313,8 +2315,8 @@ async fn on_failure(fc: &FeedCtx<'_>, e: CheckError, suppress_down: bool) -> Res
             store::record_check(&tx, &rec)?;
             store::set_ask(&tx, &f, ask)?;
             let mut ch = AlertChanges::default();
-            if !suppress_down {
-                alerts.condition_in(&tx, &spec, Some(since), threshold, now, &mut ch)?;
+            if !suppress_down && alerts.condition_in(&tx, &spec, Some(since), threshold, now, &mut ch)? {
+                alerts.refresh_open_in(&tx, &spec, &mut ch)?;
             }
             tx.commit()?;
             alerts.committed(&ch);

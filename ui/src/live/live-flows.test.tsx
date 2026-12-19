@@ -774,6 +774,49 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
     expect(window.location.pathname + window.location.search).toBe("/alerts?q=101&state=resolved");
   });
 
+  it("shows details.last_error in operational alert summaries", async () => {
+    const mispAlert = {
+      id: 303,
+      kind: "feed_provider_down",
+      dedupe_key: "feed_provider_down:misp",
+      title: "Feed provider MISP: every check has failed for an hour",
+      type: "operational",
+      area: "health",
+      severity: "warning",
+      edge: null,
+      bundle: null,
+      feed: null,
+      feed_provider: "misp",
+      first_seen: "2026-11-24T01:00:00Z",
+      last_seen: "2026-11-24T02:00:00Z",
+      count: 1,
+      state: "open",
+      resolved_by_hand: false,
+      details: {
+        since: "2026-11-24T01:00:00Z",
+        last_error:
+          "the MISP server refused the request (HTTP 403): It is not possible to use this Auth key from your IP address\nline2",
+      },
+    };
+    mockApi([
+      { method: "GET", path: "/alerts", body: { items: [mispAlert], next_cursor: null } },
+      { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/alerts/303",
+        body: { alert: mispAlert, history: [], history_dropped: 0 },
+      },
+    ]);
+
+    renderLive("/alerts/303");
+    expect(await screen.findByText("Last error")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "the MISP server refused the request (HTTP 403): It is not possible to use this Auth key from your IP address\\nline2",
+      ),
+    ).toBeInTheDocument();
+  });
+
   it("includes resolved alerts, alert IDs, bundles and lookups in live global search with contiguous groups", async () => {
     const alerts = Array.from({ length: 6 }, (_, i) => ({
       id: 100 + i,

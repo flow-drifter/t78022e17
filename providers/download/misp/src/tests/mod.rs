@@ -238,22 +238,168 @@ async fn an_event_read_in_the_second_it_changed_is_read_again() {
 
 #[tokio::test]
 async fn refusals() {
-    let srv = TestServer::start(&[HOST], |s: &Seen| match s.header("authorization") {
-        Some("login") => Reply::ok("<html>login</html>").header("content-type", "text/html"),
-        _ => Reply::status(403),
+    const RESOLVED_KEY: &str = "misp-resolved-secret-key-9876543210";
+    const RAW_KEY: &str = "misp-raw-secret-key-0123456789";
+
+    let oversized = json!({"message": "x".repeat(MAX_ERROR_BODY + 64)}).to_string();
+    let long_msg = "a".repeat(MAX_REASON + 50);
+    // Place the secret across the MAX_REASON boundary so any truncation before redaction leaks a prefix.
+    let echo_resolved = format!("{} {RESOLVED_KEY} tail", "b".repeat(MAX_REASON - 15));
+    let echo_raw = format!("{} {RAW_KEY} tail", "c".repeat(MAX_REASON - 15));
+    let echo_pct = format!("bad key {}", RAW_KEY.replace('-', "%2d"));
+
+    let json_reply = |status: u16, body: String| Reply {
+        status,
+        ..Reply::ok(body).header("content-type", "application/json")
+    };
+
+    let srv = TestServer::start(&[HOST], move |s: &Seen| {
+        if s.path == format!("/events/view/{UUID_2}") {
+            return json_reply(
+                403,
+                json!({"message": "Event access denied for this Auth key"}).to_string(),
+            );
+        }
+        match s.header("authorization") {
+            Some("login") => Reply::ok("<html>login</html>").header("content-type", "text/html"),
+            Some("ip-denied") => json_reply(
+                403,
+                json!({
+                    "name": "It is not possible to use this Auth key from your IP address",
+                    "message": "It is not possible to use this Auth key from your IP address",
+                    "url": "/events/index",
+                })
+                .to_string(),
+            ),
+            Some("expired-401") => json_reply(401, json!({"message": "  Auth key expired\n"}).to_string()),
+            Some("event-refused") => Reply::ok(INDEX).header("content-type", "application/json"),
+            Some("empty") => Reply::status(403),
+            Some("non-json") => Reply {
+                status: 403,
+                ..Reply::ok("<html>403 Forbidden</html>").header("content-type", "text/html")
+            },
+            Some("no-message") => json_reply(403, json!({"name": "Forbidden"}).to_string()),
+            Some("blank-message") => json_reply(403, json!({"message": "   \n\t  "}).to_string()),
+            Some("oversized") => json_reply(403, oversized.clone()),
+            Some("control") => json_reply(403, json!({"message": "denied\r\n\x1b[31mforged"}).to_string()),
+            Some("long") => json_reply(403, json!({"message": long_msg}).to_string()),
+            Some(RESOLVED_KEY) => json_reply(403, json!({"message": echo_resolved}).to_string()),
+            Some(RAW_KEY) if s.header("user-agent") == Some("pct-test") => {
+                json_reply(403, json!({"message": echo_pct}).to_string())
+            }
+            Some(RAW_KEY) => json_reply(403, json!({"message": echo_raw}).to_string()),
+            _ => Reply::status(403),
+        }
     })
     .await;
     let d = Staging::new();
     let feeds = [FileCheck {
-        file: "x".into(),
+        file: "Scanning infrastructure".into(),
         last: None,
     }];
     let with_key = |key: &str| json!({"url": "https://misp.example", "headers": {"Authorization": key}});
+
+    // 403 and 401 with MISP's JSON `message` show the server's reason.
     let e = Module
-        .check(&ctx(&srv, &d), &with_key("wrong"), None, &feeds, &[])
+        .check(&ctx(&srv, &d), &with_key("ip-denied"), None, &feeds, &[])
         .await
         .unwrap_err();
-    assert!(e.to_string().contains("check the API key"), "{e}");
+    assert_eq!(
+        e.to_string(),
+        "the MISP server refused the request (HTTP 403): It is not possible to use this Auth key from your IP address"
+    );
+    let e = Module
+        .check(&ctx(&srv, &d), &with_key("expired-401"), None, &feeds, &[])
+        .await
+        .unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "the MISP server refused the request (HTTP 401): Auth key expired"
+    );
+
+    // 403 when fetching an individual event also carries MISP's `message`.
+    let (out, _) = check(
+        &ctx(&srv, &d),
+        &with_key("event-refused"),
+        "Scanning infrastructure",
+        None,
+    )
+    .await;
+    assert_eq!(
+        out.unwrap_err().to_string(),
+        "the MISP server refused the request (HTTP 403): Event access denied for this Auth key"
+    );
+
+    // Empty, non-JSON, missing/blank `message` or oversized bodies keep the API-key hint.
+    for key in ["empty", "non-json", "no-message", "blank-message", "oversized"] {
+        let e = Module
+            .check(&ctx(&srv, &d), &with_key(key), None, &feeds, &[])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "the MISP server refused the request (HTTP 403): check the API key in the Authorization header",
+            "case {key}: {e}"
+        );
+    }
+
+    // Control characters are escaped, and a long message is cut.
+    let e = Module
+        .check(&ctx(&srv, &d), &with_key("control"), None, &feeds, &[])
+        .await
+        .unwrap_err();
+    let s = e.to_string();
+    assert!(!s.chars().any(char::is_control), "{s:?}");
+    assert!(s.contains(r"denied\r\n\u{1b}[31mforged"), "{s:?}");
+
+    let e = Module
+        .check(&ctx(&srv, &d), &with_key("long"), None, &feeds, &[])
+        .await
+        .unwrap_err();
+    let s = e.to_string();
+    assert!(s.ends_with('…'), "{s}");
+    assert!(
+        s.len() < "the MISP server refused the request (HTTP 403): ".len() + MAX_REASON + 16,
+        "{s}"
+    );
+
+    // A message repeating the API key never reveals it (nor a prefix across the cut-off), both
+    // when resolved through `${secret:...}` and when passed directly in a credential header.
+    let resolved_cfg = picket_provider_sdk::secrets::resolve(
+        &with_key("${secret:misp_test_key}"),
+        &BTreeMap::from([("misp_test_key".to_owned(), RESOLVED_KEY.to_owned())]),
+    )
+    .unwrap()
+    .config;
+    let e = Module
+        .check(&ctx(&srv, &d), &resolved_cfg, None, &feeds, &[])
+        .await
+        .unwrap_err();
+    let s = e.to_string();
+    assert!(!s.contains("misp-resolved"), "resolved secret leaked: {s}");
+    assert!(s.contains("${secret:"), "expected secret placeholder: {s}");
+
+    let e = Module
+        .check(&ctx(&srv, &d), &with_key(RAW_KEY), None, &feeds, &[])
+        .await
+        .unwrap_err();
+    let s = e.to_string();
+    assert!(!s.contains("misp-raw"), "raw credential header leaked: {s}");
+
+    let pct_cfg = json!({
+        "url": "https://misp.example",
+        "headers": {"Authorization": RAW_KEY, "User-Agent": "pct-test"}
+    });
+    let e = Module
+        .check(&ctx(&srv, &d), &pct_cfg, None, &feeds, &[])
+        .await
+        .unwrap_err();
+    let s = e.to_string();
+    assert!(
+        !s.contains("misp-raw") && !s.contains("misp%2d"),
+        "percent-encoded key leaked: {s}"
+    );
+
     let e = Module
         .check(&ctx(&srv, &d), &with_key("login"), None, &feeds, &[])
         .await
