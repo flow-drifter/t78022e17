@@ -764,7 +764,6 @@ test("live ui/dist excludes demo markers, preserves external assets and licences
   const distDir = path.resolve("dist");
   const indexHtml = await readFile(path.join(distDir, "index.html"), "utf8");
   assert.ok(await stat(path.join(distDir, "Inter-LICENSE.txt")), "Inter-LICENSE.txt missing from ui/dist");
-  assert.ok(await stat(path.join(distDir, "favicon.svg")), "favicon.svg missing from ui/dist");
   assert.doesNotMatch(indexHtml, /data:(font|application|text)\//i, "Assets must not be inlined as data URIs");
 
   const assetFiles = await readdir(path.join(distDir, "assets"));
@@ -805,6 +804,13 @@ test("live ui/dist excludes demo markers, preserves external assets and licences
     await page.evaluate(() => document.fonts.ready);
     assert.deepEqual(await layoutBoundsViolations(page), [], `Signed-out bounds at ${width}px`);
   }
+
+  const icon = await page.locator('link[rel="icon"]').getAttribute("href");
+  assert.match(icon, /^\/assets\/favicon-.+\.svg$/);
+  const svg = await readFile(path.join(distDir, icon), "utf8");
+  const paths = await page.locator(".signed-out section > svg path").evaluateAll((nodes) => nodes.map((n) => n.getAttribute("d")));
+  assert.ok(paths.length > 0);
+  for (const d of paths) assert.ok(svg.includes(`d="${d}"`), "Favicon must match the Picket shield");
 
   const expected401s = errors.filter((e) => /status of 401 \(Unauthorized\)/.test(e));
   assert.equal(expected401s.length, 3, `Unexpected 401 count: ${JSON.stringify(errors)}`);
