@@ -9,7 +9,8 @@
 //!   client, per-provider state, clock).
 //! - Shared: [`secrets`] (`${secret:name}` references), [`Clock`], [`Category`], module ids,
 //!   [`cron`] schedules, [`json_match`] (JSONPath conditions), [`time`] (Picket's timestamp
-//!   forms) and [`upstream`] (DNS server addressing).
+//!   forms), [`upstream`] (DNS server addressing) and [`user_agent`] (the `User-Agent` hosts send
+//!   to outside servers).
 //! - `testkit` (feature `testkit`): a scripted HTTPS server and its client, a manual clock, a
 //!   temporary staging directory and mock lookup clients.
 //!
@@ -36,11 +37,6 @@ pub const HISTORY_DAYS: i64 = 60;
 /// See [`HISTORY_DAYS`].
 pub const HISTORY_CHANGES: usize = 20;
 
-/// The `User-Agent` Picket's clients send to outside servers by default: desktop Chrome's own
-/// (reduced form, current stable on Windows), so a server treats Picket as it treats a browser.
-/// A request that sets its own `User-Agent` (a feed's configured headers) sends that instead.
-pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
-
 #[cfg(feature = "lookup")]
 pub mod cron;
 #[cfg(feature = "download")]
@@ -53,6 +49,10 @@ pub mod lookup;
 pub mod secrets;
 #[cfg(feature = "testkit")]
 pub mod testkit;
+#[cfg(feature = "lookup")]
+pub mod user_agent;
+#[cfg(feature = "lookup")]
+pub use user_agent::user_agent;
 
 #[cfg(feature = "lookup")]
 pub use common::*;

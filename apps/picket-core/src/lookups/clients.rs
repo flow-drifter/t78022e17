@@ -376,7 +376,6 @@ fn build_http(opts: &HttpOptions) -> anyhow::Result<Transport> {
         .tls_backend_preconfigured(tls)
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent(picket_provider_sdk::USER_AGENT)
         .gzip(true)
         .no_proxy()
         .referer(false)
@@ -447,6 +446,10 @@ impl CoreHttp {
         for (k, v) in req.headers.iter() {
             sending.headers_mut().append(k.clone(), v.clone());
         }
+        sending
+            .headers_mut()
+            .entry(http::header::USER_AGENT)
+            .or_insert_with(picket_provider_sdk::user_agent);
         if let Some(b) = req.body {
             *sending.body_mut() = Some(b.into());
         }

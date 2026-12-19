@@ -38,7 +38,7 @@ pub use picket_provider_sdk::lookup::{
     HttpClient, HttpError, HttpRequest, HttpResponse, LookupCtx, LookupError, LookupModule, NoDnsClient,
     NoHttpClient, Preset, PresetBuild, SelfTest, Verdict, check_name, detail_fits,
 };
-pub use picket_provider_sdk::{Clock, SystemClock, USER_AGENT, cron, header_names, secrets, url_for_logs};
+pub use picket_provider_sdk::{Clock, SystemClock, cron, header_names, secrets, url_for_logs, user_agent};
 pub use registry::{ConfigError, ConfigValidator, ModuleFactory, Registry};
 pub use selftest::{SelfTestAction, SelfTestResult, SelfTestRun, SelfTestState};
 

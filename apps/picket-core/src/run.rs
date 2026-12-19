@@ -572,6 +572,8 @@ async fn start_opened(
         .await
         .map_err(|e| failed(format!("cannot start async lookups: {e:#}")))?;
     crate::dnssec::start(&state, &state.feeds.base_http_options());
+    // Chrome's current major version for the outbound `User-Agent`: at start and daily.
+    crate::chrome::spawn(state.clone());
 
     let web = web_bound.serve(state.clone());
     let (edge, _) = edge_bound.serve(state.clone());

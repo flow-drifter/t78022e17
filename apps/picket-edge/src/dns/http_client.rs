@@ -478,7 +478,7 @@ impl HttpClient for EdgeHttpClient {
                 b = b.header(k, v);
             }
             if !req.headers.contains_key(header::USER_AGENT) {
-                b = b.header(header::USER_AGENT, picket_lookup::USER_AGENT);
+                b = b.header(header::USER_AGENT, picket_lookup::user_agent());
             }
             b.body(Full::new(body.clone()))
                 .map_err(|e| HttpError::Refused(crate::diag::cap(e)))
@@ -658,7 +658,8 @@ mod tests {
             let first = futures_util::future::join_all((0..8).map(|_| c.send(request(&url)))).await;
             for r in first.into_iter().chain([c.send(request(&url)).await]) {
                 let r = r.unwrap_or_else(|e| panic!("{host}: {e:?}"));
-                let agent = picket_lookup::USER_AGENT.as_bytes();
+                let agent = picket_lookup::user_agent();
+                let agent = agent.as_bytes();
                 assert_eq!((r.status, r.body.as_slice()), (200, agent), "{host}");
             }
             assert_eq!(c.tls_builds(), 1, "{host}");

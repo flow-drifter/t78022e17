@@ -44,6 +44,7 @@
 
 pub mod alerts;
 pub mod blobs;
+pub mod chrome;
 pub mod cli;
 pub mod clock;
 pub mod compiler;

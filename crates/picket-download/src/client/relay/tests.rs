@@ -49,7 +49,10 @@ async fn a_download_goes_through_the_relay_with_its_redirects_and_route_guard() 
             Some("identity"),
             "bodies come as sent"
         );
-        assert_eq!(s.all("user-agent"), [picket_provider_sdk::USER_AGENT]);
+        assert_eq!(
+            s.all("user-agent"),
+            [picket_provider_sdk::user_agent().to_str().unwrap()]
+        );
     }
     // A request's own `User-Agent` replaces the default, after the redirect too.
     let own = Req::get("https://feed.example/list".parse().unwrap())
