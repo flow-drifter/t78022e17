@@ -1,5 +1,5 @@
-import { useMemo, useState } from "react";
-import { Plus, Trash2, X } from "lucide-react";
+import { useContext, useMemo, useState } from "react";
+import { ArrowDown, ArrowUp, Plus, Trash2, X } from "lucide-react";
 import type {
   BundleDef,
   LookupModuleInfo,
@@ -15,6 +15,7 @@ import { scopeRefusal } from "@/features/lookup-providers/policy";
 import { escapeControl } from "@/lib/text";
 import {
   Choice,
+  ClearErrorContext,
   InheritedField,
   Note,
   Section,
@@ -277,13 +278,78 @@ function parseCsv(raw: string): string[] {
     .filter(Boolean);
 }
 
+export type ParsedEde =
+  | { kind: "empty" }
+  | { kind: "none" }
+  | { kind: "codes"; codes: number[] }
+  | { kind: "invalid"; message: string };
+
+export interface LookupValidationResult {
+  message: string;
+  fields: Record<string, string>;
+}
+
+function displayBadToken(token: string): string {
+  const clean = escapeControl(token);
+  return clean.length > 32 ? `${clean.slice(0, 32)}…` : clean;
+}
+
+function parseEdeCode(part: string): number | string {
+  if (part.toLowerCase() === "none") {
+    return 'Use "none" alone or enter numeric EDE codes (0–65535).';
+  }
+  if (!/^\d+$/.test(part)) {
+    return `Invalid EDE entry “${displayBadToken(part)}”. Enter integers 0–65535 or "none".`;
+  }
+  const code = Number(part);
+  if (code > 65535) {
+    return `EDE code “${displayBadToken(part)}” must be between 0 and 65535.`;
+  }
+  return code;
+}
+
+export function parseEdeInput(raw: string): ParsedEde {
+  const trimmed = raw.trim();
+  if (!trimmed) return { kind: "empty" };
+  if (trimmed.toLowerCase() === "none") return { kind: "none" };
+  const parts = raw.split(",").map((s) => s.trim());
+  if (parts.some((p) => p.length === 0)) {
+    return { kind: "invalid", message: 'Enter comma-separated EDE codes (0–65535) or "none".' };
+  }
+  if (parts.length > 64) {
+    return { kind: "invalid", message: "Enter at most 64 EDE codes." };
+  }
+  const codes: number[] = [];
+  for (const part of parts) {
+    const parsed = parseEdeCode(part);
+    if (typeof parsed === "string") return { kind: "invalid", message: parsed };
+    codes.push(parsed);
+  }
+  return { kind: "codes", codes };
+}
+
+export function validateLookupDraft(draft: LookupIntentDraft): LookupValidationResult | null {
+  if (draft.module !== "dns" || draft.rulesDraft === undefined) return null;
+  const fields: Record<string, string> = {};
+  const summaries: string[] = [];
+  draft.rulesDraft.forEach((rule, index) => {
+    const parsed = parseEdeInput(rule.ede);
+    if (parsed.kind === "invalid") {
+      fields[`config.rules.${index}.ede`] = parsed.message;
+      summaries.push(`Rule ${index + 1}: ${parsed.message}`);
+    }
+  });
+  if (summaries.length === 0) return null;
+  return { message: summaries.join(" "), fields };
+}
+
 function parseDnsRules(rawRules: unknown): DnsRuleDraft[] {
   if (!Array.isArray(rawRules)) return [];
   return rawRules.map((item) => {
     const rec = asRecord(item);
     const when = asRecord(rec.when);
     const edeRaw = when.ede;
-    const edeText = edeRaw === "none" ? "none" : csvFromUnknown(edeRaw);
+    const edeText = typeof edeRaw === "string" ? edeRaw : csvFromUnknown(edeRaw);
     let soaVal: DnsRuleDraft["soa"] = "";
     if (when.soa === true) soaVal = "true";
     else if (when.soa === false) soaVal = "false";
@@ -307,15 +373,16 @@ function serializeDnsRules(rules: DnsRuleDraft[]): Record<string, unknown>[] {
     const when: Record<string, unknown> = {};
     const rcodes = parseCsv(r.rcode).map((s) => s.toUpperCase());
     if (rcodes.length > 0) when.rcode = rcodes;
-    const edeTrim = r.ede.trim();
-    if (edeTrim === "none") {
+    const ede = parseEdeInput(r.ede);
+    if (ede.kind === "none") {
       when.ede = "none";
-    } else if (edeTrim) {
-      when.ede = parseCsv(edeTrim)
-        .map((n) => Number(n))
-        .filter((n) => Number.isInteger(n) && n >= 0 && n <= 65535);
+    } else if (ede.kind === "codes") {
+      when.ede = ede.codes;
+    } else if (ede.kind === "invalid") {
+      // Preserve raw invalid text so serialization never silently drops bad EDE entries.
+      when.ede = r.ede.trim();
     }
-    if (r.ede_text.trim()) when.ede_text = r.ede_text.trim();
+    if (r.ede_text.length > 0) when.ede_text = r.ede_text;
     const answers = parseCsv(r.answers_in);
     if (answers.length > 0) when.answers_in = answers;
     const cnames = parseCsv(r.cname_suffix);
@@ -357,21 +424,191 @@ function stringList(v: unknown): string[] {
   return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
 }
 
+function moveRule(rules: DnsRuleDraft[], from: number, to: number): DnsRuleDraft[] {
+  if (from < 0 || from >= rules.length || to < 0 || to >= rules.length || from === to) return rules;
+  const next = [...rules];
+  const [moved] = next.splice(from, 1);
+  if (!moved) return rules;
+  next.splice(to, 0, moved);
+  return next;
+}
+
+function DnsRuleCard({
+  rule,
+  index,
+  total,
+  edeError,
+  onPatch,
+  onMove,
+  onRemove,
+}: Readonly<{
+  rule: DnsRuleDraft;
+  index: number;
+  total: number;
+  edeError?: string;
+  onPatch: (patch: Partial<DnsRuleDraft>) => void;
+  onMove: (to: number) => void;
+  onRemove: () => void;
+}>) {
+  const num = index + 1;
+  return (
+    <div className="live-subcard">
+      <div className="provider-order">
+        <span>
+          <strong>Rule {num}</strong>
+        </span>
+        {total > 1 && (
+          <>
+            <button
+              type="button"
+              className="icon"
+              aria-label={`Move rule ${num} up`}
+              disabled={index === 0}
+              onClick={() => onMove(index - 1)}
+            >
+              <ArrowUp size={14} />
+            </button>
+            <button
+              type="button"
+              className="icon"
+              aria-label={`Move rule ${num} down`}
+              disabled={index === total - 1}
+              onClick={() => onMove(index + 1)}
+            >
+              <ArrowDown size={14} />
+            </button>
+          </>
+        )}
+        <button
+          type="button"
+          className="icon"
+          aria-label={`Remove rule ${num}`}
+          onClick={onRemove}
+        >
+          <Trash2 size={14} />
+        </button>
+      </div>
+      <div className="field">
+        <span>Verdict</span>
+        <Choice
+          label={`Rule ${num} verdict`}
+          value={rule.verdict}
+          options={[
+            { value: "block", label: "Block" },
+            { value: "clean", label: "Clean" },
+            { value: "unknown", label: "Unknown" },
+          ]}
+          onChange={(v) => onPatch({ verdict: v as DnsRuleDraft["verdict"] })}
+        />
+      </div>
+      <div className="field">
+        <label htmlFor={`rule-${rule.id}-reason`}>Match reason</label>
+        <input
+          id={`rule-${rule.id}-reason`}
+          aria-label={`Rule ${num} reason`}
+          placeholder="Optional readable reason (e.g. Quad9 malware block)"
+          value={rule.reason}
+          onChange={(e) => onPatch({ reason: e.target.value })}
+        />
+      </div>
+      <div className="field">
+        <label htmlFor={`rule-${rule.id}-rcode`}>Response code (RCODE)</label>
+        <input
+          id={`rule-${rule.id}-rcode`}
+          aria-label={`Rule ${num} rcode`}
+          placeholder="NOERROR, NXDOMAIN, SERVFAIL, REFUSED"
+          value={rule.rcode}
+          onChange={(e) => onPatch({ rcode: e.target.value })}
+        />
+      </div>
+      <div className="field">
+        <label htmlFor={`rule-${rule.id}-ede`}>Extended DNS error (EDE)</label>
+        <input
+          id={`rule-${rule.id}-ede`}
+          aria-label={`Rule ${num} ede`}
+          aria-invalid={edeError ? true : undefined}
+          aria-describedby={edeError ? `rule-${rule.id}-ede-error` : undefined}
+          placeholder="15, 16 or none"
+          value={rule.ede}
+          onChange={(e) => onPatch({ ede: e.target.value })}
+        />
+        {edeError && (
+          <span id={`rule-${rule.id}-ede-error`} className="field-error" role="alert">
+            {edeError}
+          </span>
+        )}
+      </div>
+      <div className="field">
+        <label htmlFor={`rule-${rule.id}-ede-text`}>EDE text contains</label>
+        <input
+          id={`rule-${rule.id}-ede-text`}
+          aria-label={`Rule ${num} EDE text`}
+          placeholder="Optional phrase in EDE extra text (case-insensitive)"
+          value={rule.ede_text}
+          onChange={(e) => onPatch({ ede_text: e.target.value })}
+        />
+      </div>
+      <div className="field">
+        <label htmlFor={`rule-${rule.id}-answers`}>All answers in (IP/CIDR)</label>
+        <input
+          id={`rule-${rule.id}-answers`}
+          aria-label={`Rule ${num} answers`}
+          placeholder="0.0.0.0, ::/128"
+          value={rule.answers_in}
+          onChange={(e) => onPatch({ answers_in: e.target.value })}
+        />
+      </div>
+      <div className="field">
+        <label htmlFor={`rule-${rule.id}-cname-suffix`}>CNAME suffix</label>
+        <input
+          id={`rule-${rule.id}-cname-suffix`}
+          aria-label={`Rule ${num} CNAME suffix`}
+          placeholder="blockpage.example, sinkhole.example"
+          value={rule.cname_suffix}
+          onChange={(e) => onPatch({ cname_suffix: e.target.value })}
+        />
+      </div>
+      <div className="field">
+        <span>Authority SOA</span>
+        <Choice
+          label={`Rule ${num} SOA`}
+          value={rule.soa}
+          options={[
+            { value: "", label: "Ignore SOA" },
+            { value: "true", label: "SOA present" },
+            { value: "false", label: "No SOA" },
+          ]}
+          onChange={(v) => onPatch({ soa: v as DnsRuleDraft["soa"] })}
+        />
+      </div>
+    </div>
+  );
+}
+
 function DnsRulesEditor({
   rules,
   overridden,
   canReset,
+  fieldErrors,
   onChange,
   onReset,
-}: {
+}: Readonly<{
   rules: DnsRuleDraft[];
   overridden: boolean;
   canReset: boolean;
+  fieldErrors: Record<string, string>;
   onChange: (rules: DnsRuleDraft[]) => void;
   onReset: () => void;
-}) {
-  function patchRule(idx: number, patch: Partial<DnsRuleDraft>) {
-    onChange(rules.map((r, i) => (i === idx ? { ...r, ...patch } : r)));
+}>) {
+  const clearError = useContext(ClearErrorContext);
+  // Core reports DNS config validation issues under field "config" with rules/ede messages.
+  const rulesError =
+    fieldErrors["config.rules"] ??
+    (fieldErrors.config && /\b(?:rules|ede)\b/i.test(fieldErrors.config) ? fieldErrors.config : undefined);
+
+  function updateRules(next: DnsRuleDraft[]) {
+    clearError?.();
+    onChange(next);
   }
 
   return (
@@ -379,100 +616,43 @@ function DnsRulesEditor({
       title="Verdict rules"
       action={
         overridden && canReset ? (
-          <button type="button" className="text-link" onClick={onReset}>
+          <button
+            type="button"
+            className="text-link"
+            onClick={() => {
+              clearError?.();
+              onReset();
+            }}
+          >
             Reset rules to preset
           </button>
         ) : undefined
       }
     >
-      <p>Checked in order; first match wins. DNS rules carry readable match reasons without manual scores.</p>
+      <p>Checked in order; first rule whose conditions all match wins. DNS rules carry readable match reasons without manual scores.</p>
       {rules.map((rule, i) => (
-        <div key={rule.id} className="live-subcard">
-          <div className="provider-order">
-            <strong>Rule {i + 1}</strong>
-            <button
-              type="button"
-              className="icon"
-              aria-label={`Remove rule ${i + 1}`}
-              onClick={() => onChange(rules.filter((_, idx) => idx !== i))}
-            >
-              <Trash2 size={14} />
-            </button>
-          </div>
-          <div className="field">
-            <span>Verdict</span>
-            <Choice
-              label={`Rule ${i + 1} verdict`}
-              value={rule.verdict}
-              options={[
-                { value: "block", label: "Block" },
-                { value: "clean", label: "Clean" },
-                { value: "unknown", label: "Unknown" },
-              ]}
-              onChange={(v) => patchRule(i, { verdict: v as DnsRuleDraft["verdict"] })}
-            />
-          </div>
-          <div className="field">
-            <label htmlFor={`rule-${rule.id}-reason`}>Match reason</label>
-            <input
-              id={`rule-${rule.id}-reason`}
-              aria-label={`Rule ${i + 1} reason`}
-              placeholder="Optional readable reason (e.g. Quad9 malware block)"
-              value={rule.reason}
-              onChange={(e) => patchRule(i, { reason: e.target.value })}
-            />
-          </div>
-          <div className="field">
-            <label htmlFor={`rule-${rule.id}-rcode`}>Response code (RCODE)</label>
-            <input
-              id={`rule-${rule.id}-rcode`}
-              aria-label={`Rule ${i + 1} rcode`}
-              placeholder="NOERROR, NXDOMAIN, SERVFAIL, REFUSED"
-              value={rule.rcode}
-              onChange={(e) => patchRule(i, { rcode: e.target.value })}
-            />
-          </div>
-          <div className="field">
-            <label htmlFor={`rule-${rule.id}-ede`}>Extended DNS error (EDE)</label>
-            <input
-              id={`rule-${rule.id}-ede`}
-              aria-label={`Rule ${i + 1} ede`}
-              placeholder="15, 16 or none"
-              value={rule.ede}
-              onChange={(e) => patchRule(i, { ede: e.target.value })}
-            />
-          </div>
-          <div className="field">
-            <label htmlFor={`rule-${rule.id}-answers`}>All answers in (IP/CIDR)</label>
-            <input
-              id={`rule-${rule.id}-answers`}
-              aria-label={`Rule ${i + 1} answers`}
-              placeholder="0.0.0.0, ::/128"
-              value={rule.answers_in}
-              onChange={(e) => patchRule(i, { answers_in: e.target.value })}
-            />
-          </div>
-          <div className="field">
-            <span>Authority SOA</span>
-            <Choice
-              label={`Rule ${i + 1} SOA`}
-              value={rule.soa}
-              options={[
-                { value: "", label: "Ignore SOA" },
-                { value: "true", label: "SOA present" },
-                { value: "false", label: "No SOA" },
-              ]}
-              onChange={(v) => patchRule(i, { soa: v as DnsRuleDraft["soa"] })}
-            />
-          </div>
-        </div>
+        <DnsRuleCard
+          key={rule.id}
+          rule={rule}
+          index={i}
+          total={rules.length}
+          edeError={fieldErrors[`config.rules.${i}.ede`]}
+          onPatch={(patch) => updateRules(rules.map((r, idx) => (idx === i ? { ...r, ...patch } : r)))}
+          onMove={(to) => updateRules(moveRule(rules, i, to))}
+          onRemove={() => updateRules(rules.filter((_, idx) => idx !== i))}
+        />
       ))}
+      {rulesError && (
+        <span className="field-error" role="alert">
+          {rulesError}
+        </span>
+      )}
       {rules.length < 32 && (
         <button
           type="button"
           className="text-link"
           onClick={() =>
-            onChange([
+            updateRules([
               ...rules,
               {
                 id: generateRuleUuidHex(),
@@ -930,6 +1110,7 @@ function DnsLookupSection({
         rules={rules}
         overridden={draft.rulesDraft !== undefined || hasNested(draft.stored, ["config", "rules"])}
         canReset={Boolean(presetId)}
+        fieldErrors={fieldErrors}
         onChange={onRulesChange}
         onReset={() => onResetStored(["config", "rules"])}
       />

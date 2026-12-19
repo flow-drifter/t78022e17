@@ -71,6 +71,7 @@ import {
   lookupIntentFromResolved,
   resetIntentPath,
   setNested,
+  validateLookupDraft,
   type LookupIntentDraft,
   type LookupPresetRef,
 } from "./lookup-editor";
@@ -673,6 +674,12 @@ function LookupSettingsForm({
   async function handleSave() {
     setSaveError("");
     setFieldErrors({});
+    const validation = validateLookupDraft(draft);
+    if (validation) {
+      setFieldErrors(validation.fields);
+      setSaveError(validation.message);
+      throw new Error(validation.message);
+    }
     try {
       const body = buildLookupPayload(provider.id ?? "", draft);
       await saveProvider.mutateAsync({
@@ -733,6 +740,8 @@ function LookupSettingsForm({
         onResetStored={(path) => {
           const next = resetIntentPath(draft, path);
           setDraftOverride(next);
+          setFieldErrors({});
+          setSaveError("");
           preview.schedule(next.module, buildLookupPayload(provider.id ?? "", next), setEffectiveOverride);
         }}
         onPatchDraft={(patch) => mutateDraft((cur) => ({ ...cur, ...patch }))}
@@ -785,9 +794,15 @@ function NewLookupProviderDialog({
     setError("");
   }
 
+  function clearErrors() {
+    setFieldErrors({});
+    setError("");
+  }
+
   function handlePresetChange(nextPreset: LookupPresetRef | null, debounce = false) {
     const next = applyPresetToIntent(draft, nextPreset);
     setDraft(next);
+    clearErrors();
     preview.schedule(
       next.module,
       buildLookupPayload(computedId || "new-lookup", { ...next, name: next.name || "New lookup" }),
@@ -800,6 +815,12 @@ function NewLookupProviderDialog({
     e.preventDefault();
     setError("");
     setFieldErrors({});
+    const validation = validateLookupDraft(draft);
+    if (validation) {
+      setFieldErrors(validation.fields);
+      setError(validation.message);
+      return;
+    }
     try {
       await saveProvider.mutateAsync({ body: buildLookupPayload(computedId, draft) });
       notify("Lookup provider created");
@@ -839,7 +860,10 @@ function NewLookupProviderDialog({
                 required
                 placeholder="e.g. Quad9 threat lookup"
                 value={draft.name}
-                onChange={(e) => setDraft((prev) => ({ ...prev, name: e.target.value }))}
+                onChange={(e) => {
+                  clearErrors();
+                  setDraft((prev) => ({ ...prev, name: e.target.value }));
+                }}
               />
             </div>
             <div className="field">
@@ -849,7 +873,10 @@ function NewLookupProviderDialog({
                 aria-label="ID"
                 placeholder={computedId}
                 value={idOverride}
-                onChange={(e) => setIdOverride(e.target.value)}
+                onChange={(e) => {
+                  clearErrors();
+                  setIdOverride(e.target.value);
+                }}
               />
             </div>
             <LookupFormFields
@@ -866,15 +893,18 @@ function NewLookupProviderDialog({
               fieldErrors={fieldErrors}
               onModuleChange={(mod) => {
                 preview.cancel();
+                clearErrors();
                 setEffective({});
                 setDraft((prev) => ({ ...emptyLookupIntent(mod), name: prev.name }));
               }}
               onPresetChange={handlePresetChange}
-              onSetStored={(path, value) =>
-                setDraft((prev) => ({ ...prev, stored: setNested(prev.stored, path, value) }))
-              }
+              onSetStored={(path, value) => {
+                clearErrors();
+                setDraft((prev) => ({ ...prev, stored: setNested(prev.stored, path, value) }));
+              }}
               onResetStored={(path) => {
                 const next = resetIntentPath(draft, path);
+                clearErrors();
                 setDraft(next);
                 preview.schedule(
                   next.module,
@@ -882,8 +912,14 @@ function NewLookupProviderDialog({
                   setEffective,
                 );
               }}
-              onPatchDraft={(patch) => setDraft((prev) => ({ ...prev, ...patch }))}
-              onTrustStoreChange={(trustStore) => setDraft((prev) => ({ ...prev, trustStore }))}
+              onPatchDraft={(patch) => {
+                clearErrors();
+                setDraft((prev) => ({ ...prev, ...patch }));
+              }}
+              onTrustStoreChange={(trustStore) => {
+                clearErrors();
+                setDraft((prev) => ({ ...prev, trustStore }));
+              }}
               onClearCachedChange={() => {}}
             />
             {error && (
