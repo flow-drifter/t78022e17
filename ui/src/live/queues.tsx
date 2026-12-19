@@ -539,43 +539,29 @@ function activeFailureSummary(
   return undefined;
 }
 
-function describeQueueActivity(
-  status: QueueStatus | undefined,
-  isError: boolean,
+function trimmedText(value: string | null | undefined): string | undefined {
+  return value?.trim() || undefined;
+}
+
+function describePolledQueueActivity(
+  status: QueueStatus,
+  lastError: string | undefined,
+  lastErrorAt: string | undefined,
 ): QueueActivitySummary {
-  if (!status) {
-    return isError
-      ? { badgeLabel: "Status unavailable", badgeTone: "amber", activityLabel: "Status unavailable" }
-      : { badgeLabel: "Loading status…", badgeTone: "gray", activityLabel: "Loading status…" };
-  }
-
-  const lastError = status.last_error?.trim() || undefined;
-  const lastErrorAt = status.last_error_at?.trim() || undefined;
-
-  if (!status.polled) {
-    return {
-      badgeLabel: "Idle",
-      badgeTone: "gray",
-      activityLabel:
-        status.subscribers.length > 0 ? "Idle (no enabled subscribers)" : "Idle (no subscribers)",
-      lastError,
-      lastErrorAt,
-    };
-  }
-
-  const skippedReason = status.skipped_reason?.trim() || undefined;
-  const receiveFailingSince = status.receive_failing_since?.trim() || undefined;
-  const deleteFailingSince = status.delete_failing_since?.trim() || undefined;
+  const skippedReason = trimmedText(status.skipped_reason);
+  const receiveFailingSince = trimmedText(status.receive_failing_since);
+  const deleteFailingSince = trimmedText(status.delete_failing_since);
   const activeFailure = activeFailureSummary(receiveFailingSince, deleteFailingSince, status.alert);
+  const problemTone = status.alert ? "red" : "amber";
+  const badgeAttention = status.alert || undefined;
 
   if (skippedReason) {
+    const detail = activeFailure ? `; ${activeFailure.label.toLowerCase()}` : "";
     return {
       badgeLabel: "Polling skipped",
-      badgeTone: status.alert ? "red" : "amber",
-      badgeAttention: status.alert || undefined,
-      activityLabel: activeFailure
-        ? `Polling skipped (no usable route; ${activeFailure.label.toLowerCase()})`
-        : "Polling skipped (no usable route)",
+      badgeTone: problemTone,
+      badgeAttention,
+      activityLabel: `Polling skipped (no usable route${detail})`,
       skippedReason,
       receiveFailingSince,
       deleteFailingSince,
@@ -588,8 +574,8 @@ function describeQueueActivity(
   if (activeFailure) {
     return {
       badgeLabel: activeFailure.kind === "both" ? "Failing" : activeFailure.label,
-      badgeTone: status.alert ? "red" : "amber",
-      badgeAttention: status.alert || undefined,
+      badgeTone: problemTone,
+      badgeAttention,
       activityLabel: activeFailure.label,
       receiveFailingSince,
       deleteFailingSince,
@@ -608,8 +594,36 @@ function describeQueueActivity(
   };
 }
 
+function describeQueueActivity(
+  status: QueueStatus | undefined,
+  isError: boolean,
+): QueueActivitySummary {
+  if (!status) {
+    return isError
+      ? { badgeLabel: "Status unavailable", badgeTone: "amber", activityLabel: "Status unavailable" }
+      : { badgeLabel: "Loading status…", badgeTone: "gray", activityLabel: "Loading status…" };
+  }
+
+  const lastError = trimmedText(status.last_error);
+  const lastErrorAt = trimmedText(status.last_error_at);
+
+  if (!status.polled) {
+    return {
+      badgeLabel: "Idle",
+      badgeTone: "gray",
+      activityLabel:
+        status.subscribers.length > 0 ? "Idle (no enabled subscribers)" : "Idle (no subscribers)",
+      lastError,
+      lastErrorAt,
+    };
+  }
+
+  return describePolledQueueActivity(status, lastError, lastErrorAt);
+}
+
 function buildQueueActivityRows(status: QueueStatus, activity: QueueActivitySummary): FactRow[] {
   const waitingForPoll = status.polled && !activity.skippedReason && !activity.receiveFailingSince && !status.alert;
+  const emptyPollLabel = waitingForPoll ? "Waiting" : "None";
   return [
     { label: "State", value: activity.activityLabel },
     ...(activity.receiveFailingSince
@@ -620,7 +634,7 @@ function buildQueueActivityRows(status: QueueStatus, activity: QueueActivitySumm
       : []),
     {
       label: "Last poll",
-      value: status.last_receive_at ? relativeTime(status.last_receive_at) : waitingForPoll ? "Waiting" : "None",
+      value: status.last_receive_at ? relativeTime(status.last_receive_at) : emptyPollLabel,
     },
     { label: "Last message", value: status.last_message_at ? relativeTime(status.last_message_at) : "None" },
     { label: "Received", value: fmt(status.received) },
