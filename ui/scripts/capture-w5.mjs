@@ -377,7 +377,7 @@ const dns = modules.find((m) => m.id === "dns") ?? modules[0];
 const preset = dns?.presets?.[0];
 
 // --- the fake edge -------------------------------------------------------------------------
-const ts = (t) => new Date(t).toISOString().replace(/\.(\d{3})Z$/, (_, ms) => `.${ms}000Z`);
+const ts = (t) => new Date(t).toISOString().replace(/Z$/, "000Z");
 /** The tablet's MAC: its records name it, and the first edge's controller lists it as `c-tablet`. */
 const TABLET = "02:11:22:33:44:55";
 const TABLET_ID = "c-tablet";

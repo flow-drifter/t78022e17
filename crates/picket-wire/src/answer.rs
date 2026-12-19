@@ -278,7 +278,7 @@ pub struct ScrubCounts {
 impl ScrubCounts {
     /// Every reason's stable counter name, in [`Self::labelled`]'s order, so counters can be
     /// registered up front.
-    pub const REASONS: [&'static str; 8] = [
+    pub const REASONS: [&str; 8] = [
         "out_of_bailiwick",
         "unexpected_type",
         "wrong_class",

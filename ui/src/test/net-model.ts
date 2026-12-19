@@ -26,7 +26,7 @@ export const presetOperators = [...new Set(Object.values(SERVICES).map((service)
 type Built<T> = { ok: T } | { error: string };
 
 function paramsOf(p: unknown, allowed: string[]): Built<Rec> {
-  const v = p === null || p === undefined ? {} : p;
+  const v = p ?? {};
   if (!isPlain(v)) return { error: "invalid preset parameters" };
   const unknown = Object.keys(v).find((k) => !allowed.includes(k));
   if (unknown) return { error: `invalid preset parameters: unknown field \`${unknown}\`` };
