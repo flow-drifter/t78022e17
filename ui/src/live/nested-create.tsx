@@ -1,4 +1,4 @@
-import { useState, type SyntheticEvent } from "react";
+import { useEffect, useRef, useState, type SyntheticEvent } from "react";
 import { Dialog } from "@base-ui/react/dialog";
 import { X } from "lucide-react";
 import { useSaveSecret, useSecrets } from "@/api/queries/core";
@@ -24,15 +24,18 @@ function validateProxyAddress(raw: string): string | null {
 }
 
 function NestedSecretForm({
+  isActive,
   onCreated,
   onCancel,
 }: {
+  isActive: () => boolean;
   onCreated: (name: string) => void;
   onCancel: () => void;
 }) {
   const { notify } = useLiveSession();
   const secretsQuery = useSecrets();
   const saveSecret = useSaveSecret();
+  const submittingRef = useRef(false);
   const [displayName, setDisplayName] = useState("");
   const [name, setName] = useState("");
   const [nameEdited, setNameEdited] = useState(false);
@@ -41,6 +44,8 @@ function NestedSecretForm({
 
   async function onSubmit(e: SyntheticEvent<HTMLFormElement>) {
     e.preventDefault();
+    e.stopPropagation();
+    if (submittingRef.current || saveSecret.isPending) return;
     setError("");
     const key = name.trim();
     if (!SECRET_NAME.test(key)) {
@@ -56,6 +61,7 @@ function NestedSecretForm({
       setError("Enter a secret value.");
       return;
     }
+    submittingRef.current = true;
     try {
       await saveSecret.mutateAsync({
         name: key,
@@ -63,15 +69,19 @@ function NestedSecretForm({
         display_name: displayName.trim() || null,
         createOnly: true,
       });
+      if (!isActive()) return;
       notify("Secret created");
       onCreated(key);
     } catch (err) {
+      if (!isActive()) return;
       setError(mapWriteError(err).message);
+    } finally {
+      submittingRef.current = false;
     }
   }
 
   return (
-    <form className="nested-create-form" onSubmit={(e) => void onSubmit(e)}>
+    <form className="nested-create-form" noValidate onSubmit={(e) => void onSubmit(e)}>
       {error && (
         <div role="alert">
           <Note severity="critical" title="Could not create secret">
@@ -130,14 +140,17 @@ function NestedSecretForm({
 }
 
 function NestedTrustStoreForm({
+  isActive,
   onCreated,
   onCancel,
 }: {
+  isActive: () => boolean;
   onCreated: (id: string) => void;
   onCancel: () => void;
 }) {
   const { notify } = useLiveSession();
   const saveStore = useSaveEntity("trust-stores");
+  const submittingRef = useRef(false);
   const [name, setName] = useState("");
   const [id, setId] = useState("");
   const [idEdited, setIdEdited] = useState(false);
@@ -147,6 +160,8 @@ function NestedTrustStoreForm({
 
   async function onSubmit(e: SyntheticEvent<HTMLFormElement>) {
     e.preventDefault();
+    e.stopPropagation();
+    if (submittingRef.current || saveStore.isPending) return;
     setError("");
     const trimmedName = name.trim();
     const trimmedId = id.trim();
@@ -163,6 +178,7 @@ function NestedTrustStoreForm({
       setError(problem);
       return;
     }
+    submittingRef.current = true;
     try {
       const body: TrustStoreDef = {
         id: trimmedId,
@@ -171,15 +187,19 @@ function NestedTrustStoreForm({
         pem,
       };
       await saveStore.mutateAsync({ body });
+      if (!isActive()) return;
       notify("Trust store created");
       onCreated(trimmedId);
     } catch (err) {
+      if (!isActive()) return;
       setError(mapWriteError(err).message);
+    } finally {
+      submittingRef.current = false;
     }
   }
 
   return (
-    <form className="nested-create-form" onSubmit={(e) => void onSubmit(e)}>
+    <form className="nested-create-form" noValidate onSubmit={(e) => void onSubmit(e)}>
       {error && (
         <div role="alert">
           <Note severity="critical" title="Could not create trust store">
@@ -241,15 +261,18 @@ function NestedTrustStoreForm({
 
 function NestedProxyForm({
   coreRequired,
+  isActive,
   onCreated,
   onCancel,
 }: {
   coreRequired?: boolean;
+  isActive: () => boolean;
   onCreated: (id: string) => void;
   onCancel: () => void;
 }) {
   const { notify } = useLiveSession();
   const saveProxy = useSaveEntity("proxies");
+  const submittingRef = useRef(false);
   const [name, setName] = useState("");
   const [id, setId] = useState("");
   const [idEdited, setIdEdited] = useState(false);
@@ -260,6 +283,8 @@ function NestedProxyForm({
 
   async function onSubmit(e: SyntheticEvent<HTMLFormElement>) {
     e.preventDefault();
+    e.stopPropagation();
+    if (submittingRef.current || saveProxy.isPending) return;
     setError("");
     const trimmedName = name.trim();
     const trimmedId = id.trim();
@@ -276,6 +301,7 @@ function NestedProxyForm({
       setError(addrProblem);
       return;
     }
+    submittingRef.current = true;
     try {
       const body: ProxyDef = {
         id: trimmedId,
@@ -285,15 +311,19 @@ function NestedProxyForm({
         reachable_from: { core: coreRequired ? true : core, edges: [] },
       };
       await saveProxy.mutateAsync({ body });
+      if (!isActive()) return;
       notify("Proxy created");
       onCreated(trimmedId);
     } catch (err) {
+      if (!isActive()) return;
       setError(mapWriteError(err).message);
+    } finally {
+      submittingRef.current = false;
     }
   }
 
   return (
-    <form className="nested-create-form" onSubmit={(e) => void onSubmit(e)}>
+    <form className="nested-create-form" noValidate onSubmit={(e) => void onSubmit(e)}>
       {error && (
         <div role="alert">
           <Note severity="critical" title="Could not create proxy">
@@ -375,20 +405,37 @@ const DIALOG_TITLES: Record<Dependency["page"], string> = {
   groups: "Create upstream group",
 };
 
-export function NestedCreateDialog({
+function NestedCreateDialogContent({
   request,
   onClose,
-}: {
-  request: Dependency | null;
+}: Readonly<{
+  request: Dependency;
   onClose: () => void;
-}) {
-  if (!request) return null;
+}>) {
+  const activeRequestRef = useRef<Dependency | null>(request);
+
+  useEffect(() => {
+    activeRequestRef.current = request;
+    return () => {
+      if (activeRequestRef.current === request) {
+        activeRequestRef.current = null;
+      }
+    };
+  }, [request]);
+
+  function isActive() {
+    return activeRequestRef.current === request;
+  }
 
   function finish(createdId?: string) {
-    const trigger = request?.trigger.current;
-    if (createdId) request?.select(createdId);
+    if (!isActive()) return;
+    activeRequestRef.current = null;
+    const trigger = request.trigger.current;
+    if (createdId) request.select(createdId);
     onClose();
-    queueMicrotask(() => trigger?.focus());
+    queueMicrotask(() => {
+      if (trigger?.isConnected) trigger.focus();
+    });
   }
 
   return (
@@ -402,16 +449,17 @@ export function NestedCreateDialog({
               <X />
             </Dialog.Close>
           </div>
-          <div className="nested-create-body">
+          <div className="nested-create-body" onChange={(e) => e.stopPropagation()}>
             {request.page === "secrets" && (
-              <NestedSecretForm onCreated={(id) => finish(id)} onCancel={() => finish()} />
+              <NestedSecretForm isActive={isActive} onCreated={(id) => finish(id)} onCancel={() => finish()} />
             )}
             {request.page === "stores" && (
-              <NestedTrustStoreForm onCreated={(id) => finish(id)} onCancel={() => finish()} />
+              <NestedTrustStoreForm isActive={isActive} onCreated={(id) => finish(id)} onCancel={() => finish()} />
             )}
             {request.page === "proxies" && (
               <NestedProxyForm
                 coreRequired={request.coreRequired}
+                isActive={isActive}
                 onCreated={(id) => finish(id)}
                 onCancel={() => finish()}
               />
@@ -426,4 +474,15 @@ export function NestedCreateDialog({
       </Dialog.Portal>
     </Dialog.Root>
   );
+}
+
+export function NestedCreateDialog({
+  request,
+  onClose,
+}: {
+  request: Dependency | null;
+  onClose: () => void;
+}) {
+  if (!request) return null;
+  return <NestedCreateDialogContent request={request} onClose={onClose} />;
 }
