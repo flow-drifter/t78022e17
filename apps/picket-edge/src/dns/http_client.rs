@@ -627,15 +627,17 @@ mod tests {
                     let Ok(tls) = acceptor.accept(c).await else {
                         continue;
                     };
-                    // Answers with the request's `User-Agent`.
+                    // Answers with the request's `User-Agent` fields, one per line.
                     let svc =
                         hyper::service::service_fn(|req: hyper::Request<hyper::body::Incoming>| async move {
-                            let agent = req
+                            let agents: Vec<&[u8]> = req
                                 .headers()
-                                .get(header::USER_AGENT)
-                                .map(|v| v.as_bytes().to_vec());
+                                .get_all(header::USER_AGENT)
+                                .iter()
+                                .map(|v| v.as_bytes())
+                                .collect();
                             Ok::<_, std::convert::Infallible>(hyper::Response::new(Full::new(Bytes::from(
-                                agent.unwrap_or_default(),
+                                agents.join(&b'\n'),
                             ))))
                         });
                     tokio::spawn(async move {

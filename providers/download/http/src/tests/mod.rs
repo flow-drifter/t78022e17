@@ -319,7 +319,7 @@ async fn redirects_are_bounded_https_only_and_drop_credentials() {
     })
     .await;
     let d = Staging::new();
-    let cfg = json!({"url": format!("https://{HOST}/moved"), "headers": {"X-Api-Key": "k-123456789", "Accept": "text/plain"}});
+    let cfg = json!({"url": format!("https://{HOST}/moved"), "headers": {"X-Api-Key": "k-123456789", "Accept": "text/plain", "User-Agent": "feed-agent/1"}});
     let out = check1(&Module, &ctx(srv.client(), d.path(), None), &cfg, None)
         .await
         .unwrap();
@@ -333,6 +333,10 @@ async fn redirects_are_bounded_https_only_and_drop_credentials() {
     assert_eq!(seen[1].host, "mirror.example");
     assert_eq!(seen[1].header("x-api-key"), None, "never across a redirect");
     assert_eq!(seen[1].header("accept"), Some("text/plain"), "plain headers stay");
+    assert!(
+        seen.iter().all(|s| s.all("user-agent") == ["feed-agent/1"]),
+        "the configured User-Agent replaces the default"
+    );
 
     let cfg = json!({"url": format!("https://{HOST}/loop")});
     let e = check1(&Module, &ctx(srv.client(), d.path(), None), &cfg, None)

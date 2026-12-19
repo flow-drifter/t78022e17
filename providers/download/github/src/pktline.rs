@@ -143,6 +143,7 @@ mod tests {
         let r = ls_refs_request(Some("main"));
         let text = String::from_utf8(r.clone()).unwrap();
         assert!(text.starts_with("0014command=ls-refs\n"), "{text}");
+        assert!(!text.contains("agent="), "Picket isn't named in the body: {text}");
         assert!(text.contains("0001"));
         assert!(text.contains("001fref-prefix refs/heads/main\n"), "{text}");
         assert!(text.ends_with("0000"));

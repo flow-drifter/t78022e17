@@ -1642,8 +1642,7 @@ mod tests {
         assert_eq!(seen[1].header("x-api-key"), None, "never across a redirect");
         assert_eq!(seen[1].header("accept"), Some("text/plain"), "plain headers stay");
         assert!(
-            seen.iter()
-                .all(|s| s.header("user-agent") == Some("feed-agent/1")),
+            seen.iter().all(|s| s.all("user-agent") == ["feed-agent/1"]),
             "a request's own User-Agent replaces the default"
         );
 
