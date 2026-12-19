@@ -342,7 +342,8 @@ impl Filters {
     }
 }
 
-/// The names, devices and profiles with the most of the records counted, ten of each.
+/// The names, devices and profiles with the most of the records counted (top 10 for names and
+/// devices, up to 100 for profiles).
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct MostOf {
     pub names: Vec<TopItem>,
@@ -350,7 +351,7 @@ pub struct MostOf {
     pub blocked_names: Vec<TopItem>,
     /// By the device's MAC, else the source address.
     pub devices: Vec<TopItem>,
-    /// By the profile that answered (omitting records with no profile).
+    /// Up to 100 profiles with the most queries (omitting records with no profile).
     pub profiles: Vec<TopItem>,
 }
 
@@ -530,7 +531,7 @@ pub fn totals(
             names: agg_top(names, TOP_DEFAULT)?,
             blocked_names: agg_top(blocked, TOP_DEFAULT)?,
             devices: agg_top(devices, TOP_DEFAULT)?,
-            profiles: agg_top(profiles, TOP_DEFAULT)?,
+            profiles: agg_top(profiles, TOP_MAX)?,
         }),
         None => None,
     };

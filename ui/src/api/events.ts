@@ -255,6 +255,7 @@ const EVENT_KEPT: readonly (readonly unknown[])[] = [
   ["bundlePublicSuffixes"],
   qk.browserLists,
   qk.safety_findings_by_reference,
+  ["queues"],
 ];
 
 /**
@@ -359,6 +360,7 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
         inv(qk.bundleStatus);
         inv(qk.bundle(j.target, "status"));
       }
+      inv(["queues"]);
       // Core dropped job reports before this one (its waiting reports were bounded, README §2):
       // some jobs' starts or ends never came, so what the reports would have refreshed is read
       // again (JobEvent.dropped: "refetch GET jobs and the runs"; the lanes came with this event),

@@ -38,6 +38,17 @@ export const qk = {
   dnssecResults: ["dnssec-results"] as const,
   dnssecQueue: ["dnssec-queue"] as const,
   metrics: (series: string[], window: Window, edge: string) => ["metrics", series.join(","), window, edge] as const,
+  metricsRange: (series: readonly string[], from: string, to: string, edge: string) =>
+    ["metrics", "range", series.join(","), from, to, edge] as const,
+  coverage: ["coverage"] as const,
+  queues: (from: string, to: string) => ["queues", from, to] as const,
+  logTotals: (filter: object) => ["logs", "totals", filter] as const,
+  logs: (filter: object) => ["logs", "list", filter] as const,
+  devices: (filter: object) => ["devices", filter] as const,
+  unifiClients: ["unifi", "clients"] as const,
+  unifiDevices: ["unifi", "devices"] as const,
+  profileReach: (id: string, from: string, to: string, edge = "all") =>
+    ["profiles", id, "reach", from, to, edge] as const,
   jobs: ["jobs"] as const,
   browserLists: ["browser-lists"] as const,
   bundleStatus: ["bundles", "status"] as const,

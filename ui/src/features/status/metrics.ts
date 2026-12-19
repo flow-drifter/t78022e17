@@ -100,6 +100,27 @@ export interface RecordChangeBucket {
   total: number | null;
 }
 
+export interface LogDeliveryLine {
+  line: ChartLine;
+  values: (number | null)[];
+  total: number | null;
+}
+
+export interface LogDeliveryPoint {
+  time: number;
+  end: number;
+  total: number | null;
+}
+
+export interface LogDeliverySummary {
+  points: LogDeliveryPoint[];
+  lines: LogDeliveryLine[];
+  last: LogDeliveryPoint | undefined;
+  gap: "Data unavailable" | "Stale data" | "Incomplete data" | undefined;
+  lost: number | null;
+  missingEdgeIds: string[];
+}
+
 export const CORE_RESOURCE_SERIES = [
   "core_rss",
   "core_cpu_ms",
@@ -116,6 +137,9 @@ export const CORE_RESOURCE_SERIES = [
   "logs.dropped",
   "queue_depth",
 ] as const;
+
+/** Core resource series plus per-edge `queries` heartbeat presence for `edge=each` System Status reads. */
+export const CORE_STATUS_SERIES = [...CORE_RESOURCE_SERIES, "queries"] as const;
 
 export const EDGE_PERFORMANCE_SERIES = [
   "cache_hits",
@@ -682,4 +706,95 @@ export function buildOverviewRecordChanges(
     const removed = Math.round(rawRemoved ?? 0);
     return { time, end, added, removed, total: added + removed };
   });
+}
+
+function sumStrict(values: readonly (number | null)[]): number | null {
+  let total = 0;
+  for (const v of values) {
+    if (v === null || !Number.isFinite(v)) return null;
+    total += v;
+  }
+  return total;
+}
+
+function mapLineToIntervals(line: ChartLine, intervals: readonly StepInterval[]): (number | null)[] {
+  const byTs = new Map<number, number | null>(line.points);
+  return intervals.map(({ time }) => {
+    const v = byTs.get(time / 1000);
+    return v !== null && v !== undefined && Number.isFinite(v) ? v : null;
+  });
+}
+
+function collectExpectedEdges(series: readonly ChartLine[], expectedEdgeIds: readonly string[]): string[] {
+  const edges = new Set<string>(expectedEdgeIds.filter(Boolean));
+  for (const line of series) {
+    if ((line.name === "queries" || line.name === "logs.dropped") && line.edge) {
+      edges.add(line.edge);
+    }
+  }
+  return [...edges];
+}
+
+function classifyDeliveryGap(
+  points: readonly LogDeliveryPoint[],
+  last: LogDeliveryPoint | undefined,
+  end: number,
+): LogDeliverySummary["gap"] {
+  if (!last) return "Data unavailable";
+  if (last.end < end) return "Stale data";
+  if (points.some((p) => p.total === null)) return "Incomplete data";
+  return undefined;
+}
+
+/**
+ * Evaluates query log delivery over `intervals` from an `edge=each` chart:
+ * - Sums `log_dropped` and `logs.dropped` across every reported line.
+ * - Verifies Core presence (`core_rss`) and every registered/seen gateway's heartbeat presence
+ *   (`queries`), so a healthy zero-drop system reports `0` losses while any missing Core or
+ *   gateway heartbeat leaves explicit gaps instead of a false zero.
+ */
+export function summarizeLogDelivery(
+  chart: Pick<Chart, "step_s" | "series">,
+  intervals: readonly StepInterval[],
+  expectedEdgeIds: readonly string[] = [],
+): LogDeliverySummary {
+  const dropMetricNames = new Set(["log_dropped", "logs.dropped"]);
+  const lines: LogDeliveryLine[] = chart.series
+    .filter((line) => dropMetricNames.has(line.name))
+    .map((line) => {
+      const values = mapLineToIntervals(line, intervals);
+      return { line, values, total: sumStrict(values) };
+    });
+
+  const corePresenceLine = chart.series.find((line) => line.name === "core_rss");
+  const corePresent = corePresenceLine ? mapLineToIntervals(corePresenceLine, intervals) : null;
+
+  const allEdges = collectExpectedEdges(chart.series, expectedEdgeIds);
+  const edgePresence = new Map<string, (number | null)[] | null>();
+  for (const edgeId of allEdges) {
+    const qLine = chart.series.find((line) => line.name === "queries" && line.edge === edgeId);
+    edgePresence.set(edgeId, qLine ? mapLineToIntervals(qLine, intervals) : null);
+  }
+
+  const missingEdgeIds = allEdges.filter((edgeId) => {
+    const vals = edgePresence.get(edgeId);
+    return !vals || vals.some((v) => v === null);
+  });
+
+  const points: LogDeliveryPoint[] = intervals.map(({ time, end }, i) => {
+    const coreOk = corePresent ? corePresent[i] !== null : lines.length > 0;
+    const edgesOk = allEdges.every((edgeId) => {
+      const vals = edgePresence.get(edgeId);
+      return vals !== null && vals !== undefined && vals[i] !== null;
+    });
+    if (!coreOk || !edgesOk) return { time, end, total: null };
+    const stepTotal = lines.length ? sumStrict(lines.map((entry) => entry.values[i] ?? null)) : 0;
+    return { time, end, total: stepTotal };
+  });
+
+  const end = intervals.at(-1)?.end ?? 0;
+  const last = points.findLast((p) => p.total !== null);
+  const gap = classifyDeliveryGap(points, last, end);
+  const lost = gap ? null : sumStrict(points.map((p) => p.total));
+  return { points, lines, last, gap, lost, missingEdgeIds };
 }

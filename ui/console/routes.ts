@@ -65,7 +65,13 @@ export type List = Exclude<
 export type LinkProps = { href: string; onClick: MouseEventHandler<HTMLAnchorElement> };
 type Navigation<T extends unknown[]> = ((...args: T) => void) & { link: (...args: T) => LinkProps };
 export type Go = Navigation<
-  [page: Page, id?: string, search?: string, tab?: "Settings" | "Files" | "Coverage" | "Records" | "History" | "Recorded evidence", field?: string]
+  [
+    page: Page,
+    id?: string,
+    search?: string,
+    tab?: "Settings" | "Files" | "Coverage" | "Records" | "History" | "Recorded evidence" | "Activity" | "Performance",
+    field?: string,
+  ]
 >;
 export type SelectTab = Navigation<[tab: string]>;
 
@@ -180,6 +186,8 @@ export function link(href: string, activate: () => void): LinkProps {
   };
 }
 
+export const TIME_SCOPED_PAGES = new Set<Page>(["overview", "health", "unifi", "clients", "profiles"]);
+
 export const LIVE_FILTER_KEYS = ["state", "severity", "area", "window", "process"] as const;
 export type LiveFilterKey = (typeof LIVE_FILTER_KEYS)[number];
 export type LiveFilters = Partial<Record<LiveFilterKey, string>>;
@@ -191,11 +199,13 @@ export interface LiveRoute {
   filters?: LiveFilters;
   tab?: string;
   notFound?: string;
+  range?: { from: number; to: number; hours?: number };
 }
 
-function readLiveFilters(params: URLSearchParams): LiveFilters | undefined {
+function readLiveFilters(params: URLSearchParams, skipWindow: boolean): LiveFilters | undefined {
   const filters: LiveFilters = {};
   for (const key of LIVE_FILTER_KEYS) {
+    if (skipWindow && key === "window") continue;
     const value = params.get(key);
     if (value) filters[key] = value;
   }
@@ -219,13 +229,39 @@ function trimSlashes(value: string): string {
   return value.slice(start, end);
 }
 
+function readRangeParam(params: URLSearchParams): { from: number; to: number; hours?: number } | undefined {
+  const win = params.get("window")?.trim();
+  if (win) {
+    const m = /^(\d+)h$/.exec(win);
+    const hours = m ? Number(m[1]) : NaN;
+    if (hours === 1 || hours === 6 || hours === 24 || hours === 48 || hours === 72) {
+      const to = Date.now();
+      return { from: to - hours * 3_600_000, to, hours };
+    }
+  }
+  const rawFrom = params.get("from");
+  const rawTo = params.get("to");
+  if (rawFrom && rawTo) {
+    const from = Date.parse(rawFrom);
+    const to = Date.parse(rawTo);
+    const span = to - from;
+    if (Number.isFinite(from) && Number.isFinite(to) && span >= 60_000 && span <= 366 * 86_400_000 && to <= Date.now() + 60_000) {
+      return { from, to };
+    }
+  }
+  return undefined;
+}
+
 export function readLiveRoute(loc: Pick<Location, "pathname" | "search"> = window.location): LiveRoute {
   const rawPath = trimSlashes(loc.pathname);
   const rawQuery = loc.search.startsWith("?") ? loc.search.slice(1) : loc.search;
   const params = new URLSearchParams(rawQuery);
   const search = params.get("q") ?? "";
-  const filters = readLiveFilters(params);
-  if (!rawPath) return { page: "overview", search, filters };
+  if (!rawPath) {
+    const filters = readLiveFilters(params, true);
+    const range = readRangeParam(params);
+    return { page: "overview", search, ...(filters ? { filters } : {}), ...(range ? { range } : {}) };
+  }
 
   const [firstRaw = "", secondRaw, thirdRaw] = rawPath.split("/");
   const first = decodeSegment(firstRaw) ?? "";
@@ -233,26 +269,41 @@ export function readLiveRoute(loc: Pick<Location, "pathname" | "search"> = windo
   const third = decodeSegment(thirdRaw);
 
   if (!Object.hasOwn(pages, first)) {
-    return { page: "overview", search, notFound: "/" + rawPath };
+    const range = readRangeParam(params);
+    return { page: "overview", search, ...(range ? { range } : {}), notFound: "/" + rawPath };
   }
   const page = first as Page;
+  const timeScoped = TIME_SCOPED_PAGES.has(page);
+  const filters = readLiveFilters(params, timeScoped);
+  const range = timeScoped ? readRangeParam(params) : undefined;
   return {
     page,
     id: second,
     tab: third ? routeModes.get(third) : undefined,
     search,
-    filters,
+    ...(filters ? { filters } : {}),
+    ...(range ? { range } : {}),
   };
 }
 
-export function livePathOf({ page, id, search, filters, tab }: LiveRoute): string {
+export function livePathOf({ page, id, search, filters, tab, range }: LiveRoute): string {
   const mode = tab ? tabPaths.get(tab) : undefined;
   const parts = [page, id, mode].filter((s): s is string => Boolean(s)).map(encodeURIComponent);
   const params = new URLSearchParams();
   if (search) params.set("q", search);
+  const timeScoped = TIME_SCOPED_PAGES.has(page);
   for (const key of LIVE_FILTER_KEYS) {
+    if (timeScoped && key === "window") continue;
     const value = filters?.[key];
     if (value) params.set(key, value);
+  }
+  if (timeScoped && range) {
+    if (range.hours !== undefined) {
+      if (range.hours !== 24) params.set("window", `${range.hours}h`);
+    } else {
+      params.set("from", new Date(range.from).toISOString());
+      params.set("to", new Date(range.to).toISOString());
+    }
   }
   const qs = params.toString();
   return "/" + parts.join("/") + (qs ? "?" + qs : "");

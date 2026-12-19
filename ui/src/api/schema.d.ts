@@ -5761,7 +5761,8 @@ export type ModuleInfo = {
 export type ModuleInfoList = Array<ModuleInfo>;
 
 /**
- * The names, devices and profiles with the most of the records counted, ten of each.
+ * The names, devices and profiles with the most of the records counted (top 10 for names and
+ * devices, up to 100 for profiles).
  */
 export type MostOf = {
     /**
@@ -5774,7 +5775,7 @@ export type MostOf = {
     devices: Array<TopItem>;
     names: Array<TopItem>;
     /**
-     * By the profile that answered (omitting records with no profile).
+     * Up to 100 profiles with the most queries (omitting records with no profile).
      */
     profiles: Array<TopItem>;
 };

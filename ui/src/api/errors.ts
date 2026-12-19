@@ -14,7 +14,18 @@ export class ApiError extends Error {
   /** The UI API path the request went to (after /api/ui/v1), when known. */
   readonly path: string | undefined;
 
-  constructor(status: number, code: string, message: string, issues: Issue[] = [], retryAfter: number | null = null, path?: string) {
+  /** Structured details from core's error envelope (e.g. `{ retained_from }` on 422 `range_not_retained`). */
+  readonly details: Record<string, unknown> | null;
+
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    issues: Issue[] = [],
+    retryAfter: number | null = null,
+    path?: string,
+    details: Record<string, unknown> | null = null,
+  ) {
     super(message);
     this.name = "ApiError";
     this.status = status;
@@ -22,6 +33,7 @@ export class ApiError extends Error {
     this.issues = issues;
     this.retryAfter = retryAfter;
     this.path = path;
+    this.details = details;
   }
 
   /** Issues keyed by field path (`block_response.ipv4`), for inline form errors. */
@@ -111,15 +123,19 @@ export function apiPath(url: string | undefined): string | undefined {
 export function toApiError(response: Response, body: unknown, path: string | undefined = apiPath(response.url), mark?: SessionMark | null): ApiError {
   const status = response.status;
   const retry = parseRetryAfter(response);
-  const err = (body as { error?: { code?: unknown; message?: unknown; issues?: unknown } } | null)?.error;
+  const err = (body as { error?: { code?: unknown; message?: unknown; issues?: unknown; details?: unknown } } | null)?.error;
   if (err && typeof err === "object") {
     const code = typeof err.code === "string" ? err.code : "error";
     const message =
       typeof err.message === "string" && err.message ? err.message : (STATUS_TEXT[status] ?? `HTTP ${status}`);
     const issues = Array.isArray(err.issues) ? (err.issues as Issue[]) : [];
+    const details =
+      err.details && typeof err.details === "object" && !Array.isArray(err.details)
+        ? (err.details as Record<string, unknown>)
+        : null;
     // A missing or ended session: the shell asks for the password over the page (api/session.ts).
     if (status === 401 && mark !== null) noteUnauthenticated(code, mark);
-    return new ApiError(status, code, message, issues, retry, path);
+    return new ApiError(status, code, message, issues, retry, path, details);
   }
   return new ApiError(status, `http_${status}`, STATUS_TEXT[status] ?? `HTTP ${status}`, [], retry, path);
 }
@@ -147,4 +163,16 @@ export function errorMessage(e: unknown): string {
 /** True for a refusal that names its problems (`422` with issues, e.g. code `validation`). */
 export function hasIssues(e: unknown): e is ApiError {
   return e instanceof ApiError && e.status === 422 && e.issues.length > 0;
+}
+
+/** True when core refused a time range because it ends before retained history (`422 range_not_retained`). */
+export function isRangeNotRetained(e: unknown): e is ApiError {
+  return e instanceof ApiError && e.status === 422 && e.code === "range_not_retained";
+}
+
+/** The oldest retained instant core reported on a `422 range_not_retained` error, if present. */
+export function retainedFromOf(e: unknown): string | null {
+  if (!isRangeNotRetained(e)) return null;
+  const value = e.details?.retained_from;
+  return typeof value === "string" && value.length > 0 ? value : null;
 }

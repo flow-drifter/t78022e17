@@ -50,8 +50,11 @@ const ALL_PAGES = [
 
 const LIVE_CONNECTED_PAGES = new Set([
   "overview",
+  "health",
   "alerts",
+  "clients",
   "unifi",
+  "profiles",
   "bundles",
   "lookups",
   "diagnostics",
@@ -435,6 +438,69 @@ async function installLiveCoreStub(page, { startSignedIn = false } = {}) {
         items: [{ id: "lp-1", name: "DNSBL Check", module: "dns", category: "malware", enabled: true }],
       });
     }
+    if (apiPath === "/profiles" && req.method() === "GET") {
+      return json(200, { items: [{ id: "default", name: "Default" }] });
+    }
+    if (
+      (apiPath === "/queues" ||
+        apiPath === "/alert-kinds" ||
+        apiPath === "/unifi/clients" ||
+        apiPath === "/unifi/devices") &&
+      req.method() === "GET"
+    ) {
+      return json(200, []);
+    }
+    if (apiPath === "/jobs" && req.method() === "GET") {
+      return json(200, {
+        snapshot_epoch: "ep-1",
+        snapshot_seq: 1,
+        light_depth: 0,
+        light_dropped: 0,
+        heavy_depth: 0,
+        heavy_dropped: 0,
+        heavy_completed: 0,
+        heavy_failed: 0,
+        heavy_running: null,
+      });
+    }
+    if (apiPath === "/coverage" && req.method() === "GET") {
+      return json(200, {
+        query_logs: { retained_from: null, retention_s: 259200, sample_s: null },
+        metrics: { retained_from: null, retention_s: 259200, sample_s: 30 },
+        alerts: { retained_from: null, retention_s: null, sample_s: null },
+        dnssec_results: { retained_from: null, retention_s: 259200, sample_s: null },
+      });
+    }
+    if (apiPath === "/metrics" && req.method() === "GET") {
+      return json(200, {
+        step_s: 300,
+        series: [],
+        range: {
+          from: url.searchParams.get("from") ?? "2026-11-23T01:00:00Z",
+          to: url.searchParams.get("to") ?? "2026-11-24T01:00:00Z",
+          step_s: 300,
+          retained_from: null,
+          clipped: false,
+          complete: true,
+          incomplete_reason: null,
+        },
+      });
+    }
+    if (apiPath === "/devices" && req.method() === "GET") {
+      return json(200, { items: [], total: 0, complete: true, next_cursor: null });
+    }
+    if (apiPath === "/logs/totals" && req.method() === "GET") {
+      return json(200, {
+        total: 0,
+        by_decision: { allow: 0, block: 0, refused: 0, rewrite: 0, servfail: 0 },
+        complete: true,
+        from: "2026-11-23T01:00:00Z",
+        to: "2026-11-24T01:00:00Z",
+        over_time: [],
+        step_s: 300,
+        most: { names: [], blocked_names: [], devices: [], profiles: [] },
+      });
+    }
     if (apiPath === "/diagnostics/core" && req.method() === "GET") {
       if (state.failDiagnostics) {
         return json(500, { error: { code: "internal", message: "diagnostics store unavailable" } });
@@ -564,8 +630,11 @@ test("live ui/dist verifies route parity across all 26 routes, prototype safety,
     await page.setViewportSize({ width, height: 800 });
     for (const [routePath, heading] of [
       ["/overview", "Overview"],
+      ["/health", "System status"],
       ["/alerts", "Alerts"],
+      ["/clients", "Client Devices"],
       ["/unifi", "UniFi Devices"],
+      ["/profiles", "Profiles"],
       ["/diagnostics/core", "Diagnostics"],
       ["/admin", "Administration"],
     ]) {

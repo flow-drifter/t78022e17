@@ -1,0 +1,671 @@
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import { makeQueryClient } from "@/lib/query-client";
+import { jobFrame } from "@/test/events";
+import { mockApi, reply, type Call } from "@/test/mock-api";
+import { openSocket, socket } from "@/test/sockets";
+import { LiveApp } from "./app";
+
+function renderLive(path: string) {
+  window.history.replaceState(null, "", path);
+  const qc = makeQueryClient({ retry: false });
+  return { qc, ...render(<LiveApp queryClient={qc} />) };
+}
+
+function makeChartRange(fromIso: string, toIso: string, stepS: number) {
+  return {
+    from: fromIso,
+    to: toIso,
+    step_s: stepS,
+    retained_from: "2026-11-20T00:00:00Z",
+    clipped: false,
+    complete: true,
+    incomplete_reason: null,
+  };
+}
+
+function makeQueueRow(id: string, name: string, overrides: Record<string, unknown> = {}) {
+  return {
+    id,
+    name,
+    lane: id === "heavy" || id === "bundle_build" || id === "feed_ingest" ? "heavy" : "light",
+    ready: 0,
+    delayed: 0,
+    in_flight: 0,
+    oldest_ready_s: null,
+    sampled_at: "2026-11-24T01:05:00Z",
+    status: { state: "idle", waiting_reason: null },
+    dropped: { by_reason: {}, unavailable: false },
+    ...overrides,
+  };
+}
+
+describe("live Core telemetry: Overview, System status, Gateway Activity/Performance, Clients & Profiles", () => {
+  it("wires live Overview DNS totals, gaps, record changes, active devices/profiles, and 422 range_not_retained recovery", async () => {
+    const baseMs = Math.floor(Date.now() / 300_000) * 300_000 - 3_600_000;
+    const t0 = Math.floor(baseMs / 1000);
+    const t1 = t0 + 300;
+    const t2 = t0 + 600;
+    let rejectUnretained = false;
+
+    const api = mockApi([
+      {
+        method: "GET",
+        path: "/metrics",
+        refuses: true,
+        body: (c: Call) => {
+          if (rejectUnretained) {
+            return reply(422, {
+              error: {
+                code: "range_not_retained",
+                message: "the range ends before the oldest data core keeps (2026-11-21T00:00:00Z)",
+                details: { retained_from: "2026-11-21T00:00:00Z" },
+              },
+            });
+          }
+          const series = (c.query.get("series") ?? "").split(",");
+          const from = c.query.get("from") ?? new Date(t0 * 1000).toISOString();
+          const to = c.query.get("to") ?? new Date((t2 + 300) * 1000).toISOString();
+          if (series.includes("queries")) {
+            return {
+              step_s: 300,
+              range: makeChartRange(from, to, 300),
+              series: [
+                { name: "queries", labels: {}, edge: null, points: [[t0, 100.4], [t1, 50.4], [t2, null]] },
+                { name: "by_decision.allow", labels: {}, edge: null, points: [[t0, 80.4], [t1, 40.4], [t2, null]] },
+                { name: "by_decision.block", labels: {}, edge: null, points: [[t0, 20], [t1, 10], [t2, null]] },
+              ],
+            };
+          }
+          return {
+            step_s: 300,
+            range: makeChartRange(from, to, 300),
+            series: [
+              { name: "feed_records_added", labels: {}, edge: null, points: [[t0, 42], [t1, 8]] },
+              { name: "feed_records_deleted", labels: {}, edge: null, points: [[t0, 5], [t1, 2]] },
+            ],
+          };
+        },
+      },
+      {
+        method: "GET",
+        path: "/devices",
+        body: {
+          items: [
+            {
+              key: "aa:bb:cc:dd:ee:01",
+              mac: "aa:bb:cc:dd:ee:01",
+              id: "dev-laptop",
+              addresses: ["10.0.0.10"],
+              macs: ["aa:bb:cc:dd:ee:01"],
+              queries: 151,
+              blocked: 30,
+              last_seen: "2026-11-24T01:05:00Z",
+              edge: "e-home",
+            },
+          ],
+          total: 1,
+          complete: true,
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/unifi/clients",
+        body: [
+          {
+            id: "dev-laptop",
+            name: "Work laptop",
+            mac: "aa:bb:cc:dd:ee:01",
+            edge: "e-home",
+            generation: "g1",
+            active: true,
+            ips: ["10.0.0.10"],
+            profiles: ["family"],
+            allowed: [],
+            effective: [],
+          },
+        ],
+      },
+      {
+        method: "GET",
+        path: "/profiles",
+        body: {
+          items: [{ id: "family", name: "Family", allow: ["allow-1"], block: ["block-1"] }],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/logs/totals",
+        body: {
+          total: 151,
+          by_decision: { allow: 121, block: 30, refused: 0, rewrite: 0, servfail: 0 },
+          complete: true,
+          from: new Date(t0 * 1000).toISOString(),
+          to: new Date((t2 + 300) * 1000).toISOString(),
+          over_time: [],
+          step_s: 300,
+          most: {
+            names: [{ key: "example.com", count: 90 }],
+            blocked_names: [{ key: "ads.example", count: 30 }],
+            devices: [{ key: "aa:bb:cc:dd:ee:01", id: "dev-laptop", count: 151 }],
+            profiles: [{ key: "family", count: 151 }],
+          },
+        },
+      },
+      { method: "GET", path: "/alerts", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
+    ]);
+
+    renderLive("/");
+    await screen.findByRole("heading", { name: "Overview" });
+
+    // DNS totals sum raw floats once (100.4 + 50.4 = 150.8 -> 151), surface stale gap, and show real record changes.
+    expect(await screen.findByText(/151/)).toBeInTheDocument();
+    expect(await screen.findByText(/Stale data · Stripes mark missing readings/i)).toBeInTheDocument();
+    expect(await screen.findByText("+50")).toBeInTheDocument();
+    expect(screen.queryByText(/Illustrative/i)).not.toBeInTheDocument();
+
+    // Active device & profile counters and links come from Core.
+    expect(await screen.findByText("1 / 1")).toBeInTheDocument();
+    expect(await screen.findByRole("link", { name: /Family.*151 queries/i })).toBeInTheDocument();
+
+    // Switching to a preset updates URL and passes explicit RFC 3339 from/to params to Core.
+    rejectUnretained = true;
+    fireEvent.click(screen.getByRole("button", { name: "Time range" }));
+    fireEvent.click(screen.getByRole("button", { name: "Last 6 hours" }));
+    expect(await screen.findAllByText("Outside retained history")).not.toHaveLength(0);
+    expect(window.location.search).toContain("window=6h");
+
+    // Resetting to last 24 hours recovers cleanly.
+    rejectUnretained = false;
+    fireEvent.click(screen.getAllByRole("button", { name: "Reset to last 24 hours" })[0]!);
+    await waitFor(() => expect(screen.queryByText("Outside retained history")).not.toBeInTheDocument());
+
+    const metricCalls = api.calls.filter((c) => c.path === "/metrics");
+    expect(metricCalls.every((c) => c.query.has("from") && c.query.has("to"))).toBe(true);
+  });
+
+  it("wires live System status: Core resources, container limit, catalogue thresholds (including absent), delivery, queues, historical ranges, pagination, and WS job invalidation", async () => {
+    const histFrom = "2026-11-22T00:00:00.000Z";
+    const histTo = "2026-11-22T02:00:00.000Z";
+    const t0 = Math.floor(Date.parse(histFrom) / 1000);
+    const t1 = t0 + 300;
+    const t2 = t0 + 600;
+    let queueCalls = 0;
+
+    const sevenQueues = [
+      makeQueueRow("light", "Light lane", { ready: 2, in_flight: 1 }),
+      makeQueueRow("heavy", "Heavy lane", { ready: 1, in_flight: 1, dropped: { by_reason: { full: 4 }, unavailable: false } }),
+      makeQueueRow("bundle_build", "Bundle builds", {
+        ready: 1,
+        in_flight: 1,
+        dropped: { by_reason: { full: 4, attempts: 2 }, unavailable: false },
+      }),
+      makeQueueRow("dnssec", "DNSSEC validation"),
+      makeQueueRow("lookup", "Async lookups"),
+      makeQueueRow("feed_check", "Feed checks"),
+      makeQueueRow("attribution", "Attribution"),
+    ];
+
+    const api = mockApi([
+      {
+        method: "GET",
+        path: "/metrics",
+        body: (c: Call) => ({
+          step_s: 300,
+          range: makeChartRange(c.query.get("from") ?? histFrom, c.query.get("to") ?? histTo, 300),
+          boundaries: [
+            { kind: "limit", series: "core_rss", edge: null, value: 536_870_912, unit: "bytes", source: "cgroup" },
+          ],
+          series: [
+            { name: "core_host_cpu_busy_ratio", labels: {}, edge: null, points: [[t0, 0.4], [t1, 0.2], [t2, null]] },
+            { name: "core_host_cpu_count", labels: {}, edge: null, points: [[t0, 4], [t1, 4], [t2, 4]] },
+            // Step t0: 120_000 ms / (300_000 ms * 4) = 10% (<= 40%). Step t1: absent process sample -> omit breakdown.
+            { name: "core_cpu_ms", labels: {}, edge: null, points: [[t0, 120_000], [t1, null], [t2, 10_000]] },
+            { name: "core_host_mem_size", labels: {}, edge: null, points: [[t0, 4 * 2 ** 30], [t1, 4 * 2 ** 30]] },
+            { name: "core_host_mem_available", labels: {}, edge: null, points: [[t0, 2 * 2 ** 30], [t1, 2 * 2 ** 30]] },
+            { name: "core_rss", labels: {}, edge: null, points: [[t0, 128 * 2 ** 20], [t1, 128 * 2 ** 20]] },
+            { name: "core_cgroup_mem_limit", labels: {}, edge: null, points: [[t0, 512 * 2 ** 20], [t1, 512 * 2 ** 20]] },
+            { name: "core_disk_size", labels: {}, edge: null, points: [[t0, 100 * 2 ** 30], [t1, 100 * 2 ** 30]] },
+            { name: "core_disk_free", labels: {}, edge: null, points: [[t0, 20 * 2 ** 30], [t1, 20 * 2 ** 30]] },
+            { name: "core_disk_used", labels: {}, edge: null, points: [[t0, 3 * 2 ** 30], [t1, 3 * 2 ** 30]] },
+            { name: "db_bytes", labels: { db: "core" }, edge: null, points: [[t0, 64 * 2 ** 20], [t1, 68 * 2 ** 20]] },
+            { name: "queue_depth", labels: { queue: "light" }, edge: null, points: [[t0, 3], [t1, 5]] },
+            { name: "queue_depth", labels: { queue: "heavy" }, edge: null, points: [[t0, 1], [t1, 2]] },
+          ],
+        }),
+      },
+      {
+        method: "GET",
+        path: "/queues",
+        body: () => {
+          queueCalls += 1;
+          return sevenQueues;
+        },
+      },
+      {
+        method: "GET",
+        path: "/jobs",
+        body: {
+          snapshot_epoch: "ep-1",
+          snapshot_seq: 1,
+          light_depth: 3,
+          light_dropped: 0,
+          heavy_depth: 1,
+          heavy_dropped: 4,
+          heavy_completed: 10,
+          heavy_failed: 0,
+          heavy_running: "bundle_build:block-common",
+        },
+      },
+      {
+        method: "GET",
+        path: "/alert-kinds",
+        body: [
+          {
+            kind: "core_disk_low",
+            title: "Core disk space low",
+            description: "Free space is low",
+            area: "health",
+            resolves: "automatic",
+            from_logs: false,
+            keeps_evidence: false,
+            delay: { applicable: true, default_s: 300, effective_s: 600, overridden: true, min_s: 0, max_s: 3600, measures: "low disk" },
+            boundary: null,
+          },
+        ],
+      },
+      {
+        method: "GET",
+        path: "/alerts",
+        body: {
+          items: [
+            {
+              id: 77,
+              kind: "bundle_build_failed",
+              dedupe_key: "bundle_build_failed:block-common",
+              title: "Bundle build failed for block-common",
+              type: "operational",
+              area: "health",
+              severity: "critical",
+              edge: null,
+              bundle: "block-common",
+              feed: null,
+              feed_provider: null,
+              first_seen: "2026-11-24T01:00:00Z",
+              last_seen: "2026-11-24T01:04:00Z",
+              count: 1,
+              state: "open",
+              resolved_by_hand: false,
+              details: null,
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
+    ]);
+
+    renderLive(`/health?from=${encodeURIComponent(histFrom)}&to=${encodeURIComponent(histTo)}`);
+    await screen.findByRole("heading", { name: "System status" });
+    openSocket();
+
+    // Core resource summary, container limit, and edge=each metrics query.
+    expect(await screen.findByText("512 MiB")).toBeInTheDocument();
+    expect(screen.getByText(/Container limit 512 MiB/i)).toBeInTheDocument();
+
+    // Absent disk threshold in catalogue is reported honestly as Unavailable, never invented.
+    expect(screen.getAllByText(/Low-disk alert threshold unavailable|Unavailable/i).length).toBeGreaterThan(0);
+
+    // Background jobs: historical range label, deduplicated drops (full=4 counted once, not 8),
+    // linked open alert, no internal job timings/retries, and 6-per-page pagination for 7 queues.
+    expect(await screen.findByText("Viewing historical range")).toBeInTheDocument();
+    expect(screen.getByText("Light lane waiting (current)")).toBeInTheDocument();
+    expect(screen.getByText(/Queue full \(4\)/)).toBeInTheDocument();
+    expect(screen.getByText(/Out of retries \(2\)/)).toBeInTheDocument();
+    expect(screen.getByText("Highest sampled · 7 active/waiting")).toBeInTheDocument();
+    expect(screen.getByText("Bundle build failed for block-common")).toBeInTheDocument();
+    expect(screen.getByText(/Showing 1–6 of 7 queues/)).toBeInTheDocument();
+
+    // Paginate to page 2 -> Attribution queue appears.
+    fireEvent.click(screen.getByRole("button", { name: "Next page" }));
+    expect(await screen.findByText("Attribution")).toBeInTheDocument();
+
+    // Verify edge=each was requested on /metrics and explicit from/to were passed to /queues.
+    const metricsCall = api.calls.find((c) => c.path === "/metrics");
+    expect(metricsCall?.query.get("edge")).toBe("each");
+    const queuesCall = api.calls.find((c) => c.path === "/queues");
+    expect(queuesCall?.query.get("from")).toBe(histFrom);
+    expect(queuesCall?.query.get("to")).toBe(histTo);
+
+    // WebSocket job frame triggers queue refresh.
+    const beforeCalls = queueCalls;
+    act(() => {
+      socket().emit(
+        jobFrame("bundle_build", "block-common", "end", {
+          snapshot_epoch: "ep-1",
+          snapshot_seq: 2,
+          light_depth: 0,
+          light_dropped: 0,
+          heavy_depth: 0,
+          heavy_dropped: 4,
+          heavy_completed: 11,
+          heavy_failed: 0,
+        }),
+      );
+    });
+    await waitFor(() => expect(queueCalls).toBeGreaterThan(beforeCalls));
+  });
+
+  it("wires Gateway Activity traffic split (device vs exclude_device + pagination) and Performance (cache hit rate, p50/p99, router CPU/memory)", async () => {
+    const baseMs = Math.floor(Date.now() / 300_000) * 300_000 - 3_600_000;
+    const t0 = Math.floor(baseMs / 1000);
+    const t1 = t0 + 300;
+
+    const api = mockApi([
+      {
+        method: "GET",
+        path: "/edges",
+        body: {
+          items: [
+            {
+              id: "e-home",
+              name: "Home gateway",
+              gateway_id: "gw-unifi-1",
+              status: { edge: "e-home", online: true, last_seen: "2026-11-24T01:05:00Z", conditions: [] },
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/edges/e-home/status",
+        body: {
+          edge: "e-home",
+          name: "Home gateway",
+          online: true,
+          last_seen: "2026-11-24T01:05:00Z",
+          alert_after_s: 120,
+          conditions: [],
+          requests: [],
+          named: [],
+        },
+      },
+      {
+        method: "GET",
+        path: "/profiles",
+        body: { items: [{ id: "family", name: "Family" }], next_cursor: null },
+      },
+      {
+        method: "GET",
+        path: "/logs/totals",
+        body: (c: Call) => {
+          const isClients = c.query.get("exclude_device") === "gw-unifi-1";
+          return {
+            total: isClients ? 240 : 12,
+            by_decision: isClients
+              ? { allow: 200, block: 40, refused: 0, rewrite: 0, servfail: 0 }
+              : { allow: 12, block: 0, refused: 0, rewrite: 0, servfail: 0 },
+            complete: true,
+            from: new Date(t0 * 1000).toISOString(),
+            to: new Date((t1 + 300) * 1000).toISOString(),
+            over_time: [
+              { name: "decisions", labels: { decision: "allow" }, edge: "e-home", points: [[t0, isClients ? 200 : 12]] },
+              { name: "decisions", labels: { decision: "block" }, edge: "e-home", points: [[t0, isClients ? 40 : 0]] },
+            ],
+            step_s: 300,
+            most: {
+              names: [{ key: isClients ? "client.example" : "gateway-ntp.example", count: isClients ? 180 : 12 }],
+              blocked_names: isClients ? [{ key: "tracker.example", count: 40 }] : [],
+              devices: [],
+              profiles: [{ key: "family", count: isClients ? 240 : 12 }],
+            },
+          };
+        },
+      },
+      {
+        method: "GET",
+        path: "/logs",
+        body: (c: Call) => {
+          const isClients = c.query.get("exclude_device") === "gw-unifi-1";
+          const cursor = c.query.get("cursor");
+          if (cursor === "page-2") {
+            return {
+              items: [
+                {
+                  id: "rec-2",
+                  ts: "2026-11-24T01:03:00Z",
+                  edge: "e-home",
+                  boot: "b1",
+                  seq: 2,
+                  listener: "lan",
+                  proto: "udp",
+                  source_addr: "10.0.0.22",
+                  qname: "second-page.example",
+                  qtype: "A",
+                  rcode: "NOERROR",
+                  decision: "allow",
+                  answers: [],
+                  targets: [],
+                  cname: [],
+                  truncated: false,
+                  tc: false,
+                  answer_missing: false,
+                  do: false,
+                  cold_unchecked: [],
+                  incomplete: false,
+                },
+              ],
+              next_cursor: null,
+            };
+          }
+          return {
+            items: [
+              {
+                id: isClients ? "rec-client-1" : "rec-gw-1",
+                ts: "2026-11-24T01:04:00Z",
+                edge: "e-home",
+                boot: "b1",
+                seq: 1,
+                listener: "lan",
+                proto: "udp",
+                source_addr: isClients ? "10.0.0.21" : "127.0.0.1",
+                qname: isClients ? "client-first.example" : "gw-own.example",
+                qtype: "A",
+                rcode: "NOERROR",
+                decision: "allow",
+                answers: [],
+                targets: [],
+                cname: [],
+                truncated: false,
+                tc: false,
+                answer_missing: false,
+                do: false,
+                cold_unchecked: [],
+                incomplete: false,
+              },
+            ],
+            next_cursor: isClients ? "page-2" : null,
+          };
+        },
+      },
+      {
+        method: "GET",
+        path: "/metrics",
+        body: (c: Call) => ({
+          step_s: 300,
+          range: makeChartRange(
+            c.query.get("from") ?? new Date(t0 * 1000).toISOString(),
+            c.query.get("to") ?? new Date((t1 + 300) * 1000).toISOString(),
+            300,
+          ),
+          series: [
+            { name: "cache_hits", labels: {}, edge: "e-home", points: [[t0, 75], [t1, 0]] },
+            { name: "cache_misses", labels: {}, edge: "e-home", points: [[t0, 25], [t1, 0]] },
+            { name: "latency_us.p50", labels: {}, edge: "e-home", points: [[t0, 12_000], [t1, 14_000]] },
+            { name: "latency_us.p99", labels: {}, edge: "e-home", points: [[t0, 48_000], [t1, 55_000]] },
+            { name: "host_cpu_busy_ratio", labels: {}, edge: "e-home", points: [[t0, 0.3], [t1, 0.25]] },
+            { name: "host_cpu_count", labels: {}, edge: "e-home", points: [[t0, 4], [t1, 4]] },
+            { name: "cpu_ms.edge", labels: {}, edge: "e-home", points: [[t0, 60_000], [t1, 60_000]] },
+            { name: "cpu_ms.helper", labels: {}, edge: "e-home", points: [[t0, 12_000], [t1, 12_000]] },
+            { name: "host_mem_size", labels: {}, edge: "e-home", points: [[t0, 2 * 2 ** 30], [t1, 2 * 2 ** 30]] },
+            { name: "mem_available", labels: {}, edge: "e-home", points: [[t0, 1 * 2 ** 30], [t1, 1 * 2 ** 30]] },
+            { name: "rss", labels: {}, edge: "e-home", points: [[t0, 40 * 2 ** 20], [t1, 42 * 2 ** 20]] },
+            { name: "cgroup_mem.helper_rss", labels: {}, edge: "e-home", points: [[t0, 8 * 2 ** 20], [t1, 8 * 2 ** 20]] },
+            { name: "cgroup_mem_limit", labels: {}, edge: "e-home", points: [[t0, 256 * 2 ** 20], [t1, 256 * 2 ** 20]] },
+          ],
+        }),
+      },
+      { method: "GET", path: "/alerts", body: { items: [], next_cursor: null } },
+    ]);
+
+    renderLive("/unifi/e-home/activity");
+    await screen.findByRole("heading", { name: "UniFi Devices" });
+
+    // Default scope is Gateway's own (`device=gw-unifi-1`).
+    expect(await screen.findByText("gw-own.example")).toBeInTheDocument();
+    expect(screen.getByText("gateway-ntp.example")).toBeInTheDocument();
+
+    // Switch to Client requests (`exclude_device=gw-unifi-1`) and paginate recent queries.
+    fireEvent.click(screen.getByRole("button", { name: "Client requests" }));
+    expect(await screen.findByText("client-first.example")).toBeInTheDocument();
+    expect(screen.getByText("client.example")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Load more queries" }));
+    expect(await screen.findByText("second-page.example")).toBeInTheDocument();
+
+    const totalsCalls = api.calls.filter((c) => c.path === "/logs/totals");
+    expect(totalsCalls.some((c) => c.query.get("device") === "gw-unifi-1")).toBe(true);
+    expect(totalsCalls.some((c) => c.query.get("exclude_device") === "gw-unifi-1")).toBe(true);
+
+    // Switch to Performance tab -> cache hit rate 75%, Median 14 ms -> 99th percentile 55 ms, container limit 256 MiB.
+    fireEvent.click(screen.getByRole("tab", { name: "Performance" }));
+    expect(await screen.findByText("75%")).toBeInTheDocument();
+    expect(screen.getByText(/Last reading · 14 ms/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "99th percentile" }));
+    expect(await screen.findByText(/Last reading · 55 ms/)).toBeInTheDocument();
+    expect(screen.getByText(/Container limit 256 MiB/i)).toBeInTheDocument();
+  });
+
+  it("wires read-only Clients and Profiles pages with live reach and DNS activity inspectors", async () => {
+    const baseMs = Math.floor(Date.now() / 300_000) * 300_000 - 3_600_000;
+    const t0 = Math.floor(baseMs / 1000);
+
+    mockApi([
+      {
+        method: "GET",
+        path: "/devices",
+        body: {
+          items: [
+            {
+              key: "aa:bb:cc:dd:ee:02",
+              mac: "aa:bb:cc:dd:ee:02",
+              id: "dev-phone",
+              addresses: ["10.0.0.42"],
+              macs: ["aa:bb:cc:dd:ee:02"],
+              queries: 84,
+              blocked: 12,
+              last_seen: "2026-11-24T01:05:00Z",
+              edge: "e-home",
+            },
+          ],
+          total: 1,
+          complete: true,
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/unifi/clients",
+        body: [
+          {
+            id: "dev-phone",
+            name: "Kitchen phone",
+            mac: "aa:bb:cc:dd:ee:02",
+            edge: "e-home",
+            generation: "g1",
+            active: true,
+            ips: ["10.0.0.42"],
+            profiles: ["kids"],
+            allowed: [],
+            effective: [],
+          },
+        ],
+      },
+      {
+        method: "GET",
+        path: "/profiles",
+        body: {
+          items: [{ id: "kids", name: "Kids", allow: [], block: ["block-kids"] }],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/profiles/kids/reach",
+        body: {
+          profile: "kids",
+          devices: [{ device: "aa:bb:cc:dd:ee:02", selected: "network_profile", queries: 84, last_seen: "2026-11-24T01:05:00Z" }],
+          by_reason: { network_profile: 1 },
+          devices_total: 1,
+          complete: true,
+          range: makeChartRange(new Date(t0 * 1000).toISOString(), new Date((t0 + 300) * 1000).toISOString(), 300),
+        },
+      },
+      {
+        method: "GET",
+        path: "/query-summary",
+        body: {
+          queries: 84,
+          blocked: 12,
+          decisions: [],
+          devices: [],
+          step_s: 300,
+          temporary_allows: [],
+          top: [],
+          top_blocked: [],
+        },
+      },
+      {
+        method: "GET",
+        path: "/logs/totals",
+        body: {
+          total: 84,
+          by_decision: { allow: 72, block: 12, refused: 0, rewrite: 0, servfail: 0 },
+          complete: true,
+          from: new Date(t0 * 1000).toISOString(),
+          to: new Date((t0 + 300) * 1000).toISOString(),
+          over_time: [
+            { name: "decisions", labels: { decision: "allow" }, edge: null, points: [[t0, 72]] },
+            { name: "decisions", labels: { decision: "block" }, edge: null, points: [[t0, 12]] },
+          ],
+          step_s: 300,
+          most: {
+            names: [{ key: "school.example", count: 72 }],
+            blocked_names: [{ key: "games.example", count: 12 }],
+            devices: [],
+            profiles: [{ key: "kids", count: 84 }],
+          },
+        },
+      },
+      { method: "GET", path: "/logs", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/alerts", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
+    ]);
+
+    renderLive("/clients");
+    await screen.findByRole("heading", { name: "Client Devices" });
+    fireEvent.click(await screen.findByRole("link", { name: /Kitchen phone/i }));
+    expect(await screen.findByText("Device details")).toBeInTheDocument();
+    expect(await screen.findByText("school.example")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("link", { name: "Profiles" }));
+    await screen.findByRole("heading", { name: "Profiles" });
+    fireEvent.click(await screen.findByRole("link", { name: /Kids/i }));
+    expect(await screen.findByText("Active devices reached")).toBeInTheDocument();
+    expect(await screen.findByText("84")).toBeInTheDocument();
+  });
+});

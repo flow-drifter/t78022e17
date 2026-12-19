@@ -12622,7 +12622,7 @@
         "type": "array"
       },
       "MostOf": {
-        "description": "The names, devices and profiles with the most of the records counted, ten of each.",
+        "description": "The names, devices and profiles with the most of the records counted (top 10 for names and\ndevices, up to 100 for profiles).",
         "properties": {
           "blocked_names": {
             "description": "By the records that were blocked.",
@@ -12645,7 +12645,7 @@
             "type": "array"
           },
           "profiles": {
-            "description": "By the profile that answered (omitting records with no profile).",
+            "description": "Up to 100 profiles with the most queries (omitting records with no profile).",
             "items": {
               "$ref": "#/components/schemas/TopItem"
             },

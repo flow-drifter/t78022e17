@@ -227,7 +227,50 @@ test("embedded live UI completes first login, short password setup, theme save, 
   await bundleTab.close();
   assert.equal(await page.locator(".inspector").count(), 0);
 
-  // 5. Real Core Diagnostics and Alerts load cleanly, and supported/unavailable routes render honestly.
+  // 5. Real Core Overview telemetry, System status, Clients, Profiles, Diagnostics, and Alerts load cleanly.
+  await page.goto(core.adminUrl + "/");
+  await page.getByRole("heading", { name: "Overview" }).waitFor();
+  await page.getByRole("heading", { name: /DNS activity/ }).waitFor();
+  await page.getByRole("heading", { name: "Record changes" }).waitFor();
+  await page.getByRole("heading", { name: "Devices & profiles" }).waitFor();
+
+  // Switch time range preset and confirm URL + real metrics query succeed with zero 4xx/5xx.
+  const presetMetrics = page.waitForResponse(
+    (res) =>
+      res.request().method() === "GET" &&
+      new URL(res.url()).pathname === "/api/ui/v1/metrics" &&
+      new URL(res.url()).searchParams.has("from") &&
+      new URL(res.url()).searchParams.has("to") &&
+      res.status() === 200,
+  );
+  await page.getByRole("button", { name: "Time range" }).click();
+  await page.getByRole("button", { name: "Last 6 hours" }).click();
+  await presetMetrics;
+  assert.match(page.url(), /window=6h/);
+
+  // Navigate to System status and verify Core resources, queues, delivery, and catalogue thresholds load against Core.
+  const queuesRes = page.waitForResponse(
+    (res) =>
+      res.request().method() === "GET" &&
+      new URL(res.url()).pathname === "/api/ui/v1/queues" &&
+      new URL(res.url()).searchParams.has("from") &&
+      new URL(res.url()).searchParams.has("to") &&
+      res.status() === 200,
+  );
+  await page.goto(core.adminUrl + "/health?window=6h");
+  await page.getByRole("heading", { name: "System status" }).waitFor();
+  await queuesRes;
+  await page.getByText("Resource usage", { exact: true }).waitFor();
+  await page.getByText("Background jobs", { exact: true }).waitFor();
+  await page.getByText("Storage", { exact: true }).waitFor();
+  await page.getByText("Alert thresholds & delays", { exact: true }).waitFor();
+
+  await page.goto(core.adminUrl + "/clients");
+  await page.getByRole("heading", { name: "Client Devices" }).waitFor();
+
+  await page.goto(core.adminUrl + "/profiles");
+  await page.getByRole("heading", { name: "Profiles" }).waitFor();
+
   await page.goto(core.adminUrl + "/diagnostics/core");
   await page.getByRole("heading", { name: "Diagnostics" }).waitFor();
   await page.locator(".log-lines tbody tr").first().waitFor();
@@ -275,8 +318,8 @@ test("embedded live UI completes first login, short password setup, theme save, 
   await page.getByRole("heading", { name: "Overview" }).waitFor();
   assert.equal(await page.locator("a .time-trigger").count(), 0);
 
-  await page.goto(core.adminUrl + "/profiles");
-  await page.getByText("Profiles is not connected yet").waitFor();
+  await page.goto(core.adminUrl + "/networks");
+  await page.getByText("Networks is not connected yet").waitFor();
 
   await page.goto(core.adminUrl + "/does-not-exist");
   await page.getByRole("heading", { name: "Page not found", level: 1 }).waitFor();

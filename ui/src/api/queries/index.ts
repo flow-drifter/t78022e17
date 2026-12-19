@@ -11,3 +11,4 @@ export * from "./alerts";
 export * from "./metrics";
 export * from "./lists";
 export * from "./unifi";
+export * from "./telemetry";

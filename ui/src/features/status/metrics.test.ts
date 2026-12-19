@@ -12,6 +12,7 @@ import {
   metricsRangeParams,
   normalizeProcessCpuPercent,
   resourceUsage,
+  summarizeLogDelivery,
 } from "./metrics";
 
 const MIB = 1024 * 1024;
@@ -418,5 +419,120 @@ describe("CPU, memory, disk normalisation and breakdown rules", () => {
     expect(changes[0]).toMatchObject({ added: 15, removed: 2, total: 17 });
     expect(changes[1]).toMatchObject({ added: null, removed: null, total: null });
     expect(changes[2]).toMatchObject({ added: 3, removed: 1, total: 4 });
+  });
+});
+
+describe("summarizeLogDelivery", () => {
+  const intervals = [
+    { time: 1_700_000_000_000, end: 1_700_000_300_000 },
+    { time: 1_700_000_300_000, end: 1_700_000_600_000 },
+  ];
+
+  it("reports zero losses when Core and every registered edge reported with no drop series", () => {
+    const chart: Pick<Chart, "step_s" | "series"> = {
+      step_s: 300,
+      series: [
+        {
+          name: "core_rss",
+          labels: {},
+          edge: null,
+          points: [
+            [1_700_000_000, 64_000_000],
+            [1_700_000_300, 64_000_000],
+          ],
+        },
+        {
+          name: "queries",
+          labels: {},
+          edge: "e-home",
+          points: [
+            [1_700_000_000, 12],
+            [1_700_000_300, 15],
+          ],
+        },
+      ],
+    };
+    const res = summarizeLogDelivery(chart, intervals, ["e-home"]);
+    expect(res.gap).toBeUndefined();
+    expect(res.lost).toBe(0);
+    expect(res.missingEdgeIds).toEqual([]);
+  });
+
+  it("flags stale/incomplete gaps when a registered edge drops out even with zero drop series", () => {
+    const chart: Pick<Chart, "step_s" | "series"> = {
+      step_s: 300,
+      series: [
+        {
+          name: "core_rss",
+          labels: {},
+          edge: null,
+          points: [
+            [1_700_000_000, 64_000_000],
+            [1_700_000_300, 64_000_000],
+          ],
+        },
+        {
+          name: "queries",
+          labels: {},
+          edge: "e-home",
+          points: [
+            [1_700_000_000, 12],
+            [1_700_000_300, null],
+          ],
+        },
+      ],
+    };
+    const res = summarizeLogDelivery(chart, intervals, ["e-home"]);
+    expect(res.gap).toBe("Stale data");
+    expect(res.lost).toBeNull();
+    expect(res.missingEdgeIds).toEqual(["e-home"]);
+  });
+
+  it("sums log_dropped and logs.dropped across edges when all readings are complete", () => {
+    const chart: Pick<Chart, "step_s" | "series"> = {
+      step_s: 300,
+      series: [
+        {
+          name: "core_rss",
+          labels: {},
+          edge: null,
+          points: [
+            [1_700_000_000, 64_000_000],
+            [1_700_000_300, 64_000_000],
+          ],
+        },
+        {
+          name: "queries",
+          labels: {},
+          edge: "e-home",
+          points: [
+            [1_700_000_000, 12],
+            [1_700_000_300, 15],
+          ],
+        },
+        {
+          name: "log_dropped",
+          labels: { reason: "invalid" },
+          edge: "e-home",
+          points: [
+            [1_700_000_000, 2],
+            [1_700_000_300, 0],
+          ],
+        },
+        {
+          name: "logs.dropped",
+          labels: { reason: "spool_full" },
+          edge: "e-home",
+          points: [
+            [1_700_000_000, 0],
+            [1_700_000_300, 5],
+          ],
+        },
+      ],
+    };
+    const res = summarizeLogDelivery(chart, intervals, ["e-home"]);
+    expect(res.gap).toBeUndefined();
+    expect(res.lost).toBe(7);
+    expect(res.lines).toHaveLength(2);
   });
 });
