@@ -175,7 +175,7 @@ impl Execution {
         }
     }
 
-    pub(super) fn from_result(started: i64, ended: i64, out: &AsyncOutcome) -> Option<Self> {
+    pub(super) fn from_result(started: i64, out: &AsyncOutcome) -> Option<Self> {
         let (status, joined) = match &out.result {
             AsyncResult::Answer { verdict, source, .. } => (
                 match verdict {
@@ -199,7 +199,10 @@ impl Execution {
         };
         Some(Self {
             start: Some(started),
-            end: ended,
+            // A reload may have split the group across requests of different durations.
+            end: started
+                .saturating_add(i64::try_from(out.elapsed.as_micros()).unwrap_or(i64::MAX))
+                .min(tick()),
             status,
             joined,
         })

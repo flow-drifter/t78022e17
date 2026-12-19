@@ -125,6 +125,25 @@ impl Admission {
         })
     }
 
+    /// A different request may have paused the provider while an edge window collected
+    /// names. Only ordinary tickets enter a window, so there is no probe or trial to settle.
+    pub(super) fn window_gate(&mut self, now: Instant, limits: &LookupLimits) -> Option<super::CallResult> {
+        let refusal = if self.auth_failed_until(now).is_some() {
+            super::CallResult::InvalidCredentials {
+                message: "provider credentials rejected or missing".into(),
+            }
+        } else {
+            super::CallResult::Paused {
+                until: self.paused_until(now)?,
+            }
+        };
+        self.inflight = self.inflight.saturating_sub(1);
+        if limits.rps != 0 {
+            self.bucket.tokens = (self.bucket.tokens + 1.0).min(f64::from(limits.burst.max(1)));
+        }
+        Some(refusal)
+    }
+
     /// Records how an admitted call ended.
     pub fn finish(&mut self, t: Ticket, f: Finish, now: Instant, s: &LookupSettings) {
         self.inflight = self.inflight.saturating_sub(1);

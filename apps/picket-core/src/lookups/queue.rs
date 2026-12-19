@@ -810,7 +810,14 @@ async fn dispatch(state: &SharedState) -> anyhow::Result<Duration> {
             continue;
         }
         let batch = batches.get_mut(&provider);
-        if matches!(batch, Some((_, 0))) {
+        // A newly enabled batch provider needs a share from the next dispatch plan.
+        if matches!(batch, Some((_, 0)))
+            || (batch.is_none()
+                && state
+                    .lookups
+                    .client(&provider)
+                    .is_some_and(|c| c.batch_size() > 1))
+        {
             continue;
         }
         // Only adjacent rows in dispatch order may share a request.
@@ -1406,9 +1413,13 @@ async fn process_group(
     };
     let mut ready = Vec::new();
     let mut error = None;
+    let mut reserved = false;
     for (name, snapshot) in rows {
-        match prepare(&group, name, snapshot).await {
-            Ok(Some(row)) => ready.push(row),
+        match prepare(&group, name, snapshot, reserved).await {
+            Ok(Some(row)) => {
+                reserved |= row.reserved.is_some();
+                ready.push(row);
+            }
             Ok(None) => {}
             Err(e) => error = Some(e),
         }
@@ -1464,11 +1475,14 @@ async fn process_group(
     let call_start = crate::util::ts(&state.lookups.now());
     let started = super::waterfall::tick();
     let results = group.client.lookup_queued_batch(&claims).await;
-    let ended = super::waterfall::tick();
-    for (row, (out, charged)) in ready.into_iter().zip(results) {
-        let observed = super::waterfall::Execution::from_result(started, ended, &out);
-        if let Err(e) = reconcile(&group, row, out, charged, &call_start, observed).await {
-            error = Some(e);
+    // Let each row submit its write even when a sibling is backing off after a rollback.
+    let writes = ready.into_iter().zip(results).map(|(row, (out, charged))| {
+        let observed = super::waterfall::Execution::from_result(started, &out);
+        reconcile(&group, row, out, charged, &call_start, observed)
+    });
+    for result in futures_util::future::join_all(writes).await {
+        if let Err(e) = result {
+            error.get_or_insert(e);
         }
     }
     error.map_or(Ok(()), Err)
@@ -1478,6 +1492,7 @@ async fn prepare(
     group: &Group<'_>,
     owned_name: String,
     snapshot: Snapshot,
+    batch_has_reservation: bool,
 ) -> anyhow::Result<Option<Prepared>> {
     let (state, provider) = (group.state, group.provider);
     let (model, p) = (&group.model, group.definition);
@@ -1591,6 +1606,11 @@ async fn prepare(
                         snapshot,
                         reserved: Some(today),
                     }));
+                }
+                // This request has not started yet. Its reservations may all be
+                // refunded, so leave excess deadlines due until the batch settles.
+                if batch_has_reservation {
+                    return Ok(None);
                 }
                 RecheckSkip::Dropped
             }
