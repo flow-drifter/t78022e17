@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import type { FeedDef, FeedStatus, ResolvedView, RunDetail, RunRow } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
@@ -1234,5 +1234,62 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
       const apply = api.calls.find((c) => c.method === "POST" && c.path === "/feed-providers/gh-capped/files/apply");
       expect(apply?.body).toEqual({ inclusion_pattern: "lists/*.txt" });
     });
+  });
+
+  it("keeps live disabled provider Check now reachable by keyboard and touch without posting a check", async () => {
+    const api = mockApi([
+      {
+        method: "GET",
+        path: "/feed-providers",
+        body: {
+          items: [
+            {
+              id: "gh-paused",
+              name: "Paused provider",
+              module: "github",
+              enabled: false,
+              config: { owner: "example", repo: "lists", ref: "main" },
+              files: [{ match: "domains/*.txt", feed: { format: "plain" } }],
+              exclude: [],
+              trigger: { kind: "dynamic", min_interval: "15m", max_interval: "1d" },
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/feed-providers/gh-paused/status",
+        body: {
+          provider: "gh-paused",
+          name: "Paused provider",
+          enabled: false,
+          checking: false,
+          failures_24h: 0,
+          next_check: null,
+          last_check: null,
+        },
+      },
+      { method: "GET", path: "/feed-providers/gh-paused/checks", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/feeds", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
+      { method: "POST", path: "/feed-providers/gh-paused/check", body: { accepted: true } },
+    ]);
+
+    renderLive("/providers/gh-paused");
+
+    const checkBtn = await screen.findByRole("button", { name: "Check now" });
+    expect(checkBtn).not.toBeDisabled();
+    expect(checkBtn).toHaveAttribute("aria-disabled", "true");
+
+    act(() => checkBtn.focus());
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Enable this provider in Settings to check it.");
+
+    fireEvent.keyDown(checkBtn, { key: "Escape" });
+    expect(screen.queryByRole("tooltip")).toBeNull();
+
+    fireEvent.click(checkBtn);
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Enable this provider in Settings to check it.");
+    expect(api.calls.some((c) => c.method === "POST" && c.path === "/feed-providers/gh-paused/check")).toBe(false);
   });
 });

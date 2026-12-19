@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply, type Call } from "@/test/mock-api";
@@ -368,7 +368,7 @@ describe("live temporary allows from blocked queries (#1059)", () => {
     renderLive(`/queries/${noMacDetail.id}`);
     const allowBtn = await screen.findByRole("button", { name: "Allow temporarily" });
     expect(allowBtn).toHaveAttribute("aria-disabled", "true");
-    fireEvent.focus(allowBtn);
+    act(() => allowBtn.focus());
     expect(
       await screen.findByText(/no verified device MAC address under this gateway's UniFi controller/i),
     ).toBeInTheDocument();

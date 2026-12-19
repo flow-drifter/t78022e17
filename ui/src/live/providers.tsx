@@ -58,6 +58,7 @@ import {
   Section,
   State,
   Toggle,
+  UnavailableAction,
   type PanelItem,
 } from "../../console/primitives";
 import { fmt, type Go, type LinkProps, type SelectTab } from "../../console/routes";
@@ -687,22 +688,22 @@ function ProviderOverviewTab({
       </Section>
 
       <QuickActions>
-        <ActionHint
-          hint={
-            provider.enabled === false
-              ? "Enable this provider in Settings to check it."
-              : "Check this provider for new files and updates now."
-          }
-        >
-          <button
-            type="button"
-            className="action secondary"
-            disabled={provider.enabled === false || Boolean(status?.checking) || checkNow.isPending}
-            onClick={() => void handleCheckNow()}
-          >
-            <RefreshCw /> {status?.checking ? "Checking…" : "Check now"}
-          </button>
-        </ActionHint>
+        {provider.enabled === false ? (
+          <UnavailableAction reason="Enable this provider in Settings to check it.">
+            <RefreshCw /> Check now
+          </UnavailableAction>
+        ) : (
+          <ActionHint hint="Check this provider for new files and updates now.">
+            <button
+              type="button"
+              className="action secondary"
+              disabled={Boolean(status?.checking) || checkNow.isPending}
+              onClick={() => void handleCheckNow()}
+            >
+              <RefreshCw /> {status?.checking ? "Checking…" : "Check now"}
+            </button>
+          </ActionHint>
+        )}
       </QuickActions>
 
       <Section title="Feeds from this provider">

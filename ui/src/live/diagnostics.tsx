@@ -378,9 +378,9 @@ function DiagnosticsLogTable({
         <table aria-label="Diagnostic logs" className="grid log-lines">
           <thead>
             <tr>
-              <th>Date and time</th>
-              <th>Severity</th>
-              <th>Message</th>
+              <th scope="col">Date and time</th>
+              <th scope="col">Severity</th>
+              <th scope="col">Message</th>
             </tr>
           </thead>
           <tbody>

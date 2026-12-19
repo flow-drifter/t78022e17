@@ -2,7 +2,7 @@
 // attribution, rewrite precedence in Block actions, and live destination checks on alerts.
 import "@testing-library/jest-dom/vitest";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import type { BundleDef, FeedDef, ProfileDef } from "../src/api/schema";
 import { AlertInspector, checkManualBlockSuggestion } from "./alerts";
 import { BundleDetails, ProfileDetails, formatBundleCheckResult, validateDomainInput } from "./details";
@@ -388,7 +388,7 @@ describe("rewrite precedence in query Block action", () => {
     render(<QueryActions log={rewriteLog} ctx={makeCtx(demo, data, changed)} />);
     const blockBtn = screen.getByRole("button", { name: "Block" });
     expect(blockBtn).toHaveAttribute("aria-disabled", "true");
-    fireEvent.focus(blockBtn);
+    act(() => blockBtn.focus());
     expect(screen.getByRole("tooltip")).toHaveTextContent(
       /The rewrite rule in Video sites \(Kids: video and social\) takes precedence.*Edit or remove that rewrite rule in Video sites instead/,
     );
@@ -404,7 +404,7 @@ describe("rewrite precedence in query Block action", () => {
     render(<QueryActions log={rewriteLog} ctx={makeCtx(demo, noFeedsData, changed)} />);
     const noFeedsBtn = screen.getByRole("button", { name: "Block" });
     expect(noFeedsBtn).toHaveAttribute("aria-disabled", "true");
-    fireEvent.focus(noFeedsBtn);
+    act(() => noFeedsBtn.focus());
     expect(screen.getByRole("tooltip")).toHaveTextContent("No compatible manual feed covers this profile.");
   });
 

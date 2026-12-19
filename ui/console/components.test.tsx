@@ -6,17 +6,20 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import type { Chart } from "../src/api/types";
 import { buildEdgePerformance, chartIntervals } from "../src/features/status/metrics";
-import { Administration } from "./administration";
+import { Administration, Diagnostics } from "./administration";
 import { BrowserIntegration } from "./browser";
 import { ChartBars, interval as formatInterval, type ChartPoint } from "./charts";
 import { hasDraft, useDiscardPrompt } from "./drafts";
+import type { DetailProps } from "./inventory";
 import { coreHosts, preset, session, type Data, type Go, type Session, type TimeSpan } from "./model";
 import { EdgePerformance } from "./performance";
 import { TimePicker } from "./period";
 import { ListSearch } from "./primitives";
+import { ProviderOverview } from "./providers";
 import { Backup, LanCA } from "./recovery";
 import { EdgePerformanceView } from "./resource-charts";
 import { revealSetting } from "./setting-search";
+import { TestResult } from "./shared";
 import { SystemStatus } from "./status";
 import { QueueDepthHistory } from "./status-parts";
 
@@ -975,5 +978,101 @@ describe("chart ranges, status windows, and queue labels", () => {
     });
     rerender(<SystemStatus demo={demo} data={data} range={gapRange} onRangeChange={() => {}} />);
     expect(deliverySummary()).toHaveTextContent("Stale data");
+  });
+
+  it("keeps disabled provider Check now reachable by keyboard and touch without starting a check", () => {
+    const demo = session();
+    const data = demo.read();
+    const baseItem = data.providers[0]!;
+    const disabledItem = { ...baseItem, values: { ...baseItem.values, enabled: "No" } };
+    const changed = vi.fn();
+    const checkSpy = vi.spyOn(demo, "checkProvider");
+    const ctx: DetailProps = {
+      demo,
+      data,
+      range: preset(24),
+      go: noopGo,
+      changed,
+      nameDraft: [disabledItem.name, () => {}],
+      openTrial: () => {},
+      createDependency: () => {},
+      duplicate: () => ({ href: "#", onClick: () => {} }),
+      healthSource: ["", () => {}],
+      tab: "Overview",
+      setTab: Object.assign(() => {}, { link: () => ({ href: "#", onClick: () => {} }) }),
+      overridesOnly: false,
+      toggleOverrides: () => {},
+    };
+
+    const { rerender } = render(<ProviderOverview item={disabledItem} ctx={ctx} />);
+    const checkBtn = screen.getByRole("button", { name: "Check now" });
+    expect(checkBtn).not.toBeDisabled();
+    expect(checkBtn).toHaveAttribute("aria-disabled", "true");
+    expect(checkBtn).not.toHaveAttribute("aria-describedby");
+
+    act(() => checkBtn.focus());
+    const tip = screen.getByRole("tooltip");
+    expect(tip).toHaveTextContent("Enable this provider in Settings to check it.");
+    expect(checkBtn).toHaveAttribute("aria-describedby", tip.id);
+
+    fireEvent.keyDown(checkBtn, { key: "Escape" });
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    expect(checkBtn).not.toHaveAttribute("aria-describedby");
+
+    // Clicking or activating via touch/Enter toggles the explanation and never triggers a provider check.
+    fireEvent.click(checkBtn);
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Enable this provider in Settings to check it.");
+    fireEvent.click(checkBtn);
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    expect(checkSpy).not.toHaveBeenCalled();
+    expect(changed).not.toHaveBeenCalled();
+
+    // Enabled providers still start a check when clicked.
+    rerender(<ProviderOverview item={baseItem} ctx={ctx} />);
+    const enabledBtn = screen.getByRole("button", { name: "Check now" });
+    expect(enabledBtn).not.toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(enabledBtn);
+    expect(checkSpy).toHaveBeenCalledWith(baseItem.id);
+    expect(changed).toHaveBeenCalledWith("Provider check started");
+  });
+
+  it("exposes full timestamps in Last test to keyboard and touch users without tabIndex -1", () => {
+    render(
+      <TestResult target="isitblocked.org" at="2026-12-19T14:30:00Z" passed>
+        <p>The sample was blocked as expected.</p>
+      </TestResult>,
+    );
+
+    const trigger = document.querySelector<HTMLButtonElement>(".time-trigger");
+    expect(trigger).not.toBeNull();
+    expect(trigger!.tabIndex).toBe(0);
+    expect(trigger!.querySelector("time")).toHaveAttribute("datetime", "2026-12-19T14:30:00.000Z");
+
+    act(() => trigger!.focus());
+    const tip = screen.getByRole("tooltip");
+    expect(tip).toHaveTextContent(/19 Dec 2026 .*UTC/);
+    expect(trigger).toHaveAttribute("aria-describedby", tip.id);
+
+    fireEvent.keyDown(trigger!, { key: "Escape" });
+    expect(screen.queryByRole("tooltip")).toBeNull();
+
+    // Touch / pointer activation toggles the visual tooltip open and closed.
+    fireEvent.click(trigger!);
+    expect(screen.getByRole("tooltip")).toHaveTextContent(/19 Dec 2026 .*UTC/);
+    fireEvent.click(trigger!);
+    expect(screen.queryByRole("tooltip")).toBeNull();
+  });
+
+  it("exposes scoped column headers for Diagnostics time, severity, and message", () => {
+    const demo = session();
+    const data = demo.read();
+    render(<Diagnostics ctx={{ demo, data, changed: () => {}, go: noopGo }} search="" />);
+
+    const table = screen.getByRole("table", { name: "Diagnostic logs" });
+    const headers = within(table).getAllByRole("columnheader");
+    expect(headers.map((h) => h.textContent)).toEqual(["Date and time", "Severity", "Message"]);
+    for (const header of headers) {
+      expect(header).toHaveAttribute("scope", "col");
+    }
   });
 });
