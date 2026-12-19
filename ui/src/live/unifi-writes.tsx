@@ -1,0 +1,1178 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { useControllerStatus, usePostUnifiWrite, useUnifiWrites } from "@/api/queries/unifi";
+import type { Alert, EdgeView, ProfileDef, UnifiEdgeStatus, WriteBody, WriteView } from "@/api/types";
+import {
+  classifyUnifiWrite,
+  describeWriteOp,
+  MAX_UNIFI_NAME_BYTES,
+  MAX_WRITES_LISTED,
+  normalizeAllowedProfiles,
+  validateUnifiName,
+  writeMatchesMember,
+  type ClassifiedUnifiWrite,
+} from "@/features/unifi/writes";
+import { escapeControl } from "@/lib/text";
+import { Action, Choice, InlineEdit, Note, Section, SettingInput, State } from "../../console/primitives";
+import { relativeTime } from "../../console/time";
+import { useLiveSession } from "./provider";
+import { mapWriteError } from "./write-feedback";
+
+const NONE_PROFILE = "none";
+const CONFLICT_PROFILE = "__conflict__";
+const DEFAULT_HISTORY_LIMIT = 5;
+
+export const GATEWAY_OWN_TRAFFIC_SCOPE = "Edge-verified gateway-originated traffic only";
+export const GATEWAY_OWN_TRAFFIC_NOTE =
+  "This gateway’s tag profile applies only to DNS queries the gateway verifies as its own traffic (not client traffic or shared resolvers).";
+
+interface TrackedReceipt {
+  initial: WriteView;
+  lastObserved: WriteView;
+  seenInList: boolean;
+  lastProcessedList: readonly WriteView[] | undefined;
+  agedOut: boolean;
+}
+
+export interface ResolvedWriteReceipt {
+  write: WriteView;
+  classified: ClassifiedUnifiWrite;
+  agedOut: boolean;
+}
+
+function listAllNewerThan(writes: readonly WriteView[], write: WriteView): boolean {
+  if (writes.length < MAX_WRITES_LISTED) return false;
+  const oldest = writes.at(-1);
+  if (!oldest) return false;
+  const oldestMs = Date.parse(oldest.requested_at);
+  const initialMs = Date.parse(write.requested_at);
+  return Number.isFinite(oldestMs) && Number.isFinite(initialMs) && oldestMs > initialMs;
+}
+
+function reconcileTrackedReceipt(
+  tracked: TrackedReceipt,
+  writes: readonly WriteView[] | undefined,
+): TrackedReceipt {
+  if (writes === tracked.lastProcessedList) return tracked;
+  if (writes === undefined) {
+    return { ...tracked, lastProcessedList: writes };
+  }
+  const found = writes.find((w) => w.id === tracked.initial.id);
+  if (found) {
+    return {
+      ...tracked,
+      lastObserved: found,
+      seenInList: true,
+      agedOut: false,
+      lastProcessedList: writes,
+    };
+  }
+  // Only treat the write as aged out once it has been observed in the list (or a full 200-item
+  // list of strictly newer writes proves it fell off), so a pre-POST poll landing after the 202
+  // never flashes "Outside recent history".
+  const postSubmitAgedOut = tracked.seenInList || listAllNewerThan(writes, tracked.initial);
+  return {
+    ...tracked,
+    agedOut: tracked.agedOut || postSubmitAgedOut,
+    lastProcessedList: writes,
+  };
+}
+
+export function useTrackedWriteReceipt(
+  writes: readonly WriteView[] | undefined,
+  edgeUnifi?: UnifiEdgeStatus,
+  edgeOnline?: boolean,
+) {
+  const qc = useQueryClient();
+  const [tracked, setTracked] = useState<TrackedReceipt | null>(null);
+  const invalidatedRef = useRef(new Set<string>());
+
+  const current = tracked ? reconcileTrackedReceipt(tracked, writes) : null;
+  if (current && current !== tracked) {
+    setTracked(current);
+  }
+
+  const resolved = useMemo<ResolvedWriteReceipt | null>(() => {
+    if (!current) return null;
+    const write = current.lastObserved;
+    const classified = classifyUnifiWrite(write, writes ?? [], {
+      edgeUnifi,
+      agedOut: current.agedOut,
+      edgeOnline,
+    });
+    return { write, classified, agedOut: current.agedOut };
+  }, [current, writes, edgeUnifi, edgeOnline]);
+
+  useEffect(() => {
+    if (resolved?.write.state !== "verified") return;
+    if (invalidatedRef.current.has(resolved.write.id)) return;
+    invalidatedRef.current.add(resolved.write.id);
+    const nonWrites = { queryKey: ["unifi"], predicate: (q: { queryKey: readonly unknown[] }) => q.queryKey[1] !== "writes" };
+    void qc.cancelQueries(nonWrites, { silent: true });
+    void qc.invalidateQueries(nonWrites);
+    void qc.invalidateQueries({ queryKey: ["alerts"] });
+  }, [qc, resolved]);
+
+  function record(receipt: WriteView, listSnapshot: readonly WriteView[] | undefined) {
+    setTracked({
+      initial: receipt,
+      lastObserved: receipt,
+      seenInList: false,
+      lastProcessedList: listSnapshot,
+      agedOut: false,
+    });
+  }
+
+  return { resolved, record };
+}
+
+function pickActiveReceipt(
+  tracked: ResolvedWriteReceipt | null,
+  fallbackWrite: WriteView | undefined,
+  allWrites: readonly WriteView[] | undefined,
+  edgeUnifi: UnifiEdgeStatus | undefined,
+  edgeOnline: boolean | undefined,
+): ResolvedWriteReceipt | null {
+  if (tracked?.classified.inFlight) return tracked;
+  if (fallbackWrite) {
+    const classified = classifyUnifiWrite(fallbackWrite, allWrites ?? [], { edgeUnifi, edgeOnline });
+    if (classified.inFlight || !tracked) {
+      return { write: fallbackWrite, classified, agedOut: false };
+    }
+  }
+  return tracked;
+}
+
+export interface WriteGuard {
+  blocked: boolean;
+  reason: string | null;
+}
+
+export function checkWriteGuard(opts: {
+  edgeUnifi?: UnifiEdgeStatus;
+  statusError?: unknown;
+  generation: string;
+  capability?: "groups" | "tags";
+}): WriteGuard {
+  if (opts.statusError) {
+    return { blocked: true, reason: "Cannot verify controller status right now. Retry before making UniFi changes." };
+  }
+  const { edgeUnifi } = opts;
+  if (!edgeUnifi?.ready) {
+    return { blocked: true, reason: "Changes are off until Picket has a recent complete read of this controller." };
+  }
+  if (edgeUnifi.controller.generation !== opts.generation) {
+    return {
+      blocked: true,
+      reason: "The UniFi controller generation changed. Wait for fresh inventory before sending changes.",
+    };
+  }
+  if (opts.capability) {
+    const caps = edgeUnifi.last_complete_read?.capabilities;
+    if (caps && !caps[opts.capability]) {
+      const noun = opts.capability === "tags" ? "device tags" : "client groups";
+      return {
+        blocked: true,
+        reason: `This UniFi controller did not report ${noun} support on its last complete read.`,
+      };
+    }
+  }
+  return { blocked: false, reason: null };
+}
+
+export function UnifiWriteStatusNote({
+  write,
+  classified,
+  profiles,
+}: Readonly<{
+  write: WriteView;
+  classified: ClassifiedUnifiWrite;
+  profiles?: readonly ProfileDef[];
+}>) {
+  const opText = describeWriteOp(write.op, profiles);
+  return (
+    <Note severity={classified.severity} title={escapeControl(opText)}>
+      <p>
+        <State tone={classified.tone}>{classified.label}</State> · Requested {relativeTime(write.requested_at)}
+        {write.verified_at ? <> · Confirmed {relativeTime(write.verified_at)}</> : null}
+      </p>
+      <p>{escapeControl(classified.detail)}</p>
+    </Note>
+  );
+}
+
+export function UnifiWriteHistorySection({
+  title = "Controller writes",
+  writes,
+  allWrites,
+  edgeUnifi,
+  edgeOnline,
+  profiles,
+}: Readonly<{
+  title?: string;
+  writes: readonly WriteView[];
+  allWrites: readonly WriteView[];
+  edgeUnifi?: UnifiEdgeStatus;
+  edgeOnline?: boolean;
+  profiles?: readonly ProfileDef[];
+}>) {
+  const [expanded, setExpanded] = useState(false);
+
+  if (writes.length === 0) return null;
+  const visible = expanded ? writes : writes.slice(0, DEFAULT_HISTORY_LIMIT);
+
+  return (
+    <Section title={title}>
+      {visible.map((w) => {
+        const classified = classifyUnifiWrite(w, allWrites, { edgeUnifi, edgeOnline });
+        return <UnifiWriteStatusNote key={w.id} write={w} classified={classified} profiles={profiles} />;
+      })}
+      {writes.length > DEFAULT_HISTORY_LIMIT && (
+        <button
+          type="button"
+          className="text-link"
+          onClick={() => setExpanded((prev) => !prev)}
+        >
+          {expanded ? "Show fewer writes" : `Show all ${writes.length} writes`}
+        </button>
+      )}
+    </Section>
+  );
+}
+
+function sameStringList(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((v, i) => v === b[i]);
+}
+
+function isReceiptSuppressing(kind: ClassifiedUnifiWrite["kind"]): boolean {
+  return kind === "queued" || kind === "accepted" || kind === "awaiting_activation" || kind === "active";
+}
+
+interface ProfileDraft {
+  profile: string;
+  allowed: string[];
+}
+
+interface AcceptedProfileTarget {
+  generation: string;
+  profile: string;
+  allowed: string[];
+}
+
+const PROFILE_COPY = {
+  device: {
+    capability: "tags",
+    noun: "device",
+    collection: "tags",
+    noneDefaultLabel: "No default tag",
+    defaultOptionLabel: "No default tag",
+    conflictError: "Choose a single default profile (or none / no default tag) to resolve the conflict before saving.",
+    queuedNotice: "Profile change queued for UniFi controller",
+  },
+  client: {
+    capability: "groups",
+    noun: "client",
+    collection: "groups",
+    noneDefaultLabel: "Network default",
+    defaultOptionLabel: "Network default (inherit)",
+    conflictError: "Choose a single default profile (or inherit/none) to resolve the conflict before saving.",
+    queuedNotice: "Client profile change queued for UniFi controller",
+  },
+} as const;
+
+const RENAME_COPY = {
+  device: {
+    label: "UniFi device name",
+    placeholder: "Leave blank to use model name",
+    queuedNotice: "UniFi device rename queued",
+    help: "Updates this device’s name on its gateway’s UniFi controller (leave blank to clear the custom name). The device may briefly re-provision.",
+  },
+  client: {
+    label: "UniFi client alias",
+    placeholder: "Leave blank to clear alias",
+    queuedNotice: "UniFi client rename queued",
+    help: "Updates this client’s alias on its gateway’s UniFi controller (leave blank to clear the alias).",
+  },
+} as const;
+
+function profileSectionTitle(kind: "client" | "device", isGateway: boolean): string {
+  if (isGateway) return "Gateway profile tags";
+  return kind === "device" ? "Device profile tags" : "Client profile assignment";
+}
+
+function resolveProfileDefault(value: string): string | null {
+  return value === CONFLICT_PROFILE || !value ? null : value;
+}
+
+function findInFlightProfileWrite(
+  writes: readonly WriteView[] | undefined,
+  edge: string,
+  generation: string,
+  mac: string | null | undefined,
+  edgeUnifi: UnifiEdgeStatus | undefined,
+  edgeOnline: boolean | undefined,
+): WriteView | undefined {
+  if (!mac || !writes) return undefined;
+  const lower = mac.toLowerCase();
+  return writes.find(
+    (w) =>
+      w.edge === edge &&
+      w.generation === generation &&
+      "set_profiles" in w.op &&
+      w.op.set_profiles.mac.toLowerCase() === lower &&
+      classifyUnifiWrite(w, writes, { edgeUnifi, edgeOnline }).inFlight,
+  );
+}
+
+function resolveProfileBaseline(
+  savedDefault: string,
+  savedAllowedNorm: string[],
+  accepted: AcceptedProfileTarget | null,
+  acceptedActive: boolean,
+  existingInFlight: WriteView | undefined,
+): { profile: string; allowed: string[] } {
+  if (acceptedActive && accepted) {
+    return { profile: accepted.profile, allowed: accepted.allowed };
+  }
+  if (existingInFlight && "set_profiles" in existingInFlight.op) {
+    const profile = existingInFlight.op.set_profiles.profile ?? "";
+    return {
+      profile,
+      allowed: normalizeAllowedProfiles(
+        existingInFlight.op.set_profiles.profile ?? null,
+        existingInFlight.op.set_profiles.allowed ?? [],
+      ),
+    };
+  }
+  return { profile: savedDefault, allowed: savedAllowedNorm };
+}
+
+function buildProfileOptions(
+  kind: "client" | "device",
+  selectedProfile: string,
+  profiles: readonly ProfileDef[],
+): { value: string; label: string }[] {
+  const options: { value: string; label: string }[] = [];
+  if (selectedProfile === CONFLICT_PROFILE) {
+    options.push({ value: CONFLICT_PROFILE, label: "Conflicting defaults (choose one)" });
+  }
+  options.push(
+    { value: "", label: PROFILE_COPY[kind].defaultOptionLabel },
+    { value: NONE_PROFILE, label: "None (refuse ordinary DNS)" },
+  );
+  for (const p of profiles) {
+    if (p.id && p.id !== NONE_PROFILE) {
+      options.push({ value: p.id, label: p.name || p.id });
+    }
+  }
+  return options;
+}
+
+function findInFlightRenameWrite(
+  writes: readonly WriteView[] | undefined,
+  kind: "client" | "device",
+  edge: string,
+  generation: string,
+  mac: string | null | undefined,
+  edgeUnifi: UnifiEdgeStatus | undefined,
+  edgeOnline: boolean | undefined,
+): WriteView | undefined {
+  if (!mac || !writes) return undefined;
+  const lower = mac.toLowerCase();
+  return writes.find((w) => {
+    if (w.edge !== edge || w.generation !== generation) return false;
+    const matches =
+      kind === "device"
+        ? "rename_device" in w.op && w.op.rename_device.mac.toLowerCase() === lower
+        : "rename_client" in w.op && w.op.rename_client.mac.toLowerCase() === lower;
+    return matches && classifyUnifiWrite(w, writes, { edgeUnifi, edgeOnline }).inFlight;
+  });
+}
+
+function resolveRenameBaseline(
+  savedName: string,
+  accepted: AcceptedRenameTarget | null,
+  acceptedActive: boolean,
+  existingInFlight: WriteView | undefined,
+): string {
+  if (acceptedActive && accepted) return accepted.name;
+  if (!existingInFlight) return savedName;
+  if ("rename_device" in existingInFlight.op) return existingInFlight.op.rename_device.name;
+  if ("rename_client" in existingInFlight.op) return existingInFlight.op.rename_client.name;
+  return savedName;
+}
+
+function assertWriteReady(guard: WriteGuard, inFlight: boolean, inFlightMessage: string): void {
+  if (guard.blocked && guard.reason) {
+    throw new Error(guard.reason);
+  }
+  if (inFlight) {
+    throw new Error(inFlightMessage);
+  }
+}
+
+function useInventoryChangeSync(opts: {
+  sourceKey: string;
+  matchesAccepted: boolean;
+  hasDraft: boolean;
+  acceptedGeneration: string | undefined;
+  generation: string;
+  changedNotice: string;
+  onMatched: () => void;
+  onDraftReset: (notice: string) => void;
+  onClearAccepted: () => void;
+}) {
+  const [prevSource, setPrevSource] = useState(opts.sourceKey);
+  if (opts.sourceKey === prevSource) return;
+  setPrevSource(opts.sourceKey);
+  if (opts.matchesAccepted) {
+    opts.onMatched();
+    return;
+  }
+  if (opts.hasDraft) {
+    opts.onDraftReset(opts.changedNotice);
+  }
+  if (opts.acceptedGeneration && opts.acceptedGeneration !== opts.generation) {
+    opts.onClearAccepted();
+  }
+}
+
+function buildProfileWriteBody(opts: {
+  edge: string;
+  generation: string;
+  mac: string;
+  selectedProfile: string;
+  selectedAllowed: readonly string[];
+  conflictError: string;
+}): { body: WriteBody; desiredAllowed: string[] } {
+  if (opts.selectedProfile === CONFLICT_PROFILE) {
+    throw new Error(opts.conflictError);
+  }
+  const desiredProfile = opts.selectedProfile || null;
+  const desiredAllowed = normalizeAllowedProfiles(desiredProfile, opts.selectedAllowed);
+  return {
+    desiredAllowed,
+    body: {
+      edge: opts.edge,
+      generation: opts.generation,
+      op: {
+        set_profiles: {
+          mac: opts.mac,
+          profile: desiredProfile,
+          allowed: desiredAllowed,
+        },
+      },
+    },
+  };
+}
+
+function buildRenameWriteBody(opts: {
+  kind: "client" | "device";
+  edge: string;
+  generation: string;
+  mac: string;
+  name: string;
+}): WriteBody {
+  return {
+    edge: opts.edge,
+    generation: opts.generation,
+    op:
+      opts.kind === "device"
+        ? { rename_device: { mac: opts.mac, name: opts.name } }
+        : { rename_client: { mac: opts.mac, name: opts.name } },
+  };
+}
+
+function ProfileAssignmentHelp({ kind }: Readonly<{ kind: "client" | "device" }>) {
+  if (kind === "device") {
+    return (
+      <p>
+        Assign <code>Picket:Default:&lt;id&gt;</code> and <code>Picket:Allow:&lt;id&gt;</code> tags on this gateway’s
+        UniFi controller. Changes stay pending until confirmed by a complete read and activated on the gateway.
+      </p>
+    );
+  }
+  return (
+    <p>
+      Choosing a direct profile or <strong>None</strong> replaces the network’s inherited default and additional
+      profiles with <code>Picket:Default:&lt;id&gt;</code> on this gateway’s controller. Changes stay pending until
+      confirmed by the controller and activated on the gateway.
+    </p>
+  );
+}
+
+function WriteGuardAndInventoryNotices({
+  guard,
+  guardTitle,
+  inventoryNotice,
+}: Readonly<{
+  guard: WriteGuard;
+  guardTitle: string;
+  inventoryNotice: string;
+}>) {
+  return (
+    <>
+      {guard.blocked && guard.reason && (
+        <Note severity="warning" title={guardTitle}>
+          <p>{guard.reason}</p>
+        </Note>
+      )}
+      {inventoryNotice && (
+        <Note title="Inventory updated">
+          <p>{inventoryNotice}</p>
+        </Note>
+      )}
+    </>
+  );
+}
+
+function ProfileAllowedCheckboxes({
+  profiles,
+  selectedProfile,
+  selectedAllowed,
+  canEdit,
+  onChange,
+}: Readonly<{
+  profiles: readonly ProfileDef[];
+  selectedProfile: string;
+  selectedAllowed: readonly string[];
+  canEdit: boolean;
+  onChange: (nextAllowed: string[]) => void;
+}>) {
+  const candidates = profiles.filter((p) => p.id && p.id !== NONE_PROFILE && p.id !== selectedProfile);
+  return (
+    <fieldset className="field">
+      <legend>Additional named DoH / DoT profiles</legend>
+      {candidates.map((p) => {
+        const pid = p.id as string;
+        return (
+          <label key={pid} className="row">
+            <input
+              type="checkbox"
+              checked={selectedAllowed.includes(pid)}
+              disabled={!canEdit}
+              onChange={(e) =>
+                onChange(
+                  e.target.checked
+                    ? [...selectedAllowed, pid]
+                    : selectedAllowed.filter((x) => x !== pid),
+                )
+              }
+            />
+            <span>
+              {escapeControl(p.name || pid)} (<code>Picket:Allow:{escapeControl(pid)}</code>)
+            </span>
+          </label>
+        );
+      })}
+    </fieldset>
+  );
+}
+
+function isProfileAcceptedMatch(
+  accepted: AcceptedProfileTarget | null,
+  generation: string,
+  savedDefault: string,
+  savedAllowedNorm: readonly string[],
+): boolean {
+  return (
+    accepted?.generation === generation &&
+    savedDefault === accepted.profile &&
+    sameStringList(savedAllowedNorm, accepted.allowed)
+  );
+}
+
+function isRenameAcceptedMatch(
+  accepted: AcceptedRenameTarget | null,
+  kind: "client" | "device",
+  generation: string,
+  savedName: string,
+): boolean {
+  if (accepted?.generation !== generation) return false;
+  return savedName === accepted.name || (kind === "device" && accepted.name === "");
+}
+
+function isAcceptedReceiptActive(
+  acceptedGeneration: string | undefined,
+  generation: string,
+  resolved: ResolvedWriteReceipt | null,
+): boolean {
+  return (
+    acceptedGeneration === generation &&
+    resolved !== null &&
+    isReceiptSuppressing(resolved.classified.kind)
+  );
+}
+
+function isProfileDraftDirty(
+  draft: ProfileDraft | null,
+  selectedProfile: string,
+  selectedAllowed: readonly string[],
+  baseline: { profile: string; allowed: readonly string[] },
+): boolean {
+  if (draft === null) return false;
+  return selectedProfile !== baseline.profile || !sameStringList(selectedAllowed, baseline.allowed);
+}
+
+function ConflictingDefaultProfilesNote({
+  savedProfiles,
+  noun,
+  collection,
+  noneDefaultLabel,
+}: Readonly<{
+  savedProfiles: readonly string[];
+  noun: string;
+  collection: string;
+  noneDefaultLabel: string;
+}>) {
+  if (savedProfiles.length <= 1) return null;
+  return (
+    <Note severity="warning" title="Conflicting default profiles">
+      <p>
+        This {noun} currently belongs to multiple <code>Picket:Default:*</code> {collection} (
+        {savedProfiles.map((p) => escapeControl(p)).join(", ")}). Choose one default profile, None, or{" "}
+        {noneDefaultLabel} before saving changes.
+      </p>
+    </Note>
+  );
+}
+
+export function UnifiProfileAssignmentSection({
+  kind,
+  isGateway = false,
+  edge,
+  generation,
+  mac,
+  savedProfiles,
+  savedAllowed,
+  profiles,
+  writes,
+  edgeUnifi,
+  statusError,
+  edgeOnline,
+}: Readonly<{
+  kind: "client" | "device";
+  isGateway?: boolean;
+  edge: string;
+  generation: string;
+  mac: string | null | undefined;
+  savedProfiles: readonly string[];
+  savedAllowed: readonly string[];
+  profiles: readonly ProfileDef[];
+  writes: readonly WriteView[] | undefined;
+  edgeUnifi?: UnifiEdgeStatus;
+  statusError?: unknown;
+  edgeOnline?: boolean;
+}>) {
+  const { notify } = useLiveSession();
+  const postWrite = usePostUnifiWrite();
+  const tracked = useTrackedWriteReceipt(writes, edgeUnifi, edgeOnline);
+  const copy = PROFILE_COPY[kind];
+
+  const hasDefaultConflict = savedProfiles.length > 1;
+  const savedDefault = hasDefaultConflict ? CONFLICT_PROFILE : (savedProfiles[0] ?? "");
+  const savedAllowedNorm = useMemo(
+    () => normalizeAllowedProfiles(resolveProfileDefault(savedDefault), savedAllowed),
+    [savedDefault, savedAllowed],
+  );
+  const sourceKey = `${generation}|${savedDefault}|${savedAllowedNorm.join(",")}`;
+
+  const [draft, setDraft] = useState<ProfileDraft | null>(null);
+  const [accepted, setAccepted] = useState<AcceptedProfileTarget | null>(null);
+  const [inventoryNotice, setInventoryNotice] = useState("");
+
+  useInventoryChangeSync({
+    sourceKey,
+    matchesAccepted: isProfileAcceptedMatch(accepted, generation, savedDefault, savedAllowedNorm),
+    hasDraft: draft !== null,
+    acceptedGeneration: accepted?.generation,
+    generation,
+    changedNotice: "Controller inventory changed; fields were refreshed to the latest values.",
+    onMatched: () => {
+      setDraft(null);
+      setAccepted(null);
+      setInventoryNotice("");
+    },
+    onDraftReset: (notice) => {
+      setDraft(null);
+      setInventoryNotice(notice);
+    },
+    onClearAccepted: () => setAccepted(null),
+  });
+
+  const existingInFlight = useMemo(
+    () => findInFlightProfileWrite(writes, edge, generation, mac, edgeUnifi, edgeOnline),
+    [writes, edge, generation, mac, edgeUnifi, edgeOnline],
+  );
+  const activeReceipt = pickActiveReceipt(tracked.resolved, existingInFlight, writes, edgeUnifi, edgeOnline);
+  const acceptedActive = isAcceptedReceiptActive(accepted?.generation, generation, tracked.resolved);
+
+  const baseline = resolveProfileBaseline(savedDefault, savedAllowedNorm, accepted, acceptedActive, existingInFlight);
+  const selectedProfile = draft?.profile ?? baseline.profile;
+  const selectedAllowedRaw = draft?.allowed ?? baseline.allowed;
+  const selectedAllowed = normalizeAllowedProfiles(resolveProfileDefault(selectedProfile), selectedAllowedRaw);
+
+  const guard = checkWriteGuard({
+    edgeUnifi,
+    statusError,
+    generation,
+    capability: copy.capability,
+  });
+  const inFlight = Boolean(activeReceipt?.classified.inFlight);
+  const canEdit = Boolean(mac) && !guard.blocked && !inFlight;
+  const dirty = isProfileDraftDirty(draft, selectedProfile, selectedAllowed, baseline);
+  const profileOptions = buildProfileOptions(kind, selectedProfile, profiles);
+
+  async function saveProfiles() {
+    if (!mac) return;
+    assertWriteReady(guard, inFlight, "A profile change is already waiting on the UniFi controller.");
+    const { body, desiredAllowed } = buildProfileWriteBody({
+      edge,
+      generation,
+      mac,
+      selectedProfile,
+      selectedAllowed,
+      conflictError: copy.conflictError,
+    });
+    const listSnapshot = writes;
+    try {
+      const receipt = await postWrite.mutateAsync(body);
+      setInventoryNotice("");
+      setAccepted({ generation, profile: selectedProfile, allowed: desiredAllowed });
+      setDraft({ profile: selectedProfile, allowed: desiredAllowed });
+      tracked.record(receipt, listSnapshot);
+      notify(copy.queuedNotice);
+    } catch (e) {
+      throw new Error(mapWriteError(e).message, { cause: e });
+    }
+  }
+
+  function handleDefaultProfileChange(next: string) {
+    if (!canEdit) return;
+    setInventoryNotice("");
+    setDraft({
+      profile: next,
+      allowed: normalizeAllowedProfiles(resolveProfileDefault(next), selectedAllowedRaw),
+    });
+  }
+
+  function handleAllowedChange(nextAllowed: string[]) {
+    setInventoryNotice("");
+    setDraft({
+      profile: selectedProfile,
+      allowed: nextAllowed,
+    });
+  }
+
+  return (
+    <Section title={profileSectionTitle(kind, isGateway)}>
+      <ConflictingDefaultProfilesNote
+        savedProfiles={savedProfiles}
+        noun={copy.noun}
+        collection={copy.collection}
+        noneDefaultLabel={copy.noneDefaultLabel}
+      />
+      <WriteGuardAndInventoryNotices
+        guard={guard}
+        guardTitle="UniFi writes unavailable"
+        inventoryNotice={inventoryNotice}
+      />
+      {isGateway && <p>{GATEWAY_OWN_TRAFFIC_NOTE}</p>}
+      <ProfileAssignmentHelp kind={kind} />
+      {activeReceipt && (
+        <UnifiWriteStatusNote
+          write={activeReceipt.write}
+          classified={activeReceipt.classified}
+          profiles={profiles}
+        />
+      )}
+      <InlineEdit
+        dirty={dirty}
+        submitDisabled={!canEdit || postWrite.isPending}
+        cancel={() => {
+          setDraft(null);
+          setInventoryNotice("");
+        }}
+        apply={saveProfiles}
+        submit="Queue UniFi change"
+      >
+        <fieldset disabled={!canEdit}>
+          <div className="field">
+            Default profile
+            <Choice
+              label="Default profile"
+              value={selectedProfile}
+              options={profileOptions}
+              disabled={!canEdit}
+              onChange={handleDefaultProfileChange}
+            />
+          </div>
+          <ProfileAllowedCheckboxes
+            profiles={profiles}
+            selectedProfile={selectedProfile}
+            selectedAllowed={selectedAllowed}
+            canEdit={canEdit}
+            onChange={handleAllowedChange}
+          />
+        </fieldset>
+      </InlineEdit>
+    </Section>
+  );
+}
+
+interface AcceptedRenameTarget {
+  generation: string;
+  name: string;
+}
+
+export function UnifiRenameSection({
+  kind,
+  edge,
+  generation,
+  mac,
+  savedName,
+  writes,
+  edgeUnifi,
+  statusError,
+  edgeOnline,
+}: Readonly<{
+  kind: "client" | "device";
+  edge: string;
+  generation: string;
+  mac: string | null | undefined;
+  savedName: string;
+  writes: readonly WriteView[] | undefined;
+  edgeUnifi?: UnifiEdgeStatus;
+  statusError?: unknown;
+  edgeOnline?: boolean;
+}>) {
+  const { notify } = useLiveSession();
+  const postWrite = usePostUnifiWrite();
+  const tracked = useTrackedWriteReceipt(writes, edgeUnifi, edgeOnline);
+  const copy = RENAME_COPY[kind];
+
+  const sourceKey = `${generation}|${savedName}`;
+  const [draftName, setDraftName] = useState<string | null>(null);
+  const [accepted, setAccepted] = useState<AcceptedRenameTarget | null>(null);
+  const [inventoryNotice, setInventoryNotice] = useState("");
+  const [fieldError, setFieldError] = useState("");
+
+  useInventoryChangeSync({
+    sourceKey,
+    matchesAccepted: isRenameAcceptedMatch(accepted, kind, generation, savedName),
+    hasDraft: draftName !== null,
+    acceptedGeneration: accepted?.generation,
+    generation,
+    changedNotice: "Controller inventory changed; name was refreshed to the latest value.",
+    onMatched: () => {
+      setDraftName(null);
+      setAccepted(null);
+      setInventoryNotice("");
+      setFieldError("");
+    },
+    onDraftReset: (notice) => {
+      setDraftName(null);
+      setFieldError("");
+      setInventoryNotice(notice);
+    },
+    onClearAccepted: () => setAccepted(null),
+  });
+
+  const existingInFlight = useMemo(
+    () => findInFlightRenameWrite(writes, kind, edge, generation, mac, edgeUnifi, edgeOnline),
+    [writes, kind, edge, generation, mac, edgeUnifi, edgeOnline],
+  );
+  const activeReceipt = pickActiveReceipt(tracked.resolved, existingInFlight, writes, edgeUnifi, edgeOnline);
+  const acceptedActive = isAcceptedReceiptActive(accepted?.generation, generation, tracked.resolved);
+
+  const baselineName = resolveRenameBaseline(savedName, accepted, acceptedActive, existingInFlight);
+  const value = draftName ?? baselineName;
+  const trimmed = value.trim();
+  const guard = checkWriteGuard({ edgeUnifi, statusError, generation });
+  const inFlight = Boolean(activeReceipt?.classified.inFlight);
+  const canEdit = Boolean(mac) && !guard.blocked && !inFlight;
+  const dirty = draftName !== null && trimmed !== baselineName;
+
+  async function submitRename() {
+    setFieldError("");
+    if (!mac) return;
+    assertWriteReady(guard, inFlight, "A rename request is already waiting on the UniFi controller.");
+    const validationError = validateUnifiName(trimmed);
+    if (validationError) {
+      setFieldError(validationError);
+      throw new Error(validationError);
+    }
+    const listSnapshot = writes;
+    const body = buildRenameWriteBody({ kind, edge, generation, mac, name: trimmed });
+    try {
+      const receipt = await postWrite.mutateAsync(body);
+      setInventoryNotice("");
+      setAccepted({ generation, name: trimmed });
+      setDraftName(trimmed);
+      tracked.record(receipt, listSnapshot);
+      notify(copy.queuedNotice);
+    } catch (e) {
+      const fb = mapWriteError(e);
+      setFieldError(fb.fields["op.name"] ?? "");
+      throw new Error(fb.message, { cause: e });
+    }
+  }
+
+  return (
+    <Section title={copy.label}>
+      <WriteGuardAndInventoryNotices
+        guard={guard}
+        guardTitle="UniFi rename unavailable"
+        inventoryNotice={inventoryNotice}
+      />
+      <p>{copy.help}</p>
+      {activeReceipt && (
+        <UnifiWriteStatusNote write={activeReceipt.write} classified={activeReceipt.classified} />
+      )}
+      <InlineEdit
+        dirty={dirty}
+        submitDisabled={!canEdit || postWrite.isPending}
+        cancel={() => {
+          setDraftName(null);
+          setFieldError("");
+          setInventoryNotice("");
+        }}
+        apply={submitRename}
+        submit="Rename in UniFi"
+      >
+        <label className="field">
+          {copy.label}
+          <SettingInput
+            aria-label={copy.label}
+            value={value}
+            maxLength={MAX_UNIFI_NAME_BYTES}
+            disabled={!canEdit}
+            placeholder={copy.placeholder}
+            onChange={(e) => {
+              setInventoryNotice("");
+              setFieldError("");
+              setDraftName(e.target.value);
+            }}
+          />
+          {fieldError && <span className="field-error">{fieldError}</span>}
+        </label>
+      </InlineEdit>
+    </Section>
+  );
+}
+
+interface LeftBehindGroup {
+  id: string;
+  name: string;
+  profile: string | null;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function nonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value ? value : null;
+}
+
+function parseLeftBehindGroup(item: unknown): LeftBehindGroup | null {
+  const rec = asRecord(item);
+  const id = nonEmptyString(rec?.id);
+  if (!id) return null;
+  return {
+    id,
+    name: nonEmptyString(rec?.name) ?? id,
+    profile: nonEmptyString(rec?.profile),
+  };
+}
+
+function parseLeftBehindDetails(alert: Alert): {
+  edge: string;
+  generation: string;
+  mac: string;
+  groups: LeftBehindGroup[];
+} {
+  const details = asRecord(alert.details);
+  const rawGroups = Array.isArray(details?.groups) ? details.groups : [];
+  return {
+    edge: nonEmptyString(details?.edge) ?? alert.edge ?? "",
+    generation: typeof details?.generation === "string" ? details.generation : "",
+    mac: typeof details?.mac === "string" ? details.mac : "",
+    groups: rawGroups.map(parseLeftBehindGroup).filter((g): g is LeftBehindGroup => g !== null),
+  };
+}
+
+function LeftBehindGroupRow({
+  edge,
+  edgeLabel,
+  generation,
+  mac,
+  group,
+  alertOpen,
+  guard,
+  writes,
+  edgeUnifi,
+  edgeOnline,
+}: Readonly<{
+  edge: string;
+  edgeLabel: string;
+  generation: string;
+  mac: string;
+  group: LeftBehindGroup;
+  alertOpen: boolean;
+  guard: WriteGuard;
+  writes: readonly WriteView[] | undefined;
+  edgeUnifi?: UnifiEdgeStatus;
+  edgeOnline?: boolean;
+}>) {
+  const { notify } = useLiveSession();
+  const postWrite = usePostUnifiWrite();
+  const tracked = useTrackedWriteReceipt(writes, edgeUnifi, edgeOnline);
+
+  const matchingWrite = useMemo(
+    () =>
+      (writes ?? []).find(
+        (w) => w.generation === generation && writeMatchesMember(w, edge, mac, group.id),
+      ),
+    [writes, generation, edge, mac, group.id],
+  );
+
+  const activeReceipt = pickActiveReceipt(tracked.resolved, matchingWrite, writes, edgeUnifi, edgeOnline);
+
+  // Block only while a removal for this generation is in flight or currently active (confirmed
+  // absent in the gateway's live snapshot). If a removed membership reappears and the alert
+  // reopens, Core marks the old write inactive so the operator can remove it again.
+  const alreadyQueuedOrActive =
+    activeReceipt?.write.generation === generation &&
+    (activeReceipt.classified.inFlight || activeReceipt.classified.kind === "active");
+  // Keep <Action> mounted while postWrite is in flight so it can display rejection errors in its dialog.
+  const blocked = !alertOpen || guard.blocked || alreadyQueuedOrActive;
+
+  async function removeMember() {
+    const listSnapshot = writes;
+    try {
+      const receipt = await postWrite.mutateAsync({
+        edge,
+        generation,
+        op: { remove_member: { mac, group: group.id } },
+      });
+      tracked.record(receipt, listSnapshot);
+      notify("Membership removal queued for UniFi controller");
+    } catch (e) {
+      throw new Error(mapWriteError(e).message, { cause: e });
+    }
+  }
+
+  return (
+    <li className="live-card">
+      <div className="row">
+        <span>
+          <strong>{escapeControl(group.name)}</strong> ·{" "}
+          {group.profile ? (
+            <State tone="gray">{escapeControl(group.profile)}</State>
+          ) : (
+            <span>No profile</span>
+          )}
+        </span>
+        {blocked ? (
+          <button type="button" className="action secondary" disabled>
+            Remove from group
+          </button>
+        ) : (
+          <Action
+            label="Remove from group"
+            title="Remove from group?"
+            submit="Send to UniFi"
+            apply={removeMember}
+          >
+            <p>
+              Changes apply on the UniFi controller of gateway <strong>{escapeControl(edgeLabel)}</strong>, including
+              other applications that use it.
+            </p>
+            <p>
+              Remove client <code>{escapeControl(mac)}</code> from <strong>{escapeControl(group.name)}</strong>. Its
+              other groups stay unchanged.
+            </p>
+          </Action>
+        )}
+      </div>
+      {activeReceipt && (
+        <UnifiWriteStatusNote write={activeReceipt.write} classified={activeReceipt.classified} />
+      )}
+    </li>
+  );
+}
+
+export function UnifiLeftBehindMemberships({
+  alert,
+  edges,
+}: Readonly<{
+  alert: Alert;
+  edges: EdgeView[] | undefined;
+}>) {
+  const { edge, generation, mac, groups } = parseLeftBehindDetails(alert);
+  const statusQuery = useControllerStatus();
+  const writesQuery = useUnifiWrites(edge || undefined, { enabled: Boolean(edge) });
+  const edgeUnifi = statusQuery.data?.edges.find((e) => e.edge === edge);
+  const edgeInfo = edges?.find((e) => e.id === edge);
+  const edgeLabel = edgeInfo?.name || edgeUnifi?.name || edge;
+  const edgeOnline = edgeInfo?.status?.online;
+  const alertOpen = alert.state === "open";
+
+  const guard = checkWriteGuard({
+    edgeUnifi,
+    statusError: statusQuery.error,
+    generation,
+  });
+
+  if (!edge || !generation || !mac) {
+    return (
+      <Section title="Left-behind client memberships">
+        <p>This alert does not include enough controller details to remove group memberships safely.</p>
+      </Section>
+    );
+  }
+
+  return (
+    <Section title="Left-behind client memberships">
+      <p>
+        Client <code>{escapeControl(mac)}</code> has no saved or active record on gateway{" "}
+        <strong>{escapeControl(edgeLabel)}</strong>. Left-behind group memberships may still apply if the device
+        reconnects.
+      </p>
+      {!alertOpen && (
+        <Note title="Alert resolved">
+          <p>Membership removals are disabled while this alert is resolved.</p>
+        </Note>
+      )}
+      {alertOpen && guard.blocked && guard.reason && (
+        <Note severity="warning" title="UniFi removals unavailable">
+          <p>{guard.reason}</p>
+        </Note>
+      )}
+      {groups.length === 0 ? (
+        <p>No left-behind client groups recorded on this alert.</p>
+      ) : (
+        <ul>
+          {groups.map((g) => (
+            <LeftBehindGroupRow
+              key={g.id}
+              edge={edge}
+              edgeLabel={edgeLabel}
+              generation={generation}
+              mac={mac}
+              group={g}
+              alertOpen={alertOpen}
+              guard={guard}
+              writes={writesQuery.data}
+              edgeUnifi={edgeUnifi}
+              edgeOnline={edgeOnline}
+            />
+          ))}
+        </ul>
+      )}
+    </Section>
+  );
+}

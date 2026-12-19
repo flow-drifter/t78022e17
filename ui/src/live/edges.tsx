@@ -40,7 +40,6 @@ import {
   useControllers,
   useControllerStatus,
   useDismissNatCleanup,
-  usePostUnifiWrite,
   useSaveController,
   useUnifiDevices,
   useUnifiNetworkPolicies,
@@ -73,6 +72,7 @@ import {
   releaseOf,
 } from "@/features/edges/facts";
 import { assignmentReason } from "@/features/unifi/reasons";
+import { filterEdgeDeviceWrites } from "@/features/unifi/writes";
 import { deepEqual } from "@/lib/merge";
 import { displayText, flaggedDomainsOf } from "@/lib/defang";
 import { escapeControl } from "@/lib/text";
@@ -105,11 +105,16 @@ import { NestedCreateDialog } from "./nested-create";
 import { useLiveSession } from "./provider";
 import { shouldSelectLiveRow } from "./helpers";
 import { LiveReferences, secretDisplayName } from "./references";
+import {
+  GATEWAY_OWN_TRAFFIC_NOTE,
+  GATEWAY_OWN_TRAFFIC_SCOPE,
+  UnifiProfileAssignmentSection,
+  UnifiRenameSection,
+  UnifiWriteHistorySection,
+} from "./unifi-writes";
 import { mapWriteError } from "./write-feedback";
 
 const UNIFI_DEVICE_PREFIX = "dev:";
-const NONE_PROFILE = "none";
-const CONFLICT_PROFILE = "__conflict__";
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === "object" && !Array.isArray(v);
@@ -1521,19 +1526,64 @@ function EdgeRefusedAllowsSection({ edgeId, go }: Readonly<{ edgeId: string; go:
   );
 }
 
+function DeviceProtectionSection({
+  device,
+  profiles,
+  isGateway = false,
+}: Readonly<{
+  device: UnifiDeviceView;
+  profiles: readonly ProfileDef[];
+  isGateway?: boolean;
+}>) {
+  const eff = device.effective.find((e) => e.edge === device.edge) ?? device.effective[0];
+  let ordinaryLabel = "Unassigned";
+  if (eff?.ordinary.profile) {
+    const profile = profiles.find((p) => p.id === eff.ordinary.profile);
+    ordinaryLabel = escapeControl(profile?.name || eff.ordinary.profile);
+  } else if (eff?.ordinary.refusal) {
+    ordinaryLabel = assignmentReason(eff.ordinary.refusal);
+  }
+  const namedProfiles = eff?.named.profiles ?? [];
+  const rows: FactRow[] = [
+    { label: "Default profile", value: ordinaryLabel },
+    {
+      label: "Named DoH / DoT profiles",
+      value: namedProfiles.length > 0 ? namedProfiles.map(escapeControl).join(", ") : "None",
+    },
+    ...(isGateway ? [{ label: "Scope", value: GATEWAY_OWN_TRAFFIC_SCOPE }] : []),
+  ];
+
+  return (
+    <Section title="Effective protection">
+      <FactList rows={rows} />
+      {isGateway && <p>{GATEWAY_OWN_TRAFFIC_NOTE}</p>}
+    </Section>
+  );
+}
+
 function EdgeOverviewBody({
   edgeId,
   online,
+  edgeOnline,
   status,
   unifiStatus,
   controller,
+  gatewayDevice,
+  gatewayWrites,
+  allEdgeWrites,
+  profiles,
   go,
 }: {
   edgeId: string;
   online: boolean;
+  edgeOnline: boolean | undefined;
   status: EdgeStatusView;
   unifiStatus: UnifiEdgeStatus | undefined;
   controller: ControllerView | undefined;
+  gatewayDevice: UnifiDeviceView | undefined;
+  gatewayWrites: readonly WriteView[];
+  allEdgeWrites: readonly WriteView[];
+  profiles: readonly ProfileDef[];
   go: Go;
 }) {
   const { notify } = useLiveSession();
@@ -1589,6 +1639,14 @@ function EdgeOverviewBody({
       <DnsEndpointsSection endpoints={status.dns_endpoints} />
       <CoreEnrolmentSection />
       <EdgeControllerSummarySection unifiStatus={unifiStatus} controller={controller} />
+      {gatewayDevice && <DeviceProtectionSection device={gatewayDevice} profiles={profiles} isGateway />}
+      <UnifiWriteHistorySection
+        writes={gatewayWrites}
+        allWrites={allEdgeWrites}
+        edgeUnifi={unifiStatus}
+        edgeOnline={edgeOnline}
+        profiles={profiles}
+      />
       <LiveReferences kind="edge" id={edgeId} go={go} />
 
       {conditions.length > 0 && (
@@ -1656,6 +1714,15 @@ function EdgeOverviewBody({
   );
 }
 
+function findGatewayDevice(
+  devices: readonly UnifiDeviceView[] | undefined,
+  edgeId: string,
+  gatewayId: string | null | undefined,
+): UnifiDeviceView | undefined {
+  if (!gatewayId || !devices) return undefined;
+  return devices.find((d) => d.edge === edgeId && d.id === gatewayId);
+}
+
 function LiveEdgeInspector({
   edgeId,
   tab,
@@ -1680,14 +1747,31 @@ function LiveEdgeInspector({
   const controllersQuery = useControllers();
   const unifiStatusQuery = useControllerStatus();
   const policiesQuery = useUnifiNetworkPolicies(edgeId);
+  const devicesQuery = useUnifiDevices(edgeId);
+  const profilesQuery = useEntities("profiles");
+  const writesQuery = useUnifiWrites(edgeId);
 
   const edge = edgesQuery.data?.find((e) => e.id === edgeId);
   const status = statusQuery.data;
   const controller = controllersQuery.data?.find((c) => c.edge === edgeId);
   const unifiStatus = unifiStatusQuery.data?.edges.find((e) => e.edge === edgeId);
   const policies = policiesQuery.data ?? [];
+  const profiles = profilesQuery.data ?? [];
+  const gatewayDevice = useMemo(
+    () => findGatewayDevice(devicesQuery.data, edgeId, edge?.gateway_id),
+    [devicesQuery.data, edgeId, edge?.gateway_id],
+  );
+  const allEdgeWrites = useMemo(
+    () => (writesQuery.data ?? []).filter((w) => w.edge === edgeId),
+    [writesQuery.data, edgeId],
+  );
+  const gatewayWrites = useMemo(
+    () => filterEdgeDeviceWrites(allEdgeWrites, edgeId, gatewayDevice?.mac),
+    [allEdgeWrites, edgeId, gatewayDevice?.mac],
+  );
   const conn = connectionWords(status?.online ?? edge?.status?.online, status?.last_seen ?? edge?.status?.last_seen);
-  const online = status?.online ?? edge?.status?.online ?? false;
+  const edgeOnline = status?.online ?? edge?.status?.online;
+  const online = edgeOnline ?? false;
   const lastSeen = status?.last_seen ?? edge?.status?.last_seen ?? null;
   const hasReported = Boolean(lastSeen ?? online);
   const displayName = escapeControl(edge?.name || status?.name || edgeId);
@@ -1713,9 +1797,14 @@ function LiveEdgeInspector({
         <EdgeOverviewBody
           edgeId={edgeId}
           online={online}
+          edgeOnline={edgeOnline}
           status={status}
           unifiStatus={unifiStatus}
           controller={controller}
+          gatewayDevice={gatewayDevice}
+          gatewayWrites={gatewayWrites}
+          allEdgeWrites={allEdgeWrites}
+          profiles={profiles}
           go={go}
         />
       )}
@@ -1748,9 +1837,41 @@ function LiveEdgeInspector({
     }
   }
 
+  const gatewayScopeKey = gatewayDevice ? `${gatewayDevice.edge}:${gatewayDevice.mac ?? gatewayDevice.id ?? ""}` : "";
   const settings = (
     <>
       {gatewaySettingsContent}
+      {gatewayDevice && (
+        <>
+          <UnifiProfileAssignmentSection
+            key={`gw-profiles:${gatewayScopeKey}`}
+            kind="device"
+            isGateway
+            edge={gatewayDevice.edge}
+            generation={gatewayDevice.generation}
+            mac={gatewayDevice.mac}
+            savedProfiles={gatewayDevice.profiles}
+            savedAllowed={gatewayDevice.allowed}
+            profiles={profiles}
+            writes={allEdgeWrites}
+            edgeUnifi={unifiStatus}
+            statusError={unifiStatusQuery.error}
+            edgeOnline={edgeOnline}
+          />
+          <UnifiRenameSection
+            key={`gw-rename:${gatewayScopeKey}`}
+            kind="device"
+            edge={gatewayDevice.edge}
+            generation={gatewayDevice.generation}
+            mac={gatewayDevice.mac}
+            savedName={gatewayDevice.name ?? ""}
+            writes={allEdgeWrites}
+            edgeUnifi={unifiStatus}
+            statusError={unifiStatusQuery.error}
+            edgeOnline={edgeOnline}
+          />
+        </>
+      )}
       <ControllerSettingsForm
         key={`controller:${edgeId}`}
         edgeId={edgeId}
@@ -1811,154 +1932,6 @@ function LiveEdgeInspector({
   );
 }
 
-function writeStateTone(state: string): string {
-  if (state === "verified") return "green";
-  if (state === "failed") return "red";
-  return "amber";
-}
-
-function WriteStatusNotes({ writes }: Readonly<{ writes: WriteView[] }>) {
-  if (writes.length === 0) return null;
-  return (
-    <Section title="Controller writes">
-      {writes.slice(0, 5).map((w) => {
-        const tone = writeStateTone(w.state);
-        return (
-          <Note
-            key={w.id}
-            severity={w.state === "failed" ? "warning" : undefined}
-            title={`Write ${w.state}`}
-          >
-            <p>
-              <State tone={tone}>{escapeControl(w.state)}</State> · Requested {relativeTime(w.requested_at)}
-              {w.verified_at ? <> · Verified {relativeTime(w.verified_at)}</> : null}
-            </p>
-            {w.error?.detail && <p>{escapeControl(w.error.detail)}</p>}
-            {w.state !== "verified" && w.state !== "failed" && (
-              <p>Waiting for the gateway to apply and confirm this change on the UniFi controller.</p>
-            )}
-          </Note>
-        );
-      })}
-    </Section>
-  );
-}
-
-function UnifiDeviceSettingsForm({
-  device,
-  profiles,
-  onQueued,
-  postWrite,
-}: {
-  device: UnifiDeviceView;
-  profiles: ProfileDef[];
-  onQueued: () => void;
-  postWrite: ReturnType<typeof usePostUnifiWrite>;
-}) {
-  const hasDefaultConflict = device.profiles.length > 1;
-  const initialDefault = hasDefaultConflict ? CONFLICT_PROFILE : (device.profiles[0] ?? "");
-  const [selectedProfile, setSelectedProfile] = useState(initialDefault);
-  const [allowed, setAllowed] = useState<string[]>(device.allowed);
-
-  const profileOptions = [
-    ...(selectedProfile === CONFLICT_PROFILE
-      ? [{ value: CONFLICT_PROFILE, label: "Conflicting defaults (choose one)" }]
-      : []),
-    { value: "", label: "No default tag" },
-    { value: NONE_PROFILE, label: "None (refuse ordinary DNS)" },
-    ...profiles
-      .filter((p) => p.id && p.id !== NONE_PROFILE)
-      .map((p) => ({ value: p.id as string, label: p.name || (p.id as string) })),
-  ];
-
-  async function saveProfiles() {
-    if (!device.mac) return;
-    if (selectedProfile === CONFLICT_PROFILE) {
-      throw new Error("Choose a single default profile (or none / no default tag) to resolve the conflict before saving.");
-    }
-    try {
-      await postWrite.mutateAsync({
-        edge: device.edge,
-        generation: device.generation,
-        op: {
-          set_profiles: {
-            mac: device.mac,
-            profile: selectedProfile || null,
-            allowed,
-          },
-        },
-      });
-      onQueued();
-    } catch (e) {
-      throw new Error(mapWriteError(e).message, { cause: e });
-    }
-  }
-
-  return (
-    <Section title="Device profile tags">
-      {hasDefaultConflict && (
-        <Note severity="warning" title="Conflicting default profiles">
-          <p>
-            This device currently belongs to multiple <code>Picket:Default:*</code> tags (
-            {device.profiles.map((p) => escapeControl(p)).join(", ")}). Choose one default profile, None, or No default
-            tag before saving changes.
-          </p>
-        </Note>
-      )}
-      <p>
-        Assign <code>Picket:Default:&lt;id&gt;</code> and <code>Picket:Allow:&lt;id&gt;</code> tags on the UniFi
-        controller. Changes stay pending until confirmed in a complete read.
-      </p>
-      <InlineEdit
-        dirty={
-          selectedProfile !== initialDefault ||
-          JSON.stringify(allowed.toSorted((a, b) => a.localeCompare(b))) !==
-            JSON.stringify(device.allowed.toSorted((a, b) => a.localeCompare(b)))
-        }
-        cancel={() => {
-          setSelectedProfile(initialDefault);
-          setAllowed(device.allowed);
-        }}
-        apply={saveProfiles}
-        submit="Queue UniFi change"
-      >
-        <div className="field">
-          Default profile
-          <Choice
-            label="Default profile"
-            value={selectedProfile}
-            options={profileOptions}
-            onChange={setSelectedProfile}
-          />
-        </div>
-        <fieldset className="field">
-          <legend>Additional named DoH / DoT profiles</legend>
-          {profiles
-            .filter((p) => p.id && p.id !== NONE_PROFILE)
-            .map((p) => {
-              const pid = p.id as string;
-              const checked = allowed.includes(pid);
-              return (
-                <label key={pid} className="row">
-                  <input
-                    type="checkbox"
-                    checked={checked}
-                    onChange={(e) =>
-                      setAllowed(e.target.checked ? [...allowed, pid] : allowed.filter((x) => x !== pid))
-                    }
-                  />
-                  <span>
-                    {escapeControl(p.name || pid)} (<code>Picket:Allow:{escapeControl(pid)}</code>)
-                  </span>
-                </label>
-              );
-            })}
-        </fieldset>
-      </InlineEdit>
-    </Section>
-  );
-}
-
 function LiveUnifiDeviceInspector({
   edgeId,
   deviceId,
@@ -1974,25 +1947,26 @@ function LiveUnifiDeviceInspector({
   go: Go;
   dismiss: () => void;
 }) {
-  const { notify } = useLiveSession();
   const devicesQuery = useUnifiDevices(edgeId);
+  const edgesQuery = useEdges();
+  const unifiStatusQuery = useControllerStatus();
   const profilesQuery = useEntities("profiles");
   const writesQuery = useUnifiWrites(edgeId);
-  const postWrite = usePostUnifiWrite();
 
   const device: UnifiDeviceView | undefined = devicesQuery.data?.find(
-    (d) => (d.id || d.mac) === deviceId,
+    (d) => d.edge === edgeId && (d.id || d.mac) === deviceId,
   );
   const profiles: ProfileDef[] = profilesQuery.data ?? [];
+  const edgeRecord = edgesQuery.data?.find((e) => e.id === edgeId);
+  const edgeUnifi = unifiStatusQuery.data?.edges.find((e) => e.edge === edgeId);
+  const edgeOnline = edgeRecord?.status?.online;
+  const allEdgeWrites = useMemo(
+    () => (writesQuery.data ?? []).filter((w) => w.edge === edgeId),
+    [writesQuery.data, edgeId],
+  );
   const deviceWrites = useMemo(
-    () =>
-      (writesQuery.data ?? []).filter((w) => {
-        const mac = device?.mac?.toLowerCase();
-        if (!mac) return false;
-        const op = w.op as Record<string, { mac?: string }>;
-        return Object.values(op).some((v) => v.mac?.toLowerCase() === mac);
-      }),
-    [writesQuery.data, device],
+    () => filterEdgeDeviceWrites(allEdgeWrites, edgeId, device?.mac),
+    [allEdgeWrites, edgeId, device?.mac],
   );
 
   const title = escapeControl(device?.name || device?.model || device?.mac || deviceId);
@@ -2035,16 +2009,11 @@ function LiveUnifiDeviceInspector({
     );
   }
 
-  const eff = device.effective[0];
-  let ordinaryLabel = "Unassigned";
-  if (eff?.ordinary.profile) ordinaryLabel = escapeControl(eff.ordinary.profile);
-  else if (eff?.ordinary.refusal) ordinaryLabel = assignmentReason(eff.ordinary.refusal);
-  const namedProfiles = eff?.named.profiles ?? [];
-
+  const isGateway = Boolean(edgeRecord?.gateway_id && device.id === edgeRecord.gateway_id);
   const overview = (
     <>
       <Identity
-        icon={<DeviceArt device={{ name: title, model: device.model, is_gateway: false }} size={36} />}
+        icon={<DeviceArt device={{ name: title, model: device.model, is_gateway: Boolean(device.is_gateway) }} size={36} />}
         title={title}
       >
         <State tone={device.connected ? "green" : "gray"}>{device.connected ? "Online" : "Offline"}</State>
@@ -2060,18 +2029,14 @@ function LiveUnifiDeviceInspector({
           ]}
         />
       </Section>
-      <Section title="Effective protection">
-        <FactList
-          rows={[
-            { label: "Default profile", value: ordinaryLabel },
-            {
-              label: "Named DoH / DoT profiles",
-              value: namedProfiles.length > 0 ? namedProfiles.map(escapeControl).join(", ") : "None",
-            },
-          ]}
-        />
-      </Section>
-      <WriteStatusNotes writes={deviceWrites} />
+      <DeviceProtectionSection device={device} profiles={profiles} isGateway={isGateway} />
+      <UnifiWriteHistorySection
+        writes={deviceWrites}
+        allWrites={allEdgeWrites}
+        edgeUnifi={edgeUnifi}
+        edgeOnline={edgeOnline}
+        profiles={profiles}
+      />
       <Section title="Gateway">
         <LinkRow
           go={go}
@@ -2085,14 +2050,37 @@ function LiveUnifiDeviceInspector({
     </>
   );
 
+  const deviceScopeKey = `${device.edge}:${device.mac ?? device.id ?? ""}`;
   const settings = (
-    <UnifiDeviceSettingsForm
-      key={`${device.id ?? device.mac}:${device.generation}:${device.profiles.join(",")}:${device.allowed.join(",")}`}
-      device={device}
-      profiles={profiles}
-      onQueued={() => notify("Profile change queued for UniFi controller")}
-      postWrite={postWrite}
-    />
+    <>
+      <UnifiProfileAssignmentSection
+        key={`dev-profiles:${deviceScopeKey}`}
+        kind="device"
+        isGateway={isGateway}
+        edge={device.edge}
+        generation={device.generation}
+        mac={device.mac}
+        savedProfiles={device.profiles}
+        savedAllowed={device.allowed}
+        profiles={profiles}
+        writes={allEdgeWrites}
+        edgeUnifi={edgeUnifi}
+        statusError={unifiStatusQuery.error}
+        edgeOnline={edgeOnline}
+      />
+      <UnifiRenameSection
+        key={`dev-rename:${deviceScopeKey}`}
+        kind="device"
+        edge={device.edge}
+        generation={device.generation}
+        mac={device.mac}
+        savedName={device.name ?? ""}
+        writes={allEdgeWrites}
+        edgeUnifi={edgeUnifi}
+        statusError={unifiStatusQuery.error}
+        edgeOnline={edgeOnline}
+      />
+    </>
   );
 
   return (

@@ -9,9 +9,14 @@ import type {
   TempAllowView,
   UnifiEdgeStatus,
   WriteBody,
+  WriteView,
 } from "@/api/types";
 import { revokeAllow } from "./edges";
 import { qk } from "./keys";
+
+function isPendingControllerWrite(write: WriteView): boolean {
+  return write.state === "requested" || write.state === "accepted";
+}
 
 export function useControllerStatus(refetchInterval = 30_000) {
   return useQuery({
@@ -75,11 +80,17 @@ export function useUnifiNetworkPolicies(edge?: string) {
   });
 }
 
-export function useUnifiWrites(edge?: string) {
+export function useUnifiWrites(
+  edge?: string,
+  opts: { enabled?: boolean; refetchInterval?: number | false } = {},
+) {
   return useQuery({
     queryKey: ["unifi", "writes", edge ?? "all"] as const,
     queryFn: ({ signal }) =>
       unwrap(client.GET("/api/ui/v1/unifi/writes", { params: { query: edge ? { edge } : {} }, signal })),
+    enabled: opts.enabled ?? true,
+    refetchInterval:
+      opts.refetchInterval ?? ((query) => (query.state.data?.some(isPendingControllerWrite) ? 3_000 : 30_000)),
   });
 }
 
@@ -153,6 +164,7 @@ export function useSaveController() {
         }),
       ),
     onSettled: () => {
+      void qc.cancelQueries({ queryKey: ["unifi"] }, { silent: true });
       void qc.invalidateQueries({ queryKey: ["unifi"] });
       void qc.invalidateQueries({ queryKey: ["references"] });
       void qc.invalidateQueries({ queryKey: qk.secrets });
@@ -207,8 +219,10 @@ export function usePostUnifiWrite() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (body: WriteBody) => unwrap(client.POST("/api/ui/v1/unifi/writes", { body })),
-    onSettled: () => {
+    onSettled: (_data, _err, body) => {
+      void qc.cancelQueries({ queryKey: ["unifi"] }, { silent: true });
       void qc.invalidateQueries({ queryKey: ["unifi"] });
+      if ("remove_member" in body.op) void qc.invalidateQueries({ queryKey: ["alerts"] });
     },
   });
 }
