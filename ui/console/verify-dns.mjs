@@ -81,10 +81,12 @@ try {
   await click("Create upstream");
   await p.getByText(/Use 1 to 64 letters/).waitFor();
   await provider.fill("clou");
+  await p.getByRole("option", { name: "+ Use “clou” as a new name" }).waitFor();
   await p.getByRole("option", { name: "cloudflare", exact: true }).click();
   assert.equal(await provider.inputValue(), "cloudflare");
   await provider.fill("office-dns");
-  await provider.press("Tab");
+  await p.getByRole("option", { name: "+ Use “office-dns” as a new name" }).click();
+  assert.equal(await provider.inputValue(), "office-dns");
   await click("Create upstream");
   await p.waitForURL(/#upstreams\//);
   await open("new/groups");
@@ -284,6 +286,41 @@ try {
   assert.ok(await p.getByRole("option", { name: "Alternate DNS", exact: true }).isEnabled());
   assert.deepEqual(errors, []);
   console.log(engine.name(), "custom DNS provider selection and independence passed");
+
+  // Keep a custom name until the final user is deleted or changes provider.
+  await p.keyboard.press("Escape");
+  await open("new/upstreams");
+  await field("Name").fill("Second alternate");
+  await choose("DNS provider", "separate-dns");
+  await choose("Protocol", "UDP");
+  await field("IP address").fill("192.0.2.43");
+  await click("Create upstream");
+  await p.waitForURL(/#upstreams\//);
+  const second = new URL(p.url()).hash.slice(1).split("/")[1];
+  await open("upstreams/" + server + "/settings");
+  await provider.fill("other-dns");
+  await provider.press("Tab");
+  await apply();
+  await open("new/upstreams");
+  await provider.click();
+  const suggested = (name) => p.getByRole("option", { name, exact: true });
+  await suggested("separate-dns").waitFor();
+  await p.keyboard.press("Escape");
+  await open("upstreams/" + second + "/settings");
+  await click("Delete");
+  await click("Delete upstream");
+  await panel.waitFor({ state: "hidden" });
+  await open("new/upstreams");
+  await provider.click();
+  await suggested("other-dns").waitFor();
+  assert.equal(await suggested("separate-dns").count(), 0);
+  // No NextDNS server is configured. Its preset still provides a reusable name.
+  assert.equal(await suggested("nextdns").count(), 1);
+  assert.equal(await suggested("cloudflare").count(), 1);
+  await provider.fill("CLOUDFLARE");
+  assert.equal(await p.getByRole("option", { name: /as a new name/ }).count(), 0);
+  assert.deepEqual(errors, []);
+  console.log(engine.name(), "provider name cleanup and preset retention passed");
 } finally {
   await browser.close();
 }

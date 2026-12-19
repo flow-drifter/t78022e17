@@ -260,7 +260,7 @@ export const specs: Record<Area, Spec> = {
     defaults: {},
     fields: [
       {
-        key: "operator", label: "DNS provider", when: (v) => !v.preset, placeholder: "Choose or enter a provider",
+        key: "operator", label: "DNS provider", when: (v) => !v.preset, placeholder: "Search or type a new name",
         hint: "Use the same name for servers run by the same provider.",
         help: "Picket uses this name to avoid asking a DNS provider to double-check its own answers. Choose an existing name or enter a new one, such as office-dns.",
       },

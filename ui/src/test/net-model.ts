@@ -18,6 +18,8 @@ const SERVICES: Record<string, { title: string; operator: string; addrs: readonl
   nextdns: { title: "NextDNS", operator: "nextdns", addrs: ["45.90.28.0", "45.90.30.0", "2a07:a8c0::", "2a07:a8c1::"] },
 };
 
+export const presetOperators = [...new Set(Object.values(SERVICES).map((service) => service.operator))];
+
 // The presets' list (`GET upstream-presets`, `GET upstream-group-presets`) is among core's captured
 // answers (fixtures/core.json); what each builds is here.
 

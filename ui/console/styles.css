@@ -2104,6 +2104,9 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   top: 50%;
   transform: translateY(-50%);
 }
+.provider-options {
+  width: var(--anchor-width);
+}
 .provider-options:has([role="listbox"]:empty) {
   display: none;
 }

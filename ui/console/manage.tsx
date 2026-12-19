@@ -9,6 +9,7 @@ import { Schedule } from "./schedule";
 import { hasTransport, groupServers, presetsFor, presetLabel, supportsPresets } from "./layers";
 import { createElement, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { LookupOverview, VerdictRules, validateHeader, validateLookup } from "./lookup";
+import { presetOperators } from "../src/test/net-model";
 import { Autocomplete } from "@base-ui/react/autocomplete";
 import { ChevronDown, Database, Plus, X, Settings, FlaskConical, ListFilter, KeyRound, ListOrdered } from "lucide-react";
 import { icons } from "./icons";
@@ -39,6 +40,8 @@ import {
 } from "./shared";
 import { catalogPages, fieldName, newKind, ruleId, specs, yes, type Area, type Field, type Entry, type Values } from "./catalog";
 import type { DetailProps } from "./inventory";
+
+const providerName = /^[A-Za-z0-9._-]{1,64}$/;
 
 const fieldSections = {
   "Connection details": icons.upstreams,
@@ -305,7 +308,7 @@ export function CatalogEditor({
       if (field.key === "members" && included.length && !value?.length) continue;
       if (field.type !== "toggle" && !field.optional && (!value || !value.length || !String(value).trim()))
         throw Error("Enter a value for " + field.label + ".");
-      if (field.key === "operator" && !/^[A-Za-z0-9._-]{1,64}$/.test(String(value).trim()))
+      if (field.key === "operator" && !providerName.test(String(value).trim()))
         throw Error("Use 1 to 64 letters, digits, dots, underscores or hyphens for DNS provider.");
       if (field.key === "blockTTL" || field.key === "cleanTTL") {
         const seconds = parseDuration(String(value));
@@ -380,15 +383,20 @@ export function CatalogEditor({
     const change = (v: string | string[]) => update(f.key, v);
     const edited = !!item && different(f.key);
     if (f.key === "operator") {
-      const names = new Map<string, string>();
+      // Provider names belong to the upstreams using them. Only presets survive their last use.
+      const names = new Map(presetOperators.map((name) => [name.toLowerCase(), name]));
       for (const { values } of data.upstreams) {
         const provider = String(values.operator ?? "").trim();
-        if (provider) names.set(provider.toLowerCase(), provider);
+        if (provider && !names.has(provider.toLowerCase())) names.set(provider.toLowerCase(), provider);
       }
+      const options = [...names.values()].sort();
+      const typed = value.trim();
+      const newName = providerName.test(typed) && !names.has(typed.toLowerCase()) ? typed : undefined;
+      if (newName) options.push(newName);
       return (
         <div key={f.key} className="field">
           <SettingLabel label={f.label} help={f.help} htmlFor={fieldId + f.key} />
-          <Autocomplete.Root items={[...names.values()].sort()} value={value} onValueChange={change} openOnInputClick>
+          <Autocomplete.Root items={options} value={value} onValueChange={change} openOnInputClick>
             <Autocomplete.InputGroup className="provider-input">
               <Autocomplete.Input id={fieldId + f.key} aria-required="true" aria-label={f.label} aria-description={f.hint}
                 placeholder={f.placeholder} autoComplete="off" spellCheck={false} {...editMark(edited)} />
@@ -398,7 +406,11 @@ export function CatalogEditor({
               <Autocomplete.Positioner className="floating" sideOffset={6} align="start" collisionPadding={8}>
                 <Autocomplete.Popup className="popup choices provider-options">
                   <Autocomplete.List>
-                    {(provider: string) => <Autocomplete.Item className="option" key={provider} value={provider}>{provider}</Autocomplete.Item>}
+                    {(provider: string) => (
+                      <Autocomplete.Item className="option" key={provider} value={provider}>
+                        {provider === newName ? <span className="blue">+ Use “{provider}” as a new name</span> : provider}
+                      </Autocomplete.Item>
+                    )}
                   </Autocomplete.List>
                 </Autocomplete.Popup>
               </Autocomplete.Positioner>
