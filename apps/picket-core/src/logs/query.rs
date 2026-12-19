@@ -112,6 +112,10 @@ pub struct LogRecord {
     /// Trial bundle ids that matched this query.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trial_bundles: Vec<String>,
+    /// Recorded lookup results for the `lookup_provider` filter on `GET logs`; omitted otherwise
+    /// and when the record has no lookup entry for that provider.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_lookups: Vec<LookupView>,
 }
 
 fn parse_json(s: &Option<String>) -> Option<Json> {
@@ -188,6 +192,7 @@ fn record_with_timings(r: &Rec, us: Option<Json>) -> LogRecord {
             }
             out
         },
+        provider_lookups: Vec::new(),
     }
 }
 
@@ -726,7 +731,11 @@ pub fn search(
                 cursor_rec = Some(last.as_ref().unwrap_or(&r).clone());
                 break;
             }
-            items.push(record_view(&r));
+            let mut rec = record_view(&r);
+            if let Some(lp) = &f.lookup_provider {
+                rec.provider_lookups = lookups_of(&r).into_iter().filter(|l| l.provider == *lp).collect();
+            }
+            items.push(rec);
             last = Some(r);
         }
         attach_would_block_trials(&p, &mut items[start..])?;

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply, type Call } from "@/test/mock-api";
@@ -516,11 +516,24 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
               targets: [],
               decision: "block",
               reason: {
+                step: 4,
                 kind: "lookup",
                 provider: "rep-http",
-                score: 9.2,
-                reason: "$.score >= 7.0",
+                stage: "query",
               },
+              provider_lookups: [
+                {
+                  provider: "rep-http",
+                  verdict: "block",
+                  score: 9.2,
+                  reason: "$.score >= 7.0",
+                  detail: null,
+                  source: "provider",
+                  ms: 14,
+                  timed_out: false,
+                  retry: false,
+                },
+              ],
             },
           ],
           next_cursor: null,
@@ -602,8 +615,13 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     renderLive("/lookups/rep-http");
     expect(await screen.findByText("Provider refusing requests")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /Open alert/i })).toHaveAttribute("href", "/alerts/91");
-    expect(screen.getByText(/score 9\.2/i)).toBeInTheDocument();
-    expect(screen.getByText(/\$\.score >= 7\.0/i)).toBeInTheDocument();
+    const phishLink = screen.getByRole("link", { name: /phish\.example/i });
+    expect(phishLink).toHaveAttribute("href", "/queries/2026112401%3Ae-home%3Ab1%3A1");
+    const phishCard = phishLink.closest(".live-subcard") as HTMLElement;
+    expect(within(phishCard).getByText("Block")).toBeInTheDocument();
+    expect(within(phishCard).getByText("9.2")).toBeInTheDocument();
+    expect(within(phishCard).getByText(/\$\.score >= 7\.0/i)).toBeInTheDocument();
+    expect(within(phishCard).getByText(/decided by this provider/i)).toBeInTheDocument();
 
     // Live self-test
     fireEvent.click(screen.getByRole("button", { name: /Test now/i }));
@@ -1048,5 +1066,334 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     expect(savedHttpBody).toMatchObject({
       config: { headers: { "X-Api-Key": "val-1", "X-Tenant": "t-2" } },
     });
+  });
+
+  it("shows per-provider verdicts distinct from query outcomes for multi-provider, cached, and missing-detail logs and links to the original query", async () => {
+    const baseLog = {
+      edge: "e-home",
+      boot: "b1",
+      listener: "lan",
+      proto: "udp",
+      source_addr: "192.0.2.5",
+      qtype: "A",
+      do: false,
+      tc: false,
+      truncated: false,
+      incomplete: false,
+      answer_missing: false,
+      answers: [],
+      cname: [],
+      cold_unchecked: [],
+      targets: [],
+    };
+    const dualForA = {
+      ...baseLog,
+      id: "q-dual",
+      ts: "2026-11-24T01:04:00Z",
+      seq: 10,
+      qname: "dual.example",
+      rcode: "NXDOMAIN",
+      decision: "block",
+      reason: { step: 4, kind: "lookup", provider: "prov-b", stage: "query" },
+      provider_lookups: [
+        {
+          provider: "prov-a",
+          verdict: "clean",
+          score: null,
+          reason: null,
+          detail: null,
+          source: "cache",
+          ms: 0,
+          timed_out: false,
+          retry: false,
+        },
+      ],
+    };
+    const dualForB = {
+      ...dualForA,
+      provider_lookups: [
+        {
+          provider: "prov-b",
+          verdict: "block",
+          score: 8.5,
+          reason: "$.risk >= 7",
+          detail: null,
+          source: "provider",
+          ms: 12,
+          timed_out: false,
+          retry: false,
+        },
+      ],
+    };
+    const cachedAllowed = {
+      ...baseLog,
+      id: "q-cached",
+      ts: "2026-11-24T01:03:00Z",
+      seq: 9,
+      qname: "cached.example",
+      rcode: "NOERROR",
+      decision: "allow",
+      reason: null,
+      provider_lookups: [
+        {
+          provider: "prov-a",
+          verdict: "clean",
+          score: null,
+          reason: null,
+          detail: null,
+          source: "cache",
+          ms: 0,
+          timed_out: false,
+          retry: false,
+        },
+      ],
+    };
+    const missingEntry = {
+      ...baseLog,
+      id: "q-missing-entry",
+      ts: "2026-11-24T01:02:00Z",
+      seq: 8,
+      qname: "missing-entry.example",
+      rcode: "NXDOMAIN",
+      decision: "block",
+      reason: { step: 4, kind: "lookup", provider: "prov-a", stage: "query" },
+    };
+    const bundleBlocked = {
+      ...baseLog,
+      id: "q-bundle-blocked",
+      ts: "2026-11-24T01:01:00Z",
+      seq: 7,
+      qname: "bundle-blocked.example",
+      rcode: "NXDOMAIN",
+      decision: "block",
+      reason: { step: 5, kind: "exact", bundle: "ads", stage: "cname" },
+      provider_lookups: [
+        {
+          provider: "prov-a",
+          verdict: "clean",
+          score: null,
+          reason: null,
+          detail: null,
+          source: "provider",
+          ms: 4,
+          timed_out: false,
+          retry: false,
+        },
+      ],
+    };
+    const multiEntry = {
+      ...baseLog,
+      id: "q-multi-entry",
+      ts: "2026-11-24T01:00:00Z",
+      seq: 6,
+      qname: "slow.example",
+      rcode: "NOERROR",
+      decision: "allow",
+      reason: null,
+      provider_lookups: [
+        {
+          provider: "prov-a",
+          verdict: "timeout",
+          score: null,
+          reason: null,
+          detail: null,
+          source: "provider",
+          ms: 150,
+          timed_out: true,
+          retry: true,
+        },
+        {
+          provider: "prov-a",
+          verdict: "clean",
+          score: null,
+          reason: null,
+          detail: null,
+          source: "provider",
+          ms: 8,
+          timed_out: false,
+          retry: false,
+        },
+      ],
+    };
+
+    const statusOf = (provider: string) => ({
+      provider,
+      module: "http_json",
+      cache_generation: "gen-1",
+      state: "active",
+      retry_at: null,
+      breaker: "closed",
+      paused_until: null,
+      calls: 10,
+      errors: 0,
+      timeouts: 0,
+      rejected: 0,
+      refused: 0,
+      auth_errors: 0,
+      cache_hits: 5,
+      cache_misses: 5,
+      error_rate: 0,
+      latency_ms: null,
+      queue: 0,
+      queue_by_reason: {},
+      verdicts: 5,
+      tombstones: 0,
+      blocks: 1,
+      verdict_set: null,
+      last_self_test: null,
+      self_test: null,
+      open_alert_id: null,
+      open_alerts: [],
+      flush_state: "confirmed",
+      flush_history: [],
+      limits: { max_inflight: 64, rps: 50, burst: 300 },
+      instances: [],
+    });
+
+    mockApi([
+      {
+        method: "GET",
+        path: "/lookup-providers",
+        body: {
+          items: [
+            { id: "prov-a", name: "Clean Checker", module: "dns", category: "security", config: {}, cache_generation: "gen-a" },
+            { id: "prov-b", name: "Risk Blocker", module: "http_json", category: "security", config: {}, cache_generation: "gen-b" },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/lookup-providers/prov-a/status", body: statusOf("prov-a") },
+      { method: "GET", path: "/lookup-providers/prov-b/status", body: statusOf("prov-b") },
+      {
+        method: "GET",
+        path: "/logs",
+        pure: true,
+        body: (c: Call) => {
+          const lp = c.query.get("lookup_provider");
+          if (lp === "prov-a") return { items: [dualForA, cachedAllowed, missingEntry, bundleBlocked, multiEntry], next_cursor: null };
+          if (lp === "prov-b") return { items: [dualForB], next_cursor: null };
+          return { items: [dualForA], next_cursor: null };
+        },
+      },
+      {
+        method: "GET",
+        path: "/logs/q-dual",
+        body: {
+          ...dualForA,
+          provider_lookups: undefined,
+          attribution: null,
+          lookups: [
+            {
+              provider: "prov-a",
+              verdict: "clean",
+              score: null,
+              reason: null,
+              detail: null,
+              source: "cache",
+              ms: 0,
+              timed_out: false,
+              retry: false,
+            },
+            {
+              provider: "prov-b",
+              verdict: "block",
+              score: 8.5,
+              reason: "$.risk >= 7",
+              detail: null,
+              source: "provider",
+              ms: 12,
+              timed_out: false,
+              retry: false,
+            },
+          ],
+          versions: null,
+          answer: null,
+          response: { source: "response", incomplete: false, wire: null, records: [], decoded: null, rcode: "NXDOMAIN", tc: false, approximate: false },
+          would_blocks: [],
+          context: {
+            profile_selection: { reason: null, listener: "lan" },
+            policy: { edge_config_recorded: null, edge_config: null, bundles: {} },
+            since: { bundle_changed: [], profile_changed: null, complete: true },
+          },
+          device_context: null,
+          device_id: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/logs/totals",
+        body: {
+          total: 1,
+          by_decision: { allow: 0, block: 1, rewrite: 0, refused: 0, servfail: 0 },
+          complete: true,
+          from: "2026-11-23T01:04:00Z",
+          to: "2026-11-24T01:04:00Z",
+          over_time: [],
+          step_s: 3600,
+          most: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/coverage",
+        body: { query_logs: { retention_s: 259200, retained_from: "2026-11-21T01:04:00Z" } },
+      },
+      { method: "GET", path: "/allow-grants", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/unifi/known-devices", body: [] },
+    ]);
+
+    renderLive("/lookups/prov-a");
+    const dualLink = await screen.findByRole("link", { name: /dual\.example/i });
+    expect(dualLink).toHaveAttribute("href", "/queries/q-dual");
+    const dualCard = dualLink.closest(".live-subcard") as HTMLElement;
+    expect(within(dualCard).getByText("Clean")).toBeInTheDocument();
+    expect(within(dualCard).getByText(/cached · 0 ms/i)).toBeInTheDocument();
+    expect(within(dualCard).getByText("Blocked")).toBeInTheDocument();
+    expect(within(dualCard).getByText(/decided by Risk Blocker/i)).toBeInTheDocument();
+    expect(within(dualCard).queryByText("8.5")).not.toBeInTheDocument();
+    expect(within(dualCard).queryByText(/\$\.risk >= 7/)).not.toBeInTheDocument();
+
+    const cachedCard = screen.getByRole("link", { name: /cached\.example/i }).closest(".live-subcard") as HTMLElement;
+    expect(within(cachedCard).getByText("Clean")).toBeInTheDocument();
+    expect(within(cachedCard).getByText(/cached · 0 ms/i)).toBeInTheDocument();
+    expect(within(cachedCard).getByText("Allowed")).toBeInTheDocument();
+    expect(within(cachedCard).queryByText("Score")).not.toBeInTheDocument();
+    expect(within(cachedCard).queryByText("Reason")).not.toBeInTheDocument();
+
+    const missingCard = screen.getByRole("link", { name: /missing-entry\.example/i }).closest(".live-subcard") as HTMLElement;
+    expect(within(missingCard).getByText("No verdict available")).toBeInTheDocument();
+    expect(within(missingCard).getByText("Blocked")).toBeInTheDocument();
+    expect(within(missingCard).getByText(/decided by this provider/i)).toBeInTheDocument();
+
+    const bundleCard = screen.getByRole("link", { name: /bundle-blocked\.example/i }).closest(".live-subcard") as HTMLElement;
+    expect(within(bundleCard).getByText("Clean")).toBeInTheDocument();
+    expect(within(bundleCard).getByText("Blocked")).toBeInTheDocument();
+    expect(within(bundleCard).getByText(/Block bundle \(ads\)/i)).toBeInTheDocument();
+
+    const multiEntryCard = screen.getByRole("link", { name: /slow\.example/i }).closest(".live-subcard") as HTMLElement;
+    expect(within(multiEntryCard).getByText("Provider verdict #1")).toBeInTheDocument();
+    expect(within(multiEntryCard).getByText("Timed out")).toBeInTheDocument();
+    expect(within(multiEntryCard).getByText(/retry · 150 ms/i)).toBeInTheDocument();
+    expect(within(multiEntryCard).getByText("Provider verdict #2")).toBeInTheDocument();
+    expect(within(multiEntryCard).getByText("Clean")).toBeInTheDocument();
+    expect(within(multiEntryCard).getByText(/8 ms/)).toBeInTheDocument();
+    expect(within(multiEntryCard).getByText("Allowed")).toBeInTheDocument();
+
+    // Switch to prov-b: same query now displays prov-b's block verdict, score and reason.
+    fireEvent.click(screen.getByRole("link", { name: /Risk Blocker/i }));
+    const dualLinkB = await screen.findByRole("link", { name: /dual\.example/i });
+    const dualCardB = dualLinkB.closest(".live-subcard") as HTMLElement;
+    expect(within(dualCardB).getByText("Block")).toBeInTheDocument();
+    expect(within(dualCardB).getByText(/12 ms/)).toBeInTheDocument();
+    expect(within(dualCardB).getByText("8.5")).toBeInTheDocument();
+    expect(within(dualCardB).getByText("$.risk >= 7")).toBeInTheDocument();
+    expect(within(dualCardB).getByText(/decided by this provider/i)).toBeInTheDocument();
+
+    // Clicking the query link navigates to the original query inspector.
+    fireEvent.click(dualLinkB);
+    expect(await screen.findByText("Recorded decision")).toBeInTheDocument();
+    expect(window.location.pathname).toBe("/queries/q-dual");
+    expect(screen.getByText(/clean · cached · 0 ms/i)).toBeInTheDocument();
+    expect(screen.getByText(/block · 12 ms · score 8\.5 · \$\.risk >= 7/i)).toBeInTheDocument();
   });
 });
