@@ -40,8 +40,9 @@ compose up --detach --wait lists connect-proxy socks-proxy
 # runner's config needs it as a number: Picket takes no host name for a proxy. The network is
 # named after the project, which COMPOSE_PROJECT_NAME can change, so read it from the container.
 inside_address() {
+    service=$1
     docker inspect -f '{{(index .NetworkSettings.Networks (printf "%s_inside" (index .Config.Labels "com.docker.compose.project"))).IPAddress}}' \
-        "$(compose ps -q "$1")"
+        "$(compose ps -q "$service")"
 }
 connect=$(inside_address connect-proxy):3128
 socks=$(inside_address socks-proxy):1080
