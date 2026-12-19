@@ -2945,6 +2945,13 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   width: 15px;
   height: 15px;
   flex: none;
+  cursor: pointer;
+}
+:is(.editor, .inline-edit) input[type="checkbox"]:disabled {
+  cursor: default;
+}
+:is(.editor, .inline-edit) label:has(> input[type="checkbox"]:not(:disabled)) {
+  cursor: pointer;
 }
 @container workspace (max-width:475px) {
   .page-heading:has(.action) {

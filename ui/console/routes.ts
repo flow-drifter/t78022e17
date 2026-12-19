@@ -262,7 +262,7 @@ function trimSlashes(value: string): string {
   return value.slice(start, end);
 }
 
-const LIVE_CREATE_PAGES = new Set<Page>(["secrets", "stores", "proxies", "queues"]);
+const LIVE_CREATE_PAGES = new Set<Page>(["zones", "secrets", "stores", "proxies", "queues"]);
 
 export function readLiveRoute(loc: Pick<Location, "pathname" | "search"> = window.location): LiveRoute {
   const rawPath = trimSlashes(loc.pathname);
