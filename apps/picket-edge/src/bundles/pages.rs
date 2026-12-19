@@ -413,7 +413,6 @@ impl RefetchQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::PoisonError;
 
     #[tokio::test]
     async fn a_pending_retry_keeps_its_slot_at_capacity() {

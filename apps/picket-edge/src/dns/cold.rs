@@ -314,7 +314,6 @@ impl ColdHealth {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::PoisonError;
 
     fn cold(budget_ms: u64, hold_ms: u64) -> (Arc<Cold>, Arc<Conditions>) {
         let (producer, rx) = crate::logs::LogProducer::new("b".into(), Arc::default());

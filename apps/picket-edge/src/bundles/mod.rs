@@ -7605,7 +7605,6 @@ fn cold_files_of(head: &Head, out: &mut Vec<String>, manifest: impl Fn(&str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::PoisonError;
 
     fn maps(h: &str) -> ConfigMaps {
         ConfigMaps {

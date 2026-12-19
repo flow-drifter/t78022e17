@@ -190,7 +190,8 @@ function verifyCore(port) {
   if (port === EDGE) return { ca: fs.readFileSync(path.join(data, "identity", "core.crt")), servername: "picket-core" };
   const dir = path.join(port === W2 ? data2 : data, "lanca");
   const web = new crypto.X509Certificate(fs.readFileSync(path.join(dir, "web.crt")));
-  const name = web.subjectAltName?.split(", ").find((n) => n.startsWith("DNS:"))?.slice(4);
+  // The first name without a wildcard, as core-curl.sh picks.
+  const name = web.subjectAltName?.split(", ").find((n) => n.startsWith("DNS:") && !n.startsWith("DNS:*"))?.slice(4);
   if (!name) throw new Error(`${dir}/web.crt carries no DNS name`);
   return { ca: fs.readFileSync(path.join(dir, "ca.crt")), servername: name };
 }

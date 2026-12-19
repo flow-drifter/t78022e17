@@ -38,18 +38,20 @@ export function parseTime(t: TimeInput): Date | null {
 }
 
 /** Orders core's timestamps (RFC 3339, microseconds, e.g. save times); null (none, unknown) first. */
-export function timeOrder(a: string | null | undefined = null, b: string | null | undefined = null): number {
-  if (a === b) return 0;
-  if (a === null) return -1;
-  if (b === null) return 1;
-  const ms = Date.parse(a) - Date.parse(b);
+export function timeOrder(a: string | null | undefined, b: string | null | undefined): number {
+  const x = a ?? null;
+  const y = b ?? null;
+  if (x === y) return 0;
+  if (x === null) return -1;
+  if (y === null) return 1;
+  const ms = Date.parse(x) - Date.parse(y);
   if (ms !== 0 && !Number.isNaN(ms)) return Math.sign(ms);
   const frac = (t: string) => (/\.(\d+)/.exec(t)?.[1] ?? "").padEnd(9, "0");
-  const [fa, fb] = [frac(a), frac(b)];
+  const [fa, fb] = [frac(x), frac(y)];
   return Number(fa > fb) - Number(fa < fb);
 }
 
-export function formatTime(t: string | number | null | undefined): string {
+export function formatTime(t: TimeInput): string {
   const d = parseTime(t);
   if (!d) return "—";
   return d.toLocaleString(undefined, {
@@ -62,7 +64,7 @@ export function formatTime(t: string | number | null | undefined): string {
   });
 }
 
-export function formatRelative(t: string | number | null | undefined, now = Date.now()): string {
+export function formatRelative(t: TimeInput, now = Date.now()): string {
   const d = parseTime(t);
   if (!d) return "—";
   const diff = (d.getTime() - now) / 1000;

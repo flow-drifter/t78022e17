@@ -6024,7 +6024,6 @@ mod tests {
     use crate::dns::FwAddr;
     use crate::dns::profiles::DeviceKey;
     use picket_api::edge_config::ProfileFirewall;
-    use std::sync::PoisonError;
 
     mod acks;
     mod confirm;
