@@ -442,6 +442,7 @@ export const EDGE_CONDITION: Terms = {
   oom_killed: { label: "The edge was killed for lack of memory", help: "It answered nothing until it restarted. After three such kills during the same configuration and bundle versions it stops trying them and keeps filtering with what it ran before." },
   external_health_failed: { label: "An external health check failed", help: "A local external health check drop-in reported a failure, stopped reporting, or could not be read." },
   external_health_repaired: { label: "An external health check repaired drift", help: "A local external health check drop-in detected drift and repaired it automatically." },
+  ap_guard_deploy_failed: { label: "AP guard deployment failed", help: "The edge could not deploy or update picket-unifi-guard on a supported UniFi AP." },
 };
 
 /** Why an edge cannot use its secrets (`secrets_unavailable`'s `reason`). */
@@ -634,6 +635,7 @@ export const ALERT_KIND: Record<string, string> = {
   edge_proxy_unreachable: "An edge cannot reach a proxy",
   edge_external_health_failed: "An edge's external health check failed",
   edge_external_health_repaired: "An edge's external health check repaired drift",
+  edge_ap_guard_deploy_failed: "AP guard deployment failed",
   proxy_unreachable: "Core cannot reach a proxy",
   edge_ssd_unavailable: "An edge's disk is unavailable",
   edge_diag_off_ssd: "An edge's diagnostics are off its SSD",

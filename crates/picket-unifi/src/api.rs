@@ -264,8 +264,38 @@ pub struct WDevice {
     pub is_access_point: Option<bool>,
     pub lldp_table: serde_json::Value,
     pub device_mode_override: Option<String>,
+    /// CPU architecture reported by `stat/device` (e.g. `aarch64`), when present.
+    pub architecture: Option<String>,
+    /// Device SSH host key fingerprint reported by `stat/device`, when present.
+    pub x_ssh_hostkey_fingerprint: Option<String>,
     /// A switch's ports, for their labels.
     pub port_table: Vec<WPort>,
+}
+
+/// Site `mgmt` setting from `get/setting`, holding UniFi device SSH credentials.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct WMgmtSetting {
+    pub key: String,
+    pub x_ssh_enabled: Option<bool>,
+    pub x_ssh_auth_password_enabled: Option<bool>,
+    pub x_ssh_username: Option<String>,
+    pub x_ssh_password: Option<String>,
+}
+
+impl std::fmt::Debug for WMgmtSetting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WMgmtSetting")
+            .field("key", &self.key)
+            .field("x_ssh_enabled", &self.x_ssh_enabled)
+            .field("x_ssh_auth_password_enabled", &self.x_ssh_auth_password_enabled)
+            .field("x_ssh_username", &self.x_ssh_username)
+            .field(
+                "has_password",
+                &self.x_ssh_password.as_ref().is_some_and(|p| !p.is_empty()),
+            )
+            .finish()
+    }
 }
 
 /// One port of a switch's `port_table`.

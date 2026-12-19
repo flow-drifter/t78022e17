@@ -726,6 +726,11 @@ impl Publisher {
                 .requests
                 .controller_nat_rules
                 .clone_from(&es.requests.controller_nat_rules);
+            manifest.guard_release.clone_from(&es.guard_release);
+            manifest
+                .requests
+                .ap_guard_targets
+                .clone_from(&es.requests.ap_guard_targets);
             let mut config = (*p.config).clone();
             let mut config_changed = super::render::withdraw_networks(&mut config, es);
             // A held config cannot keep polling a replaced or removed controller while Core
@@ -882,11 +887,13 @@ impl Publisher {
         requests.controller_authority = crate::unifi::authority(&shared.unifi, def);
         (requests.controller_nat, requests.controller_nat_rules) =
             crate::unifi::nat::requests(&shared.unifi, &shared.model, def);
+        requests.ap_guard_targets = crate::unifi::ap_guard_targets(&shared.unifi, edge);
         Ok(EdgeState {
             lookup_modules: hello.map(|h| h.lookup_modules.clone()),
             bundle_heads,
             verdict_set_heads: shared.verdict_sets.clone(),
             release: shared.release.clone(),
+            guard_release: shared.guard_release.clone(),
             running: EdgeRunning {
                 version: hello.map(|h| h.edge_version.clone()),
                 arch: hello.map(|h| h.arch.clone()),
@@ -1489,11 +1496,11 @@ impl Publisher {
         }
         let publisher = state.edges.publisher.clone();
         let mut named = policy.map(Published::named).unwrap_or_default();
-        named.push((
-            "release",
-            String::new(),
-            release.map(|r| r.version.clone()).unwrap_or_default(),
-        ));
+        let release_version = release
+            .map(|r| r.version.clone())
+            .or_else(|| policy.and_then(|p| p.manifest.guard_release.as_ref().map(|g| g.version.clone())))
+            .unwrap_or_default();
+        named.push(("release", String::new(), release_version));
         let (edge, id) = (edge.to_string(), id.to_string());
         let clock = state.clock.clone();
         state
@@ -1849,6 +1856,7 @@ pub struct SharedInputs {
     /// provider's set; edge.md §17), by provider.
     pub verdict_overlays: BTreeMap<String, u64>,
     pub release: Option<crate::edges::render::ReleaseInput>,
+    pub guard_release: Option<picket_api::edge_config::GuardReleaseOffer>,
     /// The LAN CA's current root (`EdgeConfig.lanca_root`, core.md §11).
     pub lanca_root: String,
     /// The administration port this core run actually bound (`state.services`), for `EdgeConfig.core_ui`.
@@ -1979,6 +1987,7 @@ impl SharedInputs {
             verdict_overlays,
             verdict_directories,
             release: state.edges.releases.offer(),
+            guard_release: state.edges.releases.guard_offer(),
             lanca_root: state.lanca.load().fingerprint(),
             web_listener: state
                 .services
@@ -2547,6 +2556,7 @@ mod tests {
             verdict_directories: 0,
             verdict_overlays: BTreeMap::new(),
             release: None,
+            guard_release: None,
             lanca_root: String::new(),
             web_listener: None,
             core_ips: Vec::new(),

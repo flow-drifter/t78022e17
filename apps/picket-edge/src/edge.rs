@@ -142,6 +142,10 @@ pub struct Edge {
     pub log_control: Arc<LogControl>,
     pub metrics: Arc<Metrics>,
     pub conditions: Arc<Conditions>,
+    /// Local and AP external health snapshots reported to core alongside conditions.
+    pub external_health: Arc<crate::external_health::ExternalHealthStore>,
+    /// Core-driven AP guard desired state and worker wakeup.
+    pub ap_guard: Arc<crate::ap_guard::ApGuard>,
     pub clock: Arc<Clock>,
     pub storage: Arc<Storage>,
     pub allows: Arc<AllowsStore>,

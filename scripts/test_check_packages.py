@@ -398,6 +398,7 @@ sign_in "https://127.0.0.1:8443" "{pw_file}"
         self.assertNotIn(".symtab", sections)
         for rel_path in (
             "egress.example.json",
+            "egress.ap.example.json",
             "README.md",
             "systemd/picket-unifi-guard.service",
             "systemd/picket-unifi-guard-files.service",

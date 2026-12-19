@@ -1,3 +1,4 @@
+mod bluetooth;
 mod check;
 mod config;
 mod csp;
@@ -19,13 +20,14 @@ use clap::{Parser, Subcommand};
 
 use crate::check::{
     BACKSTOP_SNAT_WAIT_ATTEMPTS, clear_stale_default_status, format_ip_list, format_probe_outcome_line,
-    remove_public_status_file, run_check, run_probe_connect, wait_backstop_snat,
+    remove_public_status_file, run_check, run_check_ap, run_probe_connect, wait_backstop_snat,
     write_startup_failure_status,
 };
 use crate::config::{
     DEFAULT_BLACKHOLE_IPV4, DEFAULT_CONFIG_PATH, DEFAULT_INSTALL_DIR, DEFAULT_PUBLIC_STATUS_FILE,
-    DEFAULT_STATUS_FILE, DEFAULT_SYSTEMD_DIR, GuardConfig, Mode, ResolvedUids, load_config,
-    parse_probe_target, resolve_uids, set_console_ui_enabled,
+    DEFAULT_STATUS_FILE, DEFAULT_SYSTEMD_DIR, DEFAULT_UBNTHAL_SYSTEM_INFO, GuardConfig, Mode, ResolvedUids,
+    Role, detect_unifi_model, load_config, parse_probe_target, resolve_uids, set_console_ui_enabled,
+    verify_ap_model_supported,
 };
 use crate::files::{
     ApplyFilesOptions, ManagedFilePaths, apply_managed_files, cleanup_untracked_host_files_with,
@@ -65,7 +67,7 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Reconcile add-only UniFi OS integration files (nginx CSP/badge/UIDB, Core override, log filters).
+    /// Reconcile add-only UniFi OS integration files (nginx CSP/badge/UIDB, Core override, log filters, Bluetooth block).
     ApplyFiles {
         /// Print rendered integration files without modifying disk or reloading daemons.
         #[arg(long)]
@@ -76,6 +78,9 @@ enum Commands {
         /// Only reconcile /data/unifi-core/config/http/* files (used by unifi-core ExecStartPre).
         #[arg(long)]
         http_only: bool,
+        /// Allow AP role on a UniFi model outside the tested AP allowlist.
+        #[arg(long)]
+        allow_untested_model: bool,
     },
     /// Remove managed UniFi OS integration files without touching firewall rules.
     RemoveFiles,
@@ -97,6 +102,9 @@ enum Commands {
         /// Automatically re-apply rules if hook/chain or Layer 2 gateway-IP drift is detected.
         #[arg(long)]
         repair: bool,
+        /// Allow AP role on a UniFi model outside the tested AP allowlist.
+        #[arg(long)]
+        allow_untested_model: bool,
     },
     /// Provision Layer 2 UniFi SNAT backstop, Custom WAN SLA, and NTP via X-API-KEY.
     ProvisionUnifi {
@@ -150,7 +158,7 @@ enum Commands {
         )]
         debounce_secs: u64,
     },
-    /// Install binary, default config, and systemd units on the gateway.
+    /// Install binary, default config, and systemd units on the gateway or supported AP.
     Install {
         /// Target installation directory.
         #[arg(long, default_value = DEFAULT_INSTALL_DIR)]
@@ -161,6 +169,12 @@ enum Commands {
         /// Write unit files without running systemctl daemon-reload / enable.
         #[arg(long)]
         no_enable: bool,
+        /// Deployment role ("gateway" or "ap"). Defaults to the config's role if present, else "gateway".
+        #[arg(long)]
+        role: Option<String>,
+        /// Allow AP role on a UniFi model outside the tested AP allowlist.
+        #[arg(long)]
+        allow_untested_model: bool,
     },
     /// Disable systemd units, remove health status drop-in, and remove iptables rules.
     Uninstall {
@@ -222,6 +236,10 @@ fn cmd_apply(config_path: &Path, dry_run: bool) -> Result<bool> {
             return Err(err);
         }
     };
+    if cfg.role == Role::Ap {
+        println!("Skipping gateway iptables firewall apply (role=ap).");
+        return Ok(true);
+    }
     let uids = match resolve_uids(&cfg) {
         Ok(u) => u,
         Err(err) => {
@@ -253,8 +271,20 @@ fn cmd_apply(config_path: &Path, dry_run: bool) -> Result<bool> {
     Ok(true)
 }
 
-fn cmd_apply_files(config_path: &Path, dry_run: bool, no_reload: bool, http_only: bool) -> Result<bool> {
+fn cmd_apply_files(
+    config_path: &Path,
+    dry_run: bool,
+    no_reload: bool,
+    http_only: bool,
+    allow_untested_model: bool,
+) -> Result<bool> {
     let cfg = load_config(config_path)?;
+    if cfg.role == Role::Ap {
+        let _ = verify_ap_model_supported(
+            allow_untested_model || cfg.allow_untested_model,
+            Path::new(DEFAULT_UBNTHAL_SYSTEM_INFO),
+        )?;
+    }
     let state_path = state_path_for(config_path);
     let summary = apply_managed_files(
         &cfg,
@@ -302,10 +332,14 @@ fn cmd_apply_files(config_path: &Path, dry_run: bool, no_reload: bool, http_only
         println!("Reloaded nginx.");
     }
     if summary.systemd_reloaded {
-        println!(
-            "Reloaded systemd daemon configuration \
-             (restart mcagent.service / linkcheck.service or reboot to apply filters to running instances)."
-        );
+        if summary.systemd_logfilters_changed {
+            println!(
+                "Reloaded systemd daemon configuration \
+                 (restart mcagent.service / linkcheck.service or reboot to apply filters to running instances)."
+            );
+        } else {
+            println!("Reloaded systemd daemon configuration.");
+        }
     }
     if summary.override_changed {
         println!(
@@ -315,6 +349,45 @@ fn cmd_apply_files(config_path: &Path, dry_run: bool, no_reload: bool, http_only
     }
     if summary.syslog_ng_reloaded {
         println!("Reloaded syslog-ng.");
+    }
+    if summary.udev_reloaded {
+        println!("Reloaded udev rules.");
+    }
+    if !summary.bluetooth_enforced.services_stopped.is_empty() {
+        println!(
+            "Stopped Bluetooth service(s): {}.",
+            summary.bluetooth_enforced.services_stopped.join(", ")
+        );
+    }
+    if !summary.bluetooth_enforced.rfkill_blocked.is_empty() {
+        println!(
+            "Soft-blocked Bluetooth rfkill switch(es): {}.",
+            summary.bluetooth_enforced.rfkill_blocked.join(", ")
+        );
+    }
+    if !summary.bluetooth_enforced.remoteproc_stopped.is_empty() {
+        println!(
+            "Stopped Bluetooth remoteproc(s): {}.",
+            summary.bluetooth_enforced.remoteproc_stopped.join(", ")
+        );
+    }
+    if !summary.bluetooth_enforced.usb_deauthorized.is_empty() {
+        println!(
+            "Deauthorized USB Bluetooth device(s): {}.",
+            summary.bluetooth_enforced.usb_deauthorized.join(", ")
+        );
+    }
+    if !summary.bluetooth_enforced.hci_downed.is_empty() {
+        println!(
+            "Brought down Bluetooth HCI adapter(s): {}.",
+            summary.bluetooth_enforced.hci_downed.join(", ")
+        );
+    }
+    if !summary.bluetooth_enforced.modules_unloaded.is_empty() {
+        println!(
+            "Unloaded Bluetooth kernel module(s): {}.",
+            summary.bluetooth_enforced.modules_unloaded.join(", ")
+        );
     }
     Ok(true)
 }
@@ -409,7 +482,7 @@ fn cmd_console_ui(config_path: &Path, enabled: bool, target: ConsoleUiTarget) ->
     Ok(true)
 }
 
-fn cmd_check(config_path: &Path, repair: bool) -> Result<bool> {
+fn cmd_check(config_path: &Path, repair: bool, allow_untested_model: bool) -> Result<bool> {
     let cfg = match load_config(config_path) {
         Ok(c) => c,
         Err(err) => {
@@ -422,6 +495,22 @@ fn cmd_check(config_path: &Path, repair: bool) -> Result<bool> {
             return Err(err);
         }
     };
+    let state_path = state_path_for(config_path);
+    if cfg.role == Role::Ap {
+        if let Err(err) = verify_ap_model_supported(
+            allow_untested_model || cfg.allow_untested_model,
+            Path::new(DEFAULT_UBNTHAL_SYSTEM_INFO),
+        ) {
+            record_failure_if_enabled(
+                cfg.check.status_file.as_deref(),
+                false,
+                cfg.mode,
+                &format!("check failed model verification: {err:#}"),
+            );
+            return Err(err);
+        }
+        return run_check_ap(&cfg, repair, &state_path);
+    }
     let uids = match resolve_uids(&cfg) {
         Ok(u) => u,
         Err(err) => {
@@ -434,17 +523,31 @@ fn cmd_check(config_path: &Path, repair: bool) -> Result<bool> {
             return Err(err);
         }
     };
-    let state_path = state_path_for(config_path);
     run_check(&cfg, &uids, repair, &state_path)
 }
 
 fn write_status(
     cfg: &GuardConfig,
-    uids: &ResolvedUids,
+    uids: Option<&ResolvedUids>,
     state_path: &Path,
     out: &mut impl std::io::Write,
 ) -> std::io::Result<()> {
-    print_status(cfg, uids, out)?;
+    match (cfg.role, uids) {
+        (Role::Gateway, Some(resolved)) => print_status(cfg, resolved, out)?,
+        (Role::Ap, _) => {
+            writeln!(out, "=== Picket UniFi Guard (role=ap) ===")?;
+            if let Ok(Some(model)) = detect_unifi_model(Path::new(DEFAULT_UBNTHAL_SYSTEM_INFO)) {
+                writeln!(
+                    out,
+                    "model: {} (systemid={}, tested={})",
+                    model.shortname,
+                    model.system_id,
+                    model.is_tested_ap()
+                )?;
+            }
+        }
+        (Role::Gateway, None) => {}
+    }
     print_managed_files_status(cfg, state_path, out)?;
     if let Some(status_path) = &cfg.check.status_file
         && let Ok(text) = std::fs::read_to_string(status_path)
@@ -468,10 +571,13 @@ fn finish_status_output(res: std::io::Result<()>) -> Result<bool> {
 
 fn cmd_status(config_path: &Path) -> Result<bool> {
     let cfg = load_config(config_path)?;
-    let uids = resolve_uids(&cfg)?;
+    let uids = match cfg.role {
+        Role::Gateway => Some(resolve_uids(&cfg)?),
+        Role::Ap => None,
+    };
     let state_path = state_path_for(config_path);
     let mut out = std::io::stdout().lock();
-    finish_status_output(write_status(&cfg, &uids, &state_path, &mut out))
+    finish_status_output(write_status(&cfg, uids.as_ref(), &state_path, &mut out))
 }
 
 fn cmd_provision_unifi(
@@ -631,9 +737,9 @@ fn cmd_cleanup_orphans(
 }
 
 fn cmd_remove(config_path: &Path, force: bool) -> Result<bool> {
-    let blackhole_v4 = match load_config(config_path) {
-        Ok(c) => c.backstop.blackhole_ipv4,
-        Err(_) if force => DEFAULT_BLACKHOLE_IPV4,
+    let (role, blackhole_v4) = match load_config(config_path) {
+        Ok(c) => (c.role, c.backstop.blackhole_ipv4),
+        Err(_) if force => (Role::Gateway, DEFAULT_BLACKHOLE_IPV4),
         Err(err) => {
             return Err(err.context(
                 "cannot load config to check active Layer 2 SNAT backstop before removing rules \
@@ -642,7 +748,9 @@ fn cmd_remove(config_path: &Path, force: bool) -> Result<bool> {
         }
     };
     let state_path = state_path_for(config_path);
-    remove_rules(blackhole_v4, force)?;
+    if role == Role::Gateway {
+        remove_rules(blackhole_v4, force)?;
+    }
     let removed = remove_managed_files(&state_path)?;
     remove_public_status_file(Path::new(DEFAULT_PUBLIC_STATUS_FILE))?;
     if !removed.removed_paths.is_empty() {
@@ -655,15 +763,20 @@ fn cmd_remove(config_path: &Path, force: bool) -> Result<bool> {
 }
 
 fn cmd_uninstall(config_path: &Path, systemd_dir: &Path, force: bool) -> Result<bool> {
-    let (status_path, blackhole_v4) = match load_config(config_path) {
+    let (role, status_path, blackhole_v4) = match load_config(config_path) {
         Ok(c) => (
+            c.role,
             c.check
                 .status_file
                 .map(PathBuf::from)
                 .or_else(|| Some(PathBuf::from(DEFAULT_STATUS_FILE))),
             c.backstop.blackhole_ipv4,
         ),
-        Err(_) if force => (Some(PathBuf::from(DEFAULT_STATUS_FILE)), DEFAULT_BLACKHOLE_IPV4),
+        Err(_) if force => (
+            Role::Gateway,
+            Some(PathBuf::from(DEFAULT_STATUS_FILE)),
+            DEFAULT_BLACKHOLE_IPV4,
+        ),
         Err(err) => {
             return Err(err.context(
                 "cannot load config to check active Layer 2 SNAT backstop before uninstalling \
@@ -677,6 +790,7 @@ fn cmd_uninstall(config_path: &Path, systemd_dir: &Path, force: bool) -> Result<
         status_path.as_deref(),
         blackhole_v4,
         force,
+        role,
         &state_path,
     )?;
     Ok(true)
@@ -689,8 +803,28 @@ fn run(cli: Cli) -> Result<bool> {
             dir,
             systemd_dir,
             no_enable,
+            role,
+            allow_untested_model,
         } => {
-            run_install(&dir, &cli.config, &systemd_dir, !no_enable)?;
+            let existing_cfg = cli
+                .config
+                .try_exists()?
+                .then(|| load_config(&cli.config))
+                .transpose()?;
+            let effective_role = match role {
+                Some(r) => Role::parse(&r)?,
+                None => existing_cfg.as_ref().map_or(Role::Gateway, |c| c.role),
+            };
+            let effective_allow_untested =
+                allow_untested_model || existing_cfg.as_ref().is_some_and(|c| c.allow_untested_model);
+            run_install(
+                &dir,
+                &cli.config,
+                &systemd_dir,
+                !no_enable,
+                effective_role,
+                effective_allow_untested,
+            )?;
             Ok(true)
         }
         Commands::Uninstall { systemd_dir, force } => cmd_uninstall(&cli.config, &systemd_dir, force),
@@ -705,7 +839,8 @@ fn run(cli: Cli) -> Result<bool> {
             dry_run,
             no_reload,
             http_only,
-        } => cmd_apply_files(&cli.config, dry_run, no_reload, http_only),
+            allow_untested_model,
+        } => cmd_apply_files(&cli.config, dry_run, no_reload, http_only, allow_untested_model),
         Commands::RemoveFiles => cmd_remove_files(&cli.config),
         Commands::ConsoleUi { action } => match action {
             ConsoleUiAction::Disable { badge_only, csp_only } => cmd_console_ui(
@@ -720,7 +855,10 @@ fn run(cli: Cli) -> Result<bool> {
             ),
         },
         Commands::Status => cmd_status(&cli.config),
-        Commands::Check { repair } => cmd_check(&cli.config, repair),
+        Commands::Check {
+            repair,
+            allow_untested_model,
+        } => cmd_check(&cli.config, repair, allow_untested_model),
         Commands::ProvisionUnifi {
             api_key_file,
             dry_run,
@@ -804,13 +942,14 @@ mod tests {
             kind: ErrorKind::BrokenPipe,
             fail_on_flush: false,
         };
-        assert!(finish_status_output(write_status(&cfg, &uids, &state_path, &mut broken)).unwrap());
+        assert!(finish_status_output(write_status(&cfg, Some(&uids), &state_path, &mut broken)).unwrap());
 
         let mut denied = FailingWriter {
             kind: ErrorKind::PermissionDenied,
             fail_on_flush: false,
         };
-        let err = finish_status_output(write_status(&cfg, &uids, &state_path, &mut denied)).unwrap_err();
+        let err =
+            finish_status_output(write_status(&cfg, Some(&uids), &state_path, &mut denied)).unwrap_err();
         let io_err = err.downcast_ref::<io::Error>().expect("io error preserved");
         assert_eq!(io_err.kind(), ErrorKind::PermissionDenied);
 

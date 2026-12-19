@@ -30,10 +30,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use picket_api::session::condition_kind::{EXTERNAL_HEALTH_FAILED, EXTERNAL_HEALTH_REPAIRED};
+use arc_swap::ArcSwap;
+use picket_api::session::{
+    ExternalHealthEntry, MAX_EXTERNAL_HEALTH,
+    condition_kind::{EXTERNAL_HEALTH_FAILED, EXTERNAL_HEALTH_REPAIRED},
+};
 use picket_api::time::Timestamp;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 
 use crate::clock::Clock;
 use crate::conditions::{Conditions, Source};
@@ -42,23 +47,59 @@ use crate::conditions::{Conditions, Source};
 pub const DEFAULT_DIR: &str = "/run/picket-health";
 /// Supported report schema version.
 pub const SCHEMA_VERSION: u32 = 1;
-/// Most JSON report files inspected in the drop-in directory per scan.
-pub const MAX_DIR_ENTRIES: usize = 64;
+/// Most JSON report files inspected across all drop-in directories per scan.
+pub const MAX_DIR_ENTRIES: usize = MAX_EXTERNAL_HEALTH;
 /// Upper bound on total raw directory entries scanned before filtering `*.json`.
 const MAX_RAW_DIR_ENTRIES: usize = 1024;
 /// Maximum byte length of a single drop-in JSON file.
 pub const MAX_FILE_BYTES: u64 = 64 * 1024;
 const MAX_NAME_CHARS: usize = 64;
+const MAX_VERSION_CHARS: usize = 64;
 const MAX_SUMMARY_BYTES: usize = 256;
 const MAX_DETAIL_ITEMS: usize = 8;
 const MAX_ITEM_BYTES: usize = 200;
 /// Reject report timestamps more than 5 minutes ahead once the edge clock is synchronized.
 const MAX_FUTURE_SKEW_SECS: u64 = 300;
 
+/// Live positive external health entries shared between the watcher and session heartbeats.
+#[derive(Default)]
+pub struct ExternalHealthStore {
+    entries: ArcSwap<Vec<ExternalHealthEntry>>,
+    wake: Notify,
+}
+
+impl ExternalHealthStore {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn snapshot(&self) -> Vec<ExternalHealthEntry> {
+        (**self.entries.load()).clone()
+    }
+
+    pub fn get(&self, name: &str) -> Option<ExternalHealthEntry> {
+        self.entries.load().iter().find(|e| e.name == name).cloned()
+    }
+
+    pub fn update(&self, entries: Vec<ExternalHealthEntry>) {
+        self.entries.store(Arc::new(entries));
+    }
+
+    pub fn wake(&self) {
+        self.wake.notify_one();
+    }
+
+    pub async fn notified(&self) {
+        self.wake.notified().await;
+    }
+}
+
 /// Where the watcher reads external health reports, and how often.
 #[derive(Clone, Debug)]
 pub struct ExternalHealthTuning {
     pub dir: PathBuf,
+    /// Additional drop-in directories (such as `<data_dir>/ap-guards/reports`).
+    pub extra_dirs: Vec<PathBuf>,
     pub every: Duration,
 }
 
@@ -66,6 +107,7 @@ impl Default for ExternalHealthTuning {
     fn default() -> Self {
         Self {
             dir: PathBuf::from(DEFAULT_DIR),
+            extra_dirs: Vec::new(),
             every: Duration::from_secs(60),
         }
     }
@@ -82,6 +124,8 @@ struct ReportFile {
     max_age_secs: Option<u64>,
     #[serde(default)]
     summary: Option<String>,
+    #[serde(default)]
+    guard_version: Option<String>,
     #[serde(default)]
     last_repair_at_unix: Option<u64>,
     #[serde(default)]
@@ -248,106 +292,218 @@ fn report_summary_or(report: &ReportFile, fallback: &str) -> String {
         .unwrap_or_else(|| fallback.to_owned())
 }
 
+fn clean_version(raw: Option<&str>) -> Option<String> {
+    let cleaned: String = raw?
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_graphic())
+        .take(MAX_VERSION_CHARS)
+        .collect();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
 fn classify_report(
     report: ReportFile,
     stem: String,
     now_unix: u64,
     clock_synced: bool,
-) -> Option<(String, &'static str, Value)> {
+) -> (ExternalHealthEntry, Option<(String, &'static str, Value)>) {
     let name = report
         .name
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .map(sanitize_name)
         .unwrap_or(stem);
+    let version = clean_version(report.guard_version.as_deref());
 
     if report.version != SCHEMA_VERSION {
-        return Some((
-            name,
-            EXTERNAL_HEALTH_FAILED,
-            json!({
-                "status": "invalid",
-                "summary": format!("unsupported health report version {}", report.version),
-            }),
-        ));
+        let summary = format!("unsupported health report version {}", report.version);
+        let entry = ExternalHealthEntry {
+            name: name.clone(),
+            status: "invalid".to_owned(),
+            version,
+            summary: Some(summary.clone()),
+            checked_at_unix: report.checked_at_unix,
+            max_age_secs: report.max_age_secs,
+        };
+        return (
+            entry,
+            Some((
+                name,
+                EXTERNAL_HEALTH_FAILED,
+                json!({
+                    "status": "invalid",
+                    "summary": summary,
+                }),
+            )),
+        );
     }
 
     if clock_synced && report.checked_at_unix > now_unix.saturating_add(MAX_FUTURE_SKEW_SECS) {
-        return Some((
-            name,
-            EXTERNAL_HEALTH_FAILED,
-            json!({
-                "status": "invalid",
-                "summary": "health check report timestamp is in the future",
-            }),
-        ));
+        let summary = "health check report timestamp is in the future".to_owned();
+        let entry = ExternalHealthEntry {
+            name: name.clone(),
+            status: "invalid".to_owned(),
+            version,
+            summary: Some(summary.clone()),
+            checked_at_unix: report.checked_at_unix,
+            max_age_secs: report.max_age_secs,
+        };
+        return (
+            entry,
+            Some((
+                name,
+                EXTERNAL_HEALTH_FAILED,
+                json!({
+                    "status": "invalid",
+                    "summary": summary,
+                }),
+            )),
+        );
     }
 
     let stale_limit = report.max_age_secs.filter(|&age| clock_synced && age > 0);
     if let Some(max_age) = stale_limit
         && now_unix > report.checked_at_unix.saturating_add(max_age)
     {
+        let summary = format!("health check report is stale (max age {max_age}s)");
+        let entry = ExternalHealthEntry {
+            name: name.clone(),
+            status: "stale".to_owned(),
+            version,
+            summary: Some(summary.clone()),
+            checked_at_unix: report.checked_at_unix,
+            max_age_secs: report.max_age_secs,
+        };
         // Keep detail stable across scans (no ticking age_secs) so Conditions::set does not
         // emit a fresh `appeared` record on every minute tick while a report remains stale.
-        return Some((
-            name,
-            EXTERNAL_HEALTH_FAILED,
-            json!({
-                "status": "stale",
-                "summary": format!("health check report is stale (max age {max_age}s)"),
-                "max_age_secs": max_age,
-            }),
-        ));
-    }
-
-    match report.status.as_str() {
-        "ok" => None,
-        "repaired" => Some((
-            name,
-            EXTERNAL_HEALTH_REPAIRED,
-            json!({
-                "summary": report_summary_or(&report, "external health check repaired drift"),
-                "repaired_issues": cap_list(&report.repaired_issues),
-                "repair_count": report.repair_count.unwrap_or(1),
-                "last_repair_at_unix": report.last_repair_at_unix.unwrap_or(report.checked_at_unix),
-            }),
-        )),
-        "failed" => {
-            // Omit checked_at_unix so repeated failing runs with identical failures do not
-            // churn condition records on every check interval.
+        return (
+            entry,
             Some((
                 name,
                 EXTERNAL_HEALTH_FAILED,
                 json!({
-                    "status": "failed",
-                    "summary": report_summary_or(&report, "external health check failed"),
-                    "failures": cap_list(&report.failures),
+                    "status": "stale",
+                    "summary": summary,
+                    "max_age_secs": max_age,
                 }),
-            ))
+            )),
+        );
+    }
+
+    match report.status.as_str() {
+        "ok" => {
+            let entry = ExternalHealthEntry {
+                name,
+                status: "ok".to_owned(),
+                version,
+                summary: report
+                    .summary
+                    .as_deref()
+                    .map(|s| cap_text(s, MAX_SUMMARY_BYTES))
+                    .filter(|s| !s.is_empty()),
+                checked_at_unix: report.checked_at_unix,
+                max_age_secs: report.max_age_secs,
+            };
+            (entry, None)
         }
-        other => Some((
-            name,
-            EXTERNAL_HEALTH_FAILED,
-            json!({
-                "status": "invalid",
-                "summary": cap_text(&format!("unknown health status {other:?}"), MAX_SUMMARY_BYTES),
-            }),
-        )),
+        "repaired" => {
+            let summary = report_summary_or(&report, "external health check repaired drift");
+            let entry = ExternalHealthEntry {
+                name: name.clone(),
+                status: "repaired".to_owned(),
+                version,
+                summary: Some(summary.clone()),
+                checked_at_unix: report.checked_at_unix,
+                max_age_secs: report.max_age_secs,
+            };
+            (
+                entry,
+                Some((
+                    name,
+                    EXTERNAL_HEALTH_REPAIRED,
+                    json!({
+                        "summary": summary,
+                        "repaired_issues": cap_list(&report.repaired_issues),
+                        "repair_count": report.repair_count.unwrap_or(1),
+                        "last_repair_at_unix": report.last_repair_at_unix.unwrap_or(report.checked_at_unix),
+                    }),
+                )),
+            )
+        }
+        "failed" => {
+            let summary = report_summary_or(&report, "external health check failed");
+            let entry = ExternalHealthEntry {
+                name: name.clone(),
+                status: "failed".to_owned(),
+                version,
+                summary: Some(summary.clone()),
+                checked_at_unix: report.checked_at_unix,
+                max_age_secs: report.max_age_secs,
+            };
+            // Omit checked_at_unix so repeated failing runs with identical failures do not
+            // churn condition records on every check interval.
+            (
+                entry,
+                Some((
+                    name,
+                    EXTERNAL_HEALTH_FAILED,
+                    json!({
+                        "status": "failed",
+                        "summary": summary,
+                        "failures": cap_list(&report.failures),
+                    }),
+                )),
+            )
+        }
+        other => {
+            let summary = cap_text(&format!("unknown health status {other:?}"), MAX_SUMMARY_BYTES);
+            let entry = ExternalHealthEntry {
+                name: name.clone(),
+                status: "invalid".to_owned(),
+                version,
+                summary: Some(summary.clone()),
+                checked_at_unix: report.checked_at_unix,
+                max_age_secs: report.max_age_secs,
+            };
+            (
+                entry,
+                Some((
+                    name,
+                    EXTERNAL_HEALTH_FAILED,
+                    json!({
+                        "status": "invalid",
+                        "summary": summary,
+                    }),
+                )),
+            )
+        }
     }
 }
 
-/// Scans `t.dir` for `*.json` health reports and returns `Some(findings)` when the directory
-/// was absent or readable, or `None` when the directory itself could not be read (so callers
-/// preserve existing conditions instead of silently clearing them).
-pub fn findings(
+/// Scans `t.dir` and `t.extra_dirs` for `*.json` health reports, returning both alert findings
+/// and positive status/version entries when directories were absent or readable.
+pub fn scan_all(
     t: &ExternalHealthTuning,
     now_unix: u64,
     clock_synced: bool,
     warnings: &mut Vec<(PathBuf, String)>,
-) -> Option<Vec<Finding>> {
-    let entries = collect_json_entries(&t.dir, warnings)?;
+) -> Option<(Vec<Finding>, Vec<ExternalHealthEntry>)> {
+    let mut entries = Vec::new();
+    for dir in std::iter::once(&t.dir).chain(t.extra_dirs.iter()) {
+        let dir_entries = collect_json_entries(dir, warnings)?;
+        entries.extend(dir_entries);
+        if entries.len() > MAX_DIR_ENTRIES {
+            warnings.push((
+                dir.to_path_buf(),
+                format!("external health dirs exceed {MAX_DIR_ENTRIES} JSON reports; preserving prior state"),
+            ));
+            return None;
+        }
+    }
 
     let mut by_key: BTreeMap<String, (&'static str, Value)> = BTreeMap::new();
+    let mut summaries: BTreeMap<String, ExternalHealthEntry> = BTreeMap::new();
     for path in entries {
         let stem = path
             .file_stem()
@@ -358,6 +514,17 @@ pub fn findings(
         let bytes = match read_report_bytes(&path, warnings) {
             ReadReport::Skip => continue,
             ReadReport::Invalid(summary) => {
+                summaries.insert(
+                    stem.clone(),
+                    ExternalHealthEntry {
+                        name: stem.clone(),
+                        status: "invalid".to_owned(),
+                        version: None,
+                        summary: Some(summary.clone()),
+                        checked_at_unix: 0,
+                        max_age_secs: None,
+                    },
+                );
                 insert_finding(
                     &mut by_key,
                     stem,
@@ -372,30 +539,90 @@ pub fn findings(
         let report: ReportFile = match serde_json::from_slice(&bytes) {
             Ok(r) => r,
             Err(e) => {
+                let summary = cap_text(&format!("invalid health report JSON: {e}"), MAX_SUMMARY_BYTES);
+                summaries.insert(
+                    stem.clone(),
+                    ExternalHealthEntry {
+                        name: stem.clone(),
+                        status: "invalid".to_owned(),
+                        version: None,
+                        summary: Some(summary.clone()),
+                        checked_at_unix: 0,
+                        max_age_secs: None,
+                    },
+                );
                 insert_finding(
                     &mut by_key,
                     stem,
                     EXTERNAL_HEALTH_FAILED,
                     json!({
                         "status": "invalid",
-                        "summary": cap_text(&format!("invalid health report JSON: {e}"), MAX_SUMMARY_BYTES),
+                        "summary": summary,
                     }),
                 );
                 continue;
             }
         };
 
-        if let Some((name, kind, detail)) = classify_report(report, stem, now_unix, clock_synced) {
+        let (entry, finding) = classify_report(report, stem, now_unix, clock_synced);
+        let name_key = entry.name.clone();
+        match summaries.get(&name_key) {
+            Some(prev) if prev.status == "failed" || prev.status == "invalid" || prev.status == "stale" => {}
+            _ => {
+                summaries.insert(name_key, entry);
+            }
+        }
+        if let Some((name, kind, detail)) = finding {
             insert_finding(&mut by_key, name, kind, detail);
         }
     }
 
-    Some(
-        by_key
-            .into_iter()
-            .map(|(name, (kind, detail))| (kind.to_owned(), Some(name), Some(detail)))
-            .collect(),
-    )
+    let findings = by_key
+        .into_iter()
+        .map(|(name, (kind, detail))| (kind.to_owned(), Some(name), Some(detail)))
+        .collect();
+    let entries_out = summaries.into_values().take(MAX_EXTERNAL_HEALTH).collect();
+    Some((findings, entries_out))
+}
+
+/// Scans `t.dir` for `*.json` health reports and returns `Some(findings)` when the directory
+/// was absent or readable, or `None` when the directory itself could not be read (so callers
+/// preserve existing conditions instead of silently clearing them).
+pub fn findings(
+    t: &ExternalHealthTuning,
+    now_unix: u64,
+    clock_synced: bool,
+    warnings: &mut Vec<(PathBuf, String)>,
+) -> Option<Vec<Finding>> {
+    scan_all(t, now_unix, clock_synced, warnings).map(|(f, _)| f)
+}
+
+/// Runs one scan, syncing conditions and updating the positive external health store.
+pub fn check_with_store(
+    conditions: &Conditions,
+    store: Option<&ExternalHealthStore>,
+    t: &ExternalHealthTuning,
+    now_unix: u64,
+    clock_synced: bool,
+    warned: &mut HashSet<PathBuf>,
+) {
+    let mut warnings = Vec::new();
+    if let Some((current, summaries)) = scan_all(t, now_unix, clock_synced, &mut warnings) {
+        conditions.sync_kinds(
+            Source::ExternalHealth,
+            &[EXTERNAL_HEALTH_FAILED, EXTERNAL_HEALTH_REPAIRED],
+            &current,
+        );
+        if let Some(store) = store {
+            store.update(summaries);
+        }
+    }
+    warned.retain(|p| warnings.iter().any(|(w, _)| w == p));
+    for (path, msg) in warnings {
+        if warned.insert(path.clone()) {
+            tracing::warn!("external health check ({}): {msg}", path.display());
+        }
+    }
 }
 
 /// Runs one scan and syncs [`EXTERNAL_HEALTH_FAILED`] and [`EXTERNAL_HEALTH_REPAIRED`].
@@ -406,25 +633,13 @@ pub fn check(
     clock_synced: bool,
     warned: &mut HashSet<PathBuf>,
 ) {
-    let mut warnings = Vec::new();
-    if let Some(current) = findings(t, now_unix, clock_synced, &mut warnings) {
-        conditions.sync_kinds(
-            Source::ExternalHealth,
-            &[EXTERNAL_HEALTH_FAILED, EXTERNAL_HEALTH_REPAIRED],
-            &current,
-        );
-    }
-    warned.retain(|p| warnings.iter().any(|(w, _)| w == p));
-    for (path, msg) in warnings {
-        if warned.insert(path.clone()) {
-            tracing::warn!("external health check ({}): {msg}", path.display());
-        }
-    }
+    check_with_store(conditions, None, t, now_unix, clock_synced, warned);
 }
 
-/// Scans at start and every `t.every`.
+/// Scans at start, on store wakeups, and every `t.every`.
 pub async fn run(
     conditions: Arc<Conditions>,
+    store: Arc<ExternalHealthStore>,
     clock: Arc<Clock>,
     t: ExternalHealthTuning,
 ) -> anyhow::Result<()> {
@@ -432,13 +647,16 @@ pub async fn run(
     loop {
         let now_unix = u64::try_from(Timestamp::now().as_second()).unwrap_or(0);
         let synced = clock.synced();
-        let (c, tt) = (Arc::clone(&conditions), t.clone());
+        let (c, s, tt) = (Arc::clone(&conditions), Arc::clone(&store), t.clone());
         warned = tokio::task::spawn_blocking(move || {
-            check(&c, &tt, now_unix, synced, &mut warned);
+            check_with_store(&c, Some(&s), &tt, now_unix, synced, &mut warned);
             warned
         })
         .await?;
-        tokio::time::sleep(t.every).await;
+        tokio::select! {
+            () = tokio::time::sleep(t.every) => {}
+            () = store.notified() => {}
+        }
     }
 }
 
@@ -456,6 +674,7 @@ mod tests {
     fn tuning(dir: &Path) -> ExternalHealthTuning {
         ExternalHealthTuning {
             dir: dir.to_path_buf(),
+            extra_dirs: Vec::new(),
             every: Duration::from_secs(60),
         }
     }
@@ -600,5 +819,44 @@ mod tests {
         assert!(findings(&tuning(dir), 2_000, true, &mut overflow_w).is_none());
         check(&c, &tuning(dir), 2_000, true, &mut warned);
         assert!(c.is_set(EXTERNAL_HEALTH_FAILED, Some("svc-utf8")));
+    }
+
+    #[test]
+    fn check_with_store_tracks_positive_status_and_version_across_extra_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gw_dir = tmp.path().join("gw");
+        let ap_dir = tmp.path().join("ap");
+        std::fs::create_dir_all(&gw_dir).unwrap();
+        std::fs::create_dir_all(&ap_dir).unwrap();
+        std::fs::write(
+            gw_dir.join("picket-unifi-guard.json"),
+            r#"{"version":1,"name":"picket-unifi-guard","status":"ok","guard_version":"0.1.0","checked_at_unix":1990,"max_age_secs":1800,"summary":"guard check passed"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ap_dir.join("picket-unifi-guard-ap-020000000053.json"),
+            r#"{"version":1,"name":"picket-unifi-guard-ap-020000000053","status":"ok","guard_version":"0.1.1","checked_at_unix":1995,"max_age_secs":1800,"summary":"AP guard check passed"}"#,
+        )
+        .unwrap();
+
+        let c = test_conditions();
+        let store = ExternalHealthStore::new();
+        let mut warned = HashSet::new();
+        let t = ExternalHealthTuning {
+            dir: gw_dir,
+            extra_dirs: vec![ap_dir],
+            every: Duration::from_secs(60),
+        };
+        check_with_store(&c, Some(&store), &t, 2_000, true, &mut warned);
+        assert!(c.snapshot().is_empty(), "ok reports raise no alert conditions");
+
+        let snap = store.snapshot();
+        assert_eq!(snap.len(), 2);
+        let gw = store.get("picket-unifi-guard").unwrap();
+        assert_eq!(gw.status, "ok");
+        assert_eq!(gw.version.as_deref(), Some("0.1.0"));
+        let ap = store.get("picket-unifi-guard-ap-020000000053").unwrap();
+        assert_eq!(ap.status, "ok");
+        assert_eq!(ap.version.as_deref(), Some("0.1.1"));
     }
 }

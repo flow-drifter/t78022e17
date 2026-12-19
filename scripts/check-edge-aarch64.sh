@@ -1,17 +1,16 @@
 #!/bin/sh
-# CI check: build the gateway binaries (edge suite and standalone UniFi egress guard) for
-# aarch64-unknown-linux-gnu against glibc 2.41 (the oldest supported UniFi OS, Debian 13), and
-# check each one:
+# CI check: build the gateway binaries (edge suite against glibc 2.41 for Debian 13 gateways, and
+# standalone UniFi egress/AP guard against glibc 2.31 so it also runs on Debian 11 AP-mode UniFi
+# OS devices such as UX) for aarch64-unknown-linux-gnu, and check each one:
 #   - it is a 64-bit little-endian aarch64 ELF;
-#   - its highest GLIBC_x.y symbol version (`objdump -T`) is at most 2.41;
+#   - its highest GLIBC_x.y symbol version (`objdump -T`) is within its floor (2.41 / 2.31);
 #   - every NEEDED library is in the allowlist below: glibc is the only shared library, TLS is
 #     compiled in (libgcc_s is allowed for Rust's unwinder, though zig links its own statically).
 #
 # Usage: scripts/check-edge-aarch64.sh
-# Builds picket-edge, picket-edge-helper, picket-edge-update, and (in its own invocation to avoid
-# workspace feature unification) picket-unifi-guard with
-# `cargo zigbuild --release --locked --target aarch64-unknown-linux-gnu.2.41` into the usual
-# target directory (CARGO_TARGET_DIR is respected), then checks
+# Builds picket-edge, picket-edge-helper, picket-edge-update against glibc 2.41 and (in its own
+# invocation to avoid workspace feature unification) picket-unifi-guard against glibc 2.31 into the
+# usual target directory (CARGO_TARGET_DIR is respected), then checks
 # <target-dir>/aarch64-unknown-linux-gnu/release/<binary>. Safe to re-run: it writes nothing outside
 # the target directory.
 #
@@ -24,11 +23,15 @@ set -eu
 cd "$(dirname "$0")/.."
 
 rust_target=aarch64-unknown-linux-gnu
-glibc_max=2.41
-zig_target="$rust_target.$glibc_max"
+edge_glibc_max=2.41
+guard_glibc_max=2.31
+edge_zig_target="$rust_target.$edge_glibc_max"
+guard_zig_target="$rust_target.$guard_glibc_max"
 edge_binaries="picket-edge picket-edge-helper picket-edge-update"
 binaries="$edge_binaries picket-unifi-guard"
-needed_allowed="libc.so.6 libm.so.6 libgcc_s.so.1 ld-linux-aarch64.so.1"
+edge_needed_allowed="libc.so.6 libm.so.6 libgcc_s.so.1 ld-linux-aarch64.so.1"
+# glibc < 2.34 splits libpthread.so.0 and libdl.so.2 out of libc.so.6; newer glibc keeps ABI stubs.
+guard_needed_allowed="$edge_needed_allowed libpthread.so.0 libdl.so.2"
 
 fail() {
     echo "check-edge-aarch64: $*" >&2
@@ -74,9 +77,10 @@ set --
 for bin in $edge_binaries; do
     set -- "$@" -p "$bin"
 done
-cargo zigbuild --release --locked --target "$zig_target" "$@"
-# Build picket-unifi-guard in its own invocation so edge features (e.g. tokio/full) don't unify into it.
-cargo zigbuild --release --locked --target "$zig_target" -p picket-unifi-guard
+cargo zigbuild --release --locked --target "$edge_zig_target" "$@"
+# Build picket-unifi-guard in its own invocation against glibc 2.31 (Debian 11 APs such as UX)
+# so edge features (e.g. tokio/full) don't unify into it.
+cargo zigbuild --release --locked --target "$guard_zig_target" -p picket-unifi-guard
 
 target_dir=$(cargo metadata --format-version 1 --no-deps --locked | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
 [ -n "$target_dir" ] || fail "cargo metadata gave no target directory"
@@ -85,6 +89,13 @@ out="$target_dir/$rust_target/release"
 # Checks.
 errors=0
 for bin in $binaries; do
+    if [ "$bin" = "picket-unifi-guard" ]; then
+        glibc_max="$guard_glibc_max"
+        needed_allowed="$guard_needed_allowed"
+    else
+        glibc_max="$edge_glibc_max"
+        needed_allowed="$edge_needed_allowed"
+    fi
     path="$out/$bin"
     if [ ! -f "$path" ]; then
         echo "check-edge-aarch64: $bin: not built at $path" >&2
@@ -134,4 +145,4 @@ done
 if [ "$errors" -ne 0 ]; then
     fail "$errors problem(s) found"
 fi
-echo "check-edge-aarch64: all edge binaries are aarch64, need at most GLIBC_$glibc_max and link only allowlisted libraries"
+echo "check-edge-aarch64: all binaries are aarch64, within their GLIBC floor (edge <= $edge_glibc_max, guard <= $guard_glibc_max), and link only allowlisted libraries"

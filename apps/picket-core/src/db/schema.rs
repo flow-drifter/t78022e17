@@ -177,9 +177,12 @@ pub struct Schema {
 /// `applied_expires_at`, `applied_read_id`) (#748, #809).
 /// Version 67: `ui_account` tracks whether the generated initial password is still in use
 /// (`initial_password`) and the account's saved UI theme override (`theme`, NULL = follow browser).
+/// Version 68: `edge_guard_releases` tracks signed `picket-unifi-guard` binaries bundled for
+/// automated AP guard deployment, and `edge_status.external_health_json` stores positive
+/// external health status and versions reported by edges (#991).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 67,
+    version: 68,
     sql: CORE_SQL,
 };
 
@@ -1158,7 +1161,10 @@ CREATE TABLE edge_status (
     -- interfaces_json: the network interfaces the edge last reported (#125), kept apart from
     -- the heartbeat: a heartbeat carries them only when they changed. Shown in the edge's status
     -- only (they name the device's networks).
-    interfaces_json TEXT
+    interfaces_json TEXT,
+    -- external_health_json: positive status and version entries from local and AP guard health
+    -- checks (#991).
+    external_health_json TEXT
 ) STRICT;
 
 -- An edge's configs (decision record 0131): config_id is the BLAKE3 of body_json, the exact
@@ -1323,6 +1329,18 @@ CREATE TABLE edge_releases (
     added_at TEXT NOT NULL,
     -- unoffered_at: when retention first found no config core may still serve offering the release
     -- (edges::releases; README §2, data in use); NULL while one does. Its rows go 72 h later.
+    unoffered_at TEXT,
+    PRIMARY KEY (version, arch)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE edge_guard_releases (
+    version TEXT NOT NULL,
+    arch TEXT NOT NULL,
+    blob TEXT NOT NULL,
+    binary_blob TEXT NOT NULL,
+    binary_size INTEGER NOT NULL,
+    minisig TEXT NOT NULL,
+    added_at TEXT NOT NULL,
     unoffered_at TEXT,
     PRIMARY KEY (version, arch)
 ) STRICT, WITHOUT ROWID;
@@ -2675,6 +2693,7 @@ mod tests {
         "edge_envelopes",
         "edge_events",
         "edge_grants",
+        "edge_guard_releases",
         "edge_keys",
         "edge_manifests",
         "edge_named",

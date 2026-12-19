@@ -592,6 +592,22 @@ export type AnswerView = {
 };
 
 /**
+ * Outcome state of one edge-executed AP guard deploy/update attempt.
+ */
+export type ApGuardDeployState = 'deployed' | 'failed';
+
+/**
+ * Result of the edge's most recent AP guard deploy/update for one AP MAC.
+ */
+export type ApGuardResult = {
+    at?: string;
+    blake3?: string;
+    error?: string | null;
+    state?: ApGuardDeployState;
+    version?: string;
+};
+
+/**
  * Whether a setting does something, and why not.
  */
 export type Applies = {
@@ -2096,6 +2112,10 @@ export type DeviceView = {
      * The additional profiles it may name over DoH or DoT.
      */
     allowed: Array<string>;
+    /**
+     * CPU architecture reported by `stat/device` (e.g. `aarch64`), when present.
+     */
+    architecture?: string | null;
     connected?: boolean;
     /**
      * The edge whose controller reported it.
@@ -2824,6 +2844,12 @@ export type EdgeStatusView = {
      * `edge_offline`'s delay in seconds.
      */
     alert_after_s: number;
+    /**
+     * Last AP guard deploy/update outcomes reported by the edge, keyed by AP MAC.
+     */
+    ap_guard: {
+        [key: string]: ApGuardResult;
+    };
     conditions: Array<unknown>;
     /**
      * The config core serves the edge now (its id: what the edge reports running).
@@ -2850,6 +2876,10 @@ export type EdgeStatusView = {
     diag_log?: DiagLog | null;
     edge: string;
     events: Array<EventView>;
+    /**
+     * Positive external health status and versions reported by gateway and AP guards.
+     */
+    external_health: Array<ExternalHealthEntry>;
     /**
      * What the edge last reported it keeps.
      */
@@ -3529,6 +3559,22 @@ export type ExportSize = {
      * Bytes of the JSON export, estimated.
      */
     json_bytes: number;
+};
+
+/**
+ * Summary of one external health report (local gateway guard or managed AP guard) reported to
+ * core for positive OK/version visibility alongside condition alerts.
+ */
+export type ExternalHealthEntry = {
+    checked_at_unix?: number;
+    max_age_secs?: number | null;
+    name?: string;
+    /**
+     * `"ok"`, `"repaired"`, `"failed"`, `"stale"`, or `"invalid"`.
+     */
+    status?: string;
+    summary?: string | null;
+    version?: string | null;
 };
 
 export type FailMode = 'open' | 'closed';
@@ -10658,7 +10704,7 @@ export type ListAlertsData = {
         /**
          * An alert kind.
          */
-        kind?: 'dnssec_bogus' | 'upstream_disagrees' | 'category_answered' | 'category_blocked' | 'broad_allow' | 'upstream_invalid_spike' | 'edge_key_mismatch' | 'feed_rules_dropped' | 'feed_redirect_added' | 'ui_auth_failures' | 'edge_offline' | 'edge_update_failed' | 'edge_activation_failed' | 'recovery_unavailable' | 'edge_listener_failed' | 'edge_upstream_down' | 'edge_spool_evicting' | 'edge_memory_low' | 'edge_fw_set_full' | 'edge_fw_repairs' | 'edge_fw_ack_late' | 'edge_fw_drift' | 'edge_helper_unreachable' | 'edge_ssd_unavailable' | 'edge_diag_off_ssd' | 'edge_spool_off_ssd' | 'edge_cold_unchecked' | 'edge_crash_loop' | 'edge_panic' | 'edge_redirect_missing' | 'edge_unifi_conflict' | 'edge_fw_layout_unknown' | 'edge_fw_catch_all' | 'edge_helper_disabled' | 'edge_page_file_refetched' | 'edge_tls_version_refused' | 'edge_firmware_unsupported' | 'edge_firmware_check_failed' | 'edge_secrets_unavailable' | 'edge_oom_killed' | 'edge_unifi_assignment' | 'edge_unifi_nat' | 'edge_unifi_controller' | 'edge_unifi_assignment_conflict' | 'unifi_read_failed' | 'unifi_snapshot_stale' | 'unifi_snapshot_expired' | 'unifi_profile_object' | 'unifi_member_without_client' | 'edge_proxy_unreachable' | 'edge_external_health_failed' | 'edge_external_health_repaired' | 'proxy_unreachable' | 'release_invalid' | 'feed_provider_down' | 'feed_down' | 'feed_stale' | 'feed_added' | 'sqs_queue_down' | 'feed_provider_listing_incomplete' | 'feed_limit_reached' | 'feed_held' | 'feed_rebuilt' | 'bundle_build_failed' | 'bundle_over_budget' | 'bundle_cold_share' | 'broad_block' | 'allow_override' | 'bundle_guardrail' | 'safety_finding' | 'lookup_provider_down' | 'lookup_self_test_failed' | 'dnssec_unavailable' | 'lanca_listener_other_root' | 'trust_store_certificate_expiring' | 'trust_store_certificate_expired' | 'attribution_mismatch' | 'attribution_unavailable' | 'wire_mismatch' | 'transition_false_block' | 'transition_false_allow' | 'core_disk_low' | 'alert_evidence_full';
+        kind?: 'dnssec_bogus' | 'upstream_disagrees' | 'category_answered' | 'category_blocked' | 'broad_allow' | 'upstream_invalid_spike' | 'edge_key_mismatch' | 'feed_rules_dropped' | 'feed_redirect_added' | 'ui_auth_failures' | 'edge_offline' | 'edge_update_failed' | 'edge_activation_failed' | 'recovery_unavailable' | 'edge_listener_failed' | 'edge_upstream_down' | 'edge_spool_evicting' | 'edge_memory_low' | 'edge_fw_set_full' | 'edge_fw_repairs' | 'edge_fw_ack_late' | 'edge_fw_drift' | 'edge_helper_unreachable' | 'edge_ssd_unavailable' | 'edge_diag_off_ssd' | 'edge_spool_off_ssd' | 'edge_cold_unchecked' | 'edge_crash_loop' | 'edge_panic' | 'edge_redirect_missing' | 'edge_unifi_conflict' | 'edge_fw_layout_unknown' | 'edge_fw_catch_all' | 'edge_helper_disabled' | 'edge_page_file_refetched' | 'edge_tls_version_refused' | 'edge_firmware_unsupported' | 'edge_firmware_check_failed' | 'edge_secrets_unavailable' | 'edge_oom_killed' | 'edge_unifi_assignment' | 'edge_unifi_nat' | 'edge_unifi_controller' | 'edge_unifi_assignment_conflict' | 'unifi_read_failed' | 'unifi_snapshot_stale' | 'unifi_snapshot_expired' | 'unifi_profile_object' | 'unifi_member_without_client' | 'edge_proxy_unreachable' | 'edge_external_health_failed' | 'edge_external_health_repaired' | 'edge_ap_guard_deploy_failed' | 'proxy_unreachable' | 'release_invalid' | 'feed_provider_down' | 'feed_down' | 'feed_stale' | 'feed_added' | 'sqs_queue_down' | 'feed_provider_listing_incomplete' | 'feed_limit_reached' | 'feed_held' | 'feed_rebuilt' | 'bundle_build_failed' | 'bundle_over_budget' | 'bundle_cold_share' | 'broad_block' | 'allow_override' | 'bundle_guardrail' | 'safety_finding' | 'lookup_provider_down' | 'lookup_self_test_failed' | 'dnssec_unavailable' | 'lanca_listener_other_root' | 'trust_store_certificate_expiring' | 'trust_store_certificate_expired' | 'attribution_mismatch' | 'attribution_unavailable' | 'wire_mismatch' | 'transition_false_block' | 'transition_false_allow' | 'core_disk_low' | 'alert_evidence_full';
         /**
          * Items per page (default 100, 1 to 500; else 400).
          */
@@ -19605,6 +19651,8 @@ export interface components {
     AllowState: AllowState;
     AllowView: AllowView;
     AnswerView: AnswerView;
+    ApGuardDeployState: ApGuardDeployState;
+    ApGuardResult: ApGuardResult;
     Applies: Applies;
     ApproveEdge: ApproveEdge;
     ArchiveRefusal: ArchiveRefusal;
@@ -19741,6 +19789,7 @@ export interface components {
     Explanation: Explanation;
     ExportSettings: ExportSettings;
     ExportSize: ExportSize;
+    ExternalHealthEntry: ExternalHealthEntry;
     FailMode: FailMode;
     Family: Family;
     FamilyStatus: FamilyStatus;

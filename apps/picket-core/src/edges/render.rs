@@ -80,6 +80,8 @@ pub struct Requests {
     /// (`crate::unifi::nat::requests`).
     pub controller_nat: Vec<picket_api::unifi_nat::NatIntent>,
     pub controller_nat_rules: Vec<picket_api::unifi_nat::NatRule>,
+    /// Tested AP-mode UniFi OS devices that core wants AP guard deployed/updated on.
+    pub ap_guard_targets: Vec<picket_api::edge_config::ApGuardTarget>,
 }
 
 /// Whether an edge may run a synchronous lookup provider of `module`: only once the edge has
@@ -110,6 +112,8 @@ pub struct EdgeState {
     pub verdict_set_heads: BTreeMap<String, String>,
     /// The bundled, verified release (None: no release offered, e.g. `release_invalid`).
     pub release: Option<ReleaseInput>,
+    /// The bundled, verified `picket-unifi-guard` release for AP deployments, if present.
+    pub guard_release: Option<picket_api::edge_config::GuardReleaseOffer>,
     pub running: EdgeRunning,
     pub requests: Requests,
     /// What each secret's source says now, by name (values decrypted by the caller). Render
@@ -1003,6 +1007,7 @@ fn finish(
         bundles: targets.bundles,
         verdict_sets: targets.verdict_sets,
         release,
+        guard_release: state.guard_release.clone(),
         requests: picket_api::edge_config::Requests {
             flush_dns: state.requests.flush_dns.clone(),
             flush_lookups,
@@ -1018,6 +1023,7 @@ fn finish(
             controller_authority: state.requests.controller_authority.clone(),
             controller_nat: state.requests.controller_nat.clone(),
             controller_nat_rules: state.requests.controller_nat_rules.clone(),
+            ap_guard_targets: state.requests.ap_guard_targets.clone(),
         },
         assignment: state.requests.assignment.clone(),
     };

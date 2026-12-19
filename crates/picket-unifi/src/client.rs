@@ -157,6 +157,25 @@ pub fn sha256(b: &[u8]) -> [u8; 32] {
     out
 }
 
+/// Parses a 64-hex-digit SHA-256 leaf-certificate pin into 32 bytes.
+pub fn parse_pin_sha256(hex: &str) -> Result<[u8; 32], Error> {
+    let trimmed = hex.trim();
+    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::new(
+            code::INVALID,
+            "pin_sha256 must be 64 hexadecimal characters",
+        ));
+    }
+    let mut out = [0_u8; 32];
+    for (i, chunk) in trimmed.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+        let s = std::str::from_utf8(chunk)
+            .map_err(|_| Error::new(code::INVALID, "pin_sha256 must be valid ASCII hex"))?;
+        out[i] = u8::from_str_radix(s, 16)
+            .map_err(|_| Error::new(code::INVALID, "pin_sha256 must be 64 hexadecimal characters"))?;
+    }
+    Ok(out)
+}
+
 impl ServerCertVerifier for LeafVerifier {
     fn verify_server_cert(
         &self,
@@ -254,10 +273,44 @@ pub struct Reply {
     pub body: Result<Bytes, Error>,
 }
 
-/// A client for one controller, with at most one connection: calls wait for each other.
+/// Authentication header attached to outbound requests, kept out of `Debug`.
+#[derive(Clone)]
+struct AuthHeader {
+    name: header::HeaderName,
+    value: HeaderValue,
+}
+
+impl AuthHeader {
+    fn api_key(value: &str) -> Result<Self, Error> {
+        let key = ApiKey::new(value)?;
+        Ok(Self {
+            name: header::HeaderName::from_static(API_KEY_HEADER),
+            value: key.0,
+        })
+    }
+
+    fn bearer(token: &str) -> Result<Self, Error> {
+        if token.is_empty() || token.len() > 512 {
+            return Err(Error::new(
+                code::NO_SECRET,
+                "the bearer token isn't a usable header value",
+            ));
+        }
+        let mut v = HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| Error::new(code::NO_SECRET, "the bearer token isn't a usable header value"))?;
+        v.set_sensitive(true);
+        Ok(Self {
+            name: header::AUTHORIZATION,
+            value: v,
+        })
+    }
+}
+
+/// A client for one controller or pinned HTTP endpoint, with at most one connection: calls wait
+/// for each other.
 pub struct Client {
     origin: Origin,
-    key: ApiKey,
+    auth: AuthHeader,
     tls: Arc<ClientConfig>,
     user_agent: HeaderValue,
     conn: tokio::sync::Mutex<Option<SendRequest<Full<Bytes>>>>,
@@ -287,6 +340,15 @@ fn untrusted(e: &std::io::Error) -> bool {
 impl Client {
     /// `user_agent` is the program and its version.
     pub fn new(url: &str, api_key: &str, trust: Trust, user_agent: &str) -> Result<Self, Error> {
+        Self::with_auth(url, AuthHeader::api_key(api_key)?, trust, user_agent)
+    }
+
+    /// Client authenticating with `Authorization: Bearer <token>` instead of `X-API-KEY`.
+    pub fn new_bearer(url: &str, token: &str, trust: Trust, user_agent: &str) -> Result<Self, Error> {
+        Self::with_auth(url, AuthHeader::bearer(token)?, trust, user_agent)
+    }
+
+    fn with_auth(url: &str, auth: AuthHeader, trust: Trust, user_agent: &str) -> Result<Self, Error> {
         let origin = Origin::parse(url)?;
         let loopback = matches!(trust, Trust::Loopback);
         if loopback && !origin.is_loopback() {
@@ -300,7 +362,7 @@ impl Client {
         }
         Ok(Self {
             origin,
-            key: ApiKey::new(api_key)?,
+            auth,
             tls: tls_config(trust)?,
             user_agent: HeaderValue::from_str(user_agent)
                 .map_err(|_| Error::new(code::INVALID, "unusable user agent"))?,
@@ -410,7 +472,7 @@ impl Client {
             .header(header::HOST, self.origin.authority.as_str())
             .header(header::ACCEPT, "application/json")
             .header(header::USER_AGENT, self.user_agent.clone())
-            .header(API_KEY_HEADER, self.key.0.clone());
+            .header(self.auth.name.clone(), self.auth.value.clone());
         let bytes = match body {
             Some(v) => {
                 b = b.header(header::CONTENT_TYPE, "application/json");
@@ -456,6 +518,11 @@ impl Client {
         let (reply, keep) = self.send_once(sender, &method, path, body, max, retry).await?;
         *slot = keep;
         Ok(reply)
+    }
+
+    /// Sends a JSON `POST` request to `path` and reads up to `max` reply bytes.
+    pub async fn post_json(&self, path: &str, body: &serde_json::Value, max: u64) -> Result<Reply, Error> {
+        self.call(Method::POST, path, Some(body), max).await
     }
 
     async fn send_once(
@@ -995,5 +1062,46 @@ mod tests {
             "response-head TIMEOUT on reused GET must not retry"
         );
         stall_task.abort();
+    }
+
+    #[test]
+    fn parse_pin_sha256_accepts_64_hex_and_rejects_bad_input() {
+        let pin = parse_pin_sha256(&"aB".repeat(32)).unwrap();
+        assert_eq!(pin, [0xab; 32]);
+        assert!(parse_pin_sha256("").is_err());
+        assert!(parse_pin_sha256(&"a".repeat(63)).is_err());
+        assert!(parse_pin_sha256(&"g".repeat(64)).is_err());
+    }
+
+    #[tokio::test]
+    async fn bearer_client_sends_authorization_header() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0_u8; 4096];
+            let n = sock.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .unwrap();
+            req
+        });
+        let client = Client::new_bearer(
+            &format!("http://{addr}"),
+            "tok-secret-1234",
+            Trust::Loopback,
+            "test/1",
+        )
+        .unwrap();
+        let reply = client
+            .post_json("/ap-guard/report", &serde_json::json!({"ok": true}), MAX_SMALL)
+            .await
+            .unwrap();
+        assert_eq!(reply.status, StatusCode::OK);
+        let raw_req = handle.join().unwrap().to_ascii_lowercase();
+        assert!(raw_req.contains("authorization: bearer tok-secret-1234\r\n"));
+        assert!(!raw_req.contains("x-api-key:"));
     }
 }

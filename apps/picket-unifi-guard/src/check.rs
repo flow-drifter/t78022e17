@@ -14,8 +14,8 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
-    DEFAULT_INSTALL_DIR, DEFAULT_PUBLIC_STATUS_FILE, DEFAULT_STATUS_FILE, GuardConfig, Mode, ProbeTarget,
-    ResolvedUids, iface_pattern_matches, lookup_system_user, validate_picket_ui_url,
+    DEFAULT_INSTALL_DIR, DEFAULT_PUBLIC_STATUS_FILE, DEFAULT_STATUS_FILE, GuardConfig, HealthReportConfig,
+    Mode, ProbeTarget, ResolvedUids, Role, iface_pattern_matches, lookup_system_user, validate_picket_ui_url,
 };
 use crate::files::{
     ApplyFilesOptions, DEFAULT_SYSTEMD_RUNTIME_DIR, ManagedFileControls, ManagedFilePaths,
@@ -1014,6 +1014,156 @@ pub fn write_startup_failure_status(path: Option<&Path>, write_public: bool, mod
     }
 }
 
+struct HealthStatusInput<'a> {
+    name: &'a str,
+    status_path: Option<&'a Path>,
+    mode: Mode,
+    repaired: bool,
+    repaired_issues: &'a [String],
+    failures: &'a [String],
+    warnings: &'a [String],
+    edge: Option<EdgeServiceStatus>,
+    picket_ui_url: Option<String>,
+}
+
+fn build_health_status_report(input: HealthStatusInput<'_>) -> (HealthStatusReport, PublicHealthStatus) {
+    let HealthStatusInput {
+        name,
+        status_path,
+        mode,
+        repaired,
+        repaired_issues,
+        failures,
+        warnings,
+        edge,
+        picket_ui_url,
+    } = input;
+    let prev: Option<HealthStatusReport> = status_path
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|text| serde_json::from_str(&text).ok());
+
+    let now = unix_now();
+    let (last_repair_at_unix, repair_count) = if repaired {
+        (Some(now), prev.as_ref().map_or(0, |p| p.repair_count) + 1)
+    } else {
+        (
+            prev.as_ref().and_then(|p| p.last_repair_at_unix),
+            prev.as_ref().map_or(0, |p| p.repair_count),
+        )
+    };
+
+    let (status, summary) = if !failures.is_empty() {
+        (
+            "failed".to_string(),
+            failures
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "egress guard check failed".to_string()),
+        )
+    } else if repaired {
+        (
+            "repaired".to_string(),
+            format!(
+                "egress guard repaired {} drift issue(s) and passed verification",
+                repaired_issues.len()
+            ),
+        )
+    } else {
+        (
+            "ok".to_string(),
+            format!("egress guard check passed (mode={})", mode.as_str()),
+        )
+    };
+
+    let verdict = evaluate_console_health(&status, mode, edge.as_ref());
+    let report = HealthStatusReport {
+        version: HEALTH_STATUS_VERSION,
+        name: name.to_string(),
+        status: status.clone(),
+        checked_at_unix: now,
+        max_age_secs: HEALTH_MAX_AGE_SECS,
+        mode: mode.as_str().to_string(),
+        summary,
+        repaired,
+        last_repair_at_unix,
+        repair_count,
+        repaired_issues: repaired_issues.to_vec(),
+        failures: failures.to_vec(),
+        warnings: warnings.to_vec(),
+        healthy: verdict.healthy,
+        guard_ok: verdict.guard_ok,
+        guard_state: Some(verdict.guard_state.to_string()),
+        reason: verdict.reason.map(str::to_string),
+        guard_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        edge: edge.clone(),
+        picket_ui_url,
+    };
+    let public_edge = edge.map(|e| EdgeServiceStatus {
+        installed: e.installed,
+        active: e.active,
+        version: None,
+    });
+    let public_report = PublicHealthStatus {
+        version: HEALTH_STATUS_VERSION,
+        status,
+        mode: mode.as_str().to_string(),
+        checked_at_unix: now,
+        max_age_secs: HEALTH_MAX_AGE_SECS,
+        healthy: verdict.healthy,
+        guard_ok: verdict.guard_ok,
+        guard_state: verdict.guard_state.to_string(),
+        reason: verdict.reason.map(str::to_string),
+        edge: public_edge,
+    };
+    (report, public_report)
+}
+
+pub fn push_health_report(cfg: &HealthReportConfig, report: &HealthStatusReport) -> Result<()> {
+    use picket_unifi::client::{Client, MAX_SMALL, Trust, parse_pin_sha256};
+
+    if !cfg.enabled {
+        return Ok(());
+    }
+    let token = fs::read_to_string(&cfg.token_file)
+        .with_context(|| format!("cannot read health report token from {}", cfg.token_file))?
+        .trim()
+        .to_string();
+    if token.is_empty() {
+        bail!("health report token file {} is empty", cfg.token_file);
+    }
+    let trust = match cfg.pin_sha256.as_deref() {
+        Some(pin_hex) => Trust::Pin(parse_pin_sha256(pin_hex).context("invalid health_report.pin_sha256")?),
+        None => Trust::Loopback,
+    };
+    let agent = concat!("picket-unifi-guard/", env!("CARGO_PKG_VERSION"));
+    let client = Client::new_bearer(&cfg.origin_url, &token, trust, agent)
+        .context("failed configuring health report HTTPS client")?;
+    let body = serde_json::to_value(report).context("cannot serialize health report JSON")?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("failed to start tokio runtime for health report push")?;
+    let reply = rt
+        .block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                client.post_json(&cfg.path, &body, MAX_SMALL),
+            )
+            .await
+        })
+        .with_context(|| format!("health report POST {}{} timed out", cfg.origin_url, cfg.path))?
+        .with_context(|| format!("health report POST {}{} failed", cfg.origin_url, cfg.path))?;
+    if !reply.status.is_success() {
+        bail!(
+            "health report POST {}{} rejected with HTTP {}",
+            cfg.origin_url,
+            cfg.path,
+            reply.status
+        );
+    }
+    Ok(())
+}
+
 fn persist_status_best_effort(
     cfg: &GuardConfig,
     repaired: bool,
@@ -1031,32 +1181,62 @@ fn persist_status_best_effort(
     {
         eprintln!("WARNING: {err:#}");
     }
-    if status_path.is_none() && public_path.is_none() {
-        return true;
-    }
-    let edge = detect_picket_edge_status();
-    let picket_ui_url = cfg
-        .console_badge
-        .picket_ui_url
-        .clone()
-        .or_else(|| edge.installed.then(detect_picket_edge_ui_url).flatten());
-    match write_status_files_with_warnings(
+    let edge = (cfg.role == Role::Gateway).then(detect_picket_edge_status);
+    let picket_ui_url = cfg.console_badge.picket_ui_url.clone().or_else(|| {
+        edge.as_ref()
+            .filter(|e| e.installed)
+            .and_then(|_| detect_picket_edge_ui_url())
+    });
+    let report_name = cfg
+        .health_report
+        .report_name
+        .as_deref()
+        .unwrap_or(HEALTH_CHECK_NAME);
+    let (report, public_report) = build_health_status_report(HealthStatusInput {
+        name: report_name,
         status_path,
-        public_path,
-        cfg.mode,
+        mode: cfg.mode,
         repaired,
         repaired_issues,
         failures,
         warnings,
-        Some(edge),
+        edge,
         picket_ui_url,
-    ) {
-        Ok(()) => true,
-        Err(err) => {
-            eprintln!("WARNING: failed writing status file(s): {err:#}");
-            false
+    });
+
+    let mut persisted = true;
+    if let (Some(primary), Some(public)) = (status_path, public_path)
+        && paths_share_destination(primary, public)
+    {
+        eprintln!(
+            "WARNING: refusing to write primary and public health status to the same destination ({})",
+            primary.display()
+        );
+        persisted = false;
+    } else {
+        if let Some(path) = status_path
+            && let Err(err) = atomic_write_json_0644(path, &report)
+        {
+            eprintln!("WARNING: failed writing status file {}: {err:#}", path.display());
+            persisted = false;
+        }
+        if let Some(pub_path) = public_path
+            && let Err(err) = atomic_write_json_0644(pub_path, &public_report)
+        {
+            eprintln!(
+                "WARNING: failed writing public console status to {}: {err:#}",
+                pub_path.display()
+            );
         }
     }
+
+    if cfg.health_report.enabled
+        && let Err(err) = push_health_report(&cfg.health_report, &report)
+    {
+        eprintln!("WARNING: failed pushing AP health report: {err:#}");
+    }
+
+    persisted
 }
 
 fn resolve_probe_user(cfg: &GuardConfig, uids: &ResolvedUids) -> Result<(u32, u32)> {
@@ -1633,6 +1813,51 @@ fn run_probe_suite(
     (targets, outcomes)
 }
 
+pub fn run_check_ap(cfg: &GuardConfig, repair: bool, state_path: &Path) -> Result<bool> {
+    let mut file_state = ManagedFileCheckState {
+        rule_failures: Vec::new(),
+        warnings: Vec::new(),
+        repaired: false,
+        repaired_issues: Vec::new(),
+    };
+    check_and_repair_managed_files(cfg, repair, state_path, &mut file_state);
+    let ManagedFileCheckState {
+        rule_failures: failures,
+        warnings,
+        repaired,
+        repaired_issues,
+    } = file_state;
+
+    if failures.is_empty() {
+        println!("host files & Bluetooth block: OK");
+    } else {
+        for f in &failures {
+            println!("host files & Bluetooth block: FAIL ({f})");
+        }
+    }
+    for w in &warnings {
+        eprintln!("WARNING: {w}");
+    }
+
+    let persisted = persist_status_best_effort(cfg, repaired, &repaired_issues, &failures, &warnings);
+    if failures.is_empty() {
+        if persisted {
+            clear_stale_default_status(cfg.check.status_file.as_deref());
+        }
+        if repaired {
+            println!("OK: AP guard repaired drift and passed check (role=ap).");
+        } else {
+            println!("OK: AP guard check passed (role=ap).");
+        }
+        Ok(true)
+    } else {
+        for msg in &failures {
+            eprintln!("FAIL: {msg}");
+        }
+        Ok(false)
+    }
+}
+
 pub fn run_check(cfg: &GuardConfig, uids: &ResolvedUids, repair: bool, state_path: &Path) -> Result<bool> {
     let (probe_uid, probe_gid) = resolve_probe_user(cfg, uids)?;
     let ChainCheckResult {
@@ -1849,6 +2074,7 @@ default via fe80::1 dev eth4 table 201 proto ra metric 1024
 
     #[test]
     fn check_and_repair_managed_files_detects_and_heals_drift() {
+        use crate::bluetooth::{BluetoothControl, BluetoothPaths};
         use crate::csp::{CspPaths, NginxControl};
         use crate::files::{SyslogNgControl, SystemdControl};
 
@@ -1894,6 +2120,28 @@ default via fe80::1 dev eth4 table 201 proto ra metric 1024
             }
         }
 
+        struct MockBluetooth;
+        impl BluetoothControl for MockBluetooth {
+            fn active_services(&self) -> Result<Vec<String>> {
+                Ok(Vec::new())
+            }
+            fn stop_service(&self, _unit: &str) -> Result<()> {
+                Ok(())
+            }
+            fn reload_udev_rules(&self) -> Result<()> {
+                Ok(())
+            }
+            fn unload_module(&self, _module: &str) -> Result<()> {
+                Ok(())
+            }
+            fn is_hci_up(&self, _hci: &str) -> Result<bool> {
+                Ok(false)
+            }
+            fn bring_hci_down(&self, _hci: &str) -> Result<()> {
+                Ok(())
+            }
+        }
+
         let tmp = tempfile::tempdir().unwrap();
         let http_dir = tmp.path().join("unifi-core/config/http");
         let overrides_dir = tmp.path().join("unifi-core/config/overrides");
@@ -1903,6 +2151,13 @@ default via fe80::1 dev eth4 table 201 proto ra metric 1024
         let public_status_path = tmp.path().join("run/picket-unifi-guard/public-status.json");
         let systemd_dir = tmp.path().join("run/systemd/system");
         let syslog_dir = tmp.path().join("etc/syslog-ng/conf.d");
+        let bt_modprobe_dir = tmp.path().join("etc/modprobe.d");
+        let bt_udev_dir = tmp.path().join("etc/udev/rules.d");
+        let bt_usb_dir = tmp.path().join("sys/bus/usb/devices");
+        let bt_unbind_path = tmp.path().join("sys/bus/usb/drivers/btusb/unbind");
+        let bt_class_dir = tmp.path().join("sys/class/bluetooth");
+        let bt_rfkill_dir = tmp.path().join("sys/class/rfkill");
+        let bt_proc_modules = tmp.path().join("proc/modules");
         let state_path = tmp.path().join("guard/unifi-state.json");
         fs::create_dir_all(&http_dir).unwrap();
         fs::create_dir_all(&systemd_dir).unwrap();
@@ -1921,6 +2176,16 @@ default via fe80::1 dev eth4 table 201 proto ra metric 1024
             uidb_seed_path: &seed_path,
             systemd_runtime_dir: &systemd_dir,
             syslog_ng_conf_d: &syslog_dir,
+            bluetooth: BluetoothPaths {
+                modprobe_dir: &bt_modprobe_dir,
+                udev_rules_dir: &bt_udev_dir,
+                sys_bus_usb_devices: &bt_usb_dir,
+                sys_usb_btusb_unbind: &bt_unbind_path,
+                sys_class_bluetooth: &bt_class_dir,
+                sys_class_rfkill: &bt_rfkill_dir,
+                sys_class_remoteproc: &tmp.path().join("bt-remoteproc"),
+                proc_modules: &bt_proc_modules,
+            },
             systemd_dir: None,
             state_path: Some(&state_path),
         };
@@ -1932,10 +2197,12 @@ default via fe80::1 dev eth4 table 201 proto ra metric 1024
         let nginx = MockNginx;
         let systemd = MockSystemd;
         let syslog_ng = MockSyslogNg;
+        let bluetooth = MockBluetooth;
         let controls = ManagedFileControls {
             nginx: &nginx,
             systemd: &systemd,
             syslog_ng: &syslog_ng,
+            bluetooth: &bluetooth,
         };
 
         // Without --repair: reports missing integration files
@@ -2664,5 +2931,265 @@ default via fe80::1 dev eth4 table 201 proto ra metric 1024
                 .any(|w| w.contains("firewall_group") && w.contains("orphan-fg-1"))
         );
         assert!(client.0.requests.iter().all(|(m, _)| m == "GET"));
+    }
+
+    #[test]
+    fn check_and_repair_heals_os_update_bluetooth_drift() {
+        use std::cell::RefCell;
+
+        use crate::bluetooth::{
+            BluetoothControl, BluetoothPaths, bluetooth_systemd_dropin_path, udev_bluetooth_path,
+        };
+        use crate::csp::{CspPaths, NginxControl};
+        use crate::files::{SyslogNgControl, SystemdControl};
+
+        struct MockNginx;
+        impl NginxControl for MockNginx {
+            fn is_running(&self) -> bool {
+                true
+            }
+            fn version(&self) -> Result<(u32, u32, u32)> {
+                Ok((1, 30, 7))
+            }
+            fn supports_sub_filter(&self) -> Result<bool> {
+                Ok(true)
+            }
+            fn test_config(&self) -> Result<()> {
+                Ok(())
+            }
+            fn reload(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        struct MockSystemd;
+        impl SystemdControl for MockSystemd {
+            fn version(&self) -> Result<u32> {
+                Ok(257)
+            }
+            fn daemon_reload(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        struct MockSyslogNg;
+        impl SyslogNgControl for MockSyslogNg {
+            fn is_running(&self) -> bool {
+                true
+            }
+            fn test_config(&self) -> Result<()> {
+                Ok(())
+            }
+            fn reload(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        struct StatefulBluetooth {
+            active_services: RefCell<Vec<String>>,
+        }
+        impl BluetoothControl for StatefulBluetooth {
+            fn active_services(&self) -> Result<Vec<String>> {
+                Ok(self.active_services.borrow().clone())
+            }
+            fn stop_service(&self, unit: &str) -> Result<()> {
+                self.active_services.borrow_mut().retain(|u| u != unit);
+                Ok(())
+            }
+            fn reload_udev_rules(&self) -> Result<()> {
+                Ok(())
+            }
+            fn unload_module(&self, _module: &str) -> Result<()> {
+                Ok(())
+            }
+            fn is_hci_up(&self, _hci: &str) -> Result<bool> {
+                Ok(false)
+            }
+            fn bring_hci_down(&self, _hci: &str) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let http_dir = tmp.path().join("unifi-core/config/http");
+        let overrides_dir = tmp.path().join("unifi-core/config/overrides");
+        let seed_path = tmp.path().join("unifi-core/uidb.json");
+        let badge_js_path = tmp.path().join("guard/console-badge.js");
+        let public_status_path = tmp.path().join("run/picket-unifi-guard/public-status.json");
+        let systemd_runtime_dir = tmp.path().join("run/systemd/system");
+        let etc_systemd_dir = tmp.path().join("etc/systemd/system");
+        let syslog_dir = tmp.path().join("etc/syslog-ng/conf.d");
+        let modprobe_dir = tmp.path().join("etc/modprobe.d");
+        let udev_dir = tmp.path().join("etc/udev/rules.d");
+        let usb_dir = tmp.path().join("sys/bus/usb/devices");
+        let unbind_path = tmp.path().join("sys/bus/usb/drivers/btusb/unbind");
+        let bt_class_dir = tmp.path().join("sys/class/bluetooth");
+        let rfkill_dir = tmp.path().join("sys/class/rfkill");
+        let proc_modules = tmp.path().join("proc/modules");
+        let state_path = tmp.path().join("guard/unifi-state.json");
+
+        fs::create_dir_all(&http_dir).unwrap();
+        fs::create_dir_all(&systemd_runtime_dir).unwrap();
+        fs::create_dir_all(&etc_systemd_dir).unwrap();
+        fs::create_dir_all(&modprobe_dir).unwrap();
+        fs::create_dir_all(&udev_dir).unwrap();
+
+        let usb_bt = usb_dir.join("1-1");
+        fs::create_dir_all(&usb_bt).unwrap();
+        fs::write(usb_bt.join("bDeviceClass"), "e0\n").unwrap();
+        fs::write(usb_bt.join("bDeviceSubClass"), "01\n").unwrap();
+        fs::write(usb_bt.join("bDeviceProtocol"), "01\n").unwrap();
+        fs::write(usb_bt.join("authorized"), "1\n").unwrap();
+
+        let cfg = crate::config::parse_config_str(
+            r#"{
+                "console_csp": { "enabled": false },
+                "console_badge": { "enabled": false },
+                "uidb_loopback": { "enabled": false },
+                "log_filters": { "systemd": false, "syslog_ng": false },
+                "bluetooth_block": { "enabled": true }
+            }"#,
+        )
+        .unwrap();
+
+        let paths = ManagedFilePaths {
+            csp: CspPaths {
+                http_config_dir: &http_dir,
+                vendor_http_dir: None,
+                network_images_dir: None,
+            },
+            badge_js_path: &badge_js_path,
+            public_status_path: &public_status_path,
+            unifi_core_overrides_dir: &overrides_dir,
+            uidb_seed_path: &seed_path,
+            systemd_runtime_dir: &systemd_runtime_dir,
+            syslog_ng_conf_d: &syslog_dir,
+            bluetooth: BluetoothPaths {
+                modprobe_dir: &modprobe_dir,
+                udev_rules_dir: &udev_dir,
+                sys_bus_usb_devices: &usb_dir,
+                sys_usb_btusb_unbind: &unbind_path,
+                sys_class_bluetooth: &bt_class_dir,
+                sys_class_rfkill: &rfkill_dir,
+                sys_class_remoteproc: &tmp.path().join("sys/class/remoteproc"),
+                proc_modules: &proc_modules,
+            },
+            systemd_dir: Some(&etc_systemd_dir),
+            state_path: Some(&state_path),
+        };
+
+        let nginx = MockNginx;
+        let systemd = MockSystemd;
+        let syslog_ng = MockSyslogNg;
+        let bluetooth = StatefulBluetooth {
+            active_services: RefCell::new(vec!["bluetooth-controller@hci0.service".to_string()]),
+        };
+        let controls = ManagedFileControls {
+            nginx: &nginx,
+            systemd: &systemd,
+            syslog_ng: &syslog_ng,
+            bluetooth: &bluetooth,
+        };
+
+        // Initial check --repair installs all 7 Bluetooth block files and blocks runtime state.
+        let mut state = ManagedFileCheckState::default();
+        check_and_repair_managed_files_with(&cfg, true, paths, &controls, &mut state);
+        assert!(state.rule_failures.is_empty(), "{:?}", state.rule_failures);
+        assert!(state.repaired);
+        assert_eq!(state.repaired_issues.len(), 9);
+        assert_eq!(fs::read_to_string(usb_bt.join("authorized")).unwrap().trim(), "0");
+
+        // Simulate an OS update deleting a drop-in, altering the udev rule, re-authorizing USB,
+        // and re-starting ble-http-transport.service.
+        fs::remove_file(bluetooth_systemd_dropin_path(
+            &etc_systemd_dir,
+            "ble-http-transport.service",
+        ))
+        .unwrap();
+        fs::write(
+            udev_bluetooth_path(&udev_dir),
+            "# Managed by picket-unifi-guard; do not edit manually.\n# tampered\n",
+        )
+        .unwrap();
+        fs::write(usb_bt.join("authorized"), "1\n").unwrap();
+        bluetooth
+            .active_services
+            .borrow_mut()
+            .push("ble-http-transport.service".to_string());
+
+        // Read-only check flags all 4 drift issues without mutating state.
+        let mut ro_state = ManagedFileCheckState::default();
+        check_and_repair_managed_files_with(&cfg, false, paths, &controls, &mut ro_state);
+        assert_eq!(ro_state.rule_failures.len(), 4, "{:?}", ro_state.rule_failures);
+        assert!(!ro_state.repaired);
+
+        // check --repair heals all 4 issues automatically.
+        let mut repair_state = ManagedFileCheckState::default();
+        check_and_repair_managed_files_with(&cfg, true, paths, &controls, &mut repair_state);
+        assert!(
+            repair_state.rule_failures.is_empty(),
+            "{:?}",
+            repair_state.rule_failures
+        );
+        assert!(repair_state.repaired);
+        assert_eq!(repair_state.repaired_issues.len(), 4);
+        assert_eq!(fs::read_to_string(usb_bt.join("authorized")).unwrap().trim(), "0");
+        assert!(bluetooth.active_services.borrow().is_empty());
+
+        // Subsequent check passes with zero drift.
+        let mut clean_state = ManagedFileCheckState::default();
+        check_and_repair_managed_files_with(&cfg, true, paths, &controls, &mut clean_state);
+        assert!(clean_state.rule_failures.is_empty());
+        assert!(!clean_state.repaired);
+    }
+
+    #[test]
+    fn push_health_report_posts_bearer_json_payload() {
+        use std::io::{Read, Write};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let token_path = tmp.path().join("ap-report-token");
+        fs::write(&token_path, "ap-tok-0123456789abcdef0123456789abcdef\n").unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0_u8; 8192];
+            let n = sock.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .unwrap();
+            req
+        });
+
+        let hr_cfg = HealthReportConfig {
+            enabled: true,
+            origin_url: format!("http://{addr}"),
+            path: "/ap-guard/report".to_string(),
+            token_file: token_path.to_string_lossy().into_owned(),
+            report_name: Some("picket-unifi-guard-ap-020000000001".to_string()),
+            pin_sha256: None,
+        };
+        let (report, _) = build_health_status_report(HealthStatusInput {
+            name: "picket-unifi-guard-ap-020000000001",
+            status_path: None,
+            mode: Mode::Enforce,
+            repaired: false,
+            repaired_issues: &[],
+            failures: &[],
+            warnings: &[],
+            edge: None,
+            picket_ui_url: None,
+        });
+        push_health_report(&hr_cfg, &report).unwrap();
+        let req = handle.join().unwrap();
+        assert!(req.starts_with("POST /ap-guard/report HTTP/1.1\r\n"));
+        assert!(
+            req.to_ascii_lowercase()
+                .contains("authorization: bearer ap-tok-0123456789abcdef0123456789abcdef\r\n")
+        );
+        assert!(req.contains(r#""name":"picket-unifi-guard-ap-020000000001""#));
+        assert!(req.contains(r#""guard_version":"#));
     }
 }

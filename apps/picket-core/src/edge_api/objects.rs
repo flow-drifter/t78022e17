@@ -343,6 +343,45 @@ async fn resolve(
                 Ok(o)
             }
         }
+        ["guard-releases", version, arch, file] => {
+            if !picket_api::update::is_release_version(version) {
+                return Err(Miss::NotFound);
+            }
+            let arch = *arch;
+            if !crate::edges::releases::ARCHES.contains(&arch) {
+                return Err(Miss::NotFound);
+            }
+            let (v, a, name) = (version.to_string(), arch.to_string(), file.to_string());
+            let row = state
+                .db
+                .read(move |c| {
+                    crate::edges::releases::lookup_guard(c, &v, &a, &name).map_err(anyhow::Error::from)
+                })
+                .await
+                .map_err(|_| Miss::Internal)?;
+            let Some((value, added)) = row else {
+                return Err(Miss::NotFound);
+            };
+            if *file == "manifest.json.minisig" {
+                let bytes = Bytes::from(value.into_bytes());
+                Ok(Object {
+                    etag: picket_api::ids::object_id(&bytes),
+                    source: Source::Memory(bytes),
+                    last_modified: Some(added),
+                    cache_control: IMMUTABLE,
+                    content_type: "text/plain",
+                })
+            } else {
+                let mime = if *file == "manifest.json" {
+                    "application/json"
+                } else {
+                    "application/octet-stream"
+                };
+                let mut o = blob_object(state, &value, Serve::Named, mime).await?;
+                o.last_modified = Some(added);
+                Ok(o)
+            }
+        }
         _ => Err(Miss::NotFound),
     }
 }

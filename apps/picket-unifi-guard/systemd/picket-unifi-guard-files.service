@@ -2,7 +2,7 @@
 Description=UniFi OS host integration files for Picket egress guard
 After=picket-unifi-guard.service sysinit.target
 RequiresMountsFor=/data/picket-unifi-guard
-Before=syslog-ng.service linkcheck.service mcagent.service unifi-core.service unifi.service
+Before=bt.service bt_hci.service ble-http-transport.service bluetooth.service syslog-ng.service linkcheck.service mcagent.service unifi-core.service unifi.service
 
 [Service]
 Type=oneshot
@@ -16,4 +16,4 @@ MemorySwapMax=0
 TasksMax=64
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=multi-user.target mesh-mode.target

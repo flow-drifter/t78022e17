@@ -21,7 +21,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use arc_swap::ArcSwap;
-use picket_release::{MAX_MANIFEST, MAX_SIGNATURE, Manifest};
+use picket_api::edge_config::GuardReleaseOffer;
+use picket_release::{GUARD_BINARY, GuardManifest, MAX_MANIFEST, MAX_SIGNATURE, Manifest};
 use rusqlite::{OptionalExtension, params};
 
 use crate::alerts::{RaiseSpec, Severity};
@@ -32,6 +33,8 @@ use crate::state::AppState;
 
 /// The architectures core offers releases for (core.md §5).
 pub const ARCHES: [&str; 2] = ["aarch64", "x86_64"];
+/// The architecture core offers bundled `picket-unifi-guard` binaries for.
+pub const GUARD_ARCH: &str = "aarch64";
 /// The default release directory of the `.deb` (core.md §5).
 pub const DEFAULT_DIR: &str = "/usr/share/picket-core/edge";
 /// A release nothing offers stays this long after retention first found it so (module docs; the
@@ -60,11 +63,43 @@ impl ReleaseFile {
     }
 }
 
+/// One verified `picket-unifi-guard` release file bundled for automated AP guard deployments.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuardReleaseFile {
+    pub version: String,
+    pub arch: String,
+    /// BLAKE3 of the signed guard manifest (its blob id).
+    pub blake3: String,
+    pub minisig: String,
+    pub size: u64,
+    manifest: GuardManifest,
+}
+
+impl GuardReleaseFile {
+    fn blobs(&self) -> [(&'static str, u64, &str); 2] {
+        [
+            ("manifest.json", self.size, self.blake3.as_str()),
+            (GUARD_BINARY, self.manifest.size(), self.manifest.blake3()),
+        ]
+    }
+
+    fn offer(&self) -> GuardReleaseOffer {
+        GuardReleaseOffer {
+            version: self.version.clone(),
+            arch: self.arch.clone(),
+            manifest_blake3: self.blake3.clone(),
+            binary_blake3: self.manifest.blake3().to_owned(),
+            size: self.manifest.size(),
+        }
+    }
+}
+
 /// The release core offers, and where it came from.
 pub struct Releases {
     dir: PathBuf,
     keys: Vec<String>,
     offer: ArcSwap<Option<ReleaseInput>>,
+    guard_offer: ArcSwap<Option<GuardReleaseOffer>>,
     files: ArcSwap<BTreeMap<String, ReleaseFile>>,
     /// The version the last registration ran for (`None` before it ends). Held while one runs,
     /// and by a retention step, so retention never removes a file a registration found in the
@@ -86,6 +121,7 @@ impl Releases {
             dir,
             keys,
             offer: ArcSwap::from_pointee(None),
+            guard_offer: ArcSwap::from_pointee(None),
             files: ArcSwap::from_pointee(BTreeMap::new()),
             registered: tokio::sync::Mutex::new(None),
             storage_failed: std::sync::atomic::AtomicBool::new(false),
@@ -96,6 +132,11 @@ impl Releases {
     /// The release core offers now (`None`: nothing offered).
     pub fn offer(&self) -> Option<ReleaseInput> {
         self.offer.load().as_ref().clone()
+    }
+
+    /// The bundled `picket-unifi-guard` release core offers for AP deployments, if present and verified.
+    pub fn guard_offer(&self) -> Option<GuardReleaseOffer> {
+        self.guard_offer.load().as_ref().clone()
     }
 
     /// A withdrawn offer only retires a queued install once registration has
@@ -192,7 +233,12 @@ impl Releases {
         let dir = self.dir.join(version);
         let keys = self.keys.clone();
         let version_s = version.to_string();
-        let found = tokio::task::spawn_blocking(move || scan(&dir, &version_s, &keys)).await?;
+        let (found, found_guard) = tokio::task::spawn_blocking(move || {
+            let edge = scan(&dir, &version_s, &keys);
+            let guard = verify_guard_file(&dir, &version_s, GUARD_ARCH, &keys);
+            (edge, guard)
+        })
+        .await?;
         let mut files = BTreeMap::new();
         let mut failures = Vec::new();
         for (arch, r) in found {
@@ -204,6 +250,18 @@ impl Releases {
                 Err(e) => failures.push(format!("{arch}: {e}")),
             }
         }
+        let guard_file = match found_guard {
+            Ok(g) => g,
+            Err(e) => {
+                tracing::warn!(
+                    version,
+                    arch = GUARD_ARCH,
+                    error = %e,
+                    "bundled picket-unifi-guard release failed verification; withholding guard offer"
+                );
+                None
+            }
+        };
         // Copy the candidate into the blob store (off the writer) only when all of it verified;
         // an interrupted copy's staging files go either way.
         let rel_dir = self.dir.join(version);
@@ -214,11 +272,19 @@ impl Releases {
                 objects.push((dir.join(name), size, id.to_owned()));
             }
         }
+        let mut guard_objects = Vec::new();
+        if let Some(ref gf) = guard_file {
+            let gdir = rel_dir.join(guard_release_dir(&gf.version, &gf.arch));
+            for (name, size, id) in gf.blobs() {
+                guard_objects.push((gdir.join(name), size, id.to_owned()));
+            }
+        }
         let candidate: Vec<_> = objects.iter().map(|(_, _, id)| id.clone()).collect();
+        let guard_candidate: Vec<_> = guard_objects.iter().map(|(_, _, id)| id.clone()).collect();
         let copy = failures.is_empty();
         let data_dir = state.data_dir.clone();
-        let copied = tokio::task::spawn_blocking(move || {
-            objects
+        let (copied, guard_copy_err) = tokio::task::spawn_blocking(move || {
+            let edge_errs = objects
                 .into_iter()
                 .filter_map(|(path, size, id)| {
                     remove_stale_staging(&data_dir, &id);
@@ -231,9 +297,30 @@ impl Releases {
                             )
                         })
                 })
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            let mut g_err = None;
+            for (path, size, id) in guard_objects {
+                remove_stale_staging(&data_dir, &id);
+                if let Err(e) = crate::blobs::copy_in(&data_dir, &path, &id, size) {
+                    g_err = Some(format!("{}: cannot store: {e:#}", path.display()));
+                }
+            }
+            (edge_errs, g_err)
         })
         .await?;
+        let guard_registered = match (guard_file, guard_copy_err) {
+            (Some(gf), None) => Some(gf),
+            (Some(_), Some(err)) => {
+                tracing::warn!(
+                    version,
+                    error = %err,
+                    "cannot store bundled picket-unifi-guard release; withholding guard offer"
+                );
+                None
+            }
+            (None, _) => None,
+        };
+        let guard_offer = guard_registered.as_ref().map(GuardReleaseFile::offer);
         // Fail closed either way; a storage failure alone is retried (no check refused the files).
         // Recovery stays pending until this registration's transaction commits: a database
         // failure below leaves the flag set, so the retry runs again.
@@ -266,6 +353,7 @@ impl Releases {
         let failed = raise.is_some();
         let resolve = !failed && !registered.is_empty();
         let rows: Vec<ReleaseFile> = registered.values().cloned().collect();
+        let guard_row = guard_registered.clone();
         let (alerts, data_dir, version_s) =
             (state.alerts.clone(), state.data_dir.clone(), version.to_string());
         let clock = state.clock.clone();
@@ -283,6 +371,18 @@ impl Releases {
                 for f in &rows {
                     register_release(&tx, f, &now)?;
                 }
+                match &guard_row {
+                    Some(gf) => {
+                        tx.execute(
+                            "DELETE FROM edge_guard_releases WHERE version = ?1 AND arch <> ?2",
+                            params![version_s, gf.arch],
+                        )?;
+                        register_guard_release(&tx, gf, &now)?;
+                    }
+                    None => {
+                        tx.execute("DELETE FROM edge_guard_releases WHERE version = ?1", [&version_s])?;
+                    }
+                }
                 let mut ch = crate::alerts::Changes::default();
                 if let Some(spec) = &raise {
                     alerts.raise_in(&tx, spec, &mut ch)?;
@@ -293,11 +393,14 @@ impl Releases {
                 }
                 // A failed candidate's files nothing registered (read before the commit, removed
                 // after it, still in the writer's turn, as retention removes blobs).
-                let orphans = if failed {
+                let mut orphans = if failed {
                     unregistered(&tx, &candidate)?
                 } else {
                     Vec::new()
                 };
+                if guard_row.is_none() && !guard_candidate.is_empty() {
+                    orphans.extend(unregistered(&tx, &guard_candidate)?);
+                }
                 tx.commit()?;
                 alerts.committed(&ch);
                 for b in &orphans {
@@ -320,8 +423,16 @@ impl Releases {
             // core.md §5: on failure core offers no release.
             tracing::warn!(version, failures = ?failures, "the bundled edge release fails its check; no release offered");
         }
+        if let Some(ref g) = guard_offer {
+            tracing::info!(
+                version = %g.version,
+                arch = %g.arch,
+                "bundled picket-unifi-guard release registered"
+            );
+        }
         self.files.store(std::sync::Arc::new(registered));
         self.offer.store(std::sync::Arc::new(offer.clone()));
+        self.guard_offer.store(std::sync::Arc::new(guard_offer));
         *ran_for = Some(version.to_string());
         drop(ran_for);
         // Every edge's config names the release (core.md §5).
@@ -441,6 +552,22 @@ impl RetentionHook for ReleaseRetention {
                               AND version NOT IN (SELECT value FROM json_each(?2)) LIMIT ?3)",
                         params![cutoff, offered, RETENTION_ROWS],
                     )?;
+                    tx.execute(
+                        "UPDATE edge_guard_releases SET unoffered_at = NULL
+                         WHERE unoffered_at IS NOT NULL AND version IN (SELECT value FROM json_each(?1))",
+                        [&offered],
+                    )?;
+                    tx.execute(
+                        "UPDATE edge_guard_releases SET unoffered_at = ?2
+                         WHERE unoffered_at IS NULL AND version NOT IN (SELECT value FROM json_each(?1))",
+                        params![offered, now],
+                    )?;
+                    let guard_rows = tx.execute(
+                        "DELETE FROM edge_guard_releases WHERE (version, arch) IN
+                           (SELECT version, arch FROM edge_guard_releases WHERE unoffered_at < ?1
+                              AND version NOT IN (SELECT value FROM json_each(?2)) LIMIT ?3)",
+                        params![cutoff, offered, RETENTION_ROWS],
+                    )?;
                     let blobs = crate::blobs::unreferenced(
                         &tx,
                         &[crate::blobs::kind::RELEASE],
@@ -470,7 +597,7 @@ impl RetentionHook for ReleaseRetention {
                     }
                     tx.commit()?;
                     Ok::<_, anyhow::Error>(
-                        crate::util::sat_i64(rows) >= RETENTION_ROWS
+                        crate::util::sat_i64(rows.saturating_add(guard_rows)) >= RETENTION_ROWS
                             || crate::util::sat_i64(gone) >= RETENTION_BLOBS,
                     )
                 })
@@ -484,7 +611,9 @@ impl RetentionHook for ReleaseRetention {
 /// The registered release plus every version an edge could still be
 /// acting on, whether it was offered alongside policy or on its own.
 fn offered_versions(c: &rusqlite::Connection, current: &str) -> rusqlite::Result<Vec<String>> {
-    let mut st = c.prepare_cached("SELECT DISTINCT id FROM edge_pins WHERE kind = 'release' AND id <> ''")?;
+    let mut st = c.prepare_cached(
+        "SELECT DISTINCT id FROM edge_pins WHERE kind IN ('release', 'guard_release') AND id <> ''",
+    )?;
     let mut out: Vec<String> = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
     out.push(current.to_string());
     out.sort();
@@ -494,6 +623,53 @@ fn offered_versions(c: &rusqlite::Connection, current: &str) -> rusqlite::Result
 
 fn release_dir(version: &str, arch: &str) -> String {
     format!("picket-edge-{version}-{arch}")
+}
+
+fn guard_release_dir(version: &str, arch: &str) -> String {
+    format!("picket-unifi-guard-{version}-{arch}")
+}
+
+fn verify_guard_file(
+    dir: &Path,
+    version: &str,
+    arch: &str,
+    keys: &[String],
+) -> Result<Option<GuardReleaseFile>, String> {
+    let dir = dir.join(guard_release_dir(version, arch));
+    match dir.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+        Ok(m) if !m.is_dir() => return Err("invalid guard release directory".into()),
+        Ok(_) => {}
+    }
+    let open = |name: &str| -> std::io::Result<std::fs::File> {
+        let path = dir.join(name);
+        if !path.symlink_metadata()?.is_file() {
+            return Err(std::io::Error::other("expected a regular guard release file"));
+        }
+        std::fs::File::open(path)
+    };
+    let read = |name: &str, limit: u64| -> std::io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        open(name)?.take(limit + 1).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    let bytes = read("manifest.json", MAX_MANIFEST).map_err(|e| e.to_string())?;
+    let sig = read("manifest.json.minisig", MAX_SIGNATURE).map_err(|e| e.to_string())?;
+    let manifest =
+        GuardManifest::verify(&bytes[..], &sig[..], keys, version, arch).map_err(|e| e.to_string())?;
+    let bin = open(GUARD_BINARY).map_err(|e| e.to_string())?;
+    if !manifest.matches(bin).map_err(|e| e.to_string())? {
+        return Err(format!("{GUARD_BINARY} does not match signed guard manifest"));
+    }
+    Ok(Some(GuardReleaseFile {
+        version: version.into(),
+        arch: arch.into(),
+        blake3: manifest.id().to_string(),
+        minisig: String::from_utf8(sig).map_err(|e| e.to_string())?,
+        size: bytes.len() as u64,
+        manifest,
+    }))
 }
 
 fn scan(dir: &Path, version: &str, keys: &[String]) -> Vec<(String, Result<Option<ReleaseFile>, String>)> {
@@ -594,4 +770,61 @@ pub fn lookup(
         params![version, arch],
         |r| Ok((r.get(column)?, r.get(5)?)),
     ).optional()
+}
+
+fn register_guard_release(
+    tx: &rusqlite::Transaction<'_>,
+    f: &GuardReleaseFile,
+    now: &str,
+) -> anyhow::Result<()> {
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT blob FROM edge_guard_releases WHERE version = ?1 AND arch = ?2",
+            params![f.version, f.arch],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if existing.as_deref() != Some(f.blake3.as_str()) {
+        for (_, size, id) in f.blobs() {
+            crate::blobs::register(tx, id, crate::blobs::kind::RELEASE, size, now)?;
+        }
+    }
+    tx.execute(
+        "INSERT INTO edge_guard_releases(version, arch, blob, binary_blob, binary_size, minisig, added_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(version, arch) DO UPDATE SET blob = excluded.blob, binary_blob = excluded.binary_blob,
+            binary_size = excluded.binary_size, minisig = excluded.minisig,
+            added_at = CASE WHEN blob = excluded.blob THEN added_at ELSE excluded.added_at END",
+        params![
+            f.version,
+            f.arch,
+            f.blake3,
+            f.manifest.blake3(),
+            crate::util::sat_i64(f.manifest.size()),
+            f.minisig,
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+/// Resolve only the fixed files of a registered `picket-unifi-guard` release.
+pub fn lookup_guard(
+    c: &rusqlite::Connection,
+    version: &str,
+    arch: &str,
+    file: &str,
+) -> rusqlite::Result<Option<(String, String)>> {
+    let column = match file {
+        "manifest.json" => 0,
+        "manifest.json.minisig" => 1,
+        GUARD_BINARY => 2,
+        _ => return Ok(None),
+    };
+    c.query_row(
+        "SELECT blob, minisig, binary_blob, added_at FROM edge_guard_releases WHERE version = ?1 AND arch = ?2",
+        params![version, arch],
+        |r| Ok((r.get(column)?, r.get(3)?)),
+    )
+    .optional()
 }

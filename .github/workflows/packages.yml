@@ -28,6 +28,7 @@ on:
       - apps/picket-core/Cargo.toml
       - apps/picket-unifi-guard/Cargo.toml
       - apps/picket-unifi-guard/egress.example.json
+      - apps/picket-unifi-guard/egress.ap.example.json
       - 'apps/picket-unifi-guard/systemd/**'
       - 'crates/picket-release/**'
       - scripts/ci-versions.env

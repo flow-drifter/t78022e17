@@ -1566,3 +1566,127 @@ async fn config_preview_separates_retained_policy_from_withdrawal_response() {
     assert_eq!(recovered_status.release.as_ref().unwrap()["version"], VERSION);
     assert_eq!(recovered_status.release_state.offered.as_deref(), Some(VERSION));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signed_guard_release_is_offered_served_and_reports_external_health() {
+    let kp = minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
+    let rel = tempfile::tempdir().unwrap();
+    let gdir = rel
+        .path()
+        .join(VERSION)
+        .join(format!("picket-unifi-guard-{VERSION}-aarch64"));
+    std::fs::create_dir_all(&gdir).unwrap();
+    let bin_bytes = format!("fake-guard-elf-{VERSION}").repeat(512).into_bytes();
+    let bin_path = gdir.join(picket_release::GUARD_BINARY);
+    std::fs::write(&bin_path, &bin_bytes).unwrap();
+    let manifest =
+        picket_release::generate_guard(VERSION, "aarch64", || std::fs::File::open(&bin_path)).unwrap();
+    let comment = format!("picket-unifi-guard-manifest {VERSION} aarch64");
+    let sig = minisign::sign(Some(&kp.pk), &kp.sk, Cursor::new(&manifest), Some(&comment), None).unwrap();
+    std::fs::write(gdir.join("manifest.json"), &manifest).unwrap();
+    std::fs::write(gdir.join("manifest.json.minisig"), sig.to_string()).unwrap();
+
+    let c = common::start_core_with(
+        Some(json!({"web": {"tls": "off"}})),
+        picket_core::run::StartOptions {
+            release_dir: rel.path().to_path_buf(),
+            release_keys: vec![kp.pk.to_base64()],
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let offer = c
+        .state
+        .edges
+        .releases
+        .guard_offer()
+        .expect("signed guard release is offered");
+    assert_eq!(offer.version, VERSION);
+    assert_eq!(offer.arch, "aarch64");
+    assert_eq!(offer.manifest_blake3, picket_api::ids::object_id(&manifest));
+    assert_eq!(offer.binary_blake3, picket_api::ids::object_id(&bin_bytes));
+    assert_eq!(offer.size, bin_bytes.len() as u64);
+
+    let edge = FakeEdge::registered(&c, "gw").await;
+    let mut h = hello("b-guard");
+    h["external_health"] = json!([
+        {
+            "name": "picket-unifi-guard",
+            "status": "ok",
+            "version": VERSION,
+            "summary": "guard check passed",
+            "checked_at_unix": 1700000000_u64,
+            "max_age_secs": 1800_u64
+        },
+        {
+            "name": "picket-unifi-guard-ap-020000000053",
+            "status": "ok",
+            "version": VERSION,
+            "summary": "AP guard check passed (role=ap)",
+            "checked_at_unix": 1700000005_u64,
+            "max_age_secs": 1800_u64
+        }
+    ]);
+    let (mut ws, _) = edge.session(h).await;
+    assert!(eventually(|| async { edge.config(None).await.2["guard_release"]["version"] == VERSION }).await);
+
+    // Every guard release object is served over /objects/guard-releases/<v>/aarch64/<file>.
+    for (file, expected_len) in [
+        ("manifest.json", manifest.len()),
+        ("manifest.json.minisig", sig.to_string().len()),
+        (picket_release::GUARD_BINARY, bin_bytes.len()),
+    ] {
+        let key = picket_api::edge_api::keys::guard_release(VERSION, "aarch64", file);
+        let resp = edge.get(&format!("/objects/{key}")).await;
+        assert_eq!(resp.status(), 200, "{key}");
+        assert_eq!(resp.bytes().await.unwrap().len(), expected_len, "{key}");
+    }
+
+    // Positive external health and AP guard deploy status surface on EdgeStatusView,
+    // and ap_guard_deploy_failed raises & clears cleanly.
+    let view = picket_core::edges::status::view(&c.state, &edge.id)
+        .await
+        .unwrap();
+    assert_eq!(view.external_health.len(), 2);
+    assert_eq!(view.external_health[0].name, "picket-unifi-guard");
+    assert_eq!(view.external_health[0].version.as_deref(), Some(VERSION));
+    assert_eq!(view.external_health[1].name, "picket-unifi-guard-ap-020000000053");
+
+    let mut hb = heartbeat("b-guard", Timestamp::now(), 1000, 0);
+    hb["conditions"] = json!([{
+        "kind": "ap_guard_deploy_failed",
+        "key": "02:00:00:00:00:53",
+        "since": picket_core::util::ts(&Timestamp::now()),
+        "detail": {"name": "Office UX", "model": "UX", "error": "ssh timeout"}
+    }]);
+    hb["applied"] = json!({
+        "ap_guard": {
+            "02:00:00:00:00:53": {
+                "state": "failed",
+                "version": VERSION,
+                "blake3": offer.binary_blake3,
+                "at": picket_core::util::ts(&Timestamp::now()),
+                "error": "ssh timeout"
+            }
+        }
+    });
+    send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+    let key = format!("edge_ap_guard_deploy_failed:{}:02:00:00:00:00:53", edge.id);
+    assert!(
+        eventually(|| async {
+            c.state
+                .alerts
+                .get_by_key(&key)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|a| a.state == picket_core::alerts::AlertState::Open)
+        })
+        .await
+    );
+    let view = picket_core::edges::status::view(&c.state, &edge.id)
+        .await
+        .unwrap();
+    assert!(view.ap_guard.contains_key("02:00:00:00:00:53"));
+}

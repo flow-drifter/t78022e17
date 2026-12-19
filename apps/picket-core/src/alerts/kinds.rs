@@ -119,6 +119,7 @@ delayed_kinds! {
     EDGE_UNIFI_NAT = "edge_unifi_nat", 60, EDGE_CONDITION;
     EDGE_EXTERNAL_HEALTH_FAILED = "edge_external_health_failed", 0, EDGE_CONDITION;
     EDGE_EXTERNAL_HEALTH_REPAIRED = "edge_external_health_repaired", 0, EDGE_CONDITION;
+    EDGE_AP_GUARD_DEPLOY_FAILED = "edge_ap_guard_deploy_failed", 0, EDGE_CONDITION;
     UPSTREAM_INVALID_SPIKE = "upstream_invalid_spike", 300,
         "How long an edge's heartbeats must keep showing more than 1 % of its upstream answers invalid, counted from the first \
          such heartbeat, before the alert is raised.";
@@ -867,6 +868,16 @@ pub const KINDS: &[KindDef] = &[
         NotRaised,
     ),
     k(
+        "edge_ap_guard_deploy_failed",
+        O,
+        H,
+        "AP guard deployment failed",
+        "An edge could not deploy or update picket-unifi-guard on a supported UniFi access point.",
+        Waits(delayed::EDGE_AP_GUARD_DEPLOY_FAILED),
+        edge("ap_guard_deploy_failed"),
+        NotRaised,
+    ),
+    k(
         "proxy_unreachable",
         O,
         H,
@@ -1507,11 +1518,11 @@ mod tests {
         // `edge_oom_killed` (at once), #248's `edge_diag_off_ssd` and `edge_spool_off_ssd`
         // (10 min), #66's `edge_proxy_unreachable` (1 min), #729's `edge_unifi_controller` and
         // `edge_unifi_nat` (1 min), `edge_unifi_assignment` and `edge_unifi_assignment_conflict`
-        // (at once), and #735's `edge_external_health_failed` and
-        // `edge_external_health_repaired` (at once).
+        // (at once), #735's `edge_external_health_failed` and `edge_external_health_repaired`
+        // (at once), and #991's `edge_ap_guard_deploy_failed` (at once).
         let (stated, immediate): (Vec<&Delayed>, Vec<&Delayed>) =
             delayed::ALL.iter().partition(|w| w.default_s() > 0);
-        assert_eq!((stated.len(), immediate.len()), (20, 16));
+        assert_eq!((stated.len(), immediate.len()), (20, 17));
     }
 
     /// A kind resolves by its condition exactly when an edge's condition or core's watch raises

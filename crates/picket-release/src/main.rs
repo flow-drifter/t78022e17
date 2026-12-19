@@ -6,7 +6,7 @@ use std::fs::{self, File};
 use std::io;
 use std::path::Path;
 
-use picket_release::{Manifest, generate};
+use picket_release::{GUARD_BINARY, GuardManifest, Manifest, generate, generate_guard};
 
 fn main() -> io::Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
@@ -31,6 +31,27 @@ fn main() -> io::Result<()> {
             )?
             .verify_files(open)
         }
+        (Some("create-guard"), []) => fs::write(
+            manifest,
+            generate_guard(version, arch, || File::open(dir.join(GUARD_BINARY)))?,
+        ),
+        (Some("verify-guard"), [key]) => {
+            let key = key.to_str().ok_or_else(usage)?;
+            let m = GuardManifest::verify(
+                File::open(manifest)?,
+                File::open(dir.join("manifest.json.minisig"))?,
+                &[key.to_owned()],
+                version,
+                arch,
+            )?;
+            if !m.matches(File::open(dir.join(GUARD_BINARY))?)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{GUARD_BINARY} does not match manifest"),
+                ));
+            }
+            Ok(())
+        }
         _ => Err(usage()),
     }
 }
@@ -38,6 +59,6 @@ fn main() -> io::Result<()> {
 fn usage() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "usage: picket-release create VERSION ARCH DIR | picket-release verify VERSION ARCH DIR PUBLIC_KEY",
+        "usage: picket-release create|create-guard VERSION ARCH DIR | picket-release verify|verify-guard VERSION ARCH DIR PUBLIC_KEY",
     )
 }

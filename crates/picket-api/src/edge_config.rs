@@ -134,6 +134,9 @@ pub struct Manifest {
     /// The release core offers this edge (a target). Installing it now is a request
     /// (`requests.install_now`), never part of the offer.
     pub release: Option<ReleaseOffer>,
+    /// The signed `picket-unifi-guard` binary core offers for supported AP-mode UniFi OS devices.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guard_release: Option<GuardReleaseOffer>,
     pub requests: Requests,
     /// The UniFi assignment the edge applies (#729), fetched by id from
     /// `assignments/<fp>/<id>.json`, with the lease that bounds how long it may grant access.
@@ -195,6 +198,43 @@ pub struct Requests {
     /// [`crate::unifi_nat::MAX_NAT_RULES`], with those no intent wants marked `remove`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub controller_nat_rules: Vec<crate::unifi_nat::NatRule>,
+    /// Supported AP-mode UniFi OS devices core authorizes this edge to deploy or update
+    /// `picket-unifi-guard` onto, at most [`MAX_AP_GUARD_TARGETS`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ap_guard_targets: Vec<ApGuardTarget>,
+}
+
+/// Most AP guard deployment targets one manifest carries.
+pub const MAX_AP_GUARD_TARGETS: usize = 64;
+
+/// The signed `picket-unifi-guard` binary core offers for supported AP-mode UniFi OS devices.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct GuardReleaseOffer {
+    pub version: String,
+    /// Architecture (`aarch64`).
+    pub arch: String,
+    /// BLAKE3 of the signed `manifest.json` (`guard-releases/<version>/<arch>/manifest.json`).
+    pub manifest_blake3: String,
+    /// BLAKE3 of the stripped `picket-unifi-guard` binary.
+    pub binary_blake3: String,
+    pub size: u64,
+}
+
+/// One supported AP-mode UniFi OS device core authorizes the edge to deploy or update
+/// `picket-unifi-guard` onto.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ApGuardTarget {
+    /// Lowercase `aa:bb:cc:dd:ee:ff`.
+    pub mac: String,
+    /// Controller's per-adoption record id (`_id`), if known; changes across factory resets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    pub name: String,
+    pub model: String,
+    pub ip: Ipv4Addr,
+    /// Deterministic external-health report name (`picket-unifi-guard-ap-<mac12>`).
+    pub report_name: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

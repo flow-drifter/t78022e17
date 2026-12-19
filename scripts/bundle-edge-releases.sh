@@ -30,6 +30,14 @@ for arch in x86_64 aarch64; do
 	done
 	cargo run --quiet --locked -p picket-release -- verify "$version" "$arch" "$destination/$name" "$key"
 done
+guard_name="picket-unifi-guard-$version-aarch64"
+if [ -d "$releases/$guard_name" ]; then
+	install -d -m 0755 "$destination/$guard_name"
+	for file in manifest.json manifest.json.minisig picket-unifi-guard; do
+		install -m 0644 "$releases/$guard_name/$file" "$destination/$guard_name/"
+	done
+	cargo run --quiet --locked -p picket-release -- verify-guard "$version" aarch64 "$destination/$guard_name" "$key"
+fi
 (
 	cd "$tree"
 	find . -path ./DEBIAN -prune -o -type f -printf '%P\0' |

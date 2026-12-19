@@ -380,6 +380,8 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
         log_control,
         metrics,
         conditions,
+        external_health: crate::external_health::ExternalHealthStore::new(),
+        ap_guard: crate::ap_guard::ApGuard::new(),
         clock,
         storage,
         allows,
@@ -597,10 +599,22 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
         });
         {
             let c = Arc::clone(&edge.conditions);
+            let s = Arc::clone(&edge.external_health);
             let clk = Arc::clone(&edge.clock);
-            let t = tuning.external_health.clone();
+            let mut t = tuning.external_health.clone();
+            let ap_rep = crate::ap_guard::reports_dir(&edge.layout.root);
+            if !t.extra_dirs.contains(&ap_rep) {
+                t.extra_dirs.push(ap_rep);
+            }
             sup.spawn("external-health", Kind::Background, move || {
-                crate::external_health::run(Arc::clone(&c), Arc::clone(&clk), t.clone())
+                crate::external_health::run(Arc::clone(&c), Arc::clone(&s), Arc::clone(&clk), t.clone())
+            });
+        }
+        if trial.is_none() && local.ap_guard.enabled {
+            let e = Arc::clone(&edge);
+            let cfg = local.ap_guard.clone();
+            sup.spawn("ap-guard", Kind::Background, move || {
+                crate::ap_guard::run(Arc::clone(&e), cfg.clone())
             });
         }
         let e = Arc::clone(&edge);

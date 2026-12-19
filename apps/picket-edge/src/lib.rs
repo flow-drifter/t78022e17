@@ -20,6 +20,7 @@
 
 pub mod admin;
 pub mod allows;
+pub mod ap_guard;
 pub mod assignment;
 pub mod bundles;
 pub mod bypass;

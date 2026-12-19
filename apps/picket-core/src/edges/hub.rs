@@ -54,7 +54,7 @@ use std::sync::{Arc, Mutex};
 use arc_swap::ArcSwap;
 use jiff::Timestamp;
 use picket_api::logs::Versions;
-use picket_api::session::{Applied, Condition, Have, Heartbeat, Hello};
+use picket_api::session::{Applied, Condition, ExternalHealthEntry, Have, Heartbeat, Hello};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
@@ -227,6 +227,7 @@ pub struct EdgeLive {
     /// until one arrives.
     pub last_seen_mono: Option<tokio::time::Instant>,
     pub conditions: Vec<Condition>,
+    pub external_health: Vec<ExternalHealthEntry>,
     pub applied: Applied,
     pub have: Have,
     pub versions: Option<Versions>,
@@ -1196,7 +1197,7 @@ impl Hub {
         let mut st = c.prepare(
             "SELECT s.edge_id, s.last_seen, s.versions_json, s.conditions_json, s.heartbeat_json,
                     s.heartbeat_at, s.applied_json, s.update_result_json, s.hello_json, s.interfaces_json,
-                    json_extract(s.hello_json, '$.reported_key')
+                    json_extract(s.hello_json, '$.reported_key'), s.external_health_json
              FROM edge_status s JOIN edges e ON e.id = s.edge_id",
         )?;
         let rows = st.query_map([], |r| {
@@ -1212,6 +1213,7 @@ impl Hub {
                 r.get::<_, Option<String>>(8)?,
                 r.get::<_, Option<String>>(9)?,
                 r.get::<_, Option<String>>(10)?,
+                r.get::<_, Option<String>>(11)?,
             ))
         })?;
         let mut map = HashMap::new();
@@ -1228,6 +1230,7 @@ impl Hub {
                 hello,
                 interfaces,
                 hello_key,
+                external_health,
             ) = row;
             fn parse<T: for<'de> Deserialize<'de>>(s: Option<String>) -> Option<T> {
                 s.and_then(|s| serde_json::from_str(&s).ok())
@@ -1235,6 +1238,9 @@ impl Hub {
             let heartbeat: Option<Heartbeat> = parse(heartbeat);
             let applied: Applied = parse(applied).unwrap_or_default();
             let stored_controller_nat = applied.controller_nat.clone();
+            let external_health: Vec<ExternalHealthEntry> = parse(external_health)
+                .or_else(|| heartbeat.as_ref().map(|h| h.external_health.clone()))
+                .unwrap_or_default();
             let live = EdgeLive {
                 hello: parse(hello),
                 hello_key,
@@ -1247,6 +1253,7 @@ impl Hub {
                 last_seen: last_seen.as_deref().and_then(crate::util::parse_ts),
                 last_seen_mono: None,
                 conditions: parse(conditions).unwrap_or_default(),
+                external_health,
                 versions: parse(versions),
                 update: parse(update),
                 interfaces: parse(interfaces).map(Arc::new),

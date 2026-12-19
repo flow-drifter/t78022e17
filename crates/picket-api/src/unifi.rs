@@ -389,11 +389,40 @@ pub struct DeviceInfo {
     pub adoption: Adoption,
     pub connected: bool,
     pub is_gateway: bool,
+    /// CPU architecture reported by `stat/device` (e.g. `aarch64`), when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub architecture: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_seen: Option<i64>,
     pub ips: Vec<IpAddr>,
     /// The device's uplink, for topology.
     pub uplink: Uplink,
+}
+
+/// UniFi OS AP-mode models tested for automated `picket-unifi-guard` deployment.
+/// Unsupported models are skipped by both Core and Edge.
+pub const TESTED_AP_GUARD_MODELS: [&str; 1] = ["UX"];
+
+/// Deterministic external-health report name for an AP guard keyed by its MAC address.
+pub fn ap_guard_report_name(mac: &str) -> String {
+    let compact: String = mac
+        .bytes()
+        .filter(|b| b.is_ascii_hexdigit())
+        .map(|b| (b as char).to_ascii_lowercase())
+        .collect();
+    format!("picket-unifi-guard-ap-{compact}")
+}
+
+/// Single source of truth for whether a UniFi device is an eligible tested AP-mode UniFi OS
+/// target for automated `picket-unifi-guard` deployment and updates.
+pub fn is_tested_ap_guard_device(d: &DeviceInfo) -> bool {
+    d.adoption == Adoption::Adopted
+        && d.connected
+        && !d.is_gateway
+        && d.kind == "udm"
+        && d.architecture.as_deref() == Some("aarch64")
+        && TESTED_AP_GUARD_MODELS.contains(&d.model.as_str())
+        && d.ips.iter().any(IpAddr::is_ipv4)
 }
 
 /// A client group or a device tag: an id, a name and member MACs.
@@ -1918,5 +1947,58 @@ mod tests {
         let site = i.site.as_ref().unwrap();
         assert_eq!(site.networks[0].vlan, Some(10));
         assert_eq!(site.devices[0].adoption, Adoption::Adopted);
+    }
+
+    #[test]
+    fn tested_ap_guard_device_filter_restricts_to_supported_models() {
+        let base = DeviceInfo {
+            id: Some("dev-1".into()),
+            mac: "02:00:00:00:00:53".into(),
+            name: "Office AP".into(),
+            model: "UX".into(),
+            kind: "udm".into(),
+            architecture: Some("aarch64".into()),
+            ips: vec!["192.0.2.53".parse().unwrap()],
+            is_gateway: false,
+            adoption: Adoption::Adopted,
+            connected: true,
+            ..Default::default()
+        };
+        assert!(is_tested_ap_guard_device(&base));
+        assert_eq!(
+            ap_guard_report_name(&base.mac),
+            "picket-unifi-guard-ap-020000000053"
+        );
+
+        // Untested AP / switch models are excluded.
+        for model in ["U6-Pro", "U7-Pro", "UAP6MP", "USW-Lite-8-PoE", "UDMA6A8"] {
+            let mut d = base.clone();
+            d.model = model.into();
+            assert!(!is_tested_ap_guard_device(&d), "model {model} must be excluded");
+        }
+        // Gateways, non-aarch64, unadopted, disconnected, or IPv4-less devices are excluded.
+        let mut gw = base.clone();
+        gw.is_gateway = true;
+        assert!(!is_tested_ap_guard_device(&gw));
+
+        let mut uap = base.clone();
+        uap.kind = "uap".into();
+        assert!(!is_tested_ap_guard_device(&uap));
+
+        let mut mips = base.clone();
+        mips.architecture = Some("mips".into());
+        assert!(!is_tested_ap_guard_device(&mips));
+
+        let mut offline = base.clone();
+        offline.connected = false;
+        assert!(!is_tested_ap_guard_device(&offline));
+
+        let mut unadopted = base.clone();
+        unadopted.adoption = Adoption::Pending;
+        assert!(!is_tested_ap_guard_device(&unadopted));
+
+        let mut no_ipv4 = base.clone();
+        no_ipv4.ips = vec!["2001:db8::53".parse().unwrap()];
+        assert!(!is_tested_ap_guard_device(&no_ipv4));
     }
 }

@@ -86,6 +86,10 @@ pub struct Hello {
     /// report them, or before the edge has read its tables for the first time.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interfaces: Option<InterfaceReport>,
+    /// Latest local and AP external health check summaries (`/run/picket-health/*.json` and
+    /// managed AP guard check-ins), bounded to [`MAX_EXTERNAL_HEALTH`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_health: Vec<ExternalHealthEntry>,
 }
 
 /// The edge's network interfaces and their addresses, as its kernel lists them (rtnetlink),
@@ -116,6 +120,48 @@ pub struct InterfaceReport {
     pub truncated: bool,
 }
 
+/// Most external health entries carried in a hello or heartbeat.
+pub const MAX_EXTERNAL_HEALTH: usize = 64;
+
+/// Summary of one external health report (local gateway guard or managed AP guard) reported to
+/// core for positive OK/version visibility alongside condition alerts.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct ExternalHealthEntry {
+    pub name: String,
+    /// `"ok"`, `"repaired"`, `"failed"`, `"stale"`, or `"invalid"`.
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    pub checked_at_unix: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_age_secs: Option<u64>,
+}
+
+/// Outcome state of one edge-executed AP guard deploy/update attempt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ApGuardDeployState {
+    #[default]
+    Deployed,
+    Failed,
+}
+
+/// Result of the edge's most recent AP guard deploy/update for one AP MAC.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct ApGuardResult {
+    pub state: ApGuardDeployState,
+    pub version: String,
+    pub blake3: String,
+    #[serde(with = "crate::time::micros")]
+    #[schemars(with = "String")]
+    pub at: Timestamp,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
 /// Most interfaces one report carries (README §2 Bounded).
 pub const MAX_INTERFACES: usize = 128;
 /// The conditions core keeps of a hello or heartbeat, in the order sent: the rest are dropped.
@@ -371,6 +417,10 @@ pub struct Heartbeat {
     /// interception and destination access per family, and each redirect's target.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unifi_networks: Vec<crate::unifi_nat::NetworkStatus>,
+    /// Latest local and AP external health check summaries (status + version), bounded to
+    /// [`MAX_EXTERNAL_HEALTH`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_health: Vec<ExternalHealthEntry>,
 }
 
 /// Where the edge's diagnostic lines go (heartbeat `diag_log`, #248): its own, and those
@@ -705,6 +755,9 @@ pub mod condition_kind {
     /// last check automatically repaired drift (`"status": "repaired"`). Key is the drop-in check
     /// name; cleared once a subsequent check reports `"ok"` or the file is removed.
     pub const EXTERNAL_HEALTH_REPAIRED: &str = "external_health_repaired";
+    /// Automated AP guard deploy or update to a supported AP failed. Key is the AP MAC address;
+    /// cleared once a deploy/update succeeds or the AP is no longer targeted.
+    pub const AP_GUARD_DEPLOY_FAILED: &str = "ap_guard_deploy_failed";
 }
 
 /// Activation attempts on the same targets the edge may not live through before it refuses
@@ -739,6 +792,9 @@ pub struct Applied {
     /// manifest listed and those not yet in it (a create core hasn't heard of).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub controller_nat_rules: BTreeMap<String, crate::unifi_nat::NatRule>,
+    /// Most recent AP guard deploy/update result per AP MAC for targets listed in the manifest.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub ap_guard: BTreeMap<String, ApGuardResult>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

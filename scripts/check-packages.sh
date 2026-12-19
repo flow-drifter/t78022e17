@@ -437,16 +437,10 @@ edge_symbols() ( # version
 UNIFI_GUARD_UNITS="picket-unifi-guard.service picket-unifi-guard-files.service picket-unifi-guard-check.service picket-unifi-guard-check.timer picket-unifi-guard-watch.service"
 UNIFI_GUARD_FILES_DROPIN="unifi-core.service.d/picket-unifi-guard-files.conf"
 
-unifi_guard_target_dir() {
-	if [ "$host_arch" = aarch64 ]; then
-		printf '%s' "$CARGO_TARGET_DIR/release"
-	else
-		printf '%s' "$CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/release"
-	fi
-}
-
 build_unifi_guard() {
-	if [ "$host_arch" = aarch64 ]; then
+	if command -v cargo-zigbuild >/dev/null 2>&1 && command -v "${CARGO_ZIGBUILD_ZIG_PATH:-zig}" >/dev/null 2>&1; then
+		cargo zigbuild --release --locked --target aarch64-unknown-linux-gnu.2.31 -p picket-unifi-guard
+	elif [ "$host_arch" = aarch64 ]; then
 		cargo_release_build -p picket-unifi-guard
 	else
 		command -v aarch64-linux-gnu-gcc >/dev/null || {
@@ -455,6 +449,16 @@ build_unifi_guard() {
 		}
 		CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
 			cargo_release_build --target aarch64-unknown-linux-gnu -p picket-unifi-guard
+	fi
+}
+
+unifi_guard_target_dir() {
+	if command -v cargo-zigbuild >/dev/null 2>&1 && command -v "${CARGO_ZIGBUILD_ZIG_PATH:-zig}" >/dev/null 2>&1; then
+		printf '%s' "$CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/release"
+	elif [ "$host_arch" = aarch64 ]; then
+		printf '%s' "$CARGO_TARGET_DIR/release"
+	else
+		printf '%s' "$CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/release"
 	fi
 }
 
@@ -470,6 +474,7 @@ unifi_guard_release() ( # version, output_dir
 	"${strip_tool:-strip}" --strip-all -o "$stagedir/$name/picket-unifi-guard" "$tdir/picket-unifi-guard" || return 1
 	chmod 0755 "$stagedir/$name/picket-unifi-guard" || return 1
 	install -m 0644 "$root/apps/picket-unifi-guard/egress.example.json" "$stagedir/$name/egress.example.json" || return 1
+	install -m 0644 "$root/apps/picket-unifi-guard/egress.ap.example.json" "$stagedir/$name/egress.ap.example.json" || return 1
 	install -m 0644 "$root/apps/picket-unifi-guard/README.md" "$stagedir/$name/README.md" || return 1
 	for u in $UNIFI_GUARD_UNITS; do
 		install -m 0644 "$root/apps/picket-unifi-guard/systemd/$u" "$stagedir/$name/systemd/$u" || return 1
@@ -514,7 +519,7 @@ unifi_guard_symbols_match() ( # version
 		say "picket-unifi-guard.debug is not picket-unifi-guard's debug symbols"
 		return 1
 	fi
-	for f in egress.example.json README.md; do
+	for f in egress.example.json egress.ap.example.json README.md; do
 		[ -f "$unpacked/$n/$f" ] || { say "picket-unifi-guard archive missing $f"; return 1; }
 	done
 	for u in $UNIFI_GUARD_UNITS "$UNIFI_GUARD_FILES_DROPIN"; do
@@ -557,6 +562,8 @@ verify_unifi_guard_contents() ( # version
 		unifi_guard_dbgsym_matches "$guard_dir/picket-unifi-guard" "$guard_v"
 	check "picket-unifi-guard egress.example.json is valid JSON" \
 		python3 -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8"))' "$guard_dir/egress.example.json"
+	check "picket-unifi-guard egress.ap.example.json is valid JSON" \
+		python3 -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8"))' "$guard_dir/egress.ap.example.json"
 	for n in $UNIFI_GUARD_UNITS; do
 		[ -f "$guard_dir/systemd/$n" ] || die "$n isn't in $guard_archive"
 		sed "s#/data/picket-unifi-guard/picket-unifi-guard#$guard_dir/picket-unifi-guard#g" \

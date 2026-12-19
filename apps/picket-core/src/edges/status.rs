@@ -51,7 +51,9 @@ use std::time::Duration;
 use jiff::Timestamp;
 use picket_api::edge_config::{DNS_LISTENER, DOH_LISTENER, DOT_LISTENER};
 use picket_api::logs::{BundleVersion, Versions, event_kind};
-use picket_api::session::{Condition, Heartbeat, Hello, UpdateOutcome, condition_kind};
+use picket_api::session::{
+    ApGuardResult, Condition, ExternalHealthEntry, Heartbeat, Hello, UpdateOutcome, condition_kind,
+};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -114,6 +116,7 @@ pub fn condition_alert(kind: &str) -> Option<(crate::alerts::Delayed, Severity)>
         c::UNIFI_NAT => (delayed::EDGE_UNIFI_NAT, Severity::Warning),
         c::EXTERNAL_HEALTH_FAILED => (delayed::EDGE_EXTERNAL_HEALTH_FAILED, Severity::Warning),
         c::EXTERNAL_HEALTH_REPAIRED => (delayed::EDGE_EXTERNAL_HEALTH_REPAIRED, Severity::Warning),
+        c::AP_GUARD_DEPLOY_FAILED => (delayed::EDGE_AP_GUARD_DEPLOY_FAILED, Severity::Warning),
         _ => return None,
     })
 }
@@ -314,6 +317,18 @@ fn condition_title(c: &Condition, name: &str) -> String {
             "external health check {} repaired drift",
             crate::util::sanitize_for_message(key, 64)
         ),
+        "ap_guard_deploy_failed" => {
+            let ap = c
+                .detail
+                .as_ref()
+                .and_then(|d| d["name"].as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(key);
+            format!(
+                "AP guard deployment failed for {}",
+                crate::util::sanitize_for_message(ap, 64)
+            )
+        }
         other => other.to_string(),
     };
     format!("Edge {name}: {what}")
@@ -420,6 +435,11 @@ fn condition_steps(c: &Condition, dns: &crate::settings::EdgeDnsSettings) -> Opt
              {}'s zone → External chain in the UniFi Network app.",
             format_catch_all_subject(c.key.as_deref())
         )),
+        "ap_guard_deploy_failed" => Some(
+            "Verify that Device SSH Authentication is enabled in UniFi Network (or configure \
+             ap_guard.ssh_key_path in edge.json) and that the access point is reachable from the gateway."
+                .into(),
+        ),
         _ => None,
     }
 }
@@ -452,6 +472,7 @@ pub const CONDITION_ALERT_KINDS: &[&str] = &[
     "edge_unifi_nat",
     "edge_external_health_failed",
     "edge_external_health_repaired",
+    "edge_ap_guard_deploy_failed",
 ];
 
 /// A held condition's alert: what to raise once it has held for `threshold` since `since`.
@@ -791,6 +812,9 @@ pub async fn on_hello(
     let now = state.clock.now();
     let now_s = crate::util::ts(&now);
     clamp_conditions(&mut hello.conditions, now);
+    hello
+        .external_health
+        .truncate(picket_api::session::MAX_EXTERNAL_HEALTH);
     // A hello's interface report replaces the last one; a hello without one (the edge hasn't
     // read its tables yet) clears it, so nothing from an earlier boot reads as current.
     let interfaces = take_interfaces(&mut hello.interfaces, now);
@@ -859,6 +883,7 @@ pub async fn on_hello(
             stored["reported_key"] = serde_json::Value::String(fp.clone());
             let hello_json = stored.to_string();
             let conditions = serde_json::to_string(&h.conditions).unwrap_or_default();
+            let external_health_json = serde_json::to_string(&h.external_health).unwrap_or_default();
             let applied_json = serde_json::to_string(&h.applied).unwrap_or_default();
             let addr = inf.addr.clone();
             let interfaces_json = interfaces.as_deref().and_then(|r| serde_json::to_string(r).ok());
@@ -869,6 +894,7 @@ pub async fn on_hello(
                     ("last_seen", &now_s),
                     ("hello_json", &hello_json),
                     ("conditions_json", &conditions),
+                    ("external_health_json", &external_health_json),
                     ("applied_json", &applied_json),
                     ("session_addr", &addr),
                     ("interfaces_json", &interfaces_json),
@@ -939,6 +965,7 @@ pub async fn on_hello(
                 l.last_seen = Some(now);
                 l.last_seen_mono = Some(tokio::time::Instant::now());
                 l.conditions = h.conditions.clone();
+                l.external_health = h.external_health.clone();
                 l.applied = h.applied.clone();
                 l.stored_controller_nat = h.applied.controller_nat.clone();
                 l.have = h.have.clone();
@@ -1087,6 +1114,8 @@ pub async fn on_heartbeat(
     let now_s = crate::util::ts(&now);
     hb.ts = picket_api::time::clamp_to_now(hb.ts, now);
     clamp_conditions(&mut hb.conditions, now);
+    hb.external_health
+        .truncate(picket_api::session::MAX_EXTERNAL_HEALTH);
     let has_conflict = hb
         .conditions
         .iter()
@@ -1116,6 +1145,7 @@ pub async fn on_heartbeat(
             l.last_seen = Some(now);
             l.last_seen_mono = Some(tokio::time::Instant::now());
             l.conditions = hb.conditions.clone();
+            l.external_health = hb.external_health.clone();
             l.applied = hb.applied.clone();
             l.have = hb.have.clone();
             l.versions = hb.versions.clone();
@@ -1171,6 +1201,7 @@ pub async fn on_heartbeat(
                 .optional()?;
             let versions = hb2.versions.as_ref().and_then(|v| serde_json::to_string(v).ok());
             let conditions = serde_json::to_string(&hb2.conditions).unwrap_or_default();
+            let external_health_json = serde_json::to_string(&hb2.external_health).unwrap_or_default();
             let heartbeat = serde_json::to_string(&*hb2).unwrap_or_default();
             let applied_json = serde_json::to_string(&hb2.applied).unwrap_or_default();
             let interfaces_json = save.as_deref().and_then(|r| serde_json::to_string(r).ok());
@@ -1178,6 +1209,7 @@ pub async fn on_heartbeat(
                 ("last_seen", &now_s),
                 ("versions_json", &versions),
                 ("conditions_json", &conditions),
+                ("external_health_json", &external_health_json),
                 ("heartbeat_json", &heartbeat),
                 ("heartbeat_at", &now_s),
                 ("applied_json", &applied_json),
@@ -1279,6 +1311,7 @@ pub async fn on_heartbeat(
                 l.last_seen = Some(now);
                 l.last_seen_mono = Some(tokio::time::Instant::now());
                 l.conditions = hb2.conditions.clone();
+                l.external_health = hb2.external_health.clone();
                 l.applied = hb2.applied.clone();
                 l.stored_controller_nat = hb2.applied.controller_nat.clone();
                 l.have = hb2.have.clone();
@@ -2293,6 +2326,10 @@ pub struct EdgeStatusView {
     /// last heartbeat says (#248); null before one that says.
     pub diag_log: Option<picket_api::session::DiagLog>,
     pub conditions: Vec<Value>,
+    /// Positive external health status and versions reported by gateway and AP guards.
+    pub external_health: Vec<ExternalHealthEntry>,
+    /// Last AP guard deploy/update outcomes reported by the edge, keyed by AP MAC.
+    pub ap_guard: BTreeMap<String, ApGuardResult>,
     /// The config core serves the edge now (its id: what the edge reports running).
     pub config: Option<String>,
     /// The configuration revision core last rendered that config at: it holds every change
@@ -2477,6 +2514,8 @@ pub async fn view(state: &SharedState, edge: &str) -> CoreResult<EdgeStatusView>
             .iter()
             .filter_map(|c| serde_json::to_value(c).ok())
             .collect(),
+        external_health: live.external_health.clone(),
+        ap_guard: live.applied.ap_guard.clone(),
         config: published.as_ref().map(|p| p.config_id.clone()),
         config_revision: published.as_ref().and_then(|p| p.config_revision),
         config_held: decision.held,
@@ -2721,6 +2760,7 @@ mod tests {
             "unifi_nat",
             "external_health_failed",
             "external_health_repaired",
+            "ap_guard_deploy_failed",
         ] {
             let alert = condition_alert(k).unwrap().0.kind();
             assert!(crate::alerts::is_known_kind(alert), "{alert}");
@@ -2728,7 +2768,7 @@ mod tests {
             assert!(CONDITION_ALERT_KINDS.contains(&alert), "{alert}");
         }
         assert!(condition_alert("future_kind").is_none());
-        assert_eq!(CONDITION_ALERT_KINDS.len(), 26);
+        assert_eq!(CONDITION_ALERT_KINDS.len(), 27);
 
         let title = condition_title(
             &Condition {

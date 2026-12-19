@@ -1,0 +1,20 @@
+{
+  "role": "ap",
+  "bluetooth_block": {
+    "enabled": true
+  },
+  "log_filters": {
+    "systemd": false,
+    "syslog_ng": false
+  },
+  "health_report": {
+    "enabled": false,
+    "url": "https://192.0.2.1:8444/ap-guard/report",
+    "token_file": "/data/picket-unifi-guard/ap-report-token",
+    "report_name": "picket-unifi-guard-ap",
+    "pin_sha256": null
+  },
+  "check": {
+    "status_file": "/run/picket-health/picket-unifi-guard.json"
+  }
+}

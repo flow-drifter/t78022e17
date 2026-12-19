@@ -4104,6 +4104,8 @@ pub(crate) mod tests {
             log_control: Arc::new(LogControl::default()),
             metrics,
             conditions,
+            external_health: crate::external_health::ExternalHealthStore::new(),
+            ap_guard: crate::ap_guard::ApGuard::new(),
             clock,
             storage,
             allows,
