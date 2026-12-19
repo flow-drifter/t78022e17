@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   BundleDef,
   FeedDef,
@@ -609,5 +609,347 @@ describe("live profile DNS controls, duplication, and saved-profile name checks 
     fireEvent.click(submit);
     expect(await screen.findByText(/\|\|ads\.example\.net\^/)).toBeInTheDocument();
     expect(api.calls.filter((c) => c.path === "/bundles/b-main/explain")).toHaveLength(2);
+  });
+});
+
+function makeSettingsResponse(edgeDns: Record<string, unknown> | undefined) {
+  return {
+    version: "s-1",
+    stored: [],
+    release_keys: [],
+    settings: {
+      web: { port: 8443, names: ["picket.home.arpa"] },
+      downloads: { port: 8444 },
+      edge_api: { port: 7443 },
+      ...(edgeDns === undefined ? {} : { edge_dns: edgeDns }),
+    },
+    lanca: { zones: ["home.arpa"], fingerprint: "SHA256:test", clock_synced: true, listeners: [] },
+  };
+}
+
+describe("live profile named encrypted DNS endpoints (#1068)", () => {
+  const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+
+  function stubClipboard() {
+    const writeText = vi.fn<(_text: string) => Promise<void>>(() => Promise.resolve());
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    return writeText;
+  }
+
+  afterEach(() => {
+    if (originalClipboard) {
+      Object.defineProperty(navigator, "clipboard", originalClipboard);
+    } else {
+      Reflect.deleteProperty(navigator, "clipboard");
+    }
+    vi.restoreAllMocks();
+  });
+
+  it("shows enabled named DoH and DoT endpoints using configured hostname, ports, saved DNS name, deduplicated named permissions, and exact copy targets", async () => {
+    const writeText = stubClipboard();
+    const kids: ProfileDef = mergeEffective({
+      id: "kids",
+      name: "Kids",
+      dns_name: "children",
+      colour: "orange",
+      upstream_group: "g-cf",
+    });
+
+    mockApi([
+      { method: "GET", path: "/profiles", body: { items: [kids], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/profiles/kids/resolved",
+        body: { stored: kids, effective: kids, inherited: DEFAULT_INHERITED, revision: "rev-kids-1" },
+      },
+      {
+        method: "GET",
+        path: "/settings",
+        body: makeSettingsResponse({ name: "Resolver.Home.Arpa.", port: 5335, dot_port: 8853, doh_port: 443 }),
+      },
+      {
+        method: "GET",
+        path: "/unifi/profile-usage",
+        body: [
+          {
+            profile: "kids",
+            name: "Kids",
+            edges: ["e-home", "e-cabin"],
+            objects: [],
+            bindings: [
+              { id: "b1", edge: "e-home", object: "net-1", name: "Kids Wi-Fi", name_at_bind: "Kids Wi-Fi", profile: "kids", additional: false, created_at: "2026-12-19T00:00:00Z" },
+              { id: "b2", edge: "e-home", object: "net-2", name: "Home LAN", name_at_bind: "Home LAN", profile: "kids", additional: true, created_at: "2026-12-19T00:00:00Z" },
+            ],
+            members: [
+              { edge: "e-home", kind: "client_group", mac: "aa:bb:cc:dd:ee:01", name: "Tablet", role: "profile" },
+              // Same roaming client seen on a second gateway must not be double-counted.
+              { edge: "e-cabin", kind: "client_group", mac: "AA:BB:CC:DD:EE:01", name: "Tablet", role: "profile" },
+              { edge: "e-home", kind: "client_group", mac: "aa:bb:cc:dd:ee:02", name: "Laptop", role: "allow" },
+              { edge: "e-home", kind: "device_tag", mac: "aa:bb:cc:dd:ee:03", name: "TV", role: "allow" },
+            ],
+          },
+        ],
+      },
+      { method: "GET", path: "/upstream-groups", body: { items: [{ id: "g-cf", name: "Cloudflare" }], next_cursor: null } },
+      { method: "GET", path: "/forward-zones", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/feeds", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/lookup-providers", body: { items: [], next_cursor: null } },
+    ]);
+
+    renderLive("/profiles/kids");
+    const inspector = await screen.findByRole("complementary", { name: "Details" });
+    const overviewPanel = await within(inspector).findByRole("tabpanel");
+
+    expect(within(overviewPanel).getByText("DNS name").nextElementSibling).toHaveTextContent("children");
+
+    const expectedDoh = "https://resolver.home.arpa/dns-query/children";
+    const expectedDot = "children.resolver.home.arpa:8853";
+    expect(await within(overviewPanel).findByText(expectedDoh)).toBeInTheDocument();
+    expect(within(overviewPanel).getByText(expectedDot)).toBeInTheDocument();
+
+    // Exact copy targets and clipboard feedback.
+    fireEvent.click(within(overviewPanel).getByRole("button", { name: "Copy DoH URL" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(expectedDoh));
+    expect(await within(overviewPanel).findByText("Copied")).toBeInTheDocument();
+
+    fireEvent.click(within(overviewPanel).getByRole("button", { name: "Copy DoT server" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(expectedDot));
+
+    // Keeps extension setup distinct from the profile DoH URL (#1012).
+    const browserLink = within(overviewPanel).getByRole("link", { name: "Browser integration" });
+    expect(browserLink).toHaveAttribute("href", "/browser");
+    expect(within(overviewPanel).getByText(/browser extension is set up separately in/i)).toBeInTheDocument();
+
+    // Named permissions breakdown deduplicates roaming MACs and reports default/additional bindings and Default/Allow roles.
+    expect(
+      within(overviewPanel).getByText(
+        /1 default network · 1 additional network · 1 device with Picket:Default:kids · 2 devices with Picket:Allow:kids/,
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("shows named endpoints for the default profile (including omitted dns_name), warns when unassigned, and updates after saving a DNS name change", async () => {
+    const writeText = stubClipboard();
+    let revision = "rev-def-1";
+    let stored: Record<string, unknown> = {
+      id: "default",
+      name: "Default",
+      colour: "teal",
+      upstream_group: "g-cf",
+    };
+
+    mockApi([
+      {
+        method: "GET",
+        path: "/profiles",
+        pure: true,
+        body: () => ({ items: [mergeEffective(stored)], next_cursor: null }),
+      },
+      {
+        method: "GET",
+        path: "/profiles/default/resolved",
+        pure: true,
+        body: () => ({
+          stored,
+          effective: mergeEffective(stored),
+          inherited: DEFAULT_INHERITED,
+          revision,
+        }),
+      },
+      {
+        method: "PUT",
+        path: "/profiles/default",
+        refuses: true,
+        body: (c: Call) => {
+          stored = c.body as Record<string, unknown>;
+          revision = "rev-def-2";
+          return { ok: true };
+        },
+      },
+      {
+        method: "GET",
+        path: "/settings",
+        body: makeSettingsResponse({ name: "dns.home.arpa", port: 5335, dot_port: 853, doh_port: 9853 }),
+      },
+      { method: "GET", path: "/unifi/profile-usage", body: [] },
+      { method: "GET", path: "/upstream-groups", body: { items: [{ id: "g-cf", name: "Cloudflare" }], next_cursor: null } },
+      { method: "GET", path: "/forward-zones", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/feeds", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/lookup-providers", body: { items: [], next_cursor: null } },
+    ]);
+
+    renderLive("/profiles/default");
+    const inspector = await screen.findByRole("complementary", { name: "Details" });
+    const overviewPanel = await within(inspector).findByRole("tabpanel");
+
+    // Default profile uses its named endpoints (/dns-query/default and default.dns.home.arpa) and flags missing permissions.
+    expect(within(overviewPanel).getByText("DNS name").nextElementSibling).toHaveTextContent("default");
+    expect(await within(overviewPanel).findByText("https://dns.home.arpa:9853/dns-query/default")).toBeInTheDocument();
+    expect(within(overviewPanel).getByText("default.dns.home.arpa")).toBeInTheDocument();
+    const unassignedHeading = within(overviewPanel).getByText("No devices permitted yet");
+    const unassignedNote = unassignedHeading.closest(".note")!;
+    expect(unassignedNote).toHaveTextContent(
+      /No networks, clients, or UniFi devices currently assign this profile\..*Picket:Default:default.*Picket:Allow:default/,
+    );
+
+    fireEvent.click(within(overviewPanel).getByRole("button", { name: "Copy DoH URL" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("https://dns.home.arpa:9853/dns-query/default"));
+    fireEvent.click(within(overviewPanel).getByRole("button", { name: "Copy DoT server" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("default.dns.home.arpa"));
+
+    // Open Settings, copy current DoH URL, and edit DNS name to an unsaved draft.
+    fireEvent.click(within(inspector).getByRole("tab", { name: "Settings" }));
+    const settingsPanel = within(inspector).getByRole("tabpanel", { name: "Settings" });
+    const dnsInput = await within(settingsPanel).findByLabelText("DNS name");
+    expect(within(settingsPanel).getByText("https://dns.home.arpa:9853/dns-query/default")).toBeInTheDocument();
+
+    fireEvent.click(within(settingsPanel).getByRole("button", { name: "Copy DoH URL" }));
+    expect(await within(settingsPanel).findByText("Copied")).toBeInTheDocument();
+
+    fireEvent.change(dnsInput, { target: { value: "home" } });
+    // Rename warning previews saved -> draft endpoints as separate code targets while saved Encrypted DNS stays on the saved name.
+    const renameNote = within(settingsPanel).getByText("Update clients that use this DNS name").closest(".note")!;
+    expect(renameNote).toHaveTextContent(
+      /https:\/\/dns\.home\.arpa:9853\/dns-query\/default to https:\/\/dns\.home\.arpa:9853\/dns-query\/home/,
+    );
+    expect(renameNote).toHaveTextContent(/default\.dns\.home\.arpa to home\.dns\.home\.arpa/);
+    const encryptedSection = within(settingsPanel).getByRole("heading", { name: "Encrypted DNS" }).closest("section")!;
+    expect(within(encryptedSection).getByText("https://dns.home.arpa:9853/dns-query/default")).toBeInTheDocument();
+    expect(within(encryptedSection).queryByText("https://dns.home.arpa:9853/dns-query/home")).not.toBeInTheDocument();
+
+    // Save the renamed DNS name: saved endpoints update immediately and stale Copied feedback clears.
+    fireEvent.click(within(settingsPanel).getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText("Profile saved")).toBeInTheDocument();
+    expect(await within(encryptedSection).findByText("https://dns.home.arpa:9853/dns-query/home")).toBeInTheDocument();
+    expect(within(encryptedSection).getByText("home.dns.home.arpa")).toBeInTheDocument();
+    expect(within(encryptedSection).queryByText("Copied")).not.toBeInTheDocument();
+
+    fireEvent.click(within(encryptedSection).getByRole("button", { name: "Copy DoH URL" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("https://dns.home.arpa:9853/dns-query/home"));
+    fireEvent.click(within(encryptedSection).getByRole("button", { name: "Copy DoT server" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("home.dns.home.arpa"));
+
+    // Overview reflects the newly saved DNS name and endpoints as well.
+    fireEvent.click(within(inspector).getByRole("tab", { name: "Overview" }));
+    const updatedOverview = await within(inspector).findByRole("tabpanel", { name: "Overview" });
+    expect(within(updatedOverview).getByText("DNS name").nextElementSibling).toHaveTextContent("home");
+    expect(within(updatedOverview).getByText("https://dns.home.arpa:9853/dns-query/home")).toBeInTheDocument();
+    expect(within(updatedOverview).getByText("home.dns.home.arpa")).toBeInTheDocument();
+
+    // Duplicate draft does not show a saved Encrypted DNS section before creation.
+    fireEvent.click(within(inspector).getByRole("tab", { name: "Settings" }));
+    fireEvent.click(within(inspector).getByRole("button", { name: /Duplicate profile/i }));
+    await screen.findByLabelText("Profile ID");
+    expect(screen.queryByRole("heading", { name: "Encrypted DNS" })).not.toBeInTheDocument();
+  });
+
+  it("handles disabled encrypted DNS listeners, initial and background settings failures, and permission read failures", async () => {
+    const writeText = stubClipboard();
+    const kids: ProfileDef = mergeEffective({
+      id: "kids",
+      name: "Kids",
+      dns_name: "kids",
+      colour: "orange",
+      upstream_group: "g-cf",
+    });
+
+    let settingsMode: "off" | "error" | "ok" = "off";
+    let failUsage = false;
+
+    mockApi([
+      { method: "GET", path: "/profiles", body: { items: [kids], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/profiles/kids/resolved",
+        body: { stored: kids, effective: kids, inherited: DEFAULT_INHERITED, revision: "rev-kids-1" },
+      },
+      {
+        method: "GET",
+        path: "/settings",
+        refuses: true,
+        body: () => {
+          if (settingsMode === "error") {
+            return reply(503, { error: { code: "unavailable", message: "settings store unavailable" } });
+          }
+          if (settingsMode === "off") {
+            return makeSettingsResponse({ name: "", port: 5335, dot_port: 853, doh_port: 9853 });
+          }
+          return makeSettingsResponse({ name: "dns.home.arpa", port: 5335, dot_port: 853, doh_port: 9853 });
+        },
+      },
+      {
+        method: "GET",
+        path: "/unifi/profile-usage",
+        refuses: true,
+        body: () =>
+          failUsage
+            ? reply(503, { error: { code: "unavailable", message: "unifi cache busy" } })
+            : [],
+      },
+      { method: "GET", path: "/upstream-groups", body: { items: [{ id: "g-cf", name: "Cloudflare" }], next_cursor: null } },
+      { method: "GET", path: "/forward-zones", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/feeds", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/lookup-providers", body: { items: [], next_cursor: null } },
+    ]);
+
+    // 1. Blank edge_dns.name disables both DoH and DoT and links to Administration.
+    const viewOff = renderLive("/profiles/kids");
+    let inspector = await screen.findByRole("complementary", { name: "Details" });
+    let panel = await within(inspector).findByRole("tabpanel");
+    expect(await within(panel).findByText(/Encrypted DNS is off\./)).toBeInTheDocument();
+    expect(within(panel).getByRole("link", { name: "Administration" })).toHaveAttribute("href", "/admin");
+    expect(within(panel).queryByRole("button", { name: "Copy DoH URL" })).not.toBeInTheDocument();
+    expect(within(panel).queryByRole("button", { name: "Copy DoT server" })).not.toBeInTheDocument();
+
+    // Renaming DNS name while encrypted DNS is off shows the warning without endpoint transitions.
+    fireEvent.click(within(inspector).getByRole("tab", { name: "Settings" }));
+    const settingsPanel = within(inspector).getByRole("tabpanel", { name: "Settings" });
+    fireEvent.change(await within(settingsPanel).findByLabelText("DNS name"), { target: { value: "teens" } });
+    const offRenameNote = within(settingsPanel).getByText("Update clients that use this DNS name").closest<HTMLElement>(".note")!;
+    expect(offRenameNote.querySelectorAll("code")).toHaveLength(0);
+    expect(within(offRenameNote).queryByText("DoT server")).not.toBeInTheDocument();
+    viewOff.unmount();
+
+    // 2. Settings initial read failure does not claim Encrypted DNS is off and recovers on Retry;
+    //    usage read failure keeps endpoints copyable and does not claim No devices permitted yet.
+    settingsMode = "error";
+    failUsage = true;
+    const viewErr = renderLive("/profiles/kids");
+    inspector = await screen.findByRole("complementary", { name: "Details" });
+    panel = await within(inspector).findByRole("tabpanel");
+    expect(await within(panel).findByText("Could not load encrypted DNS settings")).toBeInTheDocument();
+    expect(within(panel).queryByText(/Encrypted DNS is off/)).not.toBeInTheDocument();
+
+    settingsMode = "ok";
+    fireEvent.click(within(panel).getByRole("button", { name: "Retry loading encrypted DNS settings" }));
+    expect(await within(panel).findByText("https://dns.home.arpa:9853/dns-query/kids")).toBeInTheDocument();
+    expect(within(panel).getByText("kids.dns.home.arpa")).toBeInTheDocument();
+    expect(within(panel).getByText("Could not check named access permissions")).toBeInTheDocument();
+    expect(within(panel).queryByText("No devices permitted yet")).not.toBeInTheDocument();
+
+    // 3. Background settings refresh failure keeps cached endpoints visible and copyable alongside refresh warning.
+    settingsMode = "error";
+    await viewErr.qc.refetchQueries({ queryKey: ["settings"], exact: true });
+    expect(await within(panel).findByText("Could not refresh encrypted DNS settings")).toBeInTheDocument();
+    expect(within(panel).getByText("https://dns.home.arpa:9853/dns-query/kids")).toBeInTheDocument();
+    fireEvent.click(within(panel).getByRole("button", { name: "Copy DoH URL" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("https://dns.home.arpa:9853/dns-query/kids"));
+
+    // Distinct Retry buttons let settings and permissions recover independently.
+    settingsMode = "ok";
+    failUsage = false;
+    fireEvent.click(within(panel).getByRole("button", { name: "Retry loading encrypted DNS settings" }));
+    await waitFor(() =>
+      expect(within(panel).queryByText("Could not refresh encrypted DNS settings")).not.toBeInTheDocument(),
+    );
+    fireEvent.click(within(panel).getByRole("button", { name: "Retry loading named access permissions" }));
+    expect(await within(panel).findByText("No devices permitted yet")).toBeInTheDocument();
+    viewErr.unmount();
   });
 });

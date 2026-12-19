@@ -2,6 +2,7 @@ import { useMemo, useState, type ReactNode } from "react";
 import { Copy, MonitorSmartphone, Network, Plus, Route, ShieldCheck, Radar, X } from "lucide-react";
 import { ApiError, StaleEntity, errorMessage } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
+import { useSettings } from "@/api/queries/core";
 import { useDeleteEntity, useEntities, useProfileResolved, useSaveEntity } from "@/api/queries/entities";
 import { useLogTotals, useProfileReach } from "@/api/queries/telemetry";
 import { useUnifiProfileUsage } from "@/api/queries/unifi";
@@ -15,6 +16,7 @@ import type {
   ResolvedView,
   UpstreamGroupDef,
 } from "@/api/types";
+import { encryptedDns } from "@/features/network/edge-dns";
 import { mergeIntents } from "@/features/lists/inherit";
 import { withValueAt } from "@/features/lists/value";
 import {
@@ -74,17 +76,22 @@ import { shouldSelectLiveRow } from "./helpers";
 import { encodeNetworkKey } from "./networks";
 import { ProfileCheckName } from "./profile-check";
 import {
-  SINGLE_SWITCH_ON_POLICY,
-  formatAllowDurationCompact,
-  formatAllowDurationLabel,
-  parseProfileTemporaryAllowPolicy,
-} from "./temporary-allow";
+  ProfileDnsRenameNote,
+  ProfileEncryptedDnsSection,
+  type ProfileEncryptedDnsContext,
+} from "./profile-encrypted-dns";
 import {
   OrderedBundleField,
   ProfileDnsPolicySections,
   ProfileLookupProvidersField,
 } from "./profile-policy";
 import { useLiveSession } from "./provider";
+import {
+  SINGLE_SWITCH_ON_POLICY,
+  formatAllowDurationCompact,
+  formatAllowDurationLabel,
+  parseProfileTemporaryAllowPolicy,
+} from "./temporary-allow";
 import { ClippedRangeNote, RangeErrorNote } from "./time-range";
 import { LiveBundleTrialCard } from "./trials";
 import { mapWriteError } from "./write-feedback";
@@ -715,6 +722,7 @@ function ProfileEditorForm({
   providersPending,
   providersError,
   onRetryProviders,
+  encryptedDnsCtx,
   onDuplicate,
   go,
   dismiss,
@@ -735,6 +743,7 @@ function ProfileEditorForm({
   providersPending: boolean;
   providersError: unknown;
   onRetryProviders: () => void;
+  encryptedDnsCtx?: ProfileEncryptedDnsContext;
   onDuplicate?: () => void;
   go: Go;
   dismiss: () => void;
@@ -786,6 +795,7 @@ function ProfileEditorForm({
     () => profileWarnings(activeValues, isNew ? undefined : initialValues),
     [activeValues, isNew, initialValues],
   );
+  const savedDnsName = isNew ? "" : effectiveSource?.dns_name || profile?.id || initialValues.id;
 
   function clearErrorsFor(keys: readonly string[]) {
     setFieldErrors((prev) => {
@@ -1045,9 +1055,12 @@ function ProfileEditorForm({
             )}
           </label>
           {identityWarnings.basics && (
-            <Note severity="warning">
-              <p>{identityWarnings.basics}</p>
-            </Note>
+            <ProfileDnsRenameNote
+              savedDnsName={savedDnsName}
+              draftDnsName={activeValues.dns_name}
+              warningText={identityWarnings.basics}
+              dns={encryptedDns(encryptedDnsCtx?.settings)}
+            />
           )}
           <div className="field">
             Colour
@@ -1158,6 +1171,15 @@ function ProfileEditorForm({
           onToggleTemporaryAllows={toggleTemporaryAllows}
         />
       </InlineEdit>
+
+      {!isNew && profile && encryptedDnsCtx && (
+        <ProfileEncryptedDnsSection
+          profileId={profile.id ?? initialValues.id}
+          savedDnsName={savedDnsName}
+          context={encryptedDnsCtx}
+          go={go}
+        />
+      )}
 
       {!isNew && onDuplicate && (
         <div className="delete-row">
@@ -1293,6 +1315,7 @@ function ProfileSettingsTabContent({
   providersPending,
   providersError,
   onRetryProviders,
+  encryptedDnsCtx,
   onDuplicate,
   go,
   dismiss,
@@ -1311,6 +1334,7 @@ function ProfileSettingsTabContent({
   providersPending: boolean;
   providersError: unknown;
   onRetryProviders: () => void;
+  encryptedDnsCtx: ProfileEncryptedDnsContext;
   onDuplicate: () => void;
   go: Go;
   dismiss: () => void;
@@ -1346,6 +1370,7 @@ function ProfileSettingsTabContent({
       providersPending={providersPending}
       providersError={providersError}
       onRetryProviders={onRetryProviders}
+      encryptedDnsCtx={encryptedDnsCtx}
       onDuplicate={onDuplicate}
       go={go}
       dismiss={dismiss}
@@ -1475,6 +1500,7 @@ function ProfileOverviewPanel({
   providers,
   providersPending,
   providersError,
+  encryptedDnsCtx,
   range,
   onRangeChange,
   go,
@@ -1492,11 +1518,13 @@ function ProfileOverviewPanel({
   providers: readonly LookupProviderDef[];
   providersPending: boolean;
   providersError: unknown;
+  encryptedDnsCtx: ProfileEncryptedDnsContext;
   range: TimeSpan;
   onRangeChange: (next: TimeSpan) => void;
   go: Go;
 }>) {
   const effectiveVals = valuesOf(profile);
+  const savedDnsName = profile.dns_name || profileId;
   const allowPolicy = parseProfileTemporaryAllowPolicy(effectiveVals.temporary_allows);
   let selfServiceText = "Disabled";
   if (allowPolicy.enabled) {
@@ -1517,7 +1545,7 @@ function ProfileOverviewPanel({
           rows={[
             { label: "UniFi default group/tag", value: <code>Picket:Default:{escapeControl(profileId)}</code> },
             { label: "UniFi allow group/tag", value: <code>Picket:Allow:{escapeControl(profileId)}</code> },
-            { label: "DNS name", value: escapeControl(effectiveVals.dns_name || profileId) },
+            { label: "DNS name", value: escapeControl(savedDnsName) },
             { label: "Upstream group", value: escapeControl(effectiveVals.upstream_group || "—") },
             { label: "Query log", value: termLabel(QUERY_LOG, effectiveVals.query_log) },
             { label: "Block response", value: formatBlockResponseSummary(effectiveVals.block_response) },
@@ -1532,6 +1560,12 @@ function ProfileOverviewPanel({
           ]}
         />
       </Section>
+      <ProfileEncryptedDnsSection
+        profileId={profileId}
+        savedDnsName={savedDnsName}
+        context={encryptedDnsCtx}
+        go={go}
+      />
       <ProfileCheckName
         key={profileId}
         profile={profile}
@@ -1659,6 +1693,7 @@ export function LiveProfileInspector({
   const zonesQuery = useEntities("forward-zones");
   const providersQuery = useEntities("lookup-providers");
   const usageQuery = useUnifiProfileUsage(isNew ? undefined : profileId);
+  const settingsQuery = useSettings({ enabled: !isNew });
 
   const profiles = useMemo(() => profilesQuery.data ?? [], [profilesQuery.data]);
   const profile = isNew ? undefined : profiles.find((p) => p.id === profileId);
@@ -1670,6 +1705,16 @@ export function LiveProfileInspector({
   const providers = useMemo(() => providersQuery.data ?? [], [providersQuery.data]);
   const retryZones = () => void zonesQuery.refetch();
   const retryProviders = () => void providersQuery.refetch();
+  const encryptedDnsCtx: ProfileEncryptedDnsContext = {
+    settings: settingsQuery.data?.settings,
+    settingsPending: settingsQuery.isPending,
+    settingsError: settingsQuery.error,
+    onRetrySettings: () => void settingsQuery.refetch(),
+    usage,
+    usagePending: usageQuery.isPending,
+    usageError: usageQuery.error,
+    onRetryUsage: () => void usageQuery.refetch(),
+  };
 
   if (isNew || duplicateFrom) {
     const closeDraft = duplicateFrom ? () => setDuplicateFrom(null) : dismiss;
@@ -1747,6 +1792,7 @@ export function LiveProfileInspector({
       providers={providers}
       providersPending={providersQuery.isPending}
       providersError={providersQuery.error}
+      encryptedDnsCtx={encryptedDnsCtx}
       range={range}
       onRangeChange={onRangeChange}
       go={go}
@@ -1769,6 +1815,7 @@ export function LiveProfileInspector({
       providersPending={providersQuery.isPending}
       providersError={providersQuery.error}
       onRetryProviders={retryProviders}
+      encryptedDnsCtx={encryptedDnsCtx}
       onDuplicate={() => {
         const effective = isPlainObject(resolvedQuery.data?.effective)
           ? (resolvedQuery.data.effective as ProfileDef)
