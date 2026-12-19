@@ -473,7 +473,6 @@ export interface QueryAdmissionRecord {
   fw?: unknown;
   cold_unchecked?: readonly string[] | null;
   lookups?: readonly QueryLookupSignal[];
-  provider_lookups?: readonly QueryLookupSignal[];
 }
 
 function hasFirewallServfail(fw: unknown): boolean {
@@ -511,7 +510,7 @@ export function queryAdmitted(
   if (q.decision === "block" || q.decision === "rewrite" || q.decision === "refused") return true;
   if (hasFirewallServfail(q.fw)) return true;
   if ((q.cold_unchecked?.length ?? 0) > 0) return true;
-  return hasLookupFailure([...(q.lookups ?? []), ...(q.provider_lookups ?? []), ...lookups]);
+  return hasLookupFailure([...(q.lookups ?? []), ...lookups]);
 }
 
 /** Whether a query record is emitted by the edge: admitted by `query_log` or captured for an active trial hit. */
