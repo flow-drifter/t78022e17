@@ -134,6 +134,7 @@ async fn retained_async_waterfall_follows_the_admitted_work() {
     s.post(vec![observation]).await;
     assert!(detail(&second).await["trace"]["delivery"].is_null());
     s.post(batch).await;
+    let mut events = s.c.state.events.subscribe();
     let cached = traced();
     s.post(vec![cached.clone(), s.query("untraced.example.org")])
         .await;
@@ -142,6 +143,19 @@ async fn retained_async_waterfall_follows_the_admitted_work() {
     })
     .await;
     let record = detail(&cached).await;
+    // A cache hit has no later terminal write to refresh an inspector opened before the link.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if event.kind == "lookup_trace"
+                && event.data["records"].as_array().unwrap().contains(&record["id"])
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("committed admission names its log detail");
     let span = &record["async_waterfall"]["spans"][0];
     assert_eq!(span["outcome"], "cached_clean");
     assert!(span["start_us"].is_null());

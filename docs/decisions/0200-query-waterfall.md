@@ -55,8 +55,9 @@ and publishes lookup and Block notifications before timing storage begins. Admis
 terminal results share a bounded FIFO. Core queues the links in commit order so that even a fast
 provider's completion follows its admissions. The worker submits one write at a time, checks the
 storage quota there, and writes up to 128 provider links at once, keeping each query together.
-A full queue or a restart can omit observations. Opening a retained allowed query briefly
-checks for links that arrive after its delivery marker.
+A full queue or a restart can omit observations. Core coalesces committed link and completion
+updates into a `lookup_trace` event. An open inspector refreshes the named record, or any
+open record if the list overflowed. Only pending spans need periodic refresh.
 Queue-row identity, provider generation and covered admission versions distinguish reused names,
 retries and shared work.
 Each provider row shows the wait before its terminal lookup and the lookup client's measured

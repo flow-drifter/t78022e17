@@ -13,7 +13,9 @@ use serde::Serialize;
 use super::ingest::QueryInfo;
 use super::queue::{Admission, Admitted};
 use crate::clock::Clock;
+use crate::logs::record::record_id;
 use crate::queues::Completion;
+use crate::web::events::MAX_TRACE_RECORDS;
 
 // Separate process epochs are never subtracted, including across a Core restart.
 static EPOCH: LazyLock<(Instant, String)> = LazyLock::new(|| (Instant::now(), picket_api::ids::new_id64()));
@@ -123,7 +125,8 @@ struct Admissions {
 }
 
 impl Admissions {
-    fn store(self, c: &mut Connection) -> rusqlite::Result<()> {
+    fn store(self, c: &mut Connection) -> rusqlite::Result<Vec<String>> {
+        let mut records = Vec::new();
         let tx = c.transaction()?;
         let mut budget = room(&tx, &self.edge)?;
         {
@@ -135,6 +138,7 @@ impl Admissions {
                     continue;
                 }
                 let ts = crate::util::ts(&query.ts);
+                let before = budget;
                 for link in query.providers {
                     budget -= insert.execute(params![
                         self.edge,
@@ -151,9 +155,18 @@ impl Admissions {
                         link.immediate
                     ])?;
                 }
+                if budget < before {
+                    records.push(record_id(
+                        &ts,
+                        &self.edge,
+                        &query.boot,
+                        i64::try_from(query.seq).unwrap_or(i64::MAX),
+                    ));
+                }
             }
         }
-        tx.commit()
+        tx.commit()?;
+        Ok(records)
     }
 }
 
@@ -265,15 +278,38 @@ impl Terminal {
         }
     }
 
-    fn store(&self, c: &Connection) -> rusqlite::Result<()> {
+    fn store(&self, c: &Connection) -> rusqlite::Result<Vec<String>> {
         let covered = &self.covered;
-        c.execute("INSERT OR IGNORE INTO lookup_trace_results(work,generation,after_version,through_version,clock_id,start_us,end_us,settled_us,attempts,outcome,joined,recorded_at)
-            SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12 WHERE EXISTS (
-              SELECT 1 FROM lookup_trace_queries WHERE work=?1 AND generation=?2 AND version>?3 AND version<=?4)",
+        // A read after the need settled but before this write sees "unavailable",
+        // so the inspector's pending-span refresh alone cannot cover this window.
+        let mut stmt = c.prepare_cached(
+            "SELECT query_ts,edge,boot,seq FROM lookup_trace_queries
+             WHERE work=?1 AND generation=?2 AND version>?3 AND version<=?4 LIMIT ?5",
+        )?;
+        let records = stmt
+            .query_map(
+                params![
+                    covered.work,
+                    self.generation,
+                    covered.after,
+                    covered.through,
+                    MAX_TRACE_RECORDS + 1
+                ],
+                |r| {
+                    let text = |i: usize| r.get::<_, String>(i);
+                    Ok(record_id(&text(0)?, &text(1)?, &text(2)?, r.get(3)?))
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if records.is_empty() {
+            return Ok(records);
+        }
+        let changed = c.execute("INSERT OR IGNORE INTO lookup_trace_results(work,generation,after_version,through_version,clock_id,start_us,end_us,settled_us,attempts,outcome,joined,recorded_at)
+            VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
             params![covered.work,self.generation,covered.after,covered.through,EPOCH.1,self.observation.and_then(|o|o.start),
               self.observation.map_or(self.settled,|o|o.end),self.settled,self.attempts,self.status,
               self.observation.is_some_and(|o|o.joined),crate::util::ts(&self.recorded_at)])?;
-        Ok(())
+        Ok(if changed == 0 { Vec::new() } else { records })
     }
 }
 
@@ -326,6 +362,7 @@ impl Writer {
     fn start(state: &crate::state::AppState) -> Self {
         let (sender, mut jobs) = tokio::sync::mpsc::channel::<Observation>(super::queue::MAX_DISPATCHED);
         let db = state.db.clone();
+        let events = state.events.coalesced().clone();
         let shutdown = state.shutdown.clone();
         tokio::spawn(async move {
             while let Some(mut job) = jobs.recv().await {
@@ -340,13 +377,14 @@ impl Writer {
                     continue;
                 }
                 let shutdown = shutdown.clone();
+                let events = events.clone();
                 let result = db
                     .write(move |c| {
                         if !shutdown.is_cancelled() {
-                            match job {
+                            events.lookup_trace(match job {
                                 Observation::Admissions(a) => a.store(c)?,
                                 Observation::Terminal(t) => t.store(c)?,
-                            }
+                            });
                         }
                         Ok::<_, anyhow::Error>(())
                     })
@@ -489,10 +527,11 @@ mod tests {
             queued: 0,
             queries,
         };
-        batch(vec![group(1, &["p", "q"]), group(2, &["p"])])
+        let records = batch(vec![group(1, &["p", "q"]), group(2, &["p"])])
             .store(&mut db)
             .unwrap();
-        batch(vec![group(3, &["q"])]).store(&mut db).unwrap();
+        assert_eq!(records, [record_id("1970-01-01T00", "e", "b", 2)]);
+        assert!(batch(vec![group(3, &["q"])]).store(&mut db).unwrap().is_empty());
         assert!(read(&db, "e", "b", 1).unwrap().is_none());
         assert_eq!(read(&db, "e", "b", 2).unwrap().unwrap().spans.len(), 1);
         assert!(read(&db, "e", "b", 3).unwrap().is_none());
@@ -508,7 +547,7 @@ mod tests {
         crate::lookups::store::tests::provider(&db, "p", "g");
         for version in 1..=2 {
             db.execute("INSERT INTO lookup_trace_queries(edge,boot,seq,provider,query_ts,clock_id,queued_us,work,generation,version,shared)
-                VALUES ('e','b',?1,'p','2026-01-01','epoch',0,'w','g',?1,0)", [version]).unwrap();
+                VALUES ('e','b',?1,'p','2026-01-01T00:00:00Z','epoch',0,'w','g',?1,0)", [version]).unwrap();
         }
         db.execute(
             "INSERT INTO lookup_queue(provider_id,name,reason,first_seen,next_at,context_json,trace_key)
@@ -531,7 +570,11 @@ mod tests {
             0,
             &Clock::default(),
         );
-        terminal.store(&db).unwrap();
+        assert_eq!(
+            terminal.store(&db).unwrap(),
+            [record_id("2026-01-01T00", "e", "b", 2)]
+        );
+        assert!(terminal.store(&db).unwrap().is_empty());
         assert_eq!(outcome(2), "clean");
         assert_eq!(outcome(1), "unavailable");
     }

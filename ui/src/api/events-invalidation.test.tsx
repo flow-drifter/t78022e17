@@ -223,11 +223,13 @@ describe("first-open refresh and kept-fresh event map", () => {
       ["lookup-modules"],
       ["lookup-status", "p1"],
       ["logs", {}],
+      qk.logRecord("record"),
       ["top", "domains", "24h", "all"],
       ["trial-results", "kids", "block-common", "24h", "all"],
     ];
     const frames: UiEvent[] = [
       truncatedAlertFrame(),
+      { type: "lookup_trace", data: { records: ["record"], truncated: false } },
       alertFrame([{ id: 7 }]),
       { type: "edge_status", data: { edge: "e1", event: "hello" } },
       { type: "temp_allow", data: { edges: [], edges_truncated: true } },

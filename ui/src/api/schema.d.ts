@@ -6133,6 +6133,20 @@ export type LookupScopeItem = {
 export type LookupTiming = 'before_answer' | 'after_answer';
 
 /**
+ * Query records whose background lookup timings changed (coalesced, at most one a second).
+ */
+export type LookupTraceEvent = {
+    /**
+     * Log detail IDs to refresh, at most 128.
+     */
+    records: Array<string>;
+    /**
+     * More records changed than fit in this event.
+     */
+    truncated: boolean;
+};
+
+/**
  * One lookup on the record. Every field is always sent, null where it
  * has no value.
  */
@@ -10684,7 +10698,7 @@ export type TypeCounts = {
 };
 
 /**
- * One UI WebSocket frame (`/api/ui/v1/events`): `{type, data}`. `alert`, `feed_run`, `temp_allow`, `dnssec`, `dnssec_queued` and `lanca_served` are coalesced (at most one per type a second, carrying what changed since the previous one, bounded); `lagged` comes before the socket closes for a client too slow to keep up.
+ * One UI WebSocket frame (`/api/ui/v1/events`): `{type, data}`. `alert`, `feed_run`, `temp_allow`, `dnssec`, `dnssec_queued`, `lookup_trace` and `lanca_served` are coalesced (at most one per type a second, carrying what changed since the previous one, bounded); `lagged` comes before the socket closes for a client too slow to keep up.
  */
 export type UiEventFrame = {
     data: AlertEvent;
@@ -10716,6 +10730,9 @@ export type UiEventFrame = {
 } | {
     data: LancaServedEvent;
     type: 'lanca_served';
+} | {
+    data: LookupTraceEvent;
+    type: 'lookup_trace';
 } | {
     data: LaggedEvent;
     type: 'lagged';
@@ -21344,6 +21361,7 @@ export interface components {
     LookupScope: LookupScope;
     LookupScopeItem: LookupScopeItem;
     LookupTiming: LookupTiming;
+    LookupTraceEvent: LookupTraceEvent;
     LookupView: LookupView;
     LookupsSettings: LookupsSettings;
     MacFrom: MacFrom;

@@ -244,6 +244,7 @@ function field(data: unknown, key: string): string | undefined {
  * Not a manual feed's file nor an alert's evidence either: their pages decide when to read them.
  */
 const EVENT_KEPT: readonly (readonly unknown[])[] = [
+  ["logs", "item"],
   ["alerts"],
   ["feeds"],
   ["feed-providers"],
@@ -289,6 +290,13 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
     stale.push({ queryKey });
   };
   switch (ev.type) {
+    case "lookup_trace": {
+      const data = ev.data as Extract<UiEventFrame, { type: "lookup_trace" }>["data"] | null;
+      if (!Array.isArray(data?.records)) break;
+      const ids = new Set(data.records);
+      stale.push({ queryKey: ["logs", "item"], predicate: (q) => data.truncated || ids.has(String(q.queryKey[2])) });
+      break;
+    }
     case "alert":
       // Alerts raised, repeated, resolved or deleted, or whose evidence changed (a backfill or a
       // live capture: core 4e4f53d) (AlertEvent, coalesced: at most one a second, however many
