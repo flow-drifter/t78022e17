@@ -1192,7 +1192,7 @@ impl LookupModule for Bulk {
         _: &Value,
         names: &[&str],
     ) -> Result<BTreeMap<String, Answer>, LookupError> {
-        if names.contains(&"reject.example") {
+        if names.iter().any(|name| name.starts_with("reject")) {
             return Err(LookupError::Rejected { retry_after: None });
         }
         Ok(names
@@ -1230,6 +1230,18 @@ async fn custom_provider_batches_due_queue_rows() {
     registry.insert(Arc::new(Bulk));
     let state = &s.c.state;
     state.lookups.set_registry(state, registry).await;
+    // One verdict rolls back until its sibling commits. Retrying storage must not
+    // reissue the shared request or block the other verdict.
+    let failed = tokio_util::sync::CancellationToken::new();
+    let signal = failed.clone();
+    common::on_write(
+        &state.db,
+        "CREATE TEMP TRIGGER fail_one BEFORE INSERT ON lookup_verdicts
+         WHEN NEW.name = 'good.example'
+         BEGIN SELECT happened(); SELECT RAISE(ABORT, 'transient verdict failure'); END",
+        move || signal.cancel(),
+    )
+    .await;
     s.post(vec![
         s.query("good.example"),
         s.query("unknown.example"),
@@ -1237,6 +1249,24 @@ async fn custom_provider_batches_due_queue_rows() {
         s.query("missing.example"),
     ])
     .await;
+    wait_for("a sibling committed during storage retries", 10, || async {
+        failed.is_cancelled()
+            && q::<i64>(
+                &s.c,
+                "SELECT count(*) FROM lookup_verdicts WHERE name='unknown.example'",
+            )
+            .await
+                == 1
+    })
+    .await;
+    state
+        .db
+        .write(|db| {
+            db.execute_batch("DROP TRIGGER fail_one")?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
     wait_for("both names settled", 10, || async {
         q::<i64>(
             &s.c,
@@ -1301,10 +1331,24 @@ async fn custom_provider_batches_rechecks_and_refunds_rejections() {
     .await;
     state.lookups.wait_released("q9", "good.example").await;
     assert_eq!(q::<i64>(&s.c, total).await, 2);
-    s.post(vec![due("reject.example"), due("other.example")]).await;
+    // Only two reservations remain. The third deadline must survive a refund of both.
+    s.post(vec![
+        due("reject1.example"),
+        due("reject2.example"),
+        due("reject3.example"),
+    ])
+    .await;
     wait_for("the rejected batch to return its reservations", 10, || async {
         counter(&s.c, "lookup_rejected", &[("provider", "q9")]) == 1.0 && q::<i64>(&s.c, total).await == 2
     })
     .await;
+    assert_eq!(
+        q::<i64>(
+            &s.c,
+            "SELECT count(*) FROM lookup_queue WHERE name LIKE 'reject%'"
+        )
+        .await,
+        3
+    );
     assert_eq!(counter(&s.c, "lookup_calls", &[("provider", "q9")]), 2.0);
 }

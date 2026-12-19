@@ -41,6 +41,11 @@ impl LookupModule for Bulk {
             max_body: 4096,
         };
         let response = ctx.http().send(req).await.unwrap();
+        if response.status == 401 {
+            return Err(LookupError::InvalidCredentials(anyhow!(
+                "test credentials rejected"
+            )));
+        }
         if response.status == 429 {
             return Err(LookupError::Rejected { retry_after: None });
         }
@@ -326,4 +331,62 @@ async fn edge_batch_respects_a_breaker_opened_while_collecting() {
     assert_eq!(sync(&c, "new.example").await.result, SyncResult::BreakerOpen);
     assert!(matches!(old.await.result, SyncResult::Error { .. }));
     assert_eq!(http.sent()[1].url.query(), Some("names=old.example"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn edge_window_stops_if_another_call_pauses_the_provider() {
+    for status in [429, 401] {
+        let http = MockHttp::new(move |_| Ok(MockHttp::response(status, &[], b"")));
+        let c = make(Role::Edge, 10, &http);
+        c.update(
+            spec(
+                "p",
+                json!({"max_size":20,"max_wait_ms":10}),
+                LookupSettings::default(),
+            ),
+            &BTreeMap::new(),
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let a = sync(&c, "a.example");
+        let b = sync(&c, "b.example");
+        tokio::pin!(a, b);
+        assert!(futures_util::poll!(a.as_mut()).is_pending());
+        assert!(futures_util::poll!(b.as_mut()).is_pending());
+        c.lookup_async("other.example", AsyncOptions::default()).await;
+        for result in [a.await.result, b.await.result] {
+            if status == 429 {
+                assert_eq!(result, SyncResult::Rejected { paused: true });
+            } else {
+                assert!(matches!(
+                    result,
+                    SyncResult::Error {
+                        kind: ErrorKind::InvalidCredentials,
+                        ..
+                    }
+                ));
+            }
+        }
+        assert_eq!(http.sent().len(), 1);
+        assert_eq!(c.metrics().calls, 1);
+        assert_eq!(c.inflight(), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn singleton_fallback_charges_only_the_owner_of_a_failed_flight() {
+    for status in [200, 429] {
+        let http = MockHttp::new(move |_| Ok(MockHttp::response(status, &[], b"{}")));
+        let c = make(Role::Core, 0, &http);
+        c.update(spec("p", json!({}), LookupSettings::default()), &BTreeMap::new());
+        assert_eq!(c.batch_size(), 1);
+        let results = c.lookup_queued_batch(&[("same.example", false, GEN); 2]).await;
+        assert_eq!(http.sent().len(), 1);
+        assert!(results[0].1);
+        assert!(!results[1].1);
+        assert_eq!(results[0].0.result, results[1].0.result);
+        assert!(matches!(
+            results[0].0.result,
+            AsyncResult::Error { .. } | AsyncResult::Rejected { .. }
+        ));
+    }
 }

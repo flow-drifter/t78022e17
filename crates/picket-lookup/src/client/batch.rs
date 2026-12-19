@@ -9,8 +9,8 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use super::{
-    AsyncOutcome, AsyncResult, CallGuard, Flight, LookupClient, Metrics, Refusal, Source, Spec, Ticket, lock,
-    run_module,
+    AsyncOutcome, AsyncResult, CallGuard, CallResult, Flight, LookupClient, Metrics, Refusal, Spec, Ticket,
+    lock, run_module,
 };
 use crate::check_name;
 
@@ -78,14 +78,26 @@ impl LookupClient {
         *pending = Arc::downgrade(&window);
         let spec = spec.clone();
         let inner = self.inner.clone();
-        Metrics::inc(&inner.metrics.calls);
         tokio::spawn(async move {
             tokio::select! {
                 _ = window.full.notified() => {}
                 _ = tokio::time::sleep_until(window.until) => {}
                 _ = inner.cancel.cancelled() => return,
             }
-            let members = std::mem::take(&mut *lock(&window.members));
+            let mut members = std::mem::take(&mut *lock(&window.members));
+            let gate = lock(&inner.adm).window_gate(Instant::now(), &spec.settings.limits);
+            if let Some(result) = gate {
+                members[0].ticket.take();
+                inner.adm_notify.notify_waiters();
+                if matches!(result, CallResult::Paused { .. }) {
+                    Metrics::inc(&inner.metrics.paused);
+                }
+                for member in &mut members {
+                    member.complete(result.clone(), Duration::ZERO, false, false);
+                }
+                return;
+            }
+            Metrics::inc(&inner.metrics.calls);
             run_module(&spec, members, true).await;
         });
         Ok(())
@@ -103,21 +115,14 @@ impl LookupClient {
     /// Core has already checked its durable cache and scope for each claim. Return outcomes
     /// in input order. The flag identifies the claim charged for a shared request.
     pub async fn lookup_queued_batch(&self, claims: &[(&str, bool, &str)]) -> Vec<(AsyncOutcome, bool)> {
+        let start = Instant::now();
         let spec = self.inner.spec.load_full();
         let max = spec.batch.map_or(1, |b| usize::from(b.max_size));
         if max == 1 || self.inner.ram.is_some() || self.inner.set.load().is_some() {
             return futures_util::future::join_all(claims.iter().map(
                 |&(name, skip, generation)| async move {
-                    let out = self.lookup_queued_for_generation(name, skip, generation).await;
-                    let charged = matches!(
-                        out.result,
-                        AsyncResult::Answer {
-                            source: Source::Call,
-                            ..
-                        } | AsyncResult::Error { .. }
-                            | AsyncResult::Rejected { .. }
-                            | AsyncResult::GenerationMoved { called: true }
-                    );
+                    let (mut out, charged) = self.queued_single(name, skip, generation).await;
+                    out.elapsed = start.elapsed();
                     (out, charged)
                 },
             ))
@@ -127,7 +132,7 @@ impl LookupClient {
         futures_util::future::join_all(
             claims
                 .chunks(max)
-                .map(|chunk| self.queued_request(spec.clone(), chunk)),
+                .map(|chunk| self.queued_request(spec.clone(), chunk, start)),
         )
         .await
         .into_iter()
@@ -153,8 +158,8 @@ impl LookupClient {
         &self,
         spec: Arc<Spec>,
         claims: &[(&str, bool, &str)],
+        start: Instant,
     ) -> Vec<(AsyncOutcome, bool)> {
-        let start = Instant::now();
         let mut members: Vec<CallGuard> = Vec::new();
         let waits = {
             let mut flights = lock(&self.inner.flights);

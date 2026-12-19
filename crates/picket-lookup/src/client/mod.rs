@@ -292,6 +292,9 @@ enum CallResult {
         kind: ErrorKind,
         message: Arc<str>,
     },
+    Paused {
+        until: Instant,
+    },
     Rejected {
         retry_after: Option<Duration>,
     },
@@ -1029,6 +1032,7 @@ impl LookupClient {
                 message: message.clone(),
                 cached: false,
             },
+            CallResult::Paused { .. } => SyncResult::Rejected { paused: true },
             CallResult::Rejected { .. } => SyncResult::Rejected { paused: false },
             CallResult::Refused { message, .. } => SyncResult::Error {
                 kind: ErrorKind::Refused,
@@ -1103,7 +1107,7 @@ impl LookupClient {
 
     /// One async lookup (core.md §7).
     pub async fn lookup_async(&self, name: &str, opts: AsyncOptions) -> AsyncOutcome {
-        self.lookup_async_inner(name, opts, AsyncMode::Normal).await
+        self.lookup_async_inner(name, opts, AsyncMode::Normal).await.0
     }
 
     /// Run a durable queue claim. Return the next capacity deadline to the dispatcher
@@ -1120,6 +1124,10 @@ impl LookupClient {
         skip_cache: bool,
         generation: &str,
     ) -> AsyncOutcome {
+        self.queued_single(name, skip_cache, generation).await.0
+    }
+
+    async fn queued_single(&self, name: &str, skip_cache: bool, generation: &str) -> (AsyncOutcome, bool) {
         self.lookup_async_inner(
             name,
             AsyncOptions {
@@ -1149,7 +1157,7 @@ impl LookupClient {
         }
         let cfg = secrets::with_placeholders(&spec.raw_config).ok()?;
         let test = module.self_test(&cfg)?;
-        let outcome = self
+        let (outcome, _) = self
             .lookup_async_inner(
                 &test.name,
                 AsyncOptions {
@@ -1163,7 +1171,12 @@ impl LookupClient {
         Some(SelfTestRun { test, result })
     }
 
-    async fn lookup_async_inner(&self, name: &str, opts: AsyncOptions, mode: AsyncMode<'_>) -> AsyncOutcome {
+    async fn lookup_async_inner(
+        &self,
+        name: &str,
+        opts: AsyncOptions,
+        mode: AsyncMode<'_>,
+    ) -> (AsyncOutcome, bool) {
         let AsyncOptions {
             skip_cache,
             one_attempt,
@@ -1175,7 +1188,7 @@ impl LookupClient {
             elapsed: start.elapsed(),
         };
         let Some(name) = check_name(name) else {
-            return done(AsyncResult::NameCheck, self.generation());
+            return (done(AsyncResult::NameCheck, self.generation()), false);
         };
         let name: Arc<str> = Arc::from(&*name);
         // The wait for a slot and a token ends after_answer_timeout_ms after the lookup started.
@@ -1190,27 +1203,39 @@ impl LookupClient {
         // (providers.md §4 "Cache generation"), unless the caller asked for one attempt.
         let tries = if one_attempt { 1 } else { MAX_RESTARTS + 1 };
         for _ in 0..tries {
-            if let Some((result, generation)) = self.async_attempt(&name, call).await {
-                return done(result, generation);
+            let mut charged = false;
+            if let Some((result, generation)) = self.async_attempt(&name, call, &mut charged).await {
+                return (done(result, generation), charged);
             }
         }
         if one_attempt {
             // It moved on before a call was made.
-            return done(AsyncResult::GenerationMoved { called: false }, self.generation());
+            return (
+                done(AsyncResult::GenerationMoved { called: false }, self.generation()),
+                false,
+            );
         }
-        done(
-            AsyncResult::Error {
-                kind: ErrorKind::Other,
-                message: "the cache generation kept moving on during the lookup".into(),
-                timed_out: false,
-            },
-            self.generation(),
+        (
+            done(
+                AsyncResult::Error {
+                    kind: ErrorKind::Other,
+                    message: "the cache generation kept moving on during the lookup".into(),
+                    timed_out: false,
+                },
+                self.generation(),
+            ),
+            false,
         )
     }
 
     /// One pass of an async lookup; `None` when the generation moved on before it could
     /// decide (with `one_attempt`, after its call: [`AsyncResult::GenerationMoved`]).
-    async fn async_attempt(&self, name: &Arc<str>, call: AsyncCall<'_>) -> Option<(AsyncResult, Arc<str>)> {
+    async fn async_attempt(
+        &self,
+        name: &Arc<str>,
+        call: AsyncCall<'_>,
+        charged: &mut bool,
+    ) -> Option<(AsyncResult, Arc<str>)> {
         let m = &self.inner.metrics;
         let tiers = self.inner.spec.load_full();
         if let AsyncMode::Queued(expected) = call.mode
@@ -1328,7 +1353,8 @@ impl LookupClient {
             }
         };
 
-        self.wait_async(&flight, joined, call.one_attempt, !joined).await
+        *charged = !joined;
+        self.wait_async(&flight, joined, call.one_attempt, *charged).await
     }
 
     async fn wait_async(
@@ -1398,6 +1424,7 @@ impl LookupClient {
                     timed_out: done.timed_out,
                 }
             }
+            CallResult::Paused { until } => AsyncResult::Paused { until: *until },
             CallResult::Rejected { retry_after } => AsyncResult::Rejected {
                 retry_after: *retry_after,
             },
@@ -1744,6 +1771,7 @@ impl CallGuard {
                 kind: ErrorKind::Other,
                 ..
             }
+            | CallResult::Paused { .. }
             | CallResult::Cancelled => Finish::Other,
             CallResult::Rejected { retry_after } => Finish::Rejected(*retry_after),
             CallResult::Refused { retry_after, .. } => Finish::Refused(*retry_after),
@@ -1752,7 +1780,7 @@ impl CallGuard {
         };
         if !matches!(
             result,
-            CallResult::Cancelled | CallResult::RouteUnavailable { .. }
+            CallResult::Cancelled | CallResult::Paused { .. } | CallResult::RouteUnavailable { .. }
         ) {
             m.record_call(elapsed);
         }
@@ -1763,6 +1791,7 @@ impl CallGuard {
             }
             | CallResult::RouteUnavailable { .. }
             | CallResult::Answer { .. }
+            | CallResult::Paused { .. }
             | CallResult::Cancelled => {}
             CallResult::Error { .. } => Metrics::inc(&m.errors),
             CallResult::Rejected { .. } => Metrics::inc(&m.rejected),
@@ -1826,6 +1855,7 @@ impl CallGuard {
                 | CallResult::InvalidCredentials { .. }
                 | CallResult::RouteUnavailable { .. }
                 | CallResult::Rejected { .. }
+                | CallResult::Paused { .. }
                 | CallResult::Cancelled => None,
             };
             if let Some((result, obtained_at)) = entry {
