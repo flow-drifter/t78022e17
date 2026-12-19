@@ -215,7 +215,7 @@ try {
   await field("From").fill(formatLocal(start, timeZone));
   await field("To").fill(formatLocal(end, timeZone));
   await click("Apply");
-  await p.locator(".grid tbody tr").filter({ hasText: "Home gateway" }).locator("td a").first().click();
+  await p.locator(".grid tbody").getByRole("link", { name: "Home gateway" }).click();
   await p.getByRole("tab", { name: "Performance" }).click();
   await panel.locator(".edge-metric .under time").waitFor();
   const bounds = await panel.locator(".edge-metric .ticks time").evaluateAll((nodes) => nodes.map((n) => Date.parse(n.dateTime)));

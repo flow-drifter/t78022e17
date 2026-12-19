@@ -33,7 +33,7 @@ import { Collection, type ListFilters } from "./collections";
 import { filterKinds, limit } from "./table";
 import { Overview } from "./overview";
 import { pages, lowerLabel, session, recent, preset, type TimeSpan, type Data, type Page, type List, type Go, type SelectTab } from "./model";
-import { hasTable, isManagement, link, navigationIndex, routeModes, tabPaths, titles, type LinkProps } from "./routes";
+import { hasTable, link, navigationIndex, routeModes, shouldResetManageMode, tabPaths, titles, type LinkProps } from "./routes";
 import { ConsoleShell, SignedOutFrame, useApplyTheme, useBrowserDark, type Theme } from "./shell";
 import { readQueryWindow, TimePicker, writeQueryWindow } from "./period";
 import { DeviceLabel, ProfileLabel, FeedIcon, AlertIcon, Toggle } from "./shared";
@@ -803,7 +803,6 @@ function App() {
   routeRef.current = route;
   const { page, id, search, create } = route;
   const { theme, choice, saveTheme } = useConsoleTheme(signedOut);
-  const inManagement = isManagement(page);
   const [manageMode, setManageMode] = useState<"labels" | "icons" | "hidden">();
   const [compact, setCompact] = useState(false);
 
@@ -888,7 +887,7 @@ function App() {
   function commitRoute(next: Route, replace: boolean, freshSearch: boolean) {
     if (pendingRoot && next.page !== "ca" && !confirmLeavingRoot()) return;
     if (freshSearch) startSearch((n) => n + 1);
-    if (page !== next.page && (!inManagement || !isManagement(next.page))) setManageMode(undefined);
+    if (shouldResetManageMode(page, next.page)) setManageMode(undefined);
     let target = queryWindow(next);
     if (target.period !== period) {
       setWindow(target);
@@ -1018,9 +1017,9 @@ function App() {
         setWindow(readQueryWindow());
       }
       createDependency(undefined);
-      setManageMode(undefined);
+      if (shouldResetManageMode(routeRef.current.page, next.page)) setManageMode(undefined);
       routeRef.current = next;
-    setRoute(next);
+      setRoute(next);
     }
     window.addEventListener("popstate", onPop);
     window.addEventListener("beforeunload", beforeUnload);
