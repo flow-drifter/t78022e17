@@ -1198,6 +1198,11 @@ try {
   );
   for (const width of [320, 728, 1366]) {
     await page.setViewportSize({ width, height: 800 });
+    const sourceBox = await field("Source").boundingBox();
+    const presetBox = await preset.boundingBox();
+    assert.equal(sourceBox.x, presetBox.x);
+    assert.equal(sourceBox.width, presetBox.width);
+    assert.ok(sourceBox.y + sourceBox.height < presetBox.y);
     const value = preset.locator(".choice-value");
     assert.match(await value.getAttribute("title"), /ULTIMATE/);
     assert.ok(
