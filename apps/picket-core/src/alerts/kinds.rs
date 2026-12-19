@@ -816,7 +816,7 @@ pub const KINDS: &[KindDef] = &[
         O,
         H,
         "UniFi group or tag needs attention",
-        "A client group or device tag on an edge's controller has one of Picket's name prefixes (Picket:Profile: or Picket:Allow:) but not exactly a profile's ID after it, so Picket leaves it alone; or Picket couldn't create, merge or delete one of its own. The detail says which.",
+        "A client group or device tag on an edge's controller has one of Picket's name prefixes (Picket:Default: or Picket:Allow:) but not exactly a profile's ID (or Picket:Default:none) after it, so Picket leaves it alone; or Picket couldn't create, merge or delete one of its own. The detail says which.",
         Now("Raised by core's check every 15 seconds."),
         Condition(
             None,
@@ -875,6 +875,65 @@ pub const KINDS: &[KindDef] = &[
         "An edge could not deploy or update picket-unifi-guard on a supported UniFi access point.",
         Waits(delayed::EDGE_AP_GUARD_DEPLOY_FAILED),
         edge("ap_guard_deploy_failed"),
+        NotRaised,
+    ),
+    k(
+        "guard_missing",
+        O,
+        H,
+        "Picket Guard not installed",
+        "An edge confirmed locally that Picket Guard is not installed on the gateway.",
+        Now("Raised when the edge's independent local check confirms Picket Guard is absent."),
+        Condition(
+            None,
+            "Resolved when Picket Guard installation is verified on the gateway or the gateway is removed.",
+        ),
+        NotRaised,
+    ),
+    k(
+        "network_cleanup_failed",
+        O,
+        H,
+        "Obsolete UniFi redirect cleanup failed",
+        "An edge could not remove an obsolete Picket-owned UniFi DNS redirect rule after a network was deleted or unassigned.",
+        Now("Raised when a controller cleanup write or verification fails."),
+        Condition(
+            None,
+            "Resolved when the obsolete rule is verified removed, dismissed, or the edge is removed.",
+        ),
+        NotRaised,
+    ),
+    k(
+        "dns_redirect_repaired",
+        O,
+        H,
+        "DNS redirect restored with uninterrupted protection",
+        "An unexpected DNS redirect gap was repaired and verified while UniFi gateway firewall policies blocked direct DNS throughout the repair.",
+        Now("Recorded when full repair and uninterrupted gateway firewall protection are verified."),
+        Condition(
+            None,
+            "Cleared automatically once uninterrupted protection is verified.",
+        ),
+        NotRaised,
+    ),
+    k(
+        "temporary_allow_refused",
+        O,
+        H,
+        "Temporary allow refused",
+        "A requested temporary allow was refused because a governing profile no longer permits temporary allows, the device moved, or the edge reached its temporary-allow capacity.",
+        Now("Raised when a requested temporary allow is refused by an edge or by a profile change."),
+        ByHand,
+        NotRaised,
+    ),
+    k(
+        "dns_redirect_exposure",
+        S,
+        H,
+        "Possible DNS exposure during redirect gap",
+        "A managed DNS redirect was missing or unverified without confirmed uninterrupted gateway firewall protection. Review UniFi logs for the affected interval before resolving.",
+        Now("Raised when an unexpected redirect gap had confirmed or possible DNS exposure."),
+        ByHand,
         NotRaised,
     ),
     k(
@@ -1596,7 +1655,7 @@ mod tests {
             .filter(|d| d.resolves == ByHand)
             .map(|d| d.kind)
             .collect();
-        assert_eq!(by_hand.len(), 16, "{by_hand:?}");
+        assert_eq!(by_hand.len(), 18, "{by_hand:?}");
     }
 
     /// Every edge condition's alert waits for its delay (`edges::status::condition_alerts`

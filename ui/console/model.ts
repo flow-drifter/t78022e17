@@ -186,9 +186,19 @@ export function buckets(logs: { ts: string; decision: string }[], { from, to }: 
 // The real Guard report is local to UniFi OS. These sample reports are independent
 // of controller access. An absent report never means the package is missing.
 export type GuardReport =
-  { status: "Enforcing"; version: string; checkedAt: number; repairs: number } | { status: "Not installed" | "Unknown" };
+  | {
+      status: "Enforcing" | "Repaired" | "Failed";
+      mode: string;
+      version: string;
+      checkedAt: number;
+      repairs: number;
+      summary?: string;
+      repairedIssues?: string[];
+      failures?: string[];
+    }
+  | { status: "Not installed" | "Unknown" };
 const guardReports: Record<string, GuardReport> = {
-  "e-home": { status: "Enforcing", version: "0.1.0", checkedAt: now - 60_000, repairs: 0 },
+  "e-home": { status: "Enforcing", mode: "Enforcing", version: "0.1.0", checkedAt: now - 60_000, repairs: 0 },
   "e-office": { status: "Not installed" },
 };
 function guardReport(edge: string, online: boolean): GuardReport {
@@ -438,6 +448,55 @@ function seedGuardAlerts(state: SeedState, investigation: Investigation) {
   }
 }
 
+function makeRedirectAlert(
+  id: number,
+  network: string,
+  name: string,
+  ago: number,
+  gap: boolean,
+): { detected: string; restored: string; alert: SeedState["alerts"][number] } {
+  const start = now - ago * 60000;
+  const detected = new Date(start).toISOString();
+  const restored = new Date(start + (gap ? 75000 : 12000)).toISOString();
+  const rule = `PicketEdge:DNS:${name}:IPv4`;
+  const kind = gap ? "dns_redirect_exposure" : "dns_redirect_repaired";
+  const firstStep = gap
+    ? `Detected missing ${rule} redirect while gateway DNS firewall coverage was not armed`
+    : `Detected missing ${rule} redirect with gateway DNS firewall blocking direct DNS`;
+  return {
+    detected,
+    restored,
+    alert: {
+      id,
+      kind,
+      dedupe_key: `${kind}:e-home:${network}:ipv4`,
+      edge: "e-home",
+      title: name + (gap ? " · DNS protection interrupted" : " · IPv4 DNS redirect restored"),
+      type: gap ? "security" : "operational",
+      area: "health",
+      severity: gap ? "warning" : "info",
+      first_seen: detected,
+      last_seen: restored,
+      count: 1,
+      state: gap ? "open" : "resolved",
+      resolved_by_hand: false,
+      details: {
+        network,
+        family: "ipv4",
+        rule,
+        detected_at: detected,
+        verified_at: restored,
+        uninterrupted_protection: !gap,
+        steps: [
+          firstStep,
+          "Recreated IPv4 DNAT redirect rule and verified controller read-back and helper TCP/UDP coverage",
+        ],
+        ...(gap ? { unprotected_from: detected, protected_at: restored } : {}),
+      },
+    },
+  };
+}
+
 function seedRedirectAlerts(state: SeedState, investigation: Investigation) {
   // Guest traffic stayed protected by the firewall. Home lost both defences and requires review.
   for (const [network, name, ago, gap] of [
@@ -445,25 +504,13 @@ function seedRedirectAlerts(state: SeedState, investigation: Investigation) {
     [networkIds.main, "Home", 45, true],
   ] as const) {
     const id = Math.max(...state.alerts.map((a) => a.id)) + 1;
-    const start = now - ago * 60000;
-    const detected = new Date(start).toISOString();
-    const restored = new Date(start + (gap ? 75000 : 12000)).toISOString();
-    state.alerts.push({
-      id, kind: "dns_redirect_repaired",
-      dedupe_key: "dns_redirect_repaired:e-home:" + network + ":ipv4",
-      edge: "e-home",
-      title: name + (gap ? " · DNS protection interrupted" : " · IPv4 DNS redirect restored"),
-      type: gap ? "security" : "operational",
-      area: "health",
-      severity: gap ? "warning" : "info",
-      first_seen: detected, last_seen: restored, count: 1,
-      state: gap ? "open" : "resolved", resolved_by_hand: false,
-      details: { network, family: "ipv4", rule: "PicketEdge:DNS:" + name + ":IPv4",
-        // Only the Home example has gateway evidence of the actual gap.
-        ...(gap && { unprotected_from: detected, protected_at: restored }) },
-    });
-    investigation.history.set(id, [{ at: detected, change: "raised", detail: null }]);
-    if (!gap) investigation.history.get(id)?.push({ at: restored, change: "resolved", detail: null });
+    const { detected, restored, alert } = makeRedirectAlert(id, network, name, ago, gap);
+    state.alerts.push(alert);
+    const history: { at: string; change: "raised" | "reopened" | "reopened_by_hand" | "resolved"; detail: null }[] = [
+      { at: detected, change: "raised", detail: null },
+    ];
+    if (!gap) history.push({ at: restored, change: "resolved", detail: null });
+    investigation.history.set(id, history);
   }
 }
 
@@ -540,16 +587,14 @@ function normalizeSeededCatalog(state: SeedState, catalog: DemoCatalog) {
     const alerts = profile.traffic_alerts;
     if (alerts?.lookup_providers) alerts.lookup_providers = alerts.lookup_providers.map(lookupId);
   }
-  // The fixtures use a shared key. Give each console its own connection in the preview.
+  // Keep controller API key secrets separate from typed controller origin and certificate trust.
   for (const c of Object.values(state.unifi.controllers)) {
     c.api_key_secret = "unifi-" + c.edge;
     c.pin_sha256 = hex("demo-console-" + c.edge);
     const name = state.edges.find((e) => e.def.id === c.edge)?.def.name;
     catalog.secrets.push(
-      entry(c.api_key_secret, `${name} console`, {
-        kind: "UniFi",
-        url: c.url,
-        pin: c.pin_sha256,
+      entry(c.api_key_secret, `${name} UniFi API key`, {
+        kind: "Generic credential",
         revision: "1",
       }),
     );
@@ -985,21 +1030,29 @@ export function session() {
     fixtures["/lookup-providers/q9"] as LookupProviderDef,
   );
   normalizeSeededCatalog(state, catalog);
-  function connect(edge: string, secret?: Entry, rotated = false) {
-    const path = "controllers/" + edge;
-    // A key rotation invalidates the old controller generation even when its name stays the same.
-    if (!secret || rotated) request(path, undefined, "DELETE");
-    if (secret)
-      request(
-        path,
-        {
-          url: secret.values.url,
-          api_key_secret: secret.id,
-          trust_store: secret.values.trust || null,
-          pin_sha256: secret.values.pin || null,
-        },
-        "PUT",
-      );
+  function connect(
+    edge: string,
+    config: {
+      url: string;
+      api_key_secret: string;
+      trust_store?: string | null;
+      pin_sha256?: string | null;
+      refresh_s?: number;
+      max_age_s?: number;
+    },
+  ) {
+    request(
+      "controllers/" + edge,
+      {
+        url: config.url,
+        api_key_secret: config.api_key_secret,
+        trust_store: config.trust_store ?? null,
+        pin_sha256: config.pin_sha256 ?? null,
+        refresh_s: config.refresh_s ?? 300,
+        max_age_s: config.max_age_s ?? 86400,
+      },
+      "PUT",
+    );
   }
   const captured = (sample["/feed-status"] as { items: { feed: string; totals: { dns: number } }[] }).items;
   // Provider totals in the shared simulator are fixed snapshots.
@@ -1453,7 +1506,9 @@ export function session() {
       if (page === "secrets") {
         const previous = catalog.secrets.find((s) => s.id === item.id);
         Object.assign(values, { revision: String(Number(previous?.values.revision || 0) + Number(create || rotate)) });
-        for (const c of Object.values(state.unifi.controllers)) if (c.api_key_secret === item.id) connect(c.edge, item, rotate);
+        if (create || rotate) {
+          api("/secrets/" + encodeURIComponent(item.id), "PUT", { value: "demo-secret" });
+        }
       }
       if (page === "proxies") proxyTests.delete(item.id);
       const next = page === "stores" ? trustStore({ ...item, values }) : { ...item, values };
@@ -1668,6 +1723,18 @@ export function session() {
           history: (api(`/alerts/${a.id}`) as AlertDetail).history,
         }))
         .sort((a, b) => severityRank[b.severity] - severityRank[a.severity] || Date.parse(b.last_seen) - Date.parse(a.last_seen));
+      const edgeDns = view.settings.edge_dns;
+      const reportedEndpoints = (online: boolean) => [
+        ...(edgeDns?.port
+          ? [{ id: "dns", proto: "dns" as const, bind: `[::]:${edgeDns.port}`, addresses: online ? [`[::]:${edgeDns.port}`] : [], bound: online }]
+          : []),
+        ...(edgeDns?.name && edgeDns.dot_port
+          ? [{ id: "dot", proto: "dot" as const, bind: `[::]:${edgeDns.dot_port}`, addresses: online ? [`[::]:${edgeDns.dot_port}`] : [], bound: online }]
+          : []),
+        ...(edgeDns?.name && edgeDns.doh_port
+          ? [{ id: "doh", proto: "doh" as const, bind: `[::]:${edgeDns.doh_port}`, addresses: online ? [`[::]:${edgeDns.doh_port}`] : [], bound: online }]
+          : []),
+      ];
       const edges = state.edges.map(({ def, online, lastSeen }) => {
         const id = required(def.id, "edge ID");
         const gateway = managed.find((d) => d.edge === id && "is_gateway" in d && d.is_gateway);
@@ -1681,6 +1748,7 @@ export function session() {
           delay: alerts.find((a) => a.edge === id && a.kind === "edge_fw_ack_late" && a.state === "open"),
           // Sample the version reported by each gateway independently of Core.
           edgeVersion: sampleEdgeVersion(id, lastSeen),
+          dnsEndpoints: lastSeen ? reportedEndpoints(online) : [],
           lastSeen,
           gatewayId: gateway?.id ?? gatewayOf(state, id) ?? id,
           gateway,
@@ -1801,7 +1869,7 @@ export function session() {
       const intent = { id, name, key };
       const { effective } = api("/edge-drafts/resolve", "POST", intent) as ResolvedView;
       intents(state, "edges").set(id, intent);
-      const status = { conditions: [], edge: id, last_seen: null, online: false, alert_after_s: 300, offline_since: null };
+      const status = { conditions: [], dns_endpoints: [], edge: id, guard: null, last_seen: null, online: false, alert_after_s: 300, offline_since: null };
       state.edges.push({
         def: { ...(effective as EdgeDef), ...intent, status, created_at: new Date().toISOString() },
         online: false,
@@ -2032,7 +2100,7 @@ export function session() {
         generation: d.generation,
         edge: d.edge,
         op: {
-          set_profiles: { mac: d.mac, kind: "adoption" in d ? "device_tag" : "client_group", profile: preservePending ? d.profiles[0] ?? null : profile || null, allowed },
+          set_profiles: { mac: d.mac, profile: preservePending ? d.profiles[0] ?? null : profile || null, allowed },
         },
       });
       if (d.edge === "e-home" && !preservePending) pendingProfiles.delete(d.mac);

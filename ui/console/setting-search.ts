@@ -1,4 +1,3 @@
-import type { DemoPolicy } from "./inventory";
 import { catalogPages, specs, type Area } from "./catalog";
 import { ruleModes } from "./feed-policy";
 import { edgeLabels } from "./edges";
@@ -108,14 +107,14 @@ function indexNetworkSettings(data: Data, n: Data["networks"][number], add: AddS
   if (!rule?.editable) return;
   add("networks", n, "IPv6 DNS");
   add("networks", n, "Destination firewall");
-  const { destination, firewall } = rule.policy as DemoPolicy;
+  const { destination, add_entries, confirm_before_answer } = rule.policy;
   if (!destination || destination === "off") return;
   add("networks", n, "Allow addresses from DNS answers");
-  if (firewall?.add_entries === false) return;
+  if (add_entries === false) return;
   add("networks", n, "Allow access for");
   if (destination === "enforce") {
     add("networks", n, "Confirm access before answering");
-    if (!firewall?.confirm_before_answer) add("networks", n, "When the set is full");
+    if (!confirm_before_answer) add("networks", n, "When the set is full");
   }
 }
 

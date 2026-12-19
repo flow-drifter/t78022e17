@@ -368,7 +368,9 @@ pub fn binding_state(
     if !network_usable(&s.inventory, &b.object) {
         return BindingState::ObjectDisabled;
     }
-    if !model.profiles.contains_key(&b.profile) {
+    if !((!b.additional && b.profile == picket_api::unifi::NONE_PROFILE)
+        || model.profiles.contains_key(&b.profile))
+    {
         return BindingState::ProfileMissing;
     }
     if b.additional
@@ -377,7 +379,7 @@ pub fn binding_state(
                 && p.generation == b.generation
                 && p.object == b.object
                 && !p.additional
-                && model.profiles.contains_key(&p.profile)
+                && (p.profile == picket_api::unifi::NONE_PROFILE || model.profiles.contains_key(&p.profile))
         })
     {
         return BindingState::NeedsNetworkProfile;
@@ -615,6 +617,42 @@ pub(crate) fn inputs_from_rows(state: &AppState, rows: store::InputRows) -> Inpu
     }
 }
 
+/// Builds [`Inputs`] from raw database rows at `now` without needing [`AppState`]'s parse cache
+/// (used inside writer transactions such as `grants::recheck_pending_in`).
+pub(crate) fn inputs_from_raw(rows: store::InputRows, now: jiff::Timestamp) -> Inputs {
+    let mut snapshots = BTreeMap::new();
+    for r in rows.snapshots {
+        let Ok(inventory) = serde_json::from_str::<picket_api::unifi::SiteInventory>(&r.body) else {
+            tracing::warn!(edge = %r.edge, "a stored UniFi snapshot doesn't parse");
+            continue;
+        };
+        snapshots.insert(
+            r.edge,
+            Snapshot {
+                site: r.site,
+                read_id: r.read_id,
+                observed_at: r.observed_at,
+                adoption: r.adoption,
+                max_age_s: r.max_age_s,
+                inventory: Arc::new(inventory),
+            },
+        );
+    }
+    Inputs {
+        now,
+        controllers: rows
+            .controllers
+            .into_iter()
+            .map(|c| (c.edge.clone(), c))
+            .collect(),
+        snapshots,
+        bindings: rows.bindings,
+        nat_targets: rows.nat_targets,
+        nat_rules: rows.nat_rules,
+        approvals: rows.approvals,
+    }
+}
+
 /// Loads what a render pass needs.
 pub async fn inputs(state: &AppState) -> CoreResult<Inputs> {
     let rows = state.db.read(store::load_inputs).await?;
@@ -692,6 +730,7 @@ pub struct KnownDevices {
 impl KnownDevices {
     fn of(snapshots: &BTreeMap<String, Snapshot>) -> Self {
         let mut known = Self::default();
+        let mut by_edge_id: BTreeMap<(String, String), KnownDevice> = BTreeMap::new();
         for (edge, snapshot) in snapshots {
             known.reads.insert(edge.clone(), snapshot.read_id.clone());
             let inv = &snapshot.inventory;
@@ -703,15 +742,19 @@ impl KnownDevices {
             for (id, mac, name, unifi_device) in clients.chain(devices) {
                 let Some(id) = id else { continue };
                 known.ids.insert((mac.clone(), edge.clone()), id.clone());
-                known.list.push(KnownDevice {
-                    id: id.clone(),
-                    edge: edge.clone(),
-                    mac: mac.clone(),
-                    name: name.filter(|n| !n.is_empty()).cloned(),
-                    unifi_device,
-                });
+                by_edge_id.insert(
+                    (edge.clone(), id.clone()),
+                    KnownDevice {
+                        id: id.clone(),
+                        edge: edge.clone(),
+                        mac: mac.clone(),
+                        name: name.filter(|n| !n.is_empty()).cloned(),
+                        unifi_device,
+                    },
+                );
             }
         }
+        known.list = by_edge_id.into_values().collect();
         known
     }
 
@@ -720,22 +763,57 @@ impl KnownDevices {
     }
 
     /// The MAC of the device with this ID.
-    pub fn mac(&self, id: &str) -> Option<&str> {
-        self.list.iter().find(|d| d.id == id).map(|d| d.mac.as_str())
+    ///
+    /// When `edge` is provided and lists `id`, returns that edge's MAC directly (disambiguating
+    /// cross-gateway ID collisions). Otherwise resolves an unambiguous match across edges so a
+    /// roaming device's controller ID can still filter records on another edge (`?device=...&edge=...`).
+    /// Returns `Err(AmbiguousDevice)` if multiple edges map `id` to different MACs and `edge`
+    /// does not disambiguate it.
+    pub fn mac_for(&self, edge: Option<&str>, id: &str) -> Result<Option<&str>, AmbiguousDevice> {
+        if let Some(edge) = edge
+            && let Some(d) = self.list.iter().find(|d| d.edge == edge && d.id == id)
+        {
+            return Ok(Some(d.mac.as_str()));
+        }
+        let mut found: Option<&str> = None;
+        for d in &self.list {
+            if d.id == id {
+                if let Some(prev) = found {
+                    if prev != d.mac.as_str() {
+                        return Err(AmbiguousDevice);
+                    }
+                } else {
+                    found = Some(d.mac.as_str());
+                }
+            }
+        }
+        Ok(found)
     }
 
-    /// The ID of the device with this MAC: `edge`'s controller's, else any other's that lists it.
-    /// `None` for an address, or a MAC no controller lists with an ID.
+    /// The MAC of the device with this ID (unambiguous single-edge match only).
+    pub fn mac(&self, id: &str) -> Option<&str> {
+        self.mac_for(None, id).ok().flatten()
+    }
+
+    /// The ID of the device with this MAC on `edge` (never falling back to another edge's ID), or
+    /// when `edge` is `None` / empty / `"all"`, any edge that lists it. `None` for an address, or
+    /// an unlisted MAC.
     pub fn id(&self, edge: Option<&str>, mac: Option<&str>) -> Option<String> {
         let mac = mac?;
-        edge.and_then(|e| self.ids.get(&(mac.to_owned(), e.to_owned())))
-            .or_else(|| {
+        let edge = edge.filter(|e| !e.is_empty() && *e != "all");
+        match edge {
+            Some(e) => self.ids.get(&(mac.to_owned(), e.to_owned())).cloned(),
+            None => {
                 let ((m, _), id) = self.ids.range((mac.to_owned(), String::new())..).next()?;
-                (m == mac).then_some(id)
-            })
-            .cloned()
+                (m == mac).then_some(id.clone())
+            }
+        }
     }
 }
+
+/// Returned when an unscoped UniFi device ID matches devices on more than one gateway.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AmbiguousDevice;
 
 /// The [`KnownDevices`] of the snapshots in force, worked out again only when one is replaced.
 pub async fn known_devices(state: &AppState) -> CoreResult<Arc<KnownDevices>> {

@@ -180,7 +180,7 @@ pub async fn assign(c: &Core, edge: &FakeEdge, profile: &str, additional: &[&str
                 {"mac": CHILD, "network_id": "lan", "ips": ["192.0.2.21"], "groups": ["g-child"], "active": true}
             ],
             "devices": [],
-            "groups": [{"id": "g-child", "name": format!("Picket:Profile:{profile}"), "members": [CHILD]}],
+            "groups": [{"id": "g-child", "name": format!("Picket:Default:{profile}"), "members": [CHILD]}],
             "tags": []
         }
     });

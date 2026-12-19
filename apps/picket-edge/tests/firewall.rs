@@ -48,15 +48,19 @@ fn config(up: &FakeUpstream, destination: Option<&str>) -> Value {
         "edge": {"id": "e-01", "name": "test-edge"},
         "listeners": [{"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"}],
         "lan": "default",
-        "profiles": {"default": {"upstream_group": "g", "ttl": {"min": 0, "max": 300},
-            "firewall": {"add_entries": true, "granularity": "per_device", "grace_s": 120}}},
+        "profiles": {"default": {"upstream_group": "g", "ttl": {"min": 0, "max": 300}}},
         "upstreams": {"up1": plain_upstream(up, "udp")},
         "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
-        "firewall": {"ack_wait_ms": 1000},
+        "firewall": {"ack_wait_ms": 1000, "grace_s": 120},
         "logging": {"spool_after_s": 1},
     });
     if let Some(mode) = destination {
-        cfg["unifi"] = json!({"networks": [{"network": picket_edge::testkit::NETWORK, "destination": mode}]});
+        cfg["unifi"] = json!({"networks": [{
+            "network": picket_edge::testkit::NETWORK,
+            "destination": mode,
+            "add_entries": true,
+            "granularity": "per_device"
+        }]});
     }
     cfg
 }
@@ -496,7 +500,11 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 /// gives each name asked for its own address.
 fn confirming(up: &FakeUpstream, destination: Option<&str>) -> Value {
     let mut cfg = config(up, destination);
-    cfg["profiles"]["default"]["firewall"]["confirm_before_answer"] = json!(true);
+    if let Some(nets) = cfg["unifi"]["networks"].as_array_mut()
+        && let Some(n) = nets.first_mut()
+    {
+        n["confirm_before_answer"] = json!(true);
+    }
     cfg
 }
 

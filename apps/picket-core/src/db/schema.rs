@@ -184,9 +184,12 @@ pub struct Schema {
 /// (`provider_tasks`) (#1041).
 /// Version 70: adds `dnssec_results_qname_qtype_id`, `lookup_blocks.score`, `lookup_flushes`, and
 /// `waiting_route` on `lookup_queue` and `crosscheck_queue` (#999, #1000).
+/// Version 71: typed `edge_status` columns for Guard health, edge version, DNS endpoints and
+/// unverified NAT repair flags (#997), `unifi_nat_rules.target` ownership evidence (#997),
+/// `edge_grants.alert_id` (#998), and `temp_allows_edge_ended` index (#998).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 70,
+    version: 71,
     sql: CORE_SQL,
 };
 
@@ -1166,7 +1169,21 @@ CREATE TABLE edge_status (
     -- interfaces_json: the network interfaces the edge last reported (#125), kept apart from
     -- the heartbeat: a heartbeat carries them only when they changed. Shown in the edge's status
     -- only (they name the device's networks).
-    interfaces_json TEXT
+    interfaces_json TEXT,
+    edge_version TEXT,
+    guard_state TEXT,
+    guard_installed INTEGER,
+    guard_mode TEXT,
+    guard_version TEXT,
+    guard_checked_at TEXT,
+    guard_repair_count INTEGER,
+    guard_last_repair_at TEXT,
+    guard_summary TEXT,
+    guard_repaired_issues_json TEXT,
+    guard_failures_json TEXT,
+    dns_endpoints_json TEXT,
+    nat_repair_unverified_ipv4 INTEGER NOT NULL DEFAULT 0 CHECK (nat_repair_unverified_ipv4 IN (0, 1)),
+    nat_repair_unverified_ipv6 INTEGER NOT NULL DEFAULT 0 CHECK (nat_repair_unverified_ipv6 IN (0, 1))
 ) STRICT;
 
 -- Positive external health reports (local gateway guard and managed AP guards) last reported by
@@ -1400,6 +1417,7 @@ CREATE TABLE temp_allows (
     PRIMARY KEY (edge_id, allow_id)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX temp_allows_ended ON temp_allows(ended_at);
+CREATE INDEX temp_allows_edge_ended ON temp_allows(edge_id, ended_at, allow_id);
 
 -- Temporary allows core asked an edge to make (UI need A-26, edges::grants): rendered in the
 -- edge's `granted_allows` while `requested` and before `expires_at`. `made` once the edge reports
@@ -1422,6 +1440,7 @@ CREATE TABLE edge_grants (
     expires_at TEXT NOT NULL,
     state TEXT NOT NULL,
     refusal TEXT,
+    alert_id INTEGER,
     reported_at TEXT,
     -- When it was revoked: kept on the grant, since the revoke's temp_allows row goes with
     -- temporary-allow retention while the grant may run for days more.
@@ -2434,6 +2453,10 @@ CREATE TABLE unifi_network_approvals (
     generation TEXT NOT NULL,
     ipv6 TEXT NOT NULL,
     destination TEXT NOT NULL,
+    add_entries INTEGER NOT NULL DEFAULT 1,
+    granularity TEXT NOT NULL DEFAULT 'per_device',
+    on_full TEXT NOT NULL DEFAULT 'reply_anyway',
+    confirm_before_answer INTEGER NOT NULL DEFAULT 0,
     approved_at TEXT NOT NULL,
     PRIMARY KEY (edge_id, network_id)
 ) STRICT, WITHOUT ROWID;
@@ -2452,6 +2475,7 @@ CREATE TABLE unifi_nat_rules (
     family TEXT NOT NULL,
     generation TEXT NOT NULL,
     rule_id TEXT,
+    target TEXT,
     state TEXT NOT NULL,
     error_code TEXT,
     error_detail TEXT,

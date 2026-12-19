@@ -220,7 +220,12 @@ pub struct View {
     pub needed: bool,
     pub apply: ApplyRequest,
     pub modes: HashMap<String, FwMode>,
-    /// The largest `ttl.max + grace_s` among the profiles: the cap on dumped expiries.
+    /// Per-interface destination firewall policy for networks with `destination != Off`, combining
+    /// each network's settings with the global `firewall.grace_s`.
+    pub iface_policies: HashMap<String, picket_api::edge_config::NetworkFirewall>,
+    /// Global `firewall.grace_s`.
+    pub grace_s: u32,
+    /// The largest `ttl.max + grace_s` (+ 1 when any network confirms): the cap on dumped expiries.
     pub cap_s: u64,
     /// The config is active (apply goes out).
     pub active: bool,
@@ -252,17 +257,23 @@ impl View {
         unifi_dot_managed: bool,
     ) -> View {
         let (interfaces, redirect) = crate::network_dns::apply_parts(cfg, ingress);
-        let cap_s = cfg
+        let grace_s = cfg.firewall.grace_s;
+        let extra_confirm = u64::from(cfg.unifi.networks.iter().any(|n| n.confirm_before_answer));
+        let max_ttl = cfg
             .profiles
             .values()
-            .map(|p| {
-                // As [`FwClient::ensure`] sends them: a profile that confirms its entries holds
-                // them a second longer.
-                let grace = u64::from(p.firewall.grace_s) + u64::from(p.firewall.confirm_before_answer);
-                u64::from(p.ttl.max.max(p.ttl.min)) + grace
-            })
+            .map(|p| u64::from(p.ttl.max.max(p.ttl.min)))
             .max()
-            .unwrap_or(300 + 120);
+            .unwrap_or(300);
+        let cap_s = max_ttl + u64::from(grace_s) + extra_confirm;
+        let mut iface_policies = HashMap::new();
+        for p in &cfg.unifi.networks {
+            if p.destination != FwMode::Off
+                && let Ok(link) = ingress.link(&p.network)
+            {
+                iface_policies.insert(link.interface.clone(), p.firewall(grace_s));
+            }
+        }
         View {
             needed: cfg.needs_helper(),
             redirect: !redirect.is_empty(),
@@ -270,6 +281,8 @@ impl View {
                 .iter()
                 .map(|i: &InterfaceMode| (i.name.clone(), i.mode))
                 .collect(),
+            iface_policies,
+            grace_s,
             apply: ApplyRequest {
                 interfaces,
                 redirect,
@@ -5930,6 +5943,41 @@ impl FirewallEnsure for FwHook {
     async fn ensure(&self, req: &FwRequest<'_>) -> FwOutcome {
         self.0.ensure(req).await
     }
+    fn network_firewall(
+        &self,
+        network: Option<&str>,
+        src: IpAddr,
+        mac: Option<Mac>,
+        ingress: Option<u32>,
+        cfg: &EdgeConfig,
+    ) -> picket_api::edge_config::NetworkFirewall {
+        let grace_s = cfg.firewall.grace_s;
+        if let Some(id) = network {
+            return match cfg.unifi.networks.iter().find(|n| n.network == id) {
+                Some(n) if n.destination != FwMode::Off => n.firewall(grace_s),
+                _ => picket_api::edge_config::NetworkFirewall {
+                    add_entries: false,
+                    grace_s,
+                    ..Default::default()
+                },
+            };
+        }
+        let v = self.0.view.load();
+        match self.0.scope_of(&v, src, mac, ingress) {
+            Scope::On(iface) => v.iface_policies.get(iface.as_str()).copied().unwrap_or(
+                picket_api::edge_config::NetworkFirewall {
+                    add_entries: false,
+                    grace_s,
+                    ..Default::default()
+                },
+            ),
+            Scope::Unprotected | Scope::Ambiguous => picket_api::edge_config::NetworkFirewall {
+                add_entries: false,
+                grace_s,
+                ..Default::default()
+            },
+        }
+    }
     fn enabled(&self) -> bool {
         self.0.needed()
     }
@@ -6023,7 +6071,7 @@ mod tests {
 
     use crate::dns::FwAddr;
     use crate::dns::profiles::DeviceKey;
-    use picket_api::edge_config::ProfileFirewall;
+    use picket_api::edge_config::NetworkFirewall as ProfileFirewall;
 
     mod acks;
     mod confirm;
@@ -10706,9 +10754,7 @@ mod tests {
                     "temporary_allows": {
                         "self_service": true,
                         "ips": true,
-                        "max_duration": "1h",
-                        "max_active": 16,
-                        "rate_per_hour": 64
+                        "max_duration": "1h"
                     }
                 }
             },
@@ -10825,9 +10871,7 @@ mod tests {
                         "temporary_allows": {
                             "self_service": true,
                             "ips": ips,
-                            "max_duration": "1h",
-                            "max_active": 16,
-                            "rate_per_hour": 64
+                            "max_duration": "1h"
                         }
                     }
                 },
@@ -11176,9 +11220,7 @@ mod tests {
                         "temporary_allows": {
                             "self_service": true,
                             "ips": true,
-                            "max_duration": "1h",
-                            "max_active": 16,
-                            "rate_per_hour": 64
+                            "max_duration": "1h"
                         }
                     }
                 },
@@ -12663,9 +12705,7 @@ mod tests {
                     "temporary_allows": {
                         "self_service": true,
                         "ips": true,
-                        "max_duration": "1h",
-                        "max_active": 16,
-                        "rate_per_hour": 64
+                        "max_duration": "1h"
                     }
                 }
             },
@@ -12816,9 +12856,7 @@ mod tests {
                     "temporary_allows": {
                         "self_service": true,
                         "ips": true,
-                        "max_duration": "1h",
-                        "max_active": 16,
-                        "rate_per_hour": 64
+                        "max_duration": "1h"
                     }
                 }
             },
@@ -13154,9 +13192,7 @@ mod tests {
                         "temporary_allows": {
                             "self_service": true,
                             "max_duration": "1h",
-                            "ips": true,
-                            "max_active": 10,
-                            "rate_per_hour": 50
+                            "ips": true
                         }
                     }
                 },

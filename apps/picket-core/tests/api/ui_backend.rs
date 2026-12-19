@@ -1137,7 +1137,7 @@ async fn an_allow_is_asked_for_from_a_logged_block() {
     let g2 = v["grant"]["id"].as_str().unwrap().to_string();
     let (mut ws, _) = s.edge.session(hello("b1")).await;
     let mut hb = heartbeat("b1", jiff::Timestamp::now(), 3000, 0);
-    hb["applied"] = json!({"grants": {g1.clone(): "made", g2.clone(): "max_active"}});
+    hb["applied"] = json!({"grants": {g1.clone(): "made", g2.clone(): "bypass_off"}});
     send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
     let edge_id = s.edge.id.as_str();
     let state = |id: String| async move {
@@ -1155,7 +1155,21 @@ async fn an_allow_is_asked_for_from_a_logged_block() {
     })
     .await;
     assert_eq!(state(g1.clone()).await["state"], "made");
-    assert_eq!(state(g2.clone()).await["refusal"], "max_active");
+    let g2_state = state(g2.clone()).await;
+    assert_eq!(g2_state["refusal"], "bypass_off");
+    let alert_id = g2_state["alert_id"]
+        .as_i64()
+        .expect("refused grant links to temporary_allow_refused alert");
+    let (_, alerts) = get(c, "/alerts?kind=temporary_allow_refused").await;
+    let alert = alerts["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"].as_i64() == Some(alert_id))
+        .expect("linked temporary_allow_refused alert exists");
+    assert_eq!(alert["details"]["grant"], g2.as_str());
+    assert_eq!(alert["details"]["name"], "tracker.example");
+    assert_eq!(alert["details"]["code"], "bypass_off");
     assert!(state(g1.clone()).await["reported_at"].is_string());
     until("the object lists none", || async {
         listed(&object().await).is_empty()
@@ -1235,9 +1249,15 @@ async fn a_revoked_grant_stays_revoked_past_temp_allow_retention() {
         json!({"id": "p1", "name": "p1", "block": ["b1"], "trial_bundles": ["trial-b"],
                "ttl": {"min": 30, "max": 120}, "temporary_allows": {"self_service": true, "max_duration": max}})
     };
-    common::bundles::put_entity(c, "profiles", "p1", bypass("7d")).await;
+    let r = ui(c, Method::PUT, "/settings")
+        .json(&json!({"retention": {"temp_allows": "1d"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
+    common::bundles::put_entity(c, "profiles", "p1", bypass("3d")).await;
     let r = ui(c, Method::POST, &format!("/edges/{edge}/allows"))
-        .json(&json!({"record": record, "duration_s": 7 * 24 * 3600}))
+        .json(&json!({"record": record, "duration_s": 3 * 24 * 3600}))
         .send()
         .await
         .unwrap();
@@ -1284,9 +1304,9 @@ async fn a_revoked_grant_stays_revoked_past_temp_allow_retention() {
             == 1
     })
     .await;
-    // Past temporary-allow retention: the revoke's row goes, the grant (days left) stays. The
+    // Past temporary-allow retention (1d): the revoke's row goes, the grant (2 days left) stays. The
     // wall clock steps: UI sessions and timers run on the monotonic one.
-    time.step_wall(jiff::SignedDuration::from_hours(73));
+    time.step_wall(jiff::SignedDuration::from_hours(25));
     common::logs::run_retention(c).await;
     assert_eq!(
         s.scalar_core::<i64>("SELECT count(*) FROM temp_allows").await,
@@ -1300,7 +1320,7 @@ async fn a_revoked_grant_stays_revoked_past_temp_allow_retention() {
     );
     // A change re-renders the edge's object: the grant stays off it.
     let (before, _) = object().await;
-    common::bundles::put_entity(c, "profiles", "p1", bypass("6d")).await;
+    common::bundles::put_entity(c, "profiles", "p1", bypass("2d")).await;
     until("the object re-rendered", || async { object().await.0 != before }).await;
     let (_, o) = object().await;
     assert_eq!(

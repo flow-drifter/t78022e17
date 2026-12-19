@@ -69,7 +69,9 @@ use picket_api::unifi::{
     MAX_CONTROLLER_WRITES, MAX_INVENTORY_BYTES, RETRY_S, WriteResult, WriteState,
 };
 use picket_api::unifi::{Topology, TopologyAck};
-use picket_api::unifi_nat::{NAT_DESCRIPTION_PREFIX, NatIntent, NatResult, NatRule, NatState, RuleState};
+use picket_api::unifi_nat::{
+    DnsState, NatIntent, NatRepair, NatResult, NatRule, NatState, RuleState, nat_description,
+};
 use picket_unifi::ledger::{ManagedOwner, ResourceKind, StateLedger, TrackedResource, UntrackedResource};
 
 use crate::core_client::ClientError;
@@ -318,6 +320,15 @@ pub fn encode(inv: &mut Inventory) -> std::io::Result<Bytes> {
     gzip(&json)
 }
 
+/// Unexpected NAT redirect gap currently being tracked until full repair is verified.
+#[derive(Clone, Debug)]
+struct ActiveNatGap {
+    detected_at: String,
+    detected_mono: Instant,
+    unprotected_from: Option<String>,
+    uninterrupted_protection: bool,
+}
+
 /// The worker.
 pub struct Worker {
     edge: Arc<Edge>,
@@ -370,6 +381,17 @@ pub struct Worker {
     dns_fw_dpi_disabled: bool,
     /// Untracked `PicketEdge:` firewall policies found on the last pass (alert-only).
     dns_fw_untracked: Vec<UntrackedResource>,
+    /// True when the last successful DNS firewall pass verified gateway DNS block policies and ordering.
+    dns_fw_gateway_armed: bool,
+    /// Monotonic time of the last successful DNS firewall verification pass.
+    dns_fw_verified_at: Option<Instant>,
+    /// Monotonic time of the last DNS firewall pass where gateway `:53` protection was missing,
+    /// unreadable, or required repair/reordering.
+    dns_fw_last_gap_at: Option<Instant>,
+    /// Last verified `(target, rule_id, verified_at)` per NAT intent key.
+    nat_verified: BTreeMap<String, (std::net::SocketAddr, Option<String>, Instant)>,
+    /// Active unexpected NAT redirect gaps awaiting full controller + helper + firewall verification.
+    nat_gaps: BTreeMap<String, ActiveNatGap>,
     /// Creates without an id that no rule answers to yet ([`nat::Context::absent`]).
     nat_absent: BTreeMap<String, i64>,
     /// Write results not yet in `state.json` (a save failed): saved before any other write.
@@ -428,6 +450,11 @@ impl Worker {
             dns_fw_held: BTreeSet::new(),
             dns_fw_dpi_disabled: false,
             dns_fw_untracked: Vec::new(),
+            dns_fw_gateway_armed: false,
+            dns_fw_verified_at: None,
+            dns_fw_last_gap_at: None,
+            nat_verified: BTreeMap::new(),
+            nat_gaps: BTreeMap::new(),
             nat_absent: BTreeMap::new(),
             unsaved: BTreeMap::new(),
             interrupted_recovered: false,
@@ -623,6 +650,10 @@ impl Worker {
         self.dns_fw_seen = None;
         self.dns_fw_backoff = self.t.retry;
         self.dns_fw_dpi_disabled = false;
+        self.dns_fw_gateway_armed = false;
+        self.dns_fw_verified_at = None;
+        self.nat_verified.clear();
+        self.nat_gaps.clear();
         self.edge.fw.set_unifi_dot_managed(false);
         Ok(())
     }
@@ -668,16 +699,23 @@ impl Worker {
             self.set_nat_condition(&BTreeMap::new(), &BTreeMap::new());
             self.dns_fw_untracked.clear();
             self.dns_fw_dpi_disabled = false;
+            self.dns_fw_gateway_armed = false;
+            self.nat_verified.clear();
+            self.nat_gaps.clear();
             self.edge.fw.set_unifi_dot_managed(false);
             self.set_dns_fw_condition(None, false, None);
             self.dns_fw_due = None;
             self.dns_fw_seen = None;
             let st = self.edge.state.get();
-            if !st.applied.controller_nat.is_empty() || st.applied.controller_nat_rules != st.unifi_nat {
+            if !st.applied.controller_nat.is_empty()
+                || st.applied.controller_nat_rules != st.unifi_nat
+                || st.unifi_nat_repairs.values().any(|r| !r.fully_verified)
+            {
                 let wal = st.unifi_nat.clone();
                 self.save_state(move |s| {
                     s.applied.controller_nat.clear();
                     s.applied.controller_nat_rules = wal;
+                    s.unifi_nat_repairs.retain(|_, r| r.fully_verified);
                 })
                 .await;
             }
@@ -715,6 +753,12 @@ impl Worker {
             self.read_and_send().await;
         }
         if !in_trial {
+            if self.dns_fw_seen.as_ref().is_none_or(|a| *a != req.authority) {
+                self.dns_fw_due = Some(Instant::now());
+            }
+            if self.dns_fw_due.is_some_and(|n| Instant::now() >= n) {
+                self.dns_fw_pass(&req).await;
+            }
             if self
                 .nat_seen
                 .as_ref()
@@ -724,12 +768,6 @@ impl Worker {
             }
             if self.nat_due.is_some_and(|n| Instant::now() >= n) {
                 self.nat_pass(&req).await;
-            }
-            if self.dns_fw_seen.as_ref().is_none_or(|a| *a != req.authority) {
-                self.dns_fw_due = Some(Instant::now());
-            }
-            if self.dns_fw_due.is_some_and(|n| Instant::now() >= n) {
-                self.dns_fw_pass(&req).await;
             }
         }
         self.prune().await;
@@ -775,8 +813,23 @@ impl Worker {
             absent: std::mem::take(&mut self.nat_absent),
         };
         let store = StateStore(Arc::clone(&self.edge), cfg.clone(), req);
-        let out = nat::reconcile(&client, &ctx, &req.nat, &req.nat_rules, &st.unifi_nat, &store).await;
+        let mut out = nat::reconcile(&client, &ctx, &req.nat, &req.nat_rules, &st.unifi_nat, &store).await;
         self.nat_absent.clone_from(&out.absent);
+        // Re-read persisted repairs after the async reconcile so any AckNatRepairs delivered while
+        // talking to the controller are not overwritten.
+        let fresh_repairs = self.edge.state.get().unifi_nat_repairs.clone();
+        let carried_verified: BTreeMap<String, String> = fresh_repairs
+            .iter()
+            .filter(|(_, r)| r.fully_verified)
+            .map(|(k, r)| (k.clone(), r.detected_at.clone()))
+            .collect();
+        let mut pending_repairs = self.correlate_nat_repairs(
+            &cfg,
+            &req.nat,
+            &fresh_repairs,
+            &st.applied.controller_nat,
+            &mut out,
+        );
         if out.read_ok {
             if !self.edge.state.is_trial() {
                 self.sync_unifi_state_ledger(&cfg, ctx.site.as_deref(), &out.rules, &out.live_descriptions)
@@ -792,12 +845,35 @@ impl Worker {
         self.set_nat_condition(&out.results, &out.rules);
         let nat_changed =
             picket_api::unifi_nat::nat_results_changed(&st.applied.controller_nat, &out.results)
-                || picket_api::unifi_nat::nat_rules_changed(&st.applied.controller_nat_rules, &out.rules);
-        let (results, rules) = (out.results, out.rules);
+                || picket_api::unifi_nat::nat_rules_changed(&st.applied.controller_nat_rules, &out.rules)
+                || fresh_repairs != pending_repairs;
+        let (mut results, rules) = (out.results, out.rules);
         let saved = self
             .save_state(move |s| {
+                // Never resurrect a verified incident that AckNatRepairs removed concurrently.
+                pending_repairs.retain(|k, r| {
+                    if !r.fully_verified {
+                        return true;
+                    }
+                    match carried_verified.get(k) {
+                        Some(prev_at) if *prev_at == r.detected_at => s
+                            .unifi_nat_repairs
+                            .get(k)
+                            .is_some_and(|cur| cur.detected_at == *prev_at),
+                        _ => true,
+                    }
+                });
+                for (k, res) in &mut results {
+                    if let Some(rep) = &res.repaired
+                        && rep.fully_verified
+                        && !pending_repairs.contains_key(k)
+                    {
+                        res.repaired = None;
+                    }
+                }
                 s.applied.controller_nat = results;
                 s.applied.controller_nat_rules = rules;
+                s.unifi_nat_repairs = pending_repairs;
             })
             .await;
         if saved && nat_changed {
@@ -824,6 +900,8 @@ impl Worker {
         if !granted(&cfg, req.authority.as_ref()) {
             self.dns_fw_untracked.clear();
             self.dns_fw_dpi_disabled = false;
+            self.dns_fw_gateway_armed = false;
+            self.dns_fw_verified_at = None;
             self.edge.fw.set_unifi_dot_managed(false);
             if self.set_dns_fw_condition(None, false, None) {
                 self.edge.heartbeat_now.notify_one();
@@ -850,6 +928,12 @@ impl Worker {
             .await;
         let gate = DnsFirewallGate(Arc::clone(&self.edge), cfg.clone());
         let out = dns_firewall::reconcile(&client, &site.name, &existing, &gate).await;
+        let now_mono = Instant::now();
+        self.dns_fw_gateway_armed = out.read_ok && out.gateway_dns_armed;
+        self.dns_fw_verified_at = out.read_ok.then_some(now_mono);
+        if !out.read_ok || !out.gateway_dns_armed || out.gateway_dns_repaired {
+            self.dns_fw_last_gap_at = Some(now_mono);
+        }
         self.edge
             .fw
             .set_unifi_dot_managed(out.read_ok && out.external_dot_armed);
@@ -1112,6 +1196,228 @@ impl Worker {
     /// trial, so transient outages or rollbacks never wipe tracked IDs needed for cleanup.
     /// Preserves non-`NatRule` resources, per-entry additive `extra` fields, live previously
     /// tracked or released NAT rules, and refuses to overwrite an unreadable or newer-format ledger.
+    /// Correlates NAT pass results with helper TCP/UDP redirect coverage and UniFi gateway DNS
+    /// firewall ordering to distinguish planned changes from unexpected gaps, preserve pre-repair
+    /// exposure evidence, and persist incidents until Core acknowledges them.
+    fn restore_persisted_nat_gap(
+        &mut self,
+        key: &str,
+        generation: &str,
+        persisted_repairs: &BTreeMap<String, NatRepair>,
+        now_mono: Instant,
+    ) {
+        if self.nat_gaps.contains_key(key) {
+            return;
+        }
+        let Some(saved) = persisted_repairs.get(key) else {
+            return;
+        };
+        if saved.fully_verified || (!saved.generation.is_empty() && saved.generation != generation) {
+            return;
+        }
+        self.dns_fw_due = Some(now_mono);
+        self.nat_gaps.insert(
+            key.to_owned(),
+            ActiveNatGap {
+                detected_at: saved.detected_at.clone(),
+                detected_mono: now_mono,
+                unprotected_from: saved
+                    .unprotected_from
+                    .clone()
+                    .or_else(|| Some(saved.detected_at.clone())),
+                uninterrupted_protection: false,
+            },
+        );
+    }
+
+    fn record_unexpected_nat_gap(
+        &mut self,
+        intent: &NatIntent,
+        res: &NatResult,
+        controller_ok: bool,
+        gateway_armed: bool,
+        now_mono: Instant,
+        now_ts: &str,
+    ) {
+        if self.nat_gaps.contains_key(&intent.key) {
+            return;
+        }
+        let prev = self.nat_verified.get(&intent.key);
+        let same_planned_target = matches!((prev, intent.target), (Some((pt, _, _)), Some(t)) if *pt == t);
+        let unexpected_gap = same_planned_target
+            && (!controller_ok || res.drift || prev.is_some_and(|(_, pid, _)| *pid != res.rule_id));
+        if !unexpected_gap {
+            return;
+        }
+        // Force a fresh gateway DNS firewall pass after gap detection so a stale flag or
+        // pre-NAT firewall repair can never certify uninterrupted protection.
+        self.dns_fw_due = Some(now_mono);
+        let prev_verified_mono = prev.map(|(_, _, t)| *t);
+        let fw_clean_since_last_verified = gateway_armed
+            && prev_verified_mono.is_some_and(|t| self.dns_fw_last_gap_at.is_none_or(|gap_at| gap_at < t));
+        self.nat_gaps.insert(
+            intent.key.clone(),
+            ActiveNatGap {
+                detected_at: now_ts.to_owned(),
+                detected_mono: now_mono,
+                unprotected_from: (!fw_clean_since_last_verified).then(|| now_ts.to_owned()),
+                uninterrupted_protection: fw_clean_since_last_verified,
+            },
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "evaluates one active NAT repair gap with timing, helper, and firewall state"
+    )]
+    fn evaluate_active_nat_gap(
+        &mut self,
+        intent: &NatIntent,
+        generation: &str,
+        controller_ok: bool,
+        helper_ok: bool,
+        gateway_armed: bool,
+        now_mono: Instant,
+        now_ts: &str,
+        res: &mut NatResult,
+        next_persisted: &mut BTreeMap<String, NatRepair>,
+    ) -> bool {
+        let Some(gap) = self.nat_gaps.get_mut(&intent.key) else {
+            return false;
+        };
+        let gateway_fresh = self.dns_fw_verified_at.is_some_and(|t| t >= gap.detected_mono);
+        let fw_had_gap = !gateway_armed
+            || self
+                .dns_fw_last_gap_at
+                .is_some_and(|gap_at| gap_at >= gap.detected_mono);
+        if fw_had_gap {
+            gap.uninterrupted_protection = false;
+            gap.unprotected_from
+                .get_or_insert_with(|| gap.detected_at.clone());
+        }
+        if !gateway_fresh {
+            self.dns_fw_due = Some(now_mono);
+        }
+        let fully_verified = controller_ok && helper_ok && gateway_fresh && gateway_armed;
+        let repair = if fully_verified {
+            let uninterrupted = gap.uninterrupted_protection;
+            NatRepair {
+                generation: generation.to_owned(),
+                detected_at: gap.detected_at.clone(),
+                verified_at: Some(now_ts.to_owned()),
+                unprotected_from: gap.unprotected_from.clone(),
+                protected_at: (!uninterrupted).then(|| now_ts.to_owned()),
+                uninterrupted_protection: uninterrupted,
+                fully_verified: true,
+            }
+        } else {
+            NatRepair {
+                generation: generation.to_owned(),
+                detected_at: gap.detected_at.clone(),
+                verified_at: None,
+                unprotected_from: gap.unprotected_from.clone(),
+                protected_at: None,
+                uninterrupted_protection: false,
+                fully_verified: false,
+            }
+        };
+        res.repaired = Some(repair.clone());
+        next_persisted.insert(intent.key.clone(), repair);
+        if fully_verified {
+            if let Some(target) = intent.target {
+                self.nat_verified
+                    .insert(intent.key.clone(), (target, res.rule_id.clone(), now_mono));
+            }
+            self.nat_gaps.remove(&intent.key);
+        }
+        !fully_verified
+    }
+
+    fn correlate_nat_repairs(
+        &mut self,
+        cfg: &ControllerConfig,
+        intents: &[NatIntent],
+        persisted_repairs: &BTreeMap<String, NatRepair>,
+        prev_applied: &BTreeMap<String, NatResult>,
+        out: &mut nat::Outcome,
+    ) -> BTreeMap<String, NatRepair> {
+        let active_keys: HashSet<&str> = intents
+            .iter()
+            .filter(|i| i.generation == cfg.generation)
+            .map(|i| i.key.as_str())
+            .collect();
+        self.nat_verified.retain(|k, _| active_keys.contains(k.as_str()));
+        self.nat_gaps.retain(|k, _| active_keys.contains(k.as_str()));
+
+        let now_mono = Instant::now();
+        let now_ts = picket_api::time::format_micros(&jiff::Timestamp::now());
+        let net_statuses = crate::network_dns::report(&self.edge);
+        let gateway_armed = self.dns_fw_gateway_armed;
+        let mut next_persisted = persisted_repairs.clone();
+        // Drop stale unverified gaps whose intent or controller generation is no longer active;
+        // retain completed verified incidents until Core acknowledges them.
+        next_persisted.retain(|k, r| {
+            r.fully_verified
+                || (active_keys.contains(k.as_str())
+                    && (r.generation.is_empty() || r.generation == cfg.generation))
+        });
+
+        for intent in intents.iter().filter(|i| i.generation == cfg.generation) {
+            let Some(res) = out.results.get_mut(&intent.key) else {
+                continue;
+            };
+            let helper_ok = net_statuses
+                .iter()
+                .find(|n| n.network == intent.network)
+                .and_then(|n| n.families.iter().find(|f| f.family == intent.family))
+                .is_some_and(|f| {
+                    f.dns == DnsState::Redirect && intent.target.is_some() && f.target == intent.target
+                });
+            let controller_ok = out.read_ok && res.state == NatState::Verified;
+
+            self.restore_persisted_nat_gap(&intent.key, &cfg.generation, persisted_repairs, now_mono);
+            self.record_unexpected_nat_gap(intent, res, controller_ok, gateway_armed, now_mono, &now_ts);
+
+            if self.nat_gaps.contains_key(&intent.key) {
+                if self.evaluate_active_nat_gap(
+                    intent,
+                    &cfg.generation,
+                    controller_ok,
+                    helper_ok,
+                    gateway_armed,
+                    now_mono,
+                    &now_ts,
+                    res,
+                    &mut next_persisted,
+                ) {
+                    out.retry = true;
+                }
+            } else {
+                // Keep reporting any persisted verified incident until Core acknowledges it.
+                if let Some(saved) = persisted_repairs.get(&intent.key) {
+                    res.repaired = Some(saved.clone());
+                }
+                if controller_ok && let Some(target) = intent.target {
+                    self.nat_verified
+                        .insert(intent.key.clone(), (target, res.rule_id.clone(), now_mono));
+                }
+            }
+        }
+
+        // Preserve any unacknowledged verified incidents even if their intent has since been removed.
+        for (key, repair) in &next_persisted {
+            if repair.fully_verified
+                && !out.results.contains_key(key)
+                && let Some(prev_res) = prev_applied.get(key)
+            {
+                let mut carried = prev_res.clone();
+                carried.repaired = Some(repair.clone());
+                out.results.insert(key.clone(), carried);
+            }
+        }
+        next_persisted
+    }
+
     async fn sync_unifi_state_ledger(
         &self,
         cfg: &ControllerConfig,
@@ -1140,7 +1446,11 @@ impl Worker {
                 let name = live_descriptions
                     .get(id)
                     .cloned()
-                    .unwrap_or_else(|| format!("{NAT_DESCRIPTION_PREFIX}[{}]", r.marker));
+                    .unwrap_or_else(|| nat_description(None, r.family));
+                let mut extra = BTreeMap::new();
+                if let Some(target) = r.target {
+                    extra.insert("target".to_owned(), serde_json::Value::String(target.to_string()));
+                }
                 Some(TrackedResource {
                     logical_key: format!("nat:{}:{}", r.network, r.family.as_str()),
                     kind: ResourceKind::NatRule,
@@ -1149,7 +1459,7 @@ impl Worker {
                     site: site.clone(),
                     marker: Some(r.marker.clone()),
                     released: r.state == RuleState::Released,
-                    extra: BTreeMap::new(),
+                    extra,
                 })
             })
             .collect();
@@ -1203,8 +1513,10 @@ impl Worker {
                 })
                 .collect();
             for mut entry in desired_nat {
-                if let Some(extra) = existing_nat_extras.get(&(entry.unifi_id.clone(), entry.site.clone())) {
-                    entry.extra = extra.clone();
+                if let Some(existing) = existing_nat_extras.get(&(entry.unifi_id.clone(), entry.site.clone())) {
+                    let mut merged_extra = existing.clone();
+                    merged_extra.extend(entry.extra);
+                    entry.extra = merged_extra;
                 }
                 merged.push(entry);
             }

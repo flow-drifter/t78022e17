@@ -5,7 +5,7 @@ import { formatNumber, parseDuration } from "@/lib/format";
 import { isDnsLabel, isProfileId, profileIdFromName } from "@/lib/ids";
 import { deepEqual } from "@/lib/merge";
 import { schemaDefault } from "@/lib/provenance";
-import { BLOCK_RESPONSE, CATEGORY, FW_GRANULARITY, FW_CONFIRM, FW_ON_FULL, LOOKUP_TIMING, PRIVATE_REVERSE, PROFILE_COLOUR, QUERY_LOG, RESPONSE_CHECKS, label } from "@/lib/terms";
+import { BLOCK_RESPONSE, CATEGORY, LOOKUP_TIMING, PRIVATE_REVERSE, PROFILE_COLOUR, QUERY_LOG, RESPONSE_CHECKS, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { isIpv4Address, isIpv6Address } from "@/features/network/addresses";
 
@@ -35,9 +35,8 @@ export interface ProfileValues {
   /** Null while the number field is empty. */
   before_answer_budget_ms: number | null;
   block_response: { type: string; ttl: number | null; ipv4: string | null; ipv6: string | null };
-  temporary_allows: { self_service: boolean; ips: boolean; max_active: number | null; max_duration: string | null; rate_per_hour: number | null };
+  temporary_allows: { self_service: boolean; ips: boolean; max_duration: string | null };
   traffic_alerts: { feed_categories: string[]; lookup_providers: string[] | null };
-  firewall: { add_entries: boolean; grace_s: number | null; granularity: string; on_full: string; confirm_before_answer: boolean };
   forward_zones: string[];
   private_reverse: string;
   response_checks: string;
@@ -155,7 +154,6 @@ export function valuesOf(p: Partial<ProfileDef> | undefined, overrides: readonly
   const d = DEFAULTS;
   const br = { ...d.block_response, ...p?.block_response };
   const by = { ...d.temporary_allows, ...p?.temporary_allows };
-  const fw = { ...d.firewall, ...p?.firewall };
   const ttl = { ...d.ttl, ...p?.ttl };
   return {
     id: p?.id ?? "",
@@ -170,12 +168,11 @@ export function valuesOf(p: Partial<ProfileDef> | undefined, overrides: readonly
     lookup_providers: (p?.lookup_providers ?? []).map((a) => ({ provider: a.provider ?? "", timing: a.timing ?? "before_answer", include_bundles: [...(a.include_bundles ?? [])], exclude_bundles: [...(a.exclude_bundles ?? [])] })),
     before_answer_budget_ms: p?.before_answer_budget_ms ?? d.before_answer_budget_ms,
     block_response: { type: br.type ?? "null_ip", ttl: br.ttl ?? 10, ipv4: br.ipv4 ?? null, ipv6: br.ipv6 ?? null },
-    temporary_allows: { self_service: by.self_service ?? false, ips: by.ips ?? false, max_active: by.max_active ?? 50, max_duration: by.max_duration ?? "1d", rate_per_hour: by.rate_per_hour ?? 20 },
+    temporary_allows: { self_service: by.self_service ?? false, ips: by.ips ?? false, max_duration: by.max_duration ?? "1d" },
     traffic_alerts: {
       feed_categories: [...(p?.traffic_alerts?.feed_categories ?? d.traffic_alerts.feed_categories ?? ["security"])],
       lookup_providers: p?.traffic_alerts?.lookup_providers === undefined ? null : p.traffic_alerts.lookup_providers === null ? null : [...p.traffic_alerts.lookup_providers],
     },
-    firewall: { add_entries: fw.add_entries ?? true, grace_s: fw.grace_s ?? 120, granularity: fw.granularity ?? "per_device", on_full: fw.on_full ?? "reply_anyway", confirm_before_answer: fw.confirm_before_answer ?? false },
     forward_zones: [...(p?.forward_zones ?? [])],
     private_reverse: p?.private_reverse ?? d.private_reverse,
     response_checks: p?.response_checks ?? d.response_checks,
@@ -266,15 +263,8 @@ export const FIELDS = {
   "temporary_allows.self_service": { label: "Temporary allows", section: "allows" },
   "temporary_allows.ips": { label: "Allow addresses too", section: "allows" },
   "temporary_allows.max_duration": { label: "Longest allow", section: "allows" },
-  "temporary_allows.max_active": { label: "Active allows per device", section: "allows" },
-  "temporary_allows.rate_per_hour": { label: "New allows per hour", section: "allows" },
   "traffic_alerts.feed_categories": { label: "Feed categories that alert", section: "alerts" },
   "traffic_alerts.lookup_providers": { label: "Lookup providers that alert", section: "alerts" },
-  "firewall.add_entries": { label: "Open the firewall for answers", section: "firewall" },
-  "firewall.granularity": { label: "Who an entry covers", section: "firewall" },
-  "firewall.grace_s": { label: "Grace after an answer expires", section: "firewall" },
-  "firewall.on_full": { label: "When the firewall set is full", section: "firewall" },
-  "firewall.confirm_before_answer": { label: "Confirm the firewall before answering", section: "firewall" },
   "ttl.min": { label: "Shortest answer lifetime", section: "answers" },
   "ttl.max": { label: "Longest answer lifetime", section: "answers" },
   response_checks: { label: "Answer checks", section: "answers" },
@@ -288,7 +278,7 @@ export type ProfileField = keyof typeof FIELDS;
 const isField = (k: string): k is ProfileField => Object.hasOwn(FIELDS, k);
 
 /** The first field of each object the profile holds: a problem core puts on the object shows there. */
-const GROUP_FIRST: Record<string, ProfileField> = { block_response: "block_response.type", temporary_allows: "temporary_allows.self_service", firewall: "firewall.add_entries", ttl: "ttl.min", browser_list: "browser_list.enabled" };
+const GROUP_FIRST: Record<string, ProfileField> = { block_response: "block_response.type", temporary_allows: "temporary_allows.self_service", ttl: "ttl.min", browser_list: "browser_list.enabled" };
 
 /**
  * The rendered field a problem path belongs to: core names a list's entry (`block.2`,
@@ -338,15 +328,8 @@ const SAY: Record<string, (def: never) => string> = {
   "temporary_allows.self_service": (d: boolean) => d ? "Self-service" : "Off",
   "temporary_allows.ips": (d: boolean) => onOff(d),
   "temporary_allows.max_duration": (d: string) => durationWords(d),
-  "temporary_allows.max_active": (d: number) => formatNumber(d),
-  "temporary_allows.rate_per_hour": (d: number) => formatNumber(d),
   "traffic_alerts.feed_categories": (d: string[]) => (d.length ? d.map((c) => label(CATEGORY, c)).join(", ") : "none"),
   "traffic_alerts.lookup_providers": () => "every security lookup provider",
-  "firewall.add_entries": (d: boolean) => onOff(d),
-  "firewall.granularity": (d: string) => label(FW_GRANULARITY, d),
-  "firewall.grace_s": (d: number) => seconds(d),
-  "firewall.on_full": (d: string) => label(FW_ON_FULL, d),
-  "firewall.confirm_before_answer": (d: boolean) => label(FW_CONFIRM, String(d)),
   "ttl.min": (d: number) => seconds(d),
   "ttl.max": (d: number) => seconds(d),
   response_checks: (d: string) => label(RESPONSE_CHECKS, d),
@@ -461,13 +444,10 @@ const LIMITS: Record<string, Limit> = {
   "temporary_allows.max_duration": {
     ok: (x) => {
       const d = typeof x === "string" ? parseDuration(x) : null;
-      return d !== null && d >= 60 && d <= 24 * 86_400;
+      return d !== null && (d === 0 || (d >= 60 && d <= 72 * 3600));
     },
-    problem: "From 1 minute to 24 days.",
+    problem: "0s to deny, or from 1 minute to 72 hours.",
   },
-  "temporary_allows.max_active": whole(0, 10_000, "A whole number from 0 to 10,000."),
-  "temporary_allows.rate_per_hour": whole(0, 10_000, "A whole number from 0 to 10,000."),
-  "firewall.grace_s": whole(0, 86_400, "A whole number of seconds from 0 to 86,400 (one day)."),
   "ttl.min": whole(0, 604_800, "A whole number of seconds from 0 to 604,800 (one week)."),
   "ttl.max": whole(0, 604_800, "A whole number of seconds from 0 to 604,800 (one week)."),
 };
@@ -487,14 +467,7 @@ export function hiddenWhy(path: string, v: ProfileValues): string | null {
       return v.block_response.type === "custom_ip" ? null : `not shown while ${FIELDS["block_response.type"].label} is not ${label(BLOCK_RESPONSE, "custom_ip")}`;
     case "temporary_allows.ips":
     case "temporary_allows.max_duration":
-    case "temporary_allows.max_active":
-    case "temporary_allows.rate_per_hour":
       return v.temporary_allows.self_service ? null : `not shown while ${FIELDS["temporary_allows.self_service"].label} is not Self-service`;
-    case "firewall.granularity":
-    case "firewall.grace_s":
-    case "firewall.on_full":
-    case "firewall.confirm_before_answer":
-      return v.firewall.add_entries ? null : `not shown while ${FIELDS["firewall.add_entries"].label} is off`;
     default:
       return null;
   }
@@ -516,7 +489,6 @@ function withValue(v: ProfileValues, path: string, value: unknown): ProfileValue
  */
 export function soundValues(v: ProfileValues, saved?: Partial<ProfileDef>): ProfileValues {
   let out = v;
-  if (!out.firewall.add_entries && out.firewall.confirm_before_answer) out = withValue(out, "firewall.confirm_before_answer", false);
   let savedValues: ProfileValues | undefined;
   let defaults: ProfileValues | undefined;
   for (const [path, limit] of Object.entries(LIMITS)) {
@@ -536,10 +508,11 @@ export function validateProfile(v: ProfileValues, ctx: CheckContext): Record<str
   else if (name.length > 128) out.name = "A name has at most 128 characters.";
   if (ctx.creating) {
     if (v.id === "") out.id = "Give the profile an id: UniFi groups and tags, policy tags and browser lists use it, and it never changes.";
-    else if (!isProfileId(v.id)) out.id = "An id is a DNS label: lowercase letters, digits and hyphens, at most 63, no hyphen at either end, and not ending in -all.";
+    else if (!isProfileId(v.id)) out.id = "An id is a DNS label: lowercase letters, digits and hyphens, at most 63, no hyphen at either end, not none and not ending in -all.";
     else if (ctx.existingIds.includes(v.id)) out.id = "Another profile has this id.";
   }
   if (v.dns_name === "") out.dns_name = "Give the profile a DNS name: it is part of its DoH URL and DoT name.";
+  else if (v.dns_name === "none") out.dns_name = "none is reserved.";
   else if (!isDnsLabel(v.dns_name)) out.dns_name = "A DNS name is a DNS label: lowercase letters, digits and hyphens, at most 63, no hyphen at either end.";
   else if ((ctx.existingDnsNames ?? []).includes(v.dns_name)) out.dns_name = "Another profile uses this DNS name.";
   const twice = (list: string[]) => list.find((b, i) => list.indexOf(b) !== i);
@@ -562,7 +535,7 @@ export function validateProfile(v: ProfileValues, ctx: CheckContext): Record<str
   limit("before_answer_budget_ms");
   if (v.upstream_group === "") out.upstream_group = "Choose the upstream group that resolves this profile's queries.";
   if (hiddenWhy("block_response.ipv4", v) === null && !v.block_response.ipv4 && !v.block_response.ipv6) out["block_response.ipv4"] = "A custom address needs an IPv4 address, an IPv6 address, or both.";
-  for (const path of ["block_response.ipv4", "block_response.ipv6", "block_response.ttl", "temporary_allows.max_duration", "temporary_allows.max_active", "temporary_allows.rate_per_hour", "firewall.grace_s", "ttl.min", "ttl.max"]) limit(path);
+  for (const path of ["block_response.ipv4", "block_response.ipv6", "block_response.ttl", "temporary_allows.max_duration", "ttl.min", "ttl.max"]) limit(path);
   if (!out["ttl.max"] && typeof v.ttl.min === "number" && typeof v.ttl.max === "number" && wholeIn(v.ttl.min, 0, 604_800) && v.ttl.min > v.ttl.max) out["ttl.max"] = "The longest lifetime cannot be shorter than the shortest.";
   return out;
 }
@@ -574,14 +547,9 @@ export function profileWarnings(v: ProfileValues, saved?: ProfileValues): Record
     out.basics = "Clients still configured with the old DoH URL or DoT name will be refused once edges apply this change.";
   if (v.block.length === 0 && !v.lookup_providers.some((a) => a.timing === "before_answer")) out.block = "With no block bundle and no lookup asked before answering, this profile blocks nothing.";
   if (v.trial_bundles.length > 0 && v.query_log !== "all") out.trial = trialCoverage(v.query_log).text;
-  if (v.block_response.type === "custom_ip" && v.firewall.add_entries)
+  if (v.block_response.type === "custom_ip")
     out.blocked = "Blocked answers open no firewall entry. Check that clients can reach the block page locally or through a permanent exception in the network firewall.";
   else if ((v.block_response.ttl ?? 0) > 890) out.blocked = "Edges hold a blocked reply for at most 890 seconds: a longer lifetime is cut to that.";
-  // An entry is confirmed until the answer's lifetime plus the grace. A device asks again as the
-  // lifetime runs out, for an answer it may keep up to the longest lifetime: the entry covers
-  // that only with a grace at least as long (core warns with the same rule).
-  if (v.firewall.add_entries && v.firewall.confirm_before_answer && v.firewall.grace_s !== null && v.ttl.max !== null && v.firewall.grace_s < v.ttl.max)
-    out.firewall = `With a grace shorter than the longest answer lifetime (${formatNumber(v.ttl.max)} seconds), a device asking again as its answer runs out waits for the firewall to be confirmed anew, and its query fails when that takes too long. A grace of ${formatNumber(v.ttl.max)} seconds or more avoids the wait.`;
   return out;
 }
 

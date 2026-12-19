@@ -5,7 +5,7 @@
 import { HOME_CA_PEM } from "./home-ca";
 import { intents } from "./intents";
 import { edgeIntentView } from "../src/test/local-core";
-import { demoRetentionH } from "./system";
+import { demoRetentionH, getEdgeDns } from "./system";
 import { diagLog } from "./diagnostics";
 import { certificateSummary } from "./certificate-summary";
 import { createHash } from "node:crypto";
@@ -228,6 +228,49 @@ function conditions(id: string, now: number): Rec[] {
   return [];
 }
 
+function buildDnsEndpoints(
+  dns: ReturnType<typeof getEdgeDns>,
+  online: boolean,
+  failedListeners: Set<string>,
+): Rec[] {
+  const endpoint = (id: "dns" | "dot" | "doh", port: number): Rec => {
+    const bound = online && !failedListeners.has(id);
+    const bind = `[::]:${port}`;
+    return { id, proto: id, bind, addresses: bound ? [bind] : [], bound };
+  };
+  const out: Rec[] = [];
+  if (dns.port !== null) out.push(endpoint("dns", dns.port));
+  if (dns.name && dns.dot_port !== null) out.push(endpoint("dot", dns.dot_port));
+  if (dns.name && dns.doh_port !== null) out.push(endpoint("doh", dns.doh_port));
+  return out;
+}
+
+function guardReportFor(id: string, online: boolean, now: number): Rec | null {
+  if (!online) return null;
+  if (id === "e-home") {
+    return {
+      state: "ok",
+      installed: true,
+      mode: "enforce",
+      version: "0.1.0",
+      checked_at: iso(now - 60_000),
+      repair_count: 0,
+      repaired_issues: [],
+      failures: [],
+    };
+  }
+  if (id === "e-office") {
+    return {
+      state: "not_installed",
+      installed: false,
+      checked_at: iso(now - 60_000),
+      repaired_issues: [],
+      failures: [],
+    };
+  }
+  return null;
+}
+
 /** Adds what the edge reports to the status the rest of the demo built (its versions and connection). */
 function withReports(s: DemoState, id: string, status: Rec, now: number): Rec {
   const n = network(s);
@@ -255,11 +298,19 @@ function withReports(s: DemoState, id: string, status: Rec, now: number): Rec {
     ...(id !== "e-cabin" ? [{ at: iso(now - 26 * HOUR), kind: "update_ok", detail: { version: hello.edge_version } }] : []),
   ];
   const updated = events.find((e) => e.kind === "update_ok");
+  const openConditions = conditions(id, now);
+  const failedListeners = new Set(
+    openConditions.filter((c) => c.kind === "listener_failed" && typeof c.key === "string").map((c) => String(c.key)),
+  );
+  const dns_endpoints = buildDnsEndpoints(getEdgeDns(s), online, failedListeners);
+  const guard = guardReportFor(id, online, now);
   return {
     ...status,
     hello,
+    dns_endpoints,
+    guard,
     session: online ? { addr: hello.addr, since: iso(since), boot: hello.boot } : null,
-    conditions: conditions(id, now),
+    conditions: openConditions,
     interfaces,
     diag_log: diagLog(id, status.last_seen),
     events,

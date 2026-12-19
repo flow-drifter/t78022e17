@@ -64,7 +64,7 @@ test.describe('block page', () => {
     expect(rows[2]?.[0]).toBe('Block ID');
     const blockId = rows[2]?.[1] ?? '';
     expect(blockId).toMatch(/^[a-z2-7]{8}$/);
-    expect(await page.run(() => [...document.querySelectorAll('#durations button')].map((b) => b.textContent), null)).toEqual(['15 min', '1 hour', '8 hours', '24 hours']);
+    expect(await page.run(() => [...document.querySelectorAll('#durations button')].map((b) => b.textContent), null)).toEqual(['15 min', '1 hour', '8 hours', '24 hours', '72 hours']);
     expect(await page.visible('#core')).toBe(true);
     expect(await page.text('#subdomains-label')).toBe('Also allow subdomains of ads.test');
 

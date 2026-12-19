@@ -91,6 +91,9 @@ pub async fn of(state: &SharedState, before: &Model, after: &Model) -> CoreResul
 /// they can't be worked out (the change itself is committed either way).
 pub async fn fill(state: &SharedState, mut out: Outcome) -> Outcome {
     if let Some(m) = out.models.take() {
+        if m.0.profiles != m.1.profiles {
+            crate::edges::grants::link_refusal_alerts(state).await;
+        }
         out.effects = worked_out(state, &m, out.revision).await;
     }
     out

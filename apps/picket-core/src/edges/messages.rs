@@ -88,6 +88,7 @@ pub fn decode(text: &str) -> Result<Incoming, MessageError> {
         | SessionMessage::Changed(_)
         | SessionMessage::DiagRequest(_)
         | SessionMessage::ProxyProbeRequest(_)
+        | SessionMessage::AckNatRepairs(_)
         | SessionMessage::Unknown => Incoming::Other,
     })
 }
@@ -425,6 +426,14 @@ fn sanitize_nat(
         }
         cut(&mut v.key, 64);
         cut(&mut v.generation, 64);
+        cut_opt(&mut v.network, 64);
+        cut_opt(&mut v.rule_description, 64);
+        if let Some(rep) = &mut v.repaired {
+            cut(&mut rep.detected_at, 64);
+            cut_opt(&mut rep.verified_at, 64);
+            cut_opt(&mut rep.unprotected_from, 64);
+            cut_opt(&mut rep.protected_at, 64);
+        }
         v.conflicts.retain(|c| picket_api::unifi::is_object_id(c));
         v.conflicts.truncate(picket_api::unifi_nat::MAX_NAT_CONFLICTS);
         if let Some(e) = &mut v.error {
@@ -686,9 +695,35 @@ pub fn sanitize_heartbeat(hb: &mut Heartbeat) -> Result<(), MessageError> {
         host: _,
         diag_log,
         unifi_networks,
+        guard,
+        dns_endpoints,
     } = hb;
     check_boot(boot)?;
     sanitize_networks(unifi_networks);
+    if let Some(g) = guard {
+        cut_opt(&mut g.mode, 32);
+        cut_opt(&mut g.version, 64);
+        cut_opt(&mut g.checked_at, 64);
+        cut_opt(&mut g.summary, 256);
+        cut_opt(&mut g.last_repair_at, 64);
+        g.repaired_issues.truncate(8);
+        for item in &mut g.repaired_issues {
+            cut(item, 200);
+        }
+        g.failures.truncate(8);
+        for item in &mut g.failures {
+            cut(item, 200);
+        }
+    }
+    dns_endpoints.truncate(64);
+    for ep in dns_endpoints.iter_mut() {
+        cut(&mut ep.id, 64);
+        cut(&mut ep.bind, 128);
+        ep.addresses.truncate(16);
+        for addr in &mut ep.addresses {
+            cut(addr, 128);
+        }
+    }
     sanitize_metrics(metrics);
     bounded_map(dropped, MAX_REASONS);
     if let Some(FwStats {

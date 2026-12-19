@@ -24,13 +24,21 @@ use serde::{Deserialize, Serialize};
 
 use crate::time::Timestamp;
 
+/// Reserved sentinel profile ID meaning "no ordinary/unnamed DNS default" (`Picket:Default:none`
+/// on UniFi objects, or `profile: "none"` on a network's primary binding). Never a real profile ID
+/// and never permitted as an `Allow` or `additional` profile.
+pub const NONE_PROFILE: &str = "none";
+
 /// What a client group or device tag of Picket's does for its members. Its whole meaning is its
-/// name, the prefix and a profile's exact id: `Picket:Profile:kids`. Picket makes both, of both
-/// kinds, for every profile on every controller, and owns the prefixes.
+/// name, the prefix and a profile's exact immutable id: `Picket:Default:kids` (or `Picket:Default:none`
+/// to disable ordinary DNS while keeping explicit `Picket:Allow:<id>` permissions). Picket makes both
+/// roles of both kinds for every profile on every controller, plus `Picket:Default:none`, and owns the
+/// prefixes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ObjectRole {
-    /// The member's profile: plain DNS, and that profile by name. Replaces a client's network's.
+    /// The member's default profile: plain DNS, unnamed DoH/DoT, and that profile by name (or
+    /// `none` to refuse ordinary/unnamed DNS). Replaces a client's network's default and additional profiles.
     Profile,
     /// Also lets the member name the profile over DoH or DoT.
     Allow,
@@ -41,7 +49,7 @@ impl ObjectRole {
 
     pub fn prefix(self) -> &'static str {
         match self {
-            Self::Profile => "Picket:Profile:",
+            Self::Profile => "Picket:Default:",
             Self::Allow => "Picket:Allow:",
         }
     }
@@ -920,7 +928,8 @@ impl Topology {
 }
 
 impl Assignment {
-    /// Every profile it names, repeated as often as it names it.
+    /// Every real profile it names (excluding the reserved `none` sentinel), repeated as often as
+    /// it names it.
     pub fn profiles(&self) -> impl Iterator<Item = &str> {
         self.networks
             .iter()
@@ -936,6 +945,7 @@ impl Assignment {
                     .flat_map(|d| d.profiles.iter().chain(&d.allowed)),
             )
             .map(String::as_str)
+            .filter(|p| *p != NONE_PROFILE)
     }
 
     /// The canonical bytes an edge fetches (`assignments/<fp>/<id>.json`) and core stores.
@@ -1223,6 +1233,7 @@ impl<'a> Named<'a> {
             .flat_map(|(p, add)| std::iter::once(p).chain(add.iter().map(String::as_str)))
             .map(|p| (p, crate::logs::Selected::NamedNetwork))
             .chain(self.own.into_iter().flatten().map(move |p| (p.as_str(), by)))
+            .filter(|(p, _)| *p != NONE_PROFILE)
     }
 
     /// `want` when it is one of them, with why.
@@ -1330,6 +1341,7 @@ pub fn rights<'a>(a: &Assignment, who: Who<'a>) -> Rights<'a> {
                 None,
                 match d.profiles.as_slice() {
                     [] => Err(R::DeviceUntagged),
+                    [p] if p == NONE_PROFILE => Err(R::DefaultNone),
                     [p] => Ok((p.as_str(), S::DeviceTag)),
                     _ => Err(R::TagConflict),
                 },
@@ -1347,6 +1359,9 @@ pub fn rights<'a>(a: &Assignment, who: Who<'a>) -> Rights<'a> {
                 groups.map_or((&[], &[]), |g| (&g.profiles, &g.allowed));
             let (network, ordinary) = match (profiles, n.profile.as_deref()) {
                 ([], None) => (None, Err(R::NetworkUnassigned)),
+                ([], Some(p)) if p == NONE_PROFILE => {
+                    (Some((p, n.additional.as_slice())), Err(R::DefaultNone))
+                }
                 ([], Some(p)) => {
                     let why = if routed {
                         S::RoutedNetwork
@@ -1355,6 +1370,7 @@ pub fn rights<'a>(a: &Assignment, who: Who<'a>) -> Rights<'a> {
                     };
                     (Some((p, n.additional.as_slice())), Ok((p, why)))
                 }
+                ([p], _) if p == NONE_PROFILE => (None, Err(R::DefaultNone)),
                 ([p], _) => (None, Ok((p.as_str(), S::GroupProfile))),
                 _ => (None, Err(R::GroupConflict)),
             };
@@ -1503,7 +1519,7 @@ mod tests {
         let back: ControllerWrite = serde_json::from_value(v).unwrap();
         assert_eq!(back, w);
         let c: WriteOp =
-            serde_json::from_str(r#"{"create_group":{"kind":"device_tag","name":"Picket:Profile:kids"}}"#)
+            serde_json::from_str(r#"{"create_group":{"kind":"device_tag","name":"Picket:Default:kids"}}"#)
                 .unwrap();
         assert_eq!(
             c,
@@ -1778,7 +1794,7 @@ mod tests {
                 }],
                 groups: vec![Group {
                     id: "g1".into(),
-                    name: "Picket:Profile:kids".into(),
+                    name: "Picket:Default:kids".into(),
                     members: vec!["aa:bb:cc:dd:ee:01".into()],
                 }],
                 ..SiteInventory::default()

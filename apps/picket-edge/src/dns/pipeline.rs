@@ -1412,20 +1412,37 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// Effective per-network destination firewall policy combined with global `firewall.grace_s`.
+    fn firewall_policy(&self, fw: &dyn super::FirewallEnsure) -> picket_api::edge_config::NetworkFirewall {
+        let mac = match self.dkey {
+            crate::dns::profiles::DeviceKey::Mac(m) => Some(*m),
+            _ => None,
+        };
+        fw.network_firewall(
+            self.resolved.network(),
+            self.device.ip,
+            mac,
+            self.ingress,
+            &self.rt.config,
+        )
+    }
+
     /// True when answers' addresses go to the client firewall: not the gateway's own query,
-    /// the profile adds entries, and a firewall client is installed. Callers check it before
-    /// working out the addresses.
+    /// the network's policy adds entries, and a firewall client is installed. Callers check it
+    /// before working out the addresses.
     fn wants_firewall(&self) -> bool {
-        !self.gateway
-            && self.profile.cfg.firewall.add_entries
-            && self.edge.dns.hooks.firewall.load().enabled()
+        if self.gateway {
+            return false;
+        }
+        let fw = self.edge.dns.hooks.firewall.load();
+        fw.enabled() && self.firewall_policy(fw.as_ref().as_ref()).add_entries
     }
 
     /// The firewall ensure point: each address with the `client_ttl` its own record carries in
     /// the reply ([`served_addrs`]). `Some` when the answer must not leave: the set is full and
-    /// the profile says `on_full: servfail`, the client's address moved to another device, or
-    /// the profile says `confirm_before_answer` and an entry the client needs wasn't confirmed
-    /// (#133). Cached, upstream, rewritten and mapped answers all come through here. The
+    /// the network policy says `on_full: servfail`, the client's address moved to another device,
+    /// or the network policy says `confirm_before_answer` and an entry the client needs wasn't
+    /// confirmed. Cached, upstream, rewritten and mapped answers all come through here. The
     /// record's `fw` says what happened; a refused answer's record is kept at
     /// `query_log: blocked_and_problems` too.
     async fn firewall(
@@ -1434,11 +1451,15 @@ impl<'a> Ctx<'a> {
         addrs: &[FwAddr],
         ttl_cap: Option<u32>,
     ) -> Option<FwRefusal> {
-        if self.gateway || addrs.is_empty() || !self.profile.cfg.firewall.add_entries {
+        if self.gateway || addrs.is_empty() {
             return None;
         }
         let fw = self.edge.dns.hooks.firewall.load();
         if !fw.enabled() {
+            return None;
+        }
+        let policy = self.firewall_policy(fw.as_ref().as_ref());
+        if !policy.add_entries {
             return None;
         }
         let req = FwRequest {
@@ -1446,7 +1467,7 @@ impl<'a> Ctx<'a> {
             ingress: self.ingress,
             device: self.dkey,
             profile: &self.profile.id,
-            firewall: &self.profile.cfg.firewall,
+            firewall: &policy,
             addrs,
             ttl_cap,
         };

@@ -57,7 +57,7 @@ describe('the block page', () => {
     expect(document.title).toBe('Blocked: ads.example');
     const details = [...document.querySelectorAll('#details dt, #details dd')].map((e) => e.textContent);
     expect(details).toEqual(['Name', 'ads.example', 'Bundle', 'block-common (version 3f2a9c0d11aa22bb)', 'Block ID', 'abcdefgh']);
-    expect([...document.querySelectorAll('#durations button')].map((b) => b.textContent)).toEqual(['15 min', '1 hour', '8 hours', '24 hours']);
+    expect([...document.querySelectorAll('#durations button')].map((b) => b.textContent)).toEqual(['15 min', '1 hour', '8 hours', '24 hours', '72 hours']);
     expect($('subdomains-row').hidden).toBe(false);
     expect($('core').hidden).toBe(false);
   });
@@ -149,7 +149,7 @@ describe('the block page', () => {
   it('on 403 offers only "Ask an admin / open core UI"', async () => {
     background({
       getState: () => state(),
-      createAllows: () => ({ ok: false, error: { kind: 'forbidden', status: 403, code: 'rate_limited', message: 'rate_per_hour reached' } }),
+      createAllows: () => ({ ok: false, error: { kind: 'forbidden', status: 403, code: 'forbidden', message: 'self-service temporary allows are disabled in a governing profile' } }),
     });
     const e = env(DNS);
     await startBlockPage(e);
@@ -157,7 +157,7 @@ describe('the block page', () => {
     await vi.waitFor(() => {
       expect(status()).toContain('Ask an admin');
     });
-    expect(status()).toContain('too many temporary allows');
+    expect(status()).toContain('self-service temporary allows are disabled');
     expect($('choose').hidden).toBe(true);
     expect($('retry').hidden).toBe(true);
     expect($('core').textContent).toBe('Open core UI');
@@ -328,6 +328,6 @@ describe('the block page', () => {
     background({ getState: () => state() });
     await startBlockPage(env(`?${toQuery({ ...DNS, url: `https://x.example/?${'a'.repeat(5000)}` }, { ref: 'f'.repeat(32) })}`));
     expect(document.body.textContent).toContain('no longer kept');
-    expect(document.querySelectorAll('#durations button')).toHaveLength(4);
+    expect(document.querySelectorAll('#durations button')).toHaveLength(5);
   });
 });

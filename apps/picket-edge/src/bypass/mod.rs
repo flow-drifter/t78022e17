@@ -11,8 +11,8 @@
 //!   addresses, acked by the helper within 2 s, else 503 and nothing recorded).
 //! - **Governing profiles:** the profile each of the device's addresses gets without a profile in
 //!   the URL, plus for a DNS allow the profile stored with its block. Each must have
-//!   `temporary_allows.self_service: self` (and `ips` for an IP allow), else 403; the smallest `max_duration`,
-//!   `max_active` and `rate_per_hour` apply. Revoking is always allowed.
+//!   `temporary_allows.self_service: true` and a non-zero `max_duration` (and `ips` for an IP
+//!   allow), else 403; the smallest `max_duration` applies. Revoking is always allowed.
 //! - A request is all or nothing; the error's `index` names the entry. Entries naming the same
 //!   allow (by id, block or target) are taken once when they agree and refused (400) when they
 //!   don't, before any limit is checked. Changes go to `allows.json` in one write and to the log
@@ -25,10 +25,9 @@
 //!   ([`MAX_WAITING_PER_DEVICE`] per device) wait for their turn (else 503). Once its body is
 //!   read a change runs to its end in its own task, so a request that goes away mid-change (a
 //!   stream reset) leaves the allow either recorded with its firewall entries or neither.
-//! - **Durations:** `max_duration` is bounded at activation to 24 days, within the longest
-//!   timeout a firewall entry can hold ([`crate::dns::runtime::bounds::BYPASS_MAX_DURATION_S`];
-//!   ~24.8 days: an IP allow outliving its kernel entry would lapse unseen), as core's
-//!   validation is; every time sum is checked. A DNS
+//! - **Durations:** `max_duration` is bounded at activation to 1 minute – 72 hours (or 0 to
+//!   deny, [`crate::dns::runtime::bounds::BYPASS_MAX_DURATION_S`]), as core's validation is; every
+//!   time sum is checked. A DNS
 //!   allow that would end while browsers may still use its block's cached answer (the block's
 //!   hold plus the reload margin, [`earliest_end`]) is refused, `403 too_short`, whether the
 //!   request or the governing `max_duration` is short, rather than shortened behind a countdown
@@ -46,18 +45,18 @@
 //! - **Grants from core** (UI need A-26; the config object's `granted_allows`, [`Bypass::grant`]):
 //!   a DNS allow core asks for, made once under the grant's id (`via: core`) for the device the
 //!   blocked query's address belongs to now, bounded as a bypass request would be by the
-//!   governing profiles (`temporary_allows.self_service`, the smallest `max_active`, `max_duration` shortening it)
+//!   governing profiles (`temporary_allows.self_service`, `max_duration` shortening or denying it)
 //!   and by [`crate::allows::MAX_ALLOWS`]; a refusal is a code in `applied.grants`. A grant needs
 //!   no block in the ring (core checked the logged block) and is never refused as too short.
 //! - The recent-blocks ring answers the extension's DoH probes ([`RingHook`]).
 
 pub mod ring;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode, header};
@@ -92,10 +91,11 @@ pub const PATH: &str = "/v1/temporary-allows";
 pub const MAX_BODY: usize = 64 << 10;
 /// Most entries in one request.
 pub const MAX_ENTRIES: usize = 256;
+/// Most allows returned in one `GET`, `PUT` or `PATCH` response (well under the extension's 1 MiB
+/// response cap and above `MAX_ENTRIES` so every newly changed entry fits in a `PUT`/`PATCH` reply).
+pub const PAGE_MAX: usize = 500;
 /// A body must arrive within this.
 const BODY_TIMEOUT: Duration = Duration::from_secs(10);
-/// Most devices whose request rate is tracked (README §2 Bounded).
-const MAX_RATE_DEVICES: usize = 65_536;
 /// Most changes waiting for their turn, all devices together (policy choice).
 pub const MAX_WAITING: usize = 64;
 /// Most changes one device has waiting (policy choice).
@@ -122,10 +122,9 @@ struct TimeoutRetry {
     armed: bool,
 }
 
-/// Bypass state: the ring and the per-device request rates.
+/// Bypass state: the recent-blocks ring and serialized allow operations.
 pub struct Bypass {
     pub ring: Ring,
-    rates: Mutex<HashMap<String, VecDeque<Instant>>>,
     /// Allow changes run one at a time (they read, check and write `allows.json`).
     ops: tokio::sync::Mutex<()>,
     /// Changes waiting for `ops`, by device.
@@ -534,38 +533,61 @@ fn policy_addrs(snap: &crate::neighbours::NeighbourMap, key: &DeviceKey, src: Op
     v
 }
 
-/// The governing profiles of a device's allows: the profile the applied UniFi assignment gives
-/// each of its addresses without a profile in the URL (#729). `None` when it gives one none.
-/// Only a device with a
-/// MAC verified at each address (on its link) has any: an address alone never carries an allow, so none
-/// passes to the next device to hold it.
+/// The ordinary profiles resolved across a device's addresses.
+///
+/// Preserves every resolved ordinary profile across multi-homed addresses even when another
+/// address lacks one (for example a `None` / named-only network), while distinguishing unresolved
+/// device identity (no verified MAC) from legitimate named-only access.
+#[derive(Clone, Debug, Default)]
+struct Governing {
+    profiles: Vec<Arc<ProfileRt>>,
+    missing_identity: bool,
+    any_missing_ordinary: bool,
+}
+
+/// The governing ordinary profiles of a device's allows across every address in `addrs`.
+/// Only a device with a MAC verified at each address (on its link) has any: an address alone
+/// never carries an allow, so none passes to the next device to hold it.
 fn governing(
     edge: &Edge,
     active: &crate::edge::ActiveState,
     rt: &DnsRuntime,
     key: &DeviceKey,
     addrs: &[Scoped],
-) -> Option<Vec<Arc<ProfileRt>>> {
-    let mac = match key {
-        DeviceKey::Mac(m) => Some(*m),
-        _ => None,
+) -> Governing {
+    let DeviceKey::Mac(mac) = key else {
+        return Governing {
+            profiles: Vec::new(),
+            missing_identity: true,
+            any_missing_ordinary: true,
+        };
     };
-    let mut out: Vec<Arc<ProfileRt>> = Vec::new();
+    if addrs.is_empty() {
+        return Governing {
+            profiles: Vec::new(),
+            missing_identity: true,
+            any_missing_ordinary: true,
+        };
+    }
+    let mut out = Governing::default();
     for &(a, link) in addrs {
-        let p = crate::dns::assigned::ordinary_profile_in(edge, active, rt, a, link, mac?)?;
-        let pr = rt.profile(&p)?;
-        if !out.iter().any(|x| x.id == pr.id) {
-            out.push(Arc::clone(pr));
+        match crate::dns::assigned::ordinary_profile_in(edge, active, rt, a, link, *mac)
+            .and_then(|p| rt.profile(&p))
+        {
+            Some(pr) => {
+                if !out.profiles.iter().any(|x| x.id == pr.id) {
+                    out.profiles.push(Arc::clone(pr));
+                }
+            }
+            None => out.any_missing_ordinary = true,
         }
     }
-    Some(out)
+    out
 }
 
-/// The profiles governing allow `kind` of device `key` (its ordinary profiles at `addrs`, `gov`)
-/// and, for a DNS allow, the profile whose block it lifts. A DNS
-/// allow needs its device (its MAC, at one of `addrs` on its link) authorised for that profile
-/// now, as its ordinary profile or by name; one the device may only name (its groups conflict,
-/// so ordinary DNS is refused) is governed by that profile alone. `Err`: why none governs.
+/// The profiles governing allow `kind` of device `key` (all ordinary profiles across `addrs` plus,
+/// for a DNS allow, the profile whose block it lifts). Preserves every applicable ordinary profile
+/// so a `None` / named-only network can never discard another network's denial.
 #[expect(
     clippy::too_many_arguments,
     reason = "evaluates governing allow profiles against one captured ActiveState snapshot"
@@ -576,10 +598,13 @@ fn allow_profiles(
     rt: &DnsRuntime,
     key: &DeviceKey,
     addrs: &[Scoped],
-    gov: Option<&[Arc<ProfileRt>]>,
+    gov: &Governing,
     kind: AllowKind,
     profile: Option<&str>,
 ) -> Result<Vec<Arc<ProfileRt>>, &'static str> {
+    if gov.missing_identity {
+        return Err("no profile admits this device");
+    }
     let profile = profile.filter(|_| kind == AllowKind::Dns);
     let lifted = match profile {
         Some(p) => Some(rt.profile(p).ok_or("the block's profile no longer exists")?),
@@ -592,11 +617,10 @@ fn allow_profiles(
             return Err("this device may not use the block's profile");
         }
     }
-    let mut out: Vec<Arc<ProfileRt>> = match gov {
-        Some(g) => g.to_vec(),
-        None if lifted.is_some() => Vec::new(),
-        None => return Err("no profile admits this device"),
-    };
+    if lifted.is_none() && gov.any_missing_ordinary {
+        return Err("no profile admits this device");
+    }
+    let mut out = gov.profiles.clone();
     if let Some(p) = lifted
         && !out.iter().any(|x| x.id == p.id)
     {
@@ -608,32 +632,27 @@ fn allow_profiles(
     Ok(out)
 }
 
-/// The limits governing profiles allow: the smallest of each.
+/// The limits governing profiles allow: the smallest `max_duration`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Limits {
     max_duration: u64,
-    max_active: u32,
-    rate_per_hour: u32,
 }
 
-/// Checks the profiles permit a `kind` allow and returns the smallest limits.
+/// Checks the profiles permit a `kind` allow and returns the smallest `max_duration`.
 fn limits(profiles: &[&ProfileRt], kind: AllowKind) -> Option<Limits> {
     if profiles.is_empty() {
         return None;
     }
     let mut l = Limits {
         max_duration: u64::MAX,
-        max_active: u32::MAX,
-        rate_per_hour: u32::MAX,
     };
     for p in profiles {
         let b = &p.cfg.temporary_allows;
-        if !b.self_service || (kind == AllowKind::Ip && !b.ips) {
+        let max_s = b.max_duration.as_secs();
+        if !b.self_service || max_s < bounds::BYPASS_MIN_DURATION_S || (kind == AllowKind::Ip && !b.ips) {
             return None;
         }
-        l.max_duration = l.max_duration.min(b.max_duration.as_secs());
-        l.max_active = l.max_active.min(b.max_active);
-        l.rate_per_hour = l.rate_per_hour.min(b.rate_per_hour);
+        l.max_duration = l.max_duration.min(max_s);
     }
     Some(l)
 }
@@ -704,7 +723,7 @@ fn evaluate_allow_policy(
         rt,
         key,
         &gov_addrs,
-        gov.as_deref(),
+        &gov,
         a.kind,
         a.profile.as_deref(),
     )
@@ -776,11 +795,330 @@ struct BatchGrant {
     granted_end: Timestamp,
 }
 
+struct PartitionedPlans {
+    upserts: Vec<(StoredAllow, AllowAction)>,
+    ends: Vec<StoredAllow>,
+    shortened: Vec<StoredAllow>,
+    fresh: Vec<String>,
+}
+
+/// One `PUT`/`PATCH` reply: a page of active allows plus whether later allows were omitted.
+pub struct ChangePage {
+    pub allows: Vec<AllowView>,
+    pub truncated: bool,
+}
+
+fn percent_decode(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(u8::try_from((hi << 4) | lo).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn parse_list_query(query: Option<&str>) -> Result<(usize, Option<String>), Refusal> {
+    let mut limit = PAGE_MAX;
+    let mut cursor: Option<String> = None;
+    let Some(q) = query.filter(|s| !s.is_empty()) else {
+        return Ok((limit, cursor));
+    };
+    for part in q.split('&') {
+        if part.is_empty() {
+            continue;
+        }
+        let (k, v) = part.split_once('=').unwrap_or((part, ""));
+        match k {
+            "limit" => {
+                let n: usize = v.parse().map_err(|_| {
+                    Refusal::new(
+                        StatusCode::BAD_REQUEST,
+                        "invalid",
+                        format!("limit must be an integer between 1 and {PAGE_MAX}"),
+                        None,
+                    )
+                })?;
+                if n == 0 || n > PAGE_MAX {
+                    return Err(Refusal::new(
+                        StatusCode::BAD_REQUEST,
+                        "invalid",
+                        format!("limit must be between 1 and {PAGE_MAX}"),
+                        None,
+                    ));
+                }
+                limit = n;
+            }
+            "cursor" => {
+                let decoded = percent_decode(v)
+                    .ok_or_else(|| Refusal::new(StatusCode::BAD_REQUEST, "invalid", "bad cursor", None))?;
+                if decoded.is_empty()
+                    || decoded.len() > 128
+                    || decoded.bytes().any(|b| !(0x21..=0x7e).contains(&b))
+                {
+                    return Err(Refusal::new(
+                        StatusCode::BAD_REQUEST,
+                        "invalid",
+                        "bad cursor",
+                        None,
+                    ));
+                }
+                cursor = Some(decoded);
+            }
+            _ => {}
+        }
+    }
+    Ok((limit, cursor))
+}
+
+struct EntryPlanCtx<'a> {
+    edge: &'a Edge,
+    active_state: &'a ActiveState,
+    rt: &'a DnsRuntime,
+    key: &'a DeviceKey,
+    src: IpAddr,
+    text: &'a str,
+    device: &'a crate::dns::profiles::Device,
+    device_name: &'a Option<String>,
+    addrs: &'a [IpAddr],
+    gov_addrs: &'a [Scoped],
+    gov: &'a Governing,
+    mine: &'a [StoredAllow],
+    now: Timestamp,
+}
+
+fn find_existing_allow<'a>(
+    mine: &'a [StoredAllow],
+    e: &AllowEntry,
+    i: usize,
+    past: bool,
+    block_profile: Option<&str>,
+    block_target: Option<&str>,
+) -> Result<Option<&'a StoredAllow>, Refusal> {
+    if let Some(id) = &e.allow_id {
+        let found = mine.iter().find(|a| a.allow_id == *id);
+        if found.is_none() && !past {
+            return Err(Refusal::new(
+                StatusCode::CONFLICT,
+                "not_found",
+                "no such allow",
+                Some(i),
+            ));
+        }
+        return Ok(found);
+    }
+    if let Some(bid) = &e.block_id {
+        return Ok(mine.iter().find(|a| {
+            a.kind == AllowKind::Dns
+                && block_profile.is_none_or(|p| a.profile.as_deref() == Some(p))
+                && (a.block_id.as_deref() == Some(bid.as_str())
+                    || block_target.is_some_and(|t| a.target == t))
+        }));
+    }
+    if let Some(ip) = &e.ip {
+        let ip: IpAddr = ip
+            .parse()
+            .map_err(|_| Refusal::new(StatusCode::BAD_REQUEST, "invalid", "bad ip", Some(i)))?;
+        let t = ip.to_canonical().to_string();
+        return Ok(mine.iter().find(|a| a.kind == AllowKind::Ip && a.target == t));
+    }
+    Err(Refusal::new(
+        StatusCode::BAD_REQUEST,
+        "invalid",
+        "an entry needs block_id, ip or allow_id",
+        Some(i),
+    ))
+}
+
+fn entry_identity(
+    existing: Option<&StoredAllow>,
+    e: &AllowEntry,
+    i: usize,
+    block_profile: Option<&str>,
+    block_target: Option<&str>,
+) -> String {
+    match (existing, &e.allow_id, &e.block_id, &e.ip) {
+        (Some(x), ..) => format!("id:{}", x.allow_id),
+        (None, Some(id), ..) => format!("id:{id}"),
+        (None, None, Some(bid), _) => match block_target {
+            Some(t) => format!("dns:{}:{t}", block_profile.unwrap_or_default()),
+            None => format!("block:{bid}"),
+        },
+        (None, None, None, Some(ip)) => match ip.parse::<IpAddr>() {
+            Ok(x) => format!("ip:{}", x.to_canonical()),
+            Err(_) => format!("ip:{ip}"),
+        },
+        (None, None, None, None) => format!("entry:{i}"),
+    }
+}
+
+fn check_min_duration(
+    now: Timestamp,
+    end: Timestamp,
+    existing: Option<&StoredAllow>,
+    i: usize,
+) -> Result<(), Refusal> {
+    // Whole-second API: a client asking for 60 s sends `edge_now_s + 60`. Normalize to whole
+    // seconds and allow a small margin for `Date` header truncation and HTTP transport delay,
+    // while still refusing sub-minute requests.
+    const MIN_DURATION_TOLERANCE_S: i64 = 5;
+    let min_s = now
+        .as_second()
+        .saturating_add(i64::try_from(bounds::BYPASS_MIN_DURATION_S).unwrap_or(60))
+        .saturating_sub(MIN_DURATION_TOLERANCE_S);
+    if end.as_second() < min_s && existing.is_none_or(|x| end != x.expires_at) {
+        return Err(Refusal::new(
+            StatusCode::FORBIDDEN,
+            "too_short",
+            format!(
+                "temporary allows must be at least {} s",
+                bounds::BYPASS_MIN_DURATION_S
+            ),
+            Some(i),
+        ));
+    }
+    Ok(())
+}
+
+fn build_new_allow(
+    ctx: &EntryPlanCtx<'_>,
+    e: &AllowEntry,
+    i: usize,
+    kind_: AllowKind,
+    block: Option<&Entry>,
+    governing: Option<(Timestamp, Timestamp, u32)>,
+    end: Timestamp,
+) -> Result<StoredAllow, Refusal> {
+    match (kind_, block, &e.ip) {
+        (AllowKind::Dns, Some(b), _) => {
+            let target = wire_text(&b.name).ok_or_else(|| {
+                Refusal::new(
+                    StatusCode::CONFLICT,
+                    "no_block",
+                    "the block's name can't be read",
+                    Some(i),
+                )
+            })?;
+            Ok(StoredAllow {
+                allow_id: new_allow_id(),
+                kind: AllowKind::Dns,
+                device: ctx.text.to_owned(),
+                device_name: ctx.device_name.clone(),
+                source_addr: ctx.src.to_string(),
+                target,
+                subdomains: Some(e.subdomains.unwrap_or(false)),
+                block_id: Some(b.block_id().to_owned()),
+                profile: Some(b.profile.to_string()),
+                block_time: Some(governing.map_or(b.wall, |g| g.1)),
+                block_ttl: Some(governing.map_or(b.response.ttl, |g| g.2)),
+                addresses: vec![],
+                created_at: ctx.now,
+                expires_at: end,
+                extra: Default::default(),
+            })
+        }
+        (AllowKind::Ip, _, Some(ip)) => {
+            let ip: IpAddr = ip
+                .parse::<IpAddr>()
+                .map_err(|_| Refusal::new(StatusCode::BAD_REQUEST, "invalid", "bad ip", Some(i)))?
+                .to_canonical();
+            if !allowable_ip(ip, &ctx.edge.dns.interfaces) {
+                return Err(Refusal::new(
+                    StatusCode::CONFLICT,
+                    "not_blocked",
+                    "not a unicast address of another host",
+                    Some(i),
+                ));
+            }
+            if !ctx.addrs.contains(&ctx.src.to_canonical()) {
+                return Err(Refusal::new(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "another device holds this address too",
+                    Some(i),
+                ));
+            }
+            if !ctx.edge.fw.ip_blocked_for(ctx.addrs, ip, ctx.device.mac) {
+                return Err(Refusal::new(
+                    StatusCode::CONFLICT,
+                    "not_blocked",
+                    "nothing to lift: Picket doesn't block this IP for this device",
+                    Some(i),
+                ));
+            }
+            Ok(StoredAllow {
+                allow_id: new_allow_id(),
+                kind: AllowKind::Ip,
+                device: ctx.text.to_owned(),
+                device_name: ctx.device_name.clone(),
+                source_addr: ctx.src.to_string(),
+                target: ip.to_string(),
+                subdomains: None,
+                block_id: None,
+                profile: None,
+                block_time: None,
+                block_ttl: None,
+                addresses: ctx.addrs.iter().map(|a| a.to_string()).collect(),
+                created_at: ctx.now,
+                expires_at: end,
+                extra: Default::default(),
+            })
+        }
+        _ => Err(Refusal::new(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "an entry needs block_id or ip",
+            Some(i),
+        )),
+    }
+}
+
+fn build_change_page(active: &[StoredAllow], fresh: &[String], now: Timestamp) -> ChangePage {
+    if active.len() <= PAGE_MAX {
+        let allows = active
+            .iter()
+            .map(|a| view(a, fresh.contains(&a.allow_id).then(|| retry_after(a, now))))
+            .collect();
+        return ChangePage {
+            allows,
+            truncated: false,
+        };
+    }
+    let mut page: Vec<AllowView> = Vec::with_capacity(PAGE_MAX);
+    for a in active {
+        if fresh.contains(&a.allow_id) && page.len() < PAGE_MAX {
+            page.push(view(a, Some(retry_after(a, now))));
+        }
+    }
+    for a in active {
+        if page.len() >= PAGE_MAX {
+            break;
+        }
+        if !fresh.contains(&a.allow_id) {
+            page.push(view(a, None));
+        }
+    }
+    ChangePage {
+        allows: page,
+        truncated: true,
+    }
+}
+
 impl Bypass {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             ring: Ring::default(),
-            rates: Mutex::new(HashMap::new()),
             ops: tokio::sync::Mutex::new(()),
             waiting: Arc::new(Mutex::new(HashMap::new())),
             skipped: AtomicBool::new(false),
@@ -827,38 +1165,7 @@ impl Bypass {
         })
     }
 
-    /// Requests in the last hour by `device`, after pruning older ones.
-    fn rate_count(&self, device: &str) -> usize {
-        let mut g = self.rates.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(q) = g.get_mut(device) else { return 0 };
-        while q
-            .front()
-            .is_some_and(|t| t.elapsed() >= Duration::from_secs(3600))
-        {
-            q.pop_front();
-        }
-        q.len()
-    }
-
-    fn rate_add(&self, device: &str, n: usize) {
-        let mut g = self.rates.lock().unwrap_or_else(PoisonError::into_inner);
-        if g.len() >= MAX_RATE_DEVICES && !g.contains_key(device) {
-            g.retain(|_, q| q.back().is_some_and(|t| t.elapsed() < Duration::from_secs(3600)));
-            if g.len() >= MAX_RATE_DEVICES {
-                return;
-            }
-        }
-        let q = g.entry(device.to_owned()).or_default();
-        let now = Instant::now();
-        for _ in 0..n.min(10_000) {
-            q.push_back(now);
-        }
-        while q.len() > 10_000 {
-            q.pop_front();
-        }
-    }
-
-    /// Serves one bypass API request (api.md §6).
+    /// Serves one bypass API request.
     pub async fn handle_http(
         self: &Arc<Self>,
         edge: &Arc<Edge>,
@@ -919,16 +1226,46 @@ impl Bypass {
         let key = crate::dns::assigned::identity(edge, src, ingress).2;
         match *req.method() {
             Method::GET => {
+                let (limit, cursor) = match parse_list_query(req.uri().query()) {
+                    Ok(q) => q,
+                    Err(r) => return refusal_response(&r),
+                };
                 let now = Timestamp::now();
                 let text = key.text();
-                let list: Vec<AllowView> = edge
+                let mut active: Vec<StoredAllow> = edge
                     .allows
                     .list()
-                    .iter()
+                    .into_iter()
                     .filter(|a| a.device == text && (!edge.clock.synced() || a.expires_at > now))
-                    .map(|a| view(a, None))
                     .collect();
-                json_response(StatusCode::OK, &list)
+                active.sort_by(|a, b| a.allow_id.cmp(&b.allow_id));
+                let iter = active
+                    .into_iter()
+                    .filter(|a| cursor.as_deref().is_none_or(|c| a.allow_id.as_str() > c));
+                let mut page: Vec<AllowView> = Vec::with_capacity(limit);
+                let mut has_more = false;
+                for a in iter {
+                    if page.len() == limit {
+                        has_more = true;
+                        break;
+                    }
+                    page.push(view(&a, None));
+                }
+                let mut r = json_response(StatusCode::OK, &page);
+                if has_more
+                    && let Some(last) = page.last()
+                    && let Ok(val) = header::HeaderValue::from_str(&last.allow_id)
+                {
+                    r.headers_mut().insert(
+                        header::HeaderName::from_static(picket_api::bypass::NEXT_CURSOR_HEADER),
+                        val,
+                    );
+                    r.headers_mut().insert(
+                        header::HeaderName::from_static(picket_api::bypass::TRUNCATED_HEADER),
+                        header::HeaderValue::from_static("true"),
+                    );
+                }
+                r
             }
             Method::PUT | Method::PATCH => {
                 let put = req.method() == Method::PUT;
@@ -973,13 +1310,22 @@ impl Bypass {
                 let (me, edge2) = (Arc::clone(self), Arc::clone(edge));
                 let job = tokio::spawn(async move {
                     let r = me
-                        .change(&edge2, &rt, &key, (src, ingress), entries, put, "extension")
+                        .change_paged(&edge2, &rt, &key, (src, ingress), entries, put, "extension")
                         .await;
                     drop((place, charge, slot));
                     r
                 });
                 match job.await {
-                    Ok(Ok(v)) => json_response(StatusCode::OK, &v),
+                    Ok(Ok(page)) => {
+                        let mut r = json_response(StatusCode::OK, &page.allows);
+                        if page.truncated {
+                            r.headers_mut().insert(
+                                header::HeaderName::from_static(picket_api::bypass::TRUNCATED_HEADER),
+                                header::HeaderValue::from_static("true"),
+                            );
+                        }
+                        r
+                    }
                     Ok(Err(r)) => refusal_response(&r),
                     Err(e) => refusal_response(&Refusal::new(
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -1013,7 +1359,7 @@ impl Bypass {
         live_rt: &DnsRuntime,
         key: &DeviceKey,
         live_addrs: &[Scoped],
-        live_gov: Option<&[Arc<ProfileRt>]>,
+        live_gov: &Governing,
         a: &StoredAllow,
         entry: Option<usize>,
     ) -> Result<Limits, Refusal> {
@@ -1107,66 +1453,39 @@ impl Bypass {
         Ok(())
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "batch quota check needs live store, device key, plans, and limits"
-    )]
-    fn recheck_batch_quotas(
-        &self,
+    /// Checks that applying `plans` stays within the edge's shared active-allow capacity
+    /// (`MAX_ALLOWS`), failing with `503 limit` before issuing firewall grants or writing disk.
+    fn check_shared_capacity(
         edge: &Edge,
-        text: &str,
         plans: &[Plan],
-        entries_len: usize,
-        counted: usize,
-        lim: Limits,
-        check_now: Timestamp,
+        fallback_entry: Option<usize>,
     ) -> Result<(), Refusal> {
-        if self.rate_count(text) + counted > lim.rate_per_hour as usize {
-            return Err(Refusal::new(
-                StatusCode::FORBIDDEN,
-                "rate_limited",
-                "rate_per_hour reached",
-                None,
-            ));
-        }
-        let live_mine: std::collections::HashSet<String> = edge
-            .allows
-            .list()
-            .into_iter()
-            .filter(|a| a.device == text && a.expires_at > check_now)
-            .map(|a| a.allow_id)
-            .collect();
-        let mut active_after = live_mine.len();
+        let live_ids: std::collections::HashSet<String> =
+            edge.allows.list().into_iter().map(|a| a.allow_id).collect();
+        let mut total_after = live_ids.len();
         for p in plans {
             match p {
-                Plan::Create(a) if a.expires_at > check_now => active_after += 1,
-                Plan::Retime { new, .. } => {
-                    match (live_mine.contains(&new.allow_id), new.expires_at > check_now) {
-                        (false, true) => active_after += 1,
-                        (true, false) => active_after = active_after.saturating_sub(1),
-                        _ => {}
-                    }
-                }
-                Plan::Revoke(a) if live_mine.contains(&a.allow_id) => {
-                    active_after = active_after.saturating_sub(1);
+                Plan::Create(_) => total_after += 1,
+                Plan::Revoke(a) if live_ids.contains(&a.allow_id) => {
+                    total_after = total_after.saturating_sub(1);
                 }
                 _ => {}
             }
         }
-        if active_after > lim.max_active as usize {
+        if total_after > crate::allows::MAX_ALLOWS {
             return Err(Refusal::new(
-                StatusCode::FORBIDDEN,
-                "max_active",
-                "max_active reached",
-                entries_len.checked_sub(1),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "limit",
+                "the edge reached its temporary-allow capacity",
+                fallback_entry,
             ));
         }
         Ok(())
     }
 
-    /// Re-checks live clock sync, active policy/limits (`max_duration`, `max_active`,
-    /// `rate_per_hour`), DNS block hold (`earliest_end`), and IP destination locality/inventory
-    /// across every non-revoke plan in a [`Self::change`] batch right before a grant or commit.
+    /// Re-checks live clock sync, active policy/limits (`max_duration`), DNS block hold
+    /// (`earliest_end`), IP destination locality/inventory, and shared edge capacity across every
+    /// non-revoke plan in a [`Self::change_paged`] batch right before a grant or commit.
     #[expect(
         clippy::too_many_arguments,
         reason = "live batch re-check over the active change's plans and device context"
@@ -1175,13 +1494,10 @@ impl Bypass {
         &self,
         edge: &Edge,
         key: &DeviceKey,
-        text: &str,
         src: Scoped,
         plans: &mut [Plan],
         plan_entries: &[Option<usize>],
         granted: &[BatchGrant],
-        entries_len: usize,
-        counted: usize,
         fallback_entry: Option<usize>,
     ) -> Result<Timestamp, Refusal> {
         if !edge.clock.synced() {
@@ -1204,7 +1520,6 @@ impl Bypass {
         let check_now = self.now();
         let live_addrs = policy_addrs(&edge.neighbours.snapshot(), key, Some(src));
         let live_gov = governing(edge, &live_active, &live_rt, key, &live_addrs);
-        let mut live_lim_all: Option<Limits> = None;
         for (p, &entry) in plans.iter_mut().zip(plan_entries) {
             let (a, prev): (&mut StoredAllow, Option<&StoredAllow>) = match p {
                 Plan::Create(a) => (a, None),
@@ -1217,23 +1532,13 @@ impl Bypass {
                 &live_rt,
                 key,
                 &live_addrs,
-                live_gov.as_deref(),
+                &live_gov,
                 a,
                 entry,
             )?;
-            live_lim_all = Some(match live_lim_all {
-                None => lim,
-                Some(l) => Limits {
-                    max_duration: l.max_duration.min(lim.max_duration),
-                    max_active: l.max_active.min(lim.max_active),
-                    rate_per_hour: l.rate_per_hour.min(lim.rate_per_hour),
-                },
-            });
             self.recheck_plan_target_and_expiry(edge, key, a, prev, granted, lim, check_now, entry)?;
         }
-        if let Some(lim) = live_lim_all {
-            self.recheck_batch_quotas(edge, text, plans, entries_len, counted, lim, check_now)?;
-        }
+        Self::check_shared_capacity(edge, plans, fallback_entry)?;
         if granted.iter().any(|g| !edge.fw.undo_still_held(&g.undo)) {
             return Err(Refusal::new(
                 StatusCode::FORBIDDEN,
@@ -1246,12 +1551,7 @@ impl Bypass {
     }
 
     /// Creates, re-times and revokes `device`'s allows (`PATCH`; `PUT` also revokes every allow
-    /// it leaves out). All or nothing. Returns the device's allows after the change.
-    ///
-    /// `key` is the device the request came from at `src`. Once the change has its turn, `src`
-    /// must still belong to it under the active config (#134 item 85); if the address moved or
-    /// the config names the device otherwise, the change is refused (403) before any allow is
-    /// read.
+    /// it leaves out). All or nothing. Returns the device's allows after the change (first page).
     #[expect(
         clippy::too_many_arguments,
         reason = "one allow change: the device, its entries and where the change came from"
@@ -1259,394 +1559,211 @@ impl Bypass {
     pub async fn change(
         &self,
         edge: &Edge,
-        _rt: &DnsRuntime,
+        rt: &DnsRuntime,
         key: &DeviceKey,
-        (src, ingress): Scoped,
+        src: Scoped,
         entries: Vec<AllowEntry>,
         put: bool,
         via: &str,
     ) -> Result<Vec<AllowView>, Refusal> {
-        let _g = self.ops.lock().await;
-        if !edge.clock.synced() {
-            // Expiry times are wall-clock times (README §2 Clocks).
-            return Err(Refusal::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "clock",
-                "the edge's clock isn't synchronised yet",
-                None,
-            ));
-        }
-        // Read active policy and wall clock once this change holds `ops`, never reusing a
-        // pre-lock policy snapshot from before queuing behind an earlier change/ack.
-        let active_state = edge.active();
-        let Some(active_rt) = active_state.dns.clone() else {
-            return Err(Refusal::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "unavailable",
-                "no config is active",
-                None,
-            ));
-        };
-        let rt = &*active_rt;
-        let (_, device, current) = crate::dns::assigned::identity(edge, src, ingress);
-        if current != *key {
-            return Err(Refusal::new(
-                StatusCode::FORBIDDEN,
-                "forbidden",
-                "the request's address belongs to another device now",
-                None,
-            ));
-        }
-        let now = self.now();
-        let text = key.text();
-        let addrs = device_addrs(&edge.neighbours, key, src);
-        let mine: Vec<StoredAllow> = edge
-            .allows
-            .list()
-            .into_iter()
-            .filter(|a| a.device == text && a.expires_at > now)
-            .collect();
-        let gov_addrs = policy_addrs(&edge.neighbours.snapshot(), key, Some((src, ingress)));
-        let gov = governing(edge, &active_state, rt, key, &gov_addrs);
-        let device_name = device.log_name();
-        let mut plans: Vec<Plan> = Vec::new();
-        let mut plan_entries: Vec<Option<usize>> = Vec::new();
-        let mut touched: Vec<String> = Vec::new();
-        let mut counted = 0usize;
-        let mut lim_all: Option<Limits> = None;
-        // Entries naming the same allow, by its identity: (past, expires_at, subdomains).
-        let mut seen: HashMap<String, (bool, i64, Option<bool>)> = HashMap::new();
-        for (i, e) in entries.iter().enumerate() {
-            let past = e.expires_at <= now.as_second();
-            // The block a `block_id` names in the device's ring.
-            let ring_block: Option<Entry> = e.block_id.as_ref().and_then(|bid| self.ring.find_id(key, bid));
-            let block_target = ring_block.as_ref().and_then(|b| wire_text(&b.name));
-            // An allow lifts only its own profile's blocks: one made under
-            // another profile isn't this block's, whatever its target.
-            let block_profile = ring_block.as_ref().map(|b| &*b.profile);
-            // Which allow it names: by id, or by target (api.md §6).
-            let existing: Option<&StoredAllow> = if let Some(id) = &e.allow_id {
-                let found = mine.iter().find(|a| a.allow_id == *id);
-                if found.is_none() && !past {
-                    return Err(Refusal::new(
-                        StatusCode::CONFLICT,
-                        "not_found",
-                        "no such allow",
-                        Some(i),
-                    ));
-                }
-                found
-            } else if let Some(bid) = &e.block_id {
-                mine.iter().find(|a| {
-                    a.kind == AllowKind::Dns
-                        && block_profile.is_none_or(|p| a.profile.as_deref() == Some(p))
-                        && (a.block_id.as_deref() == Some(bid.as_str())
-                            || block_target.as_deref().is_some_and(|t| a.target == t))
-                })
-            } else if let Some(ip) = &e.ip {
-                let ip: IpAddr = ip
-                    .parse()
-                    .map_err(|_| Refusal::new(StatusCode::BAD_REQUEST, "invalid", "bad ip", Some(i)))?;
-                let t = ip.to_canonical().to_string();
-                mine.iter().find(|a| a.kind == AllowKind::Ip && a.target == t)
-            } else {
+        self.change_paged(edge, rt, key, src, entries, put, via)
+            .await
+            .map(|p| p.allows)
+    }
+
+    /// Creates, re-times and revokes `device`'s allows (`PATCH`; `PUT` also revokes every allow
+    /// it leaves out). All or nothing. Returns up to [`PAGE_MAX`] active allows (always including
+    /// every entry created or re-timed by this request) and whether later allows were omitted.
+    fn plan_change_entry(
+        &self,
+        ctx: &EntryPlanCtx<'_>,
+        e: &AllowEntry,
+        i: usize,
+        seen: &mut HashMap<String, (bool, i64, Option<bool>)>,
+        touched: &mut Vec<String>,
+    ) -> Result<Option<Plan>, Refusal> {
+        let past = e.expires_at <= ctx.now.as_second();
+        let ring_block: Option<Entry> = e
+            .block_id
+            .as_ref()
+            .and_then(|bid| self.ring.find_id(ctx.key, bid));
+        let block_target = ring_block.as_ref().and_then(|b| wire_text(&b.name));
+        let ring_profile = ring_block.as_ref().map(|b| &*b.profile);
+        let existing = find_existing_allow(ctx.mine, e, i, past, ring_profile, block_target.as_deref())?;
+        let ident = entry_identity(existing, e, i, ring_profile, block_target.as_deref());
+        let sig = (
+            past,
+            if past { 0 } else { e.expires_at },
+            if past { None } else { e.subdomains },
+        );
+        match seen.get(&ident) {
+            Some(prev) if *prev == sig => return Ok(None),
+            Some(_) => {
                 return Err(Refusal::new(
                     StatusCode::BAD_REQUEST,
                     "invalid",
-                    "an entry needs block_id, ip or allow_id",
+                    "two entries name the same allow differently",
                     Some(i),
                 ));
-            };
-            // The same allow named twice counts once when the entries agree, and is refused
-            // when they don't (so no limit counts it twice).
-            let ident = match (existing, &e.allow_id, &e.block_id, &e.ip) {
-                (Some(x), ..) => format!("id:{}", x.allow_id),
-                (None, Some(id), ..) => format!("id:{id}"),
-                (None, None, Some(bid), _) => match &block_target {
-                    Some(t) => format!("dns:{}:{t}", block_profile.unwrap_or_default()),
-                    None => format!("block:{bid}"),
-                },
-                (None, None, None, Some(ip)) => match ip.parse::<IpAddr>() {
-                    Ok(x) => format!("ip:{}", x.to_canonical()),
-                    Err(_) => format!("ip:{ip}"),
-                },
-                (None, None, None, None) => format!("entry:{i}"),
-            };
-            let sig = (
-                past,
-                if past { 0 } else { e.expires_at },
-                if past { None } else { e.subdomains },
-            );
-            match seen.get(&ident) {
-                Some(prev) if *prev == sig => continue,
-                Some(_) => {
+            }
+            None => {
+                seen.insert(ident, sig);
+            }
+        }
+        if let Some(x) = existing {
+            touched.push(x.allow_id.clone());
+        }
+        if past {
+            return Ok(existing.map(|x| Plan::Revoke(Box::new(x.clone()))));
+        }
+        let kind_ = existing.map(|x| x.kind).unwrap_or(if e.ip.is_some() {
+            AllowKind::Ip
+        } else {
+            AllowKind::Dns
+        });
+        let block: Option<Entry> = match (existing, &e.block_id) {
+            (None, Some(_)) => Some(ring_block.ok_or_else(|| {
+                Refusal::new(
+                    StatusCode::CONFLICT,
+                    "no_block",
+                    "nothing to lift: no such block for this device",
+                    Some(i),
+                )
+            })?),
+            _ => None,
+        };
+        let block_profile = block
+            .as_ref()
+            .map(|b| b.profile.to_string())
+            .or_else(|| existing.and_then(|x| x.profile.clone()));
+        let profs = allow_profiles(
+            ctx.edge,
+            ctx.active_state,
+            ctx.rt,
+            ctx.key,
+            ctx.gov_addrs,
+            ctx.gov,
+            kind_,
+            block_profile.as_deref(),
+        )
+        .map_err(|why| Refusal::new(StatusCode::FORBIDDEN, "forbidden", why, Some(i)))?;
+        let prof_refs: Vec<&ProfileRt> = profs.iter().map(|p| &**p).collect();
+        let lim = limits(&prof_refs, kind_).ok_or_else(|| {
+            Refusal::new(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "self-service temporary allows are disabled in a governing profile",
+                Some(i),
+            )
+        })?;
+        let max_end = ends_by(ctx.now, lim.max_duration);
+        let want = Timestamp::from_second(e.expires_at).unwrap_or(max_end);
+        let end = want.min(max_end);
+        check_min_duration(ctx.now, end, existing, i)?;
+        let governing = self.check_dns_block_hold(
+            ctx.key,
+            kind_,
+            block.as_ref(),
+            existing,
+            block_profile.as_deref(),
+            ctx.now,
+            end,
+            max_end,
+            i,
+        )?;
+        match existing {
+            Some(x) => {
+                if x.kind == AllowKind::Ip
+                    && let Ok(ip) = x.target.parse::<IpAddr>().map(|ip| ip.to_canonical())
+                    && !retime_ip_allowed(x.expires_at, end, ip, &ctx.edge.dns.interfaces)
+                {
                     return Err(Refusal::new(
-                        StatusCode::BAD_REQUEST,
-                        "invalid",
-                        "two entries name the same allow differently",
+                        StatusCode::CONFLICT,
+                        "not_blocked",
+                        "not a unicast address of another host",
                         Some(i),
                     ));
                 }
-                None => {
-                    seen.insert(ident, sig);
+                let mut n = x.clone();
+                n.expires_at = end;
+                if let Some((_, t, l)) = governing {
+                    n.block_time = Some(t);
+                    n.block_ttl = Some(l);
                 }
-            }
-            if let Some(x) = existing {
-                touched.push(x.allow_id.clone());
-            }
-            if past {
-                // A past expiry revokes; revoking is always allowed.
-                if let Some(x) = existing {
-                    plans.push(Plan::Revoke(Box::new(x.clone())));
-                    plan_entries.push(Some(i));
-                }
-                continue;
-            }
-            let kind_ = existing.map(|x| x.kind).unwrap_or(if e.ip.is_some() {
-                AllowKind::Ip
-            } else {
-                AllowKind::Dns
-            });
-            // A new DNS allow's block, from the device's ring.
-            let block: Option<Entry> = match (existing, &e.block_id) {
-                (None, Some(_)) => Some(ring_block.clone().ok_or_else(|| {
-                    Refusal::new(
-                        StatusCode::CONFLICT,
-                        "no_block",
-                        "nothing to lift: no such block for this device",
-                        Some(i),
-                    )
-                })?),
-                _ => None,
-            };
-            let block_profile = block
-                .as_ref()
-                .map(|b| b.profile.to_string())
-                .or_else(|| existing.and_then(|x| x.profile.clone()));
-            let profs = allow_profiles(
-                edge,
-                &active_state,
-                rt,
-                key,
-                &gov_addrs,
-                gov.as_deref(),
-                kind_,
-                block_profile.as_deref(),
-            )
-            .map_err(|why| Refusal::new(StatusCode::FORBIDDEN, "forbidden", why, Some(i)))?;
-            let profs: Vec<&ProfileRt> = profs.iter().map(|p| &**p).collect();
-            let lim = limits(&profs, kind_).ok_or_else(|| {
-                Refusal::new(
-                    StatusCode::FORBIDDEN,
-                    "forbidden",
-                    "self-service temporary allows are disabled in a governing profile",
-                    Some(i),
-                )
-            })?;
-            lim_all = Some(match lim_all {
-                None => lim,
-                Some(l) => Limits {
-                    max_duration: l.max_duration.min(lim.max_duration),
-                    max_active: l.max_active.min(lim.max_active),
-                    rate_per_hour: l.rate_per_hour.min(lim.rate_per_hour),
-                },
-            });
-            let max_end = ends_by(now, lim.max_duration);
-            let want = Timestamp::from_second(e.expires_at).unwrap_or(max_end);
-            let end = want.min(max_end);
-            // A DNS allow must outlast its block's cached answer (#50): one that ends sooner
-            // would meet the cached block at reload, behind a countdown that says it will work.
-            // The block whose cached answer lasts longest: (earliest allowed end, time, TTL).
-            let mut governing: Option<(Timestamp, Timestamp, u32)> = None;
-            if kind_ == AllowKind::Dns {
-                let (bt, ttl) = match (&block, existing) {
-                    (Some(b), _) => (Some(b.wall), Some(b.response.ttl)),
-                    (None, Some(x)) => (x.block_time, x.block_ttl),
-                    (None, None) => (None, None),
-                };
-                // Browsers may keep any block answer the ring still holds for the name, which
-                // can be a later block than the one the request names (another bundle head or
-                // rule) with a longer hold. The one whose hold ends last governs: the check and
-                // the stored countdown (`retry_after_s`) both use it.
-                let others = match (&block, existing) {
-                    (Some(b), _) => self.ring.name_blocks(key, &b.name, block_profile.as_deref()),
-                    (None, Some(x)) => WireName::from_text(&x.target)
-                        .map(|w| self.ring.name_blocks(key, w.wire(), block_profile.as_deref()))
-                        .unwrap_or_default(),
-                    (None, None) => vec![],
-                };
-                governing = std::iter::once((bt, ttl))
-                    .chain(others.into_iter().map(|(t, l)| (Some(t), Some(l))))
-                    .filter_map(|(bt, ttl)| Some((earliest_end(bt, ttl, now)?, bt?, ttl?)))
-                    .max_by_key(|(e, _, _)| *e);
-                if let Some((earliest, _, ttl)) = governing
-                    && end < earliest
+                if let Some(s) = e.subdomains
+                    && n.kind == AllowKind::Dns
                 {
-                    return Err(too_short(earliest, max_end, ttl, now, i));
+                    n.subdomains = Some(s);
                 }
+                Ok(Some(Plan::Retime {
+                    old: Box::new(x.clone()),
+                    new: Box::new(n),
+                }))
             }
-            counted += 1;
-            match existing {
-                Some(x) => {
-                    if x.kind == AllowKind::Ip
-                        && let Ok(ip) = x.target.parse::<IpAddr>().map(|ip| ip.to_canonical())
-                        && !retime_ip_allowed(x.expires_at, end, ip, &edge.dns.interfaces)
-                    {
-                        return Err(Refusal::new(
-                            StatusCode::CONFLICT,
-                            "not_blocked",
-                            "not a unicast address of another host",
-                            Some(i),
-                        ));
-                    }
-                    let mut n = x.clone();
-                    n.expires_at = end;
-                    if let Some((_, t, l)) = governing {
-                        n.block_time = Some(t);
-                        n.block_ttl = Some(l);
-                    }
-                    if let Some(s) = e.subdomains
-                        && n.kind == AllowKind::Dns
-                    {
-                        n.subdomains = Some(s);
-                    }
-                    plans.push(Plan::Retime {
-                        old: Box::new(x.clone()),
-                        new: Box::new(n),
-                    });
-                    plan_entries.push(Some(i));
-                }
-                None => {
-                    let a = match (kind_, &block, &e.ip) {
-                        (AllowKind::Dns, Some(b), _) => {
-                            let target = wire_text(&b.name).ok_or_else(|| {
-                                Refusal::new(
-                                    StatusCode::CONFLICT,
-                                    "no_block",
-                                    "the block's name can't be read",
-                                    Some(i),
-                                )
-                            })?;
-                            StoredAllow {
-                                allow_id: new_allow_id(),
-                                kind: AllowKind::Dns,
-                                device: text.clone(),
-                                device_name: device_name.clone(),
-                                source_addr: src.to_string(),
-                                target,
-                                subdomains: Some(e.subdomains.unwrap_or(false)),
-                                block_id: Some(b.block_id().to_owned()),
-                                profile: Some(b.profile.to_string()),
-                                block_time: Some(governing.map_or(b.wall, |g| g.1)),
-                                block_ttl: Some(governing.map_or(b.response.ttl, |g| g.2)),
-                                addresses: vec![],
-                                created_at: now,
-                                expires_at: end,
-                                extra: Default::default(),
-                            }
-                        }
-                        (AllowKind::Ip, _, Some(ip)) => {
-                            let ip: IpAddr = ip
-                                .parse::<IpAddr>()
-                                .map_err(|_| {
-                                    Refusal::new(StatusCode::BAD_REQUEST, "invalid", "bad ip", Some(i))
-                                })?
-                                .to_canonical();
-                            if !allowable_ip(ip, &edge.dns.interfaces) {
-                                return Err(Refusal::new(
-                                    StatusCode::CONFLICT,
-                                    "not_blocked",
-                                    "not a unicast address of another host",
-                                    Some(i),
-                                ));
-                            }
-                            if !addrs.contains(&src.to_canonical()) {
-                                return Err(Refusal::new(
-                                    StatusCode::FORBIDDEN,
-                                    "forbidden",
-                                    "another device holds this address too",
-                                    Some(i),
-                                ));
-                            }
-                            if !edge.fw.ip_blocked_for(&addrs, ip, device.mac) {
-                                return Err(Refusal::new(
-                                    StatusCode::CONFLICT,
-                                    "not_blocked",
-                                    "nothing to lift: Picket doesn't block this IP for this device",
-                                    Some(i),
-                                ));
-                            }
-                            StoredAllow {
-                                allow_id: new_allow_id(),
-                                kind: AllowKind::Ip,
-                                device: text.clone(),
-                                device_name: device_name.clone(),
-                                source_addr: src.to_string(),
-                                target: ip.to_string(),
-                                subdomains: None,
-                                block_id: None,
-                                profile: None,
-                                block_time: None,
-                                block_ttl: None,
-                                addresses: addrs.iter().map(ToString::to_string).collect(),
-                                created_at: now,
-                                expires_at: end,
-                                extra: Default::default(),
-                            }
-                        }
-                        _ => {
-                            return Err(Refusal::new(
-                                StatusCode::BAD_REQUEST,
-                                "invalid",
-                                "an entry needs block_id or ip",
-                                Some(i),
-                            ));
-                        }
-                    };
-                    plans.push(Plan::Create(Box::new(a)));
-                    plan_entries.push(Some(i));
-                }
-            }
+            None => Ok(Some(Plan::Create(Box::new(build_new_allow(
+                ctx,
+                e,
+                i,
+                kind_,
+                block.as_ref(),
+                governing,
+                end,
+            )?)))),
         }
-        // Release the ActiveState snapshot before awaiting firewall or disk I/O so replaced
-        // bundles are never pinned across awaits.
-        drop(active_state);
-        if put {
-            for a in &mine {
-                if !touched.contains(&a.allow_id) {
-                    plans.push(Plan::Revoke(Box::new(a.clone())));
-                    plan_entries.push(None);
-                }
-            }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "computes longest cached block hold across ring entries for one DNS allow entry"
+    )]
+    fn check_dns_block_hold(
+        &self,
+        key: &DeviceKey,
+        kind_: AllowKind,
+        block: Option<&Entry>,
+        existing: Option<&StoredAllow>,
+        block_profile: Option<&str>,
+        now: Timestamp,
+        end: Timestamp,
+        max_end: Timestamp,
+        i: usize,
+    ) -> Result<Option<(Timestamp, Timestamp, u32)>, Refusal> {
+        if kind_ != AllowKind::Dns {
+            return Ok(None);
         }
-        // Limits (edge.md §12): every entry a request creates or re-times counts against
-        // `rate_per_hour`; the device's active allows after it against `max_active`.
-        if let Some(l) = lim_all {
-            if self.rate_count(&text) + counted > l.rate_per_hour as usize {
-                return Err(Refusal::new(
-                    StatusCode::FORBIDDEN,
-                    "rate_limited",
-                    "rate_per_hour reached",
-                    None,
-                ));
-            }
-            let revoked = plans.iter().filter(|p| matches!(p, Plan::Revoke(_))).count();
-            let created = plans.iter().filter(|p| matches!(p, Plan::Create(_))).count();
-            if (mine.len() + created).saturating_sub(revoked) > l.max_active as usize {
-                let idx = entries.len().checked_sub(1);
-                return Err(Refusal::new(
-                    StatusCode::FORBIDDEN,
-                    "max_active",
-                    "max_active reached",
-                    idx,
-                ));
-            }
+        let (bt, ttl) = match (block, existing) {
+            (Some(b), _) => (Some(b.wall), Some(b.response.ttl)),
+            (None, Some(x)) => (x.block_time, x.block_ttl),
+            (None, None) => (None, None),
+        };
+        let others = match (block, existing) {
+            (Some(b), _) => self.ring.name_blocks(key, &b.name, block_profile),
+            (None, Some(x)) => WireName::from_text(&x.target)
+                .map(|w| self.ring.name_blocks(key, w.wire(), block_profile))
+                .unwrap_or_default(),
+            (None, None) => vec![],
+        };
+        let governing = std::iter::once((bt, ttl))
+            .chain(others.into_iter().map(|(t, l)| (Some(t), Some(l))))
+            .filter_map(|(bt, ttl)| Some((earliest_end(bt, ttl, now)?, bt?, ttl?)))
+            .max_by_key(|(e, _, _)| *e);
+        if let Some((earliest, _, ttl)) = governing
+            && end < earliest
+        {
+            return Err(too_short(earliest, max_end, ttl, now, i));
         }
-        // The firewall steps that need the helper's ack come first: new and extended IP allows.
-        // If one fails (or the write after them does), each is put back as it was: a new one's
-        // entries removed, an extended one's back at its previous expiry (all or nothing).
-        // Shortenings and revocations can't fail the request and follow the write (except a
-        // grant made here that a re-check then capped shorter: see below).
+        Ok(governing)
+    }
+
+    async fn apply_batch_ip_grants(
+        &self,
+        edge: &Edge,
+        key: &DeviceKey,
+        src: Scoped,
+        text: &str,
+        plans: &mut [Plan],
+        plan_entries: &[Option<usize>],
+    ) -> Result<Vec<BatchGrant>, Refusal> {
         let mut granted: Vec<BatchGrant> = Vec::new();
         for idx in 0..plans.len() {
             let needs_grant = match &plans[idx] {
@@ -1658,30 +1775,14 @@ impl Bypass {
                 continue;
             }
             let entry = plan_entries[idx];
-            // Re-check clock sync, active policy, tightened max_duration/max_active/rate_per_hour,
-            // current remaining lifetime, and local membership immediately before issuing each
-            // new, equal-expiry re-grant, or extended IP grant: awaiting an earlier helper ack in
-            // this batch can span a config activation, clock change, expiry, or interface refresh.
-            // Fail closed, roll back prior grants in the batch, keep storage unchanged, do not
-            // consume rate budget, and issue no backend grant.
-            let check_now = match self.recheck_live_batch_policy(
-                edge,
-                key,
-                &text,
-                (src, ingress),
-                &mut plans,
-                &plan_entries,
-                &granted,
-                entries.len(),
-                counted,
-                entry,
-            ) {
-                Ok(now) => now,
-                Err(refusal) => {
-                    undo_grants(edge, &granted);
-                    return Err(refusal);
-                }
-            };
+            let check_now =
+                match self.recheck_live_batch_policy(edge, key, src, plans, plan_entries, &granted, entry) {
+                    Ok(now) => now,
+                    Err(refusal) => {
+                        undo_grants(edge, &granted);
+                        return Err(refusal);
+                    }
+                };
             let (allow_id, target, addrs_text, expires_at) = match &plans[idx] {
                 Plan::Create(a) => (
                     a.allow_id.clone(),
@@ -1689,23 +1790,17 @@ impl Bypass {
                     a.addresses.clone(),
                     a.expires_at,
                 ),
-                Plan::Retime { old, new } => {
-                    if new.expires_at < old.expires_at {
-                        continue;
-                    }
-                    (
-                        new.allow_id.clone(),
-                        new.target.clone(),
-                        new.addresses.clone(),
-                        new.expires_at,
-                    )
-                }
-                Plan::Revoke(_) => continue,
+                Plan::Retime { old, new } if new.expires_at >= old.expires_at => (
+                    new.allow_id.clone(),
+                    new.target.clone(),
+                    new.addresses.clone(),
+                    new.expires_at,
+                ),
+                _ => continue,
             };
             let Ok(ip) = target.parse::<IpAddr>() else {
                 continue;
             };
-            let ip = ip.to_canonical();
             let Some(secs) = secs_left(expires_at, check_now) else {
                 undo_grants(edge, &granted);
                 return Err(Refusal::new(
@@ -1718,7 +1813,7 @@ impl Bypass {
             let addrs: Vec<IpAddr> = addrs_text.iter().filter_map(|s| s.parse().ok()).collect();
             match edge
                 .fw
-                .grant_allow_checked_with_undo(&text, &addrs, ip, secs)
+                .grant_allow_checked_with_undo(text, &addrs, ip.to_canonical(), secs)
                 .await
             {
                 Ok(undo) => granted.push(BatchGrant {
@@ -1737,59 +1832,26 @@ impl Bypass {
                 }
             }
         }
-        // Re-check live clock, active policy, limits (`max_duration`, `max_active`,
-        // `rate_per_hour`), and destination locality after awaiting the final helper ack and
-        // before committing to storage.
         if !granted.is_empty()
-            && let Err(refusal) = self.recheck_live_batch_policy(
-                edge,
-                key,
-                &text,
-                (src, ingress),
-                &mut plans,
-                &plan_entries,
-                &granted,
-                entries.len(),
-                counted,
-                None,
-            )
+            && let Err(refusal) =
+                self.recheck_live_batch_policy(edge, key, src, plans, plan_entries, &granted, None)
         {
             undo_grants(edge, &granted);
             return Err(refusal);
         }
-        // An address that moved to another device while the grants were awaited isn't listed
-        // again (the firewall took it off the stored allow as it moved, and an extension's copy
-        // was made before that), and a key just granted to it goes again, so its new owner
-        // doesn't get this device's allow (edge-firewall.md §1). As the re-check does.
-        if let Some(m) = crate::neighbours::parse_mac(&text) {
-            for p in &mut plans {
-                if let Plan::Create(a) | Plan::Retime { new: a, .. } = p
-                    && a.kind == AllowKind::Ip
-                {
-                    drop_others_addresses(edge, a, &m, &edge.neighbours.snapshot());
-                }
-            }
-            let listed: std::collections::HashSet<FwKey> = plans
-                .iter()
-                .filter_map(|p| match p {
-                    Plan::Create(a) | Plan::Retime { new: a, .. } => Some(allow_keys(a)),
-                    Plan::Revoke(_) => None,
-                })
-                .flatten()
-                .collect();
-            for g in &mut granted {
-                let moved = g.undo.retain_keys(|k| listed.contains(&k.unscoped()));
-                edge.fw.revoke_allow(&text, &moved);
-            }
-        }
-        // A grant this change had acknowledged that a later re-check capped shorter
-        // (`max_duration` tightened while acks were awaited) is lowered in the firewall before
-        // the write, and the helper's ack awaited: a success must not report an expiry the
-        // firewall would outlast. If the shorter end can't be confirmed, all is put back as on
-        // any other failure. Pure shortenings and revocations follow the write, as before.
-        let mut confirmed_short: std::collections::HashSet<String> = std::collections::HashSet::new();
+        Ok(granted)
+    }
+
+    async fn shorten_capped_ip_grants(
+        &self,
+        edge: &Edge,
+        plans: &[Plan],
+        plan_entries: &[Option<usize>],
+        granted: &mut [BatchGrant],
+    ) -> Result<std::collections::HashSet<String>, Refusal> {
+        let mut confirmed_short = std::collections::HashSet::new();
         for gi in 0..granted.len() {
-            let Some((end, entry)) = plans.iter().zip(&plan_entries).find_map(|(p, &entry)| match p {
+            let Some((end, entry)) = plans.iter().zip(plan_entries).find_map(|(p, &entry)| match p {
                 Plan::Create(a) | Plan::Retime { new: a, .. } if a.allow_id == granted[gi].allow_id => {
                     Some((a.expires_at, entry))
                 }
@@ -1800,11 +1862,9 @@ impl Bypass {
             if end >= granted[gi].granted_end {
                 continue;
             }
-            // Measured per key: earlier keys' acks take time, and a key whose end has passed by
-            // now is deleted rather than given a fresh timeout.
             let secs = secs_left(end, self.now());
             if let Err(err) = edge.fw.shorten_granted_allow(&mut granted[gi].undo, secs).await {
-                undo_grants(edge, &granted);
+                undo_grants(edge, granted);
                 return Err(Refusal::new(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "firewall",
@@ -1817,7 +1877,39 @@ impl Bypass {
             }
             confirmed_short.insert(granted[gi].allow_id.clone());
         }
-        // One write for every change, then the records.
+        Ok(confirmed_short)
+    }
+
+    fn prune_moved_mac_ip_grants(edge: &Edge, text: &str, plans: &mut [Plan], granted: &mut [BatchGrant]) {
+        let Some(m) = crate::neighbours::parse_mac(text) else {
+            return;
+        };
+        for p in plans.iter_mut() {
+            if let Plan::Create(a) | Plan::Retime { new: a, .. } = p
+                && a.kind == AllowKind::Ip
+            {
+                drop_others_addresses(edge, a, &m, &edge.neighbours.snapshot());
+            }
+        }
+        let listed: std::collections::HashSet<FwKey> = plans
+            .iter()
+            .filter_map(|p| match p {
+                Plan::Create(a) | Plan::Retime { new: a, .. } => Some(allow_keys(a)),
+                Plan::Revoke(_) => None,
+            })
+            .flatten()
+            .collect();
+        for g in granted {
+            let moved = g.undo.retain_keys(|k| listed.contains(&k.unscoped()));
+            edge.fw.revoke_allow(text, &moved);
+        }
+    }
+
+    fn partition_change_plans(
+        plans: Vec<Plan>,
+        confirmed_short: &std::collections::HashSet<String>,
+        granted: &[BatchGrant],
+    ) -> PartitionedPlans {
         let mut upserts: Vec<(StoredAllow, AllowAction)> = Vec::new();
         let mut ends: Vec<StoredAllow> = Vec::new();
         let mut shortened: Vec<StoredAllow> = Vec::new();
@@ -1852,6 +1944,116 @@ impl Bypass {
                 Plan::Revoke(a) => ends.push(*a),
             }
         }
+        PartitionedPlans {
+            upserts,
+            ends,
+            shortened,
+            fresh,
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one allow change: the device, its entries and where the change came from"
+    )]
+    pub async fn change_paged(
+        &self,
+        edge: &Edge,
+        _rt: &DnsRuntime,
+        key: &DeviceKey,
+        (src, ingress): Scoped,
+        entries: Vec<AllowEntry>,
+        put: bool,
+        via: &str,
+    ) -> Result<ChangePage, Refusal> {
+        let _g = self.ops.lock().await;
+        if !edge.clock.synced() {
+            return Err(Refusal::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "clock",
+                "the edge's clock isn't synchronised yet",
+                None,
+            ));
+        }
+        let active_state = edge.active();
+        let Some(active_rt) = active_state.dns.clone() else {
+            return Err(Refusal::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "no config is active",
+                None,
+            ));
+        };
+        let rt = &*active_rt;
+        let (_, device, current) = crate::dns::assigned::identity(edge, src, ingress);
+        if current != *key {
+            return Err(Refusal::new(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "the request's address belongs to another device now",
+                None,
+            ));
+        }
+        let now = self.now();
+        let text = key.text();
+        let addrs = device_addrs(&edge.neighbours, key, src);
+        let mine: Vec<StoredAllow> = edge
+            .allows
+            .list()
+            .into_iter()
+            .filter(|a| a.device == text && a.expires_at > now)
+            .collect();
+        let gov_addrs = policy_addrs(&edge.neighbours.snapshot(), key, Some((src, ingress)));
+        let gov = governing(edge, &active_state, rt, key, &gov_addrs);
+        let device_name = device.log_name();
+        let plan_ctx = EntryPlanCtx {
+            edge,
+            active_state: &active_state,
+            rt,
+            key,
+            src,
+            text: &text,
+            device: &device,
+            device_name: &device_name,
+            addrs: &addrs,
+            gov_addrs: &gov_addrs,
+            gov: &gov,
+            mine: &mine,
+            now,
+        };
+        let mut plans: Vec<Plan> = Vec::new();
+        let mut plan_entries: Vec<Option<usize>> = Vec::new();
+        let mut touched: Vec<String> = Vec::new();
+        let mut seen: HashMap<String, (bool, i64, Option<bool>)> = HashMap::new();
+        for (i, e) in entries.iter().enumerate() {
+            if let Some(plan) = self.plan_change_entry(&plan_ctx, e, i, &mut seen, &mut touched)? {
+                plans.push(plan);
+                plan_entries.push(Some(i));
+            }
+        }
+        drop(active_state);
+        if put {
+            for a in &mine {
+                if !touched.contains(&a.allow_id) {
+                    plans.push(Plan::Revoke(Box::new(a.clone())));
+                    plan_entries.push(None);
+                }
+            }
+        }
+        Self::check_shared_capacity(edge, &plans, entries.len().checked_sub(1))?;
+        let mut granted = self
+            .apply_batch_ip_grants(edge, key, (src, ingress), &text, &mut plans, &plan_entries)
+            .await?;
+        Self::prune_moved_mac_ip_grants(edge, &text, &mut plans, &mut granted);
+        let confirmed_short = self
+            .shorten_capped_ip_grants(edge, &plans, &plan_entries, &mut granted)
+            .await?;
+        let PartitionedPlans {
+            mut upserts,
+            ends,
+            mut shortened,
+            fresh,
+        } = Self::partition_change_plans(plans, &confirmed_short, &granted);
         let allows = Arc::clone(&edge.allows);
         let ids: Vec<String> = ends.iter().map(|a| a.allow_id.clone()).collect();
         let via2 = via.to_owned();
@@ -1862,7 +2064,12 @@ impl Bypass {
             .and_then(|r| r.map_err(|e| crate::diag::cap_chain(&e)));
         if let Err(e) = r {
             undo_grants(edge, &granted);
-            return Err(Refusal::new(StatusCode::SERVICE_UNAVAILABLE, "storage", e, None));
+            let code = if e.contains("allow store full") || e.contains("persistence limit") {
+                "limit"
+            } else {
+                "storage"
+            };
+            return Err(Refusal::new(StatusCode::SERVICE_UNAVAILABLE, code, e, None));
         }
         drop_moved_after_write(edge, upserts.iter_mut().map(|(a, _)| a));
         drop_moved_after_write(edge, shortened.iter_mut());
@@ -1871,20 +2078,19 @@ impl Bypass {
                 edge.fw.revoke_allow(&a.device, &allow_keys(a));
             }
         }
-        // A shortened allow lowers its entries' expiry (edge-firewall.md §3).
         let now_retime = self.now();
         for a in &shortened {
             retime_to(edge, &a.device, &allow_keys(a), a.expires_at, now_retime);
         }
-        self.rate_add(&text, counted);
         let now = self.now();
-        Ok(edge
+        let mut active: Vec<StoredAllow> = edge
             .allows
             .list()
-            .iter()
+            .into_iter()
             .filter(|a| a.device == text && a.expires_at > now)
-            .map(|a| view(a, fresh.contains(&a.allow_id).then(|| retry_after(a, now))))
-            .collect())
+            .collect();
+        active.sort_by(|a, b| a.allow_id.cmp(&b.allow_id));
+        Ok(build_change_page(&active, &fresh, now))
     }
 
     /// Ends allows (core's revoke list, the CLI): each held one ends with an `allow` record
@@ -1908,9 +2114,78 @@ impl Bypass {
     /// Makes the allows core grants (module docs) that the edge holds none for yet, in one write
     /// (`via: core`). Returns what became of each grant acted on: `made` (also for one made
     /// before: its id is an allow) or a refusal code (`invalid`, `unknown_device`, `bypass_off`,
-    /// `max_active`, `limit`). A grant past its expiry is left out (core stops listing it). An
+    /// `limit`). A grant past its expiry is left out (core stops listing it). An
     /// `Err` (no synchronised clock, no active config, the write failed) records nothing: the
     /// grants are tried again with the next object.
+    fn evaluate_single_grant(
+        edge: &Edge,
+        active_state: &crate::edge::ActiveState,
+        rt: &DnsRuntime,
+        g: &GrantedAllow,
+        now: Timestamp,
+        existing: &[StoredAllow],
+        made_count: usize,
+    ) -> Option<Result<Option<StoredAllow>, &'static str>> {
+        if existing.iter().any(|a| a.allow_id == g.id) {
+            return Some(Ok(None));
+        }
+        let expires = Timestamp::from_second(g.expires_at).ok().filter(|t| *t > now)?;
+        let src = match g.source_addr.parse::<IpAddr>() {
+            Ok(ip) if !g.id.is_empty() && g.id.len() <= 64 && WireName::from_text(&g.target).is_ok() => {
+                ip.to_canonical()
+            }
+            _ => return Some(Err("invalid")),
+        };
+        let link = g.link.filter(|&l| l != 0);
+        let (_, device, key) = crate::dns::assigned::identity(edge, src, link);
+        let name = device.log_name();
+        let Some(want_device) = g.device.as_deref() else {
+            return Some(Err("unknown_device"));
+        };
+        if !matches!(key, DeviceKey::Mac(_)) || name.as_deref() != Some(want_device) {
+            return Some(Err("unknown_device"));
+        }
+        let text = key.text();
+        let addrs = policy_addrs(&edge.neighbours.snapshot(), &key, Some((src, link)));
+        let gov = governing(edge, active_state, rt, &key, &addrs);
+        let Ok(profs) = allow_profiles(
+            edge,
+            active_state,
+            rt,
+            &key,
+            &addrs,
+            &gov,
+            AllowKind::Dns,
+            g.profile.as_deref(),
+        ) else {
+            return Some(Err("bypass_off"));
+        };
+        let refs: Vec<&ProfileRt> = profs.iter().map(|p| &**p).collect();
+        let Some(lim) = limits(&refs, AllowKind::Dns) else {
+            return Some(Err("bypass_off"));
+        };
+        if existing.len() + made_count >= crate::allows::MAX_ALLOWS {
+            return Some(Err("limit"));
+        }
+        Some(Ok(Some(StoredAllow {
+            allow_id: g.id.clone(),
+            kind: AllowKind::Dns,
+            device: text,
+            device_name: name,
+            source_addr: src.to_string(),
+            target: g.target.clone(),
+            subdomains: Some(g.subdomains),
+            block_id: g.block_id.clone(),
+            profile: g.profile.clone(),
+            block_time: g.block_time.and_then(|t| Timestamp::from_second(t).ok()),
+            block_ttl: None,
+            addresses: vec![],
+            created_at: now,
+            expires_at: expires.min(ends_by(now, lim.max_duration)),
+            extra: Default::default(),
+        })))
+    }
+
     pub async fn grant(&self, edge: &Edge, grants: &[GrantedAllow]) -> anyhow::Result<Vec<(String, String)>> {
         let _g = self.ops.lock().await;
         if !edge.clock.synced() {
@@ -1934,90 +2209,53 @@ impl Bypass {
         let mut out: Vec<(String, String)> = Vec::new();
         let mut made: Vec<StoredAllow> = Vec::new();
         for g in grants.iter().take(picket_api::edge_config::MAX_GRANTED_ALLOWS) {
-            if all.iter().any(|a| a.allow_id == g.id) {
-                out.push((g.id.clone(), GRANT_MADE.into()));
-                continue;
-            }
-            let Some(expires) = Timestamp::from_second(g.expires_at).ok().filter(|t| *t > now) else {
+            let Some(res) = Self::evaluate_single_grant(edge, &active_state, &rt, g, now, &all, made.len())
+            else {
                 continue;
             };
-            let refuse = |code: &str| (g.id.clone(), code.to_string());
-            let src = match g.source_addr.parse::<IpAddr>() {
-                Ok(ip) if !g.id.is_empty() && g.id.len() <= 64 && WireName::from_text(&g.target).is_ok() => {
-                    ip.to_canonical()
+            match res {
+                Ok(Some(stored)) => {
+                    made.push(stored);
+                    out.push((g.id.clone(), GRANT_MADE.into()));
                 }
-                _ => {
-                    out.push(refuse("invalid"));
-                    continue;
-                }
-            };
-            let link = g.link.filter(|&l| l != 0);
-            let (_, device, key) = crate::dns::assigned::identity(edge, src, link);
-            let name = device.log_name();
-            if g.device.as_ref().is_some_and(|d| name.as_ref() != Some(d)) {
-                out.push(refuse("unknown_device"));
-                continue;
+                Ok(None) => out.push((g.id.clone(), GRANT_MADE.into())),
+                Err(code) => out.push((g.id.clone(), code.to_string())),
             }
-            let text = key.text();
-            let addrs = policy_addrs(&edge.neighbours.snapshot(), &key, Some((src, link)));
-            let gov = governing(edge, &active_state, &rt, &key, &addrs);
-            let Ok(profs) = allow_profiles(
-                edge,
-                &active_state,
-                &rt,
-                &key,
-                &addrs,
-                gov.as_deref(),
-                AllowKind::Dns,
-                g.profile.as_deref(),
-            ) else {
-                out.push(refuse("bypass_off"));
-                continue;
-            };
-            let refs: Vec<&ProfileRt> = profs.iter().map(|p| &**p).collect();
-            let Some(lim) = limits(&refs, AllowKind::Dns) else {
-                out.push(refuse("bypass_off"));
-                continue;
-            };
-            let active = all
-                .iter()
-                .chain(made.iter())
-                .filter(|a| a.device == text && a.expires_at > now)
-                .count();
-            if active >= lim.max_active as usize {
-                out.push(refuse("max_active"));
-                continue;
-            }
-            if all.len() + made.len() >= crate::allows::MAX_ALLOWS {
-                out.push(refuse("limit"));
-                continue;
-            }
-            made.push(StoredAllow {
-                allow_id: g.id.clone(),
-                kind: AllowKind::Dns,
-                device: text,
-                device_name: name,
-                source_addr: src.to_string(),
-                target: g.target.clone(),
-                subdomains: Some(g.subdomains),
-                block_id: g.block_id.clone(),
-                profile: g.profile.clone(),
-                block_time: g.block_time.and_then(|t| Timestamp::from_second(t).ok()),
-                block_ttl: None,
-                addresses: vec![],
-                created_at: now,
-                expires_at: expires.min(ends_by(now, lim.max_duration)),
-                extra: Default::default(),
-            });
-            out.push((g.id.clone(), GRANT_MADE.into()));
         }
         drop(active_state);
         if !made.is_empty() {
             let allows = Arc::clone(&edge.allows);
             let ups: Vec<(StoredAllow, AllowAction)> =
                 made.into_iter().map(|a| (a, AllowAction::Created)).collect();
-            tokio::task::spawn_blocking(move || allows.commit(&ups, &[], AllowAction::Revoked, "core"))
-                .await??;
+            let res = tokio::task::spawn_blocking(move || {
+                match allows.commit(&ups, &[], AllowAction::Revoked, "core") {
+                    Ok(_) => Ok(Vec::new()),
+                    Err(e) if crate::allows::is_persistence_limit(&e) => {
+                        // Fall back to committing one-by-one so earlier grants that still fit
+                        // succeed while overflowing ones get an explicit `limit` refusal instead
+                        // of retrying forever.
+                        let mut refused = Vec::new();
+                        for pair in ups {
+                            let id = pair.0.allow_id.clone();
+                            match allows.commit(&[pair], &[], AllowAction::Revoked, "core") {
+                                Ok(_) => {}
+                                Err(e2) if crate::allows::is_persistence_limit(&e2) => {
+                                    refused.push(id);
+                                }
+                                Err(e2) => return Err(e2),
+                            }
+                        }
+                        Ok(refused)
+                    }
+                    Err(e) => Err(e),
+                }
+            })
+            .await??;
+            for id in res {
+                if let Some(entry) = out.iter_mut().find(|(gid, _)| gid == &id) {
+                    entry.1 = "limit".into();
+                }
+            }
         }
         Ok(out)
     }
@@ -3694,6 +3932,7 @@ impl RecentBlocks for RingHook {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::time::Instant;
 
     /// Golden (F11: the bypass API's `expires_at` in Unix seconds; plan §5 step 1, unchanged
     /// after the move to jiff).
@@ -3986,8 +4225,6 @@ pub(crate) mod tests {
                     self_service: bypass_enabled,
                     max_duration: DurationStr::hours(1),
                     ips: bypass_enabled,
-                    max_active: 10,
-                    rate_per_hour: 50,
                 },
                 ..Default::default()
             },
@@ -4130,7 +4367,8 @@ pub(crate) mod tests {
             )),
             convergence: arc_swap::ArcSwap::from_pointee(ConvergenceStatus::default()),
             fetch_now: Arc::new(tokio::sync::Notify::new()),
-            heartbeat_now: tokio::sync::Notify::new(),
+            heartbeat_now: Arc::new(tokio::sync::Notify::new()),
+            guard: Arc::new(arc_swap::ArcSwapOption::empty()),
             secrets,
             update_result: None,
             stopping: Arc::new(AtomicBool::new(false)),
@@ -4581,7 +4819,6 @@ pub(crate) mod tests {
         );
         assert!(!edge.fw.holds_allow(dev, &pair_key(new_ip1)));
         assert!(!edge.fw.holds_allow(dev, &pair_key(new_ip2)));
-        assert_eq!(bypass.rate_count(dev), 0);
         assert_eq!(edge.fw.shadow_allow_exp_for_test(&pair_key(new_ip1)), None);
         assert_eq!(edge.fw.shadow_allow_exp_for_test(&pair_key(new_ip2)), None);
         assert_eq!(
@@ -4673,7 +4910,6 @@ pub(crate) mod tests {
             Some(orig_eq2_exp)
         );
         assert_eq!(edge.allows.list(), before_storage);
-        assert_eq!(bypass.rate_count(dev), 0);
 
         // 3. Batch `[new IP 1, extend existing 1]`: publish overflow during new IP 1's ack.
         // Live batch recheck catches the invalidated entry, rolls back new IP 1, and issues no
@@ -4740,7 +4976,6 @@ pub(crate) mod tests {
         );
         assert!(!edge.fw.holds_allow(dev, &pair_key(new_ip1)));
         assert_eq!(edge.allows.list(), before_storage);
-        assert_eq!(bypass.rate_count(dev), 0);
 
         // 4. While overflow remains active, standalone shortening and revocation still succeed.
         let shorter = now.as_second() + 900;
@@ -7658,13 +7893,12 @@ pub(crate) mod tests {
         }
     }
 
-    /// Direct multi-entry `Bypass::change` enforces live `max_active`, `rate_per_hour`,
-    /// `max_duration`, policy disable, and destination locality/inventory at grant and commit
-    /// gates, preserving transactional rollback and zero `rate_add` on refusal while retiming
-    /// earlier granted keys when `max_duration` tightens within permitted limits.
+    /// Direct multi-entry `Bypass::change` enforces live `max_duration`, policy disable, and
+    /// destination locality/inventory at grant and commit gates, preserving transactional rollback
+    /// on refusal while retiming earlier granted keys when `max_duration` tightens within permitted
+    /// limits.
     #[tokio::test]
-    async fn direct_multi_entry_change_enforces_live_max_active_rate_duration_and_locality_at_grant_and_commit()
-     {
+    async fn direct_multi_entry_change_enforces_live_duration_policy_and_locality_at_grant_and_commit() {
         let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:61").unwrap();
         let dev = "aa:bb:cc:dd:ee:61";
         let key = DeviceKey::Mac(mac1);
@@ -7684,89 +7918,17 @@ pub(crate) mod tests {
             expires_at,
             subdomains: None,
         };
-        let make_rt = |ips: bool, max_dur_s: u64, max_active: u32, rate_per_hour: u32| {
+        let make_rt = |ips: bool, max_dur_s: u64| {
             let mut cfg = test_bypass_cfg(true, true);
             let ta = &mut cfg.profiles.get_mut("lan").unwrap().temporary_allows;
             ta.ips = ips;
             ta.max_duration = picket_api::duration::DurationStr::secs(max_dur_s);
-            ta.max_active = max_active;
-            ta.rate_per_hour = rate_per_hour;
             Arc::new(DnsRuntime::build(Arc::new(cfg)).unwrap())
         };
 
-        // 1. Tightened `max_active` and `rate_per_hour` while Entry 0's ack is held in a 2-entry
-        //    batch -> transactional rollback of Entry 0, Entry 1 never sent, storage empty, zero
-        //    `rate_count`.
-        for (mode, expected_code) in [("max_active", "max_active"), ("rate_per_hour", "rate_limited")] {
-            let cfg = test_bypass_cfg(true, true);
-            let (_dir, edge, bypass, rt_on) = build_offline_test_edge(&cfg);
-            let mut backend = edge
-                .fw
-                .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
-                .expect("manual backend available");
-            edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
-            edge.neighbours.replace_on(&on_br0(&[(src1, mac1)]));
-            let end_s = Timestamp::now().as_second() + 1800;
-
-            let (b, e, rt, k) = (
-                Arc::clone(&bypass),
-                Arc::clone(&edge),
-                Arc::clone(&rt_on),
-                key.clone(),
-            );
-            let req = tokio::spawn(async move {
-                b.change(
-                    &e,
-                    &rt,
-                    &k,
-                    (src1, None),
-                    vec![ip_entry(dst1, end_s), ip_entry(dst2, end_s)],
-                    false,
-                    "extension",
-                )
-                .await
-            });
-            let op0 = tokio::time::timeout(Duration::from_secs(2), backend.recv())
-                .await
-                .expect("Entry 0 Ensure")
-                .unwrap();
-            assert!(op0.is_ensure() && op0.key() == pair_key(dst1));
-
-            let tightened = if mode == "max_active" {
-                make_rt(true, 3600, 1, 64)
-            } else {
-                make_rt(true, 3600, 16, 1)
-            };
-            edge.active.store(Arc::new(active(tightened)));
-            op0.ack_ok();
-
-            let err = req.await.unwrap().expect_err("batch must be refused");
-            assert_eq!(err.status, StatusCode::FORBIDDEN);
-            assert_eq!(err.code, expected_code);
-
-            let undo = tokio::time::timeout(Duration::from_secs(2), backend.recv())
-                .await
-                .expect("Entry 0 must be rolled back with Delete")
-                .unwrap();
-            assert!(undo.is_delete() && undo.key() == pair_key(dst1));
-            undo.ack_ok();
-            assert!(
-                backend.try_recv().is_err(),
-                "Entry 1 must never be sent after transactional refusal"
-            );
-            assert!(edge.allows.list().is_empty());
-            assert!(!edge.fw.holds_allow(dev, &pair_key(dst1)));
-            assert!(!edge.fw.holds_allow(dev, &pair_key(dst2)));
-            assert_eq!(
-                bypass.rate_count(dev),
-                0,
-                "refused batch must not consume rate_per_hour budget"
-            );
-        }
-
-        // 2. Tightened `max_duration` while Entry 0's ack is held (still permitted!) -> Entry 1 is
+        // 1. Tightened `max_duration` while Entry 0's ack is held (still permitted!) -> Entry 1 is
         //    granted at tightened 240s, both commit at <= 245s, Entry 0 is retimed down in the
-        //    firewall, acknowledged before the change returns, and `rate_count == 2`.
+        //    firewall, acknowledged before the change returns.
         {
             let cfg = test_bypass_cfg(true, true);
             let (_dir, edge, bypass, rt_on) = build_offline_test_edge(&cfg);
@@ -7803,7 +7965,7 @@ pub(crate) mod tests {
                 .unwrap();
             assert!(op0.is_ensure() && op0.key() == pair_key(dst1));
             assert!(op0.timeout_s() > 1700);
-            edge.active.store(Arc::new(active(make_rt(true, 240, 16, 64))));
+            edge.active.store(Arc::new(active(make_rt(true, 240))));
             op0.ack_ok();
 
             let op1 = tokio::time::timeout(Duration::from_secs(2), backend.recv())
@@ -7851,12 +8013,10 @@ pub(crate) mod tests {
             for a in edge.allows.list() {
                 assert!(a.expires_at <= now + SignedDuration::from_secs(245));
             }
-            assert_eq!(bypass.rate_count(dev), 2);
         }
 
-        // 2b. As 2, but the helper refuses Entry 0's shortening -> the batch is refused `503
-        //     firewall`, both grants are rolled back, storage stays empty and no rate budget is
-        //     used (issue #226).
+        // 1b. As 1, but the helper refuses Entry 0's shortening -> the batch is refused `503
+        //     firewall`, both grants are rolled back, storage stays empty (issue #226).
         {
             let cfg = test_bypass_cfg(true, true);
             let (_dir, edge, bypass, rt_on) = build_offline_test_edge(&cfg);
@@ -7891,7 +8051,7 @@ pub(crate) mod tests {
                 .expect("Entry 0 Ensure")
                 .unwrap();
             assert!(op0.is_ensure() && op0.key() == pair_key(dst1));
-            edge.active.store(Arc::new(active(make_rt(true, 240, 16, 64))));
+            edge.active.store(Arc::new(active(make_rt(true, 240))));
             op0.ack_ok();
             let op1 = tokio::time::timeout(Duration::from_secs(2), backend.recv())
                 .await
@@ -7926,13 +8086,12 @@ pub(crate) mod tests {
             assert!(edge.allows.list().is_empty());
             assert!(!edge.fw.holds_allow(dev, &pair_key(dst1)));
             assert!(!edge.fw.holds_allow(dev, &pair_key(dst2)));
-            assert_eq!(bypass.rate_count(dev), 0);
         }
 
-        // 3. Commit-gate refusal while the LAST IP entry's ack is held:
-        //    `max_active`, `disable_policy`, `turn_local`, `turn_uncertain` all roll back
-        //    transactionally with unchanged storage and zero `rate_count`.
-        for case in ["max_active", "disable_policy", "turn_local", "turn_uncertain"] {
+        // 2. Commit-gate refusal while the LAST IP entry's ack is held:
+        //    `zero_duration`, `disable_policy`, `turn_local`, `turn_uncertain` all roll back
+        //    transactionally with unchanged storage.
+        for case in ["zero_duration", "disable_policy", "turn_local", "turn_uncertain"] {
             let cfg = test_bypass_cfg(true, true);
             let (_dir, edge, bypass, rt_on) = build_offline_test_edge(&cfg);
             let mut backend = edge
@@ -7944,27 +8103,6 @@ pub(crate) mod tests {
             let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
             let end_s = now.as_second() + 1800;
 
-            if case == "max_active" {
-                edge.allows
-                    .upsert(StoredAllow {
-                        allow_id: "a-existing".into(),
-                        kind: AllowKind::Dns,
-                        device: dev.into(),
-                        device_name: None,
-                        source_addr: src1.to_string(),
-                        target: "example.org".into(),
-                        subdomains: Some(false),
-                        block_id: Some("blk-existing".into()),
-                        profile: Some("lan".into()),
-                        block_time: Some(now),
-                        block_ttl: Some(0),
-                        addresses: vec![],
-                        created_at: now,
-                        expires_at: now + SignedDuration::from_secs(1800),
-                        extra: Default::default(),
-                    })
-                    .unwrap();
-            }
             let before_ids: Vec<String> = edge.allows.list().into_iter().map(|a| a.allow_id).collect();
 
             let (b, e, rt, k) = (
@@ -7992,11 +8130,11 @@ pub(crate) mod tests {
             assert!(op0.is_ensure() && op0.key() == pair_key(dst1));
 
             match case {
-                "max_active" => {
-                    edge.active.store(Arc::new(active(make_rt(true, 3600, 1, 64))));
+                "zero_duration" => {
+                    edge.active.store(Arc::new(active(make_rt(true, 0))));
                 }
                 "disable_policy" => {
-                    edge.active.store(Arc::new(active(make_rt(false, 3600, 16, 64))));
+                    edge.active.store(Arc::new(active(make_rt(false, 3600))));
                 }
                 "turn_local" => {
                     let mut tbl = br0_table();
@@ -8015,11 +8153,7 @@ pub(crate) mod tests {
                 .unwrap()
                 .expect_err("commit gate must refuse invalidated batch");
             match case {
-                "max_active" => {
-                    assert_eq!(err.status, StatusCode::FORBIDDEN);
-                    assert_eq!(err.code, "max_active");
-                }
-                "disable_policy" => {
+                "zero_duration" | "disable_policy" => {
                     assert_eq!(err.status, StatusCode::FORBIDDEN);
                     assert_eq!(err.code, "forbidden");
                 }
@@ -8038,7 +8172,6 @@ pub(crate) mod tests {
             assert!(!edge.fw.holds_allow(dev, &pair_key(dst1)));
             let after_ids: Vec<String> = edge.allows.list().into_iter().map(|a| a.allow_id).collect();
             assert_eq!(after_ids, before_ids, "storage must stay unchanged for {case}");
-            assert_eq!(bypass.rate_count(dev), 0, "zero rate_add on refusal for {case}");
         }
     }
 
@@ -8148,109 +8281,6 @@ pub(crate) mod tests {
         for a in &stored {
             assert!(a.expires_at <= now + SignedDuration::from_secs(245));
         }
-    }
-
-    /// A batch `Plan::Retime` that shortens an active allow so `new.expires_at <= check_now`
-    /// decrements `active_after` in `recheck_batch_quotas`, so a tightened `max_active` permits
-    /// adding a replacement allow in the same batch.
-    #[tokio::test]
-    async fn batch_retime_shortening_to_expired_decrements_active_after_for_max_active() {
-        let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:71").unwrap();
-        let dev = "aa:bb:cc:dd:ee:71";
-        let key = DeviceKey::Mac(mac1);
-        let src1: IpAddr = "192.168.1.10".parse().unwrap();
-        let dst_old1: IpAddr = "93.184.216.171".parse().unwrap();
-        let dst_old2: IpAddr = "93.184.216.172".parse().unwrap();
-        let dst_new1: IpAddr = "93.184.216.173".parse().unwrap();
-        let dst_new2: IpAddr = "93.184.216.174".parse().unwrap();
-
-        let mut cfg = test_bypass_cfg(true, true);
-        cfg.profiles.get_mut("lan").unwrap().temporary_allows.max_active = 4;
-        let (_dir, edge, bypass, rt_on) = build_offline_test_edge(&cfg);
-        let mut backend = edge
-            .fw
-            .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
-            .expect("manual backend available");
-        edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
-        edge.neighbours.replace_on(&on_br0(&[(src1, mac1)]));
-
-        let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
-        edge.allows
-            .upsert(test_ip_allow("a-old-1", dev, src1, dst_old1, now, 1800))
-            .unwrap();
-        edge.allows
-            .upsert(test_ip_allow("a-old-2", dev, src1, dst_old2, now, 1800))
-            .unwrap();
-
-        let entries = vec![
-            AllowEntry {
-                allow_id: None,
-                block_id: None,
-                ip: Some(dst_new1.to_string()),
-                expires_at: now.as_second() + 1800,
-                subdomains: None,
-            },
-            AllowEntry {
-                allow_id: Some("a-old-1".into()),
-                block_id: None,
-                ip: None,
-                expires_at: now.as_second() + 30,
-                subdomains: None,
-            },
-            AllowEntry {
-                allow_id: None,
-                block_id: None,
-                ip: Some(dst_new2.to_string()),
-                expires_at: now.as_second() + 1800,
-                subdomains: None,
-            },
-        ];
-
-        let (b, e, rt, k) = (
-            Arc::clone(&bypass),
-            Arc::clone(&edge),
-            Arc::clone(&rt_on),
-            key.clone(),
-        );
-        let req = tokio::spawn(async move {
-            b.change(&e, &rt, &k, (src1, None), entries, false, "extension")
-                .await
-        });
-
-        let op0 = tokio::time::timeout(Duration::from_secs(2), backend.recv())
-            .await
-            .expect("first new IP allow Ensure")
-            .unwrap();
-        assert!(op0.is_ensure() && op0.key() == v4_pair_key(src1, dst_new1));
-
-        // Advance wall clock +40s so `a-old-1` (stored +1800s) is still live while its shortened
-        // `new.expires_at` (+30s) is now <= check_now, and tighten `max_active` from 4 to 3.
-        // Active count after batch = 2 (live) + 1 (dst_new1) - 1 (a-old-1) + 1 (dst_new2) = 3 <= 3.
-        bypass.clock_skew_s.store(40, Ordering::SeqCst);
-        let mut tight_cfg = test_bypass_cfg(true, true);
-        tight_cfg
-            .profiles
-            .get_mut("lan")
-            .unwrap()
-            .temporary_allows
-            .max_active = 3;
-        edge.active.store(Arc::new(active(Arc::new(
-            DnsRuntime::build(Arc::new(tight_cfg)).unwrap(),
-        ))));
-        op0.ack_ok();
-
-        let op2 = tokio::time::timeout(Duration::from_secs(2), backend.recv())
-            .await
-            .expect("second new IP allow Ensure must proceed when active_after == 3")
-            .unwrap();
-        assert!(op2.is_ensure() && op2.key() == v4_pair_key(src1, dst_new2));
-        op2.ack_ok();
-
-        let views = req
-            .await
-            .unwrap()
-            .expect("batch must succeed when shortened allow drops active_after to max_active");
-        assert_eq!(views.len(), 3);
     }
 
     /// Transactional batch rollback uses the exact pre-grant monotonic shadow snapshot:
@@ -9058,7 +9088,7 @@ pub(crate) mod tests {
     async fn shortening_exemption_uses_pre_grant_live_allow_not_dns_only_coverage() {
         use crate::dns::{FwAddr, FwRequest};
 
-        use picket_api::edge_config::ProfileFirewall;
+        use picket_api::edge_config::NetworkFirewall;
 
         let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:77").unwrap();
         let dev = "aa:bb:cc:dd:ee:77";
@@ -9077,10 +9107,10 @@ pub(crate) mod tests {
         edge.neighbours.replace_on(&on_br0(&[(src1, mac1)]));
 
         // Case 1: `dst_dns` has ONLY 60s DNS coverage in shadow, while stored allow says 1800s.
-        let fw_cfg = ProfileFirewall {
+        let fw_cfg = NetworkFirewall {
             grace_s: 0,
             confirm_before_answer: false,
-            ..ProfileFirewall::default()
+            ..NetworkFirewall::default()
         };
         let dns_task = tokio::spawn({
             let fw = Arc::clone(&edge.fw);
@@ -9257,7 +9287,7 @@ pub(crate) mod tests {
             id: "g-000000000001".into(),
             source_addr: src.to_string(),
             link: Some(2),
-            device: None,
+            device: Some(crate::neighbours::format_mac(&mac1)),
             target: "ads.example".into(),
             subdomains: false,
             block_id: Some("blk00001".into()),
@@ -9305,8 +9335,6 @@ pub(crate) mod tests {
                     self_service: true,
                     max_duration: DurationStr::hours(1),
                     ips: true,
-                    max_active: 10,
-                    rate_per_hour: 50,
                 },
                 ..Default::default()
             },
@@ -9537,8 +9565,6 @@ pub(crate) mod tests {
                     self_service: true,
                     max_duration: DurationStr::hours(1),
                     ips: true,
-                    max_active: 10,
-                    rate_per_hour: 50,
                 },
                 ..Default::default()
             },
@@ -9597,7 +9623,7 @@ pub(crate) mod tests {
             id: "g-000000000010".into(),
             source_addr: shared_ll.to_string(),
             link: Some(2),
-            device: None,
+            device: Some(crate::neighbours::format_mac(&mac1)),
             target: "ll.example".into(),
             subdomains: false,
             block_id: None,
@@ -9609,7 +9635,7 @@ pub(crate) mod tests {
             id: "g-000000000011".into(),
             source_addr: shared4.to_string(),
             link: Some(3),
-            device: None,
+            device: Some(crate::neighbours::format_mac(&mac2)),
             target: "overlap.example".into(),
             subdomains: false,
             block_id: None,
@@ -9678,8 +9704,6 @@ pub(crate) mod tests {
                     self_service: true,
                     max_duration: DurationStr::hours(1),
                     ips: true,
-                    max_active: 10,
-                    rate_per_hour: 50,
                 },
                 ..Default::default()
             },
@@ -9916,8 +9940,6 @@ pub(crate) mod tests {
                         self_service: dest_bypass_enabled,
                         max_duration: DurationStr::secs(300),
                         ips: dest_bypass_enabled,
-                        max_active: 10,
-                        rate_per_hour: 50,
                     },
                     ..Default::default()
                 },
@@ -10031,5 +10053,114 @@ pub(crate) mod tests {
                 "br0 allow must be retired"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn none_network_does_not_bypass_restrictive_governing_profile() {
+        use picket_api::edge_config::{Profile, TemporaryAllows};
+        use picket_api::unifi::{Assignment, ClientAssignment, NetworkAssignment};
+
+        let mut cfg = test_bypass_cfg(false, false);
+        cfg.profiles.clear();
+        cfg.profiles.insert(
+            "restrictive".into(),
+            Profile {
+                dns_name: "restrictive".into(),
+                temporary_allows: TemporaryAllows {
+                    self_service: false,
+                    max_duration: picket_api::duration::DurationStr::secs(0),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        cfg.profiles.insert(
+            "named_ok".into(),
+            Profile {
+                dns_name: "named-ok".into(),
+                temporary_allows: TemporaryAllows {
+                    self_service: true,
+                    max_duration: picket_api::duration::DurationStr::hours(1),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let (_dir, edge, _bypass, rt) = build_offline_test_edge(&cfg);
+        let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:99").unwrap();
+        let ip_restrictive: IpAddr = "192.168.10.5".parse().unwrap();
+        let ip_none_net: IpAddr = "192.168.20.5".parse().unwrap();
+
+        let mut tbl = crate::dns::interfaces::Table::default();
+        tbl.names.insert(2, Arc::from("br0"));
+        tbl.names.insert(3, Arc::from("br10"));
+        let gw_r: IpAddr = "192.168.10.1".parse().unwrap();
+        let gw_n: IpAddr = "192.168.20.1".parse().unwrap();
+        tbl.addrs.insert(gw_r, 2);
+        tbl.addrs.insert(gw_n, 3);
+        tbl.nets.push((ipnet::IpNet::new(gw_r, 24).unwrap().trunc(), 2));
+        tbl.nets.push((ipnet::IpNet::new(gw_n, 24).unwrap().trunc(), 3));
+        edge.dns.interfaces.set_with_local_uncertainty(tbl, false);
+        edge.neighbours
+            .replace_on(&[(ip_restrictive, mac1, 2), (ip_none_net, mac1, 3)]);
+
+        let a = Assignment {
+            site: "default".into(),
+            generation: crate::testkit::GENERATION.into(),
+            adoption_known: true,
+            networks: vec![
+                NetworkAssignment {
+                    id: "net-restrictive".into(),
+                    subnets: vec!["192.168.10.1/24".into()],
+                    profile: Some("restrictive".into()),
+                    ..Default::default()
+                },
+                NetworkAssignment {
+                    id: "net-none".into(),
+                    subnets: vec!["192.168.20.1/24".into()],
+                    profile: Some(picket_api::unifi::NONE_PROFILE.into()),
+                    additional: vec!["named_ok".into()],
+                    ..Default::default()
+                },
+            ],
+            clients: vec![ClientAssignment {
+                mac: "aa:bb:cc:dd:ee:99".into(),
+                profiles: vec![],
+                allowed: vec!["named_ok".into()],
+            }],
+            ..Default::default()
+        };
+        crate::testkit::hold(&edge, a, CONFIG);
+
+        let active = edge.active();
+        let addrs: Vec<Scoped> = vec![(ip_restrictive, Some(2)), (ip_none_net, Some(3))];
+        let key = DeviceKey::Mac(mac1);
+        let gov = governing(&edge, &active, &rt, &key, &addrs);
+        assert!(!gov.missing_identity);
+        assert!(gov.any_missing_ordinary, "net-none lacks an ordinary profile");
+        assert!(
+            gov.profiles.iter().any(|p| p.id.as_ref() == "restrictive"),
+            "ordinary profile from restrictive network must be preserved"
+        );
+        let profs = allow_profiles(
+            &edge,
+            &active,
+            &rt,
+            &key,
+            &addrs,
+            &gov,
+            AllowKind::Dns,
+            Some("named_ok"),
+        )
+        .expect("named_ok is authorised");
+        assert!(
+            profs.iter().any(|p| p.id.as_ref() == "restrictive"),
+            "restrictive profile must remain in governing set"
+        );
+        let prof_refs: Vec<&ProfileRt> = profs.iter().map(|p| &**p).collect();
+        assert!(
+            limits(&prof_refs, AllowKind::Dns).is_none(),
+            "restrictive network denial must not be bypassed by None network"
+        );
     }
 }

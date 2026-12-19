@@ -146,14 +146,18 @@ export class Router {
         if (!c.ok) {
           return c;
         }
-        // A past `expires_at` revokes (api.md §6); 0 is past whatever either clock says.
+        // A past `expires_at` revokes; 0 is past whatever either clock says.
         sent.change = true;
-        const r = await c.value.patch([{ allow_id: req.allowId, expires_at: 0 }]);
+        const client = c.value;
+        const r = await client.patchPage([{ allow_id: req.allowId, expires_at: 0 }]);
         if (!r.ok) {
           return this.changeFailed(r.error);
         }
         this.deps.allowsChanged();
-        return listOf(c.value, r);
+        if (r.value.truncated) {
+          return listOf(client, await client.listAllows());
+        }
+        return ok({ allows: r.value.allows, skewMs: client.clock.skewMs });
       }
       case 'tabBlocks':
         return ok(await this.deps.tabBlocks(req.tabId));

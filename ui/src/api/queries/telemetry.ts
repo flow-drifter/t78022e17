@@ -93,15 +93,6 @@ export function useSeenDevicesPages(
   });
 }
 
-/** UniFi client snapshots from Core (`GET /api/ui/v1/unifi/clients`). */
-export function useUnifiClients(opts: { enabled?: boolean } = {}) {
-  return useQuery({
-    queryKey: qk.unifiClients,
-    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/unifi/clients", { signal })),
-    enabled: opts.enabled ?? true,
-  });
-}
-
 /** Devices reached by a profile in `[from, to)` (`GET /api/ui/v1/profiles/{id}/reach`). */
 export function useProfileReach(
   id: string | undefined,

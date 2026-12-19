@@ -102,7 +102,7 @@ fn read(read_id: &str, at: Timestamp, complete: bool, alias: &str) -> Value {
             ],
             "devices": [{"id": "d-1", "mac": "dd:00:00:00:00:01", "name": "Gateway", "type": "udm", "adoption": "adopted",
                          "is_gateway": true, "connected": true}],
-            "groups": [{"id": "g-kids", "name": "Picket:Profile:kids", "members": [MAC1]}],
+            "groups": [{"id": "g-kids", "name": "Picket:Default:kids", "members": [MAC1]}],
             "tags": [{"id": "t-infra", "name": "Infra", "members": ["dd:00:00:00:00:01"]}]
         }
     })
@@ -191,10 +191,10 @@ async fn assignment(edge: &FakeEdge, id: &str) -> Value {
     serde_json::from_slice(&bytes).unwrap()
 }
 
-/// The token a preview of `edge`'s bindings gives now.
-async fn token(c: &common::Core, edge: &str) -> String {
+/// The token a preview of `(edge, object)`'s bindings gives now.
+async fn token(c: &common::Core, edge: &str, object: &str) -> String {
     let inputs = picket_core::unifi::inputs(&c.state).await.unwrap();
-    picket_core::unifi::api::preview_token(&inputs, edge)
+    picket_core::unifi::api::preview_token(&inputs, edge, object)
 }
 
 /// Saves binding changes reviewed as `token`.
@@ -208,9 +208,24 @@ async fn save_with(c: &common::Core, token: &str, body: Value) -> (StatusCode, V
     .await
 }
 
-/// Saves binding changes to `edge` as a preview of its bindings now names them.
+/// Saves binding changes to `edge` as a preview of its target network's bindings now names them.
 async fn save_bindings(c: &common::Core, edge: &str, body: Value) -> (StatusCode, Value) {
-    let token = token(c, edge).await;
+    let inputs = picket_core::unifi::inputs(&c.state).await.unwrap();
+    let object = body["upsert"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .and_then(|u| u["object"].as_str())
+        .map(str::to_owned)
+        .or_else(|| {
+            body["delete"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(|id| id.as_str())
+                .and_then(|id| inputs.bindings.iter().find(|b| b.id == id))
+                .map(|b| b.object.clone())
+        })
+        .unwrap_or_else(|| "lan".to_owned());
+    let token = picket_core::unifi::api::preview_token(&inputs, edge, &object);
     save_with(c, &token, body).await
 }
 
@@ -449,6 +464,11 @@ async fn binding_saves_refuse_changes_made_since_the_preview() {
             .collect::<Vec<_>>()
     };
     let pair = |o: &str, p: &str| (o.to_owned(), p.to_owned());
+
+    // A preview token scoped to `lan` must be rejected if reused to save changes for `iot`.
+    let lan_preview = preview(upsert("lan", "home", Some(&lan["id"]))).await;
+    let (cross_st, cross_v) = save_with(&c, &token(&lan_preview), upsert("iot", "home", None)).await;
+    assert_eq!(cross_st, StatusCode::UNPROCESSABLE_ENTITY, "{cross_v}");
 
     // The same binding, changed by another operator since the preview.
     let to_kids = upsert("lan", "kids", Some(&lan["id"]));
@@ -1023,7 +1043,7 @@ async fn writes_are_accepted_by_the_controller_then_verified_by_a_read() {
         &c,
         &e1,
         &g1,
-        json!({"create_group": {"kind": "client_group", "name": "Picket:Profile:kids"}}),
+        json!({"create_group": {"kind": "client_group", "name": "Picket:Default:kids"}}),
     )
     .await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
@@ -1161,7 +1181,7 @@ async fn a_replaced_controller_inherits_nothing() {
         json!({"upsert": [{"id": lan["id"], "generation": generation, "edge": e1.id,
             "object": "lan", "profile": "home"}]})
     };
-    let save = format!("/unifi/bindings?token={}", token(&c, &e1.id).await);
+    let save = format!("/unifi/bindings?token={}", token(&c, &e1.id, "lan").await);
     for res in [
         send_ui(&c, Method::POST, &save, Some(confirm(&old))).await,
         post_write(
@@ -1401,7 +1421,7 @@ async fn groups_made_as_their_profile_is_deleted_are_deleted() {
     // One renamed to no profile's name is no longer deleted, so it is reported.
     let mut renamed = read("r3", Timestamp::now(), true, "Emma");
     renamed["site"] = shown["site"].take();
-    renamed["site"]["groups"][0]["name"] = json!("Picket:Profile:kidz");
+    renamed["site"]["groups"][0]["name"] = json!("Picket:Default:kidz");
     post_read(&c, &e1, &renamed).await;
     check(&c).await;
     let (_, alerts) = get(&c, "/alerts?kind=unifi_profile_object&state=open").await;
@@ -1411,7 +1431,7 @@ async fn groups_made_as_their_profile_is_deleted_are_deleted() {
         .iter()
         .map(|a| &a["details"]["name"])
         .collect();
-    assert_eq!(names, [&json!("Picket:Profile:kidz")], "{alerts}");
+    assert_eq!(names, [&json!("Picket:Default:kidz")], "{alerts}");
     assert!(
         alerts["items"][0]["title"]
             .as_str()
@@ -1507,13 +1527,16 @@ async fn every_profile_gets_its_groups_and_tags_and_a_deleted_one_loses_them() {
     };
     let mut all: Vec<String> = Vec::new();
     for p in ["default", "home", "kids"] {
-        for role in ["Profile", "Allow"] {
+        for role in ["Default", "Allow"] {
             for kind in ["client_group", "device_tag"] {
                 all.push(format!("{kind} Picket:{role}:{p}"));
             }
         }
     }
-    all.retain(|n| n != "client_group Picket:Profile:kids");
+    for kind in ["client_group", "device_tag"] {
+        all.push(format!("{kind} Picket:Default:none"));
+    }
+    all.retain(|n| n != "client_group Picket:Default:kids");
     all.sort();
     assert_eq!(names(&first, "create_group"), all, "all but the one it has");
     // Asked once, while they wait.
@@ -1525,10 +1548,10 @@ async fn every_profile_gets_its_groups_and_tags_and_a_deleted_one_loses_them() {
         let mut r = read(id, Timestamp::now(), true, "Emma");
         let mut lists = [vec![], vec![]];
         for p in ["default", "home", "kids"] {
-            for role in ["Profile", "Allow"] {
+            for role in ["Default", "Allow"] {
                 let name = format!("Picket:{role}:{p}");
                 for (list, prefix) in lists.iter_mut().zip(["g", "t"]) {
-                    let held = prefix == "g" && name == "Picket:Profile:kids";
+                    let held = prefix == "g" && name == "Picket:Default:kids";
                     let (id, members) = if held {
                         ("g-kids".to_owned(), vec![MAC1])
                     } else {
@@ -1537,6 +1560,11 @@ async fn every_profile_gets_its_groups_and_tags_and_a_deleted_one_loses_them() {
                     list.push(json!({"id": id, "name": name, "members": members}));
                 }
             }
+        }
+        for (list, prefix) in lists.iter_mut().zip(["g", "t"]) {
+            list.push(
+                json!({"id": format!("{prefix}-Default-none"), "name": "Picket:Default:none", "members": []}),
+            );
         }
         let [groups, tags] = lists;
         r["site"]["groups"] = json!(groups);
@@ -1596,7 +1624,7 @@ async fn every_profile_gets_its_groups_and_tags_and_a_deleted_one_loses_them() {
     ids.sort_unstable();
     assert_eq!(
         ids,
-        ["g-Allow-kids", "g-kids", "t-Allow-kids", "t-Profile-kids"],
+        ["g-Allow-kids", "g-kids", "t-Allow-kids", "t-Default-kids"],
         "{gone:?}"
     );
     let (_, alerts) = get(&c, "/alerts?kind=unifi_profile_object&state=open").await;
@@ -1627,7 +1655,7 @@ async fn every_profile_gets_its_groups_and_tags_and_a_deleted_one_loses_them() {
     let t = picket_api::time::format_micros(&Timestamp::now());
     (typed["started_at"], typed["observed_at"]) = (json!(t), json!(t));
     let groups = typed["site"]["groups"].as_array_mut().unwrap();
-    groups.push(json!({"id": "g-typed", "name": "Picket:Profile:kids", "members": []}));
+    groups.push(json!({"id": "g-typed", "name": "Picket:Default:kids", "members": []}));
     post_read(&c, &e1, &typed).await;
     check(&c).await;
     assert_eq!(asked(&c, &e1).await, []);
@@ -1651,7 +1679,7 @@ async fn an_untracked_group_and_a_failed_change_are_reported() {
         let (_, v) = get(&c, "/alerts?kind=unifi_profile_object&state=open").await;
         v["items"].as_array().unwrap().clone()
     };
-    post_read(&c, &e1, &with("r1", "picket:profile:Kids")).await;
+    post_read(&c, &e1, &with("r1", "picket:default:Kids")).await;
     check(&c).await;
     let alerts = open().await;
     assert_eq!(alerts.len(), 1, "{alerts:?}");
@@ -1662,7 +1690,7 @@ async fn an_untracked_group_and_a_failed_change_are_reported() {
             &json!(e1.id),
             &json!("client_group"),
             &json!("g-typo"),
-            &json!("picket:profile:Kids"),
+            &json!("picket:default:Kids"),
             &json!("untracked")
         )
     );
@@ -1716,7 +1744,7 @@ fn read_with_gone(read_id: &str, groups: &[&str]) -> Value {
         false => json!([known]),
     };
     site["groups"] = json!([
-        {"id": "g-kids", "name": "Picket:Profile:kids", "members": members("g-kids", MAC1)},
+        {"id": "g-kids", "name": "Picket:Default:kids", "members": members("g-kids", MAC1)},
         {"id": "g-tv", "name": "TV", "members": members("g-tv", MAC2)}
     ]);
     r
@@ -1771,7 +1799,7 @@ async fn a_group_member_without_a_record_is_an_alert_not_a_client() {
         ),
         "{a}"
     );
-    let kids = json!({"id": "g-kids", "name": "Picket:Profile:kids", "profile": "kids"});
+    let kids = json!({"id": "g-kids", "name": "Picket:Default:kids", "profile": "kids"});
     assert_eq!(a["details"]["mac"], GONE);
     assert_eq!(
         a["details"]["groups"],
@@ -2673,25 +2701,32 @@ async fn a_policy_is_turned_off_whatever_became_of_its_network() {
     vpn["purpose"] = json!("site-vpn");
     nets.push(vpn);
     post_read(&c, &e2, &r).await;
+    // IoT was confirmed deleted by a fresh complete inventory and is retired automatically
+    // (its policy is pruned from the edge config), while disabled LAN and routed VPN stay off_only.
     until("the new read's rows", || async {
         let rows = policies(&c, &format!("?edge={id2}")).await;
-        row(&rows, &id2, "iot")["name"].is_null()
+        !rows.iter().any(|r| r["edge"] == id2 && r["network"] == "iot")
+            && row(&rows, &id2, "lan")["off_only"] == true
     })
     .await;
     let rows = policies(&c, &format!("?edge={id2}")).await;
-    for n in ["lan", "iot", "vpn"] {
+    assert!(
+        !rows.iter().any(|r| r["edge"] == id2 && r["network"] == "iot"),
+        "deleted iot network policy should be reconciled away: {rows:?}"
+    );
+    for n in ["lan", "vpn"] {
         let r = row(&rows, &id2, n);
         assert_eq!(r["editable"], true, "{r}");
         assert_eq!(r["off_only"], true, "{r}");
         assert!(r["reason"].as_str().unwrap().contains("turned off"), "{r}");
     }
-    // Nothing but the default policy is taken for them.
+    // Nothing but the default policy is taken for disabled/routed networks.
     assert_error(
         send_policy_put(&c, &id2, &g, json!({"network": "lan", "destination": "monitor"})).await,
         StatusCode::CONFLICT,
         "network_disabled",
     );
-    for n in ["iot", "lan", "vpn"] {
+    for n in ["lan", "vpn"] {
         let v = put_policy(&c, &id2, &g, json!({"network": n})).await;
         assert_eq!(
             (v["network"].as_str(), v["policy"]["destination"].as_str()),
@@ -3479,10 +3514,10 @@ async fn superseded_session_heartbeat_does_not_request_conflict_refresh() {
     // Both stored and unstored paths must reject the superseded session without asking for a read.
     for interval in [Duration::ZERO, Duration::from_secs(600)] {
         c.state.edges.hub.set_heartbeat_interval(interval);
-        let accepted = picket_core::edges::status::on_heartbeat(&c.state, &reg, h1.id, "b1", hb.clone())
+        let outcome = picket_core::edges::status::on_heartbeat(&c.state, &reg, h1.id, "b1", hb.clone())
             .await
             .unwrap();
-        assert!(!accepted, "superseded session must be rejected");
+        assert!(!outcome.accepted, "superseded session must be rejected");
     }
     common::wait::settled(&c).await;
     assert!(
@@ -3646,7 +3681,7 @@ async fn multiple_gateways_refuse_gateway_effective_profiles() {
         {"id": "d-3", "mac": "dd:00:00:00:00:03", "name": "Switch", "type": "usw", "adoption": "adopted", "is_gateway": false, "connected": true}
     ]);
     r["site"]["tags"] = json!([
-        {"id": "t-home", "name": "Picket:Profile:home", "members": ["dd:00:00:00:00:01", "dd:00:00:00:00:02", "dd:00:00:00:00:03"]}
+        {"id": "t-home", "name": "Picket:Default:home", "members": ["dd:00:00:00:00:01", "dd:00:00:00:00:02", "dd:00:00:00:00:03"]}
     ]);
     let (st, v) = post_read(&c, &e1, &r).await;
     assert_eq!(st, StatusCode::OK, "{v}");
@@ -3925,7 +3960,7 @@ async fn deleting_and_recreating_profiles_frees_queued_unifi_writes() {
     // the temporary profiles below queue CreateGroup writes, and deleting `gone` queues DeleteGroup.
     let mut r1 = read("r-845-1", Timestamp::now(), true, "Emma");
     for (p, idx) in [("default", 0), ("home", 1), ("kids", 2), ("gone", 3)] {
-        for (role, prefix) in [("prof", "Picket:Profile"), ("allow", "Picket:Allow")] {
+        for (role, prefix) in [("prof", "Picket:Default"), ("allow", "Picket:Allow")] {
             let name = format!("{prefix}:{p}");
             let groups = r1["site"]["groups"].as_array_mut().unwrap();
             if !groups.iter().any(|g| g["name"] == name) {
@@ -3937,6 +3972,14 @@ async fn deleting_and_recreating_profiles_frees_queued_unifi_writes() {
             }
         }
     }
+    r1["site"]["groups"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": "g-prof-none", "name": "Picket:Default:none", "members": []}));
+    r1["site"]["tags"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": "t-prof-none", "name": "Picket:Default:none", "members": []}));
     put_entity(&c, "profiles", "gone", json!({"id": "gone", "name": "gone"})).await;
     post_read(&c, &e1, &r1).await;
 
@@ -4018,13 +4061,13 @@ async fn deleting_and_recreating_profiles_frees_queued_unifi_writes() {
     assert!(
         queued
             .iter()
-            .any(|(_, op)| op["delete_group"]["name"] == "Picket:Profile:gone"),
+            .any(|(_, op)| op["delete_group"]["name"] == "Picket:Default:gone"),
         "valid DeleteGroup must remain deliverable: {queued:?}"
     );
     assert!(
         queued
             .iter()
-            .any(|(_, op)| op["create_group"]["name"] == "Picket:Profile:fresh"),
+            .any(|(_, op)| op["create_group"]["name"] == "Picket:Default:fresh"),
         "automatic writes must immediately reuse released capacity: {queued:?}"
     );
 
@@ -4037,7 +4080,7 @@ async fn deleting_and_recreating_profiles_frees_queued_unifi_writes() {
     assert!(
         !queued_after_recreate
             .iter()
-            .any(|(_, op)| op["delete_group"]["name"] == "Picket:Profile:gone"),
+            .any(|(_, op)| op["delete_group"]["name"] == "Picket:Default:gone"),
         "recreating profile must expire its queued DeleteGroup: {queued_after_recreate:?}"
     );
 

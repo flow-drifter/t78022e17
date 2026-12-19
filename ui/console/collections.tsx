@@ -173,11 +173,12 @@ function standaloneIssue(e: Data["edges"][number]) {
 function standaloneDeviceRow(d: Extract<Data["unifi"][number], { standalone: Data["edges"][number] }>, kind: string): Row {
   const e = d.standalone;
   const issue = standaloneIssue(e);
+  const guardNeedsAttention = e.guard.status === "Not installed" || e.guard.status === "Failed";
   return {
     id: d.id,
-    search: [e.name, d.id, e.id, "gateway no controller", e.guard.status, issue].join(" "),
+    search: [e.name, d.id, e.id, "gateway no controller", !e.online && !e.lastSeen ? "never connected" : "", e.guard.status, issue].join(" "),
     values: { type: [kind], guard: [e.guard.status] },
-    tags: [e.online ? "Online" : "Offline", "Gateways", ...(issue || e.guard.status === "Not installed" ? ["Needs attention"] : [])],
+    tags: [e.online ? "Online" : "Offline", "Gateways", ...(issue || guardNeedsAttention ? ["Needs attention"] : [])],
     cells: [
       deviceCell(d, issue),
       cell(kind),
@@ -189,7 +190,7 @@ function standaloneDeviceRow(d: Extract<Data["unifi"][number], { standalone: Dat
       cell(-1, "—"),
       cell(-1, "—"),
       cell(-1, "—"),
-      timeCell(e.lastSeen / 1000, relativeTime(e.lastSeen / 1000, undefined, { inline: true })),
+      e.lastSeen ? timeCell(e.lastSeen / 1000, relativeTime(e.lastSeen / 1000, undefined, { inline: true })) : cell(0, <span className="muted">Never connected</span>),
     ],
   };
 }
@@ -229,7 +230,8 @@ function stationDeviceRow(
   const gateway = data.edges.find((e) => e.id === d.edge);
   const edge = isGateway ? gateway : undefined;
   const issue = stationIssue(data.active(d.edge), data.grantRequest(d), edge, gateway?.connection?.site);
-  const needsAttention = Boolean(issue || edge?.guard.status === "Not installed" || !p || (p.refusal && !isPolicyRefusal(p.refusal)));
+  const guardNeedsAttention = edge?.guard.status === "Not installed" || edge?.guard.status === "Failed";
+  const needsAttention = Boolean(issue || guardNeedsAttention || !p || (p.refusal && !isPolicyRefusal(p.refusal)));
   const tags = [
     onlineNow ? "Online" : "Offline",
     ...(needsAttention ? ["Needs attention"] : []),
@@ -346,7 +348,7 @@ function networksTable(data: Data, byProfile: FilterGroup): Table {
     groups: [byProfile],
     rows: data.networks.map((n) => {
       const id = mainBinding(n)?.profile;
-      const count = data.clients.filter((d) => asClient(d).network_id === n.id).length;
+      const count = data.clients.filter((d) => d.edge === n.edge && asClient(d).network_id === n.id).length;
       const live = data.active(n.edge);
       const paused =
         n.bindings.some((b) => b.state === "controller_changed") ||

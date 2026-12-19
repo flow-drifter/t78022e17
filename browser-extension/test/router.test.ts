@@ -289,6 +289,7 @@ describe('message passing from a page', () => {
       [503, { error: { code: 'clock', message: 'not synced' } }, false],
       [503, { error: { code: 'busy', message: 'too many' } }, false],
       [503, { error: { code: 'unavailable', message: 'no config' } }, false],
+      [503, { error: { code: 'limit', message: 'allow store full' } }, false],
       [503, { error: { code: 'overloaded', message: 'try later' } }, true], // a proxy's code
       [504, null, true],
     ];
@@ -355,6 +356,43 @@ describe('message passing from a page', () => {
     expect(await send({ type: 'endAllow', allowId: 'a-0123' })).toEqual({ ok: true, value: { allows: [], skewMs: 0 } });
     expect(fetch.mock.calls[0]?.[1].method).toBe('PATCH');
     expect(JSON.parse(fetch.mock.calls[0]?.[1].body as string)).toEqual([{ allow_id: 'a-0123', expires_at: 0 }]);
+  });
+
+  it('refreshes paginated allows when revoking on a busy device returns a truncated PATCH response', async () => {
+    const all = Array.from({ length: 650 }, (_, i) => ({
+      allow_id: `a-${String(i).padStart(4, '0')}`,
+      kind: 'dns',
+      target: `busy${String(i)}.example`,
+      expires_at: 2_000_000_000,
+    }));
+    const remaining = all.filter((a) => a.allow_id !== 'a-0649');
+    const { fetch } = setup((url, init) => {
+      if (init.method === 'PATCH') {
+        return new Response(JSON.stringify(remaining.slice(0, 500)), {
+          status: 200,
+          headers: { 'content-type': 'application/json', 'x-picket-truncated': 'true' },
+        });
+      }
+      if (url.includes('cursor=a-0499')) {
+        return Response.json(remaining.slice(500));
+      }
+      return new Response(JSON.stringify(remaining.slice(0, 500)), {
+        status: 200,
+        headers: {
+          'content-type': 'application/json',
+          'x-picket-next-cursor': 'a-0499',
+          'x-picket-truncated': 'true',
+        },
+      });
+    });
+    await configure();
+    const res = await send({ type: 'endAllow', allowId: 'a-0649' });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.value.allows).toHaveLength(649);
+      expect(res.value.allows.some((a) => a.allow_id === 'a-0649')).toBe(false);
+    }
+    expect(fetch.mock.calls.map((c) => c[1].method)).toEqual(['PATCH', 'GET', 'GET']);
   });
 
   it("lists a tab's blocked hosts", async () => {

@@ -412,8 +412,9 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
             local_core_url,
         )),
         convergence: ArcSwap::from_pointee(ConvergenceStatus::default()),
+        guard: Arc::new(arc_swap::ArcSwapOption::empty()),
         fetch_now,
-        heartbeat_now: Notify::new(),
+        heartbeat_now: Arc::new(Notify::new()),
         secrets,
         update_result: tuning.update_result.clone(),
         stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -763,6 +764,7 @@ fn spawn_background_tasks(
 fn spawn_external_health_and_ap_guard(edge: &Arc<Edge>, tuning: &Tuning, is_trial: bool) {
     let c = Arc::clone(&edge.conditions);
     let s = Arc::clone(&edge.external_health);
+    let g = Arc::clone(&edge.guard);
     let clk = Arc::clone(&edge.clock);
     let hb_edge = Arc::clone(edge);
     let on_change: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -780,6 +782,7 @@ fn spawn_external_health_and_ap_guard(edge: &Arc<Edge>, tuning: &Tuning, is_tria
             crate::external_health::run(
                 Arc::clone(&c),
                 Arc::clone(&s),
+                Arc::clone(&g),
                 Arc::clone(&clk),
                 Arc::clone(&on_change),
                 t.clone(),

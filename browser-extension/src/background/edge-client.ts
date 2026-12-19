@@ -18,7 +18,9 @@ import {
   MAX_BODY,
   MAX_ENTRIES,
   MAX_ID_LENGTH,
+  NEXT_CURSOR_HEADER,
   ok,
+  TRUNCATED_HEADER,
   type AllowEntry,
   type AllowView,
   type ApiError,
@@ -30,12 +32,16 @@ import { isObj, type SessionArea } from './session';
 
 export type FetchLike = (input: string, init: RequestInit) => Promise<Response>;
 
-/** Largest allow list read (max_active is 50 by default; this leaves ample room). */
+/** Largest single-page allow list read (edge paginates at 500 allows per page, well under 1 MiB). */
 export const MAX_RESPONSE = 1 << 20;
 /** Largest error body read. */
 const MAX_ERROR_BODY = 16 * 1024;
-/** Most allows kept from one reply. */
-const MAX_ALLOWS = 10_000;
+/** Most allows collected across all pages of a listing (matches edge MAX_ALLOWS). */
+const MAX_ALLOWS = 50_000;
+/** Page size requested on follow-up pagination requests. */
+const PAGE_LIMIT = 500;
+/** Maximum pages fetched for one listing (500 * 100 = 50,000 allows). */
+const MAX_PAGES = 100;
 export const API_TIMEOUT_MS = 10_000;
 export const PROBE_TIMEOUT_MS = 5_000;
 
@@ -319,6 +325,18 @@ function jsonOf(bytes: Uint8Array): unknown {
   }
 }
 
+function appendUniqueAllows(out: AllowView[], seen: Set<string>, page: readonly AllowView[]): void {
+  for (const a of page) {
+    if (out.length >= MAX_ALLOWS) {
+      break;
+    }
+    if (!seen.has(a.allow_id)) {
+      seen.add(a.allow_id);
+      out.push(a);
+    }
+  }
+}
+
 export class EdgeClient {
   readonly origin: string;
   readonly clock: EdgeClock;
@@ -336,20 +354,36 @@ export class EdgeClient {
     this.randomId = opts.randomId ?? (() => crypto.getRandomValues(new Uint16Array(1))[0] ?? 0);
   }
 
-  /** `GET /v1/temporary-allows`: this device's active allows. */
-  listAllows(): Promise<Result<AllowView[]>> {
-    return this.api('GET', null);
+  /** `GET /v1/temporary-allows`: this device's active allows across all cursor pages. */
+  async listAllows(): Promise<Result<AllowView[]>> {
+    const out: AllowView[] = [];
+    const seen = new Set<string>();
+    let cursor: string | null = null;
+    for (let page = 0; page < MAX_PAGES && out.length < MAX_ALLOWS; page++) {
+      const query = cursor === null ? '' : `?limit=${String(PAGE_LIMIT)}&cursor=${encodeURIComponent(cursor)}`;
+      const r = await this.apiPage('GET', null, query);
+      if (!r.ok) {
+        return r;
+      }
+      appendUniqueAllows(out, seen, r.value.allows);
+      const next = r.value.nextCursor;
+      if (next === null || next.length === 0 || next === cursor) {
+        break;
+      }
+      cursor = next;
+    }
+    return ok(out);
   }
 
   /**
    * The edge's time in Unix seconds, to compute an `expires_at` from. When the clock has no fresh
-   * sample (a new background script, or the last reply too long ago), a `GET` learns it first.
-   * If even that reply carries no usable `Date`, the edge's time is unknown: an error, never this
-   * device's clock, which may be off by any amount (the edge would then clamp or reject the allow).
+   * sample (a new background script, or the last reply too long ago), a lightweight `GET` learns
+   * it first. If even that reply carries no usable `Date`, the edge's time is unknown: an error,
+   * never this device's clock, which may be off by any amount.
    */
   async edgeNowS(): Promise<Result<number>> {
     if (!(await this.clock.fresh())) {
-      const r = await this.listAllows();
+      const r = await this.apiPage('GET', null, '?limit=1');
       if (!r.ok) {
         return r;
       }
@@ -361,9 +395,15 @@ export class EdgeClient {
   }
 
   /** `PATCH /v1/temporary-allows`: creates or re-times the entries given; a past `expires_at` revokes. */
-  patch(entries: readonly AllowEntry[]): Promise<Result<AllowView[]>> {
+  async patch(entries: readonly AllowEntry[]): Promise<Result<AllowView[]>> {
+    const r = await this.patchPage(entries);
+    return r.ok ? ok(r.value.allows) : r;
+  }
+
+  /** `PATCH /v1/temporary-allows`, also reporting whether the edge truncated the active allow list. */
+  patchPage(entries: readonly AllowEntry[]): Promise<Result<{ allows: AllowView[]; truncated: boolean }>> {
     const bad = checkEntries(entries);
-    return bad === null ? this.api('PATCH', entries) : Promise.resolve(fail(bad));
+    return bad === null ? this.apiPage('PATCH', entries, '') : Promise.resolve(fail(bad));
   }
 
   /** Sends one DoH probe (a GET, uncached, with OPT and the extension header). */
@@ -402,7 +442,11 @@ export class EdgeClient {
     });
   }
 
-  private api(method: 'GET' | 'PATCH', entries: readonly AllowEntry[] | null): Promise<Result<AllowView[]>> {
+  private apiPage(
+    method: 'GET' | 'PATCH',
+    entries: readonly AllowEntry[] | null,
+    query: string,
+  ): Promise<Result<{ allows: AllowView[]; nextCursor: string | null; truncated: boolean }>> {
     const headers: Record<string, string> = { Accept: 'application/json' };
     const init: RequestInit = { method, headers };
     if (entries !== null) {
@@ -413,7 +457,7 @@ export class EdgeClient {
       headers['Content-Type'] = 'application/json';
       init.body = body;
     }
-    return this.exchange(`${this.origin}${ALLOWS_PATH}`, init, this.timeoutMs, async (r) => {
+    return this.exchange(`${this.origin}${ALLOWS_PATH}${query}`, init, this.timeoutMs, async (r) => {
       // Any 2xx did what was asked; only a 200's allow list is promised, so another 2xx (or an
       // unreadable 200) leaves what is in effect unknown.
       if (r.status < 200 || r.status > 299) {
@@ -426,7 +470,13 @@ export class EdgeClient {
         return fail({ kind: 'bad_response', status: r.status, message: 'reply too large' });
       }
       const allows = parseAllows(jsonOf(raw));
-      return allows === null ? fail({ kind: 'bad_response', status: r.status, message: 'not an allow list' }) : ok(allows);
+      if (allows === null) {
+        return fail({ kind: 'bad_response', status: r.status, message: 'not an allow list' });
+      }
+      const rawCursor = r.headers.get(NEXT_CURSOR_HEADER)?.trim();
+      const nextCursor = rawCursor !== undefined && rawCursor.length > 0 ? rawCursor : null;
+      const truncated = r.headers.get(TRUNCATED_HEADER)?.trim().toLowerCase() === 'true' || nextCursor !== null;
+      return ok({ allows, nextCursor, truncated });
     });
   }
 

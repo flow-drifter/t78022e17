@@ -1523,6 +1523,32 @@ async fn healthz_with_edges() {
     .await
     .unwrap();
     assert_eq!(get(&c, "/healthz?edges=1", None).await.status(), StatusCode::OK);
+    // Guard state NotInstalled makes /healthz?edges=1 unhealthy; Unknown and Enforcing stay healthy.
+    let (db, id3) = (c.state.db.clone(), id.clone());
+    db.write(move |conn| {
+        conn.execute(
+            "UPDATE edge_status SET guard_state = 'not_installed' WHERE edge_id = ?1",
+            [&id3],
+        )?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        get(&c, "/healthz?edges=1", None).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let (db, id4) = (c.state.db.clone(), id.clone());
+    db.write(move |conn| {
+        conn.execute(
+            "UPDATE edge_status SET guard_state = 'unknown' WHERE edge_id = ?1",
+            [&id4],
+        )?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(get(&c, "/healthz?edges=1", None).await.status(), StatusCode::OK);
     let db = c.state.db.clone();
     db.write(move |conn| {
         conn.execute(

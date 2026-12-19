@@ -489,6 +489,10 @@ export type AllEdges = 'all';
  * A temporary allow core asked an edge to make.
  */
 export type AllowGrant = {
+    /**
+     * Refused: the alert created for this refusal, when recorded.
+     */
+    alert_id?: number | null;
     block_id?: string | null;
     /**
      * The device the record named (client name or MAC).
@@ -507,13 +511,13 @@ export type AllowGrant = {
     record: string;
     /**
      * Refused: the edge's code, `limit` (the edge holds as many allows as it keeps),
-     * `max_active` (the device has as many as its profiles permit), `bypass_off` (a profile
-     * governing the device doesn't permit temporary allows now), `unknown_device` (the address
+     * `bypass_off` (a profile governing the device doesn't permit temporary allows now),
+     * `profile_gone` (the block's profile was deleted), `unknown_device` (the address
      * belongs to another device now) or `invalid`.
      */
     refusal?: string | null;
     /**
-     * When the edge reported it made or refused it.
+     * When the edge reported it made or refused it (or when core refused it on a profile change).
      */
     reported_at?: string | null;
     requested_at: string;
@@ -1543,7 +1547,7 @@ export type ClientView = {
     network_id?: string | null;
     oui?: string | null;
     /**
-     * Its profile: one, unless someone put it in several `Picket:Profile:` groups or tags in
+     * Its profile: one, unless someone put it in several `Picket:Default:` groups or tags in
      * UniFi.
      */
     profiles: Array<string>;
@@ -2154,7 +2158,7 @@ export type DeviceView = {
     model?: string;
     name?: string;
     /**
-     * Its profile: one, unless someone put it in several `Picket:Profile:` groups or tags in
+     * Its profile: one, unless someone put it in several `Picket:Default:` groups or tags in
      * UniFi.
      */
     profiles: Array<string>;
@@ -2282,6 +2286,17 @@ export type Discoveries = {
      * The selected files without a feed, by reason (`GET …/skipped` lists them).
      */
     skipped: SkippedCounts;
+};
+
+/**
+ * One DNS, DoT or DoH listener endpoint reported by an edge.
+ */
+export type DnsEndpoint = {
+    addresses?: Array<string>;
+    bind: string;
+    bound: boolean;
+    id: string;
+    proto: ListenerProto;
 };
 
 /**
@@ -2894,12 +2909,20 @@ export type EdgeStatusView = {
      * last heartbeat says (#248); null before one that says.
      */
     diag_log?: DiagLog | null;
+    /**
+     * Active DNS, DoT and DoH endpoints as last reported in heartbeat.
+     */
+    dns_endpoints: Array<DnsEndpoint>;
     edge: string;
     events: Array<EventView>;
     /**
      * Positive external health status and versions reported by gateway and AP guards.
      */
     external_health: Array<ExternalHealthEntry>;
+    /**
+     * Typed Picket Guard installation and health status as last reported in heartbeat.
+     */
+    guard?: GuardStatus | null;
     /**
      * What the edge last reported it keeps.
      */
@@ -4067,6 +4090,17 @@ export type FileSelect = {
 };
 
 /**
+ * Global destination-firewall settings shared across all gateways and networks.
+ */
+export type FirewallSettings = {
+    /**
+     * Seconds a destination-firewall entry stays open after the DNS answer's TTL expires
+     * (0–86,400, default 120).
+     */
+    grace_s?: number;
+};
+
+/**
  * The fleet view.
  */
 export type FleetRollout = {
@@ -4245,6 +4279,55 @@ export type GroupRef = {
 };
 
 export type GroupStrategy = 'fastest' | 'failover';
+
+/**
+ * Installation and health state of `picket-unifi-guard` on a UniFi gateway.
+ */
+export type GuardState = 'ok' | 'repaired' | 'failed' | 'not_installed' | 'unknown';
+
+/**
+ * Typed Picket Guard status reported by `picket-edge` in heartbeats and exposed by Core.
+ */
+export type GuardStatus = {
+    /**
+     * Last completed self-test time (RFC 3339 UTC), when known from a fresh report.
+     */
+    checked_at?: string | null;
+    /**
+     * Current self-test failures (bounded).
+     */
+    failures?: Array<string>;
+    /**
+     * Result of the independent local installation probe (`Some(true)` installed,
+     * `Some(false)` confirmed absent, `None` unknown).
+     */
+    installed?: boolean | null;
+    /**
+     * Time of the most recent repair (RFC 3339 UTC), when known.
+     */
+    last_repair_at?: string | null;
+    /**
+     * Guard operating mode (`enforce` or `monitor`), when known from a fresh report.
+     */
+    mode?: string | null;
+    /**
+     * Cumulative repair count from the latest fresh report.
+     */
+    repair_count?: number | null;
+    /**
+     * Most recent repaired issues (bounded).
+     */
+    repaired_issues?: Array<string>;
+    state?: GuardState;
+    /**
+     * Short summary from the latest fresh report.
+     */
+    summary?: string | null;
+    /**
+     * Guard release version, when known from a fresh report.
+     */
+    version?: string | null;
+};
 
 export type HeavyQueue = {
     running?: QueueJob | null;
@@ -4968,6 +5051,8 @@ export type ListenerCertView = {
     root?: string | null;
     state: ListenerCertState;
 };
+
+export type ListenerProto = 'dot' | 'doh' | 'dns';
 
 /**
  * A page of a provider's listing (S3 ListObjectsV2 semantics in the UI API's envelope): the
@@ -6029,6 +6114,44 @@ export type NamedView = {
 };
 
 /**
+ * Outcome of repairing an unexpected DNS redirect gap (distinguished from planned changes).
+ */
+export type NatRepair = {
+    /**
+     * When the unexpected gap was first detected (RFC 3339 UTC).
+     */
+    detected_at?: string;
+    /**
+     * True when controller read-back, gateway helper TCP/UDP coverage and UniFi firewall order
+     * are all confirmed for this network and family.
+     */
+    fully_verified?: boolean;
+    /**
+     * Controller generation under which this repair gap was detected.
+     */
+    generation?: string;
+    /**
+     * Time protection was verified restored after confirmed or possible DNS exposure (RFC 3339 UTC).
+     */
+    protected_at?: string | null;
+    /**
+     * True only when UniFi gateway `:53` firewall policies and ordering held uninterrupted
+     * across the gap.
+     */
+    uninterrupted_protection?: boolean;
+    /**
+     * Earliest time DNS protection may have been missing (RFC 3339 UTC), set when gateway
+     * firewall coverage was not verified uninterrupted across the gap.
+     */
+    unprotected_from?: string | null;
+    /**
+     * When controller read-back, gateway TCP/UDP coverage and UniFi firewall order were all
+     * verified again (RFC 3339 UTC).
+     */
+    verified_at?: string | null;
+};
+
+/**
  * The edge's answer for one intent; core adds one per rule still to clean up.
  */
 export type NatResult = {
@@ -6053,9 +6176,21 @@ export type NatResult = {
      */
     key?: string;
     /**
-     * The marker of that rule (in its description): what a cleanup is dismissed by.
+     * Internal tracking key for this rule (used to dismiss unproven/released rules).
      */
     marker?: string | null;
+    /**
+     * The UniFi network id of the intent, when reported by the edge.
+     */
+    network?: string | null;
+    /**
+     * Present when an unexpected gap was detected or repaired for this network and family.
+     */
+    repaired?: NatRepair | null;
+    /**
+     * Predictable description of the managed redirect rule (`PicketEdge:DNS:<name>:IPv4`).
+     */
+    rule_description?: string | null;
     /**
      * The controller id of the rule Picket owns under this key.
      */
@@ -6085,13 +6220,25 @@ export type Neighbour = {
 };
 
 /**
- * One UniFi network's IPv6 DNS and destination access in an edge's settings.
+ * One UniFi network's IPv6 DNS and destination firewall policy in an edge's settings.
  */
 export type NetworkPolicy = {
+    /**
+     * Admit destination firewall entries from DNS answers on this network.
+     */
+    add_entries?: boolean;
+    /**
+     * Wait for firewall acknowledgement before answering under `enforce`.
+     */
+    confirm_before_answer?: boolean;
     /**
      * Destination access: whether DNS answers open the network's UniFi block.
      */
     destination?: FwMode;
+    /**
+     * Requesting-device (`per_device`) or shared (`whole_network`) destination firewall scope.
+     */
+    granularity?: FwGranularity;
     /**
      * What happens to its IPv6 DNS while the network has a DNS profile.
      */
@@ -6100,6 +6247,10 @@ export type NetworkPolicy = {
      * The network's controller id (`_id`): a rename keeps the policy.
      */
     network: string;
+    /**
+     * Behaviour when the destination firewall set is full (`reply_anyway` or `servfail`).
+     */
+    on_full?: OnFull;
 };
 
 /**
@@ -6219,8 +6370,10 @@ export type NotLoadedPart = {
 
 /**
  * What a client group or device tag of Picket's does for its members. Its whole meaning is its
- * name, the prefix and a profile's exact id: `Picket:Profile:kids`. Picket makes both, of both
- * kinds, for every profile on every controller, and owns the prefixes.
+ * name, the prefix and a profile's exact immutable id: `Picket:Default:kids` (or `Picket:Default:none`
+ * to disable ordinary DNS while keeping explicit `Picket:Allow:<id>` permissions). Picket makes both
+ * roles of both kinds for every profile on every controller, plus `Picket:Default:none`, and owns the
+ * prefixes.
  */
 export type ObjectRole = 'profile' | 'allow';
 
@@ -7027,7 +7180,6 @@ export type ProfileDef = {
      * immutable internal id.
      */
     dns_name?: string;
-    firewall?: ProfileFirewall;
     forward_zones?: Array<string>;
     /**
      * Internal identifier that never changes; UniFi groups and tags, policy tags (`$ctag`),
@@ -7088,23 +7240,6 @@ export type ProfileDefPage = {
  */
 export type ProfileDraft = {
     [key: string]: unknown;
-};
-
-export type ProfileFirewall = {
-    add_entries?: boolean;
-    /**
-     * Where the edge's firewall decides what the client reaches (its interface is in
-     * `enforce` and it isn't exempt), an answer carrying addresses leaves only once the helper
-     * has confirmed every firewall entry the answer needs, for at least as long as the client
-     * holds the answer; otherwise the client gets SERVFAIL, a full set included whatever
-     * `on_full` says. Off: the answer leaves after `firewall.ack_wait_ms`, confirmed or not.
-     * Needs `add_entries`. With it, an entry is held one second longer than the answer's TTL
-     * and `grace_s`.
-     */
-    confirm_before_answer?: boolean;
-    grace_s?: number;
-    granularity?: FwGranularity;
-    on_full?: OnFull;
 };
 
 /**
@@ -8925,6 +9060,7 @@ export type Settings = {
     edge_api?: EdgeApiSettings;
     edge_dns?: EdgeDnsSettings;
     feeds?: FeedsSettings;
+    firewall?: FirewallSettings;
     lanca?: LancaSettings;
     lists?: ListsSettings;
     lookups?: LookupsSettings;
@@ -9071,6 +9207,16 @@ export type SettingsPatch = {
          * The most feeds one feed provider may have.
          */
         max_per_provider?: number | null;
+    };
+    /**
+     * Global destination-firewall settings shared across all gateways and networks.
+     */
+    firewall?: {
+        /**
+         * Seconds a destination-firewall entry stays open after the DNS answer's TTL expires
+         * (0–86,400, default 120).
+         */
+        grace_s?: number | null;
     };
     lanca?: {
         /**
@@ -9491,7 +9637,7 @@ export type StateSpan = {
 };
 
 /**
- * One edge's status summary (online/offline, open conditions).
+ * One edge's status summary (online/offline, open conditions, version, Guard health, DNS endpoints).
  */
 export type StatusSummary = {
     /**
@@ -9503,7 +9649,19 @@ export type StatusSummary = {
      * Open conditions as last reported (`[{kind, key?, since, detail?}]`).
      */
     conditions: unknown;
+    /**
+     * Active DNS, DoT and DoH endpoints as last reported in heartbeat.
+     */
+    dns_endpoints: Array<DnsEndpoint>;
     edge: string;
+    /**
+     * Edge release version as last reported in hello.
+     */
+    edge_version?: string | null;
+    /**
+     * Typed Picket Guard installation and health summary as last reported in heartbeat.
+     */
+    guard?: GuardStatus | null;
     last_seen?: string | null;
     /**
      * While the edge is offline: the time `edge_offline`'s delay is counted from (its last
@@ -9680,9 +9838,10 @@ export type TempAllowView = {
 
 export type TemporaryAllows = {
     ips?: boolean;
-    max_active?: number;
+    /**
+     * Maximum duration (1m–72h, or 0s to deny).
+     */
     max_duration?: Duration;
-    rate_per_hour?: number;
     self_service?: boolean;
 };
 
@@ -10972,7 +11131,7 @@ export type ListAlertsData = {
         /**
          * An alert kind.
          */
-        kind?: 'dnssec_bogus' | 'upstream_disagrees' | 'category_answered' | 'category_blocked' | 'broad_allow' | 'upstream_invalid_spike' | 'edge_key_mismatch' | 'feed_rules_dropped' | 'feed_redirect_added' | 'ui_auth_failures' | 'edge_offline' | 'edge_update_failed' | 'edge_activation_failed' | 'recovery_unavailable' | 'edge_listener_failed' | 'edge_upstream_down' | 'edge_spool_evicting' | 'edge_memory_low' | 'edge_fw_set_full' | 'edge_fw_repairs' | 'edge_fw_ack_late' | 'edge_fw_drift' | 'edge_helper_unreachable' | 'edge_ssd_unavailable' | 'edge_diag_off_ssd' | 'edge_spool_off_ssd' | 'edge_cold_unchecked' | 'edge_crash_loop' | 'edge_panic' | 'edge_redirect_missing' | 'edge_unifi_conflict' | 'edge_fw_layout_unknown' | 'edge_fw_catch_all' | 'edge_helper_disabled' | 'edge_page_file_refetched' | 'edge_tls_version_refused' | 'edge_firmware_unsupported' | 'edge_firmware_check_failed' | 'edge_secrets_unavailable' | 'edge_oom_killed' | 'edge_unifi_assignment' | 'edge_unifi_nat' | 'edge_unifi_controller' | 'edge_unifi_assignment_conflict' | 'unifi_read_failed' | 'unifi_snapshot_stale' | 'unifi_snapshot_expired' | 'unifi_profile_object' | 'unifi_member_without_client' | 'edge_proxy_unreachable' | 'edge_external_health_failed' | 'edge_external_health_repaired' | 'edge_ap_guard_deploy_failed' | 'proxy_unreachable' | 'release_invalid' | 'feed_provider_down' | 'feed_down' | 'feed_stale' | 'feed_added' | 'sqs_queue_down' | 'feed_provider_listing_incomplete' | 'feed_limit_reached' | 'feed_held' | 'feed_rebuilt' | 'bundle_build_failed' | 'bundle_over_budget' | 'bundle_cold_share' | 'broad_block' | 'allow_override' | 'bundle_guardrail' | 'safety_finding' | 'lookup_provider_down' | 'lookup_provider_auth_failed' | 'lookup_self_test_failed' | 'dnssec_unavailable' | 'crosscheck_paused' | 'lanca_listener_other_root' | 'trust_store_certificate_expiring' | 'trust_store_certificate_expired' | 'attribution_mismatch' | 'attribution_unavailable' | 'wire_mismatch' | 'transition_false_block' | 'transition_false_allow' | 'core_disk_low' | 'alert_evidence_full';
+        kind?: 'dnssec_bogus' | 'upstream_disagrees' | 'category_answered' | 'category_blocked' | 'broad_allow' | 'upstream_invalid_spike' | 'edge_key_mismatch' | 'feed_rules_dropped' | 'feed_redirect_added' | 'ui_auth_failures' | 'edge_offline' | 'edge_update_failed' | 'edge_activation_failed' | 'recovery_unavailable' | 'edge_listener_failed' | 'edge_upstream_down' | 'edge_spool_evicting' | 'edge_memory_low' | 'edge_fw_set_full' | 'edge_fw_repairs' | 'edge_fw_ack_late' | 'edge_fw_drift' | 'edge_helper_unreachable' | 'edge_ssd_unavailable' | 'edge_diag_off_ssd' | 'edge_spool_off_ssd' | 'edge_cold_unchecked' | 'edge_crash_loop' | 'edge_panic' | 'edge_redirect_missing' | 'edge_unifi_conflict' | 'edge_fw_layout_unknown' | 'edge_fw_catch_all' | 'edge_helper_disabled' | 'edge_page_file_refetched' | 'edge_tls_version_refused' | 'edge_firmware_unsupported' | 'edge_firmware_check_failed' | 'edge_secrets_unavailable' | 'edge_oom_killed' | 'edge_unifi_assignment' | 'edge_unifi_nat' | 'edge_unifi_controller' | 'edge_unifi_assignment_conflict' | 'unifi_read_failed' | 'unifi_snapshot_stale' | 'unifi_snapshot_expired' | 'unifi_profile_object' | 'unifi_member_without_client' | 'edge_proxy_unreachable' | 'edge_external_health_failed' | 'edge_external_health_repaired' | 'edge_ap_guard_deploy_failed' | 'guard_missing' | 'network_cleanup_failed' | 'dns_redirect_repaired' | 'temporary_allow_refused' | 'dns_redirect_exposure' | 'proxy_unreachable' | 'release_invalid' | 'feed_provider_down' | 'feed_down' | 'feed_stale' | 'feed_added' | 'sqs_queue_down' | 'feed_provider_listing_incomplete' | 'feed_limit_reached' | 'feed_held' | 'feed_rebuilt' | 'bundle_build_failed' | 'bundle_over_budget' | 'bundle_cold_share' | 'broad_block' | 'allow_override' | 'bundle_guardrail' | 'safety_finding' | 'lookup_provider_down' | 'lookup_provider_auth_failed' | 'lookup_self_test_failed' | 'dnssec_unavailable' | 'crosscheck_paused' | 'lanca_listener_other_root' | 'trust_store_certificate_expiring' | 'trust_store_certificate_expired' | 'attribution_mismatch' | 'attribution_unavailable' | 'wire_mismatch' | 'transition_false_block' | 'transition_false_allow' | 'core_disk_low' | 'alert_evidence_full';
         /**
          * Items per page (default 100, 1 to 500; else 400).
          */
@@ -20167,6 +20326,7 @@ export interface components {
     DiagSeverity: DiagSeverity;
     DiagSource: DiagSource;
     Discoveries: Discoveries;
+    DnsEndpoint: DnsEndpoint;
     DnsState: DnsState;
     DnssecAudit: DnssecAudit;
     DnssecEvent: DnssecEvent;
@@ -20246,6 +20406,7 @@ export interface components {
     FileBody: FileBody;
     FilePrefix: FilePrefix;
     FileSelect: FileSelect;
+    FirewallSettings: FirewallSettings;
     FleetRollout: FleetRollout;
     FlushRequest: FlushRequest;
     FormatInfo: FormatInfo;
@@ -20265,6 +20426,8 @@ export interface components {
     GroupMemberHealth: GroupMemberHealth;
     GroupRef: GroupRef;
     GroupStrategy: GroupStrategy;
+    GuardState: GuardState;
+    GuardStatus: GuardStatus;
     HeavyQueue: HeavyQueue;
     HelloInfo: HelloInfo;
     HistoryEntry: HistoryEntry;
@@ -20307,6 +20470,7 @@ export interface components {
     ListViewList: ListViewList;
     ListenerCertState: ListenerCertState;
     ListenerCertView: ListenerCertView;
+    ListenerProto: ListenerProto;
     ListingPage: ListingPage;
     ListingSummary: ListingSummary;
     ListsSettings: ListsSettings;
@@ -20355,6 +20519,7 @@ export interface components {
     NamedState: NamedState;
     NamedVersion: NamedVersion;
     NamedView: NamedView;
+    NatRepair: NatRepair;
     NatResult: NatResult;
     NatState: NatState;
     Neighbour: Neighbour;
@@ -20414,7 +20579,6 @@ export interface components {
     ProfileDef: ProfileDef;
     ProfileDefPage: ProfileDefPage;
     ProfileDraft: ProfileDraft;
-    ProfileFirewall: ProfileFirewall;
     ProfileLookupScopes: ProfileLookupScopes;
     ProfileMember: ProfileMember;
     ProfileObject: ProfileObject;

@@ -336,7 +336,10 @@ test("embedded live UI completes first login, short password setup, theme save, 
   assert.equal(await page.locator("a .time-trigger").count(), 0);
 
   await page.goto(core.adminUrl + "/networks");
-  await page.getByText("Networks is not connected yet").waitFor();
+  await page.getByRole("heading", { name: "Networks" }).waitFor();
+
+  await page.goto(core.adminUrl + "/feeds");
+  await page.getByText("Feeds is not connected yet").waitFor();
 
   await page.goto(core.adminUrl + "/does-not-exist");
   await page.getByRole("heading", { name: "Page not found", level: 1 }).waitFor();

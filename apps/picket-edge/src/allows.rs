@@ -27,12 +27,39 @@ use crate::fsutil::{self, WriteOpts};
 use crate::logs::{LogProducer, placeholder_header};
 use std::sync::PoisonError;
 
-const MAX_FILE: u64 = 16 << 20;
-/// Most allows kept (50 per device by default; a bounded total over all devices).
+/// Persistence file size ceiling for `allows.json` (32 MiB covers `MAX_ALLOWS` active entries
+/// while keeping reads bounded). Enforced both on load and before every atomic write so a busy
+/// device can never persist a file that would fail to reload after restart.
+pub const MAX_FILE: u64 = 32 << 20;
+/// Shared Edge capacity across all devices (bounded total).
 pub const MAX_ALLOWS: usize = 50_000;
 /// First and largest wait before writing a file that lags the memory again (policy choice).
 const FLUSH_FIRST: Duration = Duration::from_secs(1);
 const FLUSH_MAX: Duration = Duration::from_secs(60);
+
+/// Returned when serialising `allows.json` would exceed [`MAX_FILE`].
+#[derive(Debug)]
+pub struct PersistenceLimitError {
+    pub bytes: usize,
+    pub max: u64,
+}
+
+impl std::fmt::Display for PersistenceLimitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "allow store exceeds persistence limit ({} > {} bytes)",
+            self.bytes, self.max
+        )
+    }
+}
+
+impl std::error::Error for PersistenceLimitError {}
+
+/// True when `err` indicates `allows.json` reached the [`MAX_FILE`] persistence size cap.
+pub fn is_persistence_limit(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<PersistenceLimitError>().is_some()
+}
 
 /// The file's shape.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -151,6 +178,12 @@ impl AllowsStore {
     fn write_file(&self, f: &AllowsFile) -> Result<()> {
         let mut bytes = serde_json::to_vec(f)?;
         bytes.push(b'\n');
+        if bytes.len() as u64 > MAX_FILE {
+            return Err(anyhow::Error::new(PersistenceLimitError {
+                bytes: bytes.len(),
+                max: MAX_FILE,
+            }));
+        }
         fsutil::atomic_write(&self.path, &bytes, WriteOpts::mode(0o600))
             .map_err(|e| anyhow!("writing {}: {}", self.path.display(), crate::diag::cap(e)))?;
         self.dirty.store(false, Ordering::Release);
@@ -634,5 +667,33 @@ pub(crate) mod tests {
         assert_eq!(v["top_future"], true);
         assert_eq!(v["allows"][0]["future"]["x"], 1);
         assert_eq!(v["allows"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn write_file_enforces_max_file_bound_before_atomic_write() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("allows.json");
+        let (logs, _rx) = LogProducer::new("b".into(), Arc::default());
+        let s = AllowsStore::load(&p, logs);
+        s.upsert(allow("a-small", AllowKind::Dns, 3600)).unwrap();
+        let before = std::fs::read(&p).unwrap();
+
+        // A single allow carrying an oversized extra payload that serialises past MAX_FILE must
+        // fail BEFORE touching the existing allows.json on disk.
+        let mut huge = allow("a-huge", AllowKind::Dns, 3600);
+        huge.extra.insert(
+            "pad".into(),
+            serde_json::json!("x".repeat(usize::try_from(MAX_FILE).unwrap() + 1024)),
+        );
+        let err = s.upsert(huge).unwrap_err();
+        assert!(
+            err.to_string().contains("persistence limit"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&p).unwrap(),
+            before,
+            "existing allows.json must stay intact when write exceeds MAX_FILE"
+        );
     }
 }

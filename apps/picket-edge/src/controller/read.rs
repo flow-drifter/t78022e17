@@ -876,7 +876,7 @@ mod tests {
             groups: Some(vec![
                 WGroup {
                     id: "g1".into(),
-                    name: "Picket:Profile:kids".into(),
+                    name: "Picket:Default:kids".into(),
                     kind: CLIENTS.into(),
                     members: Some(vec![
                         "aa:bb:cc:dd:ee:01".into(),

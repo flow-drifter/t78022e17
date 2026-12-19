@@ -19,10 +19,10 @@ describe("core's profiles and edges for the tests (#71)", () => {
   });
 
   it("take a served profile's or edge's intent to be what differs from what it inherits", () => {
-    const p = profileView({ id: "kids", name: "Kids", block: ["b"], query_log: "none", firewall: { grace_s: 120, add_entries: false } });
-    expect(p.stored).toEqual({ id: "kids", name: "Kids", block: ["b"], query_log: "none", firewall: { add_entries: false } });
+    const p = profileView({ id: "kids", name: "Kids", block: ["b"], query_log: "none", temporary_allows: { max_duration: "1d", self_service: true } });
+    expect(p.stored).toEqual({ id: "kids", name: "Kids", block: ["b"], query_log: "none", temporary_allows: { self_service: true } });
     expect(p.provenance.query_log?.source).toBe("override");
-    expect(p.provenance["firewall.grace_s"]?.source).toBe("default");
+    expect(p.provenance["temporary_allows.max_duration"]?.source).toBe("default");
     const e = edgeView({ id: "e1", name: "e1", key: "SHA256:x", cache: { size_mib: 32, stale_ttl_s: 30 }, firewall: { ack_wait_ms: 20 }, unifi: { networks: [{ network: "lan", destination: "enforce" }] } });
     expect(e.provenance["cache.size_mib"]?.source).toBe("override");
     expect(e.provenance.overlay_budget_mib?.source).toBe("default");
@@ -32,10 +32,10 @@ describe("core's profiles and edges for the tests (#71)", () => {
   });
 
   it("keep an intent as core keeps it: a partial leaf whole, no empty object, and core's log retention (#71)", () => {
-    const p = profileIntentView({ id: "p", ttl: { max: 60 }, block_response: { type: "nxdomain" }, firewall: {}, query_log: "all" });
+    const p = profileIntentView({ id: "p", ttl: { max: 60 }, block_response: { type: "nxdomain" }, temporary_allows: {}, query_log: "all" });
     expect(p.stored).toEqual({ id: "p", ttl: { min: 0, max: 60 }, block_response: { type: "nxdomain", ttl: 10 }, query_log: "all" });
     expect(p.provenance.query_log?.source).toBe("override");
-    expect(p.provenance["firewall.grace_s"]?.source).toBe("default");
+    expect(p.provenance["temporary_allows.max_duration"]?.source).toBe("default");
     expect(edgeRetentionH("2d")).toBe(48);
     expect(edgeRetentionH("90m")).toBe(2);
     expect(edgeRetentionH("10s")).toBe(1);

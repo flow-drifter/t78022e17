@@ -483,7 +483,7 @@ pub fn prune_deletions(c: &mut Connection) -> CoreResult<()> {
                         .any(|(k, l)| *k == d.kind && l.iter().any(|g| g.id == d.id))
                 });
             let again = match ObjectRole::of(&d.name) {
-                Some((_, p)) => profile_exists(&tx, p)?,
+                Some((role, p)) => valid_object(&tx, role, p)?,
                 None => true,
             };
             if gone || again {
@@ -1031,7 +1031,12 @@ fn still_wanted(c: &Connection, op: &WriteOp) -> rusqlite::Result<bool> {
         WriteOp::CreateGroup { name, .. } | WriteOp::MergeGroups { name, .. } => (name, false),
         WriteOp::DeleteGroup { name, .. } => (name, true),
         WriteOp::SetProfiles { profile, allowed, .. } => {
-            for p in profile.iter().chain(allowed) {
+            if let Some(p) = profile
+                && !valid_object(c, ObjectRole::Profile, p)?
+            {
+                return Ok(false);
+            }
+            for p in allowed {
                 if !profile_exists(c, p)? {
                     return Ok(false);
                 }
@@ -1042,8 +1047,18 @@ fn still_wanted(c: &Connection, op: &WriteOp) -> rusqlite::Result<bool> {
             return Ok(true);
         }
     };
-    let profile = ObjectRole::of(name).map_or("", |(_, p)| p);
-    Ok(profile_exists(c, profile)? != deletes)
+    let exists = match ObjectRole::of(name) {
+        Some((role, profile)) => valid_object(c, role, profile)?,
+        None => false,
+    };
+    Ok(exists != deletes)
+}
+
+pub fn valid_object(c: &Connection, role: ObjectRole, profile: &str) -> rusqlite::Result<bool> {
+    if role == ObjectRole::Profile && profile == picket_api::unifi::NONE_PROFILE {
+        return Ok(true);
+    }
+    profile_exists(c, profile)
 }
 
 pub fn profile_exists(c: &Connection, id: &str) -> rusqlite::Result<bool> {

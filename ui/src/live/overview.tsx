@@ -6,7 +6,9 @@ import { useOpenAlerts } from "@/api/queries/alerts";
 import { useEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
 import { useMetricsRange } from "@/api/queries/metrics";
-import { useLogTotals, useSeenDevices, useUnifiClients } from "@/api/queries/telemetry";
+import { useLogTotals, useSeenDevices } from "@/api/queries/telemetry";
+import { useUnifiClients } from "@/api/queries/unifi";
+import { connectionWords } from "@/features/edges/facts";
 import {
   buildOverviewDnsMetrics,
   buildOverviewRecordChanges,
@@ -19,6 +21,7 @@ import {
 import { escapeControl } from "@/lib/text";
 import { ChartFilters, ChartTotal } from "../../console/chart-filters";
 import { ChangeChart, ChartBars, type ChartPart, type ChartPoint } from "../../console/charts";
+import { guardDisplay } from "./edges";
 import {
   AlertIcon,
   FactList,
@@ -512,7 +515,9 @@ function GatewaysCard({ go }: Readonly<{ go: Go }>) {
         ) : (
           edges.slice(0, 6).map((e) => {
             const id = e.id ?? "";
-            const statusText = e.status?.online ? "Online" : "Offline";
+            const conn = connectionWords(e.status?.online, e.status?.last_seen);
+            const guard = guardDisplay(e.status?.guard);
+            const statusText = `${conn.word} · Guard: ${guard.label}`;
             return (
               <LinkRow
                 key={id}

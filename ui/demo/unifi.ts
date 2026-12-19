@@ -10,10 +10,11 @@ import type { SeenDevice } from "../src/api/types";
 import type { Answer } from "./api";
 import { intents } from "./intents";
 import type { DemoState } from "./seed";
+import { getEdgeDns } from "./system";
 
-// The full group name cannot collide with a profile ID. It represents an
-// explicit refusal while keeping the network's DNS redirect in effect.
-export const NO_DEFAULT = "Picket:Default:none";
+// Reserved profile ID representing an explicit refusal of default DNS while keeping the
+// network's DNS redirect in effect (mapped to UniFi group/tag `Picket:Default:none`).
+export const NO_DEFAULT = "none";
 const home = "e-home";
 const office = "e-office";
 const cabin = "e-cabin";
@@ -219,92 +220,235 @@ function policyKey(edge: string, generation: string, network: string) {
   return JSON.stringify([edge, generation, network]);
 }
 
+function dnsListenerPort(s: DemoState): number | null {
+  return getEdgeDns(s).port;
+}
+
+function isDefaultPolicy(p: NetworkPolicy): boolean {
+  return (p.destination ?? "off") === "off" &&
+    (p.ipv6 ?? "reject") === "reject" &&
+    (p.add_entries ?? true) === true &&
+    (p.granularity ?? "per_device") === "per_device" &&
+    (p.on_full ?? "reply_anyway") === "reply_anyway" &&
+    (p.confirm_before_answer ?? false) === false;
+}
+
 function policies(s: DemoState, status: StatusView, now: number): PolicyRow[] {
   return status.edges.flatMap(e => {
     const settings = s.edges.find(x => x.def.id === e.edge)?.def.unifi;
+    const dnsPort = dnsListenerPort(s);
     return s.unifi.networks.filter(n => n.edge === e.edge).map(n => {
       const policy: NetworkPolicy = settings?.networks?.find(p => p.network === n.id) ??
         { network: n.id ?? "", destination: "off", ipv6: "reject" };
       const redirect = s.unifi.bindings.some(b => b.edge === e.edge && b.object === n.id && !b.additional && b.state === "active");
       const dns = redirect ? "redirect" : "off";
       const suspended = s.unifi.suspended.has(policyKey(e.edge, n.generation, policy.network)) && settings?.networks?.some(p => p.network === n.id);
+      const host = n.subnets?.[0]?.split("/")[0]?.trim() || null;
+      const ipv4Target = redirect && host && dnsPort !== null ? `${host}:${dnsPort}` : null;
+      const verified = redirect && e.state === "active" && !suspended && ipv4Target !== null;
       return {
         edge: e.edge, generation: n.generation, network: n.id ?? "", name: n.name, policy, redirect,
         editable: true, off_only: false, status_at: iso(now - 30000),
         suspended: suspended ? "Confirm this policy on the replacement controller." : null,
-        nat: redirect ? [{ family: "ipv4", state: "verified", at: now / 1000 }] : [],
+        nat: verified ? [{ family: "ipv4", state: "verified", at: now / 1000 }] : [],
         status: suspended || e.state !== "active" ? null : { ...policy, redirect, families: (["ipv4","ipv6"] as const).map(family => ({
           family, destination: policy.destination === "off" ? "off" : "active",
           dns: redirect && family === "ipv6" && policy.ipv6 === "reject" ? "reject" : dns,
-          target: redirect && family === "ipv4" ? n.subnets?.[0]?.split("/")[0] + ":5340" : null,
+          target: family === "ipv4" ? ipv4Target : null,
         })) },
       } satisfies PolicyRow;
     });
   });
 }
 
+function bindingToken(u: Inventory, scope: { edge: string; object: string }): string {
+  return `${assignment(u)}:${scope.edge}:${scope.object}`;
+}
+
+function resolveUpsertScope(
+  u: Inventory,
+  edit: NonNullable<BindingChanges["upsert"]>[number],
+): { edge: string; object: string } | "bad_scope" | "missing" {
+  if (edit.id) {
+    const existing = u.bindings.find(b => b.id === edit.id);
+    if (!existing) return "missing";
+    if (existing.edge !== edit.edge || existing.object !== edit.object) return "bad_scope";
+  }
+  return { edge: edit.edge, object: edit.object };
+}
+
+function bindingScope(u: Inventory, change: BindingChanges): { edge: string; object: string } | "bad_scope" | "missing" {
+  let scope: { edge: string; object: string } | null = null;
+  const take = (next: { edge: string; object: string }): boolean => {
+    if (scope === null) { scope = next; return true; }
+    return scope.edge === next.edge && scope.object === next.object;
+  };
+  for (const id of change.delete ?? []) {
+    const existing = u.bindings.find(b => b.id === id);
+    if (!existing) return "missing";
+    if (!take({ edge: existing.edge, object: existing.object })) return "bad_scope";
+  }
+  for (const edit of change.upsert ?? []) {
+    const resolved = resolveUpsertScope(u, edit);
+    if (typeof resolved === "string") return resolved;
+    if (!take(resolved)) return "bad_scope";
+  }
+  return scope ?? "bad_scope";
+}
+
+function bindingConflicts(next: BindingView[], old: number, binding: BindingView): boolean {
+  return next.some(
+    (b, at) =>
+      at !== old &&
+      b.edge === binding.edge &&
+      b.object === binding.object &&
+      ((!b.additional && !binding.additional) || b.profile === binding.profile),
+  );
+}
+
+function applyBindingEdit(
+  u: Inventory,
+  next: BindingView[],
+  edit: NonNullable<BindingChanges["upsert"]>[number],
+  i: number,
+  now: number,
+): boolean {
+  const row = u.networks.find(r => r.id === edit.object && r.edge === edit.edge);
+  if (!row || edit.generation !== u.controllers[edit.edge]?.generation) return false;
+  if (edit.additional && edit.profile === NO_DEFAULT) return false;
+  const old = next.findIndex(b => b.id === edit.id);
+  const prev = old >= 0 ? next[old] : undefined;
+  if (old < 0 && edit.id) return false;
+  if (prev && (prev.edge !== edit.edge || prev.object !== edit.object)) return false;
+  const binding: BindingView = {
+    ...edit,
+    id: edit.id ?? "new-" + u.revision + "-" + i,
+    state: "active",
+    additional: !!edit.additional,
+    name: row.name,
+    name_at_bind: row.name ?? edit.object,
+    renamed: false,
+    created_at: prev?.created_at ?? iso(now),
+    updated_at: iso(now),
+  };
+  if (bindingConflicts(next, old, binding)) return false;
+  if (old < 0) next.push(binding);
+  else next[old] = binding;
+  return true;
+}
+
 function editBindings(u: Inventory, change: BindingChanges, now: number) {
   const next = u.bindings.filter(b => !change.delete?.includes(b.id));
   for (const [i, edit] of (change.upsert ?? []).entries()) {
-    const row = u.networks.find(r => r.id === edit.object && r.edge === edit.edge);
-    if (!row || edit.generation !== u.controllers[edit.edge]?.generation) return null;
-    const old = next.findIndex(b => b.id === edit.id);
-    const binding: BindingView = {
-      ...edit, id: edit.id ?? "new-" + u.revision + "-" + i, state: "active", additional: !!edit.additional,
-      name: row.name, name_at_bind: row.name ?? edit.object, renamed: false,
-      created_at: next[old]?.created_at ?? iso(now), updated_at: iso(now),
-    };
-    if (old < 0 && edit.id) return null;
-    if (next.some((b, at) => at !== old && b.edge === binding.edge &&
-      b.object === binding.object &&
-      ((!b.additional && !binding.additional) || b.profile === binding.profile))) return null;
-    if (old < 0) next.push(binding);
-    else next[old] = binding;
+    if (!applyBindingEdit(u, next, edit, i, now)) return null;
   }
-  if (next.some(b => b.additional && !next.some(parent => parent.edge === b.edge && parent.object === b.object && !parent.additional))) return null;
-  return next;
+  const hasOrphanAdditional = next.some(
+    b => b.additional && !next.some(parent => parent.edge === b.edge && parent.object === b.object && !parent.additional),
+  );
+  return hasOrphanAdditional ? null : next;
 }
 
-function preview(u: Inventory, bindings: BindingView[], edge: string): PreviewView {
+function preview(u: Inventory, bindings: BindingView[], scope: { edge: string; object: string }): PreviewView {
+  const { edge } = scope;
   const before = assignment(u);
+  const token = bindingToken(u, scope);
   const old = u.bindings.filter(b => b.edge === edge);
   const next = bindings.filter(b => b.edge === edge);
-  const changes = u.stations.filter(d => d.edge === edge).flatMap(d => {
+  const networkChanges = u.networks.filter(n => n.edge === edge && n.enabled).flatMap(n => {
+    const synth: Station = {
+      edge, generation: n.generation, id: n.id ?? "", mac: "", name: n.name ?? n.id ?? "",
+      network_id: n.id, profiles: [], allowed: [], effective: [],
+    };
+    const a = access(synth, old, before, edge), b = access(synth, next, before, edge);
+    if (JSON.stringify(a) === JSON.stringify(b)) return [];
+    return [{ kind: "network", id: n.id ?? "", name: n.name, before: a, after: b }];
+  });
+  const stationChanges = u.stations.filter(d => d.edge === edge).flatMap(d => {
     const a = access(d, old, before, edge), b = access(d, next, before, edge);
     if (JSON.stringify(a) === JSON.stringify(b)) return [];
     return [{ kind: isDevice(d) ? "device" : "client", id: d.mac, name: d.name, before: a, after: b }];
   });
-  return { bindings, edges: [{ edge, read_id: before, token: before, before, changes, truncated: false }] };
+  return { bindings, edges: [{ edge, read_id: before, token, before, changes: [...networkChanges, ...stationChanges], truncated: false }] };
+}
+
+function sameProfileSet(a: readonly string[], b: readonly string[]): boolean {
+  const sa = [...new Set(a)].sort((x, y) => x.localeCompare(y));
+  const sb = [...new Set(b)].sort((x, y) => x.localeCompare(y));
+  return sa.length === sb.length && sa.every((v, i) => v === sb[i]);
+}
+
+function renameStillInEffect(u: Inventory, edge: string, mac: string, name: string | undefined, device: boolean): boolean {
+  const d = u.stations.find(s => s.edge === edge && s.mac === mac && isDevice(s) === device);
+  if (!d) return false;
+  const fallback = isDevice(d) ? d.model || "" : d.hostname || mac;
+  return d.name === (name || fallback);
+}
+
+function writeStillInEffect(u: Inventory, w: WriteView): boolean {
+  const op = w.op;
+  if ("rename_client" in op) {
+    return renameStillInEffect(u, w.edge, op.rename_client.mac, op.rename_client.name, false);
+  }
+  if ("rename_device" in op) {
+    return renameStillInEffect(u, w.edge, op.rename_device.mac, op.rename_device.name, true);
+  }
+  if ("set_profiles" in op) {
+    const d = u.stations.find(s => s.edge === w.edge && s.mac === op.set_profiles.mac);
+    if (!d) return false;
+    const expectedProfiles = op.set_profiles.profile ? [op.set_profiles.profile] : [];
+    const expectedAllowed = (op.set_profiles.allowed ?? []).filter(p => p !== op.set_profiles.profile);
+    return sameProfileSet(d.profiles, expectedProfiles) && sameProfileSet(d.allowed, expectedAllowed);
+  }
+  return true;
+}
+
+function withActivation(u: Inventory, w: WriteView, status: StatusView): WriteView {
+  const inEffect = writeStillInEffect(u, w);
+  return {
+    ...w,
+    activation: status.edges
+      .filter(e => e.edge === w.edge)
+      .map(e => ({ edge: e.edge, active: e.state === "active" && inEffect })),
+  };
+}
+
+function applyWriteOp(u: Inventory, edge: string, op: WriteBody["op"]): { ok: WriteOp } | { err: Answer } {
+  if ("rename_client" in op) {
+    const client = u.stations.find(d => d.edge === edge && d.mac === op.rename_client.mac);
+    if (!client || isDevice(client)) return { err: refuse("Client unavailable.") };
+    client.name = op.rename_client.name || client.hostname || client.mac;
+    return { ok: op };
+  }
+  if ("rename_device" in op) {
+    const device = u.stations.find(d => d.edge === edge && d.mac === op.rename_device.mac);
+    if (!device || !isDevice(device)) return { err: refuse("Device unavailable.") };
+    device.name = op.rename_device.name || device.model || "";
+    return { ok: op };
+  }
+  if ("remove_member" in op) {
+    return { err: refuse("Every group member has a client record.") };
+  }
+  const { mac, profile, allowed = [] } = op.set_profiles;
+  if (allowed.includes(NO_DEFAULT)) return { err: refuse("none cannot be granted as an additional profile.") };
+  const d = u.stations.find(d => d.edge === edge && d.mac === mac);
+  if (!d) return { err: refuse("Device unavailable.") };
+  d.profiles = profile ? [profile] : [];
+  d.allowed = allowed.filter(p => p !== profile);
+  return { ok: { set_profiles: { kind: isDevice(d) ? "device_tag" : "client_group", mac, profile, allowed: d.allowed } } };
 }
 
 function write(u: Inventory, { op, generation, edge }: WriteBody, status: StatusView, now: number): Answer {
   const controller = u.controllers[edge];
   if (generation !== controller?.generation) return refuse("Controller writes unavailable.");
+  const applied = applyWriteOp(u, edge, op);
+  if ("err" in applied) return applied.err;
   const id = "change-" + u.revision;
-  let made: WriteOp;
-  if ("rename_client" in op) {
-    const client = u.stations.find(d => d.edge === edge && d.mac === op.rename_client.mac);
-    if (!client || isDevice(client)) return refuse("Client unavailable.");
-    client.name = op.rename_client.name || client.hostname || client.mac;
-    made = op;
-  } else if ("rename_device" in op) {
-    const device = u.stations.find(d => d.edge === edge && d.mac === op.rename_device.mac);
-    if (!device || !isDevice(device)) return refuse("Device unavailable.");
-    device.name = op.rename_device.name || device.model || "";
-    made = op;
-  } else if ("remove_member" in op) {
-    return refuse("Every group member has a client record.");
-  } else {
-    const { mac, profile, allowed = [] } = op.set_profiles;
-    const d = u.stations.find(d => d.edge === edge && d.mac === mac);
-    if (!d) return refuse("Device unavailable.");
-    d.profiles = profile ? [profile] : [];
-    d.allowed = allowed.filter(p => p !== profile);
-    made = { set_profiles: { kind: isDevice(d) ? "device_tag" : "client_group", mac, profile, allowed: d.allowed } };
-  }
   u.revision++;
-  const receipt: WriteView = { id, generation, edge, op: made, state: "verified", requested_at: iso(now), verified_at: iso(now),
-    activation: status.edges.filter(e => e.edge === edge).map(e => ({ edge: e.edge, active: e.state === "active" })) };
+  const receipt: WriteView = withActivation(
+    u,
+    { id, generation, edge, op: applied.ok, state: "verified", requested_at: iso(now), verified_at: iso(now), activation: [] },
+    status,
+  );
   u.writes.unshift(receipt);
   return ok(receipt, 202);
 }
@@ -323,7 +467,7 @@ function readInventory(s: DemoState, resource: string, id: string | undefined, q
       return c ? ok(c) : { status: 404, body: { error: { code: "not_found", message: "The edge has no controller." } } };
     }
     case "status": return ok(status);
-    case "writes": return ok(u.writes.filter(w => !edge || w.edge === edge));
+    case "writes": return ok(u.writes.filter(w => !edge || w.edge === edge).slice(0, 200).map(w => withActivation(u, w, status)));
     case "bindings": return ok(bindings);
     case "profile-usage": return ok(s.profiles.map(p => {
       const rows = bindings.filter(b => b.profile === p.id);
@@ -375,13 +519,21 @@ function replaceController(s: DemoState, edge: string, generation: string) {
   u.writes = u.writes.filter(w => w.edge !== edge);
 }
 
+export function rotateControllersForSecret(s: DemoState, secretName: string, now: number) {
+  const u = s.unifi;
+  for (const c of Object.values(u.controllers)) {
+    if (c.api_key_secret !== secretName) continue;
+    const generation = "demo-" + ++u.revision;
+    replaceController(s, c.edge, generation);
+    u.controllers[c.edge] = { ...c, generation, updated_at: iso(now) };
+  }
+}
+
 function configureController(s: DemoState, method: string, edge: string, body: unknown, now: number, revision: string | null): Answer {
   const u = s.unifi;
   if (!s.edges.some(e => e.def.id === edge)) return refuse("No such edge.");
   if (method === "DELETE") {
-    if (!u.controllers[edge]) return { status: 404, body: { error: { code: "not_found", message: "The edge has no controller." } } };
-    delete u.controllers[edge];
-    return ok(undefined, 204);
+    return { status: 405, body: { error: { code: "method_not_allowed", message: "Controller disconnection is not supported; replace the controller settings instead." } } };
   }
   if (method !== "PUT") return refuse("Invalid controller change.");
   const c = body as ControllerBody;
@@ -412,22 +564,43 @@ function configureController(s: DemoState, method: string, edge: string, body: u
 function savePolicy(s: DemoState, request: NetworkPolicyBody, status: StatusView, now: number): Answer {
   const settings = s.edges.find(e => e.def.id === request.edge)?.def.unifi;
   const connected = status.edges.find(e => e.edge === request.edge);
-  if (!settings || request.generation !== connected?.controller.generation ||
-    !s.unifi.networks.some(n => n.id === request.policy.network && n.edge === request.edge)) return refuse("Refresh the network.");
+  if (request.policy.confirm_before_answer && request.policy.add_entries === false) {
+    return { status: 422, body: { error: { code: "invalid", message: "confirm_before_answer requires add_entries" } } };
+  }
+  const hasNetwork = s.unifi.networks.some(n => n.id === request.policy.network && n.edge === request.edge);
+  const clearing = isDefaultPolicy(request.policy);
+  if (!settings || request.generation !== connected?.controller.generation || (!hasNetwork && !clearing)) {
+    return refuse("Refresh the network.");
+  }
   s.unifi.suspended.delete(policyKey(request.edge, request.generation, request.policy.network));
-  settings.networks = [...(settings.networks ?? []).filter(p => p.network !== request.policy.network), request.policy];
+  const kept = (settings.networks ?? []).filter(p => p.network !== request.policy.network);
+  settings.networks = clearing ? kept : [...kept, request.policy];
   const intent = intents(s, "edges").get(request.edge);
   if (intent) intent.unifi = structuredClone(settings);
-  return ok(policies(s, status, now).find(p => p.edge === request.edge && p.network === request.policy.network));
+  const row = policies(s, status, now).find(p => p.edge === request.edge && p.network === request.policy.network);
+  return ok(row ?? {
+    edge: request.edge, generation: request.generation, network: request.policy.network,
+    policy: request.policy, redirect: false, editable: true, off_only: !hasNetwork,
+    suspended: null, nat: [], status: null, status_at: null,
+  });
 }
 
 function previewBindings(u: Inventory, change: BindingChanges, now: number): Answer {
-  const target = change.upsert?.[0] ?? u.bindings.find(b => b.id === change.delete?.[0]);
+  const scope = bindingScope(u, change);
+  if (scope === "bad_scope") return { status: 400, body: { error: { code: "bad_request", message: "Preview changes must cover one network on one gateway." } } };
+  if (scope === "missing") return refuse("Refresh the assignment.");
   const next = editBindings(u, change, now);
-  return next && target ? ok(preview(u, next, target.edge)) : refuse("Refresh the assignment.");
+  return next ? ok(preview(u, next, scope)) : refuse("Refresh the assignment.");
 }
 
-function saveBindings(u: Inventory, change: BindingChanges, now: number): Answer {
+function saveBindings(u: Inventory, change: BindingChanges, token: string | null, now: number): Answer {
+  if (!token) return ok({ error: { code: "bad_request", message: "A preview token is required." } }, 400);
+  const scope = bindingScope(u, change);
+  if (scope === "bad_scope") return { status: 400, body: { error: { code: "bad_request", message: "Binding changes must cover one network on one gateway." } } };
+  if (scope === "missing") return refuse("Refresh the assignment.");
+  if (token !== bindingToken(u, scope)) {
+    return ok({ error: { code: "snapshot_changed", message: "Preview again after the inventory change." } }, 409);
+  }
   const next = editBindings(u, change, now);
   if (!next) return refuse("Refresh the assignment.");
   const added = next.filter(b => !u.bindings.includes(b));
@@ -444,10 +617,6 @@ export function uniFi(s: DemoState, method: string, seg: string[], q: URLSearchP
   if (resource === "writes") return write(u, body as WriteBody, status, now);
   if (resource === "network-policies" && method === "PUT") return savePolicy(s, body as NetworkPolicyBody, status, now);
   if (resource === "preview") return previewBindings(u, body as BindingChanges, now);
-  if (resource === "bindings") {
-    if (!q.has("token")) return ok({ error: { code: "bad_request", message: "A preview token is required." } }, 400);
-    if (q.get("token") !== assignment(u)) return ok({ error: { code: "snapshot_changed", message: "Preview again after the inventory change." } }, 409);
-    return saveBindings(u, body as BindingChanges, now);
-  }
+  if (resource === "bindings") return saveBindings(u, body as BindingChanges, q.get("token"), now);
   return refuse("Unavailable in this demo.");
 }

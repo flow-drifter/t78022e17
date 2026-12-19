@@ -75,7 +75,7 @@ describe("where a setting's value comes from", () => {
   it("is Set here when the profile's intent sets it (#71), with what it inherits in words", () => {
     expect(provenanceOf("query_log", base())).toEqual({ source: "default" });
     expect(provenanceOf("query_log", base({ query_log: "blocked_and_problems" }, ["query_log"]))).toEqual({ source: "override", inherited: "All queries" });
-    expect(provenanceOf("firewall.grace_s", base({ firewall: { grace_s: 30 } }, ["firewall.grace_s"]))).toEqual({ source: "override", inherited: "120 seconds" });
+    expect(provenanceOf("temporary_allows.max_duration", base({ temporary_allows: { max_duration: "2h" } }, ["temporary_allows.max_duration"]))).toEqual({ source: "override", inherited: "1 day" });
     expect(provenanceOf("traffic_alerts.lookup_providers", base({ traffic_alerts: { lookup_providers: [] } }, ["traffic_alerts.lookup_providers"]))).toEqual({ source: "override", inherited: "every security lookup provider" });
     // A value set here that equals what it inherits is still set here; a value that differs but
     // is not set here is what the profile inherits (a release's other default).
@@ -87,7 +87,7 @@ describe("where a setting's value comes from", () => {
   });
 
   it("keeps the paths a stored intent sets, a blocked reply and the TTL range whole", () => {
-    expect(overridesOf({ id: "kids", name: "Kids", block: ["b"], query_log: "none", firewall: { grace_s: 30 }, block_response: { type: "nxdomain" }, ttl: { max: 60 } })).toEqual(["block_response", "firewall.grace_s", "query_log", "ttl"]);
+    expect(overridesOf({ id: "kids", name: "Kids", block: ["b"], query_log: "none", temporary_allows: { max_duration: "2h" }, block_response: { type: "nxdomain" }, ttl: { max: 60 } })).toEqual(["block_response", "query_log", "temporary_allows.max_duration", "ttl"]);
     const v = base({}, ["block_response"]);
     expect(isSet("block_response.ttl", v)).toBe(true);
     expect(isSet("block", v)).toBe(false);
@@ -97,7 +97,7 @@ describe("where a setting's value comes from", () => {
   });
 
   it("turns a whole profile into its intent: its relationships, and the behaviour it sets only", () => {
-    const enforced = { id: "kids", name: "Kids", block: ["a", "t"], trial_bundles: [], query_log: "all", firewall: { grace_s: 120 } } as ProfileDef;
+    const enforced = { id: "kids", name: "Kids", block: ["a", "t"], trial_bundles: [], query_log: "all" } as ProfileDef;
     expect(intentOf(enforced, { id: "kids", block: ["a"], query_log: "none" })).toEqual({ id: "kids", name: "Kids", block: ["a", "t"], trial_bundles: [], query_log: "none" });
   });
 
@@ -113,6 +113,7 @@ describe("the form's own checks", () => {
     expect(check("")).toMatch(/Give the profile an id/);
     expect(check("Kids")).toMatch(/DNS label/);
     expect(check("kids-all")).toMatch(/not ending in -all/);
+    expect(check("none")).toMatch(/not none/);
     expect(check("default")).toBe("Another profile has this id.");
     expect(check("kids-tablet")).toBeUndefined();
     // An existing profile's id is never checked: it cannot change.
@@ -125,6 +126,7 @@ describe("the form's own checks", () => {
     expect(check("")).toMatch(/Give the profile a DNS name/);
     expect(check("Kids")).toMatch(/DNS label/);
     expect(check("-kids")).toMatch(/DNS label/);
+    expect(check("none")).toBe("none is reserved.");
     expect(check("family")).toBe("Another profile uses this DNS name.");
     // Unlike internal id, a DNS name may end in -all.
     expect(check("kids-all")).toBeUndefined();
@@ -154,23 +156,25 @@ describe("the form's own checks", () => {
     expect(soundValues(hidden, { id: "kids", block_response: { type: "custom_ip", ipv4: "10.0.0.1" } }).block_response).toEqual({ type: "null_ip", ttl: 10, ipv4: "10.0.0.1", ipv6: null });
     // Temporary-allow limits only when devices can allow.
     expect(validateProfile(base({ temporary_allows: { self_service: false, max_duration: "10s" } }), ctx)).toEqual({});
-    expect(validateProfile(base({ temporary_allows: { self_service: true, max_duration: "10s" } }), ctx)["temporary_allows.max_duration"]).toBe("From 1 minute to 24 days.");
+    expect(validateProfile(base({ temporary_allows: { self_service: true, max_duration: "0s" } }), ctx)).toEqual({});
+    expect(validateProfile(base({ temporary_allows: { self_service: true, max_duration: "72h" } }), ctx)).toEqual({});
+    expect(validateProfile(base({ temporary_allows: { self_service: true, max_duration: "10s" } }), ctx)["temporary_allows.max_duration"]).toBe("0s to deny, or from 1 minute to 72 hours.");
+    expect(validateProfile(base({ temporary_allows: { self_service: true, max_duration: "73h" } }), ctx)["temporary_allows.max_duration"]).toBe("0s to deny, or from 1 minute to 72 hours.");
     expect(validateProfile(base({ ttl: { min: 600, max: 300 } }), ctx)["ttl.max"]).toMatch(/cannot be shorter/);
   });
 
   it("checks every limit of a field the form shows, an empty one included", () => {
-    const shown = base({ lookup_providers: [{ provider: "q9", timing: "before_answer" }], temporary_allows: { self_service: true }, firewall: { add_entries: true } });
+    const shown = base({ lookup_providers: [{ provider: "q9", timing: "before_answer" }], temporary_allows: { self_service: true } });
     const empty: ProfileValues = {
       ...shown,
       before_answer_budget_ms: null,
       block_response: { ...shown.block_response, ttl: null },
-      temporary_allows: { ...shown.temporary_allows, max_active: null, rate_per_hour: null, max_duration: null },
-      firewall: { ...shown.firewall, grace_s: null },
+      temporary_allows: { ...shown.temporary_allows, max_duration: null },
       ttl: { min: null, max: null },
     };
-    expect(Object.keys(validateProfile(empty, ctx)).sort()).toEqual(["before_answer_budget_ms", "block_response.ttl", "firewall.grace_s", "temporary_allows.max_active", "temporary_allows.max_duration", "temporary_allows.rate_per_hour", "ttl.max", "ttl.min"]);
-    // The same values with the choices that hide five of them: only what is shown is reported.
-    const hidden: ProfileValues = { ...empty, lookup_providers: [], temporary_allows: { ...empty.temporary_allows, self_service: false }, firewall: { ...empty.firewall, add_entries: false } };
+    expect(Object.keys(validateProfile(empty, ctx)).sort()).toEqual(["before_answer_budget_ms", "block_response.ttl", "temporary_allows.max_duration", "ttl.max", "ttl.min"]);
+    // The same values with the choices that hide two of them: only what is shown is reported.
+    const hidden: ProfileValues = { ...empty, lookup_providers: [], temporary_allows: { ...empty.temporary_allows, self_service: false } };
     expect(Object.keys(validateProfile(hidden, ctx)).sort()).toEqual(["block_response.ttl", "ttl.max", "ttl.min"]);
   });
 
@@ -179,30 +183,25 @@ describe("the form's own checks", () => {
     expect(hiddenWhy("before_answer_budget_ms", v)).toBe("not shown while no lookup provider is asked before answering");
     expect(hiddenWhy("before_answer_budget_ms", base({ lookup_providers: [{ provider: "q9", timing: "before_answer" }] }))).toBeNull();
     expect(hiddenWhy("block_response.ipv4", v)).toBe("not shown while Blocked reply is not Custom address");
-    expect(hiddenWhy("temporary_allows.max_active", v)).toBe("not shown while Temporary allows is not Self-service");
-    expect(hiddenWhy("temporary_allows.max_active", base({ temporary_allows: { self_service: true } }))).toBeNull();
-    expect(hiddenWhy("firewall.grace_s", base({ firewall: { add_entries: false } }))).toBe("not shown while Open the firewall for answers is off");
-    expect(hiddenWhy("firewall.grace_s", v)).toBeNull();
-    expect(hiddenWhy("firewall.confirm_before_answer", base({ firewall: { add_entries: false } }))).toBe("not shown while Open the firewall for answers is off");
-    expect(hiddenWhy("firewall.confirm_before_answer", v)).toBeNull();
+    expect(hiddenWhy("temporary_allows.max_duration", v)).toBe("not shown while Temporary allows is not Self-service");
+    expect(hiddenWhy("temporary_allows.max_duration", base({ temporary_allows: { self_service: true } }))).toBeNull();
     expect(hiddenWhy("ttl.min", v)).toBeNull();
   });
 });
 
 describe("what a save sends", () => {
-  const saved: ProfileDef = { id: "kids", name: "Kids", before_answer_budget_ms: 400, temporary_allows: { self_service: false, max_active: 7, max_duration: "2h", rate_per_hour: 3 }, firewall: { add_entries: false, grace_s: 30 }, block_response: { type: "null_ip", ttl: 20 } };
+  const saved: ProfileDef = { id: "kids", name: "Kids", before_answer_budget_ms: 400, temporary_allows: { self_service: false, max_duration: "2h" }, block_response: { type: "null_ip", ttl: 20 } };
 
-  const all = ["before_answer_budget_ms", "block_response", "firewall.add_entries", "firewall.grace_s", "temporary_allows.max_active", "temporary_allows.max_duration", "temporary_allows.rate_per_hour", "temporary_allows.self_service"];
+  const all = ["before_answer_budget_ms", "block_response", "temporary_allows.max_duration", "temporary_allows.self_service"];
 
   it("sends the values set here as they are when core would accept every limit, and nothing it inherits", () => {
     const v = valuesOf(saved, all);
     const body = bodyOf(v, saved);
-    expect(body).toMatchObject({ before_answer_budget_ms: 400, temporary_allows: { self_service: false, max_active: 7, max_duration: "2h", rate_per_hour: 3 }, firewall: { add_entries: false, grace_s: 30 }, block_response: { type: "null_ip", ttl: 20 } });
+    expect(body).toMatchObject({ before_answer_budget_ms: 400, temporary_allows: { self_service: false, max_duration: "2h" }, block_response: { type: "null_ip", ttl: 20 } });
     expect(body).not.toHaveProperty("query_log");
     expect(body).not.toHaveProperty("ttl");
-    expect(body.firewall).not.toHaveProperty("on_full");
-    const changed: ProfileValues = { ...v, temporary_allows: { ...v.temporary_allows, max_active: 9 }, firewall: { ...v.firewall, grace_s: 0 } };
-    expect(bodyOf(changed, saved)).toMatchObject({ temporary_allows: { max_active: 9 }, firewall: { grace_s: 0 } });
+    const changed: ProfileValues = { ...v, temporary_allows: { ...v.temporary_allows, max_duration: "4h" } };
+    expect(bodyOf(changed, saved)).toMatchObject({ temporary_allows: { max_duration: "4h" } });
   });
 
   it("sends the saved value in place of an empty or out-of-range limit, never null", () => {
@@ -212,43 +211,18 @@ describe("what a save sends", () => {
         ...v,
         before_answer_budget_ms: null,
         block_response: { ...v.block_response, ttl: 100_000, ipv4: "nope" },
-        temporary_allows: { ...v.temporary_allows, max_active: null, max_duration: "10s", rate_per_hour: 20_000 },
-        firewall: { ...v.firewall, grace_s: null },
+        temporary_allows: { ...v.temporary_allows, max_duration: "10s" },
       },
       saved,
     );
-    expect(body).toMatchObject({ before_answer_budget_ms: 400, block_response: { ttl: 20 }, temporary_allows: { self_service: false, max_active: 7, max_duration: "2h", rate_per_hour: 3 }, firewall: { add_entries: false, grace_s: 30 } });
-    expect(JSON.stringify(body)).not.toMatch(/"(before_answer_budget_ms|ttl|max_active|max_duration|rate_per_hour|grace_s|min|max|ipv4)":null/);
+    expect(body).toMatchObject({ before_answer_budget_ms: 400, block_response: { ttl: 20 }, temporary_allows: { self_service: false, max_duration: "2h" } });
+    expect(JSON.stringify(body)).not.toMatch(/"(before_answer_budget_ms|ttl|max_duration|min|max|ipv4)":null/);
   });
 
   it("sends core's default where there is no saved profile to take the value from", () => {
-    const v = valuesOf({ id: "new", name: "New" }, ["before_answer_budget_ms", "firewall.add_entries", "firewall.grace_s", "temporary_allows.max_active", "temporary_allows.max_duration", "temporary_allows.rate_per_hour", "ttl"]);
-    const body = bodyOf({ ...v, before_answer_budget_ms: null, temporary_allows: { ...v.temporary_allows, max_active: null, max_duration: null, rate_per_hour: null }, firewall: { ...v.firewall, add_entries: false, grace_s: null }, ttl: { min: null, max: null } });
-    expect(body).toMatchObject({ before_answer_budget_ms: 150, temporary_allows: { max_active: 50, max_duration: "1d", rate_per_hour: 20 }, firewall: { add_entries: false, grace_s: 120 }, ttl: { min: 0, max: 300 } });
-  });
-});
-
-describe("confirming the firewall before answering", () => {
-  it("is off unless the profile says so, and is sent as set while answers open the firewall", () => {
-    expect(valuesOf({ id: "p", name: "P" }).firewall.confirm_before_answer).toBe(false);
-    const on = valuesOf({ id: "p", name: "P", firewall: { confirm_before_answer: true } }, ["firewall.confirm_before_answer"]);
-    expect(on.firewall).toMatchObject({ add_entries: true, confirm_before_answer: true });
-    expect(bodyOf(on)).toMatchObject({ firewall: { confirm_before_answer: true } });
-  });
-
-  it("is sent off once answers no longer open the firewall: core refuses it there, and the form does not show it", () => {
-    const on = valuesOf({ id: "p", name: "P", firewall: { confirm_before_answer: true } }, ["firewall.add_entries", "firewall.confirm_before_answer"]);
-    const hidden: ProfileValues = { ...on, firewall: { ...on.firewall, add_entries: false } };
-    expect(bodyOf(hidden)).toMatchObject({ firewall: { add_entries: false, confirm_before_answer: false } });
-  });
-
-  it("warns, as core does, when the grace is shorter than the longest answer lifetime", () => {
-    const on = valuesOf({ id: "p", name: "P", ttl: { min: 0, max: 300 }, firewall: { confirm_before_answer: true, grace_s: 299 } });
-    expect(profileWarnings(on).firewall).toMatch(/A grace of 300 seconds or more avoids the wait/);
-    expect(profileWarnings({ ...on, firewall: { ...on.firewall, grace_s: 300 } }).firewall).toBeUndefined();
-    // Not asked for, or nothing to confirm: no warning whatever the grace.
-    expect(profileWarnings({ ...on, firewall: { ...on.firewall, confirm_before_answer: false } }).firewall).toBeUndefined();
-    expect(profileWarnings({ ...on, firewall: { ...on.firewall, add_entries: false } }).firewall).toBeUndefined();
+    const v = valuesOf({ id: "new", name: "New" }, ["before_answer_budget_ms", "temporary_allows.max_duration", "ttl"]);
+    const body = bodyOf({ ...v, before_answer_budget_ms: null, temporary_allows: { ...v.temporary_allows, max_duration: null }, ttl: { min: null, max: null } });
+    expect(body).toMatchObject({ before_answer_budget_ms: 150, temporary_allows: { max_duration: "1d" }, ttl: { min: 0, max: 300 } });
   });
 });
 

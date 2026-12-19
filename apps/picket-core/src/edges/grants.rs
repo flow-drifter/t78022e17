@@ -19,21 +19,24 @@
 //!   edge logs it.
 //! - **Read** with `GET allow-grants` (`requested`, `made`, `refused`, `expired`, `revoked`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{OptionalExtension, Transaction, params};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use picket_api::edge_config::{GRANT_MADE, GrantedAllow, MAX_GRANTED_ALLOWS};
+use picket_api::edge_limits::{BYPASS_MAX_DURATION_S, BYPASS_MIN_DURATION_S};
 
+use crate::alerts::{Alerts, Changes, RaiseSpec, Severity};
 use crate::error::{CoreError, CoreResult};
 use crate::state::AppState;
 
 /// Most grants waiting for one edge (the `granted_allows` an object carries).
 pub const MAX_WAITING: usize = MAX_GRANTED_ALLOWS;
-/// The shortest allow core asks for: a shorter one would end before a browser reloads the page.
-pub const MIN_DURATION_S: u64 = 60;
+/// The shortest allow core asks for (1 minute).
+pub const MIN_DURATION_S: u64 = BYPASS_MIN_DURATION_S;
 
 /// `POST edges/{id}/allows`.
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
@@ -83,12 +86,15 @@ pub struct AllowGrant {
     pub expires_at: String,
     pub state: GrantState,
     /// Refused: the edge's code, `limit` (the edge holds as many allows as it keeps),
-    /// `max_active` (the device has as many as its profiles permit), `bypass_off` (a profile
-    /// governing the device doesn't permit temporary allows now), `unknown_device` (the address
+    /// `bypass_off` (a profile governing the device doesn't permit temporary allows now),
+    /// `profile_gone` (the block's profile was deleted), `unknown_device` (the address
     /// belongs to another device now) or `invalid`.
     pub refusal: Option<String>,
-    /// When the edge reported it made or refused it.
+    /// When the edge reported it made or refused it (or when core refused it on a profile change).
     pub reported_at: Option<String>,
+    /// Refused: the alert created for this refusal, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alert_id: Option<i64>,
 }
 
 /// The answer to `POST edges/{id}/allows`.
@@ -118,7 +124,7 @@ pub struct GrantQuery {
 
 const COLUMNS: &str =
     "g.edge_id, g.grant_id, g.record_id, g.client, g.device, g.target, g.subdomains, g.block_id,
-    g.profile, g.requested_at, g.expires_at, g.state, g.refusal, g.reported_at";
+    g.profile, g.requested_at, g.expires_at, g.state, g.refusal, g.reported_at, g.alert_id";
 
 /// SQL: the grant is listed in its edge's config object at `?now` (module docs). A revoked one
 /// is `revoked` ([`revoked`]).
@@ -149,6 +155,7 @@ fn row(r: &rusqlite::Row<'_>, now: &str) -> rusqlite::Result<AllowGrant> {
         state,
         refusal: r.get(12)?,
         reported_at: r.get(13)?,
+        alert_id: r.get(14)?,
     })
 }
 
@@ -214,34 +221,10 @@ pub async fn create(state: &AppState, edge: &str, body: GrantBody) -> CoreResult
         .profile
         .clone()
         .ok_or_else(|| CoreError::ConflictCode("profile_gone", "the record names no profile".into()))?;
-    let model = state.config.model_of(crate::config::EntityKind::Profile).await?;
-    let Some(p) = model.profiles.get(&profile_id) else {
-        return Err(CoreError::ConflictCode(
-            "profile_gone",
-            format!("profile {profile_id:?} no longer exists"),
-        ));
-    };
-    let temporary_allows = &p.edge.temporary_allows;
-    if !temporary_allows.self_service {
-        return Err(CoreError::Forbidden(format!(
-            "profile {profile_id:?} doesn't permit temporary allows (temporary_allows.self_service is false): the edge would \
-             revoke the allow at its next check"
-        )));
-    }
-    let max = temporary_allows.max_duration.as_secs();
-    if body.duration_s > max {
-        return Err(CoreError::ConflictCode(
-            "too_long",
-            format!(
-                "duration_s: at most {max} seconds (profile {profile_id:?} temporary_allows.max_duration)"
-            ),
-        ));
-    }
-    let now = state.clock.now();
-    let now_s = crate::util::ts(&now);
-    let expires =
-        crate::util::ts(&(now + jiff::SignedDuration::from_secs(crate::util::sat_i64(body.duration_s))));
+    let (model, checked_revision) = state.config.model_at_revision().await?;
+    let clock = state.clock.clone();
     let (edge_s, record) = (edge.to_string(), body.record.clone());
+    let duration_s = body.duration_s;
     let coalesced = state.events.coalesced().clone();
     let answer = state
         .db
@@ -254,6 +237,27 @@ pub async fn create(state: &AppState, edge: &str, body: GrantBody) -> CoreResult
             {
                 return Err(CoreError::NotFound(format!("no edge {edge_s:?}")));
             }
+            if crate::config::change::revision(&tx)? != checked_revision {
+                return Err(CoreError::ConflictCode(
+                    "config_changed",
+                    "configuration changed while authorising this temporary allow; retry".into(),
+                ));
+            }
+            let now = clock.now();
+            let now_s = crate::util::ts(&now);
+            let expires = crate::util::ts(
+                &(now + jiff::SignedDuration::from_secs(crate::util::sat_i64(duration_s))),
+            );
+            let raw = crate::unifi::store::load_inputs_from(&tx)?;
+            let inputs = crate::unifi::inputs_from_raw(raw, now);
+            authorize_grant_create(
+                &model,
+                &inputs,
+                &edge_s,
+                &rec,
+                &profile_id,
+                duration_s,
+            )?;
             // One live grant per record: waiting, or made and not yet expired.
             let live: Option<String> = tx
                 .query_row(
@@ -378,13 +382,70 @@ pub fn listed(c: &rusqlite::Connection, edge: &str, now: &str) -> rusqlite::Resu
     rows.collect()
 }
 
+fn refusal_reason(code: &str) -> &'static str {
+    match code {
+        "limit" => "The edge reached its temporary-allow capacity limit.",
+        "bypass_off" => "A governing profile no longer permits temporary allows.",
+        "profile_gone" => "The block's profile no longer exists.",
+        "unknown_device" => "The request's address no longer belongs to the same device.",
+        "invalid" => "The temporary allow request was invalid.",
+        _ => "The edge refused the temporary allow request.",
+    }
+}
+
+struct RefusalMeta<'a> {
+    edge: &'a str,
+    edge_name: &'a str,
+    grant_id: &'a str,
+    device: Option<&'a str>,
+    source_addr: &'a str,
+    target: &'a str,
+    profile: Option<&'a str>,
+    code: &'a str,
+}
+
+fn raise_refusal_alert_in(
+    tx: &Transaction<'_>,
+    alerts: &Alerts,
+    m: &RefusalMeta<'_>,
+    ch: &mut Changes,
+) -> rusqlite::Result<Option<i64>> {
+    let target_s = crate::util::sanitize_for_message(m.target, 120);
+    let subject = m
+        .device
+        .map(|d| crate::util::sanitize_for_message(d, 64))
+        .unwrap_or_else(|| crate::util::sanitize_for_message(m.source_addr, 64));
+    let spec = RaiseSpec::new(
+        "temporary_allow_refused",
+        Severity::Warning,
+        format!("temporary_allow_refused:{}:{}", m.edge, m.grant_id),
+        format!("Temporary allow refused for {subject} on {}", m.edge_name),
+        json!({
+            "edge": m.edge,
+            "grant": m.grant_id,
+            "device": m.device,
+            "source_addr": m.source_addr,
+            "name": target_s,
+            "profile": m.profile,
+            "code": m.code,
+            "reason": refusal_reason(m.code),
+        }),
+    )
+    .edge(m.edge);
+    Ok(alerts.raise_in(tx, &spec, ch)?.map(|a| a.id))
+}
+
 /// What an edge reported of its grants (`applied.grants`): each still `requested` becomes
-/// `made` or `refused`. True when any changed (the config object no longer lists it).
+/// `made` or `refused`. Refusals raise a `temporary_allow_refused` alert linked via `alert_id`.
+/// True when any changed (the config object no longer lists it).
 pub fn ack(
     tx: &Transaction<'_>,
+    alerts: &Alerts,
     edge: &str,
+    edge_name: &str,
     reported: &BTreeMap<String, String>,
     now: &str,
+    ch: &mut Changes,
 ) -> rusqlite::Result<bool> {
     let mut changed = false;
     for (id, what) in reported.iter().take(MAX_GRANTED_ALLOWS) {
@@ -395,15 +456,435 @@ pub fn ack(
                 params![edge, id, now],
             )?
         } else {
-            tx.execute(
+            let meta: Option<(Option<String>, String, String, Option<String>)> = tx
+                .query_row(
+                    "SELECT device, client, target, profile FROM edge_grants
+                     WHERE edge_id = ?1 AND grant_id = ?2 AND state = 'requested'",
+                    params![edge, id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            let updated = tx.execute(
                 "UPDATE edge_grants SET state = 'refused', refusal = ?3, reported_at = ?4
                  WHERE edge_id = ?1 AND grant_id = ?2 AND state = 'requested'",
                 params![edge, id, what, now],
-            )?
+            )?;
+            if updated > 0
+                && let Some((device, source_addr, target, profile)) = meta
+                && let Some(alert_id) = raise_refusal_alert_in(
+                    tx,
+                    alerts,
+                    &RefusalMeta {
+                        edge,
+                        edge_name,
+                        grant_id: id,
+                        device: device.as_deref(),
+                        source_addr: &source_addr,
+                        target: &target,
+                        profile: profile.as_deref(),
+                        code: what,
+                    },
+                    ch,
+                )?
+            {
+                tx.execute(
+                    "UPDATE edge_grants SET alert_id = ?3 WHERE edge_id = ?1 AND grant_id = ?2",
+                    params![edge, id, alert_id],
+                )?;
+            }
+            updated
         };
         changed |= n > 0;
     }
     Ok(changed)
+}
+
+/// Authorises a new temporary-allow grant against `model` and `inputs` inside the committing
+/// transaction. Fails closed on UniFi-backed edges when device identity (MAC), active assignment,
+/// profile authorisation, or any governing profile's `temporary_allows` policy is missing.
+fn authorize_grant_create(
+    model: &crate::config::model::Model,
+    inputs: &crate::unifi::Inputs,
+    edge: &str,
+    rec: &crate::logs::record::Rec,
+    profile_id: &str,
+    duration_s: u64,
+) -> CoreResult<()> {
+    let mut governing: BTreeSet<String> = BTreeSet::new();
+    governing.insert(profile_id.to_owned());
+    if inputs.controllers.contains_key(edge) {
+        let Some(mac) = rec.mac.as_deref() else {
+            return Err(CoreError::Forbidden(
+                "the blocked query has no verified device MAC address under this gateway's UniFi controller"
+                    .into(),
+            ));
+        };
+        let issued = model
+            .edges
+            .get(edge)
+            .and_then(|edge_def| crate::unifi::issue(inputs, model, edge_def))
+            .filter(|i| i.lease.expires_at > inputs.now.as_second())
+            .ok_or_else(|| {
+                CoreError::Unavailable(
+                    "the gateway's UniFi assignment is unavailable or expired; refresh the controller before granting temporary allows"
+                        .into(),
+                )
+            })?;
+        let (extra, authorised) = governing_profiles_for(
+            &issued.assignment,
+            inputs.snapshots.get(edge).map(|s| s.inventory.as_ref()),
+            mac,
+            rec.network.as_deref(),
+            Some(rec.client_ip.as_str()),
+            profile_id,
+        );
+        if !authorised {
+            return Err(CoreError::Forbidden(format!(
+                "device {mac:?} is no longer authorised for profile {profile_id:?}"
+            )));
+        }
+        governing.extend(extra);
+    }
+    let mut min_max = BYPASS_MAX_DURATION_S;
+    let mut limiting_profile = profile_id.to_owned();
+    for gid in &governing {
+        let Some(p) = model.profiles.get(gid) else {
+            return Err(CoreError::ConflictCode(
+                "profile_gone",
+                format!("profile {gid:?} no longer exists"),
+            ));
+        };
+        let temporary_allows = &p.edge.temporary_allows;
+        let max_s = temporary_allows.max_duration.as_secs();
+        if !temporary_allows.self_service || max_s == 0 {
+            return Err(CoreError::Forbidden(format!(
+                "profile {gid:?} doesn't permit temporary allows: the edge would \
+                 revoke the allow at its next check"
+            )));
+        }
+        if max_s < min_max {
+            min_max = max_s;
+            limiting_profile = gid.clone();
+        }
+    }
+    if duration_s > min_max {
+        return Err(CoreError::ConflictCode(
+            "too_long",
+            format!(
+                "duration_s: at most {min_max} seconds (profile {limiting_profile:?} temporary_allows.max_duration)"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn add_ip_networks(
+    assignment: &picket_api::unifi::Assignment,
+    nets: &mut BTreeSet<Option<String>>,
+    ip: std::net::IpAddr,
+) {
+    let ip = ip.to_canonical();
+    for n in &assignment.networks {
+        if n.subnets
+            .iter()
+            .filter_map(|s| s.parse::<ipnet::IpNet>().ok())
+            .any(|net| net.contains(&ip))
+        {
+            nets.insert(Some(n.id.clone()));
+        }
+    }
+}
+
+fn collect_device_networks(
+    assignment: &picket_api::unifi::Assignment,
+    inventory: Option<&picket_api::unifi::SiteInventory>,
+    mac: &str,
+    rec_network: Option<&str>,
+    rec_ip: Option<&str>,
+) -> BTreeSet<Option<String>> {
+    let mut nets: BTreeSet<Option<String>> = BTreeSet::new();
+    if let Some(inv) = inventory {
+        for c in inv.clients.iter().filter(|c| c.mac.eq_ignore_ascii_case(mac)) {
+            if let Some(n) = c.network_id.as_deref() {
+                nets.insert(Some(n.to_owned()));
+            }
+            for &ip in &c.ips {
+                add_ip_networks(assignment, &mut nets, ip);
+            }
+        }
+        for d in inv.devices.iter().filter(|d| d.mac.eq_ignore_ascii_case(mac)) {
+            if d.ips.is_empty() {
+                nets.insert(None);
+            } else {
+                for &ip in &d.ips {
+                    add_ip_networks(assignment, &mut nets, ip);
+                }
+            }
+        }
+    }
+    if let Some(n) = rec_network {
+        nets.insert(Some(n.to_owned()));
+    }
+    if let Some(ip) = rec_ip.and_then(|s| s.parse::<std::net::IpAddr>().ok()) {
+        add_ip_networks(assignment, &mut nets, ip);
+    }
+    if nets.is_empty() {
+        nets.insert(None);
+    }
+    nets
+}
+
+/// Computes all current governing profiles for `mac` under `assignment` and whether `mac` is
+/// still authorised to use `block_profile` (either as ordinary default or as an explicitly named
+/// profile). Shared between `grants::create` and `grants::recheck_pending_in`.
+fn governing_profiles_for(
+    assignment: &picket_api::unifi::Assignment,
+    inventory: Option<&picket_api::unifi::SiteInventory>,
+    mac: &str,
+    rec_network: Option<&str>,
+    rec_ip: Option<&str>,
+    block_profile: &str,
+) -> (BTreeSet<String>, bool) {
+    let nets = collect_device_networks(assignment, inventory, mac, rec_network, rec_ip);
+    let mut governing = BTreeSet::new();
+    let mut authorised = false;
+    for net in &nets {
+        let eff = picket_api::unifi::effective(
+            assignment,
+            picket_api::unifi::Source::Local {
+                network: net.as_deref(),
+                mac,
+            },
+        );
+        if let Ok(ord) = &eff.ordinary {
+            if ord.profile == block_profile {
+                authorised = true;
+            }
+            governing.insert(ord.profile.clone());
+        }
+        if let Ok(named) = &eff.named
+            && named.iter().any(|p| p == block_profile)
+        {
+            authorised = true;
+        }
+    }
+    (governing, authorised)
+}
+
+struct PendingGrantRow {
+    edge_id: String,
+    grant_id: String,
+    device: Option<String>,
+    client_ip: String,
+    profile: Option<String>,
+    expires_at: String,
+}
+
+enum PendingDecision {
+    Refuse(&'static str),
+    Allow { max_duration_s: u64 },
+}
+
+fn evaluate_pending_grant(
+    row: &PendingGrantRow,
+    model: &crate::config::model::Model,
+    inputs: &crate::unifi::Inputs,
+    issued_by_edge: &mut BTreeMap<String, Option<crate::unifi::Issued>>,
+    now: jiff::Timestamp,
+) -> PendingDecision {
+    let Some(profile_id) = row.profile.as_deref() else {
+        return PendingDecision::Refuse("profile_gone");
+    };
+    let mut governing: BTreeSet<String> = BTreeSet::new();
+    governing.insert(profile_id.to_owned());
+
+    if inputs.controllers.contains_key(&row.edge_id) {
+        let Some(mac) = row.device.as_deref() else {
+            return PendingDecision::Refuse("unknown_device");
+        };
+        let issued = issued_by_edge
+            .entry(row.edge_id.clone())
+            .or_insert_with(|| {
+                model
+                    .edges
+                    .get(&row.edge_id)
+                    .and_then(|def| crate::unifi::issue(inputs, model, def))
+                    .filter(|i| i.lease.expires_at > now.as_second())
+            })
+            .as_ref();
+        let Some(issued) = issued else {
+            return PendingDecision::Refuse("bypass_off");
+        };
+        let (extra, authorised) = governing_profiles_for(
+            &issued.assignment,
+            inputs.snapshots.get(&row.edge_id).map(|s| s.inventory.as_ref()),
+            mac,
+            None,
+            Some(row.client_ip.as_str()),
+            profile_id,
+        );
+        if !authorised {
+            return PendingDecision::Refuse("bypass_off");
+        }
+        governing.extend(extra);
+    }
+
+    let mut min_max = BYPASS_MAX_DURATION_S;
+    for gid in &governing {
+        let Some(p) = model.profiles.get(gid) else {
+            return PendingDecision::Refuse("profile_gone");
+        };
+        let ta = &p.edge.temporary_allows;
+        let max_s = ta.max_duration.as_secs().min(BYPASS_MAX_DURATION_S);
+        if !ta.self_service || max_s == 0 {
+            return PendingDecision::Refuse("bypass_off");
+        }
+        min_max = min_max.min(max_s);
+    }
+    PendingDecision::Allow {
+        max_duration_s: min_max,
+    }
+}
+
+/// Rechecks every pending (`requested`) grant against `model` and each edge's active UniFi
+/// assignment across ALL governing profiles (both the block's profile and the device's current
+/// UniFi-assigned profiles): refuses grants whose governing profile was removed, disabled
+/// temporary allows, lacks verified identity/assignment, or revoked device authorisation, and
+/// clamps `expires_at` to the shortest governing `max_duration`.
+pub fn recheck_pending_in(
+    tx: &Transaction<'_>,
+    model: &crate::config::model::Model,
+    now: jiff::Timestamp,
+) -> anyhow::Result<bool> {
+    let now_s = crate::util::ts(&now);
+    let pending: Vec<PendingGrantRow> = {
+        let mut st = tx.prepare(
+            "SELECT edge_id, grant_id, device, client, profile, expires_at
+             FROM edge_grants
+             WHERE state = 'requested' AND expires_at > ?1",
+        )?;
+        let rows = st.query_map(params![&now_s], |r| {
+            Ok(PendingGrantRow {
+                edge_id: r.get(0)?,
+                grant_id: r.get(1)?,
+                device: r.get(2)?,
+                client_ip: r.get(3)?,
+                profile: r.get(4)?,
+                expires_at: r.get(5)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if pending.is_empty() {
+        return Ok(false);
+    }
+    let raw = crate::unifi::store::load_inputs_from(tx)?;
+    let inputs = crate::unifi::inputs_from_raw(raw, now);
+    let mut issued_by_edge: BTreeMap<String, Option<crate::unifi::Issued>> = BTreeMap::new();
+    let mut changed = false;
+
+    for row in &pending {
+        match evaluate_pending_grant(row, model, &inputs, &mut issued_by_edge, now) {
+            PendingDecision::Refuse(code) => {
+                changed |= tx.execute(
+                    "UPDATE edge_grants SET state = 'refused', refusal = ?3, reported_at = ?4
+                     WHERE edge_id = ?1 AND grant_id = ?2 AND state = 'requested'",
+                    params![row.edge_id, row.grant_id, code, now_s],
+                )? > 0;
+            }
+            PendingDecision::Allow { max_duration_s } => {
+                let capped = crate::util::ts(
+                    &(now + jiff::SignedDuration::from_secs(crate::util::sat_i64(max_duration_s))),
+                );
+                if row.expires_at > capped {
+                    changed |= tx.execute(
+                        "UPDATE edge_grants SET expires_at = ?3
+                         WHERE edge_id = ?1 AND grant_id = ?2 AND state = 'requested' AND expires_at > ?3",
+                        params![row.edge_id, row.grant_id, capped],
+                    )? > 0;
+                }
+            }
+        }
+    }
+    Ok(changed)
+}
+
+struct RefusalAlertRow {
+    edge: String,
+    edge_name: String,
+    grant_id: String,
+    device: Option<String>,
+    source_addr: String,
+    target: String,
+    profile: Option<String>,
+    code: String,
+}
+
+/// Raises and links `temporary_allow_refused` alerts for any refused grants without an `alert_id`
+/// (e.g. pending grants refused directly by a profile update or deletion).
+pub async fn link_refusal_alerts(state: &AppState) {
+    let alerts = state.alerts.clone();
+    let res = state
+        .db
+        .write(move |c| {
+            let tx = c.transaction()?;
+            let mut st = tx.prepare(
+                "SELECT g.edge_id, coalesce(e.name, g.edge_id), g.grant_id, g.device, g.client,
+                        g.target, g.profile, coalesce(g.refusal, 'bypass_off')
+                 FROM edge_grants g
+                 LEFT JOIN edges e ON e.id = g.edge_id
+                 WHERE g.state = 'refused' AND g.alert_id IS NULL",
+            )?;
+            let rows: Vec<RefusalAlertRow> = st
+                .query_map([], |r| {
+                    Ok(RefusalAlertRow {
+                        edge: r.get(0)?,
+                        edge_name: r.get(1)?,
+                        grant_id: r.get(2)?,
+                        device: r.get(3)?,
+                        source_addr: r.get(4)?,
+                        target: r.get(5)?,
+                        profile: r.get(6)?,
+                        code: r.get(7)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(st);
+            if rows.is_empty() {
+                return Ok::<_, anyhow::Error>(Changes::default());
+            }
+            let mut ch = Changes::default();
+            for row in rows {
+                if let Some(alert_id) = raise_refusal_alert_in(
+                    &tx,
+                    &alerts,
+                    &RefusalMeta {
+                        edge: &row.edge,
+                        edge_name: &row.edge_name,
+                        grant_id: &row.grant_id,
+                        device: row.device.as_deref(),
+                        source_addr: &row.source_addr,
+                        target: &row.target,
+                        profile: row.profile.as_deref(),
+                        code: &row.code,
+                    },
+                    &mut ch,
+                )? {
+                    tx.execute(
+                        "UPDATE edge_grants SET alert_id = ?3 WHERE edge_id = ?1 AND grant_id = ?2",
+                        params![row.edge, row.grant_id, alert_id],
+                    )?;
+                }
+            }
+            tx.commit()?;
+            alerts.committed(&ch);
+            Ok(ch)
+        })
+        .await;
+    match res {
+        Ok(ch) => state.alerts.announce(ch),
+        Err(e) => tracing::warn!(error = %e, "linking temporary_allow_refused alerts failed"),
+    }
 }
 
 /// Allow `allow_id` of `edge` was revoked: a grant of that id records it (`revoked_at`), and one
@@ -455,7 +936,7 @@ pub fn list(
             more = true;
             break;
         }
-        out.push((r.get(14)?, g));
+        out.push((r.get(15)?, g));
     }
     let next = more.then(|| out.last().map(|(k, _)| k.clone())).flatten();
     Ok((out.into_iter().map(|(_, g)| g).collect(), next))

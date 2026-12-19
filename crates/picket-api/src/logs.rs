@@ -90,11 +90,11 @@ pub enum Proto {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Selected {
-    /// The network's profile: a client without a `Picket:Profile:` group.
+    /// The network's profile: a client without a `Picket:Default:` group.
     NetworkProfile,
-    /// The client's `Picket:Profile:` group.
+    /// The client's `Picket:Default:` group.
     GroupProfile,
-    /// An adopted UniFi device's `Picket:Profile:` tag.
+    /// An adopted UniFi device's `Picket:Default:` tag.
     DeviceTag,
     /// A routed (or VPN) client without a device match: the one network whose subnets hold the
     /// address.
@@ -150,11 +150,13 @@ impl Selected {
 pub enum Refusal {
     /// The client's network has no profile (UniFi networks start blocked).
     NetworkUnassigned,
-    /// The client is in several `Picket:Profile:` groups.
+    /// Ordinary DNS is disabled (`none` default); named DoH/DoT may still be permitted.
+    DefaultNone,
+    /// The client is in several `Picket:Default:` groups.
     GroupConflict,
-    /// An adopted device has several `Picket:Profile:` tags.
+    /// An adopted device has several `Picket:Default:` tags.
     TagConflict,
-    /// An adopted device without a `Picket:Profile:` tag.
+    /// An adopted device without a `Picket:Default:` tag.
     DeviceUntagged,
     /// A device the controller lists as pending adoption.
     PendingAdoption,
@@ -181,8 +183,9 @@ pub enum Refusal {
 }
 
 impl Refusal {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::NetworkUnassigned,
+        Self::DefaultNone,
         Self::GroupConflict,
         Self::TagConflict,
         Self::DeviceUntagged,
@@ -200,6 +203,7 @@ impl Refusal {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::NetworkUnassigned => "network_unassigned",
+            Self::DefaultNone => "default_none",
             Self::GroupConflict => "group_conflict",
             Self::TagConflict => "tag_conflict",
             Self::DeviceUntagged => "device_untagged",

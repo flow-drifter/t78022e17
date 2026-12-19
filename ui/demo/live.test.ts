@@ -20,17 +20,17 @@ describe("the demo's profiles and edges (#71)", () => {
     const { state, request } = demo();
     const p = state.profiles[0]!;
     const id = p.id ?? "";
-    const put = request("PUT", `/profiles/${id}`, { id, name: p.name, block: p.block ?? [], allow: p.allow ?? [], trial_bundles: p.trial_bundles ?? [], query_log: "all", ttl: { max: 60 }, firewall: {} });
+    const put = request("PUT", `/profiles/${id}`, { id, name: p.name, block: p.block ?? [], allow: p.allow ?? [], trial_bundles: p.trial_bundles ?? [], query_log: "all", ttl: { max: 60 }, temporary_allows: {} });
     expect(put.status).toBe(200);
     const view = request("GET", `/profiles/${id}/resolved`).body as View;
     expect(view.provenance.query_log?.source).toBe("override");
     // A partial leaf is kept whole; an empty object sets nothing.
     expect(view.stored.ttl).toEqual({ min: 0, max: 60 });
-    expect(view.stored).not.toHaveProperty("firewall");
+    expect(view.stored).not.toHaveProperty("temporary_allows");
     // A read answers what it runs with, `system` included, and the view says the same.
     const read = request("GET", `/profiles/${id}`).body as Rec;
     expect(read).toHaveProperty("system");
-    expect(read.firewall).toMatchObject({ add_entries: true, grace_s: 120 });
+    expect(read.temporary_allows).toMatchObject({ self_service: false, max_duration: "1d" });
     expect(view.effective).toEqual(read);
     // Refused (a bundle both on trial and blocking): nothing changes, the view included.
     const refused = request("PUT", `/profiles/${id}`, { id, name: p.name, block: ["x"], trial_bundles: ["x"], query_log: "none" });

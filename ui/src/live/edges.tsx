@@ -1,0 +1,2023 @@
+import { useMemo, useState } from "react";
+import {
+  ArrowUpRight,
+  Download,
+  Layers,
+  Plus,
+  Radar,
+  RefreshCw,
+  Router,
+  ScrollText,
+  ShieldAlert,
+  Trash2,
+  X,
+} from "lucide-react";
+import { ApiError, StaleEntity, errorMessage } from "@/api/errors";
+import { client, unwrap } from "@/api/http";
+import { useOpenAlerts } from "@/api/queries/alerts";
+import { useSecrets } from "@/api/queries/core";
+import {
+  saveEdgeComposed,
+  useApprovePendingEdge,
+  useDeleteEdge,
+  useDismissPendingEdge,
+  useEdgeMutation,
+  useEdgeResolved,
+  useEdges,
+  useEdgeStatus,
+  useFlushEdgeCache,
+  usePendingEdges,
+  useRegisterEdge,
+  useUpdateEdgeRelease,
+} from "@/api/queries/edges";
+import { useEntities } from "@/api/queries/entities";
+import {
+  useControllers,
+  useControllerStatus,
+  useDismissNatCleanup,
+  usePostUnifiWrite,
+  useSaveController,
+  useUnifiDevices,
+  useUnifiNetworkPolicies,
+  useUnifiWrites,
+} from "@/api/queries/unifi";
+import type {
+  ActivationFailure,
+  ControllerBody,
+  ControllerView,
+  DnsEndpoint,
+  EdgeDef,
+  EdgeStatusView,
+  EdgeView,
+  GuardStatus,
+  PendingEdge,
+  PolicyRow,
+  ProfileDef,
+  ResolvedView,
+  UnifiDeviceView,
+  UnifiEdgeStatus,
+  WriteView,
+} from "@/api/types";
+import {
+  KEY_RE,
+  conditionsOf,
+  conditionWords,
+  connectionWords,
+  releaseNextWords,
+  releaseOf,
+} from "@/features/edges/facts";
+import { assignmentReason } from "@/features/unifi/reasons";
+import { deepEqual } from "@/lib/merge";
+import { escapeControl } from "@/lib/text";
+import { DeviceArt, deviceKind } from "../../console/art";
+import {
+  Action,
+  Choice,
+  FactList,
+  Identity,
+  InlineEdit,
+  LinkRow,
+  ListSearch,
+  Note,
+  Panels,
+  QuickActions,
+  Section,
+  SettingInput,
+  State,
+  Toggle,
+  type FactRow,
+} from "../../console/primitives";
+import { fmt, lowerLabel, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
+import { relativeTime, timestamp } from "../../console/time";
+import type { TimeSpan } from "../../console/time-span";
+import { LiveEdgeActivity, LiveEdgePerformance } from "./edge-telemetry";
+import { useLiveSession } from "./provider";
+import { shouldSelectLiveRow } from "./helpers";
+import { mapWriteError } from "./write-feedback";
+
+const UNIFI_DEVICE_PREFIX = "dev:";
+const NONE_PROFILE = "none";
+const CONFLICT_PROFILE = "__conflict__";
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+
+export function encodeUnifiDeviceId(edge: string, id: string): string {
+  return `${UNIFI_DEVICE_PREFIX}${edge}:${id}`;
+}
+
+export function decodeUnifiDeviceId(raw: string): { edge: string; id: string } | null {
+  if (!raw.startsWith(UNIFI_DEVICE_PREFIX)) return null;
+  const rest = raw.slice(UNIFI_DEVICE_PREFIX.length);
+  const sep = rest.indexOf(":");
+  if (sep <= 0 || sep === rest.length - 1) return null;
+  return { edge: rest.slice(0, sep), id: rest.slice(sep + 1) };
+}
+
+export function guardDisplay(guard: GuardStatus | null | undefined): {
+  label: string;
+  tone: string;
+  attention: boolean;
+} {
+  if (!guard) return { label: "Unknown", tone: "gray", attention: false };
+  switch (guard.state) {
+    case "ok":
+      return {
+        label: guard.mode === "monitor" ? "Monitoring" : "Enforcing",
+        tone: "green",
+        attention: false,
+      };
+    case "repaired":
+      return { label: "Repaired", tone: "amber", attention: false };
+    case "failed":
+      return { label: "Failed", tone: "red", attention: true };
+    case "not_installed":
+      return { label: "Not installed", tone: "amber", attention: true };
+    default:
+      return { label: "Unknown", tone: "gray", attention: false };
+  }
+}
+
+function connectionBadgeTone(tone: string): string {
+  if (tone === "ok") return "green";
+  if (tone === "critical") return "red";
+  return "amber";
+}
+
+function PendingKeysBanner({
+  pending,
+  onOpenNew,
+}: {
+  pending: PendingEdge[];
+  onOpenNew: () => void;
+}) {
+  if (pending.length === 0) return null;
+  return (
+    <div className="log-gap">
+      <Note
+        severity="warning"
+        title={`${fmt(pending.length)} pending gateway ${pending.length === 1 ? "key" : "keys"} awaiting approval`}
+        action={
+          <button type="button" className="text-link" onClick={onOpenNew}>
+            Review keys
+          </button>
+        }
+      >
+        <p>Unregistered keys expire automatically 72 hours after their last sighting.</p>
+      </Note>
+    </div>
+  );
+}
+
+export function LiveUnifiPage({
+  selectedId,
+  rowLink,
+  selectRow,
+  search,
+  onSearchChange,
+  go,
+}: Readonly<{
+  selectedId?: string;
+  rowLink: (id: string) => LinkProps;
+  selectRow: (id: string) => void;
+  search: string;
+  onSearchChange: (next: string) => void;
+  go: Go;
+}>) {
+  const edgesQuery = useEdges();
+  const pendingQuery = usePendingEdges(30_000);
+  const devicesQuery = useUnifiDevices();
+
+  const edges = useMemo(() => edgesQuery.data ?? [], [edgesQuery.data]);
+  const pending = pendingQuery.data ?? [];
+  const nonGatewayDevices = useMemo(
+    () => (devicesQuery.data ?? []).filter((d) => !d.is_gateway),
+    [devicesQuery.data],
+  );
+  const edgeNames = useMemo(
+    () => new Map(edges.map((e) => [e.id ?? "", e.name || e.id || ""])),
+    [edges],
+  );
+
+  const needle = search.trim().toLowerCase();
+  const visibleEdges = useMemo(
+    () =>
+      edges.filter((e) => {
+        if (!needle) return true;
+        const g = guardDisplay(e.status?.guard).label;
+        const conn = connectionWords(e.status?.online, e.status?.last_seen).word;
+        return [e.name, e.id, g, conn, e.status?.edge_version]
+          .filter((v): v is string => typeof v === "string")
+          .some((v) => v.toLowerCase().includes(needle));
+      }),
+    [edges, needle],
+  );
+  const visibleDevices = useMemo(
+    () =>
+      nonGatewayDevices.filter((d) => {
+        if (!needle) return true;
+        return [d.name, d.model, d.mac, d.edge, edgeNames.get(d.edge), ...(d.ips ?? [])]
+          .filter((v): v is string => typeof v === "string")
+          .some((v) => v.toLowerCase().includes(needle));
+      }),
+    [nonGatewayDevices, edgeNames, needle],
+  );
+
+  const gatewayNoun = visibleEdges.length === 1 ? "gateway" : "gateways";
+  const deviceNoun = visibleDevices.length === 1 ? "device" : "devices";
+  const deviceSummary = visibleDevices.length > 0 ? ` and ${fmt(visibleDevices.length)} UniFi ${deviceNoun}` : "";
+
+  return (
+    <>
+      <div className="log-tools">
+        <ListSearch
+          label={"Search " + lowerLabel(pages.unifi)}
+          value={search}
+          onChange={(e) => onSearchChange(e.target.value)}
+        />
+        <button type="button" className="action primary" onClick={() => go("unifi", "new")}>
+          <Plus size={15} /> New gateway
+        </button>
+      </div>
+
+      <PendingKeysBanner pending={pending} onOpenNew={() => go("unifi", "new")} />
+
+      {edgesQuery.error && (
+        <div className="log-gap" role="alert">
+          <Note severity="critical" title="Could not load gateways">
+            <p>{errorMessage(edgesQuery.error)}</p>
+            <div className="live-banner-actions">
+              <button type="button" className="action secondary" onClick={() => void edgesQuery.refetch()}>
+                Retry
+              </button>
+            </div>
+          </Note>
+        </div>
+      )}
+
+      <div className="grid-scroll">
+        <table aria-label="UniFi Devices" className="grid unifi">
+          <thead>
+            <tr>
+              <th>Device</th>
+              <th>Type</th>
+              <th>Status</th>
+              <th>Guard</th>
+              <th>Last seen</th>
+            </tr>
+          </thead>
+          <tbody>
+            {visibleEdges.map((e) => {
+              const id = e.id ?? "";
+              const conn = connectionWords(e.status?.online, e.status?.last_seen);
+              const guard = guardDisplay(e.status?.guard);
+              return (
+                <tr
+                  key={id}
+                  aria-selected={selectedId === id || undefined}
+                  onClick={(event) => {
+                    if (shouldSelectLiveRow(event)) selectRow(id);
+                  }}
+                >
+                  <td>
+                    <a className="row-link" {...rowLink(id)}>
+                      <Router size={16} />
+                      <span>{escapeControl(e.name || id)}</span>
+                    </a>
+                  </td>
+                  <td>Gateway</td>
+                  <td>
+                    <State tone={connectionBadgeTone(conn.tone)}>{conn.word}</State>
+                  </td>
+                  <td>
+                    <State tone={guard.tone} attention={guard.attention}>
+                      {guard.label}
+                    </State>
+                  </td>
+                  <td>{relativeTime(e.status?.last_seen, undefined, { inline: true })}</td>
+                </tr>
+              );
+            })}
+            {visibleDevices.map((d) => {
+              const devKey = d.id || d.mac || "";
+              const rowId = encodeUnifiDeviceId(d.edge, devKey);
+              const label = escapeControl(d.name || d.model || d.mac || devKey);
+              return (
+                <tr
+                  key={rowId}
+                  aria-selected={selectedId === rowId || undefined}
+                  onClick={(event) => {
+                    if (shouldSelectLiveRow(event)) selectRow(rowId);
+                  }}
+                >
+                  <td>
+                    <a className="row-link" {...rowLink(rowId)}>
+                      <DeviceArt device={{ name: label, model: d.model, is_gateway: false }} size={20} />
+                      <span>{label}</span>
+                    </a>
+                  </td>
+                  <td>{escapeControl(deviceKind({ name: label, model: d.model, is_gateway: false }))}</td>
+                  <td>
+                    <State tone={d.connected ? "green" : "gray"}>
+                      {d.connected ? "Online" : "Offline"}
+                    </State>
+                  </td>
+                  <td>—</td>
+                  <td>{relativeTime(d.last_seen, undefined, { inline: true })}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+        {edgesQuery.isPending && <p className="log-empty">Loading UniFi devices…</p>}
+        {!edgesQuery.isPending &&
+          !edgesQuery.error &&
+          visibleEdges.length === 0 &&
+          visibleDevices.length === 0 && (
+            <p className="log-empty">
+              {edges.length === 0 && nonGatewayDevices.length === 0
+                ? "No gateways or UniFi devices registered."
+                : "No matching gateways or UniFi devices."}
+            </p>
+          )}
+      </div>
+      <footer className="live-pager">
+        <output>
+          Showing {fmt(visibleEdges.length)} {gatewayNoun}
+          {deviceSummary}
+        </output>
+      </footer>
+    </>
+  );
+}
+
+function PendingKeyRow({
+  item,
+  onApproved,
+  onDismissed,
+}: {
+  item: PendingEdge;
+  onApproved: (id?: string) => void;
+  onDismissed: () => void;
+}) {
+  const approve = useApprovePendingEdge();
+  const dismiss = useDismissPendingEdge();
+  const [name, setName] = useState(item.claimed_name || "");
+  const [err, setErr] = useState("");
+  const busy = approve.isPending || dismiss.isPending;
+
+  async function handleApprove() {
+    setErr("");
+    const trimmed = name.trim();
+    if (!trimmed) {
+      setErr("Enter a gateway name before approving.");
+      return;
+    }
+    try {
+      const outcome = await approve.mutateAsync({ fp: item.key, name: trimmed });
+      onApproved(outcome.id);
+    } catch (e) {
+      setErr(mapWriteError(e).message);
+    }
+  }
+
+  async function handleDismiss() {
+    setErr("");
+    try {
+      await dismiss.mutateAsync(item.key);
+      onDismissed();
+    } catch (e) {
+      setErr(mapWriteError(e).message);
+    }
+  }
+
+  return (
+    <div className="live-card">
+      <FactList
+        rows={[
+          { label: "Fingerprint", value: <code>{escapeControl(item.key)}</code> },
+          { label: "Address", value: escapeControl(item.addr ?? "—") },
+          { label: "First seen", value: timestamp(item.first_seen) },
+          { label: "Last seen", value: relativeTime(item.last_seen) },
+        ]}
+      />
+      <label className="field">
+        Gateway name
+        <SettingInput
+          aria-label={`Name for ${item.key}`}
+          value={name}
+          placeholder="e.g. Home gateway"
+          onChange={(e) => setName(e.target.value)}
+        />
+      </label>
+      {err && <p className="field-error">{err}</p>}
+      <div className="live-banner-actions">
+        <button type="button" className="action primary" disabled={busy} onClick={() => void handleApprove()}>
+          Approve gateway
+        </button>
+        <button type="button" className="action secondary" disabled={busy} onClick={() => void handleDismiss()}>
+          Dismiss
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function NewEdgeInspector({ go, dismiss }: { go: Go; dismiss: () => void }) {
+  const { notify } = useLiveSession();
+  const pendingQuery = usePendingEdges(15_000);
+  const register = useRegisterEdge();
+  const [name, setName] = useState("");
+  const [key, setKey] = useState("");
+  const [ackWaitMs, setAckWaitMs] = useState("20");
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+
+  async function handleCreate() {
+    setFieldErrors({});
+    const trimmedName = name.trim();
+    const trimmedKey = key.trim();
+    const errs: Record<string, string> = {};
+    if (!trimmedName) errs.name = "Enter a gateway name.";
+    if (!KEY_RE.test(trimmedKey)) {
+      errs.key = "Enter a SHA256 key fingerprint as printed by picket-edge key.";
+    }
+    const parsedAck = Number(ackWaitMs.trim());
+    if (!Number.isInteger(parsedAck) || parsedAck < 0) {
+      errs["firewall.ack_wait_ms"] = "Enter a whole number of milliseconds.";
+    }
+    if (Object.keys(errs).length > 0) {
+      setFieldErrors(errs);
+      throw new Error("Fix the highlighted fields before registering the gateway.");
+    }
+    try {
+      const body: EdgeDef = {
+        name: trimmedName,
+        key: trimmedKey,
+        firewall: { ack_wait_ms: parsedAck },
+      };
+      const created = await register.mutateAsync(body);
+      notify("Gateway registered");
+      if (created.id) go("unifi", created.id);
+      else go("unifi");
+    } catch (e) {
+      const fb = mapWriteError(e);
+      if (Object.keys(fb.fields).length > 0) setFieldErrors(fb.fields);
+      throw new Error(fb.message, { cause: e });
+    }
+  }
+
+  const pending = pendingQuery.data ?? [];
+
+  return (
+    <>
+      <div className="panel-head">
+        <strong>New gateway</strong>
+        <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
+          <X />
+        </button>
+      </div>
+      <div className="panel-body">
+        <div className="tab-body">
+          {pending.length > 0 && (
+            <Section title="Pending keys">
+              <p>Verify each key fingerprint against <code>picket-edge key</code> on the gateway before approving.</p>
+              {pending.map((item) => (
+                <PendingKeyRow
+                  key={item.key}
+                  item={item}
+                  onApproved={(id) => {
+                    notify("Gateway approved");
+                    if (id) go("unifi", id);
+                    else go("unifi");
+                  }}
+                  onDismissed={() => notify("Pending key dismissed")}
+                />
+              ))}
+            </Section>
+          )}
+
+          <Section title="Register by fingerprint">
+            <p>Check the fingerprint against <code>picket-edge key</code> on the gateway.</p>
+            <InlineEdit
+              dirty={Boolean(name || key || ackWaitMs !== "20")}
+              cancel={() => {
+                setName("");
+                setKey("");
+                setAckWaitMs("20");
+                setFieldErrors({});
+                dismiss();
+              }}
+              apply={handleCreate}
+              submit="Register gateway"
+            >
+              <label className="field">
+                Name
+                <SettingInput
+                  aria-label="Gateway name"
+                  value={name}
+                  placeholder="Home gateway"
+                  onChange={(e) => setName(e.target.value)}
+                />
+                {fieldErrors.name && <span className="field-error">{fieldErrors.name}</span>}
+              </label>
+              <label className="field">
+                Key fingerprint
+                <SettingInput
+                  aria-label="Key fingerprint"
+                  value={key}
+                  placeholder="SHA256:…"
+                  onChange={(e) => setKey(e.target.value)}
+                />
+                {fieldErrors.key && <span className="field-error">{fieldErrors.key}</span>}
+              </label>
+              <label className="field">
+                Firewall acknowledgement wait (ms)
+                <SettingInput
+                  aria-label="Firewall acknowledgement wait (ms)"
+                  type="number"
+                  min={0}
+                  value={ackWaitMs}
+                  onChange={(e) => setAckWaitMs(e.target.value)}
+                />
+                {fieldErrors["firewall.ack_wait_ms"] && (
+                  <span className="field-error">{fieldErrors["firewall.ack_wait_ms"]}</span>
+                )}
+              </label>
+            </InlineEdit>
+          </Section>
+        </div>
+      </div>
+    </>
+  );
+}
+
+function guardDetailRows(guard: GuardStatus): FactRow[] {
+  const rows: FactRow[] = [];
+  if (guard.mode) rows.push({ label: "Mode", value: escapeControl(guard.mode) });
+  if (guard.version) rows.push({ label: "Version", value: escapeControl(guard.version) });
+  if (guard.checked_at) rows.push({ label: "Last self-test", value: relativeTime(guard.checked_at) });
+  if (guard.repair_count != null) rows.push({ label: "Repairs", value: fmt(guard.repair_count) });
+  if (guard.last_repair_at) rows.push({ label: "Last repair", value: relativeTime(guard.last_repair_at) });
+  if (guard.summary) rows.push({ label: "Summary", value: escapeControl(guard.summary) });
+  return rows;
+}
+
+function GuardOverviewSection({
+  edgeId,
+  online,
+  guard,
+  go,
+}: Readonly<{
+  edgeId: string;
+  online: boolean;
+  guard: GuardStatus | null | undefined;
+  go: Go;
+}>) {
+  const alertsQuery = useOpenAlerts();
+  const guardAlert = alertsQuery.data?.find(
+    (a) => a.edge === edgeId && a.kind === "guard_missing" && a.state === "open",
+  );
+  const badge = guardDisplay(guard);
+
+  if (guard?.state === "not_installed") {
+    return (
+      <Note
+        severity="warning"
+        title="Picket Guard · Not installed"
+        action={
+          guardAlert ? (
+            <a className="text-link" {...go.link("alerts", String(guardAlert.id))}>
+              Open alert <ArrowUpRight size={14} />
+            </a>
+          ) : undefined
+        }
+      >
+        <p>Picket Guard installation was confirmed absent on this gateway.</p>
+      </Note>
+    );
+  }
+
+  const hasDetails = guard != null && (guard.state === "ok" || guard.state === "repaired" || guard.state === "failed");
+  const rows = hasDetails ? guardDetailRows(guard) : [];
+  const failures = hasDetails ? (guard.failures ?? []) : [];
+  const repairedIssues = hasDetails ? (guard.repaired_issues ?? []) : [];
+
+  return (
+    <Section
+      title="Picket Guard"
+      action={
+        <State tone={badge.tone} attention={badge.attention}>
+          {badge.label}
+        </State>
+      }
+    >
+      {hasDetails ? (
+        <>
+          <FactList rows={rows} />
+          {failures.length > 0 && (
+            <Note severity="warning" title="Guard self-test failures">
+              <ul>
+                {failures.map((f, i) => (
+                  <li key={`${i}:${f}`}>{escapeControl(f)}</li>
+                ))}
+              </ul>
+            </Note>
+          )}
+          {repairedIssues.length > 0 && <p>Repaired: {repairedIssues.map(escapeControl).join(", ")}</p>}
+        </>
+      ) : (
+        <p>
+          {online
+            ? "Guard installation could not be confirmed from the last report."
+            : "Guard status cannot be verified while offline."}
+        </p>
+      )}
+    </Section>
+  );
+}
+
+function DnsEndpointsSection({ endpoints }: { endpoints: DnsEndpoint[] | undefined }) {
+  if (!endpoints || endpoints.length === 0) return null;
+  return (
+    <Section title="DNS endpoints">
+      <FactList
+        rows={endpoints.map((ep) => ({
+          label: `${ep.proto.toUpperCase()} · ${escapeControl(ep.id)}`,
+          value: (
+            <span>
+              <State tone={ep.bound ? "green" : "amber"}>{ep.bound ? "Bound" : "Unbound"}</State>{" "}
+              <code>
+                {escapeControl((ep.addresses && ep.addresses.length > 0 ? ep.addresses.join(", ") : ep.bind) || "—")}
+              </code>
+            </span>
+          ),
+        }))}
+      />
+    </Section>
+  );
+}
+
+function EdgeControllerSummarySection({
+  unifiStatus,
+  controller,
+}: {
+  unifiStatus: UnifiEdgeStatus | undefined;
+  controller: ControllerView | undefined;
+}) {
+  if (!controller && !unifiStatus?.controller) {
+    return (
+      <Section title="UniFi controller">
+        <p>No UniFi controller configured. Configure one in Settings to sync networks and devices.</p>
+      </Section>
+    );
+  }
+  const rows: FactRow[] = [];
+  if (controller?.url) rows.push({ label: "Console URL", value: <code>{escapeControl(controller.url)}</code> });
+  if (unifiStatus?.site.name) rows.push({ label: "Site", value: escapeControl(unifiStatus.site.name) });
+  if (unifiStatus?.state) rows.push({ label: "State", value: escapeControl(unifiStatus.state) });
+  if (unifiStatus?.last_complete_read?.observed_at) {
+    rows.push({ label: "Last complete read", value: relativeTime(unifiStatus.last_complete_read.observed_at) });
+  }
+  if (unifiStatus?.lease_expires_at) {
+    rows.push({
+      label: "Assignment lease",
+      value: (
+        <>
+          {timestamp(unifiStatus.lease_expires_at)} ({relativeTime(unifiStatus.lease_expires_at)})
+        </>
+      ),
+    });
+  }
+  return (
+    <Section title="UniFi controller">
+      <FactList rows={rows} />
+      {unifiStatus?.last_read?.error && (
+        <Note severity="warning" title="Latest controller read error">
+          <p>
+            {escapeControl(unifiStatus.last_read.error.code ?? "error")}:{" "}
+            {escapeControl(unifiStatus.last_read.error.detail ?? "")}
+          </p>
+        </Note>
+      )}
+    </Section>
+  );
+}
+
+function buildEdgeStoredBody(
+  baseStored: Record<string, unknown>,
+  edgeId: string,
+  fields: { name: string; key: string; autoUpdate: boolean; ackWaitMs: number },
+  initial: { autoUpdate: boolean; ackWaitMs: number },
+): EdgeDef {
+  const out: Record<string, unknown> = {
+    ...baseStored,
+    id: edgeId,
+    name: fields.name,
+    key: fields.key,
+  };
+  if (fields.autoUpdate !== initial.autoUpdate || Object.hasOwn(baseStored, "auto_update")) {
+    out.auto_update = fields.autoUpdate;
+  }
+  const existingFw = isPlainObject(baseStored.firewall) ? { ...baseStored.firewall } : {};
+  if (fields.ackWaitMs !== initial.ackWaitMs || Object.hasOwn(existingFw, "ack_wait_ms")) {
+    out.firewall = { ...existingFw, ack_wait_ms: fields.ackWaitMs };
+  }
+  return out;
+}
+
+interface EdgeDraft {
+  baseRevision: string | null;
+  baseStored: Record<string, unknown>;
+  baseAutoUpdate: boolean;
+  baseAckWaitMs: number;
+  name: string;
+  key: string;
+  autoUpdate: boolean;
+  ackWaitMs: string;
+}
+
+function EdgeSettingsForm({
+  edge,
+  resolved,
+  onReloadResolved,
+  onSaved,
+}: {
+  edge: EdgeView;
+  resolved: ResolvedView;
+  onReloadResolved: () => void;
+  onSaved: () => void;
+}) {
+  const edgeId = edge.id ?? "";
+  const loadedStored = useMemo(() => (isPlainObject(resolved.stored) ? resolved.stored : {}), [resolved.stored]);
+  const loadedRevision = resolved.revision ?? null;
+  const effective = useMemo<EdgeView>(
+    () => (isPlainObject(resolved.effective) ? resolved.effective : edge),
+    [resolved.effective, edge],
+  );
+  const initName = effective.name || "";
+  const initKey = effective.key || "";
+  const initAutoUpdate = effective.auto_update ?? true;
+  const initAckWaitMs = effective.firewall?.ack_wait_ms ?? 20;
+
+  const [draft, setDraft] = useState<EdgeDraft | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+  const [conflict, setConflict] = useState<string | null>(null);
+
+  function patchDraft(patch: Partial<Omit<EdgeDraft, "baseRevision" | "baseStored" | "baseAutoUpdate" | "baseAckWaitMs">>) {
+    setDraft((prev) => {
+      const base: EdgeDraft = prev ?? {
+        baseRevision: loadedRevision,
+        baseStored: loadedStored,
+        baseAutoUpdate: initAutoUpdate,
+        baseAckWaitMs: initAckWaitMs,
+        name: initName,
+        key: initKey,
+        autoUpdate: initAutoUpdate,
+        ackWaitMs: String(initAckWaitMs),
+      };
+      return { ...base, ...patch };
+    });
+  }
+
+  const name = draft?.name ?? initName;
+  const key = draft?.key ?? initKey;
+  const autoUpdate = draft?.autoUpdate ?? initAutoUpdate;
+  const ackWaitMs = draft?.ackWaitMs ?? String(initAckWaitMs);
+
+  const saveMutation = useEdgeMutation(
+    ({
+      fields,
+      baseRevision,
+      baseStored,
+      baseAutoUpdate,
+      baseAckWaitMs,
+      forceOverwrite,
+    }: {
+      fields: { name: string; key: string; autoUpdate: boolean; ackWaitMs: number };
+      baseRevision: string | null;
+      baseStored: Record<string, unknown>;
+      baseAutoUpdate: boolean;
+      baseAckWaitMs: number;
+      forceOverwrite: boolean;
+    }) =>
+      saveEdgeComposed(edgeId, async () => {
+        const current = await unwrap(client.GET("/api/ui/v1/edges/{id}/resolved", { params: { path: { id: edgeId } } }));
+        if (!isPlainObject(current.stored)) {
+          throw new Error("Core could not read what this gateway sets here, so it was not changed.");
+        }
+        const currentRevision = current.revision ?? null;
+        if (!forceOverwrite) {
+          if (!currentRevision || currentRevision !== baseRevision || !deepEqual(current.stored, baseStored)) {
+            throw new StaleEntity(current);
+          }
+        }
+        const body = buildEdgeStoredBody(current.stored, edgeId, fields, {
+          autoUpdate: baseAutoUpdate,
+          ackWaitMs: baseAckWaitMs,
+        });
+        return {
+          body,
+          revision: forceOverwrite ? (currentRevision ?? undefined) : (baseRevision ?? undefined),
+        };
+      }),
+  );
+
+  const dirty =
+    draft !== null &&
+    (name !== initName ||
+      key !== initKey ||
+      autoUpdate !== initAutoUpdate ||
+      ackWaitMs !== String(initAckWaitMs));
+
+  function resetDraft() {
+    setDraft(null);
+    setFieldErrors({});
+    setConflict(null);
+  }
+
+  async function submit(forceOverwrite = false) {
+    setFieldErrors({});
+    setConflict(null);
+    const trimmedName = name.trim();
+    const trimmedKey = key.trim();
+    const parsedAck = Number(ackWaitMs.trim());
+    const errs: Record<string, string> = {};
+    if (!trimmedName) errs.name = "Gateway name is required.";
+    if (!KEY_RE.test(trimmedKey)) errs.key = "Enter a valid SHA256 fingerprint.";
+    if (!Number.isInteger(parsedAck) || parsedAck < 0) {
+      errs["firewall.ack_wait_ms"] = "Enter a whole number of milliseconds.";
+    }
+    if (Object.keys(errs).length > 0) {
+      setFieldErrors(errs);
+      throw new Error("Fix the highlighted fields before saving.");
+    }
+    const baseRevision = draft?.baseRevision ?? loadedRevision;
+    const baseStored = draft?.baseStored ?? loadedStored;
+    const baseAutoUpdate = draft?.baseAutoUpdate ?? initAutoUpdate;
+    const baseAckWaitMs = draft?.baseAckWaitMs ?? initAckWaitMs;
+    if (!forceOverwrite && !baseRevision) {
+      throw new Error("Gateway revision is unavailable; reload before saving.");
+    }
+    try {
+      await saveMutation.mutateAsync({
+        fields: { name: trimmedName, key: trimmedKey, autoUpdate, ackWaitMs: parsedAck },
+        baseRevision,
+        baseStored,
+        baseAutoUpdate,
+        baseAckWaitMs,
+        forceOverwrite,
+      });
+      setDraft(null);
+      onSaved();
+    } catch (e) {
+      if (e instanceof StaleEntity || (e instanceof ApiError && e.status === 409)) {
+        setConflict(errorMessage(e));
+        throw new Error(errorMessage(e), { cause: e });
+      }
+      const fb = mapWriteError(e);
+      if (Object.keys(fb.fields).length > 0) setFieldErrors(fb.fields);
+      throw new Error(fb.message, { cause: e });
+    }
+  }
+
+  return (
+    <Section title="Gateway settings">
+      {conflict && (
+        <Note severity="warning" title="Gateway changed elsewhere">
+          <p>{conflict}</p>
+          <div className="live-banner-actions">
+            <button
+              type="button"
+              className="action secondary"
+              onClick={() => {
+                onReloadResolved();
+                resetDraft();
+              }}
+            >
+              Reload
+            </button>
+            <button type="button" className="action primary" onClick={() => void submit(true)}>
+              Save mine over it
+            </button>
+          </div>
+        </Note>
+      )}
+      <InlineEdit dirty={dirty} cancel={resetDraft} apply={() => submit(false)} submit="Apply Changes">
+        <label className="field">
+          Name
+          <SettingInput aria-label="Gateway name" value={name} onChange={(e) => patchDraft({ name: e.target.value })} />
+          {fieldErrors.name && <span className="field-error">{fieldErrors.name}</span>}
+        </label>
+        <label className="field">
+          Key fingerprint
+          <SettingInput aria-label="Key fingerprint" value={key} onChange={(e) => patchDraft({ key: e.target.value })} />
+          {fieldErrors.key && <span className="field-error">{fieldErrors.key}</span>}
+        </label>
+        <Toggle
+          label="Install Picket edge updates automatically"
+          value={autoUpdate}
+          onChange={(v) => patchDraft({ autoUpdate: v })}
+        />
+        <label className="field">
+          Firewall acknowledgement wait (ms)
+          <SettingInput
+            aria-label="Firewall acknowledgement wait (ms)"
+            type="number"
+            min={0}
+            value={ackWaitMs}
+            onChange={(e) => patchDraft({ ackWaitMs: e.target.value })}
+          />
+          {fieldErrors["firewall.ack_wait_ms"] && (
+            <span className="field-error">{fieldErrors["firewall.ack_wait_ms"]}</span>
+          )}
+        </label>
+      </InlineEdit>
+    </Section>
+  );
+}
+
+interface ControllerDraft {
+  baseRevision: string;
+  url: string;
+  secretName: string;
+  trustStore: string;
+  pinSha256: string;
+  refreshS: string;
+  maxAgeS: string;
+}
+
+function ControllerSettingsForm({
+  edgeId,
+  controller,
+  onSaved,
+}: {
+  edgeId: string;
+  controller: ControllerView | undefined;
+  onSaved: () => void;
+}) {
+  const secretsQuery = useSecrets();
+  const storesQuery = useEntities("trust-stores");
+  const saveController = useSaveController();
+
+  const savedUrl = controller?.url ?? "";
+  const savedSecretName = controller?.api_key_secret ?? "";
+  const savedTrustStore = controller?.trust_store ?? "";
+  const savedPinSha256 = controller?.pin_sha256 ?? "";
+  const savedRefreshS = String(controller?.refresh_s ?? 300);
+  const savedMaxAgeS = String(controller?.max_age_s ?? 86400);
+  const currentRevision = controller ? `${controller.generation}@${controller.updated_at}` : "new";
+
+  const [draft, setDraft] = useState<ControllerDraft | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+  const [conflict, setConflict] = useState<string | null>(null);
+
+  function patchDraft(patch: Partial<Omit<ControllerDraft, "baseRevision">>) {
+    setDraft((prev) => {
+      const base: ControllerDraft = prev ?? {
+        baseRevision: currentRevision,
+        url: savedUrl,
+        secretName: savedSecretName,
+        trustStore: savedTrustStore,
+        pinSha256: savedPinSha256,
+        refreshS: savedRefreshS,
+        maxAgeS: savedMaxAgeS,
+      };
+      return { ...base, ...patch };
+    });
+  }
+
+  const url = draft?.url ?? savedUrl;
+  const secretName = draft?.secretName ?? savedSecretName;
+  const trustStore = draft?.trustStore ?? savedTrustStore;
+  const pinSha256 = draft?.pinSha256 ?? savedPinSha256;
+  const refreshS = draft?.refreshS ?? savedRefreshS;
+  const maxAgeS = draft?.maxAgeS ?? savedMaxAgeS;
+
+  const dirty =
+    draft !== null &&
+    (url !== savedUrl ||
+      secretName !== savedSecretName ||
+      trustStore !== savedTrustStore ||
+      pinSha256 !== savedPinSha256 ||
+      refreshS !== savedRefreshS ||
+      maxAgeS !== savedMaxAgeS);
+
+  async function handleSave(forceOverwrite = false) {
+    setFieldErrors({});
+    setConflict(null);
+    const errs: Record<string, string> = {};
+    if (!url.trim()) errs.url = "Enter the UniFi console HTTPS URL.";
+    if (!secretName.trim()) errs.api_key_secret = "Select or enter the stored API key secret name.";
+    const refresh = Number(refreshS.trim());
+    const maxAge = Number(maxAgeS.trim());
+    if (!Number.isInteger(refresh) || refresh < 60 || refresh > 3600) {
+      errs.refresh_s = "Refresh interval must be between 60 and 3600 seconds.";
+    }
+    if (!Number.isInteger(maxAge) || maxAge < 900 || maxAge > 604800 || maxAge < refresh * 2) {
+      errs.max_age_s = "Assignment max age must be 900–604800 seconds and at least 2× refresh.";
+    }
+    if (Object.keys(errs).length > 0) {
+      setFieldErrors(errs);
+      throw new Error("Fix the highlighted controller fields.");
+    }
+    const body: ControllerBody = {
+      url: url.trim(),
+      api_key_secret: secretName.trim(),
+      trust_store: trustStore.trim() || null,
+      pin_sha256: pinSha256.trim() || null,
+      refresh_s: refresh,
+      max_age_s: maxAge,
+    };
+    const revision = forceOverwrite ? undefined : (draft?.baseRevision ?? currentRevision);
+    try {
+      await saveController.mutateAsync({ edge: edgeId, body, revision });
+      setDraft(null);
+      onSaved();
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409) {
+        setConflict(errorMessage(e));
+        throw new Error(errorMessage(e), { cause: e });
+      }
+      const fb = mapWriteError(e);
+      if (Object.keys(fb.fields).length > 0) setFieldErrors(fb.fields);
+      throw new Error(fb.message, { cause: e });
+    }
+  }
+
+  const secretOptions = (secretsQuery.data ?? []).map((s) => ({ value: s.name, label: s.name }));
+  const storeOptions = [
+    { value: "", label: "Public roots / leaf pin" },
+    ...(storesQuery.data ?? []).map((s) => ({ value: s.id, label: s.name || s.id })),
+  ];
+
+  return (
+    <Section title="UniFi controller">
+      <p>
+        Controller credentials stay in Secrets; enter only the secret reference, origin URL and certificate trust fields
+        here. Single-site controllers only.
+      </p>
+      {conflict && (
+        <Note severity="warning" title="Controller changed elsewhere">
+          <p>{conflict}</p>
+          <div className="live-banner-actions">
+            <button
+              type="button"
+              className="action secondary"
+              onClick={() => {
+                setDraft(null);
+                setFieldErrors({});
+                setConflict(null);
+              }}
+            >
+              Reload
+            </button>
+            <button type="button" className="action primary" onClick={() => void handleSave(true)}>
+              Save mine over it
+            </button>
+          </div>
+        </Note>
+      )}
+      <InlineEdit
+        dirty={dirty}
+        cancel={() => {
+          setDraft(null);
+          setFieldErrors({});
+          setConflict(null);
+        }}
+        apply={() => handleSave(false)}
+        submit="Save controller"
+      >
+        <label className="field">
+          Console URL
+          <SettingInput
+            aria-label="Console URL"
+            value={url}
+            placeholder="https://192.168.1.1"
+            onChange={(e) => patchDraft({ url: e.target.value })}
+          />
+          {fieldErrors.url && <span className="field-error">{fieldErrors.url}</span>}
+        </label>
+        <div className="field">
+          API key secret name
+          {secretOptions.length > 0 ? (
+            <Choice
+              label="API key secret name"
+              value={secretName}
+              options={
+                secretName && !secretOptions.some((o) => o.value === secretName)
+                  ? [{ value: secretName, label: secretName }, ...secretOptions]
+                  : [{ value: "", label: "Select secret…" }, ...secretOptions]
+              }
+              onChange={(v) => patchDraft({ secretName: v })}
+            />
+          ) : (
+            <SettingInput
+              aria-label="API key secret name"
+              value={secretName}
+              placeholder="unifi_api_key"
+              onChange={(e) => patchDraft({ secretName: e.target.value })}
+            />
+          )}
+          {fieldErrors.api_key_secret && <span className="field-error">{fieldErrors.api_key_secret}</span>}
+        </div>
+        <div className="field">
+          Trust store
+          <Choice
+            label="Trust store"
+            value={trustStore}
+            options={storeOptions}
+            onChange={(v) => patchDraft({ trustStore: v })}
+          />
+        </div>
+        <label className="field">
+          Certificate SHA-256 pin
+          <SettingInput
+            aria-label="Certificate SHA-256 pin"
+            value={pinSha256}
+            placeholder="64 lowercase hex digits (optional)"
+            onChange={(e) => patchDraft({ pinSha256: e.target.value })}
+          />
+          {fieldErrors.pin_sha256 && <span className="field-error">{fieldErrors.pin_sha256}</span>}
+        </label>
+        <label className="field">
+          Refresh interval (seconds, 60–3600)
+          <SettingInput
+            aria-label="Refresh interval (seconds)"
+            type="number"
+            min={60}
+            max={3600}
+            value={refreshS}
+            onChange={(e) => patchDraft({ refreshS: e.target.value })}
+          />
+          {fieldErrors.refresh_s && <span className="field-error">{fieldErrors.refresh_s}</span>}
+        </label>
+        <label className="field">
+          Assignment max age (seconds, 900–604800)
+          <SettingInput
+            aria-label="Assignment max age (seconds)"
+            type="number"
+            min={900}
+            max={604800}
+            value={maxAgeS}
+            onChange={(e) => patchDraft({ maxAgeS: e.target.value })}
+          />
+          {fieldErrors.max_age_s && <span className="field-error">{fieldErrors.max_age_s}</span>}
+        </label>
+      </InlineEdit>
+    </Section>
+  );
+}
+
+function EdgeDeleteRow({
+  edgeId,
+  policies,
+  unifiStatus,
+  go,
+}: {
+  edgeId: string;
+  policies: PolicyRow[];
+  unifiStatus: UnifiEdgeStatus | undefined;
+  go: Go;
+}) {
+  const { notify } = useLiveSession();
+  const deleteEdge = useDeleteEdge();
+  const dismissCleanup = useDismissNatCleanup();
+
+  const redirected = policies.filter((p) => p.redirect);
+  const cleanupEntries = policies.flatMap((p) =>
+    p.nat
+      .filter((n) => n.state === "cleanup_pending")
+      .map((n) => ({ network: p.name || p.network, family: n.family, marker: n.marker, error: n.error })),
+  );
+  const leaseDeadline = unifiStatus?.lease_expires_at ?? null;
+  const [dismissError, setDismissError] = useState("");
+  const cleanupRuleNoun = cleanupEntries.length === 1 ? "rule" : "rules";
+  const cleanupSummary =
+    cleanupEntries.length > 0
+      ? `${fmt(cleanupEntries.length)} pending NAT cleanup ${cleanupRuleNoun}`
+      : "No pending NAT cleanup";
+
+  return (
+    <div className="delete-row">
+      {cleanupEntries.length > 0 && (
+        <Section title="Pending NAT cleanup">
+          {dismissError && (
+            <Note severity="warning" title="Could not dismiss cleanup record">
+              <p>{dismissError}</p>
+            </Note>
+          )}
+          {cleanupEntries.map((item) => (
+            <div key={`${item.network}:${item.family}:${item.marker ?? ""}`} className="row">
+              <span>
+                {escapeControl(item.network)} ({(item.family ?? "ipv4").toUpperCase()})
+                {item.error?.detail ? ` · ${escapeControl(item.error.detail)}` : ""}
+              </span>
+              {item.marker && (
+                <button
+                  type="button"
+                  className="text-link"
+                  disabled={dismissCleanup.isPending}
+                  onClick={() => {
+                    setDismissError("");
+                    void dismissCleanup
+                      .mutateAsync(item.marker as string)
+                      .then(() => notify("NAT cleanup record dismissed"))
+                      .catch((e: unknown) => setDismissError(mapWriteError(e).message));
+                  }}
+                >
+                  Dismiss
+                </button>
+              )}
+            </div>
+          ))}
+        </Section>
+      )}
+      <Action
+        danger
+        label="Delete gateway"
+        title="Delete this gateway?"
+        submit="Delete gateway"
+        apply={async () => {
+          try {
+            await deleteEdge.mutateAsync(edgeId);
+            go("unifi");
+            notify("Gateway deleted");
+          } catch (e) {
+            throw new Error(mapWriteError(e).message, { cause: e });
+          }
+        }}
+      >
+        <p>Core will forget the gateway and its controller inventory. Recorded queries remain in the log.</p>
+        <FactList
+          rows={[
+            {
+              label: "Active DNS redirects",
+              value: redirected.length > 0 ? redirected.map((p) => escapeControl(p.name || p.network)).join(", ") : "None",
+            },
+            {
+              label: "Cleanup status",
+              value: cleanupSummary,
+            },
+            {
+              label: "Assignment lease deadline",
+              value: leaseDeadline ? (
+                <>
+                  {timestamp(leaseDeadline)} ({relativeTime(leaseDeadline)})
+                </>
+              ) : (
+                "No active lease"
+              ),
+            },
+          ]}
+        />
+        {redirected.length > 0 && (
+          <p>
+            Remove or unmanage redirects before removing the gateway. A running gateway refuses DNS once its assignment
+            lease expires.
+          </p>
+        )}
+      </Action>
+    </div>
+  );
+}
+
+function EdgeActivationFailureSection({ failure, go }: { failure: ActivationFailure; go: Go }) {
+  const rows: FactRow[] = [];
+  if (failure.component) rows.push({ label: "Component", value: escapeControl(failure.component) });
+  if (failure.id) rows.push({ label: "Resource", value: escapeControl(failure.id) });
+  if (failure.stage) rows.push({ label: "Stage", value: escapeControl(failure.stage) });
+  if (failure.part) rows.push({ label: "Part", value: escapeControl(failure.part) });
+  if (failure.head) rows.push({ label: "Version", value: escapeControl(failure.head.slice(0, 16)) });
+  if (failure.attempts != null) rows.push({ label: "Attempts", value: fmt(failure.attempts) });
+  if (failure.retry_at) rows.push({ label: "Next retry", value: timestamp(failure.retry_at) });
+
+  return (
+    <Section title="Activation failure">
+      {failure.reason && <p>{escapeControl(failure.reason)}</p>}
+      <FactList rows={rows} />
+      {failure.component === "bundle" && failure.id && (
+        <LinkRow
+          go={go}
+          page="bundles"
+          id={failure.id}
+          label={escapeControl(failure.id)}
+          meta="Bundle"
+          icon={<Layers size={16} />}
+        />
+      )}
+      {failure.component === "verdict_set" && failure.id && (
+        <LinkRow
+          go={go}
+          page="lookups"
+          id={failure.id}
+          label={escapeControl(failure.id)}
+          meta="Lookup provider"
+          icon={<Radar size={16} />}
+        />
+      )}
+    </Section>
+  );
+}
+
+function externalHealthTone(status: string | undefined): string {
+  if (status === "ok") return "green";
+  if (status === "repaired" || status === "stale") return "amber";
+  return "red";
+}
+
+function apGuardTone(state: string | undefined): string {
+  if (state === "deployed") return "green";
+  return "red";
+}
+
+function ExternalHealthSection({ status }: Readonly<{ status: EdgeStatusView }>) {
+  const entries = Array.isArray(status.external_health) ? status.external_health : [];
+  if (entries.length === 0) return null;
+  return (
+    <Section title="Guard health">
+      <FactList
+        rows={entries.map((entry): FactRow => {
+          const name = entry.name ? escapeControl(entry.name) : "unknown";
+          const statusWord = entry.status ? escapeControl(entry.status) : "unknown";
+          const version = entry.version ? ` v${escapeControl(entry.version)}` : "";
+          const summary = entry.summary ? ` — ${escapeControl(entry.summary)}` : "";
+          return {
+            label: name,
+            value: (
+              <>
+                <State tone={externalHealthTone(entry.status)}>{statusWord}</State>
+                {version}
+                {summary}
+              </>
+            ),
+          };
+        })}
+      />
+    </Section>
+  );
+}
+
+function ApGuardRolloutSection({ status }: Readonly<{ status: EdgeStatusView }>) {
+  const apGuards = Object.entries(typeof status.ap_guard === "object" ? status.ap_guard : {}).toSorted(([a], [b]) =>
+    a.localeCompare(b),
+  );
+  if (apGuards.length === 0) return null;
+  return (
+    <Section title="AP guard rollout">
+      <FactList
+        rows={apGuards.map(([mac, result]): FactRow => {
+          const stateWord = result.state ? escapeControl(result.state) : "unknown";
+          const version = result.version ? ` v${escapeControl(result.version)}` : "";
+          const error = result.error ? ` — ${escapeControl(result.error)}` : "";
+          return {
+            label: escapeControl(mac),
+            value: (
+              <>
+                <State tone={apGuardTone(result.state)}>{stateWord}</State>
+                {version}
+                {error}
+              </>
+            ),
+          };
+        })}
+      />
+    </Section>
+  );
+}
+
+function EdgeOverviewBody({
+  edgeId,
+  online,
+  status,
+  unifiStatus,
+  controller,
+  go,
+}: {
+  edgeId: string;
+  online: boolean;
+  status: EdgeStatusView;
+  unifiStatus: UnifiEdgeStatus | undefined;
+  controller: ControllerView | undefined;
+  go: Go;
+}) {
+  const { notify } = useLiveSession();
+  const flushCache = useFlushEdgeCache();
+  const updateRelease = useUpdateEdgeRelease();
+  const [actionError, setActionError] = useState("");
+  const rel = releaseOf(status);
+  const nextWords = releaseNextWords(rel);
+  const conditions = conditionsOf(status.conditions);
+  let offeredReleaseLabel = "—";
+  if (rel.offered) {
+    offeredReleaseLabel = escapeControl(rel.offered);
+    if (nextWords) offeredReleaseLabel += ` (${nextWords})`;
+  }
+
+  return (
+    <>
+      {actionError && (
+        <Note severity="warning" title="Action failed">
+          <p>{actionError}</p>
+        </Note>
+      )}
+
+      <Section
+        title="Status"
+        action={
+          <a className="text-link" {...go.link("diagnostics", online ? edgeId : "core", online ? "" : edgeId)}>
+            View logs <ArrowUpRight size={14} />
+          </a>
+        }
+      >
+        <FactList
+          rows={[
+            { label: "Gateway ID", value: escapeControl(edgeId) },
+            { label: "Running release", value: rel.running ? escapeControl(rel.running) : "—" },
+            {
+              label: "Offered release",
+              value: offeredReleaseLabel,
+            },
+            { label: "Config", value: status.config ? escapeControl(status.config.slice(0, 16)) : "—" },
+            { label: "Activation", value: status.activation?.state ? escapeControl(status.activation.state) : "—" },
+          ]}
+        />
+      </Section>
+
+      {status.activation?.failure && (
+        <EdgeActivationFailureSection failure={status.activation.failure} go={go} />
+      )}
+
+      <GuardOverviewSection edgeId={edgeId} online={online} guard={status.guard} go={go} />
+      <ExternalHealthSection status={status} />
+      <ApGuardRolloutSection status={status} />
+      <DnsEndpointsSection endpoints={status.dns_endpoints} />
+      <EdgeControllerSummarySection unifiStatus={unifiStatus} controller={controller} />
+
+      {conditions.length > 0 && (
+        <Section title="Open conditions">
+          {conditions.map((c) => {
+            const words = conditionWords(c);
+            return (
+              <Note key={`${c.kind}:${c.key ?? ""}`} severity="warning" title={escapeControl(words.title)}>
+                <p>{escapeControl(words.effect)}</p>
+              </Note>
+            );
+          })}
+        </Section>
+      )}
+
+      <Section title="Diagnostics">
+        <LinkRow
+          go={go}
+          page="diagnostics"
+          id={online ? edgeId : "core"}
+          search={online ? "" : edgeId}
+          label={online ? "Open gateway logs" : "Search Core logs for this gateway"}
+          meta="Diagnostics"
+          icon={<ScrollText size={16} />}
+        />
+      </Section>
+
+      <QuickActions>
+        {online && (
+          <button
+            type="button"
+            className="action secondary"
+            disabled={flushCache.isPending}
+            onClick={() => {
+              setActionError("");
+              void flushCache
+                .mutateAsync(edgeId)
+                .then(() => notify("DNS cache flush requested"))
+                .catch((e: unknown) => setActionError(mapWriteError(e).message));
+            }}
+          >
+            <RefreshCw size={14} /> Flush cache
+          </button>
+        )}
+        {online && rel.next === "update" && (
+          <button
+            type="button"
+            className="action primary"
+            disabled={updateRelease.isPending}
+            onClick={() => {
+              setActionError("");
+              void updateRelease
+                .mutateAsync(edgeId)
+                .then(() => notify("Gateway update requested"))
+                .catch((e: unknown) => setActionError(mapWriteError(e).message));
+            }}
+          >
+            <Download size={14} /> Install update
+          </button>
+        )}
+      </QuickActions>
+    </>
+  );
+}
+
+function LiveEdgeInspector({
+  edgeId,
+  tab,
+  setTab,
+  range,
+  onRangeChange,
+  go,
+  dismiss,
+}: {
+  edgeId: string;
+  tab: string;
+  setTab: SelectTab;
+  range: TimeSpan;
+  onRangeChange: (next: TimeSpan) => void;
+  go: Go;
+  dismiss: () => void;
+}) {
+  const { notify } = useLiveSession();
+  const edgesQuery = useEdges();
+  const statusQuery = useEdgeStatus(edgeId);
+  const resolvedQuery = useEdgeResolved(edgeId);
+  const controllersQuery = useControllers();
+  const unifiStatusQuery = useControllerStatus();
+  const policiesQuery = useUnifiNetworkPolicies(edgeId);
+
+  const edge = edgesQuery.data?.find((e) => e.id === edgeId);
+  const status = statusQuery.data;
+  const controller = controllersQuery.data?.find((c) => c.edge === edgeId);
+  const unifiStatus = unifiStatusQuery.data?.edges.find((e) => e.edge === edgeId);
+  const policies = policiesQuery.data ?? [];
+  const conn = connectionWords(status?.online ?? edge?.status?.online, status?.last_seen ?? edge?.status?.last_seen);
+  const online = status?.online ?? edge?.status?.online ?? false;
+  const hasReported = Boolean(status?.last_seen ?? edge?.status?.last_seen ?? online);
+  const displayName = escapeControl(edge?.name || status?.name || edgeId);
+
+  const overview = (
+    <>
+      <Identity icon={<Router size={22} />} title={displayName}>
+        <State tone={connectionBadgeTone(conn.tone)}>{conn.word}</State>
+        {status?.last_seen && <> · {relativeTime(status.last_seen)}</>}
+      </Identity>
+      {statusQuery.error && (
+        <Note severity="critical" title="Could not load gateway status">
+          <p>{errorMessage(statusQuery.error)}</p>
+          <div className="live-banner-actions">
+            <button type="button" className="action secondary" onClick={() => void statusQuery.refetch()}>
+              Retry
+            </button>
+          </div>
+        </Note>
+      )}
+      {statusQuery.isPending && !status && <p>Loading gateway status…</p>}
+      {status && (
+        <EdgeOverviewBody
+          edgeId={edgeId}
+          online={online}
+          status={status}
+          unifiStatus={unifiStatus}
+          controller={controller}
+          go={go}
+        />
+      )}
+    </>
+  );
+
+  let gatewaySettingsContent = <p>Loading gateway settings…</p>;
+  if (edge && !resolvedQuery.isPending) {
+    if (resolvedQuery.error) {
+      gatewaySettingsContent = (
+        <Note severity="critical" title="Could not load gateway settings">
+          <p>{errorMessage(resolvedQuery.error)}</p>
+          <div className="live-banner-actions">
+            <button type="button" className="action secondary" onClick={() => void resolvedQuery.refetch()}>
+              Retry
+            </button>
+          </div>
+        </Note>
+      );
+    } else {
+      gatewaySettingsContent = (
+        <EdgeSettingsForm
+          key={`edge:${edgeId}`}
+          edge={edge}
+          resolved={resolvedQuery.data}
+          onReloadResolved={() => void resolvedQuery.refetch()}
+          onSaved={() => notify("Gateway settings saved")}
+        />
+      );
+    }
+  }
+
+  const settings = (
+    <>
+      {gatewaySettingsContent}
+      <ControllerSettingsForm
+        key={`controller:${edgeId}`}
+        edgeId={edgeId}
+        controller={controller}
+        onSaved={() => notify("UniFi controller saved")}
+      />
+      <EdgeDeleteRow edgeId={edgeId} policies={policies} unifiStatus={unifiStatus} go={go} />
+    </>
+  );
+
+  return (
+    <>
+      <div className="panel-head">
+        <strong>{displayName}</strong>
+        <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
+          <X />
+        </button>
+      </div>
+      <div className="panel-body">
+        <Panels
+          tab={tab}
+          setTab={setTab}
+          items={[
+            { label: "Overview", content: overview },
+            {
+              label: "Activity",
+              content: (
+                <LiveEdgeActivity
+                  edgeId={edgeId}
+                  edge={edge}
+                  edgesLoading={edgesQuery.isPending}
+                  edgesError={edgesQuery.error}
+                  onRetryEdges={() => void edgesQuery.refetch()}
+                  range={range}
+                  onRangeChange={onRangeChange}
+                  go={go}
+                />
+              ),
+            },
+            {
+              label: "Performance",
+              content: (
+                <LiveEdgePerformance
+                  edgeId={edgeId}
+                  online={online}
+                  hasReported={hasReported}
+                  range={range}
+                  onRangeChange={onRangeChange}
+                />
+              ),
+            },
+            { label: "Settings", content: settings },
+          ]}
+        />
+      </div>
+    </>
+  );
+}
+
+function writeStateTone(state: string): string {
+  if (state === "verified") return "green";
+  if (state === "failed") return "red";
+  return "amber";
+}
+
+function WriteStatusNotes({ writes }: Readonly<{ writes: WriteView[] }>) {
+  if (writes.length === 0) return null;
+  return (
+    <Section title="Controller writes">
+      {writes.slice(0, 5).map((w) => {
+        const tone = writeStateTone(w.state);
+        return (
+          <Note
+            key={w.id}
+            severity={w.state === "failed" ? "warning" : undefined}
+            title={`Write ${w.state}`}
+          >
+            <p>
+              <State tone={tone}>{escapeControl(w.state)}</State> · Requested {relativeTime(w.requested_at)}
+              {w.verified_at ? <> · Verified {relativeTime(w.verified_at)}</> : null}
+            </p>
+            {w.error?.detail && <p>{escapeControl(w.error.detail)}</p>}
+            {w.state !== "verified" && w.state !== "failed" && (
+              <p>Waiting for the gateway to apply and confirm this change on the UniFi controller.</p>
+            )}
+          </Note>
+        );
+      })}
+    </Section>
+  );
+}
+
+function UnifiDeviceSettingsForm({
+  device,
+  profiles,
+  onQueued,
+  postWrite,
+}: {
+  device: UnifiDeviceView;
+  profiles: ProfileDef[];
+  onQueued: () => void;
+  postWrite: ReturnType<typeof usePostUnifiWrite>;
+}) {
+  const hasDefaultConflict = device.profiles.length > 1;
+  const initialDefault = hasDefaultConflict ? CONFLICT_PROFILE : (device.profiles[0] ?? "");
+  const [selectedProfile, setSelectedProfile] = useState(initialDefault);
+  const [allowed, setAllowed] = useState<string[]>(device.allowed);
+
+  const profileOptions = [
+    ...(selectedProfile === CONFLICT_PROFILE
+      ? [{ value: CONFLICT_PROFILE, label: "Conflicting defaults (choose one)" }]
+      : []),
+    { value: "", label: "No default tag" },
+    { value: NONE_PROFILE, label: "None (refuse ordinary DNS)" },
+    ...profiles
+      .filter((p) => p.id && p.id !== NONE_PROFILE)
+      .map((p) => ({ value: p.id as string, label: p.name || (p.id as string) })),
+  ];
+
+  async function saveProfiles() {
+    if (!device.mac) return;
+    if (selectedProfile === CONFLICT_PROFILE) {
+      throw new Error("Choose a single default profile (or none / no default tag) to resolve the conflict before saving.");
+    }
+    try {
+      await postWrite.mutateAsync({
+        edge: device.edge,
+        generation: device.generation,
+        op: {
+          set_profiles: {
+            mac: device.mac,
+            profile: selectedProfile || null,
+            allowed,
+          },
+        },
+      });
+      onQueued();
+    } catch (e) {
+      throw new Error(mapWriteError(e).message, { cause: e });
+    }
+  }
+
+  return (
+    <Section title="Device profile tags">
+      {hasDefaultConflict && (
+        <Note severity="warning" title="Conflicting default profiles">
+          <p>
+            This device currently belongs to multiple <code>Picket:Default:*</code> tags (
+            {device.profiles.map((p) => escapeControl(p)).join(", ")}). Choose one default profile, None, or No default
+            tag before saving changes.
+          </p>
+        </Note>
+      )}
+      <p>
+        Assign <code>Picket:Default:&lt;id&gt;</code> and <code>Picket:Allow:&lt;id&gt;</code> tags on the UniFi
+        controller. Changes stay pending until confirmed in a complete read.
+      </p>
+      <InlineEdit
+        dirty={
+          selectedProfile !== initialDefault ||
+          JSON.stringify(allowed.toSorted((a, b) => a.localeCompare(b))) !==
+            JSON.stringify(device.allowed.toSorted((a, b) => a.localeCompare(b)))
+        }
+        cancel={() => {
+          setSelectedProfile(initialDefault);
+          setAllowed(device.allowed);
+        }}
+        apply={saveProfiles}
+        submit="Queue UniFi change"
+      >
+        <div className="field">
+          Default profile
+          <Choice
+            label="Default profile"
+            value={selectedProfile}
+            options={profileOptions}
+            onChange={setSelectedProfile}
+          />
+        </div>
+        <fieldset className="field">
+          <legend>Additional named DoH / DoT profiles</legend>
+          {profiles
+            .filter((p) => p.id && p.id !== NONE_PROFILE)
+            .map((p) => {
+              const pid = p.id as string;
+              const checked = allowed.includes(pid);
+              return (
+                <label key={pid} className="row">
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={(e) =>
+                      setAllowed(e.target.checked ? [...allowed, pid] : allowed.filter((x) => x !== pid))
+                    }
+                  />
+                  <span>
+                    {escapeControl(p.name || pid)} (<code>Picket:Allow:{escapeControl(pid)}</code>)
+                  </span>
+                </label>
+              );
+            })}
+        </fieldset>
+      </InlineEdit>
+    </Section>
+  );
+}
+
+function LiveUnifiDeviceInspector({
+  edgeId,
+  deviceId,
+  tab,
+  setTab,
+  go,
+  dismiss,
+}: {
+  edgeId: string;
+  deviceId: string;
+  tab: string;
+  setTab: SelectTab;
+  go: Go;
+  dismiss: () => void;
+}) {
+  const { notify } = useLiveSession();
+  const devicesQuery = useUnifiDevices(edgeId);
+  const profilesQuery = useEntities("profiles");
+  const writesQuery = useUnifiWrites(edgeId);
+  const postWrite = usePostUnifiWrite();
+
+  const device: UnifiDeviceView | undefined = devicesQuery.data?.find(
+    (d) => (d.id || d.mac) === deviceId,
+  );
+  const profiles: ProfileDef[] = profilesQuery.data ?? [];
+  const deviceWrites = useMemo(
+    () =>
+      (writesQuery.data ?? []).filter((w) => {
+        const mac = device?.mac?.toLowerCase();
+        if (!mac) return false;
+        const op = w.op as Record<string, { mac?: string }>;
+        return Object.values(op).some((v) => v.mac?.toLowerCase() === mac);
+      }),
+    [writesQuery.data, device],
+  );
+
+  const title = escapeControl(device?.name || device?.model || device?.mac || deviceId);
+
+  if (devicesQuery.isPending) {
+    return (
+      <>
+        <div className="panel-head">
+          <strong>{title}</strong>
+          <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
+            <X />
+          </button>
+        </div>
+        <div className="panel-body">
+          <div className="tab-body">
+            <p>Loading UniFi device…</p>
+          </div>
+        </div>
+      </>
+    );
+  }
+
+  if (!device) {
+    return (
+      <>
+        <div className="panel-head">
+          <strong>Device not found</strong>
+          <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
+            <X />
+          </button>
+        </div>
+        <div className="panel-body">
+          <div className="tab-body">
+            <Note severity="warning" title="UniFi device not found">
+              <p>This device is not present in the latest UniFi inventory.</p>
+            </Note>
+          </div>
+        </div>
+      </>
+    );
+  }
+
+  const eff = device.effective[0];
+  let ordinaryLabel = "Unassigned";
+  if (eff?.ordinary.profile) ordinaryLabel = escapeControl(eff.ordinary.profile);
+  else if (eff?.ordinary.refusal) ordinaryLabel = assignmentReason(eff.ordinary.refusal);
+  const namedProfiles = eff?.named.profiles ?? [];
+
+  const overview = (
+    <>
+      <Identity
+        icon={<DeviceArt device={{ name: title, model: device.model, is_gateway: false }} size={36} />}
+        title={title}
+      >
+        <State tone={device.connected ? "green" : "gray"}>{device.connected ? "Online" : "Offline"}</State>
+        {device.model && <> · {escapeControl(device.model)}</>}
+      </Identity>
+      <Section title="UniFi device details">
+        <FactList
+          rows={[
+            { label: "MAC", value: <code>{escapeControl(device.mac ?? "—")}</code> },
+            { label: "Addresses", value: (device.ips ?? []).length > 0 ? (device.ips ?? []).join(", ") : "—" },
+            { label: "Adoption", value: escapeControl(device.adoption ?? "unknown") },
+            { label: "Last seen", value: relativeTime(device.last_seen) },
+          ]}
+        />
+      </Section>
+      <Section title="Effective protection">
+        <FactList
+          rows={[
+            { label: "Default profile", value: ordinaryLabel },
+            {
+              label: "Named DoH / DoT profiles",
+              value: namedProfiles.length > 0 ? namedProfiles.map(escapeControl).join(", ") : "None",
+            },
+          ]}
+        />
+      </Section>
+      <WriteStatusNotes writes={deviceWrites} />
+      <Section title="Gateway">
+        <LinkRow
+          go={go}
+          page="unifi"
+          id={device.edge}
+          label={escapeControl(device.edge)}
+          meta="Gateway"
+          icon={<Router size={16} />}
+        />
+      </Section>
+    </>
+  );
+
+  const settings = (
+    <UnifiDeviceSettingsForm
+      key={`${device.id ?? device.mac}:${device.generation}:${device.profiles.join(",")}:${device.allowed.join(",")}`}
+      device={device}
+      profiles={profiles}
+      onQueued={() => notify("Profile change queued for UniFi controller")}
+      postWrite={postWrite}
+    />
+  );
+
+  return (
+    <>
+      <div className="panel-head">
+        <strong>{title}</strong>
+        <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
+          <X />
+        </button>
+      </div>
+      <div className="panel-body">
+        <Panels
+          tab={tab}
+          setTab={setTab}
+          items={[
+            { label: "Overview", content: overview },
+            { label: "Settings", content: settings },
+          ]}
+        />
+      </div>
+    </>
+  );
+}
+
+export function LiveUnifiInspector({
+  id,
+  tab,
+  setTab,
+  range,
+  onRangeChange,
+  go,
+  dismiss,
+}: {
+  id: string;
+  tab: string;
+  setTab: SelectTab;
+  range: TimeSpan;
+  onRangeChange: (next: TimeSpan) => void;
+  go: Go;
+  dismiss: () => void;
+}) {
+  if (id === "new") return <NewEdgeInspector go={go} dismiss={dismiss} />;
+  const dev = decodeUnifiDeviceId(id);
+  if (dev) {
+    return (
+      <LiveUnifiDeviceInspector
+        edgeId={dev.edge}
+        deviceId={dev.id}
+        tab={tab}
+        setTab={setTab}
+        go={go}
+        dismiss={dismiss}
+      />
+    );
+  }
+  return (
+    <LiveEdgeInspector
+      edgeId={id}
+      tab={tab}
+      setTab={setTab}
+      range={range}
+      onRangeChange={onRangeChange}
+      go={go}
+      dismiss={dismiss}
+    />
+  );
+}
+
+export { ShieldAlert, Trash2 };

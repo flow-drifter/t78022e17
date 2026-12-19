@@ -23,7 +23,7 @@ export function slugFromName(name: string, max = 64): string {
 export function profileIdFromName(name: string): string {
   let id = slugFromName(name, 63);
   while (id.endsWith("-all")) id = id.slice(0, -"-all".length).replace(/-+$/, "");
-  return id;
+  return id === "none" ? "" : id;
 }
 
 /** The id an entity of this kind would get from its name ("" when the name gives none). */
@@ -43,5 +43,5 @@ export function isDnsLabel(label: string): boolean {
 
 /** core's check for profile ids (config/validate.rs `is_profile_id`). */
 export function isProfileId(id: string): boolean {
-  return isDnsLabel(id) && !id.endsWith("-all");
+  return isDnsLabel(id) && id !== "none" && !id.endsWith("-all");
 }

@@ -1174,12 +1174,12 @@ async fn check_intents(c: &Core, edge_id: &str) {
         "set here, equal to the default: {p}"
     );
     assert_eq!(p["provenance"]["before_answer_budget_ms"]["inherited"], 150);
-    assert_eq!(src("firewall.grace_s"), "override");
-    assert_eq!(src("firewall.add_entries"), "default");
+    assert_eq!(src("temporary_allows.max_duration"), "override");
+    assert_eq!(src("temporary_allows.self_service"), "default");
     assert_eq!(src("ttl"), "default");
     assert_eq!(p["stored"]["query_log"], "none");
     assert!(p["stored"].get("ttl").is_none(), "{p}");
-    assert_eq!(p["effective"]["firewall"]["add_entries"], true);
+    assert_eq!(p["effective"]["temporary_allows"]["self_service"], false);
     let (st, d) = common::bundles::get(c, "/profiles/default/resolved").await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(d["provenance"]["query_log"]["source"], "default", "{d}");
@@ -1212,7 +1212,7 @@ async fn profile_and_edge_intents_survive_a_recovery() {
     let r = ui(&a, Method::POST, "/profiles")
         .json(
             &json!({"id": "kids", "name": "Kids", "query_log": "none", "before_answer_budget_ms": 150,
-                      "firewall": {"grace_s": 60}}),
+                      "temporary_allows": {"max_duration": "2h"}}),
         )
         .send()
         .await
@@ -1249,7 +1249,7 @@ async fn profile_and_edge_intents_survive_a_recovery() {
         .db
         .write(|db| {
             db.execute(
-                "UPDATE profiles SET body_json = json_set(body_json, '$.firewall.add_entries', json('false'))",
+                "UPDATE profiles SET body_json = json_set(body_json, '$.temporary_allows.self_service', json('true'))",
                 [],
             )?;
             db.execute(
@@ -1263,7 +1263,7 @@ async fn profile_and_edge_intents_survive_a_recovery() {
     let c = restart(b, &srv).await;
     check_intents(&c, &edge_id).await;
     let (_, p) = common::bundles::get(&c, "/profiles/kids").await;
-    assert_eq!(p["firewall"]["add_entries"], true, "{p}");
+    assert_eq!(p["temporary_allows"]["self_service"], false, "{p}");
     let (_, e) = common::bundles::get(&c, &format!("/edges/{edge_id}")).await;
     assert_eq!(e["limits"]["client_inflight"], 64, "{e}");
     let rows = q_text(&c, "SELECT settings_json FROM edges")

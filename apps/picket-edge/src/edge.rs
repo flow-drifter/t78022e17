@@ -178,10 +178,12 @@ pub struct Edge {
     pub publication_seq: AtomicU64,
     pub session: ArcSwap<SessionStatus>,
     pub convergence: ArcSwap<ConvergenceStatus>,
+    /// Latest Picket Guard status observed locally by the external-health watcher.
+    pub guard: Arc<ArcSwapOption<picket_api::session::GuardStatus>>,
     /// Wakes the convergence loop to fetch the config object now.
     pub fetch_now: Arc<Notify>,
     /// Wakes the session loop to send a heartbeat now (tests, `status` freshness).
-    pub heartbeat_now: Notify,
+    pub heartbeat_now: Arc<Notify>,
     /// `bin/update-result.json`, written by the updater (`root:picket`, 0640).
     pub update_result: Option<PathBuf>,
     /// A clean stop began: no activation attempt is marked under way from then (#56,

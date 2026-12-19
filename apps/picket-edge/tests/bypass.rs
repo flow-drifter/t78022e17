@@ -180,6 +180,15 @@ impl Env {
         body: Option<Value>,
         headers: &[(&str, &str)],
     ) -> (u16, http::HeaderMap, Value) {
+        self.api_path(method, "/v1/temporary-allows", body, headers).await
+    }
+    async fn api_path(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        headers: &[(&str, &str)],
+    ) -> (u16, http::HeaderMap, Value) {
         let tcp = TcpStream::connect(self.doh()).await.unwrap();
         let tls = tokio_rustls::TlsConnector::from(client_tls(&self.ca, &[b"h2"]))
             .connect(ServerName::try_from(SNI.to_owned()).unwrap(), tcp)
@@ -192,7 +201,7 @@ impl Env {
         tokio::spawn(conn);
         let mut b = http::Request::builder()
             .method(method)
-            .uri(format!("https://{SNI}/v1/temporary-allows"));
+            .uri(format!("https://{SNI}{path}"));
         for (k, v) in headers {
             b = b.header(*k, *v);
         }
@@ -275,7 +284,7 @@ fn now() -> i64 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_ring_answers_probes_and_dns_allows_follow_every_limit() {
     let e = env(
-        json!({"self_service": true, "max_duration": "1h", "ips": false, "max_active": 2, "rate_per_hour": 3}),
+        json!({"self_service": true, "max_duration": "1h", "ips": false}),
         None,
         None,
     )
@@ -356,7 +365,7 @@ async fn the_ring_answers_probes_and_dns_allows_follow_every_limit() {
         .await;
     assert_eq!(st, 409);
     assert_eq!(v["error"]["index"], 0);
-    // max_active 2: a second allow fits, a third doesn't.
+    // Multiple active allows and repeated re-times succeed without per-device quotas.
     let b2 = block_id(&udp_q(e.dns(), &Q::new("block2.example", 1)).await);
     let b3 = block_id(&udp_q(e.dns(), &Q::new("block3.example", 1)).await);
     let (st, _) = e
@@ -366,15 +375,13 @@ async fn the_ring_answers_probes_and_dns_allows_follow_every_limit() {
         )
         .await;
     assert_eq!(st, 200);
-    let (st, v) = e
+    let (st, _) = e
         .ext(
             "PATCH",
             Some(json!([{"block_id": b3, "expires_at": now() + 600}])),
         )
         .await;
-    assert_eq!(st, 403);
-    assert_eq!(v["error"]["code"], "max_active");
-    // rate_per_hour 3: two created so far; a re-time is the third, and the next is refused.
+    assert_eq!(st, 200);
     let (st, _) = e
         .ext(
             "PATCH",
@@ -382,20 +389,19 @@ async fn the_ring_answers_probes_and_dns_allows_follow_every_limit() {
         )
         .await;
     assert_eq!(st, 200);
-    let (st, v) = e
+    let (st, _) = e
         .ext(
             "PATCH",
             Some(json!([{"allow_id": allow_id, "expires_at": now() + 800}])),
         )
         .await;
-    assert_eq!(st, 403);
-    assert_eq!(v["error"]["code"], "rate_limited");
+    assert_eq!(st, 200);
     // A past expiry revokes (always allowed); PUT [] revokes the rest.
     let (st, v) = e
         .ext("PATCH", Some(json!([{"allow_id": allow_id, "expires_at": 1}])))
         .await;
     assert_eq!(st, 200);
-    assert_eq!(v.as_array().unwrap().len(), 1);
+    assert_eq!(v.as_array().unwrap().len(), 2);
     let (st, v) = e.ext("PUT", Some(json!([]))).await;
     assert_eq!((st, v), (200, json!([])));
     assert!(
@@ -404,7 +410,7 @@ async fn the_ring_answers_probes_and_dns_allows_follow_every_limit() {
             .iter()
             .filter(|r| r["action"] == "revoked")
             .count()
-            == 2)
+            == 3)
         .await,
         "{:#?}",
         e.allow_records()
@@ -434,7 +440,7 @@ async fn with_block_ttl(e: &Env, bypass: Value, ttl: u32) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_earlier_block_with_a_longer_hold_governs_a_dns_allow() {
     let e = env(json!({"self_service": false}), None, None).await;
-    let bypass = json!({"self_service": true, "max_duration": "1h", "rate_per_hour": 10});
+    let bypass = json!({"self_service": true, "max_duration": "1h"});
     with_block_ttl(&e, bypass.clone(), 600).await;
     let m = udp_q(e.dns(), &Q::new("blocked.example", 1)).await;
     assert_eq!(m.rcode, 3);
@@ -472,11 +478,7 @@ async fn an_earlier_block_with_a_longer_hold_governs_a_dns_allow() {
 async fn a_dns_allow_that_ends_inside_its_blocks_cache_hold_is_refused() {
     let e = env(json!({"self_service": false}), None, None).await;
     // A fresh 600 s block under a 5 min maximum: the grant would be shortened to 300 s.
-    with_block_ttl_600(
-        &e,
-        json!({"self_service": true, "max_duration": "5m", "rate_per_hour": 2}),
-    )
-    .await;
+    with_block_ttl_600(&e, json!({"self_service": true, "max_duration": "5m"})).await;
     let m = udp_q(e.dns(), &Q::new("blocked.example", 1)).await;
     assert_eq!(m.rcode, 3);
     let bid = block_id(&m);
@@ -497,11 +499,7 @@ async fn a_dns_allow_that_ends_inside_its_blocks_cache_hold_is_refused() {
     assert_eq!(e.ext("GET", None).await, (200, json!([])), "nothing recorded");
 
     // Under a 1 h maximum, a short request is refused too, saying how long it needs.
-    with_block_ttl_600(
-        &e,
-        json!({"self_service": true, "max_duration": "1h", "rate_per_hour": 2}),
-    )
-    .await;
+    with_block_ttl_600(&e, json!({"self_service": true, "max_duration": "1h"})).await;
     let (st, v) = e
         .ext(
             "PATCH",
@@ -651,17 +649,12 @@ async fn bypass_off_is_refused_and_core_revokes_allows() {
 /// its expiry is left alone; a made grant is never made again, even after it is revoked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn core_grants_are_made_once_and_refusals_are_reported() {
-    let e = env(
-        json!({"self_service": true, "max_duration": "1h", "max_active": 1}),
-        None,
-        None,
-    )
-    .await;
+    let e = env(json!({"self_service": true, "max_duration": "1h"}), None, None).await;
     let blocked = udp_q(e.dns(), &Q::new("blocked.example", 1)).await;
     assert_eq!(blocked.answers[0].3, vec![0, 0, 0, 0], "blocked first");
-    let grant = |id: &str, target: &str, device: Option<&str>, expires: i64| {
+    let grant = |id: &str, target: &str, profile: &str, device: Option<&str>, expires: i64| {
         let mut g = json!({"id": id, "source_addr": "127.0.0.1", "target": target, "subdomains": false,
-            "block_id": "k3j9q2", "profile": "default", "block_time": now() - 30, "expires_at": expires});
+            "block_id": "k3j9q2", "profile": profile, "block_time": now() - 30, "expires_at": expires});
         if let Some(d) = device {
             g["device"] = json!(d);
         }
@@ -670,32 +663,55 @@ async fn core_grants_are_made_once_and_refusals_are_reported() {
     let mut cfg = config(
         &e.up,
         &e.head,
-        json!({"self_service": true, "max_duration": "1h", "max_active": 1}),
+        json!({"self_service": true, "max_duration": "1h"}),
         None,
     );
+    let self_mac =
+        picket_edge::neighbours::format_mac(&picket_edge::testkit::mac("127.0.0.1".parse().unwrap()));
     cfg["granted_allows"] = json!([
-        grant("g-000000000001", "blocked.example", None, now() + 7200),
-        grant("g-000000000002", "block2.example", None, now() + 600),
+        grant(
+            "g-000000000001",
+            "blocked.example",
+            "default",
+            Some(self_mac.as_str()),
+            now() + 7200
+        ),
+        grant(
+            "g-000000000002",
+            "block2.example",
+            "missing-profile",
+            Some(self_mac.as_str()),
+            now() + 600
+        ),
         grant(
             "g-000000000003",
             "block3.example",
+            "default",
             Some("someone-else"),
             now() + 600
         ),
-        grant("g-000000000004", "block4.example", None, now() - 1),
+        grant(
+            "g-000000000004",
+            "block4.example",
+            "default",
+            Some(self_mac.as_str()),
+            now() - 1
+        ),
+        grant("g-000000000005", "block4.example", "default", None, now() + 600),
     ]);
     let id = e.core.set_config(&cfg);
     e.core.changed(&id);
     let edge = Arc::clone(&e.r.edge);
     assert!(
-        wait_until(T, || edge.state.get().applied.grants.len() == 3).await,
+        wait_until(T, || edge.state.get().applied.grants.len() == 4).await,
         "{:?}",
         edge.state.get().applied.grants
     );
     let grants = edge.state.get().applied.grants.clone();
     assert_eq!(grants["g-000000000001"], "made");
-    assert_eq!(grants["g-000000000002"], "max_active");
+    assert_eq!(grants["g-000000000002"], "bypass_off");
     assert_eq!(grants["g-000000000003"], "unknown_device");
+    assert_eq!(grants["g-000000000005"], "unknown_device");
     assert!(
         !grants.contains_key("g-000000000004"),
         "an expired grant is left alone"
@@ -868,7 +884,7 @@ async fn block_of(e: &Env, name: &str) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn duplicate_entries_for_one_allow_count_once_and_conflicting_ones_are_refused() {
     let e = env(
-        json!({"self_service": true, "max_duration": "1h", "ips": false, "max_active": 2, "rate_per_hour": 50}),
+        json!({"self_service": true, "max_duration": "1h", "ips": false}),
         None,
         None,
     )
@@ -887,8 +903,16 @@ async fn duplicate_entries_for_one_allow_count_once_and_conflicting_ones_are_ref
         )
         .await;
     assert_eq!(st, 200, "{v}");
-    let a1 = v[0]["allow_id"].as_str().unwrap().to_owned();
-    // Revoking one allow twice while creating two: still three active, over max_active 2.
+    let a1 = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["target"] == "blocked.example")
+        .unwrap()["allow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Duplicate identical revocations in one batch succeed once alongside new creates.
     let (st, v) = e
         .ext(
             "PATCH",
@@ -900,21 +924,51 @@ async fn duplicate_entries_for_one_allow_count_once_and_conflicting_ones_are_ref
             ])),
         )
         .await;
-    assert_eq!(st, 403, "{v}");
-    assert_eq!(v["error"]["code"], "max_active");
-    assert_eq!(e.r.edge.allows.list().len(), 2, "nothing changed");
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(
+        e.r.edge.allows.list().len(),
+        3,
+        "a1 revoked once, b3 and b4 added"
+    );
+    let a2 = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["target"] == "block2.example")
+        .unwrap()["allow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     // The same allow named twice with different expiries: refused, naming the second entry.
     let (st, v) = e
         .ext(
             "PATCH",
             Some(json!([
-                {"allow_id": a1, "expires_at": end},
-                {"block_id": b1, "expires_at": 1},
+                {"allow_id": a2, "expires_at": end},
+                {"block_id": b2, "expires_at": 1},
             ])),
         )
         .await;
     assert_eq!(st, 400, "{v}");
     assert_eq!(v["error"]["index"], 1);
+    // Clean up b3/b4 so the remainder of the test runs with 2 active allows as expected.
+    let _ = e.ext("PUT", Some(json!([]))).await;
+    let (st, v) = e
+        .ext(
+            "PATCH",
+            Some(json!([{"block_id": b1, "expires_at": end}, {"block_id": b2, "expires_at": end}])),
+        )
+        .await;
+    assert_eq!(st, 200);
+    let a1 = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["target"] == "blocked.example")
+        .unwrap()["allow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     // The same entry twice: one allow.
     let (st, v) = e
         .ext(
@@ -2004,7 +2058,7 @@ async fn unifi_local_networks_get_no_firewall_block_and_no_ip_allow() {
         &[net("2001:db8:20::/64")],
     );
     let e = env(
-        json!({"self_service": true, "max_duration": "1h", "ips": true, "max_active": 1, "rate_per_hour": 1}),
+        json!({"self_service": true, "max_duration": "1h", "ips": true}),
         Some(1000),
         Some(h.path.clone()),
     )
@@ -2114,7 +2168,7 @@ async fn response_stage_temp_allow_sets_temp_allowed_on_query_log() {
     let id = core.set_config(&config(
         &up,
         &head,
-        json!({"self_service": true, "max_duration": "1h", "max_active": 10, "rate_per_hour": 10}),
+        json!({"self_service": true, "max_duration": "1h"}),
         None,
     ));
     let r = service::start(
@@ -2232,11 +2286,11 @@ async fn temp_allow_caps_served_ttl_and_firewall_grant_to_remaining_lifetime() {
     let mut cfg = config(
         &up,
         &head,
-        json!({"self_service": true, "max_duration": "1h", "max_active": 10, "rate_per_hour": 10}),
+        json!({"self_service": true, "max_duration": "1h"}),
         Some(1000),
     );
     // Non-zero grace (120 s default) must still be capped by the 90 s temporary allow.
-    cfg["profiles"]["default"]["firewall"] = json!({"add_entries": true, "grace_s": 120});
+    cfg["firewall"]["grace_s"] = json!(120);
     let id = core.set_config(&cfg);
     let r = service::start(
         Options {
@@ -2396,6 +2450,86 @@ async fn no_set_allow_expansion_recovers_when_real_helper_apply_creates_set() {
         wait_until(T, || h.has("picket4-lo", Some("127.0.0.2"), "1.2.3.4")).await,
         "deferred IP allow expansion must recover when helper Apply creates picket4-lo: {:?}",
         h.members("picket4-lo")
+    );
+    e.r.shutdown().await;
+}
+
+/// Cursor pagination (`GET ?limit=&cursor=` + `X-Picket-Next-Cursor`), removal of per-device
+/// active/rate quotas (busy device >50 allows), and 0s deny / 72h max bounds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn allows_api_paginates_with_cursor_and_has_no_per_device_quota() {
+    let e = env(
+        json!({"self_service": true, "max_duration": "72h", "ips": false}),
+        None,
+        None,
+    )
+    .await;
+    // Create 55 distinct DNS allows for one busy device (> old 50 active / 20 per hour quotas).
+    let mut created_ids = Vec::new();
+    for i in 0..55 {
+        let name = format!("sub{i}.blocked.example");
+        let m = udp_q(e.dns(), &Q::new(&name, 1)).await;
+        assert_eq!(m.ede_codes(), vec![15, 4], "expected block for {name}");
+        let bid = block_id(&m);
+        let (st, v) = e
+            .ext(
+                "PATCH",
+                Some(json!([{"block_id": bid, "expires_at": now() + 72 * 3600}])),
+            )
+            .await;
+        assert_eq!(st, 200, "allow #{i} refused: {v}");
+        let list = v.as_array().unwrap();
+        let entry = list
+            .iter()
+            .find(|a| a["target"].as_str() == Some(name.as_str()))
+            .expect("created allow present");
+        created_ids.push(entry["allow_id"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(created_ids.len(), 55);
+
+    // Page through all 55 allows using GET ?limit=20&cursor=...
+    let mut seen = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        let query = match &cursor {
+            Some(c) => format!("?limit=20&cursor={c}"),
+            None => "?limit=20".to_owned(),
+        };
+        let path = format!("/v1/temporary-allows{query}");
+        let (st, hdrs, v) = e
+            .api_path(
+                "GET",
+                &path,
+                None,
+                &[
+                    ("x-picket-client", "extension"),
+                    ("origin", "moz-extension://abc"),
+                ],
+            )
+            .await;
+        assert_eq!(st, 200, "{v}");
+        let items = v.as_array().unwrap();
+        assert!(items.len() <= 20);
+        for item in items {
+            seen.push(item["allow_id"].as_str().unwrap().to_owned());
+        }
+        pages += 1;
+        cursor = hdrs
+            .get(picket_api::bypass::NEXT_CURSOR_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+        assert!(pages <= 10, "pagination loop did not terminate");
+    }
+    assert_eq!(pages, 3, "55 items at limit=20 should take 3 pages");
+    seen.sort();
+    created_ids.sort();
+    assert_eq!(
+        seen, created_ids,
+        "cursor pagination must return every allow once"
     );
     e.r.shutdown().await;
 }

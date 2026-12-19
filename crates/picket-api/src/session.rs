@@ -23,7 +23,17 @@ pub enum SessionMessage {
     DiagReply(Box<crate::diag::Reply>),
     ProxyProbeRequest(Box<ProxyProbeRequest>),
     ProxyProbeReply(ProxyProbeReply),
+    /// core → edge: acknowledges verified NAT repair incidents recorded in Core's alert log so
+    /// the edge may clear them from durable `state.json`.
+    AckNatRepairs(Vec<NatRepairAck>),
     Unknown,
+}
+
+/// Core's acknowledgement of one verified [`crate::unifi_nat::NatRepair`] incident.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NatRepairAck {
+    pub key: String,
+    pub detected_at: String,
 }
 
 impl<'de> Deserialize<'de> for SessionMessage {
@@ -53,6 +63,7 @@ impl<'de> Deserialize<'de> for SessionMessage {
                 Self::ProxyProbeRequest(Box::new(serde_json::from_value(data).map_err(err)?))
             }
             "proxy_probe_reply" => Self::ProxyProbeReply(serde_json::from_value(data).map_err(err)?),
+            "ack_nat_repairs" => Self::AckNatRepairs(serde_json::from_value(data).map_err(err)?),
             _ => Self::Unknown,
         })
     }
@@ -462,6 +473,100 @@ pub struct Heartbeat {
     /// [`MAX_EXTERNAL_HEALTH`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub external_health: Vec<ExternalHealthEntry>,
+    /// Local Picket Guard installation and health status observed on the gateway independently
+    /// of UniFi controller access.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guard: Option<GuardStatus>,
+    /// Active DNS, DoT and DoH listener endpoints on the gateway.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dns_endpoints: Vec<DnsEndpoint>,
+}
+
+/// Installation and health state of `picket-unifi-guard` on a UniFi gateway.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GuardState {
+    /// Guard is installed and its latest self-test report is fresh and passing.
+    Ok,
+    /// Guard is installed and its latest self-test report repaired drift.
+    Repaired,
+    /// Guard is installed and its latest self-test report failed.
+    Failed,
+    /// Guard is confirmed not installed on the gateway by an independent local host probe.
+    NotInstalled,
+    /// Guard installation or health could not be verified (missing, stale, unreadable or startup
+    /// report alone, or host probe unavailable).
+    #[default]
+    Unknown,
+}
+
+impl GuardState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Repaired => "repaired",
+            Self::Failed => "failed",
+            Self::NotInstalled => "not_installed",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s {
+            "ok" => Some(Self::Ok),
+            "repaired" => Some(Self::Repaired),
+            "failed" => Some(Self::Failed),
+            "not_installed" => Some(Self::NotInstalled),
+            "unknown" => Some(Self::Unknown),
+            _ => None,
+        }
+    }
+}
+
+/// Typed Picket Guard status reported by `picket-edge` in heartbeats and exposed by Core.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct GuardStatus {
+    pub state: GuardState,
+    /// Result of the independent local installation probe (`Some(true)` installed,
+    /// `Some(false)` confirmed absent, `None` unknown).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub installed: Option<bool>,
+    /// Guard operating mode (`enforce` or `monitor`), when known from a fresh report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Guard release version, when known from a fresh report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Last completed self-test time (RFC 3339 UTC), when known from a fresh report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checked_at: Option<String>,
+    /// Short summary from the latest fresh report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Cumulative repair count from the latest fresh report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repair_count: Option<u64>,
+    /// Time of the most recent repair (RFC 3339 UTC), when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_repair_at: Option<String>,
+    /// Most recent repaired issues (bounded).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub repaired_issues: Vec<String>,
+    /// Current self-test failures (bounded).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<String>,
+}
+
+/// One DNS, DoT or DoH listener endpoint reported by an edge.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct DnsEndpoint {
+    pub id: String,
+    pub proto: crate::edge_config::ListenerProto,
+    pub bind: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addresses: Vec<String>,
+    pub bound: bool,
 }
 
 /// Where the edge's diagnostic lines go (heartbeat `diag_log`, #248): its own, and those
@@ -866,7 +971,7 @@ pub struct Applied {
     pub install_now: Option<String>,
     pub revoked_allows: Option<String>,
     /// Each grant of the config object (`granted_allows`) the edge acted on: `made`
-    /// ([`crate::edge_config::GRANT_MADE`]) or why it refused it (`limit`, `max_active`,
+    /// ([`crate::edge_config::GRANT_MADE`]) or why it refused it (`limit`,
     /// `bypass_off`, `unknown_device`, `invalid`). Only grants the object still carries.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub grants: BTreeMap<String, String>,

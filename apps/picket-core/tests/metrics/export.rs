@@ -309,6 +309,9 @@ const NOT_METRICS: &[&str] = &[
     // Positive external health check reports (#991): stored in `edge_external_health` and shown in
     // the edge's status (`EdgeStatusView.external_health`), not a series.
     "external_health",
+    // The edge's reported DNS endpoints and Picket Guard status are edge status views, not series.
+    "dns_endpoints",
+    "guard",
 ];
 
 /// Nested heartbeat fields that carry status metadata rather than time-series metrics.

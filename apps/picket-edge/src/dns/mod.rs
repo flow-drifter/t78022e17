@@ -45,7 +45,7 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 
-use picket_api::edge_config::{BlockResponse, CacheSettings, ProfileFirewall};
+use picket_api::edge_config::{BlockResponse, CacheSettings, NetworkFirewall};
 pub use picket_api::logs::FwRefusal;
 use picket_api::logs::Stage;
 use picket_wire::{NameRef, Query};
@@ -84,7 +84,7 @@ pub struct FwRequest<'a> {
     pub ingress: Option<u32>,
     pub device: &'a DeviceKey,
     pub profile: &'a str,
-    pub firewall: &'a ProfileFirewall,
+    pub firewall: &'a NetworkFirewall,
     /// The answer's addresses (A, AAAA, HTTPS/SVCB hints; a rewrite's addresses), each with its
     /// own `client_ttl`.
     pub addrs: &'a [FwAddr],
@@ -116,10 +116,43 @@ impl FwOutcome {
 }
 
 /// The firewall ensure point (edge.md §4 diagram, §9): called before an allowed or rewritten answer
-/// carrying addresses leaves. The pipeline calls it only for profiles with `firewall.add_entries`.
+/// carrying addresses leaves. The pipeline calls it only for networks whose policy admits entries.
 #[async_trait]
 pub trait FirewallEnsure: Send + Sync {
     async fn ensure(&self, req: &FwRequest<'_>) -> FwOutcome;
+    /// Resolves the effective destination-firewall policy for a query's UniFi network (or ingress
+    /// interface when membership is unknown) combined with the global `firewall.grace_s`.
+    fn network_firewall(
+        &self,
+        network: Option<&str>,
+        _src: IpAddr,
+        _mac: Option<crate::neighbours::Mac>,
+        _ingress: Option<u32>,
+        cfg: &picket_api::edge_config::EdgeConfig,
+    ) -> NetworkFirewall {
+        if cfg.unifi.networks.is_empty() {
+            return NetworkFirewall {
+                grace_s: cfg.firewall.grace_s,
+                ..NetworkFirewall::default()
+            };
+        }
+        match network {
+            Some(id) => match cfg.unifi.networks.iter().find(|n| n.network == id) {
+                Some(n) if n.destination != picket_api::edge_config::FwMode::Off => {
+                    n.firewall(cfg.firewall.grace_s)
+                }
+                _ => NetworkFirewall {
+                    add_entries: false,
+                    grace_s: cfg.firewall.grace_s,
+                    ..NetworkFirewall::default()
+                },
+            },
+            None => NetworkFirewall {
+                grace_s: cfg.firewall.grace_s,
+                ..NetworkFirewall::default()
+            },
+        }
+    }
     /// False when nothing is ever added (no firewall client): the pipeline then skips the call
     /// and its boxed future (build-and-test.md §4).
     fn enabled(&self) -> bool {

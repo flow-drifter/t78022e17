@@ -868,26 +868,43 @@ fn describe_choice(choice: Option<&Result<picket_api::unifi::Choice, Refusal>>) 
     }
 }
 
-/// The firewall entries an answer with `addresses` asks for.
+/// The firewall entries an answer with `addresses` asks for, using the resolved network's
+/// per-network policy and the global `firewall.grace_s`.
 fn grant(
     ev: &mut Evaluator<'_>,
     out: &mut PreviewResult,
     cfg: &EdgeConfig,
-    p: &picket_api::edge_config::Profile,
+    network: Option<&str>,
     addresses: Vec<(IpAddr, u32)>,
 ) {
     // A redirected network needs the helper too, but only destination access needs entries.
-    let mut networks = cfg.unifi.networks.iter();
-    let checked = networks.any(|n| n.destination != picket_api::edge_config::FwMode::Off);
-    if p.firewall.add_entries && checked && !addresses.is_empty() {
+    let net_policy = network
+        .and_then(|id| cfg.unifi.networks.iter().find(|n| n.network == id))
+        .filter(|n| n.destination != picket_api::edge_config::FwMode::Off)
+        .or_else(|| {
+            network.is_none().then(|| {
+                let mut protected = cfg
+                    .unifi
+                    .networks
+                    .iter()
+                    .filter(|n| n.destination != picket_api::edge_config::FwMode::Off);
+                let first = protected.next()?;
+                protected.next().is_none().then_some(first)
+            })?
+        });
+    let Some(net) = net_policy else {
+        return;
+    };
+    let fw = net.firewall(cfg.firewall.grace_s);
+    if fw.add_entries && !addresses.is_empty() {
         for (address, ttl) in addresses {
             let address = address.to_canonical();
             if picket_api::is_unspecified(address) || address.is_multicast() {
                 continue;
             }
             let timeout_s = ttl
-                .saturating_add(p.firewall.grace_s)
-                .saturating_add(u32::from(p.firewall.confirm_before_answer))
+                .saturating_add(fw.grace_s)
+                .saturating_add(u32::from(fw.confirm_before_answer))
                 .clamp(1, picket_api::helper::MAX_TIMEOUT_S);
             if let Some(g) = out.grants.iter_mut().find(|g| g.address == address) {
                 g.client_ttl = g.client_ttl.max(ttl);
@@ -897,7 +914,7 @@ fn grant(
                     address,
                     client_ttl: ttl,
                     timeout_s,
-                    granularity: p.firewall.granularity,
+                    granularity: fw.granularity,
                 });
             }
         }
@@ -1253,7 +1270,12 @@ fn evaluate(
             {
                 let ttl = p.ttl.clamp(300);
                 let addresses = addresses.iter().map(|&ip| (ip, ttl)).collect();
-                grant(&mut ev, &mut out, &cfg, p, addresses);
+                let preview_net = match placed {
+                    Some(Source::Local { network, .. }) => network,
+                    Some(Source::Routed { network }) => network,
+                    _ => None,
+                };
+                grant(&mut ev, &mut out, &cfg, preview_net, addresses);
             }
             out.response = local;
             return Ok(ev.finish(out));
@@ -1506,7 +1528,12 @@ fn evaluate(
             out.sample_returned = None;
         }
     }
-    grant(&mut ev, &mut out, &cfg, p, addresses);
+    let preview_net = match placed {
+        Some(Source::Local { network, .. }) => network,
+        Some(Source::Routed { network }) => network,
+        _ => None,
+    };
+    grant(&mut ev, &mut out, &cfg, preview_net, addresses);
     Ok(ev.finish(out))
 }
 

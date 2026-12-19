@@ -23,7 +23,7 @@ use axum::extract::State;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::response::Response;
 use futures_util::{SinkExt, StreamExt};
-use picket_api::session::{Changed, Hello, SessionMessage, Welcome};
+use picket_api::session::{Changed, Hello, NatRepairAck, SessionMessage, Welcome};
 
 use super::EdgePeer;
 use crate::edges::hub::{Refused, Registered};
@@ -76,6 +76,20 @@ async fn send(sink: &mut Sink, msg: Message) -> anyhow::Result<()> {
         .await
         .map_err(|_| anyhow::anyhow!("write timed out"))??;
     Ok(())
+}
+
+fn collect_verified_nat_repairs(applied: &picket_api::session::Applied) -> Vec<NatRepairAck> {
+    applied
+        .controller_nat
+        .iter()
+        .filter_map(|(key, res)| {
+            let rep = res.repaired.as_ref().filter(|r| r.fully_verified)?;
+            Some(NatRepairAck {
+                key: key.clone(),
+                detected_at: rep.detected_at.clone(),
+            })
+        })
+        .collect()
 }
 
 async fn send_json(sink: &mut Sink, msg: &SessionMessage) -> anyhow::Result<()> {
@@ -229,6 +243,7 @@ async fn session(
     sink: &mut Sink,
     stream: &mut futures_util::stream::SplitStream<WebSocket>,
 ) -> anyhow::Result<()> {
+    let hello_repairs = collect_verified_nat_repairs(&hello.applied);
     match crate::edges::status::on_hello(state, reg, handle.id, peer.addr, hello).await {
         Ok(true) => {}
         Ok(false) => {
@@ -247,6 +262,9 @@ async fn session(
         server_time: state.clock.now(),
     });
     send_json(sink, &welcome).await?;
+    if !hello_repairs.is_empty() {
+        send_json(sink, &SessionMessage::AckNatRepairs(hello_repairs)).await?;
+    }
     tracing::info!(edge = %reg.id, addr = %peer.addr, "edge session up");
 
     let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + PING_EVERY, PING_EVERY);
@@ -288,9 +306,14 @@ async fn session(
                 match m {
                     Some(Ok(Message::Text(t))) => match messages::decode(t.as_str()) {
                         Ok(Incoming::Heartbeat(hb)) => {
+                            let verified_repairs = collect_verified_nat_repairs(&hb.applied);
                             match crate::edges::status::on_heartbeat(state, reg, handle.id, boot, *hb).await {
-                                Ok(true) => {}
-                                Ok(false) => {
+                                Ok(out) if out.accepted => {
+                                    if out.stored && !verified_repairs.is_empty() {
+                                        send_json(sink, &SessionMessage::AckNatRepairs(verified_repairs)).await?;
+                                    }
+                                }
+                                Ok(_) => {
                                     close(sink, 1000, "no longer the edge's session").await;
                                     return Ok(());
                                 }

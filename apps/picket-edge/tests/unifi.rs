@@ -98,7 +98,7 @@ fn site(id: &str, name: &str, role: &str) -> Site {
                    "uplink": {"uplink_mac": "f0:00:00:00:00:01", "uplink_remote_port": 4}}),
         ],
         groups: vec![
-            json!({"id": "g1", "name": "Picket:Profile:kids", "type": "CLIENTS", "members": ["aa:bb:cc:00:00:01", "aa:bb:cc:00:00:02"]}),
+            json!({"id": "g1", "name": "Picket:Default:kids", "type": "CLIENTS", "members": ["aa:bb:cc:00:00:01", "aa:bb:cc:00:00:02"]}),
             json!({"id": "g2", "name": "Streaming", "type": "CLIENTS", "members": ["aa:bb:cc:00:00:01"]}),
         ],
         ..Default::default()
@@ -334,9 +334,9 @@ fn rename_client(id: &str, mac: &str, name: &str) -> ControllerWrite {
 async fn writes_change_only_what_they_name_and_are_read_back() {
     let mut s = site("s1", "default", "admin");
     s.tags = Some(vec![
-        json!({"_id": "t1", "name": "Picket:Profile:iot", "member_device_macs": ["f0:00:00:00:00:02"]}),
+        json!({"_id": "t1", "name": "Picket:Default:iot", "member_device_macs": ["f0:00:00:00:00:02"]}),
     ]);
-    s.groups[1]["name"] = json!("Picket:Profile:home");
+    s.groups[1]["name"] = json!("Picket:Default:home");
     let own = json!({"id": "g3", "name": "Streaming", "type": "CLIENTS", "members": ["aa:bb:cc:00:00:02"]});
     s.groups.push(own.clone());
     let f = Fixture::start(vec![s], Duration::ZERO).await;
@@ -368,7 +368,7 @@ async fn writes_change_only_what_they_name_and_are_read_back() {
         json!(["aa:bb:cc:00:00:01", "aa:bb:cc:00:00:02"])
     );
     assert_eq!(
-        groups[1]["name"], "Picket:Profile:home",
+        groups[1]["name"], "Picket:Default:home",
         "the rest of the group as it was"
     );
     assert_eq!(groups[2], own, "a group that isn't Picket's");
@@ -408,11 +408,11 @@ async fn writes_change_only_what_they_name_and_are_read_back() {
         f.with(|s| s.sites[0].tags.as_ref().unwrap()[0]["member_device_macs"].clone()),
         json!(["f0:00:00:00:00:02"])
     );
-    let create_tag = create_group("tag", GroupKind::DeviceTag, "Picket:Profile:infra");
+    let create_tag = create_group("tag", GroupKind::DeviceTag, "Picket:Default:infra");
     let done = write::apply(&c, "default", &create_tag, &open).await.unwrap();
     assert!(done.verified && done.created.is_some());
 
-    let create = create_group("w4", GroupKind::ClientGroup, "Picket:Profile:guests");
+    let create = create_group("w4", GroupKind::ClientGroup, "Picket:Default:guests");
     let done = write::apply(&c, "default", &create, &open).await.unwrap();
     assert!(done.verified && done.created.is_some());
     // The same name again: it is there already, and nothing is made.
@@ -445,7 +445,7 @@ async fn writes_change_only_what_they_name_and_are_read_back() {
 
     // A creation the controller answers without the new id is verified by its name.
     f.with(|s| s.anonymous_creates = true);
-    let anonymous = create_group("w6", GroupKind::ClientGroup, "Picket:Profile:visitors");
+    let anonymous = create_group("w6", GroupKind::ClientGroup, "Picket:Default:visitors");
     let done = write::apply(&c, "default", &anonymous, &open).await.unwrap();
     assert_eq!(
         done,
@@ -460,9 +460,9 @@ async fn writes_change_only_what_they_name_and_are_read_back() {
     f.with(|s| {
         s.sites[0]
             .groups
-            .push(json!({"id": "n1", "name": "Picket:Profile:nets", "type": "NETWORKS"}))
+            .push(json!({"id": "n1", "name": "Picket:Default:nets", "type": "NETWORKS"}))
     });
-    let nets = create_group("w7", GroupKind::ClientGroup, "Picket:Profile:nets");
+    let nets = create_group("w7", GroupKind::ClientGroup, "Picket:Default:nets");
     let done = write::apply(&c, "default", &nets, &open).await.unwrap();
     assert!(done.verified && done.created.as_deref() != Some("n1"), "{done:?}");
 }
@@ -518,7 +518,7 @@ async fn a_unifi_device_is_renamed_and_its_name_cleared() {
 async fn the_last_profile_set_is_the_only_one() {
     let mut s = site("s1", "default", "admin");
     for (id, name) in [
-        ("g3", "Picket:Profile:home"),
+        ("g3", "Picket:Default:home"),
         ("g4", "Picket:Allow:home"),
         ("g5", "Picket:Allow:kids"),
     ] {
@@ -540,14 +540,14 @@ async fn the_last_profile_set_is_the_only_one() {
         (
             Some("home"),
             &["kids"],
-            &["Streaming", "Picket:Profile:home", "Picket:Allow:kids"],
+            &["Streaming", "Picket:Default:home", "Picket:Allow:kids"],
         ),
         (
             Some("kids"),
             &["home"],
-            &["Picket:Profile:kids", "Streaming", "Picket:Allow:home"],
+            &["Picket:Default:kids", "Streaming", "Picket:Allow:home"],
         ),
-        (Some("home"), &[], &["Streaming", "Picket:Profile:home"]),
+        (Some("home"), &[], &["Streaming", "Picket:Default:home"]),
         (None, &[], &["Streaming"]),
     ];
     for (profile, allowed, want) in sets {
@@ -564,7 +564,7 @@ async fn the_last_profile_set_is_the_only_one() {
 #[tokio::test]
 async fn duplicates_are_merged_without_losing_a_member() {
     let mac = |n: u8| format!("aa:bb:cc:00:00:{n:02x}");
-    let name = "Picket:Profile:kids";
+    let name = "Picket:Default:kids";
     let start = || async {
         let mut s = site("s1", "default", "admin");
         s.groups = vec![
@@ -665,7 +665,7 @@ async fn duplicates_are_merged_without_losing_a_member() {
 async fn a_group_is_deleted_by_id_while_it_has_its_name() {
     let mut s = site("s1", "default", "admin");
     s.tags = Some(vec![
-        json!({"_id": "t1", "name": "Picket:Profile:kids", "member_device_macs": ["f0:00:00:00:00:02"]}),
+        json!({"_id": "t1", "name": "Picket:Default:kids", "member_device_macs": ["f0:00:00:00:00:02"]}),
         json!({"_id": "t2", "name": "Switches", "member_device_macs": []}),
     ]);
     let f = Fixture::start(vec![s], Duration::ZERO).await;
@@ -677,7 +677,7 @@ async fn a_group_is_deleted_by_id_while_it_has_its_name() {
             WriteOp::DeleteGroup {
                 kind,
                 id: id.into(),
-                name: "Picket:Profile:kids".into(),
+                name: "Picket:Default:kids".into(),
             },
         )
     };
@@ -1012,7 +1012,7 @@ async fn a_read_only_key_never_writes_and_is_reported() {
         "controller_authority": grant("gen1"),
         "controller_writes": [
             {"id": "w1", "generation": "gen1", "site": "s1", "op": {"set_profiles": {"kind": "client_group", "mac": "aa:bb:cc:00:00:02"}}},
-            {"id": "w2", "generation": "gen1", "site": "s1", "op": {"create_group": {"kind": "client_group", "name": "Picket:Profile:x"}}}
+            {"id": "w2", "generation": "gen1", "site": "s1", "op": {"create_group": {"kind": "client_group", "name": "Picket:Default:x"}}}
         ]
     })));
     core.changed(&m);
@@ -1580,8 +1580,8 @@ async fn port_events_win_over_a_stale_read() {
 #[tokio::test]
 async fn memberships_change_only_from_whole_reads() {
     let mut s = site("s1", "default", "admin");
-    s.tags = Some(vec![json!({"_id": "t1", "name": "Picket:Profile:iot"})]);
-    s.groups[1]["name"] = json!("Picket:Profile:home");
+    s.tags = Some(vec![json!({"_id": "t1", "name": "Picket:Default:iot"})]);
+    s.groups[1]["name"] = json!("Picket:Default:home");
     let f = Fixture::start(vec![s], Duration::ZERO).await;
     let c = client(&f.config());
     let groups = |mac: &str| set_profiles("w1", GroupKind::ClientGroup, mac, Some("home"), &[]);
@@ -1677,7 +1677,7 @@ async fn a_client_with_a_record_keeps_the_membership_left_behind() {
 #[tokio::test]
 async fn a_closed_gate_stops_a_write_between_requests() {
     let mut s = site("s1", "default", "admin");
-    s.groups[1]["name"] = json!("Picket:Profile:home");
+    s.groups[1]["name"] = json!("Picket:Default:home");
     let f = Fixture::start(vec![s], Duration::ZERO).await;
     let c = client(&f.config());
     let both = set_profiles(
@@ -1723,7 +1723,7 @@ async fn a_write_whose_reply_is_lost_is_read_back() {
     f.with(|s| s.lose_write_reply = true);
     let done = write::apply(&c, "default", &rename, &open).await.unwrap();
     assert!(done.verified, "{done:?}");
-    let create = create_group("w2", GroupKind::ClientGroup, "Picket:Profile:guests");
+    let create = create_group("w2", GroupKind::ClientGroup, "Picket:Default:guests");
     f.with(|s| s.lose_write_reply = true);
     let done = write::apply(&c, "default", &create, &open).await.unwrap();
     let made = f.with(|s| s.sites[0].groups.last().unwrap()["id"].clone());
@@ -1741,7 +1741,7 @@ async fn a_write_whose_reply_is_lost_is_read_back() {
 #[tokio::test]
 async fn a_member_added_in_unifi_during_a_profile_write_is_kept_or_reported() {
     let mut s = site("s1", "default", "admin");
-    s.groups[1]["name"] = json!("Picket:Profile:home");
+    s.groups[1]["name"] = json!("Picket:Default:home");
     let f = Fixture::start(vec![s], Duration::ZERO).await;
     let c = client(&f.config());
     // The laptop goes into home (g2), then out of kids (g1): two puts.
@@ -1784,7 +1784,7 @@ async fn a_member_added_in_unifi_during_a_profile_write_is_kept_or_reported() {
 #[tokio::test]
 async fn each_profile_put_goes_by_the_read_right_before_it() {
     let mut s = site("s1", "default", "admin");
-    s.groups[1]["name"] = json!("Picket:Profile:home");
+    s.groups[1]["name"] = json!("Picket:Default:home");
     let f = Fixture::start(vec![s], Duration::ZERO).await;
     let c = client(&f.config());
     let op = set_profiles(
@@ -1864,7 +1864,7 @@ async fn a_later_read_verifies_a_creation_whose_read_back_failed() {
     let cfg = f.config();
     let c = client(&cfg);
     f.with(|s| s.fail_read_after_create = true);
-    let create = create_group("w1", GroupKind::ClientGroup, "Picket:Profile:guests");
+    let create = create_group("w1", GroupKind::ClientGroup, "Picket:Default:guests");
     let done = write::apply(&c, "default", &create, &open).await.unwrap();
     assert!(!done.verified);
     assert!(done.error.is_some());
@@ -1877,7 +1877,7 @@ async fn a_successful_create_with_an_oversized_body_is_made_once() {
     let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
     let c = client(&f.config());
     f.with(|s| s.oversized_create = true);
-    let create = create_group("w1", GroupKind::ClientGroup, "Picket:Profile:guests");
+    let create = create_group("w1", GroupKind::ClientGroup, "Picket:Default:guests");
     let done = write::apply(&c, "default", &create, &open).await.unwrap();
     // The reply was cut; the list names it.
     let made = f.with(|s| s.sites[0].groups.last().unwrap()["id"].clone());
@@ -2338,6 +2338,7 @@ mod nat_rules {
                     network: r.network.clone(),
                     family: r.family,
                     rule_id: r.rule_id.clone(),
+                    target: r.target,
                     remove: !keys.contains(r.key.as_str()),
                     ..Default::default()
                 })
@@ -2389,6 +2390,7 @@ mod nat_rules {
             generation: "g1".into(),
             edge: "e1".into(),
             network: network.into(),
+            network_name: Some(network.into()),
             family,
             target: target.map(|t| t.parse().unwrap()),
         }
@@ -2811,13 +2813,8 @@ mod nat_rules {
         assert_eq!(mine["ip_version"], "IPV4");
         assert_eq!(mine["protocol"], "tcp_udp");
         assert_eq!(mine["destination_filter"]["port"], "53");
-        let marker = out.results["k4"].marker.clone().unwrap();
-        assert!(
-            mine["description"]
-                .as_str()
-                .unwrap()
-                .contains(&format!("[{marker}]"))
-        );
+        assert!(out.results["k4"].marker.is_some());
+        assert_eq!(mine["description"].as_str(), Some("PicketEdge:DNS:s1n2:IPv4"));
         assert_eq!(
             (mine["ip_address"].as_str(), mine["port"].as_str()),
             (Some("192.168.20.1"), Some("53"))
@@ -2844,12 +2841,10 @@ mod nat_rules {
         assert_eq!(r.len(), 3);
         let mine = r.iter().find(|x| x["_id"] == id4.as_str()).unwrap();
         assert_eq!(mine["port"], "5353");
-        assert!(
-            mine["description"]
-                .as_str()
-                .unwrap()
-                .contains(&format!("[{marker}]")),
-            "the marker stays"
+        assert_eq!(
+            mine["description"].as_str(),
+            Some("PicketEdge:DNS:s1n2:IPv4"),
+            "the predictable description stays"
         );
 
         // IPv6 off: core marks its rule for removal. It goes, the rest stays.
@@ -3018,6 +3013,30 @@ mod nat_rules {
         assert_eq!(sim.core.len(), 1, "the removed one is forgotten");
     }
 
+    /// When a rule is marked for cleanup (`remove = true`) after an administrator repurposed its
+    /// target, port, protocol, or filter while keeping the `PicketEdge:DNS:` description, Picket
+    /// must not overwrite its recorded target or send `DELETE`; it transitions the rule to
+    /// `RuleState::Released`.
+    #[tokio::test]
+    async fn cleanup_refuses_to_delete_admin_repurposed_rule() {
+        let (f, c, mut sim, x) = nat_setup(vec![]).await;
+        let i = managed("k", "192.168.20.1:53");
+        sim.pass_one(&c, &x, &i).await;
+        let id = sim.owned()["k"].clone();
+        // Admin repurposes the rule's target IP while keeping the PicketEdge:DNS: prefix.
+        f.with(|s| {
+            s.sites[0].nat.as_mut().unwrap()[0]["ip_address"] = "10.99.99.99".into();
+        });
+        // Core now requests removal of the rule (network unmanaged / removed).
+        let out = sim.pass(&c, &x, &[]).await;
+        let rec = out.rules.values().next().expect("tracked rule");
+        assert_eq!(rec.rule_id.as_deref(), Some(id.as_str()));
+        assert_eq!(rec.state, RuleState::Released);
+        assert_eq!(rec.error.as_ref().map(|e| e.code.as_str()), Some("released"));
+        assert_eq!(count(&f, Method::DELETE), 0, "must never delete repurposed rule");
+        assert_eq!(rules(&f).len(), 1, "repurposed rule stays intact in UniFi");
+    }
+
     /// An outage keeps the redirect: an intent without a target, or one missing from the
     /// manifest, never removes a rule Picket owns; only core's request does.
     #[tokio::test]
@@ -3077,13 +3096,9 @@ mod nat_rules {
         let id = sim.owned()["k"].clone();
         let posts = count(&f, Method::POST);
 
-        // An empty `state.json` under a new generation.
-        let g2 = nat::Context {
-            generation: "g2".into(),
-            ..x
-        };
-        let i2 = NatIntent {
-            generation: "g2".into(),
+        // 1. An empty `state.json` under the SAME generation: proven by (generation, id, prefix,
+        // network, family) and updated in place without recreating.
+        let i_same_gen = NatIntent {
             target: Some("192.168.20.1:5353".parse().unwrap()),
             ..i.clone()
         };
@@ -3091,7 +3106,7 @@ mod nat_rules {
             core: sim.core.clone(),
             store: Mem::default(),
         };
-        let out = next.pass_one(&c, &g2, &i2).await;
+        let out = next.pass_one(&c, &x, &i_same_gen).await;
         assert_eq!(
             out.results["k"].state,
             NatState::Verified,
@@ -3100,10 +3115,38 @@ mod nat_rules {
         );
         assert_eq!(next.owned()["k"], id, "updated in place");
         assert_eq!(count(&f, Method::POST), posts, "never created twice");
-        assert!(
-            next.core.values().all(|r| r.generation == "g2"),
-            "proven under g2"
+
+        // 2. Under a NEW controller generation (`g2`), predictable descriptions without random
+        // markers cannot prove ownership across controller replacement: the old rule stays
+        // Unproven and the intent reports Conflict instead of mutating a potentially foreign rule.
+        let g2 = nat::Context {
+            generation: "g2".into(),
+            ..x.clone()
+        };
+        let i2 = NatIntent {
+            generation: "g2".into(),
+            target: Some("192.168.20.1:5353".parse().unwrap()),
+            ..i.clone()
+        };
+        let mut replaced = Sim {
+            core: next.core.clone(),
+            store: Mem::default(),
+        };
+        let out_g2 = replaced.pass_one(&c, &g2, &i2).await;
+        assert_eq!(
+            out_g2.results["k"].state,
+            NatState::Conflict,
+            "{:?}",
+            out_g2.results["k"]
         );
+        assert!(
+            replaced
+                .core
+                .values()
+                .all(|r| r.state == RuleState::Unproven && r.generation == "g1"),
+            "old generation rule must not be silently re-owned under g2"
+        );
+        assert_eq!(count(&f, Method::POST), posts, "never created over conflict");
 
         // A rule of an older generation that isn't on this controller: unproven, kept, never
         // removed by Picket, even when core asks.
@@ -3119,7 +3162,7 @@ mod nat_rules {
                 ..Default::default()
             },
         );
-        let out = next.pass_one(&c, &g2, &i2).await;
+        let out = next.pass_one(&c, &x, &i_same_gen).await;
         let u = &out.rules["0123456789abcdef"];
         assert_eq!(u.state, RuleState::Unproven);
         assert!(u.remove);
@@ -3130,7 +3173,7 @@ mod nat_rules {
         // from then on, and a conflict for the intent that names it.
         let deletes = count(&f, Method::DELETE);
         f.with(|s| s.sites[0].nat.as_mut().unwrap()[0]["description"] = "mine now".into());
-        let out = next.pass_one(&c, &g2, &i2).await;
+        let out = next.pass_one(&c, &x, &i_same_gen).await;
         let m = out.results["k"].clone();
         assert_eq!(m.state, NatState::Conflict, "{m:?}");
         assert_eq!(m.conflicts, std::slice::from_ref(&id));
@@ -3141,7 +3184,7 @@ mod nat_rules {
             .unwrap();
         assert_eq!(rel.state, RuleState::Released);
         // Turned off: the released rule is never removed.
-        let out = next.pass(&c, &g2, &[]).await;
+        let out = next.pass(&c, &x, &[]).await;
         assert!(out.results.is_empty());
         assert_eq!(count(&f, Method::DELETE), deletes);
         assert_eq!(rules(&f).len(), 1);
@@ -3539,7 +3582,7 @@ mod nat_rules {
             "_id": "orphan_edge_nat",
             "type": "DNAT",
             "enabled": true,
-            "description": "PicketEdge:DNS[fedcba9876543210]",
+            "description": "PicketEdge:DNS:Guest:IPv4",
             "in_interface": "s1n1",
             "ip_version": "IPV4",
             "protocol": "tcp_udp",
@@ -3619,7 +3662,7 @@ mod nat_rules {
             ledger.resources[0]
                 .name
                 .as_deref()
-                .is_some_and(|n| n.starts_with("PicketEdge:DNS[")),
+                .is_some_and(|n| n.starts_with("PicketEdge:DNS:")),
             "{:?}",
             ledger.resources[0]
         );
@@ -4502,7 +4545,7 @@ mod nat_rules {
             &create_group(
                 "w-malformed-create",
                 GroupKind::ClientGroup,
-                "Picket:Profile:malformed",
+                "Picket:Default:malformed",
             ),
             &open,
         )

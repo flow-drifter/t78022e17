@@ -72,8 +72,9 @@ fn body(edge: &FakeEdge, name: &str) -> Value {
     json!({"edge":edge.id,"device":"192.0.2.20","name":name,"qtype":"A","policy":"serving"})
 }
 
-/// Turns destination Enforce on for `edge`'s `lan` network and waits for it to publish.
-async fn enforce_lan(c: &Core, edge: &FakeEdge) {
+/// Turns destination Enforce on for `edge`'s `lan` network (with optional `confirm_before_answer`)
+/// and waits for it to publish.
+async fn enforce_lan_with(c: &Core, edge: &FakeEdge, confirm_before_answer: bool) {
     let g = generation(c, edge).await;
     let (st, v) = send_ui(
         c,
@@ -82,12 +83,21 @@ async fn enforce_lan(c: &Core, edge: &FakeEdge) {
         Some(json!({
             "edge": edge.id,
             "generation": g,
-            "policy": {"network": "lan", "destination": "enforce"}
+            "policy": {
+                "network": "lan",
+                "destination": "enforce",
+                "add_entries": true,
+                "confirm_before_answer": confirm_before_answer
+            }
         })),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{v}");
     common::settled(c).await;
+}
+
+async fn enforce_lan(c: &Core, edge: &FakeEdge) {
+    enforce_lan_with(c, edge, false).await;
 }
 /// Writes straight to the store, around validation, then waits for the publisher's render: data
 /// past what an edge runs, which saves refuse (decision record 0130) but an edge may still be
@@ -407,7 +417,6 @@ async fn preview_has_no_provider_upstream_grant_log_metrics_or_config_side_effec
     put_entity(&c,"lookup-providers","preview-provider",json!({"id":"preview-provider","name":"Preview provider","module":"http_json","config":{"url":"https://lookup.example/{domain}","verdict":{"path":"$.risk","block_if":">= 7"}},"recheck":{"enabled":false}})).await;
     let mut p = profile();
     p["lookup_providers"] = json!([{"provider":"preview-provider","timing":"before_answer"}]);
-    p["firewall"] = json!({"add_entries":true,"confirm_before_answer":true,"grace_s":120});
     put_entity(&c, "profiles", "preview-profile", p).await;
     let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     udp.set_nonblocking(true).unwrap();
@@ -423,7 +432,7 @@ async fn preview_has_no_provider_upstream_grant_log_metrics_or_config_side_effec
         serde_json::to_value(&c.state.config.model().await.unwrap().profiles["preview-profile"]).unwrap();
     p["upstream_group"] = json!("preview-upstream-group");
     put_entity(&c, "profiles", "preview-profile", p).await;
-    enforce_lan(&c, &edge).await;
+    enforce_lan_with(&c, &edge, true).await;
     let snapshot = |c: &Core| {
         let state = c.state.clone();
         async move {
@@ -1032,8 +1041,15 @@ async fn sample_grants_use_the_first_scrubbed_duplicate_ttl() {
     let (c, edge) = setup().await;
     let mut p = profile();
     p["ttl"] = json!({"min":0,"max":3600});
-    p["firewall"] = json!({"add_entries":true,"grace_s":7,"confirm_before_answer":false});
     put_entity(&c, "profiles", "preview-profile", p.clone()).await;
+    let (st, v) = send_ui(
+        &c,
+        Method::PUT,
+        "/settings",
+        Some(json!({"firewall": {"grace_s": 7}})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
     enforce_lan(&c, &edge).await;
     for (qt, ip) in [("A", "192.0.2.90"), ("AAAA", "2001:db8::90")] {
         for (first, duplicate) in [(60, 600), (600, 60)] {
@@ -1580,7 +1596,7 @@ async fn routed_preview_matches_edge_ambiguity_drops_mac_explains_proof_and_expo
                 {"mac": CHILD, "network_id": "lan", "ips": ["192.0.2.21"], "groups": ["g-child"], "active": true}
             ],
             "devices": [],
-            "groups": [{"id": "g-child", "name": "Picket:Profile:preview-profile", "members": [CHILD]}],
+            "groups": [{"id": "g-child", "name": "Picket:Default:preview-profile", "members": [CHILD]}],
             "tags": []
         }
     });

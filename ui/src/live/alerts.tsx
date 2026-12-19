@@ -261,7 +261,100 @@ function ActivationFailureSection({
   );
 }
 
-function GenericAlertSummary({
+interface StructuredAlertDetails {
+  rule?: string;
+  family?: string;
+  network?: string;
+  reason?: string;
+  name?: string;
+  target?: string;
+  device?: string;
+  observed?: number;
+  window_s?: number;
+  detected_at?: string;
+  verified_at?: string;
+  unprotected_from?: string;
+  protected_at?: string;
+  uninterrupted_protection?: boolean;
+  provider?: string;
+  steps?: string | string[];
+}
+
+function asAlertDetails(details: unknown): StructuredAlertDetails {
+  if (!details || typeof details !== "object" || Array.isArray(details)) return {};
+  return details;
+}
+
+function alertStepsList(steps: string | string[] | undefined): string[] {
+  if (Array.isArray(steps)) return steps.filter((s) => s.trim().length > 0);
+  if (typeof steps === "string" && steps.trim().length > 0) return [steps];
+  return [];
+}
+
+function AlertStepsSection({ steps }: Readonly<{ steps?: string | string[] }>) {
+  const list = alertStepsList(steps);
+  if (list.length === 0) return null;
+  return (
+    <Section title="Recorded steps">
+      <ol>
+        {list.map((step, i) => (
+          <li key={`${i}:${step}`}>{escapeControl(step)}</li>
+        ))}
+      </ol>
+    </Section>
+  );
+}
+
+function DnsRedirectAlertSection({ alert }: { alert: Alert }) {
+  const d = asAlertDetails(alert.details);
+  const open = alert.state === "open";
+  const familyLabel = d.family === "ipv6" ? "IPv6" : "IPv4";
+  const from = d.unprotected_from ?? d.detected_at;
+  const until = d.protected_at ?? d.verified_at;
+  const deltaMs = from && until ? Date.parse(until) - Date.parse(from) : Number.NaN;
+  const durationS = Number.isFinite(deltaMs) && deltaMs >= 0 ? Math.round(deltaMs / 1000) : null;
+  const exposure =
+    alert.kind === "dns_redirect_exposure" ||
+    alert.type === "security" ||
+    d.uninterrupted_protection === false ||
+    Boolean(d.unprotected_from);
+  const rows: FactRow[] = [
+    { label: "Family", value: familyLabel },
+    ...(d.network ? [{ label: "Network", value: escapeControl(d.network) }] : []),
+    ...(from ? [{ label: exposure ? "Protection lost" : "Detection time", value: timestamp(from) }] : []),
+    ...(until ? [{ label: exposure ? "Protection restored" : "Verification time", value: timestamp(until) }] : []),
+  ];
+  return (
+    <>
+      <Section title="Action taken">
+        {d.rule && <code className="rule">{escapeControl(d.rule)}</code>}
+        {exposure ? (
+          <>
+            <p>
+              {durationS === null
+                ? `Picket restored the ${familyLabel} DNS redirect without verified uninterrupted gateway firewall protection.`
+                : `Picket restored the ${familyLabel} DNS redirect after ${fmt(durationS)} seconds without verified uninterrupted gateway firewall protection.`}
+            </p>
+            <p>DNS requests could have reached the gateway unfiltered during this interval.</p>
+            <FactList rows={rows} />
+            {open && <p>Review UniFi traffic logs for this interval before resolving this alert.</p>}
+          </>
+        ) : (
+          <>
+            <p>
+              Picket recreated the missing UniFi rule and verified the redirect. The gateway firewall blocked direct DNS
+              requests throughout the repair.
+            </p>
+            <FactList rows={rows} />
+          </>
+        )}
+      </Section>
+      <AlertStepsSection steps={d.steps} />
+    </>
+  );
+}
+
+function SpecificLiveAlertDetails({
   alert,
   edges,
   go,
@@ -270,12 +363,86 @@ function GenericAlertSummary({
   edges: EdgeView[] | undefined;
   go: Go;
 }) {
+  const d = asAlertDetails(alert.details);
+  const open = alert.state === "open";
+  switch (alert.kind) {
+    case "edge_activation_failed":
+      return <ActivationFailureSection alert={alert} edges={edges} go={go} />;
+    case "dns_redirect_repaired":
+    case "dns_redirect_exposure":
+      return (
+        <>
+          <DnsRedirectAlertSection alert={alert} />
+          <GenericAlertSummary alert={alert} edges={edges} go={go} omitSteps />
+        </>
+      );
+    case "network_cleanup_failed":
+      return (
+        <>
+          <Section title="Network cleanup">
+            {d.reason && <p>{escapeControl(d.reason)}</p>}
+            {open && <p>Verify the gateway’s UniFi write permissions. Picket will retry cleanup automatically.</p>}
+          </Section>
+          <AlertStepsSection steps={d.steps} />
+          <GenericAlertSummary alert={alert} edges={edges} go={go} omitSteps />
+        </>
+      );
+    case "edge_fw_ack_late":
+      return (
+        <>
+          <Section title="Firewall delay">
+            <p>
+              {d.observed != null ? `${fmt(d.observed)} late confirmations` : "Late firewall confirmations"}
+              {d.window_s ? ` in ${fmt(Math.round(d.window_s / 60))} minutes.` : "."} DNS answered before the firewall
+              confirmed access.
+            </p>
+          </Section>
+          <GenericAlertSummary alert={alert} edges={edges} go={go} omitSteps />
+        </>
+      );
+    case "temporary_allow_refused": {
+      const targetName = d.name ?? d.target;
+      return (
+        <>
+          <Section title="Temporary allow refused">
+            <p>
+              {targetName ? <code>{escapeControl(targetName)}</code> : "Temporary access request"}
+              {d.reason ? ` · ${escapeControl(d.reason)}` : ""}
+            </p>
+            {d.device && <p>Device: {escapeControl(d.device)}</p>}
+          </Section>
+          <GenericAlertSummary alert={alert} edges={edges} go={go} omitSteps />
+        </>
+      );
+    }
+    case "guard_missing":
+      return (
+        <>
+          <Section title="Picket Guard">
+            <p>Picket Guard installation was confirmed absent on this gateway.</p>
+          </Section>
+          <GenericAlertSummary alert={alert} edges={edges} go={go} omitSteps />
+        </>
+      );
+    default:
+      return <GenericAlertSummary alert={alert} edges={edges} go={go} />;
+  }
+}
+
+function GenericAlertSummary({
+  alert,
+  edges,
+  go,
+  omitSteps = false,
+}: {
+  alert: Alert;
+  edges: EdgeView[] | undefined;
+  go: Go;
+  omitSteps?: boolean;
+}) {
   const edge = edges?.find((e) => e.id === alert.edge);
-  const details =
-    alert.details && typeof alert.details === "object" && !Array.isArray(alert.details)
-      ? (alert.details as Record<string, unknown>)
-      : {};
-  const providerId = typeof details.provider === "string" ? details.provider : undefined;
+  const d = asAlertDetails(alert.details);
+  const providerId = typeof d.provider === "string" ? d.provider : undefined;
   const isCrosscheckPaused = alert.kind === "crosscheck_paused";
   const rows: FactRow[] = [
     { label: "Kind", value: escapeControl(alert.kind) },
@@ -300,6 +467,7 @@ function GenericAlertSummary({
       >
         <FactList rows={rows} />
       </Section>
+      {!omitSteps && <AlertStepsSection steps={d.steps} />}
       {(alert.edge || alert.bundle || providerId || isCrosscheckPaused) && (
         <Section title="Related items">
           {alert.edge && (
@@ -489,11 +657,7 @@ function AlertInspectorBody({
         </div>
       )}
 
-      {a.kind === "edge_activation_failed" ? (
-        <ActivationFailureSection alert={a} edges={edges} go={go} />
-      ) : (
-        <GenericAlertSummary alert={a} edges={edges} go={go} />
-      )}
+      <SpecificLiveAlertDetails alert={a} edges={edges} go={go} />
 
       <QuickActions>
         <AlertStateAction alert={a} busy={busy} onAction={(kind, id) => void onAction(kind, id)} />

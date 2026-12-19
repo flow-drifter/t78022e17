@@ -8,6 +8,10 @@ use crate::logs::AllowKind;
 /// Header every bypass request and every extension DoH probe carries.
 pub const CLIENT_HEADER: &str = "x-picket-client";
 pub const CLIENT_HEADER_VALUE: &str = "extension";
+/// Response header naming the cursor for the next page of `GET /v1/temporary-allows`.
+pub const NEXT_CURSOR_HEADER: &str = "x-picket-next-cursor";
+/// Response header set to `"true"` when a `GET`, `PUT`, or `PATCH` reply omits later active allows.
+pub const TRUNCATED_HEADER: &str = "x-picket-truncated";
 
 /// One entry of a `PUT` or `PATCH` body: `{block_id, expires_at, subdomains?}` (DNS),
 /// `{ip, expires_at}` (IP) or `{allow_id, expires_at}`. `expires_at` is Unix seconds; a past
@@ -53,11 +57,11 @@ pub struct BypassError {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BypassErrorDetail {
-    /// The error's code, e.g. `forbidden`, `rate_limited`, `max_active`, `no_block`. `too_short`
+    /// The error's code, e.g. `forbidden`, `limit`, `no_block`. `too_short`
     /// (403): a DNS allow would end while browsers may still use its block's cached answer (its
     /// hold, max(65 s, block TTL + 5 s), plus 5 s for the reload), whether the request or the
-    /// governing profiles' `temporary_allows.max_duration` is what is short; the message says how long it
-    /// needs or when to ask again, and nothing is recorded or counted against limits (#50).
+    /// governing profiles' `temporary_allows.max_duration` is what is short, or the requested
+    /// duration is under the 1-minute minimum.
     pub code: String,
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]

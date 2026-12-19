@@ -1418,45 +1418,44 @@ fn profile_warnings() {
         "{:?}",
         out.warnings
     );
-    // #133: confirming entries before answering needs entries to confirm; a grace below
-    // ttl.max makes re-queries wait for the helper again, which is worth a warning.
+    // Firewall admission & confirmation live on the network policy; confirming entries before
+    // answering needs entries to confirm.
     refused(
         c.create(
-            EntityKind::Profile,
-            json!({"id": "confirm0", "name": "c", "firewall": {"add_entries": false, "confirm_before_answer": true}}),
+            EntityKind::Edge,
+            json!({
+                "name": "confirm0",
+                "key": picket_api::ids::fingerprint_spki(b"confirm0"),
+                "unifi": {
+                    "networks": [{
+                        "network": "net-1",
+                        "destination": "enforce",
+                        "add_entries": false,
+                        "confirm_before_answer": true
+                    }]
+                }
+            }),
         ),
         "confirm_without_entries",
     );
-    let grace = |c: &mut Cfg, id: &str, grace_s: u32| {
-        let out = c
-            .create(
-                EntityKind::Profile,
-                json!({"id": id, "name": id, "ttl": {"min": 0, "max": 300},
-                       "firewall": {"confirm_before_answer": true, "grace_s": grace_s}}),
-            )
-            .unwrap();
-        out.warnings
-            .iter()
-            .find(|w| w.code == "confirm_short_grace")
-            .map(|w| w.field.clone())
-    };
-    assert_eq!(
-        grace(&mut c, "confirm1", 299),
-        Some(Some("firewall.grace_s".to_string()))
-    );
-    assert_eq!(grace(&mut c, "confirm2", 300), None);
-    // Without the setting neither applies, whatever the grace.
     let out = c
         .create(
-            EntityKind::Profile,
-            json!({"id": "confirm3", "name": "c", "firewall": {"add_entries": false, "grace_s": 0}}),
+            EntityKind::Edge,
+            json!({
+                "name": "confirm1",
+                "key": picket_api::ids::fingerprint_spki(b"confirm1"),
+                "unifi": {
+                    "networks": [{
+                        "network": "net-1",
+                        "destination": "enforce",
+                        "add_entries": true,
+                        "confirm_before_answer": true
+                    }]
+                }
+            }),
         )
         .unwrap();
-    assert!(
-        !out.warnings.iter().any(|w| w.code == "confirm_short_grace"),
-        "{:?}",
-        out.warnings
-    );
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
     // #50: self-service bypass needs allows that outlast a fresh block's cached answer
     // (hold max(65 s, TTL + 5 s), then 5 s for the reload).
     for (id, ttl, max, mode) in [

@@ -4,23 +4,29 @@
 export const ALLOWS_PATH = '/v1/temporary-allows';
 /** Path of DoH on the same origin (edge.md §5). */
 export const DOH_PATH = '/dns-query';
-/** Header every bypass request and every probe carries (api.md §6). */
+/** Header every bypass request and every probe carries. */
 export const CLIENT_HEADER = 'X-Picket-Client';
 export const CLIENT_HEADER_VALUE = 'extension';
+/** Pagination headers returned by the edge when active allows span more than one page. */
+export const NEXT_CURSOR_HEADER = 'x-picket-next-cursor';
+export const TRUNCATED_HEADER = 'x-picket-truncated';
 
 /** The edge's limits on a request (apps/picket-edge bypass: MAX_ENTRIES, MAX_BODY, id length). */
 export const MAX_ENTRIES = 256;
 export const MAX_BODY = 64 * 1024;
 export const MAX_ID_LENGTH = 64;
-/** The longest allow a firewall entry can hold (~24.8 days); the edge clamps to it too. */
-export const MAX_DURATION_S = 2_147_483;
+/** Shortest temporary allow duration (1 minute). */
+export const MIN_DURATION_S = 60;
+/** Longest temporary allow duration (72 hours); the edge clamps to it too. */
+export const MAX_DURATION_S = 72 * 60 * 60;
 
-/** The block page's choices (browser-extension.md §3 step 3). */
+/** The block page's choices. */
 export const DURATIONS: readonly { label: string; seconds: number }[] = [
   { label: '15 min', seconds: 15 * 60 },
   { label: '1 hour', seconds: 60 * 60 },
   { label: '8 hours', seconds: 8 * 60 * 60 },
   { label: '24 hours', seconds: 24 * 60 * 60 },
+  { label: '72 hours', seconds: 72 * 60 * 60 },
 ];
 
 /** One `PATCH`/`PUT` entry: `{block_id, expires_at, subdomains?}`, `{ip, expires_at}` or `{allow_id, expires_at}`. */
@@ -81,7 +87,7 @@ export interface ApiError {
   kind: ErrorKind;
   message: string;
   status?: number;
-  /** The edge's error code (`forbidden`, `rate_limited`, `max_active`, `no_block`, …). */
+  /** The edge's error code (`forbidden`, `limit`, `no_block`, `too_short`, …). */
   code?: string;
   /** The entry the error names (all or nothing: nothing was changed). */
   index?: number;
@@ -102,7 +108,7 @@ export interface ApiError {
  * A 503 without one, or with another code, came from something else on the way (a proxy) and
  * says nothing.
  */
-const EDGE_503_CODES: ReadonlySet<string> = new Set(['clock', 'firewall', 'busy', 'storage', 'unavailable']);
+const EDGE_503_CODES: ReadonlySet<string> = new Set(['clock', 'firewall', 'busy', 'storage', 'unavailable', 'limit']);
 
 export function replyLost(e: ApiError): boolean {
   switch (e.kind) {
@@ -139,15 +145,8 @@ export function describeError(e: ApiError): string {
     case 'timeout':
       return "The edge didn't answer in time.";
     case 'forbidden':
-      switch (e.code) {
-        case 'rate_limited':
-          return 'This device has made too many temporary allows in the last hour.';
-        case 'max_active':
-          return 'This device already has as many temporary allows as its profile permits.';
-        default:
-          // Bypass off in a governing profile, no profile admitting the device, or a refused request.
-          return `The edge refused: ${e.message}.`;
-      }
+      // Bypass off in a governing profile, duration under minimum/hold, no profile admitting the device, or refused request.
+      return `The edge refused: ${e.message}.`;
     case 'conflict':
       switch (e.code) {
         case 'no_block':
@@ -165,6 +164,8 @@ export function describeError(e: ApiError): string {
           return "The edge's firewall didn't take the allow; nothing was changed.";
         case 'clock':
           return "The edge's clock isn't synchronised yet; try again shortly.";
+        case 'limit':
+          return 'The edge reached its temporary-allow capacity; end an existing allow or try again later.';
         default:
           return `The edge can't do this right now: ${e.message}`;
       }

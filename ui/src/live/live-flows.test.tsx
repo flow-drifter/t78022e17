@@ -373,8 +373,8 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
     expect(await screen.findByText("No alerts.")).toBeInTheDocument();
 
     // Unconnected route shows honest unavailable state.
-    fireEvent.click(screen.getByRole("link", { name: "Networks" }));
-    expect(await screen.findByText("Networks is not connected yet")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("link", { name: "Feeds" }));
+    expect(await screen.findByText("Feeds is not connected yet")).toBeInTheDocument();
 
     // Unknown route shows Page not found.
     window.history.pushState(null, "", "/does-not-exist");

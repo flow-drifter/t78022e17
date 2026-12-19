@@ -332,7 +332,7 @@ export const FW_ON_FULL: Terms = {
 };
 
 /**
- * Whether a profile's answers wait for the edge's firewall (`ProfileFirewall.confirm_before_answer`).
+ * Whether a network's answers wait for the edge's firewall (`NetworkPolicy.confirm_before_answer`).
  * Enforcing: on, a device gets a failed query in place of an answer it could not use.
  */
 export const FW_CONFIRM = {
@@ -610,8 +610,13 @@ export const ALERT_KIND: Record<string, string> = {
   category_blocked: "Blocked request on an alerting list",
   core_disk_low: "Core is low on disk space",
   crosscheck_paused: "Independent DNS checks paused",
+  dns_redirect_exposure: "DNS redirect may have been bypassed",
+  dns_redirect_repaired: "DNS redirect repaired without exposure",
   dnssec_bogus: "DNSSEC validation failed",
   dnssec_unavailable: "The DNSSEC audit is not progressing",
+  guard_missing: "Picket Guard is not installed",
+  network_cleanup_failed: "Deleted network cleanup failed",
+  temporary_allow_refused: "Temporary allow refused by gateway",
   edge_activation_failed: "Edge could not apply a version",
   edge_crash_loop: "Edge keeps restarting",
   edge_firmware_check_failed: "Self-check after a firmware change failed",

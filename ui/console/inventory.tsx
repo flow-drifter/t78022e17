@@ -10,7 +10,7 @@ import { EdgeSettings, EdgeDetails } from "./edges";
 import { Action, InlineEdit, MembershipChoices, NameCard } from "./actions";
 import { TouchHint } from "./hint";
 import { useState, type ReactNode } from "react";
-import type { NetworkPolicy, ProfileFirewall } from "../src/api/schema";
+import type { NetworkPolicy } from "../src/api/schema";
 import { Settings, Info, ListPlus, BrickWallShield, ArrowRight, Network, Wifi, Cable, ArrowUpRight } from "lucide-react";
 import { DeviceArt, deviceKind } from "./art";
 import {
@@ -449,6 +449,7 @@ function DeviceAccess({ d, ctx, edge }: { d: Station; ctx: DetailProps; edge?: D
               <SettingLabel label="Default profile" help={defaultHelp} />
               {dns}
               {profileNotice ?? (refusesDefault && <p>{noDefault}</p>)}
+              <p>Applies only to DNS queries the gateway verifies as originating from the gateway itself (not client traffic or shared resolvers).</p>
             </div>
           )}
           {!pending && profile !== "?" && (
@@ -619,12 +620,14 @@ function DeviceProtectionSection({
   p,
   net,
   inheritedProfiles,
+  gatewayEdge,
   ctx,
 }: {
   d: Station;
   p: NonNullable<ReturnType<typeof policy>>;
   net?: Net;
   inheritedProfiles: ReturnType<typeof networkProfiles>;
+  gatewayEdge?: Data["edges"][number];
   ctx: DetailProps;
 }) {
   const { data, go } = ctx;
@@ -639,8 +642,12 @@ function DeviceProtectionSection({
           { label: "Default profile", value: <DeviceProfile d={d} data={data} go={go} /> },
           assignmentRow,
           { label: "Named DoH / DoT", value: <NamedProfiles d={d} data={data} go={go} /> },
+          ...(gatewayEdge ? [{ label: "Scope", value: "Edge-verified gateway-originated queries only" }] : []),
         ]}
       />
+      {gatewayEdge && (
+        <p>The gateway’s tag profile applies only to DNS queries the edge verifies as originating from the gateway itself.</p>
+      )}
       {(!!d.effective[0]?.named.profiles.length || refusal === "default_none") && (
         <details className="access-source">
           <summary>How profiles are assigned</summary>
@@ -659,7 +666,7 @@ function DeviceProtectionSection({
             <>
               <strong>{"adoption" in d ? "UniFi device tags" : "UniFi client groups"}</strong>
               {d.profiles.map((id) => (
-                <code key={id}>{id === NO_DEFAULT ? NO_DEFAULT : "Picket:Default:" + id}</code>
+                <code key={id}>Picket:Default:{id}</code>
               ))}
               {d.allowed.map((id) => (
                 <code key={id}>Picket:Allow:{id}</code>
@@ -733,7 +740,7 @@ export function DeviceDetails({ d, ctx }: { d: Station; ctx: DetailProps }) {
   const gatewayEdge = "is_gateway" in d && d.is_gateway ? data.edges.find((e) => e.id === d.edge) : undefined;
   const [clients, setClients] = useState(false);
   const served = gatewayEdge && clients;
-  const peers = data.stations.filter((s) => data.parent(s)?.id === d.id);
+  const peers = data.stations.filter((s) => s.edge === d.edge && data.parent(s)?.id === d.id);
   const p = policy(d);
   const logs = recent(
     data.queries.filter((l) => served ? servedForClients(l, d) : l.device === d.mac && l.edge === d.edge),
@@ -778,7 +785,7 @@ export function DeviceDetails({ d, ctx }: { d: Station; ctx: DetailProps }) {
                 </Note>
               )}
               <DeviceAllowsSection d={d} allows={allows} ctx={ctx} />
-              {p && <DeviceProtectionSection d={d} p={p} net={net} inheritedProfiles={inheritedProfiles} ctx={ctx} />}
+              {p && <DeviceProtectionSection d={d} p={p} net={net} inheritedProfiles={inheritedProfiles} gatewayEdge={gatewayEdge} ctx={ctx} />}
               <DeviceConnectionSection d={d} net={net} parent={parent} gatewayEdge={gatewayEdge} ctx={ctx} />
               {peers.length > 0 && (
                 <Section title="Connected devices">
@@ -816,7 +823,7 @@ export function DeviceDetails({ d, ctx }: { d: Station; ctx: DetailProps }) {
             </>,
           },
           ...(gatewayEdge ? [{ label: "Performance" as const, content: <EdgePerformance edge={gatewayEdge} demo={ctx.demo} range={range} /> }] : []),
-          { label: "Settings", content: <DeviceAccess d={d} ctx={ctx} edge={gatewayEdge} /> },
+          { label: "Settings", content: <DeviceAccess key={`${d.edge}:${d.mac}:${d.generation}`} d={d} ctx={ctx} edge={gatewayEdge} /> },
         ]}
       />
     </>
@@ -833,11 +840,20 @@ export function StationList({ list, go }: { list: Station[]; go: Go }) {
     <p>No devices in this group.</p>
   );
 }
-type NetworkFirewall = Omit<ProfileFirewall, "grace_s">;
-const firewallDefaults: Required<NetworkFirewall> = {
+type NetworkFirewallFields = Pick<NetworkPolicy, "add_entries" | "granularity" | "on_full" | "confirm_before_answer">;
+const firewallDefaults: Required<NetworkFirewallFields> = {
   add_entries: true, granularity: "per_device", on_full: "reply_anyway", confirm_before_answer: false,
 };
-export type DemoPolicy = NetworkPolicy & { firewall?: NetworkFirewall };
+export type DemoPolicy = NetworkPolicy;
+
+function policyFirewall(p?: NetworkPolicy): Required<NetworkFirewallFields> {
+  return {
+    add_entries: p?.add_entries ?? firewallDefaults.add_entries,
+    granularity: p?.granularity ?? firewallDefaults.granularity,
+    on_full: p?.on_full ?? firewallDefaults.on_full,
+    confirm_before_answer: p?.confirm_before_answer ?? firewallDefaults.confirm_before_answer,
+  };
+}
 
 function networkProfileHelp(value: string) {
   if (!value) return "UniFi handles DNS on this network.";
@@ -856,6 +872,17 @@ function previewProfileDisplay(profile: string | null | undefined, managed: bool
   return managed ? "None" : "Unmanaged";
 }
 
+function previewChangeLabel(c: ReturnType<Session["preview"]>["changes"][number], device?: Station) {
+  if (c.kind === "network") {
+    return (
+      <span>
+        <strong>{c.name}</strong> <small>Network</small>
+      </span>
+    );
+  }
+  return device ? <DeviceLabel device={device} /> : <strong>{c.name}</strong>;
+}
+
 function NetworkPreviewSection({
   n,
   preview,
@@ -870,13 +897,13 @@ function NetworkPreviewSection({
   data: Data;
 }) {
   return (
-    <Section title={`Affected devices · ${preview.changes.length}`} icon={icons.clients}>
+    <Section title={`Affected items · ${preview.changes.length}`} icon={icons.clients}>
       {preview.changes.map((c) => {
-        const device = data.stations.find((d) => d.edge === n.edge && d.mac === c.id);
+        const device = c.kind === "network" ? undefined : data.stations.find((d) => d.edge === n.edge && d.mac === c.id);
         const ordinaryChanged = c.before.ordinary.profile !== c.after.ordinary.profile || c.before.ordinary.refusal !== c.after.ordinary.refusal;
         return (
-          <div className="change" key={c.id}>
-            {device ? <DeviceLabel device={device} /> : <strong>{c.name}</strong>}
+          <div className="change" key={`${c.kind}:${c.id}`}>
+            {previewChangeLabel(c, device)}
             {ordinaryChanged && (
               <div>
                 {previewProfileDisplay(c.before.ordinary.profile, !!current, data)}
@@ -948,8 +975,8 @@ function FirewallAdvancedSection({
   configure,
 }: {
   destination: DemoPolicy["destination"];
-  firewall: Required<NetworkFirewall>;
-  configure: (changes: NetworkFirewall) => void;
+  firewall: Required<NetworkFirewallFields>;
+  configure: (changes: NetworkFirewallFields) => void;
 }) {
   const enforceSection = destination === "enforce" && (
     <>
@@ -991,10 +1018,9 @@ function FirewallAdvancedSection({
 function NetworkAccess({ n, ctx, rule }: { n: Net; ctx: DetailProps; rule?: Data["policies"][number] }) {
   const { data, demo, changed } = ctx;
   const [draft, setDraft] = useState<DemoPolicy | undefined>(rule?.policy);
-  const firewall = { ...firewallDefaults, ...draft?.firewall };
-  const savedPolicy: DemoPolicy | undefined = rule?.policy;
-  const savedFirewall = { ...firewallDefaults, ...savedPolicy?.firewall };
-  const configure = (changes: NetworkFirewall) => draft && setDraft({ ...draft, firewall: { ...firewall, ...changes } });
+  const firewall = policyFirewall(draft);
+  const savedFirewall = policyFirewall(rule?.policy);
+  const configure = (changes: NetworkFirewallFields) => draft && setDraft({ ...draft, ...firewall, ...changes });
   const policyChanged =
     rule?.editable &&
     draft &&
@@ -1010,14 +1036,25 @@ function NetworkAccess({ n, ctx, rule }: { n: Net; ctx: DetailProps; rule?: Data
   const [allowed, setAllowed] = useState(saved);
   const extras = allowed.filter((id) => id !== value);
   const [preview, setPreview] = useState<ReturnType<Session["preview"]>>();
+  const [stalePreview, setStalePreview] = useState(false);
   const [error, setError] = useState("");
   function change(profile: string, selected: string[]) {
     const next = profile ? selected.filter((id) => id !== profile) : [];
     try {
       const unchanged = profile === current && sameProfiles(next, saved);
       setPreview(unchanged ? undefined : demo.preview(n, profile, next));
+      setStalePreview(false);
       set(profile);
       setAllowed(selected);
+      setError("");
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  }
+  function refreshPreview() {
+    try {
+      setPreview(demo.preview(n, value, value ? extras : []));
+      setStalePreview(false);
       setError("");
     } catch (e) {
       setError((e as Error).message);
@@ -1032,22 +1069,36 @@ function NetworkAccess({ n, ctx, rule }: { n: Net; ctx: DetailProps; rule?: Data
   }
   return (
     <InlineEdit
-      dirty={paused || !!preview || !!policyChanged}
-      unsaved={!!preview || !!policyChanged}
+      dirty={paused || !!preview || stalePreview || !!policyChanged}
+      unsaved={!!preview || stalePreview || !!policyChanged}
       submit={paused ? "Confirm settings" : "Apply Changes"}
       cancel={() => {
         set(current);
         setAllowed(saved);
         setPreview(undefined);
+        setStalePreview(false);
         setDraft(rule?.policy);
         if (paused) ctx.setTab("Overview");
         setError("");
       }}
       apply={() => {
-        if (paused && current && !preview) demo.preview(n, current, saved).save();
-        else preview?.save();
+        if (stalePreview) {
+          refreshPreview();
+          throw new Error("Inventory changed since this preview. Review the refreshed preview before applying.");
+        }
+        try {
+          if (paused && current && !preview) demo.preview(n, current, saved).save();
+          else preview?.save();
+        } catch (e) {
+          // Keep the operator's draft intact on stale preview and require a fresh review (#807/#749).
+          setPreview(undefined);
+          setStalePreview(true);
+          setError((e as Error).message || "Inventory changed since this preview. Review again before applying.");
+          throw e;
+        }
         if ((policyChanged || rule?.suspended) && draft) demo.savePolicy(n, draft);
         setPreview(undefined);
+        setStalePreview(false);
         setAllowed(value ? extras : []);
         setError("");
         changed("Changes saved");
@@ -1089,6 +1140,13 @@ function NetworkAccess({ n, ctx, rule }: { n: Net; ctx: DetailProps; rule?: Data
         </Section>
       )}
       {preview && <NetworkPreviewSection n={n} preview={preview} current={current} value={value} data={data} />}
+      {stalePreview && (
+        <Note severity="warning" title="Preview out of date" action={
+          <button type="button" className="text-link" onClick={refreshPreview}>Review again</button>
+        }>
+          Your draft was kept. Generate a fresh preview before applying changes.
+        </Note>
+      )}
       {error && <Note severity="warning">{error}</Note>}
       {draft && rule?.editable && <NetworkPolicySection draft={draft} savedPolicy={rule.policy} setDraft={setDraft} />}
       {rule?.editable && draft?.destination && draft.destination !== "off" && (
@@ -1115,7 +1173,7 @@ export function NetworkDetails({ n, ctx }: { n: Net; ctx: DetailProps }) {
   const alerts = data.alerts.filter((a) =>
     a.state === "open" && a.area === "health" && a.edge === n.edge &&
     (a.details as { network?: string } | null)?.network === n.id);
-  const devices = data.clients.filter((d) => asClient(d).network_id === n.id);
+  const devices = data.clients.filter((d) => d.edge === n.edge && asClient(d).network_id === n.id);
   return (
     <>
       <Panels
@@ -1181,7 +1239,7 @@ export function NetworkDetails({ n, ctx }: { n: Net; ctx: DetailProps }) {
               </Section>
             </>,
           },
-          { label: "Settings", content: <NetworkAccess n={n} ctx={ctx} rule={rule} /> },
+          { label: "Settings", content: <NetworkAccess key={`${n.edge}:${n.id}:${n.generation}`} n={n} ctx={ctx} rule={rule} /> },
         ]}
       />
     </>

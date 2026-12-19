@@ -139,8 +139,10 @@ pub fn load_approvals(c: &Connection) -> rusqlite::Result<Approvals> {
 
 fn approvals(c: &Connection, edge: Option<&str>) -> rusqlite::Result<Approvals> {
     let mut st = c.prepare(
-        "SELECT edge_id, network_id, generation, ipv6, destination FROM unifi_network_approvals
-        WHERE ?1 IS NULL OR edge_id = ?1",
+        "SELECT edge_id, network_id, generation, ipv6, destination,
+                add_entries, granularity, on_full, confirm_before_answer
+         FROM unifi_network_approvals
+         WHERE ?1 IS NULL OR edge_id = ?1",
     )?;
     let rows = st.query_map([edge], |r| {
         let network: String = r.get(1)?;
@@ -152,6 +154,10 @@ fn approvals(c: &Connection, edge: Option<&str>) -> rusqlite::Result<Approvals> 
                     network,
                     ipv6: parse(&r.get::<_, String>(3)?),
                     destination: parse(&r.get::<_, String>(4)?),
+                    add_entries: r.get::<_, i64>(5)? != 0,
+                    granularity: parse(&r.get::<_, String>(6)?),
+                    on_full: parse(&r.get::<_, String>(7)?),
+                    confirm_before_answer: r.get::<_, i64>(8)? != 0,
                 },
             },
         ))
@@ -191,15 +197,20 @@ pub fn approve(
         return Ok(());
     }
     tx.execute(
-        "INSERT OR REPLACE INTO unifi_network_approvals(edge_id, network_id, generation, ipv6, destination,
-             approved_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT OR REPLACE INTO unifi_network_approvals(
+             edge_id, network_id, generation, ipv6, destination,
+             add_entries, granularity, on_full, confirm_before_answer, approved_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             edge,
             policy.network,
             generation,
             text(&policy.ipv6),
             text(&policy.destination),
+            i64::from(policy.add_entries),
+            text(&policy.granularity),
+            text(&policy.on_full),
+            i64::from(policy.confirm_before_answer),
             now
         ],
     )?;
@@ -303,8 +314,28 @@ pub fn wanted_keys(inputs: &Inputs, model: &Model, def: &EdgeDef) -> BTreeSet<St
         return out;
     }
     let undecided = |b: &super::Binding| {
+        let state = binding_state(
+            b,
+            inputs.snapshots.get(&b.edge),
+            model,
+            &inputs.bindings,
+            inputs.generation(&b.edge),
+        );
+        // Only a fresh, non-empty authoritative snapshot for a valid single-site controller can
+        // release a missing network's rules for NAT cleanup; stale or empty snapshots fail closed.
+        let authoritative_delete = inputs.controller(&b.edge).is_some_and(|c| {
+            !c.multi_site_refused
+                && inputs.snapshots.get(&b.edge).is_some_and(|s| {
+                    !s.ahead_of(inputs.now)
+                        && s.expires_at(c) > inputs.now.as_second()
+                        && !s.inventory.networks.is_empty()
+                })
+        });
+        if state == BindingState::ObjectMissing && authoritative_delete {
+            return false;
+        }
         let policy = def.settings.unifi.networks.iter().find(|p| p.network == b.object);
-        !active(inputs, model, b) || policy.is_some_and(|p| suspended(inputs, def, p).is_some())
+        state != BindingState::Active || policy.is_some_and(|p| suspended(inputs, def, p).is_some())
     };
     for b in own_bindings(inputs, &def.id).filter(|b| undecided(b)) {
         out.extend(Family::BOTH.iter().map(|f| nat_key(&def.id, &b.object, *f)));
@@ -318,13 +349,17 @@ pub fn intents(inputs: &Inputs, model: &Model, def: &EdgeDef) -> Vec<NatIntent> 
         return Vec::new();
     };
     let mut out = Vec::new();
+    let snap = inputs.snapshots.get(&def.id);
     for n in applied(inputs, model, def) {
+        let network_name =
+            snap.and_then(|s| super::network_name(&s.inventory, &n.network).map(str::to_owned));
         for f in n.redirected() {
             out.push(NatIntent {
                 key: nat_key(&def.id, &n.network, *f),
                 generation: c.generation.clone(),
                 edge: def.id.clone(),
                 network: n.network.clone(),
+                network_name: network_name.clone(),
                 family: *f,
                 target: target(inputs, &def.id, &n.network, *f, &c.generation),
             });
@@ -355,6 +390,7 @@ pub fn requests(inputs: &Inputs, model: &Model, def: &EdgeDef) -> (Vec<NatIntent
             network: r.network.clone(),
             family: r.family,
             rule_id: r.rule_id.clone(),
+            target: r.target,
             remove: !keys.contains(&r.key),
             // Identity only: what the edge found goes back in `applied`, and the manifest
             // changes only when a rule's identity does.
@@ -388,6 +424,7 @@ pub struct RuleRow {
     pub family: Family,
     pub generation: String,
     pub rule_id: Option<String>,
+    pub target: Option<SocketAddr>,
     /// [`RuleState`] as text, or `dismissed`.
     pub state: String,
     pub error: Option<ControllerError>,
@@ -417,11 +454,13 @@ impl RuleRow {
     }
 }
 
-const RULE_COLUMNS: &str = "marker, intent_key, owner_edge, network_id, family, generation, rule_id, state,
+const RULE_COLUMNS: &str =
+    "marker, intent_key, owner_edge, network_id, family, generation, rule_id, target, state,
     error_code, error_detail, reported_by, updated_at";
 
 fn rule_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RuleRow> {
-    let code: Option<String> = r.get(8)?;
+    let code: Option<String> = r.get(9)?;
+    let target: Option<SocketAddr> = r.get::<_, Option<String>>(7)?.and_then(|s| s.parse().ok());
     Ok(RuleRow {
         marker: r.get(0)?,
         key: r.get(1)?,
@@ -430,13 +469,14 @@ fn rule_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RuleRow> {
         family: Family::parse(&r.get::<_, String>(4)?).unwrap_or_default(),
         generation: r.get(5)?,
         rule_id: r.get(6)?,
-        state: r.get(7)?,
+        target,
+        state: r.get(8)?,
         error: code.map(|code| ControllerError {
             code,
-            detail: r.get::<_, Option<String>>(9).ok().flatten().unwrap_or_default(),
+            detail: r.get::<_, Option<String>>(10).ok().flatten().unwrap_or_default(),
         }),
-        reported_by: r.get(10)?,
-        updated_at: r.get(11)?,
+        reported_by: r.get(11)?,
+        updated_at: r.get(12)?,
     })
 }
 
@@ -493,16 +533,17 @@ pub fn note_rules(
         if !write {
             continue;
         }
-        changed |= before
-            .as_ref()
-            .is_none_or(|b| !b.live() || b.rule_id != r.rule_id || b.generation != r.generation)
-            || r.state == RuleState::Removed;
+        changed |= before.as_ref().is_none_or(|b| {
+            !b.live() || b.rule_id != r.rule_id || b.generation != r.generation || b.target != r.target
+        }) || r.state == RuleState::Removed;
         tx.execute(
             "INSERT INTO unifi_nat_rules(marker, intent_key, owner_edge, network_id, family, generation,
-                 rule_id, state, error_code, error_detail, reported_by, first_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)
+                 rule_id, target, state, error_code, error_detail, reported_by, first_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)
              ON CONFLICT(marker) DO UPDATE SET generation = excluded.generation,
-                 rule_id = COALESCE(excluded.rule_id, unifi_nat_rules.rule_id), state = excluded.state,
+                 rule_id = COALESCE(excluded.rule_id, unifi_nat_rules.rule_id),
+                 target = COALESCE(excluded.target, unifi_nat_rules.target),
+                 state = excluded.state,
                  error_code = excluded.error_code, error_detail = excluded.error_detail,
                  reported_by = excluded.reported_by, updated_at = excluded.updated_at",
             params![
@@ -513,6 +554,7 @@ pub fn note_rules(
                 r.family.as_str(),
                 r.generation,
                 r.rule_id,
+                r.target.map(|t| t.to_string()),
                 text(&r.state),
                 r.error.as_ref().map(|e| e.code.clone()),
                 r.error.as_ref().map(|e| e.detail.clone()),
@@ -572,6 +614,7 @@ pub fn note_targets(
             redirect: n.redirect,
             ipv6: n.ipv6,
             destination: n.destination,
+            ..Default::default()
         };
         for f in &n.families {
             if let Some(t) = f.target {
@@ -885,12 +928,9 @@ pub fn rows(inputs: &Inputs, model: &Model, reports: &Reports, edge: Option<&str
                         s.network == id
                             && Some(&s.generation) == generation.as_ref()
                             && !s.families.is_empty()
-                            && AppliedNetwork {
-                                network: s.network.clone(),
-                                redirect: s.redirect,
-                                ipv6: s.ipv6,
-                                destination: s.destination,
-                            } == now
+                            && s.redirect == now.redirect
+                            && s.ipv6 == now.ipv6
+                            && s.destination == now.destination
                     })?;
                     let mut s = s.clone();
                     s.families.sort_by_key(|f| f.family);
@@ -1010,6 +1050,10 @@ mod tests {
             network: n.into(),
             ipv6,
             destination,
+            add_entries: true,
+            granularity: picket_api::edge_config::FwGranularity::PerDevice,
+            on_full: picket_api::edge_config::OnFull::ReplyAnyway,
+            confirm_before_answer: false,
         }
     }
 
@@ -1034,6 +1078,10 @@ mod tests {
             redirect,
             ipv6,
             destination,
+            add_entries: true,
+            granularity: picket_api::edge_config::FwGranularity::PerDevice,
+            on_full: picket_api::edge_config::OnFull::ReplyAnyway,
+            confirm_before_answer: false,
         }
     }
 
@@ -1179,6 +1227,7 @@ mod tests {
             family,
             generation: "g1".into(),
             rule_id: Some("r1".into()),
+            target: None,
             state: text(&RuleState::Owned),
             error: None,
             reported_by: "a".into(),
@@ -1450,6 +1499,7 @@ mod tests {
             family: Family::Ipv4,
             generation: "g1".into(),
             rule_id: Some(format!("{marker}00000000")),
+            target: None,
             state: state.into(),
             error: None,
             reported_by: "a".into(),
@@ -1659,5 +1709,67 @@ mod tests {
         let n1 = rs.iter().find(|r| r.network == "n1").unwrap();
         assert!(n1.status.is_none());
         assert!(n1.status_at.is_none());
+    }
+
+    #[test]
+    fn applied_network_carries_per_network_firewall_policy_and_global_grace() {
+        use picket_api::edge_config::{FwGranularity, OnFull};
+        let a = AppliedNetwork {
+            network: "n1".into(),
+            redirect: true,
+            ipv6: Ipv6Dns::Reject,
+            destination: FwMode::Enforce,
+            add_entries: true,
+            granularity: FwGranularity::Global,
+            on_full: OnFull::Servfail,
+            confirm_before_answer: true,
+        };
+        let fw0 = a.firewall(0);
+        assert!(fw0.add_entries);
+        assert_eq!(fw0.grace_s, 0);
+        assert_eq!(fw0.granularity, FwGranularity::Global);
+        assert_eq!(fw0.on_full, OnFull::Servfail);
+        assert!(fw0.confirm_before_answer);
+
+        let fw_max = a.firewall(86_400);
+        assert_eq!(fw_max.grace_s, 86_400);
+    }
+
+    #[test]
+    fn wanted_keys_holds_missing_network_when_snapshot_is_stale_or_empty() {
+        let m = model();
+        let mut i = inputs(vec![controller("a")]);
+        i.now = jiff::Timestamp::now();
+        // n_deleted is absent from the snapshot ("n1".."n3"), so its binding is ObjectMissing.
+        i.bindings.push(Binding {
+            id: "b-missing".into(),
+            generation: "g1".into(),
+            edge: "a".into(),
+            object: "n_deleted".into(),
+            profile: "p".into(),
+            additional: false,
+            name_at_bind: "Guest".into(),
+            created_at: "t".into(),
+            updated_at: "t".into(),
+        });
+        let def = &m.edges["a"];
+        let k_missing = nat_key("a", "n_deleted", Family::Ipv4);
+
+        // Fresh, non-empty snapshot releases confirmed-missing network for cleanup.
+        assert!(!wanted_keys(&i, &m, def).contains(&k_missing));
+
+        // Expired snapshot must fail closed and hold the rule.
+        let mut stale = i.clone();
+        stale.now =
+            jiff::Timestamp::from_second(stale.snapshots["a"].expires_at(&stale.controllers["a"]) + 10)
+                .unwrap();
+        assert!(wanted_keys(&stale, &m, def).contains(&k_missing));
+
+        // Empty network list snapshot must also fail closed and hold the rule.
+        let mut empty = i.clone();
+        let mut inv = (*empty.snapshots["a"].inventory).clone();
+        inv.networks.clear();
+        empty.snapshots.get_mut("a").unwrap().inventory = Arc::new(inv);
+        assert!(wanted_keys(&empty, &m, def).contains(&k_missing));
     }
 }

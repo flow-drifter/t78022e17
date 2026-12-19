@@ -705,7 +705,7 @@ impl ConflictKey {
 }
 
 /// Clears the conflicts the assignment usable now no longer has: a client in at most one
-/// `Picket:Profile:` group, a device with at most one such tag, and all of them when none is usable.
+/// `Picket:Default:` group, a device with at most one such tag, and all of them when none is usable.
 pub fn sweep_conflicts(edge: &Edge, usable: Option<&Assignment>) {
     for c in edge.conditions.snapshot() {
         if c.kind != UNIFI_ASSIGNMENT_CONFLICT {

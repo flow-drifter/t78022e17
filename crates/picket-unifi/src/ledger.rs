@@ -54,9 +54,9 @@ pub enum ManagedOwner {
     Edge,
     /// Guard-managed egress and console hardening resources.
     Guard,
-    /// Core-managed profile client groups (`Picket:Profile:<id>`).
+    /// Core-managed profile default client groups and device tags (`Picket:Default:<id>`).
     Profile,
-    /// Core-managed profile device tags (`Picket:Allow:<id>`).
+    /// Core-managed profile named-access client groups and device tags (`Picket:Allow:<id>`).
     Allow,
 }
 
@@ -69,7 +69,7 @@ impl ManagedOwner {
         match self {
             Self::Edge => "PicketEdge:",
             Self::Guard => "PicketGuard:",
-            Self::Profile => "Picket:Profile:",
+            Self::Profile => "Picket:Default:",
             Self::Allow => "Picket:Allow:",
         }
     }
@@ -1101,7 +1101,7 @@ mod tests {
                 crate::client::decode(&nat_path("default", None), &r).unwrap();
             assert_eq!(created_nat["description"], nat_desc);
 
-            // 4. Client group (`Picket:Profile:`) and device tag (`Picket:Allow:`) with `:`
+            // 4. Client group (`Picket:Default:`) and device tag (`Picket:Allow:`) with `:`
             let grp_body = json!({ "name": profile_name, "type": "CLIENTS", "members": [] });
             let r = client
                 .call(

@@ -2,6 +2,7 @@
 const REASONS: Record<string, string> = {
   network_profile: "Network profile", group_profile: "Its own profile",
   device_tag: "Its own profile", routed_network: "Trusted routed network", network_unassigned: "No network profile",
+  default_none: "No default profile",
   group_conflict: "Several profiles of its own", tag_conflict: "Several profiles of its own", device_untagged: "No profile",
   pending_adoption: "Pending adoption", adoption_unknown: "Adoption unverified", unknown_network: "Unknown network",
   unresolved_identity: "Unverified identity", assignment_expired: "Assignment expired", assignment_missing: "No verified assignment",

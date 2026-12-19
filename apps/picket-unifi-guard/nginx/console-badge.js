@@ -33,8 +33,9 @@
     syncLoginNoticeStyle(isLoginPath(location.pathname));
 
     const FENCE_SVG =
-      '<svg class="ic-fence" viewBox="3 3 26 26" fill="none" aria-hidden="true">' +
-      '<path d="M9 25V7m7 18V7m7 18V7M6 12h20M6 20h20" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>' +
+      '<svg class="ic-fence" viewBox="0 0 32 34" aria-hidden="true">' +
+      '<path fill="var(--pg-brand)" d="M2 6 16 1l14 5v10c0 8-7 14-14 17C9 30 2 24 2 16z"/>' +
+      '<path fill="#fff" d="M8 12l2.2-2.4 2.1 2.4v10l-2.1-1-2.2-2zm6-3 2.1-2.5 2.1 2.5v16l-2.1 1.5L14 25zm6 3 2.1-2.4 2.1 2.4v7l-2.1 2-2.1 1z"/>' +
       "</svg>";
     const WARN_TRI_SVG =
       '<svg class="ic-tri" viewBox="0 0 16 16" fill="none" aria-hidden="true">' +
@@ -130,7 +131,7 @@
         outline-offset: 2px;
       }
       .ic-fence {
-        width: 20px;
+        width: 19px;
         height: 20px;
         flex: 0 0 auto;
         display: block;
@@ -141,7 +142,10 @@
         flex: 0 0 auto;
         display: block;
       }
-      .login-healthy .ic-fence,
+      .login-healthy .ic-fence {
+        width: 13px;
+        height: 14px;
+      }
       .login-trigger .ic-tri {
         width: 14px;
         height: 14px;
@@ -263,8 +267,7 @@
       }
       .pop-title .ic-fence {
         width: 15px;
-        height: 15px;
-        color: var(--pg-icon);
+        height: 16px;
       }
       .status-dot-wrap {
         display: inline-flex;
@@ -420,6 +423,7 @@
             "--pg-val": "rgba(255, 255, 255, 0.65)",
             "--pg-login-muted": "#9aa3b2",
             "--pg-icon": "#9aa3b2",
+            "--pg-brand": "#5ba6ff",
             "--pg-hover-bg": "rgba(255, 255, 255, 0.08)",
             "--pg-pop-bg": "#1c1e21",
             "--pg-pop-shadow":
@@ -439,6 +443,7 @@
             "--pg-val": "#5c6470",
             "--pg-login-muted": "#6b7280",
             "--pg-icon": "#808893",
+            "--pg-brand": "#0968d5",
             "--pg-hover-bg": "rgba(33, 35, 39, 0.06)",
             "--pg-pop-bg": "#ffffff",
             "--pg-pop-shadow":

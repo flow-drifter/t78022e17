@@ -51,9 +51,11 @@ async fn hourly_job_ages_out_foundation_data() {
                 "INSERT INTO crosscheck_seen(qname, qtype, \"check\", at) VALUES ('old.example', 'A', 'negative', ?1)",
                 [&r],
             )?;
-            // Pending edge keys not seen for 30 days are forgotten.
-            let stale = picket_core::util::ts(&(Timestamp::now() - jiff::SignedDuration::from_hours(24 * 31)));
-            for (key, seen) in [("SHA256:stale", &stale), ("SHA256:fresh", &o)] {
+            // Pending edge keys not seen for 72 hours are forgotten.
+            let stale = picket_core::util::ts(&(Timestamp::now() - jiff::SignedDuration::from_hours(73)));
+            let fresh_pending =
+                picket_core::util::ts(&(Timestamp::now() - jiff::SignedDuration::from_hours(70)));
+            for (key, seen) in [("SHA256:stale", &stale), ("SHA256:fresh", &fresh_pending)] {
                 conn.execute(
                     "INSERT INTO edge_pending(key_sha256, addr, first_seen, last_seen) VALUES (?1, NULL, ?2, ?2)",
                     rusqlite::params![key, seen],

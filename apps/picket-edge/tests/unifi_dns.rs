@@ -1405,12 +1405,13 @@ async fn combined_config_and_assignment_update_grants_without_a_gap() {
     write_edge_json(&d.config, Some(&core), json!({}));
     let make_cfg = |up: &FakeUpstream| {
         let mut cfg = config(up, None);
-        cfg["unifi"]["networks"] = json!([{"network": "lan", "destination": "enforce"}]);
-        cfg["profiles"]["kids"]["firewall"] = json!({
+        cfg["unifi"]["networks"] = json!([{
+            "network": "lan",
+            "destination": "enforce",
             "add_entries": true,
-            "granularity": "per_device",
-            "grace_s": 120
-        });
+            "granularity": "per_device"
+        }]);
+        cfg["firewall"] = json!({"grace_s": 120});
         cfg
     };
     let r = start_on_links(&d, &h).await;
@@ -2319,13 +2320,13 @@ async fn gateways_own_answers_never_enter_client_firewall_sets() {
     let edge = Arc::clone(env.edge());
     edge.dns.interfaces.set(table());
     let mut cfg = config(&env.up, None);
-    cfg["profiles"]["home"]["firewall"] = json!({"add_entries": true, "granularity": "per_device"});
-    cfg["profiles"]["infra"]["firewall"] = json!({
+    cfg["unifi"]["networks"] = json!([{
+        "network": "lan",
+        "destination": "enforce",
         "add_entries": true,
         "granularity": "per_device",
         "confirm_before_answer": true
-    });
-    cfg["unifi"]["networks"] = json!([{"network": "lan", "destination": "enforce"}]);
+    }]);
     cfg["firewall"] = json!({"ack_wait_ms": 1000});
     let (id, _, m) = env.publish(&assignment(), 3600, cfg, None);
     assert!(
@@ -2679,8 +2680,7 @@ async fn granted_allow_arriving_with_renewed_lease_is_made_not_refused() {
 
     // 1. Install a valid assignment, then expire its lease so `unifi_assignment: expired` is raised.
     let mut cfg = config(&env.up, None);
-    cfg["profiles"]["kids"]["temporary_allows"] =
-        json!({"self_service": true, "max_duration": "1h", "max_active": 10, "rate_per_hour": 50});
+    cfg["profiles"]["kids"]["temporary_allows"] = json!({"self_service": true, "max_duration": "1h"});
     let a = assignment();
     env.assign_with(&a, 3600, cfg.clone()).await;
     let (_, _, m1) = env.publish(&a, -1, cfg.clone(), None);
@@ -2700,6 +2700,7 @@ async fn granted_allow_arriving_with_renewed_lease_is_made_not_refused() {
         "id": "g-renewed00001",
         "source_addr": src.to_string(),
         "link": LAN,
+        "device": picket_edge::neighbours::format_mac(&mac(1)),
         "target": "allowed.example",
         "subdomains": false,
         "profile": "kids",

@@ -97,10 +97,15 @@ type AlertDetailsPayload = {
   retryAt?: number;
   record?: string;
   network?: string;
+  family?: string;
   unprotected_from?: string;
   protected_at?: string;
+  detected_at?: string;
+  verified_at?: string;
+  uninterrupted_protection?: boolean;
   rule?: string;
   reason?: string;
+  steps?: string | string[];
   feeds?: { feed: string; category?: string }[];
   add_to_manual_block?: { feed: string; line: string };
   status?: string;
@@ -141,8 +146,12 @@ function alertLogSearch(edge: Data["edges"][number] | undefined, alert: Data["al
   return alert.feed_provider || alert.feed || "";
 }
 
+function isRedirectRepairKind(kind: string) {
+  return kind === "dns_redirect_repaired" || kind === "dns_redirect_exposure";
+}
+
 function raisedEventLabel(alert: Data["alerts"][number], entry: AlertHistoryEntry, isEarliest: boolean) {
-  if (alert.kind === "dns_redirect_repaired") return "Redirect missing";
+  if (isRedirectRepairKind(alert.kind)) return "Redirect missing";
   if (alert.kind === "category_blocked") return "Blocked query";
   if (alert.kind === "category_answered") return "Feed match";
   if (alert.kind === "edge_fw_ack_late") {
@@ -157,7 +166,7 @@ function historyEventLabel(alert: Data["alerts"][number], entry: AlertHistoryEnt
   if (entry.change === "raised") return raisedEventLabel(alert, entry, isEarliest);
   if (entry.change === "resolved") {
     if (alert.kind === "edge_fw_ack_late" && !alert.resolved_by_hand) return "Recovered";
-    if (alert.kind === "dns_redirect_repaired" && alert.type === "operational") return "Repair verified";
+    if (isRedirectRepairKind(alert.kind) && alert.type === "operational") return "Repair verified";
     return "Resolved";
   }
   return "Reopened";
@@ -166,8 +175,12 @@ function historyEventLabel(alert: Data["alerts"][number], entry: AlertHistoryEnt
 function AlertHistory({ alert, ctx, evidence }: AlertProps & { evidence: Evidence }) {
   const edge = ctx.data.edges.find((e) => e.id === alert.edge);
   const events = alert.history.toReversed();
-  if (alert.kind === "dns_redirect_repaired") {
-    const restored = (alert.details as { protected_at?: string } | null)?.protected_at;
+  if (
+    isRedirectRepairKind(alert.kind) &&
+    !(alert.kind === "dns_redirect_repaired" && events.some((e) => e.change === "resolved"))
+  ) {
+    const details = alert.details as { protected_at?: string; verified_at?: string } | null;
+    const restored = details?.protected_at ?? details?.verified_at;
     if (restored) events.splice(events.length - 1, 0, { at: restored, change: "repair_verified" });
   }
   const { items, start, pager } = useListPage(events, "events", 6);
@@ -423,6 +436,75 @@ function EdgeActivationFailedSection({
   );
 }
 
+function DnsRedirectActionSection({
+  a,
+  d,
+  open,
+}: {
+  a: Data["alerts"][number];
+  d: AlertDetailsPayload;
+  open: boolean;
+}) {
+  const familyLabel = d.family === "ipv6" ? "IPv6" : "IPv4";
+  const from = d.unprotected_from ?? d.detected_at;
+  const until = d.protected_at ?? d.verified_at;
+  const deltaMs = from && until ? Date.parse(until) - Date.parse(from) : Number.NaN;
+  const durationS = Number.isFinite(deltaMs) && deltaMs >= 0 ? Math.round(deltaMs / 1000) : null;
+  const exposure =
+    a.kind === "dns_redirect_exposure" ||
+    a.type === "security" ||
+    d.uninterrupted_protection === false ||
+    Boolean(d.unprotected_from);
+  const rows: FactRow[] = [
+    { label: "Family", value: familyLabel },
+    ...(from ? [{ label: exposure ? "Protection lost" : "Detection time", value: timestamp(from) }] : []),
+    ...(until ? [{ label: exposure ? "Protection restored" : "Verification time", value: timestamp(until) }] : []),
+  ];
+  const exposureSummary =
+    durationS === null
+      ? `Picket restored the ${familyLabel} DNS redirect without confirmed uninterrupted gateway firewall protection.`
+      : `Picket restored the ${familyLabel} DNS redirect after ${durationS} seconds without verified uninterrupted gateway firewall protection.`;
+  return (
+    <Section title="Action taken">
+      {d.rule && <code className="rule">{escapeControl(d.rule)}</code>}
+      {exposure ? (
+        <>
+          <p>{exposureSummary}</p>
+          <p>DNS requests could have reached the gateway unfiltered. Traffic during this interval is unknown.</p>
+          <FactList rows={rows} />
+          {open && <p>Review UniFi traffic logs for this interval before resolving the alert.</p>}
+        </>
+      ) : (
+        <>
+          <p>Picket recreated the missing UniFi rule and verified the redirect. The firewall blocked direct DNS requests throughout the repair.</p>
+          <FactList rows={rows} />
+        </>
+      )}
+    </Section>
+  );
+}
+
+function AlertStepsSection({ steps }: { steps?: string | string[] }) {
+  let list: string[];
+  if (Array.isArray(steps)) {
+    list = steps.filter((s) => s.trim().length > 0);
+  } else if (typeof steps === "string" && steps.trim().length > 0) {
+    list = [steps];
+  } else {
+    list = [];
+  }
+  if (list.length === 0) return null;
+  return (
+    <Section title="Recorded steps">
+      <ol>
+        {withUniqueKeys(list, (step) => step).map(({ item: step, key }) => (
+          <li key={key}>{escapeControl(step)}</li>
+        ))}
+      </ol>
+    </Section>
+  );
+}
+
 function AlertSpecificSections({
   a,
   d,
@@ -486,24 +568,8 @@ function AlertSpecificSections({
     case "edge_activation_failed":
       return <EdgeActivationFailedSection details={a.details} open={open} edge={edge} go={go} />;
     case "dns_redirect_repaired":
-      return (
-        <Section title="Action taken">
-          <code className="rule">{escapeControl(d.rule ?? "")}</code>
-          {d.unprotected_from && d.protected_at ? (
-            <>
-              <p>Picket restored the DNS redirect and the gateway firewall rule. Both were missing for {Math.round((Date.parse(d.protected_at) - Date.parse(d.unprotected_from)) / 1000)} seconds.</p>
-              <p>DNS requests could have reached the gateway unfiltered. Traffic during this interval is unknown.</p>
-              <FactList rows={[
-                { label: "Protection lost", value: timestamp(d.unprotected_from) },
-                { label: "Protection restored", value: timestamp(d.protected_at) },
-              ]} />
-              {open && <p>Review UniFi traffic logs for this interval before resolving the alert.</p>}
-            </>
-          ) : (
-            <p>Picket recreated the missing UniFi rule and verified the redirect. The firewall blocked direct DNS requests throughout the repair.</p>
-          )}
-        </Section>
-      );
+    case "dns_redirect_exposure":
+      return <DnsRedirectActionSection a={a} d={d} open={open} />;
     default:
       return null;
   }
@@ -703,7 +769,7 @@ function AlertRelatedSection({
 
 function resolveAlertContext(a: Data["alerts"][number], d: AlertDetailsPayload, data: Data) {
   const open = a.state === "open";
-  const repaired = a.kind === "dns_redirect_repaired";
+  const repaired = isRedirectRepairKind(a.kind);
   const feed = data.feeds.find((f) => f.id === a.feed);
   const suggestion = d.add_to_manual_block;
   const domain = d.name || d.qname;
@@ -714,7 +780,7 @@ function resolveAlertContext(a: Data["alerts"][number], d: AlertDetailsPayload, 
     edge: data.edges.find((e) => e.id === a.edge),
     feed,
     bundle: data.bundles.find((b) => b.id === a.bundle),
-    device: data.clients.find((c) => c.mac === d.device),
+    device: data.clients.find((c) => (!a.edge || c.edge === a.edge) && c.mac === d.device),
     profile: data.profiles.find((p) => p.id === d.profile),
     suggestion,
     saved: !!suggestion && data.rules.some((r) => r.feed === suggestion.feed && r.text === suggestion.line),
@@ -734,7 +800,7 @@ function AlertOverview({ alert: a, ctx }: AlertProps) {
   const d = (a.details ?? {}) as AlertDetailsPayload;
   const crosscheck = a.kind === "crosscheck_paused";
   const late = a.kind === "edge_fw_ack_late";
-  const repaired = a.kind === "dns_redirect_repaired";
+  const repaired = isRedirectRepairKind(a.kind);
   const {
     open, network, edge, feed, bundle, device, profile, suggestion, saved, held, rejected,
     relatedFeeds, query, recorded, provider, failedProvider, lookup,
@@ -756,6 +822,7 @@ function AlertOverview({ alert: a, ctx }: AlertProps) {
         · {a.severity} · {relativeTime(a.last_seen)}
       </Identity>
       <AlertSpecificSections a={a} d={d} ctx={ctx} edge={edge} />
+      <AlertStepsSection steps={d.steps} />
       <AlertCheckOrGuidance a={a} d={d} held={held} rejected={rejected} saved={saved} />
       {showQuickActions && (
         <QuickActions>

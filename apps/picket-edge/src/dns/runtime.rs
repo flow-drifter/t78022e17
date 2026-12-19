@@ -49,9 +49,9 @@ pub mod bounds {
     pub const BLOCK_TTL_S: u32 = picket_api::edge_config::MAX_BLOCK_TTL_S;
     pub const CLIENT_QPS: RangeInclusive<u32> = shared::CLIENT_QPS;
     pub const CLIENT_INFLIGHT: RangeInclusive<u32> = shared::CLIENT_INFLIGHT;
-    /// The longest `temporary_allows.max_duration`, 24 days: within the longest timeout a firewall entry can
-    /// hold (edge-firewall.md §4 clamps `timeout_s` to 2,147,483 s, ~24.8 days), so an IP allow
-    /// never outlives its kernel entry.
+    /// Shortest non-zero `temporary_allows.max_duration` (1 minute; 0 denies temporary allows).
+    pub const BYPASS_MIN_DURATION_S: u64 = shared::BYPASS_MIN_DURATION_S;
+    /// Longest `temporary_allows.max_duration` (72 hours).
     pub const BYPASS_MAX_DURATION_S: u64 = shared::BYPASS_MAX_DURATION_S;
 }
 
@@ -138,6 +138,7 @@ pub fn limit_warnings(cfg: &EdgeConfig) -> Vec<String> {
         u64::from(cfg.limits.client_inflight),
         wide(bounds::CLIENT_INFLIGHT),
     );
+    let mut extra = Vec::new();
     for (id, p) in &cfg.profiles {
         range(
             &format!("profile {id:?} ttl.max"),
@@ -149,12 +150,22 @@ pub fn limit_warnings(cfg: &EdgeConfig) -> Vec<String> {
             u64::from(p.before_answer_budget_ms),
             0..=u64::from(bounds::SYNC_LOOKUP_BUDGET_MS),
         );
-        range(
-            &format!("profile {id:?} temporary_allows.max_duration (seconds)"),
-            p.temporary_allows.max_duration.as_secs(),
-            0..=bounds::BYPASS_MAX_DURATION_S,
-        );
+        let ta_s = p.temporary_allows.max_duration.as_secs();
+        if ta_s > 0 && ta_s < bounds::BYPASS_MIN_DURATION_S {
+            extra.push(format!(
+                "profile {id:?} temporary_allows.max_duration (seconds): {ta_s} is below minimum {} (treating as 0 / denied)",
+                bounds::BYPASS_MIN_DURATION_S
+            ));
+        } else {
+            range(
+                &format!("profile {id:?} temporary_allows.max_duration (seconds)"),
+                ta_s,
+                0..=bounds::BYPASS_MAX_DURATION_S,
+            );
+        }
     }
+    drop(range);
+    w.extend(extra);
     w
 }
 
@@ -254,12 +265,12 @@ fn sane_profile(p: &Profile) -> Profile {
     p.block_response.ttl = p.block_response.ttl.min(bounds::BLOCK_TTL_S);
     p.ttl.max = p.ttl.max.min(bounds::STALE_MAX_S);
     p.ttl.min = p.ttl.min.min(p.ttl.max);
-    p.temporary_allows.max_duration = DurationStr::secs(
-        p.temporary_allows
-            .max_duration
-            .as_secs()
-            .min(bounds::BYPASS_MAX_DURATION_S),
-    );
+    let ta_s = p.temporary_allows.max_duration.as_secs();
+    p.temporary_allows.max_duration = DurationStr::secs(if ta_s < bounds::BYPASS_MIN_DURATION_S {
+        0
+    } else {
+        ta_s.min(bounds::BYPASS_MAX_DURATION_S)
+    });
     p
 }
 
@@ -660,7 +671,7 @@ mod tests {
             "upstream group \"g\": 17 listed, using the first 16",
             "limits.client_qps 0 is outside 1–100000; using 1",
             "limits.client_inflight 100000 is outside 1–4096; using 4096",
-            "profile \"p\" temporary_allows.max_duration (seconds) 2592000 is outside 0–2073600; using 2073600",
+            "profile \"p\" temporary_allows.max_duration (seconds) 2592000 is outside 0–259200; using 259200",
         ] {
             assert!(w.iter().any(|x| x == want), "{want}: {w:?}");
         }
