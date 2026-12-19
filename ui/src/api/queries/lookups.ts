@@ -2,11 +2,10 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { client, request, unwrap } from "../http";
 import type {
-  LogRecord,
+  LogPage,
   LookupFlushed,
   LookupModuleInfo,
   LookupProviderStatus,
-  Page,
   ResolvedView,
   SelfTestView,
 } from "../types";
@@ -106,11 +105,13 @@ export function useFlushEdgeLookup() {
 export function useLookupProviderLogs(providerId: string | undefined, limit = 10) {
   return useQuery({
     queryKey: [...qk.lookupProviderLogs(providerId ?? ""), limit] as const,
-    queryFn: ({ signal }): Promise<Page<LogRecord>> =>
-      request<Page<LogRecord>>("GET", "/logs", {
-        query: { lookup_provider: providerId, limit },
-        signal,
-      }),
+    queryFn: ({ signal }): Promise<LogPage> =>
+      unwrap(
+        client.GET("/api/ui/v1/logs", {
+          params: { query: { lookup_provider: providerId, limit } },
+          signal,
+        }),
+      ),
     enabled: Boolean(providerId),
   });
 }
