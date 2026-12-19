@@ -326,7 +326,7 @@ describe("live Forward zones and profile routing (#1057)", () => {
       upstream_group: "g-cf",
       block: [],
       allow: [],
-      forward_zones: [],
+      forward_zones: ["removed-zone"],
       ttl: { min: 30, max: 600 },
     };
     const zones: ForwardZoneDef[] = [
@@ -433,8 +433,13 @@ describe("live Forward zones and profile routing (#1057)", () => {
     mockApi(routes);
     const firstRender = renderLive("/profiles/home/settings");
 
-    // Selecting two zones that route the same DNS domain surfaces Core's 422 duplicate_zone inline.
+    // An unavailable forward-zone ID renders a removable checkbox so operators can clear it.
     await screen.findByLabelText("Profile name");
+    const removedZone = await screen.findByLabelText(/removed-zone.*Unavailable/i);
+    expect(removedZone).toBeChecked();
+    fireEvent.click(removedZone);
+
+    // Selecting two zones that route the same DNS domain surfaces Core's 422 duplicate_zone inline.
     const zoneA = await screen.findByLabelText(/home\.arpa.*home-a.*Local Router/i);
     const zoneB = screen.getByLabelText(/home\.arpa.*home-b.*Cloudflare/i);
     fireEvent.click(zoneA);

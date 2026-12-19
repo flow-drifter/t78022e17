@@ -486,6 +486,11 @@ function ProfileForwardZonesField({
     () => new Map(groups.map((g) => [g.id ?? "", g.name || g.id || ""])),
     [groups],
   );
+  const loadedZoneIds = useMemo(() => new Set(zones.map((z) => z.id ?? "")), [zones]);
+  const unavailableSelected =
+    !zonesPending && !zonesError
+      ? Array.from(new Set(forwardZones.filter((zid) => !loadedZoneIds.has(zid))))
+      : [];
 
   function toggleZone(zid: string, checked: boolean) {
     if (checked) {
@@ -545,6 +550,15 @@ function ProfileForwardZonesField({
           </label>
         );
       })}
+      {unavailableSelected.map((zid) => (
+        <label key={`missing-${zid}`} className="row">
+          <input type="checkbox" checked onChange={(e) => toggleZone(zid, e.target.checked)} />
+          <span>
+            {escapeControl(zid)}
+            <small> · Unavailable</small>
+          </span>
+        </label>
+      ))}
       {fieldError && (
         <span className="field-error" role="alert">
           {fieldError}
