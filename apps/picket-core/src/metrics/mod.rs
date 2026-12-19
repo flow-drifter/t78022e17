@@ -348,7 +348,7 @@ pub fn all_series() -> impl Iterator<Item = &'static Series> {
 
 /// A series by name.
 pub fn series(name: &str) -> Option<&'static Series> {
-    static BY_NAME: std::sync::OnceLock<HashMap<&'static str, &'static Series>> = std::sync::OnceLock::new();
+    static BY_NAME: std::sync::OnceLock<HashMap<&str, &Series>> = std::sync::OnceLock::new();
     BY_NAME
         .get_or_init(|| all_series().map(|s| (s.name, s)).collect())
         .get(name)

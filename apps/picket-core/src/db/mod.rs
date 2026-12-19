@@ -329,7 +329,7 @@ impl Db {
             .pop();
         let conn = match conn {
             Some(c) => c,
-            None => open_reader(&self.inner.opts).map_err(E::from)?,
+            None => open_reader(&self.inner.opts)?,
         };
         let inner = self.inner.clone();
         tokio::task::spawn_blocking(move || {
