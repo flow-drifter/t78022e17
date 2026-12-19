@@ -434,7 +434,7 @@ async fn an_edges_export_pages_through_it_oldest_first_one_at_a_time() {
     .await;
     let req = recv_type(&mut ws, "diag_request").await.unwrap();
     assert_eq!(req["query"]["cursor"], json!("c2"));
-    send(&mut ws, json!({"type": "diag_reply", "data": {"id": req["id"], "page": {"items": [line(1, "warn")], "next_cursor": null, "gaps": ["restarted", "removed"]}}})).await;
+    send(&mut ws, json!({"type": "diag_reply", "data": {"id": req["id"], "page": {"items": [line(1, "warn")], "next_cursor": null, "gaps": ["restarted", "removed", "unreadable"]}}})).await;
     let (st, cd, body) = export.await.unwrap();
     assert_eq!(st, StatusCode::OK, "{body}");
     assert!(
@@ -445,6 +445,7 @@ async fn an_edges_export_pages_through_it_oldest_first_one_at_a_time() {
     assert_eq!(
         lines,
         [
+            "[gap: lines are missing here: the edge could not read a diagnostic file]",
             "[gap: lines are missing here: a log file was deleted by the edge's retention]",
             "2026-12-10T10:00:01.000000Z WARN  picket-edge-update: lock 1",
             "[gap: lines are missing here: the edge restarted: lines it kept in memory are gone]",

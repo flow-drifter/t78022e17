@@ -56,6 +56,13 @@ function classifyGap(raw: unknown): GapNotice | null {
         title: "Retention expiry",
         body: "Older diagnostic log entries in this interval were removed by the log retention policy.",
       };
+    case "unreadable":
+      return {
+        code,
+        severity: "warning",
+        title: "Unreadable diagnostic file",
+        body: "The gateway could not read a diagnostic file. Some entries may be missing.",
+      };
     case "restarted":
       return {
         code: "restarted",

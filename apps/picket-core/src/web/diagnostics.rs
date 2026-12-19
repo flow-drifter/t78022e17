@@ -209,6 +209,8 @@ pub enum EdgeDiagGap {
     /// Retention deleted the log file the cursor was in, or older rotated files before the oldest
     /// file still kept in the requested range.
     Removed,
+    /// The edge could not read a log file or its retention metadata.
+    Unreadable,
 }
 
 /// A page of an edge's lines, newest first.
@@ -243,6 +245,7 @@ impl From<picket_api::diag::Page> for EdgeDiagPage {
                     Gap::Dropped => EdgeDiagGap::Dropped,
                     Gap::Restarted => EdgeDiagGap::Restarted,
                     Gap::Removed => EdgeDiagGap::Removed,
+                    Gap::Unreadable => EdgeDiagGap::Unreadable,
                 })
                 .collect(),
         }
@@ -390,6 +393,9 @@ fn format_edge_export_page(
                 cursor_file_removed,
                 "a log file was deleted by the edge's retention",
             ),
+            picket_api::diag::Gap::Unreadable => {
+                (cursor_file_removed, "the edge could not read a diagnostic file")
+            }
             picket_api::diag::Gap::Dropped => (false, "the edge's in-memory buffer dropped older lines"),
         };
         let mark = format!("[gap: lines are missing here: {why}]\n");

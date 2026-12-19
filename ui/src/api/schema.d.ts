@@ -2822,7 +2822,7 @@ export type EdgeDef = {
 /**
  * Why some of an edge's lines older than the cursor (or the newest, without one) are missing.
  */
-export type EdgeDiagGap = 'dropped' | 'restarted' | 'removed';
+export type EdgeDiagGap = 'dropped' | 'restarted' | 'removed' | 'unreadable';
 
 /**
  * A page of an edge's lines, newest first.

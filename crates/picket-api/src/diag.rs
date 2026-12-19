@@ -88,6 +88,8 @@ pub enum Gap {
     /// are taken to be gone and paging goes on through the buffer only; an older file a failed
     /// deletion left behind is read again from the newest page.
     Removed,
+    /// The edge could not read a log file or its retention metadata.
+    Unreadable,
 }
 
 /// A page of lines, newest first.
