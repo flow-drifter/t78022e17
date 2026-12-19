@@ -372,12 +372,13 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByText("No alerts.")).toBeInTheDocument();
 
-    // Unconnected route shows honest unavailable state.
+    // Connected Forward zones route renders live page (no unavailable placeholder).
     window.history.pushState(null, "", "/zones");
     act(() => {
       window.dispatchEvent(new PopStateEvent("popstate"));
     });
-    expect(await screen.findByText("Forward zones is not connected yet")).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Forward zones", level: 1 })).toBeInTheDocument();
+    expect(screen.queryByText("Forward zones is not connected yet")).not.toBeInTheDocument();
 
     // Unknown route shows Page not found.
     window.history.pushState(null, "", "/does-not-exist");

@@ -1,16 +1,24 @@
 import { useMemo, useState, type ReactNode } from "react";
-import { MonitorSmartphone, Network, Plus, ShieldCheck, X } from "lucide-react";
+import { MonitorSmartphone, Network, Plus, Route, ShieldCheck, X } from "lucide-react";
 import { ApiError, StaleEntity, errorMessage } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
 import { useDeleteEntity, useEntities, useProfileResolved, useSaveEntity } from "@/api/queries/entities";
 import { useLogTotals, useProfileReach } from "@/api/queries/telemetry";
 import { useUnifiProfileUsage } from "@/api/queries/unifi";
-import type { BundleDef, ProfileDef, ProfileUsage, ResolvedView, UpstreamGroupDef } from "@/api/types";
+import type {
+  BundleDef,
+  ForwardZoneDef,
+  ProfileDef,
+  ProfileUsage,
+  ResolvedView,
+  UpstreamGroupDef,
+} from "@/api/types";
 import { COLOURS, valuesOf, withoutSystem } from "@/features/profiles/model";
 import { metricsRangeParams } from "@/features/status/metrics";
 import { parseDuration } from "@/lib/format";
 import { isProfileId, profileIdFromName } from "@/lib/ids";
 import { deepEqual } from "@/lib/merge";
+import { ZONE_FALLBACK, label as termLabel } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import {
   Action,
@@ -24,10 +32,11 @@ import {
   Panels,
   Section,
   SettingInput,
+  SettingLabel,
   State,
   Toggle,
 } from "../../console/primitives";
-import { fmt, lowerLabel, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
+import { CREATE_ID, fmt, lowerLabel, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { rangeLabel, type TimeSpan } from "../../console/time-span";
 import { encodeClientKey } from "./clients";
 import { LiveDecisionSummary, LiveTopDomainsSection } from "./edge-telemetry";
@@ -338,6 +347,7 @@ function buildProfileStoredBody(
     upstream_group: string;
     block: string[];
     allow: string[];
+    forward_zones: string[];
     selfService: boolean;
     allowIps: boolean;
     maxDuration: string;
@@ -353,6 +363,7 @@ function buildProfileStoredBody(
     upstream_group: fields.upstream_group,
     block: fields.block,
     allow: fields.allow,
+    forward_zones: fields.forward_zones,
   };
   const existingTa = isPlainObject(baseStored.temporary_allows) ? { ...baseStored.temporary_allows } : {};
   const nextTa: Record<string, unknown> = { ...existingTa };
@@ -437,9 +448,110 @@ interface ProfileDraft {
   upstreamGroup: string | null;
   blockBundles: string[];
   allowBundles: string[];
+  forwardZones: string[];
   selfService: boolean;
   allowIps: boolean;
   maxDuration: string;
+}
+
+function formatZoneOptionMeta(zone: ForwardZoneDef, groupName: string): string {
+  const parts: string[] = [];
+  if (zone.id && zone.id !== zone.zone) parts.push(escapeControl(zone.id));
+  if (groupName) parts.push(escapeControl(groupName));
+  return parts.join(" · ");
+}
+
+function ProfileForwardZonesField({
+  forwardZones,
+  zones,
+  groups,
+  zonesPending,
+  zonesError,
+  onRetryZones,
+  fieldError,
+  onChange,
+  go,
+}: Readonly<{
+  forwardZones: readonly string[];
+  zones: readonly ForwardZoneDef[];
+  groups: readonly UpstreamGroupDef[];
+  zonesPending: boolean;
+  zonesError: unknown;
+  onRetryZones: () => void;
+  fieldError?: string;
+  onChange: (next: string[]) => void;
+  go: Go;
+}>) {
+  const groupNames = useMemo(
+    () => new Map(groups.map((g) => [g.id ?? "", g.name || g.id || ""])),
+    [groups],
+  );
+
+  function toggleZone(zid: string, checked: boolean) {
+    if (checked) {
+      onChange(forwardZones.includes(zid) ? [...forwardZones] : [...forwardZones, zid]);
+    } else {
+      onChange(forwardZones.filter((x) => x !== zid));
+    }
+  }
+
+  return (
+    <fieldset className="field">
+      <legend>
+        <SettingLabel
+          label="Forward zones"
+          help="Route matching domains and subdomains to their own upstream groups. Forwarded queries bypass block and allow bundles, lookup providers, and response checks."
+        />
+      </legend>
+      {zonesPending && zones.length === 0 && <p>Loading forward zones…</p>}
+      {Boolean(zonesError) && zones.length === 0 && (
+        <Note
+          severity="warning"
+          title="Could not load forward zones"
+          action={
+            <button type="button" className="text-link" onClick={onRetryZones}>
+              Retry
+            </button>
+          }
+        >
+          <p>{errorMessage(zonesError)}</p>
+        </Note>
+      )}
+      {!zonesPending && !zonesError && zones.length === 0 && (
+        <p>
+          No forward zones configured.{" "}
+          <a className="text-link" {...go.link("zones", CREATE_ID)}>
+            Create a forward zone
+          </a>
+        </p>
+      )}
+      {zones.map((z) => {
+        const zid = z.id ?? "";
+        if (!zid) return null;
+        const checked = forwardZones.includes(zid);
+        const groupName = z.group ? (groupNames.get(z.group) ?? z.group) : "";
+        const meta = formatZoneOptionMeta(z, groupName);
+        return (
+          <label key={zid} className="row">
+            <input
+              type="checkbox"
+              checked={checked}
+              onChange={(e) => toggleZone(zid, e.target.checked)}
+            />
+            <span>
+              {escapeControl(z.zone || zid)}
+              {meta && <small> · {meta}</small>}
+            </span>
+          </label>
+        );
+      })}
+      {fieldError && (
+        <span className="field-error" role="alert">
+          {fieldError}
+        </span>
+      )}
+    </fieldset>
+  );
 }
 
 function ProfileEditorForm({
@@ -449,6 +561,10 @@ function ProfileEditorForm({
   isNew,
   groups,
   bundles,
+  zones,
+  zonesPending,
+  zonesError,
+  onRetryZones,
   go,
   dismiss,
 }: {
@@ -458,6 +574,10 @@ function ProfileEditorForm({
   isNew: boolean;
   groups: UpstreamGroupDef[];
   bundles: BundleDef[];
+  zones: ForwardZoneDef[];
+  zonesPending: boolean;
+  zonesError: unknown;
+  onRetryZones: () => void;
   go: Go;
   dismiss: () => void;
 }) {
@@ -495,6 +615,7 @@ function ProfileEditorForm({
         upstreamGroup: null,
         blockBundles: vals.block,
         allowBundles: vals.allow,
+        forwardZones: vals.forward_zones,
         selfService: vals.temporary_allows.self_service,
         allowIps: vals.temporary_allows.ips,
         maxDuration: savedMaxDuration,
@@ -509,6 +630,7 @@ function ProfileEditorForm({
   const upstreamGroup = draft?.upstreamGroup ?? (isNew ? (groups[0]?.id ?? "") : vals.upstream_group);
   const blockBundles = draft?.blockBundles ?? vals.block;
   const allowBundles = draft?.allowBundles ?? vals.allow;
+  const forwardZones = draft?.forwardZones ?? vals.forward_zones;
   const selfService = draft?.selfService ?? vals.temporary_allows.self_service;
   const allowIps = draft?.allowIps ?? vals.temporary_allows.ips;
   const maxDuration = draft?.maxDuration ?? savedMaxDuration;
@@ -522,6 +644,7 @@ function ProfileEditorForm({
         upstreamGroup !== vals.upstream_group ||
         JSON.stringify(blockBundles) !== JSON.stringify(vals.block) ||
         JSON.stringify(allowBundles) !== JSON.stringify(vals.allow) ||
+        JSON.stringify(forwardZones) !== JSON.stringify(vals.forward_zones) ||
         selfService !== vals.temporary_allows.self_service ||
         allowIps !== vals.temporary_allows.ips ||
         maxDuration !== savedMaxDuration));
@@ -547,6 +670,7 @@ function ProfileEditorForm({
       upstream_group: upstreamGroup,
       block: blockBundles,
       allow: allowBundles,
+      forward_zones: forwardZones,
       selfService,
       allowIps,
       maxDuration: normalizedDuration,
@@ -721,6 +845,25 @@ function ProfileEditorForm({
           {groupOptions.length === 0 && fieldErrors.upstream_group && (
             <span className="field-error">{fieldErrors.upstream_group}</span>
           )}
+          <ProfileForwardZonesField
+            forwardZones={forwardZones}
+            zones={zones}
+            groups={groups}
+            zonesPending={zonesPending}
+            zonesError={zonesError}
+            onRetryZones={onRetryZones}
+            fieldError={fieldErrors.forward_zones}
+            onChange={(next) => {
+              patchDraft({ forwardZones: next });
+              setFieldErrors((prev) => {
+                if (!Object.hasOwn(prev, "forward_zones")) return prev;
+                const copy = { ...prev };
+                Reflect.deleteProperty(copy, "forward_zones");
+                return copy;
+              });
+            }}
+            go={go}
+          />
           {blockOptions.length > 0 && (
             <fieldset className="field">
               <legend>Block bundles</legend>
@@ -903,6 +1046,10 @@ function ProfileSettingsTabContent({
   resolvedQuery,
   groups,
   bundles,
+  zones,
+  zonesPending,
+  zonesError,
+  onRetryZones,
   go,
   dismiss,
 }: Readonly<{
@@ -911,6 +1058,10 @@ function ProfileSettingsTabContent({
   resolvedQuery: ReturnType<typeof useProfileResolved>;
   groups: UpstreamGroupDef[];
   bundles: BundleDef[];
+  zones: ForwardZoneDef[];
+  zonesPending: boolean;
+  zonesError: unknown;
+  onRetryZones: () => void;
   go: Go;
   dismiss: () => void;
 }>) {
@@ -936,9 +1087,56 @@ function ProfileSettingsTabContent({
       isNew={false}
       groups={groups}
       bundles={bundles}
+      zones={zones}
+      zonesPending={zonesPending}
+      zonesError={zonesError}
+      onRetryZones={onRetryZones}
       go={go}
       dismiss={dismiss}
     />
+  );
+}
+
+function ProfileForwardZonesSection({
+  zoneIds,
+  zones,
+  groups,
+  zonesPending,
+  go,
+}: Readonly<{
+  zoneIds: readonly string[];
+  zones: readonly ForwardZoneDef[];
+  groups: readonly UpstreamGroupDef[];
+  zonesPending: boolean;
+  go: Go;
+}>) {
+  if (zoneIds.length === 0) return null;
+  const zoneById = new Map(zones.map((z) => [z.id ?? "", z]));
+  const groupNames = new Map(groups.map((g) => [g.id ?? "", g.name || g.id || ""]));
+  return (
+    <Section title="Forward zones">
+      {zoneIds.map((zoneId) => {
+        const zone = zoneById.get(zoneId);
+        let label = escapeControl(zoneId);
+        let meta: ReactNode = zonesPending ? "Loading…" : "Forward zone";
+        if (zone) {
+          label = escapeControl(zone.zone || zoneId);
+          const groupLabel = zone.group ? (groupNames.get(zone.group) ?? zone.group) : "—";
+          meta = `${escapeControl(groupLabel)} · ${termLabel(ZONE_FALLBACK, zone.fallback ?? "none")}`;
+        }
+        return (
+          <LinkRow
+            key={zoneId}
+            go={go}
+            page="zones"
+            id={zoneId}
+            label={label}
+            meta={meta}
+            icon={<Route size={16} />}
+          />
+        );
+      })}
+    </Section>
   );
 }
 
@@ -995,12 +1193,15 @@ export function LiveProfileInspector({
   const resolvedQuery = useProfileResolved(isNew ? undefined : profileId);
   const groupsQuery = useEntities("upstream-groups");
   const bundlesQuery = useEntities("bundles");
+  const zonesQuery = useEntities("forward-zones");
   const usageQuery = useUnifiProfileUsage(isNew ? undefined : profileId);
 
   const profile = isNew ? undefined : profilesQuery.data?.find((p) => p.id === profileId);
   const usage = isNew ? undefined : usageQuery.data?.find((u) => u.profile === profileId);
   const groups = groupsQuery.data ?? [];
   const bundles = bundlesQuery.data ?? [];
+  const zones = zonesQuery.data ?? [];
+  const retryZones = () => void zonesQuery.refetch();
 
   if (isNew) {
     return (
@@ -1019,6 +1220,10 @@ export function LiveProfileInspector({
               isNew
               groups={groups}
               bundles={bundles}
+              zones={zones}
+              zonesPending={zonesQuery.isPending}
+              zonesError={zonesQuery.error}
+              onRetryZones={retryZones}
               go={go}
               dismiss={dismiss}
             />
@@ -1080,6 +1285,7 @@ export function LiveProfileInspector({
             { label: "UniFi allow group/tag", value: <code>Picket:Allow:{escapeControl(profileId)}</code> },
             { label: "DNS name", value: escapeControl(profile.dns_name || profileId) },
             { label: "Upstream group", value: escapeControl(profile.upstream_group || "—") },
+            { label: "Forward zones", value: fmt(profile.forward_zones?.length ?? 0) },
             { label: "Block bundles", value: fmt(profile.block?.length ?? 0) },
             { label: "Allow bundles", value: fmt(profile.allow?.length ?? 0) },
             {
@@ -1091,6 +1297,13 @@ export function LiveProfileInspector({
           ]}
         />
       </Section>
+      <ProfileForwardZonesSection
+        zoneIds={profile.forward_zones ?? []}
+        zones={zones}
+        groups={groups}
+        zonesPending={zonesQuery.isPending}
+        go={go}
+      />
       <ProfileActivitySection profileId={profileId} range={range} onRangeChange={onRangeChange} />
       <ProfileActiveTrials profile={profile} bundles={bundles} profiles={profilesQuery.data ?? []} />
     </>
@@ -1103,6 +1316,10 @@ export function LiveProfileInspector({
       resolvedQuery={resolvedQuery}
       groups={groups}
       bundles={bundles}
+      zones={zones}
+      zonesPending={zonesQuery.isPending}
+      zonesError={zonesQuery.error}
+      onRetryZones={retryZones}
       go={go}
       dismiss={dismiss}
     />

@@ -48,34 +48,6 @@ const ALL_PAGES = [
   ["queues", "SQS queues"],
 ];
 
-const LIVE_CONNECTED_PAGES = new Set([
-  "overview",
-  "health",
-  "queries",
-  "alerts",
-  "clients",
-  "unifi",
-  "networks",
-  "profiles",
-  "feeds",
-  "bundles",
-  "upstreams",
-  "groups",
-  "proxies",
-  "providers",
-  "lookups",
-  "stores",
-  "ca",
-  "browser",
-  "ids",
-  "diagnostics",
-  "settings",
-  "admin",
-  "backup",
-  "secrets",
-  "queues",
-]);
-
 let liveServer;
 let demoServer;
 let liveURL;
@@ -625,7 +597,15 @@ async function installLiveCoreStub(page, { startSignedIn = false } = {}) {
       });
     }
     if (apiPath === "/profiles" && req.method() === "GET") {
-      return json(200, { items: [{ id: "default", name: "Default" }], next_cursor: null });
+      return json(200, { items: [{ id: "default", name: "Default", upstream_group: "g-cf", forward_zones: ["home-lan"] }], next_cursor: null });
+    }
+    if (apiPath === "/profiles/default/resolved" && req.method() === "GET") {
+      return json(200, {
+        stored: { id: "default", name: "Default", upstream_group: "g-cf", forward_zones: ["home-lan"] },
+        effective: { id: "default", name: "Default", upstream_group: "g-cf", forward_zones: ["home-lan"] },
+        inherited: {},
+        revision: "rev-profile-default",
+      });
     }
     if (apiPath === "/queues" && req.method() === "GET") {
       return json(200, []);
@@ -633,11 +613,16 @@ async function installLiveCoreStub(page, { startSignedIn = false } = {}) {
     if (
       (apiPath === "/secrets" ||
         apiPath === "/trust-stores" ||
-        apiPath === "/sqs-queues" ||
-        apiPath === "/forward-zones") &&
+        apiPath === "/sqs-queues") &&
       req.method() === "GET"
     ) {
       return json(200, { items: [], next_cursor: null });
+    }
+    if (apiPath === "/forward-zones" && req.method() === "GET") {
+      return json(200, {
+        items: [{ id: "home-lan", zone: "home.arpa", group: "g-cf", fallback: "none" }],
+        next_cursor: null,
+      });
     }
     if (apiPath === "/instance/recovery" && req.method() === "GET") {
       return json(200, { dataset: "d-layout-1", current: null, recent: [] });
@@ -854,9 +839,20 @@ test("live ui/dist verifies route parity across all 26 routes, prototype safety,
     await page.getByRole("heading", { name: heading, level: 1 }).waitFor();
     assert.equal(await page.locator("#demo-notice").count(), 0);
     assert.equal(await page.locator(".demo").count(), 0);
-    if (!LIVE_CONNECTED_PAGES.has(slug)) {
-      await page.getByText(`${heading} is not connected yet`).waitFor();
-    }
+    assert.equal(await page.locator(".unavailable-page").count(), 0, routePath);
+    assert.deepEqual(await layoutBoundsViolations(page), [], `live ${routePath} at 1280px`);
+    assert.deepEqual(await controlsWithoutPointer(page), [], `live pointer cursors on ${routePath}`);
+  }
+
+  // Verify Forward zones inspector, creation route, and profile forward-zone editor at desktop width.
+  for (const [routePath, heading] of [
+    ["/zones/home-lan", "Forward zones"],
+    ["/new/zones", "Forward zones"],
+    ["/profiles/default/settings", "Profiles"],
+  ]) {
+    await page.goto(liveURL + routePath);
+    await page.getByRole("heading", { name: heading, level: 1 }).waitFor();
+    await page.locator("aside.inspector").waitFor();
     assert.deepEqual(await layoutBoundsViolations(page), [], `live ${routePath} at 1280px`);
     assert.deepEqual(await controlsWithoutPointer(page), [], `live pointer cursors on ${routePath}`);
   }
@@ -888,6 +884,7 @@ test("live ui/dist verifies route parity across all 26 routes, prototype safety,
       ["/providers", "Feed providers"],
       ["/upstreams", "Upstreams"],
       ["/groups", "Upstream groups"],
+      ["/zones", "Forward zones"],
       ["/proxies", "Proxies"],
       ["/lookups", "Lookup providers"],
       ["/browser", "Browser integration"],
@@ -898,6 +895,15 @@ test("live ui/dist verifies route parity across all 26 routes, prototype safety,
     ]) {
       await page.goto(liveURL + routePath);
       await page.getByRole("heading", { name: heading, level: 1 }).waitFor();
+      assert.deepEqual(await layoutBoundsViolations(page), [], `live ${routePath} at ${width}px`);
+    }
+    for (const [routePath, inspectorLabel] of [
+      ["/zones/home-lan", "home.arpa"],
+      ["/new/zones", "New forward zone"],
+      ["/profiles/default/settings", "Default"],
+    ]) {
+      await page.goto(liveURL + routePath);
+      await page.locator("aside.inspector").getByText(inspectorLabel, { exact: true }).first().waitFor();
       assert.deepEqual(await layoutBoundsViolations(page), [], `live ${routePath} at ${width}px`);
     }
   }
