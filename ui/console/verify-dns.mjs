@@ -19,6 +19,12 @@ const formatLocal = (ms, zone) => {
   );
   return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}`;
 };
+async function openGatewayPerformance(page) {
+  await page.locator(".grid tbody").getByRole("link", { name: "Home gateway" }).click();
+  await page.getByRole("tab", { name: "Performance" }).click();
+  await page.locator(".inspector .edge-metric .under time").waitFor();
+}
+
 const browser = await engine.launch();
 try {
   const p = await browser.newPage({ viewport: { width: 1280, height: 820 }, timezoneId: timeZone });
@@ -215,9 +221,7 @@ try {
   await field("From").fill(formatLocal(start, timeZone));
   await field("To").fill(formatLocal(end, timeZone));
   await click("Apply");
-  await p.locator(".grid tbody").getByRole("link", { name: "Home gateway" }).click();
-  await p.getByRole("tab", { name: "Performance" }).click();
-  await panel.locator(".edge-metric .under time").waitFor();
+  await openGatewayPerformance(p);
   const bounds = await panel.locator(".edge-metric .ticks time").evaluateAll((nodes) => nodes.map((n) => Date.parse(n.dateTime)));
   assert.deepEqual(bounds, [start, end, start, end, start, end, start, end]);
   for (const metric of ["CPU", "Memory"]) {
@@ -385,9 +389,7 @@ try {
     await toOffset.getByRole("button", { name: "UTC+00:00", exact: true }).click();
     assert.ok(await applyButton.isEnabled());
     await applyButton.click();
-    await dstPage.locator(".grid tbody tr").filter({ hasText: "Home gateway" }).locator("td a").first().click();
-    await dstPage.getByRole("tab", { name: "Performance" }).click();
-    await dstPanel.locator(".edge-metric .under time").waitFor();
+    await openGatewayPerformance(dstPage);
     const rollbackTicks = dstPanel.locator(".edge-metric .ticks time");
     const rollbackBounds = await rollbackTicks.evaluateAll((nodes) => nodes.map((n) => Date.parse(n.dateTime)));
     assert.deepEqual(rollbackBounds, [
@@ -416,9 +418,7 @@ try {
     await dstField("To").fill("2026-10-25T01:20");
     await toOffset.getByRole("button", { name: "UTC+00:00", exact: true }).click();
     await applyButton.click();
-    await dstPage.locator(".grid tbody tr").filter({ hasText: "Home gateway" }).locator("td a").first().click();
-    await dstPage.getByRole("tab", { name: "Performance" }).click();
-    await dstPanel.locator(".edge-metric .under time").waitFor();
+    await openGatewayPerformance(dstPage);
     const secondStart = Date.parse("2026-10-25T01:10:00.000Z");
     const secondEnd = Date.parse("2026-10-25T01:20:00.000Z");
     const repeatedBounds = await rollbackTicks.evaluateAll((nodes) => nodes.map((n) => Date.parse(n.dateTime)));
