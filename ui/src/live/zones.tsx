@@ -3,7 +3,6 @@ import { Plus, Route, X } from "lucide-react";
 import { StaleEntity, errorMessage } from "@/api/errors";
 import { useReferences } from "@/api/queries/core";
 import { useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries/entities";
-import { useUpstreamGroupPresets } from "@/api/queries/network";
 import type { ForwardZoneDef, ProfileDef, UpstreamGroupDef } from "@/api/types";
 import { zoneUsers } from "@/features/network/references";
 import { isSlug, slugFromName } from "@/lib/ids";
@@ -270,9 +269,6 @@ function ForwardZoneForm({
   const [groupCreateReq, setGroupCreateReq] = useState<Dependency | null>(null);
 
   const creatingGroup = groupCreateReq !== null;
-  const upstreamsQuery = useEntities("upstreams", { enabled: creatingGroup });
-  const proxiesQuery = useEntities("proxies", { enabled: creatingGroup });
-  const presetsQuery = useUpstreamGroupPresets(creatingGroup);
 
   const savedDraft = draftFromZone(existing);
   const draft = edits ?? savedDraft;
@@ -529,9 +525,6 @@ function ForwardZoneForm({
             queueMicrotask(() => trigger?.focus());
           }
         }}
-        presets={presetsQuery.data ?? []}
-        upstreams={upstreamsQuery.data ?? []}
-        proxies={proxiesQuery.data ?? []}
         onCreated={(createdId) => {
           patchDraft({ group: createdId });
         }}

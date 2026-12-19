@@ -22,6 +22,7 @@ import type {
   SettingsView,
 } from "../types";
 import { qk, READ_ON_OPEN } from "./keys";
+import { invalidateAlerts } from "./alerts";
 import { serialised } from "./entities";
 import {
   acceptJobsHttpRead,
@@ -204,8 +205,11 @@ export function useSaveSettings() {
       // apply to open sign-ins at once: what this browser's session says about itself is read again.
       void qc.invalidateQueries({ queryKey: qk.session });
       void qc.invalidateQueries({ queryKey: qk.identity });
-      // The delays in effect are part of the alert kinds' catalogue (`alerts.delays`).
+      // The delays in effect are part of the alert kinds' catalogue (`alerts.delays`), and
+      // enabling/disabling cross-checks reconciles the `crosscheck_paused` alert and queue state.
       void qc.invalidateQueries({ queryKey: qk.alertKinds });
+      invalidateAlerts(qc);
+      void qc.invalidateQueries({ queryKey: qk.dnssecQueue });
       // Global safety_checks settings change reference bundle findings and bundle safety checks.
       void qc.invalidateQueries({ queryKey: qk.safety_findings_by_reference });
       void qc.invalidateQueries({ queryKey: ["bundles"] });

@@ -12,13 +12,8 @@ import {
 import type {
   CrosscheckConflict,
   DnssecResult,
-  ForwardZoneDef,
-  ProfileDef,
   SettingsView,
-  UpstreamDef,
-  UpstreamGroupDef,
 } from "@/api/types";
-import { crosscheckConflicts, encryptedGroupProblem, forwardingUpstreams } from "@/features/network/references";
 import { parseDuration } from "@/lib/format";
 import { escapeControl } from "@/lib/text";
 import { CopyValue } from "../../console/copy";
@@ -34,10 +29,13 @@ import {
   State,
   Toggle,
   editMark,
+  type Dependency,
 } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
 import { relativeTime } from "../../console/time";
 import { SettingsConflictBanner } from "./administration";
+import { classifyLiveDnsGroups } from "./dns-groups";
+import { NestedCreateDialog } from "./nested-create";
 import { useLiveSession } from "./provider";
 import { LiveSafetySettingsSection } from "./safety";
 import { mapWriteError } from "./write-feedback";
@@ -313,10 +311,77 @@ function applySettingEdit(patch: Record<string, unknown>, errors: Record<string,
   }
 }
 
+type LiveDnsGroups = ReturnType<typeof classifyLiveDnsGroups>;
+
+interface DnsGroupReadiness {
+  groupsReady: boolean;
+  crosscheckReady: boolean;
+  groupsLoading: boolean;
+  crosscheckLoading: boolean;
+}
+
+function resolveEffectiveSetting(view: SettingsView, edits: Record<string, EditValue>, path: string): string | boolean {
+  const edit = edits[path];
+  if (edit === undefined) return readSettingValue(view, path);
+  if (edit === null) return path === "resolver" ? SYSTEM_RESOLVER_SENTINEL : (SETTING_DEFAULTS[path] ?? "");
+  return edit;
+}
+
+function validateDnsGroupEdits(
+  edits: Record<string, EditValue>,
+  view: SettingsView,
+  errors: Record<string, string>,
+  dnsGroups: LiveDnsGroups,
+  readiness: DnsGroupReadiness,
+) {
+  const crosscheckEnabled = Boolean(resolveEffectiveSetting(view, edits, "crosscheck.enabled"));
+  if (crosscheckEnabled && (Object.hasOwn(edits, "crosscheck.enabled") || Object.hasOwn(edits, "crosscheck.group"))) {
+    const group = String(resolveEffectiveSetting(view, edits, "crosscheck.group"));
+    if (!group) {
+      errors["crosscheck.group"] = "Choose an independent encrypted upstream group for cross-checks.";
+    } else if (readiness.crosscheckReady) {
+      const savedEnabled = Boolean(view.settings.crosscheck?.enabled);
+      const allowPausedGroup =
+        savedEnabled && view.crosscheck_paused ? (view.settings.crosscheck?.group ?? undefined) : undefined;
+      const problem = dnsGroups.validateEncryptedGroup(group, { crosscheck: true, allowPausedGroup });
+      if (problem) errors["crosscheck.group"] = problem;
+    } else {
+      const baseProblem = readiness.groupsReady ? dnsGroups.validateEncryptedGroup(group) : null;
+      if (baseProblem) {
+        errors["crosscheck.group"] = baseProblem;
+      } else if (readiness.crosscheckLoading) {
+        errors["crosscheck.group"] = "Still loading upstream groups and forwarding paths. Try again in a moment.";
+      }
+    }
+  }
+  if (Object.hasOwn(edits, "dnssec.group")) {
+    if (readiness.groupsReady) {
+      const group = String(resolveEffectiveSetting(view, edits, "dnssec.group") || "cloudflare");
+      const problem = dnsGroups.validateEncryptedGroup(group);
+      if (problem) errors["dnssec.group"] = problem;
+    } else if (readiness.groupsLoading) {
+      errors["dnssec.group"] = "Still loading upstream groups. Try again in a moment.";
+    }
+  }
+  if (Object.hasOwn(edits, "resolver")) {
+    const resolver = String(resolveEffectiveSetting(view, edits, "resolver") || SYSTEM_RESOLVER_SENTINEL);
+    if (resolver !== SYSTEM_RESOLVER_SENTINEL) {
+      if (readiness.groupsReady) {
+        const problem = dnsGroups.validateEncryptedGroup(resolver);
+        if (problem) errors.resolver = problem;
+      } else if (readiness.groupsLoading) {
+        errors.resolver = "Still loading upstream groups. Try again in a moment.";
+      }
+    }
+  }
+}
+
 function buildSettingsPatch(
   edits: Record<string, EditValue>,
   view: SettingsView,
   metricsEnabled: boolean,
+  dnsGroups: LiveDnsGroups,
+  readiness: DnsGroupReadiness,
 ): { patch: Record<string, unknown>; errors: Record<string, string> } {
   const patch: Record<string, unknown> = {};
   const errors: Record<string, string> = {};
@@ -329,31 +394,17 @@ function buildSettingsPatch(
   const metricsProblem = validateMetricsPort(metricsEnabled, metricsPortRaw, metricsPortReset, view);
   if (metricsProblem) errors["metrics.port"] = metricsProblem;
 
+  validateDnsGroupEdits(edits, view, errors, dnsGroups, readiness);
+
   for (const [path, edit] of Object.entries(edits)) {
     applySettingEdit(patch, errors, path, edit);
   }
-  return { patch, errors };
-}
-
-function classifyGroups(
-  groups: readonly UpstreamGroupDef[],
-  upstreams: readonly UpstreamDef[],
-  profiles: readonly ProfileDef[],
-  zones: readonly ForwardZoneDef[],
-) {
-  const forwarding = forwardingUpstreams([...profiles], [...zones], [...groups]);
-  const encrypted: UpstreamGroupDef[] = [];
-  const conflicts = new Map<string, string[]>();
-  for (const g of groups) {
-    const id = g.id ?? "";
-    if (!id) continue;
-    if (encryptedGroupProblem(g.upstreams ?? [], [...upstreams]) === null) {
-      encrypted.push(g);
-      const issues = crosscheckConflicts(g.upstreams ?? [], [...upstreams], forwarding);
-      if (issues.length > 0) conflicts.set(id, issues);
-    }
+  const crosscheckEnabled = Boolean(resolveEffectiveSetting(view, edits, "crosscheck.enabled"));
+  const crosscheckPatch = patch.crosscheck;
+  if (!crosscheckEnabled && crosscheckPatch && typeof crosscheckPatch === "object" && !Array.isArray(crosscheckPatch)) {
+    (crosscheckPatch as Record<string, unknown>).group = null;
   }
-  return { encrypted, conflicts };
+  return { patch, errors };
 }
 
 interface SettingsFormCtx {
@@ -505,17 +556,23 @@ function FeedLimitsSection({ ctx }: Readonly<{ ctx: SettingsFormCtx }>) {
 
 function DnssecSettingsSection({
   ctx,
-  encryptedOptions,
+  groupOptions,
+  unavailable,
+  onCreateGroup,
 }: Readonly<{
   ctx: SettingsFormCtx;
-  encryptedOptions: { value: string; label: string }[];
+  groupOptions: { value: string; label: string }[];
+  unavailable: (id: string) => string | undefined;
+  onCreateGroup: (req: Dependency) => void;
 }>) {
   if (!ctx.showSection(["dnssec.audit.enabled", "dnssec.group", "dnssec.dedupe_window", "dnssec.max_per_minute"])) {
     return null;
   }
   const dnssecGroup = String(ctx.effectiveValue("dnssec.group") || "cloudflare");
-  const groupOptions =
-    encryptedOptions.length > 0 ? encryptedOptions : [{ value: dnssecGroup, label: dnssecGroup }];
+  const options =
+    groupOptions.some((o) => o.value === dnssecGroup)
+      ? groupOptions
+      : [...groupOptions, { value: dnssecGroup, label: `${escapeControl(dnssecGroup)} (missing)` }];
   return (
     <section id="settings-dnssec">
       <h2>
@@ -551,7 +608,9 @@ function DnssecSettingsSection({
               label="DNSSEC upstream group"
               value={dnssecGroup}
               edited={ctx.isDirty("dnssec.group")}
-              options={groupOptions}
+              options={options}
+              unavailable={unavailable}
+              create={{ page: "groups", open: onCreateGroup, encrypted: true }}
               onChange={(v) => ctx.updateField("dnssec.group", v)}
             />
           </InheritedField>
@@ -735,37 +794,37 @@ function DnssecActivityCard() {
 function CrosscheckSettingsSection({
   ctx,
   crosscheckEnabled,
+  savedCrosscheckEnabled,
   crosscheckGroup,
-  savedCrosscheckGroup,
   crosscheckPaused,
   crosscheckServerConflicts,
   crosscheckOptions,
-  conflicts,
+  unavailable,
+  onCreateGroup,
   pausedAlert,
   go,
 }: Readonly<{
   ctx: SettingsFormCtx;
   crosscheckEnabled: boolean;
+  savedCrosscheckEnabled: boolean;
   crosscheckGroup: string;
-  savedCrosscheckGroup: string | undefined;
   crosscheckPaused: boolean;
   crosscheckServerConflicts: readonly CrosscheckConflict[];
   crosscheckOptions: { value: string; label: string }[];
-  conflicts: Map<string, string[]>;
+  unavailable: (id: string) => string | undefined;
+  onCreateGroup: (req: Dependency) => void;
   pausedAlert: { id: number; title: string } | undefined;
   go: Go;
 }>) {
   if (!ctx.showSection(["crosscheck.enabled", "crosscheck.group"])) return null;
-  const showGroup =
-    (crosscheckEnabled || ctx.isOverridden("crosscheck.group") || ctx.isDirty("crosscheck.group")) &&
-    ctx.showField("crosscheck.group");
+  const showGroup = crosscheckEnabled && ctx.showField("crosscheck.group");
   return (
     <section id="settings-crosscheck">
       <h2>
         <Radar size={16} aria-hidden />
         Independent DNS check
       </h2>
-      {(crosscheckPaused || pausedAlert) && (
+      {(crosscheckPaused || pausedAlert) && crosscheckEnabled && (
         <CrosscheckPausedBanner conflicts={crosscheckServerConflicts} pausedAlert={pausedAlert} go={go} />
       )}
       {ctx.showField("crosscheck.enabled") && (
@@ -782,10 +841,13 @@ function CrosscheckSettingsSection({
             edited={ctx.isDirty("crosscheck.enabled")}
             onChange={(v) => {
               if (!v) {
-                ctx.updateFields([
-                  ["crosscheck.enabled", false],
-                  ["crosscheck.group", ctx.stored.has("crosscheck.group") ? null : undefined],
-                ]);
+                const changes: Array<[string, EditValue | undefined]> = [
+                  ["crosscheck.enabled", ctx.stored.has("crosscheck.enabled") ? null : false],
+                ];
+                if (!savedCrosscheckEnabled) {
+                  changes.push(["crosscheck.group", undefined]);
+                }
+                ctx.updateFields(changes);
               } else {
                 ctx.updateField("crosscheck.enabled", true);
               }
@@ -803,10 +865,12 @@ function CrosscheckSettingsSection({
           >
             <Choice
               label="Independent upstream group"
+              inherited="Select a group"
               value={crosscheckGroup}
               edited={ctx.isDirty("crosscheck.group")}
               options={crosscheckOptions}
-              unavailable={(id) => (crosscheckPaused && id === savedCrosscheckGroup ? undefined : conflicts.get(id)?.[0])}
+              unavailable={unavailable}
+              create={{ page: "groups", open: onCreateGroup, encrypted: true, independent: true }}
               onChange={(v) => ctx.updateField("crosscheck.group", v)}
             />
           </InheritedField>
@@ -902,6 +966,7 @@ function SettingsEditor({
   const saveSettings = useSaveSettings();
   const groupsQuery = useEntities("upstream-groups");
   const upstreamsQuery = useEntities("upstreams");
+  const proxiesQuery = useEntities("proxies");
   const profilesQuery = useEntities("profiles");
   const zonesQuery = useEntities("forward-zones");
   const openAlertsQuery = useOpenAlerts();
@@ -912,18 +977,28 @@ function SettingsEditor({
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [saveError, setSaveError] = useState("");
   const [conflict, setConflict] = useState<StaleSettings | null>(null);
+  const [nestedReq, setNestedReq] = useState<Dependency | null>(null);
 
   useLayoutEffect(() => {
     if (section) document.getElementById(`settings-${section}`)?.scrollIntoView({ block: "start" });
   }, [section]);
 
   const stored = new Set(view.stored);
-  const { encrypted, conflicts } = classifyGroups(
-    groupsQuery.data ?? [],
-    upstreamsQuery.data ?? [],
-    profilesQuery.data ?? [],
-    zonesQuery.data ?? [],
-  );
+  const groupsReady =
+    groupsQuery.data !== undefined && upstreamsQuery.data !== undefined && proxiesQuery.data !== undefined;
+  const crosscheckReady =
+    groupsReady && profilesQuery.data !== undefined && zonesQuery.data !== undefined;
+  const groupsLoading =
+    groupsQuery.isPending || upstreamsQuery.isPending || proxiesQuery.isPending;
+  const crosscheckLoading =
+    groupsLoading || profilesQuery.isPending || zonesQuery.isPending;
+  const dnsGroups = classifyLiveDnsGroups({
+    groups: groupsQuery.data ?? [],
+    upstreams: upstreamsQuery.data ?? [],
+    proxies: proxiesQuery.data ?? [],
+    profiles: profilesQuery.data ?? [],
+    zones: zonesQuery.data ?? [],
+  });
 
   const crosscheckPausedAlert = (openAlertsQuery.data ?? []).find(
     (a) => a.kind === "crosscheck_paused" && a.state === "open",
@@ -934,12 +1009,7 @@ function SettingsEditor({
     if (edit === undefined) return readSettingValue(view, path);
     return edit === null ? "" : edit;
   };
-  const effectiveValue = (path: string): string | boolean => {
-    const edit = edits[path];
-    if (edit === undefined) return readSettingValue(view, path);
-    if (edit === null) return path === "resolver" ? SYSTEM_RESOLVER_SENTINEL : (SETTING_DEFAULTS[path] ?? "");
-    return edit;
-  };
+  const effectiveValue = (path: string): string | boolean => resolveEffectiveSetting(view, edits, path);
   const isDirty = (path: string): boolean => {
     if (!Object.hasOwn(edits, path)) return false;
     return edits[path] === null ? stored.has(path) : true;
@@ -947,6 +1017,8 @@ function SettingsEditor({
   const isOverridden = (path: string): boolean =>
     Object.hasOwn(edits, path) ? edits[path] !== null : stored.has(path);
 
+  const savedCrosscheckEnabled = Boolean(view.settings.crosscheck?.enabled);
+  const savedCrosscheckGroup = view.settings.crosscheck?.group ?? undefined;
   const crosscheckEnabled = Boolean(effectiveValue("crosscheck.enabled"));
   const metricsEnabled = Boolean(effectiveValue("metrics.enabled"));
   const savedMetricsEnabled = Boolean(view.settings.metrics?.enabled);
@@ -958,7 +1030,9 @@ function SettingsEditor({
     metricsEnabled !== savedMetricsEnabled ||
     ((savedMetricsEnabled || metricsEnabled) && metricsPortEffectiveChanged);
 
-  const overrideCount = LIVE_SETTINGS_FIELDS.filter((f) => isOverridden(f.path)).length;
+  const overrideCount = LIVE_SETTINGS_FIELDS.filter(
+    (f) => (f.path !== "crosscheck.group" || crosscheckEnabled) && isOverridden(f.path),
+  ).length;
   const dirty = Object.keys(edits).some((k) => isDirty(k));
 
   function clearEdits() {
@@ -1025,7 +1099,12 @@ function SettingsEditor({
 
   async function submitSave(overwrite: boolean) {
     setSaveError("");
-    const { patch, errors } = buildSettingsPatch(edits, view, metricsEnabled);
+    const { patch, errors } = buildSettingsPatch(edits, view, metricsEnabled, dnsGroups, {
+      groupsReady,
+      crosscheckReady,
+      groupsLoading,
+      crosscheckLoading,
+    });
     if (Object.keys(errors).length > 0) {
       setFieldErrors(errors);
       throw new Error(Object.values(errors)[0] ?? "Check the highlighted settings.");
@@ -1050,25 +1129,28 @@ function SettingsEditor({
     }
   }
 
-  const encryptedOptions = encrypted.map((g) => ({
-    value: g.id ?? "",
-    label: escapeControl(g.name || g.id || ""),
-  }));
+  const allGroupOptions = (groupsQuery.data ?? [])
+    .filter((g) => Boolean(g.id))
+    .map((g) => ({
+      value: g.id ?? "",
+      label: escapeControl(g.name || g.id || ""),
+    }));
   const resolverValue = String(effectiveValue("resolver") || SYSTEM_RESOLVER_SENTINEL);
   const resolverOptions = [
     { value: SYSTEM_RESOLVER_SENTINEL, label: "System DNS" },
-    ...encryptedOptions,
-    ...(resolverValue !== SYSTEM_RESOLVER_SENTINEL && !encryptedOptions.some((o) => o.value === resolverValue)
+    ...allGroupOptions,
+    ...(resolverValue !== SYSTEM_RESOLVER_SENTINEL && !allGroupOptions.some((o) => o.value === resolverValue)
       ? [{ value: resolverValue, label: `${escapeControl(resolverValue)} (missing)` }]
       : []),
   ];
   const crosscheckGroup = String(effectiveValue("crosscheck.group"));
   const crosscheckOptions = [
-    ...encryptedOptions,
-    ...(crosscheckGroup && !encryptedOptions.some((o) => o.value === crosscheckGroup)
-      ? [{ value: crosscheckGroup, label: escapeControl(crosscheckGroup) }]
+    ...allGroupOptions,
+    ...(crosscheckGroup && !allGroupOptions.some((o) => o.value === crosscheckGroup)
+      ? [{ value: crosscheckGroup, label: `${escapeControl(crosscheckGroup)} (missing)` }]
       : []),
   ];
+  const allowPausedGroup = savedCrosscheckEnabled && view.crosscheck_paused ? savedCrosscheckGroup : undefined;
 
   const handleOverwrite = () => {
     void submitSave(true).catch((err: unknown) => {
@@ -1120,16 +1202,25 @@ function SettingsEditor({
 
         <RetentionSettingsSection ctx={ctx} />
         <FeedLimitsSection ctx={ctx} />
-        <DnssecSettingsSection ctx={ctx} encryptedOptions={encryptedOptions} />
+        <DnssecSettingsSection
+          ctx={ctx}
+          groupOptions={allGroupOptions}
+          unavailable={(id) => (groupsReady ? dnsGroups.unavailable(id) : undefined)}
+          onCreateGroup={setNestedReq}
+        />
         <CrosscheckSettingsSection
           ctx={ctx}
           crosscheckEnabled={crosscheckEnabled}
+          savedCrosscheckEnabled={savedCrosscheckEnabled}
           crosscheckGroup={crosscheckGroup}
-          savedCrosscheckGroup={view.settings.crosscheck?.group ?? undefined}
           crosscheckPaused={view.crosscheck_paused}
           crosscheckServerConflicts={view.crosscheck_conflicts}
           crosscheckOptions={crosscheckOptions}
-          conflicts={conflicts}
+          unavailable={(id) => {
+            if (crosscheckReady) return dnsGroups.unavailable(id, { crosscheck: true, allowPausedGroup });
+            return groupsReady ? dnsGroups.unavailable(id) : undefined;
+          }}
+          onCreateGroup={setNestedReq}
           pausedAlert={crosscheckPausedAlert}
           go={go}
         />
@@ -1154,6 +1245,10 @@ function SettingsEditor({
                   value={resolverValue}
                   edited={isDirty("resolver")}
                   options={resolverOptions}
+                  unavailable={(id) =>
+                    id === SYSTEM_RESOLVER_SENTINEL || !groupsReady ? undefined : dnsGroups.unavailable(id)
+                  }
+                  create={{ page: "groups", open: setNestedReq, encrypted: true }}
                   onChange={(v) => updateField("resolver", v)}
                 />
               </InheritedField>
@@ -1169,6 +1264,7 @@ function SettingsEditor({
           restartWarning={restartWarning}
         />
       </InlineEdit>
+      <NestedCreateDialog request={nestedReq} onClose={() => setNestedReq(null)} />
       <DnssecActivityCard />
       <LiveSafetySettingsSection go={go} />
     </div>
