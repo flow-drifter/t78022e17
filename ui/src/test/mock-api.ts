@@ -143,6 +143,45 @@ export function mockApi(routes: Route[] = []) {
       const open = ((lookup("/alerts") as { items?: { state?: string }[] } | undefined)?.items ?? []).filter((a) => a.state !== "resolved");
       return respond(200, { alerts: [], waiting: { config_errors: 0, config_warnings: 0, edges_pending: 0, edges_pending_since: null, secrets_empty: 0, clock_synced: true }, watched: [], counts: { total: open.length, by_area: {}, by_kind: {}, by_severity: {} }, state: "ok" });
     }
+    if (req.method === "GET" && path === "/alerts/counts") {
+      const wantState = url.searchParams.get("state");
+      const all = ((lookup("/alerts") as { items?: { state?: string; severity?: string; area?: string; kind?: string }[] } | undefined)?.items ?? []).filter((a) => !wantState || a.state === wantState);
+      const by_area: Record<string, number> = { traffic: 0, lists: 0, health: 0 };
+      const by_severity: Record<string, number> = { info: 0, warning: 0, critical: 0 };
+      const by_kind: Record<string, number> = {};
+      for (const a of all) {
+        if (a.area) by_area[a.area] = (by_area[a.area] ?? 0) + 1;
+        if (a.severity) by_severity[a.severity] = (by_severity[a.severity] ?? 0) + 1;
+        if (a.kind) by_kind[a.kind] = (by_kind[a.kind] ?? 0) + 1;
+      }
+      return respond(200, { total: all.length, by_area, by_severity, by_kind });
+    }
+    if (req.method === "GET" && path === "/diagnostics/sources") {
+      const edges = ((lookup("/edges") as { items?: { id?: string; name?: string; status?: { online?: boolean; last_seen?: string | null } }[] } | undefined)?.items ?? []);
+      return respond(200, [
+        { id: "core", kind: "core", name: "Picket Core", online: true, available: true, last_seen: null, diag_log: null },
+        ...edges.filter((e): e is typeof e & { id: string } => typeof e.id === "string" && e.id.length > 0).map((e) => ({
+          id: e.id,
+          kind: "edge",
+          name: e.name || e.id,
+          online: Boolean(e.status?.online),
+          available: Boolean(e.status?.online),
+          last_seen: e.status?.last_seen ?? null,
+          diag_log: null,
+        })),
+      ]);
+    }
+    if (req.method === "GET" && path === "/allow-grants") {
+      return respond(200, { items: [], next_cursor: null });
+    }
+    if (req.method === "GET" && path === "/coverage") {
+      return respond(200, {
+        query_logs: { retained_from: null, retention_s: 604800, sample_s: null },
+        dnssec_results: { retained_from: null, retention_s: 604800, sample_s: null },
+        metrics: { retained_from: null, retention_s: 2592000, sample_s: 300 },
+        alerts: { retained_from: null, retention_s: null, sample_s: null },
+      });
+    }
     // A bundle's status for a bundle served here that no capture holds (compiler/api.rs
     // `BundleDetail`): the captured block bundle's, with its id, purpose and feeds, reaching no
     // edge and in no safety check.

@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Instant, SystemTime};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use base64::Engine;
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -2684,14 +2684,107 @@ pub struct EvidenceAnswer {
     pub decoded: Option<DecodedMessage>,
 }
 
+/// All retained evidence of an alert, read in one point-in-time snapshot
+/// (`GET alerts/{id}/evidence/export`).
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct AlertEvidenceSnapshot {
+    /// Every retained copy, newest stored first (the same order as `GET alerts/{id}/evidence`),
+    /// each with its exact captured fields including optional base64 `response` when captured.
+    #[schemars(with = "Vec<EvidenceRecord>")]
+    pub items: Vec<Json>,
+    /// Copies the alert keeps in all in this snapshot (`items.len()`), separate from total
+    /// occurrences (`alert.alert.count`).
+    pub total: i64,
+    /// A `wire_mismatch` alert's examples, each with its captured base64 wire.
+    pub examples: Vec<WireExample>,
+    /// Exact counts per client and per name; `client_other` and `name_other` hold the rest.
+    pub counts: BTreeMap<String, BTreeMap<String, i64>>,
+    /// More than 1,000 distinct clients or names: the breakdown is incomplete.
+    pub incomplete: bool,
+    /// Every upstream answer kept for this alert (base64), both referenced by copies and
+    /// validator/crosscheck answers.
+    pub answers: Vec<EvidenceAnswer>,
+    /// What capture copies for this alert, if it keeps evidence.
+    pub rule: Option<super::evidence::EvidenceRule>,
+}
+
+/// `GET alerts/{id}/evidence/export`: a point-in-time snapshot of an alert and all its retained
+/// evidence.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct AlertEvidenceExport {
+    /// When core took the snapshot (UTC RFC 3339).
+    pub exported_at: String,
+    /// The alert, its history (with `history_dropped`) and device context as of this snapshot.
+    /// `alert.alert.count` is the total occurrences, separate from `evidence.total` (retained copies).
+    pub alert: crate::web::api::AlertDetail,
+    /// Every retained evidence copy, answer, count, wire example and rule as of this snapshot.
+    pub evidence: AlertEvidenceSnapshot,
+}
+
+fn wire_example_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WireExample> {
+    Ok(WireExample {
+        kind: r.get(0)?,
+        record: r
+            .get::<_, String>(1)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or(Json::Null),
+        wire: r.get::<_, Option<Vec<u8>>>(2)?.map(|w| b64(&w)),
+        decoded: r
+            .get::<_, Option<String>>(3)?
+            .and_then(|s| serde_json::from_str(&s).ok()),
+        at: r.get(4)?,
+    })
+}
+
+fn load_examples(c: &Connection, id: i64, limit: usize) -> rusqlite::Result<Vec<WireExample>> {
+    let mut st = c.prepare(&format!(
+        "SELECT kind, record_json, wire, decoded_json, at FROM wire_examples WHERE alert_id = ?1 ORDER BY id LIMIT {limit}"
+    ))?;
+    let rows = st.query_map([id], wire_example_row)?;
+    rows.collect()
+}
+
+type EvidenceCounts = BTreeMap<String, BTreeMap<String, i64>>;
+
+fn load_counts(c: &Connection, id: i64) -> rusqlite::Result<(EvidenceCounts, bool)> {
+    let mut counts = EvidenceCounts::new();
+    let mut st = c.prepare(
+        "SELECT kind, key, count FROM alert_evidence_counts WHERE alert_id = ?1 ORDER BY kind, key LIMIT 5000",
+    )?;
+    let mut rows = st.query([id])?;
+    let mut incomplete = false;
+    while let Some(r) = rows.next()? {
+        let kind: String = r.get(0)?;
+        let key: String = r.get(1)?;
+        let n: i64 = r.get(2)?;
+        if kind.ends_with("_other") {
+            incomplete = true;
+        }
+        counts.entry(kind).or_default().insert(key, n);
+    }
+    Ok((counts, incomplete))
+}
+
+fn load_rule(c: &Connection, id: i64) -> Result<Option<super::evidence::EvidenceRule>> {
+    let raw: Option<String> = c
+        .query_row(
+            "SELECT rule_json FROM alert_evidence_rules WHERE alert_id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    raw.map(|s| serde_json::from_str(&s).with_context(|| format!("decode evidence rule for alert {id}")))
+        .transpose()
+}
+
 /// Reads one page of alert `id`'s evidence (newest stored copies first, before `cursor`: the
 /// `next_cursor` of the page before; at most `limit` copies); `None` when there is no such alert.
 /// The examples, counts, rule and the answers no copy references come with the first page.
 ///
-/// Pages go by the copies' ids, which only grow (core.md §9 Evidence: copies are added "as
-/// [records are] ingested", whatever their event times), so a copy stored while the UI pages
-/// lands before its first page, never behind its cursor, and refreshing needs only the first
-/// page. The page and `total` are read in one snapshot.
+/// Pages go by the copies' ids, which only grow as records are ingested regardless of event time,
+/// so a copy stored while the UI pages lands before its first page, never behind its cursor, and
+/// refreshing needs only the first page. The page and `total` are read in one snapshot.
 pub fn evidence(c: &Connection, id: i64, cursor: Option<&str>, limit: usize) -> Result<Option<EvidenceView>> {
     // One read transaction: every statement below sees the same snapshot (WAL).
     let tx = c.unchecked_transaction()?;
@@ -2762,40 +2855,8 @@ pub fn evidence(c: &Connection, id: i64, cursor: Option<&str>, limit: usize) -> 
             rule: None,
         }));
     }
-    let mut st = c.prepare(
-        "SELECT kind, record_json, wire, decoded_json, at FROM wire_examples WHERE alert_id = ?1 ORDER BY id LIMIT 100",
-    )?;
-    let examples = st
-        .query_map([id], |r| {
-            Ok(WireExample {
-                kind: r.get(0)?,
-                record: r
-                    .get::<_, String>(1)
-                    .ok()
-                    .and_then(|s| serde_json::from_str(&s).ok())
-                    .unwrap_or(Json::Null),
-                wire: r.get::<_, Option<Vec<u8>>>(2)?.map(|w| b64(&w)),
-                decoded: r
-                    .get::<_, Option<String>>(3)?
-                    .and_then(|s| serde_json::from_str(&s).ok()),
-                at: r.get(4)?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut counts: BTreeMap<String, BTreeMap<String, i64>> = BTreeMap::new();
-    let mut st =
-        c.prepare("SELECT kind, key, count FROM alert_evidence_counts WHERE alert_id = ?1 LIMIT 5000")?;
-    let mut rows = st.query([id])?;
-    let mut incomplete = false;
-    while let Some(r) = rows.next()? {
-        let kind: String = r.get(0)?;
-        let key: String = r.get(1)?;
-        let n: i64 = r.get(2)?;
-        if kind.ends_with("_other") {
-            incomplete = true;
-        }
-        counts.entry(kind).or_default().insert(key, n);
-    }
+    let examples = load_examples(c, id, 100)?;
+    let (counts, incomplete) = load_counts(c, id)?;
     let mut st = c.prepare(
         "SELECT answer_id, source, wire FROM alert_evidence_answers
          WHERE alert_id = ?1 AND (source <> 'log' OR answer_id IN (SELECT value FROM json_each(?2)))
@@ -2804,14 +2865,7 @@ pub fn evidence(c: &Connection, id: i64, cursor: Option<&str>, limit: usize) -> 
     let answers = st
         .query_map(params![id, referenced], answer_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let rule = c
-        .query_row(
-            "SELECT rule_json FROM alert_evidence_rules WHERE alert_id = ?1",
-            [id],
-            |r| r.get::<_, String>(0),
-        )
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok());
+    let rule = load_rule(c, id)?;
     Ok(Some(EvidenceView {
         items,
         next_cursor,
@@ -2822,6 +2876,130 @@ pub fn evidence(c: &Connection, id: i64, cursor: Option<&str>, limit: usize) -> 
         answers,
         rule,
     }))
+}
+
+/// Adds `device_id` to an evidence copy using an exact gateway+MAC match whenever `edge` is set.
+pub(crate) fn set_copy_device_id(known: &crate::unifi::KnownDevices, item: &mut Json) {
+    let text = |k: &str| item.get(k).and_then(Json::as_str);
+    let id = known.id(text("edge"), text("device"));
+    if let Some(o) = item.as_object_mut() {
+        o.insert("device_id".into(), id.into());
+    }
+}
+
+/// Streams a consistent point-in-time snapshot of alert `id` and all its retained evidence as JSON
+/// matching [`AlertEvidenceExport`] inside one SQLite WAL read transaction.
+///
+/// Returns `Ok(None)` without calling `on_ready` when alert `id` does not exist. Calls `on_ready`
+/// after establishing the WAL snapshot and loading the alert header, then streams `items`,
+/// `examples`, `counts`, `answers` and `rule` directly to `out` one row at a time so memory stays
+/// bounded regardless of evidence volume.
+pub fn write_evidence_export<W: std::io::Write>(
+    c: &Connection,
+    id: i64,
+    now_ts: impl FnOnce() -> String,
+    known_in: impl FnOnce(&Connection) -> Result<std::sync::Arc<crate::unifi::KnownDevices>>,
+    on_ready: impl FnOnce(),
+    out: &mut W,
+) -> Result<Option<()>> {
+    let tx = c.unchecked_transaction()?;
+    let c: &Connection = &tx;
+    let (alert, history, history_dropped) = match crate::alerts::Alerts::get_in(c, id) {
+        Ok(v) => v,
+        Err(crate::error::CoreError::NotFound(_)) => return Ok(None),
+        Err(e) => return Err(anyhow::Error::from(e)),
+    };
+    let exported_at = now_ts();
+    let device_context = crate::unifi::topology::load(c, id)?;
+    let known = known_in(c)?;
+    let device_id = {
+        let text = |k: &str| alert.details.get(k).and_then(Json::as_str);
+        let edge = text("edge").or(alert.edge.as_deref());
+        known.id(edge, text("device"))
+    };
+    let detail = crate::web::api::AlertDetail {
+        alert,
+        history,
+        history_dropped,
+        device_context,
+        device_id,
+    };
+    on_ready();
+    out.write_all(b"{\"exported_at\":")?;
+    serde_json::to_writer(&mut *out, &exported_at)?;
+    out.write_all(b",\"alert\":")?;
+    serde_json::to_writer(&mut *out, &detail)?;
+    out.write_all(b",\"evidence\":{\"items\":[")?;
+    let mut total: i64 = 0;
+    {
+        let mut st = c.prepare(
+            "SELECT record_json FROM alert_evidence
+             WHERE alert_id = ?1
+             ORDER BY id DESC",
+        )?;
+        let mut rows = st.query([id])?;
+        while let Some(row) = rows.next()? {
+            let raw: String = row.get(0)?;
+            let item = serde_json::from_str::<Json>(&raw)
+                .with_context(|| format!("decode evidence copy for alert {id}"))?;
+            let mut item = with_decoded_response(item);
+            set_copy_device_id(&known, &mut item);
+            if total > 0 {
+                out.write_all(b",")?;
+            }
+            serde_json::to_writer(&mut *out, &item)?;
+            total += 1;
+        }
+    }
+    out.write_all(b"],\"total\":")?;
+    serde_json::to_writer(&mut *out, &total)?;
+    out.write_all(b",\"examples\":[")?;
+    {
+        let mut st = c.prepare(
+            "SELECT kind, record_json, wire, decoded_json, at
+             FROM wire_examples WHERE alert_id = ?1 ORDER BY id",
+        )?;
+        let mut rows = st.query([id])?;
+        let mut first = true;
+        while let Some(row) = rows.next()? {
+            let example = wire_example_row(row)?;
+            if !first {
+                out.write_all(b",")?;
+            }
+            first = false;
+            serde_json::to_writer(&mut *out, &example)?;
+        }
+    }
+    let (counts, incomplete) = load_counts(c, id)?;
+    out.write_all(b"],\"counts\":")?;
+    serde_json::to_writer(&mut *out, &counts)?;
+    out.write_all(b",\"incomplete\":")?;
+    serde_json::to_writer(&mut *out, &incomplete)?;
+    out.write_all(b",\"answers\":[")?;
+    {
+        let mut st = c.prepare(
+            "SELECT answer_id, source, wire FROM alert_evidence_answers
+             WHERE alert_id = ?1
+             ORDER BY answer_id, source",
+        )?;
+        let mut rows = st.query([id])?;
+        let mut first = true;
+        while let Some(row) = rows.next()? {
+            let ans = answer_row(row)?;
+            if !first {
+                out.write_all(b",")?;
+            }
+            first = false;
+            serde_json::to_writer(&mut *out, &ans)?;
+        }
+    }
+    let rule = load_rule(c, id)?;
+    tx.commit()?;
+    out.write_all(b"],\"rule\":")?;
+    serde_json::to_writer(&mut *out, &rule)?;
+    out.write_all(b"}}")?;
+    out.flush()?;
+    Ok(Some(()))
 }
 
 /// One evidence copy of alert `id` (A-61): the copy whose record id is `record` ([`record_id`],

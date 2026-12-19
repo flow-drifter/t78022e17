@@ -741,6 +741,95 @@
         ],
         "type": "object"
       },
+      "AlertEvidenceExport": {
+        "description": "`GET alerts/{id}/evidence/export`: a point-in-time snapshot of an alert and all its retained\nevidence.",
+        "properties": {
+          "alert": {
+            "$ref": "#/components/schemas/AlertDetail",
+            "description": "The alert, its history (with `history_dropped`) and device context as of this snapshot.\n`alert.alert.count` is the total occurrences, separate from `evidence.total` (retained copies)."
+          },
+          "evidence": {
+            "$ref": "#/components/schemas/AlertEvidenceSnapshot",
+            "description": "Every retained evidence copy, answer, count, wire example and rule as of this snapshot."
+          },
+          "exported_at": {
+            "description": "When core took the snapshot (UTC RFC 3339).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "exported_at",
+          "alert",
+          "evidence"
+        ],
+        "type": "object"
+      },
+      "AlertEvidenceSnapshot": {
+        "description": "All retained evidence of an alert, read in one point-in-time snapshot\n(`GET alerts/{id}/evidence/export`).",
+        "properties": {
+          "answers": {
+            "description": "Every upstream answer kept for this alert (base64), both referenced by copies and\nvalidator/crosscheck answers.",
+            "items": {
+              "$ref": "#/components/schemas/EvidenceAnswer"
+            },
+            "type": "array"
+          },
+          "counts": {
+            "additionalProperties": {
+              "additionalProperties": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "type": "object"
+            },
+            "description": "Exact counts per client and per name; `client_other` and `name_other` hold the rest.",
+            "type": "object"
+          },
+          "examples": {
+            "description": "A `wire_mismatch` alert's examples, each with its captured base64 wire.",
+            "items": {
+              "$ref": "#/components/schemas/WireExample"
+            },
+            "type": "array"
+          },
+          "incomplete": {
+            "description": "More than 1,000 distinct clients or names: the breakdown is incomplete.",
+            "type": "boolean"
+          },
+          "items": {
+            "description": "Every retained copy, newest stored first (the same order as `GET alerts/{id}/evidence`),\neach with its exact captured fields including optional base64 `response` when captured.",
+            "items": {
+              "$ref": "#/components/schemas/EvidenceRecord"
+            },
+            "type": "array"
+          },
+          "rule": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EvidenceRule"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What capture copies for this alert, if it keeps evidence."
+          },
+          "total": {
+            "description": "Copies the alert keeps in all in this snapshot (`items.len()`), separate from total\noccurrences (`alert.alert.count`).",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total",
+          "examples",
+          "counts",
+          "incomplete",
+          "answers"
+        ],
+        "type": "object"
+      },
       "AlertGroup": {
         "description": "Open alerts of one cause.",
         "properties": {
@@ -936,6 +1025,13 @@
           },
           "device": {
             "description": "The device the record named (client name or MAC).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "device_id": {
+            "description": "The controller's ID of `device` now; null when none lists it. Filled by the API.",
             "type": [
               "string",
               "null"
@@ -5327,7 +5423,7 @@
           },
           {
             "const": "removed",
-            "description": "Retention deleted the log file the cursor was in, and the older ones.",
+            "description": "Retention deleted the log file the cursor was in, or older rotated files before the oldest\nfile still kept in the requested range.",
             "type": "string"
           }
         ]
@@ -5335,16 +5431,12 @@
       "EdgeDiagPage": {
         "description": "A page of an edge's lines, newest first.",
         "properties": {
-          "gap": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/EdgeDiagGap"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Lines are missing, and why; null when none are known to be."
+          "gaps": {
+            "description": "Lines are missing, and why; empty when none are known to be.",
+            "items": {
+              "$ref": "#/components/schemas/EdgeDiagGap"
+            },
+            "type": "array"
           },
           "items": {
             "items": {
@@ -5361,7 +5453,8 @@
           }
         },
         "required": [
-          "items"
+          "items",
+          "gaps"
         ],
         "type": "object"
       },
@@ -25057,6 +25150,51 @@
         ]
       }
     },
+    "/api/ui/v1/alerts/{id}/evidence/export": {
+      "get": {
+        "operationId": "exportAlertEvidence",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AlertEvidenceExport"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Point-in-time snapshot export of an alert and all its retained evidence copies, answers, counts and wire examples, with UTC exported_at and exact captured base64 responses",
+        "tags": [
+          "alerts"
+        ]
+      }
+    },
     "/api/ui/v1/alerts/{id}/evidence/{record}": {
       "get": {
         "operationId": "getAlertEvidenceCopy",
@@ -25104,7 +25242,7 @@
             "description": "Error"
           }
         },
-        "summary": "One evidence copy of an alert, by the copy's record id, with the upstream answer it references (A-61)",
+        "summary": "One evidence copy of an alert, by the copy's record id, with the upstream answer it references",
         "tags": [
           "alerts"
         ]
@@ -27296,6 +27434,16 @@
       "get": {
         "operationId": "listDnssecResults",
         "parameters": [
+          {
+            "description": "Match only validation results for this logged upstream `answer_id`.",
+            "in": "query",
+            "name": "answer_id",
+            "required": false,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
           {
             "description": "The `next_cursor` of the previous page.",
             "in": "query",

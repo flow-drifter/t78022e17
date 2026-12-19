@@ -706,7 +706,7 @@ describe("live console #997 and #998 flows", () => {
             dedupe_key: "temporary_allow_refused:e1:g77",
             title: "Temporary allow refused",
             type: "operational",
-            area: "traffic",
+            area: "health",
             severity: "warning",
             edge: "e1",
             first_seen: "2026-12-19T05:00:00Z",

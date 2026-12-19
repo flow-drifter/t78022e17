@@ -154,6 +154,9 @@ pub struct ResultQuery {
     /// Filter to results for this DNS query type (for example `A`, `AAAA`, `TXT`).
     #[schemars(length(min = 1, max = 32))]
     pub qtype: Option<String>,
+    /// Match only validation results for this logged upstream `answer_id`.
+    #[schemars(length(min = 1))]
+    pub answer_id: Option<String>,
     /// The `next_cursor` of the previous page.
     #[schemars(length(min = 1))]
     pub cursor: Option<String>,
@@ -200,6 +203,10 @@ async fn get_results(
         .as_deref()
         .map(|t| t.trim().to_ascii_uppercase())
         .filter(|t| !t.is_empty());
+    if q.answer_id.as_deref().is_some_and(str::is_empty) {
+        return Err(ApiError::bad_request("answer_id must not be empty"));
+    }
+    let answer_id = q.answer_id.clone();
     let range = q.range.parse(false, s.clock.now())?;
     let (from, to) = (
         range.map(|r| crate::util::ts(&r.from)),
@@ -215,10 +222,11 @@ async fn get_results(
                    AND (?5 IS NULL OR at < ?5)
                    AND (?6 IS NULL OR qname = ?6)
                    AND (?7 IS NULL OR qtype = ?7)
+                   AND (?8 IS NULL OR answer_id = ?8)
                  ORDER BY id DESC LIMIT ?3",
             )?;
             let rows = st.query_map(
-                params![before, outcome, limit + 1, from, to, name, qtype],
+                params![before, outcome, limit + 1, from, to, name, qtype, answer_id],
                 result_row,
             )?;
             let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;

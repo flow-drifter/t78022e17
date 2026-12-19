@@ -1,4 +1,5 @@
 import { useMemo, useState, type ReactNode } from "react";
+import { useOpenAlerts } from "@/api/queries/alerts";
 import { useEntities } from "@/api/queries/entities";
 import { useMetricsRange } from "@/api/queries/metrics";
 import { useLogsPage, useLogTotals, type LogTotalsView } from "@/api/queries/telemetry";
@@ -9,6 +10,7 @@ import {
   EDGE_PERFORMANCE_SERIES,
   metricsRangeParams,
 } from "@/features/status/metrics";
+import { displayText, flaggedDomainsOf } from "@/lib/defang";
 import { escapeControl } from "@/lib/text";
 import { ChartFilters, ChartTotal, decisionColours } from "../../console/chart-filters";
 import { ChartBars, type ChartPart, type ChartPoint } from "../../console/charts";
@@ -236,6 +238,8 @@ export function LiveRecentQueriesSection({
   onRetry: () => void;
   onResetRange?: (next: TimeSpan) => void;
 }>) {
+  const openAlerts = useOpenAlerts().data;
+  const flagged = useMemo(() => flaggedDomainsOf(openAlerts), [openAlerts]);
   let body: ReactNode;
   if (error && records.length === 0) {
     body = (
@@ -260,7 +264,7 @@ export function LiveRecentQueriesSection({
             return (
               <div className="status-queue-row" key={rec.id}>
                 <div>
-                  <strong>{escapeControl(rec.qname)}</strong>
+                  <strong>{displayText(rec.qname, flagged)}</strong>
                   <div>
                     <small>
                       {relativeTime(rec.ts)}
@@ -308,6 +312,8 @@ export function LiveTopDomainsSection({
   blocked: readonly TopItem[];
 }>) {
   const [showBlocked, setShowBlocked] = useState(false);
+  const openAlerts = useOpenAlerts().data;
+  const flagged = useMemo(() => flaggedDomainsOf(openAlerts), [openAlerts]);
   const items = showBlocked ? blocked : requested;
   const emptyLabel = showBlocked ? "No blocked queries" : "No queries";
   return (
@@ -328,7 +334,7 @@ export function LiveTopDomainsSection({
         <FactList
           rows={items.slice(0, 10).map((item, idx) => ({
             key: `${idx}:${item.key}`,
-            label: escapeControl(item.key),
+            label: displayText(item.key, flagged),
             value: fmt(item.count),
           }))}
         />

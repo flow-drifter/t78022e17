@@ -302,35 +302,53 @@ fn listing(dir: &Path) -> Vec<FileId> {
     out
 }
 
-/// Opens the file `id` is now, wherever rotation has renamed it; `None` once it's gone.
-fn open(dir: &Path, id: FileId) -> Option<File> {
+enum OpenFile {
+    Opened(File, Option<u64>),
+    Missing,
+    Unreadable,
+}
+
+/// Opens the file `id` is now, wherever rotation has renamed it, along with its rotation number
+/// (`None` for `edge.log`, `Some(n)` for `edge.log.<n>`). Distinguishes a missing file (confirmed
+/// removed) from permission/I/O failures so unreadable files are never reported as retention expiry.
+fn open(dir: &Path, id: FileId) -> OpenFile {
     // A rotation between listing and opening renames the file under us: look again.
+    let mut unreadable = false;
     for _ in 0..3 {
-        let names = std::iter::once(dir.join(FILE)).chain(
+        let names = std::iter::once((None, dir.join(FILE))).chain(
             crate::diag_log::rotated(dir)
                 .unwrap_or_default()
                 .into_iter()
-                .map(|(_, p, _)| p),
+                .map(|(n, p, _)| (Some(n), p)),
         );
         // Missed, or gone before it opened: a rotation may have renamed it meanwhile.
-        let Some(path) = names
+        let Some((num, path)) = names
             .into_iter()
-            .find(|p| fs::symlink_metadata(p).is_ok_and(|m| FileId::of(&m) == id))
+            .find(|(_, p)| fs::symlink_metadata(p).is_ok_and(|m| FileId::of(&m) == id))
         else {
             continue;
         };
-        let Ok(f) = OpenOptions::new()
+        let f = match OpenOptions::new()
             .read(true)
             .custom_flags(fsutil::o_nofollow())
             .open(path)
-        else {
-            continue;
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                unreadable = true;
+                break;
+            }
         };
         if f.metadata().is_ok_and(|m| m.is_file() && FileId::of(&m) == id) {
-            return Some(f);
+            return OpenFile::Opened(f, num);
         }
     }
-    None
+    if unreadable {
+        OpenFile::Unreadable
+    } else {
+        OpenFile::Missing
+    }
 }
 
 /// One line from a file.
@@ -358,8 +376,8 @@ struct OutOfBudget;
 /// The files' lines, newest first, read backwards a [`CHUNK`] at a time.
 struct Files<'a> {
     dir: Option<&'a Path>,
-    /// The file being read, and its identity.
-    file: Option<(File, FileId)>,
+    /// The file being read, its identity, and its rotation number (`None` for `edge.log`).
+    file: Option<(File, FileId, Option<u64>)>,
     /// The unread bytes kept: the file's bytes from `buf_start` up to where its lines are unread.
     buf: Vec<u8>,
     buf_start: u64,
@@ -371,6 +389,12 @@ struct Files<'a> {
     budget: u64,
     /// Where the page started in the files.
     started: FilePos,
+    /// When a file disappeared while stepping to an older rotated file: the first timestamp of the
+    /// file just finished, if readable.
+    removed_after: Option<Option<Timestamp>>,
+    /// True once this scan read `edge.log.1` through byte 0, so a concurrent prune of `.1` right
+    /// afterwards is not misreported as missing history for this page.
+    reached_first_rotated: bool,
 }
 
 impl<'a> Files<'a> {
@@ -386,6 +410,8 @@ impl<'a> Files<'a> {
             pending: None,
             budget,
             started: FilePos::Done,
+            removed_after: None,
+            reached_first_rotated: false,
         };
         let Some(dir) = files.dir else {
             // The SSD isn't passing now: a cursor keeps its place in the files for when it is.
@@ -402,15 +428,16 @@ impl<'a> Files<'a> {
         };
         if let Some((id, off)) = start {
             match open(dir, id) {
-                Some(f) => {
+                OpenFile::Opened(f, num) => {
                     let len = f.metadata().map_or(0, |m| m.len());
                     let off = off.unwrap_or(len).min(len);
-                    files.file = Some((f, id));
+                    files.file = Some((f, id, num));
                     files.buf_start = off;
                     files.pos = FilePos::At(id, off);
                     files.started = files.pos;
                 }
-                None => removed = off.is_some(),
+                OpenFile::Missing => removed = off.is_some(),
+                OpenFile::Unreadable => {}
             }
         }
         (files, removed)
@@ -430,7 +457,7 @@ impl<'a> Files<'a> {
     fn move_past_long_line(&mut self) {
         if self.pending.is_none()
             && self.pos == self.started
-            && let Some((_, id)) = &self.file
+            && let Some((_, id, _)) = &self.file
         {
             self.pos = FilePos::At(*id, self.buf_start);
         }
@@ -456,7 +483,7 @@ impl<'a> Files<'a> {
     /// The next line back, moving to the next older file at the start of one.
     fn next_rec(&mut self) -> Result<Option<Rec>, OutOfBudget> {
         loop {
-            let Some(id) = self.file.as_ref().map(|(_, id)| *id) else {
+            let Some(id) = self.file.as_ref().map(|(_, id, _)| *id) else {
                 return Ok(None);
             };
             if let Some(r) = self.last_rec(id) {
@@ -477,7 +504,7 @@ impl<'a> Files<'a> {
             let read = self
                 .file
                 .as_ref()
-                .is_some_and(|(f, _)| f.read_exact_at(&mut chunk, from).is_ok());
+                .is_some_and(|(f, _, _)| f.read_exact_at(&mut chunk, from).is_ok());
             if !read {
                 // Shorter than it was (it can't be: the writer only appends): stop here.
                 self.next_file(id);
@@ -531,7 +558,14 @@ impl<'a> Files<'a> {
 
     /// Moves to the file older than `id`, closing this one.
     fn next_file(&mut self, id: FileId) {
-        self.file = None;
+        let prev = self.file.take();
+        let prev_num = prev.as_ref().and_then(|(_, _, n)| *n);
+        if prev_num == Some(1) {
+            self.reached_first_rotated = true;
+        }
+        let prev_stamp = prev
+            .as_ref()
+            .and_then(|(f, _, _)| crate::diag_log::first_stamp(f));
         self.buf.clear();
         self.unscanned = 0;
         self.pos = FilePos::Done;
@@ -539,19 +573,75 @@ impl<'a> Files<'a> {
             return;
         };
         let list = listing(dir);
-        let next = list
-            .iter()
-            .position(|f| *f == id)
-            .and_then(|i| list.get(i + 1).copied());
-        if let Some(next) = next
-            && let Some(f) = open(dir, next)
-        {
-            let len = f.metadata().map_or(0, |m| m.len());
-            self.file = Some((f, next));
-            self.buf_start = len;
-            self.pos = FilePos::At(next, len);
+        let Some(pos) = list.iter().position(|f| *f == id) else {
+            // If `edge.log.1` was already read to byte 0 and pruned right before `next_file`,
+            // no older rotated file ever existed.
+            if !list.is_empty() && prev_num != Some(1) {
+                self.removed_after = Some(prev_stamp);
+            }
+            return;
+        };
+        if let Some(next) = list.get(pos + 1).copied() {
+            match open(dir, next) {
+                OpenFile::Opened(f, num) => {
+                    let len = f.metadata().map_or(0, |m| m.len());
+                    self.file = Some((f, next, num));
+                    self.buf_start = len;
+                    self.pos = FilePos::At(next, len);
+                }
+                OpenFile::Missing => {
+                    self.removed_after = Some(prev_stamp);
+                }
+                OpenFile::Unreadable => {}
+            }
         }
     }
+
+    /// Whether a file that disappeared mid-scan could overlap `from`.
+    fn removed_in_range(&self, from: Option<Timestamp>) -> bool {
+        let Some(prev_stamp) = self.removed_after else {
+            return false;
+        };
+        let Some(from) = from else {
+            return true;
+        };
+        if self.dir.is_some_and(is_undated) {
+            return false;
+        }
+        prev_stamp.is_none_or(|oldest| from < oldest)
+    }
+}
+
+fn is_undated(dir: &Path) -> bool {
+    !matches!(
+        fs::symlink_metadata(dir.join(crate::diag_log::UNDATED)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+/// Whether retention has confirmedly removed rotated files older than the oldest kept file in
+/// `dir` and `from` reaches into the removed range (or `from` is `None`, asking for all kept
+/// lines). When `from` is set, refuses to guess from an undated directory or when `from` is
+/// within the oldest kept file; when `from` is `None`, a missing `edge.log.1` with a higher
+/// rotated file present confirms removal regardless of timestamps.
+fn confirmed_retention_removed(dir: &Path, from: Option<Timestamp>) -> bool {
+    let Some(oldest_path) = crate::diag_log::oldest_pruned(dir) else {
+        return false;
+    };
+    let Some(from) = from else {
+        return true;
+    };
+    if is_undated(dir) {
+        return false;
+    }
+    let Ok(f) = OpenOptions::new()
+        .read(true)
+        .custom_flags(fsutil::o_nofollow())
+        .open(oldest_path)
+    else {
+        return false;
+    };
+    crate::diag_log::first_stamp(&f).is_some_and(|oldest| from < oldest)
 }
 
 /// The page `q` asks for: lines from the files in `dir` (none when `None`: the SSD isn't passing)
@@ -571,14 +661,14 @@ fn page_from(buffer: &Buffer, dir: Option<&Path>, q: &Query, scan: u64) -> Resul
         .as_deref()
         .map(|c| Cursor::decode(c).ok_or(BadCursor))
         .transpose()?;
-    let mut gap = None;
+    let mut gaps = Vec::new();
     let bound = match cursor {
         None => u64::MAX,
         Some(c) if c.run == buffer.run => c.mem,
         Some(c) => {
             // This run's lines are all newer than an earlier run's cursor; its own are gone.
             if c.mem != 0 {
-                gap = Some(Gap::Restarted);
+                gaps.push(Gap::Restarted);
             }
             0
         }
@@ -586,7 +676,7 @@ fn page_from(buffer: &Buffer, dir: Option<&Path>, q: &Query, scan: u64) -> Resul
     let snap = buffer.older(bound, &filter, limit);
     let (mut files, removed) = Files::new(dir, cursor.map(|c| c.file), scan);
     if removed {
-        gap = Some(Gap::Removed);
+        gaps.push(Gap::Removed);
     }
 
     let mut held = snap.lines.into_iter().peekable();
@@ -639,11 +729,22 @@ fn page_from(buffer: &Buffer, dir: Option<&Path>, q: &Query, scan: u64) -> Resul
         };
         items.push(line);
     }
+    // Report confirmed retention expiry once when this page reaches the oldest retained file
+    // (including page 1 and empty searches), without guessing when no rotated file was removed.
+    let files_finished = cursor.map(|c| c.file) != Some(FilePos::Done) && files.position() == FilePos::Done;
+    if !gaps.contains(&Gap::Removed)
+        && (files.removed_in_range(q.from)
+            || (files_finished
+                && !files.reached_first_rotated
+                && files.dir.is_some_and(|d| confirmed_retention_removed(d, q.from))))
+    {
+        gaps.push(Gap::Removed);
+    }
     // Said on the page that reaches the buffer's oldest line held (its next cursor holds none of
     // the buffer's, so it's said once), and only when the dropped lines were the cursor's to read.
     let held_left = held.peek().is_some();
-    if !held_left && gap.is_none() && snap.dropped && snap.bound > 0 {
-        gap = Some(Gap::Dropped);
+    if !held_left && snap.dropped && snap.bound > 0 {
+        gaps.push(Gap::Dropped);
     }
     let next_cursor = more.then(|| {
         Cursor {
@@ -658,7 +759,7 @@ fn page_from(buffer: &Buffer, dir: Option<&Path>, q: &Query, scan: u64) -> Resul
     Ok(Page {
         items,
         next_cursor,
-        gap,
+        gaps,
     })
 }
 
@@ -799,7 +900,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(texts(&p), ["line 0"]);
-        assert_eq!((p.next_cursor, p.gap), (None, None));
+        assert_eq!((p.next_cursor, p.gaps), (None, Vec::new()));
 
         let warn = Query {
             severity: Some(Severity::Warn),
@@ -820,13 +921,13 @@ mod tests {
         }
         let p = page_from(&small, None, &q(Source::Edge, 10, None), SCAN_BYTES).unwrap();
         assert_eq!(texts(&p), ["line 4", "line 3", "line 2"]);
-        assert_eq!(p.gap, Some(Gap::Dropped));
+        assert_eq!(p.gaps, vec![Gap::Dropped]);
         // Not while older lines are still to come.
         assert_eq!(
             page_from(&small, None, &q(Source::Edge, 2, None), SCAN_BYTES)
                 .unwrap()
-                .gap,
-            None
+                .gaps,
+            Vec::new()
         );
     }
 
@@ -844,7 +945,7 @@ mod tests {
         now.push_with(|| at, b" INFO c");
         let p = page_from(&now, None, &q(Source::Edge, 10, Some(&c)), SCAN_BYTES).unwrap();
         assert!(p.items.is_empty() && p.next_cursor.is_none(), "{p:?}");
-        assert_eq!(p.gap, Some(Gap::Restarted));
+        assert_eq!(p.gaps, vec![Gap::Restarted]);
         assert_eq!(
             page_from(&now, None, &q(Source::Edge, 1, Some("nope")), SCAN_BYTES),
             Err(BadCursor)
@@ -876,7 +977,7 @@ mod tests {
         loop {
             let p = page_from(&b, Some(dir), &q(Source::Edge, 2, cursor.as_deref()), SCAN_BYTES).unwrap();
             seen.extend(p.items.iter().map(|l| l.text.clone()));
-            assert_eq!(p.gap, None);
+            assert!(p.gaps.is_empty(), "{:?}", p.gaps);
             match p.next_cursor {
                 Some(c) => cursor = Some(c),
                 None => break,
@@ -919,13 +1020,13 @@ mod tests {
         append(&dir.join(FILE), &[(4, " INFO four")]);
         let p = page_from(&b, Some(dir), &q(Source::Edge, 10, Some(&c)), SCAN_BYTES).unwrap();
         assert_eq!(texts(&p), ["two", "one"]);
-        assert_eq!(p.gap, None);
+        assert!(p.gaps.is_empty());
         // Retention deletes the cursor's file.
         fs::remove_file(dir.join("edge.log.2")).unwrap();
         fs::remove_file(dir.join("edge.log.1")).unwrap();
         let p = page_from(&b, Some(dir), &q(Source::Edge, 10, Some(&c)), SCAN_BYTES).unwrap();
         assert!(p.items.is_empty() && p.next_cursor.is_none(), "{p:?}");
-        assert_eq!(p.gap, Some(Gap::Removed));
+        assert_eq!(p.gaps, vec![Gap::Removed]);
     }
 
     #[test]
@@ -1056,11 +1157,11 @@ mod tests {
         let c = p.next_cursor.unwrap();
         let p = page_from(&b, None, &q(Source::Edge, 10, Some(&c)), SCAN_BYTES).unwrap();
         // Nothing to read now; the buffer's drops weren't this cursor's lines to read.
-        assert!(p.items.is_empty() && p.gap.is_none(), "{p:?}");
+        assert!(p.items.is_empty() && p.gaps.is_empty(), "{p:?}");
         // Back: the same cursor goes on in the files.
         let p = page_from(&b, Some(dir), &q(Source::Edge, 10, Some(&c)), SCAN_BYTES).unwrap();
         assert_eq!(texts(&p), ["two", "one"]);
-        assert_eq!(p.gap, None);
+        assert!(p.gaps.is_empty());
     }
 
     #[test]
@@ -1074,7 +1175,7 @@ mod tests {
         }
         let p = page_from(&b, Some(dir), &q(Source::Edge, 2, None), SCAN_BYTES).unwrap();
         assert_eq!(texts(&p), ["memory", "memory"]);
-        assert_eq!(p.gap, Some(Gap::Dropped));
+        assert_eq!(p.gaps, vec![Gap::Dropped]);
         let p = page_from(
             &b,
             Some(dir),
@@ -1082,7 +1183,7 @@ mod tests {
             SCAN_BYTES,
         )
         .unwrap();
-        assert_eq!((texts(&p), p.gap), (vec!["file"], None));
+        assert_eq!((texts(&p), p.gaps.as_slice()), (vec!["file"], &[][..]));
 
         // A held line of another source left over: said once all the same.
         append(&dir.join(FILE), &[(2, " INFO file 2")]);
@@ -1091,7 +1192,10 @@ mod tests {
         b.push_with(|| ts("2026-12-10T10:00:06Z"), b"picket-edge-helper: INFO memory");
         b.push_with(|| ts("2026-12-10T10:00:07Z"), b" INFO memory");
         let p = page_from(&b, Some(dir), &q(Source::Edge, 1, None), SCAN_BYTES).unwrap();
-        assert_eq!((texts(&p), p.gap), (vec!["memory"], Some(Gap::Dropped)));
+        assert_eq!(
+            (texts(&p), p.gaps.as_slice()),
+            (vec!["memory"], &[Gap::Dropped][..])
+        );
         let p = page_from(
             &b,
             Some(dir),
@@ -1099,7 +1203,7 @@ mod tests {
             SCAN_BYTES,
         )
         .unwrap();
-        assert_eq!((texts(&p), p.gap), (vec!["file 2"], None));
+        assert_eq!((texts(&p), p.gaps.as_slice()), (vec!["file 2"], &[][..]));
     }
 
     #[test]
@@ -1155,5 +1259,131 @@ mod tests {
         assert_eq!(Cursor::decode("1.2.3.4"), None);
         assert_eq!(Cursor::decode("1.2.-.4"), None);
         assert_eq!(Cursor::decode("1.2.3.4.5.6"), None);
+    }
+
+    #[test]
+    fn confirmed_retention_expiry_is_reported_on_last_page_and_empty_searches_without_guessing() {
+        let d = log_dir();
+        let dir = d.path();
+        // Only edge.log.2 and edge.log remain: edge.log.1 was removed by retention.
+        append(
+            &dir.join("edge.log.2"),
+            &[(10, " INFO ten"), (11, " INFO eleven")],
+        );
+        append(&dir.join(FILE), &[(20, " INFO twenty")]);
+        let b = Buffer::new(BUFFER_BYTES);
+
+        // No `from`: reaches oldest kept file -> confirmed Removed.
+        let p = page_from(&b, Some(dir), &q(Source::Edge, 10, None), SCAN_BYTES).unwrap();
+        assert_eq!(texts(&p), ["twenty", "eleven", "ten"]);
+        assert_eq!(p.gaps, vec![Gap::Removed]);
+
+        // `from` earlier than oldest kept line (10s), with an empty search -> confirmed Removed.
+        let empty_old = Query {
+            from: Some(ts("2026-12-10T10:00:05Z")),
+            text: Some("no-such-match".into()),
+            ..q(Source::Edge, 10, None)
+        };
+        let p = page_from(&b, Some(dir), &empty_old, SCAN_BYTES).unwrap();
+        assert!(p.items.is_empty());
+        assert_eq!(p.gaps, vec![Gap::Removed]);
+
+        // `from` at or after oldest kept line (10s) -> within kept range, no gap reported.
+        let within = Query {
+            from: Some(ts("2026-12-10T10:00:10Z")),
+            text: Some("no-such-match".into()),
+            ..q(Source::Edge, 10, None)
+        };
+        let p = page_from(&b, Some(dir), &within, SCAN_BYTES).unwrap();
+        assert!(p.items.is_empty());
+        assert!(p.gaps.is_empty());
+
+        // Undated directory: explicit `from` does not guess from untrusted timestamps, while an
+        // unbounded query (`from == None`) still confirms `edge.log.1` was removed.
+        fs::write(dir.join(crate::diag_log::UNDATED), b"").unwrap();
+        let p = page_from(&b, Some(dir), &empty_old, SCAN_BYTES).unwrap();
+        assert!(p.gaps.is_empty());
+        let p = page_from(&b, Some(dir), &q(Source::Edge, 10, None), SCAN_BYTES).unwrap();
+        assert_eq!(p.gaps, vec![Gap::Removed]);
+        fs::remove_file(dir.join(crate::diag_log::UNDATED)).unwrap();
+
+        // While paging before reaching the oldest kept file, page 1 has no gap; page 2 has Removed.
+        let p1 = page_from(&b, Some(dir), &q(Source::Edge, 1, None), SCAN_BYTES).unwrap();
+        assert_eq!((texts(&p1), p1.gaps.as_slice()), (vec!["twenty"], &[][..]));
+        let p2 = page_from(
+            &b,
+            Some(dir),
+            &q(Source::Edge, 10, p1.next_cursor.as_deref()),
+            SCAN_BYTES,
+        )
+        .unwrap();
+        assert_eq!(
+            (texts(&p2), p2.gaps.as_slice()),
+            (vec!["eleven", "ten"], &[Gap::Removed][..])
+        );
+
+        // Exhausting both pruned files and an overflowing memory buffer on the same page reports
+        // both Removed and Dropped without losing either warning.
+        let small = Buffer::new(2 * (" INFO memory".len() + LINE_OVERHEAD));
+        for _ in 0..4 {
+            small.push_with(|| ts("2026-12-10T10:00:15Z"), b" INFO memory");
+        }
+        let p = page_from(&small, Some(dir), &q(Source::Edge, 20, None), SCAN_BYTES).unwrap();
+        assert_eq!(p.gaps, vec![Gap::Removed, Gap::Dropped]);
+
+        // An earlier-run cursor that also finishes pruned files reports both Restarted and Removed.
+        let earlier = Buffer::new(BUFFER_BYTES);
+        earlier.push_with(|| ts("2026-12-10T10:00:15Z"), b" INFO mem-old");
+        let first = page_from(&earlier, Some(dir), &q(Source::Edge, 1, None), SCAN_BYTES).unwrap();
+        let restarted_buf = Buffer::new(BUFFER_BYTES);
+        let p = page_from(
+            &restarted_buf,
+            Some(dir),
+            &q(Source::Edge, 10, first.next_cursor.as_deref()),
+            SCAN_BYTES,
+        )
+        .unwrap();
+        assert_eq!(p.gaps, vec![Gap::Restarted, Gap::Removed]);
+
+        // When edge.log.1 still exists (nothing pruned), even an old `from` reports no gap.
+        append(&dir.join("edge.log.1"), &[(8, " INFO eight")]);
+        let p = page_from(&b, Some(dir), &empty_old, SCAN_BYTES).unwrap();
+        assert!(p.gaps.is_empty());
+
+        // Mid-scan disappearance respects `from` and `UNDATED`, and pruning `edge.log.1` after
+        // reading it to byte 0 never falsely claims an older file disappeared.
+        let mut f = Files::new(Some(dir), None, SCAN_BYTES).0;
+        f.removed_after = Some(Some(ts("2026-12-10T10:00:10Z")));
+        assert!(f.removed_in_range(None));
+        assert!(f.removed_in_range(Some(ts("2026-12-10T10:00:09Z"))));
+        assert!(!f.removed_in_range(Some(ts("2026-12-10T10:00:10Z"))));
+        fs::write(dir.join(crate::diag_log::UNDATED), b"").unwrap();
+        assert!(!f.removed_in_range(Some(ts("2026-12-10T10:00:09Z"))));
+        assert!(f.removed_in_range(None));
+        fs::remove_file(dir.join(crate::diag_log::UNDATED)).unwrap();
+
+        let id1 = FileId::of(&fs::symlink_metadata(dir.join("edge.log.1")).unwrap());
+        let (mut f1, removed) = Files::new(Some(dir), Some(FilePos::At(id1, 0)), SCAN_BYTES);
+        assert!(!removed);
+        fs::remove_file(dir.join("edge.log.1")).unwrap();
+        f1.next_file(id1);
+        assert!(
+            !f1.removed_in_range(None),
+            "pruning edge.log.1 after reading it must not invent an older file"
+        );
+
+        // An unreadable older rotated file must NOT be misclassified as retention removal.
+        let p_unreadable = dir.join("edge.log.1");
+        append(&p_unreadable, &[(5, " INFO unreadable")]);
+        fs::set_permissions(&p_unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::File::open(&p_unreadable).is_err() {
+            let p = page_from(&b, Some(dir), &q(Source::Edge, 20, None), SCAN_BYTES).unwrap();
+            assert!(
+                !p.gaps.contains(&Gap::Removed),
+                "permission error must not report Gap::Removed: {:?}",
+                p.gaps
+            );
+        }
+        fs::set_permissions(&p_unreadable, fs::Permissions::from_mode(0o644)).unwrap();
     }
 }

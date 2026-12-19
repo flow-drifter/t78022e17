@@ -51,6 +51,7 @@ const ALL_PAGES = [
 const LIVE_CONNECTED_PAGES = new Set([
   "overview",
   "health",
+  "queries",
   "alerts",
   "clients",
   "unifi",
@@ -235,19 +236,19 @@ async function installLiveCoreStub(page, { startSignedIn = false } = {}) {
         id: 1,
         kind: "edge_offline",
         dedupe_key: "edge_offline:gw-1",
+        type: "operational",
         severity: "critical",
         area: "health",
         state: "open",
         resolved_by_hand: false,
         title: "Workshop gateway offline",
-        summary: "Gateway gw-1 stopped reporting",
-        detail: { edge: "gw-1" },
+        details: { edge: "gw-1" },
         edge: "gw-1",
-        resource_kind: "edge",
-        resource_id: "gw-1",
+        bundle: null,
+        feed: null,
+        feed_provider: null,
         first_seen: "2026-11-24T01:00:00Z",
         last_seen: "2026-11-24T02:00:00Z",
-        resolved_at: null,
         count: 1,
       },
     ],
@@ -393,22 +394,93 @@ async function installLiveCoreStub(page, { startSignedIn = false } = {}) {
     if (apiPath === "/alerts" && req.method() === "GET") {
       return json(200, { items: state.alerts, next_cursor: null });
     }
+    if (apiPath === "/alerts/counts" && req.method() === "GET") {
+      const stateParam = url.searchParams.get("state");
+      const matching = stateParam ? state.alerts.filter((a) => a.state === stateParam) : state.alerts;
+      return json(200, {
+        total: matching.length,
+        by_severity: {
+          critical: matching.filter((a) => a.severity === "critical").length,
+          warning: matching.filter((a) => a.severity === "warning").length,
+          info: matching.filter((a) => a.severity === "info").length,
+        },
+        by_area: {
+          traffic: matching.filter((a) => a.area === "traffic").length,
+          lists: matching.filter((a) => a.area === "lists").length,
+          health: matching.filter((a) => a.area === "health").length,
+        },
+        by_kind: {},
+      });
+    }
+    if (apiPath === "/alert-kinds" && req.method() === "GET") {
+      return json(200, [
+        {
+          kind: "edge_offline",
+          title: "Gateway offline",
+          description: "A gateway has stopped sending heartbeats.",
+          area: "health",
+          from_query_records: false,
+          keeps_evidence: false,
+          resolves: { how: "condition", condition: null, when: null },
+          boundary: null,
+          delay: {
+            applicable: false,
+            default_s: null,
+            effective_s: null,
+            overridden: false,
+            min_s: null,
+            max_s: null,
+            measures: null,
+          },
+        },
+      ]);
+    }
     if (apiPath.startsWith("/alerts/") && req.method() === "GET") {
       const id = Number(apiPath.slice("/alerts/".length));
       const found = state.alerts.find((a) => a.id === id);
       if (!found) return json(404, { error: { code: "not_found", message: "alert not found" } });
       return json(200, {
         alert: found,
+        device_id: null,
+        device_context: null,
         history: [
           {
             at: "2026-11-24T01:00:00Z",
-            event: "opened",
-            by_hand: false,
-            summary: found.summary,
-            detail: found.detail,
+            change: "raised",
+            detail: found.details ?? null,
           },
         ],
+        history_dropped: 0,
       });
+    }
+    if (apiPath === "/coverage" && req.method() === "GET") {
+      return json(200, {
+        query_logs: { retained_from: null, retention_s: 604800, sample_s: null },
+        dnssec_results: { retained_from: null, retention_s: 604800, sample_s: null },
+        metrics: { retained_from: null, retention_s: 2592000, sample_s: 300 },
+        alerts: { retained_from: null, retention_s: null, sample_s: null },
+      });
+    }
+    if (apiPath === "/logs" && req.method() === "GET") {
+      return json(200, { items: [], next_cursor: null });
+    }
+    if (apiPath === "/logs/totals" && req.method() === "GET") {
+      return json(200, {
+        total: 0,
+        by_decision: { allow: 0, block: 0, rewrite: 0, refused: 0, servfail: 0 },
+        complete: true,
+        from: url.searchParams.get("from") ?? "2026-11-23T01:00:00Z",
+        to: url.searchParams.get("to") ?? "2026-11-24T01:00:00Z",
+        over_time: [],
+        step_s: 300,
+        most: { names: [], blocked_names: [], devices: [], profiles: [] },
+      });
+    }
+    if (apiPath === "/unifi/known-devices" && req.method() === "GET") {
+      return json(200, []);
+    }
+    if (apiPath === "/allow-grants" && req.method() === "GET") {
+      return json(200, { items: [], next_cursor: null });
     }
     if (apiPath === "/edges" && req.method() === "GET") {
       return json(200, {
@@ -495,7 +567,7 @@ async function installLiveCoreStub(page, { startSignedIn = false } = {}) {
     if (apiPath === "/profiles" && req.method() === "GET") {
       return json(200, { items: [{ id: "default", name: "Default" }], next_cursor: null });
     }
-    if ((apiPath === "/queues" || apiPath === "/alert-kinds") && req.method() === "GET") {
+    if (apiPath === "/queues" && req.method() === "GET") {
       return json(200, []);
     }
     if (
@@ -526,14 +598,6 @@ async function installLiveCoreStub(page, { startSignedIn = false } = {}) {
         heavy_running: null,
       });
     }
-    if (apiPath === "/coverage" && req.method() === "GET") {
-      return json(200, {
-        query_logs: { retained_from: null, retention_s: 259200, sample_s: null },
-        metrics: { retained_from: null, retention_s: 259200, sample_s: 30 },
-        alerts: { retained_from: null, retention_s: 5184000, sample_s: null },
-        dnssec_results: { retained_from: null, retention_s: 259200, sample_s: null },
-      });
-    }
     if (apiPath === "/metrics" && req.method() === "GET") {
       return json(200, {
         step_s: 300,
@@ -552,17 +616,11 @@ async function installLiveCoreStub(page, { startSignedIn = false } = {}) {
     if (apiPath === "/devices" && req.method() === "GET") {
       return json(200, { items: [], total: 0, complete: true, next_cursor: null });
     }
-    if (apiPath === "/logs/totals" && req.method() === "GET") {
-      return json(200, {
-        total: 0,
-        by_decision: { allow: 0, block: 0, refused: 0, rewrite: 0, servfail: 0 },
-        complete: true,
-        from: "2026-11-23T01:00:00Z",
-        to: "2026-11-24T01:00:00Z",
-        over_time: [],
-        step_s: 300,
-        most: { names: [], blocked_names: [], devices: [], profiles: [] },
-      });
+    if (apiPath === "/diagnostics/sources" && req.method() === "GET") {
+      return json(200, [
+        { id: "core", kind: "core", name: "Picket Core", online: true, available: true, last_seen: null, diag_log: null },
+        { id: "gw-1", kind: "edge", name: "Workshop Gateway", online: true, available: true, last_seen: "2026-11-24T02:00:00Z", diag_log: null },
+      ]);
     }
     if (apiPath === "/lookup-modules" && req.method() === "GET") {
       return json(200, []);
@@ -644,7 +702,7 @@ async function installLiveCoreStub(page, { startSignedIn = false } = {}) {
           },
         ],
         next_cursor: null,
-        gap: null,
+        gaps: [],
       });
     }
     return json(404, { error: { code: "not_found", message: "not found" } });
@@ -759,6 +817,7 @@ test("live ui/dist verifies route parity across all 26 routes, prototype safety,
     for (const [routePath, heading] of [
       ["/overview", "Overview"],
       ["/health", "System status"],
+      ["/queries", "Queries"],
       ["/alerts", "Alerts"],
       ["/clients", "Client Devices"],
       ["/unifi", "UniFi Devices"],
@@ -828,7 +887,8 @@ test("live ui/dist handles real Core writes, 422 inline errors, theme saves, WS 
     id: 2,
     dedupe_key: "edge_offline:gw-2",
     title: "Live WS pushed alert",
-    summary: "Gateway gw-2 disconnected",
+    details: { edge: "gw-2" },
+    edge: "gw-2",
   });
   const activeWs = live.sockets.at(-1);
   assert.ok(activeWs, "expected active WebSocket connection");

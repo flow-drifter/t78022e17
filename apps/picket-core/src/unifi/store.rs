@@ -206,7 +206,7 @@ pub fn generation(c: &Connection, edge: &str) -> rusqlite::Result<Option<String>
     .optional()
 }
 
-fn snapshots(c: &Connection) -> rusqlite::Result<Vec<SnapshotRow>> {
+pub(super) fn snapshots(c: &Connection) -> rusqlite::Result<Vec<SnapshotRow>> {
     let mut st = c.prepare(
         "SELECT s.site_id, s.name, s.descr, s.read_id, s.observed_at, coalesce(r.cap_adoption, 0), s.body_json,
             s.max_age_s, s.edge_id

@@ -541,6 +541,31 @@
   "keeps_evidence": false
  },
  {
+  "kind": "temporary_allow_refused",
+  "title": "Temporary allow refused",
+  "description": "A requested temporary allow was refused because a governing profile no longer permits temporary allows, the device moved, or the edge reached its temporary-allow capacity.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised when a requested temporary allow is refused by an edge or by a profile change."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "by_hand",
+   "condition": null,
+   "when": null
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
   "kind": "edge_fw_drift",
   "title": "Firewall rules drifting",
   "description": "An edge reports its firewall rules keep differing from what Picket set.",

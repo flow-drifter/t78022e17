@@ -18,6 +18,7 @@ import {
   type OverviewDnsBucket,
   type OverviewDnsSummary,
 } from "@/features/status/metrics";
+import { displayText, flaggedDomainsOf } from "@/lib/defang";
 import { escapeControl } from "@/lib/text";
 import { ChartFilters, ChartTotal } from "../../console/chart-filters";
 import { ChangeChart, ChartBars, type ChartPart, type ChartPoint } from "../../console/charts";
@@ -194,6 +195,7 @@ function NeedsAttentionCard({ go }: Readonly<{ go: Go }>) {
     });
     return items;
   }, [alertsQuery.data]);
+  const flagged = useMemo(() => flaggedDomainsOf(openAlerts), [openAlerts]);
 
   const alertLinkLabel = openAlerts.length === 1 ? "View 1 alert" : `View all ${fmt(openAlerts.length)} alerts`;
 
@@ -243,7 +245,7 @@ function NeedsAttentionCard({ go }: Readonly<{ go: Go }>) {
           <a key={a.id} className="attention" {...go.link("alerts", String(a.id))}>
             <AlertIcon severity={asSeverity(a.severity)} state={a.state} />
             <span>
-              {escapeControl(a.title)}
+              {displayText(a.title, flagged)}
               <small>{relativeTime(a.last_seen, undefined, { inline: true })}</small>
             </span>
           </a>

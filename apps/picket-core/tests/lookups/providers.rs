@@ -655,3 +655,267 @@ async fn core_call_durations_are_charted() {
         "{line}"
     );
 }
+
+/// `lookup_provider_down` refreshes retry times and per-sender pause state in place while open
+/// without incrementing `count`, filters expired Core `paused_until`, and exposes per-sender pause
+/// and open `alert_id` via `GET lookup-providers/{id}/status`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lookup_provider_down_refreshes_retry_time_and_per_sender_status_in_place() {
+    let module = ScriptedModule::new("http_json", |_, _, n| {
+        Box::pin(async move {
+            match n {
+                0 => Err(LookupError::Rejected {
+                    retry_after: Some(Duration::from_secs(2)),
+                }),
+                1 => Err(LookupError::Rejected {
+                    retry_after: Some(Duration::from_secs(3)),
+                }),
+                _ => Ok(Answer {
+                    verdict: Verdict::Clean,
+                    detail: None,
+                }),
+            }
+        })
+    });
+    let s = Setup::new(
+        http_json(json!({})),
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "after_answer"}]}),
+        module,
+    )
+    .await;
+    // Set lookup_provider_down delay to 0s so the alert opens immediately when paused.
+    let r = common::bundles::ui(&s.c, reqwest::Method::PUT, "/settings")
+        .json(&json!({"alerts": {"delays": {"lookup_provider_down": "0s"}}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), reqwest::StatusCode::OK);
+
+    let (mut ws, _) = s.edge.session(common::edge::hello("b1")).await;
+    let edge_id = s.edge.id.clone();
+    let seen = |up: u64| {
+        let st = s.c.state.clone();
+        let e = edge_id.clone();
+        async move {
+            st.edges
+                .hub
+                .live(&e)
+                .heartbeat
+                .as_ref()
+                .is_some_and(|h| h.up_ms == up)
+        }
+    };
+    lookup_beat(&mut ws, 0, 0, 1_000).await;
+    wait_for("baseline heartbeat", 10, || seen(1_000)).await;
+
+    // Trigger first rejection (retry_after ~1s) -> opens one alert with Core retry time.
+    s.post(vec![s.query("pause-one.example.org")]).await;
+    wait_for("first rejection pause", 10, || async {
+        s.module.calls() >= 1
+            && s.c
+                .state
+                .lookups
+                .client("q9")
+                .and_then(|c| c.paused_until())
+                .is_some()
+    })
+    .await;
+    picket_core::lookups::sample_once(&s.c.state).await.unwrap();
+    let alert1 =
+        s.c.state
+            .alerts
+            .get_by_key("lookup_provider_down:q9")
+            .await
+            .unwrap()
+            .expect("lookup_provider_down raised");
+    assert_eq!(alert1.state, picket_core::alerts::AlertState::Open);
+    assert_eq!(alert1.count, 1);
+    assert_eq!(alert1.details["paused_on_core"], json!(true));
+    assert_eq!(alert1.details["paused_on_edges"], json!([]));
+    let retry1 = alert1.details["paused_until"]
+        .as_str()
+        .expect("paused_until recorded")
+        .to_owned();
+
+    // Sampling again while the same pause holds keeps the exact cached retry timestamp.
+    picket_core::lookups::sample_once(&s.c.state).await.unwrap();
+    let alert1_stable =
+        s.c.state
+            .alerts
+            .get_by_key("lookup_provider_down:q9")
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(alert1_stable.details["paused_until"], json!(retry1));
+
+    let (st, status1) = common::bundles::get(&s.c, "/lookup-providers/q9/status").await;
+    assert_eq!(st, 200, "{status1}");
+    assert_eq!(status1["open_alert_id"], json!(alert1.id));
+    let core_inst = status1["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["where"] == "core")
+        .unwrap();
+    assert_eq!(core_inst["state"], json!("rate_limited"));
+    assert!(core_inst["retry_at"].is_string(), "{core_inst}");
+
+    // Wait for probe -> second rejection (~3s) AND edge reports rate_limited -> refreshes alert in place.
+    wait_for("second rejection pause", 10, || async {
+        s.module.calls() >= 2
+            && s.c
+                .state
+                .lookups
+                .client("q9")
+                .and_then(|c| c.paused_until())
+                .is_some()
+    })
+    .await;
+    {
+        let mut hb = common::edge::heartbeat("b1", Timestamp::now(), 31_000, 0);
+        hb["metrics"]["lookups"] = json!({
+            "q9": {"state": "rate_limited", "retry_after_s": 600, "paused": 5, "rejected": 2}
+        });
+        common::edge::send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+    }
+    wait_for("edge paused heartbeat", 10, || seen(31_000)).await;
+    picket_core::lookups::sample_once(&s.c.state).await.unwrap();
+
+    let alert2 =
+        s.c.state
+            .alerts
+            .get_by_key("lookup_provider_down:q9")
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(alert2.id, alert1.id);
+    assert_eq!(alert2.count, 1, "refreshed in place without counting a repeat");
+    assert_eq!(alert2.details["paused_on_core"], json!(true));
+    assert_eq!(alert2.details["paused_on_edges"], json!([edge_id]));
+    let retry2 = alert2.details["paused_until"]
+        .as_str()
+        .expect("updated paused_until")
+        .to_owned();
+    assert_ne!(retry2, retry1, "retry time refreshed on second pause");
+
+    let (_, status2) = common::bundles::get(&s.c, "/lookup-providers/q9/status").await;
+    let edge_inst = status2["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["where"] == edge_id)
+        .unwrap();
+    assert_eq!(edge_inst["state"], json!("rate_limited"));
+    assert!(edge_inst["retry_at"].is_string(), "{edge_inst}");
+
+    // Wait for third probe to succeed (clears Core pause) while edge pause stays fresh ->
+    // alert clears Core pause & stale Core paused_until, and carries the edge retry_at.
+    wait_for("Core pause clears after successful probe", 10, || async {
+        s.module.calls() >= 3
+            && s.c
+                .state
+                .lookups
+                .client("q9")
+                .and_then(|c| c.paused_until())
+                .is_none()
+    })
+    .await;
+    picket_core::lookups::sample_once(&s.c.state).await.unwrap();
+    let alert3 =
+        s.c.state
+            .alerts
+            .get_by_key("lookup_provider_down:q9")
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(alert3.count, 1);
+    assert_eq!(alert3.details["paused_on_core"], json!(false));
+    assert_eq!(alert3.details["paused_on_edges"], json!([edge_id]));
+    assert!(
+        alert3.details["paused_until"].is_null(),
+        "cleared Core paused_until must not remain in alert details: {}",
+        alert3.details
+    );
+    assert!(
+        alert3.details["retry_at"].is_string(),
+        "edge retry_after_s must populate retry_at while edge is rate-limited: {}",
+        alert3.details
+    );
+
+    // If the edge restarts under a new boot (`b2`) with fresh active state, status immediately
+    // reports active even before the next sampler run.
+    drop(ws);
+    let (mut ws2, _) = s.edge.session(common::edge::hello("b2")).await;
+    let mut fresh_hb = common::edge::heartbeat("b2", Timestamp::now(), 500, 0);
+    fresh_hb["metrics"]["lookups"] = json!({"q9": {"state": "active", "paused": 0, "rejected": 0}});
+    common::edge::send(&mut ws2, json!({"type": "heartbeat", "data": fresh_hb})).await;
+    wait_for("new boot heartbeat", 10, || {
+        let st = s.c.state.clone();
+        let e = edge_id.clone();
+        async move {
+            st.edges
+                .hub
+                .live(&e)
+                .heartbeat
+                .as_ref()
+                .is_some_and(|h| h.boot == "b2" && h.up_ms == 500)
+        }
+    })
+    .await;
+    let (_, status_restarted) = common::bundles::get(&s.c, "/lookup-providers/q9/status").await;
+    let edge_restarted = status_restarted["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["where"] == edge_id)
+        .unwrap();
+    assert_eq!(
+        edge_restarted["state"],
+        json!("active"),
+        "new boot must not inherit previous boot's pause: {edge_restarted}"
+    );
+
+    // Sampling during UP_GRACE (after the restarted edge cleared `down`, while `down_since` is
+    // still held) must preserve the failing-sender details rather than wiping them.
+    let during_grace = tokio::time::Instant::now() + Duration::from_secs(30);
+    picket_core::lookups::sample_at(&s.c.state, during_grace)
+        .await
+        .unwrap();
+    let alert_grace =
+        s.c.state
+            .alerts
+            .get_by_key("lookup_provider_down:q9")
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(alert_grace.state, picket_core::alerts::AlertState::Open);
+    assert_eq!(
+        alert_grace.details["paused_on_edges"],
+        json!([edge_id]),
+        "UP_GRACE tick must not wipe failing-sender details: {}",
+        alert_grace.details
+    );
+
+    // After edge pause clears past UP_GRACE, alert resolves while keeping its failing-sender
+    // details and status.open_alert_id becomes null.
+    let after_grace = during_grace + picket_core::lookups::UP_GRACE + Duration::from_secs(5);
+    picket_core::lookups::sample_at(&s.c.state, after_grace)
+        .await
+        .unwrap();
+    let alert4 =
+        s.c.state
+            .alerts
+            .get_by_key("lookup_provider_down:q9")
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(alert4.state, picket_core::alerts::AlertState::Resolved);
+    assert_eq!(
+        alert4.details["paused_on_edges"],
+        json!([edge_id]),
+        "resolved alert must keep failing-sender details: {}",
+        alert4.details
+    );
+    let (_, status3) = common::bundles::get(&s.c, "/lookup-providers/q9/status").await;
+    assert!(status3["open_alert_id"].is_null());
+}

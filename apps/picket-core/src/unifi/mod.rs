@@ -811,6 +811,48 @@ impl KnownDevices {
     }
 }
 
+/// The [`KnownDevices`] of the snapshots visible in `c`, reusing the cached instance when the
+/// snapshot read IDs match and otherwise parsing directly from `c` without disturbing the live
+/// caches.
+pub fn known_devices_in(state: &AppState, c: &rusqlite::Connection) -> CoreResult<Arc<KnownDevices>> {
+    let reads = store::snapshot_reads(c)?;
+    if let Ok(k) = state.unifi.known.lock()
+        && k.reads == reads
+    {
+        return Ok(k.clone());
+    }
+    let mut snapshots = BTreeMap::new();
+    for r in store::snapshots(c)? {
+        let inventory = state
+            .unifi
+            .parsed
+            .lock()
+            .ok()
+            .and_then(|m| {
+                m.get(&r.edge)
+                    .filter(|(id, _)| id == &r.read_id)
+                    .map(|(_, inv)| inv.clone())
+            })
+            .or_else(|| serde_json::from_str::<SiteInventory>(&r.body).ok().map(Arc::new));
+        let Some(inventory) = inventory else {
+            tracing::warn!(edge = %r.edge, "a stored UniFi snapshot doesn't parse");
+            continue;
+        };
+        snapshots.insert(
+            r.edge,
+            Snapshot {
+                site: r.site,
+                read_id: r.read_id,
+                observed_at: r.observed_at,
+                adoption: r.adoption,
+                max_age_s: r.max_age_s,
+                inventory,
+            },
+        );
+    }
+    Ok(Arc::new(KnownDevices::of(&snapshots)))
+}
+
 /// Returned when an unscoped UniFi device ID matches devices on more than one gateway.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AmbiguousDevice;

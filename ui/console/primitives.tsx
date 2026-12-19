@@ -30,7 +30,7 @@ import {
 } from "lucide-react";
 import { ActionHint } from "./hint";
 import { hasDraft } from "./drafts";
-import { alertTone, newKind, type Go, type Page, type SelectTab } from "./routes";
+import { alertTone, newKind, type Go, type LiveFilters, type Page, type SelectTab } from "./routes";
 
 export { ActionHint, alertTone };
 
@@ -516,6 +516,7 @@ export function LinkRow({
   page,
   id,
   search,
+  filters,
   label,
   showType,
   meta = showType ? linkType(page) : undefined,
@@ -525,13 +526,14 @@ export function LinkRow({
   page: Page;
   id?: string;
   search?: string;
+  filters?: LiveFilters;
   label: ReactNode;
   showType?: boolean;
   meta?: ReactNode;
   icon?: ReactNode;
 }) {
   return (
-    <a className="linkrow" {...go.link(page, id, search)}>
+    <a className="linkrow" {...go.link(page, id, search, undefined, undefined, filters)}>
       {icon}
       <span>{label}</span>
       {meta && <small>{meta}</small>}
@@ -571,6 +573,7 @@ export type ActionProps = {
   children: ReactNode;
   apply: () => void | Promise<void>;
   icon?: ReactNode;
+  onOpenChange?: (open: boolean) => void;
 };
 
 function errorText(err: unknown): string {
@@ -661,6 +664,7 @@ export function Action({
   danger = false,
   deletesRecord = false,
   icon,
+  onOpenChange,
 }: ActionProps & { danger?: boolean; deletesRecord?: boolean }) {
   const [open, setOpen] = useState(false);
   const [blocked, setBlocked] = useState(false);
@@ -693,6 +697,7 @@ export function Action({
         if (next) setBlocked(deletesRecord && hasDraft());
         setOpen(next);
         setError("");
+        onOpenChange?.(next);
       }}
     >
       <ActionHint hint={hint}>

@@ -1,0 +1,1230 @@
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import * as http from "@/api/http";
+import { makeQueryClient } from "@/lib/query-client";
+import { alertFrame } from "@/test/events";
+import { mockApi, reply, type Call } from "@/test/mock-api";
+import { openSocket, socket } from "@/test/sockets";
+import { LiveApp } from "./app";
+
+function renderLive(path: string) {
+  window.history.replaceState(null, "", path);
+  const qc = makeQueryClient({ retry: false });
+  return { qc, ...render(<LiveApp queryClient={qc} />) };
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe("live query investigations, timelines, expired logs, and coverage (#1004)", () => {
+  it("pins explicit UTC bounds, warns on partial coverage, applies would_block to totals/logs/export, and preserves exact trace & async_waterfall", async () => {
+    const savedBlobs: { name: string; text: string }[] = [];
+    vi.spyOn(http, "saveBlob").mockImplementation((blob, name) => {
+      void blob.text().then((text) => savedBlobs.push({ name, text }));
+    });
+
+    const recordId = "2026112401_e-home_boot1_42";
+    const exactTrace = {
+      spans: [
+        {
+          id: 0,
+          parent: null,
+          operation: "admission",
+          source: "listener",
+          outcome: "ok",
+          start_us: 0,
+          duration_us: 120,
+        },
+        {
+          id: 1,
+          parent: null,
+          operation: "resolution",
+          source: "cloudflare",
+          outcome: "answered",
+          start_us: 140,
+          duration_us: 1850,
+        },
+      ],
+      delivery: { start_us: 2000, end_us: 2150, outcome: "sent" },
+      truncated: true,
+    };
+    const exactAsync = {
+      spans: [
+        {
+          provider: "q9",
+          outcome: "block",
+          queued_us: 100,
+          start_us: 600,
+          end_us: 2800,
+          shared: true,
+          prior_failures: 1,
+        },
+      ],
+      truncated: true,
+    };
+
+    const logRow = {
+      id: recordId,
+      ts: "2026-11-24T01:30:00Z",
+      edge: "e-home",
+      boot: "boot1",
+      seq: 42,
+      listener: "lan",
+      proto: "udp",
+      source_addr: "192.0.2.15",
+      device: "aa:bb:cc:dd:ee:01",
+      device_key: "mac:aa:bb:cc:dd:ee:01",
+      mac: "aa:bb:cc:dd:ee:01",
+      network: "net-lan",
+      profile: "family",
+      selected: "network_profile",
+      assignment: "asgn-99",
+      refusal: null,
+      qname: "bad.evil.example",
+      qtype: "A",
+      rcode: "NOERROR",
+      decision: "allow",
+      reason: { kind: "bundle", bundle: "block-common", stage: "query" },
+      answers: ["198.51.100.7"],
+      cname: [],
+      targets: [],
+      tc: false,
+      do: true,
+      truncated: false,
+      answer_missing: false,
+      incomplete: false,
+      answer_id: "ans-42",
+      wire_check: "mismatch",
+      cold_check: "missed",
+      cold_unchecked: ["cold-sec"],
+    };
+
+    const api = mockApi([
+      {
+        method: "GET",
+        path: "/coverage",
+        body: {
+          query_logs: { retained_from: "2026-11-24T01:00:00Z", retention_s: 86400, sample_s: null },
+          dnssec_results: { retained_from: "2026-11-24T01:00:00Z", retention_s: 86400, sample_s: null },
+          metrics: { retained_from: "2026-11-20T00:00:00Z", retention_s: 2592000, sample_s: 300 },
+          alerts: { retained_from: null, retention_s: null, sample_s: null },
+        },
+      },
+      {
+        method: "GET",
+        path: "/alerts",
+        body: {
+          items: [
+            {
+              id: 500,
+              kind: "category_blocked",
+              dedupe_key: "category_blocked:evil.example",
+              title: "Blocked bad.evil.example",
+              type: "security",
+              area: "traffic",
+              severity: "critical",
+              edge: "e-home",
+              bundle: "block-common",
+              feed: null,
+              feed_provider: null,
+              first_seen: "2026-11-24T01:00:00Z",
+              last_seen: "2026-11-24T01:30:00Z",
+              count: 3,
+              state: "open",
+              resolved_by_hand: false,
+              details: { name: "evil.example" },
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/edges",
+        body: {
+          items: [
+            {
+              id: "e-home",
+              name: "Home gateway",
+              status: { edge: "e-home", online: true, last_seen: "2026-11-24T01:35:00Z", conditions: [] },
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/bundles",
+        body: {
+          items: [
+            { id: "block-common", name: "Block common", purpose: "block", feeds: [] },
+            { id: "trial-strict", name: "Trial strict", purpose: "block", feeds: [] },
+          ],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/unifi/known-devices",
+        body: [
+          { id: "dev-tablet", edge: "e-home", mac: "aa:bb:cc:dd:ee:01", name: "Family tablet", unifi_device: false },
+        ],
+      },
+      {
+        method: "GET",
+        path: "/lookup-providers",
+        body: {
+          items: [{ id: "q9", name: "Quad9 Threat", module: "dns", category: "security" }],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/logs",
+        body: () => ({ items: [logRow], next_cursor: null }),
+      },
+      {
+        method: "GET",
+        path: "/logs/totals",
+        body: (c: Call) => ({
+          total: c.query.get("would_block") === "trial-strict" ? 1 : 9,
+          by_decision: { allow: 1, block: 0, rewrite: 0, refused: 0, servfail: 0 },
+          complete: true,
+          from: c.query.get("from") ?? "2026-11-24T00:00:00Z",
+          to: c.query.get("to") ?? "2026-11-24T02:00:00Z",
+          over_time: [],
+          step_s: 300,
+          most: null,
+        }),
+      },
+      {
+        method: "GET",
+        path: `/logs/${recordId}`,
+        body: {
+          ...logRow,
+          ctag: "family",
+          device_id: "dev-tablet",
+          device_context: {
+            at: "2026-11-24T01:30:00Z",
+            confidence: "high",
+            edge: "e-home",
+            flags: [],
+            identity: "mac",
+            location: "wireless",
+            mac: "aa:bb:cc:dd:ee:01",
+            membership: [],
+            name: "Family tablet",
+            neighbours: [],
+            network: "Home LAN",
+            parents: [],
+            record: recordId,
+            resolved_at: "2026-11-24T01:30:01Z",
+            essid: "HomeWiFi",
+          },
+          context: {
+            profile_selection: { listener: "lan", reason: "network_profile" },
+            policy: {
+              edge_config: "cfg-abcdef0123456789",
+              edge_config_recorded: "cfg-abcdef01234567",
+              bundles: {
+                "block-common": {
+                  head: null,
+                  recorded: "deadbeef01234567",
+                  partial: false,
+                },
+              },
+            },
+            since: { profile_changed: true, bundle_changed: ["block-common"], complete: false },
+          },
+          response: {
+            incomplete: false,
+            approximate: false,
+            records: ["bad.evil.example. 60 IN A 198.51.100.7"],
+            decoded: {
+              rcode: "NOERROR",
+              flags: ["qr", "rd", "ra"],
+              complete: true,
+              answer: [{ name: "bad.evil.example", ttl: 60, type: "A", data: "198.51.100.7" }],
+              authority: [],
+              additional: [{ name: ".", ttl: 0, type: "OPT", class: "IN", data: "udp=1232" }],
+            },
+          },
+          answer: {
+            answer_id: "ans-42",
+            records: ["bad.evil.example. 60 IN A 198.51.100.7"],
+            decoded: null,
+          },
+          attribution: {
+            state: "complete",
+            self_check: "ok",
+            self_check_reason: null,
+            unavailable: [],
+            decisive: [1, "block-common"],
+            matches: [{ feed: "manual-block", text: "||evil.example^", line: 7, format: "adblock", role: "decisive" }],
+          },
+          would_blocks: [{ bundle: "trial-strict", head: "1122334455667788", stage: "query", matches: [] }],
+          lookups: [
+            {
+              provider: "q9",
+              verdict: "block",
+              ms: 18,
+              reason: "malware",
+              source: "cache",
+              retry: false,
+              score: null,
+              detail: null,
+              timed_out: false,
+            },
+          ],
+          trace: exactTrace,
+          async_waterfall: exactAsync,
+        },
+      },
+      {
+        method: "GET",
+        path: "/bundles/block-common/explain",
+        refuses: true,
+        body: (c: Call) => {
+          if (c.query.get("head")) {
+            return reply(410, {
+              error: { code: "version_not_retained", message: "bundle version not retained" },
+            });
+          }
+          return {
+            bundle: "block-common",
+            name: "bad.evil.example",
+            outcome: "block",
+            step: "query",
+            built: { status: "same" },
+            feed_runs: { "manual-block": 3 },
+            represents: { kind: "current_feeds", head: null, built_at: null },
+            matches: [{ feed: "manual-block", line: 7, role: "decisive", rule: "||evil.example^" }],
+          };
+        },
+      },
+      {
+        method: "GET",
+        path: "/dnssec/results",
+        body: {
+          items: [
+            {
+              id: 88,
+              answer_id: "ans-42",
+              at: "2026-11-24T01:30:05Z",
+              name: "bad.evil.example",
+              qtype: "A",
+              outcome: "bogus",
+              ede: 6,
+              ede_text: "DNSSEC Bogus",
+              group: "cloudflare",
+              groups: ["cloudflare"],
+              clients: ["192.0.2.15"],
+              edges: ["e-home"],
+              zone: "evil.example",
+              proof: "RRSIG expired",
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/dnssec/results/88",
+        body: {
+          id: 88,
+          answer_id: "ans-42",
+          at: "2026-11-24T01:30:05Z",
+          name: "bad.evil.example",
+          qtype: "A",
+          outcome: "bogus",
+          ede: 6,
+          ede_text: "DNSSEC Bogus",
+          group: "cloudflare",
+          groups: ["cloudflare"],
+          clients: ["192.0.2.15"],
+          edges: ["e-home"],
+          zone: "evil.example",
+          proof: "RRSIG expired",
+        },
+      },
+    ]);
+
+    renderLive("/queries?from=2026-11-24T00:00:00Z&to=2026-11-24T02:00:00Z&would_block=trial-strict");
+    await screen.findByRole("heading", { name: "Queries" });
+
+    // Partial coverage warning from /coverage is displayed.
+    expect(await screen.findByText("Partial query log coverage")).toBeInTheDocument();
+
+    // Flagged domain is defanged for display only.
+    expect(await screen.findByText("bad[.]evil[.]example")).toBeInTheDocument();
+
+    // Exact URL bounds & would_block are preserved and applied to BOTH /logs and /logs/totals.
+    const sp = new URLSearchParams(window.location.search);
+    expect(sp.get("from")).toBe("2026-11-24T00:00:00Z");
+    expect(sp.get("to")).toBe("2026-11-24T02:00:00Z");
+    expect(sp.get("would_block")).toBe("trial-strict");
+    const logCall = api.calls.find((c) => c.path === "/logs");
+    const totalsCall = api.calls.find((c) => c.path === "/logs/totals");
+    expect(logCall?.query.get("would_block")).toBe("trial-strict");
+    expect(totalsCall?.query.get("would_block")).toBe("trial-strict");
+
+    // Export uses the exact same filter and preserves original un-defanged qname in exported JSON.
+    fireEvent.click(screen.getByRole("button", { name: "Export matching queries" }));
+    await waitFor(() => expect(savedBlobs.some((b) => b.name === "picket-queries.json")).toBe(true));
+    const exportedQueries: unknown = JSON.parse(savedBlobs.find((b) => b.name === "picket-queries.json")!.text);
+    expect(exportedQueries).toMatchObject({
+      filter: { would_block: "trial-strict" },
+      items: [{ qname: "bad.evil.example" }],
+    });
+
+    // Open query inspector: verify recorded context, assignment, un-defanged rule, 410 head explain, DNSSEC, additional records, and window preservation.
+    fireEvent.click(screen.getByRole("link", { name: /bad\[\.\]evil\[\.\]example/ }));
+    expect(await screen.findByText("asgn-99")).toBeInTheDocument();
+    expect(screen.getByText("Profile changed since this query")).toBeInTheDocument();
+    expect(screen.getByText("||evil.example^")).toBeInTheDocument();
+    expect(screen.getByText("Additional records (1)")).toBeInTheDocument();
+    expect(await screen.findByText("EDE 6 (DNSSEC Bogus)")).toBeInTheDocument();
+    const dnssecCall = api.calls.find((c) => c.path === "/dnssec/results");
+    expect(dnssecCall?.query.get("answer_id")).toBe("ans-42");
+
+    // "Same name" preserves the active investigation window.
+    const sameNameHref = screen.getByRole("link", { name: /Same name/i }).getAttribute("href") ?? "";
+    expect(sameNameHref).toContain("from=2026-11-24T00%3A00%3A00Z");
+    expect(sameNameHref).toContain("to=2026-11-24T02%3A00%3A00Z");
+
+    // Pruned bundle version (head: null, recorded: deadbeef01234567) still allows explaining at recorded head with full query context.
+    fireEvent.click(screen.getByRole("button", { name: /Explain at recorded head/i }));
+    expect(await screen.findByText("Historical bundle version no longer retained")).toBeInTheDocument();
+    const explainCall = api.calls.find((c) => c.path === "/bundles/block-common/explain");
+    expect(explainCall?.query.get("head")).toBe("deadbeef01234567");
+    expect(explainCall?.query.get("qtype")).toBe("A");
+    expect(explainCall?.query.get("client")).toBe("aa:bb:cc:dd:ee:01");
+    expect(explainCall?.query.get("source_addr")).toBe("192.0.2.15");
+    expect(explainCall?.query.get("tags")).toBe("family");
+    fireEvent.click(screen.getByRole("button", { name: /Check current feeds/i }));
+    expect(await screen.findByText("Current feeds")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Load full validation record/i }));
+    expect(await screen.findByText("RRSIG expired")).toBeInTheDocument();
+
+    // Switch to Timeline tab: check units, truncation notices, and exact JSON timeline export.
+    fireEvent.click(screen.getByRole("tab", { name: "Timeline" }));
+    expect(await screen.findByText("Request trace truncated")).toBeInTheDocument();
+    expect(screen.getByText("Background trace truncated")).toBeInTheDocument();
+    expect(screen.getAllByText(/2\.15 ms/).length).toBeGreaterThanOrEqual(1);
+
+    fireEvent.click(screen.getByRole("button", { name: /Export timeline/i }));
+    await waitFor(() => expect(savedBlobs.some((b) => b.name === `picket-timeline-${recordId}.json`)).toBe(true));
+    const timelineJson: unknown = JSON.parse(
+      savedBlobs.find((b) => b.name === `picket-timeline-${recordId}.json`)!.text,
+    );
+    expect(timelineJson).toMatchObject({
+      trace: exactTrace,
+      async_waterfall: exactAsync,
+    });
+  });
+
+  it("handles expired query record lookup by ID (404) with retention coverage notice", async () => {
+    mockApi([
+      {
+        method: "GET",
+        path: "/coverage",
+        body: {
+          query_logs: { retained_from: "2026-11-24T00:00:00Z", retention_s: 86400, sample_s: null },
+          dnssec_results: { retained_from: null, retention_s: 86400, sample_s: null },
+          metrics: { retained_from: null, retention_s: 86400, sample_s: 300 },
+          alerts: { retained_from: null, retention_s: null, sample_s: null },
+        },
+      },
+      {
+        method: "GET",
+        path: "/logs/expired-rec-1",
+        refuses: true,
+        body: () => reply(404, { error: { code: "not_found", message: "query record not found" } }),
+      },
+      { method: "GET", path: "/logs", body: { items: [], next_cursor: null } },
+    ]);
+
+    renderLive("/queries/expired-rec-1");
+    expect(await screen.findByText("Query record expired or not found")).toBeInTheDocument();
+    expect(screen.getByText(/Retained query logs currently start at/i)).toBeInTheDocument();
+  });
+
+  it("distinguishes failed/cancelled DNS reply delivery and renders zero-match attribution self-check failures", async () => {
+    mockApi([
+      {
+        method: "GET",
+        path: "/logs/rec-fail-1",
+        body: {
+          id: "rec-fail-1",
+          ts: "2026-11-24T01:30:00Z",
+          edge: "e-home",
+          boot: "b1",
+          seq: 9,
+          listener: "lan",
+          proto: "udp",
+          source_addr: "192.0.2.15",
+          device: null,
+          device_key: "addr:192.0.2.15",
+          mac: null,
+          network: null,
+          profile: "default",
+          selected: "network_profile",
+          assignment: null,
+          refusal: null,
+          qname: "broken.example",
+          qtype: "AAAA",
+          rcode: "SERVFAIL",
+          decision: "servfail",
+          reason: null,
+          answers: [],
+          cname: [],
+          targets: [],
+          tc: false,
+          do: false,
+          truncated: false,
+          answer_missing: false,
+          incomplete: false,
+          answer_id: null,
+          cold_unchecked: [],
+          context: {
+            profile_selection: { listener: "lan", reason: "network_profile" },
+            policy: { edge_config: null, edge_config_recorded: null, bundles: {} },
+            since: { profile_changed: false, bundle_changed: [], complete: true },
+          },
+          response: { incomplete: false, approximate: false, records: [], decoded: null },
+          answer: null,
+          attribution: {
+            state: "incomplete",
+            self_check: "mismatch",
+            self_check_reason: "decision",
+            unavailable: [{ bundle: "b1", head: "0123456789abcdef", reason: "pruned" }],
+            decisive: null,
+            matches: [],
+          },
+          would_blocks: [],
+          lookups: [
+            {
+              provider: "q9",
+              verdict: null,
+              ms: 500,
+              reason: null,
+              source: "provider",
+              retry: false,
+              score: null,
+              detail: null,
+              timed_out: true,
+            },
+          ],
+          trace: {
+            spans: [
+              { id: 0, parent: null, operation: "admission", source: "lan", outcome: "ok", start_us: 0, duration_us: 50 },
+            ],
+            delivery: { start_us: 60, end_us: 120, outcome: "failed" },
+            truncated: false,
+          },
+          async_waterfall: null,
+        },
+      },
+      { method: "GET", path: "/logs", body: { items: [], next_cursor: null } },
+    ]);
+
+    renderLive("/queries/rec-fail-1");
+    expect(await screen.findByText("Attribution self-check mismatch")).toBeInTheDocument();
+    expect(screen.getByText(/timed out/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("tab", { name: "Timeline" }));
+    expect(await screen.findByText("Reply failed")).toBeInTheDocument();
+    expect(screen.queryByText("Answer sent")).not.toBeInTheDocument();
+  });
+});
+
+describe("live alert evidence, snapshot export, defanging, replay, and correlations (#1004)", () => {
+  it("separates loaded/retained copies from occurrences, exports atomic snapshot (and reports failure honestly), preserves copy after log expiry, and replays with non-empty interval", async () => {
+    let failExport = true;
+    const downloadSpy = vi.spyOn(http, "download").mockImplementation(async (path) => {
+      if (failExport) throw new http.ApiError(503, "busy", "evidence export slots busy");
+      expect(path).toBe("/alerts/101/evidence/export");
+    });
+
+    const securityAlert = {
+      id: 101,
+      kind: "category_blocked",
+      dedupe_key: "category_blocked:e-home:aa:bb:cc:dd:ee:01:malware.example",
+      title: "Family tablet blocked malware.example",
+      type: "security",
+      area: "traffic",
+      severity: "critical",
+      edge: "e-home",
+      bundle: "block-common",
+      feed: "manual-block",
+      feed_provider: null,
+      first_seen: "2026-11-24T02:00:00Z",
+      last_seen: "2026-11-24T02:00:00Z",
+      count: 14,
+      state: "open",
+      resolved_by_hand: false,
+      details: {
+        name: "malware.example",
+        edge: "e-home",
+        device: "aa:bb:cc:dd:ee:01",
+        record: "rec-ev-1",
+      },
+    };
+
+    const copy1 = {
+      id: "rec-ev-1",
+      ts: "2026-11-24T02:00:00Z",
+      edge: "e-home",
+      boot: "b1",
+      seq: 1,
+      listener: "lan",
+      proto: "udp",
+      source_addr: "192.0.2.15",
+      device: "aa:bb:cc:dd:ee:01",
+      device_id: "dev-tablet",
+      qname: "sub.malware.example",
+      qtype: "A",
+      rcode: "NXDOMAIN",
+      decision: "block",
+      answers: [],
+      cname: [],
+      targets: [],
+      tc: false,
+      do: false,
+      truncated: false,
+      answer_missing: false,
+      incomplete: false,
+      cold_unchecked: [],
+      lookups: [],
+      response: "AAABAAABAAAAAAA=",
+      response_decoded: {
+        rcode: "NXDOMAIN",
+        flags: ["qr"],
+        complete: true,
+        answer: [],
+        authority: [],
+        additional: [],
+      },
+    };
+    const copy2 = { ...copy1, id: "rec-ev-2", seq: 2, ts: "2026-11-24T01:59:00Z" };
+    let evidenceTotal = 2;
+
+    const api = mockApi([
+      { method: "GET", path: "/alerts", body: { items: [securityAlert], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/alerts/101",
+        body: {
+          alert: securityAlert,
+          ctag: "family",
+          device_id: "dev-tablet",
+          device_context: null,
+          history: [
+            { at: "2026-11-24T02:00:00Z", change: "raised", detail: { record: "rec-ev-1" } },
+            { at: "2026-11-24T02:01:00Z", change: "repeated", detail: null },
+          ],
+          history_dropped: 0,
+        },
+      },
+      {
+        method: "GET",
+        path: "/alerts/101/evidence",
+        body: (c: Call) => {
+          if (c.query.get("cursor") === "MTA") {
+            return {
+              items: [copy2],
+              answers: [],
+              counts: {},
+              examples: [],
+              incomplete: false,
+              next_cursor: null,
+              rule: null,
+              total: evidenceTotal,
+            };
+          }
+          return {
+            items: [copy1],
+            answers: [],
+            counts: { name: { "malware.example": 14 } },
+            examples: [],
+            incomplete: false,
+            next_cursor: "MTA",
+            rule: { domain: "malware.example", edge: "e-home" },
+            total: evidenceTotal,
+          };
+        },
+      },
+      {
+        method: "GET",
+        path: "/alerts/101/evidence/rec-ev-1",
+        body: { item: copy1, answers: [] },
+      },
+      {
+        method: "GET",
+        path: "/logs/rec-ev-1",
+        refuses: true,
+        body: () => reply(404, { error: { code: "not_found", message: "log expired" } }),
+      },
+      { method: "GET", path: "/logs", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/edges",
+        body: {
+          items: [
+            {
+              id: "e-home",
+              name: "Home gateway",
+              status: { edge: "e-home", online: true, last_seen: "2026-11-24T02:05:00Z", conditions: [] },
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+    ]);
+
+    renderLive("/alerts/101");
+    openSocket();
+
+    // Title is defanged for display.
+    expect(await screen.findByText(/Family tablet blocked malware\[\.\]example/)).toBeInTheDocument();
+
+    // Replay link carries exact verified edge, device_id, raw qname, and usable non-empty [from, to) around equal first_seen/last_seen.
+    const replayLink = screen.getByRole("link", { name: /Open in Queries · malware\[\.\]example/i });
+    const replayHref = replayLink.getAttribute("href") ?? "";
+    expect(replayHref).toContain("edge=e-home");
+    expect(replayHref).toContain("device=dev-tablet");
+    expect(replayHref).toContain("qname=malware.example");
+    expect(replayHref).toContain("from=2026-11-24T01%3A59%3A00Z");
+    expect(replayHref).toContain("to=2026-11-24T02%3A01%3A00Z");
+
+    // History tab links ONLY entries with verified detail.record.
+    fireEvent.click(screen.getByRole("tab", { name: "History" }));
+    expect(await screen.findAllByRole("link", { name: "View query" })).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "View evidence copy" }));
+
+    // Evidence tab separates occurrences (14), retained copies (2), and loaded copies (1 of 2),
+    // keeps capture rule un-defanged, and preserves copy details even when /logs/{id} is 404.
+    expect(await screen.findByText("1 of 2")).toBeInTheDocument();
+    expect(
+      screen.getByText(/Total occurrences \(14\) is tracked separately from retained evidence copies \(2\)/i),
+    ).toBeInTheDocument();
+    expect(screen.getByText("malware.example")).toBeInTheDocument();
+    expect(await screen.findByText("Original query expired from query log")).toBeInTheDocument();
+    expect(screen.getByText(/Preserved \(11 bytes decoded from base64\)/i)).toBeInTheDocument();
+
+    // Load page 2 of evidence copies.
+    fireEvent.click(screen.getByRole("button", { name: "Load more copies" }));
+    expect(await screen.findByText("2 of 2")).toBeInTheDocument();
+
+    // Snapshot export reports error honestly on failure (no fake fallback) and succeeds on retry.
+    fireEvent.click(screen.getByRole("button", { name: /Export evidence/i }));
+    expect(await screen.findByText("Could not export evidence snapshot")).toBeInTheDocument();
+    expect(screen.getByText(/evidence export slots busy/i)).toBeInTheDocument();
+
+    failExport = false;
+    fireEvent.click(screen.getByRole("button", { name: /Export evidence/i }));
+    await waitFor(() => expect(downloadSpy).toHaveBeenCalledTimes(2));
+
+    // Concurrent WS alert event for alert #101 invalidates and refetches evidence.
+    evidenceTotal = 3;
+    const beforeCalls = api.calls.filter((c) => c.path === "/alerts/101/evidence").length;
+    act(() => {
+      socket().emit(alertFrame([{ id: 101, kind: "category_blocked", state: "open", count: 15 }]));
+    });
+    await waitFor(() =>
+      expect(api.calls.filter((c) => c.path === "/alerts/101/evidence").length).toBeGreaterThan(beforeCalls),
+    );
+
+    // WS deletion event surfaces a clear deleted notice on the evidence tab.
+    act(() => {
+      socket().emit(alertFrame([{ id: 101, kind: "category_blocked", state: "open", deleted: true }]));
+    });
+    expect(await screen.findByText("Alert deleted")).toBeInTheDocument();
+  });
+
+  it("correlates temporary_allow_refused by (gateway, device, grant_id), lookup_provider_down by (provider, sender), and escapes edge_fw_ack_late steps", async () => {
+    const refusedAlert = {
+      id: 201,
+      kind: "temporary_allow_refused",
+      dedupe_key: "temporary_allow_refused:e-home:aa:bb:cc:dd:ee:01:grant-1",
+      title: "Edge Home gateway: temporary allow refused for aa:bb:cc:dd:ee:01 (ads.example)",
+      type: "operational",
+      area: "health",
+      severity: "warning",
+      edge: "e-home",
+      bundle: null,
+      feed: null,
+      feed_provider: null,
+      first_seen: "2026-11-24T03:00:00Z",
+      last_seen: "2026-11-24T03:00:00Z",
+      count: 1,
+      state: "open",
+      resolved_by_hand: false,
+      details: {
+        edge: "e-home",
+        grant_id: "grant-1",
+        record: "rec-blk-1",
+        device: "aa:bb:cc:dd:ee:01",
+        source_addr: "192.0.2.15",
+        name: "ads.example",
+        refusal: "max_active",
+        reason: "The device already has as many temporary allows as its profiles permit.",
+      },
+    };
+
+    const providerDownAlert = {
+      id: 202,
+      kind: "lookup_provider_down",
+      dedupe_key: "lookup_provider_down:q9",
+      title: "Lookup provider q9 is down",
+      type: "operational",
+      area: "health",
+      severity: "warning",
+      edge: null,
+      bundle: null,
+      feed: null,
+      feed_provider: null,
+      first_seen: "2026-11-24T03:00:00Z",
+      last_seen: "2026-11-24T03:15:00Z",
+      count: 2,
+      state: "open",
+      resolved_by_hand: false,
+      details: {
+        provider: "q9",
+        breaker_open: false,
+        breaker_open_on_core: false,
+        breaker_open_on_edges: [],
+        paused: true,
+        paused_on_core: true,
+        paused_on_edges: ["e-home"],
+        paused_until: "2026-11-24T03:45:00Z",
+      },
+    };
+
+    const fwLateAlert = {
+      id: 203,
+      kind: "edge_fw_ack_late",
+      dedupe_key: "edge_fw_ack_late:e-home",
+      title: "Edge Home gateway: 6 late firewall confirmations in the last 5 min",
+      type: "operational",
+      area: "health",
+      severity: "warning",
+      edge: "e-home",
+      bundle: null,
+      feed: null,
+      feed_provider: null,
+      first_seen: "2026-11-24T03:00:00Z",
+      last_seen: "2026-11-24T03:03:00Z",
+      count: 2,
+      state: "open",
+      resolved_by_hand: false,
+      details: {
+        edge: "e-home",
+        observed: 6,
+        reports: 3,
+        window_s: 300,
+        steps: "Inspect helper\u202e\nCheck nftables latency",
+      },
+    };
+
+    mockApi([
+      { method: "GET", path: "/alerts", body: { items: [refusedAlert, providerDownAlert, fwLateAlert], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/alerts/201",
+        body: { alert: refusedAlert, device_id: null, device_context: null, history: [], history_dropped: 0 },
+      },
+      {
+        method: "GET",
+        path: "/alerts/202",
+        body: { alert: providerDownAlert, device_id: null, device_context: null, history: [], history_dropped: 0 },
+      },
+      {
+        method: "GET",
+        path: "/alerts/203",
+        body: { alert: fwLateAlert, device_id: null, device_context: null, history: [], history_dropped: 0 },
+      },
+      {
+        method: "GET",
+        path: "/allow-grants",
+        body: {
+          items: [
+            // Another gateway with the same MAC must NOT correlate to e-home's grant.
+            {
+              id: "grant-1",
+              edge: "e-other",
+              record: "rec-other",
+              device: "aa:bb:cc:dd:ee:01",
+              device_id: "dev-wrong-gateway",
+              source_addr: "198.51.100.9",
+              target: "ads.example",
+              subdomains: false,
+              state: "refused",
+              refusal: "max_active",
+              requested_at: "2026-11-24T02:59:00Z",
+              expires_at: "2026-11-24T03:59:00Z",
+              alert_id: 999,
+            },
+            {
+              id: "grant-1",
+              edge: "e-home",
+              record: "rec-blk-1",
+              device: "aa:bb:cc:dd:ee:01",
+              device_id: "dev-home-exact",
+              source_addr: "192.0.2.15",
+              target: "ads.example",
+              subdomains: false,
+              state: "refused",
+              refusal: "max_active",
+              requested_at: "2026-11-24T02:59:00Z",
+              expires_at: "2026-11-24T03:59:00Z",
+              reported_at: "2026-11-24T03:00:00Z",
+              alert_id: 201,
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/lookup-providers",
+        body: { items: [{ id: "q9", name: "Quad9 Threat", module: "dns", category: "security" }], next_cursor: null },
+      },
+      {
+        method: "GET",
+        path: "/lookup-providers/q9/status",
+        body: {
+          provider: "q9",
+          module: "dns",
+          cache_generation: "g1",
+          state: "rate_limited",
+          retry_at: "2026-11-24T03:45:00Z",
+          breaker: "closed",
+          paused_until: "2026-11-24T03:45:00Z",
+          open_alert_id: 202,
+          open_alerts: [
+            { id: 202, kind: "lookup_provider_down", title: "Lookup provider q9 is down", severity: "warning" },
+          ],
+          flush_state: "confirmed",
+          flush_history: [],
+          calls: 10,
+          errors: 4,
+          timeouts: 0,
+          rejected: 4,
+          refused: 0,
+          auth_errors: 0,
+          cache_hits: 0,
+          cache_misses: 0,
+          blocks: 0,
+          verdicts: 0,
+          tombstones: 0,
+          queue: 2,
+          queue_by_reason: { retry: 2 },
+          limits: {},
+          instances: [
+            {
+              where: "core",
+              online: true,
+              state: "rate_limited",
+              retry_at: "2026-11-24T03:45:00Z",
+              calls: 10,
+              errors: 4,
+              timeouts: 0,
+              rejected: 4,
+              refused: 0,
+              auth_errors: 0,
+              paused: 4,
+              cache_hits: 0,
+              set_hits: 0,
+              cache_misses: 0,
+              breaker_open: false,
+              cache_generation: "g1",
+              flush_state: "confirmed",
+              reported_at: "2026-11-24T03:15:00Z",
+            },
+            {
+              where: "e-home",
+              online: true,
+              state: "rate_limited",
+              retry_at: "2026-11-24T03:50:00Z",
+              calls: 5,
+              errors: 2,
+              timeouts: 0,
+              rejected: 2,
+              refused: 0,
+              auth_errors: 0,
+              paused: 2,
+              cache_hits: 0,
+              set_hits: 0,
+              cache_misses: 0,
+              breaker_open: false,
+              cache_generation: "g1",
+              flush_state: "confirmed",
+              reported_at: "2026-11-24T03:15:00Z",
+            },
+          ],
+        },
+      },
+      {
+        method: "GET",
+        path: "/lookup-providers/q9/resolved",
+        body: { provider: "q9", module: "dns", fields: [] },
+      },
+      {
+        method: "GET",
+        path: "/lookup-modules",
+        body: [],
+      },
+      {
+        method: "GET",
+        path: "/logs",
+        body: { items: [], next_cursor: null },
+      },
+      {
+        method: "GET",
+        path: "/edges",
+        body: {
+          items: [
+            {
+              id: "e-home",
+              name: "Home gateway",
+              status: { edge: "e-home", online: true, last_seen: "2026-11-24T03:15:00Z", conditions: [] },
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+    ]);
+
+    // 1. temporary_allow_refused correlates exact gateway+device+grant_id (never dev-wrong-gateway).
+    const first = renderLive("/alerts/201");
+    expect(await screen.findByText("dev-home-exact")).toBeInTheDocument();
+    expect(screen.queryByText("dev-wrong-gateway")).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Blocked query · ads\.example/i })).toHaveAttribute("href", "/queries/rec-blk-1");
+    first.unmount();
+
+    // 2. lookup_provider_down renders per-sender pause & retry times and verified link to /lookups/q9 (and back to alert #202).
+    const second = renderLive("/alerts/202");
+    expect(await screen.findByText("Sender status")).toBeInTheDocument();
+    expect(screen.getByText(/Picket Core/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("link", { name: /Quad9 Threat/i }));
+    expect(await screen.findByRole("link", { name: /Open alert/i })).toHaveAttribute(
+      "href",
+      "/alerts/202",
+    );
+    second.unmount();
+
+    // 3. edge_fw_ack_late escapes control characters in details.steps, states 5-minute automatic recovery, and links helper logs.
+    renderLive("/alerts/203");
+    expect(await screen.findByText("Inspect helper\\u{202e}\\nCheck nftables latency")).toBeInTheDocument();
+    expect(screen.getByText(/5 continuous minutes of healthy heartbeats/i)).toBeInTheDocument();
+    const helperLogsLink = screen.getByRole("link", { name: /Gateway helper logs/i });
+    expect(helperLogsLink.getAttribute("href")).toContain("process=helper");
+  });
+
+  it("includes answered_at and clamps alert replay links to query log retention coverage", async () => {
+    const retroAlert = {
+      id: 301,
+      kind: "dnssec_bogus",
+      dedupe_key: "dnssec_bogus:broken-zone.example",
+      title: "DNSSEC validation failed for broken-zone.example",
+      type: "security",
+      area: "traffic",
+      severity: "warning",
+      edge: "e-home",
+      bundle: null,
+      feed: null,
+      feed_provider: null,
+      first_seen: "2026-11-24T10:00:00Z",
+      last_seen: "2026-11-24T10:05:00Z",
+      count: 1,
+      state: "open",
+      resolved_by_hand: false,
+      details: {
+        zone: "broken-zone.example",
+        answered_at: "2026-11-24T04:00:00Z",
+      },
+    };
+    mockApi([
+      {
+        method: "GET",
+        path: "/coverage",
+        body: {
+          query_logs: { retained_from: "2026-11-24T05:00:00Z", retention_s: 86400, sample_s: null },
+          dnssec_results: { retained_from: null, retention_s: 86400, sample_s: null },
+          metrics: { retained_from: null, retention_s: 86400, sample_s: 300 },
+          alerts: { retained_from: null, retention_s: null, sample_s: null },
+        },
+      },
+      { method: "GET", path: "/alerts", body: { items: [retroAlert], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/alerts/301",
+        body: { alert: retroAlert, device_id: null, device_context: null, history: [], history_dropped: 0 },
+      },
+      { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
+    ]);
+
+    renderLive("/alerts/301");
+    const replay = await screen.findByRole("link", { name: /Open in Queries · broken-zone\.example/i });
+    const href = replay.getAttribute("href") ?? "";
+    expect(href).toContain("qname=broken-zone.example");
+    // answered_at (04:00Z) pulls `from` earlier than first_seen (10:00Z), then clamps to retained_from (05:00Z).
+    expect(href).toContain("from=2026-11-24T05%3A00%3A00Z");
+    expect(href).toContain("to=2026-11-24T10%3A06%3A00Z");
+  });
+
+  it("supports bulk resolving visible open alerts via POST /alerts/resolve", async () => {
+    const resolvedIds: number[] = [];
+    const makeOpen = (id: number, title: string) => ({
+      id,
+      kind: "edge_offline",
+      dedupe_key: `edge_offline:e-${id}`,
+      title,
+      type: "operational",
+      area: "health",
+      severity: "warning",
+      edge: `e-${id}`,
+      bundle: null,
+      feed: null,
+      feed_provider: null,
+      first_seen: "2026-11-24T01:00:00Z",
+      last_seen: "2026-11-24T01:05:00Z",
+      count: 1,
+      state: resolvedIds.includes(id) ? "resolved" : "open",
+      resolved_by_hand: resolvedIds.includes(id),
+      details: {},
+    });
+
+    const api = mockApi([
+      {
+        method: "GET",
+        path: "/alerts",
+        body: () => ({
+          items: [makeOpen(11, "Gateway A offline"), makeOpen(12, "Gateway B offline")],
+          next_cursor: null,
+        }),
+      },
+      {
+        method: "POST",
+        path: "/alerts/resolve",
+        status: 200,
+        body: (c: Call) => {
+          const ids = (c.body as { ids: number[] }).ids;
+          resolvedIds.push(...ids);
+          return { resolved: ids, missing: [] };
+        },
+      },
+      { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
+    ]);
+
+    renderLive("/alerts");
+    fireEvent.click(await screen.findByRole("button", { name: "Resolve 2 open" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Resolve all" }));
+    expect(await screen.findByText("Resolved 2 alerts")).toBeInTheDocument();
+    const bulkCall = api.calls.find((c) => c.method === "POST" && c.path === "/alerts/resolve");
+    expect(bulkCall?.body).toEqual({ ids: [11, 12] });
+  });
+});
+
+describe("live diagnostics retention expiry, gaps on empty searches, and unavailable sources (#1004)", () => {
+  it("distinguishes confirmed retention expiry, dropped entries, and restarts even on empty searches", async () => {
+    mockApi([
+      {
+        method: "GET",
+        path: "/diagnostics/sources",
+        body: [
+          { id: "core", kind: "core", name: "Picket Core", online: true, available: true, last_seen: null, diag_log: null },
+          {
+            id: "e-home",
+            kind: "edge",
+            name: "Home gateway",
+            online: true,
+            available: true,
+            last_seen: "2026-11-24T04:00:00Z",
+            diag_log: { destination: "journal", reason: "low_space", lost: 4 },
+          },
+        ],
+      },
+      {
+        method: "GET",
+        path: "/diagnostics/edges/e-home",
+        body: {
+          items: [],
+          next_cursor: null,
+          gaps: ["removed", "dropped", "restarted"],
+        },
+      },
+    ]);
+
+    renderLive("/diagnostics/e-home?q=never-matches");
+    expect(await screen.findByText("No matching log entries.")).toBeInTheDocument();
+    expect(screen.getByText("Retention expiry")).toBeInTheDocument();
+    expect(screen.getByText("Dropped log entries")).toBeInTheDocument();
+    expect(screen.getByText("Process restarted")).toBeInTheDocument();
+    expect(screen.getByText("Gateway diagnostic storage notice")).toBeInTheDocument();
+    expect(screen.getByText(/4 log lines were lost/i)).toBeInTheDocument();
+  });
+
+  it("keeps source and selected interval visible when a gateway source is unavailable", async () => {
+    const api = mockApi([
+      {
+        method: "GET",
+        path: "/diagnostics/sources",
+        body: [
+          { id: "core", kind: "core", name: "Picket Core", online: true, available: true, last_seen: null, diag_log: null },
+          {
+            id: "e-offline",
+            kind: "edge",
+            name: "Cabin gateway",
+            online: false,
+            available: false,
+            last_seen: "2026-11-24T01:00:00Z",
+            diag_log: null,
+          },
+        ],
+      },
+    ]);
+
+    renderLive("/diagnostics/e-offline");
+    expect(await screen.findByText("Source unavailable")).toBeInTheDocument();
+    expect(screen.getByLabelText("Log source")).toBeInTheDocument();
+    expect(screen.getByLabelText("Log range")).toBeInTheDocument();
+    expect(screen.getByLabelText("Selected diagnostic scope")).toHaveTextContent(/Cabin gateway.*Unavailable.*Last 24h/i);
+    expect(api.calls.some((c) => c.path === "/diagnostics/edges/e-offline")).toBe(false);
+  });
+
+  it("distinguishes sparse empty scan slices with a cursor and marks source unavailable on 503 stream failure", async () => {
+    mockApi([
+      {
+        method: "GET",
+        path: "/diagnostics/sources",
+        body: [
+          { id: "core", kind: "core", name: "Picket Core", online: true, available: true, last_seen: null, diag_log: null },
+          { id: "e-busy", kind: "edge", name: "Busy gateway", online: true, available: true, last_seen: "2026-11-24T04:00:00Z", diag_log: null },
+        ],
+      },
+      {
+        method: "GET",
+        path: "/diagnostics/core",
+        body: { items: [], next_cursor: "scan-slice-2", gaps: [] },
+      },
+      {
+        method: "GET",
+        path: "/diagnostics/edges/e-busy",
+        refuses: true,
+        body: () => reply(503, { error: { code: "offline", message: "the edge isn't connected" } }),
+      },
+    ]);
+
+    const first = renderLive("/diagnostics/core?q=rare-needle");
+    expect(await screen.findByText(/No matches in the newest scanned log slice/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Load more" })).toBeInTheDocument();
+    first.unmount();
+
+    renderLive("/diagnostics/e-busy");
+    expect(await screen.findByText("Source unavailable")).toBeInTheDocument();
+    expect(screen.getByLabelText("Selected diagnostic scope")).toHaveTextContent(/Busy gateway.*Unavailable/i);
+  });
+});

@@ -13,8 +13,12 @@
 //!
 //! A window longer than the query-log retention is refused (`422`, api.md §7).
 
+use std::sync::Arc;
+
 use axum::Json;
 use axum::extract::State;
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -567,7 +571,7 @@ async fn evidence(
             .ok_or_else(|| ApiError::not_found(format!("no alert {id}")))?;
     let known = crate::unifi::known_devices(&s).await?;
     for item in &mut v.items {
-        set_copy_device_id(&known, item);
+        query::set_copy_device_id(&known, item);
     }
     Ok(Json(v))
 }
@@ -586,17 +590,161 @@ async fn evidence_copy(
                 ))
             })?;
     let known = crate::unifi::known_devices(&s).await?;
-    set_copy_device_id(&known, &mut v.item);
+    query::set_copy_device_id(&known, &mut v.item);
     Ok(Json(v))
 }
 
-/// Adds `device_id` to an evidence copy: the alert keeps the MAC, whose ID can change.
-fn set_copy_device_id(known: &crate::unifi::KnownDevices, item: &mut serde_json::Value) {
-    let text = |k: &str| item.get(k).and_then(serde_json::Value::as_str);
-    let id = known.id(text("edge"), text("device"));
-    if let Some(o) = item.as_object_mut() {
-        o.insert("device_id".into(), id.into());
+const EVIDENCE_EXPORT_CHUNK: usize = 64 * 1024;
+/// Upper bound on how long one streaming evidence export may hold a SQLite WAL read snapshot,
+/// independent of client download speed, so slow active readers cannot pin WAL checkpoints.
+const EVIDENCE_EXPORT_MAX_DURATION: std::time::Duration = std::time::Duration::from_secs(120);
+
+struct ExportChannelWriter {
+    tx: tokio::sync::mpsc::Sender<std::io::Result<bytes::Bytes>>,
+    handle: tokio::runtime::Handle,
+    idle: std::time::Duration,
+    deadline: std::time::Instant,
+    buf: Vec<u8>,
+}
+
+impl std::io::Write for ExportChannelWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(buf);
+        if self.buf.len() >= EVIDENCE_EXPORT_CHUNK {
+            self.flush()?;
+        }
+        Ok(buf.len())
     }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let remaining = self.deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::other(format!(
+                "the evidence export exceeded the {} s snapshot limit",
+                EVIDENCE_EXPORT_MAX_DURATION.as_secs()
+            )));
+        }
+        let wait = self.idle.min(remaining);
+        let chunk = bytes::Bytes::from(std::mem::replace(
+            &mut self.buf,
+            Vec::with_capacity(EVIDENCE_EXPORT_CHUNK),
+        ));
+        match self
+            .handle
+            .block_on(tokio::time::timeout(wait, self.tx.send(Ok(chunk))))
+        {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err(std::io::Error::other("the evidence export client went away")),
+            Err(_) if wait == remaining => Err(std::io::Error::other(format!(
+                "the evidence export exceeded the {} s snapshot limit",
+                EVIDENCE_EXPORT_MAX_DURATION.as_secs()
+            ))),
+            Err(_) => Err(std::io::Error::other(format!(
+                "the evidence export took no data for {} s",
+                self.idle.as_secs()
+            ))),
+        }
+    }
+}
+
+async fn evidence_export(State(s): State<SharedState>, ApiPath(id): ApiPath<i64>) -> ApiResult<Response> {
+    let slot = s.logs.try_evidence_export_slot().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "busy",
+            "too many evidence exports are running; try again in a moment",
+        )
+    })?;
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<anyhow::Result<bool>>();
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<bytes::Bytes>>(4);
+    let failed: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
+    let failed_w = failed.clone();
+    let handle = tokio::runtime::Handle::current();
+    let idle = s.recovery.stream_idle();
+    let state = s.clone();
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        let mut ready_tx = Some(ready_tx);
+        let send_ready = |slot: &mut Option<tokio::sync::oneshot::Sender<anyhow::Result<bool>>>,
+                          val: anyhow::Result<bool>| {
+            if let Some(r) = slot.take() {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "caller may have dropped the response before ready fired"
+                )]
+                let _ = r.send(val);
+            }
+        };
+        let conn = match crate::db::open_reader(state.db.options()) {
+            Ok(c) => c,
+            Err(e) => {
+                send_ready(&mut ready_tx, Err(e));
+                return;
+            }
+        };
+        let mut out = ExportChannelWriter {
+            tx,
+            handle,
+            idle,
+            deadline: std::time::Instant::now() + EVIDENCE_EXPORT_MAX_DURATION,
+            buf: Vec::with_capacity(EVIDENCE_EXPORT_CHUNK),
+        };
+        let res = query::write_evidence_export(
+            &conn,
+            id,
+            || state.clock.now_ts(),
+            |c| crate::unifi::known_devices_in(&state, c).map_err(anyhow::Error::from),
+            || send_ready(&mut ready_tx, Ok(true)),
+            &mut out,
+        );
+        if ready_tx.is_some() {
+            match res {
+                Ok(Some(())) => send_ready(&mut ready_tx, Ok(true)),
+                Ok(None) => send_ready(&mut ready_tx, Ok(false)),
+                Err(e) => send_ready(&mut ready_tx, Err(e)),
+            }
+        } else if let Err(e) = res {
+            tracing::warn!(alert_id = id, error = %format!("{e:#}"), "an evidence export stream ended early");
+            *failed_w.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(format!("{e:#}"));
+        }
+        drop(out);
+        drop(conn);
+    });
+    let found = ready_rx
+        .await
+        .map_err(|_| ApiError::from(anyhow::anyhow!("evidence export task ended unexpectedly")))?
+        .map_err(map_err)?;
+    if !found {
+        return Err(ApiError::not_found(format!("no alert {id}")));
+    }
+    let chunks = futures_util::stream::unfold(Some(rx), move |rx| {
+        let failed = failed.clone();
+        async move {
+            let mut rx = rx?;
+            match rx.recv().await {
+                Some(c) => Some((c, Some(rx))),
+                None => failed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                    .map(|e| (Err(std::io::Error::other(e)), None)),
+            }
+        }
+    });
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/json".to_owned()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"picket-alert-{id}.json\""),
+            ),
+        ],
+        axum::body::Body::from_stream(chunks),
+    )
+        .into_response())
 }
 
 /// The routes with their operations (`web::openapi`), merged into `/api/ui/v1`.
@@ -725,9 +873,20 @@ pub fn routes() -> Routes {
         )
         .route(
             Op::get(
+                "/alerts/{id}/evidence/export",
+                "exportAlertEvidence",
+                "Point-in-time snapshot export of an alert and all its retained evidence copies, answers, counts and wire examples, with UTC exported_at and exact captured base64 responses",
+                "alerts",
+            )
+            .int_param("id")
+            .ok::<query::AlertEvidenceExport>(),
+            evidence_export,
+        )
+        .route(
+            Op::get(
                 "/alerts/{id}/evidence/{record}",
                 "getAlertEvidenceCopy",
-                "One evidence copy of an alert, by the copy's record id, with the upstream answer it references (A-61)",
+                "One evidence copy of an alert, by the copy's record id, with the upstream answer it references",
                 "alerts",
             )
             .int_param("id")

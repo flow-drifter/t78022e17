@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type
 import { Dialog } from "@base-ui/react/dialog";
 import { ArrowUpRight, Eraser, FlaskConical, Plus, Radar, X } from "lucide-react";
 import { errorMessage } from "@/api/errors";
+import { useOpenAlerts } from "@/api/queries/alerts";
 import { useSecrets } from "@/api/queries/core";
 import { useEdges } from "@/api/queries/edges";
 import { useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries/entities";
@@ -32,6 +33,7 @@ import type {
   UpstreamDef,
   UpstreamGroupDef,
 } from "@/api/types";
+import { displayText, flaggedDomainsOf } from "@/lib/defang";
 import { escapeControl } from "@/lib/text";
 import {
   Action,
@@ -383,8 +385,10 @@ function CacheFlushSection({
   );
 }
 
-function RecentVerdictsSection({ providerId }: { providerId: string }) {
+function RecentVerdictsSection({ providerId }: Readonly<{ providerId: string }>) {
   const logsQuery = useLookupProviderLogs(providerId, 10);
+  const openAlerts = useOpenAlerts().data;
+  const flagged = useMemo(() => flaggedDomainsOf(openAlerts), [openAlerts]);
   const logs: LogRecord[] = logsQuery.data?.items ?? [];
 
   return (
@@ -404,10 +408,10 @@ function RecentVerdictsSection({ providerId }: { providerId: string }) {
             const reasonObj = asRecord(log.reason);
             const parts: string[] = [escapeControl(log.decision)];
             if (typeof reasonObj.score === "number") parts.push(`score ${reasonObj.score}`);
-            if (typeof reasonObj.reason === "string" && reasonObj.reason) parts.push(escapeControl(reasonObj.reason));
-            else if (typeof reasonObj.value === "string" && reasonObj.value) parts.push(escapeControl(reasonObj.value));
+            if (typeof reasonObj.reason === "string" && reasonObj.reason) parts.push(displayText(reasonObj.reason, flagged));
+            else if (typeof reasonObj.value === "string" && reasonObj.value) parts.push(displayText(reasonObj.value, flagged));
             return {
-              label: `${escapeControl(log.qname)} (${escapeControl(log.qtype)})`,
+              label: `${displayText(log.qname, flagged)} (${escapeControl(log.qtype)})`,
               value: (
                 <span>
                   {parts.join(" · ")} · {relativeTime(log.ts)}

@@ -30,11 +30,13 @@ import type {
   SqsQueueDef,
   TrustStoreDef,
 } from "@/api/types";
+import { displayText, flaggedDomainsOf, unfangDomain } from "@/lib/defang";
 import { escapeControl } from "@/lib/text";
 import { hasDraft, useDiscardPrompt } from "../../console/drafts";
 import { icons } from "../../console/icons";
 import { AlertIcon, Note } from "../../console/primitives";
 import {
+  cleanLiveFilters,
   isManagement,
   link,
   livePathOf,
@@ -60,6 +62,8 @@ import { LiveOverview } from "./overview";
 import { LiveProfileInspector, LiveProfilesPage } from "./profiles";
 import { LiveProvider, useLiveSession } from "./provider";
 import { LiveProxiesPage, LiveProxyInspector } from "./proxies";
+import { LiveQueriesPage } from "./queries";
+import { LiveQueryInspector } from "./query-inspector";
 import { LiveQueueInspector, LiveQueuesPage } from "./queues";
 import { LiveBackupPage, LiveLanCaPage } from "./recovery";
 import { secretDisplayName } from "./references";
@@ -147,14 +151,16 @@ function collectLookupFinderResults(
 
 function collectAlertFinderResults(alerts: Alert[] | undefined, needle: string, term: string): FinderResult[] {
   const matches: FinderResult[] = [];
+  const flagged = flaggedDomainsOf(alerts);
+  const rawNeedle = unfangDomain(needle);
   for (const a of alerts ?? []) {
     const fields = [String(a.id), a.title, a.kind, a.area, a.severity];
-    if (!fields.some((v) => v.toLowerCase().includes(needle))) continue;
+    if (!fields.some((v) => v.toLowerCase().includes(rawNeedle))) continue;
     const severity = a.severity === "critical" || a.severity === "warning" ? a.severity : "info";
     matches.push({
       page: "alerts",
       id: String(a.id),
-      name: escapeControl(a.title),
+      name: displayText(a.title, flagged),
       detail: a.state === "open" ? "Open alert" : "Resolved alert",
       severity,
       state: a.state,
@@ -347,11 +353,14 @@ function LiveFinderRow({
   );
 }
 
-function LiveFinder({ go, close }: Readonly<{ go: Go; close: () => void }>) {
+function LiveFinder({
+  go,
+  close,
+  openAlerts,
+}: Readonly<{ go: Go; close: () => void; openAlerts: Alert[] | undefined }>) {
   const input = useRef<HTMLInputElement>(null);
   const [term, setTerm] = useState("");
   const alertsQuery = useAllAlerts();
-  const openAlertsQuery = useOpenAlerts();
   const edgesQuery = useEdges();
   const profilesQuery = useEntities("profiles");
   const networksQuery = useUnifiNetworks();
@@ -363,8 +372,7 @@ function LiveFinder({ go, close }: Readonly<{ go: Go; close: () => void }>) {
   const secretsQuery = useSecrets();
   const storesQuery = useEntities("trust-stores");
   const queuesQuery = useEntities("sqs-queues");
-  const alerts = alertsQuery.data ?? openAlertsQuery.data;
-
+  const alerts = alertsQuery.data ?? openAlerts;
   const results = useMemo(
     () =>
       buildFinderResults(term, {
@@ -562,6 +570,7 @@ function LiveInspectorContent({
   page,
   id,
   tab,
+  filters,
   setTab,
   range,
   onRangeChange,
@@ -571,6 +580,7 @@ function LiveInspectorContent({
   page: Page;
   id: string;
   tab: string;
+  filters?: LiveFilters;
   setTab: SelectTab;
   range: TimeSpan;
   onRangeChange: (next: TimeSpan) => void;
@@ -578,6 +588,18 @@ function LiveInspectorContent({
   dismiss: () => void;
 }) {
   switch (page) {
+    case "queries":
+      return (
+        <LiveQueryInspector
+          key={id}
+          recordId={id}
+          tab={tab}
+          routeFilters={filters}
+          setTab={setTab}
+          go={go}
+          dismiss={dismiss}
+        />
+      );
     case "alerts":
       return <LiveAlertInspector key={id} alertId={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
     case "unifi":
@@ -673,6 +695,17 @@ function LivePageContent({
       return <LiveLanCaPage go={go} />;
     case "backup":
       return <LiveBackupPage />;
+    case "queries":
+      return (
+        <LiveQueriesPage
+          selectedId={id}
+          search={search}
+          filters={filters}
+          onRouteChange={updateRoute}
+          rowLink={rowLink("queries")}
+          selectRow={selectRow("queries")}
+        />
+      );
     case "alerts":
       return (
         <LiveAlertsPage
@@ -687,7 +720,6 @@ function LivePageContent({
     case "diagnostics":
       return (
         <LiveDiagnosticsPage
-          key={id ?? "core"}
           source={id ?? "core"}
           search={search}
           filters={filters}
@@ -833,12 +865,16 @@ function LivePageContent({
   }
 }
 
-function destination([nextPage, nextId, nextSearch = "", nextTab]: Parameters<Go>, range?: TimeSpan): LiveRoute {
+function destination(
+  [nextPage, nextId, nextSearch = "", nextTab, _field, nextFilters]: Parameters<Go>,
+  range?: TimeSpan,
+): LiveRoute {
   return {
     page: nextPage,
     id: nextId,
     search: nextSearch,
     tab: nextTab,
+    filters: cleanLiveFilters(nextFilters),
     ...(TIME_SCOPED_PAGES.has(nextPage) && range ? { range } : {}),
   };
 }
@@ -1015,7 +1051,7 @@ function useLiveRouter(
       page: targetPage,
       id: rowId,
       search,
-      filters,
+      filters: targetPage === page ? filters : undefined,
       ...(TIME_SCOPED_PAGES.has(targetPage) && route.range ? { range: route.range } : {}),
     };
     return link(livePathOf(next), () => navigate(next));
@@ -1026,7 +1062,7 @@ function useLiveRouter(
       page: targetPage,
       id: rowId,
       search,
-      filters,
+      filters: targetPage === page ? filters : undefined,
       ...(TIME_SCOPED_PAGES.has(targetPage) && route.range ? { range: route.range } : {}),
     });
   };
@@ -1113,7 +1149,8 @@ function LiveAuthenticatedShell({
   const inspecting =
     !notFound &&
     Boolean(id) &&
-    (page === "alerts" ||
+    (page === "queries" ||
+      page === "alerts" ||
       page === "unifi" ||
       page === "networks" ||
       page === "clients" ||
@@ -1145,6 +1182,7 @@ function LiveAuthenticatedShell({
           page={page}
           id={id}
           tab={tab}
+          filters={route.filters}
           setTab={setTab}
           range={range}
           onRangeChange={setRange}
@@ -1192,7 +1230,7 @@ function LiveAuthenticatedShell({
       overlays={
         <>
           {dialog}
-          {finder && <LiveFinder go={go} close={() => setFinder(false)} />}
+          {finder && <LiveFinder go={go} close={() => setFinder(false)} openAlerts={openAlertsQuery.data} />}
         </>
       }
     >

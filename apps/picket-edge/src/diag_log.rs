@@ -702,7 +702,7 @@ fn ends_mid_line(f: &File) -> io::Result<bool> {
 }
 
 /// The time stamped on the file's first line.
-fn first_stamp(f: &File) -> Option<Timestamp> {
+pub(crate) fn first_stamp(f: &File) -> Option<Timestamp> {
     let mut b = [0u8; 40];
     let n = f.read_at(&mut b, 0).ok()?;
     let head = b.get(..n)?;
@@ -731,6 +731,19 @@ fn rotate(dir: &Path, path: &Path) -> io::Result<PathBuf> {
 /// The service's own rotated files (the ones it may delete), oldest (lowest number) first.
 pub(crate) fn rotated(dir: &Path) -> io::Result<Vec<(u64, PathBuf, fs::Metadata)>> {
     numbered(dir, true)
+}
+
+/// The oldest rotated file still present when retention has confirmedly deleted at least
+/// `edge.log.1` (the lowest numbered `edge.log.<n>` entry in `dir` has `n > 1`, and is one of
+/// the service's own regular files). Returns `None` if no older file is known to have been
+/// removed.
+pub(crate) fn oldest_pruned(dir: &Path) -> Option<PathBuf> {
+    let all = numbered(dir, false).ok()?;
+    let (lowest, _, _) = all.first()?;
+    if *lowest <= 1 {
+        return None;
+    }
+    rotated(dir).ok()?.into_iter().next().map(|(_, p, _)| p)
 }
 
 /// The `edge.log.<n>` files, lowest first; with `own_only`, just the service's own. Any listing

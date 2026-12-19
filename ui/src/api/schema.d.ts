@@ -384,6 +384,68 @@ export type AlertEventItem = {
 };
 
 /**
+ * `GET alerts/{id}/evidence/export`: a point-in-time snapshot of an alert and all its retained
+ * evidence.
+ */
+export type AlertEvidenceExport = {
+    /**
+     * The alert, its history (with `history_dropped`) and device context as of this snapshot.
+     * `alert.alert.count` is the total occurrences, separate from `evidence.total` (retained copies).
+     */
+    alert: AlertDetail;
+    /**
+     * Every retained evidence copy, answer, count, wire example and rule as of this snapshot.
+     */
+    evidence: AlertEvidenceSnapshot;
+    /**
+     * When core took the snapshot (UTC RFC 3339).
+     */
+    exported_at: string;
+};
+
+/**
+ * All retained evidence of an alert, read in one point-in-time snapshot
+ * (`GET alerts/{id}/evidence/export`).
+ */
+export type AlertEvidenceSnapshot = {
+    /**
+     * Every upstream answer kept for this alert (base64), both referenced by copies and
+     * validator/crosscheck answers.
+     */
+    answers: Array<EvidenceAnswer>;
+    /**
+     * Exact counts per client and per name; `client_other` and `name_other` hold the rest.
+     */
+    counts: {
+        [key: string]: {
+            [key: string]: number;
+        };
+    };
+    /**
+     * A `wire_mismatch` alert's examples, each with its captured base64 wire.
+     */
+    examples: Array<WireExample>;
+    /**
+     * More than 1,000 distinct clients or names: the breakdown is incomplete.
+     */
+    incomplete: boolean;
+    /**
+     * Every retained copy, newest stored first (the same order as `GET alerts/{id}/evidence`),
+     * each with its exact captured fields including optional base64 `response` when captured.
+     */
+    items: Array<EvidenceRecord>;
+    /**
+     * What capture copies for this alert, if it keeps evidence.
+     */
+    rule?: EvidenceRule | null;
+    /**
+     * Copies the alert keeps in all in this snapshot (`items.len()`), separate from total
+     * occurrences (`alert.alert.count`).
+     */
+    total: number;
+};
+
+/**
  * Open alerts of one cause.
  */
 export type AlertGroup = {
@@ -503,6 +565,10 @@ export type AllowGrant = {
      * The device the record named (client name or MAC).
      */
     device?: string | null;
+    /**
+     * The controller's ID of `device` now; null when none lists it. Filled by the API.
+     */
+    device_id?: string | null;
     edge: string;
     expires_at: string;
     /**
@@ -2676,9 +2742,9 @@ export type EdgeDiagGap = 'dropped' | 'restarted' | 'removed';
  */
 export type EdgeDiagPage = {
     /**
-     * Lines are missing, and why; null when none are known to be.
+     * Lines are missing, and why; empty when none are known to be.
      */
-    gap?: EdgeDiagGap | null;
+    gaps: Array<EdgeDiagGap>;
     items: Array<EdgeDiagRecord>;
     /**
      * Pass as `cursor` for older lines; null when the page reaches the oldest line held.
@@ -11359,6 +11425,37 @@ export type GetAlertEvidenceResponses = {
 
 export type GetAlertEvidenceResponse = GetAlertEvidenceResponses[keyof GetAlertEvidenceResponses];
 
+export type ExportAlertEvidenceData = {
+    body?: never;
+    path: {
+        id: number;
+    };
+    query?: never;
+    url: '/api/ui/v1/alerts/{id}/evidence/export';
+};
+
+export type ExportAlertEvidenceErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type ExportAlertEvidenceError = ExportAlertEvidenceErrors[keyof ExportAlertEvidenceErrors];
+
+export type ExportAlertEvidenceResponses = {
+    /**
+     * Success
+     */
+    200: AlertEvidenceExport;
+};
+
+export type ExportAlertEvidenceResponse = ExportAlertEvidenceResponses[keyof ExportAlertEvidenceResponses];
+
 export type GetAlertEvidenceCopyData = {
     body?: never;
     path: {
@@ -12747,6 +12844,10 @@ export type ListDnssecResultsData = {
     body?: never;
     path?: never;
     query?: {
+        /**
+         * Match only validation results for this logged upstream `answer_id`.
+         */
+        answer_id?: string;
         /**
          * The `next_cursor` of the previous page.
          */
@@ -20277,6 +20378,8 @@ export interface components {
     AlertDetail: AlertDetail;
     AlertEvent: AlertEvent;
     AlertEventItem: AlertEventItem;
+    AlertEvidenceExport: AlertEvidenceExport;
+    AlertEvidenceSnapshot: AlertEvidenceSnapshot;
     AlertGroup: AlertGroup;
     AlertIds: AlertIds;
     AlertKindView: AlertKindView;
@@ -20834,6 +20937,7 @@ export interface operations {
   deleteAlert: { method: "DELETE"; data: DeleteAlertData; response: DeleteAlertResponse };
   getAlert: { method: "GET"; data: GetAlertData; response: GetAlertResponse };
   getAlertEvidence: { method: "GET"; data: GetAlertEvidenceData; response: GetAlertEvidenceResponse };
+  exportAlertEvidence: { method: "GET"; data: ExportAlertEvidenceData; response: ExportAlertEvidenceResponse };
   getAlertEvidenceCopy: { method: "GET"; data: GetAlertEvidenceCopyData; response: GetAlertEvidenceCopyResponse };
   reopenAlert: { method: "POST"; data: ReopenAlertData; response: ReopenAlertResponse };
   resolveAlert: { method: "POST"; data: ResolveAlertData; response: ResolveAlertResponse };

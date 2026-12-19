@@ -773,7 +773,11 @@ function appendFirewallDiagnosticLogs(
 function fetchDiagnosticPages(api: ApiCall, path: string, process: string, q: URLSearchParams, gaps: Set<EdgeDiagGap>, records: DiagRecord[]) {
   for (;;) {
     const result = api(path, "GET", undefined, q) as DiagPage | EdgeDiagPage;
-    if (result.gap) gaps.add(result.gap);
+    if ("gaps" in result) {
+      for (const g of result.gaps) gaps.add(g);
+    } else if (result.gap) {
+      gaps.add(result.gap);
+    }
     for (const line of result.items) {
       records.push("target" in line ? line : { ...line, id: process + "/" + line.id, target: process });
     }
@@ -1714,14 +1718,18 @@ export function session() {
       const upstreams = [...resolved("upstreams"), ...presetServers()];
       reconcileCrosscheckAlert(view.settings.crosscheck, groups, upstreams, profiles);
       const alerts = state.alerts
-        .map((a) => ({
-          ...a,
-          id: String(a.id),
-          name: display(a.title),
-          checks: alertChecks.get(a.id),
-          overlaps: overlaps.get(a.dedupe_key),
-          history: (api(`/alerts/${a.id}`) as AlertDetail).history,
-        }))
+        .map((a) => {
+          const detail = api(`/alerts/${a.id}`) as AlertDetail;
+          return {
+            ...a,
+            id: String(a.id),
+            name: display(a.title),
+            checks: alertChecks.get(a.id),
+            overlaps: overlaps.get(a.dedupe_key),
+            history: detail.history,
+            history_dropped: detail.history_dropped,
+          };
+        })
         .sort((a, b) => severityRank[b.severity] - severityRank[a.severity] || Date.parse(b.last_seen) - Date.parse(a.last_seen));
       const edgeDns = view.settings.edge_dns;
       const reportedEndpoints = (online: boolean) => [
