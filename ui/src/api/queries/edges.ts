@@ -52,6 +52,7 @@ export function useRegisterEdge() {
   return useMutation({
     mutationFn: (body: EdgeDef) => unwrap(client.POST("/api/ui/v1/edges", { body })),
     onSettled: async () => {
+      void qc.cancelQueries({ queryKey: ["unifi"] }, { silent: true });
       await qc.invalidateQueries({ queryKey: qk.edges });
       void qc.invalidateQueries({ queryKey: qk.pending });
       void qc.invalidateQueries({ queryKey: ["unifi"] });
@@ -65,6 +66,7 @@ export function useApprovePendingEdge() {
     mutationFn: ({ fp, name }: { fp: string; name: string }) =>
       unwrap(client.POST("/api/ui/v1/edges/pending/{fp}/approve", { params: { path: { fp } }, body: { name } })),
     onSettled: async () => {
+      void qc.cancelQueries({ queryKey: ["unifi"] }, { silent: true });
       await qc.invalidateQueries({ queryKey: qk.edges });
       void qc.invalidateQueries({ queryKey: qk.pending });
       void qc.invalidateQueries({ queryKey: ["unifi"] });
@@ -89,6 +91,7 @@ export function useDeleteEdge() {
     mutationFn: (id: string) =>
       serialised(`edges/${id}`, () => unwrap(client.DELETE("/api/ui/v1/edges/{id}", { params: { path: { id } } }))),
     onSettled: () => {
+      void qc.cancelQueries({ queryKey: ["unifi"] }, { silent: true });
       void qc.invalidateQueries({ queryKey: qk.edges });
       void qc.invalidateQueries({ queryKey: ["unifi"] });
       void qc.invalidateQueries({ queryKey: qk.issues });
@@ -132,6 +135,9 @@ export function useEdgeMutation<V>(fn: (v: V) => Promise<unknown>, opts: { remov
     // its saved values as its new start then finds them in what it reads.
     onSettled: async () => {
       const edges = qc.invalidateQueries({ queryKey: qk.edges });
+      // Cancel any in-flight UniFi read (including an initial read with no cached data) before
+      // invalidating so pre-save UniFi status never masks the saved edge until the next 30 s poll.
+      void qc.cancelQueries({ queryKey: ["unifi"] }, { silent: true });
       void qc.invalidateQueries({ queryKey: ["unifi"] });
       void qc.invalidateQueries({ queryKey: qk.issues });
       if (!opts.removes) await edges;

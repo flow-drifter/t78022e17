@@ -13,7 +13,6 @@ import {
 import {
   useAllowGrants,
   useControllerStatus,
-  usePostUnifiWrite,
   useRevokeTempAllow,
   useTempAllows,
   useUnifiClients,
@@ -26,18 +25,16 @@ import type {
   SeenDevice,
   TempAllowView,
   UnifiClientView,
-  WriteView,
 } from "@/api/types";
 import { metricsRangeParams } from "@/features/status/metrics";
 import { assignmentReason } from "@/features/unifi/reasons";
+import { filterEdgeDeviceWrites } from "@/features/unifi/writes";
 import { displayText, flaggedDomainsOf } from "@/lib/defang";
 import { escapeControl } from "@/lib/text";
 import { DeviceArt } from "../../console/art";
 import {
-  Choice,
   FactList,
   Identity,
-  InlineEdit,
   LinkRow,
   ListSearch,
   Note,
@@ -59,10 +56,14 @@ import { LivePermanentRule } from "./permanent-rule";
 import { useLiveSession } from "./provider";
 import { shouldSelectLiveRow } from "./helpers";
 import { ClippedRangeNote, RangeErrorNote } from "./time-range";
+import {
+  UnifiProfileAssignmentSection,
+  UnifiRenameSection,
+  UnifiWriteHistorySection,
+} from "./unifi-writes";
 import { mapWriteError } from "./write-feedback";
 
 const NONE_PROFILE = "none";
-const CONFLICT_PROFILE = "__conflict__";
 
 export interface CombinedClientRow {
   rowId: string;
@@ -132,8 +133,13 @@ function combineClients(clients: UnifiClientView[], seen: SeenDevice[]): Combine
   return rows;
 }
 
+function effectiveForEdge(client: UnifiClientView | undefined) {
+  if (!client) return undefined;
+  return client.effective.find((e) => e.edge === client.edge) ?? client.effective[0];
+}
+
 function effectiveSummary(client: UnifiClientView | undefined, profiles: ProfileDef[]): string {
-  const eff = client?.effective[0];
+  const eff = effectiveForEdge(client);
   if (!eff) return "No effective assignment";
   if (eff.ordinary.profile) {
     const p = profiles.find((x) => x.id === eff.ordinary.profile);
@@ -486,121 +492,6 @@ function ClientAllowsSection({
   );
 }
 
-function ClientSettingsForm({
-  client,
-  profiles,
-}: {
-  client: UnifiClientView;
-  profiles: ProfileDef[];
-}) {
-  const { notify } = useLiveSession();
-  const postWrite = usePostUnifiWrite();
-
-  const hasDefaultConflict = client.profiles.length > 1;
-  const initialDefault = hasDefaultConflict ? CONFLICT_PROFILE : (client.profiles[0] ?? "");
-  const [selectedProfile, setSelectedProfile] = useState(initialDefault);
-  const [allowed, setAllowed] = useState<string[]>(client.allowed);
-
-  const profileOptions = [
-    ...(selectedProfile === CONFLICT_PROFILE
-      ? [{ value: CONFLICT_PROFILE, label: "Conflicting defaults (choose one)" }]
-      : []),
-    { value: "", label: "Network default (inherit)" },
-    { value: NONE_PROFILE, label: "None (refuse ordinary DNS)" },
-    ...profiles
-      .filter((p) => p.id && p.id !== NONE_PROFILE)
-      .map((p) => ({ value: p.id as string, label: p.name || (p.id as string) })),
-  ];
-
-  async function saveProfiles() {
-    if (!client.mac) return;
-    if (selectedProfile === CONFLICT_PROFILE) {
-      throw new Error("Choose a single default profile (or inherit/none) to resolve the conflict before saving.");
-    }
-    try {
-      await postWrite.mutateAsync({
-        edge: client.edge,
-        generation: client.generation,
-        op: {
-          set_profiles: {
-            mac: client.mac,
-            profile: selectedProfile || null,
-            allowed,
-          },
-        },
-      });
-      notify("Client profile change queued for UniFi controller");
-    } catch (e) {
-      throw new Error(mapWriteError(e).message, { cause: e });
-    }
-  }
-
-  const dirty =
-    selectedProfile !== initialDefault ||
-    JSON.stringify(allowed.toSorted((a, b) => a.localeCompare(b))) !==
-      JSON.stringify(client.allowed.toSorted((a, b) => a.localeCompare(b)));
-
-  return (
-    <Section title="Client profile assignment">
-      {hasDefaultConflict && (
-        <Note severity="warning" title="Conflicting default profiles">
-          <p>
-            This client currently belongs to multiple <code>Picket:Default:*</code> groups (
-            {client.profiles.map((p) => escapeControl(p)).join(", ")}). Choose one default profile, None, or Network
-            default before saving changes.
-          </p>
-        </Note>
-      )}
-      <p>
-        Choosing a direct profile or <strong>None</strong> replaces the network’s inherited default and additional
-        profiles with <code>Picket:Default:&lt;id&gt;</code>. Changes stay pending until confirmed by the controller.
-      </p>
-      <InlineEdit
-        dirty={dirty}
-        cancel={() => {
-          setSelectedProfile(initialDefault);
-          setAllowed(client.allowed);
-        }}
-        apply={saveProfiles}
-        submit="Queue UniFi change"
-      >
-        <div className="field">
-          Default profile
-          <Choice
-            label="Default profile"
-            value={selectedProfile}
-            options={profileOptions}
-            onChange={setSelectedProfile}
-          />
-        </div>
-        <fieldset className="field">
-          <legend>Additional named DoH / DoT profiles</legend>
-          {profiles
-            .filter((p) => p.id && p.id !== NONE_PROFILE)
-            .map((p) => {
-              const pid = p.id as string;
-              const checked = allowed.includes(pid);
-              return (
-                <label key={pid} className="row">
-                  <input
-                    type="checkbox"
-                    checked={checked}
-                    onChange={(e) =>
-                      setAllowed(e.target.checked ? [...allowed, pid] : allowed.filter((x) => x !== pid))
-                    }
-                  />
-                  <span>
-                    {escapeControl(p.name || pid)} (<code>Picket:Allow:{escapeControl(pid)}</code>)
-                  </span>
-                </label>
-              );
-            })}
-        </fieldset>
-      </InlineEdit>
-    </Section>
-  );
-}
-
 function buildClientFacts(row: CombinedClientRow): FactRow[] {
   const client = row.client;
   const facts: FactRow[] = [];
@@ -618,7 +509,7 @@ function buildClientFacts(row: CombinedClientRow): FactRow[] {
 }
 
 function namedProfilesLabel(client: UnifiClientView | undefined): string {
-  const list = client?.effective[0]?.named.profiles ?? [];
+  const list = effectiveForEdge(client)?.named.profiles ?? [];
   return list.length > 0 ? list.map(escapeControl).join(", ") : "None";
 }
 
@@ -712,31 +603,6 @@ function findCombinedClient(rows: CombinedClientRow[], clientKey: string, hasEnc
   );
 }
 
-function ClientWritesSection({ writes }: Readonly<{ writes: WriteView[] }>) {
-  if (writes.length === 0) return null;
-  return (
-    <Section title="Pending and recent changes">
-      {writes.slice(0, 5).map((w) => (
-        <Note
-          key={w.id}
-          severity={w.state === "failed" ? "warning" : undefined}
-          title={`Controller write · ${escapeControl(w.state)}`}
-        >
-          <p>
-            Requested {relativeTime(w.requested_at)}
-            {w.verified_at ? (
-              <> · Verified {relativeTime(w.verified_at)}</>
-            ) : (
-              " · Not yet confirmed by controller."
-            )}
-          </p>
-          {w.error?.detail && <p>{escapeControl(w.error.detail)}</p>}
-        </Note>
-      ))}
-    </Section>
-  );
-}
-
 function ClientRelatedSection({
   row,
   client,
@@ -746,7 +612,7 @@ function ClientRelatedSection({
   client: UnifiClientView | undefined;
   go: Go;
 }>) {
-  const effectiveProfile = client?.effective[0]?.ordinary.profile;
+  const effectiveProfile = effectiveForEdge(client)?.ordinary.profile;
   return (
     <Section title="Related">
       {row.edge !== "unknown" && (
@@ -783,14 +649,6 @@ function ClientRelatedSection({
   );
 }
 
-function filterDeviceWrites(writes: WriteView[] | undefined, mac: string | null | undefined): WriteView[] {
-  if (!mac) return [];
-  return (writes ?? []).filter((w) => {
-    const op = w.op as Record<string, { mac?: string }>;
-    return Object.values(op).some((v) => v.mac?.toLowerCase() === mac);
-  });
-}
-
 export function LiveClientInspector({
   clientKey,
   tab,
@@ -814,11 +672,11 @@ export function LiveClientInspector({
   const edgeScope = parsed && parsed.edge !== "unknown" ? parsed.edge : undefined;
   const clientsQuery = useUnifiClients(edgeScope);
   const seenQuery = useSeenDevicesPages(rangeParams, { limit: 1000, keepPrevious });
+  const edgesQuery = useEdges();
   const statusQuery = useControllerStatus();
   const profilesQuery = useEntities("profiles");
   const allowsQuery = useTempAllows({ state: "active", edge: edgeScope });
   const grantsQuery = useAllowGrants({ edge: edgeScope });
-  const writesQuery = useUnifiWrites(edgeScope);
 
   const seenItems = useMemo(
     () => (seenQuery.data?.pages ?? []).flatMap((p) => p.items),
@@ -830,8 +688,13 @@ export function LiveClientInspector({
     [clientsQuery.data, seenItems],
   );
   const row = findCombinedClient(rows, clientKey, parsed !== null);
+  const resolvedEdge = edgeScope ?? (row && row.edge !== "unknown" ? row.edge : undefined);
+  const writesQuery = useUnifiWrites(resolvedEdge, { enabled: Boolean(resolvedEdge) });
   const profiles = profilesQuery.data ?? [];
-  const edgeUnifi = row ? statusQuery.data?.edges.find((e) => e.edge === row.edge) : undefined;
+  const edgeUnifi = resolvedEdge ? statusQuery.data?.edges.find((e) => e.edge === resolvedEdge) : undefined;
+  const edgeOnline = resolvedEdge
+    ? edgesQuery.data?.find((e) => e.id === resolvedEdge)?.status?.online
+    : undefined;
 
   const deviceAllows = useMemo(
     () => (row ? (allowsQuery.data ?? []).filter((a) => matchesDeviceAllows(row, a)) : []),
@@ -841,9 +704,13 @@ export function LiveClientInspector({
     () => (row ? (grantsQuery.data ?? []).filter((g) => matchesDeviceGrant(row, g)) : []),
     [grantsQuery.data, row],
   );
+  const edgeWrites = useMemo(
+    () => (resolvedEdge ? (writesQuery.data ?? []).filter((w) => w.edge === resolvedEdge) : []),
+    [writesQuery.data, resolvedEdge],
+  );
   const deviceWrites = useMemo(
-    () => filterDeviceWrites(writesQuery.data, row?.mac),
-    [writesQuery.data, row?.mac],
+    () => filterEdgeDeviceWrites(edgeWrites, resolvedEdge, row?.mac),
+    [edgeWrites, resolvedEdge, row?.mac],
   );
 
   if (!row) {
@@ -906,22 +773,53 @@ export function LiveClientInspector({
         />
       </Section>
 
-      <ClientWritesSection writes={deviceWrites} />
+      <UnifiWriteHistorySection
+        title="Pending and recent changes"
+        writes={deviceWrites}
+        allWrites={edgeWrites}
+        edgeUnifi={edgeUnifi}
+        edgeOnline={edgeOnline}
+        profiles={profiles}
+      />
       <ClientAllowsSection allows={deviceAllows} grants={deviceGrants} go={go} />
       <ClientDnsActivitySection row={row} range={range} onRangeChange={onRangeChange} />
       <ClientRelatedSection row={row} client={client} go={go} />
     </>
   );
 
+  const clientScopeKey = client ? `${client.edge}:${client.mac ?? client.id ?? ""}` : "";
   const settings = client ? (
-    <ClientSettingsForm
-      key={`${client.id ?? client.mac}:${client.generation}:${client.profiles.join(",")}:${client.allowed.join(",")}`}
-      client={client}
-      profiles={profiles}
-    />
+    <>
+      <UnifiProfileAssignmentSection
+        key={`profiles:${clientScopeKey}`}
+        kind="client"
+        edge={client.edge}
+        generation={client.generation}
+        mac={client.mac}
+        savedProfiles={client.profiles}
+        savedAllowed={client.allowed}
+        profiles={profiles}
+        writes={edgeWrites}
+        edgeUnifi={edgeUnifi}
+        statusError={statusQuery.error}
+        edgeOnline={edgeOnline}
+      />
+      <UnifiRenameSection
+        key={`rename:${clientScopeKey}`}
+        kind="client"
+        edge={client.edge}
+        generation={client.generation}
+        mac={client.mac}
+        savedName={client.name ?? ""}
+        writes={edgeWrites}
+        edgeUnifi={edgeUnifi}
+        statusError={statusQuery.error}
+        edgeOnline={edgeOnline}
+      />
+    </>
   ) : (
     <Note title="UniFi controller record required">
-      <p>Profile overrides require a UniFi inventory record for this client.</p>
+      <p>Profile overrides and UniFi renames require a UniFi inventory record for this client.</p>
     </Note>
   );
 

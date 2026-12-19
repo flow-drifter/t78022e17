@@ -186,6 +186,7 @@ export type PolicyRow = S["PolicyRow"];
 export type NetworkPolicy = S["NetworkPolicy"];
 export type NetworkPolicyBody = S["NetworkPolicyBody"];
 export type WriteView = S["WriteView"];
+export type WriteOp = S["WriteOp"];
 export type WriteBody = S["WriteBody"];
 export type ProfileUsage = S["ProfileUsage"];
 export type DeviceProtection = S["Protection"];
