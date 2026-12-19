@@ -7,8 +7,10 @@
 //!   each edit of the provider's module, config or route, and for a provider created again under
 //!   the same id). A check or task that started before such an edit, or before the provider was
 //!   deleted, reads and writes nothing ([`StoreError::Gone`]), as such a check stores nothing it
-//!   observed. Only an enabled provider schedules tasks. The administrator's `secrets` table is
-//!   out of reach.
+//!   observed, with one exception: a compare-and-swap write of a secret it read
+//!   ([`Expect::Version`]) still lands while the provider is the same incarnation and nothing
+//!   newer was written, so a token the upstream rotated mid-edit isn't lost. Only an enabled
+//!   provider schedules tasks. The administrator's `secrets` table is out of reach.
 //! - **Secrets** are sealed with `secrets.key`, bound to the provider and name
 //!   ([`secrets::seal_provider`]), and versioned: each write gets a new random version and may
 //!   expect the one it read, in the writer's transaction, so a rotation is atomic and a check
@@ -334,16 +336,38 @@ pub fn succeeded(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Bound {
     pub provider: String,
+    /// The provider's incarnation (`feed_provider_state.creation_gen`, new for a provider created
+    /// again under the same id).
+    pub creation_gen: Option<i64>,
     pub source_gen: Option<i64>,
 }
 
+/// What a store call needs of the provider bound.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Guard {
+    /// The same incarnation: a compare-and-swap write, which a newer write refuses anyway. A
+    /// rotation under way when the provider was edited saves the token the upstream already
+    /// replaced the old one with, unless a check of the new source wrote one meanwhile.
+    Incarnation,
+    /// The same source generation: reads and every other write.
+    Source,
+    /// The same source generation, enabled: task changes.
+    Enabled,
+}
+
 impl Bound {
-    /// The provider exists at this source generation; `enabled`: and is enabled.
-    fn current(&self, c: &Connection, enabled: bool) -> rusqlite::Result<bool> {
+    fn holds(&self, c: &Connection, guard: Guard) -> rusqlite::Result<bool> {
         c.query_row(
-            "SELECT EXISTS (SELECT 1 FROM feed_providers WHERE id = ?1 AND (enabled = 1 OR NOT ?3))
-                AND (SELECT source_gen FROM feed_provider_state WHERE provider_id = ?1) IS ?2",
-            params![self.provider, self.source_gen, enabled],
+            "SELECT EXISTS (SELECT 1 FROM feed_providers WHERE id = ?1 AND (enabled = 1 OR NOT ?4))
+                AND (SELECT creation_gen FROM feed_provider_state WHERE provider_id = ?1) IS ?2
+                AND (?5 OR (SELECT source_gen FROM feed_provider_state WHERE provider_id = ?1) IS ?3)",
+            params![
+                self.provider,
+                self.creation_gen,
+                self.source_gen,
+                guard == Guard::Enabled,
+                guard == Guard::Incarnation
+            ],
             |r| r.get(0),
         )
     }
@@ -381,11 +405,11 @@ impl DbStore {
             .push((format!("provider:{name}"), value.to_owned()));
     }
 
-    /// Runs `f` in a write transaction once the provider is still the one bound (and enabled,
-    /// for `tasks`), and commits.
+    /// Runs `f` in a write transaction once the provider is still the one bound, as `guard`
+    /// says, and commits.
     async fn write<T: Send + 'static>(
         &self,
-        tasks: bool,
+        guard: Guard,
         f: impl FnOnce(&Connection, &Bound, Timestamp) -> Result<Result<T, StoreError>> + Send + 'static,
     ) -> Result<T, StoreError> {
         let (b, now) = (self.bound.clone(), self.state.clock.now());
@@ -394,7 +418,7 @@ impl DbStore {
             .db
             .write(move |c| {
                 let tx = c.transaction()?;
-                if !b.current(&tx, tasks)? {
+                if !b.holds(&tx, guard)? {
                     return Ok(Err(StoreError::Gone));
                 }
                 let out = f(&tx, &b, now)?;
@@ -418,7 +442,7 @@ impl DbStore {
             .db
             .read(move |c| {
                 let tx = c.unchecked_transaction()?;
-                if !b.current(&tx, false)? {
+                if !b.holds(&tx, Guard::Source)? {
                     return Ok(Err(StoreError::Gone));
                 }
                 Ok::<_, anyhow::Error>(Ok(f(&tx, &b)?))
@@ -460,7 +484,11 @@ impl Store for DbStore {
         check_secret(name, value)?;
         self.used(name, value);
         let (key, name, value) = (self.key(), name.to_owned(), value.to_owned());
-        self.write(false, move |c, b, now| {
+        let guard = match expect {
+            Expect::Version(_) => Guard::Incarnation,
+            Expect::Any | Expect::Absent => Guard::Source,
+        };
+        self.write(guard, move |c, b, now| {
             put_secret(c, key.as_deref(), &b.provider, &name, &value, expect, now)
         })
         .await
@@ -469,8 +497,10 @@ impl Store for DbStore {
     async fn delete_secret(&self, name: &str, expect: Expect) -> Result<bool, StoreError> {
         check_name(name)?;
         let name = name.to_owned();
-        self.write(false, move |c, b, _| delete_secret(c, &b.provider, &name, expect))
-            .await
+        self.write(Guard::Source, move |c, b, _| {
+            delete_secret(c, &b.provider, &name, expect)
+        })
+        .await
     }
 
     async fn tasks(&self) -> Result<Vec<Task>, StoreError> {
@@ -480,7 +510,7 @@ impl Store for DbStore {
     async fn schedule(&self, name: &str, s: Schedule) -> Result<(), StoreError> {
         check_task(name, &s)?;
         let name = name.to_owned();
-        self.write(true, move |c, b, _| schedule(c, &b.provider, &name, &s))
+        self.write(Guard::Enabled, move |c, b, _| schedule(c, &b.provider, &name, &s))
             .await?;
         // The maintenance queue sleeps until its earliest task: this one may be earlier.
         self.state.feeds.upkeep.wake.notify_one();
@@ -490,8 +520,10 @@ impl Store for DbStore {
     async fn cancel(&self, name: &str) -> Result<bool, StoreError> {
         check_name(name)?;
         let name = name.to_owned();
-        self.write(true, move |c, b, _| Ok(Ok(cancel(c, &b.provider, &name)?)))
-            .await
+        self.write(Guard::Enabled, move |c, b, _| {
+            Ok(Ok(cancel(c, &b.provider, &name)?))
+        })
+        .await
     }
 }
 

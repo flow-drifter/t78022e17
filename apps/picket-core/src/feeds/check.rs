@@ -538,6 +538,7 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
         state,
         super::provider_store::Bound {
             provider: provider.to_owned(),
+            creation_gen: generations.route.creation_gen,
             source_gen: provider_gen,
         },
     );
@@ -714,6 +715,7 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
                     .collect();
                 pc
             });
+            let history = history.into_iter().map(|(f, r)| (f, r.map_err(redact))).collect();
             (history, outcome, incomplete.map(|i| redact_text(&i)), cooldown)
         }
         Err(e) => (

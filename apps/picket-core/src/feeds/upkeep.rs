@@ -32,8 +32,9 @@ use crate::state::SharedState;
 pub const DEADLINE: Duration = Duration::from_secs(300);
 /// The longest the queue sleeps before it reads the tasks again.
 const MAX_SLEEP: Duration = Duration::from_secs(60);
-/// How long the queue waits while the light lane admits no more jobs.
-const LANE_FULL: Duration = Duration::from_secs(5);
+/// How long the queue waits while the light lane admits no more jobs, and a task whose run
+/// couldn't start waits before it is tried again.
+const BACKOFF: Duration = Duration::from_secs(5);
 
 /// The runs queued or under way, by provider and task.
 pub(crate) type Claims = crate::queues::Claims<(String, String)>;
@@ -60,7 +61,7 @@ pub async fn turn(state: &SharedState) -> Result<Duration> {
     for (provider, task) in due {
         // Checked before a claim, whose release wakes the queue: a full lane never spins it.
         if state.scheduler.light.depth() >= LightLane::CAP {
-            return Ok(LANE_FULL);
+            return Ok(BACKOFF);
         }
         let Some(module) = state
             .feeds
@@ -89,7 +90,7 @@ pub async fn turn(state: &SharedState) -> Result<Duration> {
             })
             .is_none()
         {
-            return Ok(LANE_FULL);
+            return Ok(BACKOFF);
         }
     }
     let wait = next
@@ -118,18 +119,26 @@ async fn run(state: SharedState, provider: String, task: String, slot: LightSlot
         .write(move |c| {
             let tx = c.transaction()?;
             if provider_store::enabled_source_gen(&tx, &p)? != Some(gens.source) {
-                return Ok(None);
+                anyhow::bail!("the provider changed since the runtime loaded it");
             }
             let lease = provider_store::lease(&tx, &p, &t, now)?;
             tx.commit()?;
-            Ok::<_, anyhow::Error>(lease)
+            Ok(lease)
         })
         .await;
     let (lease, rev) = match leased {
         Ok(Some(l)) => l,
+        // No longer due: cancelled, rescheduled or run meanwhile.
         Ok(None) => return,
         Err(e) => {
             tracing::warn!(provider = %provider, task = %task, error = %format!("{e:#}"), "cannot start a provider maintenance task");
+            // The task is still due: the claim waits, without the lane slot, before its release
+            // wakes the queue, which would otherwise start it again at once.
+            drop(slot);
+            tokio::select! {
+                () = state.shutdown.cancelled() => {}
+                () = state.clock.sleep_until(state.clock.instant() + BACKOFF) => {}
+            }
             return;
         }
     };
@@ -137,6 +146,7 @@ async fn run(state: SharedState, provider: String, task: String, slot: LightSlot
         &state,
         Bound {
             provider: provider.clone(),
+            creation_gen: gens.route.creation_gen,
             source_gen: gens.source,
         },
     );
