@@ -219,6 +219,7 @@ async fn rows(s: &AppState, table: &'static str) -> anyhow::Result<Counts> {
             use picket_lookup::client::Refusal;
             match s.lookups.queue_refusal(&provider) {
                 Some(Refusal::BreakerOpen { .. }) => Some(WaitingReason::CircuitOpen),
+                Some(Refusal::InvalidCredentials { .. }) => Some(WaitingReason::InvalidCredentials),
                 Some(Refusal::Paused { .. } | Refusal::Limits { retry_in: Some(_) }) => {
                     Some(WaitingReason::RateLimited)
                 }

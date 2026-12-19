@@ -61,6 +61,11 @@ impl Route {
         &self.id
     }
 
+    /// The proxy's numeric address and port (next hop).
+    pub fn address(&self) -> std::net::SocketAddr {
+        self.def.address
+    }
+
     /// Opens a tunnel to `destination` by `deadline`, with what it was opened with.
     pub async fn connect(
         self: &Arc<Self>,
@@ -221,6 +226,36 @@ impl Routes {
             r.rotate(&values);
         }
         g.secrets = values;
+    }
+
+    /// On-demand reachability probe of `proxy` from this edge: checks the kernel route to the
+    /// proxy's next-hop IP first (skipping without dialing when confirmed unreachable), then
+    /// tests TCP/TLS reachability to the proxy itself.
+    pub async fn probe_proxy(
+        &self,
+        proxy: &Proxy,
+        route_selector: &picket_proxy::RouteSelector,
+        deadline: Instant,
+    ) -> (picket_api::session::ProxyProbeState, Option<String>) {
+        use picket_api::session::ProxyProbeState;
+        if let Some(skip) = route_selector.check_proxy(proxy.address.ip(), true).skip_reason() {
+            return (ProxyProbeState::Skipped, Some(skip.description().to_string()));
+        }
+        let built = match proxy.protocol {
+            ProxyProtocol::MtlsTunnel => {
+                let secrets = Arc::clone(&self.lock().secrets);
+                connector(proxy, credentials(proxy, &secrets))
+            }
+            _ => connector(proxy, Ok(None)),
+        };
+        let stream_route = match built.route {
+            Ok(r) => r,
+            Err(e) => return (ProxyProbeState::Unreachable, Some(e)),
+        };
+        match stream_route.reach(deadline).await {
+            Ok(()) => (ProxyProbeState::Reachable, None),
+            Err(e) => (ProxyProbeState::Unreachable, Some(crate::diag::cap(e))),
+        }
     }
 }
 

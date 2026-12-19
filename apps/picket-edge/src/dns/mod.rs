@@ -250,6 +250,8 @@ pub struct DnsTuning {
     /// ([`crate::bundles::pages::STALL_FLOOR`]).
     pub cold_stall_floor: Duration,
     pub listener_limits: listeners::Limits,
+    /// Sender-specific route selector (defaults to Linux kernel `RTM_GETROUTE`).
+    pub route_selector: Option<Arc<picket_proxy::RouteSelector>>,
     /// Listener id → where it binds instead of its port on every address.
     #[cfg(feature = "testkit")]
     pub binds: std::collections::HashMap<&'static str, std::net::SocketAddr>,
@@ -273,6 +275,7 @@ impl Default for DnsTuning {
             cold_hold: cold::HOLD,
             cold_stall_floor: crate::bundles::pages::STALL_FLOOR,
             listener_limits: listeners::Limits::default(),
+            route_selector: None,
             #[cfg(feature = "testkit")]
             binds: Default::default(),
         }
@@ -355,7 +358,12 @@ impl Dns {
             tuning.cold_stall_floor,
         );
         let pool = {
-            let mut p = UpstreamPool::new(Arc::clone(&metrics), Arc::clone(&conditions));
+            let routes = tuning
+                .route_selector
+                .clone()
+                .unwrap_or_else(picket_proxy::RouteSelector::system);
+            let mut p =
+                UpstreamPool::with_route_selector(Arc::clone(&metrics), Arc::clone(&conditions), routes);
             if let Some(m) = Arc::get_mut(&mut p) {
                 m.attempt_timeout = tuning.attempt_timeout;
                 m.budget = tuning.resolve_budget;
@@ -410,13 +418,31 @@ pub fn spawn(edge: &Arc<Edge>, core: Option<Arc<CoreClient>>, required_listeners
         });
     }
     {
+        let routes = Arc::clone(&edge.dns.pool.route_selector);
+        sup.spawn("dns-route-watcher", Kind::Background, move || {
+            let routes = Arc::clone(&routes);
+            async move {
+                routes
+                    .watch_netlink(tokio_util::sync::CancellationToken::new())
+                    .await;
+                Ok(())
+            }
+        });
         let e = Arc::clone(edge);
         sup.spawn("dns-upstream-health", Kind::Background, move || {
             let e = Arc::clone(&e);
             async move {
                 let mut t = tokio::time::interval(Duration::from_secs(1));
+                let mut route_changes = e.dns.pool.route_selector.subscribe();
                 loop {
-                    t.tick().await;
+                    tokio::select! {
+                        _ = t.tick() => {}
+                        changed = route_changes.changed() => {
+                            if changed.is_ok() {
+                                e.dns.interfaces.ask_refresh();
+                            }
+                        }
+                    }
                     e.dns.pool.check_health();
                 }
             }

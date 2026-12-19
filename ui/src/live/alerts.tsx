@@ -1,4 +1,4 @@
-import { useMemo, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   ArrowUpRight,
@@ -40,6 +40,7 @@ import {
 import { fmt, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
 import { capitalise, useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
+import { shouldSelectLiveRow } from "./helpers";
 import { useLiveSession } from "./provider";
 import { mapWriteError } from "./write-feedback";
 
@@ -270,6 +271,12 @@ function GenericAlertSummary({
   go: Go;
 }) {
   const edge = edges?.find((e) => e.id === alert.edge);
+  const details =
+    alert.details && typeof alert.details === "object" && !Array.isArray(alert.details)
+      ? (alert.details as Record<string, unknown>)
+      : {};
+  const providerId = typeof details.provider === "string" ? details.provider : undefined;
+  const isCrosscheckPaused = alert.kind === "crosscheck_paused";
   const rows: FactRow[] = [
     { label: "Kind", value: escapeControl(alert.kind) },
     { label: "Area", value: capitalise(alert.area) },
@@ -293,7 +300,7 @@ function GenericAlertSummary({
       >
         <FactList rows={rows} />
       </Section>
-      {(alert.edge || alert.bundle) && (
+      {(alert.edge || alert.bundle || providerId || isCrosscheckPaused) && (
         <Section title="Related items">
           {alert.edge && (
             <LinkRow
@@ -313,6 +320,25 @@ function GenericAlertSummary({
               label={escapeControl(alert.bundle)}
               meta="Bundle"
               icon={<Layers size={16} />}
+            />
+          )}
+          {providerId && (
+            <LinkRow
+              go={go}
+              page="lookups"
+              id={providerId}
+              label={escapeControl(providerId)}
+              meta="Lookup provider"
+              icon={<Radar size={16} />}
+            />
+          )}
+          {isCrosscheckPaused && (
+            <LinkRow
+              go={go}
+              page="settings"
+              label="Independent DNS check settings"
+              meta="Settings"
+              icon={<ScrollText size={16} />}
             />
           )}
         </Section>
@@ -610,11 +636,6 @@ function asAlertSeverityFilter(value: string | undefined): "all" | AlertSeverity
 function asAlertAreaFilter(value: string | undefined): "all" | "health" | "lists" | "traffic" {
   if (value === "health" || value === "lists" || value === "traffic") return value;
   return "all";
-}
-
-function shouldSelectLiveRow(event: ReactMouseEvent<HTMLTableRowElement>): boolean {
-  if (!(event.target instanceof Element)) return true;
-  return event.currentTarget.contains(event.target) && !event.target.closest("a, button");
 }
 
 function AlertsFilterBar({

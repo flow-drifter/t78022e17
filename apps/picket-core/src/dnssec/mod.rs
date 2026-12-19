@@ -226,10 +226,66 @@ pub fn start(state: &SharedState, opts: &crate::modules::download::client::HttpO
     let mut opts = opts.clone();
     opts.dialer = Some(state.config.dialer());
     state.dnssec.group.init(&opts);
-    // Validation. A turn may wait on `dnssec.max_per_minute` tokens for long (work beyond the
-    // rate waits, core.md §8), so the cross-check and the monitor run in their own loops.
+    // Validation. A turn may wait on `dnssec.max_per_minute` tokens for long, so the cross-check
+    // and the monitor run in their own loops.
     tokio::spawn(crate::queues::run::<Validation>(state.clone()));
     tokio::spawn(crate::queues::run::<crosscheck::Checks>(state.clone()));
+    crosscheck::spawn_pause_watch(state.clone());
+    // Wake waiting DNSSEC and cross-check queues immediately when Core's routes change.
+    {
+        let st = state.clone();
+        let mut route_changes = state.routes.subscribe();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = st.shutdown.cancelled() => return,
+                    r = route_changes.changed() => {
+                        if r.is_err() {
+                            return;
+                        }
+                        let now_s = crate::util::ts(&st.clock.now());
+                        let check_now = now_s.clone();
+                        let has_waiting = st
+                            .db
+                            .read(move |c| {
+                                let w: bool = c.query_row(
+                                    "SELECT EXISTS(SELECT 1 FROM dnssec_queue WHERE next_at > ?1 AND stamped = 1 AND waiting_upstream = 1)
+                                         OR EXISTS(SELECT 1 FROM crosscheck_queue WHERE next_at > ?1 AND stamped = 1 AND waiting_route = 1)",
+                                    [&check_now],
+                                    |r| r.get(0),
+                                )?;
+                                Ok::<_, anyhow::Error>(w)
+                            })
+                            .await
+                            .unwrap_or(true);
+                        if has_waiting {
+                            if let Err(e) = st
+                                .db
+                                .write(move |c| {
+                                    let tx = c.transaction()?;
+                                    tx.execute(
+                                        "UPDATE dnssec_queue SET next_at = ?1 WHERE next_at > ?1 AND stamped = 1 AND waiting_upstream = 1",
+                                        [&now_s],
+                                    )?;
+                                    tx.execute(
+                                        "UPDATE crosscheck_queue SET next_at = ?1, waiting_route = 0 WHERE next_at > ?1 AND stamped = 1 AND waiting_route = 1",
+                                        [&now_s],
+                                    )?;
+                                    tx.commit()?;
+                                    Ok::<_, anyhow::Error>(())
+                                })
+                                .await
+                            {
+                                tracing::debug!(error = %format!("{e:#}"), "advancing waiting DNSSEC items after route change failed");
+                            }
+                            st.dnssec.wake();
+                            st.dnssec.crosscheck.wake();
+                        }
+                    }
+                }
+            }
+        });
+    }
     // Queue gauges every 30 s; `dnssec_unavailable` every minute.
     let st = state.clone();
     tokio::spawn(async move {

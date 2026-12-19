@@ -618,9 +618,12 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
                 },
                 Err(_) => Err(CheckError::Failed(anyhow!("reading the history timed out"))),
             };
-            let limited = matches!(r, Err(CheckError::RateLimited { .. }));
+            let stop = matches!(
+                r,
+                Err(CheckError::RateLimited { .. } | CheckError::RouteUnavailable(_))
+            );
             history.push((feed.clone(), r));
-            if limited {
+            if stop {
                 break;
             }
         }
@@ -631,6 +634,15 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
             return LaneOut::Done {
                 history,
                 outcome: Box::new(Err(CheckError::RateLimited { until })),
+                incomplete: None,
+                cooldown: None,
+            };
+        }
+        if let Some((_, Err(CheckError::RouteUnavailable(why)))) = history.last() {
+            let why = why.clone();
+            return LaneOut::Done {
+                history,
+                outcome: Box::new(Err(CheckError::RouteUnavailable(why))),
                 incomplete: None,
                 cooldown: None,
             };
@@ -734,7 +746,7 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
         let sgen = b.source.as_ref().and_then(|s| s.source_gen);
         match r {
             Ok(times) => warm_start(state, &pdef, def, sgen, now, &times).await,
-            Err(CheckError::RateLimited { .. }) => {}
+            Err(CheckError::RateLimited { .. } | CheckError::RouteUnavailable(_)) => {}
             Err(e) => {
                 tracing::info!(feed = %feed, error = %e, "no warm start: the history can't be read");
                 warm_start(state, &pdef, def, sgen, now, &[]).await;
@@ -810,6 +822,17 @@ async fn finish(
         Option<Listing>,
         Vec<Result<CheckOutcome, CheckError>>,
     ) = match outcome {
+        Err(CheckError::RouteUnavailable(why)) => {
+            tracing::info!(
+                provider = %pdef.id,
+                reason = %why,
+                "feed provider check skipped: route unavailable"
+            );
+            state
+                .feeds
+                .set_route_waiting(&pdef.id, now + jiff::SignedDuration::from_secs(30));
+            return Ok(());
+        }
         Err(e) => {
             let msg = e.to_string();
             let rl = match &e {
@@ -846,6 +869,30 @@ async fn finish(
             .await;
         }
         Ok(pc) => {
+            if !pc.files.is_empty()
+                && pc
+                    .files
+                    .iter()
+                    .all(|(_, r)| matches!(r, Err(CheckError::RouteUnavailable(_))))
+            {
+                let why = pc
+                    .files
+                    .iter()
+                    .find_map(|(_, r)| match r {
+                        Err(CheckError::RouteUnavailable(w)) => Some(w.as_str()),
+                        _ => None,
+                    })
+                    .unwrap_or("route unavailable");
+                tracing::info!(
+                    provider = %pdef.id,
+                    reason = %why,
+                    "feed provider check skipped: route unavailable"
+                );
+                state
+                    .feeds
+                    .set_route_waiting(&pdef.id, now + jiff::SignedDuration::from_secs(30));
+                return Ok(());
+            }
             let mut by_file: HashMap<String, Result<CheckOutcome, CheckError>> = HashMap::new();
             for (f, r) in pc.files {
                 // A result for a file not asked about is ignored; a second for one, too.
@@ -936,7 +983,14 @@ async fn finish_feeds(
         cooldown,
     } = gens;
     let keep_nudges = !left_out.is_empty();
-    let all_failed = whole.is_some() || (!results.is_empty() && results.iter().all(Result::is_err));
+    let any_route_skipped = results
+        .iter()
+        .any(|r| matches!(r, Err(CheckError::RouteUnavailable(_))));
+    let all_failed = whole.is_some()
+        || (!results.is_empty()
+            && results
+                .iter()
+                .all(|r| r.is_err() && !matches!(r, Err(CheckError::RouteUnavailable(_)))));
     let error_text = match (&whole, all_failed) {
         (Some(w), _) => Some(crate::util::sanitize_for_message(&w.msg, MAX_ERROR)),
         (None, true) => results
@@ -1126,6 +1180,15 @@ async fn finish_feeds(
             duration_ms,
         };
         let submitted = match r {
+            Err(CheckError::RouteUnavailable(why)) => {
+                tracing::info!(
+                    provider = %pdef.id,
+                    feed = %def.id,
+                    reason = %why,
+                    "feed check skipped: route unavailable"
+                );
+                false
+            }
             Err(e) => {
                 on_failure(&fc, e, suppress_down).await?;
                 false
@@ -1192,6 +1255,10 @@ async fn finish_feeds(
     if nudged_during {
         // A nudge during the check: due again when it ends (feed-scheduling.md §7).
         state.feeds.want_now(&provider, Cause::Sqs);
+    } else if any_route_skipped {
+        state
+            .feeds
+            .set_route_waiting(&provider, now_done + jiff::SignedDuration::from_secs(30));
     }
     // Busy feeds left out: each makes the provider due at once when its run is stored, for the
     // nudge it kept or the cause of this check (feeds.md §3 step 1). A first check (a new
@@ -1794,6 +1861,7 @@ async fn on_failure(fc: &FeedCtx<'_>, e: CheckError, suppress_down: bool) -> Res
             format!("rate limited until {}", crate::util::ts(&until))
         }
         CheckError::Missing => "the provider no longer has this file".to_string(),
+        CheckError::RouteUnavailable(why) => crate::util::sanitize_for_message(why, MAX_ERROR),
         CheckError::Failed(err) => crate::util::sanitize_for_message(&format!("{err:#}"), MAX_ERROR),
     };
     // Failed checks never train the model (feed-scheduling.md §4); the ask is the backoff.

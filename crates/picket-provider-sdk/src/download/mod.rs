@@ -147,6 +147,9 @@ pub enum CheckError {
     /// The provider no longer has this file.
     #[error("the provider no longer has this file")]
     Missing,
+    /// Sender has no kernel route or allowed proxy path to reach this destination.
+    #[error("{0}")]
+    RouteUnavailable(String),
     #[error("{0:#}")]
     Failed(anyhow::Error),
 }
@@ -159,7 +162,10 @@ impl From<anyhow::Error> for CheckError {
 
 impl From<http::HttpError> for CheckError {
     fn from(e: http::HttpError) -> Self {
-        Self::Failed(anyhow::Error::new(e))
+        match e {
+            http::HttpError::RouteUnavailable(reason) => Self::RouteUnavailable(reason),
+            other => Self::Failed(anyhow::Error::new(other)),
+        }
     }
 }
 

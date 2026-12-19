@@ -117,6 +117,7 @@ pub struct BlockInfo {
     pub obtained_at: String,
     /// `core`, or the edge whose log carried it.
     pub source: String,
+    pub score: Option<f32>,
     pub reason: Option<String>,
     pub detail: Option<Value>,
 }
@@ -223,6 +224,7 @@ fn spec_named(
         "provider_name": pname,
         "name": b.name,
         "domain": domain,
+        "score": b.score,
         "reason": b.reason,
         "detail": b.detail,
         "obtained_at": b.obtained_at,
@@ -425,7 +427,7 @@ pub fn raise_unrecorded_in(
 /// The newest Block row of (provider, name) under the provider's current generation.
 fn newest_block(tx: &Transaction<'_>, provider: &str, name: &str) -> rusqlite::Result<Option<BlockInfo>> {
     tx.query_row(
-        "SELECT b.id, b.provider_id, b.name, b.obtained_at, b.source, b.reason, b.detail_json FROM lookup_blocks b
+        "SELECT b.id, b.provider_id, b.name, b.obtained_at, b.source, b.score, b.reason, b.detail_json FROM lookup_blocks b
          JOIN lookup_providers p ON p.id = b.provider_id AND p.cache_generation = b.generation
          WHERE b.provider_id = ?1 AND b.name = ?2 ORDER BY b.id DESC LIMIT 1",
         params![provider, name],
@@ -436,14 +438,26 @@ fn newest_block(tx: &Transaction<'_>, provider: &str, name: &str) -> rusqlite::R
                 name: r.get(2)?,
                 obtained_at: r.get(3)?,
                 source: r.get(4)?,
-                reason: r.get(5)?,
+                score: r
+                    .get::<_, Option<f64>>(5)?
+                    .map(f64_to_score)
+                    .filter(|s| s.is_finite()),
+                reason: r.get(6)?,
                 detail: r
-                    .get::<_, Option<String>>(6)?
+                    .get::<_, Option<String>>(7)?
                     .and_then(|s| serde_json::from_str(&s).ok()),
             })
         },
     )
     .optional()
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "scores are stored as SQLite REAL (f64) and surfaced as f32"
+)]
+fn f64_to_score(v: f64) -> f32 {
+    v as f32
 }
 
 /// `profile` alerts on `provider` and keeps its real answers' records (`query_log: all`; module
@@ -782,7 +796,7 @@ pub async fn pass(state: &AppState) -> anyhow::Result<bool> {
             // without a scan (providers.md §4: an old generation is never used).
             let rows: Vec<(BlockInfo, String, bool)> = {
                 let mut st = tx.prepare(
-                    "SELECT b.id, b.provider_id, b.name, b.obtained_at, b.source, b.reason, b.detail_json,
+                    "SELECT b.id, b.provider_id, b.name, b.obtained_at, b.source, b.score, b.reason, b.detail_json,
                             p.cache_generation IS NOT NULL AND p.cache_generation = b.generation, b.generation
                      FROM lookup_blocks b LEFT JOIN lookup_providers p ON p.id = b.provider_id
                      WHERE b.answers_checked = 0 ORDER BY b.id LIMIT ?1",
@@ -795,13 +809,17 @@ pub async fn pass(state: &AppState) -> anyhow::Result<bool> {
                             name: r.get(2)?,
                             obtained_at: r.get(3)?,
                             source: r.get(4)?,
-                            reason: r.get(5)?,
+                            score: r
+                                .get::<_, Option<f64>>(5)?
+                                .map(f64_to_score)
+                                .filter(|s| s.is_finite()),
+                            reason: r.get(6)?,
                             detail: r
-                                .get::<_, Option<String>>(6)?
+                                .get::<_, Option<String>>(7)?
                                 .and_then(|s| serde_json::from_str(&s).ok()),
                         },
-                        r.get::<_, String>(8)?,
-                        r.get::<_, bool>(7)?,
+                        r.get::<_, String>(9)?,
+                        r.get::<_, bool>(8)?,
                     ))
                 })?
                 .collect::<rusqlite::Result<_>>()?
@@ -1061,7 +1079,7 @@ pub fn blocks_for_answer(
     }
     let ids = serde_json::to_string(alerting).unwrap_or_else(|_| "[]".into());
     let mut st = c.prepare_cached(
-        "SELECT b.id, b.provider_id, b.name, b.obtained_at, b.source, b.reason, b.detail_json
+        "SELECT b.id, b.provider_id, b.name, b.obtained_at, b.source, b.score, b.reason, b.detail_json
          FROM lookup_blocks b JOIN lookup_providers p ON p.id = b.provider_id AND p.cache_generation = b.generation
          WHERE b.name = ?1 AND b.answers_checked <> 0 AND b.obtained_at >= ?2
            AND b.provider_id IN (SELECT value FROM json_each(?3))
@@ -1075,9 +1093,13 @@ pub fn blocks_for_answer(
                 name: r.get(2)?,
                 obtained_at: r.get(3)?,
                 source: r.get(4)?,
-                reason: r.get(5)?,
+                score: r
+                    .get::<_, Option<f64>>(5)?
+                    .map(f64_to_score)
+                    .filter(|s| s.is_finite()),
+                reason: r.get(6)?,
                 detail: r
-                    .get::<_, Option<String>>(6)?
+                    .get::<_, Option<String>>(7)?
                     .and_then(|s| serde_json::from_str(&s).ok()),
             })
         })?

@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use picket_api::edge_config::{BreakerSettings, LookupLimits, LookupSettings};
+use picket_api::session::LookupClientState;
 use tokio::time::Instant;
 
 /// The longest pause (providers.md §4 "Rejections": `retry_after` at most 1 h; doubling up to
@@ -19,7 +20,7 @@ pub const MAX_INFLIGHT_CAP: u32 = 4096;
 const RECHECK: Duration = Duration::from_secs(1);
 
 /// What an admitted call holds: whether it is a half-open trial, the breaker round it was
-/// admitted in, and whether it is the probe a pause lets through.
+/// admitted in, whether it is the probe a pause lets through, and whether it is an auth recovery probe.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Ticket {
     pub trial: bool,
@@ -27,15 +28,18 @@ pub(crate) struct Ticket {
     /// that follows it); only that round's state counts it.
     pub round: u64,
     pub probe: bool,
+    pub auth_probe: bool,
 }
 
 /// Why a call may not start now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
-    /// Paused after a rejection, until about then.
+    /// Paused after rate-limiting (HTTP 429) or repeated refusals (HTTP 403 / unmatched DNS REFUSED).
     Paused { until: Instant },
     /// The breaker is open (or its half-open trials are out), until about then.
     BreakerOpen { until: Instant },
+    /// Provider credentials failed (HTTP 401 or missing secret); kept distinct from throttling.
+    InvalidCredentials { until: Instant },
     /// `max_inflight` reached, or the token bucket is empty (`retry_in` is when the next token
     /// comes).
     Limits { retry_in: Option<Duration> },
@@ -50,7 +54,14 @@ pub(crate) enum Finish {
     Failed,
     /// `LookupError::Other`, a panic or a cancelled call: not counted against health.
     Other,
+    /// Rate-limited (HTTP 429) with optional Retry-After.
     Rejected(Option<Duration>),
+    /// Refused (HTTP 403 or unmatched DNS REFUSED) with optional Retry-After.
+    Refused(Option<Duration>),
+    /// Invalid or missing credentials (HTTP 401 or unresolved secret).
+    InvalidCredentials,
+    /// Sender has no route to the destination or proxy; does not penalise provider health.
+    RouteUnavailable,
 }
 
 #[derive(Clone, Debug)]
@@ -59,6 +70,7 @@ pub(crate) struct Admission {
     bucket: TokenBucket,
     breaker: Breaker,
     pause: Pause,
+    auth: AuthGate,
 }
 
 impl Admission {
@@ -68,12 +80,18 @@ impl Admission {
             bucket: TokenBucket::new(&settings.limits, now),
             breaker: Breaker::default(),
             pause: Pause::default(),
+            auth: AuthGate::default(),
         }
     }
 
-    /// Admits one call or says why not. The pause comes first, then the breaker, then the
-    /// limits; nothing is taken unless the call is admitted.
+    /// Admits one call or says why not. Credentials gate comes first, then the pause, then the
+    /// breaker, then the limits; nothing is taken unless the call is admitted.
     pub fn try_admit(&mut self, now: Instant, s: &LookupSettings) -> Result<Ticket, Refusal> {
+        let auth_probe = match self.auth.check(now) {
+            PauseCheck::Clear => false,
+            PauseCheck::Probe => true,
+            PauseCheck::Paused(until) => return Err(Refusal::InvalidCredentials { until }),
+        };
         let probe = match self.pause.check(now) {
             PauseCheck::Clear => false,
             PauseCheck::Probe => true,
@@ -89,6 +107,9 @@ impl Admission {
         self.bucket
             .try_take(now, &s.limits)
             .map_err(|wait| Refusal::Limits { retry_in: Some(wait) })?;
+        if auth_probe {
+            self.auth.probe_in_flight = true;
+        }
         if probe {
             self.pause.probe_in_flight = true;
         }
@@ -100,14 +121,34 @@ impl Admission {
             trial,
             round: self.breaker.round,
             probe,
+            auth_probe,
         })
     }
 
     /// Records how an admitted call ended.
     pub fn finish(&mut self, t: Ticket, f: Finish, now: Instant, s: &LookupSettings) {
         self.inflight = self.inflight.saturating_sub(1);
+        if f == Finish::RouteUnavailable {
+            if t.probe {
+                self.pause.probe_in_flight = false;
+            }
+            if t.auth_probe {
+                self.auth.probe_in_flight = false;
+            }
+            if t.trial {
+                self.breaker.release_trial(t.round);
+            }
+            return;
+        }
+        self.auth.finish(t.auth_probe, f, now);
         self.breaker.finish(t, f, now, &s.breaker);
-        self.pause.finish(t.probe, f, now);
+        let refuse_threshold = s.breaker.failures.max(1);
+        self.pause.finish(t.probe, f, now, refuse_threshold);
+    }
+
+    /// Clears any latched credential failure state immediately (called after secret or config edit).
+    pub fn clear_auth_failure(&mut self) {
+        self.auth.clear();
     }
 
     /// `Some(until)` while paused, its probe included: sync lookups then apply the fail mode at
@@ -117,6 +158,35 @@ impl Admission {
             PauseCheck::Paused(u) => Some(u),
             PauseCheck::Clear | PauseCheck::Probe => None,
         }
+    }
+
+    /// `Some(until)` while credential failure backoff is active (distinct from throttling).
+    pub fn auth_failed_until(&self, now: Instant) -> Option<Instant> {
+        match self.auth.check(now) {
+            PauseCheck::Paused(u) => Some(u),
+            PauseCheck::Clear | PauseCheck::Probe => None,
+        }
+    }
+
+    /// Current health/backoff state and next retry deadline (if gated) for reporting and alerts.
+    pub fn state(&self, now: Instant) -> (LookupClientState, Option<Instant>) {
+        if self.auth.failed {
+            let until = self.auth.until.filter(|u| *u > now);
+            return (LookupClientState::InvalidCredentials, until);
+        }
+        if let Some(until) = self.pause.until {
+            let kind = match self.pause.reason {
+                PauseReason::Refused => LookupClientState::Refused,
+                PauseReason::RateLimited => LookupClientState::RateLimited,
+            };
+            return (kind, (until > now).then_some(until));
+        }
+        if let BreakerState::Open { until } = self.breaker.state
+            && now < until
+        {
+            return (LookupClientState::BreakerOpen, Some(until));
+        }
+        (LookupClientState::Active, None)
     }
 
     /// The `breaker_open` gauge: the breaker is open now.
@@ -242,6 +312,14 @@ impl Breaker {
         }
     }
 
+    fn release_trial(&mut self, round: u64) {
+        if self.round == round
+            && let BreakerState::HalfOpen { trials, .. } = &mut self.state
+        {
+            *trials = trials.saturating_sub(1);
+        }
+    }
+
     /// Records how a call ended; only a call of the current round counts (see [`Breaker`]).
     fn finish(&mut self, t: Ticket, f: Finish, now: Instant, b: &BreakerSettings) {
         let open = |now: Instant| BreakerState::Open {
@@ -269,7 +347,11 @@ impl Breaker {
                             self.state = BreakerState::Closed { failures: 0 };
                         }
                     }
-                    Finish::Other | Finish::Rejected(_) => {}
+                    Finish::Other
+                    | Finish::Rejected(_)
+                    | Finish::Refused(_)
+                    | Finish::InvalidCredentials
+                    | Finish::RouteUnavailable => {}
                 }
             }
             // Calls that started before the breaker opened, calls and trials of an earlier round
@@ -282,16 +364,27 @@ impl Breaker {
 
 // ---------------------------------------------------------------------------------------------
 
-/// The pause after a rejection (providers.md §4 "Rejections"): until `retry_after` (at most
-/// 1 h), or without one 60 s doubling up to 1 h, each with ±20 % jitter. Then one call goes
-/// through: an answer ends the pause, another rejection starts the next one; any other end lets
-/// the next call probe.
+/// Why the pause gate is active.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PauseReason {
+    #[default]
+    RateLimited,
+    Refused,
+}
+
+/// The pause after rate-limiting (HTTP 429) or repeated refusals (HTTP 403 / unmatched DNS
+/// REFUSED): until `retry_after` (at most 1 h), or without one 60 s doubling up to 1 h, each with
+/// ±20 % jitter. Then one call goes through: an answer ends the pause, another rejection/refusal
+/// starts the next one; any other end lets the next call probe.
 #[derive(Clone, Debug, Default)]
 struct Pause {
     until: Option<Instant>,
+    reason: PauseReason,
     probe_in_flight: bool,
-    /// Rejections in a row, for the doubling.
+    /// Rejections or pause-triggering refusals in a row, for doubling.
     consecutive: u32,
+    /// Consecutive refusals seen before entering pause.
+    refusal_streak: u32,
 }
 
 enum PauseCheck {
@@ -310,20 +403,38 @@ impl Pause {
         }
     }
 
-    fn finish(&mut self, probe: bool, f: Finish, now: Instant) {
+    fn finish(&mut self, probe: bool, f: Finish, now: Instant, refuse_threshold: u32) {
         match f {
             Finish::Rejected(retry_after) => {
                 if probe || self.until.is_none() {
                     self.consecutive = self.consecutive.saturating_add(1);
                 }
+                self.refusal_streak = 0;
+                self.reason = PauseReason::RateLimited;
                 let base = pause_base(retry_after, self.consecutive);
-                let until = now + jitter(base);
+                let until = now + pause_delay(base, retry_after.is_some());
                 self.until = Some(self.until.map_or(until, |u| u.max(until)));
                 if probe {
                     self.probe_in_flight = false;
                 }
             }
+            Finish::Refused(retry_after) => {
+                self.refusal_streak = self.refusal_streak.saturating_add(1);
+                if probe || self.until.is_some() || self.refusal_streak >= refuse_threshold.max(1) {
+                    if probe || self.until.is_none() {
+                        self.consecutive = self.consecutive.saturating_add(1);
+                    }
+                    self.reason = PauseReason::Refused;
+                    let base = pause_base(retry_after, self.consecutive);
+                    let until = now + pause_delay(base, retry_after.is_some());
+                    self.until = Some(self.until.map_or(until, |u| u.max(until)));
+                }
+                if probe {
+                    self.probe_in_flight = false;
+                }
+            }
             Finish::Answer => {
+                self.refusal_streak = 0;
                 if probe {
                     self.until = None;
                     self.consecutive = 0;
@@ -332,12 +443,69 @@ impl Pause {
                     self.consecutive = 0;
                 }
             }
-            Finish::Failed | Finish::Other => {
+            Finish::Failed | Finish::Other | Finish::InvalidCredentials | Finish::RouteUnavailable => {
                 if probe {
                     self.probe_in_flight = false;
                 }
             }
         }
+    }
+}
+
+/// Separate backoff gate for invalid or missing credentials (HTTP 401 or unresolved secret):
+/// prevents tight retry loops without misclassifying credential errors as rate-limiting, preserves
+/// cached verdicts, and clears immediately when credentials/config update or a call succeeds.
+#[derive(Clone, Debug, Default)]
+struct AuthGate {
+    failed: bool,
+    until: Option<Instant>,
+    probe_in_flight: bool,
+    consecutive: u32,
+}
+
+impl AuthGate {
+    fn check(&self, now: Instant) -> PauseCheck {
+        if !self.failed {
+            return PauseCheck::Clear;
+        }
+        match self.until {
+            None => PauseCheck::Clear,
+            Some(until) if now < until => PauseCheck::Paused(until),
+            Some(_) if self.probe_in_flight => PauseCheck::Paused(now + RECHECK),
+            Some(_) => PauseCheck::Probe,
+        }
+    }
+
+    fn finish(&mut self, probe: bool, f: Finish, now: Instant) {
+        match f {
+            Finish::InvalidCredentials => {
+                if probe || !self.failed {
+                    self.consecutive = self.consecutive.saturating_add(1);
+                }
+                self.failed = true;
+                let base = pause_base(None, self.consecutive);
+                let until = now + jitter(base);
+                self.until = Some(self.until.map_or(until, |u| u.max(until)));
+                if probe {
+                    self.probe_in_flight = false;
+                }
+            }
+            Finish::Answer => {
+                self.clear();
+            }
+            _ => {
+                if probe {
+                    self.probe_in_flight = false;
+                }
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.failed = false;
+        self.until = None;
+        self.probe_in_flight = false;
+        self.consecutive = 0;
     }
 }
 
@@ -360,6 +528,17 @@ pub(crate) fn pause_base(retry_after: Option<Duration>, consecutive: u32) -> Dur
 fn jitter(d: Duration) -> Duration {
     let f = 1.0 - PAUSE_JITTER + 2.0 * PAUSE_JITTER * rand::random::<f64>();
     d.mul_f64(f)
+}
+
+/// Applies backoff jitter: explicit server `Retry-After` durations are never shortened
+/// (only jittered upward within `MAX_PAUSE`), while default exponential backoffs use ±20%.
+fn pause_delay(base: Duration, explicit_retry_after: bool) -> Duration {
+    if explicit_retry_after {
+        let f = 1.0 + PAUSE_JITTER * rand::random::<f64>();
+        base.mul_f64(f).min(MAX_PAUSE).max(base)
+    } else {
+        jitter(base)
+    }
 }
 
 #[cfg(test)]
@@ -385,6 +564,13 @@ mod tests {
         for _ in 0..100 {
             let j = jitter(Duration::from_secs(100));
             assert!(j >= Duration::from_secs(80) && j <= Duration::from_secs(120));
+            let explicit = pause_delay(Duration::from_secs(100), true);
+            assert!(
+                explicit >= Duration::from_secs(100) && explicit <= Duration::from_secs(120),
+                "explicit Retry-After must never be shortened: {explicit:?}"
+            );
+            let capped = pause_delay(MAX_PAUSE, true);
+            assert_eq!(capped, MAX_PAUSE);
         }
     }
 

@@ -12,11 +12,19 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true
+futures-util.workspace = true
+netlink-packet-core.workspace = true
+netlink-packet-route.workspace = true
+netlink-sys.workspace = true
+rtnetlink.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "macros"] }
 tokio-rustls.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
 url = { workspace = true, optional = true }
 percent-encoding = { workspace = true, optional = true }
 reqwest = { workspace = true, features = ["socks"], optional = true }

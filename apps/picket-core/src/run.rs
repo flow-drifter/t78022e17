@@ -71,6 +71,8 @@ pub struct StartOptions {
     /// operating system's and the data directory (tests: the fault-injecting file system of the
     /// crash matrix, which a start on a copy of the data directory finds under the same path).
     pub feed_stores: Option<(crate::store::fs::FsRef, PathBuf)>,
+    /// Sender-specific route selector for Core's own outbound traffic (defaults to host kernel routes).
+    pub route_selector: Option<Arc<picket_proxy::RouteSelector>>,
 }
 
 impl Default for StartOptions {
@@ -87,6 +89,7 @@ impl Default for StartOptions {
             time: None,
             disk_watch: true,
             feed_stores: None,
+            route_selector: None,
         }
     }
 }
@@ -280,13 +283,25 @@ async fn open_after_recovery(
 
     let events = UiEvents::new();
     let alerts = Alerts::new(db.clone(), events.clone(), clock.clone());
-    let config = ConfigStore::with_modules(
+    let routes = opts
+        .route_selector
+        .clone()
+        .or_else(|| opts.feed_http.routes.clone())
+        .unwrap_or_else(picket_proxy::RouteSelector::system);
+    let config = ConfigStore::with_modules_and_routes(
         db.clone(),
         secrets_key.map(Arc::new),
         settings,
         opts.modules.clone(),
         clock.clone(),
+        Arc::clone(&routes),
     );
+    let metrics = Arc::new(crate::metrics::Metrics::default());
+    let mut feed_http = opts.feed_http.clone();
+    feed_http.routes = Some(Arc::clone(&routes));
+    if feed_http.resolver_observer.is_none() {
+        feed_http.resolver_observer = Some(metrics.upstreams.observer());
+    }
     let log_writer = crate::logs::writer::LogWriter::start(
         crate::logs::LogStore::new(data_dir),
         db.options().clone(),
@@ -349,9 +364,9 @@ async fn open_after_recovery(
             edges: crate::edges::Runtime::new(opts.release_dir.clone(), opts.release_keys.clone(), &clock),
             logs: Arc::new(crate::logs::Ingest::new(log_writer)),
             analysis: Arc::new(crate::logs::analysis::Analysis::new(entries.clone())),
-            metrics: Arc::new(crate::metrics::Metrics::default()),
+            metrics,
             feeds: Arc::new(crate::feeds::Feeds::with_clock(
-                opts.feed_http.clone(),
+                feed_http,
                 opts.modules.downloads.as_ref().clone(),
                 opts.transport.clone(),
                 clock,
@@ -369,6 +384,7 @@ async fn open_after_recovery(
             )),
             recovery: Arc::new(crate::recovery::Runtime::new(dataset, at)),
             unifi: crate::unifi::Runtime::default(),
+            routes,
             shutdown,
             metrics_db,
             db,
@@ -498,6 +514,7 @@ async fn start_opened(
     crate::retention::schedule(state.clone());
     crate::logs::cold_share::schedule(state.clone());
     spawn_ip_refresh(state.clone());
+    state.routes.spawn_netlink_watcher(shutdown.clone());
     if opts.disk_watch {
         spawn_disk_watch(state.clone());
     }
@@ -538,7 +555,7 @@ async fn start_opened(
     crate::lookups::start(&state)
         .await
         .map_err(|e| failed(format!("cannot start async lookups: {e:#}")))?;
-    crate::dnssec::start(&state, &opts.feed_http);
+    crate::dnssec::start(&state, &state.feeds.base_http_options());
 
     let web = web_bound.serve(state.clone());
     let (edge, _) = crate::edge_api::start(state.clone(), opts.any_port)

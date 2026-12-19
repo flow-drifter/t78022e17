@@ -918,6 +918,15 @@ async fn apply_batch(
                 now.as_millisecond(),
                 1.0,
             )),
+            Admitted::Settled => {
+                state.lookups.record_cache_hit(&p);
+                metrics.push((
+                    "lookup_cache_hits".to_string(),
+                    crate::metrics::labels("", &[("provider", &p)]),
+                    now.as_millisecond(),
+                    1.0,
+                ));
+            }
             Admitted::Queued | Admitted::Merged => woke = true,
             _ => {}
         }

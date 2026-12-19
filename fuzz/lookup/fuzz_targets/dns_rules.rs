@@ -25,11 +25,11 @@ static CONFIGS: LazyLock<Vec<Config>> = LazyLock::new(|| {
         .unwrap(),
         json!({"transport": "udp", "servers": [{"ip": "192.0.2.1", "port": 5353}],
         "rules": [
-          {"id": "a", "when": {"rcode": ["SERVFAIL"], "ede": "none"}, "verdict": "unknown"},
-          {"id": "b", "when": {"ede_text": "BlOcK", "soa": false}, "verdict": "block", "score": 1.5},
-          {"id": "c", "when": {"answers_in": ["0.0.0.0/8", "::/128", "192.0.2.0/24"]}, "verdict": "block"},
-          {"id": "d", "when": {"cname_suffix": ["example", "."]}, "verdict": "clean"},
-          {"id": "e", "when": {"soa": true, "rcode": ["NXDOMAIN", "NOERROR"]}, "verdict": "clean"}
+          {"id": "0000000000000000000000000000000a", "when": {"rcode": ["SERVFAIL"], "ede": "none"}, "verdict": "unknown"},
+          {"id": "0000000000000000000000000000000b", "when": {"ede_text": "BlOcK", "soa": false}, "verdict": "block"},
+          {"id": "0000000000000000000000000000000c", "when": {"answers_in": ["0.0.0.0/8", "::/128", "192.0.2.0/24"]}, "verdict": "block"},
+          {"id": "0000000000000000000000000000000d", "when": {"cname_suffix": ["example", "."]}, "verdict": "clean"},
+          {"id": "0000000000000000000000000000000e", "when": {"soa": true, "rcode": ["NXDOMAIN", "NOERROR"]}, "verdict": "clean"}
         ]}),
     ]
     .into_iter()

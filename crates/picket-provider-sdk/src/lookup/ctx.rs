@@ -79,6 +79,9 @@ pub enum HttpError {
     /// The client refused to send the request (e.g. a scheme or address it doesn't allow).
     #[error("request refused: {0}")]
     Refused(String),
+    /// This sender confirmed no usable route exists to the destination or proxy next hop.
+    #[error("route unavailable: {0}")]
+    RouteUnavailable(String),
 }
 
 /// The HTTP/2 client a lookup provider uses (providers.md §4).
@@ -145,6 +148,9 @@ pub enum DnsClientError {
     Transport(String),
     #[error("answer over the size limit")]
     TooLarge,
+    /// This sender confirmed no usable route exists to the server or proxy next hop.
+    #[error("route unavailable: {0}")]
+    RouteUnavailable(String),
 }
 
 /// The server client (providers.md §4): sends one query to a server the provider names and

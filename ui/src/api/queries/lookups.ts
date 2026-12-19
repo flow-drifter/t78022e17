@@ -1,0 +1,116 @@
+// Lookup modules, provider status, resolved defaults, self-tests, flushes, and provider-scoped logs.
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { client, request, unwrap } from "../http";
+import type {
+  LogRecord,
+  LookupFlushed,
+  LookupModuleInfo,
+  LookupProviderStatus,
+  Page,
+  ResolvedView,
+  SelfTestView,
+} from "../types";
+import { qk } from "./keys";
+
+export function useLookupModules(enabled = true) {
+  return useQuery({
+    queryKey: qk.lookupModules,
+    queryFn: ({ signal }): Promise<LookupModuleInfo[]> =>
+      unwrap(client.GET("/api/ui/v1/lookup-modules", { signal })),
+    staleTime: Infinity,
+    enabled,
+  });
+}
+
+export function useLookupProviderStatus(id: string | undefined, refetchInterval?: number) {
+  return useQuery({
+    queryKey: qk.lookupProviderStatus(id ?? ""),
+    queryFn: ({ signal }): Promise<LookupProviderStatus> =>
+      unwrap(
+        client.GET("/api/ui/v1/lookup-providers/{id}/status", {
+          params: { path: { id: id ?? "" } },
+          signal,
+        }),
+      ),
+    enabled: Boolean(id),
+    refetchInterval,
+  });
+}
+
+export function useLookupProviderResolved(id: string | undefined) {
+  return useQuery({
+    queryKey: qk.lookupProviderResolved(id ?? ""),
+    queryFn: ({ signal }): Promise<ResolvedView> =>
+      unwrap(
+        client.GET("/api/ui/v1/lookup-providers/{id}/resolved", {
+          params: { path: { id: id ?? "" } },
+          signal,
+        }),
+      ),
+    enabled: Boolean(id),
+  });
+}
+
+export function resolveLookupDraft(
+  moduleId: string,
+  body: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<ResolvedView> {
+  return request<ResolvedView>("POST", `/lookup-modules/${encodeURIComponent(moduleId)}/resolve`, {
+    body,
+    signal,
+  });
+}
+
+export function useTestLookupProvider() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string): Promise<SelfTestView> =>
+      request<SelfTestView>("POST", `/lookup-providers/${encodeURIComponent(id)}/test`, { body: {} }),
+    onSettled: (_data, _err, id) => {
+      void qc.invalidateQueries({ queryKey: qk.lookupProviderStatus(id) });
+      void qc.invalidateQueries({ queryKey: qk.config("lookup-providers") });
+    },
+  });
+}
+
+export function useFlushLookupProvider() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string): Promise<LookupFlushed> =>
+      request<LookupFlushed>("POST", `/lookup-providers/${encodeURIComponent(id)}/flush`, { body: {} }),
+    onSettled: (_data, _err, id) => {
+      void qc.invalidateQueries({ queryKey: qk.lookupProviderStatus(id) });
+      void qc.invalidateQueries({ queryKey: qk.config("lookup-providers") });
+    },
+  });
+}
+
+export function useFlushEdgeLookup() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ edgeId, providerId }: { edgeId: string; providerId: string }) =>
+      unwrap(
+        client.POST("/api/ui/v1/edges/{id}/flush", {
+          params: { path: { id: edgeId } },
+          body: { provider: providerId },
+        }),
+      ),
+    onSettled: (_data, _err, { edgeId, providerId }) => {
+      void qc.invalidateQueries({ queryKey: qk.lookupProviderStatus(providerId) });
+      void qc.invalidateQueries({ queryKey: qk.edgeStatus(edgeId) });
+    },
+  });
+}
+
+export function useLookupProviderLogs(providerId: string | undefined, limit = 10) {
+  return useQuery({
+    queryKey: [...qk.lookupProviderLogs(providerId ?? ""), limit] as const,
+    queryFn: ({ signal }): Promise<Page<LogRecord>> =>
+      request<Page<LogRecord>>("GET", "/logs", {
+        query: { lookup_provider: providerId, limit },
+        signal,
+      }),
+    enabled: Boolean(providerId),
+  });
+}

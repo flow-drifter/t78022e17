@@ -267,11 +267,12 @@ pub fn record(
         .and_then(|d| serde_json::to_string(d).ok())
         .filter(|s| s.len() <= MAX_DETAIL);
     if v.verdict == VerdictKind::Block && clock.block_cutoff.is_none_or(|cut| v.obtained_at >= cut) {
+        let score = v.score.filter(|s| s.is_finite()).map(f64::from);
         let n = tx.execute(
-            "INSERT OR IGNORE INTO lookup_blocks(provider_id, name, obtained_at, source, reason, detail_json,
+            "INSERT OR IGNORE INTO lookup_blocks(provider_id, name, obtained_at, source, score, reason, detail_json,
                  generation)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![p.id, v.name, at, v.source.id(), reason, detail, v.generation],
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![p.id, v.name, at, v.source.id(), score, reason, detail, v.generation],
         )?;
         out.new_block = n > 0;
     }

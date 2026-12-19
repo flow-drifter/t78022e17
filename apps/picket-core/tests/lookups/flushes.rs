@@ -43,7 +43,8 @@ async fn a_flush_drops_verdicts_of_the_old_generation_at_once() {
         serde_json::from_value(s.late("q9", "old.example.org", "clean", &now_ts())).unwrap();
     let generation = picket_core::lookups::flush(&s.c.state, "q9", Actor::cli())
         .await
-        .unwrap();
+        .unwrap()
+        .cache_generation;
     assert_ne!(generation, s.generation("q9"), "the runtime hasn't reloaded yet");
     let applied =
         picket_core::lookups::ingest::apply(&s.c.state, &s.edge.id, &s.edge.fingerprint, vec![], vec![rec])
@@ -88,7 +89,8 @@ async fn category_answered_ignores_blocks_from_before_a_flush() {
     .await;
     let generation = picket_core::lookups::flush(&s.c.state, "q9", Actor::cli())
         .await
-        .unwrap();
+        .unwrap()
+        .cache_generation;
     wait_for("the runtime to see the flush", 10, || async {
         s.generation("q9") == generation
     })
@@ -124,7 +126,8 @@ async fn a_call_spanning_a_flush_is_dropped_and_made_again() {
     entered.notified().await;
     let generation = picket_core::lookups::flush(&s.c.state, "q9", Actor::cli())
         .await
-        .unwrap();
+        .unwrap()
+        .cache_generation;
     assert_eq!(receipt.wait().await.unwrap(), Completion::Superseded);
     assert_ne!(generation, old);
     release.notify_one();
@@ -214,7 +217,8 @@ async fn a_flush_during_a_block_scan_raises_nothing() {
     .await;
     let next = picket_core::lookups::flush(&s.c.state, "q9", Actor::cli())
         .await
-        .unwrap();
+        .unwrap()
+        .cache_generation;
     assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_blocks").await, 0);
     insert_block(&s.c, "bad.new.example", &next).await;
     for p in &held {

@@ -266,6 +266,8 @@ pub fn flatten(edge: &str, hb: &Heartbeat) -> Vec<(String, Labels, Value)> {
         num("lookups.late", &l, Some(s.late));
         num("lookups.errors", &l, Some(s.errors));
         num("lookups.rejected", &l, Some(s.rejected));
+        num("lookups.refused", &l, Some(s.refused));
+        num("lookups.auth_errors", &l, Some(s.auth_errors));
         num("lookups.breaker_open", &l, Some(s.breaker_open));
         num("lookups.paused", &l, Some(s.paused));
         num("lookups.cache_hits", &l, Some(s.cache_hits));

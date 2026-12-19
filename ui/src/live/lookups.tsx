@@ -1,0 +1,1086 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type SyntheticEvent } from "react";
+import { Dialog } from "@base-ui/react/dialog";
+import { ArrowUpRight, Eraser, FlaskConical, Plus, Radar, X } from "lucide-react";
+import { errorMessage } from "@/api/errors";
+import { useSecrets } from "@/api/queries/core";
+import { useEdges } from "@/api/queries/edges";
+import { useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries/entities";
+import {
+  resolveLookupDraft,
+  useFlushEdgeLookup,
+  useFlushLookupProvider,
+  useLookupModules,
+  useLookupProviderLogs,
+  useLookupProviderResolved,
+  useLookupProviderStatus,
+  useTestLookupProvider,
+} from "@/api/queries/lookups";
+import type {
+  BundleDef,
+  EdgeView,
+  LogRecord,
+  LookupFlushed,
+  LookupInstance,
+  LookupModuleInfo,
+  LookupProviderDef,
+  LookupProviderStatus,
+  ProxyDef,
+  ResolvedView,
+  SecretView,
+  SelfTestView,
+  TrustStoreDef,
+  UpstreamDef,
+  UpstreamGroupDef,
+} from "@/api/types";
+import { escapeControl } from "@/lib/text";
+import {
+  Action,
+  FactList,
+  Identity,
+  InlineEdit,
+  ListSearch,
+  Note,
+  Panels,
+  QuickActions,
+  Section,
+  State,
+  type FactRow,
+} from "../../console/primitives";
+import { fmt, lowerLabel, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
+import { relativeTime, timestamp } from "../../console/time";
+import {
+  asRecord,
+  asString,
+  liveListCount,
+  lookupStateLabel,
+  lookupStateTone,
+  shouldSelectLiveRow,
+  slugify,
+  useLatestAsync,
+} from "./helpers";
+import {
+  LookupFormFields,
+  buildLookupPayload,
+  deleteNested,
+  emptyLookupIntent,
+  lookupIntentFromResolved,
+  resetIntentPath,
+  setNested,
+  type LookupIntentDraft,
+  type LookupPresetRef,
+} from "./lookup-editor";
+import { useLiveSession } from "./provider";
+import { mapWriteError } from "./write-feedback";
+
+function degradedMessage(status: LookupProviderStatus): { severity: "critical" | "warning"; title: string; body: ReactNode } {
+  const retryPart = status.retry_at ? <> Next retry at {timestamp(status.retry_at)}.</> : null;
+  switch (status.state) {
+    case "invalid_credentials":
+      return {
+        severity: "critical",
+        title: "Invalid credentials",
+        body: "Live requests are paused because the provider rejected authentication or a referenced secret is missing. Update the credentials to resume automatically. Cached verdicts remain available.",
+      };
+    case "rate_limited":
+      return {
+        severity: "warning",
+        title: "Rate limited",
+        body: <>Requests are backed off after rate limiting.{retryPart} Cached verdicts remain available.</>,
+      };
+    case "refused":
+      return {
+        severity: "warning",
+        title: "Provider refusing requests",
+        body: <>Requests are paused after repeated access refusals.{retryPart} Cached verdicts remain available.</>,
+      };
+    case "breaker_open":
+      return {
+        severity: "warning",
+        title: "Circuit breaker open",
+        body: <>Requests are paused after repeated transport errors.{retryPart} Cached verdicts remain available.</>,
+      };
+    default:
+      return { severity: "warning", title: "Degraded", body: retryPart };
+  }
+}
+
+function LookupAlertBanner({ status, go }: { status: LookupProviderStatus; go: Go }) {
+  const alerts = status.open_alerts;
+  const primaryId = alerts[0]?.id ?? status.open_alert_id;
+  if (status.state === "active" && alerts.length === 0) return null;
+
+  const info = degradedMessage(status);
+  return (
+    <Note
+      severity={status.state === "active" ? "warning" : info.severity}
+      title={status.state === "active" ? "Open provider alerts" : info.title}
+      action={
+        primaryId != null ? (
+          <a className="text-link" {...go.link("alerts", String(primaryId))}>
+            Open alert <ArrowUpRight size={14} />
+          </a>
+        ) : undefined
+      }
+    >
+      {status.state !== "active" && <p>{info.body}</p>}
+      {alerts.length > 0 && (
+        <ul>
+          {alerts.map((a) => (
+            <li key={a.id}>
+              <a className="text-link" {...go.link("alerts", String(a.id))}>
+                {escapeControl(a.title)}
+              </a>
+            </li>
+          ))}
+        </ul>
+      )}
+    </Note>
+  );
+}
+
+function instanceName(inst: LookupInstance, edges: EdgeView[]): string {
+  if (inst.where === "core") return "Picket Core";
+  const found = edges.find((e) => e.id === inst.where);
+  return escapeControl(found?.name || inst.where);
+}
+
+function LookupInstancesSection({
+  providerId,
+  instances,
+  edges,
+  onEdgeFlush,
+  edgeFlushPending,
+}: {
+  providerId: string;
+  instances: LookupInstance[];
+  edges: EdgeView[];
+  onEdgeFlush: (edgeId: string) => void;
+  edgeFlushPending: boolean;
+}) {
+  return (
+    <Section title="Sender activity">
+      {instances.length === 0 ? (
+        <p>No active instances reported yet.</p>
+      ) : (
+        instances.map((inst) => {
+          const isEdge = inst.where !== "core";
+          const totalCache = inst.cache_hits + inst.set_hits + inst.cache_misses;
+          const hitRate = totalCache > 0 ? `${(((inst.cache_hits + inst.set_hits) * 100) / totalCache).toFixed(1)}%` : "—";
+          const rows: FactRow[] = [
+            {
+              label: "State",
+              value: (
+                <span>
+                  <State tone={lookupStateTone(inst.state)}>{lookupStateLabel(inst.state)}</State>
+                  {!inst.online ? " · Offline" : ""}
+                </span>
+              ),
+            },
+            { label: "Calls", value: fmt(inst.calls) },
+            { label: "Cache hit rate", value: `${hitRate} (${fmt(inst.cache_hits + inst.set_hits)} hits / ${fmt(inst.cache_misses)} misses)` },
+            { label: "Errors / Timeouts", value: `${fmt(inst.errors)} / ${fmt(inst.timeouts)}` },
+            { label: "Rate limited / Refused / Auth", value: `${fmt(inst.rejected)} / ${fmt(inst.refused)} / ${fmt(inst.auth_errors)}` },
+            {
+              label: "Cache flush",
+              value:
+                inst.flush_state === "confirmed" ? (
+                  <State tone="green">Confirmed</State>
+                ) : (
+                  <State tone="amber">Pending confirmation</State>
+                ),
+            },
+          ];
+          if (inst.retry_at) rows.push({ label: "Next retry", value: timestamp(inst.retry_at) });
+          return (
+            <div key={`${providerId}:${inst.where}`} className="live-subcard">
+              <div className="provider-order">
+                <strong>{instanceName(inst, edges)}</strong>
+                {isEdge && inst.online && (
+                  <button
+                    type="button"
+                    className="text-link"
+                    disabled={edgeFlushPending}
+                    onClick={() => onEdgeFlush(inst.where)}
+                  >
+                    Clear gateway cache
+                  </button>
+                )}
+              </div>
+              <FactList rows={rows} />
+            </div>
+          );
+        })
+      )}
+    </Section>
+  );
+}
+
+function pickNewerSelfTest(local: SelfTestView | null, server: unknown): Record<string, unknown> {
+  const srv = asRecord(server);
+  if (!local) return srv;
+  const loc = asRecord(local);
+  const locMs = Date.parse(asString(loc.at));
+  const srvMs = Date.parse(asString(srv.at));
+  if (Number.isFinite(srvMs) && (!Number.isFinite(locMs) || srvMs >= locMs)) return srv;
+  return loc;
+}
+
+function selfTestResultTone(result: string): string {
+  if (result === "pass") return "green";
+  if (result === "wrong" || result === "error") return "red";
+  return "amber";
+}
+
+function buildSelfTestRows(
+  configuredName: string,
+  configured: Record<string, unknown>,
+  latest: Record<string, unknown>,
+): FactRow[] {
+  const rows: FactRow[] = [
+    { label: "Test domain", value: escapeControl(configuredName) },
+    { label: "Expected verdict", value: escapeControl(asString(configured.expect) || "—") },
+  ];
+  const result = asString(latest.result);
+  if (!result) return rows;
+  rows.push(
+    { label: "Last result", value: <State tone={selfTestResultTone(result)}>{escapeControl(result)}</State> },
+    { label: "Observed verdict", value: escapeControl(asString(latest.verdict) || "—") },
+  );
+  const reason = asString(latest.reason);
+  if (reason) rows.push({ label: "Reason", value: escapeControl(reason) });
+  const whyText = asString(latest.why);
+  if (whyText) rows.push({ label: "Detail", value: escapeControl(whyText) });
+  const at = asString(latest.at);
+  if (at) rows.push({ label: "Tested", value: relativeTime(at) });
+  const nextAt = asString(latest.next_at);
+  if (nextAt) rows.push({ label: "Next scheduled", value: timestamp(nextAt) });
+  return rows;
+}
+
+function SelfTestSection({
+  providerId,
+  status,
+  lastResult,
+  testError,
+  testing,
+  onTest,
+}: Readonly<{
+  providerId: string;
+  status: LookupProviderStatus;
+  lastResult: SelfTestView | null;
+  testError: string;
+  testing: boolean;
+  onTest: () => void;
+}>) {
+  const configured = asRecord(status.self_test);
+  const configuredName = asString(configured.name);
+  const latest = pickNewerSelfTest(lastResult, status.last_self_test);
+
+  return (
+    <Section title="Self-test">
+      {configuredName ? (
+        <FactList rows={buildSelfTestRows(configuredName, configured, latest)} />
+      ) : (
+        <p>No self-test configured for {escapeControl(providerId)}. Configure a test domain in Settings to enable live tests.</p>
+      )}
+      {configuredName && (
+        <QuickActions>
+          <button type="button" className="action secondary" disabled={testing} onClick={onTest}>
+            <FlaskConical size={14} /> {testing ? "Testing…" : "Test now"}
+          </button>
+        </QuickActions>
+      )}
+      {testError && (
+        <Note severity="warning" title="Self-test failed">
+          <p>{testError}</p>
+        </Note>
+      )}
+    </Section>
+  );
+}
+
+function CacheFlushSection({
+  status,
+  flushReceipt,
+  flushError,
+  flushing,
+  onFlush,
+}: {
+  status: LookupProviderStatus;
+  flushReceipt: LookupFlushed | null;
+  flushError: string;
+  flushing: boolean;
+  onFlush: () => void;
+}) {
+  const flushTone = status.flush_state === "confirmed" ? "green" : "amber";
+  const flushLabel = status.flush_state === "confirmed" ? "Confirmed" : "Pending confirmation";
+  const receiptIndex = flushReceipt
+    ? status.flush_history.findIndex((rec) => rec.cache_generation === flushReceipt.cache_generation)
+    : -1;
+  const receiptConfirmedNow =
+    flushReceipt !== null &&
+    (flushReceipt.confirmed ||
+      (status.cache_generation === flushReceipt.cache_generation && status.flush_state === "confirmed"));
+  const showReceipt = flushReceipt !== null && receiptIndex <= 0;
+
+  return (
+    <Section title="Verdict cache & clearing">
+      <FactList
+        rows={[
+          { label: "Cached verdicts", value: fmt(status.verdicts) },
+          { label: "Blocks retained", value: fmt(status.blocks) },
+          { label: "Queued lookups", value: fmt(status.queue) },
+          { label: "Cache generation", value: escapeControl(status.cache_generation.slice(0, 16)) },
+          { label: "Flush state", value: <State tone={flushTone}>{flushLabel}</State> },
+        ]}
+      />
+      <QuickActions>
+        <button type="button" className="action secondary" disabled={flushing} onClick={onFlush}>
+          <Eraser size={14} /> {flushing ? "Clearing…" : "Clear cache"}
+        </button>
+      </QuickActions>
+      {flushError && (
+        <Note severity="warning" title="Could not clear cache">
+          <p>{flushError}</p>
+        </Note>
+      )}
+      {showReceipt && (
+        <Note
+          severity={receiptConfirmedNow ? undefined : "warning"}
+          title={receiptConfirmedNow ? "Cache flush confirmed" : "Cache flush requested (pending confirmation)"}
+        >
+          <p>
+            {receiptConfirmedNow
+              ? `Generation ${escapeControl(flushReceipt.cache_generation.slice(0, 16))} confirmed across all targets.`
+              : `Generation ${escapeControl(flushReceipt.cache_generation.slice(0, 16))} requested; waiting on gateways: ${flushReceipt.pending_edges.map(escapeControl).join(", ")}.`}
+          </p>
+        </Note>
+      )}
+      {status.flush_history.length > 0 && (
+        <div className="live-subcard">
+          <strong>Recent cache flushes</strong>
+          <FactList
+            rows={status.flush_history.slice(0, 5).map((rec) => {
+              const scopeLabel =
+                rec.scope === "edge" && rec.edge ? `Gateway ${escapeControl(rec.edge)}` : "Core & gateways";
+              return {
+                label: `${scopeLabel} (${escapeControl(rec.cache_generation.slice(0, 8))})`,
+                value: (
+                  <span>
+                    {rec.confirmed ? (
+                      <State tone="green">Confirmed {rec.confirmed_at ? relativeTime(rec.confirmed_at) : ""}</State>
+                    ) : (
+                      <State tone="amber">Requested {relativeTime(rec.requested_at)} (pending)</State>
+                    )}
+                  </span>
+                ),
+              };
+            })}
+          />
+        </div>
+      )}
+    </Section>
+  );
+}
+
+function RecentVerdictsSection({ providerId }: { providerId: string }) {
+  const logsQuery = useLookupProviderLogs(providerId, 10);
+  const logs: LogRecord[] = logsQuery.data?.items ?? [];
+
+  return (
+    <Section title="Recent provider verdicts">
+      {logsQuery.isPending && <p>Loading recent provider activity…</p>}
+      {logsQuery.error && (
+        <Note severity="warning" title="Could not load recent queries">
+          <p>{errorMessage(logsQuery.error)}</p>
+        </Note>
+      )}
+      {!logsQuery.isPending && !logsQuery.error && logs.length === 0 && (
+        <p>No logged queries matched this lookup provider yet.</p>
+      )}
+      {logs.length > 0 && (
+        <FactList
+          rows={logs.map((log) => {
+            const reasonObj = asRecord(log.reason);
+            const parts: string[] = [escapeControl(log.decision)];
+            if (typeof reasonObj.score === "number") parts.push(`score ${reasonObj.score}`);
+            if (typeof reasonObj.reason === "string" && reasonObj.reason) parts.push(escapeControl(reasonObj.reason));
+            else if (typeof reasonObj.value === "string" && reasonObj.value) parts.push(escapeControl(reasonObj.value));
+            return {
+              label: `${escapeControl(log.qname)} (${escapeControl(log.qtype)})`,
+              value: (
+                <span>
+                  {parts.join(" · ")} · {relativeTime(log.ts)}
+                </span>
+              ),
+            };
+          })}
+        />
+      )}
+    </Section>
+  );
+}
+
+function useDebouncedLookupPreview() {
+  const { run: runLatest, cancel: cancelLatest } = useLatestAsync();
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const cancel = useCallback(() => {
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    cancelLatest();
+  }, [cancelLatest]);
+
+  useEffect(() => cancel, [cancel]);
+
+  const schedule = useCallback(
+    (
+      moduleId: string,
+      body: Record<string, unknown>,
+      onEffective: (eff: Record<string, unknown>) => void,
+      debounceMs = 0,
+    ) => {
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      const fire = () => {
+        void runLatest(
+          (signal) => resolveLookupDraft(moduleId, body, signal),
+          (view) => onEffective(asRecord(view.effective)),
+        );
+      };
+      if (debounceMs > 0) {
+        timerRef.current = setTimeout(() => {
+          timerRef.current = null;
+          fire();
+        }, debounceMs);
+      } else {
+        fire();
+      }
+    },
+    [runLatest],
+  );
+
+  return useMemo(() => ({ schedule, cancel }), [schedule, cancel]);
+}
+
+function applyPresetToIntent(
+  prev: LookupIntentDraft,
+  nextPreset: LookupPresetRef | null,
+): LookupIntentDraft {
+  const switchingPresetId = (prev.preset?.id ?? "") !== (nextPreset?.id ?? "");
+  let nextStored = prev.stored;
+  let nextRulesDraft = prev.rulesDraft;
+  if (switchingPresetId && nextPreset !== null) {
+    // Switching to a preset clears stale DNS servers/rules overrides while preserving other edits.
+    nextStored = deleteNested(deleteNested(nextStored, ["config", "servers"]), ["config", "rules"]);
+    nextRulesDraft = undefined;
+  }
+  return { ...prev, preset: nextPreset, stored: nextStored, rulesDraft: nextRulesDraft };
+}
+
+function LookupSettingsForm({
+  provider,
+  resolved,
+  modules,
+  groups,
+  upstreams,
+  proxies,
+  bundles,
+  secrets,
+  trustStores,
+}: {
+  provider: LookupProviderDef;
+  resolved: ResolvedView;
+  modules: LookupModuleInfo[];
+  groups: UpstreamGroupDef[];
+  upstreams: UpstreamDef[];
+  proxies: ProxyDef[];
+  bundles: BundleDef[];
+  secrets: SecretView[];
+  trustStores: TrustStoreDef[];
+}) {
+  const { notify } = useLiveSession();
+  const saveProvider = useSaveEntity("lookup-providers");
+  const preview = useDebouncedLookupPreview();
+  const initialDraft = useMemo(() => lookupIntentFromResolved(provider, resolved), [provider, resolved]);
+  const [draftOverride, setDraftOverride] = useState<LookupIntentDraft | null>(null);
+  const [effectiveOverride, setEffectiveOverride] = useState<Record<string, unknown> | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+  const [saveError, setSaveError] = useState("");
+  const draft = draftOverride ?? initialDraft;
+  const effective = effectiveOverride ?? asRecord(resolved.effective);
+  const dirty = draftOverride !== null;
+
+  function mutateDraft(updater: (cur: LookupIntentDraft) => LookupIntentDraft) {
+    setDraftOverride((prev) => updater(prev ?? initialDraft));
+    setFieldErrors({});
+    setSaveError("");
+  }
+
+  function handlePresetChange(nextPreset: LookupPresetRef | null, debounce = false) {
+    const next = applyPresetToIntent(draft, nextPreset);
+    setDraftOverride(next);
+    setFieldErrors({});
+    setSaveError("");
+    preview.schedule(
+      next.module,
+      buildLookupPayload(provider.id ?? "", next),
+      setEffectiveOverride,
+      debounce ? 150 : 0,
+    );
+  }
+
+  async function handleSave() {
+    setSaveError("");
+    setFieldErrors({});
+    try {
+      const body = buildLookupPayload(provider.id ?? "", draft);
+      await saveProvider.mutateAsync({
+        id: provider.id ?? "",
+        body,
+        flags: draft.clearCachedOnSave ? { clear_cached_verdicts: true } : undefined,
+      });
+      preview.cancel();
+      setDraftOverride(null);
+      setEffectiveOverride(null);
+      notify("Lookup provider saved");
+    } catch (e) {
+      const mapped = mapWriteError(e);
+      if (Object.keys(mapped.fields).length > 0) setFieldErrors(mapped.fields);
+      setSaveError(mapped.message);
+      throw new Error(mapped.message, { cause: e });
+    }
+  }
+
+  return (
+    <InlineEdit
+      dirty={dirty}
+      error={saveError}
+      cancel={() => {
+        preview.cancel();
+        setDraftOverride(null);
+        setEffectiveOverride(null);
+        setFieldErrors({});
+        setSaveError("");
+      }}
+      apply={handleSave}
+    >
+      <div className="field">
+        <label htmlFor="lookup-name">Name</label>
+        <input
+          id="lookup-name"
+          aria-label="Name"
+          required
+          value={draft.name}
+          onChange={(e) => mutateDraft((cur) => ({ ...cur, name: e.target.value }))}
+        />
+      </div>
+      <LookupFormFields
+        draft={draft}
+        effective={effective}
+        isNew={false}
+        modules={modules}
+        groups={groups}
+        upstreams={upstreams}
+        proxies={proxies}
+        bundles={bundles}
+        secrets={secrets}
+        trustStores={trustStores}
+        fieldErrors={fieldErrors}
+        onModuleChange={() => {}}
+        onPresetChange={handlePresetChange}
+        onSetStored={(path, value) => mutateDraft((cur) => ({ ...cur, stored: setNested(cur.stored, path, value) }))}
+        onResetStored={(path) => {
+          const next = resetIntentPath(draft, path);
+          setDraftOverride(next);
+          preview.schedule(next.module, buildLookupPayload(provider.id ?? "", next), setEffectiveOverride);
+        }}
+        onPatchDraft={(patch) => mutateDraft((cur) => ({ ...cur, ...patch }))}
+        onTrustStoreChange={(trustStore) => mutateDraft((cur) => ({ ...cur, trustStore }))}
+        onClearCachedChange={(clearCachedOnSave) => mutateDraft((cur) => ({ ...cur, clearCachedOnSave }))}
+      />
+    </InlineEdit>
+  );
+}
+
+function NewLookupProviderDialog({
+  open,
+  onOpenChange,
+  modules,
+  groups,
+  upstreams,
+  proxies,
+  bundles,
+  secrets,
+  trustStores,
+  onCreated,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  modules: LookupModuleInfo[];
+  groups: UpstreamGroupDef[];
+  upstreams: UpstreamDef[];
+  proxies: ProxyDef[];
+  bundles: BundleDef[];
+  secrets: SecretView[];
+  trustStores: TrustStoreDef[];
+  onCreated: (id: string) => void;
+}) {
+  const { notify } = useLiveSession();
+  const saveProvider = useSaveEntity("lookup-providers");
+  const preview = useDebouncedLookupPreview();
+  const [idOverride, setIdOverride] = useState("");
+  const [draft, setDraft] = useState<LookupIntentDraft>(() => emptyLookupIntent("dns"));
+  const [effective, setEffective] = useState<Record<string, unknown>>({});
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+  const [error, setError] = useState("");
+  const computedId = idOverride.trim() || slugify(draft.name);
+
+  function resetForm() {
+    preview.cancel();
+    setIdOverride("");
+    setDraft(emptyLookupIntent("dns"));
+    setEffective({});
+    setFieldErrors({});
+    setError("");
+  }
+
+  function handlePresetChange(nextPreset: LookupPresetRef | null, debounce = false) {
+    const next = applyPresetToIntent(draft, nextPreset);
+    setDraft(next);
+    preview.schedule(
+      next.module,
+      buildLookupPayload(computedId || "new-lookup", { ...next, name: next.name || "New lookup" }),
+      setEffective,
+      debounce ? 150 : 0,
+    );
+  }
+
+  async function handleSubmit(e: SyntheticEvent) {
+    e.preventDefault();
+    setError("");
+    setFieldErrors({});
+    try {
+      await saveProvider.mutateAsync({ body: buildLookupPayload(computedId, draft) });
+      notify("Lookup provider created");
+      resetForm();
+      onOpenChange(false);
+      onCreated(computedId);
+    } catch (err) {
+      const mapped = mapWriteError(err);
+      if (Object.keys(mapped.fields).length > 0) setFieldErrors(mapped.fields);
+      setError(mapped.message);
+    }
+  }
+
+  return (
+    <Dialog.Root
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) resetForm();
+        onOpenChange(next);
+      }}
+    >
+      <Dialog.Portal>
+        <Dialog.Backdrop className="scrim" />
+        <Dialog.Popup className="popup editor">
+          <div className="editor-head">
+            <Dialog.Title>New lookup provider</Dialog.Title>
+            <Dialog.Close className="icon" aria-label="Close dialog">
+              <X />
+            </Dialog.Close>
+          </div>
+          <form onSubmit={(e) => void handleSubmit(e)}>
+            <div className="field">
+              <label htmlFor="new-lookup-name">Name</label>
+              <input
+                id="new-lookup-name"
+                aria-label="Name"
+                required
+                placeholder="e.g. Quad9 threat lookup"
+                value={draft.name}
+                onChange={(e) => setDraft((prev) => ({ ...prev, name: e.target.value }))}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="new-lookup-id">ID</label>
+              <input
+                id="new-lookup-id"
+                aria-label="ID"
+                placeholder={computedId}
+                value={idOverride}
+                onChange={(e) => setIdOverride(e.target.value)}
+              />
+            </div>
+            <LookupFormFields
+              draft={draft}
+              effective={effective}
+              isNew
+              modules={modules}
+              groups={groups}
+              upstreams={upstreams}
+              proxies={proxies}
+              bundles={bundles}
+              secrets={secrets}
+              trustStores={trustStores}
+              fieldErrors={fieldErrors}
+              onModuleChange={(mod) => {
+                preview.cancel();
+                setEffective({});
+                setDraft((prev) => ({ ...emptyLookupIntent(mod), name: prev.name }));
+              }}
+              onPresetChange={handlePresetChange}
+              onSetStored={(path, value) =>
+                setDraft((prev) => ({ ...prev, stored: setNested(prev.stored, path, value) }))
+              }
+              onResetStored={(path) => {
+                const next = resetIntentPath(draft, path);
+                setDraft(next);
+                preview.schedule(
+                  next.module,
+                  buildLookupPayload(computedId || "new-lookup", { ...next, name: next.name || "New lookup" }),
+                  setEffective,
+                );
+              }}
+              onPatchDraft={(patch) => setDraft((prev) => ({ ...prev, ...patch }))}
+              onTrustStoreChange={(trustStore) => setDraft((prev) => ({ ...prev, trustStore }))}
+              onClearCachedChange={() => {}}
+            />
+            {error && (
+              <div role="alert">
+                <Note severity="warning" title="Could not create lookup provider">
+                  <p>{error}</p>
+                </Note>
+              </div>
+            )}
+            <div className="editor-footer">
+              <Dialog.Close className="secondary action">Cancel</Dialog.Close>
+              <button type="submit" className="primary action" disabled={saveProvider.isPending}>
+                Create provider
+              </button>
+            </div>
+          </form>
+        </Dialog.Popup>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
+}
+
+export function LiveLookupsPage({
+  selectedId,
+  rowLink,
+  selectRow,
+  search,
+  onSearchChange,
+  go,
+}: Readonly<{
+  selectedId?: string;
+  rowLink: (id: string) => LinkProps;
+  selectRow: (id: string) => void;
+  search: string;
+  onSearchChange: (next: string) => void;
+  go: Go;
+}>) {
+  const providersQuery = useEntities("lookup-providers");
+  const modulesQuery = useLookupModules();
+  const groupsQuery = useEntities("upstream-groups");
+  const upstreamsQuery = useEntities("upstreams");
+  const proxiesQuery = useEntities("proxies");
+  const bundlesQuery = useEntities("bundles");
+  const secretsQuery = useSecrets();
+  const trustStoresQuery = useEntities("trust-stores");
+  const [creating, setCreating] = useState(false);
+
+  const providers = providersQuery.data ?? [];
+  const needle = search.trim().toLowerCase();
+  const visible = providers.filter((p) => {
+    if (!needle) return true;
+    return [p.name, p.id, p.module, p.category]
+      .filter((v): v is string => typeof v === "string")
+      .some((v) => v.toLowerCase().includes(needle));
+  });
+
+  return (
+    <>
+      <div className="log-tools">
+        <ListSearch
+          label={"Search " + lowerLabel(pages.lookups)}
+          value={search}
+          onChange={(e) => onSearchChange(e.target.value)}
+        />
+        <button type="button" className="action primary" onClick={() => setCreating(true)}>
+          <Plus size={14} /> New lookup provider
+        </button>
+      </div>
+      {providersQuery.error && (
+        <div className="log-gap" role="alert">
+          <Note severity="critical" title="Could not load lookup providers">
+            <p>{errorMessage(providersQuery.error)}</p>
+            <div className="live-banner-actions">
+              <button type="button" className="action secondary" onClick={() => void providersQuery.refetch()}>
+                Retry
+              </button>
+            </div>
+          </Note>
+        </div>
+      )}
+      <div className="grid-scroll">
+        <table aria-label="Lookup providers" className="grid lookups">
+          <thead>
+            <tr>
+              <th>Provider</th>
+              <th>Module</th>
+              <th>Category</th>
+              <th>Preset</th>
+            </tr>
+          </thead>
+          <tbody>
+            {visible.map((p) => {
+              const id = p.id ?? "";
+              const presetId = asString(asRecord(p.preset).id);
+              return (
+                <tr
+                  key={id}
+                  aria-selected={selectedId === id || undefined}
+                  onClick={(event) => {
+                    if (shouldSelectLiveRow(event)) selectRow(id);
+                  }}
+                >
+                  <td>
+                    <a className="row-link" {...rowLink(id)}>
+                      <Radar size={16} />
+                      <span>{escapeControl(p.name || id)}</span>
+                    </a>
+                  </td>
+                  <td>{escapeControl(p.module ?? "—")}</td>
+                  <td>{escapeControl(p.category ?? "—")}</td>
+                  <td>{presetId ? escapeControl(presetId) : "Custom"}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+        {providersQuery.isPending && <p className="log-empty">Loading lookup providers…</p>}
+        {!providersQuery.isPending && !providersQuery.error && visible.length === 0 && (
+          <p className="log-empty">
+            {providers.length > 0 ? "No matching lookup providers." : "No lookup providers configured."}
+          </p>
+        )}
+      </div>
+      <footer className="live-pager">
+        <output>{liveListCount(visible.length, providers.length, "provider", "providers")}</output>
+      </footer>
+      <NewLookupProviderDialog
+        open={creating}
+        onOpenChange={setCreating}
+        modules={modulesQuery.data ?? []}
+        groups={groupsQuery.data ?? []}
+        upstreams={upstreamsQuery.data ?? []}
+        proxies={proxiesQuery.data ?? []}
+        bundles={bundlesQuery.data ?? []}
+        secrets={secretsQuery.data ?? []}
+        trustStores={trustStoresQuery.data ?? []}
+        onCreated={(id) => go("lookups", id)}
+      />
+    </>
+  );
+}
+
+export function LiveLookupInspector({
+  providerId,
+  tab,
+  setTab,
+  go,
+  dismiss,
+}: {
+  providerId: string;
+  tab: string;
+  setTab: SelectTab;
+  go: Go;
+  dismiss: () => void;
+}) {
+  const { notify } = useLiveSession();
+  const providersQuery = useEntities("lookup-providers");
+  const statusQuery = useLookupProviderStatus(providerId);
+  const resolvedQuery = useLookupProviderResolved(providerId);
+  const modulesQuery = useLookupModules();
+  const groupsQuery = useEntities("upstream-groups");
+  const upstreamsQuery = useEntities("upstreams");
+  const proxiesQuery = useEntities("proxies");
+  const bundlesQuery = useEntities("bundles");
+  const secretsQuery = useSecrets();
+  const trustStoresQuery = useEntities("trust-stores");
+  const edgesQuery = useEdges();
+  const testMutation = useTestLookupProvider();
+  const flushMutation = useFlushLookupProvider();
+  const edgeFlushMutation = useFlushEdgeLookup();
+  const deleteProvider = useDeleteEntity("lookup-providers");
+
+  const [lastTest, setLastTest] = useState<SelfTestView | null>(null);
+  const [testError, setTestError] = useState("");
+  const [flushReceipt, setFlushReceipt] = useState<LookupFlushed | null>(null);
+  const [flushError, setFlushError] = useState("");
+
+  const provider = providersQuery.data?.find((p) => p.id === providerId);
+  const status = statusQuery.data;
+
+  async function handleTestNow() {
+    setTestError("");
+    try {
+      const res = await testMutation.mutateAsync(providerId);
+      setLastTest(res);
+      notify(`Self-test finished: ${res.result}`);
+    } catch (e) {
+      setTestError(errorMessage(e));
+    }
+  }
+
+  async function handleFlushAll() {
+    setFlushError("");
+    try {
+      const res = await flushMutation.mutateAsync(providerId);
+      setFlushReceipt(res);
+      notify(res.confirmed ? "Cache cleared and confirmed" : "Cache flush requested");
+    } catch (e) {
+      setFlushError(errorMessage(e));
+    }
+  }
+
+  async function handleEdgeFlush(edgeId: string) {
+    setFlushError("");
+    try {
+      await edgeFlushMutation.mutateAsync({ edgeId, providerId });
+      notify("Gateway cache flush requested");
+    } catch (e) {
+      setFlushError(errorMessage(e));
+    }
+  }
+
+  function renderBody() {
+    if (providersQuery.isPending) return <div className="tab-body"><p>Loading lookup provider…</p></div>;
+    if (providersQuery.isError && !provider) {
+      return (
+        <div className="tab-body">
+          <Note severity="critical" title="Could not load lookup provider">
+            <p>{errorMessage(providersQuery.error)}</p>
+          </Note>
+        </div>
+      );
+    }
+    if (!provider) {
+      return (
+        <div className="tab-body">
+          <Note severity="warning" title="Lookup provider not found">
+            <p>Core has no lookup provider named {escapeControl(providerId)}.</p>
+          </Note>
+        </div>
+      );
+    }
+
+    const overview = (
+      <>
+        <Identity icon={<Radar size={22} />} title={escapeControl(provider.name || providerId)}>
+          <span>{escapeControl(provider.module ?? "—")}</span>
+          {status && (
+            <>
+              {" · "}
+              <State tone={lookupStateTone(status.state)}>{lookupStateLabel(status.state)}</State>
+            </>
+          )}
+        </Identity>
+        {statusQuery.error && (
+          <Note severity="warning" title="Could not load provider status">
+            <p>{errorMessage(statusQuery.error)}</p>
+          </Note>
+        )}
+        {status && (
+          <>
+            <LookupAlertBanner status={status} go={go} />
+            <SelfTestSection
+              providerId={providerId}
+              status={status}
+              lastResult={lastTest}
+              testError={testError}
+              testing={testMutation.isPending}
+              onTest={() => void handleTestNow()}
+            />
+            <CacheFlushSection
+              status={status}
+              flushReceipt={flushReceipt}
+              flushError={flushError}
+              flushing={flushMutation.isPending}
+              onFlush={() => void handleFlushAll()}
+            />
+            <LookupInstancesSection
+              providerId={providerId}
+              instances={status.instances}
+              edges={edgesQuery.data ?? []}
+              onEdgeFlush={(edgeId) => void handleEdgeFlush(edgeId)}
+              edgeFlushPending={edgeFlushMutation.isPending}
+            />
+          </>
+        )}
+        <RecentVerdictsSection providerId={providerId} />
+        <div className="delete-row">
+          <Action
+            danger
+            deletesRecord
+            label="Delete provider"
+            title="Delete this lookup provider?"
+            submit="Delete provider"
+            apply={async () => {
+              await deleteProvider.mutateAsync(providerId);
+              go("lookups");
+              notify("Lookup provider deleted");
+            }}
+          >
+            <p>{escapeControl(provider.name || providerId)}</p>
+          </Action>
+        </div>
+      </>
+    );
+
+    const settings = resolvedQuery.data ? (
+      <LookupSettingsForm
+        provider={provider}
+        resolved={resolvedQuery.data}
+        modules={modulesQuery.data ?? []}
+        groups={groupsQuery.data ?? []}
+        upstreams={upstreamsQuery.data ?? []}
+        proxies={proxiesQuery.data ?? []}
+        bundles={bundlesQuery.data ?? []}
+        secrets={secretsQuery.data ?? []}
+        trustStores={trustStoresQuery.data ?? []}
+      />
+    ) : (
+      <p>{resolvedQuery.error ? errorMessage(resolvedQuery.error) : "Loading provider settings…"}</p>
+    );
+
+    return (
+      <Panels
+        tab={tab}
+        setTab={setTab}
+        items={[
+          { label: "Overview", content: overview },
+          { label: "Settings", content: settings },
+        ]}
+      />
+    );
+  }
+
+  return (
+    <>
+      <div className="panel-head">
+        <strong>{escapeControl(provider?.name || providerId)}</strong>
+        <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
+          <X />
+        </button>
+      </div>
+      <div className="panel-body">{renderBody()}</div>
+    </>
+  );
+}

@@ -6,6 +6,7 @@
 use crate::common;
 
 use picket_core::config::model::EntityKind;
+use picket_core::config::validate::{Issue, Severity};
 use picket_core::config::{Actor, Op, store};
 use picket_core::error::CoreError;
 use serde_json::{Value, json};
@@ -45,6 +46,10 @@ impl Cfg {
 
     fn model(&self) -> picket_core::config::Model {
         store::load_model(&self.conn).unwrap()
+    }
+
+    fn issues(&self) -> Vec<Issue> {
+        picket_core::config::validate::validate(&self.model(), jiff::Timestamp::now())
     }
 
     fn ok(&mut self, kind: EntityKind, v: Value) {
@@ -660,21 +665,45 @@ fn crosscheck_group_independence_in_either_order() {
         up("q9", "other", "9.9.9.9", "dns.quad9.net"),
     );
     c.ok(EntityKind::UpstreamGroup, group("fwd", &["q9"]));
-    // …and refused once a profile forwards through it, whichever is saved last.
+    // …and forwarding edits save (with warnings) so provider swaps can proceed while independent
+    // checks pause instead of blocking device DNS edits.
     let mut p = json!({"id": "kids", "name": "Kids", "upstream_group": "fwd"});
-    refused(c.create(EntityKind::Profile, p.clone()), "crosscheck_domain");
-    p["upstream_group"] = json!("checker");
-    refused(c.create(EntityKind::Profile, p.clone()), "crosscheck_forwards");
-    // A member added to the checker's group is checked too (1.1.1.1 forwards for the default
-    // profile, as a member of the `cloudflare` group's preset).
-    refused(
-        c.update(
-            EntityKind::UpstreamGroup,
-            "checker",
-            group("checker", &["q9-10", "cc-ip"]),
-        ),
-        "crosscheck_ip",
+    c.ok(EntityKind::Profile, p.clone());
+    assert!(
+        c.issues()
+            .iter()
+            .any(|i| i.severity == Severity::Warning && i.code == "crosscheck_domain"),
+        "expected crosscheck_domain warning after profile overlap"
     );
+    p["upstream_group"] = json!("checker");
+    c.update(EntityKind::Profile, "kids", p.clone()).unwrap();
+    assert!(
+        c.issues()
+            .iter()
+            .any(|i| i.severity == Severity::Warning && i.code == "crosscheck_forwards"),
+        "expected crosscheck_forwards warning after profile overlap"
+    );
+    // A member added to the checker's group also saves with a warning (1.1.1.1 forwards for the
+    // default profile, as a member of the `cloudflare` group's preset).
+    c.update(
+        EntityKind::UpstreamGroup,
+        "checker",
+        group("checker", &["q9-10", "cc-ip"]),
+    )
+    .unwrap();
+    assert!(
+        c.issues()
+            .iter()
+            .any(|i| i.severity == Severity::Warning && i.code == "crosscheck_ip"),
+        "expected crosscheck_ip warning after group overlap"
+    );
+    // Restoring the group removes the IP overlap while keeping profile overlap warnings;
+    // explicitly switching crosscheck to another conflicting group in settings is still refused.
+    c.update(EntityKind::UpstreamGroup, "checker", group("checker", &["q9-10"]))
+        .unwrap();
+    refused(c.settings(check("g-op")), "crosscheck_operator");
+    // Unrelated settings edits still succeed while crosscheck is paused on its saved group.
+    c.settings(json!({"dnssec": {"max_per_minute": 150}})).unwrap();
     // A preset's member is its group's: no other group names it.
     refused(
         c.update(
@@ -1279,7 +1308,8 @@ fn the_dnssec_audit_names_an_encrypted_group() {
 
 #[test]
 fn every_upstream_names_its_operator() {
-    // edge.md §6: presets fill `operator`; a custom endpoint must set it, plain ones included.
+    // Presets fill `operator`; a custom endpoint must set a lowercase provider identity, and core
+    // normalises casing and surrounding whitespace on write.
     let mut c = Cfg::new();
     let plain = |op: Option<&str>| {
         let mut v = json!({"id": "dnsmasq", "name": "d", "protocol": "udp", "ip": "127.0.0.1", "port": 53});
@@ -1290,10 +1320,22 @@ fn every_upstream_names_its_operator() {
     };
     refused(c.create(EntityKind::Upstream, plain(None)), "operator_missing");
     refused(
+        c.create(EntityKind::Upstream, plain(Some("   "))),
+        "operator_missing",
+    );
+    refused(
         c.create(EntityKind::Upstream, plain(Some("my lan!"))),
         "bad_operator",
     );
-    c.ok(EntityKind::Upstream, plain(Some("lan")));
+    c.ok(EntityKind::Upstream, plain(Some("  My_LAN-1 ")));
+    let m = c.model();
+    assert_eq!(m.upstreams["dnsmasq"].operator.as_deref(), Some("my_lan-1"));
+    assert_eq!(
+        picket_core::config::net_live::stored_of_upstream(&m.upstreams["dnsmasq"])["operator"],
+        json!("my_lan-1")
+    );
+    assert!(!picket_core::config::validate::is_operator("Cloudflare"));
+    assert!(picket_core::config::validate::is_operator("cloudflare"));
 }
 
 #[test]
@@ -2352,4 +2394,122 @@ fn an_existing_edge_object_error_allows_incremental_changes() {
     body["upstream_group"] = again["upstream_group"].clone();
     body["forward_zones"] = again["forward_zones"].clone();
     refused(c.create(EntityKind::Profile, body), "config_too_large");
+}
+
+/// Validation warnings for before-answer budget clamping and shared lookup provider scope edits.
+#[test]
+fn lookup_budget_and_shared_scope_warnings() {
+    let mut c = Cfg::new();
+    c.ok(EntityKind::Feed, feed("f1"));
+    c.ok(EntityKind::Bundle, bundle("scope-a", "lookup_scope", "f1"));
+    c.ok(EntityKind::Bundle, bundle("scope-b", "lookup_scope", "f1"));
+    let mut lp = provider("lp1");
+    lp["before_answer_timeout_ms"] = json!(500);
+    lp["scope"] = json!({"include_bundles": ["scope-a"], "exclude_bundles": ["scope-b"], "qtypes": ["A"]});
+    c.ok(EntityKind::LookupProvider, lp.clone());
+
+    // Profile with budget 150 ms < provider 500 ms emits timeout_exceeds_budget warning.
+    let p1 = c
+        .create(
+            EntityKind::Profile,
+            json!({
+                "id": "p1",
+                "name": "P1",
+                "before_answer_budget_ms": 150,
+                "lookup_providers": [{"provider": "lp1", "timing": "before_answer", "exclude_bundles": ["scope-b"]}]
+            }),
+        )
+        .unwrap();
+    assert!(
+        p1.warnings.iter().any(|w| w.code == "timeout_exceeds_budget"),
+        "{:?}",
+        p1.warnings
+    );
+    assert!(
+        !p1.warnings.iter().any(|w| w.code == "shared_scope_restrictions"),
+        "single profile is not shared: {:?}",
+        p1.warnings
+    );
+
+    // Second profile sharing lp1 triggers shared_scope_restrictions when attachment restrictions exist.
+    let p2 = c
+        .create(
+            EntityKind::Profile,
+            json!({
+                "id": "p2",
+                "name": "P2",
+                "before_answer_budget_ms": 600,
+                "lookup_providers": [{"provider": "lp1", "timing": "after_answer", "include_bundles": ["scope-a"]}]
+            }),
+        )
+        .unwrap();
+    assert!(
+        !p2.warnings.iter().any(|w| w.code == "timeout_exceeds_budget"),
+        "after_answer does not clamp before_answer budget: {:?}",
+        p2.warnings
+    );
+    assert!(
+        p2.warnings.iter().any(|w| w.code == "shared_scope_restrictions"),
+        "{:?}",
+        p2.warnings
+    );
+
+    // Updating shared provider without widening scope does not emit scope_widened_shared,
+    // while timeout_exceeds_budget and shared_scope_restrictions appear on the provider save.
+    let mut same_scope = lp.clone();
+    same_scope["name"] = json!("LP1 Renamed");
+    let out = c.update(EntityKind::LookupProvider, "lp1", same_scope).unwrap();
+    assert!(out.warnings.iter().any(|w| w.code == "timeout_exceeds_budget"));
+    assert!(out.warnings.iter().any(|w| w.code == "shared_scope_restrictions"));
+    assert!(!out.warnings.iter().any(|w| w.code == "scope_widened_shared"));
+
+    // Widening scope on a shared provider (dropping exclude_bundles or adding a qtype) is refused
+    // BEFORE persistence so additional names are never disclosed to other attached profiles.
+    let mut widened = lp.clone();
+    widened["before_answer_timeout_ms"] = json!(100);
+    widened["scope"] =
+        json!({"include_bundles": ["scope-a"], "exclude_bundles": [], "qtypes": ["A", "AAAA"]});
+    refused(
+        c.update(EntityKind::LookupProvider, "lp1", widened.clone()),
+        "scope_widened_shared",
+    );
+    // Stored scope remains unchanged after refusal.
+    let stored = store::load_model(&c.conn).unwrap();
+    assert_eq!(
+        stored.lookup_providers["lp1"].settings.scope.exclude_bundles,
+        vec!["scope-b"]
+    );
+    assert_eq!(stored.lookup_providers["lp1"].settings.scope.qtypes, vec!["A"]);
+
+    // Creating a separate provider for distinct scope and detaching p2 lets p1 widen lp1 cleanly.
+    let mut lp2 = widened.clone();
+    lp2["id"] = json!("lp2");
+    lp2["name"] = json!("LP2");
+    c.ok(EntityKind::LookupProvider, lp2);
+    c.update(
+        EntityKind::Profile,
+        "p2",
+        json!({
+            "id": "p2",
+            "name": "P2",
+            "before_answer_budget_ms": 600,
+            "lookup_providers": [{"provider": "lp2", "timing": "after_answer", "include_bundles": ["scope-a"]}]
+        }),
+    )
+    .unwrap();
+    let out = c.update(EntityKind::LookupProvider, "lp1", widened).unwrap();
+    assert!(
+        !out.warnings.iter().any(|w| w.code == "timeout_exceeds_budget"),
+        "100ms <= 150ms should clear timeout_exceeds_budget: {:?}",
+        out.warnings
+    );
+
+    // Secret references in self_test metadata are refused so resolved secrets can never leak.
+    let mut secret_test = provider("lp-sec");
+    secret_test["config"]["self_test"] =
+        json!({"name": "${secret:tok}.example", "expect": "block", "cron": "0 * * * *"});
+    refused(
+        c.create(EntityKind::LookupProvider, secret_test),
+        "secret_in_self_test",
+    );
 }

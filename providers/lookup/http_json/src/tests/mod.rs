@@ -83,7 +83,16 @@ fn status_table() {
         r429(&[("retry-after", "later")]),
         Err(LookupError::Rejected { retry_after: None })
     ));
-    // 5xx, timeouts and transport errors: Failed.
+    // 503 with valid Retry-After: Rejected (honoring cooldown); without: Failed.
+    assert!(matches!(
+        v(Ok(MockHttp::response(503, &[("retry-after", "90")], b""))),
+        Err(LookupError::Rejected { retry_after: Some(d) }) if d == Duration::from_secs(90)
+    ));
+    assert!(matches!(
+        v(Ok(MockHttp::response(503, &[("retry-after", "not-a-date")], b""))),
+        Err(LookupError::Failed(_))
+    ));
+    // 5xx without Retry-After, timeouts and transport errors: Failed.
     for s in [500, 502, 503, 599] {
         assert!(matches!(v(ok(s, "")), Err(LookupError::Failed(_))), "{s}");
     }
@@ -95,8 +104,25 @@ fn status_table() {
     ] {
         assert!(matches!(v(Err(e.clone())), Err(LookupError::Failed(_))), "{e}");
     }
+    // 401: InvalidCredentials; 403: Refused (honoring Retry-After if present).
+    assert!(matches!(v(ok(401, "")), Err(LookupError::InvalidCredentials(_))));
+    assert!(matches!(
+        v(ok(403, "")),
+        Err(LookupError::Refused {
+            retry_after: None,
+            ..
+        })
+    ));
+    assert!(matches!(
+        v(Ok(MockHttp::response(403, &[("retry-after", "45")], b""))),
+        Err(LookupError::Refused { retry_after: Some(d), .. }) if d == Duration::from_secs(45)
+    ));
+    assert!(matches!(
+        v(Err(HttpError::RouteUnavailable("no IPv6 route".into()))),
+        Err(LookupError::RouteUnavailable(_))
+    ));
     // Any other status, redirects included: Other.
-    for s in [201, 204, 301, 302, 307, 308, 400, 401, 403, 410, 451] {
+    for s in [201, 204, 301, 302, 307, 308, 400, 410, 451] {
         assert!(matches!(v(ok(s, "")), Err(LookupError::Other(_))), "{s}");
     }
     assert!(matches!(
@@ -313,4 +339,19 @@ fn config_checks() {
     }
     let many: BTreeMap<String, String> = (0..33).map(|i| (format!("x-h{i}"), "v".into())).collect();
     assert!(base("https://x.example/{domain}", json!(many), v).is_err());
+}
+
+#[test]
+fn http_json_optional_self_test() {
+    use picket_provider_sdk::lookup::{Expect, LookupModule};
+    assert!(super::Module.self_test(&spec_cfg()).is_none());
+    let mut with_test = spec_cfg();
+    with_test["self_test"] = json!({"name": "bad.example.org", "expect": "block", "cron": "0 * * * *"});
+    let st = super::Module.self_test(&with_test).unwrap();
+    assert_eq!(st.name, "bad.example.org");
+    assert_eq!(st.expect, Expect::Block);
+    assert_eq!(st.cron, "0 * * * *");
+    let mut bad = spec_cfg();
+    bad["self_test"] = json!({"name": "bad name", "expect": "block", "cron": "0 * * * *"});
+    assert!(serde_json::from_value::<Config>(bad).is_err());
 }

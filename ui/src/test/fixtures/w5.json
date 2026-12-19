@@ -7615,7 +7615,9 @@
   ],
   "depth": 1,
   "crosscheck_depth": 0,
-  "crosscheck_items": []
+  "crosscheck_items": [],
+  "crosscheck_paused": false,
+  "crosscheck_conflicts": []
  },
  "/dnssec/results": {
   "items": [],
@@ -14929,9 +14931,30 @@
      "rejected": 0,
      "breaker_open": false,
      "in_flight": 1,
-     "reported_at": "2026-12-18T13:42:57.433988Z"
+     "reported_at": "2026-12-18T13:42:57.433988Z",
+     "state": "active",
+     "timeouts": 0,
+     "refused": 0,
+     "auth_errors": 0,
+     "paused": 0,
+     "cache_hits": 0,
+     "set_hits": 0,
+     "cache_misses": 0,
+     "retry_at": null,
+     "cache_generation": "bcef1c07da65c75f",
+     "flush_state": "confirmed"
     }
-   ]
+   ],
+   "state": "active",
+   "retry_at": null,
+   "refused": 0,
+   "auth_errors": 0,
+   "cache_hits": 0,
+   "cache_misses": 0,
+   "open_alert_id": null,
+   "open_alerts": [],
+   "flush_state": "confirmed",
+   "flush_history": []
   }
  },
  "/lookup-providers/q9/status": {
@@ -15001,9 +15024,30 @@
     "rejected": 0,
     "breaker_open": false,
     "in_flight": 0,
-    "reported_at": "2026-12-18T13:42:57.950769Z"
+    "reported_at": "2026-12-18T13:42:57.950769Z",
+    "state": "active",
+    "timeouts": 0,
+    "refused": 0,
+    "auth_errors": 0,
+    "paused": 0,
+    "cache_hits": 0,
+    "set_hits": 0,
+    "cache_misses": 0,
+    "retry_at": null,
+    "cache_generation": "bcef1c07da65c75f",
+    "flush_state": "confirmed"
    }
-  ]
+  ],
+  "state": "active",
+  "retry_at": null,
+  "refused": 0,
+  "auth_errors": 0,
+  "cache_hits": 0,
+  "cache_misses": 0,
+  "open_alert_id": null,
+  "open_alerts": [],
+  "flush_state": "confirmed",
+  "flush_history": []
  },
  "POST /lookup-providers/q9/test": {
   "status": 200,
@@ -15039,7 +15083,9 @@
   "status": 200,
   "body": {
    "provider": "q9",
-   "cache_generation": "e3d1b2ec4b83b095"
+   "cache_generation": "e3d1b2ec4b83b095",
+   "confirmed": true,
+   "pending_edges": []
   }
  },
  "/lookup-providers/q9/status (after)": {
@@ -15109,7 +15155,38 @@
     "rejected": 0,
     "breaker_open": false,
     "in_flight": 0,
-    "reported_at": "2026-12-18T13:42:58.089605Z"
+    "reported_at": "2026-12-18T13:42:58.089605Z",
+    "state": "active",
+    "timeouts": 0,
+    "refused": 0,
+    "auth_errors": 0,
+    "paused": 0,
+    "cache_hits": 0,
+    "set_hits": 0,
+    "cache_misses": 0,
+    "retry_at": null,
+    "cache_generation": "e3d1b2ec4b83b095",
+    "flush_state": "confirmed"
+   }
+  ],
+  "state": "active",
+  "retry_at": null,
+  "refused": 0,
+  "auth_errors": 0,
+  "cache_hits": 0,
+  "cache_misses": 0,
+  "open_alert_id": null,
+  "open_alerts": [],
+  "flush_state": "confirmed",
+  "flush_history": [
+   {
+    "id": 1,
+    "scope": "all",
+    "edge": null,
+    "cache_generation": "e3d1b2ec4b83b095",
+    "requested_at": "2026-12-18T13:42:58.050000Z",
+    "confirmed": true,
+    "confirmed_at": "2026-12-18T13:42:58.050000Z"
    }
   ]
  },
@@ -28470,7 +28547,9 @@
    "web.addresses",
    "web.port"
   ],
-  "effects": null
+  "effects": null,
+  "crosscheck_paused": false,
+  "crosscheck_conflicts": []
  },
  "PUT /settings lanca.zones (no rotate_from)": {
   "status": 422,
@@ -28679,7 +28758,9 @@
     "web.addresses",
     "web.port"
    ],
-   "effects": null
+   "effects": null,
+   "crosscheck_paused": false,
+   "crosscheck_conflicts": []
   },
   "sent": {
    "zones": [
@@ -28817,7 +28898,9 @@
    "web.addresses",
    "web.port"
   ],
-  "effects": null
+  "effects": null,
+  "crosscheck_paused": false,
+  "crosscheck_conflicts": []
  },
  "PUT /settings lanca.zones (replaced root)": {
   "status": 409,
@@ -28964,7 +29047,9 @@
    "web.addresses",
    "web.port"
   ],
-  "effects": null
+  "effects": null,
+  "crosscheck_paused": false,
+  "crosscheck_conflicts": []
  },
  "/settings (rotated)": {
   "settings": {
@@ -29094,7 +29179,9 @@
    "web.addresses",
    "web.port"
   ],
-  "effects": null
+  "effects": null,
+  "crosscheck_paused": false,
+  "crosscheck_conflicts": []
  },
  "/identity (rotated)": {
   "fingerprint": "SHA256:90ix/y0E2Kls48jgKy6oiFyouL/0w2dx1kqIbhbqTSY",
@@ -29245,7 +29332,9 @@
    "web.addresses",
    "web.port"
   ],
-  "effects": null
+  "effects": null,
+  "crosscheck_paused": false,
+  "crosscheck_conflicts": []
  },
  "events": {
   "bundle_version": [
@@ -30882,7 +30971,9 @@
    "web.addresses",
    "web.port"
   ],
-  "effects": null
+  "effects": null,
+  "crosscheck_paused": false,
+  "crosscheck_conflicts": []
  },
  "PUT /settings lanca.zones (clock not synchronised)": {
   "status": 503,

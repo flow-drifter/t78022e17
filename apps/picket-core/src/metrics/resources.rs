@@ -74,6 +74,82 @@ impl JobTimes {
     }
 }
 
+/// Most distinct `<upstream>` / `<upstream>@<group>` keys tracked for Core's own DNS traffic.
+pub const MAX_CORE_UPSTREAMS: usize = 1024;
+
+/// Core's own upstream query counts and latencies since the last 30 s sample.
+#[derive(Clone, Debug, Default)]
+pub struct CoreUpstreamDelta {
+    pub queries: u64,
+    pub errors: u64,
+    pub rtt_ms: Histogram,
+}
+
+/// Records Core's own outbound upstream DNS queries (Core resolver, DNSSEC audit, cross-check,
+/// and DNS lookup providers) for 24 h per-sender health and `metrics.db` persistence.
+#[derive(Default)]
+pub struct CoreUpstreamMetrics {
+    pending: Mutex<BTreeMap<String, CoreUpstreamDelta>>,
+}
+
+impl CoreUpstreamMetrics {
+    /// Key matching the Edge convention: `<upstream>` for direct queries, `<upstream>@<group>`
+    /// for queries through a routed group's proxy.
+    pub fn key(upstream: &str, routed_group: Option<&str>) -> String {
+        match routed_group {
+            Some(group) if !group.is_empty() => format!("{upstream}@{group}"),
+            _ => upstream.to_owned(),
+        }
+    }
+
+    /// Records one completed Core upstream query.
+    pub fn record(&self, upstream: &str, routed_group: Option<&str>, ok: bool, rtt: std::time::Duration) {
+        if upstream.is_empty() {
+            return;
+        }
+        let key = Self::key(upstream, routed_group);
+        if let Ok(mut g) = self.pending.lock() {
+            if g.len() >= MAX_CORE_UPSTREAMS && !g.contains_key(&key) {
+                return;
+            }
+            let entry = g.entry(key).or_default();
+            entry.queries = entry.queries.saturating_add(1);
+            if !ok {
+                entry.errors = entry.errors.saturating_add(1);
+            }
+            let ms = picket_api::duration::as_millis_u64(rtt);
+            entry.rtt_ms.record(ms.saturating_mul(1000), ms);
+        }
+    }
+
+    /// Returns a callback for `HttpOptions::resolver_observer` and Core DNS callers.
+    pub fn observer(
+        self: &std::sync::Arc<Self>,
+    ) -> crate::modules::download::client::resolver::UpstreamObserver {
+        let me = std::sync::Arc::clone(self);
+        crate::modules::download::client::resolver::UpstreamObserver(std::sync::Arc::new(
+            move |upstream, routed_group, ok, rtt| me.record(upstream, routed_group, ok, rtt),
+        ))
+    }
+
+    /// Snapshot of pending (not yet flushed to `metrics.db`) counts for a key.
+    pub fn pending_for(&self, key: &str) -> CoreUpstreamDelta {
+        self.pending
+            .lock()
+            .ok()
+            .and_then(|g| g.get(key).cloned())
+            .unwrap_or_default()
+    }
+
+    /// Takes pending deltas for persistence in `metrics.db`.
+    pub fn take(&self) -> BTreeMap<String, CoreUpstreamDelta> {
+        self.pending
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default()
+    }
+}
+
 /// `VmRSS` in bytes.
 pub fn rss_bytes() -> Option<u64> {
     let s = std::fs::read_to_string("/proc/self/status").ok()?;
@@ -392,6 +468,37 @@ pub async fn write(state: &AppState, base: &CpuBase) {
         {
             tracing::warn!(error = %e, "cannot store job durations");
         }
+    }
+    let upstreams = state.metrics.upstreams.take();
+    if !upstreams.is_empty() {
+        let ts = state.clock.now().as_millisecond();
+        let mut counts = Vec::new();
+        let mut hists = Vec::new();
+        for (key, mut delta) in upstreams {
+            let lbl = l(&[("upstream", &key)]);
+            if delta.queries > 0 {
+                counts.push((
+                    "core_upstream_queries".to_string(),
+                    lbl.clone(),
+                    ts,
+                    delta.queries as f64,
+                ));
+            }
+            if delta.errors > 0 {
+                counts.push((
+                    "core_upstream_errors".to_string(),
+                    lbl.clone(),
+                    ts,
+                    delta.errors as f64,
+                ));
+            }
+            if delta.rtt_ms.count > 0 {
+                delta.rtt_ms.trim();
+                hists.push(("core_upstream_rtt_ms".to_string(), lbl, ts, delta.rtt_ms));
+            }
+        }
+        state.metrics.count(&state.metrics_db, counts).await;
+        state.metrics.histograms(&state.metrics_db, hists).await;
     }
 }
 

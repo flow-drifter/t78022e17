@@ -73,6 +73,22 @@ impl SendError {
         }
     }
 
+    /// Returns the route skip reason when this error was caused by every candidate route being
+    /// confirmed unreachable on this sender.
+    pub fn route_unavailable(&self) -> Option<picket_proxy::RouteSkipReason> {
+        let mut src: Option<&(dyn std::error::Error + 'static)> = match self {
+            Self::Reqwest(e) => std::error::Error::source(e),
+            Self::Relay(e) => Some(e.as_ref()),
+        };
+        while let Some(s) = src {
+            if let Some(e) = s.downcast_ref::<resolver::RouteUnavailableError>() {
+                return Some(e.0);
+            }
+            src = s.source();
+        }
+        None
+    }
+
     /// The error and its first sources, never a URL: a URL may hold a resolved secret.
     pub fn text(self) -> String {
         match self {
@@ -157,6 +173,11 @@ pub struct HttpOptions {
     pub dialer: Option<crate::client::resolver::Dialers>,
     /// Who hears whether each request through `proxy` got an answer (#303).
     pub proxy_watch: Option<ProxyWatch>,
+    /// Sender-specific kernel route checker used to skip confirmed-unreachable destinations and
+    /// proxy next hops without dialing or counting failures.
+    pub routes: Option<Arc<picket_proxy::RouteSelector>>,
+    /// Optional observer of Core resolver member queries: `(upstream_id, group_if_proxied, ok, rtt)`.
+    pub resolver_observer: Option<crate::client::resolver::UpstreamObserver>,
 }
 
 /// Proxy `proxy` as its dialer watches it (#303): told after each request through it whether
@@ -215,6 +236,8 @@ impl Default for HttpOptions {
             resolver: None,
             dialer: None,
             proxy_watch: None,
+            routes: None,
+            resolver_observer: None,
         }
     }
 }
@@ -228,6 +251,9 @@ fn from_reqwest(e: reqwest::Error) -> HttpError {
 /// (the source chain: connect errors, TLS alerts).
 fn from_send(e: SendError) -> HttpError {
     {
+        if let Some(skip) = e.route_unavailable() {
+            return HttpError::RouteUnavailable(skip.description().into());
+        }
         if matches!(&e, SendError::Reqwest(e) if e.is_timeout()) {
             return HttpError::Timeout("waiting for the server");
         }
@@ -238,6 +264,9 @@ fn from_send(e: SendError) -> HttpError {
         while let Some(s) = src {
             match s.downcast_ref::<HttpError>() {
                 Some(HttpError::RouteChanged) => return HttpError::RouteChanged,
+                Some(HttpError::RouteUnavailable(reason)) => {
+                    return HttpError::RouteUnavailable(reason.clone());
+                }
                 Some(HttpError::Refused(reason)) => return HttpError::Refused(reason.clone()),
                 _ => {}
             }
@@ -434,18 +463,22 @@ impl Http {
         if opts.proxy.is_some() {
             return Self::with_route(opts, None, None);
         }
-        let resolver = opts
-            .resolver
-            .as_ref()
-            .map(resolver::CoreResolver::new)
-            .transpose()?;
-        #[cfg(feature = "testkit")]
-        let resolver = resolver.map(|r| r.with_answer_port(opts.test_dns_port));
-        Self::with_route(
-            opts,
-            resolver.map(|r| Arc::new(r) as Arc<dyn reqwest::dns::Resolve>),
-            None,
-        )
+        let resolver: Option<Arc<dyn reqwest::dns::Resolve>> = match &opts.resolver {
+            Some(group) => {
+                let r = resolver::CoreResolver::with_routes(
+                    group,
+                    opts.routes.clone(),
+                    opts.resolver_observer.clone(),
+                )?;
+                #[cfg(feature = "testkit")]
+                let r = r.with_answer_port(opts.test_dns_port);
+                Some(Arc::new(r))
+            }
+            None => opts.routes.clone().map(|routes| {
+                Arc::new(resolver::SystemRouteResolver::new(routes)) as Arc<dyn reqwest::dns::Resolve>
+            }),
+        };
+        Self::with_route(opts, resolver, None)
     }
 
     /// Build the bounded HTTPS transport with the host's DNS and optional outbound proxy.
@@ -533,10 +566,35 @@ impl Http {
         Ok(())
     }
 
-    /// One hop: the route guard's check, then the request; the proxy's watch hears how it went.
+    /// One hop: the route guard's check, proxy next-hop route check, then the request; the proxy's
+    /// watch hears how it went.
     async fn exchange(&self, req: reqwest::Request) -> Result<reqwest::Response, HttpError> {
         if let Some(guard) = &self.opts.route_guard {
             guard.check().await?;
+        }
+        if let Some(proxy) = &self.opts.proxy {
+            let skip = if let Some(watch) = &self.opts.proxy_watch {
+                watch.dialer.0.route_status(&watch.proxy).skip_reason()
+            } else {
+                self.opts
+                    .routes
+                    .as_ref()
+                    .and_then(|r| r.check_proxy(proxy.address().ip(), true).skip_reason())
+            };
+            if let Some(skip) = skip {
+                return Err(HttpError::RouteUnavailable(skip.description().into()));
+            }
+        } else if let Some(routes) = &self.opts.routes {
+            let host_ip = match req.url().host() {
+                Some(url::Host::Ipv4(ip)) => Some(std::net::IpAddr::V4(ip)),
+                Some(url::Host::Ipv6(ip)) => Some(std::net::IpAddr::V6(ip)),
+                _ => None,
+            };
+            if let Some(ip) = host_ip
+                && let Some(skip) = routes.check(ip).skip_reason()
+            {
+                return Err(HttpError::RouteUnavailable(skip.description().into()));
+            }
         }
         let sent = self.client.execute(req);
         let sent = match &self.opts.proxy_watch {
@@ -688,6 +746,10 @@ pub mod resolver {
     /// One encrypted DNS server by IP.
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
     pub struct ResolverUpstream {
+        /// Upstream identifier (runtime-only, omitted from serialized settings/schema).
+        #[serde(default, skip)]
+        #[schemars(skip)]
+        pub id: String,
         pub protocol: EncryptedProtocol,
         pub ip: IpAddr,
         #[serde(default = "default_dot_port")]
@@ -746,6 +808,24 @@ pub mod resolver {
         /// A request through `proxy` on an HTTP client of its own (reqwest's proxy) got an
         /// answer (`answered`), or failed or was given up first, the hop unknown (#303).
         fn http_outcome(&self, proxy: &str, answered: bool);
+
+        /// Checks this sender's access and kernel route to `proxy`'s next-hop address before dialing.
+        fn route_status(&self, _proxy: &str) -> picket_proxy::RouteStatus {
+            picket_proxy::RouteStatus::Unknown
+        }
+    }
+
+    /// Function type invoked when a Core resolver query completes.
+    pub type UpstreamObserverFn = dyn Fn(&str, Option<&str>, bool, Duration) + Send + Sync;
+
+    /// Callback notified after each Core resolver query completes: `(upstream_id, group_if_proxied, ok, rtt)`.
+    #[derive(Clone)]
+    pub struct UpstreamObserver(pub Arc<UpstreamObserverFn>);
+
+    impl std::fmt::Debug for UpstreamObserver {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("UpstreamObserver")
+        }
     }
 
     /// A [`Dialer`] in the options and routes clients are built with; equal when it is the
@@ -868,13 +948,64 @@ pub mod resolver {
 
     struct Member {
         inner: MemberResolver,
+        ip: std::net::IpAddr,
+        upstream_id: String,
         label: String,
     }
 
+    /// Typed error returned by [`SystemRouteResolver`] and [`CoreResolver`] when every candidate
+    /// IP or resolver member is confirmed unreachable on this sender's routing table.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct RouteUnavailableError(pub picket_proxy::RouteSkipReason);
+
+    impl std::fmt::Display for RouteUnavailableError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "route unavailable: {}", self.0)
+        }
+    }
+
+    impl std::error::Error for RouteUnavailableError {}
+
+    /// Wraps host system DNS and filters confirmed-unreachable destination IPs using `routes`.
+    pub struct SystemRouteResolver {
+        routes: Arc<picket_proxy::RouteSelector>,
+    }
+
+    impl SystemRouteResolver {
+        pub fn new(routes: Arc<picket_proxy::RouteSelector>) -> Self {
+            Self { routes }
+        }
+    }
+
+    impl reqwest::dns::Resolve for SystemRouteResolver {
+        fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            let host = name.as_str().to_string();
+            let routes = Arc::clone(&self.routes);
+            Box::pin(async move {
+                let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                    .await
+                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                    .collect();
+                let filtered = routes
+                    .filter_ips(addrs.iter().map(SocketAddr::ip))
+                    .map_err(|skip| {
+                        Box::new(RouteUnavailableError(skip)) as Box<dyn std::error::Error + Send + Sync>
+                    })?;
+                let out: Vec<SocketAddr> = filtered.into_iter().map(|ip| SocketAddr::new(ip, 0)).collect();
+                let it: reqwest::dns::Addrs = Box::new(out.into_iter());
+                Ok(it)
+            })
+        }
+    }
+
     pub struct CoreResolver {
+        group_id: String,
+        route: Option<GroupRoute>,
         members: Vec<Member>,
         order: MemberOrder,
         health: Arc<Mutex<Vec<Health>>>,
+        routes: Option<Arc<picket_proxy::RouteSelector>>,
+        observer: Option<UpstreamObserver>,
         answer_port: u16,
     }
 
@@ -928,6 +1059,14 @@ pub mod resolver {
 
     impl CoreResolver {
         pub fn new(group: &ResolverGroup) -> anyhow::Result<Self> {
+            Self::with_routes(group, None, None)
+        }
+
+        pub fn with_routes(
+            group: &ResolverGroup,
+            routes: Option<Arc<picket_proxy::RouteSelector>>,
+            observer: Option<UpstreamObserver>,
+        ) -> anyhow::Result<Self> {
             if group.members.is_empty() {
                 anyhow::bail!("core's resolver: upstream group {:?} has no members", group.id);
             }
@@ -937,14 +1076,20 @@ pub mod resolver {
                 .map(|up| {
                     Ok(Member {
                         inner: member_resolver(up, group.route.as_ref())?,
+                        ip: up.ip,
+                        upstream_id: up.id.clone(),
                         label: format!("{}:{}", up.ip, up.port),
                     })
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?;
             Ok(Self {
+                group_id: group.id.clone(),
+                route: group.route.clone(),
                 health: Arc::new(Mutex::new(vec![Health::default(); members.len()])),
                 members,
                 order: group.order,
+                routes,
+                observer,
                 answer_port: 0,
             })
         }
@@ -962,6 +1107,16 @@ pub mod resolver {
                 self.order,
                 now,
             )
+        }
+
+        fn member_skip_reason(&self, m: &Member) -> Option<picket_proxy::RouteSkipReason> {
+            if let Some(route) = &self.route {
+                if let Some(dialer) = &route.dialer {
+                    return dialer.0.route_status(&route.proxy).skip_reason();
+                }
+                return None;
+            }
+            self.routes.as_ref().and_then(|r| r.check(m.ip).skip_reason())
         }
     }
 
@@ -1011,64 +1166,152 @@ pub mod resolver {
         }
     }
 
+    fn notify_observer(
+        observer: &Option<UpstreamObserver>,
+        upstream_id: &str,
+        routed_group: Option<&str>,
+        ok: bool,
+        elapsed: Duration,
+    ) {
+        if let Some(obs) = observer
+            && !upstream_id.is_empty()
+        {
+            (obs.0)(upstream_id, routed_group, ok, elapsed);
+        }
+    }
+
+    fn filter_member_addrs(
+        routes: Option<&picket_proxy::RouteSelector>,
+        ips: hickory_resolver::lookup_ip::LookupIp,
+        port: u16,
+    ) -> Result<reqwest::dns::Addrs, Box<dyn std::error::Error + Send + Sync>> {
+        let kept: Vec<std::net::IpAddr> = match routes {
+            Some(rt) => rt.filter_ips(ips.iter()).map_err(|skip| {
+                Box::new(RouteUnavailableError(skip)) as Box<dyn std::error::Error + Send + Sync>
+            })?,
+            None => ips.iter().collect(),
+        };
+        let addrs: Vec<SocketAddr> = kept.into_iter().map(|ip| SocketAddr::new(ip, port)).collect();
+        Ok(Box::new(addrs.into_iter()))
+    }
+
+    enum MemberOutcome {
+        Addrs(Result<reqwest::dns::Addrs, Box<dyn std::error::Error + Send + Sync>>),
+        NxDomain(hickory_resolver::net::NetError),
+        NoRecords(hickory_resolver::net::NetError),
+        Failed(String),
+    }
+
+    struct AskMemberCtx<'a> {
+        health: &'a Mutex<Vec<Health>>,
+        routes: Option<&'a picket_proxy::RouteSelector>,
+        observer: &'a Option<UpstreamObserver>,
+        routed_group: Option<&'a str>,
+        host: &'a str,
+        port: u16,
+    }
+
+    async fn ask_member(
+        ctx: &AskMemberCtx<'_>,
+        (i, r, label, upstream_id): (usize, MemberResolver, String, String),
+    ) -> MemberOutcome {
+        let started = Instant::now();
+        // Dropped while asking (the HTTP client's deadline ended the lookup): this
+        // member counts as failed, so the next lookup starts with another.
+        let mut asking = Asking {
+            health: ctx.health,
+            index: i,
+            done: false,
+        };
+        let asked = match tokio::time::timeout(MEMBER_TIMEOUT, r.lookup_ip(ctx.host)).await {
+            Ok(r) => r.map_err(Some),
+            Err(_) => Err(None),
+        };
+        asking.done = true;
+        let elapsed = started.elapsed();
+        match asked {
+            Ok(ips) => {
+                record(ctx.health, i, Ok(elapsed), Instant::now());
+                notify_observer(ctx.observer, &upstream_id, ctx.routed_group, true, elapsed);
+                MemberOutcome::Addrs(filter_member_addrs(ctx.routes, ips, ctx.port))
+            }
+            // A name that doesn't exist is an answer, not a failed member: asking the
+            // next one would only repeat it.
+            Err(Some(e)) if e.is_nx_domain() => {
+                record(ctx.health, i, Ok(elapsed), Instant::now());
+                notify_observer(ctx.observer, &upstream_id, ctx.routed_group, true, elapsed);
+                MemberOutcome::NxDomain(e)
+            }
+            // No address of one family can hide the other family's failure (the A
+            // and AAAA queries run together and the first error is kept): the member
+            // answered, but the next one is asked too; the negative stands only when
+            // no member gives an address.
+            Err(Some(e)) if e.is_no_records_found() => {
+                record(ctx.health, i, Ok(elapsed), Instant::now());
+                notify_observer(ctx.observer, &upstream_id, ctx.routed_group, true, elapsed);
+                MemberOutcome::NoRecords(e)
+            }
+            Err(e) => {
+                record(ctx.health, i, Err(()), Instant::now());
+                notify_observer(ctx.observer, &upstream_id, ctx.routed_group, false, elapsed);
+                let msg = match e {
+                    Some(e) => format!("{label}: {e}"),
+                    None => format!("{label}: no answer within {} ms", MEMBER_TIMEOUT.as_millis()),
+                };
+                MemberOutcome::Failed(msg)
+            }
+        }
+    }
+
     impl reqwest::dns::Resolve for CoreResolver {
         fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
             let port = self.answer_port;
             let host = name.as_str().to_string();
-            let tries: Vec<(usize, MemberResolver, String)> = self
+            let mut first_skip = None;
+            let tries: Vec<(usize, MemberResolver, String, String)> = self
                 .order(Instant::now())
                 .into_iter()
-                .filter_map(|i| self.members.get(i).map(|m| (i, m.inner.clone(), m.label.clone())))
+                .filter_map(|i| {
+                    let m = self.members.get(i)?;
+                    if let Some(skip) = self.member_skip_reason(m) {
+                        first_skip.get_or_insert(skip);
+                        return None;
+                    }
+                    Some((i, m.inner.clone(), m.label.clone(), m.upstream_id.clone()))
+                })
                 .collect();
             let health = self.health.clone();
+            let routes = self.routes.clone();
+            let observer = self.observer.clone();
+            let routed_group = self.route.as_ref().map(|_| self.group_id.clone());
             Box::pin(async move {
+                if tries.is_empty()
+                    && let Some(skip) = first_skip
+                {
+                    return Err(
+                        Box::new(RouteUnavailableError(skip)) as Box<dyn std::error::Error + Send + Sync>
+                    );
+                }
+                let ask_ctx = AskMemberCtx {
+                    health: &health,
+                    routes: routes.as_deref(),
+                    observer: &observer,
+                    routed_group: routed_group.as_deref(),
+                    host: &host,
+                    port,
+                };
                 let mut last = String::new();
                 let mut negative = None;
-                for (i, r, label) in tries {
-                    let started = Instant::now();
-                    // Dropped while asking (the HTTP client's deadline ended the lookup): this
-                    // member counts as failed, so the next lookup starts with another.
-                    let mut asking = Asking {
-                        health: &health,
-                        index: i,
-                        done: false,
-                    };
-                    let asked = match tokio::time::timeout(MEMBER_TIMEOUT, r.lookup_ip(host.as_str())).await {
-                        Ok(r) => r.map_err(Some),
-                        Err(_) => Err(None),
-                    };
-                    asking.done = true;
-                    match asked {
-                        Ok(ips) => {
-                            record(&health, i, Ok(started.elapsed()), Instant::now());
-                            let addrs: Vec<SocketAddr> =
-                                ips.iter().map(|ip| SocketAddr::new(ip, port)).collect();
-                            let it: reqwest::dns::Addrs = Box::new(addrs.into_iter());
-                            return Ok(it);
-                        }
-                        // A name that doesn't exist is an answer, not a failed member: asking the
-                        // next one would only repeat it.
-                        Err(Some(e)) if e.is_nx_domain() => {
-                            record(&health, i, Ok(started.elapsed()), Instant::now());
+                for member in tries {
+                    match ask_member(&ask_ctx, member).await {
+                        MemberOutcome::Addrs(res) => return res,
+                        MemberOutcome::NxDomain(e) => {
                             return Err(Box::new(e) as Box<dyn std::error::Error + Send + Sync>);
                         }
-                        // No address of one family can hide the other family's failure (the A
-                        // and AAAA queries run together and the first error is kept): the member
-                        // answered, but the next one is asked too; the negative stands only when
-                        // no member gives an address.
-                        Err(Some(e)) if e.is_no_records_found() => {
-                            record(&health, i, Ok(started.elapsed()), Instant::now());
+                        MemberOutcome::NoRecords(e) => {
                             negative.get_or_insert(e);
                         }
-                        Err(e) => {
-                            record(&health, i, Err(()), Instant::now());
-                            last = match e {
-                                Some(e) => format!("{label}: {e}"),
-                                None => {
-                                    format!("{label}: no answer within {} ms", MEMBER_TIMEOUT.as_millis())
-                                }
-                            };
-                        }
+                        MemberOutcome::Failed(msg) => last = msg,
                     }
                 }
                 if let Some(e) = negative {
@@ -1147,6 +1390,7 @@ pub mod resolver {
                     }
                 });
                 ResolverUpstream {
+                    id: String::new(),
                     protocol: EncryptedProtocol::Dot,
                     ip: "127.0.0.1".parse().unwrap(),
                     port,
@@ -1471,6 +1715,7 @@ mod tests {
     fn client_builds_with_and_without_a_resolver() {
         Http::new(HttpOptions::default()).unwrap();
         let up = crate::client::resolver::ResolverUpstream {
+            id: String::new(),
             protocol: crate::client::resolver::EncryptedProtocol::Doh,
             ip: "9.9.9.9".parse().unwrap(),
             port: 443,
@@ -1517,6 +1762,7 @@ mod tests {
                 id: "g".into(),
                 order: resolver::MemberOrder::Failover,
                 members: vec![resolver::ResolverUpstream {
+                    id: String::new(),
                     protocol: resolver::EncryptedProtocol::Dot,
                     ip: "127.0.0.1".parse().unwrap(),
                     port,
@@ -1580,6 +1826,7 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(&doh.root_der)
         );
         let member = |protocol, port, tls_host: &str, trust_store| resolver::ResolverUpstream {
+            id: String::new(),
             protocol,
             ip: "127.0.0.1".parse().unwrap(),
             port,

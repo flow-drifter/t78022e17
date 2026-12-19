@@ -132,6 +132,8 @@ pub struct Lookups {
     wall: Arc<clients::WallClock>,
     /// What each edge last reported of each provider's pause: (edge, provider).
     edge_pauses: Mutex<HashMap<(String, String), EdgePause>>,
+    /// Core's own verdict-store cache hits and misses per provider since start.
+    core_cache: Mutex<HashMap<String, (u64, u64)>>,
     pub(crate) queue: queue::QueueState,
     timing_writer: std::sync::OnceLock<waterfall::Writer>,
     pub(crate) sets: verdict_sets::SetsState,
@@ -167,6 +169,7 @@ impl Lookups {
             http: Arc::new(clients::LiveOptions::default()),
             wall: Arc::new(clients::WallClock::default()),
             edge_pauses: Mutex::new(HashMap::new()),
+            core_cache: Mutex::new(HashMap::new()),
             queue: queue::QueueState::default(),
             timing_writer: Default::default(),
             sets: verdict_sets::SetsState::default(),
@@ -243,6 +246,29 @@ impl Lookups {
         self.http.get().1
     }
 
+    /// Records a Core `lookup_verdicts` cache hit for `provider`.
+    pub(crate) fn record_cache_hit(&self, provider: &str) {
+        if let Ok(mut m) = self.core_cache.lock() {
+            m.entry(provider.to_owned()).or_default().0 += 1;
+        }
+    }
+
+    /// Records a Core `lookup_verdicts` cache miss for `provider`.
+    pub(crate) fn record_cache_miss(&self, provider: &str) {
+        if let Ok(mut m) = self.core_cache.lock() {
+            m.entry(provider.to_owned()).or_default().1 += 1;
+        }
+    }
+
+    /// Core's `(cache_hits, cache_misses)` for `provider` since Core started.
+    pub fn core_cache_counts(&self, provider: &str) -> (u64, u64) {
+        self.core_cache
+            .lock()
+            .ok()
+            .and_then(|m| m.get(provider).copied())
+            .unwrap_or((0, 0))
+    }
+
     /// The provider's client, if it exists.
     pub fn client(&self, provider: &str) -> Option<LookupClient> {
         self.clients
@@ -281,7 +307,7 @@ impl Lookups {
             match self.queue_refusal(provider) {
                 Some(Refusal::Paused { until }) => runtime.paused_until = wall(until),
                 Some(Refusal::BreakerOpen { until }) => runtime.breaker_until = wall(until),
-                _ => {}
+                Some(Refusal::InvalidCredentials { .. }) | Some(Refusal::Limits { .. }) | None => {}
             }
         }
         runtime
@@ -584,22 +610,213 @@ pub fn traffic_lookup_providers(model: &Model, profile: &crate::config::model::P
     }
 }
 
-/// Flushes a provider on every edge and core (providers.md §4 "Flush"): its `cache_generation`
-/// moves on, so the flush reaches an offline edge when it reconnects; core's verdicts,
-/// tombstones and Blocks of the old generation are deleted in the same transaction, and the
-/// verdict set starts again from a new base. Other providers' verdicts stay. Returns the new
-/// generation.
+/// Parameters for recording a new flush row in `lookup_flushes`.
+pub(crate) struct FlushInsert<'a> {
+    pub provider_id: &'a str,
+    pub scope: &'a str,
+    pub edge_id: Option<&'a str>,
+    pub request_id: Option<&'a str>,
+    pub cache_generation: &'a str,
+    pub requested_at: &'a str,
+    pub confirmed_at: Option<&'a str>,
+}
+
+/// Records one flush request in `lookup_flushes` and keeps history bounded to 100 rows per provider.
+pub(crate) fn record_flush_in(
+    tx: &rusqlite::Transaction<'_>,
+    entry: &FlushInsert<'_>,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT INTO lookup_flushes(provider_id, scope, edge_id, request_id, cache_generation, requested_at, confirmed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        rusqlite::params![
+            entry.provider_id,
+            entry.scope,
+            entry.edge_id,
+            entry.request_id,
+            entry.cache_generation,
+            entry.requested_at,
+            entry.confirmed_at
+        ],
+    )?;
+    tx.execute(
+        "DELETE FROM lookup_flushes WHERE provider_id = ?1 AND id NOT IN (
+            SELECT id FROM lookup_flushes WHERE provider_id = ?1 ORDER BY id DESC LIMIT 100
+        )",
+        [entry.provider_id],
+    )?;
+    Ok(())
+}
+
+/// Result of flushing a lookup provider across Core and edges.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlushOutcome {
+    pub cache_generation: String,
+    pub confirmed: bool,
+    pub pending_edges: Vec<String>,
+}
+
+fn load_sync_provider_ids(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<BTreeSet<String>> {
+    let mut sync = BTreeSet::new();
+    let mut st = tx.prepare("SELECT body_json FROM profiles")?;
+    for row in st.query_map([], |r| r.get::<_, String>(0))? {
+        let body = row?;
+        let Ok(p) = serde_json::from_str::<crate::config::model::ProfileDef>(&body) else {
+            continue;
+        };
+        for a in p.edge.lookup_providers {
+            if a.timing == picket_api::edge_config::LookupTiming::BeforeAnswer {
+                sync.insert(a.provider);
+            }
+        }
+    }
+    Ok(sync)
+}
+
+fn is_edge_flush_confirmed(
+    tx: &rusqlite::Transaction<'_>,
+    by_edge: &HashMap<&str, &crate::edges::hub::EdgeLive>,
+    edges: &BTreeSet<String>,
+    providers: &HashMap<String, String>,
+    provider: &str,
+    edge_id: Option<&str>,
+    request_id: Option<&str>,
+) -> rusqlite::Result<bool> {
+    use rusqlite::OptionalExtension as _;
+    let (Some(edge), Some(rid)) = (edge_id, request_id) else {
+        return Ok(false);
+    };
+    if !edges.contains(edge) || !providers.contains_key(provider) {
+        return Ok(true);
+    }
+    let req: Option<(String, Option<String>)> = tx
+        .query_row(
+            "SELECT request_id, retired_at FROM edge_requests
+             WHERE edge_id = ?1 AND kind = ?2 AND provider = ?3",
+            rusqlite::params![edge, crate::edges::requests::kind::FLUSH_LOOKUPS, provider],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let applied = by_edge
+        .get(edge)
+        .and_then(|l| l.applied.flush_lookups.get(provider))
+        .map(String::as_str);
+    Ok(match req {
+        None | Some((_, Some(_))) => true,
+        Some((latest_rid, None)) => applied == Some(rid) || applied == Some(latest_rid.as_str()),
+    })
+}
+
+fn is_all_flush_confirmed(
+    by_edge: &HashMap<&str, &crate::edges::hub::EdgeLive>,
+    edges: &BTreeSet<String>,
+    providers: &HashMap<String, String>,
+    sync: &BTreeSet<String>,
+    provider: &str,
+    generation: &str,
+) -> bool {
+    if !providers.contains_key(provider) || !sync.contains(provider) || edges.is_empty() {
+        return true;
+    }
+    let current = providers.get(provider).map(String::as_str);
+    edges.iter().all(|edge| {
+        let reported = by_edge
+            .get(edge.as_str())
+            .and_then(|l| l.heartbeat.as_ref())
+            .and_then(|hb| hb.metrics.lookups.get(provider))
+            .and_then(|m| m.cache_generation.as_deref());
+        reported == Some(generation) || (current.is_some_and(|c| c != generation) && reported == current)
+    })
+}
+
+/// Marks pending `lookup_flushes` rows confirmed once all relevant edges report the generation or
+/// applied flush request id. Reads authoritative provider generations, edges, and sync attachments
+/// inside the transaction so a stale runtime model can never falsely confirm a fresh flush.
+pub(crate) fn reconcile_flushes_in(
+    tx: &rusqlite::Transaction<'_>,
+    live: &[(String, crate::edges::hub::EdgeLive)],
+    now: &str,
+) -> rusqlite::Result<()> {
+    struct PendingFlush {
+        id: i64,
+        provider: String,
+        scope: String,
+        edge_id: Option<String>,
+        request_id: Option<String>,
+        generation: String,
+    }
+    let mut pending: Vec<PendingFlush> = {
+        let mut st = tx.prepare(
+            "SELECT id, provider_id, scope, edge_id, request_id, cache_generation
+             FROM lookup_flushes WHERE confirmed_at IS NULL",
+        )?;
+        st.query_map([], |r| {
+            Ok(PendingFlush {
+                id: r.get(0)?,
+                provider: r.get(1)?,
+                scope: r.get(2)?,
+                edge_id: r.get(3)?,
+                request_id: r.get(4)?,
+                generation: r.get(5)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?
+    };
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let by_edge: HashMap<&str, &crate::edges::hub::EdgeLive> =
+        live.iter().map(|(id, l)| (id.as_str(), l)).collect();
+    let providers: HashMap<String, String> = {
+        let mut st = tx.prepare("SELECT id, cache_generation FROM lookup_providers")?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    let edges: BTreeSet<String> = {
+        let mut st = tx.prepare("SELECT id FROM edges")?;
+        st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+    };
+    let sync = load_sync_provider_ids(tx)?;
+    for f in pending.drain(..) {
+        let confirmed = match f.scope.as_str() {
+            "edge" => is_edge_flush_confirmed(
+                tx,
+                &by_edge,
+                &edges,
+                &providers,
+                &f.provider,
+                f.edge_id.as_deref(),
+                f.request_id.as_deref(),
+            )?,
+            "all" => is_all_flush_confirmed(&by_edge, &edges, &providers, &sync, &f.provider, &f.generation),
+            _ => false,
+        };
+        if confirmed {
+            tx.execute(
+                "UPDATE lookup_flushes SET confirmed_at = ?2 WHERE id = ?1",
+                rusqlite::params![f.id, now],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Flushes a provider on every edge and core: its `cache_generation` moves on, so the flush
+/// reaches an offline edge when it reconnects; core's verdicts, tombstones and Blocks of the old
+/// generation are deleted in the same transaction, and the verdict set starts again from a new
+/// base. Other providers' verdicts stay.
 pub async fn flush(
     state: &AppState,
     provider: &str,
     actor: crate::config::Actor,
-) -> crate::error::CoreResult<String> {
+) -> crate::error::CoreResult<FlushOutcome> {
     use rusqlite::OptionalExtension as _;
     let id = provider.to_string();
     let generation = picket_api::ids::new_id64();
     let g2 = generation.clone();
     let clock = state.clock.clone();
-    state
+    let now_s = crate::util::ts(&clock.now());
+    let (confirmed_now, pending_edges) = state
         .config
         .change(move |tx| {
             let old: Option<String> = tx
@@ -614,11 +831,47 @@ pub async fn flush(
                     "no such lookup provider".into(),
                 ));
             };
+            let mut is_sync = false;
+            {
+                let mut st = tx.prepare("SELECT body_json FROM profiles")?;
+                let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+                for row in rows {
+                    let body = row?;
+                    if let Ok(p) = serde_json::from_str::<crate::config::model::ProfileDef>(&body)
+                        && p.edge.lookup_providers.iter().any(|a| {
+                            a.provider == id
+                                && a.timing == picket_api::edge_config::LookupTiming::BeforeAnswer
+                        })
+                    {
+                        is_sync = true;
+                        break;
+                    }
+                }
+            }
+            let pending_edges: Vec<String> = if is_sync {
+                let mut st = tx.prepare("SELECT id FROM edges ORDER BY id")?;
+                st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+            } else {
+                Vec::new()
+            };
+            let confirmed_now = pending_edges.is_empty();
             tx.execute(
                 "UPDATE lookup_providers SET cache_generation = ?2 WHERE id = ?1",
                 rusqlite::params![id, g2],
             )?;
             store::discard_generation(tx, &id)?;
+            record_flush_in(
+                tx,
+                &FlushInsert {
+                    provider_id: &id,
+                    scope: "all",
+                    edge_id: None,
+                    request_id: None,
+                    cache_generation: &g2,
+                    requested_at: &now_s,
+                    confirmed_at: confirmed_now.then_some(now_s.as_str()),
+                },
+            )?;
             crate::config::journal::record(
                 tx,
                 clock.now(),
@@ -628,11 +881,15 @@ pub async fn flush(
                 &id,
                 &serde_json::json!({"op": "flush", "changed": {"cache_generation": {"from": old, "to": g2}}}),
             )?;
-            Ok(())
+            Ok((confirmed_now, pending_edges))
         })
         .await?;
     state.lookups.sets.wake.notify_one();
-    Ok(generation)
+    Ok(FlushOutcome {
+        cache_generation: generation,
+        confirmed: confirmed_now,
+        pending_edges,
+    })
 }
 
 /// Starts the lookups runtime: loads the providers, then the workers.
@@ -683,6 +940,27 @@ pub async fn start(state: &SharedState) -> anyhow::Result<()> {
     tokio::spawn(selftest::run(state.clone()));
     tokio::spawn(answered::run(state.clone()));
     tokio::spawn(sample(state.clone()));
+    // Wake waiting lookup queue items immediately when Core's routes change.
+    {
+        let st = state.clone();
+        let mut route_changes = state.routes.subscribe();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = st.shutdown.cancelled() => return,
+                    r = route_changes.changed() => {
+                        if r.is_err() {
+                            return;
+                        }
+                        if let Err(e) = queue::wake_route_blocked(&st).await {
+                            tracing::debug!(error = %format!("{e:#}"), "advancing route-blocked lookup items failed");
+                        }
+                        st.lookups.queue.claims.wake.notify_one();
+                    }
+                }
+            }
+        });
+    }
     Ok(())
 }
 
@@ -727,7 +1005,27 @@ pub async fn sample_at(state: &AppState, mono: tokio::time::Instant) -> anyhow::
         })
         .await?;
     let now = state.clock.now();
+    let now_s = crate::util::ts(&now);
     let live = state.edges.hub.all_live();
+    {
+        let l_flush = live.clone();
+        let ts_flush = now_s.clone();
+        if let Err(e) = state
+            .db
+            .write(move |c| {
+                let tx = c.transaction()?;
+                reconcile_flushes_in(&tx, &l_flush, &ts_flush)?;
+                tx.commit()?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+        {
+            tracing::debug!(error = %format!("{e:#}"), "reconciling lookup flush confirmations failed");
+        }
+    }
+    if let Ok(mut cache) = state.lookups.core_cache.lock() {
+        cache.retain(|p, _| model.lookup_providers.contains_key(p));
+    }
     let mut gauges = Vec::new();
     let mut histograms = Vec::new();
     // Edges' pauses: their totals compared with the previous heartbeat of the same boot.
@@ -776,41 +1074,73 @@ pub async fn sample_at(state: &AppState, mono: tokio::time::Instant) -> anyhow::
         .map(|m| m.clone())
         .unwrap_or_default();
     for id in model.lookup_providers.keys() {
+        use picket_api::session::LookupClientState;
         let built = state.lookups.client_build(id);
         let build = built.as_ref().map_or(0, |b| b.0);
         let client = built.map(|b| b.1);
         let metrics = client.as_ref().map(LookupClient::metrics);
-        let core_breaker = metrics.as_ref().is_some_and(|m| m.breaker_open != 0);
-        // Core's own pause, from its client (the pause a call met is kept too, for the status).
-        let core_paused = client.as_ref().is_some_and(|c| c.paused_until().is_some());
-        // Edges that heard from the provider recently report its breaker in their heartbeats.
-        let edges_open: Vec<String> = live
-            .iter()
-            .filter(|(_, l)| {
+        let (core_state, core_retry_mono) = client
+            .as_ref()
+            .map(LookupClient::state)
+            .unwrap_or((LookupClientState::Active, None));
+        let core_breaker = metrics.as_ref().is_some_and(|m| m.breaker_open != 0)
+            || core_state == LookupClientState::BreakerOpen;
+        let core_auth_failed = core_state == LookupClientState::InvalidCredentials;
+        let core_refused = core_state == LookupClientState::Refused;
+        // Core's own pause (rate-limited or repeated refusals), separate from invalid credentials.
+        let core_paused = !core_auth_failed
+            && (client.as_ref().is_some_and(|c| c.paused_until().is_some())
+                || matches!(
+                    core_state,
+                    LookupClientState::RateLimited | LookupClientState::Refused
+                ));
+        let mut edges_open: Vec<String> = Vec::new();
+        let mut edges_paused: Vec<String> = Vec::new();
+        let mut edges_refused: Vec<String> = Vec::new();
+        let mut edges_auth_failed: Vec<String> = Vec::new();
+        for (e, l) in &live {
+            let Some(hb) = l.heartbeat.as_ref().filter(|_| {
                 l.heartbeat_at
                     .is_some_and(|t| now - t < jiff::SignedDuration::from_secs(90))
-                    && l.heartbeat
-                        .as_ref()
-                        .and_then(|h| h.metrics.lookups.get(id))
-                        .is_some_and(|m| m.breaker_open != 0)
-            })
-            .map(|(e, _)| e.clone())
-            .collect();
-        let mut edges_paused: Vec<String> = edge_pauses
-            .iter()
-            .filter(|((_, p), ep)| {
-                p == id
-                    && ep
-                        .moved
-                        .is_some_and(|t| mono.duration_since(t) <= EDGE_PAUSE_FRESH)
-            })
-            .map(|((e, _), _)| e.clone())
-            .collect();
+            }) else {
+                continue;
+            };
+            let Some(m) = hb.metrics.lookups.get(id) else {
+                continue;
+            };
+            let est = m.state;
+            if est == LookupClientState::InvalidCredentials {
+                edges_auth_failed.push(e.clone());
+                continue;
+            }
+            if m.breaker_open != 0 || est == LookupClientState::BreakerOpen {
+                edges_open.push(e.clone());
+            }
+            if est == LookupClientState::Refused {
+                edges_refused.push(e.clone());
+                edges_paused.push(e.clone());
+            } else if est == LookupClientState::RateLimited
+                || edge_pauses
+                    .get(&(e.clone(), id.clone()))
+                    .and_then(|ep| ep.moved)
+                    .is_some_and(|t| mono.duration_since(t) <= EDGE_PAUSE_FRESH)
+            {
+                edges_paused.push(e.clone());
+            }
+        }
+        edges_open.sort();
         edges_paused.sort();
+        edges_refused.sort();
+        edges_auth_failed.sort();
+        let auth_failed = core_auth_failed || !edges_auth_failed.is_empty();
         let breaker = core_breaker || !edges_open.is_empty();
         let rt = state.lookups.runtime(id);
         let paused = core_paused || rt.paused_until.is_some_and(|u| u > now) || !edges_paused.is_empty();
         let down = breaker || paused;
+        let core_retry_wall = core_retry_mono.and_then(|u| {
+            let d = u.saturating_duration_since(tokio::time::Instant::now());
+            jiff::SignedDuration::try_from(d).ok().map(|sd| now + sd)
+        });
         let mut since = None;
         let mut calls_since: Option<picket_api::Histogram> = None;
         state.lookups.update_runtime(id, |r| {
@@ -847,6 +1177,25 @@ pub async fn sample_at(state: &AppState, mono: tokio::time::Instant) -> anyhow::
             f64::from(u8::from(breaker)),
         ));
         gauges.push(("lookup_paused".into(), l, f64::from(u8::from(paused))));
+        let auth_spec = crate::alerts::RaiseSpec::new(
+            "lookup_provider_auth_failed",
+            crate::alerts::Severity::Warning,
+            format!("lookup_provider_auth_failed:{id}"),
+            format!("Lookup provider {id} credentials failed"),
+            serde_json::json!({
+                "provider": id,
+                "failed_on_core": core_auth_failed,
+                "failed_on_edges": edges_auth_failed,
+                "retry_at": core_retry_wall.map(|t| crate::util::ts(&t)),
+            }),
+        );
+        if let Err(e) = state
+            .alerts
+            .condition(auth_spec, auth_failed.then_some(now), Duration::ZERO, now)
+            .await
+        {
+            tracing::debug!(error = %e, "lookup_provider_auth_failed check failed");
+        }
         let held = crate::clock::held_since(since, mono, now);
         let spec = crate::alerts::RaiseSpec::new(
             "lookup_provider_down",
@@ -855,13 +1204,17 @@ pub async fn sample_at(state: &AppState, mono: tokio::time::Instant) -> anyhow::
             format!("Lookup provider {id} is down"),
             serde_json::json!({
                 "provider": id,
+                "state": core_state,
                 "breaker_open": breaker,
                 "breaker_open_on_core": core_breaker,
                 "breaker_open_on_edges": edges_open,
                 "paused": paused,
                 "paused_on_core": core_paused,
                 "paused_on_edges": edges_paused,
+                "refused_on_core": core_refused,
+                "refused_on_edges": edges_refused,
                 "paused_until": rt.paused_until.map(|t| crate::util::ts(&t)),
+                "retry_at": core_retry_wall.map(|t| crate::util::ts(&t)),
             }),
         );
         let threshold = state

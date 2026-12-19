@@ -2477,14 +2477,22 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
+ "futures-util",
+ "netlink-packet-core",
+ "netlink-packet-route",
+ "netlink-sys",
  "percent-encoding",
  "rcgen",
  "reqwest",
+ "rtnetlink",
  "rustls",
  "rustls-pki-types",
+ "serde",
  "thiserror",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
+ "tracing",
  "url",
 ]
 

@@ -240,6 +240,12 @@ impl LiveOptions {
 
 /// True when two option sets make the same connections.
 fn same_options(a: &HttpOptions, b: &HttpOptions) -> bool {
+    let same_arc = |x: &Option<Arc<picket_proxy::RouteSelector>>,
+                    y: &Option<Arc<picket_proxy::RouteSelector>>| match (x, y) {
+        (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+        (None, None) => true,
+        _ => false,
+    };
     a.proxy == b.proxy
         && a.resolver == b.resolver
         && a.resolve == b.resolve
@@ -249,6 +255,7 @@ fn same_options(a: &HttpOptions, b: &HttpOptions) -> bool {
         && a.connect_timeout == b.connect_timeout
         && a.max_redirects == b.max_redirects
         && a.dialer == b.dialer
+        && same_arc(&a.routes, &b.routes)
 }
 
 /// One provider's HTTP client, built from core's current options with the provider's own roots,
@@ -271,6 +278,7 @@ struct Built {
     client: Transport,
     proxy: Option<crate::modules::download::client::HttpRoute>,
     proxy_watch: Option<ProxyWatch>,
+    routes: Option<Arc<picket_proxy::RouteSelector>>,
 }
 
 impl Built {
@@ -279,6 +287,7 @@ impl Built {
             client: build_http(opts)?,
             proxy: opts.proxy.clone(),
             proxy_watch: opts.proxy_watch.clone(),
+            routes: opts.routes.clone(),
         })
     }
 }
@@ -385,10 +394,18 @@ fn build_http(opts: &HttpOptions) -> anyhow::Result<Transport> {
         b = b.resolve(host, *addr);
     }
     if let Some(group) = &opts.resolver {
-        let r = crate::modules::download::client::resolver::CoreResolver::new(group)?;
+        let r = crate::modules::download::client::resolver::CoreResolver::with_routes(
+            group,
+            opts.routes.clone(),
+            opts.resolver_observer.clone(),
+        )?;
         #[cfg(feature = "testkit")]
         let r = r.with_answer_port(opts.test_dns_port);
         b = b.dns_resolver(Arc::new(r));
+    } else if let Some(routes) = &opts.routes {
+        b = b.dns_resolver(Arc::new(
+            crate::modules::download::client::resolver::SystemRouteResolver::new(Arc::clone(routes)),
+        ));
     }
     Ok(Transport::Reqwest(b.build()?))
 }
@@ -403,6 +420,28 @@ impl CoreHttp {
             route
                 .validate_http_destination(&req.url)
                 .map_err(|e| HttpError::Refused(format!("{e:#}")))?;
+            let skip = if let Some(watch) = &built.proxy_watch {
+                watch.dialer.0.route_status(&watch.proxy).skip_reason()
+            } else {
+                built
+                    .routes
+                    .as_ref()
+                    .and_then(|r| r.check_proxy(route.address().ip(), true).skip_reason())
+            };
+            if let Some(skip) = skip {
+                return Err(HttpError::RouteUnavailable(skip.to_string()));
+            }
+        } else if let Some(routes) = &built.routes {
+            let host_ip = match req.url.host() {
+                Some(url::Host::Ipv4(ip)) => Some(std::net::IpAddr::V4(ip)),
+                Some(url::Host::Ipv6(ip)) => Some(std::net::IpAddr::V6(ip)),
+                _ => None,
+            };
+            if let Some(ip) = host_ip
+                && let Some(skip) = routes.check(ip).skip_reason()
+            {
+                return Err(HttpError::RouteUnavailable(skip.to_string()));
+            }
         }
         let mut sending = reqwest::Request::new(req.method.clone(), req.url.clone());
         for (k, v) in req.headers.iter() {
@@ -417,6 +456,9 @@ impl CoreHttp {
             None => sent.await,
         };
         let resp = sent.map_err(|e| {
+            if let Some(skip) = e.route_unavailable() {
+                return HttpError::RouteUnavailable(skip.to_string());
+            }
             let connect = e.is_connect();
             let text = crate::util::sanitize_for_message(&e.text(), 400);
             if connect {
@@ -464,6 +506,7 @@ pub struct CoreDns {
     extra_roots: Vec<Vec<u8>>,
     doh: Mutex<HashMap<DnsServer, reqwest::Client>>,
     dialer: Option<crate::modules::download::client::resolver::Dialers>,
+    routes: Option<Arc<picket_proxy::RouteSelector>>,
 }
 
 impl CoreDns {
@@ -472,6 +515,7 @@ impl CoreDns {
             extra_roots: opts.extra_roots.clone(),
             doh: Mutex::new(HashMap::new()),
             dialer: opts.dialer.clone(),
+            routes: opts.routes.clone(),
         }
     }
 
@@ -481,12 +525,23 @@ impl CoreDns {
             .dialer
             .as_ref()
             .ok_or_else(|| DnsClientError::Connect(format!("proxy {proxy} isn't available here")))?;
+        if let Some(skip) = dialer.0.route_status(proxy).skip_reason() {
+            return Err(DnsClientError::RouteUnavailable(skip.to_string()));
+        }
         let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
         dialer
             .0
             .dial(proxy, SocketAddr::new(s.ip, s.port), deadline)
             .await
-            .map_err(|e| DnsClientError::Connect(e.to_string()))
+            .map_err(|e| {
+                if let Some(skip) = e.get_ref().and_then(|inner| {
+                    inner.downcast_ref::<crate::modules::download::client::resolver::RouteUnavailableError>()
+                }) {
+                    DnsClientError::RouteUnavailable(skip.0.to_string())
+                } else {
+                    DnsClientError::Connect(e.to_string())
+                }
+            })
     }
 
     /// The TLS stream to `s` (its own name and trust), over `tcp`: direct or a proxy's tunnel.
@@ -765,7 +820,21 @@ impl DnsServerClient for CoreDns {
     ) -> Result<Vec<u8>, DnsClientError> {
         let fut = async {
             if let Some(proxy) = &server.proxy {
+                if let Some(skip) = self
+                    .dialer
+                    .as_ref()
+                    .and_then(|d| d.0.route_status(proxy).skip_reason())
+                {
+                    return Err(DnsClientError::RouteUnavailable(skip.to_string()));
+                }
                 return self.routed(proxy, server, query).await;
+            }
+            if let Some(skip) = self
+                .routes
+                .as_ref()
+                .and_then(|r| r.check(server.ip).skip_reason())
+            {
+                return Err(DnsClientError::RouteUnavailable(skip.to_string()));
             }
             match server.transport {
                 UpstreamProtocol::Udp => Self::udp(server, query).await,

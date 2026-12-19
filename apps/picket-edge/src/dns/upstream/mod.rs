@@ -453,6 +453,8 @@ pub struct UpstreamPool {
     upstreams: ArcSwap<HashMap<MemberKey, Arc<Upstream>>>,
     /// The proxies groups route through.
     pub routes: route::Routes,
+    /// Sender-specific kernel route checker (direct destination IP or proxy next-hop IP).
+    pub route_selector: Arc<picket_proxy::RouteSelector>,
     groups: ArcSwap<HashMap<String, Arc<Group>>>,
     metrics: Arc<Metrics>,
     conditions: Arc<Conditions>,
@@ -470,10 +472,19 @@ pub struct UpstreamPool {
 
 impl UpstreamPool {
     pub fn new(metrics: Arc<Metrics>, conditions: Arc<Conditions>) -> Arc<Self> {
+        Self::with_route_selector(metrics, conditions, picket_proxy::RouteSelector::system())
+    }
+
+    pub fn with_route_selector(
+        metrics: Arc<Metrics>,
+        conditions: Arc<Conditions>,
+        route_selector: Arc<picket_proxy::RouteSelector>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             upstreams: ArcSwap::from_pointee(HashMap::new()),
             groups: ArcSwap::from_pointee(HashMap::new()),
             routes: route::Routes::new(Arc::clone(&conditions)),
+            route_selector,
             metrics,
             conditions,
             down_since: Mutex::new(HashMap::new()),
@@ -483,6 +494,27 @@ impl UpstreamPool {
             budget: RESOLVE_BUDGET,
             down_after: DOWN_AFTER,
         })
+    }
+
+    /// Checks this edge's kernel route to `u`'s next hop (proxy address if routed, else upstream IP).
+    pub fn route_status(&self, u: &Upstream) -> picket_proxy::RouteStatus {
+        match &u.route {
+            Some(r) => self.route_selector.check_proxy(r.address().ip(), true),
+            None => self.route_selector.check(u.cfg.ip),
+        }
+    }
+
+    /// Confirmed-unreachable route skip explanations by heartbeat metric key (`<upstream>` or `<upstream>@<group>`).
+    pub fn route_skip_reasons(&self) -> HashMap<String, String> {
+        self.upstreams
+            .load()
+            .iter()
+            .filter_map(|((id, group), u)| {
+                self.route_status(u)
+                    .skip_reason()
+                    .map(|r| (metric_key(id, group.as_deref()), r.description().to_string()))
+            })
+            .collect()
     }
 
     /// The answer limits for a group's upstream answers: its per-RRset limit.
@@ -699,15 +731,18 @@ impl UpstreamPool {
         self.groups.load().keys().cloned().collect()
     }
 
-    /// True when every upstream of the group is unhealthy (or it has none).
+    /// True when every upstream of the group is unhealthy or confirmed unroutable (or it has none).
     pub fn group_down(&self, id: &str) -> bool {
         match self.group(id) {
-            Some(g) => g.upstreams.iter().all(|u| !u.healthy()),
+            Some(g) => g
+                .upstreams
+                .iter()
+                .all(|u| !u.healthy() || self.route_status(u).is_confirmed_unreachable()),
             None => true,
         }
     }
 
-    /// One health pass for `upstream_down`: call about every second.
+    /// One health pass for `upstream_down`: call about every second and on route invalidation.
     pub fn check_health(&self) {
         let groups = self.groups.load_full();
         let now = Instant::now();
@@ -716,7 +751,10 @@ impl UpstreamPool {
         {
             let mut d = self.down_since.lock().unwrap_or_else(PoisonError::into_inner);
             for (id, g) in groups.iter() {
-                let down = g.upstreams.iter().all(|u| !u.healthy());
+                let down = g
+                    .upstreams
+                    .iter()
+                    .all(|u| !u.healthy() || self.route_status(u).is_confirmed_unreachable());
                 if down {
                     let since = *d.entry(id.clone()).or_insert(now);
                     if now.duration_since(since) >= self.down_after {
@@ -736,15 +774,19 @@ impl UpstreamPool {
         }
     }
 
-    /// Picks an upstream the query hasn't tried and admits it. One that was selectable but
-    /// refuses admission (another lookup took its half-open probe slot meanwhile) is passed over
-    /// for the rest; `None` only once no eligible upstream admits the query (issue #142).
+    /// Picks an upstream the query hasn't tried and admits it. Confirmed-unreachable upstreams
+    /// are skipped without dialing or touching their breakers; unknown routes are preserved.
     fn pick(&self, g: &Group, tried: &HashSet<Arc<str>>, exclude: Option<&Arc<str>>) -> Option<ProbeGuard> {
         let now = Instant::now();
         let candidates: smallvec::SmallVec<[&Arc<Upstream>; 8]> = g
             .upstreams
             .iter()
-            .filter(|u| !tried.contains(&u.id) && exclude != Some(&u.id) && u.breaker.selectable(now))
+            .filter(|u| {
+                !tried.contains(&u.id)
+                    && exclude != Some(&u.id)
+                    && !self.route_status(u).is_confirmed_unreachable()
+                    && u.breaker.selectable(now)
+            })
             .collect();
         Self::choose(g.strategy, candidates, |u| u.breaker.admit(now))
     }
@@ -1122,6 +1164,7 @@ impl UpstreamPool {
                     "ip": u.cfg.ip,
                     "port": u.cfg.port,
                     "healthy": u.healthy(),
+                    "route_skipped": self.route_status(u).skip_reason().map(|r| r.code()),
                     "inflight": u.inflight.load(Relaxed),
                     "rtt_ewma_us": u.rtt.ewma_us.load(Relaxed),
                 })
@@ -1658,5 +1701,126 @@ mod tests {
             !conditions.is_set(UPSTREAM_DOWN, Some("g")),
             "cleared by the probe"
         );
+    }
+
+    #[test]
+    fn route_selection_skips_unreachable_families_preserves_lan_vpn_and_checks_proxy_next_hop() {
+        use picket_api::session::condition_kind::UPSTREAM_DOWN;
+        use picket_proxy::{RouteProbe, RouteSelector, RouteSkipReason, RouteStatus};
+        use std::net::IpAddr;
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        // 0 = ipv4-only (+ ULA fd00::/8 LAN/VPN route), 1 = ipv6-only, 2 = dual-stack, 3 = unknown
+        #[derive(Debug)]
+        struct SwitchProbe(Arc<AtomicU8>);
+        impl RouteProbe for SwitchProbe {
+            fn probe(&self, ip: IpAddr) -> RouteStatus {
+                match self.0.load(Ordering::SeqCst) {
+                    0 => match ip {
+                        IpAddr::V4(_) => RouteStatus::Routable,
+                        IpAddr::V6(v6) if (v6.segments()[0] & 0xfe00) == 0xfc00 => RouteStatus::Routable,
+                        IpAddr::V6(_) => RouteStatus::Unreachable(RouteSkipReason::NoIpv6Route),
+                    },
+                    1 => match ip {
+                        IpAddr::V6(_) => RouteStatus::Routable,
+                        IpAddr::V4(_) => RouteStatus::Unreachable(RouteSkipReason::NoIpv4Route),
+                    },
+                    2 => RouteStatus::Routable,
+                    _ => RouteStatus::Unknown,
+                }
+            }
+        }
+
+        let mode = Arc::new(AtomicU8::new(0));
+        let routes = Arc::new(RouteSelector::with_probe(Arc::new(SwitchProbe(Arc::clone(
+            &mode,
+        )))));
+        let (logs, _rx) = crate::logs::LogProducer::new("b".into(), Arc::default());
+        let conditions = Conditions::new(logs);
+        let mut pool =
+            UpstreamPool::with_route_selector(Metrics::new(), Arc::clone(&conditions), Arc::clone(&routes));
+        Arc::get_mut(&mut pool).unwrap().down_after = Duration::ZERO;
+        let cfg: EdgeConfig = serde_json::from_value(serde_json::json!({
+            "edge": {"id": "e-01", "name": "test-edge"},
+            "listeners": [],
+            "proxies": {
+                "p4": {"protocol": "http", "address": "192.0.2.10:3128"},
+                "p6": {"protocol": "http", "address": "[2001:db8::10]:3128"},
+            },
+            "upstreams": {
+                "v6pub": {"protocol": "dot", "ip": "2606:4700:4700::1111", "port": 853, "tls_host": "one.one.one.one", "mozilla_roots": true},
+                "v6ula": {"protocol": "dot", "ip": "fd00::53", "port": 853, "tls_host": "lan.example", "mozilla_roots": true},
+                "v4pub": {"protocol": "dot", "ip": "1.1.1.1", "port": 853, "tls_host": "one.one.one.one", "mozilla_roots": true},
+            },
+            "upstream_groups": {
+                "dual": {"upstreams": ["v6pub", "v4pub"], "strategy": "failover"},
+                "v6only": {"upstreams": ["v6pub"], "strategy": "failover"},
+                "lan6": {"upstreams": ["v6pub", "v6ula"], "strategy": "failover"},
+                "via4": {"upstreams": ["v6pub"], "strategy": "failover", "proxy": "p4"},
+                "via6": {"upstreams": ["v4pub"], "strategy": "failover", "proxy": "p6"},
+            },
+        }))
+        .unwrap();
+        let cfg_errs = pool.configure(&cfg);
+        assert!(cfg_errs.is_empty(), "{cfg_errs:?}");
+
+        // IPv4-only: v6pub skipped with explicit reason and zero failure count; v4pub selected.
+        let tried = HashSet::new();
+        let p = pool.pick(&pool.group("dual").unwrap(), &tried, None).unwrap();
+        assert_eq!(&*p.u.id, "v4pub");
+        let reasons = pool.route_skip_reasons();
+        assert_eq!(
+            reasons.get("v6pub").map(String::as_str),
+            Some("No IPv6 route from this sender.")
+        );
+        assert!(!reasons.contains_key("v4pub"));
+        // LAN/VPN exception: ULA IPv6 fd00::53 stays reachable while public v6pub is skipped.
+        let p_ula = pool.pick(&pool.group("lan6").unwrap(), &tried, None).unwrap();
+        assert_eq!(&*p_ula.u.id, "v6ula");
+        // Proxied group checks next-hop proxy IP: IPv4 proxy -> IPv6 upstream is reachable;
+        // IPv6 proxy -> IPv4 upstream is skipped.
+        let p_via4 = pool.pick(&pool.group("via4").unwrap(), &tried, None).unwrap();
+        assert_eq!(&*p_via4.u.id, "v6pub");
+        assert!(pool.pick(&pool.group("via6").unwrap(), &tried, None).is_none());
+        assert_eq!(
+            reasons.get("v4pub@via6").map(String::as_str),
+            Some("No IPv6 route to the configured proxy.")
+        );
+        // Group with only unreachable members reports UPSTREAM_DOWN; zero breaker failures on v6pub.
+        pool.check_health();
+        pool.check_health();
+        assert!(conditions.is_set(UPSTREAM_DOWN, Some("v6only")));
+        assert!(!conditions.is_set(UPSTREAM_DOWN, Some("dual")));
+        assert!(pool.upstreams.load()[&("v6pub".to_owned(), None)].healthy());
+
+        // IPv6-only: v4pub skipped, v6pub selected first.
+        mode.store(1, Ordering::SeqCst);
+        routes.invalidate();
+        let p = pool.pick(&pool.group("dual").unwrap(), &tried, None).unwrap();
+        assert_eq!(&*p.u.id, "v6pub");
+        assert_eq!(
+            pool.route_skip_reasons().get("v4pub").map(String::as_str),
+            Some("No IPv4 route from this sender.")
+        );
+        pool.check_health();
+        assert!(!conditions.is_set(UPSTREAM_DOWN, Some("v6only")));
+
+        // Dual-stack: failover order [v6pub, v4pub] preserved.
+        mode.store(2, Ordering::SeqCst);
+        routes.invalidate();
+        assert!(pool.route_skip_reasons().is_empty());
+        let p1 = pool.pick(&pool.group("dual").unwrap(), &tried, None).unwrap();
+        assert_eq!(&*p1.u.id, "v6pub");
+        let mut tried2 = HashSet::new();
+        tried2.insert(Arc::clone(&p1.u.id));
+        let p2 = pool.pick(&pool.group("dual").unwrap(), &tried2, None).unwrap();
+        assert_eq!(&*p2.u.id, "v4pub");
+
+        // Unknown probe status never skips destinations.
+        mode.store(3, Ordering::SeqCst);
+        routes.invalidate();
+        assert!(pool.route_skip_reasons().is_empty());
+        let p = pool.pick(&pool.group("dual").unwrap(), &tried, None).unwrap();
+        assert_eq!(&*p.u.id, "v6pub");
     }
 }

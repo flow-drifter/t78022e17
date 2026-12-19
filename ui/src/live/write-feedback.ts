@@ -17,13 +17,24 @@ export function formatRetryAfter(seconds: number | null | undefined): string | n
   return formatSeconds(Math.ceil(seconds));
 }
 
+function issueFieldKeys(issue: ApiError["issues"][number]): string[] {
+  const keys: string[] = [];
+  if (issue.entity === "settings") {
+    if (issue.id && issue.field) keys.push(`${issue.id}.${issue.field}`);
+    if (issue.id) keys.push(issue.id);
+  }
+  if (issue.field) keys.push(issue.field);
+  return keys;
+}
+
 function extractWriteFields(error: ApiError): Record<string, string> {
   if (error.status !== 422) return {};
   const out = error.fieldErrors();
   for (const issue of error.issues) {
     if (issue.severity !== "error") continue;
-    const key = issue.field || (issue.entity === "settings" ? issue.id : undefined);
-    if (key && !out[key]) out[key] = issue.message;
+    for (const key of issueFieldKeys(issue)) {
+      if (!out[key]) out[key] = issue.message;
+    }
   }
   return out;
 }

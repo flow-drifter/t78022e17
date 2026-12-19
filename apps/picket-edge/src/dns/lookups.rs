@@ -117,6 +117,18 @@ impl DnsServerClient for EdgeDnsClient {
         query: &[u8],
         timeout: Duration,
     ) -> Result<Vec<u8>, DnsClientError> {
+        let routes = self.names.route_selector();
+        if let Some(proxy) = &server.proxy {
+            let route = self
+                .names
+                .route(proxy)
+                .ok_or_else(|| DnsClientError::Connect(format!("proxy {proxy} isn't in the config")))?;
+            if let Some(skip) = routes.check_proxy(route.address().ip(), true).skip_reason() {
+                return Err(DnsClientError::RouteUnavailable(skip.description().into()));
+            }
+        } else if let Some(skip) = routes.check(server.ip).skip_reason() {
+            return Err(DnsClientError::RouteUnavailable(skip.description().into()));
+        }
         let t = self.transport(server)?;
         t.query(query, timeout, None).await.map_err(|e| match e {
             TxError::Timeout => DnsClientError::Timeout,
@@ -128,7 +140,22 @@ impl DnsServerClient for EdgeDnsClient {
     }
 }
 
-/// Resolves provider host names through the edge's own upstreams, unfiltered (edge.md §10).
+/// Why resolving a provider's hostname failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResolveError {
+    RouteUnavailable(String),
+    Other(String),
+}
+
+impl std::fmt::Display for ResolveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RouteUnavailable(r) | Self::Other(r) => f.write_str(r),
+        }
+    }
+}
+
+/// Resolves provider host names through the edge's own upstreams, unfiltered.
 pub struct UpstreamNames {
     resolver: Weak<Resolver>,
     group: ArcSwap<Option<Arc<str>>>,
@@ -157,15 +184,26 @@ impl UpstreamNames {
         self.resolver.upgrade()?.pool.routes.get(id)
     }
 
+    /// The edge's sender-specific route selector.
+    pub fn route_selector(&self) -> Arc<picket_proxy::RouteSelector> {
+        self.resolver
+            .upgrade()
+            .map(|r| Arc::clone(&r.pool.route_selector))
+            .unwrap_or_else(picket_proxy::RouteSelector::system)
+    }
+
     /// The A and AAAA addresses of `host` (A first).
-    pub async fn lookup(&self, host: &str) -> Result<Vec<IpAddr>, String> {
+    pub async fn lookup(&self, host: &str) -> Result<Vec<IpAddr>, ResolveError> {
         self.lookup_in(host, None).await
     }
 
     /// The A and AAAA addresses of `host` (A first), through `group` when given (a provider's
-    /// `dns_group`, #66), else through the edge's default.
-    pub async fn lookup_in(&self, host: &str, group: Option<&str>) -> Result<Vec<IpAddr>, String> {
-        let resolver = self.resolver.upgrade().ok_or("shutting down")?;
+    /// `dns_group`), else through the edge's default.
+    pub async fn lookup_in(&self, host: &str, group: Option<&str>) -> Result<Vec<IpAddr>, ResolveError> {
+        let resolver = self
+            .resolver
+            .upgrade()
+            .ok_or_else(|| ResolveError::Other("shutting down".into()))?;
         let group: Arc<str> = match group {
             Some(g) => g.into(),
             None => self
@@ -173,14 +211,15 @@ impl UpstreamNames {
                 .load_full()
                 .as_ref()
                 .clone()
-                .ok_or("no upstream group to resolve with")?,
+                .ok_or_else(|| ResolveError::Other("no upstream group to resolve with".into()))?,
         };
-        let name = picket_wire::WireName::from_text(host).map_err(|_| format!("bad host name {host:?}"))?;
+        let name = picket_wire::WireName::from_text(host)
+            .map_err(|_| ResolveError::Other(format!("bad host name {host:?}")))?;
         // The group now: a provider's host is resolved outside any query's snapshot.
         let g = resolver
             .pool
             .group(&group)
-            .ok_or_else(|| format!("upstream group {group} isn't configured"))?;
+            .ok_or_else(|| ResolveError::Other(format!("upstream group {group} isn't configured")))?;
         let (encrypted, generation) = (g.encrypted, g.generation);
         let mut out = vec![];
         let mut last_err = None;
@@ -214,10 +253,24 @@ impl UpstreamNames {
             }
         }
         if out.is_empty() {
-            return Err(format!(
+            if !g.upstreams.is_empty() {
+                let mut skip_reason = None;
+                let all_unroutable = g.upstreams.iter().all(|u| {
+                    if let Some(r) = resolver.pool.route_status(u).skip_reason() {
+                        skip_reason.get_or_insert(r);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if all_unroutable && let Some(r) = skip_reason {
+                    return Err(ResolveError::RouteUnavailable(r.description().to_owned()));
+                }
+            }
+            return Err(ResolveError::Other(format!(
                 "{host} has no address{}",
                 last_err.map(|c| format!(" (upstream {c})")).unwrap_or_default()
-            ));
+            )));
         }
         Ok(out)
     }
@@ -630,7 +683,7 @@ mod tests {
         });
         let providers = serde_json::json!({
             "d1": provider("dns", serde_json::json!({"transport": "udp", "servers": [{"ip": "127.0.0.1", "port": 9}],
-                "qtype": "A", "rules": [{"id": "b", "when": {"ede": [15]}, "verdict": "block"}]})),
+                "qtype": "A", "rules": [{"id": "00000000000000000000000000000001", "when": {"ede": [15]}, "verdict": "block"}]})),
             "h1": provider("http_json", serde_json::json!({"url": format!("https://127.0.0.1:{port}/v1/{{domain}}"),
                 "verdict": {"path": "$.risk_score", "block_if": ">= 7.0", "clean_if": "< 4.0"}})),
         });

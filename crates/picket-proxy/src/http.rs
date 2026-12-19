@@ -137,6 +137,15 @@ impl HttpRoute {
         Some((name, proxy.trust_store.as_ref()))
     }
 
+    /// The proxy's own numeric address and port (next hop).
+    pub fn address(&self) -> SocketAddr {
+        match self {
+            Self::Socks5(s) => s.address(),
+            Self::Connect(c) => c.address,
+            Self::Relay(r) => r.address(),
+        }
+    }
+
     pub fn validate_http_destination(&self, url: &Url) -> Result<()> {
         if let Self::Socks5(route) = self {
             route.validate_http_destination(url)?;

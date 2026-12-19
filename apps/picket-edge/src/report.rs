@@ -132,6 +132,9 @@ pub async fn heartbeat(edge: &Edge, helper_cpu: &mut HelperCpu) -> Heartbeat {
             // Only the upstreams and routed members the config runs now (#298).
             let live = edge.dns.pool.metric_keys();
             m.upstream.retain(|k, _| live.contains(k));
+            for (k, reason) in edge.dns.pool.route_skip_reasons() {
+                m.upstream.entry(k).or_default().skipped_reason = Some(reason);
+            }
             // Lookup clients keep their own running totals (picket-lookup).
             m.lookups.extend(edge.dns.lookups.metrics());
             m

@@ -99,13 +99,28 @@ pub struct Preset {
     pub build: PresetBuild,
 }
 
-/// Why a lookup produced no verdict (providers.md §4).
+/// Why a lookup produced no verdict.
 #[derive(Debug, thiserror::Error)]
 pub enum LookupError {
     /// The provider refused the call under its own rate limit or quota (e.g. HTTP 429). Not a
     /// failure.
     #[error("rejected by the provider{}", fmt_retry_after(.retry_after))]
     Rejected { retry_after: Option<Duration> },
+    /// The provider refused access (e.g. HTTP 403 or unmatched DNS REFUSED). Repeated refusals
+    /// pause requests and probe for recovery without counting as a per-domain verdict.
+    #[error("refused by the provider: {message}{}", fmt_retry_after(.retry_after))]
+    Refused {
+        retry_after: Option<Duration>,
+        message: String,
+    },
+    /// Credentials were rejected or missing (e.g. HTTP 401). Distinct from throttling and
+    /// transport failures; preserves cached verdicts until credentials are fixed.
+    #[error("invalid credentials: {0:#}")]
+    InvalidCredentials(anyhow::Error),
+    /// This sender confirmed no route exists to the destination or proxy next hop. Skipped
+    /// without counting as a provider failure or tripping backoff.
+    #[error("route unavailable: {0}")]
+    RouteUnavailable(String),
     /// A timeout, a transport error, a malformed answer or HTTP 5xx. Counts against the
     /// provider's health (the breaker).
     #[error("{0:#}")]

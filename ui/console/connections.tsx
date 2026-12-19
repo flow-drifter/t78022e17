@@ -35,8 +35,8 @@ function validateProxy(id: string, values: Values, data: Data) {
   validateProxyEndpoint(String(values.address));
   if (values.core !== "Yes") {
     if (values.reach === "No gateways") throw Error("Allow Core or at least one gateway to use this proxy.");
-    if ([...data.queues, ...data.providers].some((r) => r.values.proxy === id)) {
-      throw Error("A queue or feed provider still needs this proxy from Core.");
+    if ([...data.queues, ...data.providers, ...data.lookups].some((r) => r.values.proxy === id)) {
+      throw Error("A queue, feed provider or lookup provider still needs this proxy from Core.");
     }
   }
   if (values.access) {
@@ -59,7 +59,7 @@ function validateProxy(id: string, values: Values, data: Data) {
 export function validateConnection(page: Area, id: string, values: Values, data: Data) {
   if (
     values.proxy &&
-    (page === "queues" || page === "providers") &&
+    (page === "queues" || page === "providers" || page === "lookups") &&
     !data.proxies.some((p) => p.id === values.proxy && p.values.core === "Yes")
   ) {
     throw Error("Select a proxy reachable from Core.");

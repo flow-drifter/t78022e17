@@ -6,9 +6,12 @@
 #[cfg(feature = "http-client")]
 pub mod http;
 pub mod relay;
+pub mod route;
 pub mod stream;
 #[cfg(any(test, feature = "testkit"))]
 pub mod testkit;
+
+pub use route::{RouteProbe, RouteSelector, RouteSkipReason, RouteStatus, SystemRouteProbe};
 
 use std::{
     fmt,

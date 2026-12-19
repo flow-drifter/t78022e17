@@ -1782,6 +1782,9 @@ pub struct QueueStatus {
     pub state: super::sqs::QueueState,
     /// Its `sqs_queue_down` alert is open.
     pub alert: bool,
+    /// Explicit reason while polling is skipped because no usable route exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_reason: Option<String>,
 }
 
 async fn queue_status_of(s: &SharedState, id: &str) -> ApiResult<Option<QueueStatus>> {
@@ -1812,6 +1815,7 @@ async fn queue_status_of(s: &SharedState, id: &str) -> ApiResult<Option<QueueSta
             Ok(Some((name, subscribers, state, alert)))
         })
         .await?;
+    let skipped_reason = s.feeds.sqs.skipped_reason(id).await;
     Ok(read.map(|(name, subscribers, state, alert)| QueueStatus {
         queue: id.to_owned(),
         name,
@@ -1819,6 +1823,7 @@ async fn queue_status_of(s: &SharedState, id: &str) -> ApiResult<Option<QueueSta
         subscribers: subscribers.into_iter().map(|(p, _)| p).collect(),
         state,
         alert,
+        skipped_reason,
     }))
 }
 

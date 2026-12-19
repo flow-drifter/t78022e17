@@ -1104,9 +1104,24 @@ pub const KINDS: &[KindDef] = &[
         O,
         H,
         "Lookup provider down",
-        "A lookup provider can't be used: its breaker is open, or it is paused on core or every edge.",
+        "A lookup provider can't be used: its breaker is open, or it is paused after rate-limiting or repeated refusals on core or an edge.",
         Waits(delayed::LOOKUP_PROVIDER_DOWN),
         Condition(None, "Resolved when the provider is usable again."),
+        NotRaised,
+    ),
+    k(
+        "lookup_provider_auth_failed",
+        O,
+        H,
+        "Lookup provider credentials failed",
+        "A lookup provider rejected credentials (HTTP 401) or is missing a referenced secret. Cached verdicts remain usable, and automatic retries are throttled until credentials recover.",
+        Now(
+            "Raised as soon as a lookup provider fails authentication or cannot resolve a referenced secret.",
+        ),
+        Condition(
+            None,
+            "Resolved automatically when the provider answers or its credentials or configuration are updated.",
+        ),
         NotRaised,
     ),
     k(
@@ -1127,6 +1142,21 @@ pub const KINDS: &[KindDef] = &[
         "Answers wait for DNSSEC validation and none is validated.",
         Waits(delayed::DNSSEC_UNAVAILABLE),
         Condition(None, "Resolved when DNSSEC validation runs again."),
+        NotRaised,
+    ),
+    k(
+        "crosscheck_paused",
+        O,
+        H,
+        "Independent DNS checks paused",
+        "Independent DNS checks are paused because the configured group shares an upstream, provider, address or TLS domain with device DNS forwarding. Ordinary DNS and DNSSEC validation continue.",
+        Now(
+            "Raised as soon as a configuration change creates provider overlap while independent DNS checks are enabled.",
+        ),
+        Condition(
+            None,
+            "Resolved automatically when the provider overlap ends or independent DNS checks are turned off.",
+        ),
         NotRaised,
     ),
     k(

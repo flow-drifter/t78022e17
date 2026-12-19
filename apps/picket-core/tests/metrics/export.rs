@@ -255,12 +255,15 @@ fn full_heartbeat(ts: Timestamp) -> Value {
             "stale_served": next(), "latency_us": hist, "panics": next(), "fw_ack_late": next(),
             "fw_servfail": {KEY: next()},
             "upstream": {KEY: {"queries": next(), "hedges": next(), "rtt_ms": hist, "errors": next(),
-                               "invalid": {KEY: next()}, "scrubbed": {KEY: next()}}},
+                               "invalid": {KEY: next()}, "scrubbed": {KEY: next()},
+                               "skipped_reason": "no_route"}},
             "lookups": {KEY: {"calls": next(), "call_ms": hist, "timeouts": next(), "late": next(),
-                              "errors": next(), "rejected": next(), "breaker_open": 1, "paused": next(),
+                              "errors": next(), "rejected": next(), "refused": next(), "auth_errors": next(),
+                              "breaker_open": 1, "paused": next(),
                               "cache_hits": next(), "set_hits": next(), "cache_misses": next(),
                               "evictions": next(), "entries": next(), "bytes": next(),
-                              "inflight": next()}},
+                              "inflight": next(), "state": "active", "retry_after_s": next(),
+                              "cache_generation": "gen-1"}},
             "cold": {KEY: {"blocks": next(), "unchecked": next(), "page_reads": next()}}
         },
         "spool": {"bytes": next(), "oldest_ts": picket_api::time::format_micros(&(ts - jiff::SignedDuration::from_mins(5)))},
@@ -306,6 +309,16 @@ const NOT_METRICS: &[&str] = &[
     // Positive external health check reports (#991): stored in `edge_external_health` and shown in
     // the edge's status (`EdgeStatusView.external_health`), not a series.
     "external_health",
+];
+
+/// Nested heartbeat fields that carry status metadata rather than time-series metrics.
+const NOT_METRIC_PATHS: &[&str] = &[
+    // Active lookup backoff/auth state and cache-flush generation, shown on provider status API.
+    "lookups.state",
+    "lookups.retry_after_s",
+    "lookups.cache_generation",
+    // Active route-skip reason for this sender, shown on upstream/group health API.
+    "upstream.skipped_reason",
 ];
 
 /// Heartbeat fields core records under a series name of its own (A-15): the host's values, the
@@ -361,6 +374,9 @@ fn heartbeat_paths(v: &Value, path: &mut Vec<String>, out: &mut BTreeSet<String>
                 .skip_while(|s| *s == "metrics")
                 .collect();
             let p = p.join(".");
+            if NOT_METRIC_PATHS.contains(&p.as_str()) {
+                return;
+            }
             let renamed = RENAMED
                 .iter()
                 .find(|(from, _)| *from == p)

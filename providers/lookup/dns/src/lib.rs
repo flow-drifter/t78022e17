@@ -235,6 +235,9 @@ impl LookupModule for Module {
             QName::from_text(name).map_err(|_| LookupError::Other(anyhow!("the name can't be queried")))?;
         let health = ctx.state::<ServerHealth>();
         let mut last = String::new();
+        let mut route_skip: Option<String> = None;
+        let mut any_failed = false;
+        let mut any_refused = false;
         let order = health.order(cfg.servers.len(), Instant::now());
         let count = order.len();
         for (k, i) in order.into_iter().enumerate() {
@@ -247,6 +250,7 @@ impl LookupModule for Module {
                 if last.is_empty() {
                     last = "out of time".into();
                 }
+                any_failed = true;
                 break;
             }
             let mut asking = Asking {
@@ -258,19 +262,45 @@ impl LookupModule for Module {
             asking.done = true;
             match asked {
                 Ok(facts) => {
-                    health.ok(i);
                     let (verdict, rule) = rules::decide(&cfg, &facts);
+                    // An unmatched DNS REFUSED response signals policy/access refusal rather than a
+                    // verdict; try other servers first and surface `Refused` if all reachable
+                    // servers refuse. A rule explicitly matching REFUSED still takes precedence.
+                    if rule.is_none() && facts.rcode == picket_wire::types::rcode::REFUSED {
+                        health.failed(i, Instant::now());
+                        any_refused = true;
+                        last = format!("{}: REFUSED", server.label);
+                        continue;
+                    }
+                    health.ok(i);
                     let detail = detail::build(server, server.dns.transport, &facts, rule);
                     return Ok(Answer {
                         verdict,
                         detail: Some(detail),
                     });
                 }
+                Err(AskError::Client(DnsClientError::RouteUnavailable(why))) => {
+                    // Sender has no route to this server or proxy: skip without penalising health.
+                    route_skip.get_or_insert(why);
+                }
                 Err(e) => {
                     health.failed(i, Instant::now());
+                    any_failed = true;
                     last = format!("{}: {e}", server.label);
                 }
             }
+        }
+        if !any_failed
+            && !any_refused
+            && let Some(why) = route_skip
+        {
+            return Err(LookupError::RouteUnavailable(why));
+        }
+        if any_refused && !any_failed {
+            return Err(LookupError::Refused {
+                retry_after: None,
+                message: format!("all reachable servers refused the query (last: {last})"),
+            });
         }
         // No valid answer: an error, for the breaker and retries.
         Err(LookupError::Failed(anyhow!(

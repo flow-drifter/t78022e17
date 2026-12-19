@@ -3330,7 +3330,7 @@ async fn dns_lookups_ask_their_servers_over_the_upstream_transports() {
     cfg["lookup_providers"] = json!({"q9": {"module": "dns", "cache_generation": "0123456789abcdef",
         "config": {"transport": "dot",
                    "servers": [{"ip": "127.0.0.1", "port": filt.addr.port(), "tls_host": UPSTREAM_TLS_NAME, "trust_store": filt.cert_pem}],
-                   "rules": [{"id": "blocked", "when": {"ede": [15]}, "verdict": "block"}]},
+                   "rules": [{"id": "00000000000000000000000000000001", "when": {"ede": [15]}, "verdict": "block"}]},
         "before_answer_timeout_ms": 2000, "after_answer_timeout_ms": 5000, "scope": {"exclude_bundles": []}}});
     let env = start(cfg, |_| {}).await;
     let m = udp_q(env.dns(), &Q::new("bad.example", 1)).await;
@@ -3355,6 +3355,70 @@ async fn dns_lookups_ask_their_servers_over_the_upstream_transports() {
         m.ips(),
         vec!["93.184.216.34".parse::<std::net::IpAddr>().unwrap()]
     );
+    env.shutdown().await;
+}
+
+/// Parallel `before_answer` providers share the profile's `before_answer_budget_ms` from query
+/// receipt: a provider with `before_answer_timeout_ms` (5000 ms) larger than the profile budget
+/// (150 ms) is clamped to the budget while a fast parallel provider still finishes within budget.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn before_answer_budget_clamps_longer_provider_timeout_in_parallel() {
+    let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slow_port = slow_listener.local_addr().unwrap().port();
+    // Accepts and holds open without replying, forcing timeout clamping.
+    let _slow_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((s, _)) = slow_listener.accept().await {
+            held.push(s);
+        }
+    });
+    let fast = FakeUpstream::plain(|m: &Msg, _q: &[u8]| {
+        Act::Answer(Ans::records(vec![a(&m.qname, "192.0.2.1", 60)]))
+    })
+    .await;
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["profiles"]["default"]["before_answer_budget_ms"] = 150.into();
+    cfg["profiles"]["default"]["lookup_providers"] = json!([
+        {"provider": "slow", "timing": "before_answer"},
+        {"provider": "fast", "timing": "before_answer"},
+    ]);
+    cfg["lookup_providers"] = json!({
+        "slow": {
+            "module": "dns",
+            "cache_generation": "0123456789abcdef",
+            "config": {"transport": "tcp", "servers": [{"ip": "127.0.0.1", "port": slow_port}], "rules": []},
+            "before_answer_timeout_ms": 5000,
+            "after_answer_timeout_ms": 5000,
+            "fail_mode": "open",
+            "scope": {"exclude_bundles": []}
+        },
+        "fast": {
+            "module": "dns",
+            "cache_generation": "0123456789abcdef",
+            "config": {"transport": "udp", "servers": [{"ip": "127.0.0.1", "port": fast.addr.port()}], "rules": []},
+            "before_answer_timeout_ms": 5000,
+            "after_answer_timeout_ms": 5000,
+            "fail_mode": "open",
+            "scope": {"exclude_bundles": []}
+        }
+    });
+    let env = start(cfg, |_| {}).await;
+    let t0 = std::time::Instant::now();
+    let m = udp_q(env.dns(), &Q::new("clamp.example", 1)).await;
+    let elapsed = t0.elapsed();
+    assert_eq!(m.rcode, 0);
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "profile before_answer_budget_ms must clamp 5000ms provider timeout, elapsed={elapsed:?}"
+    );
+    let rec = env.q_record("clamp.example").await;
+    let lookups = rec["lookups"].as_array().unwrap();
+    let slow_rec = lookups.iter().find(|l| l["provider"] == "slow").unwrap();
+    let fast_rec = lookups.iter().find(|l| l["provider"] == "fast").unwrap();
+    assert_eq!(slow_rec["timed_out"], true, "{slow_rec}");
+    assert_eq!(fast_rec["verdict"], "clean", "{fast_rec}");
+    assert_eq!(fast_rec["timed_out"], false, "{fast_rec}");
     env.shutdown().await;
 }
 

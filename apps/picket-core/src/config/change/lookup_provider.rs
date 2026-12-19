@@ -75,7 +75,7 @@ impl Handler for LookupProvider {
 
     fn persist(
         tx: &Transaction<'_>,
-        _now: jiff::Timestamp,
+        now: jiff::Timestamp,
         before: &Model,
         after: &Model,
         id: &str,
@@ -86,21 +86,36 @@ impl Handler for LookupProvider {
         if let Some(old) = before.lookup_providers.get(id)
             && old.cache_generation != p.cache_generation
         {
-            // A generation change deletes verdicts and tombstones alike (core.md §7), and the
-            // Blocks kept for alerts (providers.md §4: an old generation is never used).
+            // A generation change deletes verdicts, tombstones and cached Blocks for alerts.
             tx.execute("DELETE FROM lookup_verdicts WHERE provider_id = ?1", [id])?;
             tx.execute("DELETE FROM lookup_blocks WHERE provider_id = ?1", [id])?;
+            let sync = crate::lookups::sync_providers(after).iter().any(|s| s == id);
+            let confirmed_now = !sync || after.edges.is_empty();
+            let now_s = crate::util::ts(&now);
+            crate::lookups::record_flush_in(
+                tx,
+                &crate::lookups::FlushInsert {
+                    provider_id: id,
+                    scope: "all",
+                    edge_id: None,
+                    request_id: None,
+                    cache_generation: &p.cache_generation,
+                    requested_at: &now_s,
+                    confirmed_at: confirmed_now.then_some(now_s.as_str()),
+                },
+            )?;
             set_off.push(SetOff::VerdictsCleared(id.into()));
         }
         Ok(())
     }
 
     fn delete_rows(tx: &Transaction<'_>, _now: jiff::Timestamp, id: &str) -> Result<()> {
-        // providers.md §4: deleting a provider deletes its queue items and verdicts.
+        // Deleting a provider deletes its queue items, verdicts, blocks and flush history.
         tx.execute("DELETE FROM lookup_providers WHERE id = ?1", [id])?;
         tx.execute("DELETE FROM lookup_queue WHERE provider_id = ?1", [id])?;
         tx.execute("DELETE FROM lookup_verdicts WHERE provider_id = ?1", [id])?;
         tx.execute("DELETE FROM lookup_blocks WHERE provider_id = ?1", [id])?;
+        tx.execute("DELETE FROM lookup_flushes WHERE provider_id = ?1", [id])?;
         Ok(())
     }
 }

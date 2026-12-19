@@ -102,7 +102,13 @@ pub enum ErrorKind {
     /// Counts against the provider's health: a timeout, a transport error, a malformed answer,
     /// HTTP 5xx.
     Failed,
-    /// Doesn't count against health: an unexpected status, a config or secret problem, a panic.
+    /// Provider refused the query (HTTP 403 or unmatched DNS REFUSED).
+    Refused,
+    /// Provider credentials failed or were missing (HTTP 401 or unresolved secret).
+    InvalidCredentials,
+    /// Sender has no route to the destination or proxy (not counted against provider health).
+    RouteUnavailable,
+    /// Doesn't count against health: an unexpected status, a config problem, a panic.
     Other,
 }
 
@@ -250,10 +256,13 @@ pub enum AsyncResult {
     },
     /// A call was made and rejected: the provider is now paused; not a failure.
     Rejected { retry_after: Option<Duration> },
-    /// No call: paused after a rejection until about `until`. The item waits.
+    /// No call: paused after rate-limiting or repeated refusals until about `until`. The item waits.
     Paused { until: Instant },
     /// No call: the breaker is open until about `until`. The item waits.
     BreakerOpen { until: Instant },
+    /// No call: credentials failed (HTTP 401 or missing secret) until about `until` or until
+    /// credentials/config are updated.
+    InvalidCredentials { until: Instant },
     /// A queued lookup can resume when a slot frees or the next token arrives.
     WaitingForCapacity { retry_in: Option<Duration> },
     /// No call: no inflight slot or token within `after_answer_timeout_ms`.

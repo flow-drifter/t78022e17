@@ -84,6 +84,9 @@ impl Provider {
 fn lookup_error(e: &LookupError) -> String {
     let kind = match e {
         LookupError::Rejected { .. } => "rejected",
+        LookupError::Refused { .. } => "refused",
+        LookupError::InvalidCredentials(_) => "invalid credentials",
+        LookupError::RouteUnavailable(_) => "route unavailable",
         LookupError::Failed(_) => "failed",
         LookupError::Other(_) => "error",
     };

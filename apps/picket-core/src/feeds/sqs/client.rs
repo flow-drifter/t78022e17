@@ -141,7 +141,7 @@ fn error<E: ProvideErrorMetadata + Error + 'static>(e: SdkError<E>) -> SqsError 
         let status = raw.status().as_u16();
         let code = e.code().unwrap_or_default();
         let code = crate::util::sanitize_for_message(code, 80);
-        return SqsError(if !code.is_empty() {
+        return SqsError::Failed(if !code.is_empty() {
             format!("SQS answered HTTP {status} ({code})")
         } else if raw.status().is_success() {
             format!("unreadable SQS response (HTTP {status})")
@@ -152,34 +152,44 @@ fn error<E: ProvideErrorMetadata + Error + 'static>(e: SdkError<E>) -> SqsError 
     let mut cause = e.source();
     while let Some(err) = cause {
         if let Some(own) = err.downcast_ref::<HttpError>() {
-            return SqsError(own.to_string());
+            return match own {
+                HttpError::RouteUnavailable(why) => SqsError::RouteUnavailable(why.clone()),
+                other => SqsError::Failed(other.to_string()),
+            };
         }
         if let Some(own) = err.downcast_ref::<SqsError>() {
-            return SqsError(own.to_string());
+            return match own {
+                SqsError::RouteUnavailable(why) => SqsError::RouteUnavailable(why.clone()),
+                SqsError::Failed(why) => SqsError::Failed(why.clone()),
+            };
         }
         cause = err.source();
     }
-    SqsError(e.to_string())
+    SqsError::Failed(e.to_string())
 }
 
 fn extract_messages(raw: Option<Vec<Message>>) -> Result<Vec<Received>, SqsError> {
     let raw = raw.unwrap_or_default();
     if raw.len() > usize::from(MAX_RECEIVE_MESSAGES) {
-        return Err(SqsError(format!(
+        return Err(SqsError::Failed(format!(
             "SQS returned more than {MAX_RECEIVE_MESSAGES} messages"
         )));
     }
     let mut messages = Vec::with_capacity(raw.len());
     for message in raw {
         let (Some(id), Some(receipt)) = (message.message_id, message.receipt_handle) else {
-            return Err(SqsError("SQS message is missing its ID or receipt handle".into()));
+            return Err(SqsError::Failed(
+                "SQS message is missing its ID or receipt handle".into(),
+            ));
         };
         if id.is_empty()
             || id.len() > MAX_MESSAGE_ID
             || receipt.is_empty()
             || receipt.len() > MAX_RECEIPT_HANDLE
         {
-            return Err(SqsError("SQS message has an invalid ID or receipt handle".into()));
+            return Err(SqsError::Failed(
+                "SQS message has an invalid ID or receipt handle".into(),
+            ));
         }
         messages.push(Received {
             ids: MessageIds { id, receipt },
@@ -238,7 +248,7 @@ async fn delete(
                 .id(i.to_string())
                 .receipt_handle(&m.receipt)
                 .build()
-                .map_err(|_| SqsError("invalid SQS delete entry".into()))
+                .map_err(|_| SqsError::Failed("invalid SQS delete entry".into()))
         })
         .collect::<Result<Vec<_>, _>>()?;
     let output = client
@@ -262,7 +272,11 @@ pub(super) async fn delete_all(
     for chunk in msgs.chunks(DELETE_BATCH) {
         if let Err(e) = delete(client, queue, chunk, &mut round).await {
             round.retry.extend_from_slice(chunk);
-            round.error = Some(e.to_string());
+            if e.is_route_unavailable() {
+                round.route_unavailable = true;
+            } else {
+                round.error = Some(e.to_string());
+            }
         }
     }
     round
@@ -384,7 +398,7 @@ mod tests {
         );
 
         let cred_err = SdkError::<TestServiceError>::construction_failure(CredentialsError::provider_error(
-            SqsError("the AWS keys' secrets have no value yet".into()),
+            SqsError::Failed("the AWS keys' secrets have no value yet".into()),
         ));
         assert_eq!(
             error(cred_err).to_string(),

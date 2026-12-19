@@ -72,7 +72,7 @@ export const settingsSections: { id: string; name: string; icon: typeof Database
         key: "dedupe_window", label: "Audit repeat interval", type: "duration",
         help: "How long Core reuses a DNSSEC check for the same answer. New answers can be checked sooner. Enter 1m to 30d, for example 72h.",
       },
-      { key: "max_per_minute", label: "Checks per minute", help: "Limits DNS lookups for the audit. Further checks wait in a queue." },
+      { key: "max_per_minute", label: "Checks per minute", min: 1, max: 100000, help: "Limits DNS lookups for the audit. Further checks wait in a queue." },
     ],
   },
   {
@@ -148,10 +148,10 @@ function applySettingFieldToPatch(
   const value = parseSettingPatchValue(edit, field.type);
   patch[sectionId] ??= {};
   const group = patch[sectionId];
-  // The demo API still exposes one duration per record type. Keep its count limits independent.
+  // Keep feed checks, raw downloads and DNSSEC results retention independent.
   if (sectionId === "retention" && field.key === "query_logs") {
     for (const key of retentionKeys) {
-      if (key !== "feed_checks" && key !== "raw_downloads_previous") group[key] = value;
+      if (key !== "feed_checks" && key !== "raw_downloads_previous" && key !== "dnssec_results") group[key] = value;
     }
   } else if (field.key === "audit.enabled") {
     group.audit = { enabled: value };

@@ -20,7 +20,8 @@ fuzz_target!(|data: &[u8]| {
             assert_ne!(s.dns.port, 0);
         }
         for r in &cfg.rules {
-            assert!(!r.id.is_empty() && r.id.len() <= 32);
+            assert_eq!(r.id.len(), 32);
+            assert!(r.id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
         }
         if let Some(t) = &cfg.self_test {
             assert!(picket_provider_sdk::cron::parse_cron(&t.cron).is_ok());

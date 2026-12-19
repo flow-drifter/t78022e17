@@ -749,6 +749,7 @@ pub fn write_upstream(tx: &Transaction<'_>, u: &UpstreamDef) -> Result<()> {
     if u.owner.is_some() {
         return Ok(());
     }
+    let operator = u.operator.as_deref().map(super::net_live::normalize_operator);
     tx.execute(
         "INSERT INTO upstreams(id, name, protocol, ip, port, tls_host, path, trust_store_id, operator, preset_json, intent_json, block_page_ips_json)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
@@ -766,7 +767,7 @@ pub fn write_upstream(tx: &Transaction<'_>, u: &UpstreamDef) -> Result<()> {
             u.tls_host,
             u.path,
             u.trust_store,
-            u.operator,
+            operator,
             u.preset.as_ref().map(to_json).transpose()?,
             to_json(&super::net_live::stored_of_upstream(u))?,
             to_json(&u.block_page_ips)?

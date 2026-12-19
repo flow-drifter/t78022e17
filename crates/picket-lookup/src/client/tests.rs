@@ -1022,7 +1022,7 @@ async fn secrets_resolved_redacted_and_missing() {
         SyncResult::Verdict { detail, .. } => assert!(detail.is_none()),
         other => panic!("{other:?}"),
     }
-    // A missing secret: no call, an Other error naming the secret.
+    // A missing secret: no call, InvalidCredentials naming the secret, distinct from throttling.
     let calls = f.module.calls();
     f.client.update(
         spec(
@@ -1034,7 +1034,7 @@ async fn secrets_resolved_redacted_and_missing() {
     );
     match sync(&f.client, "x.example").await.result {
         SyncResult::Error {
-            kind: ErrorKind::Other,
+            kind: ErrorKind::InvalidCredentials,
             message,
             ..
         } => {
@@ -1043,6 +1043,12 @@ async fn secrets_resolved_redacted_and_missing() {
         other => panic!("{other:?}"),
     }
     assert_eq!(f.module.calls(), calls);
+    assert_eq!(
+        f.client.state().0,
+        picket_api::session::LookupClientState::InvalidCredentials
+    );
+    assert_eq!(f.client.metrics().breaker_open, 0);
+    assert_eq!(f.client.metrics().rejected, 0);
     // A new secret value keeps the cached verdicts and resolves anew.
     let f = fixture_with(
         Role::Edge,
@@ -2384,7 +2390,7 @@ async fn a_secrets_update_reaches_a_snapshots_calls() {
         matches!(
             o.result,
             SyncResult::Error {
-                kind: ErrorKind::Other,
+                kind: ErrorKind::InvalidCredentials,
                 ..
             }
         ),
@@ -2409,4 +2415,98 @@ async fn a_secrets_update_reaches_a_snapshots_calls() {
     let o = snap.lookup_sync(req("x.example", Duration::from_secs(5))).await;
     assert_eq!(verdict(&o), Some(&StoredVerdict::Clean), "{o:?}");
     assert_eq!(f.module.calls(), 2);
+}
+
+#[tokio::test]
+async fn cached_ram_error_does_not_increment_cache_hits() {
+    let mut s = LookupSettings::default();
+    s.cache.error_ttl_s = 60;
+    let f = fixture_with(
+        Role::Edge,
+        configurable(),
+        json!({"mode": "failed"}),
+        s,
+        &BTreeMap::new(),
+    );
+    let first = sync(&f.client, "err.example").await;
+    assert!(matches!(first.result, SyncResult::Error { cached: false, .. }));
+    let second = sync(&f.client, "err.example").await;
+    assert!(matches!(second.result, SyncResult::Error { cached: true, .. }));
+    assert_eq!(f.module.calls(), 1);
+    assert_eq!(
+        f.client.metrics().cache_hits,
+        0,
+        "cached errors must not inflate verdict cache_hits"
+    );
+}
+
+#[tokio::test]
+async fn route_unavailable_does_not_trip_breaker_or_cache_error() {
+    let mut s = LookupSettings::default();
+    s.breaker.failures = 2;
+    s.cache.error_ttl_s = 60;
+    let mod_ = ScriptedModule::new("scripted", |_, _, _| -> ScriptFuture {
+        Box::pin(async { Err(LookupError::RouteUnavailable("no IPv6 route".into())) })
+    });
+    let f = fixture_with(Role::Edge, mod_.clone(), json!({}), s, &BTreeMap::new());
+    for _ in 0..4 {
+        let o = sync(&f.client, "noroute.example").await;
+        assert!(matches!(
+            o.result,
+            SyncResult::Error {
+                kind: ErrorKind::RouteUnavailable,
+                cached: false,
+                ..
+            }
+        ));
+    }
+    assert_eq!(mod_.calls(), 4, "route unavailable is never cached in RAM");
+    let m = f.client.metrics();
+    assert_eq!(m.errors, 0);
+    assert_eq!(m.breaker_open, 0);
+    assert_eq!(f.client.state().0, picket_api::session::LookupClientState::Active);
+}
+
+#[tokio::test]
+async fn late_invalid_credentials_does_not_undo_secret_rotation() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let e2 = entered.clone();
+    let r2 = release.clone();
+    let mod_ = ScriptedModule::new("scripted", move |_cfg, _name, call| -> ScriptFuture {
+        let e2 = e2.clone();
+        let r2 = r2.clone();
+        Box::pin(async move {
+            if call == 0 {
+                e2.notify_one();
+                r2.notified().await;
+                Err(LookupError::InvalidCredentials(anyhow::anyhow!("HTTP 401")))
+            } else {
+                Ok(Answer {
+                    verdict: Verdict::Clean,
+                    detail: None,
+                })
+            }
+        })
+    });
+    let cfg = json!({"token": "${secret:tok}"});
+    let s1 = BTreeMap::from([("tok".to_owned(), "old-secret".to_owned())]);
+    let s2 = BTreeMap::from([("tok".to_owned(), "new-secret".to_owned())]);
+    let f = fixture_with(Role::Core, mod_, cfg.clone(), no_cache(), &s1);
+    let cl = f.client.clone();
+    let inflight = tokio::spawn(async move { cl.lookup_async("a.example", AsyncOptions::default()).await });
+    entered.notified().await;
+    // Rotate secret while the first call is still in flight.
+    f.client.update(spec("p1", cfg, no_cache()), &s2);
+    release.notify_one();
+    let res = inflight.await.unwrap();
+    assert!(matches!(
+        res.result,
+        AsyncResult::Error {
+            kind: ErrorKind::InvalidCredentials,
+            ..
+        }
+    ));
+    // AuthGate must remain Active for the new credentials.
+    assert_eq!(f.client.state().0, picket_api::session::LookupClientState::Active);
 }

@@ -90,7 +90,7 @@ async fn config_errors_never_show_part_of_a_secret() {
                     id: "q9".into(),
                     module: "dns".into(),
                     config: json!({"transport": "tcp", "servers": [{"ip": "192.0.2.1"}],
-                                   "rules": [{"id": "r", "when": {field: ["${secret:s}"]}, "verdict": "block"}]}),
+                                   "rules": [{"id": "00000000000000000000000000000001", "when": {field: ["${secret:s}"]}, "verdict": "block"}]}),
                     generation: "3f9a0c17d2e84b65".into(),
                     settings: Default::default(),
                     trust_store: None,
@@ -133,7 +133,7 @@ async fn config_errors_quote_values_untransformed() {
         (
             "  verySecretValue123  ",
             json!({"transport": "tcp", "servers": [{"ip": "192.0.2.1"}],
-                   "rules": [{"id": "r", "when": {"answers_in": ["${secret:s}"]}, "verdict": "block"}]}),
+                   "rules": [{"id": "00000000000000000000000000000001", "when": {"answers_in": ["${secret:s}"]}, "verdict": "block"}]}),
             "answers_in",
             "verysecretvalue",
         ),
@@ -257,27 +257,116 @@ async fn secret_values_redacted_from_errors() {
     }
 }
 
-/// build-and-test.md §5 "Lookup sharing": 5xx counts against health (the breaker opens after
-/// `failures`), other statuses don't, and 429 pauses the provider.
+/// 5xx opens the circuit breaker after `failures`, 429 pauses immediately, repeated 403 refusals
+/// enter automatic backoff and recover on probe, and 401 is tracked separately as invalid
+/// credentials while keeping cached verdicts usable.
 #[tokio::test(start_paused = true)]
 async fn which_statuses_count_against_health() {
-    // 403 five times: Other, the breaker stays closed.
-    let c = client(MockHttp::new(|_| ok(403, "")), no_cache());
-    for i in 0..6 {
+    use picket_api::session::LookupClientState;
+    use std::sync::atomic::{AtomicU16, Ordering};
+
+    // 403: Refused; reaching `breaker.failures` (5) pauses with single-probe recovery.
+    let status = Arc::new(AtomicU16::new(403));
+    let st = status.clone();
+    let http = MockHttp::new(move |_| {
+        let code = st.load(Ordering::SeqCst);
+        if code == 200 { ok(200, HIGH) } else { ok(code, "") }
+    });
+    let c = client(http.clone(), no_cache());
+    for i in 0..5 {
         let r = sync(&c, &format!("n{i}.example")).await;
         assert!(
             matches!(
                 r,
                 SyncResult::Error {
-                    kind: ErrorKind::Other,
+                    kind: ErrorKind::Refused,
                     ..
                 }
             ),
             "{r:?}"
         );
     }
+    assert_eq!(c.state().0, LookupClientState::Refused);
     assert_eq!(c.metrics().breaker_open, 0);
-    assert_eq!(c.metrics().errors, 6);
+    assert_eq!(c.metrics().refused, 5);
+    assert_eq!(
+        sync(&c, "paused.example").await,
+        SyncResult::Rejected { paused: true }
+    );
+    assert_eq!(http.sent().len(), 5, "paused refuses without calling upstream");
+    // Advance past pause: single probe succeeds and restores Active.
+    status.store(200, Ordering::SeqCst);
+    tokio::time::advance(picket_lookup::client::FIRST_PAUSE * 2).await;
+    assert!(matches!(
+        sync(&c, "probe.example").await,
+        SyncResult::Verdict {
+            verdict: StoredVerdict::Block { .. },
+            ..
+        }
+    ));
+    assert_eq!(c.state().0, LookupClientState::Active);
+
+    // 401: InvalidCredentials, distinct from rate limiting / breaker; cached verdicts stay usable
+    // and updating the secret clears the gate immediately.
+    let status = Arc::new(AtomicU16::new(200));
+    let st = status.clone();
+    let http = MockHttp::new(move |_| {
+        let code = st.load(Ordering::SeqCst);
+        if code == 200 { ok(200, HIGH) } else { ok(code, "") }
+    });
+    let c = client(http.clone(), LookupSettings::default());
+    assert!(matches!(
+        sync(&c, "cached.example").await,
+        SyncResult::Verdict {
+            verdict: StoredVerdict::Block { .. },
+            ..
+        }
+    ));
+    status.store(401, Ordering::SeqCst);
+    assert!(matches!(
+        sync(&c, "uncached.example").await,
+        SyncResult::Error {
+            kind: ErrorKind::InvalidCredentials,
+            ..
+        }
+    ));
+    assert_eq!(c.state().0, LookupClientState::InvalidCredentials);
+    assert_eq!(c.metrics().auth_errors, 1);
+    assert_eq!(c.metrics().rejected, 0);
+    assert_eq!(c.metrics().breaker_open, 0);
+    // Cached verdict remains available while credentials are invalid.
+    assert!(matches!(
+        sync(&c, "cached.example").await,
+        SyncResult::Verdict {
+            verdict: StoredVerdict::Block { .. },
+            ..
+        }
+    ));
+    // Updating the secret clears invalid_credentials immediately.
+    status.store(200, Ordering::SeqCst);
+    let rotated = BTreeMap::from([("key".to_owned(), "rotated-token".to_owned())]);
+    c.update(
+        ProviderSpec {
+            id: "am-rt".into(),
+            module: "http_json".into(),
+            config: spec_cfg(),
+            generation: "3f9a0c17d2e84b65".into(),
+            settings: LookupSettings::default(),
+            trust_store: None,
+            mozilla_roots: false,
+            proxy: None,
+            dns_group: None,
+        },
+        &rotated,
+    );
+    assert_eq!(c.state().0, LookupClientState::Active);
+    assert!(matches!(
+        sync(&c, "after-rotate.example").await,
+        SyncResult::Verdict {
+            verdict: StoredVerdict::Block { .. },
+            ..
+        }
+    ));
 
     // 503 five times: Failed, the breaker opens and the next lookup makes no call.
     let http = MockHttp::new(|_| ok(503, ""));
@@ -296,6 +385,7 @@ async fn which_statuses_count_against_health() {
         );
     }
     assert_eq!(c.metrics().breaker_open, 1);
+    assert_eq!(c.state().0, LookupClientState::BreakerOpen);
     assert_eq!(sync(&c, "n9.example").await, SyncResult::BreakerOpen);
     assert_eq!(http.sent().len(), 5);
 
@@ -306,10 +396,123 @@ async fn which_statuses_count_against_health() {
         sync(&c, "a.example").await,
         SyncResult::Rejected { paused: false }
     );
+    assert_eq!(c.state().0, LookupClientState::RateLimited);
     assert_eq!(sync(&c, "b.example").await, SyncResult::Rejected { paused: true });
     assert_eq!(http.sent().len(), 1);
     let m = c.metrics();
     assert_eq!((m.rejected, m.paused, m.breaker_open), (1, 1, 0));
+}
+
+/// Repeated unmatched DNS REFUSED enters Refused backoff and probes to recover, whereas an
+/// intentional rule matching REFUSED produces normal verdicts without pausing.
+#[tokio::test(start_paused = true)]
+async fn dns_unmatched_refused_backs_off_but_matching_rule_never_pauses() {
+    use picket_api::session::LookupClientState;
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    // Minimal DNS response builder (echoes ID and question, sets rcode in byte 3).
+    fn dns_reply(query: &[u8], rcode: u8) -> Vec<u8> {
+        let mut i = 12;
+        while i < query.len() && query[i] != 0 {
+            i += 1 + usize::from(query[i]);
+        }
+        let qend = (i + 5).min(query.len());
+        let mut resp = Vec::with_capacity(qend);
+        resp.extend_from_slice(&query[..2]);
+        resp.extend_from_slice(&[0x81, 0x80 | (rcode & 0x0f)]);
+        resp.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]);
+        resp.extend_from_slice(&query[12..qend]);
+        resp
+    }
+
+    let rcode = Arc::new(AtomicU8::new(5)); // REFUSED
+    let rc = rcode.clone();
+    let dns = MockDns::new(move |_, q| Ok(dns_reply(q, rc.load(Ordering::SeqCst))));
+    let conns = connections(MockHttp::new(|_| ok(500, "")), dns.clone());
+    let factory: ConnectionFactory = Arc::new(move |_: &ProviderSpec| conns.clone());
+    let mut settings = no_cache();
+    settings.breaker.failures = 3;
+
+    // Without a matching REFUSED rule: 3 refusals pause the client, then probe recovers on NOERROR.
+    let c = LookupClient::new(
+        ProviderSpec {
+            id: "dns-ref".into(),
+            module: "dns".into(),
+            config: json!({"transport": "tcp", "servers": [{"ip": "192.0.2.53"}], "rules": []}),
+            generation: "3f9a0c17d2e84b65".into(),
+            settings: settings.clone(),
+            trust_store: None,
+            mozilla_roots: false,
+            proxy: None,
+            dns_group: None,
+        },
+        &BTreeMap::new(),
+        ClientOptions::new(Role::Edge, builtin(), factory.clone()),
+    );
+    for i in 0..3 {
+        assert!(matches!(
+            sync(&c, &format!("ref{i}.example")).await,
+            SyncResult::Error {
+                kind: ErrorKind::Refused,
+                ..
+            }
+        ));
+    }
+    assert_eq!(c.state().0, LookupClientState::Refused);
+    assert_eq!(
+        sync(&c, "blocked-by-pause.example").await,
+        SyncResult::Rejected { paused: true }
+    );
+    assert_eq!(dns.sent().len(), 3);
+    rcode.store(0, Ordering::SeqCst);
+    tokio::time::advance(picket_lookup::client::FIRST_PAUSE * 2).await;
+    assert!(matches!(
+        sync(&c, "recover.example").await,
+        SyncResult::Verdict {
+            verdict: StoredVerdict::Clean,
+            ..
+        }
+    ));
+    assert_eq!(c.state().0, LookupClientState::Active);
+
+    // With an explicit rule matching REFUSED -> Block: never pauses even after 6 blocks.
+    rcode.store(5, Ordering::SeqCst);
+    let c_rule = LookupClient::new(
+        ProviderSpec {
+            id: "dns-rule".into(),
+            module: "dns".into(),
+            config: json!({
+                "transport": "tcp",
+                "servers": [{"ip": "192.0.2.53"}],
+                "rules": [{
+                    "id": "00000000000000000000000000000099",
+                    "reason": "Provider policy block",
+                    "when": {"rcode": ["REFUSED"]},
+                    "verdict": "block"
+                }]
+            }),
+            generation: "3f9a0c17d2e84b65".into(),
+            settings,
+            trust_store: None,
+            mozilla_roots: false,
+            proxy: None,
+            dns_group: None,
+        },
+        &BTreeMap::new(),
+        ClientOptions::new(Role::Edge, builtin(), factory),
+    );
+    for i in 0..6 {
+        assert!(matches!(
+            sync(&c_rule, &format!("blk{i}.example")).await,
+            SyncResult::Verdict {
+                verdict: StoredVerdict::Block { score: None, .. },
+                ..
+            }
+        ));
+    }
+    assert_eq!(c_rule.state().0, LookupClientState::Active);
+    assert_eq!(c_rule.metrics().refused, 0);
+    assert_eq!(c_rule.metrics().rejected, 0);
 }
 
 #[tokio::test]
@@ -326,4 +529,66 @@ async fn not_found_is_unknown_and_cached_briefly() {
         ));
     }
     assert_eq!(http.sent().len(), 1, "unknown_ttl_s 60 keeps it");
+}
+
+#[tokio::test]
+async fn http_json_self_test_works_with_secret_in_url_host_and_rejects_secret_in_self_test() {
+    let http = MockHttp::new(|_| ok(200, r#"{"score": 9}"#));
+    let secrets = BTreeMap::from([("tenant".to_owned(), "acme".to_owned())]);
+    let make = |self_test_name: &str| {
+        LookupClient::new(
+            ProviderSpec {
+                id: "http-st".into(),
+                module: "http_json".into(),
+                config: json!({
+                    "url": "https://${secret:tenant}.api.example/{domain}",
+                    "verdict": {"path": "$.score", "block_if": ">= 7"},
+                    "self_test": {"name": self_test_name, "expect": "block", "cron": "0 * * * *"},
+                }),
+                generation: "3f9a0c17d2e84b65".into(),
+                settings: LookupSettings::default(),
+                trust_store: None,
+                mozilla_roots: false,
+                proxy: None,
+                dns_group: None,
+            },
+            &secrets,
+            ClientOptions::new(
+                Role::Core,
+                builtin(),
+                Arc::new({
+                    let h = http.clone();
+                    move |_| {
+                        connections(
+                            h.clone(),
+                            MockDns::new(|_, _| Err(DnsClientError::Transport("unused".into()))),
+                        )
+                    }
+                }),
+            ),
+        )
+    };
+    let ok_client = make("probe.example");
+    let run = ok_client
+        .run_self_test()
+        .await
+        .expect("secret in URL host must still run self_test");
+    assert_eq!(run.test.name, "probe.example");
+    assert!(
+        matches!(run.result, picket_lookup::SelfTestResult::Pass { .. }),
+        "{:?}",
+        run.result
+    );
+    assert!(
+        http.sent()
+            .iter()
+            .any(|r| r.url.host_str() == Some("acme.api.example")),
+        "resolved secret host used for HTTP request"
+    );
+
+    let bad_client = make("${secret:tenant}.example");
+    assert!(
+        bad_client.run_self_test().await.is_none(),
+        "secret reference inside self_test metadata must never run or leak"
+    );
 }

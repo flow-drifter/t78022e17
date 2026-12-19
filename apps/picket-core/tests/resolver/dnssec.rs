@@ -4282,3 +4282,291 @@ async fn each_check_of_a_name_runs_and_raises_its_own_alert() {
         2
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn operator_is_normalised_on_every_core_write() {
+    let s = Setup::new(None).await;
+    // Direct API create with mixed case and whitespace normalises both stored intent and effective definition.
+    let r = ui(&s.c, Method::POST, "/upstreams")
+        .json(&json!({
+            "id": "custom-1",
+            "name": "Custom 1",
+            "protocol": "dot",
+            "ip": "9.9.9.10",
+            "port": 853,
+            "tls_host": "dns10.quad9.net",
+            "operator": "  My_ISP-1 "
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201, "{}", r.text().await.unwrap());
+    let u: Value = ui(&s.c, Method::GET, "/upstreams/custom-1")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(u["operator"], json!("my_isp-1"));
+    let resolved: Value = ui(&s.c, Method::GET, "/upstreams/custom-1/resolved")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resolved["stored"]["operator"], json!("my_isp-1"));
+    assert_eq!(resolved["effective"]["operator"], json!("my_isp-1"));
+
+    // Direct API edit also normalises operator, and another address for the same provider shares identity.
+    let r = ui(&s.c, Method::PUT, "/upstreams/custom-1")
+        .json(&json!({
+            "name": "Custom 1",
+            "protocol": "dot",
+            "ip": "9.9.9.10",
+            "port": 853,
+            "tls_host": "dns10.quad9.net",
+            "operator": "CloudFlare"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    let u: Value = ui(&s.c, Method::GET, "/upstreams/custom-1")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(u["operator"], json!("cloudflare"));
+
+    // Draft resolution normalises operator as well.
+    let draft: Value = ui(&s.c, Method::POST, "/upstream-drafts/resolve")
+        .json(&json!({
+            "name": "Draft",
+            "protocol": "dot",
+            "ip": "149.112.112.112",
+            "port": 853,
+            "tls_host": "dns.quad9.net",
+            "operator": "  QUAD9  "
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(draft["stored"]["operator"], json!("quad9"));
+    assert_eq!(draft["effective"]["operator"], json!("quad9"));
+
+    // Preset upstream fills lowercase operator automatically.
+    let r = ui(&s.c, Method::POST, "/upstreams")
+        .json(&json!({
+            "id": "q9-b",
+            "name": "Quad9 B",
+            "preset": {"id": "quad9", "params": {"transport": "dot", "address": "v4b"}}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201, "{}", r.text().await.unwrap());
+    let preset_u: Value = ui(&s.c, Method::GET, "/upstreams/q9-b")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(preset_u["operator"], json!("quad9"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_provider_swap_pauses_crosscheck_preserves_queue_and_resumes() {
+    let (s, f) = crosscheck_setup(true).await;
+    assert!(
+        common::edge::eventually(|| async {
+            s.sql::<i64>(
+                "SELECT count(*) FROM feed_runs WHERE feed_id = 'lookup-exclude' AND status = 'accepted'",
+            )
+            .await
+                > 0
+        })
+        .await
+    );
+    f.answers.lock().unwrap().insert(
+        "swap-q9.example.com".into(),
+        (0, vec![Ipv4Addr::new(93, 184, 216, 34)], None, None),
+    );
+    f.answers.lock().unwrap().insert(
+        "swap-cf.example.com".into(),
+        (0, vec![Ipv4Addr::new(93, 184, 216, 34)], None, None),
+    );
+
+    // Queue two sinkhole checks BEFORE the swap starts (one answered by Quad9, one by Cloudflare).
+    let q9_answer = json!({"upstream": {"group": "checker", "upstream": "q9-10", "ms": 3, "cached": false,
+        "stale": false, "ip": "9.9.9.10", "tls_host": "dns10.quad9.net", "operator": "quad9"}});
+    let cf_answer = json!({"upstream": {"group": "cloudflare", "upstream": "cloudflare--dot-v4a", "ms": 3, "cached": false,
+        "stale": false, "ip": "1.1.1.1", "tls_host": "one.one.one.one", "operator": "cloudflare"}});
+    s.post(vec![
+        s.q(
+            "swap-q9.example.com",
+            "A",
+            "NOERROR",
+            "allow",
+            None,
+            &["0.0.0.0"],
+            q9_answer,
+        ),
+        s.q(
+            "swap-cf.example.com",
+            "A",
+            "NOERROR",
+            "allow",
+            None,
+            &["0.0.0.0"],
+            cf_answer,
+        ),
+    ])
+    .await;
+    // Admit them into crosscheck_queue without draining crosscheck yet.
+    picket_core::logs::analysis::drain(&s.c.state).await.unwrap();
+    assert_eq!(s.sql::<i64>("SELECT count(*) FROM crosscheck_queue").await, 2);
+
+    // Step 1 of two-provider swap: move default profile forwarding from cloudflare -> checker (Quad9).
+    // Save must succeed, keep crosscheck.group = "checker", pause only crosscheck, and raise ONE alert.
+    let def_prof: Value = ui(&s.c, Method::GET, "/profiles/default/resolved")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut prof_body = def_prof["stored"].clone();
+    prof_body["upstream_group"] = json!("checker");
+    let r = ui(&s.c, Method::PUT, "/profiles/default")
+        .json(&prof_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+
+    // Single crosscheck_paused alert open, settings preserved and marked paused.
+    let settings: Value = ui(&s.c, Method::GET, "/settings")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(settings["settings"]["crosscheck"]["enabled"], json!(true));
+    assert_eq!(settings["settings"]["crosscheck"]["group"], json!("checker"));
+    assert_eq!(settings["crosscheck_paused"], json!(true));
+    assert!(!settings["crosscheck_conflicts"].as_array().unwrap().is_empty());
+
+    let alert_count: i64 = s
+        .sql("SELECT count(*) FROM alerts WHERE kind = 'crosscheck_paused' AND state = 'open'")
+        .await;
+    assert_eq!(alert_count, 1);
+
+    // Running crosscheck while paused must NOT ask upstream and must preserve queued items.
+    picket_core::dnssec::crosscheck::drain(&s.c.state).await.unwrap();
+    assert!(f.asked.lock().unwrap().is_empty());
+    assert_eq!(s.sql::<i64>("SELECT count(*) FROM crosscheck_queue").await, 2);
+
+    // Ordinary DNSSEC validation continues running while crosscheck is paused.
+    s.post(s.logged(
+        "www.signed.test",
+        "A",
+        s.world.answer(&name("www.signed.test."), RecordType::A),
+        Timestamp::now(),
+    ))
+    .await;
+    picket_core::logs::analysis::drain(&s.c.state).await.unwrap();
+    picket_core::dnssec::drain(&s.c.state).await.unwrap();
+    let results: Value = ui(&s.c, Method::GET, "/dnssec/results?name=www.signed.test.&qtype=a")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let items = results["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["name"], json!("www.signed.test"));
+    assert_eq!(items[0]["qtype"], json!("A"));
+    assert_eq!(items[0]["outcome"], json!("secure"));
+
+    // Unrelated settings edits while paused succeed and keep a single alert (count stays 1).
+    let r = ui(&s.c, Method::PUT, "/settings")
+        .json(&json!({"dnssec": {"max_per_minute": 180}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    let (open_n, seen_count): (i64, i64) = (
+        s.sql("SELECT count(*) FROM alerts WHERE kind = 'crosscheck_paused' AND state = 'open'")
+            .await,
+        s.sql("SELECT count FROM alerts WHERE dedupe_key = 'crosscheck_paused'")
+            .await,
+    );
+    assert_eq!((open_n, seen_count), (1, 1));
+
+    // Step 2 of two-provider swap: move crosscheck.group from checker -> cloudflare.
+    // Overlap ends -> alert auto-resolves, crosscheck resumes, queued items are rechecked!
+    let r = ui(&s.c, Method::PUT, "/settings")
+        .json(&json!({"crosscheck": {"group": "cloudflare"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    let settings: Value = r.json().await.unwrap();
+    assert_eq!(settings["crosscheck_paused"], json!(false));
+    assert_eq!(
+        s.sql::<String>("SELECT state FROM alerts WHERE dedupe_key = 'crosscheck_paused'")
+            .await,
+        "resolved"
+    );
+
+    // Recheck queued items: swap-q9 (answered by Quad9) is checked by Cloudflare;
+    // swap-cf (answered by Cloudflare) is still refused per-item independence as no_answer.
+    picket_core::dnssec::crosscheck::drain(&s.c.state).await.unwrap();
+    assert_eq!(s.sql::<i64>("SELECT count(*) FROM crosscheck_queue").await, 0);
+    assert_eq!(f.asked.lock().unwrap().as_slice(), ["swap-q9.example.com"]);
+
+    // Overlap via a forward zone pauses again, and disabling crosscheck resolves the warning while preserving group.
+    let r = ui(&s.c, Method::POST, "/forward-zones")
+        .json(&json!({"id": "fz-cf", "name": "FZ CF", "zone": "corp.example", "group": "cloudflare"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201, "{}", r.text().await.unwrap());
+    prof_body["forward_zones"] = json!(["fz-cf"]);
+    let r = ui(&s.c, Method::PUT, "/profiles/default")
+        .json(&prof_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    assert_eq!(
+        s.sql::<String>("SELECT state FROM alerts WHERE dedupe_key = 'crosscheck_paused'")
+            .await,
+        "open"
+    );
+    let r = ui(&s.c, Method::PUT, "/settings")
+        .json(&json!({"crosscheck": {"enabled": false}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    let settings: Value = r.json().await.unwrap();
+    assert_eq!(settings["settings"]["crosscheck"]["enabled"], json!(false));
+    assert_eq!(settings["settings"]["crosscheck"]["group"], json!("cloudflare"));
+    assert_eq!(settings["crosscheck_paused"], json!(false));
+    assert_eq!(
+        s.sql::<String>("SELECT state FROM alerts WHERE dedupe_key = 'crosscheck_paused'")
+            .await,
+        "resolved"
+    );
+}

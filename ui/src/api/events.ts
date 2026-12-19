@@ -256,6 +256,9 @@ const EVENT_KEPT: readonly (readonly unknown[])[] = [
   qk.browserLists,
   qk.safety_findings_by_reference,
   ["queues"],
+  ["lookup-providers"],
+  ["upstreams"],
+  ["upstream-groups"],
 ];
 
 /**
@@ -291,13 +294,18 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
       inv(qk.review);
       inv(qk.providerStatus);
       inv(qk.feedStatus);
-      // A provider check that finds new files adds feeds and raises feed_added (feeds.md §1):
+      // A provider check that finds new files adds feeds and raises feed_added:
       // the feed and provider lists show them.
       inv(qk.config("feeds"));
       inv(qk.config("feed-providers"));
+      inv(["lookup-providers"]);
+      inv(qk.settings);
       break;
     case "edge_status": {
       inv(qk.edges);
+      inv(["lookup-providers"]);
+      inv(["upstreams"]);
+      inv(["upstream-groups"]);
       const edge = field(ev.data, "edge");
       // The LAN CA view's listeners follow `lanca_served`, which core also sends when a session
       // starts or ends (#160): nothing of the settings is read for an edge's status.

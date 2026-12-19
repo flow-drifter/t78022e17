@@ -43,9 +43,8 @@ export function dnsGroups(data: Routes) {
       return v.dnsGroup && !encrypted.some((g) => g.id === v.dnsGroup)
         ? "Choose an encrypted group reachable from Core." : null;
     }
-    if (v.group) return lookup.some((g) => g.id === v.group) ? null : "Choose a group reachable from Core with up to eight upstreams.";
-    const problem = lookupGroupProblem((v.servers ?? []) as string[], servers);
-    return problem ? "Check DNS routing. The selection " + problem.replace(/^it /, "") + "." : null;
+    if (!v.group) return "Choose an upstream group for this DNS lookup provider.";
+    return lookup.some((g) => g.id === v.group) ? null : "Choose a group reachable from Core with up to eight upstreams.";
   }
   return { groups, servers, encrypted, independent, unavailable, lookup, lookupProblem };
 }

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use picket_api::Histogram;
-use picket_api::session::LookupMetrics;
+use picket_api::session::{LookupClientState, LookupMetrics};
 use std::sync::PoisonError;
 
 #[derive(Debug, Default)]
@@ -22,11 +22,15 @@ pub(crate) struct Metrics {
     /// Calls that ended in an error (`Failed` or `Other`, a call that ran out of
     /// `after_answer_timeout_ms` included).
     pub errors: AtomicU64,
-    /// Calls the provider rejected.
+    /// Calls the provider rate-limited (HTTP 429).
     pub rejected: AtomicU64,
-    /// Lookups answered at once because the provider is paused after a rejection.
+    /// Calls the provider refused (HTTP 403 or unmatched DNS REFUSED).
+    pub refused: AtomicU64,
+    /// Calls that failed authentication or lacked required credentials (HTTP 401 or missing secret).
+    pub auth_errors: AtomicU64,
+    /// Lookups answered at once because the provider is paused after rate-limiting or repeated refusals.
     pub paused: AtomicU64,
-    /// RAM-tier hits (verdicts, and cached errors that stopped a call).
+    /// RAM-tier verdict hits (cached errors are not counted as verdict cache hits).
     pub cache_hits: AtomicU64,
     /// Verdict-set hits.
     pub set_hits: AtomicU64,
@@ -50,7 +54,14 @@ impl Metrics {
             .record(us, ms);
     }
 
-    pub fn snapshot(&self, breaker_open: bool, ram: Option<(u64, u64, u64)>) -> LookupMetrics {
+    pub fn snapshot(
+        &self,
+        breaker_open: bool,
+        state: LookupClientState,
+        retry_after_s: Option<u64>,
+        cache_generation: String,
+        ram: Option<(u64, u64, u64)>,
+    ) -> LookupMetrics {
         let get = |c: &AtomicU64| c.load(Ordering::Relaxed);
         let (evictions, entries, bytes) = ram.unwrap_or_default();
         LookupMetrics {
@@ -64,8 +75,13 @@ impl Metrics {
             late: get(&self.late),
             errors: get(&self.errors),
             rejected: get(&self.rejected),
+            refused: get(&self.refused),
+            auth_errors: get(&self.auth_errors),
             breaker_open: u64::from(breaker_open),
             paused: get(&self.paused),
+            state,
+            retry_after_s,
+            cache_generation: Some(cache_generation),
             cache_hits: get(&self.cache_hits),
             set_hits: get(&self.set_hits),
             cache_misses: get(&self.cache_misses),

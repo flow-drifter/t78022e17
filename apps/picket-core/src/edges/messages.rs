@@ -44,6 +44,8 @@ pub enum Incoming {
     Heartbeat(Box<Heartbeat>),
     /// The page a `diag_request` asked for (#418), bounded ([`sanitize_diag_reply`]).
     DiagReply(Box<picket_api::diag::Reply>),
+    /// Outcome of an on-demand proxy connectivity probe on this edge.
+    ProxyProbeReply(picket_api::session::ProxyProbeReply),
     /// A message core doesn't act on (`welcome`, `changed`, or a type a newer edge sends).
     Other,
 }
@@ -78,9 +80,14 @@ pub fn decode(text: &str) -> Result<Incoming, MessageError> {
             sanitize_diag_reply(&mut r);
             Incoming::DiagReply(r)
         }
+        SessionMessage::ProxyProbeReply(mut r) => {
+            sanitize_proxy_probe_reply(&mut r);
+            Incoming::ProxyProbeReply(r)
+        }
         SessionMessage::Welcome(_)
         | SessionMessage::Changed(_)
         | SessionMessage::DiagRequest(_)
+        | SessionMessage::ProxyProbeRequest(_)
         | SessionMessage::Unknown => Incoming::Other,
     })
 }
@@ -100,6 +107,12 @@ fn sanitize_diag_reply(r: &mut picket_api::diag::Reply) {
         if p.next_cursor.as_ref().is_some_and(|c| c.len() > MAX_DIAG_TOKEN) {
             p.next_cursor = None;
         }
+    }
+}
+
+fn sanitize_proxy_probe_reply(r: &mut picket_api::session::ProxyProbeReply) {
+    if let Some(reason) = &mut r.reason {
+        *reason = crate::util::sanitize_for_message(reason, 300);
     }
 }
 
@@ -541,13 +554,16 @@ pub fn sanitize_metrics(m: &mut Metrics) {
         errors: _,
         invalid,
         scrubbed,
+        skipped_reason,
     } in upstream.values_mut()
     {
         sanitize_hist(rtt_ms);
         bounded_map(invalid, MAX_REASONS);
         bounded_map(scrubbed, MAX_REASONS);
+        cut_opt(skipped_reason, 128);
     }
     bounded_map(lookups, MAX_LOOKUP_PROVIDERS);
+    const MAX_RETRY_AFTER_S: u64 = 7 * 24 * 3600;
     for LookupMetrics {
         calls: _,
         call_ms,
@@ -555,8 +571,13 @@ pub fn sanitize_metrics(m: &mut Metrics) {
         late: _,
         errors: _,
         rejected: _,
+        refused: _,
+        auth_errors: _,
         breaker_open: _,
         paused: _,
+        state: _,
+        retry_after_s,
+        cache_generation,
         cache_hits: _,
         set_hits: _,
         cache_misses: _,
@@ -567,6 +588,15 @@ pub fn sanitize_metrics(m: &mut Metrics) {
     } in lookups.values_mut()
     {
         sanitize_hist(call_ms);
+        if let Some(secs) = retry_after_s {
+            *secs = (*secs).min(MAX_RETRY_AFTER_S);
+        }
+        if cache_generation
+            .as_deref()
+            .is_some_and(|g| !picket_api::ids::is_id64(g))
+        {
+            *cache_generation = None;
+        }
     }
     bounded_map(cold, MAX_COLD_BUNDLES);
     for ColdMetrics {
@@ -837,7 +867,7 @@ mod tests {
             let got = match decode(&msg.to_string()).unwrap() {
                 Incoming::Hello(h) => h.cert_roots,
                 Incoming::Heartbeat(h) => h.cert_roots,
-                Incoming::Other | Incoming::DiagReply(_) => panic!(),
+                Incoming::Other | Incoming::DiagReply(_) | Incoming::ProxyProbeReply(_) => panic!(),
             };
             assert_eq!(got.len(), MAX_CERT_ROOTS, "{kind}");
             assert!(got.values().all(|v| *v == fp), "{kind}");

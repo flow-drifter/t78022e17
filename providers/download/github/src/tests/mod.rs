@@ -251,6 +251,7 @@ fn kind(o: &Result<CheckOutcome, CheckError>) -> &'static str {
         Ok(CheckOutcome::Unchanged { method, .. }) => method,
         Err(CheckError::Missing) => "missing",
         Err(CheckError::RateLimited { .. }) => "rate_limited",
+        Err(CheckError::RouteUnavailable(_)) => "route_unavailable",
         Err(CheckError::Failed(_)) => "failed",
     }
 }

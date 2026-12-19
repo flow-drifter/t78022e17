@@ -420,7 +420,63 @@ pub fn change_errors(before: &Model, after: &Model, now: Timestamp) -> Vec<Issue
         })
         .map(|i| i.id.as_str())
         .collect();
-    new_errors(&validate_edges(before, failing_before, now), &after_issues)
+    let mut errors = new_errors(&validate_edges(before, failing_before, now), &after_issues);
+    // Explicitly enabling independent checks or picking a conflicting group in settings is
+    // refused, while forwarding edits (profiles, zones, upstreams, groups) save and pause
+    // independent checks instead.
+    if after.settings.crosscheck.enabled
+        && (!before.settings.crosscheck.enabled
+            || after.settings.crosscheck.group != before.settings.crosscheck.group)
+        && let Some(group) = &after.settings.crosscheck.group
+    {
+        for conflict in crosscheck_conflicts(after, group) {
+            errors.push(Issue {
+                severity: Severity::Error,
+                entity: "settings".into(),
+                id: "crosscheck".into(),
+                field: Some("group".into()),
+                code: conflict.code,
+                message: conflict.message,
+            });
+        }
+        errors.sort();
+        errors.dedup();
+    }
+    // Widening provider-wide scope on a lookup provider shared by multiple profiles would
+    // immediately disclose additional names across other attached profiles: refuse before
+    // persistence and direct operators to use separate lookup providers for distinct scopes.
+    for (id, new_lp) in &after.lookup_providers {
+        let Some(old_lp) = before.lookup_providers.get(id) else {
+            continue;
+        };
+        if !scope_widened(&old_lp.settings.scope, &new_lp.settings.scope) {
+            continue;
+        }
+        let shared: Vec<&str> = after
+            .profiles
+            .iter()
+            .filter(|(_, prof)| prof.edge.lookup_providers.iter().any(|a| a.provider == *id))
+            .map(|(pid, _)| pid.as_str())
+            .collect();
+        if shared.len() >= 2 {
+            errors.push(Issue {
+                severity: Severity::Error,
+                entity: "lookup_provider".into(),
+                id: id.clone(),
+                field: Some("settings.scope".into()),
+                code: "scope_widened_shared".into(),
+                message: format!(
+                    "lookup provider {id:?} is shared by profiles {}; widening its provider-wide scope would disclose additional names to other attached profiles (create separate lookup providers for distinct scopes)",
+                    shared.join(", ")
+                ),
+            });
+        }
+    }
+    if !errors.is_empty() {
+        errors.sort();
+        errors.dedup();
+    }
+    errors
 }
 
 fn validate_edges<'a>(m: &Model, edges: impl IntoIterator<Item = &'a str>, now: Timestamp) -> Vec<Issue> {
@@ -467,6 +523,36 @@ pub fn new_errors(before: &[Issue], after: &[Issue]) -> Vec<Issue> {
         .collect()
 }
 
+/// Returns true when editing `before` -> `after` widens which names/qtypes a lookup provider asks.
+fn scope_widened(
+    before: &picket_api::edge_config::LookupScope,
+    after: &picket_api::edge_config::LookupScope,
+) -> bool {
+    let before_ex: HashSet<&str> = before.exclude_bundles.iter().map(String::as_str).collect();
+    let after_ex: HashSet<&str> = after.exclude_bundles.iter().map(String::as_str).collect();
+    if before_ex.iter().any(|b| !after_ex.contains(b)) {
+        return true;
+    }
+    if !before.include_bundles.is_empty() {
+        if after.include_bundles.is_empty() {
+            return true;
+        }
+        let before_in: HashSet<&str> = before.include_bundles.iter().map(String::as_str).collect();
+        if after
+            .include_bundles
+            .iter()
+            .any(|b| !before_in.contains(b.as_str()))
+        {
+            return true;
+        }
+    }
+    let before_qt: HashSet<String> = before.qtypes.iter().map(|q| q.to_ascii_uppercase()).collect();
+    after
+        .qtypes
+        .iter()
+        .any(|q| !before_qt.contains(&q.to_ascii_uppercase()))
+}
+
 /// An id usable in URLs and object keys: 1–64 of `a-z0-9-_`, starting with a letter or digit.
 pub fn is_slug(s: &str) -> bool {
     !s.is_empty()
@@ -501,12 +587,12 @@ fn is_zone_name(s: &str) -> bool {
         })
 }
 
-/// An operator name: 1–64 of letters, digits, `.`, `_` and `-` (`cloudflare`, `quad9`, …).
+/// An operator name: 1–64 of lowercase ASCII letters, digits, `.`, `_` and `-` (`cloudflare`, `quad9`, …).
 pub fn is_operator(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
         && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
 }
 
 /// Ids the API's own paths take. `GET /edges/pending` lists the keys waiting for approval, so an
@@ -641,7 +727,9 @@ fn settings_rules(m: &Model, o: &mut Out) {
     }
     if let Some(g) = &s.crosscheck.group {
         core_group_rules(m, o, "crosscheck", g, "the cross-check");
-        crosscheck_independence(m, o, g);
+        if s.crosscheck.enabled {
+            crosscheck_independence(m, o, g);
+        }
     }
     if !s.dnssec.group.trim().is_empty() {
         core_group_rules(m, o, "dnssec", &s.dnssec.group, "the DNSSEC audit");
@@ -691,53 +779,111 @@ fn core_group_rules(m: &Model, o: &mut Out, key: &str, group: &str, what: &str) 
     }
 }
 
-/// The cross-check's members are independent of the upstreams that forward queries
-/// (core.md §8; #11): none of them, and none run by the same operator, at the same IP or under
-/// the same registrable TLS domain. Only forwarding upstreams count (a profile's group and its
-/// forward zones' groups), so the checker's own upstreams, kept in the shared registry, never
-/// conflict with themselves.
-fn crosscheck_independence(m: &Model, o: &mut Out, group: &str) {
+/// One overlap between the independent check group and an upstream forwarding device DNS.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+pub struct CrosscheckConflict {
+    pub code: String,
+    pub upstream: String,
+    pub forwarding_upstream: String,
+    pub forwarding_groups: Vec<String>,
+    pub detail: String,
+    pub message: String,
+}
+
+/// Evaluates whether `group` shares an upstream, normalized operator, canonical IP or registrable
+/// TLS domain with any upstream forwarding device queries (a profile's group or its forward
+/// zones' groups). Upstreams that only sit in the registry do not count.
+pub fn crosscheck_conflicts(m: &Model, group: &str) -> Vec<CrosscheckConflict> {
     let Some(members) = super::shared::group_members(m, group) else {
-        return;
+        return Vec::new();
     };
     let forwarding = super::shared::forwarding_upstreams(m);
+    let mut conflicts = Vec::new();
     for c in members {
-        let c_op = c.operator.as_deref().map(str::trim).unwrap_or("");
+        let c_op = c
+            .operator
+            .as_deref()
+            .map(super::net_live::normalize_operator)
+            .unwrap_or_default();
         let c_domain = c.tls_host.as_deref().and_then(registrable_domain);
         for (fid, groups) in &forwarding {
             let Some(f) = m.upstreams.get(fid) else { continue };
-            let via = groups.iter().map(String::as_str).collect::<Vec<_>>().join(", ");
+            let forwarding_groups: Vec<String> = groups.iter().cloned().collect();
+            let via = forwarding_groups.join(", ");
             if f.id == c.id {
-                o.err("settings", "crosscheck", Some("group"), "crosscheck_forwards",
-                    format!("upstream {:?} answers the cross-check and also forwards queries (group {via}); the cross-check needs upstreams that don't", c.id));
+                conflicts.push(CrosscheckConflict {
+                    code: "crosscheck_forwards".into(),
+                    upstream: c.id.clone(),
+                    forwarding_upstream: f.id.clone(),
+                    forwarding_groups,
+                    detail: c.id.clone(),
+                    message: format!(
+                        "upstream {:?} answers the cross-check and also forwards queries (group {via}); the cross-check needs upstreams that don't",
+                        c.id
+                    ),
+                });
                 continue;
             }
             if let Some(op) = &f.operator
                 && !c_op.is_empty()
-                && op.trim().eq_ignore_ascii_case(c_op)
+                && op.trim().eq_ignore_ascii_case(&c_op)
             {
-                o.err("settings", "crosscheck", Some("group"), "crosscheck_operator",
-                    format!("cross-check upstream {:?} is run by {c_op:?}, who also runs forwarding upstream {:?} (group {via}); pick one run by another operator", c.id, f.id));
+                conflicts.push(CrosscheckConflict {
+                    code: "crosscheck_operator".into(),
+                    upstream: c.id.clone(),
+                    forwarding_upstream: f.id.clone(),
+                    forwarding_groups: forwarding_groups.clone(),
+                    detail: c_op.clone(),
+                    message: format!(
+                        "cross-check upstream {:?} is run by {c_op:?}, who also runs forwarding upstream {:?} (group {via}); pick one run by another operator",
+                        c.id, f.id
+                    ),
+                });
             }
             if crate::net::canonical_ip(f.ip) == crate::net::canonical_ip(c.ip) {
-                o.err(
-                    "settings",
-                    "crosscheck",
-                    Some("group"),
-                    "crosscheck_ip",
-                    format!(
+                conflicts.push(CrosscheckConflict {
+                    code: "crosscheck_ip".into(),
+                    upstream: c.id.clone(),
+                    forwarding_upstream: f.id.clone(),
+                    forwarding_groups: forwarding_groups.clone(),
+                    detail: crate::net::canonical_ip(c.ip).to_string(),
+                    message: format!(
                         "cross-check upstream {:?} has the IP {} of forwarding upstream {:?} (group {via})",
                         c.id, c.ip, f.id
                     ),
-                );
+                });
             }
             if let (Some(h), Some(cd)) = (&f.tls_host, &c_domain)
                 && registrable_domain(h).as_ref() == Some(cd)
             {
-                o.err("settings", "crosscheck", Some("group"), "crosscheck_domain",
-                    format!("cross-check upstream {:?}'s TLS host shares the registrable domain {cd:?} with forwarding upstream {:?} (group {via})", c.id, f.id));
+                conflicts.push(CrosscheckConflict {
+                    code: "crosscheck_domain".into(),
+                    upstream: c.id.clone(),
+                    forwarding_upstream: f.id.clone(),
+                    forwarding_groups,
+                    detail: cd.clone(),
+                    message: format!(
+                        "cross-check upstream {:?}'s TLS host shares the registrable domain {cd:?} with forwarding upstream {:?} (group {via})",
+                        c.id, f.id
+                    ),
+                });
             }
         }
+    }
+    conflicts
+}
+
+/// Reports overlap between the enabled cross-check group and forwarding upstreams as warnings so
+/// forwarding swaps save and pause independent checks instead of failing the write.
+fn crosscheck_independence(m: &Model, o: &mut Out, group: &str) {
+    for conflict in crosscheck_conflicts(m, group) {
+        o.warn(
+            "settings",
+            "crosscheck",
+            Some("group"),
+            &conflict.code,
+            conflict.message,
+        );
     }
 }
 
@@ -1154,6 +1300,51 @@ fn profile_rules(m: &Model, o: &mut Out) {
             ] {
                 scope_bundles(m, o, e, id, field, list);
             }
+            if let Some(lp) = m.lookup_providers.get(&a.provider) {
+                if a.timing == LookupTiming::BeforeAnswer
+                    && lp.settings.before_answer_timeout_ms > ep.before_answer_budget_ms
+                {
+                    o.warn(
+                        e,
+                        id,
+                        Some("before_answer_budget_ms"),
+                        "timeout_exceeds_budget",
+                        format!(
+                            "lookup provider {:?} has before_answer_timeout_ms {} ms above profile {id:?}'s before_answer_budget_ms {} ms; all before_answer providers run in parallel from query start and this provider is effectively capped at {} ms",
+                            a.provider,
+                            lp.settings.before_answer_timeout_ms,
+                            ep.before_answer_budget_ms,
+                            ep.before_answer_budget_ms
+                        ),
+                    );
+                }
+                if !a.include_bundles.is_empty() || !a.exclude_bundles.is_empty() {
+                    let shared: Vec<&str> = m
+                        .profiles
+                        .iter()
+                        .filter(|(_, prof)| {
+                            prof.edge
+                                .lookup_providers
+                                .iter()
+                                .any(|other| other.provider == a.provider)
+                        })
+                        .map(|(pid, _)| pid.as_str())
+                        .collect();
+                    if shared.len() >= 2 {
+                        o.warn(
+                            e,
+                            id,
+                            Some("lookup_providers"),
+                            "shared_scope_restrictions",
+                            format!(
+                                "lookup provider {:?} is shared by profiles {} with per-profile scope restrictions; provider-level scope edits affect all attached profiles, so use separate providers if they need independent scopes",
+                                a.provider,
+                                shared.join(", ")
+                            ),
+                        );
+                    }
+                }
+            }
         }
         if !m.upstream_groups.contains_key(&ep.upstream_group) {
             o.err(
@@ -1501,11 +1692,18 @@ fn address_rules(o: &mut Out, id: &str, u: &UpstreamDef) {
     }
 }
 
-/// edge.md §6: presets fill `operator`, and a custom endpoint must set it.
+/// Presets fill `operator`, and a custom endpoint must set a lowercase provider identity.
 fn operator_rule(o: &mut Out, id: &str, u: &UpstreamDef) {
     let e = "upstream";
-    match u.operator.as_deref().map(str::trim) {
-        None | Some("") => o.err(
+    match u.operator.as_deref() {
+        None => o.err(
+            e,
+            id,
+            Some("operator"),
+            "operator_missing",
+            "set the operator who runs this upstream (cloudflare, quad9, lan, …)".into(),
+        ),
+        Some(op) if op.trim().is_empty() => o.err(
             e,
             id,
             Some("operator"),
@@ -1517,7 +1715,7 @@ fn operator_rule(o: &mut Out, id: &str, u: &UpstreamDef) {
             id,
             Some("operator"),
             "bad_operator",
-            "the operator is 1–64 of letters, digits, '.', '_' and '-'".into(),
+            "the operator is 1–64 of lowercase letters, digits, '.', '_' and '-'".into(),
         ),
         Some(_) => {}
     }
@@ -3150,7 +3348,20 @@ fn provider_rules(m: &Model, o: &mut Out) {
                 "transport follows the upstream group's members: leave it out".into(),
             );
         }
-        // The config against the module's `Config` (providers.md §1, §4): `${secret:name}`
+        // Self-test metadata (name, expect, cron) is persisted, shown in the API, and included in
+        // alerts, so it must never contain `${secret:...}` references.
+        if let Some(st) = p.config.get("self_test")
+            && !super::model::secret_refs_in(st).is_empty()
+        {
+            o.err(
+                e,
+                id,
+                Some("config.self_test"),
+                "secret_in_self_test",
+                "self_test cannot reference secrets".into(),
+            );
+        }
+        // The config against the module's `Config`: `${secret:name}`
         // references well formed, and the config parsing with placeholders in their place, so a
         // message never quotes a secret's value.
         if known
@@ -3281,6 +3492,54 @@ fn provider_rules(m: &Model, o: &mut Out) {
                     format!("secret {name:?} has no value yet"),
                 ),
             }
+        }
+        let mut attached_profiles: Vec<&str> = Vec::new();
+        let mut has_attachment_restrictions = false;
+        let mut clamped_profiles: Vec<(&str, u32)> = Vec::new();
+        for (pid, prof) in &m.profiles {
+            for att in &prof.edge.lookup_providers {
+                if att.provider != *id {
+                    continue;
+                }
+                attached_profiles.push(pid.as_str());
+                if !att.include_bundles.is_empty() || !att.exclude_bundles.is_empty() {
+                    has_attachment_restrictions = true;
+                }
+                if att.timing == LookupTiming::BeforeAnswer
+                    && p.settings.before_answer_timeout_ms > prof.edge.before_answer_budget_ms
+                {
+                    clamped_profiles.push((pid.as_str(), prof.edge.before_answer_budget_ms));
+                }
+            }
+        }
+        if !clamped_profiles.is_empty() {
+            let list: Vec<String> = clamped_profiles
+                .iter()
+                .map(|(pid, budget)| format!("{pid} ({budget} ms)"))
+                .collect();
+            o.warn(
+                e,
+                id,
+                Some("settings.before_answer_timeout_ms"),
+                "timeout_exceeds_budget",
+                format!(
+                    "before_answer_timeout_ms ({} ms) exceeds before_answer_budget_ms on profile(s) {}; all before_answer providers run in parallel from query start and are capped at min(before_answer_timeout_ms, before_answer_budget_ms)",
+                    p.settings.before_answer_timeout_ms,
+                    list.join(", ")
+                ),
+            );
+        }
+        if attached_profiles.len() >= 2 && has_attachment_restrictions {
+            o.warn(
+                e,
+                id,
+                Some("settings.scope"),
+                "shared_scope_restrictions",
+                format!(
+                    "lookup provider {id:?} is shared by profiles {} with per-profile scope restrictions; provider-level scope edits affect all attached profiles, so use separate providers if they need independent scopes",
+                    attached_profiles.join(", ")
+                ),
+            );
         }
     }
 }
