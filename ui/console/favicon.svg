@@ -1,0 +1,9 @@
+<svg width="32" height="32" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 34">
+  <style>
+    @media (prefers-color-scheme: dark) {
+      .shield { fill: #5ba6ff; }
+    }
+  </style>
+  <path class="shield" fill="#0968d5" d="M2 6 16 1l14 5v10c0 8-7 14-14 17C9 30 2 24 2 16z"/>
+  <path fill="#fff" d="M8 12l2.2-2.4 2.1 2.4v10l-2.1-1-2.2-2zm6-3 2.1-2.5 2.1 2.5v16l-2.1 1.5L14 25zm6 3 2.1-2.4 2.1 2.4v7l-2.1 2-2.1 1z"/>
+</svg>
