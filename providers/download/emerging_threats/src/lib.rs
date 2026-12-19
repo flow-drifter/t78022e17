@@ -535,7 +535,10 @@ impl DownloadModule for Module {
                 .as_ref()
                 .and_then(|p| p.archive_md5.as_deref())
                 .is_some_and(|prev_md5| prev_md5 == actual_md5)
-            && previous.as_ref().and_then(|p| p.ruleset_version.as_deref()) != version.as_deref();
+            && previous
+                .as_ref()
+                .and_then(|p| p.ruleset_version.as_deref())
+                .is_some_and(|prev_ver| Some(prev_ver) != version.as_deref());
         let (ruleset_version, version_etag, version_last_modified) = if stale_archive {
             let prev = previous.as_ref();
             (
