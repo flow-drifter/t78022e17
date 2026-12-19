@@ -1,13 +1,78 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { makeQueryClient } from "@/lib/query-client";
-import { mockApi, reply, type Call } from "@/test/mock-api";
+import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import { LiveApp } from "./app";
+import { buildLookupPayload, emptyLookupIntent, parseEdeInput, validateLookupDraft } from "./lookup-editor";
 
 function renderLive(path: string) {
   window.history.replaceState(null, "", path);
   const qc = makeQueryClient({ retry: false });
   return { qc, ...render(<LiveApp queryClient={qc} />) };
+}
+
+function dnsLookupSupportRoutes(
+  providerId: string,
+  opts: { cacheGeneration?: string; modules?: unknown[]; withGroup?: boolean } = {},
+): Route[] {
+  const emptyList = { items: [], next_cursor: null };
+  return [
+    { method: "GET", path: "/lookup-modules", pure: true, body: opts.modules ?? [] },
+    {
+      method: "GET",
+      path: "/upstream-groups",
+      pure: true,
+      body: opts.withGroup
+        ? {
+            items: [{ id: "g-dns", name: "DNS Group", upstreams: ["u-1"], strategy: "failover", optimistic: false, exclude: [], members: [] }],
+            next_cursor: null,
+          }
+        : emptyList,
+    },
+    {
+      method: "GET",
+      path: "/upstreams",
+      pure: true,
+      body: opts.withGroup
+        ? {
+            items: [{ id: "u-1", name: "DoT 1", protocol: "dot", ip: "9.9.9.9", port: 853, tls_host: "dns.quad9.net", operator: "quad9", block_page_ips: [] }],
+            next_cursor: null,
+          }
+        : emptyList,
+    },
+    { method: "GET", path: "/proxies", pure: true, body: emptyList },
+    { method: "GET", path: "/bundles", pure: true, body: emptyList },
+    { method: "GET", path: "/secrets", pure: true, body: emptyList },
+    { method: "GET", path: "/trust-stores", pure: true, body: emptyList },
+    { method: "GET", path: "/edges", pure: true, body: emptyList },
+    { method: "GET", path: "/logs", pure: true, body: emptyList },
+    {
+      method: "GET",
+      path: `/lookup-providers/${providerId}/status`,
+      pure: true,
+      body: {
+        provider: providerId,
+        module: "dns",
+        state: "active",
+        cache_generation: opts.cacheGeneration ?? "gen-1",
+        flush_state: "confirmed",
+        flush_history: [],
+        verdicts: 0,
+        blocks: 0,
+        queue: 0,
+        instances: [],
+        open_alerts: [],
+      },
+    },
+  ];
+}
+
+async function selectChoiceOption(label: string, optionName: string) {
+  fireEvent.click(screen.getByRole("combobox", { name: label }));
+  const opt = await screen.findByRole("option", { name: optionName });
+  fireEvent.pointerDown(opt);
+  fireEvent.pointerUp(opt);
+  fireEvent.click(opt);
 }
 
 describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup providers", () => {
@@ -1395,5 +1460,511 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     expect(window.location.pathname).toBe("/queries/q-dual");
     expect(screen.getByText(/clean · cached · 0 ms/i)).toBeInTheDocument();
     expect(screen.getByText(/block · 12 ms · score 8\.5 · \$\.risk >= 7/i)).toBeInTheDocument();
+  });
+
+  it("exposes EDE text and CNAME suffix, reorders overlapping DNS rules with stable IDs, supports cancel, and persists across reload", async () => {
+    const idBroad = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const idSpecific = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const idNoEde = "cccccccccccccccccccccccccccccccc";
+    const putBodies: Record<string, unknown>[] = [];
+
+    let storedState: Record<string, unknown> = {
+      id: "dns-overlap",
+      name: "Overlapping DNS",
+      module: "dns",
+      limits: { max_inflight: 16, rps: 10, burst: 50 },
+      cache: { max_mib: 8 },
+      config: {
+        servers: { group: "g-dns" },
+        qtype: "AAAA",
+        self_test: { name: "test.example", expect: "block", cron: "0 */6 * * *" },
+        rules: [
+          {
+            id: idBroad,
+            verdict: "block",
+            reason: "Broad EDE 15 block",
+            when: {
+              ede: [15],
+              ede_text: "blocked by policy",
+              cname_suffix: ["blockpage.example", "sinkhole.example"],
+            },
+          },
+          {
+            id: idSpecific,
+            verdict: "clean",
+            reason: "Policy exception",
+            when: {
+              rcode: ["NOERROR"],
+              ede: [15, 16],
+              ede_text: "allowlist override",
+              cname_suffix: ["safe.example"],
+            },
+          },
+          {
+            id: idNoEde,
+            verdict: "unknown",
+            reason: "No EDE NXDOMAIN",
+            when: {
+              rcode: ["NXDOMAIN"],
+              ede: "none",
+              soa: false,
+            },
+          },
+        ],
+      },
+    };
+
+    const api = mockApi([
+      {
+        method: "GET",
+        path: "/lookup-providers",
+        pure: true,
+        body: () => ({
+          items: [{ ...storedState, category: "security", cache_generation: "gen-o1" }],
+          next_cursor: null,
+        }),
+      },
+      ...dnsLookupSupportRoutes("dns-overlap", { cacheGeneration: "gen-o1", withGroup: true }),
+      {
+        method: "GET",
+        path: "/lookup-providers/dns-overlap/resolved",
+        pure: true,
+        body: () => ({
+          stored: structuredClone(storedState),
+          inherited: {},
+          effective: structuredClone({ ...storedState, category: "security" }),
+          provenance: {},
+          layers: [],
+        }),
+      },
+      {
+        method: "PUT",
+        path: "/lookup-providers/dns-overlap",
+        body: (c: Call) => {
+          const body = structuredClone(c.body as Record<string, unknown>);
+          putBodies.push(body);
+          storedState = body;
+          return { id: "dns-overlap", entity: body, warnings: [] };
+        },
+      },
+    ]);
+
+    const firstRender = renderLive("/lookups/dns-overlap/settings");
+
+    // All saved conditions including EDE text and CNAME suffix are visibly exposed.
+    expect(await screen.findByLabelText("Rule 1 EDE text")).toHaveValue("blocked by policy");
+    expect(screen.getByLabelText("Rule 1 CNAME suffix")).toHaveValue("blockpage.example, sinkhole.example");
+    expect(screen.getByLabelText("Rule 2 EDE text")).toHaveValue("allowlist override");
+    expect(screen.getByLabelText("Rule 2 CNAME suffix")).toHaveValue("safe.example");
+    expect(screen.getByLabelText("Rule 3 ede")).toHaveValue("none");
+    expect(screen.getByLabelText("Rule 3 EDE text")).toHaveValue("");
+    expect(screen.getByLabelText("Rule 3 CNAME suffix")).toHaveValue("");
+
+    // Boundary states for move buttons.
+    expect(screen.getByRole("button", { name: "Move rule 1 up" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Move rule 1 down" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Move rule 2 up" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Move rule 2 down" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Move rule 3 up" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Move rule 3 down" })).toBeDisabled();
+
+    // Cancel discards reordered rules, verdict changes, and condition edits without saving.
+    fireEvent.click(screen.getByRole("button", { name: "Move rule 2 up" }));
+    expect(screen.getByLabelText("Rule 1 EDE text")).toHaveValue("allowlist override");
+    expect(screen.getByLabelText("Rule 2 EDE text")).toHaveValue("blocked by policy");
+    await selectChoiceOption("Rule 1 verdict", "Block");
+    expect(screen.getByRole("combobox", { name: "Rule 1 verdict" })).toHaveTextContent("Block");
+    fireEvent.change(screen.getByLabelText("Rule 1 EDE text"), { target: { value: "temporary edit" } });
+    fireEvent.change(screen.getByLabelText("Rule 1 CNAME suffix"), { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+
+    expect(putBodies).toHaveLength(0);
+    expect(screen.getByLabelText("Rule 1 reason")).toHaveValue("Broad EDE 15 block");
+    expect(screen.getByRole("combobox", { name: "Rule 1 verdict" })).toHaveTextContent("Block");
+    expect(screen.getByLabelText("Rule 1 EDE text")).toHaveValue("blocked by policy");
+    expect(screen.getByLabelText("Rule 1 CNAME suffix")).toHaveValue("blockpage.example, sinkhole.example");
+    expect(screen.getByLabelText("Rule 2 reason")).toHaveValue("Policy exception");
+    expect(screen.getByRole("combobox", { name: "Rule 2 verdict" })).toHaveTextContent("Clean");
+    expect(screen.getByLabelText("Rule 2 EDE text")).toHaveValue("allowlist override");
+    expect(screen.getByLabelText("Rule 2 CNAME suffix")).toHaveValue("safe.example");
+
+    // Reorder overlapping rules so the specific clean rule precedes the broad block rule,
+    // change Rule 2's verdict, edit Rule 1's EDE/EDE text (with surrounding space)/CNAME suffix,
+    // and clear Rule 2's EDE text/CNAME suffix.
+    fireEvent.click(screen.getByRole("button", { name: "Move rule 2 up" }));
+    expect(screen.getByLabelText("Rule 1 reason")).toHaveValue("Policy exception");
+    expect(screen.getByLabelText("Rule 2 reason")).toHaveValue("Broad EDE 15 block");
+
+    await selectChoiceOption("Rule 2 verdict", "Unknown");
+
+    fireEvent.change(screen.getByLabelText("Rule 1 ede"), { target: { value: "0, 15, 65535" } });
+    fireEvent.change(screen.getByLabelText("Rule 1 EDE text"), { target: { value: " custom exception " } });
+    fireEvent.change(screen.getByLabelText("Rule 1 CNAME suffix"), { target: { value: "exempt.example, partner.example" } });
+    fireEvent.change(screen.getByLabelText("Rule 2 EDE text"), { target: { value: "" } });
+    fireEvent.change(screen.getByLabelText("Rule 2 CNAME suffix"), { target: { value: "" } });
+
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(putBodies).toHaveLength(1));
+
+    expect(putBodies[0]).toEqual({
+      id: "dns-overlap",
+      name: "Overlapping DNS",
+      module: "dns",
+      preset: null,
+      limits: { max_inflight: 16, rps: 10, burst: 50 },
+      cache: { max_mib: 8 },
+      config: {
+        servers: { group: "g-dns" },
+        qtype: "AAAA",
+        self_test: { name: "test.example", expect: "block", cron: "0 */6 * * *" },
+        rules: [
+          {
+            id: idSpecific,
+            verdict: "clean",
+            reason: "Policy exception",
+            when: {
+              rcode: ["NOERROR"],
+              ede: [0, 15, 65535],
+              ede_text: " custom exception ",
+              cname_suffix: ["exempt.example", "partner.example"],
+            },
+          },
+          {
+            id: idBroad,
+            verdict: "unknown",
+            reason: "Broad EDE 15 block",
+            when: {
+              ede: [15],
+            },
+          },
+          {
+            id: idNoEde,
+            verdict: "unknown",
+            reason: "No EDE NXDOMAIN",
+            when: {
+              rcode: ["NXDOMAIN"],
+              ede: "none",
+              soa: false,
+            },
+          },
+        ],
+      },
+    });
+
+    // Simulate a full page reload and verify persisted rule order, verdicts, and conditions.
+    firstRender.unmount();
+    renderLive("/lookups/dns-overlap/settings");
+
+    expect(await screen.findByLabelText("Rule 1 reason")).toHaveValue("Policy exception");
+    expect(screen.getByLabelText("Rule 1 ede")).toHaveValue("0, 15, 65535");
+    expect(screen.getByLabelText("Rule 1 EDE text")).toHaveValue(" custom exception ");
+    expect(screen.getByLabelText("Rule 1 CNAME suffix")).toHaveValue("exempt.example, partner.example");
+    expect(screen.getByRole("combobox", { name: "Rule 1 verdict" })).toHaveTextContent("Clean");
+
+    expect(screen.getByLabelText("Rule 2 reason")).toHaveValue("Broad EDE 15 block");
+    expect(screen.getByLabelText("Rule 2 ede")).toHaveValue("15");
+    expect(screen.getByLabelText("Rule 2 EDE text")).toHaveValue("");
+    expect(screen.getByLabelText("Rule 2 CNAME suffix")).toHaveValue("");
+    expect(screen.getByRole("combobox", { name: "Rule 2 verdict" })).toHaveTextContent("Unknown");
+
+    expect(screen.getByLabelText("Rule 3 reason")).toHaveValue("No EDE NXDOMAIN");
+    expect(screen.getByLabelText("Rule 3 ede")).toHaveValue("none");
+    expect(screen.getByRole("combobox", { name: "Rule 3 verdict" })).toHaveTextContent("Unknown");
+    expect(api.calls.filter((c) => c.method === "GET" && c.path === "/lookup-providers/dns-overlap/resolved").length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("rejects invalid EDE lists visibly on edit and create without silently changing meaning, preserves none/valid codes, and surfaces server rule errors", async () => {
+    const putBodies: Record<string, unknown>[] = [];
+    const postBodies: Record<string, unknown>[] = [];
+    let rejectNextPut = false;
+
+    const valRule = { id: "11111111111111111111111111111111", verdict: "block", when: { ede: [15] } };
+    const valStored = { id: "dns-val", name: "Validated DNS", module: "dns", config: { servers: { group: "g-dns" }, rules: [valRule] } };
+
+    mockApi([
+      {
+        method: "GET",
+        path: "/lookup-providers",
+        pure: true,
+        body: { items: [{ ...valStored, category: "security", cache_generation: "gen-v1" }], next_cursor: null },
+      },
+      ...dnsLookupSupportRoutes("dns-val", { cacheGeneration: "gen-v1", withGroup: true }),
+      {
+        method: "GET",
+        path: "/lookup-providers/dns-val/resolved",
+        pure: true,
+        body: { stored: valStored, inherited: {}, effective: valStored, provenance: {}, layers: [] },
+      },
+      {
+        method: "PUT",
+        path: "/lookup-providers/dns-val",
+        refuses: true,
+        body: (c: Call) => {
+          if (rejectNextPut) {
+            return reply(422, {
+              error: {
+                code: "invalid",
+                message: "invalid config",
+                issues: [
+                  {
+                    severity: "error",
+                    entity: "lookup_provider",
+                    id: "dns-val",
+                    field: "config",
+                    code: "bad_config",
+                    message: 'rules[0]: when.cname_suffix[0]: not a name: "a..b"',
+                  },
+                ],
+              },
+            });
+          }
+          const body = c.body as Record<string, unknown>;
+          putBodies.push(body);
+          return { id: "dns-val", entity: body, warnings: [] };
+        },
+      },
+      {
+        method: "POST",
+        path: "/lookup-providers",
+        body: (c: Call) => {
+          const body = c.body as Record<string, unknown>;
+          postBodies.push(body);
+          return { id: typeof body.id === "string" ? body.id : "new-dns", entity: body, warnings: [] };
+        },
+      },
+    ]);
+
+    renderLive("/lookups/dns-val/settings");
+    const edeInput = await screen.findByLabelText("Rule 1 ede");
+    // Single rule hides move buttons until a second rule exists.
+    expect(screen.queryByRole("button", { name: "Move rule 1 up" })).not.toBeInTheDocument();
+
+    // Invalid EDE lists are rejected visibly without issuing a PUT.
+    for (const bad of ["15, invalid", "15, 65536", "15, -1", "15, 1.5", "15, none", ",", "15,,16", "15, "]) {
+      fireEvent.change(edeInput, { target: { value: bad } });
+      fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+      await waitFor(() => expect(edeInput).toHaveAttribute("aria-invalid", "true"));
+      expect(document.querySelector(".field-error")).not.toBeNull();
+    }
+    expect(putBodies).toHaveLength(0);
+
+    // Cancel clears an active EDE validation error and restores the saved EDE value.
+    fireEvent.change(edeInput, { target: { value: "15, invalid" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(edeInput).toHaveAttribute("aria-invalid", "true"));
+    expect(edeInput).toHaveAttribute("aria-describedby", "rule-11111111111111111111111111111111-ede-error");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(edeInput).not.toHaveAttribute("aria-invalid");
+    expect(edeInput).toHaveValue("15");
+    expect(screen.queryByText("Changes not saved")).not.toBeInTheDocument();
+
+    // Adding a second rule clears a validation error and reveals move buttons.
+    fireEvent.change(edeInput, { target: { value: "15, invalid" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(edeInput).toHaveAttribute("aria-invalid", "true"));
+    fireEvent.click(screen.getByRole("button", { name: /Add rule/i }));
+    expect(edeInput).not.toHaveAttribute("aria-invalid");
+    expect(screen.queryByText("Changes not saved")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Move rule 1 down" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Remove rule 2" }));
+
+    // Core 422 server-side rule validation errors (e.g. bad cname_suffix) surface in Verdict rules.
+    rejectNextPut = true;
+    fireEvent.change(edeInput, { target: { value: "  NONE  " } });
+    fireEvent.change(screen.getByLabelText("Rule 1 CNAME suffix"), { target: { value: "a..b" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(
+      await screen.findByText('rules[0]: when.cname_suffix[0]: not a name: "a..b"', { selector: ".field-error" }),
+    ).toBeInTheDocument();
+
+    // Fixing cname_suffix saves with normalized explicit "none" EDE.
+    rejectNextPut = false;
+    fireEvent.change(screen.getByLabelText("Rule 1 CNAME suffix"), { target: { value: "block.example" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(putBodies).toHaveLength(1));
+    expect(putBodies[0]).toMatchObject({
+      config: {
+        rules: [
+          {
+            id: "11111111111111111111111111111111",
+            verdict: "block",
+            when: { ede: "none", cname_suffix: ["block.example"] },
+          },
+        ],
+      },
+    });
+
+    // New lookup provider dialog also rejects invalid EDE visibly without POST and saves valid EDE + conditions.
+    fireEvent.click(screen.getByRole("button", { name: /New lookup provider/i }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Custom Filter" } });
+    const newEde = within(dialog).getByLabelText("Rule 1 ede");
+    fireEvent.change(newEde, { target: { value: "15, invalid" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create provider" }));
+
+    await waitFor(() => expect(newEde).toHaveAttribute("aria-invalid", "true"));
+    expect(within(dialog).getByText("Could not create lookup provider")).toBeInTheDocument();
+    expect(postBodies).toHaveLength(0);
+
+    fireEvent.change(newEde, { target: { value: "15, 16" } });
+    expect(newEde).not.toHaveAttribute("aria-invalid");
+    fireEvent.change(within(dialog).getByLabelText("Rule 1 EDE text"), { target: { value: "blocked" } });
+    fireEvent.change(within(dialog).getByLabelText("Rule 1 CNAME suffix"), { target: { value: "sink.example" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create provider" }));
+
+    await waitFor(() => expect(postBodies).toHaveLength(1));
+    expect(postBodies[0]).toMatchObject({
+      id: "custom-filter",
+      name: "Custom Filter",
+      module: "dns",
+      config: {
+        rules: [
+          {
+            verdict: "block",
+            when: {
+              rcode: ["NXDOMAIN"],
+              ede: [15, 16],
+              ede_text: "blocked",
+              cname_suffix: ["sink.example"],
+            },
+          },
+        ],
+      },
+    });
+  });
+
+  it("parses EDE conditions strictly and never silently drops invalid entries in buildLookupPayload", () => {
+    expect(parseEdeInput("")).toEqual({ kind: "empty" });
+    expect(parseEdeInput("   ")).toEqual({ kind: "empty" });
+    expect(parseEdeInput("none")).toEqual({ kind: "none" });
+    expect(parseEdeInput("  NONE ")).toEqual({ kind: "none" });
+    expect(parseEdeInput("0, 15, 65535")).toEqual({ kind: "codes", codes: [0, 15, 65535] });
+
+    for (const bad of ["15, invalid", "65536", "-1", "1.5", "0x10", "1e2", "15, none", "none, 15", ",", "15,", ",15", "15,,16"]) {
+      expect(parseEdeInput(bad).kind).toBe("invalid");
+    }
+    const tooMany = Array.from({ length: 65 }, (_, i) => String(i)).join(", ");
+    expect(parseEdeInput(tooMany).kind).toBe("invalid");
+
+    const draft = {
+      ...emptyLookupIntent("dns"),
+      name: "Strict DNS",
+      rulesDraft: [
+        {
+          id: "11111111111111111111111111111111",
+          verdict: "block" as const,
+          reason: "",
+          rcode: "",
+          ede: "15, invalid",
+          ede_text: "",
+          answers_in: "",
+          cname_suffix: "",
+          soa: "" as const,
+        },
+      ],
+    };
+    const validation = validateLookupDraft(draft);
+    expect(validation).not.toBeNull();
+    expect(validation?.fields["config.rules.0.ede"]).toMatch(/invalid/i);
+
+    const payload = buildLookupPayload("strict-dns", draft);
+    const rules = (payload.config as { rules: Array<{ when: { ede?: unknown } }> }).rules;
+    expect(rules[0]?.when.ede).toBe("15, invalid");
+  });
+
+  it("preserves preset rule IDs when reordering inherited DNS rules and clears EDE errors on Reset rules to preset", async () => {
+    const idFirst = "d0a90000000040008000000000000001";
+    const idSecond = "d0a90000000040008000000000000002";
+    const putBodies: Record<string, unknown>[] = [];
+    const presetRules = [
+      { id: idFirst, verdict: "block", reason: "Blocked (EDE 15)", when: { ede: [15] } },
+      { id: idSecond, verdict: "unknown", reason: "No EDE NXDOMAIN", when: { rcode: ["NXDOMAIN"], ede: "none", soa: false } },
+    ];
+
+    const presetStored = { id: "q9-rules", name: "Quad9 Rules", module: "dns", preset: { id: "quad9", params: { transport: "dot" } } };
+    const presetEffective = { ...presetStored, category: "security", config: { qtype: "A", rules: presetRules } };
+
+    mockApi([
+      {
+        method: "GET",
+        path: "/lookup-providers",
+        pure: true,
+        body: { items: [{ ...presetEffective, cache_generation: "gen-q9r" }], next_cursor: null },
+      },
+      ...dnsLookupSupportRoutes("q9-rules", {
+        cacheGeneration: "gen-q9r",
+        modules: [{ id: "dns", title: "DNS", presets: [{ id: "quad9", title: "Quad9" }] }],
+      }),
+      {
+        method: "GET",
+        path: "/lookup-providers/q9-rules/resolved",
+        pure: true,
+        body: { stored: presetStored, inherited: {}, effective: presetEffective, provenance: {}, layers: [] },
+      },
+      {
+        method: "POST",
+        path: "/lookup-modules/dns/resolve",
+        pure: true,
+        body: {
+          stored: {},
+          inherited: {},
+          effective: {
+            category: "security",
+            config: { qtype: "A", rules: presetRules },
+          },
+          provenance: {},
+          layers: [],
+        },
+      },
+      {
+        method: "PUT",
+        path: "/lookup-providers/q9-rules",
+        body: (c: Call) => {
+          const body = c.body as Record<string, unknown>;
+          putBodies.push(body);
+          return { id: "q9-rules", entity: body, warnings: [] };
+        },
+      },
+    ]);
+
+    renderLive("/lookups/q9-rules/settings");
+    const ede1 = await screen.findByLabelText("Rule 1 ede");
+    expect(ede1).toHaveValue("15");
+
+    // Entering an invalid EDE then clicking "Reset rules to preset" clears the validation error and restores preset rules.
+    fireEvent.change(ede1, { target: { value: "15, invalid" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(ede1).toHaveAttribute("aria-invalid", "true"));
+    fireEvent.click(screen.getByRole("button", { name: "Reset rules to preset" }));
+    expect(screen.getByLabelText("Rule 1 ede")).toHaveValue("15");
+    expect(screen.getByLabelText("Rule 1 ede")).not.toHaveAttribute("aria-invalid");
+    expect(screen.queryByText("Changes not saved")).not.toBeInTheDocument();
+
+    // Moving an inherited preset rule without prior edits preserves the preset's stable rule IDs and sparse intent.
+    fireEvent.click(screen.getByRole("button", { name: "Move rule 2 up" }));
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(putBodies).toHaveLength(1));
+    expect(putBodies[0]).toEqual({
+      id: "q9-rules",
+      name: "Quad9 Rules",
+      module: "dns",
+      preset: { id: "quad9", params: { transport: "dot" } },
+      config: {
+        rules: [
+          {
+            id: idSecond,
+            verdict: "unknown",
+            reason: "No EDE NXDOMAIN",
+            when: { rcode: ["NXDOMAIN"], ede: "none", soa: false },
+          },
+          {
+            id: idFirst,
+            verdict: "block",
+            reason: "Blocked (EDE 15)",
+            when: { ede: [15] },
+          },
+        ],
+      },
+    });
   });
 });
