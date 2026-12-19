@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { makeQueryClient } from "@/lib/query-client";
 import { qk } from "@/api/queries/keys";
@@ -816,6 +816,137 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
         "the MISP server refused the request (HTTP 403): It is not possible to use this Auth key from your IP address\\nline2",
       ),
     ).toBeInTheDocument();
+  });
+
+  it("links details.provider as a Lookup provider only for lookup-provider alerts, not feed alerts", async () => {
+    const makeAlert = (overrides: {
+      id: number;
+      kind: string;
+      dedupe_key: string;
+      title: string;
+      area: "health" | "lists";
+      severity?: "info" | "warning";
+      feed?: string | null;
+      feed_provider?: string | null;
+      details: Record<string, unknown>;
+    }) => ({
+      type: "operational" as const,
+      severity: "warning" as const,
+      edge: null,
+      bundle: null,
+      feed: null,
+      feed_provider: null,
+      first_seen: "2026-11-24T01:00:00Z",
+      last_seen: "2026-11-24T02:00:00Z",
+      count: 1,
+      state: "open" as const,
+      resolved_by_hand: false,
+      ...overrides,
+    });
+
+    const allAlerts = [
+      makeAlert({
+        id: 304,
+        kind: "feed_down",
+        dedupe_key: "feed_down:misp-feed",
+        title: "Feed MISP threat list: every check has failed for an hour",
+        area: "health",
+        feed: "misp-feed",
+        feed_provider: "misp",
+        details: { since: "2026-11-24T01:00:00Z", last_error: "HTTP 502", file_gone: false, provider: "misp" },
+      }),
+      makeAlert({
+        id: 305,
+        kind: "feed_added",
+        dedupe_key: "feed_added:oisd-new",
+        title: "New feed OISD: review it for bundles",
+        area: "lists",
+        severity: "info",
+        feed: "oisd-new",
+        feed_provider: "oisd",
+        details: { provider: "oisd", file: "big.txt" },
+      }),
+      makeAlert({
+        id: 306,
+        kind: "feed_limit_reached",
+        dedupe_key: "feed_limit_reached:oisd",
+        title: "Feed provider oisd: 2 selected files got no feed, the configuration's feed limit (100) is reached",
+        area: "lists",
+        feed_provider: "oisd",
+        details: { provider: "oisd", limit: 100, feeds: 100, skipped: 2, files: ["a.txt", "b.txt"] },
+      }),
+      makeAlert({
+        id: 307,
+        kind: "lookup_provider_auth_failed",
+        dedupe_key: "lookup_provider_auth_failed:q9",
+        title: "Lookup provider q9 credentials failed",
+        area: "health",
+        details: { provider: "q9", failed_on_core: true, failed_on_edges: [], retry_at: null },
+      }),
+      makeAlert({
+        id: 308,
+        kind: "lookup_self_test_failed",
+        dedupe_key: "lookup_self_test_failed:q9",
+        title: "Lookup provider q9 failed its self-test twice",
+        area: "health",
+        details: {
+          provider: "q9",
+          provider_name: "Quad9",
+          name: "test.example",
+          expect: "block",
+          result: "wrong",
+          verdict: "allow",
+        },
+      }),
+    ];
+    mockApi([
+      { method: "GET", path: "/alerts", body: { items: allAlerts, next_cursor: null } },
+      { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
+      ...allAlerts.map((alert) => ({
+        method: "GET" as const,
+        path: `/alerts/${alert.id}`,
+        body: { alert, history: [], history_dropped: 0 },
+      })),
+    ]);
+
+    async function renderInspector(alertId: number) {
+      const rendered = renderLive(`/alerts/${alertId}`);
+      await screen.findByText("Related items");
+      const inspector = rendered.container.querySelector<HTMLElement>(".inspector");
+      expect(inspector).not.toBeNull();
+      return { rendered, inspector: inspector! };
+    }
+
+    for (const [id, provider, feed] of [
+      [304, "misp", "misp-feed"],
+      [305, "oisd", "oisd-new"],
+      [306, "oisd", null],
+    ] as const) {
+      const view = await renderInspector(id);
+      expect(within(view.inspector).getByRole("link", { name: new RegExp(`${provider}.*Feed provider`, "i") })).toHaveAttribute(
+        "href",
+        `/providers/${provider}`,
+      );
+      if (feed) {
+        expect(within(view.inspector).getByRole("link", { name: new RegExp(`${feed}.*Feed$`, "i") })).toHaveAttribute(
+          "href",
+          `/feeds/${feed}`,
+        );
+      }
+      expect(within(view.inspector).queryByRole("link", { name: /Lookup provider/i })).not.toBeInTheDocument();
+      expect(view.inspector.querySelector('a[href^="/lookups/"]')).toBeNull();
+      view.rendered.unmount();
+    }
+
+    for (const id of [307, 308]) {
+      const view = await renderInspector(id);
+      expect(within(view.inspector).getByRole("link", { name: /q9.*Lookup provider/i })).toHaveAttribute(
+        "href",
+        "/lookups/q9",
+      );
+      expect(within(view.inspector).queryByRole("link", { name: /Feed provider/i })).not.toBeInTheDocument();
+      view.rendered.unmount();
+    }
   });
 
   it("includes resolved alerts, alert IDs, bundles and lookups in live global search with contiguous groups", async () => {

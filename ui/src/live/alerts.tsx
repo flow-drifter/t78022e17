@@ -81,6 +81,12 @@ const SECURITY_TRAFFIC_KINDS = new Set([
   "wire_mismatch",
 ]);
 
+const LOOKUP_PROVIDER_KINDS = new Set([
+  "lookup_provider_down",
+  "lookup_provider_auth_failed",
+  "lookup_self_test_failed",
+]);
+
 const MAX_BULK_RESOLVE = 1_000;
 
 interface BulkResolveResponse {
@@ -463,6 +469,11 @@ interface StructuredAlertDetails {
 function asAlertDetails(details: unknown): StructuredAlertDetails {
   if (!details || typeof details !== "object" || Array.isArray(details)) return {};
   return details;
+}
+
+function lookupProviderIdOf(alert: Alert, details: StructuredAlertDetails): string | undefined {
+  if (!LOOKUP_PROVIDER_KINDS.has(alert.kind)) return undefined;
+  return typeof details.provider === "string" && details.provider.length > 0 ? details.provider : undefined;
 }
 
 function alertStepsList(steps: string | string[] | undefined): string[] {
@@ -1038,20 +1049,20 @@ function SecurityAlertSection({
 function AlertRelatedItems({
   alert,
   edges,
-  providerId,
+  lookupProviderId,
   isCrosscheckPaused,
   go,
 }: Readonly<{
   alert: Alert;
   edges: EdgeView[] | undefined;
-  providerId: string | undefined;
+  lookupProviderId: string | undefined;
   isCrosscheckPaused: boolean;
   go: Go;
 }>) {
   const hasRelated = Boolean(
     alert.edge ||
       alert.bundle ||
-      providerId ||
+      lookupProviderId ||
       isCrosscheckPaused ||
       alert.feed ||
       alert.feed_provider ||
@@ -1080,12 +1091,12 @@ function AlertRelatedItems({
           icon={<Layers size={16} />}
         />
       )}
-      {providerId && (
+      {lookupProviderId && (
         <LinkRow
           go={go}
           page="lookups"
-          id={providerId}
-          label={escapeControl(providerId)}
+          id={lookupProviderId}
+          label={escapeControl(lookupProviderId)}
           meta="Lookup provider"
           icon={<Radar size={16} />}
         />
@@ -1148,7 +1159,7 @@ function GenericAlertSummary({
   const edge = edges?.find((e) => e.id === alert.edge);
   const d = asAlertDetails(alert.details);
   const lastError = typeof d.last_error === "string" && d.last_error.length > 0 ? d.last_error : undefined;
-  const providerId = typeof d.provider === "string" ? d.provider : undefined;
+  const lookupProviderId = lookupProviderIdOf(alert, d);
   const isCrosscheckPaused = alert.kind === "crosscheck_paused";
   const rows: FactRow[] = [
     { label: "Kind", value: escapeControl(kindInfo?.title || alert.kind) },
@@ -1183,7 +1194,7 @@ function GenericAlertSummary({
       <AlertRelatedItems
         alert={alert}
         edges={edges}
-        providerId={providerId}
+        lookupProviderId={lookupProviderId}
         isCrosscheckPaused={isCrosscheckPaused}
         go={go}
       />
