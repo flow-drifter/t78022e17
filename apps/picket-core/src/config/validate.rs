@@ -2696,10 +2696,13 @@ fn feed_provider_rules(m: &Model, o: &mut Out) {
         {
             o.err(e, id, Some("config"), "bad_config", msg);
         }
-        // Triggers: SQS `min_interval` allows 0s–7d; other `min_interval` and SQS `backstop`
-        // stay in 1m–7d.
+        // Triggers: SQS `min_interval` allows 0s–7d for modules that opt into
+        // `DownloadModule::receives_sqs_messages()`; all other `min_interval` and SQS `backstop`
+        // values stay in 1m–7d.
         let min_interval = p.trigger.min_interval();
-        if matches!(p.trigger, Trigger::Sqs { .. }) {
+        if matches!(p.trigger, Trigger::Sqs { .. })
+            && module.as_ref().is_some_and(|md| md.receives_sqs_messages())
+        {
             if !is_valid_sqs_min_interval(min_interval) {
                 o.err(
                     e,

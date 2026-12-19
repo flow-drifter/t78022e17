@@ -365,6 +365,7 @@ impl PreparedSqs {
         cfg: &RunConfig,
         sqs: &SqsConfig,
         module_config: &Value,
+        receives_sqs_messages: bool,
         base: &HttpOptions,
         env: &Env,
     ) -> Result<Self> {
@@ -386,8 +387,12 @@ impl PreparedSqs {
         for (i, cond) in sqs.conditions.iter().enumerate() {
             conditions.push(sqs::condition(cond).map_err(|why| anyhow!("sqs.match[{i}]: {why}"))?);
         }
-        if !is_valid_sqs_min_interval(sqs.min_interval) {
-            bail!("sqs.min_interval must be 0s–7d");
+        if receives_sqs_messages {
+            if !is_valid_sqs_min_interval(sqs.min_interval) {
+                bail!("sqs.min_interval must be 0s–7d");
+            }
+        } else if !is_valid_trigger_interval(sqs.min_interval) {
+            bail!("sqs.min_interval must be 1m–7d");
         }
         if !is_valid_trigger_interval(sqs.backstop) {
             bail!("sqs.backstop must be 1m–7d");

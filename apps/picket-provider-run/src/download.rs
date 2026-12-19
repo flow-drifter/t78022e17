@@ -70,7 +70,16 @@ impl Provider {
         let sqs = if with_sqs {
             cfg.sqs
                 .as_ref()
-                .map(|s| PreparedSqs::new(&cfg, s, &stored, &runner.http, &runner.env))
+                .map(|s| {
+                    PreparedSqs::new(
+                        &cfg,
+                        s,
+                        &stored,
+                        m.receives_sqs_messages(),
+                        &runner.http,
+                        &runner.env,
+                    )
+                })
                 .transpose()?
         } else {
             None
