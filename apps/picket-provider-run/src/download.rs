@@ -5,20 +5,26 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use jiff::Timestamp;
+use picket_core::clock::Clock;
+use picket_core::config::model::Trigger;
+use picket_core::feeds::schedule;
 use picket_download::client::Http;
 use picket_download::{
     CheckError, CheckOutcome, Ctx, DownloadModule, FeedFormat, FileCheck, LastRun, ProviderCheck,
 };
 use picket_provider_sdk::secrets::redact_resolved;
 use serde_json::Value;
+use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{FileSpec, Prepared, RunConfig};
+use crate::config::{FileSpec, Prepared, PreparedSqs, RunConfig};
 use crate::db;
+use crate::sqs;
 use crate::store::RunStore;
 use crate::{Runner, say};
 
@@ -32,16 +38,28 @@ struct Provider {
     prepared: Prepared,
     http: Arc<Http>,
     max_download: u64,
+    sqs: Option<PreparedSqs>,
 }
 
 impl Provider {
-    fn new(runner: &Runner, module: &str, config: &Path) -> Result<Self> {
+    fn new(
+        runner: &Runner,
+        module: &str,
+        config: &Path,
+        with_sqs: bool,
+        every: Option<Duration>,
+    ) -> Result<Self> {
         let m = runner
             .modules
             .downloads
             .get(module)
             .ok_or_else(|| anyhow!("{module:?} is not a download module ({})", ids(runner)))?;
         let cfg = RunConfig::load(config)?;
+        if with_sqs && cfg.sqs.is_some() && every.is_some() {
+            bail!(
+                "cannot use --every with an sqs trigger in the config; set sqs.backstop for the fallback interval"
+            );
+        }
         // Checked and normalized as core does on save, with the references in place.
         let stored = m
             .normalize_config(&cfg.config)
@@ -49,6 +67,14 @@ impl Provider {
             .config;
         let files = files_of(m.as_ref(), &stored, &cfg.files)?;
         let prepared = Prepared::new(&cfg, &stored, &runner.http, &runner.env)?;
+        let sqs = if with_sqs {
+            cfg.sqs
+                .as_ref()
+                .map(|s| PreparedSqs::new(&cfg, s, &stored, &runner.http, &runner.env))
+                .transpose()?
+        } else {
+            None
+        };
         let http = Arc::new(Http::new(prepared.http.clone()).context("cannot build the HTTP client")?);
         Ok(Self {
             id: cfg.provider.clone().unwrap_or_else(|| m.id().to_owned()),
@@ -58,6 +84,7 @@ impl Provider {
             prepared,
             http,
             max_download: u64::from(cfg.max_download_mib) * 1024 * 1024,
+            sqs,
         })
     }
 
@@ -65,12 +92,13 @@ impl Provider {
     fn ctx(
         &self,
         staging: &Path,
+        clock: &Clock,
         cancel: CancellationToken,
         last_ok: Option<Timestamp>,
         store: Option<&Arc<RunStore>>,
     ) -> Ctx {
         let ctx = Ctx::new(self.http.clone(), &self.id, staging, self.max_download, cancel)
-            .with_now(Timestamp::now(), last_ok);
+            .with_now(clock.now(), last_ok);
         match store {
             Some(s) => ctx.with_store(s.clone()),
             None => ctx,
@@ -192,12 +220,18 @@ pub async fn check(
     stage_dir: Option<PathBuf>,
     out: &mut (dyn Write + Send),
 ) -> Result<()> {
-    let p = Provider::new(runner, module, config)?;
+    let p = Provider::new(runner, module, config, false, None)?;
     let stage_dir = stage_dir.unwrap_or_else(std::env::temp_dir);
     say(out, format_args!("route: {}", p.prepared.route))?;
     // No database, so no provider store: a module that needs one fails here (`collect` keeps
     // one).
-    let ctx = p.ctx(&stage_dir, runner.shutdown.child_token(), None, None);
+    let ctx = p.ctx(
+        &stage_dir,
+        &runner.clock,
+        runner.shutdown.child_token(),
+        None,
+        None,
+    );
     let (result, cooldown) = p.check(ctx, None, vec![None; p.files.len()]).await;
     if let Some(until) = cooldown {
         say(out, format_args!("cooldown: until {until}"))?;
@@ -272,8 +306,8 @@ fn outcome_of_error(e: &CheckError) -> String {
     }
 }
 
-/// `collect`: a check now, then one each `every` (without it, only the one), each file's lines
-/// recorded in `db`.
+/// `collect`: a check now, then one each `every` (or driven by an SQS trigger when `sqs` is set
+/// in the config; without either, only the one), each file's lines recorded in `db`.
 pub async fn collect(
     runner: &Runner,
     module: &str,
@@ -282,17 +316,18 @@ pub async fn collect(
     every: Option<Duration>,
     out: &mut (dyn Write + Send),
 ) -> Result<()> {
-    let p = Provider::new(runner, module, config)?;
+    let mut p = Provider::new(runner, module, config, true, every)?;
     if p.files.is_empty() {
         bail!(
             "name the files to collect in the config's `files` (`check` without them lists the provider's files)"
         );
     }
+    let sqs_cfg = p.sqs.take();
     let mut conn = db::open(db_path)?;
     let location = p.module.epoch_key(&p.stored);
     // One transaction: a file refused here leaves the database bound as it was.
     let moved = {
-        let tx = conn.transaction()?;
+        let tx = db::write_tx(&mut conn)?;
         let moved = db::bind_provider(&tx, p.module.id(), &location)?;
         for (file, format) in &p.files {
             db::ensure_file(&tx, file, *format)?;
@@ -312,15 +347,26 @@ pub async fn collect(
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or(Path::new("."))
         .to_path_buf();
-    let store = RunStore::open(db_path, &p.id)?;
+    let clock = Arc::clone(&runner.clock);
+    let store = RunStore::open(db_path, &p.id, Arc::clone(&clock))?;
     let shutdown = runner.shutdown.clone();
+    if let Some(sqs_cfg) = sqs_cfg {
+        return collect_sqs(
+            &p, sqs_cfg, conn, db_path, &staging, &store, &clock, shutdown, out,
+        )
+        .await;
+    }
     loop {
-        let started = Timestamp::now();
-        let (next_conn, wait) = run_once(&p, conn, &staging, &store, shutdown.child_token(), out).await?;
+        let started = clock.now();
+        let (next_conn, outcome) =
+            run_once(&p, conn, &staging, &store, &clock, shutdown.child_token(), out).await?;
         conn = next_conn;
+        let RunOutcome::Done { wait, .. } = outcome else {
+            return Ok(());
+        };
         let Some(every) = every else {
             // Tasks the check made due at once run before the one check's run ends.
-            maintain_due(&p, &staging, &store, shutdown.child_token(), out).await?;
+            maintain_due(&p, &staging, &store, &clock, shutdown.child_token(), out).await?;
             return Ok(());
         };
         let mut next = started + jiff::SignedDuration::try_from(every)?;
@@ -330,18 +376,224 @@ pub async fn collect(
         say(out, format_args!("next check: {next}"))?;
         // Until the next check, the provider's maintenance tasks as they fall due.
         loop {
-            let task = maintain_due(&p, &staging, &store, shutdown.child_token(), out).await?;
+            let task = maintain_due(&p, &staging, &store, &clock, shutdown.child_token(), out).await?;
+            let now = clock.now();
             let wake = task.map_or(next, |t| t.min(next));
-            let sleep = Duration::try_from(wake.duration_since(Timestamp::now())).unwrap_or(Duration::ZERO);
+            if wake <= now {
+                if now >= next {
+                    break;
+                }
+                continue;
+            }
+            let sleep = Duration::try_from(wake.duration_since(now)).unwrap_or(Duration::ZERO);
+            let deadline = clock.instant() + sleep;
             tokio::select! {
                 () = shutdown.cancelled() => return Ok(()),
-                () = tokio::time::sleep(sleep) => {}
+                () = clock.sleep_until(deadline) => {}
             }
-            if wake >= next {
+            if clock.now() >= next {
                 break;
             }
         }
     }
+}
+
+/// Marks a provider check in flight while held; clearing the flag and notifying the SQS poller on
+/// drop ensures polling resumes immediately after the check commits.
+struct CheckGuard<'a> {
+    checking: &'a AtomicBool,
+    checked: &'a Notify,
+}
+
+impl<'a> CheckGuard<'a> {
+    fn enter(checking: &'a AtomicBool, checked: &'a Notify) -> Self {
+        checking.store(true, Ordering::Release);
+        Self { checking, checked }
+    }
+}
+
+impl Drop for CheckGuard<'_> {
+    fn drop(&mut self) {
+        self.checking.store(false, Ordering::Release);
+        self.checked.notify_waiters();
+    }
+}
+
+fn drain_events(events: &mut mpsc::Receiver<String>, out: &mut (dyn Write + Send)) -> Result<()> {
+    while let Ok(line) = events.try_recv() {
+        say(out, format_args!("{line}"))?;
+    }
+    Ok(())
+}
+
+fn next_sqs_due(
+    trigger: &Trigger,
+    now: Timestamp,
+    last_check: Option<Timestamp>,
+    has_nudge: bool,
+    failures: u32,
+    wait: Option<Timestamp>,
+) -> Timestamp {
+    let trigger_next = schedule::trigger_next(trigger, now, last_check);
+    let asks: Vec<Timestamp> = if failures > 0 {
+        schedule::feed_ask(&schedule::Inputs {
+            now,
+            schedule: trigger,
+            last_check,
+            failures,
+            expires_s: None,
+            last_download: None,
+            learner: None,
+            cost_factor: 1.0,
+        })
+        .into_iter()
+        .collect()
+    } else {
+        Vec::new()
+    };
+    let mut due = schedule::provider_due(&schedule::ProviderDue {
+        now,
+        trigger,
+        last_check,
+        asks,
+        trigger_next,
+        globs: false,
+        now_wanted: has_nudge,
+    });
+    if let Some(until) = wait {
+        due = due.max(until);
+    }
+    due
+}
+
+/// SQS-triggered `collect` loop: polls SQS concurrently, runs downloads on matching messages
+/// (respecting `min_interval`) and on `backstop` when idle, and runs maintenance tasks as due.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "wires the prepared provider, SQS config, SQLite state, clock, shutdown token, and output"
+)]
+async fn collect_sqs(
+    p: &Provider,
+    sqs_cfg: PreparedSqs,
+    mut conn: rusqlite::Connection,
+    db_path: &Path,
+    staging: &Path,
+    store: &Arc<RunStore>,
+    clock: &Arc<Clock>,
+    shutdown: CancellationToken,
+    out: &mut (dyn Write + Send),
+) -> Result<()> {
+    let poll_conn = db::open(db_path)?;
+    say(out, format_args!("sqs route: {}", sqs_cfg.route))?;
+    let trigger = Trigger::Sqs {
+        queue: String::new(),
+        conditions: Vec::new(),
+        backstop: sqs_cfg.backstop,
+        min_interval: sqs_cfg.min_interval,
+    };
+    let checking = Arc::new(AtomicBool::new(false));
+    let checked = Arc::new(Notify::new());
+    let nudged = Arc::new(Notify::new());
+    let (events_tx, mut events_rx) = mpsc::channel(128);
+    let poll_cancel = shutdown.child_token();
+    let poller = tokio::spawn(sqs::run(
+        sqs_cfg.client,
+        sqs_cfg.queue_url,
+        sqs_cfg.conditions,
+        poll_conn,
+        Arc::clone(clock),
+        poll_cancel.clone(),
+        Arc::clone(&checking),
+        Arc::clone(&checked),
+        Arc::clone(&nudged),
+        events_tx,
+    ));
+
+    let result: Result<()> = async {
+        let mut failures = 0u32;
+        let mut wait: Option<Timestamp> = None;
+        let mut last_announced: Option<Timestamp> = None;
+        let mut events_open = true;
+        loop {
+            drain_events(&mut events_rx, out)?;
+            if shutdown.is_cancelled() {
+                return Ok(());
+            }
+            // Register the wake notification before reading `nudged_at` so a concurrent nudge
+            // committed during this check cannot be missed.
+            let wake_nudge = nudged.notified();
+            tokio::pin!(wake_nudge);
+            wake_nudge.as_mut().enable();
+
+            let now = clock.now();
+            let (last_check, nudged_at) = db::schedule_state(&conn)?;
+            let due = next_sqs_due(&trigger, now, last_check, nudged_at.is_some(), failures, wait);
+            if due <= now {
+                let guard = CheckGuard::enter(&checking, &checked);
+                let (next_conn, outcome) =
+                    run_once(p, conn, staging, store, clock, shutdown.child_token(), out).await?;
+                conn = next_conn;
+                drop(guard);
+                last_announced = None;
+                drain_events(&mut events_rx, out)?;
+                if shutdown.is_cancelled() {
+                    return Ok(());
+                }
+                match outcome {
+                    RunOutcome::Cancelled => return Ok(()),
+                    RunOutcome::Done {
+                        failed,
+                        wait: next_wait,
+                    } => {
+                        failures = if failed { failures.saturating_add(1) } else { 0 };
+                        wait = next_wait;
+                    }
+                }
+                let _ = maintain_due(p, staging, store, clock, shutdown.child_token(), out).await?;
+                continue;
+            }
+
+            let next_task = maintain_due(p, staging, store, clock, shutdown.child_token(), out).await?;
+            drain_events(&mut events_rx, out)?;
+            if shutdown.is_cancelled() {
+                return Ok(());
+            }
+            let now = clock.now();
+            let (last_check, nudged_at) = db::schedule_state(&conn)?;
+            let due = next_sqs_due(&trigger, now, last_check, nudged_at.is_some(), failures, wait);
+            if last_announced != Some(due) {
+                say(out, format_args!("next check: {due}"))?;
+                last_announced = Some(due);
+            }
+            let wake = next_task.map_or(due, |t| t.min(due));
+            if wake <= now {
+                continue;
+            }
+            let sleep = Duration::try_from(wake.duration_since(now)).unwrap_or(Duration::ZERO);
+            let deadline = clock.instant() + sleep;
+            tokio::select! {
+                () = shutdown.cancelled() => return Ok(()),
+                line = events_rx.recv(), if events_open => match line {
+                    Some(line) => say(out, format_args!("{line}"))?,
+                    None => events_open = false,
+                },
+                () = &mut wake_nudge => {}
+                () = clock.sleep_until(deadline) => {}
+            }
+        }
+    }
+    .await;
+
+    poll_cancel.cancel();
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "poller task exits on cancellation; join error is not actionable during shutdown"
+    )]
+    let _ = poller.await;
+    if result.is_ok() {
+        drain_events(&mut events_rx, out)?;
+    }
+    result
 }
 
 /// Runs the provider's maintenance tasks due now, as core does (`DownloadModule::maintain`), each
@@ -350,21 +602,28 @@ async fn maintain_due(
     p: &Provider,
     staging: &Path,
     store: &Arc<RunStore>,
+    clock: &Clock,
     cancel: CancellationToken,
     out: &mut (dyn Write + Send),
 ) -> Result<Option<Timestamp>> {
-    for task in store.due(Timestamp::now())? {
+    for task in store.due(clock.now())? {
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
         // Read at each start: an earlier task's run takes its time.
-        let Some((lease, rev)) = store.lease(&task, Timestamp::now())? else {
+        let Some((lease, rev)) = store.lease(&task, clock.now())? else {
             continue;
         };
-        let ctx = p.ctx(staging, cancel.clone(), None, Some(store));
+        let ctx = p.ctx(staging, clock, cancel.clone(), None, Some(store));
         let r = tokio::time::timeout(
             picket_core::feeds::upkeep::DEADLINE,
             p.module.maintain(&ctx, &p.prepared.config, &task),
         )
         .await
         .unwrap_or_else(|_| Err(anyhow!("the task timed out")));
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
         match r {
             Ok(()) => {
                 store.succeeded(&task, rev, &lease)?;
@@ -384,24 +643,34 @@ async fn maintain_due(
     store.next()
 }
 
+enum RunOutcome {
+    Cancelled,
+    Done { failed: bool, wait: Option<Timestamp> },
+}
+
 /// One collect run: the check, then every file's outcome recorded. Returns the connection and
-/// when the provider may be asked again, if a cooldown or a rate limit says so.
+/// whether it completed (with any cooldown or rate limit) or was cancelled on shutdown.
 async fn run_once(
     p: &Provider,
     mut conn: rusqlite::Connection,
     staging: &Path,
     store: &Arc<RunStore>,
+    clock: &Clock,
     cancel: CancellationToken,
     out: &mut (dyn Write + Send),
-) -> Result<(rusqlite::Connection, Option<Timestamp>)> {
-    let started = Timestamp::now();
-    let (state, last_ok) = db::provider_state(&conn)?;
+) -> Result<(rusqlite::Connection, RunOutcome)> {
+    let started = clock.now();
+    let pstate = db::provider_state(&conn)?;
     let mut last = Vec::new();
     for (file, _) in &p.files {
         last.push(db::last_run(&conn, file)?);
     }
-    let ctx = p.ctx(staging, cancel, last_ok, Some(store));
-    let (mut result, cooldown) = p.check(ctx, state.as_ref(), last).await;
+    let ctx = p.ctx(staging, clock, cancel.clone(), pstate.last_ok_at, Some(store));
+    let (mut result, cooldown) = p.check(ctx, pstate.state.as_ref(), last).await;
+    // Do not record a partial/cancelled run or clear a pending SQS nudge on shutdown.
+    if cancel.is_cancelled() {
+        return Ok((conn, RunOutcome::Cancelled));
+    }
     // A server cooldown, or the latest rate limit the provider or a file met.
     let limits = match &result {
         Err(CheckError::RateLimited { until }) => vec![*until],
@@ -418,33 +687,46 @@ async fn run_once(
     let wait = cooldown.into_iter().chain(limits).max();
     let route = p.prepared.route.clone();
     let files = p.files.clone();
-    let (conn, lines_out) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let lines = record(&mut conn, &files, &mut result, started, &route)?;
-        Ok((conn, lines))
+    let finished = clock.now();
+    let seen_nudge_seq = pstate.nudge_seq;
+    let (conn, lines_out, failed) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let (lines, failed) = record(
+            &mut conn,
+            &files,
+            &mut result,
+            started,
+            finished,
+            seen_nudge_seq,
+            &route,
+        )?;
+        Ok((conn, lines, failed))
     })
     .await??;
     say(out, format_args!("check at {started} via {}", p.prepared.route))?;
     for l in lines_out {
         say(out, format_args!("  {l}"))?;
     }
-    Ok((conn, wait))
+    Ok((conn, RunOutcome::Done { failed, wait }))
 }
 
 /// Records a check's outcome for each file in one transaction; returns a line per file for the
-/// output.
+/// output and whether the check failed.
 fn record(
     conn: &mut rusqlite::Connection,
     files: &[(String, FeedFormat)],
     result: &mut Result<ProviderCheck, CheckError>,
     started: Timestamp,
+    finished: Timestamp,
+    seen_nudge_seq: i64,
     route: &str,
-) -> Result<Vec<String>> {
-    let tx = conn.transaction()?;
-    let now = Timestamp::now();
+) -> Result<(Vec<String>, bool)> {
+    let tx = db::write_tx(conn)?;
     let mut lines = Vec::new();
-    let run = |file, outcome| base_run(file, route, started, now, outcome);
+    let mut failed = false;
+    let run = |file, outcome| base_run(file, route, started, finished, outcome);
     match result {
         Err(e) => {
+            failed = true;
             let (outcome, text) = error_outcome(e);
             for (file, _) in files {
                 db::add_run(
@@ -512,6 +794,9 @@ fn record(
                         lines.push(format!("{file}: unchanged"));
                     }
                     Err(e) => {
+                        if !matches!(e, CheckError::Missing) {
+                            failed = true;
+                        }
                         let (outcome, text) = error_outcome(&e);
                         db::add_run(
                             &tx,
@@ -526,8 +811,9 @@ fn record(
             }
         }
     }
+    db::finish_check(&tx, started, seen_nudge_seq)?;
     tx.commit()?;
-    Ok(lines)
+    Ok((lines, failed))
 }
 
 fn base_run<'a>(

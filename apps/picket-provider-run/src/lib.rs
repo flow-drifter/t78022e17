@@ -19,14 +19,17 @@ mod db;
 mod download;
 mod lines;
 mod lookup;
+mod sqs;
 mod store;
 
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 use clap::{Parser, Subcommand, ValueEnum};
+use picket_core::clock::{Clock, ManualTime};
 use picket_core::modules::Catalogues;
 use picket_download::FeedFormat;
 use picket_download::client::HttpOptions;
@@ -55,7 +58,8 @@ pub enum Command {
         #[arg(long)]
         stage_dir: Option<PathBuf>,
     },
-    /// Checks on a schedule, recording every line in a SQLite file.
+    /// Checks once, on an interval (`--every`), or on SQS triggers (`sqs` in `cfg.json`),
+    /// recording every line in a SQLite file.
     Collect {
         #[arg(long)]
         module: String,
@@ -63,8 +67,8 @@ pub enum Command {
         config: PathBuf,
         #[arg(long)]
         db: PathBuf,
-        /// Check again this long after each check started (`30m`, `1h`, `1d`). Without it, one
-        /// check.
+        /// Check again this long after each check started (`30m`, `1h`, `1d`). Cannot be combined
+        /// with an `sqs` trigger in the config. Without `--every` or `sqs`, runs one check.
         #[arg(long, value_parser = parse_interval)]
         every: Option<Duration>,
     },
@@ -168,6 +172,7 @@ pub struct Runner {
     /// The HTTP client's base options (timeouts; extra roots and host overrides in tests).
     http: HttpOptions,
     env: Env,
+    clock: Arc<Clock>,
     shutdown: CancellationToken,
 }
 
@@ -177,7 +182,8 @@ impl Runner {
         Self {
             modules,
             http: HttpOptions::default(),
-            env: std::sync::Arc::new(|k: &str| std::env::var_os(k)),
+            env: Arc::new(|k: &str| std::env::var_os(k)),
+            clock: Arc::new(Clock::new()),
             shutdown: CancellationToken::new(),
         }
     }
@@ -191,6 +197,12 @@ impl Runner {
     /// Where secrets are read: `PICKET_SECRET_<NAME>` and `PICKET_SECRET_<NAME>_FILE`.
     pub fn with_env(mut self, env: Env) -> Self {
         self.env = env;
+        self
+    }
+
+    /// Drives wall-clock timestamps and scheduled sleeps from `time` instead of the host clock.
+    pub fn with_time(mut self, time: ManualTime) -> Self {
+        self.clock = Arc::new(Clock::with_time(Some(time)));
         self
     }
 

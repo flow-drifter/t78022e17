@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use jiff::Timestamp;
+use picket_core::clock::Clock;
 use picket_core::config::SecretsKey;
 use picket_core::feeds::provider_store as rows;
 use picket_download::store::{Expect, Lease, Schedule, Secret, Store, StoreError, Task, check_name};
@@ -18,11 +19,12 @@ pub struct RunStore {
     conn: Mutex<Connection>,
     key: SecretsKey,
     provider: String,
+    clock: Arc<Clock>,
 }
 
 impl RunStore {
     /// The store of `provider` in the database at `db_path` (already created by `db::open`).
-    pub fn open(db_path: &Path, provider: &str) -> Result<Arc<Self>> {
+    pub fn open(db_path: &Path, provider: &str, clock: Arc<Clock>) -> Result<Arc<Self>> {
         let dir = db_path
             .parent()
             .filter(|d| !d.as_os_str().is_empty())
@@ -36,6 +38,7 @@ impl RunStore {
             conn: Mutex::new(conn),
             key,
             provider: provider.to_owned(),
+            clock,
         }))
     }
 
@@ -65,7 +68,7 @@ impl RunStore {
     /// Starts a run of `task` ([`Lease`]); none when it isn't due any more.
     pub fn lease(&self, task: &str, now: Timestamp) -> Result<Option<(Lease, i64)>> {
         let mut c = self.conn();
-        let tx = c.transaction()?;
+        let tx = crate::db::write_tx(&mut c)?;
         let l = rows::lease(&tx, &self.provider, task, now)?;
         tx.commit()?;
         Ok(l)
@@ -82,7 +85,7 @@ impl RunStore {
     ) -> Result<T, StoreError> {
         let mut c = self.conn();
         let r = (|| {
-            let tx = c.transaction()?;
+            let tx = crate::db::write_tx(&mut c)?;
             let out = f(&tx)?;
             if out.is_ok() {
                 tx.commit()?;
@@ -109,7 +112,7 @@ impl Store for RunStore {
     }
 
     async fn put_secret(&self, name: &str, value: &str, expect: Expect) -> Result<u64, StoreError> {
-        let now = Timestamp::now();
+        let now = self.clock.now();
         self.write(|c| rows::put_secret(c, Some(&self.key), &self.provider, name, value, expect, now))
     }
 

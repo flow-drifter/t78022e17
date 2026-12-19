@@ -13,18 +13,22 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use picket_api::DurationStr;
 use picket_core::config::credentials::{find_literal, find_secret_in_literal_header};
-use picket_core::config::model::{ProxyAuth, ProxyDef, ProxyProtocol, TrustStoreDef};
+use picket_core::config::model::{ProxyAuth, ProxyDef, ProxyProtocol, SqsMatch, TrustStoreDef};
 use picket_core::config::routes::{ProxyDialer, http_route};
 use picket_core::config::shared::ProxyRef;
 use picket_core::config::trust::Roots;
+use picket_core::config::validate::{MAX_SQS_MATCH, parse_queue_url};
+use picket_core::feeds::sqs::{self, QueueClient};
 use picket_download::client::resolver::{Dialer, Dialers};
-use picket_download::client::{HttpOptions, ProxyTrust};
+use picket_download::client::{Http, HttpOptions, HttpRoute, ProxyTrust};
+use picket_provider_sdk::json_match::Condition;
 use picket_provider_sdk::lookup::{DnsClientError, DnsServer, DnsServerClient};
 use picket_provider_sdk::secrets;
 use picket_proxy::{Credentials, Destination, StreamRoute, Tunnel};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// Reads an environment variable (the process environment; a map in tests).
 pub type Env = Arc<dyn Fn(&str) -> Option<OsString> + Send + Sync>;
@@ -56,10 +60,48 @@ pub struct RunConfig {
     /// The download size cap in MiB, counted decoded (core's `feeds.max_download_mib`).
     #[serde(default = "default_max_download_mib")]
     pub max_download_mib: u32,
+    /// Optional SQS trigger for `collect`.
+    #[serde(default)]
+    pub sqs: Option<SqsConfig>,
 }
 
 fn default_max_download_mib() -> u32 {
     256
+}
+
+fn default_sqs_backstop() -> DurationStr {
+    DurationStr::hours(1)
+}
+
+fn default_sqs_min_interval() -> DurationStr {
+    DurationStr::minutes(2)
+}
+
+/// Optional SQS trigger configuration for `collect`: Core's SQS queue and trigger fields
+/// combined for a single standalone download provider.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SqsConfig {
+    /// `https://sqs.<region>.amazonaws.com/<12-digit account>/<queue name>`.
+    pub queue_url: String,
+    /// An access key id (16 to 128 letters and digits) or `${secret:name}`.
+    pub access_key_id: String,
+    /// `${secret:name}`.
+    pub secret_access_key: String,
+    /// Conditions on the message body, all of which must hold for a message to trigger a check
+    /// (`{path, is}`). An SNS notification's `Message` is matched in place of its envelope.
+    /// Empty: every message triggers a check, unreadable ones included.
+    #[serde(rename = "match", default)]
+    pub conditions: Vec<SqsMatch>,
+    /// Maximum interval between checks when the queue is idle (`1m`–`7d`, default `1h`).
+    #[serde(default = "default_sqs_backstop")]
+    pub backstop: DurationStr,
+    /// Minimum interval between two checks (`1m`–`7d`, default `2m`).
+    #[serde(default = "default_sqs_min_interval")]
+    pub min_interval: DurationStr,
+    /// Optional proxy for SQS requests (no direct fallback). Omit for direct HTTPS.
+    #[serde(default)]
+    pub proxy: Option<ProxyDef>,
 }
 
 /// One file a download check asks about.
@@ -113,10 +155,7 @@ pub fn env_name(name: &str) -> String {
     format!("PICKET_SECRET_{upper}")
 }
 
-/// The values of secrets `names` from `env`: `PICKET_SECRET_<NAME>`, else the file
-/// `PICKET_SECRET_<NAME>_FILE` names (one trailing line break dropped). A missing one is an error
-/// naming the reference, never a value.
-pub fn read_secrets(names: &[String], env: &Env) -> Result<BTreeMap<String, String>> {
+fn check_secret_collisions(names: &[String]) -> Result<()> {
     // Two names that read one variable (`api-key` and `api_key`, or `key_file` and `key`'s
     // `_FILE`) would get one value.
     let mut vars = BTreeMap::new();
@@ -130,6 +169,14 @@ pub fn read_secrets(names: &[String], env: &Env) -> Result<BTreeMap<String, Stri
             }
         }
     }
+    Ok(())
+}
+
+/// The values of secrets `names` from `env`: `PICKET_SECRET_<NAME>`, else the file
+/// `PICKET_SECRET_<NAME>_FILE` names (one trailing line break dropped). A missing one is an error
+/// naming the reference, never a value.
+pub fn read_secrets(names: &[String], env: &Env) -> Result<BTreeMap<String, String>> {
+    check_secret_collisions(names)?;
     let mut out = BTreeMap::new();
     for name in names {
         let var = env_name(name);
@@ -171,6 +218,56 @@ pub struct Prepared {
     dns_proxy: Option<(String, StreamRoute)>,
 }
 
+fn validate_proxy_auth(p: &ProxyDef) -> Result<()> {
+    // As core's validation: a client certificate authenticates an mTLS relay only, and a
+    // username and password any other proxy.
+    let certificate = matches!(p.authentication, Some(ProxyAuth::ClientCertificate { .. }));
+    let relay = p.protocol == ProxyProtocol::MtlsTunnel;
+    if certificate != relay {
+        bail!(
+            "proxy {}: an mTLS tunnel takes a client certificate and its key, any other proxy a username and password or none",
+            p.id
+        );
+    }
+    Ok(())
+}
+
+fn proxy_secret_names(proxy: Option<&ProxyDef>) -> Vec<String> {
+    proxy
+        .and_then(|p| p.authentication.as_ref())
+        .map(|a| a.secret_fields().map(|(_, n)| n.clone()).collect())
+        .unwrap_or_default()
+}
+
+fn provider_secret_names(cfg: &RunConfig, module_config: &Value) -> Result<Vec<String>> {
+    let mut names = secrets::referenced_names(module_config).map_err(|e| anyhow!("config: {e}"))?;
+    names.extend(proxy_secret_names(cfg.proxy.as_ref()));
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
+fn resolve_proxy(
+    cfg: &RunConfig,
+    proxy: &ProxyDef,
+    values: &BTreeMap<String, String>,
+) -> Result<(HttpRoute, Option<Credentials>, Roots)> {
+    let credentials: Option<Credentials> = proxy
+        .authentication
+        .as_ref()
+        .map(|a| a.credentials(|n| values.get(n).cloned()))
+        .transpose()
+        .map_err(|e| anyhow!("proxy {}: {e}", proxy.id))?;
+    let trust = cfg.roots(proxy.trust_store.as_deref())?;
+    let proxy_trust = proxy.trust_store.as_ref().map(|_| ProxyTrust {
+        pem: trust.pem.clone().unwrap_or_default(),
+        mozilla_roots: trust.mozilla_roots,
+    });
+    let route = http_route(proxy, credentials.clone(), proxy_trust)
+        .map_err(|e| anyhow!("proxy {}: {e:#}", proxy.id))?;
+    Ok((route, credentials, trust))
+}
+
 impl Prepared {
     /// Resolves `cfg`'s secrets (the module config's and the proxy's) from `env` and builds the
     /// route core would build for them, on `base` (the client's timeouts and test overrides).
@@ -190,24 +287,9 @@ impl Prepared {
             );
         }
         if let Some(p) = &cfg.proxy {
-            // As core's validation: a client certificate authenticates an mTLS relay only, and a
-            // username and password any other proxy.
-            let certificate = matches!(p.authentication, Some(ProxyAuth::ClientCertificate { .. }));
-            let relay = p.protocol == ProxyProtocol::MtlsTunnel;
-            if certificate != relay {
-                bail!(
-                    "proxy {}: an mTLS tunnel takes a client certificate and its key, any other proxy a username and password or none",
-                    p.id
-                );
-            }
+            validate_proxy_auth(p)?;
         }
-        let mut names = secrets::referenced_names(module_config).map_err(|e| anyhow!("config: {e}"))?;
-        let auth = cfg.proxy.as_ref().and_then(|p| p.authentication.as_ref());
-        if let Some(auth) = auth {
-            names.extend(auth.secret_fields().map(|(_, n)| n.clone()));
-        }
-        names.sort();
-        names.dedup();
+        let names = provider_secret_names(cfg, module_config)?;
         let values = read_secrets(&names, env)?;
         let config = secrets::resolve(module_config, &values)
             .map_err(|e| anyhow!("config: {e}"))?
@@ -224,19 +306,8 @@ impl Prepared {
                 ("direct".to_owned(), None)
             }
             Some(proxy) => {
-                let credentials: Option<Credentials> = auth
-                    .map(|a| a.credentials(|n| values.get(n).cloned()))
-                    .transpose()
-                    .map_err(|e| anyhow!("proxy {}: {e}", proxy.id))?;
-                let trust = cfg.roots(proxy.trust_store.as_deref())?;
-                let proxy_trust = proxy.trust_store.as_ref().map(|_| ProxyTrust {
-                    pem: trust.pem.clone().unwrap_or_default(),
-                    mozilla_roots: trust.mozilla_roots,
-                });
-                http.proxy = Some(
-                    http_route(proxy, credentials.clone(), proxy_trust)
-                        .map_err(|e| anyhow!("proxy {}: {e:#}", proxy.id))?,
-                );
+                let (http_proxy, credentials, trust) = resolve_proxy(cfg, proxy, &values)?;
+                http.proxy = Some(http_proxy);
                 let stream = ProxyDialer::stream_route(
                     &ProxyRef {
                         def: proxy.clone(),
@@ -269,6 +340,124 @@ impl Prepared {
         Arc::new(DnsVia {
             inner: picket_core::lookups::clients::CoreDns::new(&opts),
             proxy,
+        })
+    }
+}
+
+/// Validated SQS trigger ready to poll: its SDK client on Core's transport, parsed match
+/// conditions, intervals, and route description.
+pub struct PreparedSqs {
+    pub client: QueueClient,
+    pub queue_url: String,
+    pub conditions: Vec<Condition>,
+    pub backstop: DurationStr,
+    pub min_interval: DurationStr,
+    pub route: String,
+}
+
+impl PreparedSqs {
+    /// Validates `sqs` with Core's SQS queue and trigger rules, resolves its secrets from `env`,
+    /// and builds Core's SQS client on `base`.
+    pub fn new(
+        cfg: &RunConfig,
+        sqs: &SqsConfig,
+        module_config: &Value,
+        base: &HttpOptions,
+        env: &Env,
+    ) -> Result<Self> {
+        let Some((region, _, _)) = parse_queue_url(&sqs.queue_url) else {
+            bail!("sqs.queue_url must be https://sqs.<region>.amazonaws.com/<12-digit account>/<queue name>");
+        };
+        let literal_id = !sqs.access_key_id.contains("${")
+            && (16..=128).contains(&sqs.access_key_id.len())
+            && sqs.access_key_id.bytes().all(|b| b.is_ascii_alphanumeric());
+        if !literal_id && !picket_download::is_secret_ref(&sqs.access_key_id) {
+            bail!(
+                "sqs.access_key_id must be an access key id (16 to 128 letters and digits) or a ${{secret:name}} reference"
+            );
+        }
+        if !picket_download::is_secret_ref(&sqs.secret_access_key) {
+            bail!("sqs.secret_access_key takes a ${{secret:name}} reference");
+        }
+        if sqs.conditions.len() > MAX_SQS_MATCH {
+            bail!("sqs.match allows at most {MAX_SQS_MATCH} conditions");
+        }
+        let mut conditions = Vec::with_capacity(sqs.conditions.len());
+        for (i, cond) in sqs.conditions.iter().enumerate() {
+            conditions.push(sqs::condition(cond).map_err(|why| anyhow!("sqs.match[{i}]: {why}"))?);
+        }
+        if !(60..=7 * 86_400).contains(&sqs.min_interval.as_secs()) {
+            bail!("sqs.min_interval must be 1m–7d");
+        }
+        if !(60..=7 * 86_400).contains(&sqs.backstop.as_secs()) {
+            bail!("sqs.backstop must be 1m–7d");
+        }
+        if let Some(p) = &sqs.proxy {
+            validate_proxy_auth(p)?;
+        }
+
+        let keys_json = json!({
+            "access_key_id": sqs.access_key_id,
+            "secret_access_key": sqs.secret_access_key,
+        });
+        let mut sqs_names = secrets::referenced_names(&keys_json).map_err(|e| anyhow!("sqs: {e}"))?;
+        sqs_names.extend(proxy_secret_names(sqs.proxy.as_ref()));
+        sqs_names.sort();
+        sqs_names.dedup();
+
+        // Check for env-var collisions across the whole config (provider + SQS).
+        let mut all_names = provider_secret_names(cfg, module_config)?;
+        all_names.extend(sqs_names.iter().cloned());
+        all_names.sort();
+        all_names.dedup();
+        check_secret_collisions(&all_names)?;
+
+        let values = read_secrets(&sqs_names, env)?;
+        let resolved = secrets::resolve(&keys_json, &values)
+            .map_err(|e| anyhow!("sqs: {e}"))?
+            .config;
+        let access_key_id = resolved["access_key_id"].as_str().unwrap_or_default().to_owned();
+        let secret_access_key = resolved["secret_access_key"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        if access_key_id.is_empty() || secret_access_key.is_empty() {
+            bail!("sqs AWS credentials must not be empty");
+        }
+
+        // Core's SQS queues keep the public roots (while preserving testkit `extra_roots`).
+        let roots = Roots::default();
+        let mut http_opts = HttpOptions {
+            trust_store: roots.pem,
+            mozilla_roots: roots.mozilla_roots,
+            proxy: None,
+            ..base.clone()
+        };
+        let route = match &sqs.proxy {
+            None => "direct".to_owned(),
+            Some(proxy) => {
+                let (http_proxy, _, _) = resolve_proxy(cfg, proxy, &values)?;
+                http_opts.proxy = Some(http_proxy);
+                describe(proxy)
+            }
+        };
+        let http = Http::new(http_opts).context("cannot build the SQS HTTP client")?;
+        let client = QueueClient::new(
+            sqs.queue_url.clone(),
+            region,
+            http,
+            access_key_id,
+            secret_access_key,
+        )
+        .ok_or_else(|| anyhow!("cannot build the SQS client"))?;
+
+        Ok(Self {
+            client,
+            queue_url: sqs.queue_url.clone(),
+            conditions,
+            backstop: sqs.backstop,
+            min_interval: sqs.min_interval,
+            route,
         })
     }
 }

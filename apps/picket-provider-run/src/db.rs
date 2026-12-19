@@ -11,6 +11,7 @@
 //! - `provider_secrets`, `provider_tasks`: the provider's own secrets and maintenance tasks, as
 //!   core keeps them (`crate::store`).
 
+use std::collections::VecDeque;
 use std::io::BufRead;
 use std::path::Path;
 
@@ -19,12 +20,12 @@ use jiff::Timestamp;
 use picket_download::{FeedFormat, LastRun};
 use picket_provider_sdk::time::{format_micros, parse};
 use picket_rules::formats::{Directive, parse_directive};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::Value;
 
 /// `PRAGMA user_version` of the schema below (and core's provider store tables). Picket is
 /// pre-release: a file of another version is refused, not upgraded.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = "
 CREATE TABLE provider (
@@ -32,7 +33,10 @@ CREATE TABLE provider (
     module TEXT NOT NULL,
     location TEXT NOT NULL,
     state TEXT,
-    last_ok_at TEXT
+    last_ok_at TEXT,
+    last_check_at TEXT,
+    nudged_at TEXT,
+    nudge_seq INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE files (
     name TEXT PRIMARY KEY,
@@ -62,6 +66,12 @@ CREATE TABLE records (
     PRIMARY KEY (file, line)
 ) WITHOUT ROWID;
 CREATE INDEX records_first_seen ON records(file, first_seen_at);
+CREATE TABLE sqs_recent_ids (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    queue_url TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    UNIQUE (queue_url, message_id)
+);
 ";
 
 pub fn ts(t: Timestamp) -> String {
@@ -73,13 +83,19 @@ fn read_ts(s: Option<String>) -> Result<Option<Timestamp>> {
         .transpose()
 }
 
+/// Starts a write transaction with `BEGIN IMMEDIATE` so concurrent WAL connections wait for
+/// `busy_timeout` instead of failing immediately on read-to-write lock upgrades.
+pub fn write_tx(c: &mut Connection) -> rusqlite::Result<Transaction<'_>> {
+    c.transaction_with_behavior(TransactionBehavior::Immediate)
+}
+
 /// Opens (creating it when new) the database at `path`.
 pub fn open(path: &Path) -> Result<Connection> {
     let mut c = Connection::open(path).with_context(|| format!("cannot open {}", path.display()))?;
     c.busy_timeout(std::time::Duration::from_secs(10))?;
     c.pragma_update(None, "journal_mode", "WAL")?;
     c.pragma_update(None, "foreign_keys", true)?;
-    let tx = c.transaction()?;
+    let tx = write_tx(&mut c)?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     match version {
         0 => {
@@ -120,7 +136,9 @@ pub fn bind_provider(tx: &Transaction<'_>, module: &str, location: &str) -> Resu
         }
         Some((_, l)) if l != location => {
             tx.execute(
-                "UPDATE provider SET location = ?1, state = NULL, last_ok_at = NULL WHERE id = 1",
+                "UPDATE provider
+                 SET location = ?1, state = NULL, last_ok_at = NULL, last_check_at = NULL, nudged_at = NULL
+                 WHERE id = 1",
                 [location],
             )?;
             tx.execute(
@@ -137,16 +155,35 @@ pub fn bind_provider(tx: &Transaction<'_>, module: &str, location: &str) -> Resu
     Ok(moved)
 }
 
-/// The provider's state and its last successful check.
-pub fn provider_state(c: &Connection) -> Result<(Option<Value>, Option<Timestamp>)> {
-    let (state, last_ok): (Option<String>, Option<String>) =
-        c.query_row("SELECT state, last_ok_at FROM provider WHERE id = 1", [], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })?;
-    Ok((
-        state.map(|s| serde_json::from_str(&s)).transpose()?,
-        read_ts(last_ok)?,
-    ))
+/// Snapshot of the `provider` row read before starting a check.
+pub struct ProviderState {
+    pub state: Option<Value>,
+    pub last_ok_at: Option<Timestamp>,
+    pub nudge_seq: i64,
+}
+
+/// The provider's state, its last successful check, and the current nudge sequence.
+pub fn provider_state(c: &Connection) -> Result<ProviderState> {
+    let (state, last_ok, nudge_seq): (Option<String>, Option<String>, i64) = c.query_row(
+        "SELECT state, last_ok_at, nudge_seq FROM provider WHERE id = 1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    Ok(ProviderState {
+        state: state.map(|s| serde_json::from_str(&s)).transpose()?,
+        last_ok_at: read_ts(last_ok)?,
+        nudge_seq,
+    })
+}
+
+/// The provider's last check time and pending SQS trigger time, for scheduling the next check.
+pub fn schedule_state(c: &Connection) -> Result<(Option<Timestamp>, Option<Timestamp>)> {
+    let (last_check, nudged): (Option<String>, Option<String>) = c.query_row(
+        "SELECT last_check_at, nudged_at FROM provider WHERE id = 1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok((read_ts(last_check)?, read_ts(nudged)?))
 }
 
 pub fn set_provider(tx: &Transaction<'_>, state: &Value, ok_at: Timestamp) -> Result<()> {
@@ -154,6 +191,77 @@ pub fn set_provider(tx: &Transaction<'_>, state: &Value, ok_at: Timestamp) -> Re
         "UPDATE provider SET state = ?1, last_ok_at = ?2 WHERE id = 1",
         params![serde_json::to_string(state)?, ts(ok_at)],
     )?;
+    Ok(())
+}
+
+/// Records that a check starting at `started` finished, clearing any pending SQS nudge that had
+/// already been recorded when the check began (`seen_nudge_seq`). A nudge that arrived while the
+/// check ran bumped `nudge_seq` and stays pending.
+pub fn finish_check(tx: &Transaction<'_>, started: Timestamp, seen_nudge_seq: i64) -> Result<()> {
+    tx.execute(
+        "UPDATE provider
+         SET last_check_at = ?1,
+             nudged_at = CASE WHEN nudge_seq = ?2 THEN NULL ELSE nudged_at END
+         WHERE id = 1",
+        params![ts(started), seen_nudge_seq],
+    )?;
+    Ok(())
+}
+
+/// Reads whether a pending SQS nudge is already stored and, if not, the recent message ids for
+/// `queue_url` (oldest first).
+pub fn sqs_poll_state(c: &Connection, queue_url: &str) -> Result<(VecDeque<String>, bool)> {
+    let nudged: bool = c.query_row(
+        "SELECT nudged_at IS NOT NULL FROM provider WHERE id = 1",
+        [],
+        |r| r.get(0),
+    )?;
+    if nudged {
+        return Ok((VecDeque::new(), true));
+    }
+    let mut st =
+        c.prepare_cached("SELECT message_id FROM sqs_recent_ids WHERE queue_url = ?1 ORDER BY seq ASC")?;
+    let ids = st
+        .query_map([queue_url], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<VecDeque<_>>>()?;
+    Ok((ids, false))
+}
+
+/// Atomically records newly received SQS message ids (bounded to Core's `RECENT_IDS`) and, if
+/// any message matched, marks a durable pending trigger in `provider.nudged_at` before the caller
+/// deletes the batch from SQS.
+pub fn record_sqs_messages(
+    c: &mut Connection,
+    queue_url: &str,
+    message_ids: &[String],
+    matched_at: Option<Timestamp>,
+) -> Result<()> {
+    let tx = write_tx(c)?;
+    if !message_ids.is_empty() {
+        {
+            let mut insert = tx.prepare_cached(
+                "INSERT OR IGNORE INTO sqs_recent_ids(queue_url, message_id) VALUES (?1, ?2)",
+            )?;
+            for id in message_ids {
+                insert.execute(params![queue_url, id])?;
+            }
+        }
+        let limit = i64::try_from(picket_core::feeds::sqs::RECENT_IDS).unwrap_or(i64::MAX);
+        tx.execute(
+            "DELETE FROM sqs_recent_ids
+             WHERE queue_url = ?1 AND seq NOT IN (
+                 SELECT seq FROM sqs_recent_ids WHERE queue_url = ?1 ORDER BY seq DESC LIMIT ?2
+             )",
+            params![queue_url, limit],
+        )?;
+    }
+    if let Some(at) = matched_at {
+        tx.execute(
+            "UPDATE provider SET nudged_at = ?1, nudge_seq = nudge_seq + 1 WHERE id = 1",
+            params![ts(at)],
+        )?;
+    }
+    tx.commit()?;
     Ok(())
 }
 

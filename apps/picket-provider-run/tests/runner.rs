@@ -10,6 +10,7 @@
 )]
 
 mod proxy;
+mod sqs;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
