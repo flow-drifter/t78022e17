@@ -67,6 +67,7 @@ jobs:
       workload: ${{ steps.select.outputs.workload }}
       workload_smoke: ${{ steps.select.outputs.workload_smoke }}
       ui: ${{ steps.select.outputs.ui }}
+      ui_live_core: ${{ steps.select.outputs.ui_live_core }}
       browser_extension: ${{ steps.select.outputs.browser_extension }}
       container: ${{ steps.select.outputs.container }}
       deps: ${{ steps.select.outputs.deps }}
@@ -217,6 +218,26 @@ jobs:
               - .node-version
               - .github/workflows/ci.yml
               - '!**/*.{md,rst,adoc}'
+            # Browser verification of the freshly built UI embedded in picket-core (#1085).
+            ui_live_core:
+              - 'ui/**'
+              - .node-version
+              - 'apps/picket-core/src/**'
+              - apps/picket-core/build.rs
+              - apps/picket-core/Cargo.toml
+              - 'apps/picket-core/data/**'
+              - 'crates/**'
+              - 'providers/**'
+              - 'build-support/**'
+              - packaging/firmware.json
+              - packaging/upgrade.json
+              - Cargo.toml
+              - Cargo.lock
+              - rust-toolchain.toml
+              - '.cargo/**'
+              - .github/workflows/ci.yml
+              - '!crates/picket-unifi/**'
+              - '!**/*.{md,rst,adoc}'
             browser_extension:
               - 'browser-extension/**'
               - scripts/ci-versions.env
@@ -275,6 +296,7 @@ jobs:
           WORKLOAD: ${{ steps.filter.outputs.workload }}
           WORKLOAD_SMOKE: ${{ steps.filter.outputs.workload_smoke }}
           UI: ${{ steps.filter.outputs.ui }}
+          UI_LIVE_CORE: ${{ steps.filter.outputs.ui_live_core }}
           BROWSER_EXTENSION: ${{ steps.filter.outputs.browser_extension }}
           CONTAINER: ${{ steps.filter.outputs.container }}
           DEPS: ${{ steps.filter.outputs.deps }}
@@ -287,7 +309,7 @@ jobs:
           esac
           if [ "$mode" = draft ]; then echo full=false; else echo full=true; fi >> "$GITHUB_OUTPUT"
           for pair in rust:"$RUST":rust edge:"$EDGE":edge oracle:"$ORACLE":edge deny:"$DENY":deny fuzz:"$FUZZ":fuzz \
-            workload:"$WORKLOAD":workload workload_smoke:"$WORKLOAD_SMOKE":workload ui:"$UI":ui \
+            workload:"$WORKLOAD":workload workload_smoke:"$WORKLOAD_SMOKE":workload ui:"$UI":ui ui_live_core:"$UI_LIVE_CORE":ui \
             browser_extension:"$BROWSER_EXTENSION":browser-extension container:"$CONTAINER":container deps:"$DEPS":-; do
             name=${pair%%:*}
             rest=${pair#*:}
@@ -1370,6 +1392,64 @@ jobs:
 
       - *cancel-run
 
+  ui-live-core:
+    name: UI (embedded Core)
+    needs: changes
+    if: needs.changes.outputs.ui_live_core == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    permissions: *cancel-run-permissions
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Pinned Node and npm cache
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install UI dependencies and build embedded assets
+        working-directory: ui
+        run: |
+          npm ci --ignore-scripts --prefer-offline --no-audit --no-fund
+          npm run build
+
+      - name: Install Chromium for Playwright
+        working-directory: ui
+        run: ./node_modules/.bin/playwright-core install --only-shell chromium
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          command -v rustup >/dev/null || { echo "GitHub-hosted Ubuntu must provide rustup" >&2; exit 1; }
+          rustup show active-toolchain || rustup toolchain install --no-self-update
+
+      - name: Cargo cache (Core binary dependencies)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ui-live-core
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # Touch build.rs so Cargo always re-embeds the freshly built ui/dist on a warm target directory.
+      - name: Build picket-core with the freshly built UI embedded
+        run: |
+          touch apps/picket-core/build.rs
+          cargo build --profile ci --locked -p picket-core --bin picket-core
+
+      - name: Run embedded live Core browser tests
+        working-directory: ui
+        env:
+          PICKET_CORE_BIN: ${{ github.workspace }}/target/ci/picket-core
+          TMPDIR: ${{ runner.temp }}
+        run: npm run test:live-core
+
+      - *cancel-run
+
   browser-extension:
     name: Browser extension
     needs: changes
@@ -1505,6 +1585,7 @@ jobs:
       - workload
       - workload-smoke
       - ui
+      - ui-live-core
       - browser-extension
       - container
       - dependency-review

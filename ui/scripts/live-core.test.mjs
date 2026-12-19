@@ -8,12 +8,29 @@ import path from "node:path";
 import test from "node:test";
 import { chromium } from "playwright-core";
 
-const CORE_BIN = process.env.PICKET_CORE_BIN || path.resolve("../target/debug/picket-core");
+const CORE_BIN = process.env.PICKET_CORE_BIN || path.resolve(import.meta.dirname, "../../target/debug/picket-core");
+const DIST_INDEX = path.resolve(import.meta.dirname, "../dist/index.html");
+const TMP_BASE = process.env.TMPDIR || process.env.RUNNER_TEMP || path.resolve(import.meta.dirname, "../../target/tmp");
+const MAX_STARTUP_BUFFER = 16 * 1024;
+
+function pathnameOf(url) {
+  try {
+    return new URL(url).pathname;
+  } catch {
+    return "<invalid-url>";
+  }
+}
 
 async function startCore(dataDir) {
-  execFileSync(CORE_BIN, ["init", "--data-dir", dataDir, "--web-addresses", "127.0.0.1"], {
-    stdio: "pipe",
-  });
+  try {
+    // Discard init output so the generated initial admin password and runtime paths stay out of buffers and logs.
+    execFileSync(CORE_BIN, ["init", "--data-dir", dataDir, "--web-addresses", "127.0.0.1"], {
+      stdio: "ignore",
+    });
+  } catch (err) {
+    const status = err && typeof err === "object" && "status" in err ? err.status : "unknown";
+    throw new Error(`picket-core init failed (status ${status})`);
+  }
   const initPasswordPath = path.join(dataDir, "initial-password");
   const initialPassword = (await readFile(initPasswordPath, "utf8")).trim();
   assert.ok(initialPassword.length > 0, "initial-password should be non-empty");
@@ -24,24 +41,47 @@ async function startCore(dataDir) {
   });
 
   const adminUrl = await new Promise((resolve, reject) => {
-    let logs = "";
+    let startupBuf = "";
+    const cleanupListeners = () => {
+      clearTimeout(timer);
+      child.stdout.off("data", onData);
+      child.stderr.off("data", onData);
+      child.off("exit", onEarlyExit);
+      child.off("error", onSpawnError);
+      startupBuf = "";
+    };
     const timer = setTimeout(() => {
-      reject(new Error(`picket-core did not start in time. Logs:\n${logs}`));
+      cleanupListeners();
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      reject(new Error("picket-core did not start in time"));
     }, 30_000);
     const onData = (chunk) => {
-      logs += chunk.toString("utf8");
-      const m = /admin:\s*(?:\[::\]|0\.0\.0\.0|127\.0\.0\.1|\[::1\]):(\d+)/.exec(logs);
-      if (m && /picket-core started/.test(logs)) {
-        clearTimeout(timer);
+      startupBuf += chunk.toString("utf8");
+      if (startupBuf.length > MAX_STARTUP_BUFFER) {
+        startupBuf = startupBuf.slice(-MAX_STARTUP_BUFFER);
+      }
+      const m = /admin:\s*(?:\[::\]|0\.0\.0\.0|127\.0\.0\.1|\[::1\]):(\d+)/.exec(startupBuf);
+      if (m && /picket-core started/.test(startupBuf)) {
+        cleanupListeners();
+        // Drain remaining output without retaining or printing runtime logs.
+        child.stdout.resume();
+        child.stderr.resume();
         resolve(`https://127.0.0.1:${m[1]}`);
       }
     };
+    const onEarlyExit = (code, signal) => {
+      cleanupListeners();
+      reject(new Error(`picket-core exited early before ready (code ${code ?? "none"}, signal ${signal ?? "none"})`));
+    };
+    const onSpawnError = (err) => {
+      cleanupListeners();
+      const code = err && typeof err === "object" && "code" in err ? err.code : "unknown";
+      reject(new Error(`picket-core failed to spawn (${code})`));
+    };
     child.stdout.on("data", onData);
     child.stderr.on("data", onData);
-    child.once("exit", (code) => {
-      clearTimeout(timer);
-      reject(new Error(`picket-core exited early with code ${code}. Logs:\n${logs}`));
-    });
+    child.once("exit", onEarlyExit);
+    child.once("error", onSpawnError);
   });
 
   return {
@@ -49,35 +89,318 @@ async function startCore(dataDir) {
     initialPassword,
     initPasswordPath,
     stop: async () => {
-      if (child.exitCode === null) {
-        child.kill("SIGTERM");
-        await new Promise((r) => child.once("exit", r));
+      if (child.exitCode === null && child.signalCode === null) {
+        await new Promise((resolve) => {
+          const forceKill = setTimeout(() => {
+            if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+          }, 10_000);
+          child.once("exit", () => {
+            clearTimeout(forceKill);
+            resolve();
+          });
+          child.kill("SIGTERM");
+        });
       }
     },
   };
 }
 
-test("embedded live UI completes first login, short password setup, theme save, settings save, feed edits, diagnostics, WS events, and logout against real picket-core", async (t) => {
+// Single cleanup hook so teardown always runs in reverse order: browser -> picket-core -> dataDir.
+async function startTestEnvironment(t, prefix) {
   await access(CORE_BIN);
-  const tmpBase = path.resolve("../target/tmp");
-  await mkdir(tmpBase, { recursive: true });
-  const dataDir = await mkdtemp(path.join(tmpBase, "live-core-e2e-"));
-  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  await mkdir(TMP_BASE, { recursive: true });
+  const dataDir = await mkdtemp(path.join(TMP_BASE, prefix));
+  let core = null;
+  let browser = null;
+  t.after(async () => {
+    try {
+      if (browser) await browser.close();
+    } finally {
+      try {
+        if (core) await core.stop();
+      } finally {
+        await rm(dataDir, { recursive: true, force: true });
+      }
+    }
+  });
+  core = await startCore(dataDir);
+  browser = await chromium.launch();
+  return { core, browser };
+}
 
-  const core = await startCore(dataDir);
-  t.after(() => core.stop());
+function trackUiEvents(page) {
+  const wsPaths = [];
+  const received = [];
+  const waiters = new Set();
 
-  const browser = await chromium.launch();
-  t.after(() => browser.close());
+  page.on("websocket", (ws) => {
+    const pathname = pathnameOf(ws.url());
+    wsPaths.push(pathname);
+    if (pathname !== "/api/ui/v1/events") return;
+    ws.on("framereceived", ({ payload }) => {
+      if (typeof payload !== "string") return;
+      let frame;
+      try {
+        frame = JSON.parse(payload);
+      } catch {
+        return;
+      }
+      if (!frame || typeof frame !== "object" || typeof frame.type !== "string") return;
+      received.push(frame);
+      for (const waiter of [...waiters]) {
+        if (waiter.predicate(frame)) {
+          waiters.delete(waiter);
+          clearTimeout(waiter.timer);
+          waiter.resolve(frame);
+        }
+      }
+    });
+  });
+
+  return {
+    wsPaths,
+    cursor: () => received.length,
+    sliceSince: (after = 0) => received.slice(after),
+    waitForEvent(predicate, { after = 0, timeout = 15_000, description = "UI WebSocket event" } = {}) {
+      for (let i = after; i < received.length; i++) {
+        if (predicate(received[i])) return Promise.resolve(received[i]);
+      }
+      return new Promise((resolve, reject) => {
+        const waiter = {
+          predicate,
+          resolve,
+          timer: setTimeout(() => {
+            waiters.delete(waiter);
+            reject(new Error(`Timed out waiting for ${description}`));
+          }, timeout),
+        };
+        waiters.add(waiter);
+      });
+    },
+  };
+}
+
+async function completeFirstRunLogin(page, core, newPassword) {
+  await page.getByLabel("Password").fill(core.initialPassword);
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await page.getByRole("heading", { name: "Set administrator password" }).waitFor();
+
+  await page.getByLabel("Current password", { exact: true }).fill(core.initialPassword);
+  await page.getByLabel("New password", { exact: true }).fill(newPassword);
+  await page.getByLabel("Confirm new password", { exact: true }).fill(newPassword);
+  await page.getByRole("button", { name: "Change password" }).click();
+
+  await page.getByRole("heading", { name: "Overview" }).waitFor();
+  // Core deletes initial-password once changed.
+  await assert.rejects(() => access(core.initPasswordPath));
+}
+
+async function waitForAcceptedFeedVersion(page, adminUrl, feedId, version, { timeout = 15_000 } = {}) {
+  const deadline = Date.now() + timeout;
+  const runsUrl = `${adminUrl}/api/ui/v1/feeds/${encodeURIComponent(feedId)}/runs?limit=10`;
+  while (Date.now() < deadline) {
+    const pageData = await apiJson(page, "GET", runsUrl);
+    if (Array.isArray(pageData.items) && pageData.items.some((r) => r.version === version && r.status === "accepted")) {
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error(`Timed out waiting for accepted feed run of ${feedId}`);
+}
+
+async function waitForSettledBundleHead(page, adminUrl, bundleId, { expectedDnsKeys, notHead, timeout = 15_000 } = {}) {
+  const deadline = Date.now() + timeout;
+  const statusUrl = `${adminUrl}/api/ui/v1/bundles/${encodeURIComponent(bundleId)}/status`;
+  while (Date.now() < deadline) {
+    const status = await apiJson(page, "GET", statusUrl);
+    const ready =
+      status.status === "ok" &&
+      status.building === false &&
+      Array.isArray(status.behind_feeds) &&
+      status.behind_feeds.length === 0 &&
+      typeof status.head === "string" &&
+      status.head.length >= 16 &&
+      (notHead === undefined || status.head !== notHead) &&
+      (expectedDnsKeys === undefined || status.compiled_totals?.dns_keys === expectedDnsKeys);
+    if (ready) return status.head;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error(`Timed out waiting for settled published head of bundle ${bundleId}`);
+}
+
+async function waitForBundleVersionText(page, expectedShortHead, timeout = 15_000) {
+  await page.waitForFunction(
+    (expected) => {
+      for (const row of document.querySelectorAll(".inspector .facts > div")) {
+        const dt = row.querySelector("dt")?.textContent?.trim();
+        if (dt === "Version") {
+          return (row.querySelector("dd")?.textContent?.trim() ?? "") === expected;
+        }
+      }
+      return false;
+    },
+    expectedShortHead,
+    { timeout },
+  );
+}
+
+async function verifyLiveBundleVersionUpdate(
+  page,
+  events,
+  {
+    adminUrl,
+    bundleId,
+    bundleName,
+    feedId,
+    searchQuery,
+    expectedInitialHead,
+    baseVersion,
+    nextRuleContent,
+    timeout = 15_000,
+    eventTimeout = 25_000,
+    renderTimeout = timeout,
+    afterInitialRendered,
+    afterSave,
+  },
+) {
+  assert.ok(
+    typeof expectedInitialHead === "string" && expectedInitialHead.length >= 16,
+    "expectedInitialHead must be a full published head",
+  );
+  const initialShort = expectedInitialHead.slice(0, 16);
+  const expectedPath = `/bundles/${bundleId}?q=${encodeURIComponent(searchQuery)}`;
+
+  await page.goto(`${adminUrl}${expectedPath}`);
+  await page.getByRole("heading", { name: "Bundles" }).waitFor({ timeout });
+  await page.waitForFunction(() => !document.querySelector(".live-status"), undefined, { timeout });
+  await page.locator(".inspector").getByText("Bundle details").waitFor({ timeout });
+  assert.equal(await page.locator(".inspector .identity h2").innerText(), "Block bundle");
+
+  // Wait for the known initial published head to render (never accept placeholder "—").
+  await waitForBundleVersionText(page, initialShort, timeout);
+  assert.equal(
+    await page.locator('.grid tbody tr[aria-selected="true"]', { hasText: bundleName }).count(),
+    1,
+    "Expected bundle row to be selected before edit",
+  );
+
+  if (afterInitialRendered) await afterInitialRendered();
+
+  // Prove the version updates in place without reloading the page.
+  const sentinel = `no-reload-${bundleId}`;
+  await page.evaluate((token) => {
+    window.__liveCoreNoReload = token;
+  }, sentinel);
+  let reloaded = false;
+  const onLoad = () => {
+    reloaded = true;
+  };
+  page.on("load", onLoad);
+
+  try {
+    const eventCursor = events.cursor();
+    const saveUrl =
+      `${adminUrl}/api/ui/v1/feeds/${encodeURIComponent(feedId)}/file` +
+      `?base_version=${encodeURIComponent(baseVersion)}`;
+    const saveRule = await page.request.put(saveUrl, {
+      headers: { "X-Picket-UI": "1", "Content-Type": "text/plain" },
+      data: nextRuleContent,
+    });
+    assert.equal(
+      saveRule.status(),
+      200,
+      `PUT /api/ui/v1/feeds/${feedId}/file failed with status ${saveRule.status()}`,
+    );
+    const saveResult = await saveRule.json();
+    assert.equal(saveResult.changed, true, "Distinct feed edit must change the manual file");
+
+    if (afterSave) await afterSave({ fileVersion: saveResult.version });
+
+    // Observe the matching bundle_version WebSocket frame for the newly published head.
+    const bundleEvent = await events.waitForEvent(
+      (ev) =>
+        ev.type === "bundle_version" &&
+        ev.data &&
+        typeof ev.data === "object" &&
+        ev.data.bundle === bundleId &&
+        ev.data.published === true &&
+        typeof ev.data.head === "string" &&
+        ev.data.head.length >= 16 &&
+        ev.data.head !== expectedInitialHead,
+      {
+        after: eventCursor,
+        timeout: eventTimeout,
+        description: `bundle_version event publishing a new head for ${bundleId}`,
+      },
+    );
+    const publishedHead = bundleEvent.data.head;
+    const expectedPublishedShort = publishedHead.slice(0, 16);
+    assert.notEqual(expectedPublishedShort, initialShort, "Published short head must differ from initial head");
+
+    // Assert that exact published head appears in the mounted inspector without reload.
+    await waitForBundleVersionText(page, expectedPublishedShort, renderTimeout);
+    assert.equal(reloaded, false, "Bundle version update must not reload the page");
+    assert.equal(await page.evaluate(() => window.__liveCoreNoReload), sentinel);
+
+    // Confirm URL search, filter input, inspector, and table row selection all survived the live refresh.
+    const currentUrl = new URL(page.url());
+    assert.equal(currentUrl.pathname + currentUrl.search, expectedPath);
+    assert.equal(await page.getByLabel("Search bundles", { exact: true }).inputValue(), searchQuery);
+    assert.equal(await page.locator(".inspector .identity h2").innerText(), "Block bundle");
+    assert.equal(
+      await page.locator('.grid tbody tr[aria-selected="true"]', { hasText: bundleName }).count(),
+      1,
+      "Expected bundle selection to survive live refresh",
+    );
+
+    return { publishedHead, fileVersion: saveResult.version };
+  } finally {
+    page.off("load", onLoad);
+  }
+}
+
+async function verifyLiveManualFeedEdit(
+  page,
+  {
+    adminUrl,
+    feedName,
+    expectedInitialRule,
+    expectedInitialContent,
+    nextContent,
+    expectedNewRecord,
+    timeout = 15_000,
+    verifyTimeout = timeout,
+    onSaved,
+  },
+) {
+  await page.goto(`${adminUrl}/feeds`);
+  await page.getByRole("table", { name: "Feeds" }).getByRole("link", { name: feedName }).click({ timeout });
+  await page.getByRole("tab", { name: "Records" }).click({ timeout });
+  const records = page.getByRole("table", { name: "Feed records" });
+  await records.getByText(expectedInitialRule, { exact: true }).waitFor({ timeout });
+  await page.getByRole("button", { name: "Edit file" }).click({ timeout });
+  const rules = page.getByRole("textbox", { name: "Manual feed rules", disabled: false });
+  assert.equal(await rules.inputValue(), expectedInitialContent);
+  await rules.fill(nextContent, { timeout });
+  await page.getByRole("button", { name: "Save file" }).click({ timeout });
+  await page.getByText("Feed file saved", { exact: true }).waitFor({ timeout: verifyTimeout });
+  if (onSaved) onSaved();
+  await page.reload();
+  await records.getByText(expectedNewRecord, { exact: true }).waitFor({ timeout: verifyTimeout });
+}
+
+test("embedded live UI completes first login, short password setup, theme save, settings save, feed edits, diagnostics, WS events, and logout against real picket-core", async (t) => {
+  const expectedIndex = await readFile(DIST_INDEX, "utf8");
+  const { core, browser } = await startTestEnvironment(t, "live-core-e2e-");
 
   const context = await browser.newContext({ ignoreHTTPSErrors: true, colorScheme: "light" });
   const page = await context.newPage();
   page.setDefaultTimeout(15_000);
 
   const errors = [];
-  const wsUrls = [];
   const status401 = [];
   const status422 = [];
+  const events = trackUiEvents(page);
   page.on("pageerror", (error) => errors.push(error.message));
   page.on("console", (message) => {
     if (message.type() === "error") errors.push(message.text());
@@ -91,12 +414,12 @@ test("embedded live UI completes first login, short password setup, theme save, 
       status422.push(`${res.request().method()} ${url.pathname}${historicalTag}`);
     }
   });
-  page.on("websocket", (ws) => wsUrls.push(ws.url()));
 
-  // 1. Embedded index serves with Core's real CSP, external assets, no demo notice, and 404 on missing asset.
+  // 1. Embedded index serves the freshly built ui/dist with Core's real CSP, external assets, no demo notice, and 404 on missing asset.
   const indexRes = await page.goto(core.adminUrl + "/");
   assert.ok(indexRes);
   assert.equal(indexRes.status(), 200);
+  assert.equal(await indexRes.text(), expectedIndex, "picket-core must serve the freshly built ui/dist/index.html");
   const csp = indexRes.headers()["content-security-policy"] ?? "";
   assert.match(csp, /script-src 'self'/);
   assert.match(csp, /connect-src 'self'/);
@@ -109,23 +432,18 @@ test("embedded live UI completes first login, short password setup, theme save, 
   assert.equal(await page.locator('html[data-theme="light"]').count(), 1);
 
   // 2. First login with generated initial-password -> FirstRunSetup -> set short password (no 12-char floor).
-  await page.getByLabel("Password").fill(core.initialPassword);
-  await page.getByRole("button", { name: "Sign in" }).click();
-  await page.getByRole("heading", { name: "Set administrator password" }).waitFor();
-
   const shortPassword = "short!";
-  await page.getByLabel("Current password", { exact: true }).fill(core.initialPassword);
-  await page.getByLabel("New password", { exact: true }).fill(shortPassword);
-  await page.getByLabel("Confirm new password", { exact: true }).fill(shortPassword);
-  await page.getByRole("button", { name: "Change password" }).click();
+  await completeFirstRunLogin(page, core, shortPassword);
 
-  await page.getByRole("heading", { name: "Overview" }).waitFor();
-  // Core deletes initial-password once changed.
-  await assert.rejects(() => access(core.initPasswordPath));
+  const identity = await apiJson(page, "GET", core.adminUrl + "/api/ui/v1/identity");
+  assert.equal(identity.ui_embedded, true, "picket-core should report ui_embedded=true");
 
   // Verify live WebSocket connected to Core's /api/ui/v1/events.
   await page.waitForFunction(() => !document.querySelector(".live-status"));
-  assert.ok(wsUrls.some((u) => u.endsWith("/api/ui/v1/events")), `Expected WS /events, got ${wsUrls.join(", ")}`);
+  assert.ok(
+    events.wsPaths.includes("/api/ui/v1/events"),
+    `Expected WS /api/ui/v1/events, got ${events.wsPaths.join(", ")}`,
+  );
 
   // 3. Save Dark theme on account, await the PUT, reload page, verify persistence from Core.
   const themeSaved = page.waitForResponse(
@@ -160,55 +478,42 @@ test("embedded live UI completes first login, short password setup, theme save, 
   await page.getByRole("heading", { name: "Administration" }).waitFor();
   assert.equal(await page.getByRole("spinbutton", { name: "Idle timeout (minutes)" }).inputValue(), "90");
 
-  // 4b. Verify real WebSocket event invalidation updates a mounted live screen without reload:
-  //     create a manual feed + bundle, open /bundles/e2e-block, then independently save a rule
-  //     to the feed so Core rebuilds the bundle and pushes a bundle_version WS frame.
-  const createFeed = await page.request.post(core.adminUrl + "/api/ui/v1/feeds", {
-    headers: { "X-Picket-UI": "1", "Content-Type": "application/json" },
-    data: { id: "e2e-manual", name: "E2E manual", format: "plain" },
+  // 4b. Verify real bundle_version WebSocket invalidation updates a mounted live screen without reload:
+  //     seed a known initial published head for e2e-block, open /bundles/e2e-block?q=e2e, apply a
+  //     distinct manual feed edit, observe the matching bundle_version event, and assert that exact
+  //     published head renders in place while selection and URL search survive.
+  await apiJson(page, "POST", core.adminUrl + "/api/ui/v1/feeds", {
+    id: "e2e-manual",
+    name: "E2E manual",
+    format: "plain",
   });
-  assert.equal(createFeed.status(), 201, await createFeed.text());
-  const createBundle = await page.request.post(core.adminUrl + "/api/ui/v1/bundles", {
-    headers: { "X-Picket-UI": "1", "Content-Type": "application/json" },
-    data: { id: "e2e-block", name: "E2E block", purpose: "block", feeds: [{ feed: "e2e-manual" }] },
-  });
-  assert.equal(createBundle.status(), 201, await createBundle.text());
-
-  await page.goto(core.adminUrl + "/bundles/e2e-block?q=e2e");
-  await page.getByRole("heading", { name: "Bundles" }).waitFor();
-  await page.waitForFunction(() => !document.querySelector(".live-status"));
-  await page.locator(".inspector").getByText("Bundle details").waitFor();
-  assert.equal(await page.locator(".inspector .identity h2").innerText(), "Block bundle");
-
-  const readBundleVersion = () =>
-    page.evaluate(() => {
-      for (const row of document.querySelectorAll(".inspector .facts > div")) {
-        const dt = row.querySelector("dt")?.textContent?.trim();
-        if (dt === "Version") return row.querySelector("dd")?.textContent?.trim() ?? "";
-      }
-      return "";
-    });
-  const versionBefore = await readBundleVersion();
-
-  const saveRule = await page.request.put(core.adminUrl + "/api/ui/v1/feeds/e2e-manual/file", {
+  const seedRuleRes = await page.request.put(core.adminUrl + "/api/ui/v1/feeds/e2e-manual/file", {
     headers: { "X-Picket-UI": "1", "Content-Type": "text/plain" },
-    data: "blocked.example\n",
+    data: "initial.example\n",
   });
-  assert.equal(saveRule.status(), 200);
+  assert.equal(seedRuleRes.status(), 200, `Initial PUT /api/ui/v1/feeds/e2e-manual/file failed with status ${seedRuleRes.status()}`);
+  const initialSave = await seedRuleRes.json();
+  await waitForAcceptedFeedVersion(page, core.adminUrl, "e2e-manual", initialSave.version);
+  await apiJson(page, "POST", core.adminUrl + "/api/ui/v1/bundles", {
+    id: "e2e-block",
+    name: "E2E block",
+    purpose: "block",
+    feeds: [{ feed: "e2e-manual" }],
+  });
 
-  // Wait for Core's real WS event to invalidate bundle-status and render the new build version without reload.
-  await page.waitForFunction((prev) => {
-    for (const row of document.querySelectorAll(".inspector .facts > div")) {
-      const dt = row.querySelector("dt")?.textContent?.trim();
-      if (dt === "Version") {
-        const cur = row.querySelector("dd")?.textContent?.trim() ?? "";
-        return cur.length > 0 && cur !== "—" && cur !== prev;
-      }
-    }
-    return false;
-  }, versionBefore);
-  // WS refresh preserved URL search and selection.
-  assert.equal(new URL(page.url()).pathname + new URL(page.url()).search, "/bundles/e2e-block?q=e2e");
+  const initialHead = await waitForSettledBundleHead(page, core.adminUrl, "e2e-block", { expectedDnsKeys: 1 });
+  const { publishedHead } = await verifyLiveBundleVersionUpdate(page, events, {
+    adminUrl: core.adminUrl,
+    bundleId: "e2e-block",
+    bundleName: "E2E block",
+    feedId: "e2e-manual",
+    searchQuery: "e2e",
+    expectedInitialHead: initialHead,
+    baseVersion: initialSave.version,
+    nextRuleContent: "blocked.example\n",
+  });
+  const afterStatus = await apiJson(page, "GET", core.adminUrl + "/api/ui/v1/bundles/e2e-block/status");
+  assert.equal(afterStatus.head, publishedHead, "Core bundle status should report the published head from bundle_version");
 
   // 4c. Repeat key verify-links.mjs checks against live Core routes: middle-click new tab, search/filter reload,
   //     Back navigation, live Finder middle-click, and exact timestamps without per-cell tab stops.
@@ -342,20 +647,15 @@ test("embedded live UI completes first login, short password setup, theme save, 
   await page.goto(core.adminUrl + "/networks");
   await page.getByRole("heading", { name: "Networks" }).waitFor();
 
-  await page.goto(core.adminUrl + "/feeds");
   // Read the manual feed created through the API, edit it in the console and reload from Core.
-  await page.getByRole("table", { name: "Feeds" }).getByRole("link", { name: "E2E manual" }).click();
-  await page.getByRole("tab", { name: "Records" }).click();
-  const records = page.getByRole("table", { name: "Feed records" });
-  await records.getByText("blocked.example", { exact: true }).waitFor();
-  await page.getByRole("button", { name: "Edit file" }).click();
-  const rules = page.getByRole("textbox", { name: "Manual feed rules", disabled: false });
-  assert.equal(await rules.inputValue(), "blocked.example\n");
-  await rules.fill("blocked.example\nsecond.example\n");
-  await page.getByRole("button", { name: "Save file" }).click();
-  await page.getByText("Feed file saved", { exact: true }).waitFor();
-  await page.reload();
-  await records.getByText("second.example", { exact: true }).waitFor();
+  await verifyLiveManualFeedEdit(page, {
+    adminUrl: core.adminUrl,
+    feedName: "E2E manual",
+    expectedInitialRule: "blocked.example",
+    expectedInitialContent: "blocked.example\n",
+    nextContent: "blocked.example\nsecond.example\n",
+    expectedNewRecord: "second.example",
+  });
 
   await page.goto(core.adminUrl + "/does-not-exist");
   await page.getByRole("heading", { name: "Page not found", level: 1 }).waitFor();
@@ -403,22 +703,12 @@ async function apiJson(page, method, url, data) {
     headers: { "X-Picket-UI": "1", ...(data !== undefined ? { "Content-Type": "application/json" } : {}) },
     ...(data !== undefined ? { data } : {}),
   });
-  assert.ok(res.ok(), `${method} ${url} failed (${res.status()}): ${await res.text()}`);
+  assert.ok(res.ok(), `${method} ${pathnameOf(url)} failed with status ${res.status()}`);
   return res.status() === 204 ? null : res.json();
 }
 
 test("edits a non-default profile policy, assigns a real forward zone, checks saved-profile routing and invalid input, and duplicates against real picket-core", async (t) => {
-  await access(CORE_BIN);
-  const tmpBase = path.resolve("../target/tmp");
-  await mkdir(tmpBase, { recursive: true });
-  const dataDir = await mkdtemp(path.join(tmpBase, "live-core-profile-e2e-"));
-  t.after(() => rm(dataDir, { recursive: true, force: true }));
-
-  const core = await startCore(dataDir);
-  t.after(() => core.stop());
-
-  const browser = await chromium.launch();
-  t.after(() => browser.close());
+  const { core, browser } = await startTestEnvironment(t, "live-core-profile-e2e-");
 
   const context = await browser.newContext({ ignoreHTTPSErrors: true, colorScheme: "light" });
   const page = await context.newPage();
@@ -446,14 +736,7 @@ test("edits a non-default profile policy, assigns a real forward zone, checks sa
 
   // 1. Sign in and finish first-run password setup.
   await page.goto(core.adminUrl + "/");
-  await page.getByLabel("Password").fill(core.initialPassword);
-  await page.getByRole("button", { name: "Sign in" }).click();
-  await page.getByRole("heading", { name: "Set administrator password" }).waitFor();
-  await page.getByLabel("Current password", { exact: true }).fill(core.initialPassword);
-  await page.getByLabel("New password", { exact: true }).fill("short!");
-  await page.getByLabel("Confirm new password", { exact: true }).fill("short!");
-  await page.getByRole("button", { name: "Change password" }).click();
-  await page.getByRole("heading", { name: "Overview" }).waitFor();
+  await completeFirstRunLogin(page, core, "short!");
 
   // 2. Seed real test upstream group, lookup providers, block/allow bundles, and an existing non-default profile.
   const groupsPage = await apiJson(page, "GET", core.adminUrl + "/api/ui/v1/upstream-groups");
@@ -733,4 +1016,239 @@ test("edits a non-default profile policy, assigns a real forward zone, checks sa
   assert.deepEqual(badStatuses, []);
   const unexpectedErrors = errors.filter((e) => !/status of 401 \(/.test(e));
   assert.deepEqual(unexpectedErrors, []);
+});
+
+test("embedded live checks fail on a broken live write or missing bundle version update", async (t) => {
+  const { core, browser } = await startTestEnvironment(t, "live-core-negative-e2e-");
+
+  const context = await browser.newContext({ ignoreHTTPSErrors: true, colorScheme: "light" });
+  const setupPage = await context.newPage();
+  setupPage.setDefaultTimeout(15_000);
+  await setupPage.goto(core.adminUrl + "/");
+  await completeFirstRunLogin(setupPage, core, "short!");
+
+  await apiJson(setupPage, "POST", core.adminUrl + "/api/ui/v1/feeds", {
+    id: "neg-manual",
+    name: "Neg manual",
+    format: "plain",
+  });
+  const seedRes = await setupPage.request.put(core.adminUrl + "/api/ui/v1/feeds/neg-manual/file", {
+    headers: { "X-Picket-UI": "1", "Content-Type": "text/plain" },
+    data: "initial.example\n",
+  });
+  assert.equal(seedRes.status(), 200);
+  const initialSave = await seedRes.json();
+  await waitForAcceptedFeedVersion(setupPage, core.adminUrl, "neg-manual", initialSave.version);
+  await apiJson(setupPage, "POST", core.adminUrl + "/api/ui/v1/bundles", {
+    id: "neg-block",
+    name: "Neg block",
+    purpose: "block",
+    feeds: [{ feed: "neg-manual" }],
+  });
+  const initialHead = await waitForSettledBundleHead(setupPage, core.adminUrl, "neg-block", { expectedDnsKeys: 1 });
+
+  // 1a. Broken live write (HTTP 500) must fail verifyLiveManualFeedEdit after submitting the PUT.
+  const brokenWritePage = await context.newPage();
+  brokenWritePage.setDefaultTimeout(15_000);
+  let brokenPutCount = 0;
+  await brokenWritePage.route("**/api/ui/v1/feeds/neg-manual/file*", async (route) => {
+    if (route.request().method() === "PUT") {
+      brokenPutCount += 1;
+      await route.fulfill({
+        status: 500,
+        contentType: "application/json",
+        body: JSON.stringify({ code: "internal", message: "simulated write error" }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+  await assert.rejects(
+    () =>
+      verifyLiveManualFeedEdit(brokenWritePage, {
+        adminUrl: core.adminUrl,
+        feedName: "Neg manual",
+        expectedInitialRule: "initial.example",
+        expectedInitialContent: "initial.example\n",
+        nextContent: "initial.example\nfailed-write.example\n",
+        expectedNewRecord: "failed-write.example",
+        verifyTimeout: 2_500,
+      }),
+    /Timeout/,
+    "HTTP 500 on manual feed save must fail verifyLiveManualFeedEdit",
+  );
+  assert.equal(brokenPutCount, 1, "Broken-write negative case must reach and intercept the feed file PUT");
+  await brokenWritePage.close();
+
+  // 1b. Non-persisting live write (synthetic 200 without reaching Core) must still fail after reload.
+  const phantomWritePage = await context.newPage();
+  phantomWritePage.setDefaultTimeout(15_000);
+  let phantomPutCount = 0;
+  let phantomSawSaved = false;
+  await phantomWritePage.route("**/api/ui/v1/feeds/neg-manual/file*", async (route) => {
+    if (route.request().method() === "PUT") {
+      phantomPutCount += 1;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          version: "simulated-unpersisted",
+          saved_at: new Date().toISOString(),
+          changed: true,
+        }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+  await assert.rejects(
+    () =>
+      verifyLiveManualFeedEdit(phantomWritePage, {
+        adminUrl: core.adminUrl,
+        feedName: "Neg manual",
+        expectedInitialRule: "initial.example",
+        expectedInitialContent: "initial.example\n",
+        nextContent: "initial.example\nphantom.example\n",
+        expectedNewRecord: "phantom.example",
+        verifyTimeout: 2_500,
+        onSaved: () => {
+          phantomSawSaved = true;
+        },
+      }),
+    /Timeout/,
+    "Unpersisted manual feed save must fail reload check in verifyLiveManualFeedEdit",
+  );
+  assert.equal(phantomPutCount, 1, "Phantom-write negative case must intercept the feed file PUT");
+  assert.equal(phantomSawSaved, true, "Phantom-write negative case must fail specifically after reload");
+  await phantomWritePage.close();
+
+  // 2a. Missing bundle_version WebSocket event must fail even when a job event invalidates status and updates the DOM.
+  const droppedEventPage = await context.newPage();
+  droppedEventPage.setDefaultTimeout(15_000);
+  const droppedEvents = trackUiEvents(droppedEventPage);
+  let mockedEventsWs = null;
+  await droppedEventPage.routeWebSocket(/\/api\/ui\/v1\/events$/, (ws) => {
+    mockedEventsWs = ws;
+  });
+  let rebuiltWithoutEventHead = null;
+  await assert.rejects(
+    () =>
+      verifyLiveBundleVersionUpdate(droppedEventPage, droppedEvents, {
+        adminUrl: core.adminUrl,
+        bundleId: "neg-block",
+        bundleName: "Neg block",
+        feedId: "neg-manual",
+        searchQuery: "neg",
+        expectedInitialHead: initialHead,
+        baseVersion: initialSave.version,
+        nextRuleContent: "dropped-event.example\n",
+        eventTimeout: 2_500,
+        afterSave: async () => {
+          rebuiltWithoutEventHead = await waitForSettledBundleHead(setupPage, core.adminUrl, "neg-block", {
+            expectedDnsKeys: 1,
+            notHead: initialHead,
+            timeout: 25_000,
+          });
+          assert.ok(mockedEventsWs, "Expected page to open mocked /api/ui/v1/events WebSocket");
+          // Deliver only a job event (no bundle_version) and verify the UI actually refreshed Version from it.
+          mockedEventsWs.send(
+            JSON.stringify({
+              type: "job",
+              data: {
+                kind: "bundle_build",
+                target: "neg-block",
+                job: "bundle_build:neg-block",
+                phase: "end",
+                coalesced: 0,
+                dropped: 0,
+                snapshot_epoch: 1,
+                snapshot_seq: 999,
+                light_depth: 0,
+                light_dropped: 0,
+                heavy_depth: 0,
+                heavy_dropped: 0,
+                heavy_completed: 1,
+                heavy_failed: 0,
+                heavy_running: null,
+              },
+            }),
+          );
+          await waitForBundleVersionText(droppedEventPage, rebuiltWithoutEventHead.slice(0, 16), 5_000);
+        },
+      }),
+    /Timed out waiting for bundle_version event/,
+    "Missing bundle_version event must fail verifyLiveBundleVersionUpdate even after job-driven status refresh",
+  );
+  assert.ok(rebuiltWithoutEventHead && rebuiltWithoutEventHead !== initialHead);
+  await droppedEventPage.close();
+
+  // 2b. Missing UI render of the specific published head must fail even after observing the real bundle_version event.
+  const afterDroppedHead = rebuiltWithoutEventHead;
+  const currentFile = await apiJson(setupPage, "GET", core.adminUrl + "/api/ui/v1/feeds/neg-manual/file");
+
+  const staleUiPage = await context.newPage();
+  staleUiPage.setDefaultTimeout(15_000);
+  const staleEvents = trackUiEvents(staleUiPage);
+  let freezeBundleStatus = false;
+  await staleUiPage.route("**/api/ui/v1/bundles/neg-block/status*", async (route) => {
+    const res = await route.fetch();
+    if (!freezeBundleStatus) {
+      await route.fulfill({ response: res });
+      return;
+    }
+    const json = await res.json();
+    json.head = afterDroppedHead;
+    await route.fulfill({ response: res, contentType: "application/json", body: JSON.stringify(json) });
+  });
+  await staleUiPage.route("**/api/ui/v1/bundle-status*", async (route) => {
+    const res = await route.fetch();
+    if (!freezeBundleStatus) {
+      await route.fulfill({ response: res });
+      return;
+    }
+    const json = await res.json();
+    if (Array.isArray(json)) {
+      for (const item of json) {
+        if (item?.bundle === "neg-block") item.head = afterDroppedHead;
+      }
+    }
+    await route.fulfill({ response: res, contentType: "application/json", body: JSON.stringify(json) });
+  });
+
+  const staleCursorBefore = staleEvents.cursor();
+  await assert.rejects(
+    () =>
+      verifyLiveBundleVersionUpdate(staleUiPage, staleEvents, {
+        adminUrl: core.adminUrl,
+        bundleId: "neg-block",
+        bundleName: "Neg block",
+        feedId: "neg-manual",
+        searchQuery: "neg",
+        expectedInitialHead: afterDroppedHead,
+        baseVersion: currentFile.version,
+        nextRuleContent: "stale-ui.example\n",
+        eventTimeout: 25_000,
+        renderTimeout: 2_000,
+        afterInitialRendered: () => {
+          freezeBundleStatus = true;
+        },
+      }),
+    /Timeout/,
+    "Stale bundle status head in UI must fail verifyLiveBundleVersionUpdate",
+  );
+  assert.ok(
+    staleEvents
+      .sliceSince(staleCursorBefore)
+      .some(
+        (ev) =>
+          ev.type === "bundle_version" &&
+          ev.data?.bundle === "neg-block" &&
+          ev.data?.published === true &&
+          typeof ev.data?.head === "string" &&
+          ev.data.head !== afterDroppedHead,
+      ),
+    "Real bundle_version event should have been observed before the stale-UI head check timed out",
+  );
+  await staleUiPage.close();
+  await setupPage.close();
 });
