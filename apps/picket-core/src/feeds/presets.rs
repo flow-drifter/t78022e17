@@ -587,11 +587,17 @@ fn provider_step(
     // an install whose files overlap with incompatible DNS/IP modes rather than silently keeping
     // the wrong mode.
     if shares_provider(pid) {
+        let has_live_feed = |pat: &str| {
+            model
+                .feeds
+                .values()
+                .any(|fd| fd.provider.as_deref() == Some(pid.as_str()) && fd.file.as_deref() == Some(pat))
+        };
         let conflicts: Vec<(&str, bool)> = def
             .files
             .iter()
             .filter_map(|f| {
-                if cur.exclude.contains(&f.pattern) {
+                if cur.exclude.contains(&f.pattern) && !has_live_feed(&f.pattern) {
                     return None;
                 }
                 cur.files
