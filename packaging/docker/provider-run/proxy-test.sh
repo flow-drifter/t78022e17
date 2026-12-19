@@ -37,9 +37,10 @@ chmod -R a+rX "$work"
 compose up --detach --wait lists connect-proxy socks-proxy
 
 # Docker picks the subnets, so a proxy's address on `inside` is known only once it is up. The
-# runner's config needs it as a number: Picket takes no host name for a proxy.
+# runner's config needs it as a number: Picket takes no host name for a proxy. The network is
+# named after the project, which COMPOSE_PROJECT_NAME can change, so read it from the container.
 inside_address() {
-    docker inspect -f '{{(index .NetworkSettings.Networks "picket-provider-run-proxy-test_inside").IPAddress}}' \
+    docker inspect -f '{{(index .NetworkSettings.Networks (printf "%s_inside" (index .Config.Labels "com.docker.compose.project"))).IPAddress}}' \
         "$(compose ps -q "$1")"
 }
 connect=$(inside_address connect-proxy):3128
