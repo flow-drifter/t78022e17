@@ -68,13 +68,33 @@ describe("console routes, links, and icon registry", () => {
     });
 
     for (const key of Object.keys(pages) as (keyof typeof pages)[]) {
-      const built = livePathOf({ page: key, id: "item/a b", search: "filter term" });
+      const standaloneField = key === "admin" || key === "ca";
+      const built = livePathOf(
+        standaloneField
+          ? { page: key, field: "item/a b", search: "filter term" }
+          : { page: key, id: "item/a b", search: "filter term" },
+      );
       const url = new URL(built, "https://picket.test");
-      expect(readLiveRoute({ pathname: url.pathname, search: url.search }), key).toEqual({
-        page: key,
-        id: "item/a b",
+      expect(readLiveRoute({ pathname: url.pathname, search: url.search }), key).toEqual(
+        standaloneField
+          ? { page: key, id: undefined, tab: undefined, field: "item/a b", search: "filter term" }
+          : { page: key, id: "item/a b", tab: undefined, search: "filter term" },
+      );
+    }
+
+    // Setting field deep links round-trip for global settings, standalone admin/CA pages, and resource settings tabs.
+    for (const route of [
+      { page: "settings" as const, id: "retention", field: "long-term-storage", search: "" },
+      { page: "admin" as const, field: "administration-port", search: "" },
+      { page: "ca" as const, field: "permitted-zones", search: "" },
+      { page: "feeds" as const, id: "hagezi-pro", tab: "Settings", field: "change-limit", search: "" },
+    ]) {
+      const built = livePathOf(route);
+      const url = new URL(built, "https://picket.test");
+      expect(readLiveRoute({ pathname: url.pathname, search: url.search }), built).toEqual({
+        id: undefined,
         tab: undefined,
-        search: "filter term",
+        ...route,
       });
     }
 

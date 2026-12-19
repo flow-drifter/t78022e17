@@ -6,6 +6,7 @@ import { useEntities } from "@/api/queries/entities";
 import {
   useLogsPage,
   useLogTotals,
+  useSeenDevices,
   useSeenDevicesPages,
   type LogsPageFilter,
   type LogTotalsFilter,
@@ -85,8 +86,23 @@ export interface CombinedClientRow {
   seen?: SeenDevice;
 }
 
-function combineClients(clients: UnifiClientView[], seen: SeenDevice[]): CombinedClientRow[] {
+export function mergeSeenDevices(...groups: ReadonlyArray<readonly SeenDevice[]>): SeenDevice[] {
+  const seenKeys = new Set<string>();
+  const out: SeenDevice[] = [];
+  for (const group of groups) {
+    for (const d of group) {
+      const id = `${d.edge || "unknown"}|${d.key}`;
+      if (seenKeys.has(id)) continue;
+      seenKeys.add(id);
+      out.push(d);
+    }
+  }
+  return out;
+}
+
+export function combineClients(clients: readonly UnifiClientView[], seen: readonly SeenDevice[]): CombinedClientRow[] {
   const byEdgeMac = new Map<string, CombinedClientRow>();
+  const byEdgeId = new Map<string, CombinedClientRow>();
   const rows: CombinedClientRow[] = [];
 
   for (const c of clients) {
@@ -104,18 +120,21 @@ function combineClients(clients: UnifiClientView[], seen: SeenDevice[]): Combine
       client: c,
     };
     if (mac) byEdgeMac.set(`${c.edge}|${mac}`, row);
+    const cid = c.id?.trim();
+    if (cid) byEdgeId.set(`${c.edge}|${cid}`, row);
     rows.push(row);
   }
 
-  for (const d of seen) {
+  for (const d of mergeSeenDevices(seen)) {
     const edge = d.edge || "unknown";
-    const mac = d.mac?.toLowerCase() ?? null;
-    if (mac) {
-      const existing = byEdgeMac.get(`${edge}|${mac}`);
-      if (existing) {
-        existing.seen = d;
-        continue;
-      }
+    const mac = d.mac?.trim().toLowerCase() || null;
+    const seenId = d.id?.trim();
+    const existing =
+      (mac ? byEdgeMac.get(`${edge}|${mac}`) : undefined) ??
+      (seenId ? byEdgeId.get(`${edge}|${seenId}`) : undefined);
+    if (existing) {
+      existing.seen = d;
+      continue;
     }
     rows.push({
       rowId: encodeClientKey(edge, d.key),
@@ -241,17 +260,40 @@ function formatClientsFooter(
   return `Showing ${countPart} ${noun} (${activePart} active in ${rangeLabel(range)})`;
 }
 
+export function clientSearchFields(
+  row: CombinedClientRow,
+  edgeNames: ReadonlyMap<string, string>,
+  netNames: ReadonlyMap<string, string>,
+): string[] {
+  const netLabel = row.networkId ? netNames.get(encodeNetworkKey(row.edge, row.networkId)) : "";
+  return [
+    row.name,
+    row.client?.hostname,
+    row.client?.id,
+    row.client?.oui,
+    row.mac,
+    row.key,
+    row.edge !== "unknown" ? row.edge : "",
+    edgeNames.get(row.edge),
+    netLabel,
+    ...row.ips,
+    row.seen?.id,
+    row.seen?.key,
+    row.seen?.dhcp_name,
+    row.seen?.ptr,
+    ...(row.seen?.addresses ?? []),
+    ...(row.seen?.macs ?? []),
+  ].filter((v): v is string => typeof v === "string" && v.length > 0);
+}
+
 function matchesClientSearch(
   row: CombinedClientRow,
   needle: string,
-  edgeNames: Map<string, string>,
-  netNames: Map<string, string>,
+  edgeNames: ReadonlyMap<string, string>,
+  netNames: ReadonlyMap<string, string>,
 ): boolean {
   if (!needle) return true;
-  const netLabel = row.networkId ? netNames.get(encodeNetworkKey(row.edge, row.networkId)) : "";
-  return [row.name, row.mac, row.key, edgeNames.get(row.edge), netLabel, ...row.ips]
-    .filter((v): v is string => typeof v === "string")
-    .some((v) => v.toLowerCase().includes(needle));
+  return clientSearchFields(row, edgeNames, netNames).some((v) => v.toLowerCase().includes(needle));
 }
 
 export function LiveClientsPage({
@@ -272,8 +314,15 @@ export function LiveClientsPage({
   onRangeChange: (next: TimeSpan) => void;
 }>) {
   const rangeParams = useMemo(() => metricsRangeParams(range), [range]);
+  const trimmed = search.trim();
+  const needle = trimmed.toLowerCase();
   const clientsQuery = useUnifiClients();
   const seenQuery = useSeenDevicesPages(rangeParams, { limit: 1000, keepPrevious: Boolean(range.hours) });
+  const searchOffPage = Boolean(trimmed) && seenQuery.hasNextPage;
+  const seenSearchQuery = useSeenDevicesPages(
+    { ...rangeParams, q: trimmed },
+    { limit: 1000, enabled: searchOffPage, keepPrevious: Boolean(range.hours) },
+  );
   const edgesQuery = useEdges();
   const networksQuery = useUnifiNetworks();
   const profilesQuery = useEntities("profiles");
@@ -281,10 +330,12 @@ export function LiveClientsPage({
 
   const profiles = profilesQuery.data ?? [];
   const allows = allowsQuery.data ?? [];
-  const seenItems = useMemo(
-    () => (seenQuery.data?.pages ?? []).flatMap((p) => p.items),
-    [seenQuery.data],
-  );
+  const seenItems = useMemo(() => {
+    const base = (seenQuery.data?.pages ?? []).flatMap((p) => p.items);
+    if (!searchOffPage) return base;
+    const searched = (seenSearchQuery.data?.pages ?? []).flatMap((p) => p.items);
+    return mergeSeenDevices(base, searched);
+  }, [seenQuery.data, seenSearchQuery.data, searchOffPage]);
   const firstPage = seenQuery.data?.pages[0];
   const edgeNames = useMemo(
     () => new Map((edgesQuery.data ?? []).map((e) => [e.id ?? "", e.name || e.id || ""])),
@@ -302,14 +353,14 @@ export function LiveClientsPage({
     [clientsQuery.data, seenItems],
   );
 
-  const needle = search.trim().toLowerCase();
   const visible = useMemo(
     () => rows.filter((r) => matchesClientSearch(r, needle, edgeNames, netNames)),
     [rows, edgeNames, netNames, needle],
   );
 
-  const loadError = seenQuery.error ?? clientsQuery.error;
+  const loadError = seenQuery.error ?? (searchOffPage ? seenSearchQuery.error : null) ?? clientsQuery.error;
   const loading = clientsQuery.isPending && seenQuery.isPending;
+  const searchingOffPage = searchOffPage && seenSearchQuery.isPending;
   const activeCount = firstPage?.total ?? rows.filter((r) => (r.seen?.queries ?? 0) > 0).length;
   const activeComplete = firstPage?.complete ?? true;
   const emptyText = rows.length === 0 ? "No client devices seen yet." : "No matching client devices.";
@@ -332,6 +383,7 @@ export function LiveClientsPage({
             onRetry={() => {
               void clientsQuery.refetch();
               void seenQuery.refetch();
+              if (searchOffPage) void seenSearchQuery.refetch();
             }}
             onResetRange={onRangeChange}
           />
@@ -401,19 +453,31 @@ export function LiveClientsPage({
           </tbody>
         </table>
         {loading && <p className="log-empty">Loading client devices…</p>}
-        {!loading && !loadError && visible.length === 0 && <p className="log-empty">{emptyText}</p>}
+        {!loading && searchingOffPage && visible.length === 0 && <p className="log-empty">Searching client devices…</p>}
+        {!loading && !searchingOffPage && !loadError && visible.length === 0 && <p className="log-empty">{emptyText}</p>}
       </div>
       <footer className="live-pager">
         <output>{formatClientsFooter(visible.length, rows.length, activeCount, activeComplete, range)}</output>
-        {seenQuery.hasNextPage && (
+        {searchOffPage && seenSearchQuery.hasNextPage ? (
           <button
             type="button"
             className="action secondary"
-            disabled={seenQuery.isFetching}
-            onClick={() => void seenQuery.fetchNextPage()}
+            disabled={seenSearchQuery.isFetching}
+            onClick={() => void seenSearchQuery.fetchNextPage()}
           >
-            {seenQuery.isFetchingNextPage ? "Loading more…" : "Load more devices"}
+            {seenSearchQuery.isFetchingNextPage ? "Loading more…" : "Load more devices"}
           </button>
+        ) : (
+          seenQuery.hasNextPage && (
+            <button
+              type="button"
+              className="action secondary"
+              disabled={seenQuery.isFetching}
+              onClick={() => void seenQuery.fetchNextPage()}
+            >
+              {seenQuery.isFetchingNextPage ? "Loading more…" : "Load more devices"}
+            </button>
+          )
         )}
       </footer>
     </>
@@ -826,7 +890,7 @@ function ClientNotFoundPanel({
   );
   if (loading) {
     heading = "Client details";
-    body = <p>Loading client…</p>;
+    body = <p data-settings-loading="true">Loading client…</p>;
   } else if (error) {
     heading = "Client unavailable";
     body = <ReadErrorNote title="Could not load client" error={error} retrying={retrying} onRetry={onRetry} />;
@@ -851,6 +915,78 @@ function ClientStateBadge({ client }: Readonly<{ client: UnifiClientView | undef
   return <State tone={client.active ? "green" : "gray"}>{client.active ? "Active" : "Inactive"}</State>;
 }
 
+function useResolvedClient(
+  clientKey: string,
+  parsed: { edge: string; key: string } | null,
+  edgeScope: string | undefined,
+  rangeParams: ReturnType<typeof metricsRangeParams>,
+  keepPrevious: boolean,
+) {
+  const lookupKey = parsed?.key ?? clientKey;
+  const clientsQuery = useUnifiClients(edgeScope);
+  const seenQuery = useSeenDevicesPages(rangeParams, { limit: 1000, keepPrevious });
+  const baseSeenItems = useMemo(
+    () => (seenQuery.data?.pages ?? []).flatMap((p) => p.items),
+    [seenQuery.data],
+  );
+  const baseRows = useMemo(
+    () => combineClients(clientsQuery.data ?? [], baseSeenItems),
+    [clientsQuery.data, baseSeenItems],
+  );
+  const baseRow = findCombinedClient(baseRows, clientKey, parsed);
+  const readyForLookup = !clientsQuery.isPending && !seenQuery.isPending && !seenQuery.error && Boolean(lookupKey);
+
+  const needRangeLookup = !baseRow && readyForLookup && seenQuery.hasNextPage;
+  const edgeParam = edgeScope ? { edge: edgeScope } : {};
+  const seenRangeLookup = useSeenDevices(
+    { ...rangeParams, q: lookupKey, ...edgeParam, limit: 1000 },
+    { enabled: needRangeLookup },
+  );
+  const rangeItems = needRangeLookup ? seenRangeLookup.data?.items : undefined;
+  const rangeRows = useMemo(
+    () =>
+      rangeItems
+        ? combineClients(clientsQuery.data ?? [], mergeSeenDevices(baseSeenItems, rangeItems))
+        : baseRows,
+    [rangeItems, clientsQuery.data, baseSeenItems, baseRows],
+  );
+  const rangeRow = findCombinedClient(rangeRows, clientKey, parsed);
+
+  const rangeSettled = !needRangeLookup || !seenRangeLookup.isPending;
+  const needRetentionLookup = !rangeRow && readyForLookup && rangeSettled;
+  const seenRetentionLookup = useSeenDevices(
+    { q: lookupKey, ...edgeParam, limit: 1000 },
+    { enabled: needRetentionLookup },
+  );
+  const retentionItems = needRetentionLookup ? seenRetentionLookup.data?.items : undefined;
+  const rows = useMemo(
+    () =>
+      retentionItems
+        ? combineClients(clientsQuery.data ?? [], mergeSeenDevices(baseSeenItems, rangeItems ?? [], retentionItems))
+        : rangeRows,
+    [retentionItems, clientsQuery.data, baseSeenItems, rangeItems, rangeRows],
+  );
+
+  const queries = [
+    clientsQuery,
+    seenQuery,
+    ...(needRangeLookup ? [seenRangeLookup] : []),
+    ...(needRetentionLookup ? [seenRetentionLookup] : []),
+  ];
+
+  return {
+    row: findCombinedClient(rows, clientKey, parsed),
+    firstPage: seenQuery.data?.pages[0],
+    clientsQuery,
+    loading: queries.some((q) => q.isPending),
+    loadError: queries.find((q) => Boolean(q.error))?.error ?? null,
+    retrying: queries.some((q) => q.isFetching),
+    retry: () => {
+      for (const q of queries) void q.refetch();
+    },
+  };
+}
+
 export function LiveClientInspector({
   clientKey,
   tab,
@@ -872,24 +1008,19 @@ export function LiveClientInspector({
   const keepPrevious = Boolean(range.hours);
   const parsed = decodeClientKey(clientKey);
   const edgeScope = resolveKnownEdge(parsed?.edge);
-  const clientsQuery = useUnifiClients(edgeScope);
-  const seenQuery = useSeenDevicesPages(rangeParams, { limit: 1000, keepPrevious });
+  const { row, firstPage, clientsQuery, loading, loadError, retrying, retry } = useResolvedClient(
+    clientKey,
+    parsed,
+    edgeScope,
+    rangeParams,
+    keepPrevious,
+  );
   const edgesQuery = useEdges();
   const statusQuery = useControllerStatus();
   const profilesQuery = useEntities("profiles");
   const allowsQuery = useTempAllows({ state: "active", edge: edgeScope });
   const grantsQuery = useAllowGrants({ edge: edgeScope });
 
-  const seenItems = useMemo(
-    () => (seenQuery.data?.pages ?? []).flatMap((p) => p.items),
-    [seenQuery.data],
-  );
-  const firstPage = seenQuery.data?.pages[0];
-  const rows = useMemo(
-    () => combineClients(clientsQuery.data ?? [], seenItems),
-    [clientsQuery.data, seenItems],
-  );
-  const row = findCombinedClient(rows, clientKey, parsed);
   const resolvedEdge = edgeScope ?? resolveKnownEdge(row?.edge);
   const writesQuery = useUnifiWrites(resolvedEdge, { enabled: Boolean(resolvedEdge) });
   const profiles = profilesQuery.data ?? [];
@@ -917,16 +1048,12 @@ export function LiveClientInspector({
   );
 
   if (!row) {
-    const loadError = clientsQuery.error ?? seenQuery.error;
     return (
       <ClientNotFoundPanel
-        loading={clientsQuery.isPending || seenQuery.isPending}
+        loading={loading}
         error={loadError}
-        retrying={clientsQuery.isFetching || seenQuery.isFetching}
-        onRetry={() => {
-          void clientsQuery.refetch();
-          void seenQuery.refetch();
-        }}
+        retrying={retrying}
+        onRetry={retry}
         dismiss={dismiss}
       />
     );
@@ -1012,8 +1139,9 @@ export function LiveClientInspector({
   );
 
   const clientScopeKey = client ? `${client.edge}:${client.mac ?? client.id ?? ""}` : "";
+  const clientSettingsLoading = edgesQuery.isPending || statusQuery.isPending || writesQuery.isPending;
   const settings = client ? (
-    <>
+    <div data-settings-loading={clientSettingsLoading ? "true" : undefined}>
       <UnifiProfileAssignmentSection
         key={`profiles:${clientScopeKey}`}
         kind="client"
@@ -1040,7 +1168,7 @@ export function LiveClientInspector({
         statusError={statusQuery.error}
         edgeOnline={edgeOnline}
       />
-    </>
+    </div>
   ) : (
     <Note title="UniFi controller record required">
       <p>Profile overrides and UniFi renames require a UniFi inventory record for this client.</p>

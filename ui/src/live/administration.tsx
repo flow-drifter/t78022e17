@@ -548,7 +548,7 @@ function SessionLimitsSection() {
   const settingsQuery = useSettings();
   if (settingsQuery.isPending) {
     return (
-      <section>
+      <section data-settings-loading="true">
         <h2>
           <Clock size={16} />
           Session limits
@@ -1417,7 +1417,7 @@ function CoreAccessAndPortsSection() {
   const settingsQuery = useSettings();
   if (settingsQuery.isPending) {
     return (
-      <section>
+      <section data-settings-loading="true">
         <h2>
           <Server size={16} />
           HTTPS, DNS and Core ports
@@ -1459,7 +1459,7 @@ function IdentitySection() {
 
   if (identityQuery.isPending && !identity) {
     return (
-      <section>
+      <section data-settings-loading="true">
         <h2>
           <FingerprintPattern size={16} />
           Instance identity
@@ -1490,7 +1490,7 @@ function IdentitySection() {
   const releaseKeys = settingsQuery.data?.release_keys ?? [];
 
   return (
-    <section>
+    <section data-settings-loading={settingsQuery.isPending ? "true" : undefined}>
       <h2>
         <FingerprintPattern size={16} />
         Instance identity
@@ -1541,7 +1541,7 @@ function IdentitySection() {
         </Note>
       )}
       {releaseKeys.length > 0 && (
-        <details className="settings-group">
+        <details className="settings-group" aria-label="Release verification keys">
           <summary>Release verification keys</summary>
           {releaseKeys.map((key) => (
             <div className="subscription" key={key}>

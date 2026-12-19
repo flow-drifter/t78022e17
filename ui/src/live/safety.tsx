@@ -58,7 +58,7 @@ function CategoryReferenceSelector({
 }) {
   const label = CATEGORY[category]?.label ?? category;
   return (
-    <fieldset className="inherited-field" disabled={disabled}>
+    <fieldset className="inherited-field" aria-label={label} disabled={disabled}>
       <div className="field-source">
         <strong>{label}</strong>
         <small className="muted">{CATEGORY[category]?.help}</small>
@@ -172,7 +172,11 @@ export function LiveSafetySettingsSection({ go }: { go: Go }) {
   }
 
   return (
-    <section id="settings-safety" className="live-card">
+    <section
+      id="settings-safety"
+      className="live-card"
+      data-settings-loading={settingsQuery.isPending || bundlesQuery.isPending ? "true" : undefined}
+    >
       <h2>
         <ShieldAlert size={16} /> Safety checks
       </h2>

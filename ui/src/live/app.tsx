@@ -7,33 +7,20 @@ import {
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
+  type RefObject,
 } from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Dialog } from "@base-ui/react/dialog";
-import { Search, X } from "lucide-react";
+import { ArrowLeft, Search, X } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import type { ConnectionState } from "@/api/events";
 import { useAllAlerts, useOpenAlerts } from "@/api/queries/alerts";
-import { useSecrets } from "@/api/queries/core";
+import { useSecrets, useSettings } from "@/api/queries/core";
 import { useEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
-import { useUnifiNetworks } from "@/api/queries/unifi";
-import type {
-  Alert,
-  BundleDef,
-  EdgeView,
-  FeedDef,
-  FeedProviderDef,
-  ForwardZoneDef,
-  LookupProviderDef,
-  NetworkView,
-  ProfileDef,
-  ProxyDef,
-  SecretView,
-  SqsQueueDef,
-  TrustStoreDef,
-} from "@/api/types";
-import { displayText, flaggedDomainsOf, unfangDomain } from "@/lib/defang";
+import { useSeenDevices } from "@/api/queries/telemetry";
+import { useUnifiClients, useUnifiDevices, useUnifiNetworkPolicies, useUnifiNetworks } from "@/api/queries/unifi";
+import type { Alert } from "@/api/types";
 import { escapeControl } from "@/lib/text";
 import { hasDraft, useDiscardPrompt } from "../../console/drafts";
 import { icons } from "../../console/icons";
@@ -42,6 +29,7 @@ import {
   cleanLiveFilters,
   link,
   livePathOf,
+  lowerLabel,
   navigationIndex,
   pages,
   readLiveRoute,
@@ -54,8 +42,9 @@ import {
   type Page,
   type SelectTab,
 } from "../../console/routes";
+import { revealSetting } from "../../console/setting-focus";
 import { ConsoleShell, SignedOutFrame } from "../../console/shell";
-import { ADMIN_ACCESS_FIELDS, ADMIN_CORE_PORTS, LiveAdministration } from "./administration";
+import { LiveAdministration } from "./administration";
 import { LiveAlertInspector, LiveAlertsPage } from "./alerts";
 import { LiveBrowserPage } from "./browser";
 import { LiveBundleInspector, LiveBundlesPage } from "./bundles";
@@ -63,9 +52,16 @@ import { LiveClientInspector, LiveClientsPage } from "./clients";
 import { LiveDiagnosticsPage } from "./diagnostics";
 import { LiveUnifiInspector, LiveUnifiPage } from "./edges";
 import { LiveFeedInspector, LiveFeedsPage } from "./feeds";
+import {
+  buildFinderResults,
+  collectChosenSettingTargets,
+  resolveLiveSettingTarget,
+  type FinderResult,
+  type LiveSettingHit,
+} from "./finder-index";
 import { LiveIdsPage, LiveSuricataCoverage } from "./ids";
 import { LiveLookupInspector, LiveLookupsPage } from "./lookups";
-import { encodeNetworkKey, LiveNetworkInspector, LiveNetworksPage } from "./networks";
+import { LiveNetworkInspector, LiveNetworksPage } from "./networks";
 import { LiveOverview } from "./overview";
 import { LiveProfileInspector, LiveProfilesPage } from "./profiles";
 import { LiveProvider, useLiveSession } from "./provider";
@@ -75,10 +71,9 @@ import { LiveQueriesPage } from "./queries";
 import { LiveQueryInspector } from "./query-inspector";
 import { LiveQueueInspector, LiveQueuesPage } from "./queues";
 import { LiveBackupPage, LiveLanCaPage } from "./recovery";
-import { secretDisplayName } from "./references";
 import { NotFoundPage } from "./resources";
 import { LiveSecretInspector, LiveSecretsPage } from "./secrets";
-import { LIVE_SETTINGS_FIELDS, LiveSettingsPage } from "./settings";
+import { LiveSettingsPage } from "./settings";
 import {
   FirstRunSetup,
   IncompleteSignOutBanner,
@@ -97,253 +92,7 @@ import {
 } from "./upstreams";
 import { LiveForwardZoneInspector, LiveForwardZonesPage } from "./zones";
 
-interface FinderResult {
-  page: Page;
-  name: string;
-  id?: string;
-  search?: string;
-  detail: string;
-  severity?: "critical" | "warning" | "info";
-  state?: string;
-}
-
-function pageMatchesFinder(page: Page, label: string, needle: string): boolean {
-  if (!needle || label.toLowerCase().includes(needle)) return true;
-  if (page === "admin" && "password session instance identity".includes(needle)) return true;
-  if (page === "health" && "status resources cpu memory disk storage queues jobs delivery".includes(needle)) return true;
-  return page === "diagnostics" && "logs".includes(needle);
-}
-
-function capFinderGroup(page: Page, matches: FinderResult[], term: string): FinderResult[] {
-  if (matches.length <= 5) return matches;
-  return [...matches.slice(0, 5), { page, name: "Show matches in " + pages[page], search: term, detail: "Filter" }];
-}
-
-function collectEdgeFinderResults(edges: EdgeView[] | undefined, needle: string, term: string): FinderResult[] {
-  const matches: FinderResult[] = [];
-  for (const e of edges ?? []) {
-    const id = e.id ?? "";
-    const name = e.name || id;
-    if (id && (name.toLowerCase().includes(needle) || id.toLowerCase().includes(needle))) {
-      matches.push({ page: "unifi", id, name: escapeControl(name), detail: "Gateway" });
-    }
-  }
-  return capFinderGroup("unifi", matches, term);
-}
-
-function collectBundleFinderResults(bundles: BundleDef[] | undefined, needle: string, term: string): FinderResult[] {
-  const matches: FinderResult[] = [];
-  for (const b of bundles ?? []) {
-    const id = b.id ?? "";
-    const name = b.name || id;
-    if (id && [name, id, b.purpose].some((v) => typeof v === "string" && v.toLowerCase().includes(needle))) {
-      matches.push({ page: "bundles", id, name: escapeControl(name), detail: "Bundles" });
-    }
-  }
-  return capFinderGroup("bundles", matches, term);
-}
-
-function collectLookupFinderResults(
-  lookups: LookupProviderDef[] | undefined,
-  needle: string,
-  term: string,
-): FinderResult[] {
-  const matches: FinderResult[] = [];
-  for (const p of lookups ?? []) {
-    const id = p.id ?? "";
-    const name = p.name || id;
-    if (id && [name, id, p.module, p.category].some((v) => typeof v === "string" && v.toLowerCase().includes(needle))) {
-      matches.push({ page: "lookups", id, name: escapeControl(name), detail: "Lookup providers" });
-    }
-  }
-  return capFinderGroup("lookups", matches, term);
-}
-
-function collectAlertFinderResults(alerts: Alert[] | undefined, needle: string, term: string): FinderResult[] {
-  const matches: FinderResult[] = [];
-  const flagged = flaggedDomainsOf(alerts);
-  const rawNeedle = unfangDomain(needle);
-  for (const a of alerts ?? []) {
-    const fields = [String(a.id), a.title, a.kind, a.area, a.severity];
-    if (!fields.some((v) => v.toLowerCase().includes(rawNeedle))) continue;
-    const severity = a.severity === "critical" || a.severity === "warning" ? a.severity : "info";
-    matches.push({
-      page: "alerts",
-      id: String(a.id),
-      name: displayText(a.title, flagged),
-      detail: a.state === "open" ? "Open alert" : "Resolved alert",
-      severity,
-      state: a.state,
-    });
-  }
-  const ordered = matches.toSorted((a, b) => Number(b.state === "open") - Number(a.state === "open"));
-  return capFinderGroup("alerts", ordered, term);
-}
-
-function collectNamedFinderResults(
-  items: { id?: string; name?: string }[] | undefined,
-  page: Page,
-  detail: string,
-  needle: string,
-  term: string,
-): FinderResult[] {
-  const matches: FinderResult[] = [];
-  for (const item of items ?? []) {
-    const id = item.id ?? "";
-    const name = item.name || id;
-    if (id && (name.toLowerCase().includes(needle) || id.toLowerCase().includes(needle))) {
-      matches.push({ page, id, name: escapeControl(name), detail });
-    }
-  }
-  return capFinderGroup(page, matches, term);
-}
-
-function collectNetworkFinderResults(networks: NetworkView[] | undefined, needle: string, term: string): FinderResult[] {
-  const matches: FinderResult[] = [];
-  for (const n of networks ?? []) {
-    const id = n.id ?? "";
-    const name = n.name || id;
-    if (id && (name.toLowerCase().includes(needle) || id.toLowerCase().includes(needle))) {
-      matches.push({
-        page: "networks",
-        id: encodeNetworkKey(n.edge, id),
-        name: escapeControl(name),
-        detail: "Network",
-      });
-    }
-  }
-  return capFinderGroup("networks", matches, term);
-}
-
-function collectSettingFinderResults(needle: string): FinderResult[] {
-  const out: FinderResult[] = [];
-  for (const field of LIVE_SETTINGS_FIELDS) {
-    const haystack = `${field.label} ${field.sectionTitle} ${field.path} ${field.aliases}`.toLowerCase();
-    if (haystack.includes(needle)) {
-      out.push({
-        page: "settings",
-        id: field.section,
-        name: field.label,
-        detail: `Settings · ${field.sectionTitle}`,
-      });
-    }
-  }
-  for (const label of ADMIN_ACCESS_FIELDS) {
-    if (`${label} https tls certificate dns doh dot`.toLowerCase().includes(needle)) {
-      out.push({ page: "admin", name: label, detail: "Administration · HTTPS and DNS" });
-    }
-  }
-  for (const [, label, base] of ADMIN_CORE_PORTS) {
-    if (`${label} core ports ${base}`.toLowerCase().includes(needle)) {
-      out.push({ page: "admin", name: label, detail: "Administration · Core ports" });
-    }
-  }
-  if ("permitted zones lan ca root certificate rotate".includes(needle)) {
-    out.push({ page: "ca", name: "Permitted zones & root rotation", detail: "LAN CA" });
-  }
-  if ("safety checks warninglist reference bundles".includes(needle)) {
-    out.push({ page: "settings", id: "safety", name: "Safety check reference bundles", detail: "Settings · Safety checks" });
-  }
-  return out.slice(0, 8);
-}
-
-function collectSecretFinderResults(secrets: readonly SecretView[] | undefined, needle: string, term: string): FinderResult[] {
-  const matches: FinderResult[] = [];
-  for (const s of secrets ?? []) {
-    const label = secretDisplayName(s);
-    if (label.toLowerCase().includes(needle) || s.name.toLowerCase().includes(needle)) {
-      matches.push({ page: "secrets", id: s.name, name: escapeControl(label), detail: "Secret" });
-    }
-  }
-  return capFinderGroup("secrets", matches, term);
-}
-
-function collectProxyFinderResults(proxies: readonly ProxyDef[] | undefined, needle: string, term: string): FinderResult[] {
-  const matches: FinderResult[] = [];
-  for (const p of proxies ?? []) {
-    const label = p.name || p.id;
-    if (
-      label.toLowerCase().includes(needle) ||
-      p.id.toLowerCase().includes(needle) ||
-      p.address.toLowerCase().includes(needle)
-    ) {
-      matches.push({ page: "proxies", id: p.id, name: escapeControl(label), detail: "Proxy" });
-    }
-  }
-  return capFinderGroup("proxies", matches, term);
-}
-
-function collectForwardZoneFinderResults(
-  zones: readonly ForwardZoneDef[] | undefined,
-  needle: string,
-  term: string,
-): FinderResult[] {
-  const matches: FinderResult[] = [];
-  for (const z of zones ?? []) {
-    const id = z.id ?? "";
-    const label = z.zone || id;
-    if (
-      id &&
-      [label, id, z.group].some((v) => typeof v === "string" && v.toLowerCase().includes(needle))
-    ) {
-      matches.push({ page: "zones", id, name: escapeControl(label), detail: "Forward zone" });
-    }
-  }
-  return capFinderGroup("zones", matches, term);
-}
-
-interface FinderData {
-  edges?: EdgeView[];
-  profiles?: ProfileDef[];
-  networks?: NetworkView[];
-  bundles?: BundleDef[];
-  feeds?: FeedDef[];
-  providers?: FeedProviderDef[];
-  upstreams?: { id?: string; name?: string }[];
-  groups?: { id?: string; name?: string }[];
-  zones?: ForwardZoneDef[];
-  lookups?: LookupProviderDef[];
-  alerts?: Alert[];
-  secrets?: SecretView[];
-  stores?: TrustStoreDef[];
-  proxies?: ProxyDef[];
-  queues?: SqsQueueDef[];
-}
-
-function buildFinderResults(term: string, data: FinderData): FinderResult[] {
-  const trimmed = term.trim();
-  const needle = trimmed.toLowerCase();
-  const pageHits: FinderResult[] = [];
-  for (const [key, label] of Object.entries(pages)) {
-    const page = key as Page;
-    if (pageMatchesFinder(page, label, needle)) {
-      pageHits.push({ page, name: label, detail: "Page" });
-    }
-  }
-  if (!needle) return pageHits.slice(0, 40);
-  const groups = [
-    pageHits.slice(0, 8),
-    collectSettingFinderResults(needle),
-    collectEdgeFinderResults(data.edges, needle, trimmed),
-    collectNamedFinderResults(data.profiles, "profiles", "Profile", needle, trimmed),
-    collectNetworkFinderResults(data.networks, needle, trimmed),
-    collectBundleFinderResults(data.bundles, needle, trimmed),
-    collectNamedFinderResults(data.feeds, "feeds", "Feeds", needle, trimmed),
-    collectNamedFinderResults(data.providers, "providers", "Feed providers", needle, trimmed),
-    collectNamedFinderResults(data.upstreams, "upstreams", "Upstream", needle, trimmed),
-    collectNamedFinderResults(data.groups, "groups", "Upstream group", needle, trimmed),
-    collectForwardZoneFinderResults(data.zones, needle, trimmed),
-    collectLookupFinderResults(data.lookups, needle, trimmed),
-    collectAlertFinderResults(data.alerts, needle, trimmed),
-    collectSecretFinderResults(data.secrets, needle, trimmed),
-    collectNamedFinderResults(data.stores, "stores", "Trust store", needle, trimmed),
-    collectProxyFinderResults(data.proxies, needle, trimmed),
-    collectNamedFinderResults(data.queues, "queues", "SQS queue", needle, trimmed),
-  ];
-  return groups.flat();
-}
-
-function moveFinderFocus(e: ReactKeyboardEvent<HTMLAnchorElement>, input: HTMLInputElement | null) {
+function moveFinderFocus(e: ReactKeyboardEvent<HTMLElement>, input: HTMLInputElement | null) {
   if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
   e.preventDefault();
   const target = e.currentTarget;
@@ -370,16 +119,39 @@ function handleFinderInputKey(e: ReactKeyboardEvent<HTMLInputElement>) {
 function LiveFinderRow({
   result,
   go,
+  onSelectSetting,
+  onNavigate,
   onKeyDown,
 }: Readonly<{
   result: FinderResult;
   go: Go;
-  onKeyDown: (e: ReactKeyboardEvent<HTMLAnchorElement>) => void;
+  onSelectSetting: (hit: LiveSettingHit) => void;
+  onNavigate: () => void;
+  onKeyDown: (e: ReactKeyboardEvent<HTMLElement>) => void;
 }>) {
   const Icon = icons[result.page];
-  const linkProps = go.link(result.page, result.id, result.search);
+  if (result.setting) {
+    const hit = result.setting;
+    return (
+      <button type="button" onKeyDown={onKeyDown} onClick={() => onSelectSetting(hit)}>
+        <Icon size={16} />
+        <span>{result.name}</span>
+        <small>{result.detail}</small>
+      </button>
+    );
+  }
+  const linkProps = go.link(result.page, result.id, result.search, result.tab, result.field);
   return (
-    <a href={linkProps.href} onClick={linkProps.onClick} onKeyDown={onKeyDown}>
+    <a
+      href={linkProps.href}
+      onClick={(e) => {
+        if (!e.defaultPrevented && e.button === 0 && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) {
+          onNavigate();
+        }
+        linkProps.onClick(e);
+      }}
+      onKeyDown={onKeyDown}
+    >
       {result.severity ? (
         <AlertIcon severity={result.severity} state={result.state ?? "open"} size={16} />
       ) : (
@@ -397,11 +169,32 @@ function LiveFinder({
   openAlerts,
 }: Readonly<{ go: Go; close: () => void; openAlerts: Alert[] | undefined }>) {
   const input = useRef<HTMLInputElement>(null);
+  const navigating = useRef(false);
   const [term, setTerm] = useState("");
+  const [debouncedTerm, setDebouncedTerm] = useState("");
+  const [chosen, setChosen] = useState<LiveSettingHit>();
+  const [objectTerm, setObjectTerm] = useState("");
+  const trimmed = term.trim();
+  const debouncedTrimmed = trimmed ? debouncedTerm.trim() : "";
+
+  useEffect(() => {
+    if (!trimmed) return;
+    const timer = window.setTimeout(() => setDebouncedTerm(trimmed), 150);
+    return () => window.clearTimeout(timer);
+  }, [trimmed]);
+
   const alertsQuery = useAllAlerts();
   const edgesQuery = useEdges();
+  const unifiDevicesQuery = useUnifiDevices();
+  const unifiClientsQuery = useUnifiClients();
+  const seenQuery = useSeenDevices(
+    { q: debouncedTrimmed, limit: 100 },
+    { enabled: !chosen && debouncedTrimmed.length > 0, keepPrevious: true },
+  );
+  const settingsQuery = useSettings();
   const profilesQuery = useEntities("profiles");
   const networksQuery = useUnifiNetworks();
+  const networkPoliciesQuery = useUnifiNetworkPolicies();
   const bundlesQuery = useEntities("bundles");
   const upstreamsQuery = useEntities("upstreams");
   const groupsQuery = useEntities("upstream-groups");
@@ -416,28 +209,43 @@ function LiveFinder({
   const alerts = alertsQuery.data ?? openAlerts;
   const results = useMemo(
     () =>
-      buildFinderResults(term, {
-        edges: edgesQuery.data,
-        profiles: profilesQuery.data,
-        networks: networksQuery.data,
-        bundles: bundlesQuery.data,
-        feeds: feedsQuery.data,
-        providers: providersQuery.data,
-        upstreams: upstreamsQuery.data,
-        groups: groupsQuery.data,
-        zones: zonesQuery.data,
-        lookups: lookupsQuery.data,
-        alerts,
-        secrets: secretsQuery.data,
-        stores: storesQuery.data,
-        proxies: proxiesQuery.data,
-        queues: queuesQuery.data,
-      }),
+      chosen
+        ? collectChosenSettingTargets(chosen, objectTerm)
+        : buildFinderResults(term, {
+            edges: edgesQuery.data,
+            unifiDevices: unifiDevicesQuery.data,
+            unifiClients: unifiClientsQuery.data,
+            seenDevices: seenQuery.data?.items,
+            seenMore: Boolean(seenQuery.data?.next_cursor),
+            settings: settingsQuery.data,
+            profiles: profilesQuery.data,
+            networks: networksQuery.data,
+            networkPolicies: networkPoliciesQuery.data,
+            bundles: bundlesQuery.data,
+            feeds: feedsQuery.data,
+            providers: providersQuery.data,
+            upstreams: upstreamsQuery.data,
+            groups: groupsQuery.data,
+            zones: zonesQuery.data,
+            lookups: lookupsQuery.data,
+            alerts,
+            secrets: secretsQuery.data,
+            stores: storesQuery.data,
+            proxies: proxiesQuery.data,
+            queues: queuesQuery.data,
+          }),
     [
+      chosen,
+      objectTerm,
       term,
       edgesQuery.data,
+      unifiDevicesQuery.data,
+      unifiClientsQuery.data,
+      seenQuery.data,
+      settingsQuery.data,
       profilesQuery.data,
       networksQuery.data,
+      networkPoliciesQuery.data,
       bundlesQuery.data,
       feedsQuery.data,
       providersQuery.data,
@@ -453,20 +261,50 @@ function LiveFinder({
     ],
   );
 
+  function selectSetting(hit?: LiveSettingHit) {
+    setChosen(hit);
+    setObjectTerm("");
+    input.current?.focus();
+    const list = input.current?.parentElement?.nextElementSibling;
+    if (list) list.scrollTop = 0;
+  }
+
+  const searching =
+    !chosen &&
+    trimmed.length > 0 &&
+    (unifiClientsQuery.isPending ||
+      unifiDevicesQuery.isPending ||
+      debouncedTrimmed !== trimmed ||
+      seenQuery.isPending);
+
+  let emptyMessage = "No matching pages or live items.";
+  if (searching) emptyMessage = "Searching…";
+  else if (chosen) emptyMessage = "No matching records.";
+
   return (
     <Dialog.Root open onOpenChange={(open) => !open && close()}>
       <Dialog.Portal>
         <Dialog.Backdrop className="scrim" />
-        <Dialog.Popup className="finder popup" initialFocus={input}>
+        <Dialog.Popup className="finder popup" initialFocus={input} finalFocus={() => !navigating.current}>
           <Dialog.Title className="sr">Search Picket</Dialog.Title>
           <div className="find-input">
-            <Search size={19} />
+            {chosen ? (
+              <button type="button" className="icon" aria-label="Back to search" onClick={() => selectSetting()}>
+                <ArrowLeft size={18} />
+              </button>
+            ) : (
+              <Search size={19} />
+            )}
             <input
               ref={input}
               aria-label="Search everywhere"
-              placeholder="Search pages, settings, alerts, gateways, feeds, bundles, upstreams, secrets and resources"
-              value={term}
-              onChange={(e) => setTerm(e.target.value)}
+              placeholder={
+                chosen
+                  ? "Search " + lowerLabel(pages[chosen.page])
+                  : "Search pages, settings, clients, UniFi devices, alerts, feeds and resources"
+              }
+              value={chosen ? objectTerm : term}
+              onChange={(e) => (chosen ? setObjectTerm : setTerm)(e.target.value)}
               onKeyDown={handleFinderInputKey}
             />
             <Dialog.Close className="icon" aria-label="Close search">
@@ -474,12 +312,25 @@ function LiveFinder({
             </Dialog.Close>
           </div>
           <div className="matches">
-            {results.length === 0 && <p>No matching pages or live items.</p>}
+            {chosen && (
+              <div className="setting-context">
+                {chosen.name} · {pages[chosen.page]}
+              </div>
+            )}
+            {results.length === 0 && <p>{emptyMessage}</p>}
             {results.map((r) => (
               <LiveFinderRow
-                key={`${r.page}:${r.id ?? ""}:${r.search ?? ""}:${r.name}`}
+                key={
+                  r.setting
+                    ? `setting:${r.page}:${r.name}`
+                    : `${r.page}:${r.id ?? ""}:${r.tab ?? ""}:${r.field ?? ""}:${r.search ?? ""}:${r.name}`
+                }
                 result={r}
                 go={go}
+                onSelectSetting={selectSetting}
+                onNavigate={() => {
+                  navigating.current = true;
+                }}
                 onKeyDown={(e) => moveFinderFocus(e, input.current)}
               />
             ))}
@@ -733,6 +584,7 @@ function LiveInspectorContent({
 
 function LivePageContent({
   route,
+  revealSeq,
   range,
   onRangeChange,
   go,
@@ -741,6 +593,7 @@ function LivePageContent({
   updateRoute,
 }: Readonly<{
   route: LiveRoute;
+  revealSeq: number;
   range: TimeSpan;
   onRangeChange: (next: TimeSpan) => void;
   go: Go;
@@ -748,7 +601,7 @@ function LivePageContent({
   selectRow: (targetPage: Page) => (rowId: string) => void;
   updateRoute: (patch: { search?: string; filters?: LiveFilters }) => void;
 }>) {
-  const { page, id, search, filters, notFound } = route;
+  const { page, id, field, search, filters, notFound } = route;
   if (notFound) return <NotFoundPage path={notFound} go={go} />;
   const onSearchChange = (next: string) => updateRoute({ search: next });
   switch (page) {
@@ -759,7 +612,7 @@ function LivePageContent({
     case "admin":
       return <LiveAdministration />;
     case "settings":
-      return <LiveSettingsPage section={id} go={go} />;
+      return <LiveSettingsPage section={id} field={field} revealSeq={revealSeq} go={go} />;
     case "ca":
       return <LiveLanCaPage go={go} />;
     case "backup":
@@ -971,7 +824,7 @@ function LivePageContent({
 }
 
 function destination(
-  [nextPage, nextId, nextSearch = "", nextTab, _field, nextFilters]: Parameters<Go>,
+  [nextPage, nextId, nextSearch = "", nextTab, nextField, nextFilters]: Parameters<Go>,
   range?: TimeSpan,
 ): LiveRoute {
   return {
@@ -979,9 +832,14 @@ function destination(
     id: nextId,
     search: nextSearch,
     tab: nextTab,
+    ...(nextField ? { field: nextField } : {}),
     filters: cleanLiveFilters(nextFilters),
     ...(TIME_SCOPED_PAGES.has(nextPage) && range ? { range } : {}),
   };
+}
+
+function leavesLiveEditor(current: LiveRoute, next: LiveRoute): boolean {
+  return current.page !== next.page || (current.page !== "settings" && current.id !== next.id);
 }
 
 function isFinderShortcutKey(e: KeyboardEvent, typing: boolean): boolean {
@@ -1032,8 +890,7 @@ function syncHistoryUrl(nextPath: string, replace: boolean) {
 
 function handleLivePopState(
   event: PopStateEvent,
-  page: Page,
-  id: string | undefined,
+  current: LiveRoute,
   onCommit: (next: LiveRoute) => void,
 ) {
   const previousIndex = navigationIndex(event.state);
@@ -1041,8 +898,7 @@ function handleLivePopState(
   if (nextIndex === liveHistoryIndex) return;
   if (previousIndex === undefined) history.replaceState({ picketIndex: nextIndex }, "");
   const next = readLiveRoute();
-  const leavesEditor = page !== next.page || id !== next.id;
-  if (leavesEditor && hasDraft() && !window.confirm("Discard unsaved changes?")) {
+  if (leavesLiveEditor(current, next) && hasDraft() && !window.confirm("Discard unsaved changes?")) {
     history.go(liveHistoryIndex - nextIndex);
     return;
   }
@@ -1060,11 +916,12 @@ function useLiveRouter(
   onCloseMenus: () => void,
 ) {
   const [route, setRoute] = useState<LiveRoute>(() => readLiveRoute());
+  const [revealSeq, setRevealSeq] = useState(() => (route.field ? 1 : 0));
   const [activeRange, setActiveRange] = useState<TimeSpan>(
     () => route.range ?? presetRange(DEFAULT_PRESET_HOURS),
   );
   const range = route.range ?? activeRange;
-  const { page, id, search, filters } = route;
+  const { page, search, filters } = route;
 
   useLayoutEffect(() => {
     liveHistoryIndex = navigationIndex(history.state) ?? 0;
@@ -1083,34 +940,36 @@ function useLiveRouter(
     return () => window.clearInterval(timer);
   }, [active, presetHours]);
 
-  function commitRoute(next: LiveRoute, replace = false) {
+  function commitRoute(next: LiveRoute, replace = false, reveal = false) {
     if (shouldResetManageMode(page, next.page)) onClearManageMode();
     if (next.range) setActiveRange(next.range);
     setRoute(next);
+    if (reveal && next.field) setRevealSeq((n) => n + 1);
     syncHistoryUrl(livePathOf(next), replace);
   }
 
-  function navigate(next: LiveRoute, replace = false) {
-    if (page !== next.page || id !== next.id) guard(() => commitRoute(next, replace));
-    else commitRoute(next, replace);
+  function navigate(next: LiveRoute, replace = false, reveal = false) {
+    if (leavesLiveEditor(route, next)) guard(() => commitRoute(next, replace, reveal));
+    else commitRoute(next, replace, reveal);
   }
 
   function updateRoute(patch: { search?: string; filters?: LiveFilters }) {
-    commitRoute({ ...route, ...patch }, true);
+    commitRoute({ ...route, ...patch }, true, false);
   }
 
   const carriedRange = range.hours === DEFAULT_PRESET_HOURS ? undefined : range;
 
   const go: Go = Object.assign(
     (...args: Parameters<Go>) => {
-      navigate(destination(args, carriedRange));
+      const next = destination(args, carriedRange);
+      navigate(next, false, Boolean(next.field));
       onCloseMenus();
     },
     {
       link: (...args: Parameters<Go>) => {
         const next = destination(args, carriedRange);
         return link(livePathOf(next), () => {
-          navigate(next);
+          navigate(next, false, Boolean(next.field));
           onCloseMenus();
         });
       },
@@ -1118,10 +977,11 @@ function useLiveRouter(
   );
 
   const setTab: SelectTab = Object.assign(
-    (nextTab: string) => navigate({ ...route, tab: nextTab === "Overview" ? undefined : nextTab }, true),
+    (nextTab: string) =>
+      navigate({ ...route, field: undefined, tab: nextTab === "Overview" ? undefined : nextTab }, true),
     {
       link: (nextTab: string) => {
-        const next = { ...route, tab: nextTab === "Overview" ? undefined : nextTab };
+        const next = { ...route, field: undefined, tab: nextTab === "Overview" ? undefined : nextTab };
         return link(livePathOf(next), () => navigate(next, true));
       },
     },
@@ -1166,11 +1026,12 @@ function useLiveRouter(
 
   useEffect(() => {
     const onPop = (event: PopStateEvent) =>
-      handleLivePopState(event, page, id, (next) => {
+      handleLivePopState(event, route, (next) => {
         onClearDiscard();
         if (shouldResetManageMode(page, next.page)) onClearManageMode();
         if (next.range) setActiveRange(next.range);
         setRoute(next);
+        if (next.field) setRevealSeq((n) => n + 1);
       });
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
       if (hasDraft()) e.preventDefault();
@@ -1181,9 +1042,97 @@ function useLiveRouter(
       window.removeEventListener("popstate", onPop);
       window.removeEventListener("beforeunload", onBeforeUnload);
     };
-  }, [page, id, onClearDiscard, onClearManageMode]);
+  }, [page, route, onClearDiscard, onClearManageMode]);
 
-  return { route, range, setRange, go, setTab, dismissInspector, rowLink, selectRow, updateRoute };
+  return { route, revealSeq, range, setRange, go, setTab, dismissInspector, rowLink, selectRow, updateRoute };
+}
+
+function useRevealLiveSetting(
+  active: boolean,
+  route: LiveRoute,
+  inspecting: boolean,
+  revealSeq: number,
+  panel: RefObject<HTMLElement | null>,
+  notify: (message: string) => void,
+) {
+  const settledSeq = useRef(0);
+
+  useEffect(() => {
+    if (!active || !route.field || revealSeq === 0 || settledSeq.current === revealSeq) return;
+    const seq = revealSeq;
+    const target = resolveLiveSettingTarget(route.page, route.id, route.field);
+
+    let cancelled = false;
+    let observer: MutationObserver | null = null;
+    let frame = 0;
+
+    const cleanup = () => {
+      if (frame) cancelAnimationFrame(frame);
+      frame = 0;
+      observer?.disconnect();
+      observer = null;
+    };
+
+    const finish = (revealed: boolean) => {
+      settledSeq.current = seq;
+      cleanup();
+      if (!revealed) notify("This setting is unavailable for the current configuration.");
+    };
+
+    const attempt = () => {
+      if (cancelled || settledSeq.current === seq) return;
+      const workspace = document.querySelector<HTMLElement>("main.workspace");
+      const container = inspecting ? panel.current : workspace;
+      const root = inspecting
+        ? (panel.current?.querySelector<HTMLElement>(
+            ".tab-body:not([inert]):not([hidden]), .panel-body:not(:has(.detail-tabs))",
+          ) ?? panel.current)
+        : (workspace?.querySelector<HTMLElement>(".system-settings, .admin-page") ?? null);
+
+      if (target && root && revealSetting(root, target.field, target.fallback)) {
+        finish(true);
+        return;
+      }
+
+      const stillLoading =
+        !container ||
+        container.matches('[data-settings-loading="true"]') ||
+        Boolean(container.querySelector('[data-settings-loading="true"]'));
+
+      if (!stillLoading) {
+        finish(false);
+        return;
+      }
+
+      if (!observer) {
+        const observeTarget = container ?? document.body;
+        observer = new MutationObserver(() => {
+          if (!frame) {
+            frame = requestAnimationFrame(() => {
+              frame = 0;
+              attempt();
+            });
+          }
+        });
+        observer.observe(observeTarget, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ["data-settings-loading", "hidden", "inert", "disabled"],
+        });
+      }
+    };
+
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      attempt();
+    });
+
+    return () => {
+      cancelled = true;
+      cleanup();
+    };
+  }, [active, inspecting, notify, panel, revealSeq, route.field, route.id, route.page, route.tab]);
 }
 
 function ConnectionStatusBadge({ connection }: { connection: ConnectionState }) {
@@ -1216,6 +1165,7 @@ function LiveAuthenticatedShell({
     signOutPending,
     signOut,
     toast,
+    notify,
     clearToast,
   } = useLiveSession();
 
@@ -1228,16 +1178,17 @@ function LiveAuthenticatedShell({
   const { guard, clear: clearDiscard, dialog } = useDiscardPrompt();
   const clearManageMode = useCallback(() => setManageMode(undefined), []);
 
-  const { route, range, setRange, go, setTab, dismissInspector, rowLink, selectRow, updateRoute } = useLiveRouter(
-    active,
-    guard,
-    clearDiscard,
-    clearManageMode,
-    () => {
-      setFinder(false);
-      setMobileNav(false);
-    },
-  );
+  const { route, revealSeq, range, setRange, go, setTab, dismissInspector, rowLink, selectRow, updateRoute } =
+    useLiveRouter(
+      active,
+      guard,
+      clearDiscard,
+      clearManageMode,
+      () => {
+        setFinder(false);
+        setMobileNav(false);
+      },
+    );
 
   const openAlertsQuery = useOpenAlerts(undefined, signedIn);
   const activeAlerts = openAlertsQuery.data?.length ?? 0;
@@ -1273,6 +1224,7 @@ function LiveAuthenticatedShell({
   }, [active, page, notFound]);
 
   useLiveShortcuts(active, inspecting, () => setFinder(true), dismissInspector);
+  useRevealLiveSetting(active, route, inspecting, revealSeq, panel, notify);
 
   const userLabel = sessionView?.user
     ? sessionView.user.charAt(0).toUpperCase() + sessionView.user.slice(1)
@@ -1343,6 +1295,7 @@ function LiveAuthenticatedShell({
       </div>
       <LivePageContent
         route={route}
+        revealSeq={revealSeq}
         range={range}
         onRangeChange={setRange}
         go={go}

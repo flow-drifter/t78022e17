@@ -1162,7 +1162,7 @@ export function FeedSettingsTab({
 
   return (
     <>
-      {resolvedQuery.isPending && <p>Loading feed settings…</p>}
+      {resolvedQuery.isPending && <p data-settings-loading="true">Loading feed settings…</p>}
       {resolvedQuery.error && (
         <Note
           severity="warning"

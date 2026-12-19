@@ -773,7 +773,7 @@ export function LiveLanCaPage({ go }: { go: Go }) {
   });
   if (settingsQuery.isPending) {
     return (
-      <div className="live-scroll admin-scroll">
+      <div className="live-scroll admin-scroll" data-settings-loading="true">
         <p className="log-empty">Loading LAN CA state from Core…</p>
       </div>
     );

@@ -860,7 +860,7 @@ export function LiveNetworkInspector({
         </div>
         <div className="panel-body">
           <div className="tab-body">
-            <p>Loading network…</p>
+            <p data-settings-loading="true">Loading network…</p>
           </div>
         </div>
       </>

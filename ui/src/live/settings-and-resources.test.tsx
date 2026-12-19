@@ -281,12 +281,15 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
     expect(metricsEnabled).toBe(true);
     expect(metricsPort).toBe(19464);
 
-    // Finder searches individual settings and navigates to LAN CA.
+    // Finder searches individual settings, navigates to LAN CA, and focuses Permitted zones.
     fireEvent.click(screen.getByRole("button", { name: /Search/i }));
     const searchInput = await screen.findByLabelText("Search everywhere");
     fireEvent.change(searchInput, { target: { value: "Permitted zones" } });
-    fireEvent.click(await screen.findByText("Permitted zones & root rotation"));
+    fireEvent.click(await screen.findByRole("link", { name: /Permitted zones/i }));
     expect(await screen.findByRole("heading", { name: "LAN CA" })).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByLabelText("Permitted zones")).toHaveFocus();
+    });
   });
 
   it("derives LAN CA downloads from Core, verifies live fingerprint and download against the same DER bytes, requires explicit confirmation after rotation, and refuses mismatched PEM", async () => {

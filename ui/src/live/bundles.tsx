@@ -955,7 +955,7 @@ export function LiveBundleInspector({
   const detail = detailQuery.data;
 
   function renderContent() {
-    if (bundlesQuery.isPending) return <div className="tab-body"><p>Loading bundle…</p></div>;
+    if (bundlesQuery.isPending) return <div className="tab-body"><p data-settings-loading="true">Loading bundle…</p></div>;
     if (bundlesQuery.isError && !bundle) {
       return (
         <div className="tab-body">

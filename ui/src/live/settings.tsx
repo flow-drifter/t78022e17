@@ -968,15 +968,29 @@ function MetricsSettingsSection({
   );
 }
 
+function useOverridesOnly(field: string | undefined, revealSeq: number | undefined) {
+  const [overridesOnly, setOverridesOnly] = useState(false);
+  const [lastRevealSeq, setLastRevealSeq] = useState(revealSeq ?? 0);
+  if (field && revealSeq !== undefined && revealSeq !== lastRevealSeq) {
+    setLastRevealSeq(revealSeq);
+    if (overridesOnly) setOverridesOnly(false);
+  }
+  return [overridesOnly, setOverridesOnly] as const;
+}
+
 function SettingsEditor({
   view,
   section,
+  field,
+  revealSeq,
   go,
-}: {
+}: Readonly<{
   view: SettingsView;
   section?: string;
+  field?: string;
+  revealSeq?: number;
   go: Go;
-}) {
+}>) {
   const { identity, notify } = useLiveSession();
   const saveSettings = useSaveSettings();
   const groupsQuery = useEntities("upstream-groups");
@@ -988,15 +1002,15 @@ function SettingsEditor({
 
   const [edits, setEdits] = useState<Record<string, EditValue>>({});
   const [editBaseVersion, setEditBaseVersion] = useState<string | null>(null);
-  const [overridesOnly, setOverridesOnly] = useState(false);
+  const [overridesOnly, setOverridesOnly] = useOverridesOnly(field, revealSeq);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [saveError, setSaveError] = useState("");
   const [conflict, setConflict] = useState<StaleSettings | null>(null);
   const [nestedReq, setNestedReq] = useState<Dependency | null>(null);
 
   useLayoutEffect(() => {
-    if (section) document.getElementById(`settings-${section}`)?.scrollIntoView({ block: "start" });
-  }, [section]);
+    if (section && !field) document.getElementById(`settings-${section}`)?.scrollIntoView({ block: "start" });
+  }, [section, field]);
 
   const stored = new Set(view.stored);
   const groupsReady =
@@ -1286,11 +1300,21 @@ function SettingsEditor({
   );
 }
 
-export function LiveSettingsPage({ section, go }: { section?: string; go: Go }) {
+export function LiveSettingsPage({
+  section,
+  field,
+  revealSeq,
+  go,
+}: Readonly<{
+  section?: string;
+  field?: string;
+  revealSeq?: number;
+  go: Go;
+}>) {
   const settingsQuery = useSettings();
   if (settingsQuery.isPending) {
     return (
-      <div className="live-scroll admin-scroll">
+      <div className="live-scroll admin-scroll" data-settings-loading="true">
         <p className="log-empty">Loading settings from Core…</p>
       </div>
     );
@@ -1311,7 +1335,7 @@ export function LiveSettingsPage({ section, go }: { section?: string; go: Go }) 
   }
   return (
     <div className="live-scroll admin-scroll">
-      <SettingsEditor view={settingsQuery.data} section={section} go={go} />
+      <SettingsEditor view={settingsQuery.data} section={section} field={field} revealSeq={revealSeq} go={go} />
     </div>
   );
 }

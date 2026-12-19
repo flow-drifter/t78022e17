@@ -1419,7 +1419,7 @@ function ProfileSettingsTabContent({
   go: Go;
   dismiss: () => void;
 }>) {
-  if (resolvedQuery.isPending) return <p>Loading profile settings…</p>;
+  if (resolvedQuery.isPending) return <p data-settings-loading="true">Loading profile settings…</p>;
   if (resolvedQuery.error) {
     return (
       <Note severity="critical" title="Could not load profile settings">
@@ -1829,7 +1829,7 @@ export function LiveProfileInspector({
         </div>
         <div className="panel-body">
           <div className="tab-body">
-            <p>Loading profile…</p>
+            <p data-settings-loading="true">Loading profile…</p>
           </div>
         </div>
       </>
