@@ -3,6 +3,7 @@ import { importMismatch } from "../src/features/feeds/state";
 import type { FeedFormat } from "../src/api/schema";
 import { slugFromName } from "../src/lib/ids";
 import { inspectImport, textWithoutBom } from "../src/lib/import-file";
+import type { Rule } from "../demo/investigate";
 import type { Feed } from "./model";
 
 export const formatNames: Record<FeedFormat, string> = {
@@ -10,14 +11,7 @@ export const formatNames: Record<FeedFormat, string> = {
 };
 export const formatOptions = Object.entries(formatNames).map(([value, label]) => ({ value, label }));
 
-export type ImportedRule = {
-  text: string;
-  name: string;
-  does: "allow" | "block" | "rewrite";
-  cname?: string;
-  recordKind?: "ip" | "regex" | "source" | "browser" | "substring";
-  mispType?: string;
-};
+export type ImportedRule = Omit<Rule, "feed" | "line">;
 
 // Mirror Core's format_info constraints for the offline bundle pickers.
 export function acceptsFeed(purpose?: string | null, format?: FeedFormat | null) {

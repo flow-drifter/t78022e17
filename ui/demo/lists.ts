@@ -7,8 +7,9 @@
 import { feedIntentView, feedView, providerIntentView, providerView } from "../src/test/feed-core";
 import type { Alert, FeedDef, FeedProviderDef } from "../src/api/types";
 import { connections, queueStatus } from "./connections";
-import type { RunRow } from "../src/api/schema";
-import { baseProviderTotals, capturedStatus, HELD_CHANGE, HELD_ENTRIES, LISTED, latestProviderAccepted, nextProviderRunId, hex, iso, pageByKey, startBuild, type DemoState } from "./seed";
+import { initInvestigate, type Rule } from "./investigate";
+import type { FeedStatus, MatchKindCounts, RunRow, TypeCounts } from "../src/api/schema";
+import { baseProviderTotals, capturedStatus, feedTotals, HELD_CHANGE, HELD_ENTRIES, LISTED, latestProviderAccepted, nextProviderRunId, hex, iso, pageByKey, startBuild, type DemoState } from "./seed";
 
 interface Answer {
   status: number;
@@ -467,6 +468,55 @@ function findings(s: DemoState, now: number) {
   ].filter((r) => inCommon(r.feed));
 }
 
+/** The settings Core exposes for the saved format and modes (config/applies.rs). */
+function manualApplicable(f: FeedDef): FeedStatus["applicable"] {
+  const format = f.format ?? "adblock";
+  const adblock = format === "adblock";
+  const yes = { applies: true, reason: null };
+  const no = (what: string) => ({ applies: false, reason: `A ${format} list holds no ${what}` });
+  const dns = f.modes?.dns?.mode === "drop" ? { applies: false, reason: "The feed drops its DNS rules" } : yes;
+  const browser = (f.modes?.browser?.mode ?? "drop") === "drop" ? { applies: false, reason: "The feed drops its browser rules" } : yes;
+  return {
+    "modes.dns": yes,
+    "modes.ip": format === "hosts" ? no("IP rules") : yes,
+    "modes.browser": adblock ? yes : no("browser rules"),
+    "modes.suricata": format === "suricata" ? yes : no("Suricata signatures"),
+    "rule_policy.redirects": adblock || format === "hosts" ? dns : no("redirects"),
+    "rule_policy.client_rules": adblock ? dns : no("client rules"),
+    "rule_policy.browser_changes": adblock ? browser : no("browser rules"),
+    "format_options.domains_as": format === "plain" ? yes : { applies: false, reason: `Only a plain list reads names one way or the other; a ${format} list says it per rule` },
+    "format_options.strict_hostnames": yes,
+  };
+}
+
+function dnsKind(f: FeedDef, rule: Rule): keyof MatchKindCounts {
+  if (rule.does === "allow") return "dns_exception";
+  if (rule.does === "rewrite") return "dns_rewrite";
+  if (rule.recordKind === "regex") return "dns_regex";
+  if (rule.recordKind === "substring") return /[*^|]|^\//.test(rule.text) ? "dns_regex" : "dns_pattern";
+  if (f.format === "plain") return f.format_options?.domains_as === "subdomains" ? "dns_subdomains" : "dns_exact";
+  return rule.text.startsWith("||") || rule.mispType === "hostname" || f.format === "suricata" ? "dns_subdomains" : "dns_exact";
+}
+
+function manualKinds(f: FeedDef, rules: Rule[], totals: TypeCounts): MatchKindCounts {
+  // The offline importer accepts IP indicators and cosmetic browser rules.
+  const counts = {
+    dns_exact: 0, dns_subdomains: 0, dns_pattern: 0, dns_regex: 0, dns_rewrite: 0, dns_exception: 0,
+    ip_literal: 0, ip_range: totals.ip ?? 0, browser_network: 0, browser_cosmetic: totals.browser ?? 0, browser_other: 0,
+  };
+  // Some captured adblock lists have only sample rules for Explain. Count edits first
+  // and use the captured total for the remaining domain blocks.
+  let remaining = totals.dns ?? 0;
+  for (let i = rules.length - 1; i >= 0 && remaining > 0; i--) {
+    const rule = rules[i]!;
+    if (rule.recordKind === "ip" || rule.recordKind === "browser" || rule.recordKind === "source") continue;
+    counts[dnsKind(f, rule)]++;
+    remaining--;
+  }
+  counts.dns_subdomains += remaining;
+  return counts;
+}
+
 function manualFeed(s: DemoState, f: FeedDef, now: number) {
   const id = f.id ?? "";
   const saved = capturedStatus(s, id);
@@ -475,13 +525,20 @@ function manualFeed(s: DemoState, f: FeedDef, now: number) {
   const runs = [...edits, ...(history?.items ?? (saved?.latest_run ? [saved.latest_run] : []))];
   const latest = runs[0];
   const changed = edits[0]?.confirmed_at ?? saved?.last_change ?? null;
-  const status = {
-    ...saved, feed: id, name: f.name, manual: true, enabled: f.enabled !== false,
-    original_signatures: saved?.original_signatures ?? 0,
+  const totals = feedTotals(s, f);
+  const rules = initInvestigate(s).rules.filter((r) => r.feed === id);
+  const status: FeedStatus = {
+    ...saved, feed: id, name: f.name ?? id, manual: true, enabled: f.enabled !== false,
+    // Manual saves finish synchronously and never contribute provider checks or delays.
+    busy: false, failures: 0, checks_24h: 0, failures_24h: 0, changes_7d: 0,
+    delay: { median_s: null, p90_s: null, sample: { exact: 0, interval_only: 0 }, window_s: 604_800 },
+    applicable: manualApplicable(f), active_by_kind: manualKinds(f, rules, totals),
+    original_signatures: f.format === "suricata" ? rules.length : saved?.original_signatures ?? 0,
     latest_run: latest ?? null, version: latest?.version ?? null, last_change: changed,
     saved_at: edits[0]?.updated_at ?? saved?.saved_at ?? null,
+    last_download: edits[0]?.downloaded_at ?? saved?.last_download ?? null,
     since_last_change_s: changed ? Math.max(0, Math.floor((now - Date.parse(changed)) / 1000)) : null,
-    totals: edits[0]?.total ?? saved?.totals ?? { dns: 0, ip: 0, browser: 0 }, hits_24h: hits(s, id, now),
+    totals, hits_24h: hits(s, id, now),
   };
   return { status, runs };
 }
