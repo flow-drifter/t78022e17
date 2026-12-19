@@ -3,10 +3,19 @@ import { useState } from "react";
 import { Popover } from "@base-ui/react/popover";
 import { Check, ChevronDown, Clock3 } from "lucide-react";
 import { sampleTime, preset, rangeLabel, shortestRange, tickTime, type TimeSpan } from "./model";
+import { RangeTimeField } from "./time-field";
+import {
+  PRESET_HOURS,
+  createEndpointDraft,
+  editEndpointOffset,
+  editEndpointText,
+  parsePresetHours,
+  resolveEndpointDraft,
+} from "./time-span";
 
-const hours = [1, 6, 24, 48, 72];
+const hours: readonly number[] = PRESET_HOURS;
 
-export function readQueryWindow() {
+export function readQueryWindow(): { period: TimeSpan; zoom?: TimeSpan } {
   const params = new URLSearchParams(location.hash.split("?")[1]);
   function span(start: string, end: string) {
     const from = Date.parse(params.get(start) ?? "");
@@ -16,11 +25,17 @@ export function readQueryWindow() {
   }
   const range = span("from", "to");
   const parent = span("parentFrom", "parentTo");
+  const hasParent = params.has("parentFrom") || params.has("parentTo");
   const zoom = range && parent && range.from >= parent.from && range.to <= parent.to ? range : undefined;
-  const period = (zoom ? parent : range) ?? preset(24);
-  const duration = (period.to - period.from) / 3600000;
+  const base = zoom ? parent : range;
+  const presetHours = parsePresetHours(params.get("window"));
+  const matchesPreset =
+    base !== undefined &&
+    presetHours !== undefined &&
+    (!hasParent || zoom !== undefined) &&
+    base.to - base.from === presetHours * 3600000;
   return {
-    period: hours.includes(duration) && Math.abs(period.to - Date.now()) < 60000 ? preset(duration, period.to) : period,
+    period: matchesPreset ? preset(presetHours, base.to) : (base ?? preset(24)),
     zoom,
   };
 }
@@ -33,25 +48,28 @@ export function writeQueryWindow(params: URLSearchParams, period: TimeSpan, zoom
     params.set("parentFrom", new Date(period.from).toISOString());
     params.set("parentTo", new Date(period.to).toISOString());
   }
+  if (period.hours !== undefined && hours.includes(period.hours)) {
+    params.set("window", `${period.hours}h`);
+  }
   params.set("sample", String(sampleTime));
-}
-
-// datetime-local uses the browser's time zone, just like the query table.
-function localTime(ms: number) {
-  const date = new Date(ms);
-  return new Date(ms - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 19);
 }
 
 type Props = { range: TimeSpan; apply: (range: TimeSpan) => void };
 
 function CustomRange({ range, apply }: Props) {
-  const [start, setStart] = useState(localTime(range.from));
-  const [end, setEnd] = useState(localTime(range.to));
-  const from = Date.parse(start),
-    to = Date.parse(end);
+  const [start, setStart] = useState(() => createEndpointDraft(range.from));
+  const [end, setEnd] = useState(() => createEndpointDraft(range.to));
+  const resolvedStart = resolveEndpointDraft(start);
+  const resolvedEnd = resolveEndpointDraft(end);
+  const from = resolvedStart.ms;
+  const to = resolvedEnd.ms;
   const bounds = preset(72, Date.now());
-  const valid = from >= bounds.from && to <= bounds.to && to - from >= shortestRange;
-  const limits = { type: "datetime-local", required: true, step: 1, min: localTime(bounds.from), max: localTime(bounds.to) };
+  const valid =
+    Number.isFinite(from) &&
+    Number.isFinite(to) &&
+    from >= bounds.from &&
+    to <= bounds.to &&
+    to - from >= shortestRange;
   return (
     <form
       className="range-form"
@@ -61,14 +79,20 @@ function CustomRange({ range, apply }: Props) {
       }}
     >
       <Popover.Title className="pop-title">Custom time range</Popover.Title>
-      <label>
-        <span>From</span>
-        <input {...limits} value={start} onChange={(e) => setStart(e.target.value)} />
-      </label>
-      <label>
-        <span>To</span>
-        <input {...limits} value={end} onChange={(e) => setEnd(e.target.value)} />
-      </label>
+      <RangeTimeField
+        label="From"
+        draft={start}
+        resolved={resolvedStart}
+        onTextChange={(value) => setStart((prev) => editEndpointText(prev, value))}
+        onOffsetChange={(offsetMin) => setStart((prev) => editEndpointOffset(prev, offsetMin))}
+      />
+      <RangeTimeField
+        label="To"
+        draft={end}
+        resolved={resolvedEnd}
+        onTextChange={(value) => setEnd((prev) => editEndpointText(prev, value))}
+        onOffsetChange={(offsetMin) => setEnd((prev) => editEndpointOffset(prev, offsetMin))}
+      />
       <small className={valid ? "" : "amber"}>Choose at least one minute within the last 72 hours.</small>
       <div className="row">
         <Popover.Close className="action secondary">Cancel</Popover.Close>

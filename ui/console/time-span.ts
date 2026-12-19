@@ -41,7 +41,7 @@ export function isHistoricalRange(range: TimeSpan, now = Date.now()): boolean {
   return !range.hours && now - range.to > SHORTEST_RANGE_MS;
 }
 
-function parsePresetHours(raw: string | null): number | undefined {
+export function parsePresetHours(raw: string | null): number | undefined {
   if (!raw) return undefined;
   const match = /^(\d+)h$/.exec(raw.trim());
   if (!match) return undefined;
@@ -89,4 +89,130 @@ export function writeRangeSearch(params: URLSearchParams, range: TimeSpan | unde
   }
   params.set("from", new Date(range.from).toISOString());
   params.set("to", new Date(range.to).toISOString());
+}
+
+const LOCAL_DATETIME_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/;
+const DST_PROBE_HOURS = [-24, -3, -2, -1, 0, 1, 2, 3, 24] as const;
+
+export interface LocalTimeCandidate {
+  ms: number;
+  offsetMin: number;
+  label: string;
+}
+
+export interface EndpointDraft {
+  text: string;
+  originalMs: number;
+  edited: boolean;
+  offsetMin?: number;
+}
+
+export interface ResolvedEndpoint {
+  ms: number;
+  candidates: LocalTimeCandidate[];
+  selected?: LocalTimeCandidate;
+  skipped: boolean;
+}
+
+export function formatUtcOffset(offsetMin: number): string {
+  const east = -offsetMin;
+  const sign = east < 0 ? "-" : "+";
+  const abs = Math.abs(east);
+  const hh = String(Math.floor(abs / 60)).padStart(2, "0");
+  const mm = String(abs % 60).padStart(2, "0");
+  return `UTC${sign}${hh}:${mm}`;
+}
+
+// datetime-local uses the browser's time zone, just like the query table.
+export function localTime(ms: number): string {
+  const date = new Date(ms);
+  return new Date(ms - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 19);
+}
+
+export function resolveLocalTime(value: string): LocalTimeCandidate[] {
+  const match = LOCAL_DATETIME_RE.exec(value.trim());
+  if (!match) return [];
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = match[6] ? Number(match[6]) : 0;
+  const ms = match[7] ? Number(match[7].padEnd(3, "0")) : 0;
+  const naiveUtc = Date.UTC(year, month - 1, day, hour, minute, second, ms);
+  const check = new Date(naiveUtc);
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day ||
+    check.getUTCHours() !== hour ||
+    check.getUTCMinutes() !== minute ||
+    check.getUTCSeconds() !== second
+  ) {
+    return [];
+  }
+  const base = new Date(year, month - 1, day, hour, minute, second, ms).getTime();
+  const offsets = new Set<number>();
+  for (const deltaHours of DST_PROBE_HOURS) {
+    offsets.add(new Date(base + deltaHours * 3_600_000).getTimezoneOffset());
+  }
+  const candidates: LocalTimeCandidate[] = [];
+  for (const offsetMin of offsets) {
+    const candidateMs = naiveUtc + offsetMin * 60_000;
+    if (new Date(candidateMs).getTimezoneOffset() === offsetMin) {
+      candidates.push({ ms: candidateMs, offsetMin, label: formatUtcOffset(offsetMin) });
+    }
+  }
+  candidates.sort((a, b) => a.ms - b.ms);
+  return candidates;
+}
+
+export function createEndpointDraft(ms: number): EndpointDraft {
+  return {
+    text: localTime(ms),
+    originalMs: ms,
+    edited: false,
+    offsetMin: new Date(ms).getTimezoneOffset(),
+  };
+}
+
+export function resolveEndpointDraft(draft: EndpointDraft): ResolvedEndpoint {
+  const candidates = resolveLocalTime(draft.text);
+  const selected = candidates.find((c) => c.offsetMin === draft.offsetMin) ?? candidates[0];
+  if (!draft.edited) {
+    return {
+      ms: draft.originalMs,
+      candidates,
+      selected,
+      skipped: false,
+    };
+  }
+  return {
+    ms: selected ? selected.ms : Number.NaN,
+    candidates,
+    selected,
+    skipped: candidates.length === 0 && LOCAL_DATETIME_RE.test(draft.text.trim()),
+  };
+}
+
+export function editEndpointText(draft: EndpointDraft, text: string): EndpointDraft {
+  if (text === draft.text) return draft;
+  const candidates = resolveLocalTime(text);
+  let offsetMin: number | undefined;
+  if (candidates.length === 1) {
+    offsetMin = candidates[0]?.offsetMin;
+  } else if (candidates.some((c) => c.offsetMin === draft.offsetMin)) {
+    offsetMin = draft.offsetMin;
+  } else {
+    offsetMin = candidates[0]?.offsetMin;
+  }
+  return { ...draft, text, edited: true, offsetMin };
+}
+
+export function editEndpointOffset(draft: EndpointDraft, offsetMin: number): EndpointDraft {
+  const resolved = resolveEndpointDraft(draft);
+  if (resolved.selected?.offsetMin === offsetMin) return draft;
+  const restoredOriginal =
+    draft.text === localTime(draft.originalMs) && offsetMin === new Date(draft.originalMs).getTimezoneOffset();
+  return { ...draft, edited: !restoredOriginal, offsetMin };
 }

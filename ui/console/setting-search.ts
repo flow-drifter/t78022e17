@@ -13,12 +13,21 @@ export type SettingHit = {
   page: Page;
   name: string;
   field: string;
+  focus?: string;
   id?: string;
   targets?: Target[];
   aliases?: string;
 };
 
-type AddSetting = (page: Page, item: Target | undefined, label: string, aliases?: string, field?: string, section?: string) => void;
+type AddSetting = (
+  page: Page,
+  item: Target | undefined,
+  label: string,
+  aliases?: string,
+  field?: string,
+  section?: string,
+  focus?: string,
+) => void;
 
 const PROFILE_SETTING_LABELS = [
   "DNS name", "Colour", "Allow bundles", "Block bundles", "Trial bundles", "Upstream group", "Query log",
@@ -29,8 +38,16 @@ const PROFILE_SETTING_LABELS = [
 function indexSystemSettings(data: Data, add: AddSetting) {
   for (const section of settingsSections) {
     for (const f of section.fields) {
-      const hidden = section.id === "crosscheck" && f.key === "group" && !data.settings.settings.crosscheck?.enabled;
-      add("settings", undefined, f.label, section.name + " " + (f.includes ?? ""), hidden ? "Cross-check unsigned answers" : f.label, section.id);
+      const fallback = section.id === "crosscheck" && f.key === "group" ? "Cross-check unsigned answers" : undefined;
+      add(
+        "settings",
+        undefined,
+        f.label,
+        section.name + " " + (f.includes ?? ""),
+        f.label,
+        section.id,
+        fallback,
+      );
     }
   }
   add("ca", undefined, "Permitted zones");
@@ -151,13 +168,19 @@ function indexCatalogItem(page: Area, item: Data[Area][number], add: AddSetting)
 // Group a setting once per editor. Only offer saved objects that have the setting.
 export function settingIndex(data: Data) {
   const index = new Map<string, SettingHit>();
-  const add: AddSetting = (page, item, label, aliases, field, section) => {
+  const add: AddSetting = (page, item, label, aliases, field, section, focus) => {
     const aliasText = aliases ?? "";
     const fieldName = field ?? label;
     const key = page + "/" + label;
     const { text, unit } = settingCaption(label);
     const hit = index.get(key) ?? {
-      page, name: text, field: fieldName, aliases: unit ? label + " " + aliasText : aliasText, id: section, targets: item ? [] : undefined,
+      page,
+      name: text,
+      field: fieldName,
+      ...(focus ? { focus } : {}),
+      aliases: unit ? label + " " + aliasText : aliasText,
+      id: section,
+      targets: item ? [] : undefined,
     };
     if (item) {
       hit.targets ??= [];
@@ -175,13 +198,13 @@ export function settingIndex(data: Data) {
 }
 
 // Use the editor's accessible names for both native controls and composite fields.
-export function revealSetting(root: Element, field: string) {
+export function revealSetting(root: Element, field: string, fallback?: string): boolean {
   const name = CSS.escape(field);
   const group = root.querySelector<HTMLElement>(`[aria-label="${name}"], fieldset[aria-label^="${name} · "]`);
   const label = [...root.querySelectorAll("label")].find((l) => l.firstChild?.textContent?.trim() === field);
   const controls = "input:not([type=hidden]),textarea,button:not(.setting-help)";
   const control = group?.matches(controls) ? group : group?.querySelector<HTMLElement>(controls) ?? label?.control;
-  if (!control) return false;
+  if (!control) return fallback && fallback !== field ? revealSetting(root, fallback) : false;
   for (let el = control.parentElement; el; el = el.parentElement) {
     if (el instanceof HTMLDetailsElement) el.open = true;
   }

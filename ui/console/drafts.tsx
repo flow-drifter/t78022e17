@@ -1,5 +1,5 @@
 import { Dialog } from "@base-ui/react/dialog";
-import { useState } from "react";
+import { useCallback, useState } from "react";
 
 // Settings and Records stay mounted when another inspector tab is visible.
 export function hasDraft() {
@@ -8,6 +8,7 @@ export function hasDraft() {
 
 export function useDiscardPrompt() {
   const [pending, setPending] = useState<() => void>();
+  const clear = useCallback(() => setPending(undefined), []);
   function guard(proceed: () => void) {
     if (!hasDraft()) proceed();
     else setPending(() => proceed);
@@ -35,5 +36,5 @@ export function useDiscardPrompt() {
       </Dialog.Portal>
     </Dialog.Root>
   );
-  return { guard, dialog };
+  return { guard, clear, dialog };
 }

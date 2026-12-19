@@ -6,21 +6,21 @@ import { useCoverage } from "@/api/queries/metrics";
 import { formatSeconds } from "@/lib/format";
 import { Note } from "../../console/primitives";
 import { fullTime, timestamp } from "../../console/time";
+import { RangeTimeField } from "../../console/time-field";
 import {
   DEFAULT_PRESET_HOURS,
   MAX_RANGE_SPAN_MS,
   PRESET_HOURS,
   SHORTEST_RANGE_MS,
+  createEndpointDraft,
+  editEndpointOffset,
+  editEndpointText,
   presetRange,
   rangeLabel,
+  resolveEndpointDraft,
   tickTime,
   type TimeSpan,
 } from "../../console/time-span";
-
-function localTime(ms: number): string {
-  const date = new Date(ms);
-  return new Date(ms - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 19);
-}
 
 function validateCustomRange(from: number, to: number, checkedAt: number): string | null {
   if (!Number.isFinite(from) || !Number.isFinite(to)) {
@@ -69,11 +69,13 @@ function CustomRangeForm({
   logsRetentionS: number | null;
   apply: (range: TimeSpan) => void;
 }>) {
-  const [start, setStart] = useState(() => localTime(range.from));
-  const [end, setEnd] = useState(() => localTime(range.to));
+  const [start, setStart] = useState(() => createEndpointDraft(range.from));
+  const [end, setEnd] = useState(() => createEndpointDraft(range.to));
   const [checkedAt, setCheckedAt] = useState(() => Date.now());
-  const from = Date.parse(start);
-  const to = Date.parse(end);
+  const resolvedStart = resolveEndpointDraft(start);
+  const resolvedEnd = resolveEndpointDraft(end);
+  const from = resolvedStart.ms;
+  const to = resolvedEnd.ms;
   const validationError = validateCustomRange(from, to, checkedAt);
   const valid = validationError === null;
   const retentionHint = formatRetentionHint(retentionS, retainedFromMs, logsRetentionS);
@@ -89,32 +91,32 @@ function CustomRangeForm({
       }}
     >
       <Popover.Title className="pop-title">Custom time range</Popover.Title>
-      <label>
-        <span>From</span>
-        <input
-          type="datetime-local"
-          required
-          step={1}
-          value={start}
-          onChange={(e) => {
-            setStart(e.target.value);
-            setCheckedAt(Date.now());
-          }}
-        />
-      </label>
-      <label>
-        <span>To</span>
-        <input
-          type="datetime-local"
-          required
-          step={1}
-          value={end}
-          onChange={(e) => {
-            setEnd(e.target.value);
-            setCheckedAt(Date.now());
-          }}
-        />
-      </label>
+      <RangeTimeField
+        label="From"
+        draft={start}
+        resolved={resolvedStart}
+        onTextChange={(value) => {
+          setStart((prev) => editEndpointText(prev, value));
+          setCheckedAt(Date.now());
+        }}
+        onOffsetChange={(offsetMin) => {
+          setStart((prev) => editEndpointOffset(prev, offsetMin));
+          setCheckedAt(Date.now());
+        }}
+      />
+      <RangeTimeField
+        label="To"
+        draft={end}
+        resolved={resolvedEnd}
+        onTextChange={(value) => {
+          setEnd((prev) => editEndpointText(prev, value));
+          setCheckedAt(Date.now());
+        }}
+        onOffsetChange={(offsetMin) => {
+          setEnd((prev) => editEndpointOffset(prev, offsetMin));
+          setCheckedAt(Date.now());
+        }}
+      />
       {validationError && <small className="amber">{validationError}</small>}
       {retentionHint && <small>{retentionHint}</small>}
       <div className="row">

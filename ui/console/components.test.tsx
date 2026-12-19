@@ -268,7 +268,7 @@ describe("draft guards, TimePicker, and revealSetting accessibility", () => {
   function DraftHarness({ onProceed }: { onProceed: () => void }) {
     const [dirty, setDirty] = useState(true);
     const [finishing, setFinishing] = useState(false);
-    const { guard, dialog } = useDiscardPrompt();
+    const { guard, clear, dialog } = useDiscardPrompt();
     return (
       <>
         <form data-unsaved={dirty || undefined} data-finishing={finishing || undefined}>
@@ -285,12 +285,15 @@ describe("draft guards, TimePicker, and revealSetting accessibility", () => {
         <button type="button" onClick={() => guard(onProceed)}>
           Leave
         </button>
+        <button type="button" onClick={clear}>
+          Clear pending
+        </button>
         {dialog}
       </>
     );
   }
 
-  it("prompts before discarding dirty drafts, respects Keep editing and Discard changes, and bypasses clean or finishing forms", () => {
+  it("prompts before discarding dirty drafts, respects Keep editing, Discard changes, clear, and bypasses clean or finishing forms", () => {
     const onProceed = vi.fn();
     render(<DraftHarness onProceed={onProceed} />);
 
@@ -300,6 +303,12 @@ describe("draft guards, TimePicker, and revealSetting accessibility", () => {
     expect(onProceed).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
+    expect(screen.queryByText("Discard unsaved changes?")).not.toBeInTheDocument();
+    expect(onProceed).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Leave" }));
+    expect(screen.getByText("Discard unsaved changes?")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Clear pending", hidden: true }));
     expect(screen.queryByText("Discard unsaved changes?")).not.toBeInTheDocument();
     expect(onProceed).not.toHaveBeenCalled();
 
@@ -386,6 +395,8 @@ describe("draft guards, TimePicker, and revealSetting accessibility", () => {
     expect(details.open).toBe(true);
     expect(document.activeElement).toBe(input);
     expect(revealSetting(root, "Nonexistent field")).toBe(false);
+    expect(revealSetting(root, "Nonexistent field", "Change limit (%)")).toBe(true);
+    expect(document.activeElement).toBe(input);
   });
 });
 

@@ -107,6 +107,33 @@ try {
     assert.ok((await page.getByLabel("Name", { exact: true }).first().inputValue()).includes("Kids"));
     await page.goto(base + "#new/feeds");
     await page.locator('.inspector[aria-label="New feed"]').waitFor();
+    // Independent upstream group keeps a stable URL slug while focusing the enable toggle until available.
+    await find("independent upstream group");
+    const ccLink = page.locator('.matches a[href="#settings/crosscheck/independent-upstream-group"]');
+    assert.equal(await ccLink.count(), 1);
+    await ccLink.click();
+    assert.equal(new URL(page.url()).hash, "#settings/crosscheck/independent-upstream-group");
+    await checkFocus('[role="switch"][aria-label="Cross-check unsigned answers"]');
+    assert.equal(await page.locator(".toast").filter({ hasText: /unavailable/i }).count(), 0);
+    await page.getByLabel("Cross-check unsigned answers", { exact: true }).click();
+    await page.getByLabel("Independent upstream group", { exact: true }).click();
+    await page.getByRole("option", { name: "Quad9", exact: true }).click();
+    await page.getByRole("button", { name: "Apply Changes" }).click();
+    await page.getByRole("button", { name: "Apply Changes" }).waitFor({ state: "hidden" });
+    await page.getByRole("button", { name: "Search Picket" }).first().click();
+    await page.getByLabel("Search everywhere").fill("independent upstream group");
+    assert.equal(await ccLink.count(), 1);
+    await ccLink.click();
+    assert.equal(new URL(page.url()).hash, "#settings/crosscheck/independent-upstream-group");
+    await checkFocus('button[aria-label="Independent upstream group"]');
+    // Even if saved enabled, hiding the field in an unsaved draft falls back to the enable toggle.
+    await page.getByLabel("Cross-check unsigned answers", { exact: true }).click();
+    await page.getByRole("button", { name: "Search Picket" }).first().click();
+    await page.getByLabel("Search everywhere").fill("independent upstream group");
+    await ccLink.click();
+    await checkFocus('[role="switch"][aria-label="Cross-check unsigned answers"]');
+    await page.getByRole("button", { name: "Apply Changes" }).click();
+    await page.getByRole("button", { name: "Apply Changes" }).waitFor({ state: "hidden" });
   }
   assert.deepEqual(errors, []);
   console.log(engine.name(), "setting search, field focus, reload, tabs and creation paths passed");
