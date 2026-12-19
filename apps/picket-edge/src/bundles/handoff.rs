@@ -19,6 +19,7 @@ use super::{
 };
 use crate::edge::{ActiveState, Edge};
 use crate::fsutil::read_nofollow_bounded;
+use crate::state::{State, StateStore};
 
 /// Reserved for a first enrolment with no stored policy.
 pub(crate) const EMPTY: [u8; 32] = [0; 32];
@@ -36,13 +37,14 @@ impl BundleManager {
             let guard = Arc::clone(&self.lock).lock_owned().await;
             // Sampled before the check too: persisting can finish while `policy` reads
             // `state.json`, and the copy in memory then says there was nothing to wait for.
-            let waiting = should_wait_for_disk(edge);
+            let before = edge.state.get();
+            let waiting = should_wait_for_disk(edge, &before);
             let source = Arc::clone(edge);
             let res = tokio::task::spawn_blocking(move || policy(&source, true)).await?;
             match res {
                 Ok(digest) => break (guard, digest),
                 Err(err) => {
-                    let waiting = waiting || should_wait_for_disk(edge);
+                    let waiting = waiting || should_wait_for_disk(edge, &before);
                     drop(guard);
                     if !waiting || tokio::time::Instant::now() >= deadline {
                         return Err(err);
@@ -76,20 +78,24 @@ impl BundleManager {
     }
 }
 
-fn should_wait_for_disk(edge: &Edge) -> bool {
+fn should_wait_for_disk(edge: &Edge, before: &State) -> bool {
     if edge.assignment.in_flight() {
         return true;
     }
-    edge.active()
-        .config_hash
-        .as_ref()
-        .is_some_and(|hash| edge.state.get().configs.first().is_none_or(|c| c.hash != *hash))
+    // A renewal does not take the activation lock. It can finish between samples,
+    // leaving the restart check comparing the old lease on disk with the new live one.
+    let state = edge.state.get();
+    state.unifi_assignment != before.unifi_assignment
+        || edge
+            .active()
+            .config_hash
+            .as_ref()
+            .is_some_and(|hash| state.configs.first().is_none_or(|c| c.hash != *hash))
 }
 
 /// Check the choice a restart would make, even if a failed write left the
 /// running policy somewhere in the history. Leave payload validation to the trial.
-fn check_restart(edge: &Edge, active: &ActiveState) -> Result<()> {
-    let state = crate::state::StateStore::load(&edge.layout.state_json())?.get();
+fn check_restart(edge: &Edge, active: &ActiveState, state: &State) -> Result<()> {
     let disk = BundleManager::disk_record(edge);
     let Some(config) = &active.config_hash else {
         ensure!(
@@ -99,7 +105,7 @@ fn check_restart(edge: &Edge, active: &ActiveState) -> Result<()> {
         return Ok(());
     };
     let mut selected = None;
-    for (sc, cfg, _) in crate::convergence::load_stored(&edge.layout, &state) {
+    for (sc, cfg, _) in crate::convergence::load_stored(&edge.layout, state) {
         let Ok(target) = BundleManager::disk_config(&disk, &sc.hash, &cfg) else {
             continue;
         };
@@ -170,7 +176,7 @@ fn check_restart(edge: &Edge, active: &ActiveState) -> Result<()> {
             .assignment
             .usable_in(active, synced, now)
             .map_err(|why| anyhow::anyhow!("active UniFi assignment is not usable ({why})"))?;
-        let stored = crate::assignment::Assignments::load(&edge.layout, &state);
+        let stored = crate::assignment::Assignments::load(&edge.layout, state);
         let disk_held = stored
             .usable(Some(generation), Some(&selected_sc.object), synced, now)
             .map_err(|why| anyhow::anyhow!("stored UniFi assignment is not usable offline ({why})"))?;
@@ -192,7 +198,8 @@ pub(crate) fn policy(edge: &Edge, check_disk: bool) -> Result<[u8; 32]> {
             active.bundles.bundles.is_empty() || store::hot_write_root(edge).is_some(),
             "active bundles are in memory only"
         );
-        check_restart(edge, &active)?;
+        let state = StateStore::load(&edge.layout.state_json())?.get();
+        check_restart(edge, &active, &state)?;
     }
     let Some(config) = &active.config_hash else {
         ensure!(
@@ -419,9 +426,7 @@ mod tests {
     use picket_api::edge_config::{EdgeConfig, Listener, ListenerProto, Upstream, UpstreamProtocol};
     use std::net::IpAddr;
 
-    #[tokio::test]
-    async fn restart_candidate_selection_preserves_resolver_loop_reason() {
-        let dir = tempfile::tempdir().unwrap();
+    async fn running(dir: &tempfile::TempDir, ifs: Arc<Interfaces>) -> crate::service::Running {
         let cfg_path = dir.path().join("edge.json");
         let data_dir = dir.path().join("data");
         let run_dir = dir.path().join("run");
@@ -429,12 +434,12 @@ mod tests {
         std::fs::create_dir_all(&run_dir).unwrap();
         std::fs::write(&cfg_path, b"{}").unwrap();
 
-        let ifs = Interfaces::simulated(Table::default());
         let tuning = Tuning {
-            interfaces: Some(Arc::clone(&ifs)),
+            interfaces: Some(ifs),
+            clock: Some(crate::clock::Clock::fixed(true)),
             ..Default::default()
         };
-        let r = start(
+        start(
             Options {
                 config: Some(cfg_path),
                 data_dir: Some(data_dir),
@@ -444,7 +449,85 @@ mod tests {
             |_| {},
         )
         .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn handoff_retries_a_renewal_completed_during_the_restart_check() {
+        use crate::assignment::{self, Now, Offer, Paired};
+        use picket_api::unifi::AssignmentLease;
+
+        let dir = tempfile::tempdir().unwrap();
+        let layout = crate::paths::DataLayout::new(dir.path().join("data"));
+        let root = assignment::dir(&layout);
+        std::fs::create_dir_all(&root).unwrap();
+        let bytes = br#"{"unifi":{"controller":{"generation":"g"}}}"#;
+        let config = picket_api::ids::object_id(bytes);
+        crate::convergence::store_config_file(&layout, &config, bytes).unwrap();
+        let bytes = br#"{"generation":"g"}"#;
+        let id = picket_api::ids::object_id(bytes);
+        std::fs::write(root.join(format!("{id}.json")), bytes).unwrap();
+        let now = Now::read();
+        let mut lease = AssignmentLease {
+            id,
+            observed_at: now.wall - 60,
+            expires_at: now.wall + 600,
+            read_id: None,
+        };
+        StateStore::load(&layout.state_json())
+            .unwrap()
+            .update(|s| {
+                crate::convergence::push_config(s, &config);
+                s.unifi_assignment = Some(lease.clone());
+                s.unifi_assignment_paired = Some(Paired::with(&config));
+            })
+            .unwrap();
+
+        let r = running(&dir, Interfaces::simulated(Table::default())).await;
+        let edge = &r.edge;
+        let url = crate::local_config::CoreUrl::parse("https://127.0.0.1").unwrap();
+        let client =
+            crate::core_client::CoreClient::new(url, &edge.identity, &edge.identity.fingerprint).unwrap();
+
+        let guard = edge.bundles.lock.lock().await;
+        let before = edge.state.get();
+        assert!(!should_wait_for_disk(edge, &before));
+        let active = edge.active();
+        let disk = StateStore::load(&layout.state_json()).unwrap().get();
+        check_restart(edge, &active, &disk).unwrap();
+        lease.observed_at += 60;
+        lease.expires_at += 60;
+        let offer = Offer {
+            lease: &lease,
+            config: &config,
+            failed: false,
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            assignment::converge(edge, &client, Some(offer), Some("g")),
+        )
+        .await
+        .expect("a same-config renewal can finish while handoff holds the activation lock")
         .unwrap();
+
+        let err = check_restart(edge, &active, &disk).unwrap_err();
+        assert!(
+            err.to_string().contains("stored UniFi assignment differs"),
+            "{err:#}"
+        );
+        assert!(!edge.assignment.in_flight());
+        assert!(should_wait_for_disk(edge, &before));
+        assert!(!should_wait_for_disk(edge, &edge.state.get()));
+        policy(edge, true).unwrap();
+        drop(guard);
+        r.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn restart_candidate_selection_preserves_resolver_loop_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let ifs = Interfaces::simulated(Table::default());
+        let r = running(&dir, Arc::clone(&ifs)).await;
 
         // Store and activate a config with wildcard listener 0.0.0.0:5399 + upstream 192.0.2.5:5399
         // while 192.0.2.5 is not a local address yet.
