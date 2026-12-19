@@ -58,6 +58,7 @@ const VOCABULARIES: [string, Record<string, T.Term>][] = [
   ["ArchiveRefusal", T.ARCHIVE_REFUSAL],
   ["DeliveryState", T.SECRET_DELIVERY],
   ["RequestState", T.REQUEST_STATE],
+  ["LogDecision", T.DECISION],
 ];
 
 describe("the vocabulary covers core's enums", () => {
@@ -65,13 +66,6 @@ describe("the vocabulary covers core's enums", () => {
     const vs = values(schemas[name]);
     expect(vs.length, `${name} has no enum values in the API document`).toBeGreaterThan(0);
     expect(vs.filter((v) => !terms[v])).toEqual([]);
-  });
-
-  it("every decision the log search filters by", () => {
-    const params = (doc as unknown as { paths: Record<string, { get: { parameters: { name: string; schema: Schema }[] } }> }).paths["/api/ui/v1/logs"]!.get.parameters;
-    const decisions = values(params.find((p) => p.name === "decision")?.schema);
-    expect(decisions.length).toBeGreaterThan(0);
-    expect(decisions.filter((d) => !T.DECISION[d])).toEqual([]);
   });
 
   it("every area core files an alert under has a tab's words", () => {

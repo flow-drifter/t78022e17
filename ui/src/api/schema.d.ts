@@ -5345,6 +5345,11 @@ export type ListsSettings = {
 export type Location = 'unknown' | 'stale' | 'observed';
 
 /**
+ * A decision value accepted by query-log filters.
+ */
+export type LogDecision = 'allow' | 'block' | 'rewrite' | 'refused' | 'servfail';
+
+/**
  * `GET logs/{id}`: the record, the reply the client got, the upstream answer, the attribution
  * with roles, each lookup's verdict, reason and detail, the trial would-blocks and the versions.
  */
@@ -16791,9 +16796,9 @@ export type SearchLogsData = {
          */
         cursor?: string;
         /**
-         * allow, block, rewrite, refused or servfail.
+         * Comma-separated decisions: allow, block, rewrite, refused or servfail.
          */
-        decision?: 'allow' | 'block' | 'rewrite' | 'refused' | 'servfail';
+        decision?: string;
         /**
          * The controller's ID of a client or UniFi device (400 when no edge's controller lists it
          * now): the records that name its MAC. `source_addr` finds the rest by their address.
@@ -16881,9 +16886,9 @@ export type GetLogTotalsData = {
          */
         bundle?: string;
         /**
-         * allow, block, rewrite, refused or servfail.
+         * Comma-separated decisions: allow, block, rewrite, refused or servfail.
          */
-        decision?: 'allow' | 'block' | 'rewrite' | 'refused' | 'servfail';
+        decision?: string;
         /**
          * The controller's ID of a client or UniFi device (400 when no edge's controller lists it
          * now).
@@ -21336,6 +21341,7 @@ export interface components {
     ListingSummary: ListingSummary;
     ListsSettings: ListsSettings;
     Location: Location;
+    LogDecision: LogDecision;
     LogDetail: LogDetail;
     LogPage: LogPage;
     LogRecord: LogRecord;

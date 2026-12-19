@@ -24,7 +24,7 @@ import type { Alert } from "@/api/types";
 import { escapeControl } from "@/lib/text";
 import { hasDraft, useDiscardPrompt } from "../../console/drafts";
 import { icons } from "../../console/icons";
-import { AlertIcon, Note } from "../../console/primitives";
+import { AlertIcon, Note, Toggle } from "../../console/primitives";
 import {
   cleanLiveFilters,
   link,
@@ -67,7 +67,13 @@ import { LiveProfileInspector, LiveProfilesPage } from "./profiles";
 import { LiveProvider, useLiveSession } from "./provider";
 import { LiveProviderInspector, LiveProvidersPage } from "./providers";
 import { LiveProxiesPage, LiveProxyInspector } from "./proxies";
-import { LiveQueriesPage } from "./queries";
+import {
+  buildQueryWindowFilters,
+  FOLLOW_TICK_MS,
+  LiveQueriesPage,
+  readLiveQueryWindow,
+  snapToSecond,
+} from "./queries";
 import { LiveQueryInspector } from "./query-inspector";
 import { LiveQueueInspector, LiveQueuesPage } from "./queues";
 import { LiveBackupPage, LiveLanCaPage } from "./recovery";
@@ -586,6 +592,9 @@ function LivePageContent({
   route,
   revealSeq,
   range,
+  queriesFallbackSpan,
+  queriesFollowing,
+  onPauseQueriesFollow,
   onRangeChange,
   go,
   rowLink,
@@ -595,11 +604,14 @@ function LivePageContent({
   route: LiveRoute;
   revealSeq: number;
   range: TimeSpan;
+  queriesFallbackSpan: TimeSpan;
+  queriesFollowing: boolean;
+  onPauseQueriesFollow: () => void;
   onRangeChange: (next: TimeSpan) => void;
   go: Go;
   rowLink: (targetPage: Page) => (rowId: string) => LinkProps;
   selectRow: (targetPage: Page) => (rowId: string) => void;
-  updateRoute: (patch: { search?: string; filters?: LiveFilters }) => void;
+  updateRoute: (patch: { search?: string; filters?: LiveFilters }, replace?: boolean) => void;
 }>) {
   const { page, id, field, search, filters, notFound } = route;
   if (notFound) return <NotFoundPage path={notFound} go={go} />;
@@ -623,6 +635,9 @@ function LivePageContent({
           selectedId={id}
           search={search}
           filters={filters}
+          fallbackSpan={queriesFallbackSpan}
+          following={queriesFollowing}
+          onPauseFollow={onPauseQueriesFollow}
           onRouteChange={updateRoute}
           rowLink={rowLink("queries")}
           selectRow={selectRow("queries")}
@@ -827,13 +842,17 @@ function destination(
   [nextPage, nextId, nextSearch = "", nextTab, nextField, nextFilters]: Parameters<Go>,
   range?: TimeSpan,
 ): LiveRoute {
+  let filters = cleanLiveFilters(nextFilters);
+  if (nextPage === "queries" && !nextId && !filters && range) {
+    filters = buildQueryWindowFilters(undefined, range);
+  }
   return {
     page: nextPage,
     id: nextId,
     search: nextSearch,
     tab: nextTab,
     ...(nextField ? { field: nextField } : {}),
-    filters: cleanLiveFilters(nextFilters),
+    filters,
     ...(TIME_SCOPED_PAGES.has(nextPage) && range ? { range } : {}),
   };
 }
@@ -917,11 +936,31 @@ function useLiveRouter(
 ) {
   const [route, setRoute] = useState<LiveRoute>(() => readLiveRoute());
   const [revealSeq, setRevealSeq] = useState(() => (route.field ? 1 : 0));
+  const latestRouteRef = useRef(route);
   const [activeRange, setActiveRange] = useState<TimeSpan>(
     () => route.range ?? presetRange(DEFAULT_PRESET_HOURS),
   );
+  const [queriesFallbackSpan, setQueriesFallbackSpan] = useState<TimeSpan>(() =>
+    presetRange(DEFAULT_PRESET_HOURS, snapToSecond(Date.now())),
+  );
+  const [queriesFollow, setQueriesFollow] = useState(false);
+  const [prevActive, setPrevActive] = useState(active);
+  if (active !== prevActive) {
+    setPrevActive(active);
+    if (!active && queriesFollow) setQueriesFollow(false);
+  }
   const range = route.range ?? activeRange;
-  const { page, search, filters } = route;
+  const { page, id, search, filters, notFound } = route;
+  const queryWindow = useMemo(
+    () => (page === "queries" ? readLiveQueryWindow(filters, queriesFallbackSpan) : null),
+    [page, filters, queriesFallbackSpan],
+  );
+  const queriesFollowing =
+    queriesFollow && active && page === "queries" && !notFound && !id && !(queryWindow?.zoomed ?? false);
+
+  useLayoutEffect(() => {
+    latestRouteRef.current = route;
+  }, [route]);
 
   useLayoutEffect(() => {
     liveHistoryIndex = navigationIndex(history.state) ?? 0;
@@ -940,22 +979,89 @@ function useLiveRouter(
     return () => window.clearInterval(timer);
   }, [active, presetHours]);
 
+  const applyCommittedRoute = useCallback(
+    (cur: LiveRoute, next: LiveRoute, replace = false, reveal = false) => {
+      if (shouldResetManageMode(cur.page, next.page)) onClearManageMode();
+      if (
+        next.page === "queries" &&
+        next.filters?.from === undefined &&
+        next.filters?.to === undefined
+      ) {
+        setQueriesFallbackSpan(presetRange(DEFAULT_PRESET_HOURS, snapToSecond(Date.now())));
+      }
+      if (
+        next.page !== "queries" ||
+        Boolean(next.id) ||
+        Boolean(next.notFound) ||
+        readLiveQueryWindow(next.filters, queriesFallbackSpan).zoomed
+      ) {
+        setQueriesFollow(false);
+      }
+      if (next.range) setActiveRange(next.range);
+      setRoute(next);
+      if (reveal && next.field) setRevealSeq((n) => n + 1);
+      syncHistoryUrl(livePathOf(next), replace);
+    },
+    [onClearManageMode, queriesFallbackSpan],
+  );
+
   function commitRoute(next: LiveRoute, replace = false, reveal = false) {
-    if (shouldResetManageMode(page, next.page)) onClearManageMode();
-    if (next.range) setActiveRange(next.range);
-    setRoute(next);
-    if (reveal && next.field) setRevealSeq((n) => n + 1);
-    syncHistoryUrl(livePathOf(next), replace);
+    applyCommittedRoute(route, next, replace, reveal);
   }
+
+  // Advance [from, to) via replaceState every 3s while Follow is active on live Queries.
+  useEffect(() => {
+    if (!queriesFollowing) return;
+    const timer = window.setInterval(() => {
+      const cur = latestRouteRef.current;
+      if (cur.page !== "queries" || cur.id || cur.notFound) return;
+      const win = readLiveQueryWindow(cur.filters, queriesFallbackSpan);
+      const hours = win.period.hours ?? DEFAULT_PRESET_HOURS;
+      const nextSpan = presetRange(hours, snapToSecond(Date.now()));
+      const nextFilters = buildQueryWindowFilters(cur.filters, nextSpan);
+      applyCommittedRoute(cur, { ...cur, filters: nextFilters }, true, false);
+    }, FOLLOW_TICK_MS);
+    return () => window.clearInterval(timer);
+  }, [queriesFollowing, queriesFallbackSpan, applyCommittedRoute]);
 
   function navigate(next: LiveRoute, replace = false, reveal = false) {
     if (leavesLiveEditor(route, next)) guard(() => commitRoute(next, replace, reveal));
     else commitRoute(next, replace, reveal);
   }
 
-  function updateRoute(patch: { search?: string; filters?: LiveFilters }) {
-    commitRoute({ ...route, ...patch }, true, false);
-  }
+  const updateRoute = useCallback(
+    (patch: { search?: string; filters?: LiveFilters }, replace = true) => {
+      applyCommittedRoute(route, { ...route, ...patch }, replace, false);
+    },
+    [route, applyCommittedRoute],
+  );
+
+  const pauseQueriesFollow = useCallback(() => setQueriesFollow(false), []);
+
+  const setQueriesFollowEnabled = useCallback(
+    (on: boolean) => {
+      if (!on) {
+        setQueriesFollow(false);
+        return;
+      }
+      const win = readLiveQueryWindow(route.filters, queriesFallbackSpan);
+      const hours = win.period.hours ?? DEFAULT_PRESET_HOURS;
+      const nextSpan = presetRange(hours, snapToSecond(Date.now()));
+      const nextFilters = buildQueryWindowFilters(route.filters, nextSpan);
+      applyCommittedRoute(route, { ...route, id: undefined, tab: undefined, filters: nextFilters }, !route.id, false);
+      setQueriesFollow(true);
+    },
+    [route, queriesFallbackSpan, applyCommittedRoute],
+  );
+
+  const setQueriesRange = useCallback(
+    (nextRange: TimeSpan) => {
+      setQueriesFollow(false);
+      const nextFilters = buildQueryWindowFilters(route.filters, nextRange);
+      applyCommittedRoute(route, { ...route, filters: nextFilters }, false, false);
+    },
+    [route, applyCommittedRoute],
+  );
 
   const carriedRange = range.hours === DEFAULT_PRESET_HOURS ? undefined : range;
 
@@ -1028,8 +1134,17 @@ function useLiveRouter(
     const onPop = (event: PopStateEvent) =>
       handleLivePopState(event, route, (next) => {
         onClearDiscard();
+        setQueriesFollow(false);
         if (shouldResetManageMode(page, next.page)) onClearManageMode();
+        if (
+          next.page === "queries" &&
+          next.filters?.from === undefined &&
+          next.filters?.to === undefined
+        ) {
+          setQueriesFallbackSpan(presetRange(DEFAULT_PRESET_HOURS, snapToSecond(Date.now())));
+        }
         if (next.range) setActiveRange(next.range);
+        latestRouteRef.current = next;
         setRoute(next);
         if (next.field) setRevealSeq((n) => n + 1);
       });
@@ -1044,7 +1159,24 @@ function useLiveRouter(
     };
   }, [page, route, onClearDiscard, onClearManageMode]);
 
-  return { route, revealSeq, range, setRange, go, setTab, dismissInspector, rowLink, selectRow, updateRoute };
+  return {
+    route,
+    revealSeq,
+    range,
+    queryWindow,
+    queriesFallbackSpan,
+    queriesFollowing,
+    setQueriesFollowEnabled,
+    pauseQueriesFollow,
+    setQueriesRange,
+    setRange,
+    go,
+    setTab,
+    dismissInspector,
+    rowLink,
+    selectRow,
+    updateRoute,
+  };
 }
 
 function useRevealLiveSetting(
@@ -1178,17 +1310,33 @@ function LiveAuthenticatedShell({
   const { guard, clear: clearDiscard, dialog } = useDiscardPrompt();
   const clearManageMode = useCallback(() => setManageMode(undefined), []);
 
-  const { route, revealSeq, range, setRange, go, setTab, dismissInspector, rowLink, selectRow, updateRoute } =
-    useLiveRouter(
-      active,
-      guard,
-      clearDiscard,
-      clearManageMode,
-      () => {
-        setFinder(false);
-        setMobileNav(false);
-      },
-    );
+  const {
+    route,
+    revealSeq,
+    range,
+    queryWindow,
+    queriesFallbackSpan,
+    queriesFollowing,
+    setQueriesFollowEnabled,
+    pauseQueriesFollow,
+    setQueriesRange,
+    setRange,
+    go,
+    setTab,
+    dismissInspector,
+    rowLink,
+    selectRow,
+    updateRoute,
+  } = useLiveRouter(
+    active,
+    guard,
+    clearDiscard,
+    clearManageMode,
+    () => {
+      setFinder(false);
+      setMobileNav(false);
+    },
+  );
 
   const openAlertsQuery = useOpenAlerts(undefined, signedIn);
   const activeAlerts = openAlertsQuery.data?.length ?? 0;
@@ -1291,12 +1439,21 @@ function LiveAuthenticatedShell({
     >
       <div className="page-heading">
         <h1>{notFound ? "Page not found" : pages[page]}</h1>
+        {!notFound && page === "queries" && (
+          <>
+            <Toggle label="Follow" value={queriesFollowing} onChange={setQueriesFollowEnabled} />
+            <LiveTimePicker range={queryWindow?.activeSpan ?? queriesFallbackSpan} onChange={setQueriesRange} />
+          </>
+        )}
         {!notFound && TIME_SCOPED_PAGES.has(page) && <LiveTimePicker range={range} onChange={setRange} />}
       </div>
       <LivePageContent
         route={route}
         revealSeq={revealSeq}
         range={range}
+        queriesFallbackSpan={queriesFallbackSpan}
+        queriesFollowing={queriesFollowing}
+        onPauseQueriesFollow={pauseQueriesFollow}
         onRangeChange={setRange}
         go={go}
         rowLink={rowLink}

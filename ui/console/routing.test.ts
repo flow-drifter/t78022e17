@@ -165,6 +165,29 @@ describe("console routes, links, and icon registry", () => {
       expect(parsed.notFound, badCreate).toBe(badCreate);
       expect(parsed.page, badCreate).toBe("overview");
     }
+
+    // Live Queries zoom bounds, multi-decision, lookup_provider, and exclude_device round-trip in URL params.
+    const queryRoute = {
+      page: "queries" as const,
+      search: "",
+      filters: {
+        window: "6h",
+        from: "2026-11-24T01:00:00Z",
+        to: "2026-11-24T01:30:00Z",
+        parentFrom: "2026-11-23T20:00:00Z",
+        parentTo: "2026-11-24T02:00:00Z",
+        decision: "block,servfail",
+        lookup_provider: "q9",
+        exclude_device: "dev-gw",
+      },
+    };
+    const queryPath = livePathOf(queryRoute);
+    const queryUrl = new URL(queryPath, "https://picket.test");
+    expect(readLiveRoute({ pathname: queryUrl.pathname, search: queryUrl.search })).toEqual({
+      ...queryRoute,
+      id: undefined,
+      tab: undefined,
+    });
   });
 });
 

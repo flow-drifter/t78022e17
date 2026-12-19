@@ -531,7 +531,17 @@ function RecentVerdictsSection({
   const logs: LogRecord[] = logsQuery.data?.items ?? [];
 
   return (
-    <Section title="Recent provider verdicts">
+    <Section
+      title="Recent provider verdicts"
+      action={
+        <a
+          className="text-link"
+          {...go.link("queries", undefined, undefined, undefined, undefined, { lookup_provider: providerId })}
+        >
+          View queries <ArrowUpRight size={14} />
+        </a>
+      }
+    >
       {logsQuery.isPending && <p>Loading recent provider activity…</p>}
       {logsQuery.error && (
         <Note severity="warning" title="Could not load recent queries">

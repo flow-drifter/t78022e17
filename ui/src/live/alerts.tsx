@@ -87,13 +87,6 @@ const LOOKUP_PROVIDER_KINDS = new Set([
   "lookup_self_test_failed",
 ]);
 
-const MAX_BULK_RESOLVE = 1_000;
-
-interface BulkResolveResponse {
-  resolved?: number[];
-  missing?: number[];
-}
-
 function asSeverity(severity: string): AlertSeverity {
   if (severity === "critical" || severity === "warning" || severity === "info") return severity;
   return "info";
@@ -188,18 +181,29 @@ function alertStateLabel(open: boolean, resolvedByHand: boolean, short = false):
   return short ? "Cleared" : "Cleared automatically";
 }
 
+interface ReplayWindow {
+  status: "retained" | "partial" | "expired";
+  from?: string;
+  to?: string;
+  retainedFrom?: string;
+}
+
+function formatReplayInstant(ms: number): string {
+  return new Date(ms).toISOString().replace(/\.000Z$/, "Z");
+}
+
 function replayPaddingMs(pointCount: number, rawSpan: number, retentionMs: number | null): number {
   if (pointCount === 0) return 0;
   if (retentionMs === null) return 60_000;
   return Math.max(0, Math.min(60_000, Math.floor((retentionMs - rawSpan) / 2)));
 }
 
-function buildReplayBounds(
+function buildReplayWindow(
   firstSeen: string,
   lastSeen: string,
   details: Record<string, unknown>,
   coverage: Coverage | undefined,
-): { from: string; to: string } {
+): ReplayWindow {
   const nowMs = Date.now();
   const points = [
     firstSeen,
@@ -219,30 +223,55 @@ function buildReplayBounds(
   const padMs = replayPaddingMs(points.length, rawEndMs - rawStartMs, retentionMs);
   let startMs = rawStartMs - padMs;
   let endMs = rawEndMs + padMs;
-  // Cap duration to Core's retention_s so replay never fails with 422 on long-lived alerts.
-  if (retentionMs !== null && endMs - startMs > retentionMs) {
-    startMs = endMs - retentionMs;
+  if (endMs <= startMs) {
+    endMs = startMs + 120_000;
   }
-  // When the alert overlaps Core's retained window, clamp `from` to the retention floor.
-  // Do not shift wholly expired historical alerts forward into unrelated newer traffic.
+
   const retainedStr = coverage?.query_logs.retained_from;
   const retainedMs = retainedStr ? Date.parse(retainedStr) : Number.NaN;
   let floorMs: number | null = null;
-  if (!Number.isNaN(retainedMs)) {
+  let retainedFrom: string | undefined;
+  if (!Number.isNaN(retainedMs) && retainedStr) {
     floorMs = retainedMs;
+    retainedFrom = retainedStr;
   } else if (retentionMs !== null) {
     floorMs = nowMs - retentionMs;
+    retainedFrom = formatReplayInstant(floorMs);
   }
-  if (floorMs !== null && floorMs < endMs && startMs < floorMs) {
+
+  if (floorMs !== null && endMs <= floorMs) {
+    return { status: "expired", retainedFrom };
+  }
+  let clipped = false;
+  if (retentionMs !== null && endMs - startMs > retentionMs) {
+    startMs = endMs - retentionMs;
+    clipped = true;
+  }
+  if (floorMs !== null && startMs < floorMs) {
     startMs = floorMs;
+    clipped = true;
   }
   if (endMs <= startMs) {
     endMs = startMs + 120_000;
   }
   return {
-    from: new Date(startMs).toISOString().replace(/\.000Z$/, "Z"),
-    to: new Date(endMs).toISOString().replace(/\.000Z$/, "Z"),
+    status: clipped ? "partial" : "retained",
+    from: formatReplayInstant(startMs),
+    to: formatReplayInstant(endMs),
+    retainedFrom,
   };
+}
+
+function replayMetaLabel(status: ReplayWindow["status"]): string {
+  if (status === "partial") return "Retained part of alert interval";
+  if (status === "expired") return "Recent retained queries";
+  return "Exact interval replay";
+}
+
+function stripTrailingDots(name: string | undefined): string | undefined {
+  if (!name) return undefined;
+  const trimmed = name.replace(/\.+$/, "");
+  return trimmed.length > 0 ? trimmed : undefined;
 }
 
 function buildActivationFacts(
@@ -902,7 +931,8 @@ function buildSecurityAlertFacts(
   edges: EdgeView[] | undefined,
   d: Record<string, unknown>,
   edgeId: string | undefined,
-  domain: string | undefined,
+  queryName: string | undefined,
+  groupedDomain: string | undefined,
   flagged: ReadonlySet<string>,
 ): FactRow[] {
   const { alert } = detail;
@@ -910,7 +940,14 @@ function buildSecurityAlertFacts(
   const sourceAddr = strField(d, "source_addr");
   const profileId = strField(d, "profile");
   const rows: FactRow[] = [];
-  if (domain) rows.push({ label: "Domain", value: displayText(domain, flagged) });
+  if (queryName && groupedDomain) {
+    rows.push(
+      { label: "Query name", value: displayText(queryName, flagged) },
+      { label: "Domain", value: displayText(groupedDomain, flagged) },
+    );
+  } else if (queryName) {
+    rows.push({ label: "Domain", value: displayText(queryName, flagged) });
+  }
   rows.push(
     { label: "Occurrences", value: fmt(alert.count) },
     { label: "First seen", value: timestamp(alert.first_seen) },
@@ -927,21 +964,21 @@ function buildSecurityAlertFacts(
   return rows;
 }
 
-function buildSecurityReplayFilters(
-  detail: AlertDetail,
-  d: Record<string, unknown>,
+function buildReplayFilters(
+  replayWindow: ReplayWindow,
   edgeId: string | undefined,
-  domain: string | undefined,
-  coverage: Coverage | undefined,
+  options: { deviceId?: string; sourceAddr?: string; qname?: string },
 ): LiveFilters {
-  const bounds = buildReplayBounds(detail.alert.first_seen, detail.alert.last_seen, d, coverage);
-  const filters: LiveFilters = { from: bounds.from, to: bounds.to };
+  const filters: LiveFilters = {};
+  if (replayWindow.from && replayWindow.to) {
+    filters.from = replayWindow.from;
+    filters.to = replayWindow.to;
+  }
   if (edgeId) filters.edge = edgeId;
-  const sourceAddr = strField(d, "source_addr");
-  if (detail.device_id) filters.device = detail.device_id;
-  else if (sourceAddr) filters.source_addr = sourceAddr;
-  if (domain) {
-    filters.qname = domain;
+  if (options.deviceId) filters.device = options.deviceId;
+  else if (options.sourceAddr) filters.source_addr = options.sourceAddr;
+  if (options.qname) {
+    filters.qname = options.qname;
     filters.match = "suffix";
   }
   return filters;
@@ -970,11 +1007,27 @@ function SecurityAlertSection({
   const d = detailsObject(alert.details);
   const edgeId = alert.edge ?? strField(d, "edge");
   const edge = edges?.find((e) => e.id === edgeId);
-  const domain = strField(d, "name") ?? strField(d, "qname") ?? strField(d, "domain") ?? strField(d, "zone");
+  const rawQueryName = stripTrailingDots(strField(d, "name") ?? strField(d, "qname"));
+  const rawDomain = stripTrailingDots(strField(d, "domain") ?? strField(d, "zone"));
+  const queryName = rawQueryName ?? rawDomain;
+  const groupedDomain =
+    rawDomain && rawQueryName && rawDomain.toLowerCase() !== rawQueryName.toLowerCase() ? rawDomain : undefined;
   const recordId = strField(d, "record");
+  const sourceAddr = strField(d, "source_addr");
+  const deviceId = detail.device_id ?? undefined;
+  const deviceLabel = escapeControl(detail.device_context?.name || strField(d, "device") || deviceId || "");
   const unrecordedAnswers = numField(d, "unrecorded_answers");
-  const replayFilters = buildSecurityReplayFilters(detail, d, edgeId, domain, coverage);
-  const rows = buildSecurityAlertFacts(detail, edges, d, edgeId, domain, flagged);
+  const replayWindow = buildReplayWindow(alert.first_seen, alert.last_seen, d, coverage);
+  const replayMeta = replayMetaLabel(replayWindow.status);
+  const nameReplayFilters = queryName
+    ? buildReplayFilters(replayWindow, edgeId, { deviceId, sourceAddr, qname: queryName })
+    : undefined;
+  const domainReplayFilters = groupedDomain
+    ? buildReplayFilters(replayWindow, edgeId, { qname: groupedDomain })
+    : undefined;
+  const clientReplayFilters =
+    deviceId || sourceAddr ? buildReplayFilters(replayWindow, edgeId, { deviceId, sourceAddr }) : undefined;
+  const rows = buildSecurityAlertFacts(detail, edges, d, edgeId, queryName, groupedDomain, flagged);
 
   return (
     <>
@@ -1001,23 +1054,52 @@ function SecurityAlertSection({
       </Section>
 
       <Section title="Investigation links">
+        {replayWindow.status === "expired" && replayWindow.retainedFrom && (
+          <Note title="Original query interval expired">
+            <p>
+              Retained query logs start at {timestamp(replayWindow.retainedFrom)}. Queries from the alert's original
+              interval have expired, so the links below open retained queries for the same scope
+              {keepsEvidence ? "; preserved copies remain in Recorded evidence." : "."}
+            </p>
+          </Note>
+        )}
         {recordId && !unrecordedAnswers && (
           <LinkRow
             go={go}
             page="queries"
             id={recordId}
-            label={domain ? `Recorded query · ${displayText(domain, flagged)}` : `Query ${escapeControl(recordId)}`}
+            label={queryName ? `Recorded query · ${displayText(queryName, flagged)}` : `Query ${escapeControl(recordId)}`}
             meta="Verified query record"
             icon={<Globe size={16} />}
           />
         )}
-        {domain && (
+        {queryName && nameReplayFilters && (
           <LinkRow
             go={go}
             page="queries"
-            filters={replayFilters}
-            label={`Open in Queries · ${displayText(domain, flagged)}`}
-            meta="Exact interval replay"
+            filters={nameReplayFilters}
+            label={`Open in Queries · ${displayText(queryName, flagged)}`}
+            meta={replayMeta}
+            icon={<Search size={16} />}
+          />
+        )}
+        {groupedDomain && domainReplayFilters && (
+          <LinkRow
+            go={go}
+            page="queries"
+            filters={domainReplayFilters}
+            label={`Queries under domain · ${displayText(groupedDomain, flagged)}`}
+            meta={replayMeta}
+            icon={<Globe size={16} />}
+          />
+        )}
+        {clientReplayFilters && (
+          <LinkRow
+            go={go}
+            page="queries"
+            filters={clientReplayFilters}
+            label={deviceId ? `Device queries · ${deviceLabel}` : `Address queries · ${escapeControl(sourceAddr ?? "")}`}
+            meta={replayMeta}
             icon={<Search size={16} />}
           />
         )}
@@ -1776,10 +1858,6 @@ export function LiveAlertsPage({
   const alertsQuery = useAlerts(filter);
   const openAlertsQuery = useOpenAlerts();
   const edgesQuery = useEdges();
-  const { notify } = useLiveSession();
-  const bulkResolveMutation = useAlertMutation((ids: number[]) =>
-    request<BulkResolveResponse>("POST", "/alerts/resolve", { body: { ids } }),
-  );
   const countsState = stateFilter === "all" ? undefined : stateFilter;
   const countsQuery = useQuery({
     queryKey: [...qk.alertCounts, countsState ?? "all"],
@@ -1805,30 +1883,6 @@ export function LiveAlertsPage({
   const emptyMessage = allItems.length > 0 ? "No matching alerts in loaded pages." : "No alerts.";
   const pagerSuffix = alertsQuery.hasNextPage ? " (more available)" : "";
   const alertNoun = visible.length === 1 ? "alert" : "alerts";
-  const visibleOpenIds = useMemo(
-    () => visible.filter((a) => a.state === "open").map((a) => a.id).slice(0, MAX_BULK_RESOLVE),
-    [visible],
-  );
-  const [bulkConfirmIds, setBulkConfirmIds] = useState<number[] | null>(null);
-  const confirmIds = bulkConfirmIds ?? visibleOpenIds;
-
-  async function runBulkResolve(ids: number[]) {
-    if (ids.length === 0) return;
-    try {
-      const res = (await bulkResolveMutation.mutateAsync(ids)) as BulkResolveResponse | undefined;
-      const resolvedCount = Array.isArray(res?.resolved) ? res.resolved.length : ids.length;
-      const missingCount = Array.isArray(res?.missing) ? res.missing.length : 0;
-      const resolvedLabel = `${fmt(resolvedCount)} ${resolvedCount === 1 ? "alert" : "alerts"}`;
-      notify(
-        missingCount > 0
-          ? `Resolved ${resolvedLabel} (${fmt(missingCount)} already gone)`
-          : `Resolved ${resolvedLabel}`,
-      );
-      setBulkConfirmIds(null);
-    } catch (e) {
-      throw new Error(mapWriteError(e).message, { cause: e });
-    }
-  }
 
   return (
     <>
@@ -1912,20 +1966,6 @@ export function LiveAlertsPage({
           {pagerSuffix}
         </output>
         <div className="live-banner-actions">
-          {confirmIds.length > 1 && (
-            <Action
-              label={`Resolve ${fmt(confirmIds.length)} open`}
-              title="Resolve visible open alerts?"
-              submit="Resolve all"
-              onOpenChange={(open) => setBulkConfirmIds(open ? visibleOpenIds : null)}
-              apply={() => runBulkResolve(confirmIds)}
-            >
-              <p>
-                Mark {fmt(confirmIds.length)} visible open alerts as resolved. Any alert whose cause continues can
-                reopen automatically.
-              </p>
-            </Action>
-          )}
           {alertsQuery.hasNextPage && (
             <button
               type="button"

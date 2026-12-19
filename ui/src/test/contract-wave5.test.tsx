@@ -11,8 +11,13 @@ describe("the contract the mocks check for the logs, lookups, DNSSEC and setting
 
   it("models the query parameters core takes and refuses", () => {
     expect(contractViolations("GET", "/logs", q("qname=a.example&match=exact&decision=block&limit=100"), undefined)).toEqual([]);
+    expect(contractViolations("GET", "/logs", q("decision=block,servfail"), undefined)).toEqual([]);
+    expect(contractViolations("GET", "/logs/totals", q("decision=block,refused"), undefined)).toEqual([]);
     expect(contractViolations("GET", "/logs", q("match=fuzzy"), undefined)).toEqual([expect.stringMatching(/match=fuzzy/)]);
     expect(contractViolations("GET", "/logs", q("decision=blocked"), undefined)).toEqual([expect.stringMatching(/decision=blocked/)]);
+    expect(contractViolations("GET", "/logs", q("decision=block,blocked"), undefined)).toEqual([expect.stringMatching(/decision=blocked/)]);
+    expect(contractViolations("GET", "/logs", q("decision=block,"), undefined)).toEqual([expect.stringMatching(/decision=/)]);
+    expect(contractViolations("GET", "/logs/totals", q("decision="), undefined)).toEqual([expect.stringMatching(/decision=/)]);
     expect(contractViolations("GET", "/logs", q("from=yesterday"), undefined)).toEqual([expect.stringMatching(/400 from: an RFC 3339 time/)]);
     expect(contractViolations("GET", "/logs", q("from=2026-11-24T02:00:00.000Z"), undefined)).toEqual([]);
     expect(contractViolations("GET", "/logs", q("limit=ten"), undefined)).toEqual([expect.stringMatching(/limit: a whole number/)]);
