@@ -305,8 +305,7 @@ export function safetyChecks(s: DemoState, id: string) {
   if (!own) return [];
   const warnOn = (feed: string) => {
     const f = s.feeds.find((x) => x.id === feed);
-    if (!f) return [];
-    return f.safety_check_against ?? (f.category === "security" ? ["warn-common"] : []);
+    return f?.category === "security" ? ["warn-common"] : [];
   };
   const pairs = s.bundles
     .filter((b) => (b.def.purpose ?? "block") === "block")
@@ -379,8 +378,8 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
   if (method === "POST" && seg[0] === "download-modules" && seg[2] === "resolve") return ok(providerIntentView({ ...((body ?? {}) as Record<string, unknown>), module: seg[1] }));
   if (method === "GET") {
     if (path === "/safety-findings") {
-      // A feed is checked against the bundles its `safety_check_against` names; unset, a security feed's category gives warn-common.
-      const mine = s.feeds.filter((f) => (f.safety_check_against ?? (f.category === "security" ? ["warn-common"] : [])).includes("warn-common")).map((f) => f.id ?? "");
+      // Global category safety checks: security feeds default to warn-common.
+      const mine = s.feeds.filter((f) => f.category === "security").map((f) => f.id ?? "");
       const open = findings(s, now).filter((r) => r.kind === "warn").length;
       return ok((s.fixtures["/safety-findings"] as { bundle: string }[]).map((w) => (w.bundle === "warn-common" ? { ...w, checked_feeds: mine, open_findings: open } : w)));
     }
@@ -468,21 +467,14 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
     return ok({ id: f.id, entity: null, warnings: [] });
   }
   if (provider && method === "PUT" && seg.length === 2) {
-    // The body is the provider's intent (#70): what it runs with is resolved as core resolves it.
+    // The body is the provider's intent: pattern edits are prospective and keep existing feeds.
     const intent = { ...(body as Record<string, unknown>), id: provider.id, system: provider.system ?? false };
     const next = providerIntentView(intent).effective as FeedProviderDef;
-    const gone = s.feeds.filter((f) => f.provider === provider.id && f.file && !selects(next, f.file));
-    if (gone.length > 0 && q.get("delete_unselected") !== "true")
-      return { status: 409, body: { error: { code: "conflict", message: `this edit stops selecting feeds ${gone.map((f) => f.id).join(", ")}; they will be deleted: save again with delete_unselected=true to confirm` } } };
-    const ids = new Set(gone.map((f) => f.id));
-    s.feeds = s.feeds.filter((f) => !ids.has(f.id));
-    for (const id of ids) Reflect.deleteProperty(l.intents, `feeds/${id}`);
-    const built = dropFeeds(s, ids, now);
     l.providers = l.providers.map((p) => (p.id === provider.id ? next : p));
     l.intents[`feed-providers/${provider.id ?? ""}`] = intent;
     reconcile(s);
-    if (!built) publish();
-    return ok({ id: provider.id, entity: next, warnings: [], feeds_deleted: [...ids] });
+    publish();
+    return ok({ id: provider.id, entity: next, warnings: [] });
   }
   // An admin ends the held update (API-NEEDS A-7): accept applies exactly the download reviewed.
   if (method === "POST" && seg[0] === "feeds" && seg[2] === "runs" && (seg[4] === "accept" || seg[4] === "discard")) {

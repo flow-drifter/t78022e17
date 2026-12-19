@@ -77,6 +77,9 @@ pub const KEYS: &[&str] = &[
     "alerts.evidence_total_mib",
     "alerts.delays",
     "alerts.feed_stale_days",
+    "safety_checks.security",
+    "safety_checks.privacy",
+    "safety_checks.mixed",
 ];
 
 /// Sections stored per field that `null` resets whole in a patch (`{"crosscheck": null}`): the
@@ -109,6 +112,7 @@ pub struct Settings {
     pub dnssec: DnssecSettings,
     pub crosscheck: Crosscheck,
     pub alerts: AlertsSettings,
+    pub safety_checks: SafetyChecksSettings,
 }
 
 impl Settings {
@@ -577,6 +581,42 @@ impl AlertsSettings {
     /// Whether `kind` has a stored delay.
     pub fn overridden(&self, kind: &str) -> bool {
         self.delays.contains_key(kind)
+    }
+}
+
+/// Global safety-check reference bundles per feed category.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct SafetyChecksSettings {
+    /// Reference bundles checked against `security` feeds (unassigned or in block bundles).
+    #[schemars(extend("x-picket-ref" = "bundle"))]
+    pub security: Vec<String>,
+    /// Reference bundles checked against `privacy` feeds (unassigned or in block bundles).
+    #[schemars(extend("x-picket-ref" = "bundle"))]
+    pub privacy: Vec<String>,
+    /// Reference bundles checked against `mixed` feeds (unassigned or in block bundles).
+    #[schemars(extend("x-picket-ref" = "bundle"))]
+    pub mixed: Vec<String>,
+}
+
+impl Default for SafetyChecksSettings {
+    fn default() -> Self {
+        Self {
+            security: vec!["warn-common".into()],
+            privacy: Vec::new(),
+            mixed: Vec::new(),
+        }
+    }
+}
+
+impl SafetyChecksSettings {
+    /// Reference bundles configured for feeds of `category`.
+    pub fn for_category(&self, category: crate::config::model::Category) -> &[String] {
+        match category {
+            crate::config::model::Category::Security => &self.security,
+            crate::config::model::Category::Privacy => &self.privacy,
+            crate::config::model::Category::Mixed => &self.mixed,
+        }
     }
 }
 
@@ -1203,6 +1243,23 @@ pub fn validate(s: &Settings) -> Vec<SettingIssue> {
         }
         if d.as_secs() > crate::alerts::kinds::MAX_DELAY_S {
             err("alerts.delays", format!("the threshold of {kind} is over 7d"));
+        }
+    }
+    for (key, bundles) in [
+        ("safety_checks.security", &s.safety_checks.security),
+        ("safety_checks.privacy", &s.safety_checks.privacy),
+        ("safety_checks.mixed", &s.safety_checks.mixed),
+    ] {
+        if bundles.len() > 64 {
+            err(key, "at most 64 reference bundles per category".into());
+        }
+        let mut seen = BTreeSet::new();
+        for b in bundles {
+            if b.trim().is_empty() {
+                err(key, "reference bundle id cannot be empty".into());
+            } else if !seen.insert(b.as_str()) {
+                err(key, format!("duplicate reference bundle {b:?}"));
+            }
         }
     }
     out

@@ -39,6 +39,7 @@ import { fmt, type Go } from "../../console/routes";
 import { relativeTime } from "../../console/time";
 import { SettingsConflictBanner } from "./administration";
 import { useLiveSession } from "./provider";
+import { LiveSafetySettingsSection } from "./safety";
 import { mapWriteError } from "./write-feedback";
 
 export interface LiveSettingFieldMeta {
@@ -1169,6 +1170,7 @@ function SettingsEditor({
         />
       </InlineEdit>
       <DnssecActivityCard />
+      <LiveSafetySettingsSection go={go} />
     </div>
   );
 }

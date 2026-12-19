@@ -19,14 +19,15 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use picket_api::logs::{MatchKind, Reason as LogReason, Stage};
+use picket_api::logs::{MatchKind, Reason as LogReason, Stage, TrialMatch};
 use picket_api::time::Timestamp;
 use picket_bundle::matcher::{Bundle, ColdCheck, Decision, Reason as BundleReason};
 use picket_bundle::page::PageReader;
 use picket_rules::QueryCtx;
 use picket_rules::matcher::Outcome;
 use picket_rules::rewrite::RewriteAnswer;
-use picket_wire::{NameRef, QName, WireName};
+use picket_wire::types::rtype;
+use picket_wire::{AnswerFacts, NameRef, QName, Query, WireName};
 
 use super::cold::{ColdBudget, Miss};
 use super::profiles::DeviceKey;
@@ -547,6 +548,147 @@ pub fn bundle_block_id(h: &BundleHit, qname: &[u8], value: &[u8]) -> BlockId {
 /// The block id of a lookup block.
 pub fn lookup_block_id(provider: &str, qname: &[u8]) -> BlockId {
     block_id(&[b"lookup", provider.as_bytes(), qname])
+}
+
+/// Extra answer targets passed into [`eval_trials`] alongside the query name.
+pub struct TrialTargets<'a> {
+    pub facts: Option<&'a AnswerFacts>,
+    pub extra_cname: Option<&'a WireName>,
+    pub extra_ips: &'a [IpAddr],
+}
+
+/// Evaluates every ready trial bundle on `profile` independently against an answered query and its
+/// answer facts (query name, CNAME targets, answer IPs and HTTPS/SVCB targets/hints).
+///
+/// Only in-memory (hot) structures are checked so trial evaluation never blocks a DNS reply on
+/// cold disk reads or consumes the query's cold budget. Each matching trial bundle appears at most
+/// once (at its first matching stage: `query`, `cname`, `answer_ip`, or `svcb`), and ordinary edge
+/// metrics or health conditions are never altered.
+pub fn eval_trials(
+    bundles: &ActiveBundles,
+    profile: &ProfileRt,
+    who: &Who<'_>,
+    q: &Query,
+    targets: TrialTargets<'_>,
+) -> Vec<TrialMatch> {
+    if profile.trials.is_empty() {
+        return Vec::new();
+    }
+    let qctx = who.ctx(q.qtype);
+    let cname_ctx = who.ctx(rtype::CNAME);
+    let a_ctx = who.ctx(rtype::A);
+    let aaaa_ctx = who.ctx(rtype::AAAA);
+    let mut out = Vec::new();
+    for id in &profile.trials {
+        let Some((bid, b)) = bundles.entry(id) else {
+            continue;
+        };
+        if let Some(m) = eval_one_trial(
+            bid,
+            b,
+            q,
+            targets.facts,
+            targets.extra_cname,
+            targets.extra_ips,
+            &qctx,
+            &cname_ctx,
+            &a_ctx,
+            &aaaa_ctx,
+        ) {
+            out.push(m);
+        }
+    }
+    out
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "borrows precomputed per-stage QueryCtxs and answer facts without allocating"
+)]
+fn eval_one_trial(
+    bid: &Arc<str>,
+    b: &Arc<Bundle>,
+    q: &Query,
+    facts: Option<&AnswerFacts>,
+    extra_cname: Option<&WireName>,
+    extra_ips: &[IpAddr],
+    qctx: &QueryCtx<'_>,
+    cname_ctx: &QueryCtx<'_>,
+    a_ctx: &QueryCtx<'_>,
+    aaaa_ctx: &QueryCtx<'_>,
+) -> Option<TrialMatch> {
+    let to_match = |reason: BundleReason, target: Target<'_>, stage: Stage| {
+        let h = hit(bid, b, reason, target);
+        TrialMatch {
+            bundle: bid.to_string(),
+            head: h.reason.head.to_string(),
+            stage,
+            key: h.key(),
+        }
+    };
+    // 1. Query name: BLOCK, REWRITE, or HostMapping (hot in-memory lookup only).
+    let d = b.lookup_name(q.qname(), qctx);
+    if matches!(
+        d.outcome,
+        Outcome::Block | Outcome::Rewrite(_) | Outcome::HostMapping(_)
+    ) && let Some(reason) = d.reason
+    {
+        return Some(to_match(reason, Target::Name(q.qname()), Stage::Query));
+    }
+    // 2. CNAME targets (extra rewrite CNAME first, then upstream answer CNAME chain).
+    let chain = extra_cname
+        .into_iter()
+        .chain(facts.into_iter().flat_map(|f| f.chain.iter()));
+    for name in chain {
+        let Ok(qn) = QName::from_labels(name.as_name().labels()) else {
+            continue;
+        };
+        let d = b.lookup_name(&qn, cname_ctx);
+        if matches!(d.outcome, Outcome::Block | Outcome::HostMapping(_))
+            && let Some(reason) = d.reason
+        {
+            return Some(to_match(reason, Target::Name(&qn), Stage::Cname));
+        }
+    }
+    // 3. Answer IPs (extra rewrite/mapped IPs, then upstream A/AAAA and HTTPS/SVCB IP hints).
+    for &ip in extra_ips {
+        let ctx = if ip.is_ipv4() { a_ctx } else { aaaa_ctx };
+        let d = b.lookup_ip(ip, ctx);
+        if matches!(d.outcome, Outcome::Block | Outcome::HostMapping(_))
+            && let Some(reason) = d.reason
+        {
+            return Some(to_match(reason, Target::Addr(ip), Stage::AnswerIp));
+        }
+    }
+    if let Some(facts) = facts {
+        for a in &facts.addrs {
+            let ip = a.match_ip();
+            let (stage, ctx) = match a.source {
+                picket_wire::AddrSource::A => (Stage::AnswerIp, a_ctx),
+                picket_wire::AddrSource::Aaaa => (Stage::AnswerIp, aaaa_ctx),
+                _ => (Stage::Svcb, qctx),
+            };
+            let d = b.lookup_ip(ip, ctx);
+            if matches!(d.outcome, Outcome::Block | Outcome::HostMapping(_))
+                && let Some(reason) = d.reason
+            {
+                return Some(to_match(reason, Target::Addr(ip), stage));
+            }
+        }
+        // 4. HTTPS/SVCB target names.
+        for t in &facts.targets {
+            let Ok(qn) = QName::from_labels(t.as_name().labels()) else {
+                continue;
+            };
+            let d = b.lookup_name(&qn, qctx);
+            if matches!(d.outcome, Outcome::Block | Outcome::HostMapping(_))
+                && let Some(reason) = d.reason
+            {
+                return Some(to_match(reason, Target::Name(&qn), Stage::Svcb));
+            }
+        }
+    }
+    None
 }
 
 /// The log's `reason` for a bundle hit at `step` and `stage`.

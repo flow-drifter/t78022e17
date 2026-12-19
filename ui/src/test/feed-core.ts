@@ -13,8 +13,8 @@ import { isPlain, resolveLayers } from "./layers";
 
 type Rec = Record<string, unknown>;
 
-const FEED_MANAGED = ["id", "name", "category", "safety_check_against", "enabled", "provider", "file", "format", "system"];
-const FEED_LEAVES = ["modes.dns", "modes.ip", "modes.browser"];
+const FEED_MANAGED = ["id", "name", "category", "enabled", "provider", "file", "format", "system"];
+const FEED_LEAVES = ["modes.dns", "modes.ip", "modes.browser", "modes.suricata"];
 const PROVIDER_MANAGED = ["id", "name", "enabled", "system", "module", "preset", "proxy", "trust_store", "files", "exclude"];
 const PROVIDER_LEAVES = ["trigger"];
 
@@ -25,7 +25,7 @@ export function feedDefaults(format: unknown, manual: boolean): Rec {
     update_gates: { min_entries: 1, max_entries: null, max_change_ratio: 0.5, min_change_allowance: 100, confirm_after: "1h", max_parse_error_ratio: 0.01, reject_drop_ratio: 0.99, reject_drop_min_entries: 100 },
     format_options: format === "plain" ? { strict_hostnames: false, domains_as: "exact" } : { strict_hostnames: false },
     rule_policy: { redirects: keep, client_rules: keep, browser_changes: "keep" },
-    modes: { dns: { mode: "replace" }, ip: { mode: "replace" }, browser: { mode: "drop" } },
+    modes: { dns: { mode: "replace" }, ip: { mode: "replace" }, browser: { mode: "drop" }, suricata: { mode: "replace" } },
   };
 }
 

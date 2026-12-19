@@ -13,9 +13,9 @@
 //! groups of the forward zones they list) with those groups' upstreams, the forward zones they
 //! list, and the lookup providers they attach `before_answer` with their `cache_generation` and their
 //! `${secret:name}` references (never values). The manifest names the config, the heads of the
-//! profiles' allow and block bundles (never trial bundles, which stay on core) and of the scope
-//! bundles their `before_answer` attachments and those providers name, those providers' verdict sets,
-//! the release offer and the requests.
+//! profiles' allow and block bundles, ready trial bundles admitted within remaining edge budget,
+//! the scope bundles their `before_answer` attachments and those providers name, those providers'
+//! verdict sets, the release offer and the requests.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
@@ -164,6 +164,7 @@ impl EdgeState {
             ),
             bundle_heads: edge_bundles(model)
                 .into_iter()
+                .chain(edge_trial_bundles(model))
                 .map(|b| (b, head.clone()))
                 .collect(),
             verdict_set_heads: sync.iter().map(|p| ((*p).to_owned(), head.clone())).collect(),
@@ -387,9 +388,10 @@ pub(crate) fn edge_proxy(
     }
 }
 
-/// The bundles every edge's config object names heads for (the profiles' allow and block
-/// bundles and the scope bundles their `before_answer` attachments and those providers name; never trial
-/// or warn bundles). Every edge renders every profile, so the set is the same for each edge; the
+/// The mandatory bundles every edge's config object names heads for (the profiles' allow and block
+/// bundles and the scope bundles their `before_answer` attachments and those providers name; never
+/// warn bundles, and excluding optional trial bundles which are admitted separately inside remaining
+/// edge budget). Every edge renders every profile, so the set is the same for each edge; the
 /// compiler's budgets and compaction use it ([`crate::compiler::budget`]).
 pub fn edge_bundles(model: &Model) -> BTreeSet<String> {
     let mut bundles: BTreeSet<String> = BTreeSet::new();
@@ -420,6 +422,24 @@ pub fn edge_bundles(model: &Model) -> BTreeSet<String> {
             .get(b)
             .is_some_and(|d| d.purpose != crate::config::model::BundlePurpose::Reference)
     });
+    bundles
+}
+
+/// Block bundles attached as trials on any profile. Delivered to edges only when built and
+/// fitting within remaining memory/overlay budget so trial bundles never disrupt mandatory policy.
+pub fn edge_trial_bundles(model: &Model) -> BTreeSet<String> {
+    let mut bundles = BTreeSet::new();
+    for p in model.profiles.values() {
+        for b in p.trial_bundles.iter().take(crate::logs::trial::MAX_TRIAL_BUNDLES) {
+            if model
+                .bundles
+                .get(b)
+                .is_some_and(|d| d.purpose == crate::config::model::BundlePurpose::Block)
+            {
+                bundles.insert(b.clone());
+            }
+        }
+    }
     bundles
 }
 
@@ -524,10 +544,11 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
     }
     cfg.core_ui = core_ui_of(&settings.web, state.web_listener, &cfg.core);
 
-    // Profiles: the edge's fields only (trial bundles and alert settings stay on core).
+    // Profiles: the edge's fields, plus ready trial bundles in `cfg.trials`.
     let groups = edge_groups(model);
     let mut zones: BTreeSet<String> = BTreeSet::new();
     let mut bundles: BTreeSet<String> = BTreeSet::new();
+    let mut trial_heads: BTreeMap<String, String> = BTreeMap::new();
     let mut sync: BTreeSet<String> = BTreeSet::new();
     for (id, p) in &model.profiles {
         let ep = p.edge.clone();
@@ -547,6 +568,22 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
         let checks = crate::lookups::profile_checks(model, p);
         if checks.any() {
             cfg.checks.insert(id.clone(), checks);
+        }
+        // Ready trial bundles: shipped only once built and admitted by the edge's remaining budget.
+        let mut ready_trials = Vec::new();
+        for b in p.trial_bundles.iter().take(crate::logs::trial::MAX_TRIAL_BUNDLES) {
+            if model
+                .bundles
+                .get(b)
+                .is_some_and(|d| d.purpose == crate::config::model::BundlePurpose::Block)
+                && let Some(h) = state.bundle_heads.get(b)
+            {
+                ready_trials.push(b.clone());
+                trial_heads.insert(b.clone(), h.clone());
+            }
+        }
+        if !ready_trials.is_empty() {
+            cfg.trials.insert(id.clone(), ready_trials);
         }
         cfg.profiles.insert(id.clone(), ep);
     }
@@ -675,6 +712,9 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
             None => missing_heads.push(b.clone()),
         }
     }
+    for (b, h) in trial_heads {
+        heads.entry(b).or_insert(h);
+    }
 
     let s = &edge.settings;
     cfg.cache = s.cache;
@@ -729,13 +769,13 @@ pub struct Targets {
 }
 
 /// Keeps `config` and `targets` (a config held while a bundle new to the edge doesn't fit its
-/// budget; bundles.md §2 Budget) with this state's secrets, release offer and requests: a held
-/// config holds neither a rotation nor a request back (#154).
+/// budget) with this state's secrets, release offer and requests, withdrawing obsolete network
+/// authority and ended trial assignments so a hold never keeps extra trial collection running.
 pub fn keep(
     model: &Model,
     edge_id: &str,
     config: EdgeConfig,
-    targets: Targets,
+    mut targets: Targets,
     state: &EdgeState,
 ) -> Result<Rendered, RenderError> {
     let edge = model
@@ -744,6 +784,7 @@ pub fn keep(
         .ok_or_else(|| RenderError::UnknownEdge(edge_id.into()))?;
     let mut config = config;
     withdraw_networks(&mut config, state);
+    withdraw_ended_trials(model, &mut config, &mut targets.bundles);
     // Keep the controller in a held config in sync with the controller in force:
     // - same controller identity (URL, key secret, trust settings, ignoring `refresh_s`):
     //   adopt rotated generation/key revision when readable, preserve the working revision while
@@ -930,6 +971,55 @@ pub(super) fn withdraw_networks(cfg: &mut EdgeConfig, state: &EdgeState) -> bool
         *n = keep;
     }
     before != (cfg.dns_cleanup_pending, cfg.unifi.networks.clone())
+}
+
+/// Removes ended trial assignments from a held config (`cfg.trials`) and drops any bundle head
+/// from `bundle_targets` that was only carried for those ended trials, while preserving every
+/// bundle referenced by the held mandatory policy (profile block/allow lists and lookup scopes).
+pub(super) fn withdraw_ended_trials(
+    model: &Model,
+    cfg: &mut EdgeConfig,
+    bundle_targets: &mut BTreeMap<String, String>,
+) -> bool {
+    let before_trials = cfg.trials.clone();
+    let before_targets = bundle_targets.clone();
+    cfg.trials.retain(|profile_id, held_bundles| {
+        let Some(prof) = model.profiles.get(profile_id) else {
+            return false;
+        };
+        held_bundles.retain(|b| {
+            prof.trial_bundles.contains(b)
+                && model
+                    .bundles
+                    .get(b)
+                    .is_some_and(|def| def.purpose == crate::config::model::BundlePurpose::Block)
+        });
+        !held_bundles.is_empty()
+    });
+    if cfg.trials != before_trials {
+        let mut needed: BTreeSet<&str> = BTreeSet::new();
+        for p in cfg.profiles.values() {
+            needed.extend(p.block.iter().map(String::as_str));
+            needed.extend(p.allow.iter().map(String::as_str));
+            for a in p
+                .lookup_providers
+                .iter()
+                .filter(|a| a.timing == LookupTiming::BeforeAnswer)
+            {
+                needed.extend(a.include_bundles.iter().map(String::as_str));
+                needed.extend(a.exclude_bundles.iter().map(String::as_str));
+            }
+        }
+        for lp in cfg.lookup_providers.values() {
+            needed.extend(lp.settings.scope.include_bundles.iter().map(String::as_str));
+            needed.extend(lp.settings.scope.exclude_bundles.iter().map(String::as_str));
+        }
+        for ts in cfg.trials.values() {
+            needed.extend(ts.iter().map(String::as_str));
+        }
+        bundle_targets.retain(|b, _| needed.contains(b.as_str()));
+    }
+    cfg.trials != before_trials || *bundle_targets != before_targets
 }
 
 /// The offer and request follow the same rules even when the policy cannot be published.
@@ -1517,15 +1607,23 @@ mod tests {
         let (mb, mid) = manifest_bytes(&a.manifest).unwrap();
         assert_eq!(mid, picket_api::ids::object_id(&mb));
         assert_eq!(serde_json::from_slice::<Manifest>(&mb).unwrap(), a.manifest);
-        // A change in a core-only field (trial bundles) changes nothing.
+        // A change in a core-only field changes nothing.
         let mut m2 = m.clone();
-        m2.profiles.get_mut("adults").unwrap().trial_bundles.clear();
         m2.profiles
             .get_mut("adults")
             .unwrap()
             .traffic_alerts
             .feed_categories = vec![];
         assert_eq!(render(&m2, "e-01", &s).unwrap().config_id, a.config_id);
+        // Clearing a ready trial bundle updates `cfg.trials` so the edge stops collecting matches.
+        let mut m_no_trial = m.clone();
+        m_no_trial
+            .profiles
+            .get_mut("adults")
+            .unwrap()
+            .trial_bundles
+            .clear();
+        assert_ne!(render(&m_no_trial, "e-01", &s).unwrap().config_id, a.config_id);
         // A change in an edge field does.
         let mut m3 = m.clone();
         m3.profiles.get_mut("kids").unwrap().edge.ttl.max = 600;
@@ -1931,9 +2029,23 @@ mod tests {
             (core.names, core.addresses),
             (vec!["picket.home.arpa".into()], st.core_ips)
         );
-        // Bundles: allow, block, scope; never trial, warn or unreferenced ones.
+        // Bundles: allow, block, scope, and ready trial bundles; never warn or unreferenced ones.
         let b: Vec<&str> = r.manifest.bundles.keys().map(String::as_str).collect();
-        assert_eq!(b, vec!["adult", "allow-common", "block-common", "lookup-exclude"]);
+        assert_eq!(
+            b,
+            vec!["adult", "allow-common", "block-common", "lookup-exclude", "trial"]
+        );
+        assert_eq!(
+            c.trials.get("adults").map(Vec::as_slice),
+            Some(&["trial".to_string()][..])
+        );
+        // An unbuilt trial bundle is omitted without being marked missing.
+        let mut s_unbuilt = state();
+        s_unbuilt.bundle_heads.remove("trial");
+        let r_unbuilt = render(&model(), "e-01", &s_unbuilt).unwrap();
+        assert!(!r_unbuilt.manifest.bundles.contains_key("trial"));
+        assert!(!r_unbuilt.config.trials.contains_key("adults"));
+        assert!(r_unbuilt.missing_heads.is_empty());
         // Groups and upstreams referenced only.
         assert_eq!(
             c.upstream_groups.keys().collect::<Vec<_>>(),
@@ -2376,6 +2488,84 @@ mod tests {
             render(&m, "e-01", &s),
             Err(RenderError::TooLarge { edge, .. }) if edge == "e-01"
         ));
+    }
+
+    #[test]
+    fn held_config_withdraws_ended_trials_and_trial_only_targets() {
+        let mut m = model();
+        let s = state();
+        // Start from a rendered config carrying an active trial (`trial-extra`) alongside mandatory
+        // bundles (`adult`, `allow-all`, `ads`).
+        let mut extra = m.bundles["adult"].clone();
+        extra.id = "trial-extra".into();
+        m.bundles.insert("trial-extra".into(), extra);
+        // Add a bundle referenced ONLY by a profile's BeforeAnswer lookup attachment scope.
+        let mut scope_b = m.bundles["adult"].clone();
+        scope_b.id = "attach-scope".into();
+        scope_b.purpose = crate::config::model::BundlePurpose::LookupScope;
+        m.bundles.insert("attach-scope".into(), scope_b);
+        m.profiles
+            .get_mut("adults")
+            .unwrap()
+            .edge
+            .lookup_providers
+            .iter_mut()
+            .find(|a| a.timing == LookupTiming::BeforeAnswer)
+            .unwrap()
+            .exclude_bundles
+            .push("attach-scope".into());
+        m.profiles
+            .get_mut("kids")
+            .unwrap()
+            .trial_bundles
+            .push("trial-extra".into());
+        let mut s_with_trial = s.clone();
+        s_with_trial
+            .bundle_heads
+            .insert("trial-extra".into(), "99".repeat(32));
+        s_with_trial
+            .bundle_heads
+            .insert("attach-scope".into(), "88".repeat(32));
+        let initial = render(&m, "e-01", &s_with_trial).unwrap();
+        assert_eq!(
+            initial.config.trials.get("kids"),
+            Some(&vec!["trial-extra".to_string()])
+        );
+        assert!(initial.manifest.bundles.contains_key("trial-extra"));
+        assert!(initial.manifest.bundles.contains_key("attach-scope"));
+        assert!(initial.manifest.bundles.contains_key("adult"));
+
+        // Stop the trial on the model, then keep the previous config under a hold.
+        m.profiles.get_mut("kids").unwrap().trial_bundles.clear();
+        let targets = Targets {
+            bundles: initial.manifest.bundles.clone(),
+            verdict_sets: initial.manifest.verdict_sets.clone(),
+            missing_heads: Vec::new(),
+            missing_verdict_sets: Vec::new(),
+        };
+        let kept = keep(&m, "e-01", initial.config, targets, &s_with_trial).unwrap();
+        assert!(
+            !kept.config.trials.contains_key("kids"),
+            "ended trial assignment must be withdrawn from held config: {:?}",
+            kept.config.trials
+        );
+        assert_eq!(
+            kept.config.trials.get("adults"),
+            Some(&vec!["trial".to_string()]),
+            "still-active trial on another profile must remain"
+        );
+        assert!(
+            !kept.manifest.bundles.contains_key("trial-extra"),
+            "trial-only bundle target must be dropped when its trial ends"
+        );
+        assert!(
+            kept.manifest.bundles.contains_key("attach-scope"),
+            "profile sync-lookup attachment scope bundles must stay intact on a held config"
+        );
+        assert!(
+            kept.manifest.bundles.contains_key("adult"),
+            "mandatory policy bundles must stay intact on a held config"
+        );
     }
 }
 

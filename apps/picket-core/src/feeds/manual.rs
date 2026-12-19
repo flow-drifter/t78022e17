@@ -128,6 +128,9 @@ pub(crate) enum Needs {
     File,
     /// An append: a line format (a misp-warninglist feed's file is JSON).
     Lines,
+    /// A guarded permanent-rule append: requires a manual Adblock feed and verifies that the
+    /// configuration revision verified before spooling has not advanced.
+    CheckedLines(i64),
     /// An import: the feed still reads files as the import was checked against: its format and
     /// effective `format_options`, and the import's own MISP list type against the feed's
     /// applied one once known, as at its acceptance (`transfer::reads_alike_for_import`).
@@ -646,22 +649,208 @@ fn check_base(current: Option<&FileInfo>, base_version: Option<&str>) -> Result<
 }
 
 /// `POST feeds/{id}/file/lines`.
+/// Optional server-side revalidation preconditions for permanent-rule line appends
+/// (`POST /feeds/{id}/file/lines`).
+#[derive(Clone, Debug, Default)]
+pub struct AppendPrecondition {
+    /// Expected rule action (`allow` or `block`).
+    pub action: Option<String>,
+    /// Expected rule type (`dns` or `ip`).
+    pub rule_type: Option<picket_rules::RuleType>,
+    /// Sorted comma-separated effective bundle IDs reviewed by the operator.
+    pub bundles: Option<Vec<String>>,
+    /// Sorted comma-separated affected profile IDs reviewed by the operator.
+    pub profiles: Option<Vec<String>>,
+}
+
+impl AppendPrecondition {
+    pub fn is_empty(&self) -> bool {
+        self.action.is_none() && self.rule_type.is_none() && self.bundles.is_none() && self.profiles.is_none()
+    }
+}
+
+fn check_append_precondition(
+    model: &crate::config::model::Model,
+    feed: &str,
+    pre: &AppendPrecondition,
+) -> Result<(), SaveError> {
+    use crate::config::model::{BundlePurpose, FeedFormat, Mode};
+    use picket_rules::RuleType;
+
+    let Some(def) = model.feeds.get(feed) else {
+        return Err(SaveError::NotFound(feed.to_string()));
+    };
+    if def.provider.is_some() || !def.enabled || def.format != FeedFormat::Adblock {
+        return Err(SaveError::Edited(
+            "destination is no longer an enabled manual Adblock feed",
+        ));
+    }
+    let rt = pre.rule_type.unwrap_or(RuleType::Dns);
+    let takes_rt = match rt {
+        RuleType::Dns => def.modes.dns.mode != Mode::Drop,
+        RuleType::Ip => def.modes.ip.mode != Mode::Drop,
+        RuleType::Browser => def.modes.browser.mode != Mode::Drop,
+    };
+    if !takes_rt {
+        return Err(SaveError::Edited(
+            "destination feed ignores this rule type; review destination again",
+        ));
+    }
+    let model_rt = match rt {
+        RuleType::Dns => crate::config::model::RuleType::Dns,
+        RuleType::Ip => crate::config::model::RuleType::Ip,
+        RuleType::Browser => crate::config::model::RuleType::Browser,
+    };
+    let mut bundles: Vec<String> = Vec::new();
+    let mut profiles: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let action = pre.action.as_deref();
+    for b in model.bundles.values() {
+        if !matches!(b.purpose, BundlePurpose::Allow | BundlePurpose::Block) {
+            continue;
+        }
+        let Some(bf) = b.feeds.iter().find(|f| f.feed == feed) else {
+            continue;
+        };
+        let bundle_takes_rt = bf.rule_types.as_ref().is_none_or(|rts| rts.contains(&model_rt));
+        if !bundle_takes_rt {
+            continue;
+        }
+        let relevant = match action {
+            Some("allow") => matches!(b.purpose, BundlePurpose::Allow | BundlePurpose::Block),
+            Some("block") => b.purpose == BundlePurpose::Block,
+            _ => true,
+        };
+        if !relevant {
+            continue;
+        }
+        bundles.push(b.id.clone());
+        for p in model.profiles.values() {
+            let uses = match b.purpose {
+                BundlePurpose::Allow => p.edge.allow.iter().any(|x| x == &b.id),
+                BundlePurpose::Block => p.edge.block.iter().any(|x| x == &b.id),
+                _ => false,
+            };
+            if uses {
+                profiles.insert(p.id.clone());
+            }
+        }
+    }
+    bundles.sort();
+    if let Some(want) = &pre.bundles
+        && want != &bundles
+    {
+        return Err(SaveError::Edited(
+            "destination bundle reach changed since you reviewed it; review reach again",
+        ));
+    }
+    if let Some(want) = &pre.profiles {
+        let got: Vec<String> = profiles.into_iter().collect();
+        if want != &got {
+            return Err(SaveError::Edited(
+                "affected profiles changed since you reviewed this destination; review reach again",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_appended_rule_line(
+    line: &str,
+    action: Option<&str>,
+    rule_type: Option<picket_rules::RuleType>,
+) -> Result<(), SaveError> {
+    let parsed = picket_rules::formats::parse_line(
+        picket_rules::formats::Format::Adblock,
+        picket_rules::formats::DomainsAs::Exact,
+        line,
+        false,
+    );
+    let items = match parsed {
+        picket_rules::classify::Line::Items(items) if !items.is_empty() => items,
+        _ => {
+            return Err(SaveError::Invalid("line is not a valid Adblock rule".into()));
+        }
+    };
+    let mut saw_rule = false;
+    for item in items {
+        let rule = match item {
+            picket_rules::classify::Item::Rule(r) => {
+                saw_rule = true;
+                r
+            }
+            picket_rules::classify::Item::Notice(_) => continue,
+            picket_rules::classify::Item::Error(e) => {
+                return Err(SaveError::Invalid(format!("rule failed to parse: {e:?}")));
+            }
+            picket_rules::classify::Item::Warning { reason, .. } => {
+                return Err(SaveError::Invalid(format!("rule was not accepted: {reason:?}")));
+            }
+        };
+        if let Some(want_rt) = rule_type
+            && rule.rule_type != want_rt
+        {
+            return Err(SaveError::Invalid(format!(
+                "rule parsed as {} instead of {}",
+                rule.rule_type.as_str(),
+                want_rt.as_str()
+            )));
+        }
+        let is_allow = rule.flags.intersects(picket_rules::Flags::ALL_ALLOW);
+        match action {
+            Some("allow") if !is_allow => {
+                return Err(SaveError::Invalid(
+                    "expected an allow exception rule (@@||...)".into(),
+                ));
+            }
+            Some("block") if is_allow => {
+                return Err(SaveError::Invalid(
+                    "expected a block rule, not an allow exception".into(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    if !saw_rule {
+        return Err(SaveError::Invalid(
+            "line did not produce a valid Adblock rule".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub async fn append(
     state: &SharedState,
     feed: &str,
     body: axum::body::Body,
     encoding: Option<&str>,
+    precondition: Option<AppendPrecondition>,
     actor: Actor,
 ) -> Result<SaveResult, SaveError> {
+    let precondition = precondition.filter(|p| !p.is_empty());
+    if let Some(pre) = &precondition {
+        let model = state.config.model().await.map_err(anyhow::Error::from)?;
+        check_append_precondition(&model, feed, pre)?;
+    }
     let accepted = accept(state, feed, Operation::Append).await?;
     let (max, body_max) = caps(state);
     let gzip = gzip_of(encoding)?;
     let mut upload = admit(state, body_max)?;
-    // The whole body first, outside the feed's lock (README §2 Bounded).
+    // The whole body first, outside the feed's lock.
     let spool = spool_body(state, feed, body, body_max, max, &mut upload.budget).await?;
     let lock = state.feeds.save_lock(feed);
     let _g = lock.lock().await;
-    let (current, base) = observe(state, feed, accepted.source_gen, Needs::Lines).await?;
+    let needs = if let Some(pre) = &precondition {
+        let (model, rev) = state
+            .config
+            .model_at_revision()
+            .await
+            .map_err(anyhow::Error::from)?;
+        check_append_precondition(&model, feed, pre)?;
+        Needs::CheckedLines(rev)
+    } else {
+        Needs::Lines
+    };
+    let (current, base) = observe(state, feed, accepted.source_gen, needs).await?;
     let staging = state.data_dir.join("staging");
     let f = feed.to_string();
     let cur = current.clone();
@@ -669,16 +858,29 @@ pub async fn append(
     let dropped = Arc::new(AtomicBool::new(false));
     let _cancel = CancelOnDrop(dropped.clone());
     let shutdown = state.shutdown.clone();
+    let pre_check = precondition.clone();
     let out = tokio::task::spawn_blocking(move || -> Result<Option<StagedFile>, SaveError> {
         // The lines first (validated whole before anything changes), then the new file.
         let reader =
             spool_reader(spool.path(), gzip, body_max, dropped, shutdown).map_err(anyhow::Error::from)?;
         let mut lines = stage_sync_in(&staging, &f, max).map_err(anyhow::Error::from)?;
+        let mut rule_err: Option<SaveError> = None;
         let n = body::parse_lines(reader, max.min(64 * 1024 * 1024) as usize, &mut |l| {
+            if let Some(pre) = &pre_check
+                && rule_err.is_none()
+            {
+                let text = std::str::from_utf8(l).unwrap_or("");
+                if let Err(e) = validate_appended_rule_line(text, pre.action.as_deref(), pre.rule_type) {
+                    rule_err = Some(e);
+                }
+            }
             lines.write(l).map_err(BodyError::from)?;
             lines.write(b"\n").map_err(BodyError::from)
         })
         .map_err(|e| body_err(e, max))?;
+        if let Some(e) = rule_err {
+            return Err(e);
+        }
         if n == 0 {
             return Ok(None);
         }
@@ -787,6 +989,20 @@ fn identity(
             if format == Some(FeedFormat::MispWarninglist) {
                 Err(SaveError::Edited(
                     "it is a misp-warninglist feed now, whose file is JSON: lines can't be appended",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        Needs::CheckedLines(expected_rev) => {
+            let format = serde_json::from_value::<FeedFormat>(serde_json::Value::String(format)).ok();
+            if format != Some(FeedFormat::Adblock) {
+                Err(SaveError::Edited(
+                    "destination is no longer a manual Adblock feed",
+                ))
+            } else if crate::config::change::revision(tx)? != *expected_rev {
+                Err(SaveError::Edited(
+                    "configuration changed since you reviewed this destination; review reach again",
                 ))
             } else {
                 Ok(())

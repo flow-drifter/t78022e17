@@ -132,12 +132,25 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
                 Part::Cold => (h, c + r.keys),
             })
     });
+    let regex_patterns = ctx.patterns.as_ref().map_or(0usize, |p| {
+        p.inputs
+            .iter()
+            .filter(|i| {
+                i.spec.source.len() >= 2 && i.spec.source.starts_with('/') && i.spec.source.ends_with('/')
+            })
+            .count()
+    });
+    let wildcard_patterns = ctx
+        .patterns
+        .as_ref()
+        .map_or(0usize, |p| p.count.saturating_sub(regex_patterns));
     let stats = json!({
         "mode": mode.as_str(),
         "reasons": ctx.request.reasons,
         "edge_mem_bytes": assembly.as_ref().map_or(0, |a| a.edge_mem_bytes),
         "overlay_bytes": assembly.as_ref().map_or(0, |a| a.overlay_bytes),
         "overrides_bytes": overrides_bytes,
+        "total_keys": hot_keys.saturating_add(cold_keys),
         "hot_keys": hot_keys,
         "cold_keys": cold_keys,
         "hot_bytes": assembly.as_ref().map_or(0, |a| a.shard_rows.iter().filter(|((p, _), _)| *p == Part::Hot).map(|(_, r)| r.mem_bytes).sum::<u64>()),
@@ -149,6 +162,8 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
         "shards": assembly.as_ref().map_or(0, |a| a.shard_rows.keys().filter(|(p, _)| *p == Part::Hot).count()),
         "cold_shards": assembly.as_ref().map_or(0, |a| a.shard_rows.keys().filter(|(p, _)| *p == Part::Cold).count()),
         "patterns": ctx.patterns.as_ref().map_or(0, |p| p.count),
+        "wildcard_patterns": wildcard_patterns,
+        "regex_patterns": regex_patterns,
         "patterns_edge_memory": assembly.as_ref().map_or(0, |a| a.patterns_edge_memory),
         "rich_rules": assembly.as_ref().map_or(0, |a| a.rich_rules),
         "changed_keys": ctx.stats.changed_keys,

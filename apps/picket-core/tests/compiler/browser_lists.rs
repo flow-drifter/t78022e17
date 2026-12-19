@@ -109,13 +109,12 @@ async fn bundle_and_profile_lists() {
     assert!(text.contains("@@||good.example/ads.js\n"));
     assert!(text.contains("news.example#@#.sponsored\n"));
     assert!(!text.contains("video.example"));
-    // Profile lists: off by default (404), on → pruned and full.
+    // Profile lists: automatic once a profile uses a bundle with browser rules.
     assert_eq!(
         fetch(&c, "/lists/profiles/default.txt", &[]).await.status(),
         StatusCode::NOT_FOUND
     );
     let (_, mut p) = get(&c, "/profiles/default").await;
-    p["browser_list"] = json!({"enabled": true});
     p["allow"] = json!(["al"]);
     p["block"] = json!(["bl"]);
     let r = ui(&c, Method::PUT, "/profiles/default")
@@ -165,8 +164,9 @@ async fn bundle_and_profile_lists() {
         "{pruned_row}"
     );
     assert_eq!(pruned_row["stats"]["cancelled"], 1);
-    // Off again: 404, the files gone.
-    p["browser_list"] = json!({"enabled": false});
+    // Remove contributing browser bundles: 404, the files gone.
+    p["allow"] = json!([]);
+    p["block"] = json!([]);
     let r = ui(&c, Method::PUT, "/profiles/default")
         .json(&p)
         .send()
@@ -347,10 +347,9 @@ async fn served(c: &Core, path: &str) -> String {
     r.text().await.unwrap()
 }
 
-/// Turns the default profile's list on with these block bundles and no allow bundle.
+/// Sets the default profile's block bundles (with no allow bundle).
 async fn profile_list(c: &Core, block: &[&str]) {
     let (_, mut p) = get(c, "/profiles/default").await;
-    p["browser_list"] = json!({"enabled": true});
     p["allow"] = json!([]);
     p["block"] = json!(block);
     let r = ui(c, Method::PUT, "/profiles/default")
@@ -453,7 +452,6 @@ async fn a_damaged_key_set_prunes_nothing_from_a_profile_list() {
     build(&c, "bl").await;
     build(&c, "al").await;
     let (_, mut p) = get(&c, "/profiles/default").await;
-    p["browser_list"] = json!({"enabled": true});
     p["allow"] = json!(["al"]);
     p["block"] = json!(["bl"]);
     let r = ui(&c, Method::PUT, "/profiles/default")
@@ -617,9 +615,9 @@ async fn a_rule_types_change_reaches_the_profile_lists() {
         json!({"id": "bl5", "name": "bl5", "feeds": [{"feed": "bf5", "rule_types": ["dns"]}]}),
     )
     .await;
-    wait("the rewrite", || async {
-        let full = served(&c, "/lists/profiles/default-all.txt").await;
-        full.starts_with("! Title") && !full.contains("example.com##.ad")
+    wait("the profile lists to go", || async {
+        fetch(&c, "/lists/profiles/default-all.txt", &[]).await.status() == StatusCode::NOT_FOUND
+            && fetch(&c, "/lists/profiles/default.txt", &[]).await.status() == StatusCode::NOT_FOUND
     })
     .await;
     wait("the bundle list to go", || async {
@@ -671,10 +669,18 @@ async fn suricata_rules_file() {
     assert_eq!(r.status(), StatusCode::OK);
     let etag = r.headers()["etag"].to_str().unwrap().to_string();
     let text = r.text().await.unwrap();
-    assert_eq!(
-        text,
-        format!("# picket feed: et\n{rules}\n"),
-        "the feed's rules as written"
+    assert!(text.starts_with("# picket feed: et\n"), "{text}");
+    assert!(
+        text.contains("sid:1; rev:1;") && text.contains("sid:2; rev:1;"),
+        "{text}"
+    );
+    assert!(
+        text.contains("sid:3; rev:1;") && text.contains("sid:4; rev:1;"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("sid:5;"),
+        "commented-out rules are not active: {text}"
     );
     let r = fetch(&c, "/lists/sb.rules", &[("If-None-Match", &etag)]).await;
     assert_eq!(r.status(), StatusCode::NOT_MODIFIED);
@@ -861,7 +867,6 @@ async fn dns_only_changes_keep_full_profile_list_unchanged() {
     build(&c, "al").await;
 
     let (_, mut p) = get(&c, "/profiles/default").await;
-    p["browser_list"] = json!({"enabled": true});
     p["allow"] = json!(["al"]);
     p["block"] = json!(["bl"]);
     let r = ui(&c, Method::PUT, "/profiles/default")
@@ -1790,4 +1795,400 @@ async fn suricata_rules_follow_triggers_and_coexist_with_raw_rules() {
         r.text().await.unwrap(),
         format!("# picket feed: et-raw\n{raw_rule}\n")
     );
+}
+
+/// Automatic profile browser lists keep both `<profile>.txt` and `<profile>-all.txt` even when
+/// DNS prunes every browser rule, and exclude trial-only browser bundles from triggering lists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn profile_browser_list_all_pruned_and_trial_excluded() {
+    let c = core().await;
+    browser_feed(&c, "bf-trial").await;
+    browser_feed(&c, "bf-pruned").await;
+    put_entity(
+        &c,
+        "bundles",
+        "bl-trial",
+        json!({"id": "bl-trial", "name": "bl-trial", "feeds": [{"feed": "bf-trial"}]}),
+    )
+    .await;
+    put_entity(
+        &c,
+        "bundles",
+        "bl-pruned",
+        json!({"id": "bl-pruned", "name": "bl-pruned", "feeds": [{"feed": "bf-pruned"}]}),
+    )
+    .await;
+    save(&c, "bf-trial", "||trial-only.example/ad.js\n").await;
+    save(&c, "bf-pruned", "||pruned.example^\n||pruned.example/ad.js\n").await;
+    build(&c, "bl-trial").await;
+    build(&c, "bl-pruned").await;
+
+    // 1. Trial-only browser bundle does NOT publish a profile browser list.
+    let (_, mut p) = get(&c, "/profiles/default").await;
+    p["allow"] = json!([]);
+    p["block"] = json!([]);
+    p["trial_bundles"] = json!(["bl-trial"]);
+    let r = ui(&c, Method::PUT, "/profiles/default")
+        .json(&p)
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    picket_core::lists::build_profile_lists(&c.state, "default")
+        .await
+        .unwrap();
+    assert_eq!(
+        fetch(&c, "/lists/profiles/default.txt", &[]).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        fetch(&c, "/lists/profiles/default-all.txt", &[]).await.status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // 2. Non-trial browser bundle whose rule is completely pruned by DNS still publishes BOTH files.
+    p["block"] = json!(["bl-pruned"]);
+    let r = ui(&c, Method::PUT, "/profiles/default")
+        .json(&p)
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    picket_core::lists::build_profile_lists(&c.state, "default")
+        .await
+        .unwrap();
+    let pruned = fetch(&c, "/lists/profiles/default.txt", &[]).await;
+    assert_eq!(pruned.status(), StatusCode::OK);
+    let pruned_text = pruned.text().await.unwrap();
+    assert!(
+        !pruned_text.contains("||pruned.example/ad.js"),
+        "DNS prunes the rule: {pruned_text}"
+    );
+    let full = fetch(&c, "/lists/profiles/default-all.txt", &[]).await;
+    assert_eq!(full.status(), StatusCode::OK);
+    assert!(full.text().await.unwrap().contains("||pruned.example/ad.js\n"));
+}
+
+/// Original Suricata signature lifecycle (`Replace`, `Aggregate` + `rev` update + `Drop`) and
+/// atomic generated Suricata coverage API (`BundleStatus.suricata_rules_state`, server-side
+/// filtering/pagination, empty cursor 400, and stale revision 410 `version_not_retained`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn suricata_original_signatures_modes_and_coverage_api() {
+    let c = core().await;
+
+    // 1. Original Suricata signature modes: Aggregate keeps earlier signatures and updates on higher rev.
+    manual_feed(
+        &c,
+        "et-agg",
+        json!({
+            "format": "suricata",
+            "category": "security",
+            "modes": {
+                "dns": {"mode": "drop"},
+                "ip": {"mode": "drop"},
+                "suricata": {"mode": "aggregate", "expire_after": "30d"}
+            }
+        }),
+    )
+    .await;
+    manual_feed(
+        &c,
+        "et-drop",
+        json!({
+            "format": "suricata",
+            "category": "security",
+            "modes": {
+                "dns": {"mode": "replace"},
+                "ip": {"mode": "replace"},
+                "suricata": {"mode": "drop"}
+            }
+        }),
+    )
+    .await;
+    put_entity(
+        &c,
+        "bundles",
+        "ids-agg",
+        json!({
+            "id": "ids-agg",
+            "name": "IDS Agg",
+            "purpose": "ids",
+            "feeds": [{"feed": "et-agg"}]
+        }),
+    )
+    .await;
+    save(
+        &c,
+        "et-agg",
+        "alert dns any any -> any any (msg:\"sig1 v1\"; dns.query; content:\"a.example\"; bsize:9; sid:101; rev:1;)\n\
+         alert dns any any -> any any (msg:\"sig2 v1\"; dns.query; content:\"b.example\"; bsize:9; sid:102; rev:1;)\n",
+    )
+    .await;
+    save(
+        &c,
+        "et-agg",
+        "alert dns any any -> any any (msg:\"sig1 v2\"; dns.query; content:\"a.example\"; bsize:9; sid:101; rev:2;)\n",
+    )
+    .await;
+    let r = fetch(&c, "/lists/ids-agg.rules", &[]).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let body = r.text().await.unwrap();
+    assert!(body.contains("sig1 v2") && !body.contains("sig1 v1"), "{body}");
+    assert!(
+        body.contains("sig2 v1"),
+        "aggregate retains non-expired sig2: {body}"
+    );
+
+    // Drop mode keeps extracted DNS/IP rules while dropping original Suricata signatures.
+    put_entity(
+        &c,
+        "bundles",
+        "drop-b",
+        json!({"id": "drop-b", "name": "Drop B", "feeds": [{"feed": "et-drop"}]}),
+    )
+    .await;
+    save(
+        &c,
+        "et-drop",
+        "alert dns any any -> any any (msg:\"dropped\"; dns.query; content:\"drop.example\"; bsize:12; sid:201; rev:1;)\n",
+    )
+    .await;
+    build(&c, "drop-b").await;
+    assert_eq!(
+        fetch(&c, "/lists/drop-b.rules", &[]).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let (_, drop_st) = get(&c, "/feeds/et-drop/status").await;
+    assert_eq!(drop_st["totals"]["dns"], 1, "{drop_st}");
+    assert_eq!(drop_st["original_signatures"], 0, "{drop_st}");
+
+    // 2. Generated Suricata coverage API: omitted regex/wildcard + narrowed descendant exception.
+    manual_feed(&c, "cov-f", json!({})).await;
+    put_entity(
+        &c,
+        "bundles",
+        "cov-b",
+        json!({
+            "id": "cov-b",
+            "name": "Coverage Bundle",
+            "purpose": "block",
+            "suricata_rules": true,
+            "feeds": [{"feed": "cov-f"}]
+        }),
+    )
+    .await;
+    save(
+        &c,
+        "cov-f",
+        "||parent.example^\n@@||ok.parent.example^\n/rx[0-9]+\\.example/\n||*wild*.example^\n",
+    )
+    .await;
+    build(&c, "cov-b").await.unwrap();
+    picket_core::lists::build_suricata_rules(&c.state, "cov-b")
+        .await
+        .unwrap();
+
+    let (_, st) = get(&c, "/bundles/cov-b/status").await;
+    assert_eq!(st["suricata_rules_state"]["status"], "ready", "{st}");
+    let rev = st["suricata_rules_state"]["revision"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // First page with limit=1, then follow cursor.
+    let (code, p1) = get(
+        &c,
+        &format!("/bundles/cov-b/suricata-coverage?limit=1&revision={rev}"),
+    )
+    .await;
+    assert_eq!(code, 200, "{p1}");
+    assert_eq!(p1["revision"], rev);
+    assert!(p1["totals"]["total"].as_u64().unwrap() >= 3, "{p1}");
+    assert_eq!(p1["items"].as_array().unwrap().len(), 1, "{p1}");
+    let cursor = p1["next_cursor"].as_str().unwrap().to_string();
+    let first_item_id = p1["items"][0]["id"].as_i64().unwrap();
+    assert_eq!(first_item_id, 1, "ordinals start deterministically at 1: {p1}");
+
+    // Identical rebuild keeps revision and ordinals stable so in-flight pagination never repeats.
+    picket_core::lists::build_suricata_rules(&c.state, "cov-b")
+        .await
+        .unwrap();
+    let (_, st_rebuilt) = get(&c, "/bundles/cov-b/status").await;
+    assert_eq!(
+        st_rebuilt["suricata_rules_state"]["revision"], rev,
+        "identical rebuild must preserve coverage revision"
+    );
+
+    let (code, p2) = get(
+        &c,
+        &format!("/bundles/cov-b/suricata-coverage?limit=10&cursor={cursor}&revision={rev}"),
+    )
+    .await;
+    assert_eq!(code, 200, "{p2}");
+    let p2_items = p2["items"].as_array().unwrap();
+    assert!(p2_items.len() >= 2, "{p2}");
+    assert!(
+        p2_items
+            .iter()
+            .all(|it| it["id"].as_i64().unwrap() > first_item_id),
+        "page 2 after identical rebuild must strictly follow page 1 without repeats: {p2}"
+    );
+
+    // Filter by kind=narrowed and search query q=parent.example.
+    let (code, narrowed) = get(
+        &c,
+        "/bundles/cov-b/suricata-coverage?kind=narrowed&q=parent.example",
+    )
+    .await;
+    assert_eq!(code, 200, "{narrowed}");
+    let nitems = narrowed["items"].as_array().unwrap();
+    assert_eq!(nitems.len(), 1, "{narrowed}");
+    assert_eq!(nitems[0]["feed_id"], "cov-f");
+    assert!(nitems[0]["narrowing_exception"].is_string(), "{narrowed}");
+
+    // Empty cursor -> 400; stale revision -> 410 version_not_retained.
+    let (code, _) = get(&c, "/bundles/cov-b/suricata-coverage?cursor=").await;
+    assert_eq!(code, 400);
+    let (code, gone) = get(&c, "/bundles/cov-b/suricata-coverage?revision=deadbeef").await;
+    assert_eq!(code, 410, "{gone}");
+    assert_eq!(gone["error"]["code"], "version_not_retained");
+
+    // 3. Multiple unrelated overriding pattern exceptions attribute each omitted domain to the
+    //    exact matching pattern rule and its source feed.
+    manual_feed(&c, "ov-a", json!({})).await;
+    manual_feed(&c, "ov-b", json!({})).await;
+    save(&c, "ov-a", "||alpha.example^\n@@||*alpha*^\n").await;
+    save(&c, "ov-b", "||beta.example^\n@@||*beta*^\n").await;
+    put_entity(
+        &c,
+        "bundles",
+        "ov-bundle",
+        json!({
+            "id": "ov-bundle",
+            "name": "Override Attribution",
+            "purpose": "block",
+            "suricata_rules": true,
+            "feeds": [{"feed": "ov-a"}, {"feed": "ov-b"}]
+        }),
+    )
+    .await;
+    build(&c, "ov-bundle").await.unwrap();
+    picket_core::lists::build_suricata_rules(&c.state, "ov-bundle")
+        .await
+        .unwrap();
+    let (code, ov_alpha) = get(
+        &c,
+        "/bundles/ov-bundle/suricata-coverage?reason=overridden_by_pattern&q=alpha.example",
+    )
+    .await;
+    assert_eq!(code, 200, "{ov_alpha}");
+    assert_eq!(ov_alpha["items"][0]["narrowing_feed_id"], "ov-a", "{ov_alpha}");
+    assert_eq!(
+        ov_alpha["items"][0]["narrowing_exception"], "@@||*alpha*^",
+        "{ov_alpha}"
+    );
+    let (code, ov_beta) = get(
+        &c,
+        "/bundles/ov-bundle/suricata-coverage?reason=overridden_by_pattern&q=beta.example",
+    )
+    .await;
+    assert_eq!(code, 200, "{ov_beta}");
+    assert_eq!(ov_beta["items"][0]["narrowing_feed_id"], "ov-b", "{ov_beta}");
+    assert_eq!(
+        ov_beta["items"][0]["narrowing_exception"], "@@||*beta*^",
+        "{ov_beta}"
+    );
+
+    // 4. Plain rule under a rich ancestor AND mixed rich+plain rules on the same key are both
+    //    attributed in rich_domain coverage, descendant_exception reports full `*.<domain>` scope,
+    //    $badfilter rules do not appear, and switching bundle purpose clears stale "ready" state.
+    manual_feed(&c, "rich-ancestor-f", json!({})).await;
+    manual_feed(&c, "rich-plain-f", json!({})).await;
+    save(
+        &c,
+        "rich-ancestor-f",
+        "||rich.example^$client=10.0.0.1\n||sub.rich.example^\n||mixed-rich.example^$client=10.0.0.3\n||cancelled.example^$client=10.0.0.2\n||cancelled.example^$client=10.0.0.2,badfilter\n||narrow-scope.example^\n@@||safe.narrow-scope.example^\n",
+    )
+    .await;
+    save(&c, "rich-plain-f", "||mixed-rich.example^\n").await;
+    put_entity(
+        &c,
+        "bundles",
+        "rich-ancestor-b",
+        json!({
+            "id": "rich-ancestor-b",
+            "name": "Rich Ancestor",
+            "purpose": "block",
+            "suricata_rules": true,
+            "feeds": [{"feed": "rich-ancestor-f"}, {"feed": "rich-plain-f"}]
+        }),
+    )
+    .await;
+    build(&c, "rich-ancestor-b").await.unwrap();
+    picket_core::lists::build_suricata_rules(&c.state, "rich-ancestor-b")
+        .await
+        .unwrap();
+    let (code, rich_cov) = get(
+        &c,
+        "/bundles/rich-ancestor-b/suricata-coverage?reason=rich_domain",
+    )
+    .await;
+    assert_eq!(code, 200, "{rich_cov}");
+    let rich_rules: Vec<&str> = rich_cov["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["rule"].as_str())
+        .collect();
+    assert!(
+        rich_rules.contains(&"||sub.rich.example^"),
+        "plain rule omitted under rich ancestor must appear in coverage: {rich_cov}"
+    );
+    assert!(
+        rich_rules.contains(&"||mixed-rich.example^"),
+        "plain rule on same key as a rich rule must also appear in coverage: {rich_cov}"
+    );
+    assert!(
+        rich_rules.contains(&"||mixed-rich.example^$client=10.0.0.3"),
+        "rich rule on mixed key must also appear in coverage: {rich_cov}"
+    );
+    assert!(
+        !rich_rules.iter().any(|r| r.contains("cancelled.example")),
+        "$badfilter-cancelled rule must not appear in coverage: {rich_cov}"
+    );
+    let (code, narrow_cov) = get(
+        &c,
+        "/bundles/rich-ancestor-b/suricata-coverage?reason=descendant_exception",
+    )
+    .await;
+    assert_eq!(code, 200, "{narrow_cov}");
+    assert_eq!(
+        narrow_cov["items"][0]["affected_subdomains"], "*.narrow-scope.example",
+        "descendant narrowing must report the full dropped wildcard scope: {narrow_cov}"
+    );
+    assert_eq!(
+        narrow_cov["items"][0]["narrowing_exception"], "@@||safe.narrow-scope.example^",
+        "descendant narrowing must identify the triggering exception separately: {narrow_cov}"
+    );
+
+    // Switching purpose block -> allow immediately clears stale "ready" state before rebuild.
+    put_entity(
+        &c,
+        "bundles",
+        "rich-ancestor-b",
+        json!({
+            "id": "rich-ancestor-b",
+            "name": "Rich Ancestor",
+            "purpose": "allow",
+            "suricata_rules": true,
+            "feeds": [{"feed": "rich-ancestor-f"}]
+        }),
+    )
+    .await;
+    let (_, switched_st) = get(&c, "/bundles/rich-ancestor-b/status").await;
+    assert_eq!(
+        switched_st["suricata_rules_state"]["status"], "pending",
+        "switching bundle purpose must not report stale ready status: {switched_st}"
+    );
+    assert!(switched_st["suricata_rules_state"]["revision"].is_null());
 }

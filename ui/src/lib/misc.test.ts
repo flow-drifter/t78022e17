@@ -73,7 +73,7 @@ describe("feed imports (api.md §7, feeds.md §4)", () => {
 
   it("tells exports from plain lists by their head", () => {
     expect(inspectImport('{"picket_feed_export":1,"exported_at":"t","feed":{"id":"f","format":"hosts","category":"security"},"entries":[{"raw":"x"').declared).toMatchObject({ id: "f", format: "hosts", category: "security" });
-    const header = "! picket-feed-export: 1\n! feed: sec-a\n! name: Sec A\n! format: adblock\n! format_options: {}\n! category: security\n! safety_check_against: null\n! picket-first-seen: 2026-11-23\n||x^\n";
+    const header = "! picket-feed-export: 1\n! feed: sec-a\n! name: Sec A\n! format: adblock\n! format_options: {}\n! category: security\n! picket-first-seen: 2026-11-23\n||x^\n";
     expect(inspectImport(header)).toMatchObject({ kind: "file-export", declared: { id: "sec-a", name: "Sec A", format: "adblock", category: "security" } });
     expect(readHeader("# picket-feed-export: 1\n# format: hosts\n0.0.0.0 x\n")).toMatchObject({ format: "hosts" });
     expect(readHeader("! Title: some list\n||x^\n")).toBeNull();

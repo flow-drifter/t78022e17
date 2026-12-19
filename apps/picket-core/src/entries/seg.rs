@@ -3432,6 +3432,7 @@ mod tests {
                 run: run.id,
                 changed: seg_row.is_some(),
                 open: [0; 3],
+                by_kind: crate::store::feed::MatchKindCounts::default(),
                 listed: [None; 3],
                 dropped_min: [None; 3],
             };

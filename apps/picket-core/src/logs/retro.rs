@@ -841,7 +841,7 @@ pub fn answered_rows(recs: &[Rec]) -> (Answered, Answered) {
     let mut names = BTreeSet::new();
     let mut ips = BTreeSet::new();
     for r in recs {
-        if !r.answered() {
+        if r.trial_only || !r.answered() {
             continue;
         }
         let p = r.profile.clone().unwrap_or_default();

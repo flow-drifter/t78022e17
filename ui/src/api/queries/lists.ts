@@ -1,9 +1,24 @@
-// Feeds, feed providers, bundles, browser lists and reference bundles. (Lists area.)
-import { useQuery } from "@tanstack/react-query";
-import { client, unwrap } from "../http";
+// Feeds, feed providers, bundles, browser lists, trials and reference bundles. (Lists area.)
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { client, request, unwrap } from "../http";
 import { ordered } from "../order";
 import { fetchAllPages } from "../entities";
-import type { FeedStatus, ProviderStatus } from "../types";
+import type {
+  ApplyFilesRequest,
+  BundleSafetyFindings,
+  FeedDailySummary,
+  FeedStatus,
+  FileFormatProbe,
+  Imported,
+  ListingPage,
+  ProviderStatus,
+  QueryParams,
+  SaveResult,
+  SuricataCoveragePage,
+  TrialOutcome,
+  TrialResults,
+} from "../types";
+import { entityWrite, invalidateConfig, invalidateProviders } from "./entities";
 import { qk } from "./keys";
 
 export function useFeedStatuses(refetchInterval?: number) {
@@ -32,6 +47,66 @@ export function useFeedStatusesRead() {
   });
 }
 
+export function useFeedStatus(id: string | undefined) {
+  return useQuery({
+    queryKey: qk.feed(id ?? "", "status"),
+    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/feeds/{id}/status", { params: { path: { id: id ?? "" } }, signal })),
+    enabled: Boolean(id),
+  });
+}
+
+export function useFeedRuns(id: string | undefined, query?: QueryParams<"listFeedRuns">) {
+  return useQuery({
+    queryKey: [...qk.feed(id ?? "", "runs"), query] as const,
+    queryFn: ({ signal }) =>
+      unwrap(client.GET("/api/ui/v1/feeds/{id}/runs", { params: { path: { id: id ?? "" }, query }, signal })),
+    enabled: Boolean(id),
+  });
+}
+
+export function useFeedSummaries(id: string | undefined, query?: { from?: string; to?: string }) {
+  return useQuery({
+    queryKey: [...qk.feed(id ?? "", "summaries"), query] as const,
+    queryFn: ({ signal }): Promise<FeedDailySummary[]> =>
+      unwrap(client.GET("/api/ui/v1/feeds/{id}/summaries", { params: { path: { id: id ?? "" }, query }, signal })),
+    enabled: Boolean(id),
+  });
+}
+
+export function useFeedEntries(id: string | undefined, query: QueryParams<"listFeedEntries"> = {}, enabled = true) {
+  return useQuery({
+    queryKey: [...qk.feed(id ?? "", "entries"), query] as const,
+    queryFn: ({ signal }) =>
+      unwrap(client.GET("/api/ui/v1/feeds/{id}/entries", { params: { path: { id: id ?? "" }, query }, signal })),
+    enabled: Boolean(id) && enabled,
+  });
+}
+
+export function useFeedFile(id: string | undefined, enabled = true) {
+  return useQuery({
+    queryKey: qk.manualFile(id ?? ""),
+    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/feeds/{id}/file", { params: { path: { id: id ?? "" } }, signal })),
+    enabled: Boolean(id) && enabled,
+    retry: false,
+  });
+}
+
+export function useFeedPresets(enabled = true) {
+  return useQuery({
+    queryKey: qk.presets,
+    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/feed-presets", { signal })),
+    enabled,
+  });
+}
+
+export function useFeedFormats() {
+  return useQuery({
+    queryKey: qk.feedFormats,
+    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/feed-formats", { signal })),
+    staleTime: Infinity,
+  });
+}
+
 export function useProviderStatuses() {
   return useQuery({
     queryKey: qk.providerStatus,
@@ -39,6 +114,37 @@ export function useProviderStatuses() {
       fetchAllPages<ProviderStatus>((cursor) =>
         unwrap(client.GET("/api/ui/v1/feed-provider-status", { params: { query: { cursor, limit: 500 } }, signal })),
       ),
+  });
+}
+
+export function useProviderStatus(id: string | undefined) {
+  return useQuery({
+    queryKey: qk.provider(id ?? "", "status"),
+    queryFn: ({ signal }) =>
+      unwrap(client.GET("/api/ui/v1/feed-providers/{id}/status", { params: { path: { id: id ?? "" } }, signal })),
+    enabled: Boolean(id),
+  });
+}
+
+export function useProviderChecks(id: string | undefined) {
+  return useQuery({
+    queryKey: qk.provider(id ?? "", "checks"),
+    queryFn: ({ signal }) =>
+      unwrap(client.GET("/api/ui/v1/feed-providers/{id}/checks", { params: { path: { id: id ?? "" }, query: { limit: 50 } }, signal })),
+    enabled: Boolean(id),
+  });
+}
+
+export function useProviderListing(
+  id: string | undefined,
+  query: QueryParams<"listFeedProviderListing"> = {},
+  enabled = true,
+) {
+  return useQuery({
+    queryKey: [...qk.provider(id ?? "", "listing"), query] as const,
+    queryFn: ({ signal }): Promise<ListingPage> =>
+      unwrap(client.GET("/api/ui/v1/feed-providers/{id}/listing", { params: { path: { id: id ?? "" }, query }, signal })),
+    enabled: Boolean(id) && enabled,
   });
 }
 
@@ -65,6 +171,51 @@ export function useBundleStatuses() {
   });
 }
 
+export function useBundleDetail(id: string | undefined) {
+  return useQuery({
+    queryKey: qk.bundle(id ?? "", "status"),
+    queryFn: ({ signal }) =>
+      unwrap(client.GET("/api/ui/v1/bundles/{id}/status", { params: { path: { id: id ?? "" } }, signal })),
+    enabled: Boolean(id),
+  });
+}
+
+export function useBundleVersions(id: string | undefined, enabled = true) {
+  return useQuery({
+    queryKey: qk.bundle(id ?? "", "versions"),
+    queryFn: ({ signal }) =>
+      unwrap(client.GET("/api/ui/v1/bundles/{id}/versions", { params: { path: { id: id ?? "" }, query: { limit: 30 } }, signal })),
+    enabled: Boolean(id) && enabled,
+  });
+}
+
+export function useBundleSafetyFindings(
+  id: string | undefined,
+  query: QueryParams<"listBundleSafetyFindings"> = {},
+  enabled = true,
+) {
+  return useQuery({
+    queryKey: [...qk.bundle(id ?? "", "safety"), query] as const,
+    queryFn: ({ signal }): Promise<BundleSafetyFindings> =>
+      unwrap(client.GET("/api/ui/v1/bundles/{id}/safety-findings", { params: { path: { id: id ?? "" }, query }, signal })),
+    enabled: Boolean(id) && enabled,
+  });
+}
+
+export function useBundleSuricataCoverage(
+  id: string | undefined,
+  query: QueryParams<"listBundleSuricataCoverage"> = {},
+  enabled = true,
+) {
+  return useQuery({
+    queryKey: [...qk.bundle(id ?? "", "suricata-coverage"), query] as const,
+    queryFn: ({ signal }): Promise<SuricataCoveragePage> =>
+      unwrap(client.GET("/api/ui/v1/bundles/{id}/suricata-coverage", { params: { path: { id: id ?? "" }, query }, signal })),
+    enabled: Boolean(id) && enabled,
+    retry: false,
+  });
+}
+
 export function useBrowserLists() {
   return useQuery({
     queryKey: qk.browserLists,
@@ -72,9 +223,330 @@ export function useBrowserLists() {
   });
 }
 
-export function useSafetyFindingsByReference() {
+export function useBrowserExtensionBuilds() {
+  return useQuery({
+    queryKey: qk.browserExtension,
+    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/browser-extension", { signal })),
+    staleTime: 5 * 60_000,
+  });
+}
+
+export function useSafetyFindingsByReference(enabled = true) {
   return useQuery({
     queryKey: qk.safety_findings_by_reference,
     queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/safety-findings", { signal })),
+    enabled,
+  });
+}
+
+export function useTrialResults(
+  profile: string | undefined,
+  bundle: string | undefined,
+  window: "1h" | "6h" | "24h" | "72h" = "24h",
+  enabled = true,
+) {
+  return useQuery({
+    queryKey: [...qk.trialResults, profile ?? "", bundle ?? "", window] as const,
+    queryFn: ({ signal }): Promise<TrialResults> =>
+      unwrap(
+        client.GET("/api/ui/v1/trial-results", {
+          params: { query: { profile: profile ?? "", bundle: bundle ?? "", window } },
+          signal,
+        }),
+      ),
+    enabled: Boolean(profile && bundle && enabled),
+    refetchInterval: enabled ? 10_000 : false,
+  });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Mutations for providers, feeds, bundles, and single-feed trials
+
+export function useCheckProviderNow() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => unwrap(client.POST("/api/ui/v1/feed-providers/{id}/check", { params: { path: { id } } })),
+    onSettled: () => {
+      invalidateProviders(qc);
+      void qc.invalidateQueries({ queryKey: ["feeds"] });
+    },
+  });
+}
+
+export function useInstallFeedPreset() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => unwrap(client.POST("/api/ui/v1/feed-presets/{id}", { params: { path: { id } } })),
+    onSettled: () => {
+      invalidateConfig(qc, "feed-providers");
+      invalidateConfig(qc, "feeds");
+      invalidateConfig(qc, "bundles");
+      void qc.invalidateQueries({ queryKey: qk.presets });
+    },
+  });
+}
+
+export function useProbeProviderFiles() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, files }: { id: string; files: string[] }): Promise<FileFormatProbe[]> =>
+      unwrap(client.POST("/api/ui/v1/feed-providers/{id}/files/probe", { params: { path: { id } }, body: { files } })),
+    onSettled: (_data, _err, vars) => {
+      void qc.invalidateQueries({ queryKey: ["feed-providers", vars.id] });
+    },
+  });
+}
+
+export function useApplyProviderFiles() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, body }: { id: string; body: ApplyFilesRequest }) =>
+      entityWrite("feed-providers", id, () =>
+        unwrap(client.POST("/api/ui/v1/feed-providers/{id}/files/apply", { params: { path: { id } }, body })),
+      ),
+    onSettled: () => {
+      invalidateConfig(qc, "feed-providers");
+      invalidateConfig(qc, "feeds");
+      invalidateConfig(qc, "bundles");
+    },
+  });
+}
+
+export function useAcceptFeedRun() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, run, blob }: { id: string; run: number; blob: string }) =>
+      unwrap(client.POST("/api/ui/v1/feeds/{id}/runs/{run}/accept", { params: { path: { id, run } }, body: { blob } })),
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: ["feeds"] });
+      void qc.invalidateQueries({ queryKey: ["bundles"] });
+      void qc.invalidateQueries({ queryKey: ["alerts"] });
+    },
+  });
+}
+
+export function useDiscardFeedRun() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, run }: { id: string; run: number }) =>
+      unwrap(client.POST("/api/ui/v1/feeds/{id}/runs/{run}/discard", { params: { path: { id, run } } })),
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: ["feeds"] });
+      void qc.invalidateQueries({ queryKey: ["alerts"] });
+    },
+  });
+}
+
+export function useSaveFeedFile() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, content, baseVersion }: { id: string; content: string; baseVersion?: string }): Promise<SaveResult> =>
+      entityWrite("feeds", id, () =>
+        request<SaveResult>("PUT", `/feeds/${encodeURIComponent(id)}/file`, {
+          body: new Blob([content], { type: "text/plain; charset=utf-8" }),
+          query: baseVersion ? { base_version: baseVersion } : undefined,
+        }),
+      ),
+    onSettled: (_data, _err, vars) => {
+      void qc.invalidateQueries({ queryKey: qk.manualFile(vars.id) });
+      void qc.invalidateQueries({ queryKey: ["feeds"] });
+      void qc.invalidateQueries({ queryKey: ["bundles"] });
+    },
+  });
+}
+
+export function useAppendFeedLines() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      id,
+      lines,
+      query,
+    }: {
+      id: string;
+      lines: string[];
+      query?: QueryParams<"appendFeedLines">;
+    }): Promise<SaveResult> =>
+      entityWrite("feeds", id, () =>
+        unwrap(
+          client.POST("/api/ui/v1/feeds/{id}/file/lines", {
+            params: { path: { id }, query },
+            body: { lines },
+          }),
+        ),
+      ),
+    onSettled: (_data, _err, vars) => {
+      void qc.invalidateQueries({ queryKey: qk.manualFile(vars.id) });
+      void qc.invalidateQueries({ queryKey: ["feeds"] });
+      void qc.invalidateQueries({ queryKey: ["bundles"] });
+    },
+  });
+}
+
+export type ImportFeedQuery = QueryParams<"importIntoFeed"> | QueryParams<"importNewFeed">;
+
+export function useImportFeed() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      id,
+      body,
+      query,
+    }: {
+      id?: string;
+      body: Blob;
+      query?: ImportFeedQuery;
+    }): Promise<Imported> => {
+      const path = id ? `/feeds/${encodeURIComponent(id)}/import` : "/feeds/import";
+      const run = () => request<Imported>("POST", path, { body, query: query as Record<string, string | number | boolean | undefined> });
+      return id ? entityWrite("feeds", id, run) : run();
+    },
+    onSettled: (_data, _err, vars) => {
+      if (vars.id) void qc.invalidateQueries({ queryKey: qk.manualFile(vars.id) });
+      invalidateConfig(qc, "feeds");
+      void qc.invalidateQueries({ queryKey: ["bundles"] });
+    },
+  });
+}
+
+export function useBuildBundleNow() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => unwrap(client.POST("/api/ui/v1/bundles/{id}/build", { params: { path: { id } } })),
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: ["bundles"] });
+      void qc.invalidateQueries({ queryKey: qk.jobs });
+    },
+  });
+}
+
+export function useStartProfileTrial() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ profileId, feedId, baseRevision }: { profileId: string; feedId: string; baseRevision?: string }): Promise<TrialOutcome> =>
+      entityWrite("profiles", profileId, () =>
+        unwrap(
+          client.POST("/api/ui/v1/profiles/{id}/trials", {
+            params: {
+              path: { id: profileId },
+              query: baseRevision ? { base_revision: baseRevision } : undefined,
+            },
+            body: { feed: feedId },
+          }),
+        ),
+      ),
+    onSettled: async () => {
+      invalidateConfig(qc, "profiles");
+      invalidateConfig(qc, "bundles");
+      await qc.invalidateQueries({ queryKey: qk.trialResults });
+    },
+  });
+}
+
+export function usePromoteProfileTrial() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      profileId,
+      bundleId,
+      into,
+      baseRevision,
+      bundleRevision,
+    }: {
+      profileId: string;
+      bundleId: string;
+      into: string;
+      baseRevision?: string;
+      bundleRevision?: string;
+    }): Promise<TrialOutcome> =>
+      entityWrite("profiles", profileId, () =>
+        unwrap(
+          client.POST("/api/ui/v1/profiles/{id}/trials/{bundle}/promote", {
+            params: {
+              path: { id: profileId, bundle: bundleId },
+              query: {
+                ...(baseRevision ? { base_revision: baseRevision } : {}),
+                ...(bundleRevision ? { bundle_revision: bundleRevision } : {}),
+              },
+            },
+            body: { into },
+          }),
+        ),
+      ),
+    onSettled: async () => {
+      invalidateConfig(qc, "profiles");
+      invalidateConfig(qc, "bundles");
+      await qc.invalidateQueries({ queryKey: qk.trialResults });
+    },
+  });
+}
+
+export function useKeepProfileTrial() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      profileId,
+      bundleId,
+      baseRevision,
+      bundleRevision,
+    }: {
+      profileId: string;
+      bundleId: string;
+      baseRevision?: string;
+      bundleRevision?: string;
+    }): Promise<TrialOutcome> =>
+      entityWrite("profiles", profileId, () =>
+        unwrap(
+          client.POST("/api/ui/v1/profiles/{id}/trials/{bundle}/keep", {
+            params: {
+              path: { id: profileId, bundle: bundleId },
+              query: {
+                ...(baseRevision ? { base_revision: baseRevision } : {}),
+                ...(bundleRevision ? { bundle_revision: bundleRevision } : {}),
+              },
+            },
+          }),
+        ),
+      ),
+    onSettled: async () => {
+      invalidateConfig(qc, "profiles");
+      invalidateConfig(qc, "bundles");
+      await qc.invalidateQueries({ queryKey: qk.trialResults });
+    },
+  });
+}
+
+export function useStopProfileTrial() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      profileId,
+      bundleId,
+      baseRevision,
+      bundleRevision,
+    }: {
+      profileId: string;
+      bundleId: string;
+      baseRevision?: string;
+      bundleRevision?: string;
+    }): Promise<TrialOutcome> =>
+      entityWrite("profiles", profileId, () =>
+        unwrap(
+          client.DELETE("/api/ui/v1/profiles/{id}/trials/{bundle}", {
+            params: {
+              path: { id: profileId, bundle: bundleId },
+              query: {
+                ...(baseRevision ? { base_revision: baseRevision } : {}),
+                ...(bundleRevision ? { bundle_revision: bundleRevision } : {}),
+              },
+            },
+          }),
+        ),
+      ),
+    onSettled: async () => {
+      invalidateConfig(qc, "profiles");
+      invalidateConfig(qc, "bundles");
+      await qc.invalidateQueries({ queryKey: qk.trialResults });
+    },
   });
 }

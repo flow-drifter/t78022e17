@@ -40,10 +40,8 @@ pub struct Member {
     pub types: Vec<RuleType>,
     pub tier: Tier,
     /// A downloaded (not manual) feed: its allows raise `broad_allow`, and it counts for allow
-    /// overrides (bundles.md §2–§3).
+    /// overrides.
     pub downloaded: bool,
-    /// The feed's category is `security` etc. (alerts name it).
-    pub safety_check_against: Vec<String>,
 }
 
 impl Member {
@@ -89,9 +87,6 @@ impl Spec {
                     Tier::Hot
                 },
                 downloaded: feed.is_some_and(|f| !f.is_manual()),
-                safety_check_against: feed
-                    .map(|f| f.effective_safety_check_against())
-                    .unwrap_or_default(),
             });
         }
         let mut s = Spec {

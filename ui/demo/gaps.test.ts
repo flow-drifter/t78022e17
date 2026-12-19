@@ -189,13 +189,9 @@ describe("a feed's updates", () => {
   });
 });
 
-/** The two pages that delete a feed: its own, and its provider's files. */
+/** Deleting a feed removes it from its bundle on the next build. */
 const deletes: [string, (request: ReturnType<typeof demo>["request"]) => { status: number; body: Schemas["Outcome"] }][] = [
   ["the feed", (request) => request("DELETE", "/feeds/hagezi-tif")],
-  ["its provider's files", (request) => {
-    const provider = request<{ exclude: string[] }>("GET", "/feed-providers/hagezi").body;
-    return request("PUT", "/feed-providers/hagezi?delete_unselected=true", { ...provider, exclude: [...provider.exclude, "adblock/tif.txt"] });
-  }],
 ];
 
 describe("a bundle's figures", () => {

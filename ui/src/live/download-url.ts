@@ -1,0 +1,83 @@
+// Pure download URL validation and format/purpose helpers for the live console.
+import type { IdentityInfo } from "@/api/types";
+import { FEED_FORMAT } from "@/lib/terms";
+
+const SAFE_EXTENSION_PATH = /^\/browser-extension\/([A-Za-z0-9._+-]+)$/;
+const SAFE_LIST_PATH = /^\/lists\/([A-Za-z0-9._/-]+)$/;
+
+function parseHttpOrigin(raw: string | null | undefined): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+    if (parsed.username || parsed.password) return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+function hasDotSegment(path: string): boolean {
+  return path.split("/").some((segment) => segment === "." || segment === "..");
+}
+
+/**
+ * Resolves a packaged browser extension download path against Core's downloads service URL.
+ * Returns null if the downloads URL is missing/invalid or the path escapes `/browser-extension/`.
+ */
+export function resolveExtensionDownloadUrl(
+  identity: Pick<IdentityInfo, "services"> | undefined,
+  path: string | null | undefined,
+): string | null {
+  const origin = parseHttpOrigin(identity?.services.downloads);
+  if (!origin || !path) return null;
+  const match = SAFE_EXTENSION_PATH.exec(path);
+  if (!match || match[1] === "." || match[1] === "..") return null;
+  return origin + path;
+}
+
+/**
+ * Resolves a published list, rules file, or Suricata archive URL against Core's downloads service URL.
+ * Rejects traversal segments and non-`/lists/` paths, and never silently downgrades HTTPS to HTTP.
+ */
+export function resolveListDownloadUrl(
+  identity: Pick<IdentityInfo, "services"> | undefined,
+  path: string | null | undefined,
+  preferHttp = false,
+): string | null {
+  const primary = preferHttp ? identity?.services.downloads_http : identity?.services.downloads;
+  const origin = parseHttpOrigin(primary) ?? (preferHttp ? parseHttpOrigin(identity?.services.downloads) : null);
+  if (!origin || !path || !SAFE_LIST_PATH.test(path) || hasDotSegment(path)) return null;
+  return origin + path;
+}
+
+/**
+ * Whether browser extension downloads are delivered over plain HTTP or viewed from an HTTP console.
+ */
+export function shouldWarnHttpDownloads(
+  identity: Pick<IdentityInfo, "plain_http" | "services"> | undefined,
+  pageProtocol: string = typeof window === "undefined" ? "https:" : window.location.protocol,
+): boolean {
+  if (pageProtocol === "http:" || identity?.plain_http) return true;
+  const origin = parseHttpOrigin(identity?.services.downloads);
+  return origin !== null && origin.startsWith("http://");
+}
+
+/**
+ * Mirrors Core's bundle-purpose vs feed-format compatibility rules.
+ */
+export function bundleAcceptsFormat(purpose: string | null | undefined, format: string | null | undefined): boolean {
+  const p = purpose ?? "block";
+  if (p === "ids") return format === "suricata";
+  if (format === "misp-warninglist") return p === "reference";
+  return Boolean(format);
+}
+
+/**
+ * Human-readable feed format label from the shared vocabulary.
+ */
+export function feedFormatLabel(format: string | null | undefined): string {
+  if (!format) return "Unknown";
+  return FEED_FORMAT[format]?.label ?? format;
+}

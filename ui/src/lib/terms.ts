@@ -132,14 +132,19 @@ export const QUERY_LOG: Terms = {
     help: "Ordinary allowed queries are not kept. Lookups and rule updates still check them on core.",
     details: [
       "Kept: blocks, rewrites, refusals, answers the firewall replaced with SERVFAIL, queries whose lookup failed or timed out, and queries with an unchecked on-disk lookup.",
-      "The query log, device views, alerts for names a feed lists later, the DNSSEC audit and trials see almost nothing of the others.",
+      "The query log, device views, alerts for names a feed lists later and the DNSSEC audit see almost nothing of the others.",
+      "While a trial bundle is active on this profile, edges still forward queries matching the trial bundle so core records them until the trial ends; those records expire under normal short query-log retention.",
       ...UNLOGGED,
     ],
   },
   none: {
     label: "No queries",
-    help: "Nothing that reads queries works for this profile. Lookups and rule updates still check its queries on core.",
-    details: ["Temporary allows are still recorded on core, with the name, the device and the profile.", ...UNLOGGED],
+    help: "No ordinary queries are kept; active trials record matches. Lookups and rule updates still check them on core.",
+    details: [
+      "Temporary allows are still recorded on core, with the name, the device and the profile.",
+      "While a trial bundle is active on this profile, edges still forward queries matching the trial bundle so core records them until the trial ends; those records expire under normal short query-log retention.",
+      ...UNLOGGED,
+    ],
   },
 };
 
@@ -203,6 +208,7 @@ export const UPDATE_GATE: Terms = {
   drop: { label: "Large drop", help: "The update would remove nearly all entries of a rule type, which a broken source also looks like. It is rejected." },
   entries: { label: "Entry count", help: "The update has fewer or more entries than the feed allows. It is rejected." },
   parse_errors: { label: "Unreadable lines", help: "Too many of the file's lines cannot be read as rules. It is rejected." },
+  format_mismatch: { label: "Format mismatch", help: "The downloaded file no longer matches this feed's confirmed format. It is rejected so active entries stay unchanged." },
   superseded: { label: "Replaced by a newer download", help: "A newer download arrived while this one waited, and was judged in its place." },
   import_stale: { label: "Import out of date", help: "The feed's format changed after the import was accepted, so the import was not applied. Import the file again." },
   import_dropped: { label: "Import given up", help: "The import could not be applied after several attempts. Import the file again." },
@@ -681,6 +687,7 @@ export const ALERT_KIND: Record<string, string> = {
   ui_auth_failures: "Repeated failed sign-ins",
   upstream_disagrees: "Upstream answer differs from other resolvers",
   upstream_invalid_spike: "Many invalid answers from an upstream",
+  safety_check_incomplete: "Safety check skipped because reference bundle is too large",
   safety_finding: "Blocking entry on a reference list",
   transition_false_allow: "Query allowed or wrongly rewritten during a rule transition",
   transition_false_block: "Query blocked only during a rule transition",

@@ -114,6 +114,7 @@ describe("feed state precedence, import mismatches, lookup scope refusals, and n
     failures: 0,
     busy: false,
     totals: { dns: 10, ip: 2, browser: 3 },
+    original_signatures: 0,
   } as unknown as FeedStatus;
 
   it("computes totals and worst-first feed states", () => {
@@ -126,6 +127,9 @@ describe("feed state precedence, import mismatches, lookup scope refusals, and n
     expect(feedState({ enabled: true }, { ...baseStatus, manual_retry_at: "2026-12-01T00:00:00Z" })).toBe("retry");
     expect(feedState({ enabled: true }, { ...baseStatus, busy: true })).toBe("busy");
     expect(feedState({ enabled: true }, { ...baseStatus, totals: { dns: 0, ip: 0, browser: 0 } })).toBe("empty");
+    expect(
+      feedState({ enabled: true }, { ...baseStatus, totals: { dns: 0, ip: 0, browser: 0 }, original_signatures: 5 }),
+    ).toBe("ok");
     expect(feedState({ enabled: true }, baseStatus)).toBe("ok");
     expect(FEED_STATE.failing.tone).toBe("critical");
   });

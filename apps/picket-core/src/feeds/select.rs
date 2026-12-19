@@ -363,16 +363,20 @@ pub fn new_feed(
         .map_err(|e| format!("the files entry's feed settings are invalid: {e}"))
 }
 
-/// Checks a `files` entry's `feed` template at save time (feeds.md §1: any feed setting;
-/// `format` is required).
-pub fn check_template(t: Option<&Value>) -> Result<(), String> {
+/// Checks a `files` entry's `feed` template at save time. When `allow_auto_format` is true
+/// (a glob inclusion pattern on a listing provider), `format` may be omitted so content-based
+/// detection chooses it.
+pub fn check_template(t: Option<&Value>, allow_auto_format: bool) -> Result<(), String> {
     let Some(t) = t else {
+        if allow_auto_format {
+            return Ok(());
+        }
         return Err("a files entry needs feed settings with at least a format".into());
     };
     let Some(o) = t.as_object() else {
         return Err("a files entry's feed must be an object of feed settings".into());
     };
-    if !o.contains_key("format") {
+    if !allow_auto_format && !o.contains_key("format") {
         return Err("a files entry's feed settings need a format".into());
     }
     for k in ["id", "provider", "file", "system"] {
@@ -385,7 +389,13 @@ pub fn check_template(t: Option<&Value>) -> Result<(), String> {
     {
         return Err("a files entry's feed name must be 1–128 characters without control characters".into());
     }
-    new_feed("x-y", "x", "y", "y", Some(t)).map(|_| ())
+    if o.contains_key("format") {
+        new_feed("x-y", "x", "y", "y", Some(t)).map(|_| ())
+    } else {
+        let mut probe_obj = o.clone();
+        probe_obj.insert("format".into(), json!("adblock"));
+        new_feed("x-y", "x", "y", "y", Some(&Value::Object(probe_obj))).map(|_| ())
+    }
 }
 
 /// What applying the selection did.
@@ -506,6 +516,20 @@ pub fn apply_in(
     Ok(out)
 }
 
+/// Confirmed or unambiguously detected format for `file` from cached provider probes.
+pub(super) fn resolved_file_format<'a>(
+    file_formats: &'a std::collections::HashMap<String, super::store::ProviderFileFormat>,
+    file: &str,
+) -> Option<&'a str> {
+    file_formats.get(file).and_then(|ff| {
+        ff.confirmed_format.as_deref().or_else(|| {
+            (ff.outcome == "detected")
+                .then_some(ff.detected_format.as_deref())
+                .flatten()
+        })
+    })
+}
+
 fn apply_selection(
     tx: &Transaction<'_>,
     now: jiff::Timestamp,
@@ -541,11 +565,37 @@ fn apply_selection(
     // Every feed counts, manual ones and other providers' (the limit validation enforces),
     // counted in this transaction.
     let limit = validate::max_entities(EntityKind::Feed);
+    let file_formats = super::store::load_provider_file_formats(tx, provider)?;
     let mut out = Applied::default();
     for s in sel {
         if have.contains(&s.file) {
             continue;
         }
+        let has_explicit_format = s
+            .template
+            .as_ref()
+            .and_then(|t| t.get("format"))
+            .and_then(Value::as_str)
+            .is_some();
+        let (effective_template, confirmed_fmt) = if has_explicit_format {
+            let confirmed = file_formats
+                .get(&s.file)
+                .and_then(|ff| ff.confirmed_format.clone());
+            (s.template.clone(), confirmed)
+        } else {
+            let Some(fmt) = resolved_file_format(&file_formats, &s.file) else {
+                // Ambiguous, empty, unrecognized, or unprobed: require operator choice in Files.
+                continue;
+            };
+            let mut obj = s
+                .template
+                .as_ref()
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            obj.insert("format".into(), Value::String(fmt.to_string()));
+            (Some(Value::Object(obj)), Some(fmt.to_string()))
+        };
         if count >= cap {
             out.skipped.push(s.file);
             continue;
@@ -561,7 +611,7 @@ fn apply_selection(
             tracing::warn!(provider = %provider, "no feed for the provider's one file: another feed has its id");
             continue;
         };
-        let f = match new_feed(&id, provider, &s.file, &name, s.template.as_ref()) {
+        let f = match new_feed(&id, provider, &s.file, &name, effective_template.as_ref()) {
             Ok(f) => f,
             Err(e) => {
                 tracing::warn!(provider = %provider, file = %s.file, error = %e, "no feed for a selected file: its files entry's settings are invalid");
@@ -571,9 +621,14 @@ fn apply_selection(
         crate::config::store::write_feed(tx, &f)?;
         crate::feeds::store::new_source_gen(tx, &id)?;
         tx.execute(
-            "UPDATE feed_state SET epoch_at = ?2, added_pending = 1, discovered_at = ?2 WHERE feed_id = ?1",
-            params![id, crate::util::ts(&now)],
+            "UPDATE feed_state SET epoch_at = ?2, added_pending = 1, discovered_at = ?2,
+                 confirmed_format = coalesce(?3, confirmed_format)
+             WHERE feed_id = ?1",
+            params![id, crate::util::ts(&now), confirmed_fmt],
         )?;
+        if let Some(fmt) = &confirmed_fmt {
+            super::store::set_provider_file_confirmed(tx, provider, &s.file, fmt)?;
+        }
         crate::config::journal::record(
             tx,
             now,
@@ -642,28 +697,6 @@ pub fn retry_capacity_in(
         created.extend(apply_in(tx, now, model, &p, None)?.created);
     }
     Ok(created)
-}
-
-/// The provider feeds a provider no longer selects (an edit to `files` or `exclude`): asked
-/// about, then deleted (feeds.md §1).
-pub fn unselected(model: &Model, provider: &str) -> Vec<String> {
-    let Some(p) = model.feed_providers.get(provider) else {
-        return vec![];
-    };
-    let Some(m) = model.modules.downloads.as_ref().get(&p.module) else {
-        return vec![];
-    };
-    model
-        .feeds
-        .values()
-        .filter(|f| f.provider.as_deref() == Some(provider))
-        .filter(|f| {
-            f.file
-                .as_deref()
-                .is_none_or(|file| selects(p, m.as_ref(), file).is_none())
-        })
-        .map(|f| f.id.clone())
-        .collect()
 }
 
 /// Raises `feed_added` for each feed marked new and the provider alerts for files skipped past
@@ -1226,19 +1259,21 @@ mod tests {
 
     #[test]
     fn templates_and_new_feeds() {
-        assert!(check_template(Some(&json!({"format": "adblock", "category": "security"}))).is_ok());
+        assert!(check_template(Some(&json!({"format": "adblock", "category": "security"})), false).is_ok());
         // A template's name is a display name.
-        assert!(check_template(Some(&json!({"format": "plain", "name": "Readable"}))).is_ok());
+        assert!(check_template(Some(&json!({"format": "plain", "name": "Readable"})), false).is_ok());
         for bad in [json!("x".repeat(129)), json!("a\u{1}b"), json!(" "), json!(7)] {
             assert!(
-                check_template(Some(&json!({"format": "plain", "name": bad}))).is_err(),
+                check_template(Some(&json!({"format": "plain", "name": bad})), false).is_err(),
                 "{bad}"
             );
         }
-        assert!(check_template(Some(&json!({"category": "security"}))).is_err());
-        assert!(check_template(Some(&json!({"format": "nope"}))).is_err());
-        assert!(check_template(Some(&json!({"format": "plain", "id": "x"}))).is_err());
-        assert!(check_template(None).is_err());
+        assert!(check_template(Some(&json!({"category": "security"})), false).is_err());
+        assert!(check_template(Some(&json!({"category": "security"})), true).is_ok());
+        assert!(check_template(Some(&json!({"format": "nope"})), false).is_err());
+        assert!(check_template(Some(&json!({"format": "plain", "id": "x"})), false).is_err());
+        assert!(check_template(None, false).is_err());
+        assert!(check_template(None, true).is_ok());
         let f = new_feed(
             "p-a",
             "p",

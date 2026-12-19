@@ -205,6 +205,48 @@ impl ReplyBuf {
 /// from what the query loaded once ([`QLog::fill`]). A record `log` doesn't keep may still go to
 /// core as a `check` record when one of the profile's checks takes it ([`QLog::check`]; decision
 /// record 0042), built only then.
+/// Fills the fields every kept record carries into `r`. The record names the versions of the
+/// active state the query loaded. A UniFi transition check needs the assignment and device
+/// key for replay. The query log also shows the network and separate MAC.
+fn fill_record(
+    r: &mut QueryRecord,
+    inb: &Inbound<'_>,
+    q: &Query,
+    active: &ActiveState,
+    assigned: &Resolved,
+    meta: (Option<&str>, Option<u16>, Option<&PassReason>, bool),
+) {
+    let (profile, rcode, pass, kept) = meta;
+    r.listener = inb.listener.to_owned();
+    r.source_addr = picket_wire::log::ip_text(inb.client.ip());
+    r.qname = q.qname().as_name().log_text();
+    r.qtype = picket_wire::types::TypeText(q.qtype).to_string();
+    r.edns = q.edns_log();
+    r.versions = active.versions.as_deref().cloned().unwrap_or_default();
+    r.attempt_id = active.attempt_id.clone();
+    r.publication_id = active.publication_id;
+    if let Some(rc) = rcode {
+        r.rcode = picket_wire::types::RcodeText(rc).to_string();
+    }
+    r.assignment = assigned.assignment().map(str::to_owned);
+    r.refusal = assigned.refusal;
+    if kept {
+        // The device key already names the MAC. Only the log needs a display name.
+        r.device = assigned.device.log_name();
+        r.mac = assigned.device.log_name();
+        r.network = assigned.network().map(str::to_owned);
+        r.link = assigned.link.filter(|&l| l != 0);
+    }
+    r.device_key = Some(record_key(&assigned.key));
+    r.profile = profile.map(str::to_owned);
+    // A later step that decided (a block in the response checks) set its own reason.
+    if r.reason.is_none()
+        && let Some(p) = pass
+    {
+        r.reason = Some(p.reason());
+    }
+}
+
 struct QLog<'a> {
     rec: QueryRecord,
     slot: AnswerSlot,
@@ -310,6 +352,8 @@ impl<'a> QLog<'a> {
             attempt_id: None,
             publication_id: None,
             temp_allowed: false,
+            trials: vec![],
+            trial_only: false,
         };
         Self {
             rec,
@@ -337,7 +381,7 @@ impl<'a> QLog<'a> {
     /// transition replay checks whatever the query log keeps (decision record 0043). The fields a
     /// record carries are filled only then.
     fn records(&self) -> bool {
-        self.active.attempt_id.is_some() || self.keeps()
+        self.active.attempt_id.is_some() || self.keeps() || self.rec.trial_only
     }
 
     /// What the profile's checks take of a query its `query_log` doesn't keep (decision record 0042),
@@ -398,40 +442,30 @@ impl<'a> QLog<'a> {
             });
     }
 
-    /// Fills the fields every kept record carries. The record names the versions of the active
-    /// state the query loaded. A UniFi transition check needs the assignment and device
-    /// key for replay. The query log also shows the network and separate MAC.
     fn fill(&mut self, kept: bool) {
-        let r = &mut self.rec;
-        r.listener = self.inb.listener.to_owned();
-        r.source_addr = picket_wire::log::ip_text(self.inb.client.ip());
-        r.qname = self.q.qname().as_name().log_text();
-        r.qtype = picket_wire::types::TypeText(self.q.qtype).to_string();
-        r.edns = self.q.edns_log();
-        r.versions = self.active.versions.as_deref().cloned().unwrap_or_default();
-        r.attempt_id = self.active.attempt_id.clone();
-        r.publication_id = self.active.publication_id;
-        if let Some(rc) = self.rcode {
-            r.rcode = picket_wire::types::RcodeText(rc).to_string();
-        }
-        let a = self.assigned;
-        r.assignment = a.assignment().map(str::to_owned);
-        r.refusal = a.refusal;
-        if kept {
-            // The device key already names the MAC. Only the log needs a display name.
-            r.device = a.device.log_name();
-            r.mac = a.device.log_name();
-            r.network = a.network().map(str::to_owned);
-            r.link = a.link.filter(|&l| l != 0);
-        }
-        r.device_key = Some(record_key(&a.key));
-        r.profile = self.profile.as_deref().map(str::to_owned);
-        // A later step that decided (a block in the response checks) set its own reason.
-        if r.reason.is_none()
-            && let Some(p) = &self.pass
-        {
-            r.reason = Some(p.reason());
-        }
+        fill_record(
+            &mut self.rec,
+            self.inb,
+            self.q,
+            self.active,
+            self.assigned,
+            (self.profile.as_deref(), self.rcode, self.pass.as_ref(), kept),
+        );
+    }
+
+    fn transition_record(&self) -> QueryRecord {
+        let mut r = self.rec.clone();
+        r.trial_only = false;
+        r.trials.clear();
+        fill_record(
+            &mut r,
+            self.inb,
+            self.q,
+            self.active,
+            self.assigned,
+            (self.profile.as_deref(), self.rcode, self.pass.as_ref(), false),
+        );
+        r
     }
 
     fn preview(&mut self, facts: &picket_wire::AnswerFacts, ip: Option<IpAddr>, target: Option<&WireName>) {
@@ -855,6 +889,18 @@ fn finish(
                 start_us: total,
             }));
         }
+    } else if log.rec.trial_only {
+        if log.active.attempt_id.is_some() {
+            // Keep transition replay separate and avoid double-counting between `events` and
+            // `transition_only`: emit the transition copy without `trial_only`, and clear
+            // `attempt_id` on the trial-captured `q` record.
+            edge.logs
+                .emit_transition(log.transition_record(), log.slot.clone());
+        }
+        log.fill(true);
+        log.rec.attempt_id = None;
+        log.rec.publication_id = None;
+        edge.logs.emit_query_identified(log.rec, log.slot);
     } else if log.active.attempt_id.is_some() {
         // Served during an activation attempt: the record goes, as a `transition` record, for
         // core's transition replay only (decision record 0043), with no waterfall (nothing shows
@@ -1028,7 +1074,7 @@ impl<'a> Ctx<'a> {
             NameRoute::Zone(zone, fallback) => {
                 log.pass = Some(PassReason::Forward(Arc::clone(&zone.id)));
                 let got = self.fetch_zone(qn, zone, fallback).await;
-                return self.answer_out(log, got, None).await;
+                return self.answer_out(log, got, None, None).await;
             }
             NameRoute::Default => {}
         }
@@ -1065,8 +1111,8 @@ impl<'a> Ctx<'a> {
         self.note_cold(log, &lad);
         let (allowed, temp_allowed, mut temp_allow_cap, exception) = match lad.verdict {
             Verdict::Block(h) => return self.bundle_block(log, &h, 3, Stage::Query, None, None),
-            Verdict::Rewrite(h, ans) => return self.rewrite(log, &h, ans).await,
-            Verdict::HostMapping(h, ips) => return self.host_mapping(log, &h, &ips).await,
+            Verdict::Rewrite(h, ans) => return self.rewrite(log, &who, &h, ans).await,
+            Verdict::HostMapping(h, ips) => return self.host_mapping(log, &who, &h, &ips).await,
             // edge.md §11: the reason is built only if the record is kept (QLog::fill).
             Verdict::TempAllow(h) => {
                 let cap = h.remaining_s;
@@ -1085,18 +1131,9 @@ impl<'a> Ctx<'a> {
             }
         };
 
-        // ANY (edge.md §4): no upstream query; a live Block in a lookup tier can still block.
+        // ANY: no upstream query; a live Block in a lookup tier can still block.
         if q.qtype == rtype::ANY {
-            if !allowed {
-                let looks = self.run_lookups(&who, false).await;
-                if let Some(o) = self.lookup_block(log, &looks) {
-                    return o;
-                }
-                self.log_lookups(log, &looks);
-            }
-            let ttl = self.ttl(ANY_TTL);
-            let out = self.write_reply(to, 512, |b| reply::write_any_minimal(b, to, ttl));
-            return self.finish_reply(log, out, true);
+            return self.run_any_query(log, &who, allowed).await;
         }
 
         // Cache / upstream ∥ sync lookups.
@@ -1126,7 +1163,24 @@ impl<'a> Ctx<'a> {
         {
             return out;
         }
-        self.answer_out(log, got, temp_allow_cap).await
+        let check_trials = (!allowed && !profile.trials.is_empty()).then_some(&who);
+        self.answer_out(log, got, temp_allow_cap, check_trials).await
+    }
+
+    async fn run_any_query(&self, log: &mut QLog<'_>, who: &Who<'_>, allowed: bool) -> Outbound {
+        if !allowed {
+            let looks = self.run_lookups(who, false).await;
+            if let Some(o) = self.lookup_block(log, &looks) {
+                return o;
+            }
+            self.log_lookups(log, &looks);
+        }
+        let ttl = self.ttl(ANY_TTL);
+        let out = self.write_reply(&self.to, 512, |b| reply::write_any_minimal(b, &self.to, ttl));
+        if !allowed {
+            self.eval_trials_if_needed(log, who, None, None, &[]);
+        }
+        self.finish_reply(log, out, true)
     }
 
     fn note_cold(&self, log: &mut QLog<'_>, lad: &LadderOut) {
@@ -1351,12 +1405,51 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// Evaluates active trial bundles on `self.profile` when present. Never alters the reply,
+    /// firewall, or ordinary block metrics; only attaches `trials` (and sets `trial_only` when the
+    /// profile's `query_log` would not otherwise keep the record).
+    fn eval_trials_if_needed(
+        &self,
+        log: &mut QLog<'_>,
+        who: &Who<'_>,
+        facts: Option<&picket_wire::AnswerFacts>,
+        extra_cname: Option<&WireName>,
+        extra_ips: &[IpAddr],
+    ) {
+        if self.profile.trials.is_empty() {
+            return;
+        }
+        let hits = filter::eval_trials(
+            &self.active.bundles,
+            self.profile,
+            who,
+            self.q,
+            filter::TrialTargets {
+                facts,
+                extra_cname,
+                extra_ips,
+            },
+        );
+        if !hits.is_empty() {
+            log.rec.trials = hits;
+            if !log.keeps() {
+                log.rec.trial_only = true;
+            }
+        }
+    }
+
     /// The reply for what the cache or upstreams gave (allowed path, forward zones included):
     /// its addresses go through the firewall ensure point first.
     ///
     /// When the answer depended on a temporary allow (`temp_allow_cap`), both the served DNS TTL
     /// and the firewall ipset timeout are capped to that allow's remaining lifetime.
-    async fn answer_out(&self, log: &mut QLog<'_>, got: Got, temp_allow_cap: Option<u32>) -> Outbound {
+    async fn answer_out(
+        &self,
+        log: &mut QLog<'_>,
+        got: Got,
+        temp_allow_cap: Option<u32>,
+        check_trials: Option<&Who<'_>>,
+    ) -> Outbound {
         let to = &self.to;
         match got {
             Got::Fail { cause, group } => self.resolution_failed(log, cause, &group),
@@ -1397,6 +1490,11 @@ impl<'a> Ctx<'a> {
                 } else {
                     None
                 };
+                if refused.is_none()
+                    && let Some(who) = check_trials
+                {
+                    self.eval_trials_if_needed(log, who, Some(facts), None, &[]);
+                }
                 // After the firewall: an answer it refused is kept at `query_log: blocked_and_problems` too, and
                 // its record shows what the answer was.
                 if log.records() {
@@ -1562,11 +1660,17 @@ impl<'a> Ctx<'a> {
     /// `block_response`; no EDE; not response-checked. Its records carry `block_response.ttl`
     /// clamped to the profile's `ttl`: the `client_ttl` the firewall gets too (edge-firewall.md
     /// §3, "rewritten in place in the answer").
-    async fn rewrite(&self, log: &mut QLog<'_>, h: &BundleHit, ans: RewriteAnswer) -> Outbound {
+    async fn rewrite(
+        &self,
+        log: &mut QLog<'_>,
+        who: &Who<'_>,
+        h: &BundleHit,
+        ans: RewriteAnswer,
+    ) -> Outbound {
         let to = &self.to;
         let ttl = self.ttl(self.profile.cfg.block_response.ttl);
         log.rec.decision = Decision::Rewrite;
-        if log.records() {
+        if log.records() || !self.profile.trials.is_empty() {
             log.rec.reason = Some(filter::log_reason(h, 3, Stage::Query, None, None));
         }
         match ans {
@@ -1582,6 +1686,24 @@ impl<'a> Ctx<'a> {
                     reply::write_records(b, to, rcode::NOERROR, &specs, &[], &[])
                 });
                 let ips: Vec<IpAddr> = owned.iter().flat_map(OwnedRecord::addrs).collect();
+                let made = !specs.is_empty();
+                log.rewrote = made;
+                if self.wants_firewall() {
+                    let addrs = served_addrs(out.as_ref(), ips.iter().map(|ip| (*ip, ttl)));
+                    if let Some(why) = self.firewall(log, &addrs, None).await {
+                        if log.records() {
+                            log.rec.answers = ips
+                                .iter()
+                                .take(picket_api::logs::MAX_PREVIEW)
+                                .map(|ip| picket_wire::log::ip_text(*ip))
+                                .collect();
+                        }
+                        return self.fw_servfail(log, why);
+                    }
+                }
+                if made {
+                    self.eval_trials_if_needed(log, who, None, None, &ips);
+                }
                 if log.records() {
                     log.rec.answers = ips
                         .iter()
@@ -1589,21 +1711,13 @@ impl<'a> Ctx<'a> {
                         .map(|ip| picket_wire::log::ip_text(*ip))
                         .collect();
                 }
-                let made = !specs.is_empty();
-                log.rewrote = made;
-                if self.wants_firewall() {
-                    let addrs = served_addrs(out.as_ref(), ips.iter().map(|ip| (*ip, ttl)));
-                    if let Some(why) = self.firewall(log, &addrs, None).await {
-                        return self.fw_servfail(log, why);
-                    }
-                }
                 self.finish_reply(log, out, made)
             }
-            RewriteAnswer::Cname(target) => self.rewrite_cname(log, &target, ttl).await,
+            RewriteAnswer::Cname(target) => self.rewrite_cname(log, who, &target, ttl).await,
         }
     }
 
-    async fn rewrite_cname(&self, log: &mut QLog<'_>, target: &str, ttl: u32) -> Outbound {
+    async fn rewrite_cname(&self, log: &mut QLog<'_>, who: &Who<'_>, target: &str, ttl: u32) -> Outbound {
         let to = &self.to;
         let Ok(tname) = WireName::from_text(target) else {
             let out = self.write_reply(to, 512, |b| reply::write_rcode(b, to, rcode::SERVFAIL, &[]));
@@ -1622,6 +1736,7 @@ impl<'a> Ctx<'a> {
                 reply::write_records(b, to, rcode::NOERROR, &[alias], &[], &[])
             });
             log.rewrote = true;
+            self.eval_trials_if_needed(log, who, None, Some(&tname), &[]);
             if log.records() {
                 log.rec.cname = vec![tname.log_text()];
             }
@@ -1629,10 +1744,12 @@ impl<'a> Ctx<'a> {
         }
         let got = match self.rt.route(self.profile, target, self.q.qclass) {
             NameRoute::Edge => {
-                return self.local_cname(log, target, Some(&self.edge_ips()), ttl).await;
+                return self
+                    .local_cname(log, who, &tname, Some(&self.edge_ips()), ttl)
+                    .await;
             }
-            NameRoute::Core(ips) => return self.local_cname(log, target, Some(ips), ttl).await,
-            NameRoute::Local(ips) => return self.local_cname(log, target, ips, ttl).await,
+            NameRoute::Core(ips) => return self.local_cname(log, who, &tname, Some(ips), ttl).await,
+            NameRoute::Local(ips) => return self.local_cname(log, who, &tname, ips, ttl).await,
             NameRoute::Zone(zone, fallback) => self.fetch_zone(target, zone, fallback).await,
             NameRoute::Default => self.fetch_name(&self.profile.group, target, false).await,
         };
@@ -1657,7 +1774,7 @@ impl<'a> Ctx<'a> {
                     }),
                 };
                 // A stale target answer: its records at `stale_ttl` and EDE 3 with the
-                // cause (edge.md §4 EDE table), as a hit on it would be served.
+                // cause, as a hit on it would be served.
                 let est = 12 + to.question.len() + entry.value.wire().len() + 300 + 468;
                 let out = self.write_reply(to, est, |b| {
                     picket_wire::cache::write_cname_rewrite(
@@ -1669,18 +1786,9 @@ impl<'a> Ctx<'a> {
                         &params,
                     )
                 });
-                if log.records() {
-                    log.answer(&entry, age);
-                    log.preview(entry.value.facts(), None, None);
-                    let mut chain = vec![tname.log_text()];
-                    chain.append(&mut log.rec.cname);
-                    log.rec.cname = chain;
-                    log.rec.upstream = Some(self.answered_by(&group, &entry, ms, cached, stale));
-                }
-                // The target's addresses go to the firewall like any rewrite's (edge.md
-                // §9), each with the TTL the client got for it: its record's remaining
-                // TTL clamped, or `stale_ttl`.
-                if self.wants_firewall() {
+                // The target's addresses go to the firewall like any rewrite's, each with the TTL
+                // the client got for it: its record's remaining TTL clamped, or `stale_ttl`.
+                let refused = if self.wants_firewall() {
                     let addrs = served_addrs(
                         out.as_ref(),
                         entry
@@ -1690,9 +1798,23 @@ impl<'a> Ctx<'a> {
                             .iter()
                             .map(|a| (a.ip, params.served_ttl(a.ttl))),
                     );
-                    if let Some(why) = self.firewall(log, &addrs, None).await {
-                        return self.fw_servfail(log, why);
-                    }
+                    self.firewall(log, &addrs, None).await
+                } else {
+                    None
+                };
+                if refused.is_none() {
+                    self.eval_trials_if_needed(log, who, Some(entry.value.facts()), Some(&tname), &[]);
+                }
+                if log.records() {
+                    log.answer(&entry, age);
+                    log.preview(entry.value.facts(), None, None);
+                    let mut chain = vec![tname.log_text()];
+                    chain.append(&mut log.rec.cname);
+                    log.rec.cname = chain;
+                    log.rec.upstream = Some(self.answered_by(&group, &entry, ms, cached, stale));
+                }
+                if let Some(why) = refused {
+                    return self.fw_servfail(log, why);
                 }
                 self.finish_reply(log, out, true)
             }
@@ -1702,10 +1824,12 @@ impl<'a> Ctx<'a> {
     async fn local_cname(
         &self,
         log: &mut QLog<'_>,
-        target: NameRef<'_>,
+        who: &Who<'_>,
+        tname: &WireName,
         ips: Option<&[IpAddr]>,
         ttl: u32,
     ) -> Outbound {
+        let target = tname.as_name();
         let mut answers = vec![RecordSpec {
             owner: None,
             ttl,
@@ -1743,6 +1867,16 @@ impl<'a> Ctx<'a> {
         let out = self.write_reply(&self.to, 1024 + answers.len() * (32 + target.wire_len()), |b| {
             reply::write_records(b, &self.to, rc, &answers, authority, &[])
         });
+        log.rewrote = true;
+        let refused = if self.wants_firewall() {
+            let addrs = served_addrs(out.as_ref(), addresses.iter().copied().map(|ip| (ip, local_ttl)));
+            self.firewall(log, &addrs, None).await
+        } else {
+            None
+        };
+        if refused.is_none() && rc == rcode::NOERROR {
+            self.eval_trials_if_needed(log, who, None, Some(tname), &addresses);
+        }
         if log.records() {
             log.rec.cname = vec![target.log_text()];
             log.rec.answers = addresses
@@ -1752,12 +1886,8 @@ impl<'a> Ctx<'a> {
                 .map(picket_wire::log::ip_text)
                 .collect();
         }
-        log.rewrote = true;
-        if self.wants_firewall() {
-            let addrs = served_addrs(out.as_ref(), addresses.into_iter().map(|ip| (ip, local_ttl)));
-            if let Some(why) = self.firewall(log, &addrs, None).await {
-                return self.fw_servfail(log, why);
-            }
+        if let Some(why) = refused {
+            return self.fw_servfail(log, why);
         }
         self.finish_reply(log, out, true)
     }
@@ -1766,7 +1896,13 @@ impl<'a> Ctx<'a> {
     /// question's family, a rewrite, where [`host_mapping_rewrites`] says so (the null IP block
     /// response, A with an IPv4 mapping or AAAA with an IPv6 one), the one decision core's
     /// attribution makes too; any other answer is the bundle's block, as any blocking rule's.
-    async fn host_mapping(&self, log: &mut QLog<'_>, h: &BundleHit, ips: &[IpAddr]) -> Outbound {
+    async fn host_mapping(
+        &self,
+        log: &mut QLog<'_>,
+        who: &Who<'_>,
+        h: &BundleHit,
+        ips: &[IpAddr],
+    ) -> Outbound {
         let to = &self.to;
         let br = &self.profile.cfg.block_response;
         if !host_mapping_rewrites(self.q.qtype, ips, br.kind == BlockResponseType::NullIp) {
@@ -1776,22 +1912,30 @@ impl<'a> Ctx<'a> {
         let ttl = self.ttl(br.ttl);
         let out = self.write_reply(to, 512 + 20 * ips.len(), |b| reply::write_mapped(b, to, ips, ttl));
         let v4 = self.q.qtype == rtype::A;
-        let shown = || ips.iter().copied().filter(move |ip| ip.is_ipv4() == v4);
+        let shown: Vec<IpAddr> = ips.iter().copied().filter(|ip| ip.is_ipv4() == v4).collect();
         log.rec.decision = Decision::Rewrite;
         log.rewrote = true;
+        // Mapped addresses go to the firewall like a rewrite's.
+        let refused = if self.wants_firewall() {
+            let addrs = served_addrs(out.as_ref(), shown.iter().copied().map(|ip| (ip, ttl)));
+            self.firewall(log, &addrs, None).await
+        } else {
+            None
+        };
+        if refused.is_none() {
+            self.eval_trials_if_needed(log, who, None, None, &shown);
+        }
         if log.records() {
             log.rec.reason = Some(filter::log_reason(h, 3, Stage::Query, None, None));
-            log.rec.answers = shown()
+            log.rec.answers = shown
+                .iter()
                 .take(picket_api::logs::MAX_PREVIEW)
+                .copied()
                 .map(picket_wire::log::ip_text)
                 .collect();
         }
-        // Mapped addresses go to the firewall like a rewrite's (edge.md §4).
-        if self.wants_firewall() {
-            let addrs = served_addrs(out.as_ref(), shown().map(|ip| (ip, ttl)));
-            if let Some(why) = self.firewall(log, &addrs, None).await {
-                return self.fw_servfail(log, why);
-            }
+        if let Some(why) = refused {
+            return self.fw_servfail(log, why);
         }
         self.finish_reply(log, out, true)
     }

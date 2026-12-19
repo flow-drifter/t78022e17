@@ -734,6 +734,37 @@ fn settings_rules(m: &Model, o: &mut Out) {
     if !s.dnssec.group.trim().is_empty() {
         core_group_rules(m, o, "dnssec", &s.dnssec.group, "the DNSSEC audit");
     }
+    for (key, bundles) in [
+        ("safety_checks.security", &s.safety_checks.security),
+        ("safety_checks.privacy", &s.safety_checks.privacy),
+        ("safety_checks.mixed", &s.safety_checks.mixed),
+    ] {
+        for w in bundles {
+            if w.trim().is_empty() {
+                continue;
+            }
+            match m.bundles.get(w) {
+                Some(b) if b.purpose == BundlePurpose::Reference => {}
+                Some(b) => o.err(
+                    "settings",
+                    key,
+                    None,
+                    "safety_check_not_reference",
+                    format!(
+                        "{w:?} is a {} bundle; safety checks name only reference bundles",
+                        b.purpose.as_str()
+                    ),
+                ),
+                None => o.err(
+                    "settings",
+                    key,
+                    None,
+                    "unknown_bundle",
+                    format!("no bundle {w:?}"),
+                ),
+            }
+        }
+    }
 }
 
 /// A group core itself asks (its resolver, the cross-check, the DNSSEC audit): it exists, has 1 to
@@ -2741,8 +2772,10 @@ fn feed_provider_rules(m: &Model, o: &mut Out) {
         let lists = module.as_ref().is_some_and(|md| md.can_list(&p.config))
             && (fixed.is_none() || m.listed_providers.contains(id));
         let mut seen = HashSet::new();
+        let mut glob_count = 0usize;
         for (i, f) in p.files.iter().enumerate() {
             let field = format!("files[{i}]");
+            let is_glob = crate::modules::download::glob::is_glob(&f.pattern);
             if !seen.insert(f.pattern.as_str()) {
                 o.err(
                     e,
@@ -2752,7 +2785,19 @@ fn feed_provider_rules(m: &Model, o: &mut Out) {
                     format!("{:?} is listed twice", f.pattern),
                 );
             }
-            if !lists && crate::modules::download::glob::is_glob(&f.pattern) {
+            if is_glob {
+                glob_count += 1;
+                if lists && glob_count > 1 {
+                    o.err(
+                        e,
+                        id,
+                        Some(&field),
+                        "too_many_globs",
+                        "at most one inclusion pattern is allowed".into(),
+                    );
+                }
+            }
+            if !lists && is_glob {
                 o.err(
                     e,
                     id,
@@ -2788,7 +2833,7 @@ fn feed_provider_rules(m: &Model, o: &mut Out) {
             {
                 o.err(e, id, Some(&field), "bad_file", msg);
             }
-            if let Err(msg) = crate::feeds::select::check_template(f.feed.as_ref()) {
+            if let Err(msg) = crate::feeds::select::check_template(f.feed.as_ref(), lists && is_glob) {
                 o.err(e, id, Some(&format!("{field}.feed")), "bad_feed", msg);
             }
             // providers.md §3: a module may write its files in some formats only
@@ -2819,28 +2864,6 @@ fn feed_provider_rules(m: &Model, o: &mut Out) {
                     "bad_file",
                     "a file can't reference a secret; put it in a header".into(),
                 );
-            }
-            // The warn bundles a new feed would name must be warn bundles (feeds.md §1).
-            if let Some(ws) = f
-                .feed
-                .as_ref()
-                .and_then(|t| t.get("safety_check_against"))
-                .and_then(|w| w.as_array())
-            {
-                for w in ws.iter().filter_map(|w| w.as_str()) {
-                    if m.bundles
-                        .get(w)
-                        .is_none_or(|b| b.purpose != BundlePurpose::Reference)
-                    {
-                        o.err(
-                            e,
-                            id,
-                            Some(&format!("{field}.feed.safety_check_against")),
-                            "safety_check_against_not_warn",
-                            format!("{w:?} isn't a warn bundle"),
-                        );
-                    }
-                }
             }
         }
         for (i, x) in p.exclude.iter().enumerate() {
@@ -2912,6 +2935,7 @@ fn feed_setting_rules(o: &mut Out, id: &str, f: &FeedDef) {
         ("modes.dns", &f.modes.dns),
         ("modes.ip", &f.modes.ip),
         ("modes.browser", &f.modes.browser),
+        ("modes.suricata", &f.modes.suricata),
     ] {
         if let Some(x) = spec.expire_after {
             if spec.mode != Mode::Aggregate {
@@ -3046,29 +3070,6 @@ fn feed_rules(m: &Model, o: &mut Out) {
             );
         }
         feed_setting_rules(o, id, f);
-        // feeds.md §1: safety_check_against names only warn bundles.
-        for w in f.effective_safety_check_against() {
-            match m.bundles.get(&w) {
-                Some(b) if b.purpose == BundlePurpose::Reference => {}
-                Some(b) => o.err(
-                    e,
-                    id,
-                    Some("safety_check_against"),
-                    "safety_check_against_not_warn",
-                    format!(
-                        "{w:?} is a {} bundle; safety_check_against names only warn bundles",
-                        b.purpose.as_str()
-                    ),
-                ),
-                None => o.err(
-                    e,
-                    id,
-                    Some("safety_check_against"),
-                    "unknown_bundle",
-                    format!("no bundle {w:?}"),
-                ),
-            }
-        }
     }
     // providers.md §2: two feeds of one provider can't name the same file.
     for ((p, file), ids) in files {
@@ -3126,7 +3127,33 @@ fn bundle_rules(m: &Model, o: &mut Out) {
                     format!("feed {:?} is listed twice", bf.feed),
                 );
             }
-            if !m.feeds.contains_key(&bf.feed) {
+            if let Some(feed) = m.feeds.get(&bf.feed) {
+                if b.purpose == BundlePurpose::Ids && feed.format != FeedFormat::Suricata {
+                    o.err(
+                        e,
+                        id,
+                        Some("feeds"),
+                        "incompatible_format",
+                        format!(
+                            "feed {:?} ({}) cannot join an ids bundle; ids bundles accept suricata feeds only",
+                            bf.feed,
+                            feed.format.as_str()
+                        ),
+                    );
+                }
+                if feed.format == FeedFormat::MispWarninglist && b.purpose != BundlePurpose::Reference {
+                    o.err(
+                        e,
+                        id,
+                        Some("feeds"),
+                        "incompatible_format",
+                        format!(
+                            "feed {:?} (misp-warninglist) can only join reference bundles",
+                            bf.feed
+                        ),
+                    );
+                }
+            } else {
                 o.err(
                     e,
                     id,

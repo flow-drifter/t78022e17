@@ -83,6 +83,7 @@ pub mod select;
 pub mod sqs;
 pub mod stale;
 pub mod store;
+pub mod suricata_sigs;
 #[cfg(any(test, feature = "testkit"))]
 #[doc(hidden)]
 pub mod testkit;
@@ -1770,7 +1771,8 @@ impl Feeds {
         }
     }
 
-    /// Judges the newest held or rejected run again after a `update_gates` edit (feeds.md §3).
+    /// Judges the newest held or rejected run again after an `update_gates` edit, skipping
+    /// superseded runs and confirmed-format mismatches that gate edits must never override.
     pub(crate) async fn maybe_regate(&self, state: &SharedState, feed: &str) {
         let Some(def) = self.def(feed) else { return };
         let f = feed.to_string();
@@ -1781,7 +1783,7 @@ impl Feeds {
                 let newest = store::newest_download(c, &f)?;
                 Ok::<_, anyhow::Error>(newest.filter(|r| {
                     matches!(r.status, Some(RunStatus::Held | RunStatus::Rejected))
-                        && r.gate.as_deref() != Some("superseded")
+                        && !matches!(r.gate.as_deref(), Some("superseded" | "format_mismatch"))
                         && r.params.as_ref().is_some_and(|p| p.update_gates != update_gates)
                 }))
             })
@@ -3335,6 +3337,7 @@ pub fn sweep_expired(state: &SharedState) {
                         picket_rules::RuleType::ALL
                             .iter()
                             .any(|t| p.expire_after(*t).is_some())
+                            || p.suricata_expire_after().is_some()
                     })
                 })
                 .map(|(id, _)| id.clone())

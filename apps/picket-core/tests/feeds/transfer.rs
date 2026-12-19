@@ -370,13 +370,13 @@ fn day(s: &str) -> String {
 
 /// An `adblock` manual feed (browser rules kept, dates set by directives): its JSON export and
 /// its file export each imported as a new manual feed give the same open entries and dates, its
-/// settings, every rule type `replace`; a file export's header restores category and safety_check_against.
+/// settings, every rule type `replace`; a file export's header restores category.
 #[tokio::test(flavor = "multi_thread")]
 async fn adblock_round_trips_through_both_exports() {
     let c = core_with(None).await;
     create_feed(
         &c,
-        json!({"id": "src", "name": "Source list", "format": "adblock", "category": "security", "safety_check_against": [],
+        json!({"id": "src", "name": "Source list", "format": "adblock", "category": "security",
                "modes": {"dns": {"mode": "replace"}, "ip": {"mode": "replace"}, "browser": {"mode": "replace"}}}),
     )
     .await;
@@ -423,7 +423,6 @@ async fn adblock_round_trips_through_both_exports() {
         (f["name"].as_str(), f["category"].as_str()),
         (Some("Source list"), Some("security"))
     );
-    assert_eq!(f["safety_check_against"], json!([]));
     assert_eq!(f["provider"], Value::Null);
     for t in ["dns", "ip", "browser"] {
         assert_eq!(f["modes"][t]["mode"], "replace", "{t}");
@@ -441,20 +440,14 @@ async fn adblock_round_trips_through_both_exports() {
     );
     let text = r.text().await.unwrap();
     assert!(text.starts_with("! picket-feed-export: 1\n"), "{text}");
-    assert!(
-        text.contains("! category: security\n") && text.contains("! safety_check_against: []\n"),
-        "{text}"
-    );
+    assert!(text.contains("! category: security\n"), "{text}");
     assert!(text.trim_end().ends_with("! picket-first-seen: none"), "{text}");
     let (st, v) = import(&c, "/feeds/import?id=copy2", text.as_bytes().to_vec()).await;
     assert_eq!(st, StatusCode::CREATED, "{v}");
     runs_done(&c, "copy2", 1).await;
     assert_eq!(entries(&c, "copy2"), src);
     let f = get_json(&c, "/feeds/copy2").await;
-    assert_eq!(
-        (f["category"].as_str(), f["safety_check_against"].clone()),
-        (Some("security"), json!([]))
-    );
+    assert_eq!(f["category"].as_str(), Some("security"));
     // A JSON export with entries before feed: refused.
     let (st, _) = import(
         &c,
@@ -2083,7 +2076,7 @@ async fn query_settings_never_override_an_export() {
     let c = core_with(None).await;
     create_feed(
         &c,
-        json!({"id": "src", "name": "Source", "format": "adblock", "category": "security", "safety_check_against": [],
+        json!({"id": "src", "name": "Source", "format": "adblock", "category": "security",
                "rule_policy": {"redirects": "drop"}}),
     )
     .await;
@@ -2096,7 +2089,6 @@ async fn query_settings_never_override_an_export() {
         ("format=hosts", "format"),
         ("category=privacy", "category"),
         ("domains_as=subdomains", "format_options"),
-        ("safety_check_against=warn-common", "safety_check_against"),
         ("redirects=keep", "rule_policy"),
     ] {
         for (kind, body) in [("JSON export", &export), ("file export", &text_body)] {
@@ -2109,7 +2101,7 @@ async fn query_settings_never_override_an_export() {
     // Equal to what the export declares: fine.
     let (st, v) = import(
         &c,
-        "/feeds/import?id=same&format=adblock&category=security&safety_check_against=&redirects=drop&client_rules=keep",
+        "/feeds/import?id=same&format=adblock&category=security&redirects=drop&client_rules=keep",
         export.clone(),
     )
     .await;
@@ -2229,58 +2221,34 @@ async fn query_settings_never_override_an_export() {
     );
 }
 
-/// F2 (feeds.md §4: the admin picks a plain list's settings): `POST feeds/import` takes
-/// `rule_policy` (one switch per parameter) and `safety_check_against` (comma-separated) for a plain list
-/// file, validated as the feed's own fields (`422` naming the field).
+/// `POST feeds/import` takes `rule_policy` (one switch per parameter) for a plain list file,
+/// validated as the feed's own fields.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_plain_list_import_takes_rule_policy_and_safety_check_against() {
+async fn a_plain_list_import_takes_rule_policy() {
     let c = core_with(None).await;
     let list = b"a.example\n".to_vec();
     let (st, v) = import(
         &c,
-        "/feeds/import?id=p&format=plain&category=security&safety_check_against=&redirects=drop&client_rules=drop",
+        "/feeds/import?id=p&format=plain&category=security&redirects=drop&client_rules=drop",
         list.clone(),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "{v}");
     let f = get_json(&c, "/feeds/p").await;
-    assert_eq!(f["safety_check_against"], json!([]), "{f}");
     assert_eq!(
         f["rule_policy"],
         json!({"redirects": "drop", "client_rules": "drop", "browser_changes": "keep"}),
         "{f}"
     );
-    let (st, v) = import(
-        &c,
-        "/feeds/import?id=p2&safety_check_against=warn-common",
-        list.clone(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED, "{v}");
-    assert_eq!(
-        get_json(&c, "/feeds/p2").await["safety_check_against"],
-        json!(["warn-common"])
-    );
-    // Defaults: a manual feed keeps all three; safety_check_against follows the category.
+    // Defaults: a manual feed keeps all three.
     let (st, v) = import(&c, "/feeds/import?id=p3", list.clone()).await;
     assert_eq!(st, StatusCode::CREATED, "{v}");
     let f = get_json(&c, "/feeds/p3").await;
-    assert_eq!(f["safety_check_against"], Value::Null, "{f}");
     assert_eq!(
         f["rule_policy"],
         json!({"redirects": "keep", "client_rules": "keep", "browser_changes": "keep"}),
         "{f}"
     );
-    // Validated like the feed's fields: safety_check_against names warn bundles only.
-    let (st, v) = import(
-        &c,
-        "/feeds/import?id=p4&safety_check_against=block-common",
-        list.clone(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
-    assert_eq!(field(&v), Some("safety_check_against"), "{v}");
-    assert!(c.state.feeds.def("p4").is_none());
     let (st, _) = import(&c, "/feeds/import?id=p5&redirects=maybe", list).await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "an unknown switch value");
 }
@@ -2659,7 +2627,7 @@ async fn a_line_format_export_is_never_read_as_a_misp_list() {
     let c = core_with(None).await;
     create_feed(
         &c,
-        json!({"id": "src", "name": "Source", "format": "adblock", "category": "security", "safety_check_against": [],
+        json!({"id": "src", "name": "Source", "format": "adblock", "category": "security",
                "rule_policy": {"redirects": "drop"}}),
     )
     .await;
@@ -2702,72 +2670,6 @@ async fn a_line_format_export_is_never_read_as_a_misp_list() {
     let after = get_json(&c, "/feeds/w/file").await;
     assert_eq!(after["version"], before["version"], "the file is unchanged");
     assert_eq!(after["content"], before["content"]);
-}
-
-/// X3 (feeds.md §1: `safety_check_against` is a set of warn bundles): a query's `safety_check_against` naming the same
-/// bundles as the export or the feed, in another order, is the same setting, not a conflict.
-#[tokio::test(flavor = "multi_thread")]
-async fn safety_check_against_in_another_order_is_the_same_setting() {
-    let c = core_with(None).await;
-    let r = ui(&c, Method::POST, "/bundles")
-        .json(&json!({"id": "warn-x", "name": "X", "purpose": "reference", "feeds": []}))
-        .send()
-        .await
-        .unwrap();
-    let st = r.status();
-    assert_eq!(st, StatusCode::CREATED, "{}", r.text().await.unwrap());
-    create_feed(
-        &c,
-        json!({"id": "src", "name": "Source", "format": "adblock", "category": "security",
-               "safety_check_against": ["warn-common", "warn-x"]}),
-    )
-    .await;
-    save(&c, "src", "||a.example^\n").await;
-    runs_done(&c, "src", 1).await;
-    let export = get(&c, "/feeds/src/export").await.bytes().await.unwrap().to_vec();
-    let text = get(&c, "/feeds/src/export?as=file").await.text().await.unwrap();
-    let text_body = text.as_bytes().to_vec();
-    for (id, body) in [("y", &export), ("y2", &text_body)] {
-        let (st, v) = import(
-            &c,
-            &format!("/feeds/import?id={id}&safety_check_against=warn-x,warn-common"),
-            body.clone(),
-        )
-        .await;
-        assert_eq!(st, StatusCode::CREATED, "{id}: {v}");
-        assert_eq!(
-            get_json(&c, &format!("/feeds/{id}")).await["safety_check_against"],
-            json!(["warn-common", "warn-x"]),
-            "the export's own setting"
-        );
-    }
-    let (st, v) = import(&c, "/feeds/import?id=y3&safety_check_against=warn-x", export).await;
-    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "another set: {v}");
-    assert_eq!(field(&v), Some("safety_check_against"), "{v}");
-    let v1 = get_json(&c, "/feeds/src/file").await["version"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let (st, v) = import(
-        &c,
-        &format!("/feeds/src/import?mode=merge&base_version={v1}&safety_check_against=warn-x,warn-common"),
-        b"||b.example^\n".to_vec(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "into the feed, the same set: {v}");
-    let v2 = v["version"].as_str().unwrap().to_string();
-    let (st, v) = import(
-        &c,
-        &format!("/feeds/src/import?mode=merge&base_version={v2}&safety_check_against=warn-x"),
-        b"||c.example^\n".to_vec(),
-    )
-    .await;
-    assert_eq!(
-        st,
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "into the feed, another set: {v}"
-    );
-    assert_eq!(field(&v), Some("safety_check_against"), "{v}");
 }
 
 /// #195: a `plain` feed without `domains_as` reads its file like one with `exact`, so exports

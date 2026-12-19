@@ -22,7 +22,7 @@ use std::sync::Arc;
 use picket_rules::{Kind, RuleType};
 
 use super::codec::{Reader, put_bytes, put_var};
-use super::feed::{FeedView, PerType, type_index};
+use super::feed::{FeedView, MatchKindCounts, PerType, type_index};
 use super::fs::FsRef;
 use super::record::{self, Addr, Ident, Rec, RunRef, Sect, Seen, kind_code, kind_of, type_code, type_of};
 use super::segment::{SegMeta, SegWriter};
@@ -988,8 +988,9 @@ pub struct Changes {
     /// New entries that answer with a redirect, and the lines of the first few.
     pub redirects_added: u64,
     pub redirect_samples: Vec<String>,
-    /// The store after the run: open entries, listing runs, earliest dropped marks.
+    /// The store after the run: open entries, match-kind counts, listing runs, earliest dropped marks.
     pub open: PerType<u64>,
+    pub by_kind: MatchKindCounts,
     pub listed: PerType<Option<RunRef>>,
     pub dropped_min: PerType<Option<i64>>,
     /// Records the run writes.
@@ -1168,8 +1169,9 @@ impl Join {
         }
     }
 
-    /// An entry that stays open: its dropped mark counts for the expiry sweep.
+    /// An entry that stays open: its dropped mark counts for the expiry sweep and match-kind counts.
     fn stays(&mut self, rec: &Rec) {
+        self.ch.by_kind.add_rec(rec);
         if let Some(d) = rec.dropped {
             let min = &mut self.ch.dropped_min[type_index(rec.rule_type)];
             *min = Some(min.map_or(d.at, |m| m.min(d.at)));
@@ -1308,6 +1310,7 @@ impl Join {
             dropped: None,
             addr: s.addr,
         };
+        self.ch.by_kind.add_rec(&rec);
         self.write(&rec, Some(s.seq))
     }
 

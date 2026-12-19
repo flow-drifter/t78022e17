@@ -105,6 +105,13 @@ pub struct LogRecord {
     pub cold_check: Option<String>,
     /// Only the preview is known (`truncated` or `answer_missing`).
     pub incomplete: bool,
+    /// True when the edge captured this query solely because it matched an active trial while the
+    /// profile's `query_log` did not keep ordinary allowed queries.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trial_only: bool,
+    /// Trial bundle ids that matched this query.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trial_bundles: Vec<String>,
 }
 
 fn parse_json(s: &Option<String>) -> Option<Json> {
@@ -171,7 +178,36 @@ fn record_with_timings(r: &Rec, us: Option<Json>) -> LogRecord {
         trial_check: r.trial_check.clone(),
         cold_check: r.cold_check.clone(),
         incomplete: r.incomplete(),
+        trial_only: r.trial_only,
+        trial_bundles: {
+            let mut out = Vec::new();
+            for t in &r.trials {
+                if !out.contains(&t.bundle) {
+                    out.push(t.bundle.clone());
+                }
+            }
+            out
+        },
     }
+}
+
+fn attach_would_block_trials(p: &Partition, items: &mut [LogRecord]) -> Result<()> {
+    if items.is_empty() || !p.has_table("would_blocks") {
+        return Ok(());
+    }
+    let mut st = p.conn.prepare_cached(
+        "SELECT bundle_id FROM would_blocks WHERE edge_id = ?1 AND boot = ?2 AND seq = ?3 ORDER BY bundle_id",
+    )?;
+    for item in items {
+        let rows = st.query_map(params![item.edge, item.boot, item.seq], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            let b = row?;
+            if !item.trial_bundles.contains(&b) {
+                item.trial_bundles.push(b);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A page of records.
@@ -288,6 +324,9 @@ impl Filters {
         }
         // Half-open, as every range is (A-1): a record at `to` belongs to the next range.
         let mut clause = String::from("WHERE e.ts >= ?1 AND e.ts < ?2");
+        if self.would_block.is_none() && p.has_column("events", "trial_only") {
+            clause.push_str(" AND e.trial_only = 0");
+        }
         let mut args: Vec<Box<dyn rusqlite::ToSql>> = vec![
             Box::new(crate::util::ts(&self.from)),
             Box::new(crate::util::ts(&self.to)),
@@ -678,24 +717,31 @@ pub fn search(
         ));
         let refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
         let recs = record::load(&p, &clause, &refs)?;
+        let start = items.len();
+        let mut hit_limit = false;
+        let mut cursor_rec: Option<Rec> = None;
         for r in recs {
             if items.len() >= limit {
-                // One more exists: the page has a next cursor.
-                let l = last.as_ref().unwrap_or(&r);
-                let c = Cursor {
-                    h: crate::util::ts(&hour_start(&l.time().unwrap_or(hour))),
-                    ts: l.ts.clone(),
-                    e: l.edge.clone(),
-                    b: l.boot.clone(),
-                    s: l.seq,
-                };
-                return Ok(LogPage {
-                    items,
-                    next_cursor: Some(crate::web::api::encode_cursor(&serde_json::to_string(&c)?)),
-                });
+                hit_limit = true;
+                cursor_rec = Some(last.as_ref().unwrap_or(&r).clone());
+                break;
             }
             items.push(record_view(&r));
             last = Some(r);
+        }
+        attach_would_block_trials(&p, &mut items[start..])?;
+        if hit_limit && let Some(l) = cursor_rec {
+            let c = Cursor {
+                h: crate::util::ts(&hour_start(&l.time().unwrap_or(hour))),
+                ts: l.ts.clone(),
+                e: l.edge.clone(),
+                b: l.boot.clone(),
+                s: l.seq,
+            };
+            return Ok(LogPage {
+                items,
+                next_cursor: Some(crate::web::api::encode_cursor(&serde_json::to_string(&c)?)),
+            });
         }
     }
     Ok(LogPage {
@@ -1452,7 +1498,12 @@ pub fn detail(store: &LogStore, core: &Connection, id: &str, now: &str) -> Resul
     };
     let trace = value
         .and_then(|v| picket_api::logs::RequestTrace::from_json(v, us.as_ref()?.get("total")?.as_u64()?));
-    let record = record_with_timings(&r, us);
+    let mut record = record_with_timings(&r, us);
+    for wb in &would_blocks {
+        if !record.trial_bundles.contains(&wb.bundle) {
+            record.trial_bundles.push(wb.bundle.clone());
+        }
+    }
     let facts = crate::unifi::topology::Facts::of(&r);
     let model = crate::config::store::load_model(core)?;
     let context = context(core, &model, &record, &r.versions_json)?;
@@ -1581,6 +1632,9 @@ fn aggregate_into(
     extra: &[&dyn rusqlite::ToSql],
 ) -> Result<()> {
     let mut clause = format!("WHERE ts >= ?1 AND ts <= ?2 {sql_where}");
+    if p.has_column("events", "trial_only") {
+        clause.push_str(" AND trial_only = 0");
+    }
     let mut args: Vec<&dyn rusqlite::ToSql> = Vec::new();
     let from = crate::util::ts(&scope.from);
     let to = crate::util::ts(&scope.to);
@@ -1787,15 +1841,20 @@ fn keys_with_profile(
     profile: &str,
 ) -> Result<HashSet<(Option<String>, String)>> {
     args.push(profile.to_owned());
-    let sql = format!(
-        "SELECT DISTINCT edge_id, coalesce(device, client_ip) FROM events {clause} AND profile = ?{}",
-        args.len()
-    );
     let mut keys = HashSet::new();
     for hour in hours {
         let Some(part) = store.open(hour, false)? else {
             continue;
         };
+        let extra = if part.has_column("events", "trial_only") {
+            " AND trial_only = 0"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT DISTINCT edge_id, coalesce(device, client_ip) FROM events {clause}{extra} AND profile = ?{}",
+            args.len()
+        );
         let mut st = part.conn.prepare(&sql)?;
         let rows = st.query_map(rusqlite::params_from_iter(&args), |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
@@ -1916,9 +1975,14 @@ pub fn devices(store: &LogStore, f: &DeviceFilter) -> Result<(Vec<Device>, bool)
         let Some(p) = store.open(&hour, false)? else {
             continue;
         };
+        let extra = if p.has_column("events", "trial_only") {
+            " AND trial_only = 0"
+        } else {
+            ""
+        };
         let mut st = p.conn.prepare(&format!(
             "SELECT coalesce(device, client_ip), client_ip, edge_id, max(ts), count(*),
-                    sum(decision = 'block') FROM events {clause}
+                    sum(decision = 'block') FROM events {clause}{extra}
              GROUP BY coalesce(device, client_ip), client_ip, edge_id"
         ))?;
         let rows = st.query_map(rusqlite::params_from_iter(&args), |r| {
@@ -2192,6 +2256,9 @@ pub fn summary(
         aggregate_into(&top_tmp, &p, scope, cond, "qname", &[&val])?;
         aggregate_into(&blocked_tmp, &p, scope, &blocked_cond, "qname", &[&val])?;
         let mut clause = format!("WHERE ts >= ?1 AND ts <= ?2 {cond}");
+        if p.has_column("events", "trial_only") {
+            clause.push_str(" AND trial_only = 0");
+        }
         let from = crate::util::ts(&scope.from);
         let to = crate::util::ts(&scope.to);
         let mut args: Vec<&dyn rusqlite::ToSql> = vec![&from, &to, &val];
@@ -2343,8 +2410,10 @@ pub struct TrialCoverage {
     /// Records of the profile in the range core hasn't checked against the bundle yet (A-19):
     /// not analysed yet, or waiting for the bundle's first build. Filled by the API.
     pub records_pending: i64,
-    /// `complete` (every record of the range was checked), `pending` (`records_pending` wait),
-    /// or `unavailable` (the bundle has no build to check against). Filled by the API.
+    /// `complete` (every record of the range was checked), `pending` (`records_pending` wait or an
+    /// edge has not yet published the trial), `partial` (at least one edge omitted the trial due
+    /// to budget), or `unavailable` (the bundle has no build to check against, or no edge could
+    /// collect the trial under `query_log = none`). Filled by the API.
     pub state: String,
 }
 
@@ -2397,6 +2466,28 @@ const TRIAL_CAPS: TrialCaps = TrialCaps {
     devices: MAX_DEVICES,
 };
 
+/// Empty trial results for a window that does not overlap the trial's observation period.
+pub fn empty_trial_results(log: Option<picket_api::edge_config::QueryLog>) -> TrialResults {
+    TrialResults {
+        total: 0,
+        names: Vec::new(),
+        devices: Vec::new(),
+        complete: true,
+        partial: Vec::new(),
+        names_total: Some(0),
+        devices_total: Some(0),
+        unattributed: 0,
+        coverage: TrialCoverage {
+            query_log: log,
+            records_pending: 0,
+            state: "complete".into(),
+        },
+        limits: trial_limits(log),
+        observing_since: None,
+        range: None,
+    }
+}
+
 /// `GET trial-results?profile&bundle&window&edge`; `query_log` is the profile's query log now.
 pub fn trial_results(
     store: &LogStore,
@@ -2437,7 +2528,7 @@ fn trial_results_capped(
         let mut filter = String::from(
             " FROM would_blocks w
              JOIN events e ON e.edge_id = w.edge_id AND e.boot = w.boot AND e.seq = w.seq
-             WHERE e.ts >= ?1 AND e.ts <= ?2 AND e.profile = ?3 AND w.bundle_id = ?4",
+             WHERE e.ts >= ?1 AND e.ts < ?2 AND e.profile = ?3 AND w.bundle_id = ?4",
         );
         if let Some(e) = &scope.edge {
             args.push(e);
@@ -2558,8 +2649,7 @@ fn trial_results_capped(
     })
 }
 
-/// The trial's limits, worded for the profile's query log (#128: `blocked_and_problems` and `none` give
-/// different coverage).
+/// The trial's limits, worded for the profile's query log.
 fn trial_limits(log: Option<picket_api::edge_config::QueryLog>) -> Vec<String> {
     use picket_api::edge_config::QueryLog;
     let coverage = match log {
@@ -2567,16 +2657,16 @@ fn trial_limits(log: Option<picket_api::edge_config::QueryLog>) -> Vec<String> {
             "Query log is All queries: every query is logged, so every query a trial takes is checked."
         }
         Some(QueryLog::BlockedAndProblems) => {
-            "Query log is Blocked and problem queries: core logs blocks, rewrites, REFUSED and firewall SERVFAILs, and allowed queries only after a lookup failure or an unchecked cold lookup, so the trial sees a selective subset of allowed traffic. Few or no matches don't mean the bundle would block little."
+            "Query log is Blocked and problem queries: edges still record queries matching active trial bundles once the trial bundle is built and loaded, without logging unrelated allowed queries, and stop extra collection when the trial ends."
         }
         Some(QueryLog::None) => {
-            "Query log is No queries: core logs none of the profile's new queries, so the trial observes nothing new. No matches don't mean the bundle would block nothing."
+            "Query log is No queries: edges record only queries matching active trial bundles once the trial bundle is built and loaded (unrelated requests remain unlogged), and stop extra collection when the trial ends."
         }
         None => "No such profile: only records already stored are checked.",
     };
     vec![
         coverage.into(),
-        "Results arrive after ingest; records core checked before the bundle went on trial aren't checked again, so the results cover the time it has been on trial.".into(),
+        "Results arrive after ingest and expire under ordinary query-log retention; queries checked before the bundle went on trial aren't checked again, so results cover only the time it has been on trial.".into(),
         "The ladder isn't replayed with the bundle added: a name response checks would still let through counts too, and before-answer lookups are approximated from the logged verdicts.".into(),
     ]
 }
@@ -3214,17 +3304,21 @@ mod trial_tests {
             .collect();
         assert_eq!(reasons, [("names", "row_cap"), ("devices", "row_cap")]);
 
-        // The limits name what the profile's query log lets through.
+        // The limits describe how active trials record matches under restricted logging.
         use picket_api::edge_config::QueryLog;
         let blocked =
             trial_results(&store, "p", "t", &scope, None, Some(QueryLog::BlockedAndProblems)).unwrap();
         assert!(
-            blocked.limits[0].contains("selective subset"),
+            blocked.limits[0].contains("active trial bundles"),
             "{:?}",
             blocked.limits
         );
         let off = trial_results(&store, "p", "t", &scope, None, Some(QueryLog::None)).unwrap();
-        assert!(off.limits[0].contains("observes nothing new"), "{:?}", off.limits);
+        assert!(
+            off.limits[0].contains("unrelated requests remain unlogged"),
+            "{:?}",
+            off.limits
+        );
         assert_eq!(off.coverage.query_log, Some(QueryLog::None));
     }
 }

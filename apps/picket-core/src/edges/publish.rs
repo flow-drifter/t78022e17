@@ -123,6 +123,9 @@ pub struct Published {
     pub missing_verdict_sets: Vec<String>,
     pub missing_secrets: Vec<String>,
     pub unavailable_secrets: Vec<String>,
+    /// Trial bundles that were built but omitted from this edge because they exceeded its
+    /// remaining bundle memory or overlay budget.
+    pub omitted_trials: Vec<String>,
 }
 
 impl Published {
@@ -215,6 +218,7 @@ impl Published {
             envelope: keep_secrets.then(|| self.envelope.clone()).flatten(),
             waiting_for_key: keep_secrets && self.waiting_for_key,
             config_revision: self.config_revision,
+            omitted_trials: self.omitted_trials.clone(),
             decision,
         })
     }
@@ -279,6 +283,8 @@ struct Candidate {
     waiting_for_key: bool,
     /// The configuration revision its config holds ([`Published::config_revision`]).
     config_revision: Option<i64>,
+    /// Trial bundles omitted from this edge because they exceeded remaining memory or overlay budget.
+    omitted_trials: Vec<String>,
     /// Swapped in with the manifest, after the commit ([`Served`]).
     decision: Decision,
 }
@@ -677,12 +683,12 @@ impl Publisher {
     fn hold(
         &self,
         state: &AppState,
-        def: &crate::config::model::EdgeDef,
-        es: &EdgeState,
+        target: (&crate::config::Model, &crate::config::model::EdgeDef, &EdgeState),
         current: Option<&Published>,
         mut decision: Decision,
         retire: &mut Vec<(String, super::render::Retire)>,
     ) -> Option<Candidate> {
+        let (model, def, es) = target;
         let edge = &def.id;
         let (release, install, obsolete) = super::render::release_channel(def, es);
         retire.extend(obsolete.map(|r| (edge.clone(), r)));
@@ -733,6 +739,7 @@ impl Publisher {
                 .clone_from(&es.requests.ap_guard_targets);
             let mut config = (*p.config).clone();
             let mut config_changed = super::render::withdraw_networks(&mut config, es);
+            config_changed |= super::render::withdraw_ended_trials(model, &mut config, &mut manifest.bundles);
             // A held config cannot keep polling a replaced or removed controller while Core
             // rejects its uploads under the new generation.
             if let Some(held_c) = &config.unifi.controller
@@ -911,6 +918,57 @@ impl Publisher {
         })
     }
 
+    fn admit_optional_trials(
+        model: &crate::config::Model,
+        shared: &SharedInputs,
+        resolved: &crate::compiler::budget::Resolved,
+        bundle_heads: &mut BTreeMap<String, String>,
+    ) -> Vec<String> {
+        // Optional trial bundles fit strictly within the remaining edge memory and overlay
+        // budget after mandatory bundles so a trial never holds back or evicts ordinary policy.
+        let mut rem_total = resolved.budget.saturating_sub(resolved.total);
+        let mut rem_overlay = resolved.overlay_budget.saturating_sub(resolved.overlay);
+        let mut omitted_trials = Vec::new();
+        for b in crate::edges::render::edge_trial_bundles(model) {
+            if bundle_heads.contains_key(&b) {
+                continue;
+            }
+            let Some(head) = shared.bundle_heads.get(&b) else {
+                continue;
+            };
+            let sz = shared.head_sizes.get(head).copied().unwrap_or_default();
+            if sz.total() <= rem_total && sz.overlay_bytes <= rem_overlay {
+                rem_total -= sz.total();
+                rem_overlay -= sz.overlay_bytes;
+                bundle_heads.insert(b, head.clone());
+            } else {
+                omitted_trials.push(b);
+            }
+        }
+        omitted_trials
+    }
+
+    fn held_omitted_trials(cand: &Candidate, current: Option<&Published>) -> Vec<String> {
+        // A held edge keeps its previous config (including already-admitted trials),
+        // so do not overwrite omitted_trials with speculative over-budget omissions.
+        let kept_trials: BTreeSet<&str> = cand
+            .r
+            .config
+            .trials
+            .values()
+            .flat_map(|v| v.iter().map(String::as_str))
+            .collect();
+        current
+            .map(|p| {
+                p.omitted_trials
+                    .iter()
+                    .filter(|b| !kept_trials.contains(b.as_str()))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Renders `only` these edges (every edge with `None`) and publishes those whose manifest
     /// changed. Per-edge failures leave the others publishable, then return an error for retry;
     /// failures loading shared inputs or committing the publication still fail the whole pass.
@@ -962,7 +1020,7 @@ impl Publisher {
                 }
             }
             if let Some(decision) = unsupported_edge(&es, def) {
-                self.hold(state, def, &es, None, decision, &mut retire);
+                self.hold(state, (&model, def, &es), None, decision, &mut retire);
                 continue;
             }
             // Bundle heads within the edge's budget (bundles.md §2 Budget).
@@ -993,6 +1051,8 @@ impl Publisher {
             }
             rebase_sets.extend(resolved.rebase_sets.iter().cloned());
             es.bundle_heads = resolved.heads.clone();
+            let omitted_trials =
+                Self::admit_optional_trials(&model, &shared, &resolved, &mut es.bundle_heads);
             let decision = Decision::of_budget(&def.key, current.is_some(), &resolved);
             budgets.push((edge.clone(), resolved));
             let mut cand = match self.build_edge_candidate(
@@ -1008,7 +1068,14 @@ impl Publisher {
                 &mut es,
                 &mut retire,
             ) {
-                Ok(EdgeBuild::Candidate(cand)) => cand,
+                Ok(EdgeBuild::Candidate(mut cand)) => {
+                    cand.omitted_trials = if cand.decision.held.is_some() {
+                        Self::held_omitted_trials(&cand, current.as_deref())
+                    } else {
+                        omitted_trials
+                    };
+                    cand
+                }
                 Ok(EdgeBuild::Held(cand)) => {
                     changed.extend(cand);
                     continue;
@@ -1096,9 +1163,13 @@ impl Publisher {
             }
             // Its first policy waits, but an update can still go out.
             (Some(_), None) => {
-                return Ok(EdgeBuild::Held(
-                    self.hold(ctx.state, ctx.def, es, None, decision, retire),
-                ));
+                return Ok(EdgeBuild::Held(self.hold(
+                    ctx.state,
+                    (ctx.model, ctx.def, es),
+                    None,
+                    decision,
+                    retire,
+                )));
             }
             (None, _) => {
                 es.previous_unifi_controller = ctx.current.and_then(|p| p.config.unifi.controller.clone());
@@ -1123,8 +1194,7 @@ impl Publisher {
                     es.requests.assignment = held_lease;
                     Ok(EdgeBuild::Held(self.hold(
                         ctx.state,
-                        ctx.def,
-                        es,
+                        (ctx.model, ctx.def, es),
                         ctx.current,
                         Decision {
                             held: Some(held),
@@ -1154,6 +1224,7 @@ impl Publisher {
                 wanted_secrets: cand.r.secrets,
                 waiting_for_key: cand.waiting_for_key,
                 config_revision: cand.config_revision,
+                omitted_trials: cand.omitted_trials,
                 ..p.clone()
             };
             cur.objects.insert(cand.edge.clone(), Arc::new(refreshed));
@@ -1205,6 +1276,7 @@ impl Publisher {
                         envelope,
                         waiting_for_key,
                         config_revision,
+                        omitted_trials,
                         decision,
                     } = cand;
                     let body = String::from_utf8(r.config_bytes.clone())
@@ -1254,6 +1326,7 @@ impl Publisher {
                         missing_verdict_sets: r.missing_verdict_sets,
                         missing_secrets: r.missing_secrets,
                         unavailable_secrets: r.unavailable_secrets,
+                        omitted_trials,
                     };
                     name_versions(&tx, &p, &now)?;
                     out.push((p, decision));
@@ -1562,6 +1635,7 @@ fn metadata_changed(p: &Published, cand: &Candidate) -> bool {
         &r.secrets,
         cand.waiting_for_key,
         cand.config_revision,
+        &cand.omitted_trials,
     );
     let was = (
         &p.missing_heads,
@@ -1571,6 +1645,7 @@ fn metadata_changed(p: &Published, cand: &Candidate) -> bool {
         &p.wanted_secrets,
         p.waiting_for_key,
         p.config_revision,
+        &p.omitted_trials,
     );
     now != was
 }
@@ -1668,6 +1743,7 @@ fn candidate(
         envelope,
         waiting_for_key,
         config_revision: None,
+        omitted_trials: Vec::new(),
         decision,
     })
 }
@@ -1790,6 +1866,7 @@ fn load_published(c: &Connection, edge: &str) -> Result<Option<Published>, Strin
         missing_verdict_sets: Vec::new(),
         missing_secrets: Vec::new(),
         unavailable_secrets: Vec::new(),
+        omitted_trials: Vec::new(),
     }))
 }
 
@@ -2605,6 +2682,7 @@ mod tests {
             missing_verdict_sets: Vec::new(),
             missing_secrets: Vec::new(),
             unavailable_secrets: Vec::new(),
+            omitted_trials: Vec::new(),
         };
 
         // 1. Same controller & generation with external rotation (r1 -> r2) while other_sec is

@@ -219,10 +219,10 @@ export const FEED_PROVIDER_LAYERS: Layers = {
  * mode and its expiry move together: `modes.dns` is one leaf.
  */
 export const FEED_LAYERS: Layers = {
-  managed: ["id", "name", "category", "safety_check_against", "enabled", "provider", "file", "format", "system"],
-  sent: ["id", "name", "category", "safety_check_against", "enabled", "format"],
+  managed: ["id", "name", "category", "enabled", "provider", "file", "format", "system"],
+  sent: ["id", "name", "category", "enabled", "format"],
   presetGives: () => false,
-  leaves: ["modes.dns", "modes.ip", "modes.browser"],
+  leaves: ["modes.dns", "modes.ip", "modes.browser", "modes.suricata"],
 };
 
 const isManaged = (layers: Layers, path: string) => layers.managed.some((m) => under(path, m));

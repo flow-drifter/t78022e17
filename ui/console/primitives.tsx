@@ -1,4 +1,13 @@
-import { createContext, useCallback, useId, useRef, useState, type ComponentProps, type ReactNode } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useId,
+  useRef,
+  useState,
+  type ComponentProps,
+  type ReactNode,
+} from "react";
 import { Select } from "@base-ui/react/select";
 import { Popover } from "@base-ui/react/popover";
 import { Tabs } from "@base-ui/react/tabs";
@@ -191,6 +200,7 @@ export function Choice({
   edited?: boolean;
 }) {
   const trigger = useRef<HTMLButtonElement>(null);
+  const clearError = useContext(ClearErrorContext);
   const selected = options.find((opt) => opt.value === value)?.label;
   const items: ChoiceOption[] = create
     ? [...options, { value: "$create", label: <span className="blue">+ Create {newKind(create.page)}</span> }]
@@ -200,6 +210,7 @@ export function Choice({
       modal={false}
       value={inherited !== undefined && selected === undefined ? null : value}
       onValueChange={(v) => {
+        clearError?.();
         if (create && v === "$create") {
           const { open, ...request } = create;
           open({ ...request, select: onChange, trigger });
@@ -284,8 +295,19 @@ export function Toggle({
   edited?: boolean;
 }) {
   const id = useId();
+  const clearError = useContext(ClearErrorContext);
   const control = (
-    <Switch.Root id={help ? id : undefined} aria-label={label} className="switch" {...editMark(edited)} checked={value} onCheckedChange={onChange}>
+    <Switch.Root
+      id={help ? id : undefined}
+      aria-label={label}
+      className="switch"
+      {...editMark(edited)}
+      checked={value}
+      onCheckedChange={(next) => {
+        clearError?.();
+        onChange(next);
+      }}
+    >
       <Switch.Thumb />
     </Switch.Root>
   );
@@ -309,6 +331,7 @@ const panelIcons = {
   Overview: Binoculars,
   Timeline: ChartGantt,
   "Recorded evidence": FileSearch,
+  Coverage: FileSearch,
   History: RotateCcwClock,
   Activity: ChartColumn,
   Performance: Gauge,
@@ -859,5 +882,77 @@ export function InlineEdit({
         />
       )}
     </form>
+  );
+}
+
+/**
+ * Inspector-style overlay dialog for actions with configuration inputs. Awaits async `apply`
+ * handlers and keeps the panel open when an error is thrown so `InlineEdit` renders the message.
+ */
+export function PanelAction({
+  label,
+  hint,
+  title,
+  submit,
+  children,
+  apply,
+  compact,
+  submitDisabled,
+  icon,
+  onOpen,
+}: ActionProps & { compact?: boolean; submitDisabled?: boolean; onOpen?: () => void }) {
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  return (
+    <Dialog.Root
+      open={open}
+      disablePointerDismissal
+      onOpenChange={(next) => {
+        if (busy && !next) return;
+        if (next) onOpen?.();
+        setOpen(next);
+      }}
+    >
+      <ActionHint hint={hint}>
+        <Dialog.Trigger className={compact ? "text-link" : "action secondary"}>
+          {icon}
+          {label}
+        </Dialog.Trigger>
+      </ActionHint>
+      {open && (
+        <Dialog.Portal container={document.querySelector<HTMLElement>(".console") ?? undefined}>
+          <Dialog.Popup className="inspector dependency action-panel">
+            <div className="panel-head">
+              <Dialog.Title render={<strong />}>{title}</Dialog.Title>
+              <Dialog.Close className="icon" aria-label="Close details" disabled={busy}>
+                <X />
+              </Dialog.Close>
+            </div>
+            <div className="tab-body">
+              <InlineEdit
+                dirty
+                unsaved={false}
+                submit={submit}
+                submitDisabled={submitDisabled}
+                cancel={() => {
+                  if (!busy) setOpen(false);
+                }}
+                apply={async () => {
+                  setBusy(true);
+                  try {
+                    await apply();
+                    setOpen(false);
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                <div className="section">{children}</div>
+              </InlineEdit>
+            </div>
+          </Dialog.Popup>
+        </Dialog.Portal>
+      )}
+    </Dialog.Root>
   );
 }

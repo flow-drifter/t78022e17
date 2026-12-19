@@ -137,6 +137,12 @@ impl Handler for Feed {
             )?;
             set_off.push(SetOff::FeedSource(id.into()));
             set_off.push(SetOff::FeedEpoch(id.into()));
+        } else if before
+            .feeds
+            .get(id)
+            .is_some_and(|old| old.format != after.feeds[id].format)
+        {
+            crate::feeds::store::set_confirmed_format(tx, id, None)?;
         }
         Ok(())
     }

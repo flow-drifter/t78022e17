@@ -128,9 +128,10 @@ impl Setup {
         assert_eq!(body["profiles"]["p1"]["block"], json!(["b1"]));
         assert!(bundles.contains_key("b1"), "{bundles:?}");
         assert!(
-            !bundles.contains_key("trial-b"),
-            "a trial bundle never reaches an edge"
+            bundles.contains_key("trial-b"),
+            "built trial bundle reaches edge within remaining budget: {bundles:?}"
         );
+        assert_eq!(body["trials"]["p1"], json!(["trial-b"]));
         assert!(body["profiles"]["p1"].get("trial_bundles").is_none());
         s
     }

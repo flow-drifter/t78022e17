@@ -41,7 +41,6 @@ function profileDefaults(): Rec {
   return {
     before_answer_budget_ms: 150,
     block_response: { ttl: 10, type: "null_ip" },
-    browser_list: { enabled: false },
     private_reverse: "nxdomain",
     query_log: "all",
     response_checks: "skip_after_allow",

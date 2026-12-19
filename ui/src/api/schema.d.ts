@@ -693,6 +693,54 @@ export type Applies = {
     reason?: string | null;
 };
 
+/**
+ * One file to add in `POST /feed-providers/{id}/files/apply`.
+ */
+export type ApplyFileAdd = {
+    /**
+     * Optional bundle IDs to attach the created feed to atomically.
+     */
+    bundles?: Array<string>;
+    /**
+     * Optional additional feed settings (e.g. name, category, modes, update_gates).
+     */
+    feed?: unknown;
+    file: string;
+    /**
+     * Optional explicit format (required when content detection is ambiguous or empty).
+     */
+    format?: FeedFormat | null;
+};
+
+/**
+ * Atomic batch Files mutation request (`POST /feed-providers/{id}/files/apply`).
+ */
+export type ApplyFilesRequest = {
+    add?: Array<ApplyFileAdd>;
+    ignore?: Array<string>;
+    /**
+     * Optional single prospective inclusion glob pattern (`""` clears globs; `None` keeps current).
+     */
+    inclusion_pattern?: string | null;
+    /**
+     * Existing feed IDs owned by this provider to remove explicitly.
+     */
+    remove?: Array<string>;
+    unignore?: Array<string>;
+};
+
+/**
+ * Result of `POST /feed-providers/{id}/files/apply`.
+ */
+export type ApplyFilesResult = {
+    added: Array<string>;
+    bundles_updated: Array<string>;
+    ignored: Array<string>;
+    outcome: Outcome;
+    removed: Array<string>;
+    unignored: Array<string>;
+};
+
 export type ApproveEdge = {
     name: string;
 };
@@ -1052,13 +1100,6 @@ export type BrowserExtensionBuilds = {
     items: Array<BrowserExtensionBuild>;
 };
 
-export type BrowserList = {
-    /**
-     * Publish this profile's pruned and full browser lists.
-     */
-    enabled?: boolean;
-};
-
 /**
  * How the planning budget shaped a provider's `k` (`KChoice::budget`).
  */
@@ -1162,6 +1203,11 @@ export type BundleDetail = {
     built_at?: string | null;
     bundle: string;
     /**
+     * Deduplicated compiled totals for this bundle across DNS keys, patterns, IP runs, browser
+     * rules, and original Suricata signatures.
+     */
+    compiled_totals: CompiledTotals;
+    /**
      * A block bundle's last tiering dry run: how many blocks of the log window would have
      * come from cold under its proposed split.
      */
@@ -1230,6 +1276,11 @@ export type BundleDetail = {
      * bundle opts into `suricata_rules`.
      */
     suricata_rules_file?: string | null;
+    /**
+     * Build state (`pending`, `building`, `ready`, `failed`) and revision of the generated
+     * Suricata ruleset archive, when `suricata_rules` is enabled.
+     */
+    suricata_rules_state?: SuricataBuildState | null;
     /**
      * Counts and SID block metadata of the last generated Suricata ruleset archive, when built.
      */
@@ -1330,6 +1381,11 @@ export type BundleStatus = {
     building: boolean;
     built_at?: string | null;
     bundle: string;
+    /**
+     * Deduplicated compiled totals for this bundle across DNS keys, patterns, IP runs, browser
+     * rules, and original Suricata signatures.
+     */
+    compiled_totals: CompiledTotals;
     error?: string | null;
     /**
      * When the last build failed (null unless `status` is `failed`).
@@ -1375,6 +1431,11 @@ export type BundleStatus = {
      * bundle opts into `suricata_rules`.
      */
     suricata_rules_file?: string | null;
+    /**
+     * Build state (`pending`, `building`, `ready`, `failed`) and revision of the generated
+     * Suricata ruleset archive, when `suricata_rules` is enabled.
+     */
+    suricata_rules_state?: SuricataBuildState | null;
     /**
      * Counts and SID block metadata of the last generated Suricata ruleset archive, when built.
      */
@@ -1630,6 +1691,22 @@ export type ColdShardVersion = string | [
     string,
     string
 ];
+
+/**
+ * Deduplicated compiled totals for a bundle across DNS keys, patterns, IP runs, browser rules,
+ * and original Suricata signatures.
+ */
+export type CompiledTotals = {
+    browser_rules: number;
+    cold_keys: number;
+    dns_keys: number;
+    hot_keys: number;
+    ip_runs: number;
+    regex_patterns: number;
+    rich_rules: number;
+    suricata_signatures: number;
+    wildcard_patterns: number;
+};
 
 /**
  * The weaker of identity and location.
@@ -3226,14 +3303,22 @@ export type Empty = {
 export type EntityKind = 'edge' | 'profile' | 'upstream' | 'upstream_group' | 'proxy' | 'sqs_queue' | 'trust_store' | 'forward_zone' | 'feed_provider' | 'feed' | 'bundle' | 'lookup_provider' | 'secret' | 'settings';
 
 /**
- * One entry of the feed's accepted version (`feed_entries`): as its latest applied
- * run left it, never an unfinished run's (#185).
+ * One entry of the feed's accepted version (`feed_entries`, or original Suricata signatures
+ * when `rule_type=suricata`): as its latest applied run left it, never an unfinished run's.
  */
 export type EntryView = {
     /**
      * `aggregate` types: when the first applied run without it ran.
      */
     dropped_at?: string | null;
+    /**
+     * Effective rule action: `block`, `allow`, `rewrite`, `badfilter`, or Suricata signature action.
+     */
+    effect: string;
+    /**
+     * `aggregate` types with `expire_after`: when a dropped entry expires.
+     */
+    expires_at?: string | null;
     first_run: number;
     first_seen_at: string;
     flags: number;
@@ -3243,10 +3328,23 @@ export type EntryView = {
     last_seen_at: string;
     line_no?: number | null;
     /**
+     * Whether this record is eligible for a permanent allow rule action.
+     */
+    permanent_allow_eligible: boolean;
+    /**
+     * Canonical forward domain or IPv4 target to allow permanently when `permanent_allow_eligible`
+     * is true (unreversed from storage key order).
+     */
+    permanent_allow_name?: string | null;
+    /**
      * The rule as written, as first seen (shown as text only).
      */
     raw: string;
     rule_type: string;
+    /**
+     * Entry source: `manual` or `provider`.
+     */
+    source: string;
 };
 
 /**
@@ -3482,9 +3580,18 @@ export type EvidenceRecord = {
     targets: Array<string>;
     tc: boolean;
     /**
+     * Trial bundle ids that matched this query.
+     */
+    trial_bundles?: Array<string>;
+    /**
      * When the trial check ran (null before it, or for a record it doesn't check).
      */
     trial_check?: string | null;
+    /**
+     * True when the edge captured this query solely because it matched an active trial while the
+     * profile's `query_log` did not keep ordinary allowed queries.
+     */
+    trial_only?: boolean;
     truncated: boolean;
     ts: string;
     upstream?: unknown;
@@ -3649,7 +3756,6 @@ export type ExportSettings = {
     name?: string;
     provider?: string | null;
     rule_policy?: RulePolicy;
-    safety_check_against?: Array<string> | null;
 };
 
 /**
@@ -3718,11 +3824,30 @@ export type FamilyStatus = {
 };
 
 /**
+ * Long-retention daily feed summary row (`feed_daily_summaries`).
+ */
+export type FeedDailySummary = {
+    active_signatures: number;
+    active_total: number;
+    added: number;
+    applied_runs: number;
+    day: string;
+    feed_id: string;
+    held_runs: number;
+    parse_errors: number;
+    rejected_runs: number;
+    removed: number;
+    updated_at: string;
+};
+
+export type FeedDailySummaryList = Array<FeedDailySummary>;
+
+/**
  * A feed definition. Core stores and validates it; checking and ingest are the
  * feeds module's.
  *
  * Read, it is the effective definition. Saved (`POST`, `PUT`), the body is its intent (#70,
- * `config::feed_live`): its own fields (`id`, `name`, `category`, `safety_check_against`,
+ * `config::feed_live`): its own fields (`id`, `name`, `category`,
  * `enabled`, `format`; `provider` and `file` are read-only) and only the parsing settings and
  * update gates set on it (`format_options`, `rule_policy`, `modes`, `update_gates`, key by
  * key; each rule type's `modes` entry is replaced whole). What it leaves out inherits the
@@ -3747,11 +3872,6 @@ export type FeedDef = {
      */
     provider?: string | null;
     rule_policy?: RulePolicy;
-    /**
-     * Warn bundles to check this feed's entries against where it blocks; null = `["warn-common"]`
-     * for a `security` feed and `[]` otherwise.
-     */
-    safety_check_against?: Array<string> | null;
     /**
      * System feeds can be edited but not deleted (read-only).
      */
@@ -3986,6 +4106,11 @@ export type FeedSim = {
  */
 export type FeedStatus = {
     /**
+     * Active entries broken down by match kind (exact domain, subdomains, pattern, regex,
+     * rewrite, exception, IP literal/range, browser network/cosmetic/other).
+     */
+    active_by_kind: MatchKindCounts;
+    /**
      * Which of its settings do something given its format and modes (A-10), by path
      * (`rule_policy.browser_changes`, `modes.ip`, `format_options.domains_as`, …), each with why
      * not; `GET feed-formats` says what each format holds, for a draft.
@@ -4044,6 +4169,10 @@ export type FeedStatus = {
      */
     next_check?: string | null;
     /**
+     * Active original Suricata signatures stored for this feed (separate from extracted records).
+     */
+    original_signatures: number;
+    /**
      * The learned pattern in words.
      */
     pattern?: string | null;
@@ -4070,7 +4199,8 @@ export type FeedStatus = {
      */
     since_last_change_s?: number | null;
     /**
-     * Entries per rule type, as the latest run that changed them left them.
+     * Entries per rule type in the feed's active version (derived from `feed_store`, independent
+     * of `feed_runs` retention).
      */
     totals: TypeCounts;
     /**
@@ -4120,6 +4250,22 @@ export type FeedsSettings = {
  * The file as it is, no JSON around it: UTF-8 text (a leading BOM is dropped; else 422 naming the first line that isn't), at most the download size cap (feeds.max_download_mib) as sent and decompressed. It may be gzip-compressed (Content-Encoding: gzip). A feed export is imported as JSON, never as a file (422).
  */
 export type FileBody = string;
+
+/**
+ * Result of probing one file of a feed provider to detect its format from content.
+ */
+export type FileFormatProbe = {
+    candidates: Array<string>;
+    detected_format?: string | null;
+    error?: string | null;
+    file: string;
+    /**
+     * `detected`, `empty`, `ambiguous`, `unrecognized`, or `error`.
+     */
+    outcome: string;
+};
+
+export type FileFormatProbeList = Array<FileFormatProbe>;
 
 /**
  * A common prefix of a provider's listing (a folder, with `delimiter=/`).
@@ -4204,6 +4350,10 @@ export type FormatInfo = {
      * The `format_options` it reads.
      */
     options: Array<string>;
+    /**
+     * Whether this format carries original Suricata signatures for `/lists/<bundle>.rules`.
+     */
+    original_signatures: boolean;
     /**
      * The `rule_policy` options it can hold anything for.
      */
@@ -5295,9 +5445,18 @@ export type LogDetail = {
      */
     trace?: RequestTrace | null;
     /**
+     * Trial bundle ids that matched this query.
+     */
+    trial_bundles?: Array<string>;
+    /**
      * When the trial check ran (null before it, or for a record it doesn't check).
      */
     trial_check?: string | null;
+    /**
+     * True when the edge captured this query solely because it matched an active trial while the
+     * profile's `query_log` did not keep ordinary allowed queries.
+     */
+    trial_only?: boolean;
     truncated: boolean;
     ts: string;
     upstream?: unknown;
@@ -5422,9 +5581,18 @@ export type LogRecord = {
     targets: Array<string>;
     tc: boolean;
     /**
+     * Trial bundle ids that matched this query.
+     */
+    trial_bundles?: Array<string>;
+    /**
      * When the trial check ran (null before it, or for a record it doesn't check).
      */
     trial_check?: string | null;
+    /**
+     * True when the edge captured this query solely because it matched an active trial while the
+     * profile's `query_log` did not keep ordinary allowed queries.
+     */
+    trial_only?: boolean;
     truncated: boolean;
     ts: string;
     upstream?: unknown;
@@ -6016,6 +6184,24 @@ export type MatchHow = {
 } | 'pattern' | 'ip_range';
 
 /**
+ * Active open entry counts by match kind, maintained directly on `feed_store` columns so feed
+ * counts are always derived from the active version independent of `feed_runs` retention.
+ */
+export type MatchKindCounts = {
+    browser_cosmetic: number;
+    browser_network: number;
+    browser_other: number;
+    dns_exact: number;
+    dns_exception: number;
+    dns_pattern: number;
+    dns_regex: number;
+    dns_rewrite: number;
+    dns_subdomains: number;
+    ip_literal: number;
+    ip_range: number;
+};
+
+/**
  * The result for one name or address.
  */
 export type MatcherOutcome = 'none' | 'exception' | 'block' | {
@@ -6092,6 +6278,12 @@ export type Modes = {
     browser?: ModeSpec;
     dns?: ModeSpec;
     ip?: ModeSpec;
+    /**
+     * Original Suricata signatures kept for `/lists/<bundle>.rules` (`suricata` feeds only).
+     * Defaults to `replace`; `drop` (ignore) omits original signatures while still keeping
+     * extracted DNS and IP entries according to `dns` and `ip`.
+     */
+    suricata?: ModeSpec;
 };
 
 /**
@@ -6535,7 +6727,7 @@ export type OrdinaryView = {
  */
 export type Outcome = {
     /**
-     * What must now happen for the change to take effect (UI need A-3): null where core did
+     * What must now happen for the change to take effect: null where core did
      * not work it out (a change that never reached the configuration).
      */
     effects?: Effects | null;
@@ -6547,11 +6739,6 @@ export type Outcome = {
      * Feed provider saves: the feeds core created for files its `files` now selects.
      */
     feeds_added?: Array<string>;
-    /**
-     * Feed provider saves: the feeds deleted because `files` or `exclude` stopped selecting
-     * them.
-     */
-    feeds_deleted?: Array<string>;
     id: string;
     /**
      * Warnings about the configuration after the change.
@@ -6756,6 +6943,10 @@ export type PendingUpdate = {
      */
     last_judged?: Resolution | null;
     next: Next;
+    /**
+     * Parse summary (error/warning counts and samples) of the waiting run.
+     */
+    parse?: ParseSummary | null;
     /**
      * Core's reason, in words.
      */
@@ -7216,6 +7407,13 @@ export type Previous = 'version' | 'build' | 'none';
 export type PrivateReverse = 'nxdomain' | 'upstream';
 
 /**
+ * Request body for `POST /feed-providers/{id}/files/probe`.
+ */
+export type ProbeFilesRequest = {
+    files: Array<string>;
+};
+
+/**
  * The colour a profile is shown in wherever it is named. None is a colour a state is shown in
  * (green, amber, red, blue, purple), so a profile never reads as working or failed.
  */
@@ -7239,7 +7437,6 @@ export type ProfileDef = {
      */
     block?: Array<string>;
     block_response?: BlockResponse;
-    browser_list?: BrowserList;
     /**
      * What it is shown in on every page. Nothing but the UI reads it.
      */
@@ -7456,6 +7653,22 @@ export type ProviderCheckView = {
  * One file of a provider (its stored listing, a declared path, or a feed's file) with its feed.
  */
 export type ProviderFile = {
+    /**
+     * Confirmed format persisted for this file, if any.
+     */
+    confirmed_format?: string | null;
+    /**
+     * Candidate formats when ambiguous (e.g. `["plain", "adblock"]`).
+     */
+    detect_candidates: Array<string>;
+    /**
+     * Probe outcome (`detected`, `empty`, `ambiguous`, `unrecognized`), when probed.
+     */
+    detect_outcome?: string | null;
+    /**
+     * Format detected from file content, when probed.
+     */
+    detected_format?: string | null;
     /**
      * The feed that reads it; none: **Add as feed** adds it to `files`.
      */
@@ -8151,23 +8364,34 @@ export type RefItem = {
 };
 
 /**
- * A warn bundle (the Safety checks page).
+ * A reference bundle (the Safety checks page).
  */
 export type ReferenceSafetyFindings = {
     bundle: string;
     /**
-     * The feeds whose `safety_check_against` names this bundle (checked against it where they block).
+     * The feeds eligible for safety checking against this reference bundle via global category
+     * settings (unassigned feeds and feeds in block bundles; excludes self-comparisons and feeds
+     * assigned only to non-block bundles).
      */
     checked_feeds: Array<string>;
     /**
      * The reference bundle's member feeds.
      */
     feeds: Array<string>;
+    /**
+     * True when the newest safety check against this reference bundle was skipped because the
+     * reference bundle exceeded the matcher limit.
+     */
+    incomplete?: boolean;
     name: string;
     /**
      * Open warnings it found (from the compiler).
      */
     open_findings: number;
+    /**
+     * Subset of `checked_feeds` that are not assigned to any bundle.
+     */
+    unassigned_feeds?: Array<string>;
 };
 
 export type ReferenceSafetyFindingsList = Array<ReferenceSafetyFindings>;
@@ -8738,6 +8962,12 @@ export type RunRow = {
      */
     resolution?: Resolution | null;
     /**
+     * Original Suricata signature counts for this run, kept separate from extracted DNS/IP totals.
+     */
+    sig_added?: number;
+    sig_removed?: number;
+    sig_total?: number;
+    /**
      * For a run that applied a held or rejected download (a confirmation or a re-gate): the id
      * that download had while it waited.
      */
@@ -8754,20 +8984,20 @@ export type RunRow = {
 export type RunStatus = 'accepted' | 'held' | 'rejected' | 'entries_expired';
 
 /**
- * One pair of block bundle and warn or allow bundle, and whether its safety check ran (A-42).
+ * One pair of block bundle and warn or allow bundle, and whether its safety check ran.
  */
 export type SafetyCheck = {
     /**
-     * The block bundle whose feeds are checked.
+     * The block bundle whose feeds are checked; null when `unassigned` is true.
      */
-    bundle: string;
+    bundle?: string | null;
     /**
      * When the newest recorded check ended; null when the pair was never checked.
      */
     checked_at?: string | null;
     /**
-     * The block bundle's feeds compared with the reference bundle: against a warn bundle, those
-     * whose `safety_check_against` names it; against an allow bundle, every feed of the block bundle.
+     * The feeds compared with the reference bundle: against a reference bundle, those eligible
+     * under global category settings; against an allow bundle, every feed of the block bundle.
      */
     feeds: Array<string>;
     /**
@@ -8800,10 +9030,32 @@ export type SafetyCheck = {
      */
     reason?: string | null;
     /**
-     * The warn or allow bundle they are checked against.
+     * The reference or allow bundle they are checked against.
      */
     reference: string;
     state: SafetyState;
+    /**
+     * True when this check covers feeds that are not assigned to any bundle.
+     */
+    unassigned?: boolean;
+};
+
+/**
+ * Global safety-check reference bundles per feed category.
+ */
+export type SafetyChecksSettings = {
+    /**
+     * Reference bundles checked against `mixed` feeds (unassigned or in block bundles).
+     */
+    mixed?: Array<string>;
+    /**
+     * Reference bundles checked against `privacy` feeds (unassigned or in block bundles).
+     */
+    privacy?: Array<string>;
+    /**
+     * Reference bundles checked against `security` feeds (unassigned or in block bundles).
+     */
+    security?: Array<string>;
 };
 
 /**
@@ -9164,6 +9416,7 @@ export type Settings = {
      */
     resolver?: Resolver;
     retention?: RetentionSettings;
+    safety_checks?: SafetyChecksSettings;
     web?: WebSettings;
 };
 
@@ -9373,6 +9626,23 @@ export type SettingsPatch = {
          * A duration such as 30s, 2m, 24h, 7d or 1w
          */
         short_term?: Duration | null;
+    };
+    /**
+     * Global safety-check reference bundles per feed category.
+     */
+    safety_checks?: {
+        /**
+         * Reference bundles checked against `mixed` feeds (unassigned or in block bundles).
+         */
+        mixed?: Array<string> | null;
+        /**
+         * Reference bundles checked against `privacy` feeds (unassigned or in block bundles).
+         */
+        privacy?: Array<string> | null;
+        /**
+         * Reference bundles checked against `security` feeds (unassigned or in block bundles).
+         */
+        security?: Array<string> | null;
     };
     web?: {
         /**
@@ -9777,6 +10047,109 @@ export type Summary = {
 };
 
 /**
+ * Build state of a bundle's generated Suricata ruleset archive (surfaced on `BundleStatus`).
+ */
+export type SuricataBuildState = {
+    /**
+     * Last build error when `status == "failed"`. A previous published archive stays available.
+     */
+    error?: string | null;
+    /**
+     * Published bundle head id behind the archive, when built.
+     */
+    head_id?: string | null;
+    /**
+     * Published revision covering the archive and its coverage evidence, present once published.
+     */
+    revision?: string | null;
+    /**
+     * `pending`, `building`, `ready`, or `failed`.
+     */
+    status: string;
+    /**
+     * When the published archive was written.
+     */
+    written_at?: string | null;
+};
+
+/**
+ * One omitted or narrowed rule item returned by `GET /api/ui/v1/bundles/{id}/suricata-coverage`.
+ */
+export type SuricataCoverageItem = {
+    affected_subdomains?: string | null;
+    feed_id: string;
+    feed_name: string;
+    /**
+     * Stable 1-based ordinal within this coverage revision.
+     */
+    id: number;
+    /**
+     * `omitted` or `narrowed`.
+     */
+    kind: string;
+    narrowing_exception?: string | null;
+    narrowing_feed_id?: string | null;
+    narrowing_feed_name?: string | null;
+    reason: string;
+    remaining_scope?: string | null;
+    rule: string;
+};
+
+/**
+ * Server-side filtered and paginated coverage report for one bundle's published Suricata archive.
+ */
+export type SuricataCoveragePage = {
+    bundle_id: string;
+    head_id?: string | null;
+    items: Array<SuricataCoverageItem>;
+    next_cursor?: string | null;
+    purpose: string;
+    revision: string;
+    totals: SuricataCoverageTotals;
+    written_at: string;
+};
+
+/**
+ * Server-side totals for a published Suricata archive's coverage details.
+ */
+export type SuricataCoverageTotals = {
+    /**
+     * Uncapped counts grouped by reason code.
+     */
+    by_reason: {
+        [key: string]: number;
+    };
+    /**
+     * Maximum detail rows stored per revision.
+     */
+    detail_limit: number;
+    /**
+     * Matching stored detail rows for the current filter parameters.
+     */
+    filtered_total: number;
+    /**
+     * Uncapped narrowed rule count in this revision.
+     */
+    narrowed: number;
+    /**
+     * Uncapped omitted rule count in this revision.
+     */
+    omitted: number;
+    /**
+     * Number of stored detail rows retained for this revision (`<= detail_limit`).
+     */
+    stored_details: number;
+    /**
+     * Uncapped total of omitted and narrowed rules in this revision.
+     */
+    total: number;
+    /**
+     * True when the revision exceeded `detail_limit` and stored detail rows were capped.
+     */
+    truncated?: boolean;
+};
+
+/**
  * Statistics stored in `suricata_lists.stats_json` and surfaced via bundle status.
  */
 export type SuricataStats = {
@@ -9975,8 +10348,10 @@ export type TrialCoverage = {
      */
     records_pending: number;
     /**
-     * `complete` (every record of the range was checked), `pending` (`records_pending` wait),
-     * or `unavailable` (the bundle has no build to check against). Filled by the API.
+     * `complete` (every record of the range was checked), `pending` (`records_pending` wait or an
+     * edge has not yet published the trial), `partial` (at least one edge omitted the trial due
+     * to budget), or `unavailable` (the bundle has no build to check against, or no edge could
+     * collect the trial under `query_log = none`). Filled by the API.
      */
     state: string;
 };
@@ -11182,7 +11557,7 @@ export type ListAlertsData = {
         /**
          * An alert kind.
          */
-        kind?: 'dnssec_bogus' | 'upstream_disagrees' | 'category_answered' | 'category_blocked' | 'broad_allow' | 'upstream_invalid_spike' | 'edge_key_mismatch' | 'feed_rules_dropped' | 'feed_redirect_added' | 'ui_auth_failures' | 'edge_offline' | 'edge_update_failed' | 'edge_activation_failed' | 'recovery_unavailable' | 'edge_listener_failed' | 'edge_upstream_down' | 'edge_spool_evicting' | 'edge_memory_low' | 'edge_fw_set_full' | 'edge_fw_repairs' | 'edge_fw_ack_late' | 'edge_fw_drift' | 'edge_helper_unreachable' | 'edge_ssd_unavailable' | 'edge_diag_off_ssd' | 'edge_spool_off_ssd' | 'edge_cold_unchecked' | 'edge_crash_loop' | 'edge_panic' | 'edge_redirect_missing' | 'edge_unifi_conflict' | 'edge_fw_layout_unknown' | 'edge_fw_catch_all' | 'edge_helper_disabled' | 'edge_page_file_refetched' | 'edge_tls_version_refused' | 'edge_firmware_unsupported' | 'edge_firmware_check_failed' | 'edge_secrets_unavailable' | 'edge_oom_killed' | 'edge_unifi_assignment' | 'edge_unifi_nat' | 'edge_unifi_controller' | 'edge_unifi_assignment_conflict' | 'unifi_read_failed' | 'unifi_snapshot_stale' | 'unifi_snapshot_expired' | 'unifi_profile_object' | 'unifi_member_without_client' | 'edge_proxy_unreachable' | 'edge_external_health_failed' | 'edge_external_health_repaired' | 'edge_ap_guard_deploy_failed' | 'guard_missing' | 'network_cleanup_failed' | 'dns_redirect_repaired' | 'temporary_allow_refused' | 'dns_redirect_exposure' | 'proxy_unreachable' | 'release_invalid' | 'feed_provider_down' | 'feed_down' | 'feed_stale' | 'feed_added' | 'sqs_queue_down' | 'feed_provider_listing_incomplete' | 'feed_limit_reached' | 'feed_held' | 'feed_rebuilt' | 'bundle_build_failed' | 'bundle_over_budget' | 'bundle_cold_share' | 'broad_block' | 'allow_override' | 'bundle_guardrail' | 'safety_finding' | 'lookup_provider_down' | 'lookup_provider_auth_failed' | 'lookup_self_test_failed' | 'dnssec_unavailable' | 'crosscheck_paused' | 'lanca_listener_other_root' | 'trust_store_certificate_expiring' | 'trust_store_certificate_expired' | 'attribution_mismatch' | 'attribution_unavailable' | 'wire_mismatch' | 'transition_false_block' | 'transition_false_allow' | 'core_disk_low' | 'alert_evidence_full';
+        kind?: 'dnssec_bogus' | 'upstream_disagrees' | 'category_answered' | 'category_blocked' | 'broad_allow' | 'upstream_invalid_spike' | 'edge_key_mismatch' | 'feed_rules_dropped' | 'feed_redirect_added' | 'ui_auth_failures' | 'edge_offline' | 'edge_update_failed' | 'edge_activation_failed' | 'recovery_unavailable' | 'edge_listener_failed' | 'edge_upstream_down' | 'edge_spool_evicting' | 'edge_memory_low' | 'edge_fw_set_full' | 'edge_fw_repairs' | 'edge_fw_ack_late' | 'edge_fw_drift' | 'edge_helper_unreachable' | 'edge_ssd_unavailable' | 'edge_diag_off_ssd' | 'edge_spool_off_ssd' | 'edge_cold_unchecked' | 'edge_crash_loop' | 'edge_panic' | 'edge_redirect_missing' | 'edge_unifi_conflict' | 'edge_fw_layout_unknown' | 'edge_fw_catch_all' | 'edge_helper_disabled' | 'edge_page_file_refetched' | 'edge_tls_version_refused' | 'edge_firmware_unsupported' | 'edge_firmware_check_failed' | 'edge_secrets_unavailable' | 'edge_oom_killed' | 'edge_unifi_assignment' | 'edge_unifi_nat' | 'edge_unifi_controller' | 'edge_unifi_assignment_conflict' | 'unifi_read_failed' | 'unifi_snapshot_stale' | 'unifi_snapshot_expired' | 'unifi_profile_object' | 'unifi_member_without_client' | 'edge_proxy_unreachable' | 'edge_external_health_failed' | 'edge_external_health_repaired' | 'edge_ap_guard_deploy_failed' | 'guard_missing' | 'network_cleanup_failed' | 'dns_redirect_repaired' | 'temporary_allow_refused' | 'dns_redirect_exposure' | 'proxy_unreachable' | 'release_invalid' | 'feed_provider_down' | 'feed_down' | 'feed_stale' | 'feed_added' | 'sqs_queue_down' | 'feed_provider_listing_incomplete' | 'feed_limit_reached' | 'feed_held' | 'feed_rebuilt' | 'bundle_build_failed' | 'bundle_over_budget' | 'bundle_cold_share' | 'broad_block' | 'allow_override' | 'bundle_guardrail' | 'safety_finding' | 'safety_check_incomplete' | 'lookup_provider_down' | 'lookup_provider_auth_failed' | 'lookup_self_test_failed' | 'dnssec_unavailable' | 'crosscheck_paused' | 'lanca_listener_other_root' | 'trust_store_certificate_expiring' | 'trust_store_certificate_expired' | 'attribution_mismatch' | 'attribution_unavailable' | 'wire_mismatch' | 'transition_false_block' | 'transition_false_allow' | 'core_disk_low' | 'alert_evidence_full';
         /**
          * Items per page (default 100, 1 to 500; else 400).
          */
@@ -12242,6 +12617,70 @@ export type GetBundleStatusResponses = {
 };
 
 export type GetBundleStatusResponse = GetBundleStatusResponses[keyof GetBundleStatusResponses];
+
+export type ListBundleSuricataCoverageData = {
+    body?: never;
+    path: {
+        id: string;
+    };
+    query?: {
+        /**
+         * Opaque pagination cursor from the previous page's `next_cursor`.
+         */
+        cursor?: string;
+        /**
+         * Filter by source feed id.
+         */
+        feed?: string;
+        /**
+         * Filter by coverage kind: `omitted` or `narrowed`.
+         */
+        kind?: string;
+        /**
+         * Page size (default 50, 1 to 500; else 400).
+         */
+        limit?: number;
+        /**
+         * Case-insensitive substring filter over rule text, feed id/name, reason, exception, or subdomains.
+         */
+        q?: string;
+        /**
+         * Filter by exact reason code (e.g. `regex`, `rich_domain`, `descendant_exception`).
+         */
+        reason?: string;
+        /**
+         * Optional coverage revision to pin pagination against; returns `410` if replaced.
+         */
+        revision?: string;
+    };
+    url: '/api/ui/v1/bundles/{id}/suricata-coverage';
+};
+
+export type ListBundleSuricataCoverageErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * The requested archive revision was replaced (version_not_retained)
+     */
+    410: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type ListBundleSuricataCoverageError = ListBundleSuricataCoverageErrors[keyof ListBundleSuricataCoverageErrors];
+
+export type ListBundleSuricataCoverageResponses = {
+    /**
+     * Success
+     */
+    200: SuricataCoveragePage;
+};
+
+export type ListBundleSuricataCoverageResponse = ListBundleSuricataCoverageResponses[keyof ListBundleSuricataCoverageResponses];
 
 export type ListBundleVersionsData = {
     body?: never;
@@ -14153,13 +14592,7 @@ export type PutFeedProvidersData = {
     path: {
         id: string;
     };
-    query?: {
-        /**
-         * Confirms deleting the feeds this edit stops selecting (a change to files or exclude);
-         * without it such a save is refused with 409 naming them.
-         */
-        delete_unselected?: boolean;
-    };
+    query?: never;
     url: '/api/ui/v1/feed-providers/{id}';
 };
 
@@ -14169,7 +14602,7 @@ export type PutFeedProvidersErrors = {
      */
     401: Error;
     /**
-     * `conflict`: the edit stops selecting feeds (the message names them) and delete_unselected wasn't true. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -14494,6 +14927,98 @@ export type AddFeedProviderFileResponses = {
 
 export type AddFeedProviderFileResponse = AddFeedProviderFileResponses[keyof AddFeedProviderFileResponses];
 
+export type ApplyFeedProviderFilesData = {
+    body: ApplyFilesRequest;
+    headers: {
+        'X-Picket-UI': '1';
+        /**
+         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
+         */
+        'X-Picket-Dataset'?: string;
+    };
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/api/ui/v1/feed-providers/{id}/files/apply';
+};
+
+export type ApplyFeedProviderFilesErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     */
+    409: Error;
+    /**
+     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
+     */
+    503: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type ApplyFeedProviderFilesError = ApplyFeedProviderFilesErrors[keyof ApplyFeedProviderFilesErrors];
+
+export type ApplyFeedProviderFilesResponses = {
+    /**
+     * Success
+     */
+    200: ApplyFilesResult;
+};
+
+export type ApplyFeedProviderFilesResponse = ApplyFeedProviderFilesResponses[keyof ApplyFeedProviderFilesResponses];
+
+export type ProbeFeedProviderFilesData = {
+    body: ProbeFilesRequest;
+    headers: {
+        'X-Picket-UI': '1';
+        /**
+         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
+         */
+        'X-Picket-Dataset'?: string;
+    };
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/api/ui/v1/feed-providers/{id}/files/probe';
+};
+
+export type ProbeFeedProviderFilesErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     */
+    409: Error;
+    /**
+     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
+     */
+    503: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type ProbeFeedProviderFilesError = ProbeFeedProviderFilesErrors[keyof ProbeFeedProviderFilesErrors];
+
+export type ProbeFeedProviderFilesResponses = {
+    /**
+     * Success
+     */
+    200: FileFormatProbeList;
+};
+
+export type ProbeFeedProviderFilesResponse = ProbeFeedProviderFilesResponses[keyof ProbeFeedProviderFilesResponses];
+
 export type ListFeedProviderListingData = {
     body?: never;
     path: {
@@ -14688,6 +15213,48 @@ export type ListFeedStatusResponses = {
 
 export type ListFeedStatusResponse = ListFeedStatusResponses[keyof ListFeedStatusResponses];
 
+export type ListFeedSummariesData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Optional feed id filter (for `GET /feed-summaries`).
+         */
+        feed_id?: string;
+        /**
+         * Inclusive start day (`YYYY-MM-DD`).
+         */
+        from?: string;
+        /**
+         * Inclusive end day (`YYYY-MM-DD`).
+         */
+        to?: string;
+    };
+    url: '/api/ui/v1/feed-summaries';
+};
+
+export type ListFeedSummariesErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type ListFeedSummariesError = ListFeedSummariesErrors[keyof ListFeedSummariesErrors];
+
+export type ListFeedSummariesResponses = {
+    /**
+     * Success
+     */
+    200: FeedDailySummaryList;
+};
+
+export type ListFeedSummariesResponse = ListFeedSummariesResponses[keyof ListFeedSummariesResponses];
+
 export type ListFeedsData = {
     body?: never;
     path?: never;
@@ -14819,12 +15386,6 @@ export type ImportNewFeedData = {
          * export's, or than the feed's as it applies: 422 (field rule_policy).
          */
         redirects?: 'drop' | 'keep';
-        /**
-         * The warn bundles to check the feed against, comma-separated (empty: none; left out:
-         * follows the category). Another than an export's, or other than the feed's in any order:
-         * 422 (field safety_check_against).
-         */
-        safety_check_against?: string;
         /**
          * Apply IDNA2008 validation to the feed’s literal hostnames.
          */
@@ -15045,13 +15606,13 @@ export type ListFeedEntriesData = {
          */
         limit?: number;
         /**
-         * A substring of the rule as written.
+         * A substring of the rule as written (supports both literal and defanged indicators).
          */
         q?: string;
         /**
-         * dns, ip or browser.
+         * dns, ip, browser, or suricata (original signatures).
          */
-        rule_type?: 'dns' | 'ip' | 'browser';
+        rule_type?: 'dns' | 'ip' | 'browser' | 'suricata';
     };
     url: '/api/ui/v1/feeds/{id}/entries';
 };
@@ -15244,7 +15805,24 @@ export type AppendFeedLinesData = {
     path: {
         id: string;
     };
-    query?: never;
+    query?: {
+        /**
+         * Expected rule action (`allow` or `block`); validates each appended line as an Adblock rule.
+         */
+        expect_action?: 'allow' | 'block';
+        /**
+         * Comma-separated bundle IDs reviewed by the operator (409 conflict if reach changed).
+         */
+        expect_bundles?: string;
+        /**
+         * Comma-separated profile IDs reviewed by the operator (409 conflict if affected profiles changed).
+         */
+        expect_profiles?: string;
+        /**
+         * Expected rule type (`dns` or `ip`); verifies feed mode and bundle `rule_types`.
+         */
+        expect_rule_type?: 'dns' | 'ip';
+    };
     url: '/api/ui/v1/feeds/{id}/file/lines';
 };
 
@@ -15333,12 +15911,6 @@ export type ImportIntoFeedData = {
          * export's, or than the feed's as it applies: 422 (field rule_policy).
          */
         redirects?: 'drop' | 'keep';
-        /**
-         * The warn bundles to check the feed against, comma-separated (empty: none; left out:
-         * follows the category). Another than an export's, or other than the feed's in any order:
-         * 422 (field safety_check_against).
-         */
-        safety_check_against?: string;
         /**
          * Apply IDNA2008 validation to the feed’s literal hostnames.
          */
@@ -15693,6 +16265,50 @@ export type GetFeedStatusResponses = {
 };
 
 export type GetFeedStatusResponse = GetFeedStatusResponses[keyof GetFeedStatusResponses];
+
+export type GetFeedSummariesData = {
+    body?: never;
+    path: {
+        id: string;
+    };
+    query?: {
+        /**
+         * Optional feed id filter (for `GET /feed-summaries`).
+         */
+        feed_id?: string;
+        /**
+         * Inclusive start day (`YYYY-MM-DD`).
+         */
+        from?: string;
+        /**
+         * Inclusive end day (`YYYY-MM-DD`).
+         */
+        to?: string;
+    };
+    url: '/api/ui/v1/feeds/{id}/summaries';
+};
+
+export type GetFeedSummariesErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type GetFeedSummariesError = GetFeedSummariesErrors[keyof GetFeedSummariesErrors];
+
+export type GetFeedSummariesResponses = {
+    /**
+     * Success
+     */
+    200: FeedDailySummaryList;
+};
+
+export type GetFeedSummariesResponse = GetFeedSummariesResponses[keyof GetFeedSummariesResponses];
 
 export type ListForwardZonesData = {
     body?: never;
@@ -20396,6 +21012,9 @@ export interface components {
     ApGuardDeployState: ApGuardDeployState;
     ApGuardResult: ApGuardResult;
     Applies: Applies;
+    ApplyFileAdd: ApplyFileAdd;
+    ApplyFilesRequest: ApplyFilesRequest;
+    ApplyFilesResult: ApplyFilesResult;
     ApproveEdge: ApproveEdge;
     ArchiveRefusal: ArchiveRefusal;
     Area: Area;
@@ -20419,7 +21038,6 @@ export interface components {
     BreakerSettings: BreakerSettings;
     BrowserExtensionBuild: BrowserExtensionBuild;
     BrowserExtensionBuilds: BrowserExtensionBuilds;
-    BrowserList: BrowserList;
     BudgetFit: BudgetFit;
     BuildQueued: BuildQueued;
     BuiltMatch: BuiltMatch;
@@ -20445,6 +21063,7 @@ export interface components {
     CheckViewPage: CheckViewPage;
     ClientView: ClientView;
     ColdShardVersion: ColdShardVersion;
+    CompiledTotals: CompiledTotals;
     Confidence: Confidence;
     ConfigChange: ConfigChange;
     ConfigChangePage: ConfigChangePage;
@@ -20538,6 +21157,8 @@ export interface components {
     FailMode: FailMode;
     Family: Family;
     FamilyStatus: FamilyStatus;
+    FeedDailySummary: FeedDailySummary;
+    FeedDailySummaryList: FeedDailySummaryList;
     FeedDef: FeedDef;
     FeedDefPage: FeedDefPage;
     FeedDraft: FeedDraft;
@@ -20556,6 +21177,8 @@ export interface components {
     FeedsAt: FeedsAt;
     FeedsSettings: FeedsSettings;
     FileBody: FileBody;
+    FileFormatProbe: FileFormatProbe;
+    FileFormatProbeList: FileFormatProbeList;
     FilePrefix: FilePrefix;
     FileSelect: FileSelect;
     FirewallSettings: FirewallSettings;
@@ -20657,6 +21280,7 @@ export interface components {
     MacFrom: MacFrom;
     Match: Match;
     MatchHow: MatchHow;
+    MatchKindCounts: MatchKindCounts;
     MatcherOutcome: MatcherOutcome;
     MatcherStage: MatcherStage;
     MetricSeries: MetricSeries;
@@ -20727,6 +21351,7 @@ export interface components {
     PreviewView: PreviewView;
     Previous: Previous;
     PrivateReverse: PrivateReverse;
+    ProbeFilesRequest: ProbeFilesRequest;
     ProfileColour: ProfileColour;
     ProfileDef: ProfileDef;
     ProfileDefPage: ProfileDefPage;
@@ -20819,6 +21444,7 @@ export interface components {
     RunRow: RunRow;
     RunStatus: RunStatus;
     SafetyCheck: SafetyCheck;
+    SafetyChecksSettings: SafetyChecksSettings;
     SafetyFinding: SafetyFinding;
     SafetyFindingCounts: SafetyFindingCounts;
     SafetyFindingKind: SafetyFindingKind;
@@ -20859,6 +21485,10 @@ export interface components {
     StatusView: StatusView;
     StoreCoverage: StoreCoverage;
     Summary: Summary;
+    SuricataBuildState: SuricataBuildState;
+    SuricataCoverageItem: SuricataCoverageItem;
+    SuricataCoveragePage: SuricataCoveragePage;
+    SuricataCoverageTotals: SuricataCoverageTotals;
     SuricataStats: SuricataStats;
     TempAllowEvent: TempAllowEvent;
     TempAllowView: TempAllowView;
@@ -20957,6 +21587,7 @@ export interface operations {
   listBundlePublicSuffixRules: { method: "GET"; data: ListBundlePublicSuffixRulesData; response: ListBundlePublicSuffixRulesResponse };
   listBundleSafetyFindings: { method: "GET"; data: ListBundleSafetyFindingsData; response: ListBundleSafetyFindingsResponse };
   getBundleStatus: { method: "GET"; data: GetBundleStatusData; response: GetBundleStatusResponse };
+  listBundleSuricataCoverage: { method: "GET"; data: ListBundleSuricataCoverageData; response: ListBundleSuricataCoverageResponse };
   listBundleVersions: { method: "GET"; data: ListBundleVersionsData; response: ListBundleVersionsResponse };
   listConfigChanges: { method: "GET"; data: ListConfigChangesData; response: ListConfigChangesResponse };
   getConfigIssues: { method: "GET"; data: GetConfigIssuesData; response: GetConfigIssuesResponse };
@@ -21010,11 +21641,14 @@ export interface operations {
   getFeedProviderDiscoveries: { method: "GET"; data: GetFeedProviderDiscoveriesData; response: GetFeedProviderDiscoveriesResponse };
   reviewFeedProviderDiscoveries: { method: "POST"; data: ReviewFeedProviderDiscoveriesData; response: ReviewFeedProviderDiscoveriesResponse };
   addFeedProviderFile: { method: "POST"; data: AddFeedProviderFileData; response: AddFeedProviderFileResponse };
+  applyFeedProviderFiles: { method: "POST"; data: ApplyFeedProviderFilesData; response: ApplyFeedProviderFilesResponse };
+  probeFeedProviderFiles: { method: "POST"; data: ProbeFeedProviderFilesData; response: ProbeFeedProviderFilesResponse };
   listFeedProviderListing: { method: "GET"; data: ListFeedProviderListingData; response: ListFeedProviderListingResponse };
   getFeedProviderResolved: { method: "GET"; data: GetFeedProviderResolvedData; response: GetFeedProviderResolvedResponse };
   listFeedProviderSkipped: { method: "GET"; data: ListFeedProviderSkippedData; response: ListFeedProviderSkippedResponse };
   getFeedProviderStatus: { method: "GET"; data: GetFeedProviderStatusData; response: GetFeedProviderStatusResponse };
   listFeedStatus: { method: "GET"; data: ListFeedStatusData; response: ListFeedStatusResponse };
+  listFeedSummaries: { method: "GET"; data: ListFeedSummariesData; response: ListFeedSummariesResponse };
   listFeeds: { method: "GET"; data: ListFeedsData; response: ListFeedsResponse };
   createFeeds: { method: "POST"; data: CreateFeedsData; response: CreateFeedsResponse };
   importNewFeed: { method: "POST"; data: ImportNewFeedData; response: ImportNewFeedResponse };
@@ -21037,6 +21671,7 @@ export interface operations {
   discardFeedRun: { method: "POST"; data: DiscardFeedRunData; response: DiscardFeedRunResponse };
   getFeedSchedule: { method: "GET"; data: GetFeedScheduleData; response: GetFeedScheduleResponse };
   getFeedStatus: { method: "GET"; data: GetFeedStatusData; response: GetFeedStatusResponse };
+  getFeedSummaries: { method: "GET"; data: GetFeedSummariesData; response: GetFeedSummariesResponse };
   listForwardZones: { method: "GET"; data: ListForwardZonesData; response: ListForwardZonesResponse };
   createForwardZones: { method: "POST"; data: CreateForwardZonesData; response: CreateForwardZonesResponse };
   deleteForwardZones: { method: "DELETE"; data: DeleteForwardZonesData; response: DeleteForwardZonesResponse };

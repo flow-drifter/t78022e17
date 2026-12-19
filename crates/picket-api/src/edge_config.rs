@@ -37,6 +37,11 @@ pub struct EdgeConfig {
     /// when one of its profile's checks takes it, and nothing for a profile not listed.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub checks: BTreeMap<String, ProfileChecks>,
+    /// Ready trial bundles per profile: evaluated on answered queries for observation only (never
+    /// altering DNS replies, firewall entries or block metrics) so trial hits are captured even
+    /// when a profile's `query_log` is restricted.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub trials: BTreeMap<String, Vec<String>>,
     pub upstreams: BTreeMap<String, Upstream>,
     pub upstream_groups: BTreeMap<String, UpstreamGroup>,
     /// Only the proxies the upstream groups this edge runs route through (#66; decision record

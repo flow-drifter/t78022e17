@@ -323,13 +323,15 @@ async fn wire_check_mismatches_examples_and_releases() {
     );
 }
 
-/// Trial bundles (core.md §6): would-blocks on the query name, a CNAME target and an answer
-/// address; an exception inside the trial bundle; no alert and no EdgeConfig change; a trial
-/// enabled while records await their first check; the trial view.
+/// Trial bundles: would-blocks on the query name, a CNAME target and an answer address; an
+/// exception inside the trial bundle; no alert; queries from before a trial starts are never
+/// matched retroactively; stopping and restarting a trial constrains results to the new
+/// observation period.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn trial_bundles_would_block() {
-    let s = Setup::new(None).await;
-    let now = Timestamp::now() - jiff::SignedDuration::from_secs(30);
+    let time = picket_core::clock::ManualTime::new();
+    let s = Setup::new_at(None, &time).await;
+    let now = time.now();
     let mut cname = s.q("b-t", 2, now, "chain.example", "allow", Value::Null);
     cname["cname"] = json!(["x.trial.example"]);
     let mut addr = s.q("b-t", 3, now, "addr.example", "allow", Value::Null);
@@ -356,6 +358,7 @@ async fn trial_bundles_would_block() {
     ])
     .await;
     s.drain().await;
+    time.advance(std::time::Duration::from_secs(1));
     let rows: Vec<(i64, String, String)> = {
         let p =
             s.c.dir
@@ -468,9 +471,18 @@ async fn trial_bundles_would_block() {
     assert_eq!(v["unattributed"], 0);
     assert_eq!(v["coverage"]["query_log"], "all");
 
-    // A trial bundle added while a record waits for its first check is checked against it.
-    s.post(vec![s.q("b-t", 9, now, "ads.example", "allow", Value::Null)])
-        .await;
+    // A query logged before a trial starts must NOT be matched retroactively when the trial begins.
+    let before_b1 = now;
+    s.post(vec![s.q(
+        "b-t",
+        9,
+        before_b1,
+        "ads.example",
+        "allow",
+        Value::Null,
+    )])
+    .await;
+    time.advance(std::time::Duration::from_secs(1));
     put_entity(
         &s.c,
         "profiles",
@@ -481,11 +493,75 @@ async fn trial_bundles_would_block() {
     s.drain().await;
     assert_eq!(
         s.part::<i64>(
-            now,
+            before_b1,
             "SELECT count(*) FROM would_blocks WHERE seq = 9 AND bundle_id = 'b1'"
+        ),
+        0,
+        "queries before trial start must not match retroactively"
+    );
+
+    // Queries after the trial started DO match and appear in /trial-results.
+    let after_b1 = time.now();
+    s.post(vec![s.q(
+        "b-t",
+        10,
+        after_b1,
+        "ads.example",
+        "allow",
+        Value::Null,
+    )])
+    .await;
+    s.drain().await;
+    time.advance(std::time::Duration::from_secs(1));
+    assert_eq!(
+        s.part::<i64>(
+            after_b1,
+            "SELECT count(*) FROM would_blocks WHERE seq = 10 AND bundle_id = 'b1'"
         ),
         1
     );
+    let (st, res1) = get(&s.c, "/trial-results?profile=p1&bundle=b1&window=1h").await;
+    assert_eq!(st, 200, "{res1}");
+    assert_eq!(res1["total"], 1, "{res1}");
+
+    // Stopping and restarting a trial constrains /trial-results to the restarted observation window.
+    put_entity(
+        &s.c,
+        "profiles",
+        "p1",
+        json!({"id": "p1", "name": "p1", "block": [], "trial_bundles": ["trial-b"]}),
+    )
+    .await;
+    time.advance(std::time::Duration::from_secs(1));
+    put_entity(
+        &s.c,
+        "profiles",
+        "p1",
+        json!({"id": "p1", "name": "p1", "block": [], "trial_bundles": ["trial-b", "b1"]}),
+    )
+    .await;
+    let (st, res_restarted) = get(&s.c, "/trial-results?profile=p1&bundle=b1&window=1h").await;
+    assert_eq!(st, 200, "{res_restarted}");
+    assert_eq!(
+        res_restarted["total"], 0,
+        "pre-restart matches must not leak into restarted trial observation period: {res_restarted}"
+    );
+    let after_restart = time.now();
+    s.post(vec![s.q(
+        "b-t",
+        11,
+        after_restart,
+        "ads.example",
+        "allow",
+        Value::Null,
+    )])
+    .await;
+    s.drain().await;
+    time.advance(std::time::Duration::from_secs(1));
+    let (st, res_after) = get(&s.c, "/trial-results?profile=p1&bundle=b1&window=1h").await;
+    assert_eq!(st, 200, "{res_after}");
+    assert_eq!(res_after["total"], 1, "{res_after}");
+
     // A window past the query-log retention is refused.
     let (st, _) = get(&s.c, "/trial-results?profile=p1&bundle=trial-b&window=96h").await;
     assert_eq!(st, 400);
@@ -1888,4 +1964,183 @@ async fn retro_match_alerts_each_device_on_its_edge() {
             assert_eq!(ctx["source_addr"], json!("192.0.2.12"), "{v}");
         }
     }
+}
+
+/// Trial-only records sent by an edge under restricted logging carry their overlapping trial IDs
+/// on one record, are counted once per trial in `/trial-results`, never enter ordinary lookup/retro
+/// pipelines, and `observing_since` stays durable in `profile_trials` even after `config_changes`
+/// retention deletes history.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trial_only_records_stay_out_of_ordinary_pipeline_and_profile_trials_is_durable() {
+    let s = Setup::new(None).await;
+    // Add a second trial bundle t2 overlapping with trial-b on `trial.example`.
+    manual_feed(&s.c, "ft2", json!({})).await;
+    save(&s.c, "ft2", "||trial.example^\n").await;
+    put_entity(
+        &s.c,
+        "bundles",
+        "t2",
+        json!({"id": "t2", "name": "t2", "feeds": [{"feed": "ft2"}]}),
+    )
+    .await;
+    let t2_head = build(&s.c, "t2").await.unwrap();
+    let (_, tb_st) = get(&s.c, "/bundles/trial-b/status").await;
+    let tb_head = tb_st["head"].as_str().unwrap().to_string();
+    let (_, mut p1) = get(&s.c, "/profiles/p1").await;
+    p1["query_log"] = json!("none");
+    p1["trial_bundles"] = json!(["trial-b", "t2"]);
+    put_entity(&s.c, "profiles", "p1", p1).await;
+
+    // Delete config_changes to prove `profile_trials` provides durable `observing_since`.
+    s.c.state
+        .db
+        .write(|db| {
+            db.execute("DELETE FROM config_changes", [])?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+
+    let now = Timestamp::now();
+    let mut rec = s.q("b-to", 1, now, "trial.example", "allow", Value::Null);
+    rec["trial_only"] = json!(true);
+    rec["trials"] = json!([
+        {"bundle": "trial-b", "head": tb_head, "stage": "query", "key": "trial.example"},
+        {"bundle": "t2", "head": t2_head, "stage": "query", "key": "trial.example"}
+    ]);
+    s.post(vec![rec]).await;
+    s.drain().await;
+
+    // 1. Ordinary GET /logs, GET /logs/totals, GET /top, and GET /devices exclude trial_only rows.
+    let (st, ordinary_page) = get(&s.c, "/logs?qname=trial.example&match=exact").await;
+    assert_eq!(st, 200, "{ordinary_page}");
+    assert_eq!(
+        ordinary_page["items"].as_array().unwrap().len(),
+        0,
+        "trial_only record must not leak into ordinary GET /logs: {ordinary_page}"
+    );
+    let (st, totals) = get(&s.c, "/logs/totals?profile=p1").await;
+    assert_eq!(st, 200, "{totals}");
+    assert_eq!(
+        totals["total"], 0,
+        "trial_only must not inflate ordinary totals: {totals}"
+    );
+    let (st, top_allowed) = get(&s.c, "/top?kind=allowed&window=1h").await;
+    assert_eq!(st, 200, "{top_allowed}");
+    assert!(
+        !top_allowed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["key"] == "trial.example"),
+        "trial_only must not leak into top allowed: {top_allowed}"
+    );
+
+    // 2. Querying explicitly with `would_block=trial-b` returns the trial_only record with both trial_bundles.
+    let (st, page) = get(&s.c, "/logs?qname=trial.example&match=exact&would_block=trial-b").await;
+    assert_eq!(st, 200, "{page}");
+    let items = page["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{page}");
+    assert_eq!(items[0]["trial_only"], true);
+    let mut tbs: Vec<&str> = items[0]["trial_bundles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    tbs.sort();
+    assert_eq!(tbs, vec!["t2", "trial-b"]);
+
+    // 3. Counted once per trial in GET /trial-results, with durable observing_since.
+    for bid in ["trial-b", "t2"] {
+        let (st, tr) = get(&s.c, &format!("/trial-results?profile=p1&bundle={bid}&window=1h")).await;
+        assert_eq!(st, 200, "{tr}");
+        assert_eq!(tr["total"], 1, "{bid}: {tr}");
+        assert!(
+            tr["observing_since"].is_string(),
+            "observing_since must survive config_changes deletion for {bid}: {tr}"
+        );
+    }
+
+    // 4. An edge record referencing a pruned/unknown head preserves the original edge head with
+    //    incomplete attribution instead of substituting the current head.
+    let missing_head = "f".repeat(64);
+    let mut rec_old = s.q(
+        "b-to",
+        2,
+        now + jiff::SignedDuration::from_millis(1),
+        "other-missing.example",
+        "allow",
+        Value::Null,
+    );
+    rec_old["trial_only"] = json!(true);
+    rec_old["trials"] = json!([
+        {"bundle": "trial-b", "head": missing_head, "stage": "cname", "key": "old.alias.example"}
+    ]);
+    s.post(vec![rec_old]).await;
+    s.drain().await;
+    let wb_row: (String, String, String, String) = s
+        .c
+        .state
+        .logs
+        .writer()
+        .store()
+        .open(&now, false)
+        .unwrap()
+        .unwrap()
+        .conn
+        .query_row(
+            "SELECT head_id, key, stage, status FROM would_blocks WHERE boot = 'b-to' AND seq = 2 AND bundle_id = 'trial-b'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        wb_row,
+        (
+            missing_head,
+            "old.alias.example".into(),
+            "cname".into(),
+            "incomplete".into()
+        )
+    );
+
+    // 5. Stopping `t2` rejects late/post-stop edge trial matches with `ts` after the stop.
+    let (_, mut p1_stop) = get(&s.c, "/profiles/p1").await;
+    p1_stop["trial_bundles"] = json!(["trial-b"]);
+    put_entity(&s.c, "profiles", "p1", p1_stop).await;
+    let after_stop = Timestamp::now() + jiff::SignedDuration::from_millis(10);
+    let mut rec_late = s.q("b-to", 3, after_stop, "post-stop.example", "allow", Value::Null);
+    rec_late["trial_only"] = json!(true);
+    rec_late["trials"] = json!([
+        {"bundle": "t2", "head": t2_head, "stage": "query", "key": "post-stop.example"}
+    ]);
+    s.post(vec![rec_late]).await;
+    s.drain().await;
+    let late_count: i64 =
+        s.c.state
+            .logs
+            .writer()
+            .store()
+            .open(&after_stop, false)
+            .unwrap()
+            .unwrap()
+            .conn
+            .query_row(
+                "SELECT count(*) FROM would_blocks WHERE boot = 'b-to' AND seq = 3 AND bundle_id = 't2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+    assert_eq!(late_count, 0, "post-stop r.trials entry must not be counted");
+
+    // 6. Trial-only records must NOT populate ordinary lookup_q / q_meta tables.
+    let ordinary_tbls: i64 = s.part(
+        now,
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('lookup_q', 'q_meta')",
+    );
+    assert_eq!(
+        ordinary_tbls, 0,
+        "trial_only record must not populate lookup_q or q_meta"
+    );
 }

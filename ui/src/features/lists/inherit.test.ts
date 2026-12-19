@@ -249,14 +249,14 @@ describe("declared leaves (#70: a feed provider's trigger, a feed's modes)", () 
   });
 
   it("sends a feed's own fields and the settings set here, never its provider or file", () => {
-    const values = { id: "f", name: "F", format: "plain", category: "security", enabled: true, provider: "p", file: "x", system: false, safety_check_against: null, update_gates: { max_change_ratio: 0.2, min_entries: 1 }, modes: { dns: { mode: "aggregate", expire_after: "7d" } } };
+    const values = { id: "f", name: "F", format: "plain", category: "security", enabled: true, provider: "p", file: "x", system: false, update_gates: { max_change_ratio: 0.2, min_entries: 1 }, modes: { dns: { mode: "aggregate", expire_after: "7d" } } };
     expect(intentOf(values, ["modes.dns", "update_gates.max_change_ratio"], FEED_LAYERS)).toEqual({ id: "f", name: "F", format: "plain", category: "security", enabled: true, update_gates: { max_change_ratio: 0.2 }, modes: { dns: { mode: "aggregate", expire_after: "7d" } } });
   });
 });
 
 describe("a stored intent compared with what a save sends (#70)", () => {
   it("normalises empty managed fields as intentOf sends them, so an untouched one is no change", () => {
-    const stored = { id: "f", name: "F", safety_check_against: null, format: "plain" };
+    const stored = { id: "f", name: "F", format: "plain" };
     const sent = intentOf(stored, [], FEED_LAYERS);
     expect(storedIntent(stored, FEED_LAYERS)).toEqual(sent);
     const provider = { id: "p", name: "P", module: "http", files: [], exclude: [] };

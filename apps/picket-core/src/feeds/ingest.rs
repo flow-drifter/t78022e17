@@ -384,6 +384,9 @@ pub(super) struct Parsed {
     drops: Vec<(String, String)>,
     /// A `misp-warninglist` file's list `type`.
     pub(super) misp_type: Option<String>,
+    /// Original Suricata signatures deduplicated by `(gid, sid)` when `format == suricata` and
+    /// `modes.suricata != drop`.
+    pub(super) suricata_sigs: BTreeMap<(u32, u32), picket_rules::suricata::OriginalSignature>,
 }
 
 /// The file as the parser reads it, reporting the bytes read to the job ([`Msg::Progress`]),
@@ -590,6 +593,14 @@ fn parse_thread(
             return Err(format!("cannot stage the file's dates: {e}").into());
         }
     }
+    let mut suricata_sigs = BTreeMap::new();
+    if params.format == crate::config::model::FeedFormat::Suricata && params.suricata_mode() != Mode::Drop {
+        let max_line_len = cfg.max_line_len;
+        let parsed_sigs =
+            open().and_then(|r| super::suricata_sigs::parse_from_reader_with_limit(r, max_line_len));
+        file_failed()?;
+        suricata_sigs = parsed_sigs.map_err(|e| ParseFailed::read(&e))?;
+    }
     let collapse = stage
         .finish()
         .map_err(|e| format!("cannot stage the file's rules: {e}"))?;
@@ -599,6 +610,7 @@ fn parse_thread(
         counts,
         drops,
         misp_type,
+        suricata_sigs,
     })
 }
 
@@ -758,6 +770,14 @@ struct Run {
     /// True when `Collapse` streamed directly into `Join` without a `staged-*.tmp` spool, so
     /// the entry-count gates run in [`IngestJob::joined`] using `Joined::staged_by_type`.
     streamed: bool,
+    /// Staged original Suricata signatures for this run (when `format == suricata` and not `drop`).
+    staged_sigs: BTreeMap<(u32, u32), picket_rules::suricata::OriginalSignature>,
+    /// Original Suricata signatures of the held run being compared against.
+    held_sigs: Option<BTreeMap<(u32, u32), picket_rules::suricata::OriginalSignature>>,
+    /// Original Suricata signature diff against active signatures (for gates and non-applied rows).
+    sig_diff: super::suricata_sigs::SigDiff,
+    /// When a later download on a confirmed-format feed fails format compatibility verification.
+    format_mismatch: Option<String>,
 }
 
 enum Phase {
@@ -956,7 +976,9 @@ impl IngestJob {
             {
                 return Ok(false);
             }
-            Work::Expire if !self.expiry_candidates(&params, now) => return Ok(false),
+            Work::Expire if !expiry_candidates(&self.state, &self.feed, &params, now).await => {
+                return Ok(false);
+            }
             _ => {}
         }
         // A new id for every run, a confirmation or re-gate of a waiting run too: ids follow the
@@ -1030,17 +1052,43 @@ impl IngestJob {
                 // The feed's store: created with its first run (a feed created again after a
                 // deletion gets a new one; the deleted feed's is closed).
                 let dir = control::ensure_store(&tx, &feed2)?.dir;
+                let confirmed_fmt = store::confirmed_format(&tx, &feed2)?;
                 tx.commit()?;
-                Ok(Some((id, attempts, dir, def, import)))
+                Ok(Some((id, attempts, dir, def, import, confirmed_fmt)))
             })
             .await?;
-        let Some((run_id, attempts, dir, def, import)) = run_id else {
+        let Some((run_id, attempts, dir, def, import, confirmed_fmt)) = run_id else {
             tracing::info!(feed = %self.feed, kind = self.work.kind(),
                 "the feed was deleted or its source changed since this run was queued; nothing to do");
             return Ok(false);
         };
         self.guard.set_run(run_id);
         let params = IngestParams::of(&def);
+        // Reject incompatible downloaded content on a confirmed-format provider feed without
+        // replacing active data, on both fresh downloads and any subsequent re-evaluation.
+        let mut format_mismatch = None;
+        if matches!(
+            self.work,
+            Work::Download(_) | Work::Confirm { .. } | Work::Regate { .. } | Work::Accept { .. }
+        ) && !def.is_manual()
+            && confirmed_fmt.as_deref() == Some(def.format.as_str())
+            && let Some(b3) = blob.as_ref()
+        {
+            let dd = self.state.data_dir.clone();
+            let b3_clone = b3.clone();
+            let expected = params.rules_format();
+            let check = tokio::task::spawn_blocking(move || -> anyhow::Result<Result<(), String>> {
+                Ok(picket_rules::detect::check_compatible_reader(expected, || {
+                    crate::blobs::open_text(&dd, &b3_clone)
+                        .map(std::io::BufReader::new)
+                        .map_err(std::io::Error::other)
+                })?)
+            })
+            .await??;
+            if let Err(reason) = check {
+                format_mismatch = Some(reason);
+            }
+        }
         // The earlier read's refusal stands (a fast rejection); else this transaction's.
         let import = import.map(|(row, refusal)| {
             if stale_import.is_none() {
@@ -1095,6 +1143,10 @@ impl IngestJob {
             prev_params: None,
             prev_misp_type: None,
             streamed: false,
+            staged_sigs: BTreeMap::new(),
+            held_sigs: None,
+            sig_diff: super::suricata_sigs::SigDiff::default(),
+            format_mismatch,
         });
         Ok(true)
     }
@@ -1115,18 +1167,6 @@ impl IngestJob {
         }
     }
 
-    /// True when an expiry sweep has something to close: an open `aggregate` entry dropped at or
-    /// before its type's cut-off. The store keeps the earliest dropped mark per rule type.
-    fn expiry_candidates(&self, params: &IngestParams, now: Timestamp) -> bool {
-        let Some(view) = self.state.entries.registry().live(&self.feed) else {
-            return false;
-        };
-        expiry_cutoffs(params, now)
-            .iter()
-            .zip(view.dropped_min)
-            .any(|(cut, min)| cut.zip(min).is_some_and(|(cut, min)| min <= cut))
-    }
-
     /// A parser thread reading blob `b3` with the run's parameters into a stage of its own.
     fn parser(&self, b3: &str, run: &Run) -> Parser {
         let reg = self.state.entries.registry();
@@ -1142,6 +1182,12 @@ impl IngestJob {
 
     /// Outcome decided by the parse-error and entry-count gates before comparing changes.
     fn first_gate_outcome(&self, run: &Run) -> Option<Outcome> {
+        if let Some(reason) = &run.format_mismatch {
+            return Some(Outcome::Rejected {
+                gate: "format_mismatch",
+                reason: reason.clone(),
+            });
+        }
         let import = matches!(self.work, Work::Import { .. });
         match &self.work {
             Work::Expire => Some(Outcome::Applied),
@@ -1153,7 +1199,7 @@ impl IngestJob {
                 &run.params.update_gates,
                 run.manual || import,
                 &run.parse,
-                run.staged_totals.total(),
+                run.staged_totals.total().max(run.staged_sigs.len() as u64),
             ) {
                 Verdict::Reject { gate, reason } => Some(Outcome::Rejected { gate, reason }),
                 Verdict::Hold { reason } => Some(Outcome::Held(reason)),
@@ -1288,7 +1334,32 @@ impl IngestJob {
     }
 
     async fn after_count_applied(&mut self, run: &mut Run) -> Result<Phase> {
-        if let Some(reason) = gates::drop_gate(&run.params.update_gates, &run.vs_applied, &run.ratio_base) {
+        if run.params.format == FeedFormat::Suricata {
+            let feed = self.feed.clone();
+            let mode = run.params.suricata_mode();
+            let staged_keys: Vec<(u32, u32)> = run.staged_sigs.keys().copied().collect();
+            run.sig_diff = self
+                .state
+                .db
+                .read(move |c| {
+                    Ok::<_, anyhow::Error>(super::suricata_sigs::compute_diff(c, &feed, mode, &staged_keys)?)
+                })
+                .await?;
+        }
+        let drop_reason = gates::drop_gate(&run.params.update_gates, &run.vs_applied, &run.ratio_base)
+            .or_else(|| {
+                (run.params.suricata_mode() != Mode::Drop)
+                    .then(|| {
+                        gates::suricata_drop_gate(
+                            &run.params.update_gates,
+                            run.sig_diff.added,
+                            run.sig_diff.removed,
+                            run.sig_diff.prev_total,
+                        )
+                    })
+                    .flatten()
+            });
+        if let Some(reason) = drop_reason {
             self.decided(run, Outcome::Rejected { gate: "drop", reason });
             return self.after_gates(run).await;
         }
@@ -1296,7 +1367,20 @@ impl IngestJob {
             self.decided(run, Outcome::Applied);
             return self.after_gates(run).await;
         }
-        match gates::change_gate(&run.params.update_gates, &run.vs_applied, &run.ratio_base) {
+        let change_reason = gates::change_gate(&run.params.update_gates, &run.vs_applied, &run.ratio_base)
+            .or_else(|| {
+                (run.params.suricata_mode() != Mode::Drop)
+                    .then(|| {
+                        gates::suricata_change_gate(
+                            &run.params.update_gates,
+                            run.sig_diff.added,
+                            run.sig_diff.removed,
+                            run.sig_diff.prev_total,
+                        )
+                    })
+                    .flatten()
+            });
+        match change_reason {
             None => {
                 self.decided(run, Outcome::Applied);
                 self.after_gates(run).await
@@ -1338,10 +1422,20 @@ impl IngestJob {
     /// download cannot be read): decide.
     async fn after_count_held(&mut self, ch: Option<Changes>) -> Result<Phase> {
         let mut run = self.run.take().context("no run")?;
+        let sigs_within_held = match (&run.held_sigs, run.params.suricata_mode()) {
+            (Some(held_sigs), mode) if mode != Mode::Drop => {
+                let (sa, sr) = super::suricata_sigs::diff_staged(mode, &run.staged_sigs, held_sigs);
+                gates::suricata_change_gate(&run.params.update_gates, sa, sr, held_sigs.len() as u64)
+                    .is_none()
+            }
+            _ => true,
+        };
         let within_held = ch
             .as_ref()
-            .is_some_and(|ch| gates::change_gate(&run.params.update_gates, ch, &run.held_totals).is_none());
+            .is_some_and(|ch| gates::change_gate(&run.params.update_gates, ch, &run.held_totals).is_none())
+            && sigs_within_held;
         run.vs_held = ch;
+        run.held_sigs = None;
         let reason = run.ratio_reason.take().unwrap_or_default();
         let o = self.hold_outcome(&mut run, reason, within_held);
         self.decided(&mut run, o);
@@ -1548,10 +1642,20 @@ impl IngestJob {
         let read_head = run.view.as_ref().map_or(0, |v| v.head_run);
         let work_is_expire = matches!(self.work, Work::Expire);
         let entries_changed = applied && (added.total() > 0 || removed.total() > 0 || work_is_expire);
-        let head = Head {
+        let suricata_format = run.params.format == FeedFormat::Suricata;
+        let suricata_mode = run.params.suricata_mode();
+        let suricata_expire_cutoff = run
+            .params
+            .suricata_expire_after()
+            .map(|d| ts(&crate::util::window_start(self.state.clock.now(), d)));
+        let staged_sigs = std::mem::take(&mut run.staged_sigs);
+        let run_sig_diff = run.sig_diff;
+        let run_ts = ts(&run.run_time);
+        let base_head = Head {
             run: u64::try_from(run.run_id)?,
             changed: entries_changed,
             open: changes.open,
+            by_kind: changes.by_kind,
             listed: changes.listed,
             dropped_min: changes.dropped_min,
         };
@@ -1586,7 +1690,7 @@ impl IngestJob {
                 }),
             ),
             Work::Confirm { at, .. } => (None, None, None, Some(ts(at)), None),
-            Work::Regate { .. } | Work::Accept { .. } => (None, None, None, None, None),
+            Work::Regate { .. } | Work::Accept { .. } => (None, None, None, applied.then(|| ts(&now)), None),
             // An import is never the provider's `last` nor confirmed (feeds.md §4).
             // Record `run.run_time` (the `RunRef.at` stamped onto its entries) so full-loss
             // recovery restores the exact `last_seen_at`.
@@ -1691,6 +1795,7 @@ impl IngestJob {
             self.work,
             Work::Download(_) | Work::Confirm { .. } | Work::Regate { .. } | Work::Accept { .. }
         );
+        let confirms_format = accepts_version || matches!(self.work, Work::Reingest);
         let judged_waiting = matches!(
             self.work,
             Work::Confirm { .. } | Work::Regate { .. } | Work::Accept { .. }
@@ -1755,6 +1860,37 @@ impl IngestJob {
                 if publish.is_some() && stores.is_damaged(dir) {
                     anyhow::bail!("the feed's store waits for its rebuild");
                 }
+                let (sig_added, sig_removed, sig_total, sig_changed) = if applied {
+                    if work_is_expire {
+                        if let Some(cutoff) = &suricata_expire_cutoff {
+                            let (rem, tot) = super::suricata_sigs::expire_in(tx, &feed, cutoff)?;
+                            (0u64, rem, tot, rem > 0)
+                        } else {
+                            let tot = super::suricata_sigs::active_count(tx, &feed)?;
+                            (0u64, 0u64, tot, false)
+                        }
+                    } else if work_is_import {
+                        let tot = super::suricata_sigs::active_count(tx, &feed)?;
+                        (0u64, 0u64, tot, false)
+                    } else if suricata_format {
+                        let (d, changed) = super::suricata_sigs::apply_in(
+                            tx,
+                            &feed,
+                            run_id,
+                            &run_ts,
+                            suricata_mode,
+                            &staged_sigs,
+                        )?;
+                        (d.added, d.removed, d.total, changed)
+                    } else {
+                        let cleared = super::suricata_sigs::clear_in(tx, &feed)?;
+                        (0u64, cleared, 0u64, cleared > 0)
+                    }
+                } else {
+                    (run_sig_diff.added, run_sig_diff.removed, staged_sigs.len() as u64, false)
+                };
+                let mut head = base_head;
+                head.changed |= sig_changed;
                 let store_row = match &publish {
                     Some(p) => Some(control::publish_run(
                         tx,
@@ -1792,7 +1928,7 @@ impl IngestJob {
                             "UPDATE feed_runs SET id = ?2, source_run = ?1, status = ?3, confirmed_at = coalesce(?4, confirmed_at),
                                 added_json = ?5, removed_json = ?6, total_json = ?7, policy_dropped_json = ?8, error = ?9,
                                 params_json = ?10, parse_json = ?11, gate = ?12, first_id = ?13, id_count = ?14,
-                                resolution_json = ?15
+                                resolution_json = ?15, sig_added = ?16, sig_removed = ?17, sig_total = ?18
                              WHERE id = ?1",
                             params![
                                 old,
@@ -1809,14 +1945,18 @@ impl IngestJob {
                                 gate,
                                 first_id,
                                 id_count,
-                                resolution
+                                resolution,
+                                crate::util::sat_i64(sig_added),
+                                crate::util::sat_i64(sig_removed),
+                                crate::util::sat_i64(sig_total),
                             ],
                         )?
                     } else {
                         tx.execute(
                             "UPDATE feed_runs SET status = ?2, added_json = ?3, removed_json = ?4,
                                 total_json = ?5, policy_dropped_json = ?6, error = ?7, params_json = ?8, parse_json = ?9, gate = ?10,
-                                resolution_json = coalesce(?11, resolution_json)
+                                resolution_json = coalesce(?11, resolution_json),
+                                sig_added = ?12, sig_removed = ?13, sig_total = ?14
                              WHERE id = ?1",
                             params![
                                 old,
@@ -1829,7 +1969,10 @@ impl IngestJob {
                                 params_json,
                                 parse_json,
                                 gate,
-                                resolution
+                                resolution,
+                                crate::util::sat_i64(sig_added),
+                                crate::util::sat_i64(sig_removed),
+                                crate::util::sat_i64(sig_total),
                             ],
                         )?
                     };
@@ -1841,8 +1984,8 @@ impl IngestJob {
                     tx.execute(
                         "INSERT INTO feed_runs(id, feed_id, version, updated_at, downloaded_at, confirmed_at, blob, status, added_json,
                             removed_json, total_json, policy_dropped_json, error, kind, params_json, parse_json, gate,
-                            first_id, id_count)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+                            first_id, id_count, sig_added, sig_removed, sig_total)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
                         params![
                             run_id,
                             feed,
@@ -1862,7 +2005,10 @@ impl IngestJob {
                             parse_json,
                             gate,
                             first_id,
-                            id_count
+                            id_count,
+                            crate::util::sat_i64(sig_added),
+                            crate::util::sat_i64(sig_removed),
+                            crate::util::sat_i64(sig_total),
                         ],
                     )?;
                 }
@@ -1892,6 +2038,40 @@ impl IngestJob {
                     store::set_download(tx, &feed, at, expires)?;
                 }
                 let _ = expires_floor;
+                let now_ts = clock.now_ts();
+                let summary_day = now_ts.get(..10).unwrap_or(&now_ts);
+                let active_total_for_summary = if let Some(sr) = &store_row {
+                    sr.open.iter().fold(0u64, |a, b| a.saturating_add(*b))
+                } else {
+                    store::open_totals(tx, &feed)?.total()
+                };
+                let active_sigs_for_summary = if applied {
+                    sig_total
+                } else {
+                    super::suricata_sigs::active_count(tx, &feed)?
+                };
+                let (applied_inc, held_inc, rejected_inc) = match status {
+                    RunStatus::Accepted | RunStatus::EntriesExpired => (1, 0, 0),
+                    RunStatus::Held => (0, 1, 0),
+                    RunStatus::Rejected => (0, 0, 1),
+                };
+                store::upsert_daily_summary(
+                    tx,
+                    &feed,
+                    summary_day,
+                    if applied { added.total() } else { 0 },
+                    if applied { removed.total() } else { 0 },
+                    active_total_for_summary,
+                    active_sigs_for_summary,
+                    applied_inc,
+                    held_inc,
+                    rejected_inc,
+                    parse.errors,
+                    &now_ts,
+                )?;
+                if applied && is_download_feed && confirms_format && source_ok {
+                    store::set_confirmed_format(tx, &feed, Some(run.params.format.as_str()))?;
+                }
                 let held_key = format!("feed_held:{feed}");
                 match status {
                     RunStatus::Accepted => {
@@ -1975,17 +2155,17 @@ impl IngestJob {
                         reg.install(row.view(segs));
                     });
                 }
-                Ok(crate::store::publish::Decision::Publish((ch, bundles, source_ok)))
+                Ok(crate::store::publish::Decision::Publish((ch, bundles, source_ok, sig_changed)))
                 })?;
-                let (ch, bundles, source_ok) = published.value;
+                let (ch, bundles, source_ok, sig_changed) = published.value;
                 alerts.committed(&ch);
                 // On the writer, right after the commit: the UI's `feed_run` notes follow commit
                 // order (`web::events` module docs).
                 coalesced.feed_run(event);
-                Ok::<_, anyhow::Error>((ch, bundles, source_ok))
+                Ok::<_, anyhow::Error>((ch, bundles, source_ok, sig_changed))
             })
             .await;
-        let (ch, bundles, source_ok) = match written {
+        let (ch, bundles, source_ok, sig_changed) = match written {
             Ok(w) => w,
             Err(e) => match e.downcast::<StaleAtPublication>() {
                 Ok(StaleAtPublication(why)) => {
@@ -2018,8 +2198,12 @@ impl IngestJob {
                 .set_floor(&self.feed, super::schedule::expires_floor(downloaded_dt, expires));
         }
         state.alerts.announce(ch);
-        if entries_changed {
+        if entries_changed || sig_changed {
             state.feeds.dirty().mark(&bundles, &self.feed);
+        }
+        if entries_changed && bundles.is_empty() {
+            crate::compiler::warn::unassigned_feed_updated(&crate::compiler::BuildCx::of(&state), &self.feed)
+                .await;
         }
         tracing::info!(feed = %self.feed, run = event_run, status = status.as_str(), kind = kind.as_str(),
             added = added.total(), removed = removed.total(), "feed run stored");
@@ -2052,6 +2236,30 @@ impl IngestJob {
             })
             .await
     }
+}
+
+/// True when an expiry sweep has something to close: an open `aggregate` entry (or original
+/// Suricata signature) dropped at or before its cut-off.
+async fn expiry_candidates(state: &SharedState, feed: &str, params: &IngestParams, now: Timestamp) -> bool {
+    let has_entry_expiry = state.entries.registry().live(feed).is_some_and(|view| {
+        expiry_cutoffs(params, now)
+            .iter()
+            .zip(view.dropped_min)
+            .any(|(cut, min)| cut.zip(min).is_some_and(|(cut, min)| min <= cut))
+    });
+    if has_entry_expiry {
+        return true;
+    }
+    if let Some(d) = params.suricata_expire_after() {
+        let cutoff = ts(&crate::util::window_start(now, d));
+        let f = feed.to_string();
+        return state
+            .db
+            .read(move |c| Ok::<_, anyhow::Error>(super::suricata_sigs::has_expired(c, &f, &cutoff)?))
+            .await
+            .unwrap_or(false);
+    }
+    false
 }
 
 /// The cut-off of an expiry sweep per rule type, in microseconds: an `aggregate` entry dropped
@@ -2185,10 +2393,11 @@ impl IngestJob {
         run.parse.misp_type = parsed.misp_type;
         run.policy_counts = parsed.counts;
         run.drops = parsed.drops;
+        run.staged_sigs = parsed.suricata_sigs;
         let reg = self.state.entries.registry();
         let import = matches!(self.work, Work::Import { .. });
         let skip_entry_gates = run.manual || import;
-        let pushed = parsed.collapse.pushed();
+        let pushed = parsed.collapse.pushed().max(run.staged_sigs.len() as u64);
         let ug = &run.params.update_gates;
         // Only stream Collapse -> Join when the pre-join gates (parse_errors, min_entries,
         // max_entries) are provably satisfied before dedup:
@@ -2234,9 +2443,9 @@ impl IngestJob {
                     return Ok(Step::Done);
                 }
                 let run = self.run.as_ref().context("no run")?;
-                self.phase = match &run.blob {
-                    Some(b) => Phase::Parse(self.parser(b, run)),
-                    None => Phase::Gates,
+                self.phase = match (&run.blob, &run.format_mismatch) {
+                    (Some(b), None) => Phase::Parse(self.parser(b, run)),
+                    _ => Phase::Gates,
                 };
                 Ok(Step::More)
             }
@@ -2277,7 +2486,12 @@ impl IngestJob {
                 // Only its entries count: its parse summary and drops are the held run's own.
                 self.phase = match parse_step(&mut p).await {
                     Ok(None) => Phase::ParseHeld(p),
-                    Ok(Some(parsed)) => Phase::CollapseHeld(Box::new(parsed.collapse)),
+                    Ok(Some(parsed)) => {
+                        if let Some(run) = self.run.as_mut() {
+                            run.held_sigs = Some(parsed.suricata_sigs);
+                        }
+                        Phase::CollapseHeld(Box::new(parsed.collapse))
+                    }
                     // A held download that cannot be read can never be compared with: this run
                     // holds afresh, as one beyond the held run's limit does, and supersedes it.
                     Err(e) if e.downcast_ref::<Unreadable>().is_some() => {

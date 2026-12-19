@@ -1,7 +1,8 @@
 //! Published lists served under `/lists/*` on the downloads port and the plain-HTTP downloads
 //! port: browser subscription lists (one per bundle that takes `browser` rules, and two — pruned
-//! and full — per profile with `browser_list` on), raw Suricata feeds, and generated Suricata
-//! dataset ruleset archives.
+//! and full — automatically for each profile whose contributing allow or block bundles supply
+//! browser rules), Suricata original-signature feeds, and generated Suricata dataset ruleset
+//! archives.
 //!
 //! | Module | Job |
 //! |---|---|
@@ -13,7 +14,7 @@
 //!
 //! **Builds** (heavy lane P0, debounced 10 s): a bundle list after a build that read changed
 //! `browser` entries; a profile's lists when one of its bundles' `browser` rules change, or its
-//! allow or block bundles, `browser_list`, or forward zones change. Each build is a [`ListJob`] in
+//! allow or block bundles or forward zones change. Each build is a [`ListJob`] in
 //! bounded steps: a page of rules per step, the pruning check a bundle per step, the list itself a
 //! bounded amount of work per step ([`render`]'s builders), then the files. When only DNS coverage
 //! changes (a profile's browser-relevant membership and rule inputs match the last published full
@@ -42,6 +43,7 @@ pub mod render;
 pub mod rules;
 pub mod serve;
 pub mod suricata;
+pub mod suricata_coverage;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -187,45 +189,94 @@ impl Lists {
                 self.trigger(format!("suricata:{bundle}"));
             }
         }
-        let profiles: Vec<String> = model
+        let profiles: Vec<(String, bool)> = model
             .profiles
             .values()
-            .filter(|p| p.browser_list.enabled)
             .filter(|p| {
-                p.edge
+                !p.trial_bundles.iter().any(|t| t == bundle)
+                    && p.edge
+                        .allow
+                        .iter()
+                        .chain(p.edge.block.iter())
+                        .any(|b| b == bundle)
+            })
+            .map(|p| {
+                let has_browser_bundle = p
+                    .edge
                     .allow
                     .iter()
                     .chain(p.edge.block.iter())
-                    .any(|b| b == bundle)
+                    .filter(|b| !p.trial_bundles.contains(b))
+                    .filter_map(|b| model.bundles.get(b))
+                    .any(|d| Spec::of(d, &model).has_browser_list());
+                (p.id.clone(), has_browser_bundle)
             })
-            .map(|p| p.id.clone())
             .collect();
         if browser_changed {
             self.trigger(format!("bundle:{bundle}"));
-            for p in &profiles {
+            for (p, _) in &profiles {
                 self.trigger(format!("profile:{p}"));
             }
+            return;
         }
+        self.schedule_dns_rebuilds(state, profiles, changed_keys, segments_changed)
+            .await;
+    }
+
+    async fn schedule_dns_rebuilds(
+        &self,
+        state: &SharedState,
+        profiles: Vec<(String, bool)>,
+        changed_keys: Option<&[String]>,
+        segments_changed: bool,
+    ) {
         if let Some(keys) = changed_keys
             && keys.is_empty()
             && !segments_changed
         {
             return;
         }
-        for p in profiles {
-            let touches = match changed_keys {
-                _ if segments_changed => true,
-                None => true,
-                Some(keys) => self
-                    .names
-                    .lock()
-                    .map(|m| m.get(&p).is_some_and(|t| keys.iter().any(|k| t.touched_by(k))))
-                    .unwrap_or(true),
-            };
-            if touches {
-                self.dns_changed(state, &p);
+        let eligible: Vec<String> = profiles
+            .into_iter()
+            .filter_map(|(p, has_browser_bundle)| has_browser_bundle.then_some(p))
+            .collect();
+        if eligible.is_empty() {
+            return;
+        }
+        let (mut to_rebuild, untracked) = self.select_dns_rebuilds(eligible, changed_keys, segments_changed);
+        if !untracked.is_empty() {
+            let published = published_profile_lists(state).await;
+            to_rebuild.extend(untracked.into_iter().filter(|p| published.contains(p)));
+        }
+        for p in to_rebuild {
+            self.dns_changed(state, &p);
+        }
+    }
+
+    fn select_dns_rebuilds(
+        &self,
+        eligible: Vec<String>,
+        changed_keys: Option<&[String]>,
+        segments_changed: bool,
+    ) -> (Vec<String>, Vec<String>) {
+        let Ok(names) = self.names.lock() else {
+            return (eligible, Vec::new());
+        };
+        let mut to_rebuild = Vec::new();
+        let mut untracked = Vec::new();
+        for p in eligible {
+            match names.get(&p) {
+                Some(t) => {
+                    let touches = segments_changed
+                        || changed_keys.is_none_or(|keys| keys.iter().any(|k| t.touched_by(k)));
+                    if touches {
+                        to_rebuild.push(p);
+                    }
+                }
+                None => untracked.push(p),
             }
         }
+        (to_rebuild, untracked)
     }
 
     /// A DNS change for profile `p`'s pruned list: rebuild at most once per recheck interval, no
@@ -349,6 +400,9 @@ pub async fn start(state: &SharedState) -> Result<()> {
     for p in model.profiles.keys() {
         submit(state, &format!("profile:{p}"));
     }
+    for p in stale_profile_lists(state, &model).await {
+        submit(state, &format!("profile:{p}"));
+    }
     remember_digests(state, &model);
     let st = state.clone();
     tokio::spawn(async move {
@@ -362,6 +416,9 @@ pub async fn start(state: &SharedState) -> Result<()> {
                 continue;
             };
             for p in changed_profiles(&st, &model) {
+                st.lists.trigger(format!("profile:{p}"));
+            }
+            for p in stale_profile_lists(&st, &model).await {
                 st.lists.trigger(format!("profile:{p}"));
             }
             // Deleted bundles' lists go; bundles whose browser selection changed rebuild with
@@ -410,7 +467,7 @@ fn profile_digest(model: &Model, p: &crate::config::model::ProfileDef) -> String
         })
         .collect();
     let v = json!({
-        "enabled": p.browser_list.enabled, "allow": p.edge.allow, "block": p.edge.block,
+        "allow": p.edge.allow, "block": p.edge.block,
         "trial": p.trial_bundles, "zones": zones, "bundles": bundles,
     });
     picket_api::ids::object_id(&picket_api::ids::canonical_json(&v))
@@ -482,6 +539,42 @@ fn changed_profiles(state: &SharedState, model: &Model) -> Vec<String> {
     }
     *m = now;
     out
+}
+
+/// Profiles that currently have a published pruned browser list in storage.
+async fn published_profile_lists(state: &SharedState) -> HashSet<String> {
+    state
+        .db
+        .read(|c| {
+            let mut st =
+                c.prepare("SELECT DISTINCT target FROM browser_lists WHERE kind = 'not_covered_by_dns'")?;
+            let v = st
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<HashSet<String>>>()?;
+            Ok::<_, anyhow::Error>(v)
+        })
+        .await
+        .unwrap_or_default()
+}
+
+/// Profile lists whose profile no longer exists in configuration.
+async fn stale_profile_lists(state: &SharedState, model: &Model) -> Vec<String> {
+    let rows: Vec<String> = state
+        .db
+        .read(|c| {
+            let mut st = c.prepare(
+                "SELECT DISTINCT target FROM browser_lists WHERE kind IN ('not_covered_by_dns', 'all')",
+            )?;
+            let v = st
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            Ok::<_, anyhow::Error>(v)
+        })
+        .await
+        .unwrap_or_default();
+    rows.into_iter()
+        .filter(|p| !model.profiles.contains_key(p))
+        .collect()
 }
 
 /// Bundle lists whose bundle is gone or no longer takes `browser` rules.
@@ -769,67 +862,13 @@ impl ListJob {
                         Ok::<_, anyhow::Error>((r, done))
                     })
                     .await?;
-                if !done {
-                    LPhase::Read(r2)
+                if done {
+                    self.finish_read_phase(r2).await?
                 } else {
-                    let input_blake3 = r2.input_blake3();
-                    let mut out = r2.out;
-                    if self.key.starts_with("bundle:") {
-                        LPhase::Bundle(Box::new(render::BundleListBuild::new(
-                            self.allow_list,
-                            out.pop().unwrap_or_default(),
-                        )))
-                    } else {
-                        self.full_input_blake3 = input_blake3.clone();
-                        let profile = self.key.trim_start_matches("profile:");
-                        let skip_full = match input_blake3.as_deref() {
-                            Some(fp) => self.can_skip_full(profile, fp).await?,
-                            None => false,
-                        };
-                        self.profile_mode = if skip_full {
-                            render::ProfileBuildMode::PrunedOnly
-                        } else {
-                            render::ProfileBuildMode::Both
-                        };
-                        let block: Vec<Source> = out
-                            .split_off(self.allow_specs.len())
-                            .into_iter()
-                            .flatten()
-                            .collect();
-                        let allow: Vec<Source> = out.into_iter().flatten().collect();
-                        self.pending = Some((allow, block));
-                        LPhase::NoPrune { i: 0 }
-                    }
+                    LPhase::Read(r2)
                 }
             }
-            LPhase::NoPrune { i } => {
-                let spec = self
-                    .allow_specs
-                    .iter()
-                    .chain(self.block_specs.iter())
-                    .nth(i)
-                    .cloned();
-                match spec {
-                    Some(s) if !self.dns.no_prune => {
-                        let entries = self.state.entries.clone();
-                        let no = self
-                            .state
-                            .db
-                            .read(move |c| prevents_pruning(c, &entries, &s))
-                            .await?;
-                        self.dns.no_prune |= no;
-                        LPhase::NoPrune { i: i + 1 }
-                    }
-                    _ => {
-                        let (allow, block) = self.pending.take().unwrap_or_default();
-                        LPhase::Profile(Box::new(render::ProfileListBuild::with_mode(
-                            allow,
-                            block,
-                            self.profile_mode,
-                        )))
-                    }
-                }
-            }
+            LPhase::NoPrune { i } => self.step_no_prune_phase(i).await?,
             LPhase::Bundle(mut b) => {
                 if b.step(render::STEP_WORK) {
                     self.write_bundle(b.finish()).await?;
@@ -838,27 +877,7 @@ impl ListJob {
                     LPhase::Bundle(b)
                 }
             }
-            LPhase::Profile(b) => {
-                let carry = std::mem::take(&mut self.dns);
-                let keys = self.state.keys.clone();
-                let (b, carry, done) = self
-                    .state
-                    .db
-                    .read(move |c| {
-                        let mut b = b;
-                        let mut dns = DbDns::new(c, keys, carry);
-                        let done = b.step(&mut dns, render::STEP_WORK);
-                        Ok::<_, anyhow::Error>((b, dns.s, done))
-                    })
-                    .await?;
-                self.dns = carry;
-                if done {
-                    self.write_profile(b.finish()).await?;
-                    LPhase::Done
-                } else {
-                    LPhase::Profile(b)
-                }
-            }
+            LPhase::Profile(b) => self.step_profile_phase(b).await?,
             LPhase::Done => LPhase::Done,
         };
         Ok(if matches!(self.phase, LPhase::Done) {
@@ -866,6 +885,91 @@ impl ListJob {
         } else {
             Step::More
         })
+    }
+
+    async fn finish_read_phase(&mut self, r2: Box<SourceRead>) -> Result<LPhase> {
+        let input_blake3 = r2.input_blake3();
+        let mut out = r2.out;
+        if self.key.starts_with("bundle:") {
+            return Ok(LPhase::Bundle(Box::new(render::BundleListBuild::new(
+                self.allow_list,
+                out.pop().unwrap_or_default(),
+            ))));
+        }
+        let profile = self.key.trim_start_matches("profile:").to_string();
+        let block: Vec<Source> = out
+            .split_off(self.allow_specs.len())
+            .into_iter()
+            .flatten()
+            .collect();
+        let allow: Vec<Source> = out.into_iter().flatten().collect();
+        if allow.is_empty() && block.is_empty() {
+            self.remove_profile_lists(&profile).await?;
+            return Ok(LPhase::Done);
+        }
+        self.full_input_blake3 = input_blake3.clone();
+        let skip_full = match input_blake3.as_deref() {
+            Some(fp) => self.can_skip_full(&profile, fp).await?,
+            None => false,
+        };
+        self.profile_mode = if skip_full {
+            render::ProfileBuildMode::PrunedOnly
+        } else {
+            render::ProfileBuildMode::Both
+        };
+        self.pending = Some((allow, block));
+        Ok(LPhase::NoPrune { i: 0 })
+    }
+
+    async fn step_no_prune_phase(&mut self, i: usize) -> Result<LPhase> {
+        let spec = self
+            .allow_specs
+            .iter()
+            .chain(self.block_specs.iter())
+            .nth(i)
+            .cloned();
+        match spec {
+            Some(s) if !self.dns.no_prune => {
+                let entries = self.state.entries.clone();
+                let no = self
+                    .state
+                    .db
+                    .read(move |c| prevents_pruning(c, &entries, &s))
+                    .await?;
+                self.dns.no_prune |= no;
+                Ok(LPhase::NoPrune { i: i + 1 })
+            }
+            _ => {
+                let (allow, block) = self.pending.take().unwrap_or_default();
+                Ok(LPhase::Profile(Box::new(render::ProfileListBuild::with_mode(
+                    allow,
+                    block,
+                    self.profile_mode,
+                ))))
+            }
+        }
+    }
+
+    async fn step_profile_phase(&mut self, b: Box<render::ProfileListBuild>) -> Result<LPhase> {
+        let carry = std::mem::take(&mut self.dns);
+        let keys = self.state.keys.clone();
+        let (b, carry, done) = self
+            .state
+            .db
+            .read(move |c| {
+                let mut b = b;
+                let mut dns = DbDns::new(c, keys, carry);
+                let done = b.step(&mut dns, render::STEP_WORK);
+                Ok::<_, anyhow::Error>((b, dns.s, done))
+            })
+            .await?;
+        self.dns = carry;
+        if done {
+            self.write_profile(b.finish()).await?;
+            Ok(LPhase::Done)
+        } else {
+            Ok(LPhase::Profile(b))
+        }
     }
 
     async fn setup_bundle(&mut self, bundle: &str) -> Result<LPhase> {
@@ -891,30 +995,33 @@ impl ListJob {
         Ok(LPhase::Read(Box::new(r)))
     }
 
-    async fn setup_profile(&mut self, profile: &str) -> Result<LPhase> {
-        let model = self.state.config.model().await?;
+    async fn remove_profile_lists(&self, profile: &str) -> Result<()> {
         let pruned_path = format!("lists/profiles/{profile}.txt");
         let full_path = format!("lists/profiles/{profile}-all.txt");
-        let Some(p) = model
-            .profiles
-            .get(profile)
-            .filter(|p| p.browser_list.enabled)
-            .cloned()
-        else {
-            if let Ok(mut m) = self.state.lists.names.lock() {
-                m.remove(profile);
-            }
-            if let Ok(mut m) = self.state.lists.verified_full.lock() {
-                m.remove(profile);
-            }
-            write_lists(
-                &self.state,
-                vec![],
-                vec![],
-                format!("profile/{profile}"),
-                vec![pruned_path, full_path],
-            )
-            .await?;
+        if let Ok(mut m) = self.state.lists.names.lock() {
+            m.remove(profile);
+        }
+        if let Ok(mut m) = self.state.lists.verified_full.lock() {
+            m.remove(profile);
+        }
+        if let Ok(mut m) = self.state.lists.last_dns.lock() {
+            m.remove(profile);
+        }
+        write_lists(
+            &self.state,
+            vec![],
+            vec![],
+            format!("profile/{profile}"),
+            vec![pruned_path, full_path],
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn setup_profile(&mut self, profile: &str) -> Result<LPhase> {
+        let model = self.state.config.model().await?;
+        let Some(p) = model.profiles.get(profile).cloned() else {
+            self.remove_profile_lists(profile).await?;
             return Ok(LPhase::Done);
         };
         let specs = |ids: &[String], action: BundlePurpose| -> Vec<Spec> {
@@ -927,6 +1034,15 @@ impl ListJob {
         };
         self.allow_specs = specs(&p.edge.allow, BundlePurpose::Allow);
         self.block_specs = specs(&p.edge.block, BundlePurpose::Block);
+        let has_browser_sources = self
+            .allow_specs
+            .iter()
+            .chain(self.block_specs.iter())
+            .any(Spec::has_browser_list);
+        if !has_browser_sources {
+            self.remove_profile_lists(profile).await?;
+            return Ok(LPhase::Done);
+        }
         self.dns = DnsCarry {
             allow: self.allow_specs.iter().map(|s| s.id.clone()).collect(),
             block: self.block_specs.iter().map(|s| s.id.clone()).collect(),
@@ -1042,6 +1158,9 @@ impl ListJob {
 
     async fn write_profile(&self, out: render::ProfileLists) -> Result<()> {
         let profile = self.key.trim_start_matches("profile:").to_string();
+        if self.profile_mode == render::ProfileBuildMode::Both && out.full.is_empty() {
+            return self.remove_profile_lists(&profile).await;
+        }
         // Names for DNS-change tracking (reversed, as keys; past the cap, every change).
         let tracked = Tracked::of(out.names.iter());
         if tracked == Tracked::All {

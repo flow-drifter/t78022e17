@@ -22,7 +22,7 @@
 //!
 //! **Feeds** (parsing and update gates; no preset layer):
 //!
-//! - **Own fields**: `id`, `name`, `category`, `safety_check_against`, `enabled`, `provider`,
+//! - **Own fields**: `id`, `name`, `category`, `enabled`, `provider`,
 //!   `file`, `system`, and `format`, which says how the file is read and never inherits.
 //! - **Code defaults**: [`UpdateGates`]' and [`Modes`]' defaults, `format_options` (strict
 //!   hostnames off; for a `plain` feed only, `domains_as: exact`) and the rule policy a manual
@@ -62,19 +62,11 @@ pub const PROVIDER_LEAVES: &[&str] = &["trigger"];
 
 /// A feed's own fields.
 pub const FEED_MANAGED: &[&str] = &[
-    "id",
-    "name",
-    "category",
-    "safety_check_against",
-    "enabled",
-    "provider",
-    "file",
-    "format",
-    "system",
+    "id", "name", "category", "enabled", "provider", "file", "format", "system",
 ];
 
 /// The objects of a feed replaced whole: each rule type's mode and its `expire_after`.
-pub const FEED_LEAVES: &[&str] = &["modes.dns", "modes.ip", "modes.browser"];
+pub const FEED_LEAVES: &[&str] = &["modes.dns", "modes.ip", "modes.browser", "modes.suricata"];
 
 fn split(managed_keys: &[&str], body: &Value) -> (Map<String, Value>, Value) {
     let mut managed = Map::new();

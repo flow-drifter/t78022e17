@@ -30,7 +30,6 @@ export interface DeclaredSettings {
   format_options?: unknown;
   rule_policy?: unknown;
   category?: string;
-  safety_check_against?: unknown;
   misp_type?: string;
 }
 
@@ -244,7 +243,6 @@ function settingsFrom(o: Record<string, unknown> | null): DeclaredSettings | nul
     format_options: o.format_options,
     rule_policy: o.rule_policy,
     category: str(o.category),
-    safety_check_against: o.safety_check_against,
     misp_type: str(o.misp_type),
   };
 }
@@ -371,7 +369,7 @@ export class HeaderReader {
     else if (v === null) return;
     else if (k === "feed") this.out.id = v;
     else if (k === "name" || k === "provider" || k === "format" || k === "category") this.out[k] = v;
-    else if (k === "format_options" || k === "rule_policy" || k === "safety_check_against") {
+    else if (k === "format_options" || k === "rule_policy") {
       try {
         this.out[k] = JSON.parse(v);
       } catch {

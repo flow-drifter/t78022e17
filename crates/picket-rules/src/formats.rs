@@ -485,7 +485,9 @@ pub(crate) fn ip_indicator(range: IpRange) -> Rule {
     }
 }
 
-enum ReadLine {
+/// Result of reading one bounded line via [`read_bounded_line`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadLine {
     Eof,
     Line,
     TooLong,
@@ -493,7 +495,7 @@ enum ReadLine {
 
 /// Reads one line (without its `\n`/`\r\n`) into `buf`, never holding more than `max` bytes: a
 /// longer line is consumed to its end and reported as too long.
-fn read_bounded_line<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>, max: usize) -> io::Result<ReadLine> {
+pub fn read_bounded_line<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>, max: usize) -> io::Result<ReadLine> {
     buf.clear();
     let mut too_long = false;
     let mut any = false;

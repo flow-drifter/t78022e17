@@ -215,7 +215,7 @@ async fn warnings_cover_every_changed_key() {
     let c = core().await;
     save(&c, "manual-warn", "||yyy.example^\n").await;
     build(&c, "warn-common").await;
-    manual_feed(&c, "wf4", json!({"safety_check_against": ["warn-common"]})).await;
+    manual_feed(&c, "wf4", json!({"category": "security"})).await;
     put_entity(
         &c,
         "bundles",
@@ -248,7 +248,7 @@ async fn warnings_cover_every_changed_key() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn warninglist_patterns_and_deep_subdomains_recheck() {
     let c = core().await;
-    manual_feed(&c, "wf", json!({"safety_check_against": ["warn-common"]})).await;
+    manual_feed(&c, "wf", json!({"category": "security"})).await;
     put_entity(
         &c,
         "bundles",

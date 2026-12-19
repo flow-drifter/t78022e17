@@ -59,6 +59,7 @@ export const qk = {
     ["profiles", id, "reach", from, to, edge] as const,
   jobs: ["jobs"] as const,
   browserLists: ["browser-lists"] as const,
+  browserExtension: ["browser-extension"] as const,
   bundleStatus: ["bundles", "status"] as const,
   bundle: (id: string, part: string) => ["bundles", id, part] as const,
   downloadModules: ["modules", "download"] as const,
@@ -80,6 +81,7 @@ export const qk = {
   feedStatus: ["feeds", "status"] as const,
   /** Every feed's status with when each read was sent (`useFeedStatusesRead`): under `feedStatus`, so it refreshes with it. */
   feedStatusRead: ["feeds", "status", "read"] as const,
+  feedFormats: ["feeds", "formats"] as const,
   feed: (id: string, part: string) => ["feeds", id, part] as const,
   /**
    * A manual feed's file (up to the download cap): outside the `feeds` prefix, so the events and
@@ -87,6 +89,7 @@ export const qk = {
    */
   manualFile: (id: string) => ["manual-file", id] as const,
   safety_findings_by_reference: ["safety_findings_by_reference"] as const,
+  trialResults: ["trial-results"] as const,
 };
 
 /**

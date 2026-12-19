@@ -60,6 +60,8 @@ pub fn schedule_in(tx: &rusqlite::Transaction<'_>, now: jiff::Timestamp, feed: &
         params![feed, run, now],
     )?;
     control::close_store(tx, feed, u64::try_from(run)?)?;
+    super::suricata_sigs::clear_in(tx, feed)?;
+    tx.execute("DELETE FROM feed_daily_summaries WHERE feed_id = ?1", [feed])?;
     Ok(())
 }
 

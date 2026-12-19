@@ -133,6 +133,66 @@ fn split_rule(text: &str) -> Option<(Header, Vec<(String, String)>)> {
     Some((head, split_options(body)))
 }
 
+/// One parsed original Suricata signature (kept distinct from extracted DNS/IP entries).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OriginalSignature {
+    /// Generator ID (`gid`, defaults to 1 when omitted).
+    pub gid: u32,
+    /// Signature ID (`sid`, required and non-zero).
+    pub sid: u32,
+    /// Revision (`rev`, defaults to 0 when omitted).
+    pub rev: u32,
+    /// Lowercased Suricata action (`alert`, `drop`, `pass`, etc.).
+    pub action: String,
+    /// Unescaped `msg` option value when present.
+    pub msg: Option<String>,
+    /// Original trimmed rule line as written.
+    pub raw: String,
+}
+
+/// Parses one non-comment line as an original Suricata signature for IDS output.
+///
+/// Returns `None` when the line is not a valid Suricata rule or lacks a valid positive `sid`,
+/// or has an invalid `gid`/`rev`. Preserves all valid Suricata rules regardless of whether
+/// Picket can extract DNS or IP entries from them (including `pass`, `flowbits:isset`,
+/// `flowbits:noalert`, MISP outgoing IP rules, and payload signatures).
+pub fn parse_original_signature(text: &str) -> Option<OriginalSignature> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let ([action, _, _, _, _, _, _], options) = split_rule(trimmed)?;
+    let mut gid: Option<u32> = None;
+    let mut sid: Option<u32> = None;
+    let mut rev: Option<u32> = None;
+    let mut msg: Option<String> = None;
+    for (k, v) in &options {
+        if k.eq_ignore_ascii_case("gid") {
+            gid = Some(v.trim().parse::<u32>().ok()?);
+        } else if k.eq_ignore_ascii_case("sid") {
+            let s = v.trim().parse::<u32>().ok()?;
+            if s == 0 {
+                return None;
+            }
+            sid = Some(s);
+        } else if k.eq_ignore_ascii_case("rev") {
+            rev = Some(v.trim().parse::<u32>().ok()?);
+        } else if k.eq_ignore_ascii_case("msg") && msg.is_none() {
+            let v = v.trim();
+            let unquoted = v.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(v);
+            msg = Some(unquoted.replace("\\;", ";").replace("\\\"", "\""));
+        }
+    }
+    Some(OriginalSignature {
+        gid: gid.unwrap_or(1),
+        sid: sid?,
+        rev: rev.unwrap_or(0),
+        action: action.to_ascii_lowercase(),
+        msg,
+        raw: trimmed.to_string(),
+    })
+}
+
 /// Reads one non-comment line of a `suricata` file (module docs).
 pub(crate) fn suricata_line(text: &str, strict: bool) -> Line {
     let Some(([action, _, src, _, _, dst, _], options)) = split_rule(text) else {

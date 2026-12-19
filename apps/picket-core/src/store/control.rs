@@ -15,7 +15,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
 use super::StoreError;
-use super::feed::{FeedView, PerType, Registry};
+use super::feed::{FeedView, MatchKindCounts, PerType, Registry};
 use super::fs::FsRef;
 use super::record::RunRef;
 use super::segment::{Expect, SegMeta, Segment};
@@ -193,6 +193,7 @@ pub struct StoreRow {
     pub floor_run: u64,
     pub closed_run: Option<u64>,
     pub open: PerType<u64>,
+    pub by_kind: MatchKindCounts,
     pub listed: PerType<Option<RunRef>>,
     pub dropped_min: PerType<Option<i64>>,
     /// Why the store waits for a rebuild, when it does.
@@ -213,6 +214,7 @@ impl StoreRow {
             floor_run: self.floor_run,
             closed_run: self.closed_run,
             open: self.open,
+            by_kind: self.by_kind,
             listed: self.listed,
             dropped_min: self.dropped_min,
         }
@@ -220,7 +222,9 @@ impl StoreRow {
 }
 
 const STORE_COLUMNS: &str = "dir, feed_id, origin_id, first_run, head_run, last_changed_run, floor_run, \
-     closed_run, open_by_type, listed_json, dropped_min_json, damaged";
+     closed_run, open_by_type, listed_json, dropped_min_json, damaged, \
+     dns_exact, dns_subdomains, dns_pattern, dns_regex, dns_rewrite, dns_exception, \
+     ip_literal, ip_range, browser_network, browser_cosmetic, browser_other";
 
 fn store_row(r: &Row<'_>) -> Result<StoreRow> {
     let listed: PerType<Option<(u64, i64)>> = from_json(&r.get::<_, String>(9)?)?;
@@ -234,6 +238,19 @@ fn store_row(r: &Row<'_>) -> Result<StoreRow> {
         floor_run: nat(r.get(6)?)?,
         closed_run: r.get::<_, Option<i64>>(7)?.map(nat).transpose()?,
         open: from_json(&r.get::<_, String>(8)?)?,
+        by_kind: MatchKindCounts {
+            dns_exact: nat(r.get(12)?)?,
+            dns_subdomains: nat(r.get(13)?)?,
+            dns_pattern: nat(r.get(14)?)?,
+            dns_regex: nat(r.get(15)?)?,
+            dns_rewrite: nat(r.get(16)?)?,
+            dns_exception: nat(r.get(17)?)?,
+            ip_literal: nat(r.get(18)?)?,
+            ip_range: nat(r.get(19)?)?,
+            browser_network: nat(r.get(20)?)?,
+            browser_cosmetic: nat(r.get(21)?)?,
+            browser_other: nat(r.get(22)?)?,
+        },
         listed: listed.map(|l| l.map(|(id, at)| RunRef { id, at })),
         dropped_min: from_json(&r.get::<_, String>(10)?)?,
         damaged: r.get(11)?,
@@ -406,6 +423,7 @@ pub struct Head {
     /// that marks member bundles dirty) and should advance `last_changed_run`.
     pub changed: bool,
     pub open: PerType<u64>,
+    pub by_kind: MatchKindCounts,
     pub listed: PerType<Option<RunRef>>,
     pub dropped_min: PerType<Option<i64>>,
 }
@@ -425,10 +443,14 @@ fn write_head(c: &Connection, dir: u64, h: &Head, rebuilt: bool) -> Result<()> {
     } else {
         ""
     };
+    let bk = h.by_kind;
     c.execute(
         &format!(
             "UPDATE feed_store SET head_run = ?2, first_run = CASE first_run WHEN 0 THEN ?2 ELSE first_run END,
-                 open_entries = ?3, open_by_type = ?4, listed_json = ?5, dropped_min_json = ?6{last_changed}{rebuild}
+                 open_entries = ?3, open_by_type = ?4, listed_json = ?5, dropped_min_json = ?6,
+                 dns_exact = ?7, dns_subdomains = ?8, dns_pattern = ?9, dns_regex = ?10,
+                 dns_rewrite = ?11, dns_exception = ?12, ip_literal = ?13, ip_range = ?14,
+                 browser_network = ?15, browser_cosmetic = ?16, browser_other = ?17{last_changed}{rebuild}
              WHERE dir = ?1"
         ),
         params![
@@ -438,6 +460,17 @@ fn write_head(c: &Connection, dir: u64, h: &Head, rebuilt: bool) -> Result<()> {
             to_json(h.open)?,
             to_json(listed)?,
             to_json(h.dropped_min)?,
+            int(bk.dns_exact)?,
+            int(bk.dns_subdomains)?,
+            int(bk.dns_pattern)?,
+            int(bk.dns_regex)?,
+            int(bk.dns_rewrite)?,
+            int(bk.dns_exception)?,
+            int(bk.ip_literal)?,
+            int(bk.ip_range)?,
+            int(bk.browser_network)?,
+            int(bk.browser_cosmetic)?,
+            int(bk.browser_other)?,
         ],
     )?;
     Ok(())
@@ -870,6 +903,7 @@ pub(crate) mod tests {
             run: at,
             changed: true,
             open: [open, 0, 0],
+            by_kind: MatchKindCounts::default(),
             listed: [Some(run(at)), None, None],
             dropped_min: [None, Some(5), None],
         }

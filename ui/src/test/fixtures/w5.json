@@ -90,6 +90,17 @@
    "wide_digest": "0d0fdd2b724e6c8c43a32306514a6924504c69d18fd8509f02cd31160b8d9d73"
   },
   "previous": "version",
+  "compiled_totals": {
+   "dns_keys": 4,
+   "hot_keys": 4,
+   "cold_keys": 0,
+   "wildcard_patterns": 0,
+   "regex_patterns": 0,
+   "rich_rules": 0,
+   "ip_runs": 1,
+   "browser_rules": 0,
+   "suricata_signatures": 0
+  },
   "browser_list": "/lists/b1.txt",
   "rules_file": null,
   "suricata_rules_file": null,

@@ -18,7 +18,7 @@ use rusqlite::{Connection, OpenFlags, ToSql};
 pub const LOGS_DIR: &str = "logs";
 
 /// The log schema version of partitions this release creates (`PRAGMA user_version`).
-pub const LOG_SCHEMA_VERSION: u32 = 11;
+pub const LOG_SCHEMA_VERSION: u32 = 12;
 
 /// The table of `q` records only core's transition replay takes (decision record 0043): the
 /// profile's `query_log` doesn't keep them. Nothing but the replay reads it; its rows go once
@@ -100,6 +100,8 @@ CREATE TABLE IF NOT EXISTS events (
     refusal TEXT,
     device_key TEXT,
     link INTEGER,
+    trial_only INTEGER NOT NULL DEFAULT 0,
+    trials_json TEXT,
     PRIMARY KEY (edge_id, boot, seq)
 );
 CREATE INDEX IF NOT EXISTS events_ts ON events(ts);

@@ -1,28 +1,25 @@
-//! Feed providers (feeds.md, providers.md §2): where feeds come from. Live defaults (#70): the
-//! body is the provider's intent ([`feed_live`]). Its `config` keys and `trigger` are stored as
-//! overrides; the definition is resolved from the code defaults, the feed preset it names and
-//! those overrides.
+//! Feed providers: where feeds come from. Live defaults: the body is the provider's intent
+//! ([`feed_live`]). Its `config` keys and `trigger` are stored as overrides; the definition is
+//! resolved from the code defaults, the feed preset it names and those overrides.
 //!
 //! - **Validation.** The intent resolves against its download module and preset; the module
 //!   normalizes its config (a change is reported as a `converted` warning). Saves are checked
 //!   against the preset ([`Handler::PRESETS`]). Only a save that sets the address or changes the
 //!   preset approves a move of its credentials to another host ([`feed_live::kept_source`]). A
-//!   provider with feeds, or a system provider, can't be deleted. An edit of `files` or
-//!   `exclude` that stops selecting feeds is refused unless the save confirms deleting them
-//!   (`delete_unselected`).
+//!   provider with feeds, or a system provider, can't be deleted. Pattern edits (`files` and
+//!   `exclude`) are prospective: existing feeds stay in place until removed explicitly.
 //! - **Storage.** The `feed_providers` row. A delete takes its state, a preset install waiting
 //!   for its feeds, and the provider's own secrets and maintenance tasks. A new source or route,
 //!   or disabling it, cancels its maintenance tasks.
-//! - **Sets off** (feeds.md §3 "Editing a feed provider"): a new source, route, listing or
-//!   trigger ([`SetOff`]) for the provider and its feeds; a new model epoch for each feed when
-//!   it points elsewhere. A save creates the feeds its `files` now select, and deletes the ones
-//!   it stops selecting, taking them out of their bundles.
+//! - **Sets off:** a new source, route, listing or trigger ([`SetOff`]) for the provider and its
+//!   feeds; a new model epoch for each feed when it points elsewhere. A save creates the feeds its
+//!   `files` now select; existing feeds remain until deleted explicitly.
 
 use anyhow::Result;
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::Value;
 
-use super::{Cascade, Decode, Handler, SaveOpts, Selected, SetOff, object, unresolved};
+use super::{Cascade, Decode, Handler, Selected, SetOff, object, unresolved};
 use crate::config::feed_live;
 use crate::config::model::{EntityKind, FeedProviderDef, Model};
 use crate::config::store::write_feed_provider;
@@ -93,40 +90,6 @@ impl Handler for FeedProvider {
         m.feed_providers.remove(id);
     }
 
-    /// The feeds an edit of `files` or `exclude` stops selecting are deleted with it, once
-    /// confirmed (feeds.md §1), and taken out of their bundles.
-    fn after_save(m: &mut Model, id: &str, opts: SaveOpts, cascade: &mut Cascade) -> CoreResult<()> {
-        let unselected = crate::feeds::select::unselected(m, id);
-        if unselected.is_empty() {
-            return Ok(());
-        }
-        if !opts.delete_unselected {
-            return Err(CoreError::Conflict(format!(
-                "this edit stops selecting feeds {}; they will be deleted: save again with delete_unselected=true to confirm",
-                unselected.join(", ")
-            )));
-        }
-        let mut bundles = std::collections::BTreeSet::new();
-        for f in &unselected {
-            if system::is_system(EntityKind::Feed, f) {
-                return Err(CoreError::Forbidden(format!("feed {f:?} is a system feed")));
-            }
-            m.feeds.remove(f);
-            for (bid, b) in &mut m.bundles {
-                let had = b.feeds.len();
-                b.feeds.retain(|x| &x.feed != f);
-                if b.feeds.len() != had {
-                    bundles.insert(bid.clone());
-                }
-            }
-        }
-        cascade
-            .rewritten
-            .extend(bundles.into_iter().map(|b| (EntityKind::Bundle, b)));
-        cascade.unselected = unselected;
-        Ok(())
-    }
-
     fn write(tx: &Transaction<'_>, m: &Model, id: &str) -> Result<()> {
         write_feed_provider(tx, &m.feed_providers[id])
     }
@@ -163,28 +126,18 @@ impl Handler for FeedProvider {
             route_changed || old.is_some_and(|o| o.module != p.module || o.config != p.config);
         let elsewhere = old.is_some_and(|o| key(o) != key(p));
         if created || source_changed {
-            invalidate_provider_source(tx, id, created, set_off)?;
-            if route_changed {
-                new_route_gen(tx, id, set_off)?;
-            }
-            if elsewhere || reg.get(&p.module).is_some_and(|m| !m.can_list(&p.config)) {
-                // What the old source's listing selected and skipped goes with it: the new
-                // source's first listing (or, for a provider that never lists, the selection
-                // right after) decides them again, so no warning keeps the old source's files.
-                // The last `k` choice replayed the old source's history.
-                tx.execute(
-                    "UPDATE feed_provider_state SET listing_json = NULL, skipped_json = NULL,
-                         capacity_skipped_json = NULL, k_choice_json = CASE WHEN ?2 THEN NULL ELSE k_choice_json END
-                     WHERE provider_id = ?1",
-                    params![id, elsewhere],
-                )?;
-            }
-            for f in after.feeds.values().filter(|f| f.provider.as_deref() == Some(id)) {
-                invalidate_feed_source(tx, &f.id, set_off)?;
-                if elsewhere {
-                    new_model_epoch(tx, now, &f.id, set_off)?;
-                }
-            }
+            persist_source_change(
+                tx,
+                now,
+                after,
+                p,
+                SourceChange {
+                    created,
+                    route_changed,
+                    elsewhere,
+                },
+                set_off,
+            )?;
         }
         let selection_changed = old.is_some_and(|o| o.files != p.files || o.exclude != p.exclude);
         if created || source_changed || selection_changed {
@@ -194,38 +147,7 @@ impl Handler for FeedProvider {
         }
         let module = reg.get(&p.module).filter(|m| m.can_list(&p.config));
         if selection_changed && let Some(m) = module {
-            if crate::feeds::select::stored_listing(tx, id)?.is_none_or(|l| !l.whole) {
-                // Without a whole listing to apply the new patterns to (one limited to the old
-                // ones, or none: a walk that couldn't finish, whose retry delay lives in the
-                // state), list again at once (feeds.md §3: `files` and `exclude` edits apply at
-                // once; providers.md §2).
-                tx.execute(
-                    "UPDATE feed_provider_state SET state_json = NULL, next_check_at = NULL, due_cause = 'edit' WHERE provider_id = ?1",
-                    [id],
-                )?;
-            } else {
-                // A whole listing is kept, but a newer one that couldn't finish may be waiting
-                // for its retry (an older head's listing beside a failed walk at the current
-                // head): the module ends that wait, and the provider lists again at once, so
-                // the edit isn't applied to an obsolete listing alone.
-                let state: Option<String> = tx
-                    .query_row(
-                        "SELECT state_json FROM feed_provider_state WHERE provider_id = ?1",
-                        [id],
-                        |r| r.get(0),
-                    )
-                    .optional()?
-                    .flatten();
-                let cleared = state
-                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                    .and_then(|s| m.state_for_selection_edit(&s));
-                if let Some(new) = cleared {
-                    tx.execute(
-                        "UPDATE feed_provider_state SET state_json = ?2, next_check_at = NULL, due_cause = 'edit' WHERE provider_id = ?1",
-                        params![id, serde_json::to_string(&new)?],
-                    )?;
-                }
-            }
+            persist_selection_edit(tx, id, m.as_ref())?;
         }
         // A disabled provider runs no maintenance: its pending tasks go (a source or route change
         // took them above).
@@ -266,6 +188,10 @@ impl Handler for FeedProvider {
     fn delete_rows(tx: &Transaction<'_>, _now: jiff::Timestamp, id: &str) -> Result<()> {
         tx.execute("DELETE FROM feed_providers WHERE id = ?1", [id])?;
         tx.execute("DELETE FROM feed_provider_state WHERE provider_id = ?1", [id])?;
+        tx.execute(
+            "DELETE FROM feed_provider_file_formats WHERE provider_id = ?1",
+            [id],
+        )?;
         // A preset install waiting for the provider's feeds goes with it, and so do the
         // provider's own secrets and maintenance tasks.
         tx.execute("DELETE FROM preset_pending WHERE provider_id = ?1", [id])?;
@@ -374,5 +300,91 @@ fn new_model_epoch(
         params![feed, crate::util::ts(&now)],
     )?;
     set_off.push(SetOff::FeedEpoch(feed.into()));
+    Ok(())
+}
+
+struct SourceChange {
+    created: bool,
+    route_changed: bool,
+    elsewhere: bool,
+}
+
+fn persist_source_change(
+    tx: &Transaction<'_>,
+    now: jiff::Timestamp,
+    after: &Model,
+    p: &FeedProviderDef,
+    change: SourceChange,
+    set_off: &mut Vec<SetOff>,
+) -> Result<()> {
+    let id = &p.id;
+    let reg = &after.modules.downloads;
+    invalidate_provider_source(tx, id, change.created, set_off)?;
+    if change.route_changed {
+        new_route_gen(tx, id, set_off)?;
+    }
+    if change.elsewhere || reg.get(&p.module).is_some_and(|m| !m.can_list(&p.config)) {
+        // What the old source's listing selected and skipped goes with it: the new
+        // source's first listing (or, for a provider that never lists, the selection
+        // right after) decides them again, so no warning keeps the old source's files.
+        // The last `k` choice replayed the old source's history.
+        tx.execute(
+            "UPDATE feed_provider_state SET listing_json = NULL, skipped_json = NULL,
+                 capacity_skipped_json = NULL, k_choice_json = CASE WHEN ?2 THEN NULL ELSE k_choice_json END
+             WHERE provider_id = ?1",
+            params![id, change.elsewhere],
+        )?;
+        if change.elsewhere {
+            tx.execute(
+                "DELETE FROM feed_provider_file_formats WHERE provider_id = ?1",
+                [id],
+            )?;
+        }
+    }
+    for f in after.feeds.values().filter(|f| f.provider.as_deref() == Some(id)) {
+        invalidate_feed_source(tx, &f.id, set_off)?;
+        if change.elsewhere {
+            new_model_epoch(tx, now, &f.id, set_off)?;
+        }
+    }
+    Ok(())
+}
+
+fn persist_selection_edit(
+    tx: &Transaction<'_>,
+    id: &str,
+    m: &dyn crate::modules::download::DownloadModule,
+) -> Result<()> {
+    if crate::feeds::select::stored_listing(tx, id)?.is_none_or(|l| !l.whole) {
+        // Without a whole listing to apply the new patterns to (one limited to the old
+        // ones, or none: a walk that couldn't finish, whose retry delay lives in the
+        // state), list again at once.
+        tx.execute(
+            "UPDATE feed_provider_state SET state_json = NULL, next_check_at = NULL, due_cause = 'edit' WHERE provider_id = ?1",
+            [id],
+        )?;
+        return Ok(());
+    }
+    // A whole listing is kept, but a newer one that couldn't finish may be waiting
+    // for its retry (an older head's listing beside a failed walk at the current
+    // head): the module ends that wait, and the provider lists again at once, so
+    // the edit isn't applied to an obsolete listing alone.
+    let state: Option<String> = tx
+        .query_row(
+            "SELECT state_json FROM feed_provider_state WHERE provider_id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let cleared = state
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|s| m.state_for_selection_edit(&s));
+    if let Some(new) = cleared {
+        tx.execute(
+            "UPDATE feed_provider_state SET state_json = ?2, next_check_at = NULL, due_cause = 'edit' WHERE provider_id = ?1",
+            params![id, serde_json::to_string(&new)?],
+        )?;
+    }
     Ok(())
 }

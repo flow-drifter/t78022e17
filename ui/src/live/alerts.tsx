@@ -4,13 +4,16 @@ import {
   ArrowUpRight,
   Check,
   FileText,
+  FolderGit2,
   Globe,
   Layers,
+  List,
   Radar,
   RotateCcw,
   Router,
   ScrollText,
   Search,
+  Settings,
   X,
 } from "lucide-react";
 import { errorMessage } from "@/api/errors";
@@ -1030,6 +1033,103 @@ function SecurityAlertSection({
   );
 }
 
+function AlertRelatedItems({
+  alert,
+  edges,
+  providerId,
+  isCrosscheckPaused,
+  go,
+}: Readonly<{
+  alert: Alert;
+  edges: EdgeView[] | undefined;
+  providerId: string | undefined;
+  isCrosscheckPaused: boolean;
+  go: Go;
+}>) {
+  const hasRelated = Boolean(
+    alert.edge ||
+      alert.bundle ||
+      providerId ||
+      isCrosscheckPaused ||
+      alert.feed ||
+      alert.feed_provider ||
+      alert.kind === "safety_check_incomplete",
+  );
+  if (!hasRelated) return null;
+  return (
+    <Section title="Related items">
+      {alert.edge && (
+        <LinkRow
+          go={go}
+          page="unifi"
+          id={alert.edge}
+          label={edgeName(edges, alert.edge)}
+          meta="Gateway"
+          icon={<Router size={16} />}
+        />
+      )}
+      {alert.bundle && (
+        <LinkRow
+          go={go}
+          page="bundles"
+          id={alert.bundle}
+          label={escapeControl(alert.bundle)}
+          meta="Bundle"
+          icon={<Layers size={16} />}
+        />
+      )}
+      {providerId && (
+        <LinkRow
+          go={go}
+          page="lookups"
+          id={providerId}
+          label={escapeControl(providerId)}
+          meta="Lookup provider"
+          icon={<Radar size={16} />}
+        />
+      )}
+      {isCrosscheckPaused && (
+        <LinkRow
+          go={go}
+          page="settings"
+          label="Independent DNS check settings"
+          meta="Settings"
+          icon={<ScrollText size={16} />}
+        />
+      )}
+      {alert.feed && (
+        <LinkRow
+          go={go}
+          page="feeds"
+          id={alert.feed}
+          label={escapeControl(alert.feed)}
+          meta="Feed"
+          icon={<List size={16} />}
+        />
+      )}
+      {alert.feed_provider && (
+        <LinkRow
+          go={go}
+          page="providers"
+          id={alert.feed_provider}
+          label={escapeControl(alert.feed_provider)}
+          meta="Feed provider"
+          icon={<FolderGit2 size={16} />}
+        />
+      )}
+      {alert.kind === "safety_check_incomplete" && (
+        <LinkRow
+          go={go}
+          page="settings"
+          label="Safety settings"
+          meta="Settings"
+          icon={<Settings size={16} />}
+        />
+      )}
+    </Section>
+  );
+}
+
 function GenericAlertSummary({
   alert,
   edges,
@@ -1072,49 +1172,13 @@ function GenericAlertSummary({
         <ResolutionNote kindInfo={kindInfo} />
       </Section>
       {!omitSteps && <AlertStepsSection steps={d.steps} />}
-      {(alert.edge || alert.bundle || providerId || isCrosscheckPaused) && (
-        <Section title="Related items">
-          {alert.edge && (
-            <LinkRow
-              go={go}
-              page="unifi"
-              id={alert.edge}
-              label={edgeName(edges, alert.edge)}
-              meta="Gateway"
-              icon={<Router size={16} />}
-            />
-          )}
-          {alert.bundle && (
-            <LinkRow
-              go={go}
-              page="bundles"
-              id={alert.bundle}
-              label={escapeControl(alert.bundle)}
-              meta="Bundle"
-              icon={<Layers size={16} />}
-            />
-          )}
-          {providerId && (
-            <LinkRow
-              go={go}
-              page="lookups"
-              id={providerId}
-              label={escapeControl(providerId)}
-              meta="Lookup provider"
-              icon={<Radar size={16} />}
-            />
-          )}
-          {isCrosscheckPaused && (
-            <LinkRow
-              go={go}
-              page="settings"
-              label="Independent DNS check settings"
-              meta="Settings"
-              icon={<ScrollText size={16} />}
-            />
-          )}
-        </Section>
-      )}
+      <AlertRelatedItems
+        alert={alert}
+        edges={edges}
+        providerId={providerId}
+        isCrosscheckPaused={isCrosscheckPaused}
+        go={go}
+      />
     </>
   );
 }
@@ -1536,7 +1600,17 @@ export function LiveAlertInspector({
 function matchesAlertSearch(alert: Alert, needle: string): boolean {
   if (!needle) return true;
   const rawNeedle = unfangDomain(needle);
-  return [String(alert.id), alert.title, alert.kind, alert.edge, alert.bundle, alert.feed, alert.area, alert.severity]
+  return [
+    String(alert.id),
+    alert.title,
+    alert.kind,
+    alert.edge,
+    alert.bundle,
+    alert.feed,
+    alert.feed_provider,
+    alert.area,
+    alert.severity,
+  ]
     .filter((v): v is string => typeof v === "string")
     .some((v) => v.toLowerCase().includes(rawNeedle));
 }

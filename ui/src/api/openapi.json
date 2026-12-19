@@ -1299,6 +1299,131 @@
         ],
         "type": "object"
       },
+      "ApplyFileAdd": {
+        "description": "One file to add in `POST /feed-providers/{id}/files/apply`.",
+        "properties": {
+          "bundles": {
+            "default": [],
+            "description": "Optional bundle IDs to attach the created feed to atomically.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "feed": {
+            "default": null,
+            "description": "Optional additional feed settings (e.g. name, category, modes, update_gates)."
+          },
+          "file": {
+            "type": "string"
+          },
+          "format": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FeedFormat"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Optional explicit format (required when content detection is ambiguous or empty)."
+          }
+        },
+        "required": [
+          "file"
+        ],
+        "type": "object"
+      },
+      "ApplyFilesRequest": {
+        "description": "Atomic batch Files mutation request (`POST /feed-providers/{id}/files/apply`).",
+        "properties": {
+          "add": {
+            "items": {
+              "$ref": "#/components/schemas/ApplyFileAdd"
+            },
+            "type": "array"
+          },
+          "ignore": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "inclusion_pattern": {
+            "default": null,
+            "description": "Optional single prospective inclusion glob pattern (`\"\"` clears globs; `None` keeps current).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "remove": {
+            "default": [],
+            "description": "Existing feed IDs owned by this provider to remove explicitly.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "unignore": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "ApplyFilesResult": {
+        "description": "Result of `POST /feed-providers/{id}/files/apply`.",
+        "properties": {
+          "added": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "bundles_updated": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "ignored": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/Outcome"
+          },
+          "removed": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "unignored": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "added",
+          "removed",
+          "ignored",
+          "unignored",
+          "bundles_updated",
+          "outcome"
+        ],
+        "type": "object"
+      },
       "ApproveEdge": {
         "properties": {
           "name": {
@@ -2104,16 +2229,6 @@
         ],
         "type": "object"
       },
-      "BrowserList": {
-        "properties": {
-          "enabled": {
-            "default": false,
-            "description": "Publish this profile's pruned and full browser lists.",
-            "type": "boolean"
-          }
-        },
-        "type": "object"
-      },
       "BudgetFit": {
         "description": "How the planning budget shaped a provider's `k` (`KChoice::budget`).",
         "oneOf": [
@@ -2308,6 +2423,10 @@
           "bundle": {
             "type": "string"
           },
+          "compiled_totals": {
+            "$ref": "#/components/schemas/CompiledTotals",
+            "description": "Deduplicated compiled totals for this bundle across DNS keys, patterns, IP runs, browser\nrules, and original Suricata signatures."
+          },
           "dry_run": {
             "anyOf": [
               {
@@ -2407,6 +2526,17 @@
               "null"
             ]
           },
+          "suricata_rules_state": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SuricataBuildState"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Build state (`pending`, `building`, `ready`, `failed`) and revision of the generated\nSuricata ruleset archive, when `suricata_rules` is enabled."
+          },
           "suricata_rules_stats": {
             "anyOf": [
               {
@@ -2427,6 +2557,7 @@
           "building",
           "feed_runs",
           "behind_feeds",
+          "compiled_totals",
           "previous",
           "open_alerts",
           "shards",
@@ -2616,6 +2747,10 @@
           "bundle": {
             "type": "string"
           },
+          "compiled_totals": {
+            "$ref": "#/components/schemas/CompiledTotals",
+            "description": "Deduplicated compiled totals for this bundle across DNS keys, patterns, IP runs, browser\nrules, and original Suricata signatures."
+          },
           "error": {
             "type": [
               "string",
@@ -2677,6 +2812,17 @@
               "null"
             ]
           },
+          "suricata_rules_state": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SuricataBuildState"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Build state (`pending`, `building`, `ready`, `failed`) and revision of the generated\nSuricata ruleset archive, when `suricata_rules` is enabled."
+          },
           "suricata_rules_stats": {
             "anyOf": [
               {
@@ -2697,6 +2843,7 @@
           "building",
           "feed_runs",
           "behind_feeds",
+          "compiled_totals",
           "previous",
           "open_alerts"
         ],
@@ -3211,6 +3358,68 @@
             "type": "array"
           }
         ]
+      },
+      "CompiledTotals": {
+        "description": "Deduplicated compiled totals for a bundle across DNS keys, patterns, IP runs, browser rules,\nand original Suricata signatures.",
+        "properties": {
+          "browser_rules": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cold_keys": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "dns_keys": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "hot_keys": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ip_runs": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "regex_patterns": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rich_rules": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "suricata_signatures": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "wildcard_patterns": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "dns_keys",
+          "hot_keys",
+          "cold_keys",
+          "wildcard_patterns",
+          "regex_patterns",
+          "rich_rules",
+          "ip_runs",
+          "browser_rules",
+          "suricata_signatures"
+        ],
+        "type": "object"
       },
       "Confidence": {
         "description": "The weaker of identity and location.",
@@ -6364,10 +6573,21 @@
         "type": "string"
       },
       "EntryView": {
-        "description": "One entry of the feed's accepted version (`feed_entries`): as its latest applied\nrun left it, never an unfinished run's (#185).",
+        "description": "One entry of the feed's accepted version (`feed_entries`, or original Suricata signatures\nwhen `rule_type=suricata`): as its latest applied run left it, never an unfinished run's.",
         "properties": {
           "dropped_at": {
             "description": "`aggregate` types: when the first applied run without it ran.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "effect": {
+            "description": "Effective rule action: `block`, `allow`, `rewrite`, `badfilter`, or Suricata signature action.",
+            "type": "string"
+          },
+          "expires_at": {
+            "description": "`aggregate` types with `expire_after`: when a dropped entry expires.",
             "type": [
               "string",
               "null"
@@ -6404,11 +6624,26 @@
               "null"
             ]
           },
+          "permanent_allow_eligible": {
+            "description": "Whether this record is eligible for a permanent allow rule action.",
+            "type": "boolean"
+          },
+          "permanent_allow_name": {
+            "description": "Canonical forward domain or IPv4 target to allow permanently when `permanent_allow_eligible`\nis true (unreversed from storage key order).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "raw": {
             "description": "The rule as written, as first seen (shown as text only).",
             "type": "string"
           },
           "rule_type": {
+            "type": "string"
+          },
+          "source": {
+            "description": "Entry source: `manual` or `provider`.",
             "type": "string"
           }
         },
@@ -6421,7 +6656,10 @@
           "raw",
           "first_run",
           "first_seen_at",
-          "last_seen_at"
+          "last_seen_at",
+          "effect",
+          "source",
+          "permanent_allow_eligible"
         ],
         "type": "object"
       },
@@ -6865,12 +7103,23 @@
           "tc": {
             "type": "boolean"
           },
+          "trial_bundles": {
+            "description": "Trial bundle ids that matched this query.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "trial_check": {
             "description": "When the trial check ran (null before it, or for a record it doesn't check).",
             "type": [
               "string",
               "null"
             ]
+          },
+          "trial_only": {
+            "description": "True when the edge captured this query solely because it matched an active trial while the\nprofile's `query_log` did not keep ordinary allowed queries.",
+            "type": "boolean"
           },
           "truncated": {
             "type": "boolean"
@@ -7179,16 +7428,6 @@
               "client_rules": null,
               "redirects": null
             }
-          },
-          "safety_check_against": {
-            "default": null,
-            "items": {
-              "type": "string"
-            },
-            "type": [
-              "array",
-              "null"
-            ]
           }
         },
         "type": "object"
@@ -7338,8 +7577,82 @@
         },
         "type": "object"
       },
+      "FeedDailySummary": {
+        "description": "Long-retention daily feed summary row (`feed_daily_summaries`).",
+        "properties": {
+          "active_signatures": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "active_total": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "added": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "applied_runs": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "day": {
+            "type": "string"
+          },
+          "feed_id": {
+            "type": "string"
+          },
+          "held_runs": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "parse_errors": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rejected_runs": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "removed": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "feed_id",
+          "day",
+          "added",
+          "removed",
+          "active_total",
+          "active_signatures",
+          "applied_runs",
+          "held_runs",
+          "rejected_runs",
+          "parse_errors",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "FeedDailySummaryList": {
+        "items": {
+          "$ref": "#/components/schemas/FeedDailySummary"
+        },
+        "type": "array"
+      },
       "FeedDef": {
-        "description": "A feed definition. Core stores and validates it; checking and ingest are the\nfeeds module's.\n\nRead, it is the effective definition. Saved (`POST`, `PUT`), the body is its intent (#70,\n`config::feed_live`): its own fields (`id`, `name`, `category`, `safety_check_against`,\n`enabled`, `format`; `provider` and `file` are read-only) and only the parsing settings and\nupdate gates set on it (`format_options`, `rule_policy`, `modes`, `update_gates`, key by\nkey; each rule type's `modes` entry is replaced whole). What it leaves out inherits the\nrelease's code defaults; what it sends is set here, even when it equals the default. `GET\nfeeds/{id}/resolved` shows what it stores, inherits and runs with.",
+        "description": "A feed definition. Core stores and validates it; checking and ingest are the\nfeeds module's.\n\nRead, it is the effective definition. Saved (`POST`, `PUT`), the body is its intent (#70,\n`config::feed_live`): its own fields (`id`, `name`, `category`,\n`enabled`, `format`; `provider` and `file` are read-only) and only the parsing settings and\nupdate gates set on it (`format_options`, `rule_policy`, `modes`, `update_gates`, key by\nkey; each rule type's `modes` entry is replaced whole). What it leaves out inherits the\nrelease's code defaults; what it sends is set here, even when it equals the default. `GET\nfeeds/{id}/resolved` shows what it stores, inherits and runs with.",
         "properties": {
           "category": {
             "$ref": "#/components/schemas/Category",
@@ -7380,6 +7693,9 @@
               },
               "ip": {
                 "mode": "replace"
+              },
+              "suricata": {
+                "mode": "replace"
               }
             }
           },
@@ -7402,17 +7718,6 @@
               "client_rules": null,
               "redirects": null
             }
-          },
-          "safety_check_against": {
-            "default": null,
-            "description": "Warn bundles to check this feed's entries against where it blocks; null = `[\"warn-common\"]`\nfor a `security` feed and `[]` otherwise.",
-            "items": {
-              "type": "string"
-            },
-            "type": [
-              "array",
-              "null"
-            ]
           },
           "system": {
             "default": false,
@@ -7799,6 +8104,10 @@
       "FeedStatus": {
         "description": "A feed's status.",
         "properties": {
+          "active_by_kind": {
+            "$ref": "#/components/schemas/MatchKindCounts",
+            "description": "Active entries broken down by match kind (exact domain, subdomains, pattern, regex,\nrewrite, exception, IP literal/range, browser network/cosmetic/other)."
+          },
           "applicable": {
             "additionalProperties": {
               "$ref": "#/components/schemas/Applies"
@@ -7927,6 +8236,12 @@
               "null"
             ]
           },
+          "original_signatures": {
+            "description": "Active original Suricata signatures stored for this feed (separate from extracted records).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "pattern": {
             "description": "The learned pattern in words.",
             "type": [
@@ -7976,7 +8291,7 @@
           },
           "totals": {
             "$ref": "#/components/schemas/TypeCounts",
-            "description": "Entries per rule type, as the latest run that changed them left them."
+            "description": "Entries per rule type in the feed's active version (derived from `feed_store`, independent\nof `feed_runs` retention)."
           },
           "version": {
             "description": "A manual feed's file version, as `GET feeds/{id}/file` gives it without the content\n(null for a provider feed, or before the first save).",
@@ -7997,6 +8312,8 @@
           "failures_24h",
           "changes_7d",
           "totals",
+          "active_by_kind",
+          "original_signatures",
           "delay",
           "hits_24h",
           "applicable"
@@ -8068,6 +8385,48 @@
       "FileBody": {
         "description": "The file as it is, no JSON around it: UTF-8 text (a leading BOM is dropped; else 422 naming the first line that isn't), at most the download size cap (feeds.max_download_mib) as sent and decompressed. It may be gzip-compressed (Content-Encoding: gzip). A feed export is imported as JSON, never as a file (422).",
         "type": "string"
+      },
+      "FileFormatProbe": {
+        "description": "Result of probing one file of a feed provider to detect its format from content.",
+        "properties": {
+          "candidates": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "detected_format": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "file": {
+            "type": "string"
+          },
+          "outcome": {
+            "description": "`detected`, `empty`, `ambiguous`, `unrecognized`, or `error`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "file",
+          "outcome",
+          "candidates"
+        ],
+        "type": "object"
+      },
+      "FileFormatProbeList": {
+        "items": {
+          "$ref": "#/components/schemas/FileFormatProbe"
+        },
+        "type": "array"
       },
       "FilePrefix": {
         "description": "A common prefix of a provider's listing (a folder, with `delimiter=/`).",
@@ -8184,6 +8543,10 @@
             },
             "type": "array"
           },
+          "original_signatures": {
+            "description": "Whether this format carries original Suricata signatures for `/lists/<bundle>.rules`.",
+            "type": "boolean"
+          },
           "policy_options": {
             "description": "The `rule_policy` options it can hold anything for.",
             "items": {
@@ -8209,7 +8572,8 @@
           "policy_options",
           "options",
           "line_format",
-          "reference_only"
+          "reference_only",
+          "original_signatures"
         ],
         "type": "object"
       },
@@ -10359,12 +10723,23 @@
             ],
             "description": "Request-relative operations retained by the edge, when capture was enabled."
           },
+          "trial_bundles": {
+            "description": "Trial bundle ids that matched this query.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "trial_check": {
             "description": "When the trial check ran (null before it, or for a record it doesn't check).",
             "type": [
               "string",
               "null"
             ]
+          },
+          "trial_only": {
+            "description": "True when the edge captured this query solely because it matched an active trial while the\nprofile's `query_log` did not keep ordinary allowed queries.",
+            "type": "boolean"
           },
           "truncated": {
             "type": "boolean"
@@ -10613,12 +10988,23 @@
           "tc": {
             "type": "boolean"
           },
+          "trial_bundles": {
+            "description": "Trial bundle ids that matched this query.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "trial_check": {
             "description": "When the trial check ran (null before it, or for a record it doesn't check).",
             "type": [
               "string",
               "null"
             ]
+          },
+          "trial_only": {
+            "description": "True when the edge captured this query solely because it matched an active trial while the\nprofile's `query_log` did not keep ordinary allowed queries.",
+            "type": "boolean"
           },
           "truncated": {
             "type": "boolean"
@@ -11841,6 +12227,80 @@
             "type": "string"
           }
         ]
+      },
+      "MatchKindCounts": {
+        "description": "Active open entry counts by match kind, maintained directly on `feed_store` columns so feed\ncounts are always derived from the active version independent of `feed_runs` retention.",
+        "properties": {
+          "browser_cosmetic": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "browser_network": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "browser_other": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "dns_exact": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "dns_exception": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "dns_pattern": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "dns_regex": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "dns_rewrite": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "dns_subdomains": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ip_literal": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ip_range": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "dns_exact",
+          "dns_subdomains",
+          "dns_pattern",
+          "dns_regex",
+          "dns_rewrite",
+          "dns_exception",
+          "ip_literal",
+          "ip_range",
+          "browser_network",
+          "browser_cosmetic",
+          "browser_other"
+        ],
+        "type": "object"
       },
       "MatcherOutcome": {
         "description": "The result for one name or address.",
@@ -13423,6 +13883,13 @@
             "default": {
               "mode": "replace"
             }
+          },
+          "suricata": {
+            "$ref": "#/components/schemas/ModeSpec",
+            "default": {
+              "mode": "replace"
+            },
+            "description": "Original Suricata signatures kept for `/lists/<bundle>.rules` (`suricata` feeds only).\nDefaults to `replace`; `drop` (ignore) omits original signatures while still keeping\nextracted DNS and IP entries according to `dns` and `ip`."
           }
         },
         "type": "object"
@@ -14240,20 +14707,13 @@
                 "type": "null"
               }
             ],
-            "description": "What must now happen for the change to take effect (UI need A-3): null where core did\nnot work it out (a change that never reached the configuration)."
+            "description": "What must now happen for the change to take effect: null where core did\nnot work it out (a change that never reached the configuration)."
           },
           "entity": {
             "description": "The entity as stored (null after a delete)."
           },
           "feeds_added": {
             "description": "Feed provider saves: the feeds core created for files its `files` now selects.",
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "feeds_deleted": {
-            "description": "Feed provider saves: the feeds deleted because `files` or `exclude` stopped selecting\nthem.",
             "items": {
               "type": "string"
             },
@@ -14688,6 +15148,17 @@
           },
           "next": {
             "$ref": "#/components/schemas/Next"
+          },
+          "parse": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ParseSummary"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Parse summary (error/warning counts and samples) of the waiting run."
           },
           "reason": {
             "description": "Core's reason, in words.",
@@ -15919,6 +16390,21 @@
           }
         ]
       },
+      "ProbeFilesRequest": {
+        "description": "Request body for `POST /feed-providers/{id}/files/probe`.",
+        "properties": {
+          "files": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "files"
+        ],
+        "type": "object"
+      },
       "ProfileColour": {
         "description": "The colour a profile is shown in wherever it is named. None is a colour a state is shown in\n(green, amber, red, blue, purple), so a profile never reads as working or failed.",
         "enum": [
@@ -15964,12 +16450,6 @@
             "default": {
               "ttl": 10,
               "type": "null_ip"
-            }
-          },
-          "browser_list": {
-            "$ref": "#/components/schemas/BrowserList",
-            "default": {
-              "enabled": false
             }
           },
           "colour": {
@@ -16385,6 +16865,34 @@
       "ProviderFile": {
         "description": "One file of a provider (its stored listing, a declared path, or a feed's file) with its feed.",
         "properties": {
+          "confirmed_format": {
+            "description": "Confirmed format persisted for this file, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "detect_candidates": {
+            "description": "Candidate formats when ambiguous (e.g. `[\"plain\", \"adblock\"]`).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "detect_outcome": {
+            "description": "Probe outcome (`detected`, `empty`, `ambiguous`, `unrecognized`), when probed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "detected_format": {
+            "description": "Format detected from file content, when probed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "feed": {
             "description": "The feed that reads it; none: **Add as feed** adds it to `files`.",
             "type": [
@@ -16410,7 +16918,8 @@
         },
         "required": [
           "file",
-          "selected"
+          "selected",
+          "detect_candidates"
         ],
         "type": "object"
       },
@@ -17874,13 +18383,13 @@
         "type": "object"
       },
       "ReferenceSafetyFindings": {
-        "description": "A warn bundle (the Safety checks page).",
+        "description": "A reference bundle (the Safety checks page).",
         "properties": {
           "bundle": {
             "type": "string"
           },
           "checked_feeds": {
-            "description": "The feeds whose `safety_check_against` names this bundle (checked against it where they block).",
+            "description": "The feeds eligible for safety checking against this reference bundle via global category\nsettings (unassigned feeds and feeds in block bundles; excludes self-comparisons and feeds\nassigned only to non-block bundles).",
             "items": {
               "type": "string"
             },
@@ -17893,6 +18402,10 @@
             },
             "type": "array"
           },
+          "incomplete": {
+            "description": "True when the newest safety check against this reference bundle was skipped because the\nreference bundle exceeded the matcher limit.",
+            "type": "boolean"
+          },
           "name": {
             "type": "string"
           },
@@ -17900,6 +18413,13 @@
             "description": "Open warnings it found (from the compiler).",
             "format": "int64",
             "type": "integer"
+          },
+          "unassigned_feeds": {
+            "description": "Subset of `checked_feeds` that are not assigned to any bundle.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -19162,6 +19682,25 @@
             ],
             "description": "How a waiting run was resolved (#126): on a held or rejected row, how it ended; on a row\na waiting run moved to when applied (`source_run` set), how it came to be applied."
           },
+          "sig_added": {
+            "default": 0,
+            "description": "Original Suricata signature counts for this run, kept separate from extracted DNS/IP totals.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sig_removed": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sig_total": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "source_run": {
             "description": "For a run that applied a held or rejected download (a confirmation or a re-gate): the id\nthat download had while it waited.",
             "format": "int64",
@@ -19217,11 +19756,14 @@
         "type": "string"
       },
       "SafetyCheck": {
-        "description": "One pair of block bundle and warn or allow bundle, and whether its safety check ran (A-42).",
+        "description": "One pair of block bundle and warn or allow bundle, and whether its safety check ran.",
         "properties": {
           "bundle": {
-            "description": "The block bundle whose feeds are checked.",
-            "type": "string"
+            "description": "The block bundle whose feeds are checked; null when `unassigned` is true.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "checked_at": {
             "description": "When the newest recorded check ended; null when the pair was never checked.",
@@ -19231,7 +19773,7 @@
             ]
           },
           "feeds": {
-            "description": "The block bundle's feeds compared with the reference bundle: against a warn bundle, those\nwhose `safety_check_against` names it; against an allow bundle, every feed of the block bundle.",
+            "description": "The feeds compared with the reference bundle: against a reference bundle, those eligible\nunder global category settings; against an allow bundle, every feed of the block bundle.",
             "items": {
               "type": "string"
             },
@@ -19278,21 +19820,59 @@
             ]
           },
           "reference": {
-            "description": "The warn or allow bundle they are checked against.",
+            "description": "The reference or allow bundle they are checked against.",
             "type": "string"
           },
           "state": {
             "$ref": "#/components/schemas/SafetyState"
+          },
+          "unassigned": {
+            "description": "True when this check covers feeds that are not assigned to any bundle.",
+            "type": "boolean"
           }
         },
         "required": [
-          "bundle",
           "reference",
           "kind",
           "state",
           "limit",
           "feeds"
         ],
+        "type": "object"
+      },
+      "SafetyChecksSettings": {
+        "description": "Global safety-check reference bundles per feed category.",
+        "properties": {
+          "mixed": {
+            "default": [],
+            "description": "Reference bundles checked against `mixed` feeds (unassigned or in block bundles).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "x-picket-ref": "bundle"
+          },
+          "privacy": {
+            "default": [],
+            "description": "Reference bundles checked against `privacy` feeds (unassigned or in block bundles).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "x-picket-ref": "bundle"
+          },
+          "security": {
+            "default": [
+              "warn-common"
+            ],
+            "description": "Reference bundles checked against `security` feeds (unassigned or in block bundles).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "x-picket-ref": "bundle"
+          }
+        },
         "type": "object"
       },
       "SafetyFinding": {
@@ -19999,6 +20579,16 @@
               "short_term": "3d"
             }
           },
+          "safety_checks": {
+            "$ref": "#/components/schemas/SafetyChecksSettings",
+            "default": {
+              "mixed": [],
+              "privacy": [],
+              "security": [
+                "warn-common"
+              ]
+            }
+          },
           "web": {
             "$ref": "#/components/schemas/WebSettings",
             "default": {
@@ -20667,6 +21257,65 @@
                   }
                 ],
                 "description": "A duration such as 30s, 2m, 24h, 7d or 1w"
+              }
+            },
+            "type": "object"
+          },
+          "safety_checks": {
+            "description": "Global safety-check reference bundles per feed category.",
+            "properties": {
+              "mixed": {
+                "anyOf": [
+                  {
+                    "default": [],
+                    "description": "Reference bundles checked against `mixed` feeds (unassigned or in block bundles).",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array",
+                    "x-picket-ref": "bundle"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Reference bundles checked against `mixed` feeds (unassigned or in block bundles)."
+              },
+              "privacy": {
+                "anyOf": [
+                  {
+                    "default": [],
+                    "description": "Reference bundles checked against `privacy` feeds (unassigned or in block bundles).",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array",
+                    "x-picket-ref": "bundle"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Reference bundles checked against `privacy` feeds (unassigned or in block bundles)."
+              },
+              "security": {
+                "anyOf": [
+                  {
+                    "default": [
+                      "warn-common"
+                    ],
+                    "description": "Reference bundles checked against `security` feeds (unassigned or in block bundles).",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array",
+                    "x-picket-ref": "bundle"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Reference bundles checked against `security` feeds (unassigned or in block bundles)."
               }
             },
             "type": "object"
@@ -21572,6 +22221,223 @@
         ],
         "type": "object"
       },
+      "SuricataBuildState": {
+        "description": "Build state of a bundle's generated Suricata ruleset archive (surfaced on `BundleStatus`).",
+        "properties": {
+          "error": {
+            "description": "Last build error when `status == \"failed\"`. A previous published archive stays available.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "head_id": {
+            "description": "Published bundle head id behind the archive, when built.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revision": {
+            "description": "Published revision covering the archive and its coverage evidence, present once published.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "description": "`pending`, `building`, `ready`, or `failed`.",
+            "type": "string"
+          },
+          "written_at": {
+            "description": "When the published archive was written.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "type": "object"
+      },
+      "SuricataCoverageItem": {
+        "description": "One omitted or narrowed rule item returned by `GET /api/ui/v1/bundles/{id}/suricata-coverage`.",
+        "properties": {
+          "affected_subdomains": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "feed_id": {
+            "type": "string"
+          },
+          "feed_name": {
+            "type": "string"
+          },
+          "id": {
+            "description": "Stable 1-based ordinal within this coverage revision.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "kind": {
+            "description": "`omitted` or `narrowed`.",
+            "type": "string"
+          },
+          "narrowing_exception": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "narrowing_feed_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "narrowing_feed_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "remaining_scope": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rule": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "reason",
+          "feed_id",
+          "feed_name",
+          "rule"
+        ],
+        "type": "object"
+      },
+      "SuricataCoveragePage": {
+        "description": "Server-side filtered and paginated coverage report for one bundle's published Suricata archive.",
+        "properties": {
+          "bundle_id": {
+            "type": "string"
+          },
+          "head_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/SuricataCoverageItem"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "purpose": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "totals": {
+            "$ref": "#/components/schemas/SuricataCoverageTotals"
+          },
+          "written_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "bundle_id",
+          "purpose",
+          "revision",
+          "written_at",
+          "totals",
+          "items"
+        ],
+        "type": "object"
+      },
+      "SuricataCoverageTotals": {
+        "description": "Server-side totals for a published Suricata archive's coverage details.",
+        "properties": {
+          "by_reason": {
+            "additionalProperties": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "description": "Uncapped counts grouped by reason code.",
+            "type": "object"
+          },
+          "detail_limit": {
+            "description": "Maximum detail rows stored per revision.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "filtered_total": {
+            "description": "Matching stored detail rows for the current filter parameters.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "narrowed": {
+            "description": "Uncapped narrowed rule count in this revision.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "omitted": {
+            "description": "Uncapped omitted rule count in this revision.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "stored_details": {
+            "description": "Number of stored detail rows retained for this revision (`<= detail_limit`).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "description": "Uncapped total of omitted and narrowed rules in this revision.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "truncated": {
+            "description": "True when the revision exceeded `detail_limit` and stored detail rows were capped.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "total",
+          "omitted",
+          "narrowed",
+          "filtered_total",
+          "by_reason",
+          "stored_details",
+          "detail_limit"
+        ],
+        "type": "object"
+      },
       "SuricataStats": {
         "description": "Statistics stored in `suricata_lists.stats_json` and surfaced via bundle status.",
         "properties": {
@@ -22036,7 +22902,7 @@
             "type": "integer"
           },
           "state": {
-            "description": "`complete` (every record of the range was checked), `pending` (`records_pending` wait),\nor `unavailable` (the bundle has no build to check against). Filled by the API.",
+            "description": "`complete` (every record of the range was checked), `pending` (`records_pending` wait or an\nedge has not yet published the trial), `partial` (at least one edge omitted the trial due\nto budget), or `unavailable` (the bundle has no build to check against, or no edge could\ncollect the trial under `query_log = none`). Filled by the API.",
             "type": "string"
           }
         },
@@ -24753,6 +25619,7 @@
                 "allow_override",
                 "bundle_guardrail",
                 "safety_finding",
+                "safety_check_incomplete",
                 "lookup_provider_down",
                 "lookup_provider_auth_failed",
                 "lookup_self_test_failed",
@@ -26407,6 +27274,126 @@
           }
         },
         "summary": "A bundle's build status, head, feed runs, stats, shards and the heads edges are named",
+        "tags": [
+          "bundles"
+        ]
+      }
+    },
+    "/api/ui/v1/bundles/{id}/suricata-coverage": {
+      "get": {
+        "operationId": "listBundleSuricataCoverage",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Opaque pagination cursor from the previous page's `next_cursor`.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Filter by source feed id.",
+            "in": "query",
+            "name": "feed",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Filter by coverage kind: `omitted` or `narrowed`.",
+            "in": "query",
+            "name": "kind",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Page size (default 50, 1 to 500; else 400).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "maximum": 500,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Case-insensitive substring filter over rule text, feed id/name, reason, exception, or subdomains.",
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Filter by exact reason code (e.g. `regex`, `rich_domain`, `descendant_exception`).",
+            "in": "query",
+            "name": "reason",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional coverage revision to pin pagination against; returns `410` if replaced.",
+            "in": "query",
+            "name": "revision",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SuricataCoveragePage"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "410": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The requested archive revision was replaced (version_not_retained)"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Omitted and narrowed rules from the bundle's published generated Suricata archive, filtered and paginated server-side",
         "tags": [
           "bundles"
         ]
@@ -29445,15 +30432,6 @@
             }
           },
           {
-            "description": "Confirms deleting the feeds this edit stops selecting (a change to files or exclude);\nwithout it such a save is refused with 409 naming them.",
-            "in": "query",
-            "name": "delete_unselected",
-            "required": false,
-            "schema": {
-              "type": "boolean"
-            }
-          },
-          {
             "$ref": "#/components/parameters/UiMutationHeader"
           },
           {
@@ -29485,14 +30463,7 @@
             "$ref": "#/components/responses/Unauthenticated"
           },
           "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "`conflict`: the edit stops selecting feeds (the message names them) and delete_unselected wasn't true. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+            "$ref": "#/components/responses/DatasetReplaced"
           },
           "503": {
             "$ref": "#/components/responses/Starting"
@@ -29997,6 +30968,158 @@
         ]
       }
     },
+    "/api/ui/v1/feed-providers/{id}/files/apply": {
+      "post": {
+        "operationId": "applyFeedProviderFiles",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApplyFilesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApplyFilesResult"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "Atomically validate and apply provider Files changes (add with format detection/confirmation, ignore/unignore, explicit feed removal, prospective inclusion pattern, and bundle attachment)",
+        "tags": [
+          "feeds"
+        ]
+      }
+    },
+    "/api/ui/v1/feed-providers/{id}/files/probe": {
+      "post": {
+        "operationId": "probeFeedProviderFiles",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProbeFilesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FileFormatProbeList"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "Probe selected files on a feed provider to detect their formats from content",
+        "tags": [
+          "feeds"
+        ]
+      }
+    },
     "/api/ui/v1/feed-providers/{id}/listing": {
       "get": {
         "operationId": "listFeedProviderListing",
@@ -30303,6 +31426,69 @@
         ]
       }
     },
+    "/api/ui/v1/feed-summaries": {
+      "get": {
+        "operationId": "listFeedSummaries",
+        "parameters": [
+          {
+            "description": "Optional feed id filter (for `GET /feed-summaries`).",
+            "in": "query",
+            "name": "feed_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Inclusive start day (`YYYY-MM-DD`).",
+            "in": "query",
+            "name": "from",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Inclusive end day (`YYYY-MM-DD`).",
+            "in": "query",
+            "name": "to",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FeedDailySummaryList"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Long-retention daily feed update summaries across feeds",
+        "tags": [
+          "feeds"
+        ]
+      }
+    },
     "/api/ui/v1/feeds": {
       "get": {
         "operationId": "listFeeds",
@@ -30527,15 +31713,6 @@
                 "drop",
                 "keep"
               ],
-              "type": "string"
-            }
-          },
-          {
-            "description": "The warn bundles to check the feed against, comma-separated (empty: none; left out:\nfollows the category). Another than an export's, or other than the feed's in any order:\n422 (field safety_check_against).",
-            "in": "query",
-            "name": "safety_check_against",
-            "required": false,
-            "schema": {
               "type": "string"
             }
           },
@@ -30920,7 +32097,7 @@
             }
           },
           {
-            "description": "A substring of the rule as written.",
+            "description": "A substring of the rule as written (supports both literal and defanged indicators).",
             "in": "query",
             "name": "q",
             "required": false,
@@ -30929,7 +32106,7 @@
             }
           },
           {
-            "description": "dns, ip or browser.",
+            "description": "dns, ip, browser, or suricata (original signatures).",
             "in": "query",
             "name": "rule_type",
             "required": false,
@@ -30937,7 +32114,8 @@
               "enum": [
                 "dns",
                 "ip",
-                "browser"
+                "browser",
+                "suricata"
               ],
               "type": "string"
             }
@@ -31259,6 +32437,50 @@
             }
           },
           {
+            "description": "Expected rule action (`allow` or `block`); validates each appended line as an Adblock rule.",
+            "in": "query",
+            "name": "expect_action",
+            "required": false,
+            "schema": {
+              "enum": [
+                "allow",
+                "block"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "Comma-separated bundle IDs reviewed by the operator (409 conflict if reach changed).",
+            "in": "query",
+            "name": "expect_bundles",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Comma-separated profile IDs reviewed by the operator (409 conflict if affected profiles changed).",
+            "in": "query",
+            "name": "expect_profiles",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Expected rule type (`dns` or `ip`); verifies feed mode and bundle `rule_types`.",
+            "in": "query",
+            "name": "expect_rule_type",
+            "required": false,
+            "schema": {
+              "enum": [
+                "dns",
+                "ip"
+              ],
+              "type": "string"
+            }
+          },
+          {
             "$ref": "#/components/parameters/UiMutationHeader"
           },
           {
@@ -31333,7 +32555,7 @@
             "ui": []
           }
         ],
-        "summary": "Append lines to a manual feed's file; 404 or 409 when the feed is deleted or created again before the lines are stored, 422 for a line break in a line, 413 past the size cap, 408 when the body stalls (30 s idle, 10 min in all)",
+        "summary": "Append lines to a manual feed's file; 404 or 409 when the feed is deleted, created again, or its reviewed reach changed before the lines are stored, 422 for an invalid line, 413 past the size cap, 408 when the body stalls (30 s idle, 10 min in all)",
         "tags": [
           "feeds"
         ]
@@ -31452,15 +32674,6 @@
                 "drop",
                 "keep"
               ],
-              "type": "string"
-            }
-          },
-          {
-            "description": "The warn bundles to check the feed against, comma-separated (empty: none; left out:\nfollows the category). Another than an export's, or other than the feed's in any order:\n422 (field safety_check_against).",
-            "in": "query",
-            "name": "safety_check_against",
-            "required": false,
-            "schema": {
               "type": "string"
             }
           },
@@ -32076,6 +33289,77 @@
           }
         },
         "summary": "A feed's status, metrics and learned schedule; a manual feed's file version and save time (without the content) and its pending retry",
+        "tags": [
+          "feeds"
+        ]
+      }
+    },
+    "/api/ui/v1/feeds/{id}/summaries": {
+      "get": {
+        "operationId": "getFeedSummaries",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional feed id filter (for `GET /feed-summaries`).",
+            "in": "query",
+            "name": "feed_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Inclusive start day (`YYYY-MM-DD`).",
+            "in": "query",
+            "name": "from",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Inclusive end day (`YYYY-MM-DD`).",
+            "in": "query",
+            "name": "to",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FeedDailySummaryList"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Long-retention daily feed update summaries for one feed",
         "tags": [
           "feeds"
         ]

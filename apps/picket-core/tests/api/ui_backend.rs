@@ -949,8 +949,12 @@ async fn a_record_says_its_context_and_explain_reads_its_head() {
 /// what a filter matches, by decision.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_log_lists_what_a_trial_counted_and_totals_its_filters() {
-    let s = common::logs::Setup::new(None).await;
-    let now = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(30);
+    let time = picket_core::clock::ManualTime::starting_at(
+        jiff::Timestamp::now() - jiff::SignedDuration::from_secs(90),
+    );
+    let s = common::logs::Setup::new_at(None, &time).await;
+    let now = time.now();
+    time.advance(std::time::Duration::from_secs(90));
     s.post(vec![
         s.q("b-t", 1, now, "trial.example", "allow", Value::Null),
         s.q("b-t", 2, now, "ok.example", "allow", Value::Null),

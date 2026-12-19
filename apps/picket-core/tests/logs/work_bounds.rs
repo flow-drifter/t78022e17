@@ -91,7 +91,7 @@ async fn replay_drops_the_patterns_the_compiler_dropped() {
         json!({"id": "p1", "name": "p1", "block": ["b1"], "trial_bundles": ["trial-big"]}),
     )
     .await;
-    let now = Timestamp::now() - jiff::SignedDuration::from_secs(30);
+    let now = Timestamp::now();
     s.post(vec![s.q("b-big", 1, now, "common.example", "allow", Value::Null)])
         .await;
     s.drain().await;

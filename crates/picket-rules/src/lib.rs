@@ -47,6 +47,7 @@ pub mod badfilter;
 pub mod browser;
 pub mod classify;
 pub mod compile;
+pub mod detect;
 pub mod entity;
 pub mod flags;
 pub mod formats;

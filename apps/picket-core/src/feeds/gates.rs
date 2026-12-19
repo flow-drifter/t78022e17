@@ -130,6 +130,38 @@ pub fn drop_gate(s: &UpdateGates, changes: &Changes, prev: &TypeCounts) -> Optio
     None
 }
 
+/// Change-ratio gate for original Suricata signatures.
+pub fn suricata_change_gate(s: &UpdateGates, added: u64, removed: u64, prev: u64) -> Option<String> {
+    let n = added.saturating_add(removed);
+    let limit = allowance(s, prev);
+    if n > limit {
+        return Some(format!(
+            "{n} suricata signature changes (+{added} −{removed}) against {prev} signatures, over the limit of {limit}"
+        ));
+    }
+    None
+}
+
+/// Drop gate for original Suricata signatures.
+pub fn suricata_drop_gate(s: &UpdateGates, added: u64, removed: u64, prev: u64) -> Option<String> {
+    let ratio = s.reject_drop_ratio?;
+    if prev == 0 || prev < s.reject_drop_min_entries {
+        return None;
+    }
+    let dropped = removed.saturating_sub(added);
+    #[allow(clippy::cast_precision_loss, reason = "a share of entry counts")]
+    let share = dropped as f64 / prev as f64;
+    if share >= ratio {
+        let after = prev.saturating_sub(dropped);
+        return Some(format!(
+            "suricata signatures down from {prev} to {after} (−{:.2} %, at least {:.2} %)",
+            share * 100.0,
+            ratio * 100.0
+        ));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,34 +1,35 @@
-//! Compile-time warnings (bundles.md §3, feeds.md §7; storage.md §3 `warnings`).
+//! Compile-time safety checks and allow-override warnings.
 //!
-//! A block-bundle key gets a **warning** for each warn bundle named in the `safety_check_against` of a feed
-//! that lists it (kind `warn`), and for each allow bundle a profile lists with the block bundle
-//! whose downloaded feeds match it (kind `allow`). A warn or allow bundle matches a key as it
-//! would a query for the key's name (its rule at the name, or a subdomain rule above it, or one
-//! of its patterns), and an IP rule when its range overlaps one of the bundle's IPs or CIDRs; it
-//! takes from each member only the rule types the member selects (bundles.md §1 `rule_types`).
-//! The key keeps blocking. A warning is keyed on (warn or allow bundle, value, feed) **per block
-//! bundle** (two block bundles taking one feed with different rule types never clear or relabel
-//! each other's); a new one raises `safety_finding` (per warn bundle and block feed) or
-//! `allow_override` (per allow and block bundle). It resolves on its own once any of these stops
-//! holding ([`holds`]): its block bundle exists and holds the feed, taking the entry's rule type;
-//! the feed lists the entry; the feed's `safety_check_against` names the warn bundle (or some profile pairs
-//! the allow bundle with the block bundle); some feed of the warn or allow bundle matches it.
+//! A block-bundle key (or unassigned feed entry) gets a **warning** for each reference bundle
+//! configured in `settings.safety_checks` for the feed's category (kind `warn`), and for each
+//! allow bundle a profile lists with the block bundle whose downloaded feeds match it (kind
+//! `allow`). A reference or allow bundle matches a key as it would a query for the key's name
+//! (its rule at the name, or a subdomain rule above it, or one of its patterns), and an IP rule
+//! when its range overlaps one of the bundle's IPs or CIDRs; it takes from each member only the
+//! rule types the member selects.
+//! The key keeps blocking. A warning is keyed on (reference or allow bundle, value, feed) **per
+//! block bundle** (or unassigned `""` when the feed is in no block bundle); a new one raises
+//! `safety_finding` (per reference bundle and feed) or `allow_override` (per allow and block
+//! bundle). It resolves on its own once any of these stops holding ([`holds`]): its block bundle
+//! exists and holds the feed taking the entry's rule type (or the feed remains unassigned);
+//! the feed lists the entry; `settings.safety_checks` selects the reference bundle for the feed's
+//! category (or some profile pairs the allow bundle with the block bundle); some feed of the
+//! reference or allow bundle matches it.
 //!
 //! **When:** a block bundle's build checks every key it changed and, when IP rules may have
 //! changed, its IP rules ([`WarnCheck`], build steps before assembly); after the build, a build
 //! that changed its definition or its IP rules re-checks its open warnings ([`ResolveJob`]: the
-//! feed left, an IP rule went), and so does its deletion. A build of a warn bundle or of an allow
-//! bundle (with a downloaded feed, or warnings to resolve), and a configuration change of a
-//! `safety_check_against` or of which allow bundles a profile pairs with which block bundles, re-check
-//! ([`RecheckJob`], heavy lane P2): for each rule of the warn or allow bundle, the keys at (and
-//! below, for a subdomain rule) its name; when it has patterns, every key of the block bundle;
-//! its IP rules against the block bundle's; then its open warnings that no longer hold. These
-//! checks add or resolve warnings only: no bundle is rebuilt.
+//! feed left, an IP rule went), and so does its deletion. A build of a reference bundle or of an
+//! allow bundle (with a downloaded feed, or warnings to resolve), and a configuration change of
+//! `settings.safety_checks`, feed categories, unassigned status, or allow/block profile pairings,
+//! re-check ([`RecheckJob`], heavy lane P2): for each rule of the reference or allow bundle, the
+//! keys at (and below, for a subdomain rule) its name; when it has patterns, every key of the
+//! block bundle; its IP rules against the block bundle's; then its open warnings that no longer
+//! hold. These checks add or resolve warnings only: no bundle is rebuilt.
 //!
-//! **Restarts** (README §2): every re-check is recorded in `warning_rechecks` before it is
-//! queued and dropped when it finishes with no newer request; at start each recorded one runs
-//! again, and a `safety_check_against` / pairing digest other than the stored one re-checks everything
-//! ([`resume`]).
+//! **Restarts:** every re-check is recorded in `warning_rechecks` before it is queued and dropped
+//! when it finishes with no newer request; at start each recorded one runs again, and a pairing
+//! digest other than the stored one re-checks everything ([`resume`]).
 //!
 //! **Bounded steps** (core.md §3): matchers load a page of keyed rules or IP rules per step
 //! ([`MatcherLoad`], IP ranges merged in sorted pages), checks take a page of keys or IP rules
@@ -62,9 +63,9 @@ use serde_json::json;
 use super::BuildCx;
 use super::keyset::BuildKeys;
 use super::source::View;
-use super::spec::{self, Runs, Spec};
+use super::spec::{self, Member, Runs, Spec};
 use crate::alerts::{Changes, RaiseSpec, Severity};
-use crate::config::model::{BundlePurpose, Model};
+use crate::config::model::{BundlePurpose, FeedFormat, Model, Tier};
 use crate::entries::seg::{NUMERIC_PREPARE_PER_STEP, OrderedEntries};
 use crate::entries::{self, Entries, EntrySource, KeyCursor, KeyFilter};
 use crate::scheduler::{BoxFuture, HeavyJob, Priority, Step};
@@ -511,8 +512,145 @@ pub enum WarnOp {
     },
 }
 
-/// The warn bundles and allow bundles concerned with block bundle `bundle`: the warn bundles its
-/// feeds' `safety_check_against` name (with those feeds), and the allow bundles a profile pairs with it.
+/// Synthetic `warnings.bundle_id` / `safety_checks.bundle_id` for enabled feeds that are not
+/// assigned to any bundle (never a valid user bundle id; mapped to `None` / `unassigned: true`
+/// at API boundaries).
+pub const UNASSIGNED_TARGET: &str = "#unassigned";
+
+/// Feeds that are not assigned to any bundle and should be safety-checked against `ref_bundle`
+/// via global category settings (excluding `misp-warninglist` feeds, which cannot block).
+pub fn eligible_unassigned_warn_feeds(model: &Model, ref_bundle: &str) -> BTreeSet<String> {
+    if !model
+        .bundles
+        .get(ref_bundle)
+        .is_some_and(|b| b.purpose == BundlePurpose::Reference)
+    {
+        return BTreeSet::new();
+    }
+    let assigned: BTreeSet<&str> = model
+        .bundles
+        .values()
+        .flat_map(|b| b.feeds.iter().map(|bf| bf.feed.as_str()))
+        .collect();
+    model
+        .feeds
+        .values()
+        .filter(|f| {
+            !assigned.contains(f.id.as_str())
+                && f.format != FeedFormat::MispWarninglist
+                && model
+                    .settings
+                    .safety_checks
+                    .for_category(f.category)
+                    .iter()
+                    .any(|w| w == ref_bundle)
+        })
+        .map(|f| f.id.clone())
+        .collect()
+}
+
+/// Every feed eligible to be safety-checked against reference bundle `ref_bundle`: feeds in any
+/// block bundle plus unassigned feeds, governed by global category settings, skipping
+/// self-comparisons (feeds that belong to `ref_bundle` itself) and feeds assigned only to
+/// non-block bundles.
+pub fn eligible_warn_feeds(model: &Model, ref_bundle: &str) -> BTreeSet<String> {
+    let Some(ref_def) = model
+        .bundles
+        .get(ref_bundle)
+        .filter(|b| b.purpose == BundlePurpose::Reference)
+    else {
+        return BTreeSet::new();
+    };
+    let ref_members: BTreeSet<&str> = ref_def.feeds.iter().map(|bf| bf.feed.as_str()).collect();
+    let mut in_any: BTreeSet<&str> = BTreeSet::new();
+    let mut in_block: BTreeSet<&str> = BTreeSet::new();
+    for b in model.bundles.values() {
+        for bf in &b.feeds {
+            in_any.insert(bf.feed.as_str());
+            if b.purpose == BundlePurpose::Block {
+                in_block.insert(bf.feed.as_str());
+            }
+        }
+    }
+    model
+        .feeds
+        .values()
+        .filter(|f| {
+            !ref_members.contains(f.id.as_str())
+                && model
+                    .settings
+                    .safety_checks
+                    .for_category(f.category)
+                    .iter()
+                    .any(|w| w == ref_bundle)
+                && (in_block.contains(f.id.as_str())
+                    || (!in_any.contains(f.id.as_str()) && f.format != FeedFormat::MispWarninglist))
+        })
+        .map(|f| f.id.clone())
+        .collect()
+}
+
+fn unassigned_warn_map(model: &Model) -> BTreeMap<String, BTreeSet<String>> {
+    let mut out = BTreeMap::new();
+    for b in model
+        .bundles
+        .values()
+        .filter(|b| b.purpose == BundlePurpose::Reference)
+    {
+        let feeds = eligible_unassigned_warn_feeds(model, &b.id);
+        if !feeds.is_empty() {
+            out.insert(b.id.clone(), feeds);
+        }
+    }
+    out
+}
+
+fn unassigned_spec(model: &Model, feeds: &BTreeSet<String>) -> Spec {
+    use crate::config::model::Mode;
+    let members = feeds
+        .iter()
+        .enumerate()
+        .map(|(i, feed)| {
+            let mut types = Vec::new();
+            let downloaded = model.feeds.get(feed).is_some_and(|f| {
+                if f.modes.dns.mode != Mode::Drop {
+                    types.push(picket_rules::RuleType::Dns);
+                }
+                if f.modes.ip.mode != Mode::Drop {
+                    types.push(picket_rules::RuleType::Ip);
+                }
+                !f.is_manual()
+            });
+            Member {
+                feed: feed.clone(),
+                position: u32::try_from(i).unwrap_or(u32::MAX),
+                types,
+                tier: Tier::Hot,
+                downloaded,
+            }
+        })
+        .collect();
+    Spec {
+        id: UNASSIGNED_TARGET.to_string(),
+        purpose: BundlePurpose::Block,
+        members,
+        max_shard_keys: 0,
+        hot_max_mib: None,
+        def_hash: String::new(),
+    }
+}
+
+fn concerned_for(model: &Model, target: &str) -> (BTreeMap<String, BTreeSet<String>>, BTreeSet<String>) {
+    if target == UNASSIGNED_TARGET {
+        (unassigned_warn_map(model), BTreeSet::new())
+    } else {
+        concerned(model, target)
+    }
+}
+
+/// The reference bundles and allow bundles concerned with block bundle `bundle`: reference bundles
+/// configured for each member feed's category (skipping self-comparisons where the feed is also a
+/// member of that reference bundle), and the allow bundles a profile pairs with `bundle`.
 pub fn concerned(model: &Model, bundle: &str) -> (BTreeMap<String, BTreeSet<String>>, BTreeSet<String>) {
     let mut warn: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let Some(def) = model.bundles.get(bundle) else {
@@ -523,13 +661,14 @@ pub fn concerned(model: &Model, bundle: &str) -> (BTreeMap<String, BTreeSet<Stri
     }
     for f in &def.feeds {
         if let Some(fd) = model.feeds.get(&f.feed) {
-            for w in fd.effective_safety_check_against() {
-                if model
+            for w in model.settings.safety_checks.for_category(fd.category) {
+                if let Some(ref_def) = model
                     .bundles
-                    .get(&w)
-                    .is_some_and(|b| b.purpose == BundlePurpose::Reference)
+                    .get(w)
+                    .filter(|b| b.purpose == BundlePurpose::Reference)
+                    && !ref_def.feeds.iter().any(|bf| bf.feed == f.feed)
                 {
-                    warn.entry(w).or_default().insert(f.feed.clone());
+                    warn.entry(w.clone()).or_default().insert(f.feed.clone());
                 }
             }
         }
@@ -726,7 +865,7 @@ async fn check_keys_step(
     }
     let done = w.keys_done && (!w.ip_too || no_ips);
     if done {
-        record_checks(cx, pairs(&ctx.spec.id, &w.outcomes)).await?;
+        record_checks(cx, pairs(&ctx.spec.id, &w.outcomes), &w.outcomes).await?;
     }
     Ok(done)
 }
@@ -759,7 +898,7 @@ async fn check_ips_step(
             Ok(false)
         }
         None => {
-            record_checks(cx, pairs(&ctx.spec.id, &w.outcomes)).await?;
+            record_checks(cx, pairs(&ctx.spec.id, &w.outcomes), &w.outcomes).await?;
             Ok(true)
         }
     }
@@ -832,12 +971,15 @@ pub enum SafetyState {
     Skipped,
 }
 
-/// One pair of block bundle and warn or allow bundle, and whether its safety check ran (A-42).
+/// One pair of block bundle and warn or allow bundle, and whether its safety check ran.
 #[derive(Clone, Debug, serde::Serialize, schemars::JsonSchema)]
 pub struct SafetyCheck {
-    /// The block bundle whose feeds are checked.
-    pub bundle: String,
-    /// The warn or allow bundle they are checked against.
+    /// The block bundle whose feeds are checked; null when `unassigned` is true.
+    pub bundle: Option<String>,
+    /// True when this check covers feeds that are not assigned to any bundle.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unassigned: bool,
+    /// The reference or allow bundle they are checked against.
     pub reference: String,
     /// `warn` or `allow`.
     pub kind: String,
@@ -859,25 +1001,17 @@ pub struct SafetyCheck {
     pub limit: u64,
     /// When the newest recorded check ended; null when the pair was never checked.
     pub checked_at: Option<String>,
-    /// The block bundle's feeds compared with the reference bundle: against a warn bundle, those
-    /// whose `safety_check_against` names it; against an allow bundle, every feed of the block bundle.
+    /// The feeds compared with the reference bundle: against a reference bundle, those eligible
+    /// under global category settings; against an allow bundle, every feed of the block bundle.
     pub feeds: Vec<String>,
 }
 
-/// The safety checks of `bundle` (a block bundle: against each warn and allow bundle concerned;
-/// a warn or allow bundle: of each block bundle it concerns), with the newest recorded outcome of
-/// each. `building`: the block bundles whose build runs or waits.
-pub fn safety_checks(
-    c: &Connection,
+fn safety_check_pairs(
     model: &Model,
+    def: &crate::config::model::BundleDef,
     bundle: &str,
-    building: &BTreeSet<String>,
-) -> Result<Vec<SafetyCheck>> {
-    let Some(def) = model.bundles.get(bundle) else {
-        return Ok(Vec::new());
-    };
-    // (block bundle, reference bundle, kind, feeds)
-    let mut pairs: Vec<(String, String, &'static str, Vec<String>)> = Vec::new();
+) -> Vec<(String, String, &'static str, Vec<String>)> {
+    let mut pairs = Vec::new();
     let all_feeds = |b: &str| -> Vec<String> {
         model
             .bundles
@@ -900,15 +1034,42 @@ pub fn safety_checks(
     };
     if def.purpose == BundlePurpose::Block {
         add(bundle, None);
-    } else {
-        for b in model
-            .bundles
-            .values()
-            .filter(|b| b.purpose == BundlePurpose::Block)
-        {
-            add(&b.id, Some(bundle));
+        return pairs;
+    }
+    for b in model
+        .bundles
+        .values()
+        .filter(|b| b.purpose == BundlePurpose::Block)
+    {
+        add(&b.id, Some(bundle));
+    }
+    if def.purpose == BundlePurpose::Reference {
+        let unassigned = eligible_unassigned_warn_feeds(model, bundle);
+        if !unassigned.is_empty() {
+            pairs.push((
+                UNASSIGNED_TARGET.to_string(),
+                bundle.to_string(),
+                "warn",
+                unassigned.into_iter().collect(),
+            ));
         }
     }
+    pairs
+}
+
+/// The safety checks of `bundle` (a block bundle: against each warn and allow bundle concerned;
+/// a warn or allow bundle: of each block bundle it concerns), with the newest recorded outcome of
+/// each. `building`: the block bundles whose build runs or waits.
+pub fn safety_checks(
+    c: &Connection,
+    model: &Model,
+    bundle: &str,
+    building: &BTreeSet<String>,
+) -> Result<Vec<SafetyCheck>> {
+    let Some(def) = model.bundles.get(bundle) else {
+        return Ok(Vec::new());
+    };
+    let pairs = safety_check_pairs(model, def, bundle);
     if pairs.is_empty() {
         return Ok(Vec::new());
     }
@@ -957,8 +1118,10 @@ pub fn safety_checks(
             let names = row
                 .filter(|_| !skipped || over.as_deref() == Some("names"))
                 .map(|r| crate::util::nonneg(r.2));
+            let unassigned = block == UNASSIGNED_TARGET;
             SafetyCheck {
-                bundle: block,
+                bundle: (!unassigned).then_some(block),
+                unassigned,
                 reference,
                 kind: kind.to_string(),
                 state,
@@ -976,16 +1139,62 @@ pub fn safety_checks(
         .collect())
 }
 
-/// Records how the safety checks of `rows` ended (core.db `safety_checks`); a gone reference
-/// bundle's rows go.
-async fn record_checks(cx: &BuildCx, rows: Vec<(String, String, Checked)>) -> Result<()> {
-    if rows.is_empty() {
+/// Returns the reference bundle IDs that currently have at least one active eligible target pair
+/// (block bundle or unassigned feeds) whose newest recorded safety check is `skipped`.
+pub fn incomplete_references(c: &Connection, model: &Model) -> Result<BTreeSet<String>> {
+    let mut st = c.prepare("SELECT bundle_id, reference_id FROM safety_checks WHERE state = 'skipped'")?;
+    let skipped_pairs: BTreeSet<(String, String)> = st
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    if skipped_pairs.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let mut out = BTreeSet::new();
+    for b in model
+        .bundles
+        .values()
+        .filter(|b| b.purpose == BundlePurpose::Block)
+    {
+        let (warn, _) = concerned(model, &b.id);
+        for reference in warn.into_keys() {
+            if skipped_pairs.contains(&(b.id.clone(), reference.clone())) {
+                out.insert(reference);
+            }
+        }
+    }
+    for r in model
+        .bundles
+        .values()
+        .filter(|b| b.purpose == BundlePurpose::Reference)
+    {
+        if !eligible_unassigned_warn_feeds(model, &r.id).is_empty()
+            && skipped_pairs.contains(&(UNASSIGNED_TARGET.to_string(), r.id.clone()))
+        {
+            out.insert(r.id.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// Records how the safety checks of `rows` ended (core.db `safety_checks`), raising or resolving
+/// `safety_check_incomplete` operational alerts when a reference or allow bundle exceeds the
+/// matcher limit or recovers.
+async fn record_checks(
+    cx: &BuildCx,
+    rows: Vec<(String, String, Checked)>,
+    ref_outcomes: &[(String, Checked)],
+) -> Result<()> {
+    if rows.is_empty() && ref_outcomes.is_empty() {
         return Ok(());
     }
     let at = cx.clock.now_ts();
-    cx.db
+    let alerts = cx.alerts.clone();
+    let outcomes: Vec<(String, Checked)> = ref_outcomes.to_vec();
+    let ch = cx
+        .db
         .write(move |c| {
             let tx = c.transaction()?;
+            let mut ch = Changes::default();
             for (bundle, reference, o) in rows {
                 let (st, over, count, max) = match o {
                     Checked::Gone => {
@@ -1011,10 +1220,83 @@ async fn record_checks(cx: &BuildCx, rows: Vec<(String, String, Checked)>) -> Re
                     ],
                 )?;
             }
+            for (reference, o) in outcomes {
+                let key = format!("safety_check_incomplete:{reference}");
+                match o {
+                    Checked::TooLarge(t) => {
+                        let spec = RaiseSpec::new(
+                            "safety_check_incomplete",
+                            Severity::Warning,
+                            key,
+                            format!("Safety check against {reference} could not run"),
+                            json!({
+                                "reference": reference,
+                                "reason": "reference_too_large",
+                                "over": t.over,
+                                "count": t.count,
+                                "limit": t.limit,
+                            }),
+                        )
+                        .bundle(reference);
+                        alerts.raise_in(&tx, &spec, &mut ch)?;
+                    }
+                    Checked::Names(n) => {
+                        tx.execute(
+                            "DELETE FROM safety_checks WHERE reference_id = ?1 AND state = 'skipped'",
+                            [&reference],
+                        )?;
+                        alerts.resolve_in(&tx, &key, Some(&json!({"names": n})), &mut ch)?;
+                    }
+                    Checked::Gone => {
+                        tx.execute("DELETE FROM safety_checks WHERE reference_id = ?1", [&reference])?;
+                        alerts.resolve_in(&tx, &key, Some(&json!({"gone": true})), &mut ch)?;
+                    }
+                }
+            }
             tx.commit()?;
-            Ok::<_, anyhow::Error>(())
+            alerts.committed(&ch);
+            Ok::<_, anyhow::Error>(ch)
         })
-        .await
+        .await?;
+    cx.alerts.announce(ch);
+    Ok(())
+}
+
+/// Resolves any open `safety_check_incomplete` alerts whose reference/allow bundle is no longer in
+/// `active` (called when a full safety re-check finishes).
+async fn resolve_orphan_incomplete(cx: &BuildCx, active: &BTreeSet<String>) -> Result<()> {
+    let active = active.clone();
+    let alerts = cx.alerts.clone();
+    let ch = cx
+        .db
+        .write(move |c| {
+            let open_keys: Vec<(String, Option<String>)> = {
+                let mut st = c.prepare(
+                    "SELECT dedupe_key, bundle_id FROM alerts WHERE kind = 'safety_check_incomplete' AND state = 'open'",
+                )?;
+                st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?
+            };
+            if open_keys.is_empty() {
+                return Ok::<_, anyhow::Error>(Changes::default());
+            }
+            let tx = c.transaction()?;
+            let mut ch = Changes::default();
+            for (key, bundle_id) in open_keys {
+                let reference = bundle_id
+                    .as_deref()
+                    .or_else(|| key.strip_prefix("safety_check_incomplete:"));
+                if reference.is_none_or(|r| !active.contains(r)) {
+                    alerts.resolve_in(&tx, &key, Some(&json!({"unused": true})), &mut ch)?;
+                }
+            }
+            tx.commit()?;
+            alerts.committed(&ch);
+            Ok::<_, anyhow::Error>(ch)
+        })
+        .await?;
+    cx.alerts.announce(ch);
+    Ok(())
 }
 
 /// Applies warning changes in their own transaction.
@@ -1387,8 +1669,43 @@ pub async fn bundle_built(cx: &BuildCx, bundle: &str, structural: bool) {
     }
 }
 
+/// An unassigned feed's entries changed: re-check against every reference bundle configured for
+/// its category, or resolve any stale unassigned warnings when no reference bundle applies.
+pub async fn unassigned_feed_updated(cx: &BuildCx, feed: &str) {
+    let Ok(model) = cx.config.model().await else {
+        return;
+    };
+    let Some(fd) = model.feeds.get(feed) else {
+        return;
+    };
+    if fd.format == FeedFormat::MispWarninglist {
+        return;
+    }
+    let assigned = model
+        .bundles
+        .values()
+        .any(|b| b.feeds.iter().any(|bf| bf.feed == feed));
+    if assigned {
+        return;
+    }
+    let mut requested = false;
+    for r in model.settings.safety_checks.for_category(fd.category) {
+        if model
+            .bundles
+            .get(r)
+            .is_some_and(|b| b.purpose == BundlePurpose::Reference)
+        {
+            request(cx, Target::By(r.clone())).await;
+            requested = true;
+        }
+    }
+    if !requested && has_open(cx, "feed_id", feed).await {
+        request(cx, Target::Block(UNASSIGNED_TARGET.to_string())).await;
+    }
+}
+
 /// A deleted bundle: its open warnings (as the block bundle or as the warn or allow bundle)
-/// resolve (bundles.md §3).
+/// resolve.
 pub async fn bundle_retired(cx: &BuildCx, bundle: &str) {
     if has_open(cx, "bundle_id", bundle).await {
         request(cx, Target::Block(bundle.to_string())).await;
@@ -1693,15 +2010,26 @@ impl RecheckJob {
 
     /// The block bundle `b` of matcher `m`, with its snapshot taken when it starts.
     fn block(&mut self, m: usize, b: usize) -> Result<Option<(Spec, Runs, String)>> {
-        let Some(id) = self.ids.get(m).and_then(|(_, bs)| bs.get(b)).cloned() else {
+        let Some((by, bs)) = self.ids.get(m) else {
+            return Ok(None);
+        };
+        let Some(id) = bs.get(b).cloned() else {
             return Ok(None);
         };
         if self.block.as_ref().is_none_or(|(s, _)| s.id != id) {
             let model = self.model()?;
-            let Some(def) = model.bundles.get(&id) else {
-                return Ok(None);
+            let spec = if id == UNASSIGNED_TARGET {
+                let feeds = eligible_unassigned_warn_feeds(&model, by);
+                if feeds.is_empty() {
+                    return Ok(None);
+                }
+                unassigned_spec(&model, &feeds)
+            } else {
+                let Some(def) = model.bundles.get(&id) else {
+                    return Ok(None);
+                };
+                Spec::of(def, &model)
             };
-            let spec = Spec::of(def, &model);
             let snapshot = spec::snapshot(&self.cx.entries, &spec);
             self.block = Some((spec, snapshot));
         }
@@ -1862,6 +2190,14 @@ impl RecheckJob {
                         }
                     }
                 }
+                for id in unassigned_warn_map(&model).into_keys() {
+                    if self.by.as_deref().is_none_or(|x| x == id) {
+                        let v = by_matcher.entry(id).or_default();
+                        if !v.iter().any(|x| x == UNASSIGNED_TARGET) {
+                            v.push(UNASSIGNED_TARGET.to_string());
+                        }
+                    }
+                }
                 if let Some(by) = &self.by {
                     by_matcher.entry(by.clone()).or_default();
                 }
@@ -1939,7 +2275,7 @@ impl RecheckJob {
                     .db
                     .read(move |c| {
                         let view = View::new(&entries, &spec, &runs);
-                        let (warn, _) = concerned(&model, &block);
+                        let (warn, _) = concerned_for(&model, &block);
                         Self::recheck_keyed_batch(
                             c,
                             &view,
@@ -1989,7 +2325,7 @@ impl RecheckJob {
                     .db
                     .read(move |c| {
                         let view = View::new(&entries, &spec, &runs);
-                        let (warn, _) = concerned(&model, &block);
+                        let (warn, _) = concerned_for(&model, &block);
                         Self::recheck_patterns_batch(c, &view, &block, &matcher, &warn, (feed, cursor))
                     })
                     .await?;
@@ -2026,7 +2362,7 @@ impl RecheckJob {
                     .db
                     .read(move |c| {
                         let view = View::new(&entries, &spec, &runs);
-                        let (warn, _) = concerned(&model, &block);
+                        let (warn, _) = concerned_for(&model, &block);
                         let (rows, next) = ip_rules_page(c, &view, at)?;
                         let mut ops = Vec::new();
                         check_ip_rows(c, &view, &block, &[&*matcher], &warn, &rows, &mut ops)?;
@@ -2050,17 +2386,17 @@ impl RecheckJob {
                     return Ok(self.finish_matchers());
                 };
                 if let Some(o) = self.outcome.take() {
-                    // Every block bundle it concerns was checked against it (or it was skipped).
+                    // Every target it concerns was checked against it (or it was skipped).
                     let model = self.model()?;
                     let rows = match o {
                         Checked::Gone => vec![(String::new(), by.clone(), o)],
                         _ => blocks
                             .iter()
-                            .filter(|b| model.bundles.contains_key(*b))
+                            .filter(|b| *b == UNASSIGNED_TARGET || model.bundles.contains_key(*b))
                             .map(|b| (b.clone(), by.clone(), o))
                             .collect(),
                     };
-                    record_checks(&self.cx, rows).await?;
+                    record_checks(&self.cx, rows, &[(by.clone(), o)]).await?;
                 }
                 let matcher = self.matcher.clone();
                 let model = self.model()?;
@@ -2093,6 +2429,7 @@ impl RecheckJob {
                     RStage::Done
                 } else {
                     let checked: BTreeSet<String> = self.ids.iter().map(|(id, _)| id.clone()).collect();
+                    let checked_for_alerts = checked.clone();
                     let model = self.model()?;
                     let entries = self.cx.entries.clone();
                     let (ops, last) = self
@@ -2115,7 +2452,10 @@ impl RecheckJob {
                     apply_ops(&self.cx, ops).await?;
                     match last {
                         Some(cursor) => RStage::Orphans { cursor },
-                        None => RStage::Done,
+                        None => {
+                            resolve_orphan_incomplete(&self.cx, &checked_for_alerts).await?;
+                            RStage::Done
+                        }
                     }
                 }
             }
@@ -2355,13 +2695,6 @@ fn holds(
     let Some(bundle) = o.bundle.as_deref() else {
         return Ok(false);
     };
-    let Some(def) = model
-        .bundles
-        .get(bundle)
-        .filter(|d| d.purpose == BundlePurpose::Block)
-    else {
-        return Ok(false);
-    };
     let by_action = if o.kind == "warn" {
         BundlePurpose::Reference
     } else {
@@ -2374,21 +2707,48 @@ fn holds(
     {
         return Ok(false);
     }
-    let (warn, allow) = concerned(model, bundle);
-    let paired = if o.kind == "warn" {
-        warn.get(&o.by_bundle).is_some_and(|fs| fs.contains(&o.feed))
+    let types: Vec<picket_rules::RuleType> = if bundle == UNASSIGNED_TARGET {
+        if o.kind != "warn" {
+            return Ok(false);
+        }
+        if !eligible_unassigned_warn_feeds(model, &o.by_bundle).contains(&o.feed) {
+            return Ok(false);
+        }
+        let Some(fdef) = model.feeds.get(&o.feed) else {
+            return Ok(false);
+        };
+        let mut ts = Vec::new();
+        if fdef.modes.dns.mode != crate::config::model::Mode::Drop {
+            ts.push(picket_rules::RuleType::Dns);
+        }
+        if fdef.modes.ip.mode != crate::config::model::Mode::Drop {
+            ts.push(picket_rules::RuleType::Ip);
+        }
+        ts
     } else {
-        allow.contains(&o.by_bundle)
+        let Some(def) = model
+            .bundles
+            .get(bundle)
+            .filter(|d| d.purpose == BundlePurpose::Block)
+        else {
+            return Ok(false);
+        };
+        let (warn, allow) = concerned(model, bundle);
+        let paired = if o.kind == "warn" {
+            warn.get(&o.by_bundle).is_some_and(|fs| fs.contains(&o.feed))
+        } else {
+            allow.contains(&o.by_bundle)
+        };
+        if !paired {
+            return Ok(false);
+        }
+        // The block bundle holds the feed, with the rule types it takes from it.
+        let spec = Spec::of(def, model);
+        let Some(member) = spec.member(&o.feed) else {
+            return Ok(false);
+        };
+        spec.compiled_types(member)
     };
-    if !paired {
-        return Ok(false);
-    }
-    // The block bundle holds the feed, with the rule types it takes from it.
-    let spec = Spec::of(def, model);
-    let Some(member) = spec.member(&o.feed) else {
-        return Ok(false);
-    };
-    let types = spec.compiled_types(member);
     let modes = listed_modes(&entries.open(c), &o.feed, entries::HEAD, &o.value, &types)?;
     if !modes.any() {
         return Ok(false);
@@ -2568,13 +2928,30 @@ fn listed_modes(
     Ok(modes)
 }
 
-/// A digest of what decides which warnings apply: each feed's `safety_check_against` and each profile's
-/// allow/block pairing. A change re-checks every warning.
+/// A digest of what decides which safety checks apply globally: category reference settings,
+/// feed categories/formats and whether each feed is unassigned (not in any bundle), bundle
+/// purposes, and each profile's allow/block/trial pairing. Per-bundle feed membership changes are
+/// already checked by that bundle's own build and resolve pass without triggering a global recheck.
 pub fn pairing_digest(model: &Model) -> String {
-    let safety_check_against: BTreeMap<&str, Vec<String>> = model
+    let assigned: BTreeSet<&str> = model
+        .bundles
+        .values()
+        .flat_map(|b| b.feeds.iter().map(|bf| bf.feed.as_str()))
+        .collect();
+    let feeds: BTreeMap<&str, (&str, FeedFormat, bool)> = model
         .feeds
         .values()
-        .map(|f| (f.id.as_str(), f.effective_safety_check_against()))
+        .map(|f| {
+            (
+                f.id.as_str(),
+                (f.category.as_str(), f.format, !assigned.contains(f.id.as_str())),
+            )
+        })
+        .collect();
+    let bundles: BTreeMap<&str, &str> = model
+        .bundles
+        .values()
+        .map(|b| (b.id.as_str(), b.purpose.as_str()))
         .collect();
     type Pairing = (Vec<String>, Vec<String>, Vec<String>);
     let pairs: BTreeMap<&str, Pairing> = model
@@ -2591,7 +2968,8 @@ pub fn pairing_digest(model: &Model) -> String {
             )
         })
         .collect();
-    let s = serde_json::to_string(&(safety_check_against, pairs)).unwrap_or_default();
+    let s =
+        serde_json::to_string(&(&model.settings.safety_checks, feeds, bundles, pairs)).unwrap_or_default();
     picket_api::ids::object_id(s.as_bytes())
 }
 

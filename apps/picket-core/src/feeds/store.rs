@@ -34,6 +34,8 @@ pub struct FeedState {
     pub warm_started_at: Option<Timestamp>,
     /// The start of the span that warm start read (its first `bootstrap` check).
     pub warm_span_at: Option<Timestamp>,
+    /// Persisted format confirmed for this feed; later downloads incompatible with it are rejected.
+    pub confirmed_format: Option<String>,
 }
 
 fn t(s: Option<String>) -> Option<Timestamp> {
@@ -44,7 +46,7 @@ pub fn load_state(c: &Connection, feed: &str) -> rusqlite::Result<FeedState> {
     Ok(c.query_row(
         "SELECT last_json, next_check_at, last_check_at, last_ok_at, failures, failing_since, held_since,
                 expires_s, last_download_at, next_ask_at, epoch_at, seen_blake3, stale_ref_json, warm_started_at,
-                warm_span_at
+                warm_span_at, confirmed_format
          FROM feed_state WHERE feed_id = ?1",
         [feed],
         |r| {
@@ -66,6 +68,7 @@ pub fn load_state(c: &Connection, feed: &str) -> rusqlite::Result<FeedState> {
                 stale_ref: r.get(12)?,
                 warm_started_at: t(r.get(13)?),
                 warm_span_at: t(r.get(14)?),
+                confirmed_format: r.get(15)?,
             })
         },
     )
@@ -111,6 +114,203 @@ pub fn set_warm_started(c: &Connection, feed: &str, at: Timestamp) -> rusqlite::
 /// replay its span ([`super::schedule::epoch_observations`]).
 pub fn set_warm_span(c: &Connection, feed: &str, at: Option<Timestamp>) -> rusqlite::Result<()> {
     set_state_column(c, feed, "warm_span_at", at.as_ref().map(ts))
+}
+
+pub fn set_confirmed_format(c: &Connection, feed: &str, fmt: Option<&str>) -> rusqlite::Result<()> {
+    set_state_column(c, feed, "confirmed_format", fmt)
+}
+
+pub fn confirmed_format(c: &Connection, feed: &str) -> rusqlite::Result<Option<String>> {
+    Ok(c.query_row(
+        "SELECT confirmed_format FROM feed_state WHERE feed_id = ?1",
+        [feed],
+        |r| r.get(0),
+    )
+    .optional()?
+    .flatten())
+}
+
+/// Content-based format probe / confirmation state for one file of a feed provider.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+pub struct ProviderFileFormat {
+    pub detected_format: Option<String>,
+    /// `detected`, `empty`, `ambiguous`, `unrecognized`, or `unknown`.
+    pub outcome: String,
+    pub candidates: Vec<String>,
+    pub confirmed_format: Option<String>,
+    pub probed_at: Option<String>,
+}
+
+pub fn load_provider_file_formats(
+    c: &Connection,
+    provider_id: &str,
+) -> rusqlite::Result<std::collections::HashMap<String, ProviderFileFormat>> {
+    let mut st = c.prepare(
+        "SELECT file, detected_format, outcome, candidates_json, confirmed_format, probed_at
+         FROM feed_provider_file_formats WHERE provider_id = ?1",
+    )?;
+    let rows = st.query_map([provider_id], |r| {
+        let file: String = r.get(0)?;
+        let candidates_json: String = r.get(3)?;
+        let candidates: Vec<String> = serde_json::from_str(&candidates_json).unwrap_or_default();
+        Ok((
+            file,
+            ProviderFileFormat {
+                detected_format: r.get(1)?,
+                outcome: r.get(2)?,
+                candidates,
+                confirmed_format: r.get(4)?,
+                probed_at: r.get(5)?,
+            },
+        ))
+    })?;
+    let mut out = std::collections::HashMap::new();
+    for row in rows {
+        let (k, v) = row?;
+        out.insert(k, v);
+    }
+    Ok(out)
+}
+
+pub fn upsert_provider_file_probe(
+    c: &Connection,
+    provider_id: &str,
+    file: &str,
+    detected_format: Option<&str>,
+    outcome: &str,
+    candidates: &[String],
+    probed_at: &str,
+) -> rusqlite::Result<()> {
+    let cands_json = serde_json::to_string(candidates).unwrap_or_else(|_| "[]".into());
+    c.execute(
+        "INSERT INTO feed_provider_file_formats
+             (provider_id, file, detected_format, outcome, candidates_json, probed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(provider_id, file) DO UPDATE SET
+             detected_format = excluded.detected_format,
+             outcome = excluded.outcome,
+             candidates_json = excluded.candidates_json,
+             probed_at = excluded.probed_at",
+        params![provider_id, file, detected_format, outcome, cands_json, probed_at],
+    )?;
+    Ok(())
+}
+
+pub fn set_provider_file_confirmed(
+    c: &Connection,
+    provider_id: &str,
+    file: &str,
+    confirmed_format: &str,
+) -> rusqlite::Result<()> {
+    c.execute(
+        "INSERT INTO feed_provider_file_formats
+             (provider_id, file, outcome, candidates_json, confirmed_format)
+         VALUES (?1, ?2, 'detected', '[]', ?3)
+         ON CONFLICT(provider_id, file) DO UPDATE SET
+             confirmed_format = excluded.confirmed_format",
+        params![provider_id, file, confirmed_format],
+    )?;
+    Ok(())
+}
+
+/// Long-retention daily feed summary row (`feed_daily_summaries`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+pub struct FeedDailySummary {
+    pub feed_id: String,
+    pub day: String,
+    pub added: u64,
+    pub removed: u64,
+    pub active_total: u64,
+    pub active_signatures: u64,
+    pub applied_runs: u64,
+    pub held_runs: u64,
+    pub rejected_runs: u64,
+    pub parse_errors: u64,
+    pub updated_at: String,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "flat SQL column upsert for daily summaries"
+)]
+pub fn upsert_daily_summary(
+    c: &Connection,
+    feed_id: &str,
+    day: &str,
+    added: u64,
+    removed: u64,
+    active_total: u64,
+    active_signatures: u64,
+    applied_inc: u64,
+    held_inc: u64,
+    rejected_inc: u64,
+    parse_errors: u64,
+    updated_at: &str,
+) -> rusqlite::Result<()> {
+    c.execute(
+        "INSERT INTO feed_daily_summaries
+             (feed_id, day, added, removed, active_total, active_signatures,
+              applied_runs, held_runs, rejected_runs, parse_errors, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         ON CONFLICT(feed_id, day) DO UPDATE SET
+             added = feed_daily_summaries.added + excluded.added,
+             removed = feed_daily_summaries.removed + excluded.removed,
+             active_total = excluded.active_total,
+             active_signatures = excluded.active_signatures,
+             applied_runs = feed_daily_summaries.applied_runs + excluded.applied_runs,
+             held_runs = feed_daily_summaries.held_runs + excluded.held_runs,
+             rejected_runs = feed_daily_summaries.rejected_runs + excluded.rejected_runs,
+             parse_errors = feed_daily_summaries.parse_errors + excluded.parse_errors,
+             updated_at = excluded.updated_at",
+        params![
+            feed_id,
+            day,
+            crate::util::sat_i64(added),
+            crate::util::sat_i64(removed),
+            crate::util::sat_i64(active_total),
+            crate::util::sat_i64(active_signatures),
+            crate::util::sat_i64(applied_inc),
+            crate::util::sat_i64(held_inc),
+            crate::util::sat_i64(rejected_inc),
+            crate::util::sat_i64(parse_errors),
+            updated_at,
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn query_daily_summaries(
+    c: &Connection,
+    feed_id: Option<&str>,
+    from_day: Option<&str>,
+    to_day: Option<&str>,
+) -> rusqlite::Result<Vec<FeedDailySummary>> {
+    let mut st = c.prepare(
+        "SELECT feed_id, day, added, removed, active_total, active_signatures,
+                applied_runs, held_runs, rejected_runs, parse_errors, updated_at
+         FROM feed_daily_summaries
+         WHERE (?1 IS NULL OR feed_id = ?1)
+           AND (?2 IS NULL OR day >= ?2)
+           AND (?3 IS NULL OR day <= ?3)
+         ORDER BY day DESC, feed_id ASC
+         LIMIT 5000",
+    )?;
+    let rows = st.query_map(params![feed_id, from_day, to_day], |r| {
+        Ok(FeedDailySummary {
+            feed_id: r.get(0)?,
+            day: r.get(1)?,
+            added: crate::util::nonneg(r.get(2)?),
+            removed: crate::util::nonneg(r.get(3)?),
+            active_total: crate::util::nonneg(r.get(4)?),
+            active_signatures: crate::util::nonneg(r.get(5)?),
+            applied_runs: crate::util::nonneg(r.get(6)?),
+            held_runs: crate::util::nonneg(r.get(7)?),
+            rejected_runs: crate::util::nonneg(r.get(8)?),
+            parse_errors: crate::util::nonneg(r.get(9)?),
+            updated_at: r.get(10)?,
+        })
+    })?;
+    rows.collect()
 }
 
 /// One feed provider's durable state (storage.md §3 `feed_provider_state`).
@@ -739,6 +939,13 @@ pub struct RunRow {
     /// How a waiting run was resolved (#126): on a held or rejected row, how it ended; on a row
     /// a waiting run moved to when applied (`source_run` set), how it came to be applied.
     pub resolution: Option<Resolution>,
+    /// Original Suricata signature counts for this run, kept separate from extracted DNS/IP totals.
+    #[serde(default)]
+    pub sig_added: u64,
+    #[serde(default)]
+    pub sig_removed: u64,
+    #[serde(default)]
+    pub sig_total: u64,
 }
 
 /// SQL predicate matching source runs (`download`, `save`, `reingest`, excluding imports,
@@ -820,14 +1027,15 @@ impl Resolution {
 /// The gates that judge a run's content; any other `gate` value is an outcome.
 pub fn gate_kind(gate: &str) -> &'static str {
     match gate {
-        "parse_errors" | "entries" | "drop" | "change_ratio" => "gate",
+        "parse_errors" | "entries" | "drop" | "change_ratio" | "format_mismatch" => "gate",
         _ => "outcome",
     }
 }
 
 pub const RUN_COLUMNS: &str =
     "id, feed_id, version, updated_at, downloaded_at, confirmed_at, blob, status, added_json, removed_json,
-     total_json, policy_dropped_json, error, kind, params_json, parse_json, gate, source_run, resolution_json";
+     total_json, policy_dropped_json, error, kind, params_json, parse_json, gate, source_run, resolution_json,
+     sig_added, sig_removed, sig_total";
 
 pub(super) fn json_or_default<T: serde::de::DeserializeOwned + Default>(s: Option<String>) -> T {
     s.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
@@ -861,6 +1069,9 @@ pub fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<RunRow> {
         resolution: r
             .get::<_, Option<String>>(18)?
             .and_then(|s| serde_json::from_str(&s).ok()),
+        sig_added: crate::util::nonneg(r.get(19)?),
+        sig_removed: crate::util::nonneg(r.get(20)?),
+        sig_total: crate::util::nonneg(r.get(21)?),
     })
 }
 

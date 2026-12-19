@@ -41,6 +41,16 @@ pub enum Sect {
     Browser,
 }
 
+/// True when a stored record's `value_json` carries a `$dnsrewrite` payload.
+pub fn has_dnsrewrite(value_json: &str) -> bool {
+    value_json.contains("\"dnsrewrite\":")
+}
+
+/// True when a stored record is a DNS rewrite (`HostMapping` or `$dnsrewrite`).
+pub fn is_rewrite(kind: Kind, value_json: &str) -> bool {
+    kind == Kind::HostMapping || has_dnsrewrite(value_json)
+}
+
 impl Sect {
     pub const ALL: [Sect; 4] = [Sect::Plain, Sect::Other, Sect::Addr, Sect::Browser];
 
@@ -65,7 +75,7 @@ impl Sect {
             Sect::Addr
         } else if kind != Kind::Name
             || flags & ALLOW_FLAGS != 0
-            || value_json.contains("\"dnsrewrite\"")
+            || has_dnsrewrite(value_json)
             || value_json.contains("\"denyallow_entities\"")
         {
             Sect::Other
@@ -275,7 +285,7 @@ impl Rec {
             Kind::HostMapping => f |= feature::MAPPING,
             _ => {}
         }
-        if self.value_json.contains("\"dnsrewrite\"") {
+        if has_dnsrewrite(&self.value_json) {
             f |= feature::REWRITE;
         }
         if self.value_json.contains("\"denyallow_entities\"") {

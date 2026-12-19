@@ -482,12 +482,7 @@ async fn a_removed_ip_rule_resolves_its_warning() {
     manual_feed(&c, "manual-warn", json!({"format": "plain"})).await;
     save(&c, "manual-warn", "1.2.3.0/24\n").await;
     build(&c, "warn-common").await;
-    manual_feed(
-        &c,
-        "wf",
-        json!({"safety_check_against": ["warn-common"], "format": "plain"}),
-    )
-    .await;
+    manual_feed(&c, "wf", json!({"category": "security", "format": "plain"})).await;
     put_entity(
         &c,
         "bundles",
@@ -514,14 +509,14 @@ async fn a_removed_ip_rule_resolves_its_warning() {
     );
 }
 
-/// CR5 (bundles.md §3 "a block bundle holding the feed"): a warning resolves when its feed leaves
-/// the block bundle (the feed itself stays), and when the block bundle is deleted.
+/// A warning follows its feed from a block bundle to unassigned (`#unassigned`), and resolves
+/// when the feed is assigned only to a non-block bundle or deleted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn warnings_follow_their_feed_out_of_the_block_bundle() {
     let c = core().await;
     save(&c, "manual-warn", "||mycompany.example^\n").await;
     build(&c, "warn-common").await;
-    manual_feed(&c, "wf", json!({"safety_check_against": ["warn-common"]})).await;
+    manual_feed(&c, "wf", json!({"category": "security"})).await;
     manual_feed(&c, "wf2", json!({})).await;
     put_entity(
         &c,
@@ -534,8 +529,16 @@ async fn warnings_follow_their_feed_out_of_the_block_bundle() {
     save(&c, "wf2", "||other.example^\n").await;
     build(&c, "wb").await.unwrap();
     idle(&c).await;
-    assert_eq!(open_findings(&c).await.len(), 1);
-    // wf leaves wb.
+    assert_eq!(
+        open_findings(&c).await,
+        vec![(
+            "warn-common".to_string(),
+            "ads.mycompany.example".to_string(),
+            "wf".to_string(),
+            "wb".to_string()
+        )]
+    );
+    // wf leaves wb and becomes unassigned: wb's finding resolves, while wf is checked unassigned.
     put_entity(
         &c,
         "bundles",
@@ -545,16 +548,39 @@ async fn warnings_follow_their_feed_out_of_the_block_bundle() {
     .await;
     build(&c, "wb").await.unwrap();
     idle(&c).await;
-    assert!(
-        open_findings(&c).await.is_empty(),
-        "{:?}",
+    wait("wb finding replaced by unassigned finding", || async {
         open_findings(&c).await
+            == vec![(
+                "warn-common".to_string(),
+                "ads.mycompany.example".to_string(),
+                "wf".to_string(),
+                "#unassigned".to_string(),
+            )]
+    })
+    .await;
+    assert_eq!(
+        alert_state(&c, "safety_finding:warn-common:wf").await.as_deref(),
+        Some("open")
     );
+    // Assign wf only to a non-block (allow) bundle: skipped by reference checks, so findings resolve.
+    put_entity(
+        &c,
+        "bundles",
+        "al-only",
+        json!({"id": "al-only", "name": "al-only", "purpose": "allow", "feeds": [{"feed": "wf"}]}),
+    )
+    .await;
+    idle(&c).await;
+    wait("non-block assigned feed resolves finding", || async {
+        open_findings(&c).await.is_empty()
+    })
+    .await;
     assert_eq!(
         alert_state(&c, "safety_finding:warn-common:wf").await.as_deref(),
         Some("resolved")
     );
-    // Back in, then the block bundle (in no profile) is deleted.
+    delete_entity(&c, "bundles", "al-only").await;
+    // Back in wb, then the block bundle (in no profile) is deleted and wf is deleted.
     put_entity(
         &c,
         "bundles",
@@ -564,8 +590,14 @@ async fn warnings_follow_their_feed_out_of_the_block_bundle() {
     .await;
     build(&c, "wb").await.unwrap();
     idle(&c).await;
-    assert_eq!(open_findings(&c).await.len(), 1);
+    assert!(
+        open_findings(&c)
+            .await
+            .iter()
+            .any(|(_, _, f, b)| f == "wf" && b == "wb")
+    );
     delete_entity(&c, "bundles", "wb").await;
+    delete_entity(&c, "feeds", "wf").await;
     idle(&c).await;
     wait("the warning to resolve", || async {
         open_findings(&c).await.is_empty()
@@ -580,7 +612,7 @@ async fn warnings_are_per_block_bundle() {
     let c = core().await;
     save(&c, "manual-warn", "||mycompany.example^\n").await;
     build(&c, "warn-common").await;
-    manual_feed(&c, "wf", json!({"safety_check_against": ["warn-common"]})).await;
+    manual_feed(&c, "wf", json!({"category": "security"})).await;
     manual_feed(&c, "g", json!({})).await;
     save(&c, "wf", "||ads.mycompany.example^\n").await;
     save(&c, "g", "||ads.mycompany.example^\n").await;
@@ -655,7 +687,7 @@ async fn an_allow_override_resolves_without_a_downloaded_allow_feed() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn interrupted_rechecks_run_again_at_start() {
     let c = core().await;
-    manual_feed(&c, "wf", json!({"safety_check_against": ["warn-common"]})).await;
+    manual_feed(&c, "wf", json!({"category": "security"})).await;
     put_entity(
         &c,
         "bundles",
@@ -835,8 +867,8 @@ async fn findings_by_feed_and_kind_and_whether_checks_ran() {
     let c = core().await;
     save(&c, "manual-warn", "||mycompany.example^\n||other.example^\n").await;
     build(&c, "warn-common").await;
-    manual_feed(&c, "wf", json!({"safety_check_against": ["warn-common"]})).await;
-    manual_feed(&c, "wg", json!({"safety_check_against": ["warn-common"]})).await;
+    manual_feed(&c, "wf", json!({"category": "security"})).await;
+    manual_feed(&c, "wg", json!({"category": "security"})).await;
     put_entity(
         &c,
         "bundles",
@@ -1014,12 +1046,19 @@ async fn ipv4_literal_and_range_warnings_stay_consistent_across_builds_and_reche
     )
     .await;
 
-    manual_feed(&c, "f_dns", json!({"safety_check_against": ["ref-mix"]})).await;
-    manual_feed(&c, "f_ip", json!({"safety_check_against": ["ref-mix"]})).await;
+    let r = ui(&c, Method::PUT, "/settings")
+        .json(&json!({"safety_checks": {"security": ["ref-mix"]}}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+
+    manual_feed(&c, "f_dns", json!({"category": "security"})).await;
+    manual_feed(&c, "f_ip", json!({"category": "security"})).await;
     manual_feed(
         &c,
         "f_plain_ip",
-        json!({"format": "plain", "safety_check_against": ["ref-mix"]}),
+        json!({"format": "plain", "category": "security"}),
     )
     .await;
     put_entity(
@@ -1183,29 +1222,12 @@ async fn ipv4_literal_and_range_warnings_stay_consistent_across_builds_and_reche
     .await;
     save(&c, "ref_pat_feed", "/1[.]2[.]3[.]4/\n").await;
     build(&c, "ref-pat").await;
-    put_entity(
-        &c,
-        "feeds",
-        "f_ip",
-        json!({
-            "id": "f_ip",
-            "name": "f_ip",
-            "safety_check_against": ["ref-mix", "ref-pat"]
-        }),
-    )
-    .await;
-    put_entity(
-        &c,
-        "feeds",
-        "f_plain_ip",
-        json!({
-            "id": "f_plain_ip",
-            "name": "f_plain_ip",
-            "format": "plain",
-            "safety_check_against": ["ref-mix", "ref-pat"]
-        }),
-    )
-    .await;
+    let r = ui(&c, Method::PUT, "/settings")
+        .json(&json!({"safety_checks": {"security": ["ref-mix", "ref-pat"]}}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
     idle(&c).await;
     c.state
         .db
@@ -1276,8 +1298,15 @@ async fn a_dual_matched_ipv4_literal_names_one_matching_feed_on_every_path() {
     save(&c, "ref_dns", "||3.4^\n").await;
     build(&c, "ref-mix").await;
 
-    manual_feed(&c, "f_dns", json!({"safety_check_against": ["ref-mix"]})).await;
-    manual_feed(&c, "f_ip", json!({"safety_check_against": ["ref-mix"]})).await;
+    let r = ui(&c, Method::PUT, "/settings")
+        .json(&json!({"safety_checks": {"security": ["ref-mix"]}}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+
+    manual_feed(&c, "f_dns", json!({"category": "security"})).await;
+    manual_feed(&c, "f_ip", json!({"category": "security"})).await;
     put_entity(
         &c,
         "bundles",
@@ -1317,4 +1346,209 @@ async fn a_dual_matched_ipv4_literal_names_one_matching_feed_on_every_path() {
         .await
         .unwrap();
     assert_eq!(by_feed(&c, "1.2.3.4", "f_ip").await, want, "a fresh recheck");
+}
+
+/// Deduplicated `compiled_totals` (including multi-feed Suricata `(gid, sid)` deduplication) and
+/// global category safety checks (default `security -> warn-common`, unassigned feeds checked with
+/// `bundle: null`, self-comparisons skipped, non-block assigned feeds skipped, category changes
+/// recomputing immediately, and `safety_check_incomplete` alert raised on `TooLarge` & cleared on
+/// recovery).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compiled_totals_deduplicated_and_global_category_safety_checks() {
+    let c = core().await;
+
+    // 1. Deduplicated compiled_totals across overlapping feeds + Suricata (gid, sid) dedupe.
+    manual_feed(
+        &c,
+        "f1",
+        json!({
+            "format": "adblock",
+            "modes": {"dns": {"mode": "replace"}, "ip": {"mode": "replace"}, "browser": {"mode": "replace"}}
+        }),
+    )
+    .await;
+    manual_feed(
+        &c,
+        "f2",
+        json!({
+            "format": "adblock",
+            "modes": {"dns": {"mode": "replace"}, "ip": {"mode": "replace"}, "browser": {"mode": "replace"}}
+        }),
+    )
+    .await;
+    manual_feed(&c, "s1", json!({"format": "suricata", "category": "privacy"})).await;
+    manual_feed(&c, "s2", json!({"format": "suricata", "category": "privacy"})).await;
+    save(
+        &c,
+        "f1",
+        "||dup.example^\n||only1.example^\n||*wild*.example^\n/rx[0-9]+\\.example/\n||198.51.100.1^\nexample.com##.ad\n",
+    )
+    .await;
+    save(&c, "f2", "||dup.example^\n||198.51.100.1^\nexample.com##.ad\n").await;
+    save(
+        &c,
+        "s1",
+        "alert dns any any -> any any (msg:\"s1\"; dns.query; content:\"s1.example\"; bsize:10; sid:500; rev:1;)\n\
+         alert dns any any -> any any (msg:\"s2\"; dns.query; content:\"s2.example\"; bsize:10; sid:501; rev:1;)\n",
+    )
+    .await;
+    save(
+        &c,
+        "s2",
+        "alert dns any any -> any any (msg:\"s1 dup\"; dns.query; content:\"s1.example\"; bsize:10; sid:500; rev:2;)\n",
+    )
+    .await;
+    put_entity(
+        &c,
+        "bundles",
+        "dedup-b",
+        json!({
+            "id": "dedup-b",
+            "name": "Dedup",
+            "feeds": [{"feed": "f1"}, {"feed": "f2"}, {"feed": "s1"}, {"feed": "s2"}]
+        }),
+    )
+    .await;
+    build(&c, "dedup-b").await.unwrap();
+    picket_core::lists::build_bundle_list(&c.state, "dedup-b")
+        .await
+        .unwrap();
+    let (_, st) = get(&c, "/bundles/dedup-b/status").await;
+    let ct = &st["compiled_totals"];
+    assert_eq!(
+        ct["dns_keys"], 5,
+        "dup.example, only1.example, 198.51.100.1, s1.example, s2.example (deduplicated): {ct}"
+    );
+    assert_eq!(ct["wildcard_patterns"], 1, "{ct}");
+    assert_eq!(ct["regex_patterns"], 1, "{ct}");
+    assert_eq!(ct["ip_runs"], 1, "{ct}");
+    assert_eq!(ct["browser_rules"], 1, "{ct}");
+    assert_eq!(
+        ct["suricata_signatures"], 2,
+        "distinct (gid, sid) 500 & 501 deduplicated across s1 and s2: {ct}"
+    );
+
+    // 2. Global category safety checks: unassigned security feed checked against warn-common with
+    //    bundle = null; privacy feed ignored; self-comparison (manual-warn in warn-common) skipped.
+    save(&c, "manual-warn", "||corp.example^\n").await;
+    build(&c, "warn-common").await;
+    manual_feed(&c, "unassigned-sec", json!({"category": "security"})).await;
+    manual_feed(&c, "unassigned-priv", json!({"category": "privacy"})).await;
+    save(&c, "unassigned-sec", "||app.corp.example^\n").await;
+    save(&c, "unassigned-priv", "||app.corp.example^\n").await;
+    idle(&c).await;
+
+    wait("unassigned security feed finding", || async {
+        open_findings(&c).await.iter().any(|(by, val, f, b)| {
+            by == "warn-common" && val == "app.corp.example" && f == "unassigned-sec" && b == "#unassigned"
+        })
+    })
+    .await;
+    let (_, sf) = get(&c, "/bundles/warn-common/safety-findings?feed=unassigned-sec").await;
+    let items = sf["findings"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{sf}");
+    assert!(
+        items[0]["bundle"].is_null(),
+        "unassigned finding has bundle=null: {sf}"
+    );
+
+    let (_, summary) = get(&c, "/safety-findings").await;
+    let wc = summary
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["bundle"] == "warn-common")
+        .unwrap();
+    assert!(
+        wc["unassigned_feeds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f == "unassigned-sec"),
+        "{wc}"
+    );
+    assert!(
+        !wc["checked_feeds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f == "unassigned-priv" || f == "manual-warn"),
+        "privacy and self-feeds must be excluded: {wc}"
+    );
+
+    // Unassigned safety_check uses bundle: null consistently with SafetyFinding.bundle.
+    let (_, warn_st) = get(&c, "/bundles/warn-common/status").await;
+    let unassigned_chk = warn_st["safety_checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|sc| sc["unassigned"] == true)
+        .unwrap_or_else(|| panic!("missing unassigned safety check: {warn_st}"));
+    assert!(
+        unassigned_chk["bundle"].is_null(),
+        "unassigned safety check must return bundle: null: {unassigned_chk}"
+    );
+
+    // Moving an unassigned feed into a block bundle after a skipped check must not leave
+    // `incomplete: true` behind once the reference bundle recovers.
+    c.state
+        .db
+        .write(|db| {
+            db.execute(
+                "INSERT INTO safety_checks(bundle_id, reference_id, state, over, count, max, checked_at)
+                 VALUES ('#unassigned', 'warn-common', 'skipped', 'names', 2000001, 2000000, '2026-01-01T00:00:00Z')
+                 ON CONFLICT(bundle_id, reference_id) DO UPDATE SET state = 'skipped', over = 'names', count = 2000001",
+                [],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let (_, inc_before) = get(&c, "/safety-findings").await;
+    let wc_inc = inc_before
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["bundle"] == "warn-common")
+        .unwrap();
+    assert_eq!(wc_inc["incomplete"], true, "{wc_inc}");
+
+    // Reassign `unassigned-sec` into a block bundle so `#unassigned` is no longer a current pair.
+    put_entity(
+        &c,
+        "bundles",
+        "reassigned-blk",
+        json!({"id": "reassigned-blk", "name": "Reassigned", "feeds": [{"feed": "unassigned-sec"}]}),
+    )
+    .await;
+    build(&c, "reassigned-blk").await.unwrap();
+    idle(&c).await;
+    let (_, inc_after) = get(&c, "/safety-findings").await;
+    let wc_after = inc_after
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["bundle"] == "warn-common")
+        .unwrap();
+    assert!(
+        wc_after["incomplete"].is_null() || wc_after["incomplete"] == false,
+        "obsolete skipped #unassigned row must not keep incomplete=true: {wc_after}"
+    );
+
+    // Changing category security -> privacy clears the finding.
+    put_entity(
+        &c,
+        "feeds",
+        "unassigned-sec",
+        json!({"id": "unassigned-sec", "name": "unassigned-sec", "category": "privacy"}),
+    )
+    .await;
+    idle(&c).await;
+    wait("category change resolves finding", || async {
+        !open_findings(&c)
+            .await
+            .iter()
+            .any(|(_, _, f, _)| f == "unassigned-sec")
+    })
+    .await;
 }

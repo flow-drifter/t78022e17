@@ -435,7 +435,16 @@ fn check_query(mut q: Box<QueryRecord>, ctx: &Context) -> Result<Query, DropReas
             .as_ref()
             .is_none_or(|u| short(&u.group, MAX_ID) && opt_short(&u.upstream, MAX_ID))
         && q.attempt_id.as_deref().is_none_or(is_boot_id)
-        && q.publication_id.is_none_or(|p| p <= i64::MAX as u64);
+        && q.publication_id.is_none_or(|p| p <= i64::MAX as u64)
+        && q.trials.len() <= crate::logs::trial::MAX_TRIAL_BUNDLES
+        && q.trials.iter().all(|t| {
+            !t.bundle.is_empty()
+                && short(&t.bundle, MAX_ID)
+                && !t.head.is_empty()
+                && short(&t.head, MAX_ID)
+                && short(&t.key, MAX_NAME)
+        })
+        && (!q.trial_only || !q.trials.is_empty());
     if !ok {
         return Err(DropReason::Invalid);
     }

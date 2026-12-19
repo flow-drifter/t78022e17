@@ -118,8 +118,14 @@ pub struct FeedStatus {
     pub checks_24h: u64,
     pub failures_24h: u64,
     pub changes_7d: u64,
-    /// Entries per rule type, as the latest run that changed them left them.
+    /// Entries per rule type in the feed's active version (derived from `feed_store`, independent
+    /// of `feed_runs` retention).
     pub totals: TypeCounts,
+    /// Active entries broken down by match kind (exact domain, subdomains, pattern, regex,
+    /// rewrite, exception, IP literal/range, browser network/cosmetic/other).
+    pub active_by_kind: crate::store::feed::MatchKindCounts,
+    /// Active original Suricata signatures stored for this feed (separate from extracted records).
+    pub original_signatures: u64,
     /// The held or rejected update and what can be done about it (#126); null when nothing
     /// waits.
     pub pending_update: Option<super::pending::PendingUpdate>,
@@ -169,7 +175,7 @@ async fn status_of(s: &SharedState, def: &FeedDef) -> ApiResult<FeedStatus> {
     let week = crate::util::ts(&(now - jiff::SignedDuration::from_hours(24 * 7)));
     let f = id.clone();
     let manual = def.is_manual();
-    let (st, latest, change, counts, delays, file, inexact) = s
+    let (st, latest, change, counts, delays, file, inexact, active_store, orig_sigs) = s
         .db
         .read(move |c| {
             let file = if manual { store::manual_file(c, &f)? } else { None };
@@ -182,6 +188,12 @@ async fn status_of(s: &SharedState, def: &FeedDef) -> ApiResult<FeedStatus> {
                 )
                 .ok();
             let change = store::latest_change(c, &f)?;
+            let active_store = if store::purge_pending(c, &f)? {
+                None
+            } else {
+                crate::store::control::live_store(c, &f)?
+            };
+            let orig_sigs = super::suricata_sigs::active_count(c, &f)?;
             let inexact: i64 = c.query_row(
                 "SELECT count(*) FROM feed_changes WHERE feed_id = ?1 AND exact = 0 AND origin = 'check' AND t_seen >= ?2",
                 params![f, week],
@@ -205,7 +217,7 @@ async fn status_of(s: &SharedState, def: &FeedDef) -> ApiResult<FeedStatus> {
                     Some((b - a).as_millis() as f64 / 1000.0)
                 })
                 .collect();
-            Ok::<_, anyhow::Error>((st, latest, change, counts, delays, file, inexact))
+            Ok::<_, anyhow::Error>((st, latest, change, counts, delays, file, inexact, active_store, orig_sigs))
         })
         .await?;
     let mut delays = delays;
@@ -216,7 +228,26 @@ async fn status_of(s: &SharedState, def: &FeedDef) -> ApiResult<FeedStatus> {
     };
     let learner = s.feeds.learner(&id);
     let hits = hits_24h(s, &id).await;
-    let last_change = change.as_ref().and_then(|r| r.updated_at.clone());
+    let last_change = change.as_ref().and_then(|r| {
+        r.updated_at
+            .clone()
+            .or_else(|| r.confirmed_at.clone())
+            .or_else(|| r.downloaded_at.clone())
+    });
+    let (active_totals, active_by_kind) = match active_store {
+        Some(sr) => (
+            TypeCounts {
+                dns: sr.open[crate::store::feed::type_index(picket_rules::RuleType::Dns)],
+                ip: sr.open[crate::store::feed::type_index(picket_rules::RuleType::Ip)],
+                browser: sr.open[crate::store::feed::type_index(picket_rules::RuleType::Browser)],
+            },
+            sr.by_kind,
+        ),
+        None => (
+            TypeCounts::default(),
+            crate::store::feed::MatchKindCounts::default(),
+        ),
+    };
     let pdef = def.provider.as_deref().and_then(|p| s.feeds.provider_def(p));
     Ok(FeedStatus {
         feed: id.clone(),
@@ -248,7 +279,9 @@ async fn status_of(s: &SharedState, def: &FeedDef) -> ApiResult<FeedStatus> {
         checks_24h: crate::util::nonneg(counts.0),
         failures_24h: crate::util::nonneg(counts.1),
         changes_7d: crate::util::nonneg(counts.2),
-        totals: change.map(|r| r.total).unwrap_or_default(),
+        totals: active_totals,
+        active_by_kind,
+        original_signatures: orig_sigs,
         pending_update: super::pending::current(s, &id).await?,
         latest_run: latest,
         pattern: learner
@@ -640,10 +673,10 @@ async fn checks(
 /// `?rule_type=&q=&cursor=&limit=` on the entry list.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 pub struct EntryQuery {
-    /// dns, ip or browser.
-    #[schemars(extend("enum" = ["dns", "ip", "browser"]))]
+    /// dns, ip, browser, or suricata (original signatures).
+    #[schemars(extend("enum" = ["dns", "ip", "browser", "suricata"]))]
     pub rule_type: Option<String>,
-    /// A substring of the rule as written.
+    /// A substring of the rule as written (supports both literal and defanged indicators).
     pub q: Option<String>,
     /// The `next_cursor` of the previous page.
     #[schemars(length(min = 1))]
@@ -653,8 +686,8 @@ pub struct EntryQuery {
     pub limit: Option<usize>,
 }
 
-/// One entry of the feed's accepted version (`feed_entries`): as its latest applied
-/// run left it, never an unfinished run's (#185).
+/// One entry of the feed's accepted version (`feed_entries`, or original Suricata signatures
+/// when `rule_type=suricata`): as its latest applied run left it, never an unfinished run's.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct EntryView {
     pub id: i64,
@@ -670,6 +703,41 @@ pub struct EntryView {
     pub last_seen_at: String,
     /// `aggregate` types: when the first applied run without it ran.
     pub dropped_at: Option<String>,
+    /// `aggregate` types with `expire_after`: when a dropped entry expires.
+    pub expires_at: Option<String>,
+    /// Effective rule action: `block`, `allow`, `rewrite`, `badfilter`, or Suricata signature action.
+    pub effect: String,
+    /// Entry source: `manual` or `provider`.
+    pub source: String,
+    /// Whether this record is eligible for a permanent allow rule action.
+    pub permanent_allow_eligible: bool,
+    /// Canonical forward domain or IPv4 target to allow permanently when `permanent_allow_eligible`
+    /// is true (unreversed from storage key order).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permanent_allow_name: Option<String>,
+}
+
+fn entry_expire_after(def: &FeedDef, rule_type: &str) -> Option<std::time::Duration> {
+    let spec = match rule_type {
+        "dns" => &def.modes.dns,
+        "ip" => &def.modes.ip,
+        "browser" => &def.modes.browser,
+        "suricata" => &def.modes.suricata,
+        _ => return None,
+    };
+    (spec.mode == crate::config::model::Mode::Aggregate)
+        .then_some(spec.expire_after.map(|d| d.as_duration()))
+        .flatten()
+}
+
+fn compute_expires_at(dropped_at: Option<&str>, expire_after: Option<std::time::Duration>) -> Option<String> {
+    let dropped = dropped_at.and_then(crate::util::parse_ts)?;
+    let dur = expire_after?;
+    let secs = crate::util::sat_i64(dur.as_secs());
+    Some(crate::util::ts(&picket_api::time::saturating_add(
+        dropped,
+        jiff::SignedDuration::from_secs(secs),
+    )))
 }
 
 async fn entries(
@@ -677,26 +745,81 @@ async fn entries(
     ApiPath(id): ApiPath<String>,
     ApiQuery(q): ApiQuery<EntryQuery>,
 ) -> ApiResult<Json<Page<EntryView>>> {
-    def_of(&s, &id).await?;
+    let def = def_of(&s, &id).await?;
+    let source = if def.is_manual() { "manual" } else { "provider" };
     let pq = PageQuery {
         cursor: q.cursor.clone(),
         limit: q.limit,
     };
     let lim = limit(&pq)?;
+    let search_q: Option<String> =
+        q.q.as_ref()
+            .filter(|x| !x.is_empty())
+            .map(|x| x.chars().take(256).collect());
+    if q.rule_type.as_deref() == Some("suricata") {
+        let after = match pq.cursor.as_deref() {
+            None => None,
+            Some(c) => {
+                let raw = decode_cursor(c).ok_or_else(|| ApiError::bad_request("bad cursor"))?;
+                let (g, s) = raw
+                    .split_once(':')
+                    .ok_or_else(|| ApiError::bad_request("bad cursor"))?;
+                Some((
+                    g.parse::<u32>()
+                        .map_err(|_| ApiError::bad_request("bad cursor"))?,
+                    s.parse::<u32>()
+                        .map_err(|_| ApiError::bad_request("bad cursor"))?,
+                ))
+            }
+        };
+        let expire_dur = entry_expire_after(&def, "suricata");
+        let src = source.to_string();
+        let page =
+            s.db.read(move |c| {
+                let (sigs, next) =
+                    super::suricata_sigs::browse_signatures(c, &id, search_q.as_deref(), after, lim)?;
+                let items = sigs
+                    .into_iter()
+                    .map(|sig| {
+                        let expires_at = compute_expires_at(sig.dropped_at.as_deref(), expire_dur);
+                        EntryView {
+                            id: (i64::from(sig.gid) << 32) | i64::from(sig.sid),
+                            rule_type: "suricata".into(),
+                            key: format!("{}:{}", sig.gid, sig.sid),
+                            kind: "suricata".into(),
+                            flags: i64::from(sig.rev),
+                            raw: sig.raw,
+                            line_no: None,
+                            first_run: sig.first_run,
+                            first_seen_at: sig.first_seen_at,
+                            last_seen_at: sig.last_seen_at,
+                            dropped_at: sig.dropped_at,
+                            expires_at,
+                            effect: sig.action,
+                            source: src.clone(),
+                            permanent_allow_eligible: false,
+                            permanent_allow_name: None,
+                        }
+                    })
+                    .collect();
+                Ok::<_, anyhow::Error>(Page {
+                    items,
+                    next_cursor: next.map(|(g, s)| encode_cursor(&format!("{g}:{s}"))),
+                })
+            })
+            .await?;
+        return Ok(Json(page));
+    }
     let filter = super::browse::Filter {
         rule_type: q
             .rule_type
             .as_deref()
             .map(|t| {
                 picket_rules::RuleType::parse(t)
-                    .ok_or_else(|| ApiError::bad_request("rule_type: dns, ip or browser"))
+                    .ok_or_else(|| ApiError::bad_request("rule_type: dns, ip, browser or suricata"))
             })
             .transpose()?,
-        text: q
-            .q
-            .as_ref()
-            .filter(|x| !x.is_empty())
-            .map(|x| x.chars().take(256).collect()),
+        text: search_q,
     };
     // The whole list goes by id, as its cursor says. A list narrowed to a rule type or a text
     // goes in the store's order, and its cursor is the place of the page's last entry
@@ -744,7 +867,10 @@ async fn entries(
                 (recs, next)
             };
             Ok(Page {
-                items: recs.into_iter().map(|r| entry_view(&v, r)).collect(),
+                items: recs
+                    .into_iter()
+                    .map(|r| entry_view(&v, &def, source, r))
+                    .collect(),
                 next_cursor: next,
             })
         })
@@ -758,9 +884,60 @@ fn place_cursor(cursor: &str) -> Option<super::browse::Place> {
     super::browse::Place::decode(&hex::decode(text).ok()?)
 }
 
+fn entry_effect(r: &crate::store::record::Rec) -> &'static str {
+    use picket_rules::{Flags, Kind, RuleType};
+    if r.kind == Kind::Badfilter {
+        return "badfilter";
+    }
+    if r.rule_type == RuleType::Browser {
+        if r.raw.starts_with("@@")
+            || r.raw.contains("#@#")
+            || r.raw.contains("#@?#")
+            || r.raw.contains("#@$#")
+        {
+            return "allow";
+        }
+        return "block";
+    }
+    if Flags(r.flags).intersects(Flags::ALL_ALLOW) {
+        return "allow";
+    }
+    if crate::store::record::is_rewrite(r.kind, &r.value_json) {
+        return "rewrite";
+    }
+    "block"
+}
+
+fn permanent_allow_target(r: &crate::store::record::Rec, effect: &str) -> Option<String> {
+    use picket_rules::{Kind, RuleType};
+    if effect != "block" {
+        return None;
+    }
+    match (r.rule_type, r.kind) {
+        (RuleType::Dns, Kind::Name | Kind::HostMapping) => picket_rules::RuleName::from_reversed(&r.key)
+            .ok()
+            .map(|n| n.as_str().to_string()),
+        (RuleType::Ip, Kind::IpLiteral) => r.key.parse::<std::net::Ipv4Addr>().ok().map(|ip| ip.to_string()),
+        _ => None,
+    }
+}
+
 /// A stored entry of view `v` as the entry list shows it.
-fn entry_view(v: &crate::store::feed::FeedView, r: crate::store::record::Rec) -> EntryView {
+fn entry_view(
+    v: &crate::store::feed::FeedView,
+    def: &FeedDef,
+    source: &str,
+    r: crate::store::record::Rec,
+) -> EntryView {
     use crate::entries::seg::ts_us;
+    let effect = entry_effect(&r);
+    let permanent_allow_name = permanent_allow_target(&r, effect);
+    let permanent_allow_eligible = permanent_allow_name.is_some();
+    let dropped_at = r.dropped.map(|d| ts_us(d.at));
+    let expires_at = compute_expires_at(
+        dropped_at.as_deref(),
+        entry_expire_after(def, r.rule_type.as_str()),
+    );
     EntryView {
         id: crate::util::sat_i64(r.id),
         rule_type: r.rule_type.as_str().into(),
@@ -770,7 +947,12 @@ fn entry_view(v: &crate::store::feed::FeedView, r: crate::store::record::Rec) ->
         first_run: crate::util::sat_i64(r.first_run.id),
         first_seen_at: ts_us(r.first_seen_us()),
         last_seen_at: ts_us(v.last_seen(&r).at),
-        dropped_at: r.dropped.map(|d| ts_us(d.at)),
+        dropped_at,
+        expires_at,
+        effect: effect.into(),
+        source: source.into(),
+        permanent_allow_eligible,
+        permanent_allow_name,
         key: r.key,
         raw: r.raw,
     }
@@ -1038,18 +1220,72 @@ async fn put_file(
     .map_err(save_error)
 }
 
+/// Optional server-side revalidation query parameters for permanent-rule appends.
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+pub struct AppendLinesQuery {
+    /// Expected rule action (`allow` or `block`); validates each appended line as an Adblock rule.
+    #[schemars(extend("enum" = ["allow", "block"]))]
+    pub expect_action: Option<String>,
+    /// Expected rule type (`dns` or `ip`); verifies feed mode and bundle `rule_types`.
+    #[schemars(extend("enum" = ["dns", "ip"]))]
+    pub expect_rule_type: Option<String>,
+    /// Comma-separated bundle IDs reviewed by the operator (409 conflict if reach changed).
+    pub expect_bundles: Option<String>,
+    /// Comma-separated profile IDs reviewed by the operator (409 conflict if affected profiles changed).
+    pub expect_profiles: Option<String>,
+}
+
+fn parse_csv_set(raw: Option<&str>) -> Option<Vec<String>> {
+    raw.map(|s| {
+        let mut items: Vec<String> = s
+            .split(',')
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        items.sort();
+        items.dedup();
+        items
+    })
+}
+
 async fn append_lines(
     State(s): State<SharedState>,
     peer: Option<axum::Extension<PeerAddr>>,
     ApiPath(id): ApiPath<String>,
+    ApiQuery(q): ApiQuery<AppendLinesQuery>,
     headers: HeaderMap,
     body: axum::body::Body,
 ) -> ApiResult<Json<manual::SaveResult>> {
     media::require_json(&headers)?;
-    manual::append(&s, &id, body, encoding(&headers).as_deref(), actor(peer))
-        .await
-        .map(Json)
-        .map_err(save_error)
+    let action = match q.expect_action.as_deref() {
+        None => None,
+        Some(a @ ("allow" | "block")) => Some(a.to_string()),
+        Some(_) => return Err(ApiError::bad_request("expect_action: allow or block")),
+    };
+    let rule_type = match q.expect_rule_type.as_deref() {
+        None => None,
+        Some("dns") => Some(picket_rules::RuleType::Dns),
+        Some("ip") => Some(picket_rules::RuleType::Ip),
+        Some(_) => return Err(ApiError::bad_request("expect_rule_type: dns or ip")),
+    };
+    let pre = manual::AppendPrecondition {
+        action,
+        rule_type,
+        bundles: parse_csv_set(q.expect_bundles.as_deref()),
+        profiles: parse_csv_set(q.expect_profiles.as_deref()),
+    };
+    manual::append(
+        &s,
+        &id,
+        body,
+        encoding(&headers).as_deref(),
+        (!pre.is_empty()).then_some(pre),
+        actor(peer),
+    )
+    .await
+    .map(Json)
+    .map_err(save_error)
 }
 
 async fn list_presets(State(s): State<SharedState>) -> ApiResult<Json<Vec<presets::PresetView>>> {
@@ -1122,15 +1358,24 @@ async fn download_modules(State(s): State<SharedState>) -> Json<Vec<ModuleInfo>>
     )
 }
 
-/// A warn bundle (the Safety checks page).
+/// A reference bundle (the Safety checks page).
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct ReferenceSafetyFindings {
     pub bundle: String,
     pub name: String,
     /// The reference bundle's member feeds.
     pub feeds: Vec<String>,
-    /// The feeds whose `safety_check_against` names this bundle (checked against it where they block).
+    /// The feeds eligible for safety checking against this reference bundle via global category
+    /// settings (unassigned feeds and feeds in block bundles; excludes self-comparisons and feeds
+    /// assigned only to non-block bundles).
     pub checked_feeds: Vec<String>,
+    /// Subset of `checked_feeds` that are not assigned to any bundle.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unassigned_feeds: Vec<String>,
+    /// True when the newest safety check against this reference bundle was skipped because the
+    /// reference bundle exceeded the matcher limit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
     /// Open warnings it found (from the compiler).
     pub open_findings: i64,
 }
@@ -1139,16 +1384,21 @@ async fn safety_findings_by_reference(
     State(s): State<SharedState>,
 ) -> ApiResult<Json<Vec<ReferenceSafetyFindings>>> {
     let m = s.config.model().await?;
-    let counts: std::collections::BTreeMap<String, i64> = s
+    let m_read = m.clone();
+    let (counts, incomplete): (
+        std::collections::BTreeMap<String, i64>,
+        std::collections::BTreeSet<String>,
+    ) = s
         .db
-        .read(|c| {
+        .read(move |c| {
             let mut st = c.prepare(
                 "SELECT by_bundle_id, count(*) FROM warnings WHERE kind = 'warn' AND status = 'open' AND by_bundle_id IS NOT NULL GROUP BY by_bundle_id",
             )?;
-            let v = st
+            let counts = st
                 .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
                 .collect::<rusqlite::Result<std::collections::BTreeMap<_, _>>>()?;
-            Ok::<_, anyhow::Error>(v)
+            let incomplete = crate::compiler::warn::incomplete_references(c, &m_read)?;
+            Ok::<_, anyhow::Error>((counts, incomplete))
         })
         .await?;
     Ok(Json(
@@ -1159,12 +1409,13 @@ async fn safety_findings_by_reference(
                 bundle: b.id.clone(),
                 name: b.name.clone(),
                 feeds: b.feeds.iter().map(|f| f.feed.clone()).collect(),
-                checked_feeds: m
-                    .feeds
-                    .values()
-                    .filter(|f| f.effective_safety_check_against().contains(&b.id))
-                    .map(|f| f.id.clone())
+                checked_feeds: crate::compiler::warn::eligible_warn_feeds(&m, &b.id)
+                    .into_iter()
                     .collect(),
+                unassigned_feeds: crate::compiler::warn::eligible_unassigned_warn_feeds(&m, &b.id)
+                    .into_iter()
+                    .collect(),
+                incomplete: incomplete.contains(&b.id),
                 open_findings: counts.get(&b.id).copied().unwrap_or(0),
             })
             .collect(),
@@ -1244,6 +1495,50 @@ pub fn routes() -> Routes {
             .body::<AddFile>()
             .ok::<crate::config::Outcome>(),
             add_as_feed,
+        )
+        .route(
+            Op::post(
+                "/feed-providers/{id}/files/probe",
+                "probeFeedProviderFiles",
+                "Probe selected files on a feed provider to detect their formats from content",
+                "feeds",
+            )
+            .body::<ProbeFilesRequest>()
+            .ok_with(openapi::list::<super::check::FileFormatProbe>),
+            probe_provider_files,
+        )
+        .route(
+            Op::post(
+                "/feed-providers/{id}/files/apply",
+                "applyFeedProviderFiles",
+                "Atomically validate and apply provider Files changes (add with format detection/confirmation, ignore/unignore, explicit feed removal, prospective inclusion pattern, and bundle attachment)",
+                "feeds",
+            )
+            .body::<ApplyFilesRequest>()
+            .ok::<ApplyFilesResult>(),
+            apply_provider_files,
+        )
+        .route(
+            Op::get(
+                "/feed-summaries",
+                "listFeedSummaries",
+                "Long-retention daily feed update summaries across feeds",
+                "feeds",
+            )
+            .query::<FeedSummariesQuery>()
+            .ok_with(openapi::list::<store::FeedDailySummary>),
+            list_feed_summaries,
+        )
+        .route(
+            Op::get(
+                "/feeds/{id}/summaries",
+                "getFeedSummaries",
+                "Long-retention daily feed update summaries for one feed",
+                "feeds",
+            )
+            .query::<FeedSummariesQuery>()
+            .ok_with(openapi::list::<store::FeedDailySummary>),
+            get_feed_summaries,
         )
         .route(
             Op::get(
@@ -1487,9 +1782,10 @@ pub fn routes() -> Routes {
             Op::post(
                 "/feeds/{id}/file/lines",
                 "appendFeedLines",
-                "Append lines to a manual feed's file; 404 or 409 when the feed is deleted or created again before the lines are stored, 422 for a line break in a line, 413 past the size cap, 408 when the body stalls (30 s idle, 10 min in all)",
+                "Append lines to a manual feed's file; 404 or 409 when the feed is deleted, created again, or its reviewed reach changed before the lines are stored, 422 for an invalid line, 413 past the size cap, 408 when the body stalls (30 s idle, 10 min in all)",
                 "feeds",
             )
+            .query::<AppendLinesQuery>()
             .body_with(lines_append_schema)
             .ok::<manual::SaveResult>()
             .err(
@@ -1906,6 +2202,14 @@ pub struct ProviderFile {
     /// `install_limit` (the installation's feed limit) or `pending` (not made yet); null
     /// otherwise.
     pub no_feed: Option<String>,
+    /// Format detected from file content, when probed.
+    pub detected_format: Option<String>,
+    /// Probe outcome (`detected`, `empty`, `ambiguous`, `unrecognized`), when probed.
+    pub detect_outcome: Option<String>,
+    /// Candidate formats when ambiguous (e.g. `["plain", "adblock"]`).
+    pub detect_candidates: Vec<String>,
+    /// Confirmed format persisted for this file, if any.
+    pub confirmed_format: Option<String>,
 }
 
 /// A common prefix of a provider's listing (a folder, with `delimiter=/`).
@@ -1965,13 +2269,23 @@ enum FileRow {
     File(ProviderFile),
 }
 
-fn file_row(view: &super::select::FilesView<'_>, skips: &super::discovery::SkipState, path: &str) -> FileRow {
+fn file_row(
+    view: &super::select::FilesView<'_>,
+    skips: &super::discovery::SkipState,
+    formats: &std::collections::HashMap<String, store::ProviderFileFormat>,
+    path: &str,
+) -> FileRow {
     let (selected, feed) = view.row(path);
+    let fmt = formats.get(path);
     FileRow::File(ProviderFile {
         file: path.to_string(),
         selected,
         no_feed: skips.no_feed(selected, feed.as_deref(), path).map(str::to_string),
         feed,
+        detected_format: fmt.and_then(|f| f.detected_format.clone()),
+        detect_outcome: fmt.map(|f| f.outcome.clone()),
+        detect_candidates: fmt.map(|f| f.candidates.clone()).unwrap_or_default(),
+        confirmed_format: fmt.and_then(|f| f.confirmed_format.clone()),
     })
 }
 
@@ -2022,11 +2336,12 @@ async fn provider_listing(
         .get(&id)
         .ok_or_else(|| ApiError::not_found(format!("no feed provider {id:?}")))?;
     let i = id.clone();
-    let (listing, skips) =
+    let (listing, skips, file_formats) =
         s.db.read(move |c| {
             Ok::<_, anyhow::Error>((
                 super::select::stored_listing(c, &i)?,
                 super::discovery::skip_state(c, &i)?,
+                store::load_provider_file_formats(c, &i)?,
             ))
         })
         .await?;
@@ -2053,7 +2368,7 @@ async fn provider_listing(
                 files: *files,
                 feeds: *feeds,
             }),
-            super::select::Entry::File(path) => file_row(&view, &skips, path),
+            super::select::Entry::File(path) => file_row(&view, &skips, &file_formats, path),
         }))
     })
     .await?;
@@ -2169,6 +2484,789 @@ async fn add_as_feed(
     Ok(Json(
         add_file_to(&s, &id, &body.file, body.feed, actor(peer)).await?,
     ))
+}
+
+/// Request body for `POST /feed-providers/{id}/files/probe`.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct ProbeFilesRequest {
+    pub files: Vec<String>,
+}
+
+async fn probe_provider_files(
+    State(s): State<SharedState>,
+    ApiPath(id): ApiPath<String>,
+    ApiJson(body): ApiJson<ProbeFilesRequest>,
+) -> ApiResult<Json<Vec<super::check::FileFormatProbe>>> {
+    let _ = provider_of(&s, &id).await?;
+    let (pdef, source_gen) = s
+        .feeds
+        .with(|i| {
+            i.providers
+                .get(&id)
+                .and_then(|p| p.def.as_ref().map(|d| (d.clone(), p.generations.source)))
+        })
+        .flatten()
+        .ok_or_else(|| ApiError::not_found(format!("no feed provider {id:?}")))?;
+    if body.files.len() > 50 {
+        return Err(ApiError::bad_request("at most 50 files per probe request"));
+    }
+    let probes = super::check::probe_files(&s, &pdef, &body.files, source_gen)
+        .await
+        .map_err(|e| ApiError::unprocessable(e.to_string()))?;
+    Ok(Json(probes))
+}
+
+/// One file to add in `POST /feed-providers/{id}/files/apply`.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct ApplyFileAdd {
+    pub file: String,
+    /// Optional explicit format (required when content detection is ambiguous or empty).
+    #[serde(default)]
+    pub format: Option<crate::config::model::FeedFormat>,
+    /// Optional additional feed settings (e.g. name, category, modes, update_gates).
+    #[serde(default)]
+    pub feed: Option<Value>,
+    /// Optional bundle IDs to attach the created feed to atomically.
+    #[serde(default)]
+    pub bundles: Vec<String>,
+}
+
+/// Atomic batch Files mutation request (`POST /feed-providers/{id}/files/apply`).
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+pub struct ApplyFilesRequest {
+    #[serde(default)]
+    pub add: Vec<ApplyFileAdd>,
+    #[serde(default)]
+    pub ignore: Vec<String>,
+    #[serde(default)]
+    pub unignore: Vec<String>,
+    /// Existing feed IDs owned by this provider to remove explicitly.
+    #[serde(default)]
+    pub remove: Vec<String>,
+    /// Optional single prospective inclusion glob pattern (`""` clears globs; `None` keeps current).
+    #[serde(default)]
+    pub inclusion_pattern: Option<String>,
+}
+
+/// Result of `POST /feed-providers/{id}/files/apply`.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct ApplyFilesResult {
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub ignored: Vec<String>,
+    pub unignored: Vec<String>,
+    pub bundles_updated: Vec<String>,
+    pub outcome: crate::config::Outcome,
+}
+
+fn parse_feed_format_str(s: &str) -> Option<crate::config::model::FeedFormat> {
+    match s {
+        "adblock" => Some(crate::config::model::FeedFormat::Adblock),
+        "hosts" => Some(crate::config::model::FeedFormat::Hosts),
+        "plain" => Some(crate::config::model::FeedFormat::Plain),
+        "suricata" => Some(crate::config::model::FeedFormat::Suricata),
+        "misp-warninglist" => Some(crate::config::model::FeedFormat::MispWarninglist),
+        _ => None,
+    }
+}
+
+fn provider_apply_issue(pid: &str, field: &str, code: &str, msg: String) -> crate::config::validate::Issue {
+    crate::config::validate::Issue {
+        severity: crate::config::validate::Severity::Error,
+        entity: "feed_provider".into(),
+        id: pid.to_owned(),
+        field: Some(field.into()),
+        code: code.into(),
+        message: msg,
+    }
+}
+
+struct ResolvedApplyAdd {
+    idx: usize,
+    file: String,
+    format: crate::config::model::FeedFormat,
+    template: Value,
+    bundles: Vec<String>,
+}
+
+async fn probe_missing_apply_formats(
+    s: &SharedState,
+    id: &str,
+    pdef: &crate::config::model::FeedProviderDef,
+    source_gen: Option<i64>,
+    adds: &[ApplyFileAdd],
+) -> ApiResult<()> {
+    let pid_pre = id.to_owned();
+    let cached_formats =
+        s.db.read(move |c| Ok::<_, anyhow::Error>(store::load_provider_file_formats(c, &pid_pre)?))
+            .await?;
+    let mut to_probe: Vec<String> = Vec::new();
+    for item in adds {
+        let explicit = item.format.is_some()
+            || item
+                .feed
+                .as_ref()
+                .and_then(|v| v.get("format"))
+                .and_then(Value::as_str)
+                .is_some();
+        let needs_probe = cached_formats
+            .get(&item.file)
+            .is_none_or(|prev| prev.outcome == "error");
+        if !explicit && needs_probe && !to_probe.contains(&item.file) {
+            to_probe.push(item.file.clone());
+        }
+    }
+    if to_probe.len() > 50 {
+        return Err(ApiError::bad_request(
+            "at most 50 unprobed files can be auto-detected in one apply request",
+        ));
+    }
+    if !to_probe.is_empty()
+        && let Err(e) = super::check::probe_files(s, pdef, &to_probe, source_gen).await
+    {
+        tracing::warn!(provider = %id, error = %e, "auto-probe during provider files apply failed");
+    }
+    Ok(())
+}
+
+fn validate_apply_removals(
+    pid: &str,
+    before: &crate::config::Model,
+    remove: &[String],
+    issues: &mut Vec<crate::config::validate::Issue>,
+) -> Vec<String> {
+    use crate::config::model::EntityKind;
+    let mut remove_ids = Vec::new();
+    let mut remove_set = std::collections::BTreeSet::new();
+    for (i, fid) in remove.iter().enumerate() {
+        if !remove_set.insert(fid.clone()) {
+            continue;
+        }
+        match before.feeds.get(fid) {
+            None => issues.push(provider_apply_issue(
+                pid,
+                &format!("remove[{i}]"),
+                "unknown_feed",
+                format!("no feed {fid:?}"),
+            )),
+            Some(f) if f.provider.as_deref() != Some(pid) => issues.push(provider_apply_issue(
+                pid,
+                &format!("remove[{i}]"),
+                "wrong_provider",
+                format!("feed {fid:?} does not belong to provider {pid:?}"),
+            )),
+            Some(f) if f.system || crate::config::system::is_system(EntityKind::Feed, fid) => {
+                issues.push(provider_apply_issue(
+                    pid,
+                    &format!("remove[{i}]"),
+                    "system_feed",
+                    format!("feed {fid:?} is a system feed and cannot be removed"),
+                ));
+            }
+            Some(_) => remove_ids.push(fid.clone()),
+        }
+    }
+    remove_ids
+}
+
+fn resolve_apply_item_format(
+    pid: &str,
+    field: &str,
+    item: &ApplyFileAdd,
+    file_formats: &std::collections::HashMap<String, store::ProviderFileFormat>,
+    issues: &mut Vec<crate::config::validate::Issue>,
+) -> Option<crate::config::model::FeedFormat> {
+    // Reject an explicit invalid `feed.format` value instead of silently ignoring it.
+    let from_feed_val = match item.feed.as_ref().and_then(|v| v.get("format")) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => match parse_feed_format_str(s) {
+            Some(f) => Some(f),
+            None => {
+                issues.push(provider_apply_issue(
+                    pid,
+                    &format!("{field}.feed.format"),
+                    "bad_format",
+                    format!("unknown feed format {s:?}"),
+                ));
+                return None;
+            }
+        },
+        Some(_) => {
+            issues.push(provider_apply_issue(
+                pid,
+                &format!("{field}.feed.format"),
+                "bad_format",
+                "feed format must be a string".into(),
+            ));
+            return None;
+        }
+    };
+    if let Some(f) = item.format.or(from_feed_val) {
+        return Some(f);
+    }
+    if let Some(f) =
+        super::select::resolved_file_format(file_formats, &item.file).and_then(parse_feed_format_str)
+    {
+        return Some(f);
+    }
+    if let Some(ff) = file_formats.get(&item.file) {
+        let (code, msg) = if ff.outcome == "ambiguous" {
+            (
+                "ambiguous_format",
+                format!(
+                    "format for {:?} is ambiguous ({}); choose a format explicitly",
+                    item.file,
+                    ff.candidates.join(", ")
+                ),
+            )
+        } else {
+            (
+                "format_required",
+                format!(
+                    "format for {:?} could not be detected ({}); choose a format explicitly",
+                    item.file, ff.outcome
+                ),
+            )
+        };
+        issues.push(provider_apply_issue(pid, &format!("{field}.format"), code, msg));
+        return None;
+    }
+    issues.push(provider_apply_issue(
+        pid,
+        &format!("{field}.format"),
+        "format_required",
+        format!(
+            "format for {:?} could not be detected; choose a format explicitly",
+            item.file
+        ),
+    ));
+    None
+}
+
+fn resolve_apply_adds(
+    pid: &str,
+    body: &ApplyFilesRequest,
+    lists: bool,
+    listing: Option<&crate::modules::download::Listing>,
+    file_formats: &std::collections::HashMap<String, store::ProviderFileFormat>,
+    issues: &mut Vec<crate::config::validate::Issue>,
+) -> Vec<ResolvedApplyAdd> {
+    let ignore_set: std::collections::BTreeSet<&str> = body.ignore.iter().map(String::as_str).collect();
+    let mut seen_add = std::collections::BTreeSet::new();
+    let mut resolved = Vec::new();
+    for (idx, item) in body.add.iter().enumerate() {
+        let field = format!("add[{idx}]");
+        if item.file.trim().is_empty() {
+            issues.push(provider_apply_issue(
+                pid,
+                &field,
+                "empty_file",
+                "file path cannot be empty".into(),
+            ));
+            continue;
+        }
+        if !seen_add.insert(item.file.clone()) {
+            issues.push(provider_apply_issue(
+                pid,
+                &field,
+                "duplicate",
+                format!("file {:?} listed more than once", item.file),
+            ));
+            continue;
+        }
+        if ignore_set.contains(item.file.as_str()) {
+            issues.push(provider_apply_issue(
+                pid,
+                &field,
+                "conflicting_file",
+                format!("file {:?} cannot be both added and ignored", item.file),
+            ));
+            continue;
+        }
+        if lists && listing.is_some_and(|l| l.whole && !l.files.iter().any(|f| f == &item.file)) {
+            issues.push(provider_apply_issue(
+                pid,
+                &field,
+                "unknown_file",
+                format!("file {:?} is not in the provider's listing", item.file),
+            ));
+            continue;
+        }
+        let Some(fmt) = resolve_apply_item_format(pid, &field, item, file_formats, issues) else {
+            continue;
+        };
+        let mut tpl = match item.feed.clone() {
+            Some(Value::Object(obj)) => obj,
+            Some(_) => {
+                issues.push(provider_apply_issue(
+                    pid,
+                    &format!("{field}.feed"),
+                    "bad_feed",
+                    "feed settings must be an object".into(),
+                ));
+                continue;
+            }
+            None => serde_json::Map::new(),
+        };
+        tpl.insert("format".into(), Value::String(fmt.as_str().into()));
+        resolved.push(ResolvedApplyAdd {
+            idx,
+            file: item.file.clone(),
+            format: fmt,
+            template: Value::Object(tpl),
+            bundles: item.bundles.clone(),
+        });
+    }
+    resolved
+}
+
+struct ProspectiveApply {
+    p_next: crate::config::model::FeedProviderDef,
+    ignored: Vec<String>,
+    unignored: Vec<String>,
+    remaining_provider_files: std::collections::BTreeSet<String>,
+}
+
+fn build_prospective_apply(
+    before: &crate::config::Model,
+    p_before: crate::config::model::FeedProviderDef,
+    body: &ApplyFilesRequest,
+    remove_ids: &[String],
+    resolved_adds: &[ResolvedApplyAdd],
+    lists: bool,
+) -> (ProspectiveApply, crate::config::Model) {
+    use crate::config::model::FileSelect;
+    let mut model_after_remove = before.clone();
+    let mut p_next = p_before;
+    for fid in remove_ids {
+        if let Some(removed) = model_after_remove.feeds.remove(fid)
+            && let Some(file) = removed.file.as_deref()
+        {
+            let esc = crate::modules::download::glob::escape(file);
+            let lit = if lists { esc.as_str() } else { file };
+            p_next.files.retain(|f| f.pattern != file && f.pattern != lit);
+            if !p_next
+                .exclude
+                .iter()
+                .any(|x| crate::modules::download::glob::matches(x, file))
+            {
+                p_next.exclude.push(esc);
+            }
+        }
+    }
+    let mut unignored = Vec::new();
+    for u in &body.unignore {
+        let esc = crate::modules::download::glob::escape(u);
+        let prev_len = p_next.exclude.len();
+        p_next.exclude.retain(|x| x != u && x != &esc);
+        if p_next.exclude.len() != prev_len {
+            unignored.push(u.clone());
+        }
+    }
+    let mut ignored = Vec::new();
+    for ig in &body.ignore {
+        let pat = if lists {
+            crate::modules::download::glob::escape(ig)
+        } else {
+            ig.clone()
+        };
+        if !p_next.exclude.contains(&pat) {
+            p_next.exclude.push(pat);
+            ignored.push(ig.clone());
+        }
+    }
+    if let Some(pat) = &body.inclusion_pattern {
+        let pat = pat.trim();
+        p_next
+            .files
+            .retain(|f| !crate::modules::download::glob::is_glob(&f.pattern));
+        if !pat.is_empty() {
+            p_next.files.push(FileSelect::new(pat.to_string(), None));
+        }
+    }
+    for item in resolved_adds {
+        select_file(
+            &model_after_remove,
+            &mut p_next,
+            &item.file,
+            Some(item.template.clone()),
+        );
+    }
+    let pid = p_next.id.as_str();
+    let remaining_provider_files = model_after_remove
+        .feeds
+        .values()
+        .filter(|f| f.provider.as_deref() == Some(pid))
+        .filter_map(|f| f.file.clone())
+        .collect();
+    (
+        ProspectiveApply {
+            p_next,
+            ignored,
+            unignored,
+            remaining_provider_files,
+        },
+        model_after_remove,
+    )
+}
+
+struct CapacityCheck<'a> {
+    before: &'a crate::config::Model,
+    model_after_remove: &'a crate::config::Model,
+    prospective: &'a ProspectiveApply,
+    resolved_adds: &'a [ResolvedApplyAdd],
+    md: Option<&'a dyn crate::modules::download::DownloadModule>,
+    listing: Option<&'a crate::modules::download::Listing>,
+    file_formats: &'a std::collections::HashMap<String, store::ProviderFileFormat>,
+}
+
+fn validate_prospective_capacity(c: &CapacityCheck<'_>, issues: &mut Vec<crate::config::validate::Issue>) {
+    use crate::config::model::EntityKind;
+    use crate::config::validate;
+    let pid = c.prospective.p_next.id.as_str();
+    let add_files: std::collections::BTreeSet<&str> =
+        c.resolved_adds.iter().map(|a| a.file.as_str()).collect();
+    let new_feeds_count = if let Some(m) = c.md
+        && let Some(proposed) = super::select::selected(&c.prospective.p_next, m, c.listing)
+    {
+        proposed
+            .iter()
+            .filter(|s| !c.prospective.remaining_provider_files.contains(&s.file))
+            .filter(|s| {
+                let has_explicit = s
+                    .template
+                    .as_ref()
+                    .and_then(|t| t.get("format"))
+                    .and_then(Value::as_str)
+                    .is_some();
+                has_explicit
+                    || add_files.contains(s.file.as_str())
+                    || super::select::resolved_file_format(c.file_formats, &s.file).is_some()
+            })
+            .count()
+    } else {
+        c.resolved_adds
+            .iter()
+            .filter(|a| !c.prospective.remaining_provider_files.contains(&a.file))
+            .count()
+    };
+
+    let cap = c.before.settings.feeds.max_per_provider as usize;
+    let projected_provider = c.prospective.remaining_provider_files.len() + new_feeds_count;
+    if projected_provider > cap {
+        issues.push(provider_apply_issue(
+            pid,
+            "add",
+            "provider_cap",
+            format!("selection would result in {projected_provider} feeds for provider {pid:?}, exceeding max_per_provider ({cap})"),
+        ));
+    }
+    let max_feeds = validate::max_entities(EntityKind::Feed);
+    let projected_total = c
+        .model_after_remove
+        .count(EntityKind::Feed)
+        .saturating_add(new_feeds_count);
+    if projected_total > max_feeds {
+        issues.push(provider_apply_issue(
+            pid,
+            "add",
+            "feed_limit_reached",
+            format!("selection would result in {projected_total} total feeds, exceeding the installation limit ({max_feeds})"),
+        ));
+    }
+}
+
+struct ApplyTxContext<'a> {
+    now: jiff::Timestamp,
+    pid: &'a str,
+    actor: &'a crate::config::store::Actor,
+    modules: &'a crate::modules::Catalogues,
+}
+
+fn attach_apply_bundles_tx(
+    tx: &rusqlite::Transaction<'_>,
+    ctx: &ApplyTxContext<'_>,
+    resolved_adds: &[ResolvedApplyAdd],
+    outcome: &mut crate::config::store::Outcome,
+) -> crate::error::CoreResult<Vec<String>> {
+    use crate::config::model::{BundleFeed, EntityKind};
+    let mid_model =
+        crate::config::store::load_selected(tx, None, ctx.modules).map_err(crate::error::CoreError::Other)?;
+    let mut bundle_additions: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for item in resolved_adds {
+        let Some(feed) = mid_model.feeds.values().find(|f| {
+            f.provider.as_deref() == Some(ctx.pid) && f.file.as_deref() == Some(item.file.as_str())
+        }) else {
+            return Err(crate::error::CoreError::Validation(vec![provider_apply_issue(
+                ctx.pid,
+                &format!("add[{}]", item.idx),
+                "feed_not_created",
+                format!(
+                    "requested file {:?} could not be created for provider {:?}",
+                    item.file, ctx.pid
+                ),
+            )]));
+        };
+        store::set_confirmed_format(tx, &feed.id, Some(feed.format.as_str()))
+            .map_err(|e| crate::error::CoreError::Other(e.into()))?;
+        store::set_provider_file_confirmed(tx, ctx.pid, &item.file, feed.format.as_str())
+            .map_err(|e| crate::error::CoreError::Other(e.into()))?;
+        for bid in &item.bundles {
+            bundle_additions
+                .entry(bid.clone())
+                .or_default()
+                .push(feed.id.clone());
+        }
+    }
+
+    let opts = crate::config::store::SaveOpts::default();
+    let mut bundles_updated = Vec::new();
+    for (bid, fids) in bundle_additions {
+        let m_b = crate::config::store::load_selected(tx, None, ctx.modules)
+            .map_err(crate::error::CoreError::Other)?;
+        let Some(mut b) = m_b.bundles.get(&bid).cloned() else {
+            return Err(crate::error::CoreError::Validation(vec![provider_apply_issue(
+                ctx.pid,
+                "add",
+                "unknown_bundle",
+                format!("no bundle {bid:?}"),
+            )]));
+        };
+        if b.trial_profile.is_some() {
+            return Err(crate::error::CoreError::Validation(vec![provider_apply_issue(
+                ctx.pid,
+                "add",
+                "trial_bundle_single_feed",
+                format!("cannot attach feeds to single-feed trial bundle {bid:?}"),
+            )]));
+        }
+        let mut changed = false;
+        for fid in fids {
+            if !b.feeds.iter().any(|bf| bf.feed == fid) {
+                b.feeds.push(BundleFeed {
+                    feed: fid,
+                    rule_types: None,
+                    tier: None,
+                });
+                changed = true;
+            }
+        }
+        if changed {
+            let b_val = serde_json::to_value(&b).map_err(|e| crate::error::CoreError::Other(e.into()))?;
+            let b_out = crate::config::store::apply_selected(
+                tx,
+                ctx.now,
+                EntityKind::Bundle,
+                crate::config::Op::Update(bid.clone(), b_val),
+                ctx.actor,
+                opts,
+                ctx.modules,
+            )?;
+            outcome.revision = b_out.revision;
+            outcome.warnings.extend(b_out.warnings);
+            outcome.set_off.extend(b_out.set_off);
+            bundles_updated.push(bid);
+        }
+    }
+    Ok(bundles_updated)
+}
+
+fn apply_provider_files_tx(
+    tx: &rusqlite::Transaction<'_>,
+    ctx: &ApplyTxContext<'_>,
+    body: &ApplyFilesRequest,
+) -> crate::error::CoreResult<ApplyFilesResult> {
+    use crate::config::model::EntityKind;
+    let before =
+        crate::config::store::load_selected(tx, None, ctx.modules).map_err(crate::error::CoreError::Other)?;
+    let Some(p_before) = before.feed_providers.get(ctx.pid).cloned() else {
+        return Err(crate::error::CoreError::NotFound(format!(
+            "no feed provider {:?}",
+            ctx.pid
+        )));
+    };
+    let md = ctx.modules.downloads.get(&p_before.module);
+    let lists = md.as_ref().is_some_and(|m| m.can_list(&p_before.config));
+    let listing =
+        super::select::stored_listing(tx, ctx.pid).map_err(|e| crate::error::CoreError::Other(e.into()))?;
+    let file_formats = store::load_provider_file_formats(tx, ctx.pid)
+        .map_err(|e| crate::error::CoreError::Other(e.into()))?;
+
+    let mut issues = Vec::new();
+    let remove_ids = validate_apply_removals(ctx.pid, &before, &body.remove, &mut issues);
+    let resolved_adds =
+        resolve_apply_adds(ctx.pid, body, lists, listing.as_ref(), &file_formats, &mut issues);
+    let (prospective, model_after_remove) =
+        build_prospective_apply(&before, p_before, body, &remove_ids, &resolved_adds, lists);
+    validate_prospective_capacity(
+        &CapacityCheck {
+            before: &before,
+            model_after_remove: &model_after_remove,
+            prospective: &prospective,
+            resolved_adds: &resolved_adds,
+            md: md.as_deref(),
+            listing: listing.as_ref(),
+            file_formats: &file_formats,
+        },
+        &mut issues,
+    );
+    if !issues.is_empty() {
+        return Err(crate::error::CoreError::Validation(issues));
+    }
+
+    let opts = crate::config::store::SaveOpts::default();
+    let delete_opts = crate::config::store::SaveOpts {
+        defer_capacity_retry: true,
+        ..opts
+    };
+    let mut del_warnings = Vec::new();
+    let mut del_set_off = Vec::new();
+    for fid in &remove_ids {
+        let del_out = crate::config::store::apply_selected(
+            tx,
+            ctx.now,
+            EntityKind::Feed,
+            crate::config::Op::Delete(fid.clone()),
+            ctx.actor,
+            delete_opts,
+            ctx.modules,
+        )?;
+        del_warnings.extend(del_out.warnings);
+        del_set_off.extend(del_out.set_off);
+    }
+    for item in &resolved_adds {
+        if !prospective.remaining_provider_files.contains(&item.file) {
+            store::set_provider_file_confirmed(tx, ctx.pid, &item.file, item.format.as_str())
+                .map_err(|e| crate::error::CoreError::Other(e.into()))?;
+        }
+    }
+
+    let p_body = crate::config::feed_live::provider_body(&prospective.p_next);
+    let mut outcome = crate::config::store::apply_selected(
+        tx,
+        ctx.now,
+        EntityKind::FeedProvider,
+        crate::config::Op::Update(ctx.pid.to_owned(), p_body),
+        ctx.actor,
+        opts,
+        ctx.modules,
+    )?;
+    outcome.warnings.extend(del_warnings);
+    outcome.set_off.extend(del_set_off);
+
+    let bundles_updated = attach_apply_bundles_tx(tx, ctx, &resolved_adds, &mut outcome)?;
+    let mut after =
+        crate::config::store::load_selected(tx, None, ctx.modules).map_err(crate::error::CoreError::Other)?;
+    if after.count(EntityKind::Feed) < before.count(EntityKind::Feed) {
+        let retried =
+            super::select::retry_capacity_in(tx, ctx.now, &mut after, before.count(EntityKind::Feed))
+                .map_err(crate::error::CoreError::Other)?;
+        for feed in retried {
+            outcome
+                .set_off
+                .push(crate::config::store::SetOff::FeedSource(feed.clone()));
+            outcome
+                .set_off
+                .push(crate::config::store::SetOff::FeedEpoch(feed));
+        }
+    }
+    outcome.models = Some(std::sync::Arc::new((before, after)));
+    let added = outcome.feeds_added.clone();
+    Ok(ApplyFilesResult {
+        added,
+        removed: remove_ids,
+        ignored: prospective.ignored,
+        unignored: prospective.unignored,
+        bundles_updated,
+        outcome,
+    })
+}
+
+async fn apply_provider_files(
+    State(s): State<SharedState>,
+    peer: Option<axum::Extension<PeerAddr>>,
+    ApiPath(id): ApiPath<String>,
+    ApiJson(body): ApiJson<ApplyFilesRequest>,
+) -> ApiResult<Json<ApplyFilesResult>> {
+    let _ = provider_of(&s, &id).await?;
+    let (pdef, source_gen) = s
+        .feeds
+        .with(|i| {
+            i.providers
+                .get(&id)
+                .and_then(|p| p.def.as_ref().map(|d| (d.clone(), p.generations.source)))
+        })
+        .flatten()
+        .ok_or_else(|| ApiError::not_found(format!("no feed provider {id:?}")))?;
+    let actor = actor(peer);
+    probe_missing_apply_formats(&s, &id, &pdef, source_gen, &body.add).await?;
+
+    let modules = s.config.modules.clone();
+    let clock = s.clock.clone();
+    let pid = id.clone();
+    let mut result = s
+        .config
+        .change(move |tx| {
+            let ctx = ApplyTxContext {
+                now: clock.now(),
+                pid: &pid,
+                actor: &actor,
+                modules: &modules,
+            };
+            apply_provider_files_tx(tx, &ctx, &body)
+        })
+        .await?;
+
+    result.outcome = crate::edges::effects::fill(&s, result.outcome).await;
+    Ok(Json(result))
+}
+
+/// Query params for `GET /feed-summaries` and `GET /feeds/{id}/summaries`.
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+pub struct FeedSummariesQuery {
+    /// Optional feed id filter (for `GET /feed-summaries`).
+    pub feed_id: Option<String>,
+    /// Inclusive start day (`YYYY-MM-DD`).
+    pub from: Option<String>,
+    /// Inclusive end day (`YYYY-MM-DD`).
+    pub to: Option<String>,
+}
+
+async fn list_feed_summaries(
+    State(s): State<SharedState>,
+    ApiQuery(q): ApiQuery<FeedSummariesQuery>,
+) -> ApiResult<Json<Vec<store::FeedDailySummary>>> {
+    let rows =
+        s.db.read(move |c| {
+            Ok::<_, anyhow::Error>(store::query_daily_summaries(
+                c,
+                q.feed_id.as_deref(),
+                q.from.as_deref(),
+                q.to.as_deref(),
+            )?)
+        })
+        .await?;
+    Ok(Json(rows))
+}
+
+async fn get_feed_summaries(
+    State(s): State<SharedState>,
+    ApiPath(id): ApiPath<String>,
+    ApiQuery(q): ApiQuery<FeedSummariesQuery>,
+) -> ApiResult<Json<Vec<store::FeedDailySummary>>> {
+    def_of(&s, &id).await?;
+    let rows =
+        s.db.read(move |c| {
+            Ok::<_, anyhow::Error>(store::query_daily_summaries(
+                c,
+                Some(&id),
+                q.from.as_deref(),
+                q.to.as_deref(),
+            )?)
+        })
+        .await?;
+    Ok(Json(rows))
 }
 
 /// One provider check.
@@ -2355,7 +3453,6 @@ fn unchanged_provider(p: &FeedProviderDef) -> crate::config::Outcome {
             .map(|v| crate::config::store::for_ui(crate::config::EntityKind::FeedProvider, v)),
         warnings: vec![],
         feeds_added: vec![],
-        feeds_deleted: vec![],
         effects: Some(crate::config::store::Effects {
             none: true,
             ..Default::default()
@@ -2553,10 +3650,6 @@ pub struct ImportSettingsQuery {
     /// The feed's category. Another than an export's, or than the feed's: 422 (field
     /// category).
     pub category: Option<crate::config::model::Category>,
-    /// The warn bundles to check the feed against, comma-separated (empty: none; left out:
-    /// follows the category). Another than an export's, or other than the feed's in any order:
-    /// 422 (field safety_check_against).
-    pub safety_check_against: Option<String>,
     /// rule_policy.redirects, drop or keep (a manual feed's default: keep). Another than an
     /// export's, or than the feed's as it applies: 422 (field rule_policy).
     pub redirects: Option<crate::config::model::PolicyOption>,
@@ -2583,13 +3676,6 @@ impl ImportSettingsQuery {
             domains_as: self.domains_as,
             strict_hostnames: self.strict_hostnames,
             category: self.category,
-            safety_check_against: self.safety_check_against.map(|w| {
-                w.split(',')
-                    .map(str::trim)
-                    .filter(|b| !b.is_empty())
-                    .map(str::to_string)
-                    .collect()
-            }),
             redirects: self.redirects,
             client_rules: self.client_rules,
             browser_changes: self.browser_changes,

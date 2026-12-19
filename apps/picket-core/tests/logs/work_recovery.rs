@@ -118,7 +118,7 @@ async fn interrupted_partial_trial_preserves_completed_results_and_metrics() {
     )
     .await;
     s.without_head("trial-new").await;
-    let now = Timestamp::now() - jiff::SignedDuration::from_secs(30);
+    let now = Timestamp::now();
     s.post(vec![s.q(
         "partial-restart",
         1,
@@ -180,7 +180,7 @@ async fn partial_trial_retry_preserves_first_checked_head() {
     )
     .await;
     s.without_head("trial-new").await;
-    let now = Timestamp::now() - jiff::SignedDuration::from_secs(30);
+    let now = Timestamp::now();
     s.post(vec![s.q(
         "retry-first",
         1,

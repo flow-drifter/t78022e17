@@ -1610,15 +1610,15 @@ async fn scoped_manual_broad_blocks_are_warnings() {
     assert_eq!(severities(broad_severities(&c, "sb").await), expected(&remaining));
 }
 
-/// Warn bundles (build-and-test.md §5 "Warn bundles"; bundles.md §3, feeds.md §7): a block entry
-/// a warn bundle named in its feed's `safety_check_against` matches records a warning and raises
-/// `safety_finding`; the key keeps blocking; the warning resolves when the entry leaves.
+/// Reference bundles: a block entry from a feed whose category enables the reference bundle
+/// records a warning and raises `safety_finding`; the key keeps blocking; the warning resolves
+/// when the entry leaves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn warn_bundles_record_warnings() {
     let c = core().await;
     save(&c, "manual-warn", "||mycompany.example^\n").await;
     build(&c, "warn-common").await;
-    manual_feed(&c, "wf", json!({"safety_check_against": ["warn-common"]})).await;
+    manual_feed(&c, "wf", json!({"category": "security"})).await;
     put_entity(
         &c,
         "bundles",
