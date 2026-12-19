@@ -318,7 +318,7 @@ export function LiveTemporaryAllow({
   }
 
   const eligibility = detail.temporary_allow;
-  if (!eligibility || !eligibility.eligible) {
+  if (!eligibility?.eligible) {
     return (
       <UnavailableAction reason={eligibility?.reason ?? "Temporary allows are unavailable for this query."}>
         <Timer />
