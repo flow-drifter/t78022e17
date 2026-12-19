@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Search } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
@@ -13,20 +13,48 @@ import type {
 } from "@/api/types";
 import {
   bundlesToExplain,
+  outcomeName,
   previewFromLists,
   validateDomainInput,
   type LookupScope,
   type Preview,
+  type PreviewDecision,
+  type PreviewStep,
 } from "@/features/check/preview";
 import { effectiveScope } from "@/features/profiles/model";
+import { isIpAddress } from "@/lib/ip";
 import { escapeControl } from "@/lib/text";
 import { Note, Section, State } from "../../console/primitives";
 
-interface FormattedProfileDecision {
+export interface FormattedProfileDecision {
   label: string;
   tone: string;
   reason: string;
   notes: string[];
+}
+
+export interface ExplainContext {
+  qtype?: string;
+  client?: string | null;
+  source_addr?: string | null;
+  tags?: string | null;
+}
+
+export interface ProfileCurrentCheckResult {
+  name: string;
+  preview: Preview;
+  explanations: Record<string, Explanation | undefined>;
+  explainErrors: Record<string, string>;
+  missing: string[];
+  formatted: FormattedProfileDecision;
+}
+
+export interface AnswerCheckResult {
+  target: string;
+  qtype: string;
+  steps: PreviewStep[];
+  explainErrors: Record<string, string>;
+  formatted: FormattedProfileDecision;
 }
 
 function buildLookupScopes(
@@ -214,7 +242,7 @@ function formatProfileDecision(params: {
   }
 }
 
-function prerequisiteError(params: {
+export function prerequisiteError(params: {
   profile: ProfileDef;
   zonesPending: boolean;
   zonesError: unknown;
@@ -237,11 +265,25 @@ async function explainSingleBundle(
   bundleId: string,
   name: string,
   signal: AbortSignal,
+  ctx?: ExplainContext,
 ): Promise<{ explanation?: Explanation; missing?: boolean; error?: string }> {
+  const qtype = ctx?.qtype?.trim() || "A";
+  const clientMac = ctx?.client?.trim() || undefined;
+  const sourceAddr = ctx?.source_addr?.trim() || undefined;
+  const tags = ctx?.tags?.trim() || undefined;
   try {
     const explanation = await unwrap(
       client.GET("/api/ui/v1/bundles/{id}/explain", {
-        params: { path: { id: bundleId }, query: { name, qtype: "A" } },
+        params: {
+          path: { id: bundleId },
+          query: {
+            name,
+            qtype,
+            ...(clientMac ? { client: clientMac } : {}),
+            ...(sourceAddr && isIpAddress(sourceAddr) ? { source_addr: sourceAddr } : {}),
+            ...(tags ? { tags } : {}),
+          },
+        },
         signal,
       }),
     );
@@ -257,6 +299,7 @@ async function explainProfileBundles(
   name: string,
   signal: AbortSignal,
   isCurrent: () => boolean,
+  ctx?: ExplainContext,
 ): Promise<{
   explanations: Record<string, Explanation | undefined>;
   explainErrors: Record<string, string>;
@@ -268,7 +311,7 @@ async function explainProfileBundles(
 
   for (const bundleId of bundleIds) {
     if (!isCurrent()) return null;
-    const result = await explainSingleBundle(bundleId, name, signal);
+    const result = await explainSingleBundle(bundleId, name, signal, ctx);
     if (!isCurrent()) return null;
     if (result.explanation) explanations[bundleId] = result.explanation;
     else if (result.missing) missing.push(bundleId);
@@ -276,6 +319,273 @@ async function explainProfileBundles(
   }
 
   return { explanations, explainErrors, missing };
+}
+
+export function profileCheckSnapshot(
+  profile: ProfileDef,
+  zones: readonly ForwardZoneDef[],
+  groups: readonly UpstreamGroupDef[],
+  providers: readonly LookupProviderDef[],
+): string {
+  return JSON.stringify({
+    id: profile.id,
+    forward_zones: profile.forward_zones ?? [],
+    allow: profile.allow ?? [],
+    block: profile.block ?? [],
+    trial_bundles: profile.trial_bundles ?? [],
+    lookup_providers: profile.lookup_providers ?? [],
+    private_reverse: profile.private_reverse ?? null,
+    response_checks: profile.response_checks ?? null,
+    zones: zones.map((z) => [z.id, z.zone, z.group]),
+    groups: groups.map((g) => [g.id, g.name]),
+    providers: providers.map((p) => [p.id, p.name, p.scope]),
+  });
+}
+
+export function shouldRunResponseChecks(profile: ProfileDef, decision: PreviewDecision): boolean {
+  if (decision.kind === "none") {
+    return decision.exception === null || profile.response_checks === "all";
+  }
+  if (decision.kind === "allow") {
+    return profile.response_checks === "all";
+  }
+  return false;
+}
+
+export function useAsyncCheckRunner<T>() {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [data, setData] = useState<T | null>(null);
+  const reqIdRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+
+  const reset = useCallback(() => {
+    abortRef.current?.abort();
+    reqIdRef.current += 1;
+    setBusy(false);
+    setError("");
+    setData(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      reqIdRef.current += 1;
+      abortRef.current?.abort();
+    };
+  }, []);
+
+  const run = useCallback(async (task: (signal: AbortSignal, isCurrent: () => boolean) => Promise<T | null>) => {
+    abortRef.current?.abort();
+    const reqId = ++reqIdRef.current;
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setBusy(true);
+    setError("");
+    try {
+      const result = await task(controller.signal, () => reqId === reqIdRef.current);
+      if (result === null || reqId !== reqIdRef.current) return;
+      setData(result);
+    } catch (err) {
+      if (reqId !== reqIdRef.current) return;
+      setError(errorMessage(err));
+      setData(null);
+    } finally {
+      if (reqId === reqIdRef.current) setBusy(false);
+    }
+  }, []);
+
+  return { busy, error, data, setError, setData, run, reset };
+}
+
+export async function evaluateProfileCurrentFeeds(params: {
+  name: string;
+  profile: ProfileDef;
+  zones: readonly ForwardZoneDef[];
+  groups: readonly UpstreamGroupDef[];
+  bundles: readonly BundleDef[];
+  feeds: readonly FeedDef[];
+  providers: readonly LookupProviderDef[];
+  signal: AbortSignal;
+  isCurrent: () => boolean;
+  ctx?: ExplainContext;
+}): Promise<ProfileCurrentCheckResult | null> {
+  const { name, profile, zones, groups, bundles, feeds, providers, signal, isCurrent, ctx } = params;
+  const qtype = ctx?.qtype?.trim() || "A";
+  const lookups = buildLookupScopes(profile, providers);
+
+  const quick = previewFromLists(
+    { name, profile, forwardZones: [...zones], explanations: {}, qtype },
+    lookups,
+  );
+  if (quick.decision.kind === "local" || quick.decision.kind === "forward") {
+    const formatted = formatProfileDecision({
+      name,
+      preview: quick,
+      explanations: {},
+      explainErrors: {},
+      zones,
+      groups,
+      bundles,
+      feeds,
+      providers,
+    });
+    return { name, preview: quick, explanations: {}, explainErrors: {}, missing: [], formatted };
+  }
+
+  const scopeBundleIds = lookups.flatMap((l) => [...l.skips, ...l.onlyIn.flat()]);
+  const bundleIds = bundlesToExplain(profile, scopeBundleIds);
+  const explained = await explainProfileBundles(bundleIds, name, signal, isCurrent, ctx);
+  if (!explained) return null;
+
+  const preview = previewFromLists(
+    {
+      name,
+      profile,
+      forwardZones: [...zones],
+      explanations: explained.explanations,
+      missing: explained.missing,
+      qtype,
+    },
+    lookups,
+  );
+  const formatted = formatProfileDecision({
+    name,
+    preview,
+    explanations: explained.explanations,
+    explainErrors: explained.explainErrors,
+    zones,
+    groups,
+    bundles,
+    feeds,
+    providers,
+  });
+  return {
+    name,
+    preview,
+    explanations: explained.explanations,
+    explainErrors: explained.explainErrors,
+    missing: explained.missing,
+    formatted,
+  };
+}
+
+function evalAnswerAllowStep(
+  id: string,
+  explanations: Record<string, Explanation | undefined>,
+  gone: ReadonlySet<string>,
+  current: PreviewDecision | null,
+): { step: PreviewStep; decision: PreviewDecision | null } {
+  if (gone.has(id)) {
+    return {
+      step: { step: "allow_bundle", id, result: "skipped", note: "This bundle does not exist: an edge skips a bundle it does not hold." },
+      decision: current,
+    };
+  }
+  const e = explanations[id];
+  const base = { step: "allow_bundle" as const, id, outcome: e?.outcome, matches: e?.matches, built: e?.built };
+  if (current) return { step: { ...base, result: "skipped", note: "An earlier step already decided." }, decision: current };
+  if (!e) return { step: { ...base, result: "unknown" }, decision: { kind: "unknown", bundle: id } };
+  if (outcomeName(e.outcome) === "allow") return { step: { ...base, result: "decides" }, decision: { kind: "allow", bundle: id } };
+  return { step: { ...base, result: "passes" }, decision: null };
+}
+
+function evalAnswerBlockStep(
+  id: string,
+  explanations: Record<string, Explanation | undefined>,
+  gone: ReadonlySet<string>,
+  current: PreviewDecision | null,
+  exception: string | null,
+): { step: PreviewStep; decision: PreviewDecision | null; exception: string | null } {
+  if (gone.has(id)) {
+    return {
+      step: { step: "block_bundle", id, result: "skipped", note: "This bundle does not exist: an edge skips a bundle it does not hold." },
+      decision: current,
+      exception,
+    };
+  }
+  const e = explanations[id];
+  const base = { step: "block_bundle" as const, id, outcome: e?.outcome, matches: e?.matches, built: e?.built };
+  if (current) {
+    let why = "An earlier block bundle decided.";
+    if (current.kind === "allow") why = "Allow bundles are checked before block bundles.";
+    else if (current.kind === "unknown") why = "An earlier bundle could not be checked.";
+    return { step: { ...base, result: "skipped", note: why }, decision: current, exception };
+  }
+  if (!e) return { step: { ...base, result: "unknown" }, decision: { kind: "unknown", bundle: id }, exception };
+  const kind = outcomeName(e.outcome);
+  if (kind === "block" || kind === "host_mapping") {
+    return { step: { ...base, result: "decides" }, decision: { kind: "block", bundle: id }, exception };
+  }
+  if (kind === "exception") {
+    return {
+      step: {
+        ...base,
+        result: "exception",
+        note: "An exception rule passes over this bundle only; the next block bundle is still read.",
+      },
+      decision: null,
+      exception: exception ?? id,
+    };
+  }
+  return { step: { ...base, result: "passes" }, decision: null, exception };
+}
+
+/**
+ * Evaluates a Step 5 response-check target (CNAME, answer IP, or SVCB/HTTPS target) against the
+ * profile's allow and block bundles only: no special-name defaults, forward zones, or before-answer
+ * lookups apply, and only `block` or `host_mapping` outcomes block an answer (matching Edge
+ * `response_checks` in apps/picket-edge/src/dns/pipeline.rs).
+ */
+export async function evaluateAnswerValueCurrentFeeds(params: {
+  target: string;
+  qtype: string;
+  profile: ProfileDef;
+  bundles: readonly BundleDef[];
+  feeds: readonly FeedDef[];
+  signal: AbortSignal;
+  isCurrent: () => boolean;
+  ctx?: Omit<ExplainContext, "qtype">;
+}): Promise<AnswerCheckResult | null> {
+  const { target, qtype, profile, bundles, feeds, signal, isCurrent, ctx } = params;
+  const bundleIds = [...new Set([...(profile.allow ?? []), ...(profile.block ?? [])])];
+  const explained = await explainProfileBundles(bundleIds, target, signal, isCurrent, { ...ctx, qtype });
+  if (!explained) return null;
+
+  const gone = new Set(explained.missing);
+  const steps: PreviewStep[] = [];
+  let decision: PreviewDecision | null = null;
+  let exception: string | null = null;
+
+  for (const id of profile.allow ?? []) {
+    const next = evalAnswerAllowStep(id, explained.explanations, gone, decision);
+    steps.push(next.step);
+    decision = next.decision;
+  }
+  for (const id of profile.block ?? []) {
+    const next = evalAnswerBlockStep(id, explained.explanations, gone, decision, exception);
+    steps.push(next.step);
+    decision = next.decision;
+    exception = next.exception;
+  }
+
+  const preview: Preview = {
+    policy: { kind: "current_feed_content" },
+    steps,
+    decision: decision ?? { kind: "none", exception },
+    could_change: [],
+  };
+  const formatted = formatProfileDecision({
+    name: target,
+    preview,
+    explanations: explained.explanations,
+    explainErrors: explained.explainErrors,
+    zones: [],
+    groups: [],
+    bundles,
+    feeds,
+    providers: [],
+  });
+  return { target, qtype, steps, explainErrors: explained.explainErrors, formatted };
 }
 
 export function ProfileCheckName({
@@ -302,48 +612,23 @@ export function ProfileCheckName({
   providersError: unknown;
 }>) {
   const [input, setInput] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [checked, setChecked] = useState<{
+  const runner = useAsyncCheckRunner<{
     name: string;
     snapshot: string;
     formatted: FormattedProfileDecision;
-  } | null>(null);
-  const reqIdRef = useRef(0);
-  const abortRef = useRef<AbortController | null>(null);
+  }>();
 
   const savedSnapshot = useMemo(
-    () =>
-      JSON.stringify({
-        id: profile.id,
-        forward_zones: profile.forward_zones ?? [],
-        allow: profile.allow ?? [],
-        block: profile.block ?? [],
-        trial_bundles: profile.trial_bundles ?? [],
-        lookup_providers: profile.lookup_providers ?? [],
-        private_reverse: profile.private_reverse ?? null,
-        response_checks: profile.response_checks ?? null,
-        zones: zones.map((z) => [z.id, z.zone, z.group]),
-        groups: groups.map((g) => [g.id, g.name]),
-        providers: providers.map((p) => [p.id, p.name, p.scope]),
-      }),
+    () => profileCheckSnapshot(profile, zones, groups, providers),
     [profile, zones, groups, providers],
   );
 
-  useEffect(() => {
-    return () => {
-      reqIdRef.current += 1;
-      abortRef.current?.abort();
-    };
-  }, []);
-
   async function runCheck(e: React.SyntheticEvent<HTMLFormElement>) {
     e.preventDefault();
-    abortRef.current?.abort();
     const cleaned = validateDomainInput(input);
     if (!cleaned) {
-      setError("Enter a valid domain name such as ads.example.net.");
-      setChecked(null);
+      runner.reset();
+      runner.setError("Enter a valid domain name such as ads.example.net.");
       return;
     }
     const prereq = prerequisiteError({
@@ -354,81 +639,32 @@ export function ProfileCheckName({
       providersError,
     });
     if (prereq) {
-      setError(prereq);
-      setChecked(null);
+      runner.reset();
+      runner.setError(prereq);
       return;
     }
 
-    const reqId = ++reqIdRef.current;
-    const controller = new AbortController();
-    abortRef.current = controller;
-    setBusy(true);
-    setError("");
-
-    try {
-      const isCurrent = () => reqId === reqIdRef.current;
-      const lookups = buildLookupScopes(profile, providers);
-      const quick = previewFromLists(
-        { name: cleaned, profile, forwardZones: [...zones], explanations: {}, qtype: "A" },
-        lookups,
-      );
-      if (quick.decision.kind === "local" || quick.decision.kind === "forward") {
-        const formatted = formatProfileDecision({
-          name: cleaned,
-          preview: quick,
-          explanations: {},
-          explainErrors: {},
-          zones,
-          groups,
-          bundles,
-          feeds,
-          providers,
-        });
-        setChecked({ name: cleaned, snapshot: savedSnapshot, formatted });
-        return;
-      }
-
-      const scopeBundleIds = lookups.flatMap((l) => [...l.skips, ...l.onlyIn.flat()]);
-      const bundleIds = bundlesToExplain(profile, scopeBundleIds);
-      const explained = await explainProfileBundles(bundleIds, cleaned, controller.signal, isCurrent);
-      if (!explained) return;
-
-      const preview = previewFromLists(
-        {
-          name: cleaned,
-          profile,
-          forwardZones: [...zones],
-          explanations: explained.explanations,
-          missing: explained.missing,
-          qtype: "A",
-        },
-        lookups,
-      );
-      const formatted = formatProfileDecision({
+    await runner.run(async (signal, isCurrent) => {
+      const result = await evaluateProfileCurrentFeeds({
         name: cleaned,
-        preview,
-        explanations: explained.explanations,
-        explainErrors: explained.explainErrors,
+        profile,
         zones,
         groups,
         bundles,
         feeds,
         providers,
+        signal,
+        isCurrent,
+        ctx: { qtype: "A" },
       });
-      setChecked({ name: cleaned, snapshot: savedSnapshot, formatted });
-    } catch (err) {
-      if (reqId !== reqIdRef.current) return;
-      setError(errorMessage(err));
-      setChecked(null);
-    } finally {
-      if (reqId === reqIdRef.current) setBusy(false);
-    }
+      return result ? { name: cleaned, snapshot: savedSnapshot, formatted: result.formatted } : null;
+    });
   }
 
   const normalizedInput = validateDomainInput(input);
   const active =
-    checked && checked.snapshot === savedSnapshot && checked.name === normalizedInput
-      ? checked.formatted
+    runner.data && runner.data.snapshot === savedSnapshot && runner.data.name === normalizedInput
+      ? runner.data.formatted
       : null;
 
   return (
@@ -443,20 +679,16 @@ export function ProfileCheckName({
           autoCapitalize="none"
           spellCheck={false}
           onChange={(e) => {
-            abortRef.current?.abort();
-            reqIdRef.current += 1;
             setInput(e.target.value);
-            setBusy(false);
-            setError("");
-            setChecked(null);
+            runner.reset();
           }}
         />
-        <button className="primary action" type="submit" disabled={busy}>
-          {busy ? "Checking…" : "Check"}
+        <button className="primary action" type="submit" disabled={runner.busy}>
+          {runner.busy ? "Checking…" : "Check"}
         </button>
       </form>
       <output className="check-result">
-        {error && <Note severity="warning">{error}</Note>}
+        {runner.error && <Note severity="warning">{runner.error}</Note>}
         {active && (
           <>
             <State tone={active.tone}>{active.label}</State> {active.reason}
