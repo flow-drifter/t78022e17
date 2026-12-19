@@ -559,7 +559,7 @@ function incrementCumulativeCount(map: Map<string, number>, key: string): boolea
   return false;
 }
 
-function trimStoreToCap(store: AlertEvidenceStore, cap: number): void {
+export function trimStoreToCap(store: AlertEvidenceStore, cap: number): void {
   const limit = Math.max(2, Math.floor(cap));
   const excess = store.rows.length - limit;
   if (excess <= 0) return;

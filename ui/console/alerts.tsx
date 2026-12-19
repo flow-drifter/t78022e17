@@ -115,7 +115,7 @@ function AlertHistory({ alert, ctx, evidence }: AlertProps & { evidence: Evidenc
     <Section title="History" action={<a className="text-link" {...logs}>View logs <ArrowUpRight size={14} /></a>}>
       <FactList rows={[
         ["First seen", relativeTime(alert.first_seen)],
-        ["Occurrences", alert.count],
+        [alert.kind === "edge_fw_ack_late" ? "Detections" : "Occurrences", alert.count],
         ["Type", alert.type === "security" ? "Security" : "Operational"],
       ]} />
       <div className="check-history">
@@ -128,11 +128,16 @@ function AlertHistory({ alert, ctx, evidence }: AlertProps & { evidence: Evidenc
             let label = "Reopened";
             if (entry.change === "resolved") label = alert.kind === "dns_redirect_repaired" && alert.type === "operational" ? "Repair verified" : "Resolved";
             if (entry.change === "repair_verified") label = "Repair verified";
+            if (alert.kind === "edge_fw_ack_late" && entry.change === "resolved" && !alert.resolved_by_hand) label = "Recovered";
             if (entry.change === "raised") {
               label = offset + i === events.length - 1 ? "Alert opened" : "Detected again";
               if (alert.kind === "dns_redirect_repaired") label = "Redirect missing";
               if (alert.kind === "category_blocked") label = "Blocked query";
               if (alert.kind === "category_answered") label = "Feed match";
+              if (alert.kind === "edge_fw_ack_late") {
+                const observed = (entry.detail as { observed?: number } | null)?.observed;
+                if (observed) label = `${observed} late confirmations in 5 min`;
+              }
             }
             return (
               <li key={offset + i} className="row">
@@ -165,6 +170,9 @@ function RecordedEvidence({ alert, ctx, evidence }: AlertProps & { evidence: Evi
   return (
     <>
       <Section title="Recorded evidence">
+        {evidence.total > 0 && evidence.total < alert.count && (
+          <p>{fmt(evidence.total)} {evidence.total === 1 ? "copy" : "copies"} saved for {fmt(alert.count)} occurrences.</p>
+        )}
         {record && (
           <>
             {items.length > 1 && (
@@ -246,8 +254,11 @@ function AlertOverview({ alert: a, ctx }: AlertProps) {
     changes?: NonNullable<Data["feeds"][number]["status"]["pending_update"]>["changes"];
     skipped?: string[];
     unrecorded_answers?: number;
+    observed?: number;
+    window_s?: number;
   };
   const crosscheck = a.kind === "crosscheck_paused";
+  const late = a.kind === "edge_fw_ack_late";
   const repaired = a.kind === "dns_redirect_repaired";
   const network = repaired ? data.networks.find((n) => n.edge === a.edge && n.id === d.network) : undefined;
   const edge = data.edges.find((e) => e.id === a.edge);
@@ -342,6 +353,15 @@ function AlertOverview({ alert: a, ctx }: AlertProps) {
         <Section title="Temporary allow refused">
           <p>{data.display(d.name ?? "")} · {escapeControl(d.reason ?? "")}</p>
           <p>Check the device’s current network before requesting access again.</p>
+        </Section>
+      )}
+      {late && (
+        <Section title="Firewall delay" action={edge && (
+          <a className="text-link" {...go.link("diagnostics", edge.id, "firewall")}>View logs <ArrowUpRight size={14} /></a>
+        )}>
+          <p>{d.observed} late confirmations in {(d.window_s ?? 300) / 60} minutes. DNS replied before the firewall confirmed access. Some devices may have had to retry.</p>
+          <p>{open ? "Check firewall helper load and the gateway’s acknowledgement timeout."
+            : a.resolved_by_hand ? "Resolved manually." : "The gateway reported five minutes without a late confirmation."}</p>
         </Section>
       )}
       {crosscheck && (
@@ -458,7 +478,7 @@ function AlertOverview({ alert: a, ctx }: AlertProps) {
           </Section>
         )
       )}
-      {!crosscheck && (!repaired || a.type === "security") && <QuickActions>
+      {!late && !crosscheck && (!repaired || a.type === "security") && <QuickActions>
         {provider && (
           <ActionHint hint={"Open " + provider.name + " files to create feeds, assign them to a bundle or ignore them."}>
             <a className="action secondary" {...go.link("providers", provider.id, "", "Files")}>
@@ -528,7 +548,7 @@ function AlertOverview({ alert: a, ctx }: AlertProps) {
           </Section>
         )
       )}
-      {!(crosscheck && open) && <div className="delete-row">
+      {!((late || crosscheck) && open) && <div className="delete-row">
         <Action danger label="Delete" title="Delete this alert?" submit="Delete alert" apply={() => change("delete")}>
           <p>{a.name}</p>
           <p>Its history and evidence will be removed. The cause can still trigger another alert.</p>

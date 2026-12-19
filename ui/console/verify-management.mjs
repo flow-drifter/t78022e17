@@ -96,7 +96,22 @@ try {
     await fill("Confirm new password", "mismatch");
     await btn("Change password");
     await at(".inline-footer [role=alert]").waitFor();
-    await fill("Confirm new password", "demo");
+    for (const value of ["a\tb", "a\u0085b"]) {
+      await fill("New password", value);
+      await fill("Confirm new password", value);
+      await btn("Change password");
+      assert.match(await at(".inline-footer [role=alert]").innerText(), /control characters/);
+    }
+    const pasted = await field("New password").evaluate((input) => {
+      const data = new DataTransfer();
+      data.setData("text/plain", "two\nlines");
+      const event = new Event("paste", { bubbles: true, cancelable: true });
+      Object.defineProperty(event, "clipboardData", { value: data });
+      return input.dispatchEvent(event);
+    });
+    assert.equal(pasted, false);
+    await page.getByText("Password not pasted").waitFor();
+    for (const name of ["New password", "Confirm new password"]) await fill(name, "é 🔑!");
     await save("Change password");
     assert.equal(await field("New password").inputValue(), "");
     await fill("Idle timeout (minutes)", "800");

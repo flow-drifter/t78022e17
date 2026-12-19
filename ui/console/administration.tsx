@@ -13,6 +13,8 @@ import { capitalise, DataTable, FilterPanel, limit, toggle, type FilterGroup, ty
 
 type Context = Pick<DetailProps, "demo" | "data" | "changed" | "go">;
 const blank = { current: "", password: "", repeat: "" };
+const controlCharacter = /\p{Cc}/u;
+const passwordHint = "Remove tabs, line breaks and other control characters from the new password.";
 
 export const corePorts = [
   ["web", "Administration port", corePortDefaults.web, "The HTTPS port for the console and its API."],
@@ -154,12 +156,14 @@ function CorePorts({ ctx }: { ctx: Context }) {
 export function Administration({ ctx }: { ctx: Context }) {
   const { data, demo, changed } = ctx;
   const [fields, setFields] = useState(blank);
+  const [pasteError, setPasteError] = useState("");
   const { idle, lifetime, changedAt } = demo.access;
   const [minutes, setMinutes] = useState({ idle: String(idle), lifetime: String(lifetime) });
   function changePassword() {
     if (!fields.current) throw Error("Enter the current password.");
     if (fields.password !== fields.repeat) throw Error("The new passwords don’t match.");
     if (fields.password === fields.current) throw Error("Choose a different password.");
+    if (controlCharacter.test(fields.password)) throw Error(passwordHint);
     if (new TextEncoder().encode(fields.password).length > 1024) throw Error("Use at most 1,024 bytes.");
     setFields(blank);
     demo.access.changedAt = Date.now();
@@ -176,7 +180,8 @@ export function Administration({ ctx }: { ctx: Context }) {
         {changedAt > 0 && <small>Last simulated change · {timestamp(changedAt)}</small>}
         <InlineEdit
           dirty={Object.values(fields).some(Boolean)}
-          cancel={() => setFields(blank)}
+          cancel={() => { setFields(blank); setPasteError(""); }}
+          submitDisabled={!!pasteError}
           apply={changePassword}
           submit="Change password"
         >
@@ -194,10 +199,20 @@ export function Administration({ ctx }: { ctx: Context }) {
                 autoComplete="new-password"
                 required
                 value={fields[key]}
-                onChange={(e) => setFields({ ...fields, [key]: e.target.value })}
+                onPaste={(e) => {
+                  // Password inputs can silently remove line breaks before onChange.
+                  if (key === "current" || !controlCharacter.test(e.clipboardData.getData("text/plain"))) return;
+                  e.preventDefault();
+                  setPasteError(key);
+                }}
+                onChange={(e) => {
+                  if (key === pasteError) setPasteError("");
+                  setFields({ ...fields, [key]: e.target.value });
+                }}
               />
             </label>
           ))}
+          {pasteError && <Note severity="warning" title="Password not pasted">{passwordHint}</Note>}
         </InlineEdit>
       </section>
       <section>

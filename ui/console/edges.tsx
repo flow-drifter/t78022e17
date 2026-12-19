@@ -509,8 +509,14 @@ function GuardDetails({ edge, ctx }: Props) {
 }
 export function EdgeDetails({ edge, ctx }: Props) {
   const networks = ctx.data.networks.filter((n) => n.edge === edge.id);
+  const delay = ctx.data.alerts.find((a) => a.edge === edge.id && a.kind === "edge_fw_ack_late" && a.state === "open");
   return (
     <>
+      {delay && (
+        <Note severity="warning" title="Late firewall confirmations" action={<AlertLink alert={delay} go={ctx.go} />}>
+          Some devices may need to retry their connections.
+        </Note>
+      )}
       {edge.online ? (
         <Section title="Picket edge" action={<State tone="green">Online</State>}>
           <FactList

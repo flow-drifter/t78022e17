@@ -61,10 +61,10 @@ Review against main at `bef3b0f5`. The following gaps affect what an administrat
 | Trials | Connect the demo’s feed action, observation start and profile controls to Core’s atomic start, stop, keep and promote operations. Check profile and bundle revisions. Use `trial_profile` for the generated bundle badge and ownership, and preserve the 64-trial limit. |
 | Trial logging | Edge currently filters requests before Core can check them. Evaluate active trials independently of normal logging. Keep one copy of each matching request with its trial IDs, even with logging off. Preserve ordinary logging for everything else. Stop extra collection when the trial ends and expire matches under short-term retention. The demo simulates this with replayed requests. |
 | Bundle freshness | Connect Rebuild pending to Core’s `behind_feeds` and use the build match from Explain for Check a name. The demo compares accepted feed runs with the last build. |
-| Firewall delays | Update one operational alert for `edge_fw_ack_late` and automatically resolve it after five minutes of continuous healthy reports. Explain that DNS answered before access was confirmed, link to the affected gateway and its logs, and show recovery. Use incident-specific recovery steps when available. |
-| Evidence | Distinguish retained copies from total occurrences. Export a point-in-time snapshot of all retained copies, including full captured packets and a UTC export timestamp. Later arrivals belong to the next export. Only report an error when the snapshot cannot be downloaded. |
+| Firewall delays | Connect the demo’s single operational alert to Core’s `edge_fw_ack_late` updates and recovery after five minutes of healthy reports. Use incident-specific recovery steps when available. |
+| Evidence | The demo distinguishes retained copies from total occurrences. Have Core export a point-in-time snapshot of all retained copies, including full captured packets and a UTC export timestamp. Later arrivals belong to the next export. Only report an error when the snapshot cannot be downloaded. |
 | Browser integration | The demo warns once above available extension downloads on HTTP. Verify the same placement with Core’s live packages. |
-| Account | Apply Core’s new-password rules. Test first login, expiry, throttling and failed sign-out during integration. |
+| Account | Remove Core’s 12-character minimum during integration. Require a non-empty new password and keep the 1,024-byte limit and rejection of Unicode control characters. Update the API documentation and tests. Test first login, expiry, throttling and failed sign-out during integration. |
 
 ### Placement and integration by area
 

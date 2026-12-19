@@ -488,7 +488,8 @@ try {
   assert.doesNotMatch(await evidence.innerText(), /Raised|run 3|Raw DNS response/);
   const events = evidence.locator(".check-history li");
   assert.equal(await events.count(), 6);
-  assert.equal(await events.getByRole("link", { name: "Blocked query" }).count(), 6);
+  assert.equal(await events.getByRole("link", { name: "Blocked query" }).count(), 4);
+  assert.match(await evidence.innerText(), /4 copies saved for 6 occurrences/);
   assert.match(await events.first().locator("time").innerText(), /^(Just now|\d+[mhd] ago)$/);
   assert.equal(await evidence.locator(".evidence-record h3").innerText(), "malware-c2[.]example[.]org");
   const eventTime = await events.first().locator("time").getAttribute("datetime");
@@ -503,7 +504,8 @@ try {
   const saved = JSON.parse(await readFile(await (await pending).path(), "utf8"));
   assert.ok(Number.isFinite(Date.parse(saved.exported_at)));
   assert.equal(saved.evidence.items.length, saved.evidence.total);
-  assert.ok(saved.evidence.total > 1);
+  assert.equal(saved.evidence.total, 4);
+  assert.equal(saved.alert.count, 6);
   assert.equal(saved.evidence.items[0].qname, "malware-c2.example.org");
   assert.deepEqual(saved.evidence.items[0].returnedRecords, ["malware-c2.example.org. 60 IN A 0.0.0.0"]);
   assert.equal(saved.evidence.items[0].match.rule, "||malware-c2.example.org^");
@@ -555,6 +557,35 @@ try {
   assert.ok(await at(".filter-chips").evaluate((el) => el.scrollHeight > el.clientHeight));
   assert.deepEqual(errors, []);
   console.log("Touch intervals and small-screen filters passed");
+
+  await page.clock.install();
+  await page.setViewportSize({ width: 1366, height: 820 });
+  await page.goto(new URL("../../target/console/Picket.html#alerts", import.meta.url).href);
+  await page.reload();
+  const incident = at(".grid tbody a").filter({ hasText: "Late firewall confirmations" });
+  await incident.click();
+  const original = page.url();
+  const inspector = at(".inspector");
+  assert.match(await inspector.innerText(), /5 late confirmations in 5 minutes/);
+  await inspector.locator(".linkrow").filter({ hasText: "Home gateway" }).click();
+  await inspector.getByRole("link", { name: "Open alert", exact: true }).click();
+  assert.equal(page.url(), original);
+  await page.clock.fastForward(31000);
+  await inspector.getByText(/8 late confirmations in 5 minutes/).waitFor();
+  assert.equal(await incident.count(), 1);
+  await followLink("View logs");
+  await at("tbody").getByText(/8 late firewall confirmations/).waitFor();
+  await page.goBack();
+  await page.clock.fastForward(325000);
+  assert.match(await inspector.innerText(), /Open/);
+  await page.clock.fastForward(5000);
+  await inspector.getByText("Cleared automatically").waitFor();
+  assert.equal(page.url(), original);
+  await tab("History");
+  assert.deepEqual(await inspector.locator(".check-history li").allInnerTexts().then((rows) => rows.map((r) => r.split("\n")[0].trim())),
+    ["Recovered", "8 late confirmations in 5 min", "5 late confirmations in 5 min"]);
+  assert.deepEqual(errors, []);
+  console.log("One firewall incident, linked gateway and logs, updates and automatic recovery passed");
 } finally {
   await browser.close();
 }

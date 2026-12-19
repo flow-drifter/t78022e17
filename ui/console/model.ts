@@ -17,7 +17,7 @@ import { creation, demoId, ruleId, catalogPages, specs, initialCatalog, entry, t
 import { feedRuns, includesDns, recordManualRun, seed, LISTED, hex, startBuild, type DemoBundle } from "../demo/seed";
 import { demoRetentionH } from "../demo/system";
 import { trialStarted, wouldBlocks } from "../demo/protect";
-import { initInvestigate } from "../demo/investigate";
+import { initInvestigate, trimStoreToCap } from "../demo/investigate";
 import { intents } from "../demo/intents";
 import { globMatches } from "../demo/lists";
 import { handle } from "../demo/api";
@@ -103,7 +103,7 @@ export const corePortDefaults = {
 };
 export const countLabel = (n: number, singular: string) => `${n} ${singular}${(n === 1 ? "" : "s")}`;
 export const fmt = (n: number) => n.toLocaleString("en-US");
-export function age(t?: string | number | null, at = now) {
+export function age(t?: string | number | null, at = Date.now()) {
   if (!t) return "—";
   const minutes = Math.max(0, Math.floor((at - (typeof t === "string" ? Date.parse(t) : t * 1000)) / 60000));
   return minutes < 1
@@ -321,8 +321,10 @@ export function session() {
   const replies = new Map<string, string[]>();
   if (security) {
     security.title = "living-room-tv was blocked from malware-c2.example.org by a security feed";
-    // Only this example includes a captured reply. Other copies may have just the logged answer.
-    const copy = investigation.evidence.get(security.id)?.rows.find(({ record }) =>
+    // Show a capped alert while keeping all six occurrences in History.
+    const store = investigation.evidence.get(security.id);
+    if (store) trimStoreToCap(store, 4);
+    const copy = store?.rows.find(({ record }) =>
       record.id === (security.details as { record?: string }).record);
     if (copy) replies.set(copy.record.id, ["malware-c2.example.org. 60 IN A 0.0.0.0"]);
     if (copy) Object.assign(copy.record, {
@@ -691,7 +693,7 @@ export function session() {
       ...fields, id, type: "operational", area: "health", severity: "warning", state: "open",
       first_seen: at, last_seen: at, count: 1, resolved_by_hand: false,
     });
-    investigation.history.set(id, [{ at, change: "raised", detail: null }]);
+    investigation.history.set(id, [{ at, change: "raised", detail: fields.details }]);
     return id;
   }
   function failureAlert(checks: CheckView[], fields: Warning) {
@@ -820,6 +822,38 @@ export function session() {
     dedupe_key: "lookup_paused:core:" + lookupId("q9"), details: { lookup: lookupId("q9"), retryAt },
   });
   lookupStatus.set(lookupId("q9"), { retryAt, alertId: String(pausedId) });
+  // Replay one incident. Another delayed report arrives after 30 seconds, then
+  // the next report starts five uninterrupted minutes of healthy heartbeats.
+  const started = Date.now();
+  const firewallReports = [
+    { at: started - 60000, observed: 5, reports: 3 },
+    { at: started + 30000, observed: 8, reports: 4 },
+    { at: started + 360000, observed: 0, reports: 0 },
+  ] as const;
+  const delayDetails = ({ observed, reports }: typeof firewallReports[number]) =>
+    ({ edge: "e-home", observed, reports, window_s: 300 });
+  const lateId = seedWarning(new Date(firewallReports[0].at).toISOString(), {
+    kind: "edge_fw_ack_late", edge: "e-home", dedupe_key: "edge_fw_ack_late:e-home",
+    title: "Home gateway · Late firewall confirmations", details: delayDetails(firewallReports[0]),
+  });
+  const pendingReports = firewallReports.slice(1);
+  function updateFirewallAlert() {
+    const alert = state.alerts.find((a) => a.id === lateId && a.kind === "edge_fw_ack_late");
+    while (pendingReports[0] && pendingReports[0].at <= Date.now()) {
+      const report = pendingReports[0];
+      pendingReports.shift();
+      if (alert?.state !== "open") continue;
+      const at = new Date(report.at).toISOString();
+      if (report.observed) {
+        alert.count++;
+        alert.last_seen = at;
+        alert.details = delayDetails(report);
+      } else {
+        alert.state = "resolved";
+      }
+      investigation.history.get(lateId)?.push({ at, change: report.observed ? "raised" : "resolved", detail: report.observed ? alert.details : null });
+    }
+  }
   function lookupUsers(id: string) {
     return resolved("lookups").filter(({ values: v }) => v.include_bundles?.includes(id) || v.exclude_bundles?.includes(id));
   }
@@ -1006,6 +1040,15 @@ export function session() {
       const q = new URLSearchParams({ process, from: new Date(expired ? cutoff : since).toISOString() });
       const path = source === "core" ? "/diagnostics/core" : "/diagnostics/edges/" + source;
       const records: DiagRecord[] = [];
+      if (source === "e-home" && process === "edge") {
+        for (const { at, observed } of firewallReports) {
+          if (at < since || at > Date.now()) continue;
+          records.push({
+            at: new Date(at).toISOString(), id: `edge/fw-${at}`, target: process, severity: observed ? "warn" : "info",
+            text: observed ? `${observed} late firewall confirmations in the last 5 minutes.` : "Firewall confirmations on time for 5 minutes.",
+          });
+        }
+      }
       const gaps = new Set<EdgeDiagGap>();
       if (expired) gaps.add("removed");
       for (;;) {
@@ -1198,6 +1241,7 @@ export function session() {
       return { ...view, items };
     },
     read() {
+      updateFirewallAlert();
       const clients = request("clients") as Station[];
       const managed = request("devices") as Station[];
       const stations = clients.concat(managed);
@@ -1456,7 +1500,9 @@ export function session() {
       };
     },
     nextChange() {
+      const report = pendingReports[0];
       const pending = [
+        ...(report ? [report.at] : []),
         ...(retryAt > Date.now() ? [retryAt] : []),
         ...[...checkHistory.values()].map((rows) => Date.parse(rows[0]?.t ?? "")).filter((t) => t > Date.now()),
         ...investigation.reraise.values(),
