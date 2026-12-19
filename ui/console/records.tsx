@@ -74,32 +74,33 @@ function filterBrowseMatches(
   return matches;
 }
 
+function placeholderLayout(feed: Feed, lines: SourceRow[]) {
+  if (!feed.provider) return { total: lines.length, placeholderDns: 0, placeholderIp: 0 };
+  const dns = feed.status.totals.dns ?? 0;
+  const ip = feed.status.totals.ip ?? 0;
+  const browser = feed.status.totals.browser ?? 0;
+  if (feed.format === "suricata") {
+    return { total: Math.max(lines.length, dns + ip + browser), placeholderDns: 0, placeholderIp: 0 };
+  }
+  const actual = { DNS: 0, IP: 0, Browser: 0 };
+  for (const line of lines) {
+    const kind = actualRecordKind(feed, line);
+    if (kind === "DNS" || kind === "IP" || kind === "Browser") actual[kind]++;
+  }
+  const placeholderDns = Math.max(0, dns - actual.DNS);
+  const placeholderIp = Math.max(0, ip - actual.IP);
+  const placeholderBrowser = Math.max(0, browser - actual.Browser);
+  return {
+    total: lines.length + placeholderDns + placeholderIp + placeholderBrowser,
+    placeholderDns,
+    placeholderIp,
+  };
+}
+
 // Only a few provider rules are captured in the offline fixture. Generate the rest
 // on demand for browsing, without inserting synthetic matches into policy checks.
 function browse(feed: Feed, lines: SourceRow[], types: string[], query: string, editing?: number) {
-  const totals = feed.status.totals;
-  const dns = totals.dns ?? 0;
-  const ip = totals.ip ?? 0;
-  const browser = totals.browser ?? 0;
-  let actualDns = 0;
-  let actualIp = 0;
-  let actualBrowser = 0;
-  if (feed.provider && feed.format !== "suricata") {
-    for (const line of lines) {
-      const k = actualRecordKind(feed, line);
-      if (k === "IP") actualIp++;
-      else if (k === "Browser") actualBrowser++;
-      else if (k === "DNS") actualDns++;
-    }
-  }
-  const placeholderDns = feed.provider && feed.format !== "suricata" ? Math.max(0, dns - actualDns) : 0;
-  const placeholderIp = feed.provider && feed.format !== "suricata" ? Math.max(0, ip - actualIp) : 0;
-  const placeholderBrowser = feed.provider && feed.format !== "suricata" ? Math.max(0, browser - actualBrowser) : 0;
-  const total = feed.provider
-    ? feed.format === "suricata"
-      ? Math.max(lines.length, dns + ip + browser)
-      : lines.length + placeholderDns + placeholderIp + placeholderBrowser
-    : lines.length;
+  const { total, placeholderDns, placeholderIp } = placeholderLayout(feed, lines);
   const kind = (i: number) => recordKindAt(feed, lines, i, placeholderDns, placeholderIp);
   const text = (i: number) => recordTextAt(feed, lines, i, placeholderDns, placeholderIp);
   const term = query.trim().toLowerCase();
