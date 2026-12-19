@@ -42,9 +42,9 @@ describe('parseCoreUrl', () => {
 });
 
 describe('coreExtensionPage', () => {
-  it("is the Browser extension page on core UI's origin", () => {
-    expect(coreExtensionPage('https://core.home.arpa:8443/')).toBe('https://core.home.arpa:8443/browser-extension');
-    expect(coreExtensionPage('http://core.home.arpa:8080/ui?x=1')).toBe('http://core.home.arpa:8080/browser-extension');
+  it("opens Browser integration on the configured Core origin", () => {
+    expect(coreExtensionPage('https://core.home.arpa:8443/')).toBe('https://core.home.arpa:8443/browser');
+    expect(coreExtensionPage('http://core.home.arpa:8080/ui?x=1')).toBe('http://core.home.arpa:8080/browser');
   });
 });
 

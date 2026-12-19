@@ -29,6 +29,9 @@ describe("BrowserIntegration, Backup, LanCA, and SystemStatus components", () =>
     expect(screen.getByRole("heading", { name: "Picket extension" })).toBeInTheDocument();
     expect(screen.getByText("Brave")).toBeInTheDocument();
     expect(screen.getByText("Firefox")).toBeInTheDocument();
+    expect(screen.getByText("Example Edge API URL")).toBeInTheDocument();
+    expect(screen.getByText("Example DoH URL")).toBeInTheDocument();
+    expect(screen.queryByText(/paste this address/i)).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Copy DoH URL" })).toBeInTheDocument();
 
     const prunedBtn = screen.getByRole("button", { name: "DNS-pruned" });

@@ -20,7 +20,7 @@
         <form id="settings" novalidate>
           <label for="edge-url">Edge API URL</label>
           <input id="edge-url" type="url" placeholder="https://dns.home.arpa:9853" autocomplete="off" spellcheck="false" required />
-          <p class="hint">The edges' name and DNS over HTTPS port, e.g. <code>https://dns.home.arpa:9853</code> (Settings → Access in Picket).</p>
+          <p class="hint">In Picket, open Browser integration and copy the Edge API URL. Leave off <code>/dns-query</code>.</p>
 
           <label for="core-url">Core UI URL (optional)</label>
           <input id="core-url" type="url" placeholder="https://picket.home.arpa:8443" autocomplete="off" spellcheck="false" />
@@ -45,7 +45,7 @@
         </p>
         <p id="update-none" class="hint" hidden>Enter core's UI URL above to link to them.</p>
         <p id="update-link-row" hidden>
-          <a id="update-link" target="_blank" rel="noopener noreferrer">Open core's Browser extension page</a>
+          <a id="update-link" target="_blank" rel="noopener noreferrer">Open Browser integration in Picket</a>
         </p>
       </section>
 
@@ -80,7 +80,7 @@
         <input id="list-id" type="text" placeholder="default" autocomplete="off" spellcheck="false" />
         <label for="list-base">Downloads address</label>
         <input id="list-base" type="url" placeholder="https://picket.home.arpa:8444" autocomplete="off" spellcheck="false" />
-        <p class="hint">Use Core’s downloads address from Settings → Access. Port 8444 is suggested by default. For managed HTTPS, trust the LAN CA.</p>
+        <p class="hint">Copy the Downloads address from Administration in Picket. Port 8444 is suggested by default. For managed HTTPS, trust the LAN CA.</p>
         <label for="list-url">Subscription URL</label>
         <div class="row">
           <input id="list-url" type="text" readonly />

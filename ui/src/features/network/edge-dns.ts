@@ -15,11 +15,16 @@ export function encryptedDns(settings: Settings | undefined): EncryptedDns | nul
   return { name, dotPort: d.dot_port ?? 853, dohPort: d.doh_port ?? 9853 };
 }
 
+/** The extension uses the HTTPS listener directly. DNS clients also need its request path. */
+export function edgeOrigin(d: EncryptedDns): string {
+  const port = d.dohPort === 443 ? "" : `:${d.dohPort}`;
+  return `https://${d.name}${port}`;
+}
+
 /** The DoH URL; with `profile`, the one that asks for that profile. */
 export function dohUrl(d: EncryptedDns, profile?: string): string {
-  const port = d.dohPort === 443 ? "" : `:${d.dohPort}`;
   const path = profile ? `/${profile}` : "";
-  return `https://${d.name}${port}/dns-query${path}`;
+  return `${edgeOrigin(d)}/dns-query${path}`;
 }
 
 /** The DoT server name; with `profile`, the one that asks for that profile. Devices use port 853 unless they can be told another. */

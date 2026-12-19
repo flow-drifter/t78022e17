@@ -75,12 +75,12 @@ Same-URL navigations: Firefox starts a load from an extension page (the block pa
 - **Brave:** unzip `-brave.zip` into a fixed folder, open `brave://extensions`, turn on Developer mode, *Load unpacked*. To update, replace the folder's contents and press *Reload*. The ID is fixed by the manifest `key`: `aagdcikeegoglnhilmlaonmjnmlckdgk`.
 - **Firefox ESR 128 or later, Developer Edition or Nightly:** the `.xpi` is unsigned and stays so (no builds go to Mozilla; [decision 0012](../docs/decisions/0012-unsigned-firefox-extension.md)), so release Firefox can't install it. Turning signature checks off covers every add-on in a profile, so give Picket a profile of its own: `about:profiles` → *Create a New Profile* (or `firefox-esr -P`), install only this extension and the content blocker that reads Picket's browser lists there, nothing else, and in that profile only set `xpinstall.signatures.required` to `false` in `about:config`. Then check the `.xpi`'s SHA-256 against the one core shows, and `about:addons` → *Install Add-on From File…* with `-firefox.xpi`. To update, install the newer `.xpi` the same way (fixed gecko ID, settings kept; there is no update server).
 
-Then, in the options page: the edge API URL (e.g. `https://dns.home.arpa:9853`) and optionally core's UI URL; *Save and test* grants access to the edge and checks `GET /v1/temporary-allows`. The browser must trust the LAN CA root.
+In Picket, open **Browser integration** and copy the **Edge API URL** (e.g. `https://dns.home.arpa:9853`) into the extension options. Leave off the `/dns-query` path used by DNS clients. Optionally enter Core’s UI URL for updates. **Save and test** grants access to the edge and checks `GET /v1/temporary-allows`. The browser must trust the LAN CA root.
 
 The extension uses Core’s administration URL for the update page. Browser
 lists come from the downloads service. The options page suggests the same host
 on port 8444. If Core uses a different bind address or published port, use the
-downloads URL shown under Settings → Access.
+**Downloads address** shown under **Administration**.
 
 Blocked sub-resource detection on Brave may work only from the browser's next start: some Chromium builds pass `webRequest` events for access granted at run time only after a restart (Playwright's Chrome for Testing; an extension reload doesn't help), others at once (real Brave 1.100 with *Load unpacked*). The options page says to restart if nothing is listed; the popup lists whatever was detected, and shows that hint only while the list is empty and no request has been seen since the grant. Firefox starts at once.
 

@@ -8,6 +8,7 @@ import type { BrowserExtensionBuild, BrowserListView, IdentityInfo, ProfileDef }
 import { dohUrl, encryptedDns } from "@/features/network/edge-dns";
 import { BROWSER_LIST_NOTE, BROWSER_LIST_VARIANTS } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
+import { EdgeAddresses } from "../../console/edge-addresses";
 import { CopyValue } from "../../console/copy";
 import { Choice, Note } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
@@ -81,16 +82,8 @@ function ExtensionBuildRow({
   );
 }
 
-function ExtensionDownloadsSection({
-  identity,
-  go,
-}: {
-  identity: IdentityInfo | undefined;
-  go: Go;
-}) {
+function ExtensionDownloadsSection({ identity, children }: { identity: IdentityInfo | undefined; children: ReactNode }) {
   const buildsQuery = useBrowserExtensionBuilds();
-  const settingsQuery = useSettings();
-  const dns = encryptedDns(settingsQuery.data?.settings);
 
   const byBrowser = useMemo(() => {
     const map = new Map<string, BrowserExtensionBuild>();
@@ -137,21 +130,7 @@ function ExtensionDownloadsSection({
       {!hasAnyDownload && !buildsQuery.isPending && !buildsQuery.error && (
         <p>No packaged browser extension downloads are currently published by this Core instance.</p>
       )}
-      {dns ? (
-        <div className="subscription extension-address">
-          <strong>DoH URL</strong>
-          <p>Enter this address in the extension options to use the device’s assigned profile.</p>
-          <CopyValue key={dohUrl(dns)} label="Copy DoH URL" value={dohUrl(dns)} />
-        </div>
-      ) : (
-        <p>
-          Encrypted DNS is off. Set the encrypted DNS hostname in{" "}
-          <a className="text-link" {...go.link("admin")}>
-            Administration
-          </a>{" "}
-          to use the extension.
-        </p>
-      )}
+      {children}
     </section>
   );
 }
@@ -252,7 +231,7 @@ function ProfileSubscriptions({
       {dns && (
         <div className="subscription extension-address">
           <strong>Profile DoH URL</strong>
-          <p>Use this address in a browser or extension to pin DNS queries to {escapeControl(profile.name || profile.id)}.</p>
+          <p>Use this DoH URL in a browser to pin DNS queries to {escapeControl(profile.name || profile.id)}.</p>
           <CopyValue
             key={dohUrl(dns, profileDnsName)}
             label="Copy profile DoH URL"
@@ -269,7 +248,8 @@ export function LiveBrowserPage({ go }: { go: Go }) {
   const profilesQuery = useEntities("profiles");
   const listsQuery = useBrowserLists();
   const settingsQuery = useSettings();
-  const dns = encryptedDns(settingsQuery.data?.settings);
+  const settings = settingsQuery.isError ? undefined : settingsQuery.data?.settings;
+  const dns = encryptedDns(settings);
 
   let listsContent: ReactNode = null;
   if (profilesQuery.isPending || listsQuery.isPending) {
@@ -288,7 +268,21 @@ export function LiveBrowserPage({ go }: { go: Go }) {
   return (
     <div className="live-scroll">
       <div className="browser-integration">
-        <ExtensionDownloadsSection identity={identity} go={go} />
+        <ExtensionDownloadsSection identity={identity}>
+          {settingsQuery.isPending && <p>Loading Edge address…</p>}
+          {!settingsQuery.isPending && settings?.edge_dns?.name == null && (
+            <Note severity="warning" title="Edge address unavailable">
+              <p>Could not read encrypted DNS settings from Core.</p>
+            </Note>
+          )}
+          {dns && <EdgeAddresses dns={dns} />}
+          {settings?.edge_dns?.name?.trim() === "" && (
+            <p>
+              Encrypted DNS is off. Set the encrypted DNS hostname in{" "}
+              <a className="text-link" {...go.link("admin")}>Administration</a> to use the extension.
+            </p>
+          )}
+        </ExtensionDownloadsSection>
         <section>
           <h2>
             <ListFilter /> Browser lists

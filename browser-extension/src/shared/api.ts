@@ -174,7 +174,7 @@ export function describeError(e: ApiError): string {
     case 'invalid':
       return `The edge refused the request: ${e.message}`;
     case 'not_found':
-      return 'This is not the address of an edge’s DNS over HTTPS: check the edges’ name and port in Picket under Settings → Access.';
+      return 'Check the Edge API URL under Browser integration in Picket.';
     case 'http':
       return `The edge answered HTTP ${String(e.status ?? '?')}: ${e.message}`;
     case 'bad_response':
