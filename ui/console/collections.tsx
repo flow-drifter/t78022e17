@@ -328,9 +328,10 @@ function networkDefaultCell(id: string | undefined, paused: boolean, data: Data)
 }
 
 function networkDnsCell(id: string | undefined, live: boolean, paused: boolean) {
-  if (paused) return cell(id ?? "", <State attention tone="amber">Paused</State>);
-  if (!live) return cell(id ?? "", <State tone="amber">Pending</State>);
-  return cell(id ?? "", <State tone={id ? "green" : "gray"}>{id ? "Redirected" : "UniFi"}</State>);
+  if (paused) return cell("Paused", <State attention tone="amber">Paused</State>);
+  if (!live) return cell("Pending", <State tone="amber">Pending</State>);
+  const label = id ? "Redirected" : "UniFi";
+  return cell(label, <State tone={id ? "green" : "gray"}>{label}</State>);
 }
 
 function networksTable(data: Data, byProfile: FilterGroup): Table {

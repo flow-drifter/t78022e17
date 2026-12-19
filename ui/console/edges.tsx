@@ -161,7 +161,7 @@ interface ControllerDraft {
 type ExistingController = NonNullable<Edge["connection"]>["controller"];
 type ControllerPayload = NonNullable<Parameters<DetailProps["demo"]["connect"]>[1]>;
 
-function initialControllerDraft(existing?: ExistingController): ControllerDraft {
+function initialControllerDraft(existing?: ExistingController | ControllerPayload): ControllerDraft {
   return {
     url: existing?.url ?? "",
     secret: existing?.api_key_secret ?? "",
@@ -500,6 +500,26 @@ export function NewEdge({ ctx, cancel }: { ctx: DetailProps; cancel: () => void 
     </>
   );
 }
+function PendingEdgeChanges({
+  nameChanged,
+  nameField,
+  connectionChanged,
+  controllerFields,
+}: {
+  nameChanged: boolean;
+  nameField: ReactNode;
+  connectionChanged: boolean;
+  controllerFields: ReactNode;
+}) {
+  if (!nameChanged && !connectionChanged) return null;
+  return (
+    <Section title="Pending change" icon={ServerCog}>
+      {nameChanged && nameField}
+      {connectionChanged && controllerFields}
+    </Section>
+  );
+}
+
 export function EdgeSettings({
   edge,
   ctx,
@@ -568,7 +588,10 @@ export function EdgeSettings({
     }
     if (dirty) demo.saveEdge(edge.id, next, device?.dirty ? device.apply : undefined);
     else if (device?.dirty) device.apply();
-    if (controllerPayload) demo.connect(id, controllerPayload);
+    if (controllerPayload) {
+      demo.connect(id, controllerPayload);
+      setCtl(initialControllerDraft(controllerPayload));
+    }
     set(next);
     setName(next.name);
     setClear(false);
@@ -614,9 +637,25 @@ export function EdgeSettings({
     if (before === undefined || after === undefined) return before !== after;
     return fieldText(before) !== fieldText(after);
   }
-  const dirty = clear || Boolean(newKey.trim()) || name !== stored.name || fields.some(([key]) => isEdited(key));
+  const nameChanged = name !== stored.name;
+  const dirty = clear || Boolean(newKey.trim()) || nameChanged || fields.some(([key]) => isEdited(key));
   const secretDisabled = connectionChanged || dirty || !!device?.dirty;
   const nameField = <NameField label="Edge name" saved={stored.name ?? ""} name={name} set={setName} />;
+  const controllerFields = (
+    <ControllerConnectionFields
+      id={id}
+      data={data}
+      ctx={ctx}
+      existingCtl={existingCtl}
+      ctl={ctl}
+      setCtl={setCtl}
+      connectionChanged={connectionChanged}
+      trustOrOriginChanged={trustOrOriginChanged}
+      secretDisabled={secretDisabled}
+      lastRead={lastRead}
+      missing={missing}
+    />
+  );
   return (
     <>
       <InlineEdit
@@ -632,17 +671,20 @@ export function EdgeSettings({
         apply={save}
       >
         {(!overridesOnly || device?.dirty) && children}
-        <OverrideFilter title="Picket edge" count={count} pending={!!overrides.length} ctx={ctx} />
+        <OverrideFilter title="Picket edge" count={count} pending={overrides.length > 0 || nameChanged || connectionChanged} ctx={ctx} />
         {overridesOnly &&
           overrides.map(({ title, settings }) => (
             <Section key={title} title={title} icon={sections[title]?.icon}>
               {settings.map(renderSetting)}
             </Section>
           ))}
-        {overridesOnly && name !== stored.name && (
-          <Section title="Pending change" icon={ServerCog}>
-            {nameField}
-          </Section>
+        {overridesOnly && (
+          <PendingEdgeChanges
+            nameChanged={nameChanged}
+            nameField={nameField}
+            connectionChanged={connectionChanged}
+            controllerFields={controllerFields}
+          />
         )}
         {Object.entries(sections).map(([title, { icon: Icon, description, settings }]) => (
           <details key={title} hidden={overridesOnly} className="section edge-group" open={!device && title === "General"}>
@@ -657,19 +699,7 @@ export function EdgeSettings({
               {!overridesOnly && settings.map(renderSetting)}
               {title === "General" && (
                 <>
-                  <ControllerConnectionFields
-                    id={id}
-                    data={data}
-                    ctx={ctx}
-                    existingCtl={existingCtl}
-                    ctl={ctl}
-                    setCtl={setCtl}
-                    connectionChanged={connectionChanged}
-                    trustOrOriginChanged={trustOrOriginChanged}
-                    secretDisabled={secretDisabled}
-                    lastRead={lastRead}
-                    missing={missing}
-                  />
+                  {!overridesOnly && controllerFields}
                   {policyCount > 0 && (
                     <label className="risk">
                       <input type="checkbox" checked={clear} onChange={(e) => setClear(e.target.checked)} />
