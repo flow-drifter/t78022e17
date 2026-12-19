@@ -1,0 +1,1151 @@
+import { useId, useMemo, useState } from "react";
+import { ListFilter, ShieldCheck, Trash2 } from "lucide-react";
+import { errorMessage } from "@/api/errors";
+import { useDeleteEntity, useModifyEntity } from "@/api/queries/entities";
+import { useFeedResolved } from "@/api/queries/lists";
+import type { Category, DomainsAs, FeedFormat, Mode } from "@/api/schema";
+import type {
+  FeedDef,
+  FeedStatus,
+  FormatOptions,
+  Modes,
+  ModeSpec,
+  ResolvedView,
+  UpdateGates,
+} from "@/api/types";
+import { CATEGORY, DOMAINS_AS, FEED_MODE, RULE_TYPE } from "@/lib/terms";
+import { escapeControl } from "@/lib/text";
+import {
+  Action,
+  Choice,
+  InheritedField,
+  InlineEdit,
+  Note,
+  QuickActions,
+  Section,
+  SettingInput,
+  SettingLabel,
+  SettingsGroup,
+  Toggle,
+  editMark,
+} from "../../console/primitives";
+import { type Go } from "../../console/routes";
+import { useLiveSession } from "./provider";
+import { mapWriteError } from "./write-feedback";
+
+export const RESET_FIELD = Symbol("reset-feed-field");
+export type FieldDraft<T> = T | typeof RESET_FIELD | undefined;
+
+export type FeedModeKey = "dns" | "ip" | "browser" | "suricata";
+export type GateKey = keyof UpdateGates;
+type GateKind = "percent" | "nullable_percent" | "int" | "nullable_int" | "duration";
+
+interface GateSpec {
+  key: GateKey;
+  kind: GateKind;
+  providerOnly: boolean;
+  label: string;
+  help: string;
+  hint?: string;
+  placeholder?: string;
+  baselineEmpty?: string;
+}
+
+const MAX_CONFIRM_AFTER_SECONDS = 7 * 86_400;
+const MIN_EXPIRE_AFTER_SECONDS = 3_600;
+const MAX_EXPIRE_AFTER_SECONDS = 366 * 86_400;
+
+const DURATION_UNITS: Record<string, number> = {
+  s: 1,
+  m: 60,
+  h: 3_600,
+  d: 86_400,
+  w: 604_800,
+};
+
+const GATE_SPEC_BY_KEY: Record<GateKey, GateSpec> = {
+  max_change_ratio: {
+    key: "max_change_ratio",
+    kind: "percent",
+    providerOnly: true,
+    label: "Change limit (%)",
+    help: "Additions plus removals per rule type. An update is held when changes exceed both this share of the previous count and the minimum changes allowed.",
+  },
+  min_change_allowance: {
+    key: "min_change_allowance",
+    kind: "int",
+    providerOnly: true,
+    label: "Changes always allowed",
+    help: "Minimum additions plus removals allowed per rule type before the change-limit percentage applies.",
+  },
+  confirm_after: {
+    key: "confirm_after",
+    kind: "duration",
+    providerOnly: true,
+    label: "Confirmation delay",
+    help: "After this delay, a later check finding the same or sufficiently similar content can confirm a held update. Time alone does not release it.",
+    hint: "Use seconds, minutes, hours, or days (e.g. 30m, 1h, 7d), up to 7d.",
+    placeholder: "1h",
+  },
+  max_parse_error_ratio: {
+    key: "max_parse_error_ratio",
+    kind: "percent",
+    providerOnly: false,
+    label: "Unreadable lines (%)",
+    help: "Reject an update when more than this percentage of rule lines cannot be parsed.",
+  },
+  reject_drop_ratio: {
+    key: "reject_drop_ratio",
+    kind: "nullable_percent",
+    providerOnly: true,
+    label: "Large drop (%)",
+    help: "Reject a download if net removals reach this share of a rule type's previous entries. Leave blank to turn this gate off.",
+    hint: "Above 0% to 100%, or blank to disable.",
+    placeholder: "Off",
+    baselineEmpty: "Off",
+  },
+  reject_drop_min_entries: {
+    key: "reject_drop_min_entries",
+    kind: "int",
+    providerOnly: true,
+    label: "Large drop applies from",
+    help: "The large-drop gate checks a rule type only when it previously had at least this many entries.",
+  },
+  min_entries: {
+    key: "min_entries",
+    kind: "nullable_int",
+    providerOnly: true,
+    label: "Fewest entries",
+    help: "Reject a download with fewer total entries than this. Leave blank to allow empty lists.",
+    placeholder: "No limit",
+    baselineEmpty: "No limit",
+  },
+  max_entries: {
+    key: "max_entries",
+    kind: "nullable_int",
+    providerOnly: true,
+    label: "Most entries",
+    help: "Reject a download with more total entries than this. Leave blank for no upper limit.",
+    placeholder: "No cap",
+    baselineEmpty: "No cap",
+  },
+};
+
+const GATE_SPECS: readonly GateSpec[] = [
+  GATE_SPEC_BY_KEY.max_change_ratio,
+  GATE_SPEC_BY_KEY.min_change_allowance,
+  GATE_SPEC_BY_KEY.confirm_after,
+  GATE_SPEC_BY_KEY.max_parse_error_ratio,
+  GATE_SPEC_BY_KEY.reject_drop_ratio,
+  GATE_SPEC_BY_KEY.reject_drop_min_entries,
+  GATE_SPEC_BY_KEY.min_entries,
+  GATE_SPEC_BY_KEY.max_entries,
+];
+
+const CATEGORY_OPTIONS: { value: Category; label: string }[] = [
+  { value: "security", label: CATEGORY.security?.label ?? "Security" },
+  { value: "privacy", label: CATEGORY.privacy?.label ?? "Privacy" },
+  { value: "mixed", label: CATEGORY.mixed?.label ?? "Mixed" },
+];
+
+const MODE_OPTIONS: { value: Mode; label: string }[] = [
+  { value: "replace", label: FEED_MODE.replace?.label ?? "Replace" },
+  { value: "aggregate", label: FEED_MODE.aggregate?.label ?? "Keep adding" },
+  { value: "drop", label: FEED_MODE.drop?.label ?? "Not stored" },
+];
+
+const DOMAINS_AS_OPTIONS: { value: DomainsAs; label: string }[] = [
+  { value: "exact", label: DOMAINS_AS.exact?.label ?? "The name itself" },
+  { value: "subdomains", label: DOMAINS_AS.subdomains?.label ?? "The name and its subdomains" },
+];
+
+const MODE_LABELS: Record<FeedModeKey, string> = {
+  dns: `${RULE_TYPE.dns?.label ?? "DNS"} rules`,
+  ip: `${RULE_TYPE.ip?.label ?? "IP"} rules`,
+  browser: `${RULE_TYPE.browser?.label ?? "Browser"} rules`,
+  suricata: "Original Suricata signatures",
+};
+
+const MODE_SHORT_LABELS: Record<FeedModeKey, string> = {
+  dns: RULE_TYPE.dns?.label ?? "DNS",
+  ip: RULE_TYPE.ip?.label ?? "IP",
+  browser: RULE_TYPE.browser?.label ?? "Browser",
+  suricata: "IDS",
+};
+
+/**
+ * Parses a Core duration string (`DurationStr::parse` in `crates/picket-api/src/duration.rs`):
+ * a non-negative integer of seconds, or concatenated `<integer><unit>` terms with lowercase
+ * `s`, `m`, `h`, `d`, `w`. Returns whole seconds or `null` when invalid.
+ */
+export function parseCoreDuration(raw: string): number | null {
+  const s = raw.trim();
+  if (!s) return null;
+  if (/^\d+$/.test(s)) {
+    const n = Number(s);
+    return Number.isSafeInteger(n) ? n : null;
+  }
+  if (!/^(\d+[smhdw])+$/.test(s)) return null;
+  let total = 0;
+  for (const match of s.matchAll(/(\d+)([smhdw])/g)) {
+    const amount = Number(match[1]);
+    const unit = match[2];
+    const mult = unit ? DURATION_UNITS[unit] : undefined;
+    if (!Number.isSafeInteger(amount) || mult === undefined) return null;
+    const part = amount * mult;
+    if (!Number.isSafeInteger(part) || !Number.isSafeInteger(total + part)) return null;
+    total += part;
+  }
+  return total;
+}
+
+export function ratioToPercentString(ratio: number | null | undefined): string {
+  if (ratio == null || !Number.isFinite(ratio)) return "";
+  return String(Number((ratio * 100).toFixed(8)));
+}
+
+function parsePercentInput(raw: string): number | null {
+  const s = raw.trim();
+  if (!/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(s)) return null;
+  const n = Number(s);
+  return Number.isFinite(n) ? n : null;
+}
+
+function parseNonNegativeIntInput(raw: string): number | null {
+  const s = raw.trim();
+  if (!/^\d+$/.test(s)) return null;
+  const n = Number(s);
+  return Number.isSafeInteger(n) ? n : null;
+}
+
+function percentToRatio(percent: number): number {
+  return Number((percent / 100).toFixed(10));
+}
+
+function durationsEqual(a: string, b: string): boolean {
+  const ta = a.trim();
+  const tb = b.trim();
+  if (ta === tb) return true;
+  const sa = parseCoreDuration(ta);
+  const sb = parseCoreDuration(tb);
+  return sa !== null && sb !== null && sa === sb;
+}
+
+function omitKey<T extends object>(obj: T, key: string): T {
+  return Object.fromEntries(Object.entries(obj).filter(([k]) => k !== key)) as T;
+}
+
+function pruneEmpty<T extends object>(obj: T): T | undefined {
+  return Object.keys(obj).length > 0 ? obj : undefined;
+}
+
+function isObjectRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function asFeedDef(value: unknown): FeedDef {
+  return isObjectRecord(value) ? value : {};
+}
+
+export interface FeedSettingsDraft {
+  name?: string;
+  enabled?: boolean;
+  category?: Category;
+  domainsAs?: FieldDraft<DomainsAs>;
+  strictHostnames?: FieldDraft<boolean>;
+  gates?: Partial<Record<GateKey, FieldDraft<string>>>;
+  modes?: Partial<Record<FeedModeKey, FieldDraft<{ mode: Mode; expire_after: string }>>>;
+}
+
+export interface FeedPolicyLayers {
+  stored: FeedDef;
+  inherited: FeedDef;
+  effective: FeedDef;
+}
+
+export interface FeedSettingsValidationOptions {
+  format: FeedFormat | undefined;
+  isManual: boolean;
+  applicable?: FeedStatus["applicable"];
+}
+
+export function resolveFeedLayers(view: ResolvedView): FeedPolicyLayers {
+  return {
+    stored: asFeedDef(view.stored),
+    inherited: asFeedDef(view.inherited),
+    effective: asFeedDef(view.effective),
+  };
+}
+
+export function applicableModesForFeed(
+  format: FeedFormat | undefined,
+  applicable: FeedStatus["applicable"] | undefined,
+): FeedModeKey[] {
+  const check = (key: FeedModeKey, fallback: boolean): boolean => {
+    const path = `modes.${key}`;
+    if (applicable && Object.hasOwn(applicable, path)) {
+      return Boolean(applicable[path]?.applies);
+    }
+    return fallback;
+  };
+  const out: FeedModeKey[] = [];
+  if (check("dns", true)) out.push("dns");
+  if (check("ip", format !== "hosts")) out.push("ip");
+  if (check("browser", format === "adblock")) out.push("browser");
+  if (check("suricata", format === "suricata")) out.push("suricata");
+  return out;
+}
+
+export function domainsAsApplies(
+  format: FeedFormat | undefined,
+  applicable: FeedStatus["applicable"] | undefined,
+): boolean {
+  if (applicable && Object.hasOwn(applicable, "format_options.domains_as")) {
+    return Boolean(applicable["format_options.domains_as"]?.applies);
+  }
+  return format === "plain";
+}
+
+function applicableGates(isManual: boolean): readonly GateSpec[] {
+  return isManual ? GATE_SPECS.filter((g) => !g.providerOnly) : GATE_SPECS;
+}
+
+function isStoredOverride(
+  stored: FeedDef,
+  section: "format_options" | "update_gates" | "modes",
+  key: string,
+): boolean {
+  const container = stored[section];
+  return isObjectRecord(container) && Object.hasOwn(container, key);
+}
+
+function formatGateValue(kind: GateKind, raw: number | string | null | undefined): string {
+  if (raw == null) return "";
+  if (kind === "percent" || kind === "nullable_percent") {
+    return typeof raw === "number" ? ratioToPercentString(raw) : "";
+  }
+  return String(raw);
+}
+
+function resolveFieldValue<T>(draftVal: FieldDraft<T>, effectiveVal: T, inheritedVal: T): T {
+  if (draftVal === RESET_FIELD) return inheritedVal;
+  if (draftVal !== undefined) return draftVal;
+  return effectiveVal;
+}
+
+function isFieldEdited<T>(
+  draftVal: FieldDraft<T>,
+  storedOverride: boolean,
+  equalsEffective: (val: T) => boolean,
+): boolean {
+  if (draftVal === undefined) return false;
+  if (draftVal === RESET_FIELD) return storedOverride;
+  return !equalsEffective(draftVal);
+}
+
+function isGateValueEqual(kind: GateKind, a: string, b: string): boolean {
+  if (kind === "duration") return durationsEqual(a, b);
+  return a.trim() === b.trim();
+}
+
+function modeSpecValue(spec: ModeSpec | undefined, fallbackMode: Mode): { mode: Mode; expire_after: string } {
+  const mode = spec?.mode ?? fallbackMode;
+  return { mode, expire_after: mode === "aggregate" ? (spec?.expire_after ?? "").trim() : "" };
+}
+
+function isModeSpecEdited(
+  draftEntry: FieldDraft<{ mode: Mode; expire_after: string }>,
+  effSpec: { mode: Mode; expire_after: string },
+  storedOverride: boolean,
+): boolean {
+  return isFieldEdited(draftEntry, storedOverride, (val) => {
+    if (val.mode !== effSpec.mode) return false;
+    return val.mode !== "aggregate" || durationsEqual(val.expire_after, effSpec.expire_after);
+  });
+}
+
+function validateSingleGate(spec: GateSpec, raw: string): string | null {
+  const trimmed = raw.trim();
+  if (spec.kind === "percent") {
+    const pct = parsePercentInput(trimmed);
+    return pct === null || pct < 0 || pct > 100 ? "Enter a percentage from 0 to 100." : null;
+  }
+  if (spec.kind === "nullable_percent") {
+    if (trimmed === "") return null;
+    const pct = parsePercentInput(trimmed);
+    return pct === null || pct <= 0 || pct > 100
+      ? "Enter a percentage above 0 and up to 100, or leave blank to turn off."
+      : null;
+  }
+  if (spec.kind === "int") {
+    return parseNonNegativeIntInput(trimmed) === null ? "Enter a whole number of 0 or more." : null;
+  }
+  if (spec.kind === "nullable_int") {
+    if (trimmed === "") return null;
+    if (parseNonNegativeIntInput(trimmed) === null) {
+      return spec.key === "min_entries"
+        ? "Enter a whole number of 0 or more, or leave blank for no minimum."
+        : "Enter a whole number of 0 or more, or leave blank for no maximum.";
+    }
+    return null;
+  }
+  const secs = parseCoreDuration(trimmed);
+  return secs === null || secs > MAX_CONFIRM_AFTER_SECONDS
+    ? "Enter a duration from 0s to 7d (e.g. 1h, 30m, 2d)."
+    : null;
+}
+
+function gateStringFor(spec: GateSpec, layers: FeedPolicyLayers, draft: FeedSettingsDraft): string {
+  const eff = formatGateValue(spec.kind, layers.effective.update_gates?.[spec.key]);
+  const inh = formatGateValue(spec.kind, layers.inherited.update_gates?.[spec.key]);
+  return resolveFieldValue(draft.gates?.[spec.key], eff, inh);
+}
+
+export function validateFeedSettings(
+  layers: FeedPolicyLayers,
+  draft: FeedSettingsDraft,
+  options: FeedSettingsValidationOptions,
+): Record<string, string> {
+  const errors: Record<string, string> = {};
+
+  for (const spec of applicableGates(options.isManual)) {
+    const err = validateSingleGate(spec, gateStringFor(spec, layers, draft));
+    if (err) errors[`update_gates.${spec.key}`] = err;
+  }
+
+  if (!options.isManual) {
+    const minStr = gateStringFor(GATE_SPEC_BY_KEY.min_entries, layers, draft).trim();
+    const maxStr = gateStringFor(GATE_SPEC_BY_KEY.max_entries, layers, draft).trim();
+    const minVal = minStr === "" ? null : parseNonNegativeIntInput(minStr);
+    const maxVal = maxStr === "" ? null : parseNonNegativeIntInput(maxStr);
+    if (minVal !== null && maxVal !== null && minVal > maxVal) {
+      errors["update_gates.max_entries"] = "Most entries must be at least fewest entries.";
+    }
+  }
+
+  for (const key of applicableModesForFeed(options.format, options.applicable)) {
+    const inh = modeSpecValue(layers.inherited.modes?.[key], key === "browser" ? "drop" : "replace");
+    const eff = modeSpecValue(layers.effective.modes?.[key], inh.mode);
+    const current = resolveFieldValue(draft.modes?.[key], eff, inh);
+    if (current.mode === "aggregate" && current.expire_after.trim() !== "") {
+      const secs = parseCoreDuration(current.expire_after);
+      if (secs === null || secs < MIN_EXPIRE_AFTER_SECONDS || secs > MAX_EXPIRE_AFTER_SECONDS) {
+        errors[`modes.${key}`] = "Enter an expiry between 1h and 366d, or leave blank to keep indefinitely.";
+      }
+    }
+  }
+
+  return errors;
+}
+
+function applyFormatOptionsDraft(
+  stored: FormatOptions | undefined,
+  draft: FeedSettingsDraft,
+  allowDomainsAs: boolean,
+): FormatOptions | undefined {
+  if (draft.domainsAs === undefined && draft.strictHostnames === undefined) return stored;
+  let next: FormatOptions = { ...stored };
+  if (allowDomainsAs) {
+    if (draft.domainsAs === RESET_FIELD) next = omitKey(next, "domains_as");
+    else if (draft.domainsAs !== undefined) next.domains_as = draft.domainsAs;
+  }
+  if (draft.strictHostnames === RESET_FIELD) next = omitKey(next, "strict_hostnames");
+  else if (draft.strictHostnames !== undefined) next.strict_hostnames = draft.strictHostnames;
+  return pruneEmpty(next);
+}
+
+function parseGatePayloadValue(kind: GateKind, raw: string): number | string | null | undefined {
+  const trimmed = raw.trim();
+  if (kind === "percent") {
+    const pct = parsePercentInput(trimmed);
+    return pct === null ? undefined : percentToRatio(pct);
+  }
+  if (kind === "nullable_percent") {
+    if (trimmed === "") return null;
+    const pct = parsePercentInput(trimmed);
+    return pct === null ? undefined : percentToRatio(pct);
+  }
+  if (kind === "int") {
+    return parseNonNegativeIntInput(trimmed) ?? undefined;
+  }
+  if (kind === "nullable_int") {
+    if (trimmed === "") return null;
+    return parseNonNegativeIntInput(trimmed) ?? undefined;
+  }
+  return trimmed;
+}
+
+function applyUpdateGatesDraft(
+  stored: UpdateGates | undefined,
+  draftGates: FeedSettingsDraft["gates"],
+  isManual: boolean,
+): UpdateGates | undefined {
+  if (!draftGates || Object.keys(draftGates).length === 0) return stored;
+  let next: UpdateGates = { ...stored };
+  let touched = false;
+  for (const spec of applicableGates(isManual)) {
+    const val = draftGates[spec.key];
+    if (val === undefined) continue;
+    touched = true;
+    if (val === RESET_FIELD) {
+      next = omitKey(next, spec.key);
+      continue;
+    }
+    const parsed = parseGatePayloadValue(spec.kind, val);
+    if (parsed !== undefined) next = { ...next, [spec.key]: parsed };
+  }
+  return touched ? pruneEmpty(next) : stored;
+}
+
+function applyModesDraft(
+  stored: Modes | undefined,
+  draftModes: FeedSettingsDraft["modes"],
+  applicable: readonly FeedModeKey[],
+): Modes | undefined {
+  if (!draftModes || Object.keys(draftModes).length === 0) return stored;
+  let next: Modes = { ...stored };
+  let touched = false;
+  for (const key of applicable) {
+    const change = draftModes[key];
+    if (change === undefined) continue;
+    touched = true;
+    if (change === RESET_FIELD) {
+      next = omitKey(next, key);
+      continue;
+    }
+    const expire = change.expire_after.trim();
+    next = {
+      ...next,
+      [key]: {
+        mode: change.mode,
+        ...(change.mode === "aggregate" && expire ? { expire_after: expire } : {}),
+      },
+    };
+  }
+  return touched ? pruneEmpty(next) : stored;
+}
+
+/**
+ * Applies only the fields edited or reset in `draft` onto `stored`, preserving all untouched
+ * stored overrides (including `rule_policy`, explicit `null` overrides, and untouched gates/modes)
+ * without copying inherited defaults into `stored`.
+ */
+export function applyFeedSettingsDraft(
+  stored: FeedDef,
+  draft: FeedSettingsDraft,
+  options: FeedSettingsValidationOptions,
+): FeedDef {
+  let next: FeedDef = { ...stored };
+  if (draft.name !== undefined) next.name = draft.name.trim();
+  if (draft.enabled !== undefined) next.enabled = draft.enabled;
+  if (draft.category !== undefined) next.category = draft.category;
+
+  const allowDomainsAs = domainsAsApplies(options.format, options.applicable);
+  const nextFormatOptions = applyFormatOptionsDraft(stored.format_options, draft, allowDomainsAs);
+  if (nextFormatOptions !== stored.format_options) {
+    next =
+      nextFormatOptions === undefined
+        ? omitKey(next, "format_options")
+        : { ...next, format_options: nextFormatOptions };
+  }
+
+  const nextGates = applyUpdateGatesDraft(stored.update_gates, draft.gates, options.isManual);
+  if (nextGates !== stored.update_gates) {
+    next = nextGates === undefined ? omitKey(next, "update_gates") : { ...next, update_gates: nextGates };
+  }
+
+  const modeKeys = applicableModesForFeed(options.format, options.applicable);
+  const nextModes = applyModesDraft(stored.modes, draft.modes, modeKeys);
+  if (nextModes !== stored.modes) {
+    next = nextModes === undefined ? omitKey(next, "modes") : { ...next, modes: nextModes };
+  }
+
+  return next;
+}
+
+export function isFeedSettingsDirty(
+  feed: FeedDef,
+  layers: FeedPolicyLayers,
+  draft: FeedSettingsDraft,
+  options: FeedSettingsValidationOptions,
+): boolean {
+  if (draft.name !== undefined && draft.name.trim() !== (feed.name ?? "").trim()) return true;
+  if (draft.enabled !== undefined && draft.enabled !== (feed.enabled !== false)) return true;
+  if (draft.category !== undefined && draft.category !== (feed.category ?? "mixed")) return true;
+
+  const inhDomainsAs = layers.inherited.format_options?.domains_as ?? "exact";
+  const effDomainsAs = layers.effective.format_options?.domains_as ?? inhDomainsAs;
+  if (
+    domainsAsApplies(options.format, options.applicable) &&
+    isFieldEdited(draft.domainsAs, isStoredOverride(layers.stored, "format_options", "domains_as"), (v) => v === effDomainsAs)
+  ) {
+    return true;
+  }
+
+  const inhStrict = layers.inherited.format_options?.strict_hostnames ?? false;
+  const effStrict = layers.effective.format_options?.strict_hostnames ?? inhStrict;
+  if (
+    isFieldEdited(draft.strictHostnames, isStoredOverride(layers.stored, "format_options", "strict_hostnames"), (v) => v === effStrict)
+  ) {
+    return true;
+  }
+
+  for (const spec of applicableGates(options.isManual)) {
+    const eff = formatGateValue(spec.kind, layers.effective.update_gates?.[spec.key]);
+    const storedOverride = isStoredOverride(layers.stored, "update_gates", spec.key);
+    if (isFieldEdited(draft.gates?.[spec.key], storedOverride, (v) => isGateValueEqual(spec.kind, v, eff))) {
+      return true;
+    }
+  }
+
+  for (const key of applicableModesForFeed(options.format, options.applicable)) {
+    const inh = modeSpecValue(layers.inherited.modes?.[key], key === "browser" ? "drop" : "replace");
+    const eff = modeSpecValue(layers.effective.modes?.[key], inh.mode);
+    const storedOverride = isStoredOverride(layers.stored, "modes", key);
+    if (isModeSpecEdited(draft.modes?.[key], eff, storedOverride)) return true;
+  }
+
+  return false;
+}
+
+function FieldError({ message }: { message?: string }) {
+  if (!message) return null;
+  return (
+    <span className="field-error" role="alert">
+      {message}
+    </span>
+  );
+}
+
+function fieldIsOverridden(draftValue: FieldDraft<unknown>, storedOverride: boolean, edited: boolean): boolean {
+  if (draftValue === RESET_FIELD) return false;
+  return storedOverride || edited;
+}
+
+function inputModeFor(kind: GateKind): "decimal" | "numeric" | undefined {
+  if (kind === "percent" || kind === "nullable_percent") return "decimal";
+  if (kind === "int" || kind === "nullable_int") return "numeric";
+  return undefined;
+}
+
+function GateInputField({
+  id,
+  spec,
+  layers,
+  draftValue,
+  error,
+  onChange,
+  onReset,
+}: {
+  id: string;
+  spec: GateSpec;
+  layers: FeedPolicyLayers;
+  draftValue: FieldDraft<string>;
+  error?: string;
+  onChange: (value: string) => void;
+  onReset: () => void;
+}) {
+  const eff = formatGateValue(spec.kind, layers.effective.update_gates?.[spec.key]);
+  const inh = formatGateValue(spec.kind, layers.inherited.update_gates?.[spec.key]);
+  const value = resolveFieldValue(draftValue, eff, inh);
+  const storedOverride = isStoredOverride(layers.stored, "update_gates", spec.key);
+  const edited = isFieldEdited(draftValue, storedOverride, (v) => isGateValueEqual(spec.kind, v, eff));
+  const overridden = fieldIsOverridden(draftValue, storedOverride, edited);
+  const baseline = inh.trim() === "" ? (spec.baselineEmpty ?? "None") : inh;
+  const isPercent = spec.kind === "percent" || spec.kind === "nullable_percent";
+
+  return (
+    <InheritedField
+      label={spec.label}
+      help={spec.help}
+      baseline={baseline}
+      reset={overridden ? onReset : undefined}
+    >
+      <div className="field">
+        {isPercent ? (
+          <SettingInput
+            id={id}
+            aria-label={spec.label}
+            type="text"
+            inputMode="decimal"
+            placeholder={spec.placeholder}
+            value={value}
+            {...editMark(edited)}
+            onChange={(e) => onChange(e.target.value)}
+          />
+        ) : (
+          <input
+            id={id}
+            aria-label={spec.label}
+            type="text"
+            inputMode={inputModeFor(spec.kind)}
+            placeholder={spec.placeholder}
+            value={value}
+            {...editMark(edited)}
+            onChange={(e) => onChange(e.target.value)}
+          />
+        )}
+        {spec.hint && <small>{spec.hint}</small>}
+        <FieldError message={error} />
+      </div>
+    </InheritedField>
+  );
+}
+
+function FeedModesGroup({
+  idPrefix,
+  applicableModes,
+  layers,
+  draftModes,
+  fieldErrors,
+  open,
+  onClearField,
+  onUpdateModes,
+}: {
+  idPrefix: string;
+  applicableModes: readonly FeedModeKey[];
+  layers: FeedPolicyLayers;
+  draftModes: FeedSettingsDraft["modes"];
+  fieldErrors: Record<string, string>;
+  open: boolean | undefined;
+  onClearField: (path: string) => void;
+  onUpdateModes: (updater: (prev: FeedSettingsDraft["modes"]) => FeedSettingsDraft["modes"]) => void;
+}) {
+  const activeModeSummary = applicableModes
+    .filter((key) => {
+      const inh = modeSpecValue(layers.inherited.modes?.[key], key === "browser" ? "drop" : "replace");
+      const eff = modeSpecValue(layers.effective.modes?.[key], inh.mode);
+      return resolveFieldValue(draftModes?.[key], eff, inh).mode !== "drop";
+    })
+    .map((key) => MODE_SHORT_LABELS[key]);
+
+  return (
+    <SettingsGroup
+      title="Rule handling"
+      icon={ListFilter}
+      summary={activeModeSummary.join(" · ") || "Not stored"}
+      open={open}
+    >
+      {applicableModes.map((key) => {
+        const draftEntry = draftModes?.[key];
+        const inhSpec = modeSpecValue(layers.inherited.modes?.[key], key === "browser" ? "drop" : "replace");
+        const effSpec = modeSpecValue(layers.effective.modes?.[key], inhSpec.mode);
+        const current = resolveFieldValue(draftEntry, effSpec, inhSpec);
+        const storedOverride = isStoredOverride(layers.stored, "modes", key);
+        const edited = isModeSpecEdited(draftEntry, effSpec, storedOverride);
+        const overridden = fieldIsOverridden(draftEntry, storedOverride, edited);
+        const modeLabel = FEED_MODE[inhSpec.mode]?.label ?? inhSpec.mode;
+        const baselineText =
+          inhSpec.mode === "aggregate" && inhSpec.expire_after ? `${modeLabel} (${inhSpec.expire_after})` : modeLabel;
+
+        return (
+          <InheritedField
+            key={key}
+            label={MODE_LABELS[key]}
+            help={
+              key === "suricata"
+                ? "Controls original Suricata signatures published in .rules files. DNS and IP rules extracted from signatures are configured independently."
+                : "Replace uses only the latest list. Keep adding retains omitted entries until expiry. Not stored drops this rule type."
+            }
+            baseline={baselineText}
+            reset={
+              overridden
+                ? () => {
+                    onClearField(`modes.${key}`);
+                    onUpdateModes((prev) =>
+                      storedOverride ? { ...prev, [key]: RESET_FIELD } : omitKey({ ...prev }, key),
+                    );
+                  }
+                : undefined
+            }
+          >
+            <div className="field">
+              <Choice
+                label={MODE_LABELS[key]}
+                value={current.mode}
+                edited={edited}
+                options={MODE_OPTIONS}
+                onChange={(nextMode) => {
+                  onClearField(`modes.${key}`);
+                  const mode = nextMode as Mode;
+                  const nextEntry = { mode, expire_after: current.expire_after };
+                  onUpdateModes((prev) =>
+                    !storedOverride && !isModeSpecEdited(nextEntry, effSpec, false)
+                      ? omitKey({ ...prev }, key)
+                      : { ...prev, [key]: nextEntry },
+                  );
+                }}
+              />
+              {current.mode === "aggregate" && (
+                <div className="field">
+                  <SettingLabel
+                    label={`Expire missing ${MODE_SHORT_LABELS[key]} rules after`}
+                    htmlFor={`${idPrefix}-expire-${key}`}
+                    help="Entries omitted by an applied update expire after this duration. Leave blank to keep missing entries indefinitely."
+                  />
+                  <input
+                    id={`${idPrefix}-expire-${key}`}
+                    aria-label={`Expire missing ${MODE_SHORT_LABELS[key]} rules after`}
+                    value={current.expire_after}
+                    placeholder="Never (1h–366d)"
+                    {...editMark(edited)}
+                    onChange={(e) => {
+                      onClearField(`modes.${key}`);
+                      const nextEntry = { mode: "aggregate" as const, expire_after: e.target.value };
+                      onUpdateModes((prev) =>
+                        !storedOverride && !isModeSpecEdited(nextEntry, effSpec, false)
+                          ? omitKey({ ...prev }, key)
+                          : { ...prev, [key]: nextEntry },
+                      );
+                    }}
+                  />
+                  <small>Use 1h to 366d, or leave blank.</small>
+                </div>
+              )}
+              <FieldError message={fieldErrors[`modes.${key}`]} />
+            </div>
+          </InheritedField>
+        );
+      })}
+    </SettingsGroup>
+  );
+}
+
+function FeedSettingsForm({
+  feed,
+  status,
+  layers,
+}: {
+  feed: FeedDef & { id: string };
+  status: FeedStatus | undefined;
+  layers: FeedPolicyLayers;
+}) {
+  const idPrefix = useId();
+  const { notify } = useLiveSession();
+  const modifyFeed = useModifyEntity("feeds");
+  const [draft, setDraft] = useState<FeedSettingsDraft>({});
+  const [serverErrors, setServerErrors] = useState<Record<string, string>>({});
+
+  const isManual = !feed.provider;
+  const validationOptions = useMemo<FeedSettingsValidationOptions>(
+    () => ({ format: feed.format, isManual, applicable: status?.applicable }),
+    [feed.format, isManual, status?.applicable],
+  );
+
+  const clientErrors = useMemo(
+    () => validateFeedSettings(layers, draft, validationOptions),
+    [layers, draft, validationOptions],
+  );
+  const fieldErrors = useMemo(() => ({ ...serverErrors, ...clientErrors }), [serverErrors, clientErrors]);
+  const hasClientErrors = Object.keys(clientErrors).length > 0;
+  const dirty = useMemo(
+    () => isFeedSettingsDirty(feed, layers, draft, validationOptions),
+    [feed, layers, draft, validationOptions],
+  );
+
+  const showDomainsAs = domainsAsApplies(feed.format, status?.applicable);
+  const applicableModes = useMemo(
+    () => applicableModesForFeed(feed.format, status?.applicable),
+    [feed.format, status?.applicable],
+  );
+  const gates = applicableGates(isManual);
+
+  const name = draft.name ?? feed.name ?? "";
+  const enabled = draft.enabled ?? feed.enabled !== false;
+  const category = draft.category ?? feed.category ?? "mixed";
+
+  const inhDomainsAs = layers.inherited.format_options?.domains_as ?? "exact";
+  const effDomainsAs = layers.effective.format_options?.domains_as ?? inhDomainsAs;
+  const domainsAsValue = resolveFieldValue(draft.domainsAs, effDomainsAs, inhDomainsAs);
+  const domainsAsStored = isStoredOverride(layers.stored, "format_options", "domains_as");
+  const domainsAsEdited = isFieldEdited(draft.domainsAs, domainsAsStored, (v) => v === effDomainsAs);
+  const domainsAsOverridden = fieldIsOverridden(draft.domainsAs, domainsAsStored, domainsAsEdited);
+
+  const inhStrict = layers.inherited.format_options?.strict_hostnames ?? false;
+  const effStrict = layers.effective.format_options?.strict_hostnames ?? inhStrict;
+  const strictValue = resolveFieldValue(draft.strictHostnames, effStrict, inhStrict);
+  const strictStored = isStoredOverride(layers.stored, "format_options", "strict_hostnames");
+  const strictEdited = isFieldEdited(draft.strictHostnames, strictStored, (v) => v === effStrict);
+  const strictOverridden = fieldIsOverridden(draft.strictHostnames, strictStored, strictEdited);
+
+  function clearServerField(path: string) {
+    setServerErrors((prev) => {
+      if (!Object.hasOwn(prev, path) && !Object.hasOwn(prev, "update_gates")) return prev;
+      let next = omitKey(prev, path);
+      if (path.startsWith("update_gates.")) next = omitKey(next, "update_gates");
+      return next;
+    });
+  }
+
+  function setGateDraft(spec: GateSpec, nextVal: string) {
+    clearServerField(`update_gates.${spec.key}`);
+    const eff = formatGateValue(spec.kind, layers.effective.update_gates?.[spec.key]);
+    const storedOverride = isStoredOverride(layers.stored, "update_gates", spec.key);
+    setDraft((d) => {
+      const nextGates =
+        !storedOverride && isGateValueEqual(spec.kind, nextVal, eff)
+          ? omitKey({ ...d.gates }, spec.key)
+          : { ...d.gates, [spec.key]: nextVal };
+      return { ...d, gates: nextGates };
+    });
+  }
+
+  function resetGateField(spec: GateSpec) {
+    clearServerField(`update_gates.${spec.key}`);
+    const storedOverride = isStoredOverride(layers.stored, "update_gates", spec.key);
+    setDraft((d) => ({
+      ...d,
+      gates: storedOverride ? { ...d.gates, [spec.key]: RESET_FIELD } : omitKey({ ...d.gates }, spec.key),
+    }));
+  }
+
+  const gateErrorPresent = Object.keys(fieldErrors).some((k) => k === "update_gates" || k.startsWith("update_gates."));
+  const modeErrorPresent = Object.keys(fieldErrors).some((k) => k.startsWith("modes."));
+
+  const parseErrSummary = gateStringFor(GATE_SPEC_BY_KEY.max_parse_error_ratio, layers, draft) || "—";
+  const changeRatioSummary = gateStringFor(GATE_SPEC_BY_KEY.max_change_ratio, layers, draft) || "—";
+  const confirmSummary = gateStringFor(GATE_SPEC_BY_KEY.confirm_after, layers, draft) || "—";
+  const thresholdSummary = isManual
+    ? `Max unreadable ${parseErrSummary}%`
+    : `Hold over ${changeRatioSummary}% · Confirm ${confirmSummary}`;
+
+  async function handleSave() {
+    if (hasClientErrors) {
+      throw new Error("Fix the highlighted fields before applying changes.");
+    }
+    setServerErrors({});
+    try {
+      await modifyFeed.mutateAsync({
+        id: feed.id,
+        change: (stored) => applyFeedSettingsDraft(stored, draft, validationOptions),
+      });
+      setDraft({});
+      setServerErrors({});
+      notify("Feed saved");
+    } catch (e) {
+      const feedback = mapWriteError(e);
+      if (Object.keys(feedback.fields).length > 0) {
+        setServerErrors(feedback.fields);
+      }
+      throw new Error(feedback.message, { cause: e });
+    }
+  }
+
+  return (
+    <InlineEdit
+      dirty={dirty}
+      submitDisabled={hasClientErrors}
+      cancel={() => {
+        setDraft({});
+        setServerErrors({});
+      }}
+      apply={handleSave}
+    >
+      <Section title="General">
+        <label className="field">
+          <span>Name</span>
+          <input
+            value={name}
+            maxLength={100}
+            {...editMark(draft.name !== undefined && draft.name.trim() !== (feed.name ?? "").trim())}
+            onChange={(e) => setDraft((d) => ({ ...d, name: e.target.value }))}
+          />
+        </label>
+        <Toggle
+          label="Enabled"
+          value={enabled}
+          edited={draft.enabled !== undefined && draft.enabled !== (feed.enabled !== false)}
+          onChange={(v) => setDraft((d) => ({ ...d, enabled: v }))}
+        />
+        <div className="field">
+          <span>Category</span>
+          <Choice
+            label="Category"
+            value={category}
+            edited={draft.category !== undefined && draft.category !== (feed.category ?? "mixed")}
+            options={CATEGORY_OPTIONS}
+            onChange={(v) => setDraft((d) => ({ ...d, category: v as Category }))}
+          />
+        </div>
+      </Section>
+
+      <Section title="Format options">
+        {showDomainsAs && (
+          <InheritedField
+            label="Domain matching"
+            help="Plain-domain feeds match either the listed name alone or the listed name and every subdomain beneath it."
+            baseline={DOMAINS_AS[inhDomainsAs]?.label ?? inhDomainsAs}
+            reset={
+              domainsAsOverridden
+                ? () => {
+                    clearServerField("format_options.domains_as");
+                    setDraft((d) =>
+                      domainsAsStored ? { ...d, domainsAs: RESET_FIELD } : omitKey(d, "domainsAs"),
+                    );
+                  }
+                : undefined
+            }
+          >
+            <div className="field">
+              <Choice
+                label="Domain matching"
+                value={domainsAsValue}
+                edited={domainsAsEdited}
+                options={DOMAINS_AS_OPTIONS}
+                onChange={(v) => {
+                  clearServerField("format_options.domains_as");
+                  const nextVal = v as DomainsAs;
+                  setDraft((d) =>
+                    !domainsAsStored && nextVal === effDomainsAs
+                      ? omitKey(d, "domainsAs")
+                      : { ...d, domainsAs: nextVal },
+                  );
+                }}
+              />
+              <FieldError message={fieldErrors["format_options.domains_as"]} />
+            </div>
+          </InheritedField>
+        )}
+        <InheritedField
+          label="Strict hostnames"
+          help="Require valid IDNA2008 hostname literals when parsing entries from this feed."
+          baseline={inhStrict ? "On" : "Off"}
+          reset={
+            strictOverridden
+              ? () => {
+                  clearServerField("format_options.strict_hostnames");
+                  setDraft((d) =>
+                    strictStored ? { ...d, strictHostnames: RESET_FIELD } : omitKey(d, "strictHostnames"),
+                  );
+                }
+              : undefined
+          }
+        >
+          <Toggle
+            inline
+            label="Strict hostnames"
+            value={strictValue}
+            edited={strictEdited}
+            onChange={(v) => {
+              clearServerField("format_options.strict_hostnames");
+              setDraft((d) =>
+                !strictStored && v === effStrict ? omitKey(d, "strictHostnames") : { ...d, strictHostnames: v },
+              );
+            }}
+          />
+        </InheritedField>
+      </Section>
+
+      <SettingsGroup
+        title="Update thresholds"
+        icon={ShieldCheck}
+        summary={thresholdSummary}
+        open={gateErrorPresent ? true : undefined}
+      >
+        {fieldErrors.update_gates && (
+          <Note severity="warning">
+            <p>{fieldErrors.update_gates}</p>
+          </Note>
+        )}
+        {isManual && (
+          <Note>
+            <p>
+              Manual feeds check unreadable lines on save. Download change, confirmation delay, drop, and
+              entry-count limits apply only to provider feeds.
+            </p>
+          </Note>
+        )}
+        {gates.map((spec) => (
+          <GateInputField
+            key={spec.key}
+            id={`${idPrefix}-${spec.key}`}
+            spec={spec}
+            layers={layers}
+            draftValue={draft.gates?.[spec.key]}
+            error={fieldErrors[`update_gates.${spec.key}`]}
+            onChange={(v) => setGateDraft(spec, v)}
+            onReset={() => resetGateField(spec)}
+          />
+        ))}
+      </SettingsGroup>
+
+      <FeedModesGroup
+        idPrefix={idPrefix}
+        applicableModes={applicableModes}
+        layers={layers}
+        draftModes={draft.modes}
+        fieldErrors={fieldErrors}
+        open={modeErrorPresent ? true : undefined}
+        onClearField={clearServerField}
+        onUpdateModes={(updater) => setDraft((d) => ({ ...d, modes: updater(d.modes) }))}
+      />
+    </InlineEdit>
+  );
+}
+
+export function FeedSettingsTab({
+  feed,
+  status,
+  active,
+  go,
+}: {
+  feed: FeedDef & { id: string };
+  status: FeedStatus | undefined;
+  active: boolean;
+  go: Go;
+}) {
+  const { notify } = useLiveSession();
+  const resolvedQuery = useFeedResolved(feed.id, active);
+  const deleteFeed = useDeleteEntity("feeds");
+
+  const layers = useMemo(
+    () => (resolvedQuery.data ? resolveFeedLayers(resolvedQuery.data) : null),
+    [resolvedQuery.data],
+  );
+
+  async function handleDelete() {
+    try {
+      await deleteFeed.mutateAsync(feed.id);
+      notify(`Deleted ${feed.name || feed.id}`);
+      go("feeds");
+    } catch (e) {
+      throw new Error(mapWriteError(e).message, { cause: e });
+    }
+  }
+
+  return (
+    <>
+      {resolvedQuery.isPending && <p>Loading feed settings…</p>}
+      {resolvedQuery.error && (
+        <Note
+          severity="warning"
+          title="Could not load feed settings"
+          action={
+            <button type="button" className="text-link" onClick={() => void resolvedQuery.refetch()}>
+              Retry
+            </button>
+          }
+        >
+          <p>{errorMessage(resolvedQuery.error)}</p>
+        </Note>
+      )}
+      {layers && <FeedSettingsForm feed={feed} status={status} layers={layers} />}
+
+      {!feed.system && (
+        <QuickActions>
+          <Action
+            label="Delete feed"
+            title="Delete this feed?"
+            submit="Delete feed"
+            danger
+            deletesRecord
+            icon={<Trash2 size={15} />}
+            apply={handleDelete}
+          >
+            <p>Delete {escapeControl(feed.name || feed.id)}.</p>
+          </Action>
+        </QuickActions>
+      )}
+    </>
+  );
+}

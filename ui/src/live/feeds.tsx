@@ -7,7 +7,6 @@ import {
   FileCode2,
   List,
   Plus,
-  Trash2,
   Upload,
   X,
 } from "lucide-react";
@@ -15,21 +14,19 @@ import { ApiError, errorMessage } from "@/api/errors";
 import { download } from "@/api/http";
 import { useOpenAlerts } from "@/api/queries/alerts";
 import { useSettings } from "@/api/queries/core";
-import { useDeleteEntity, useEntities, useModifyEntity, useSaveEntity } from "@/api/queries/entities";
+import { useEntities, useSaveEntity } from "@/api/queries/entities";
 import {
   useAcceptFeedRun,
   useDiscardFeedRun,
   useFeedEntries,
   useFeedFile,
-  useFeedRuns,
   useFeedStatus,
   useFeedStatuses,
-  useFeedSummaries,
   useImportFeed,
   useSaveFeedFile,
   type ImportFeedQuery,
 } from "@/api/queries/lists";
-import type { Category, FeedFormat, Mode } from "@/api/schema";
+import type { Category, FeedFormat } from "@/api/schema";
 import type {
   BundleDef,
   EntryView,
@@ -37,7 +34,6 @@ import type {
   FeedStatus,
   MatchKindCounts,
   ProfileDef,
-  RunRow,
 } from "@/api/types";
 import { ruleReach } from "@/features/bundles/rule";
 import { bundlesOf, feedState, FEED_STATE, sum } from "@/features/feeds/state";
@@ -55,14 +51,13 @@ import {
   KIND_LABEL,
   type ImportSourceValue,
 } from "@/lib/import-file";
-import { CATEGORY, DOMAINS_AS, FEED_MODE, RULE_TYPE, UPDATE_GATE, UPDATE_KIND, UPDATE_STATUS } from "@/lib/terms";
+import { CATEGORY, DOMAINS_AS, RULE_TYPE } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import {
   Action,
   Choice,
   FactList,
   Identity,
-  InlineEdit,
   LinkRow,
   ListSearch,
   Note,
@@ -76,9 +71,10 @@ import {
   type PanelItem,
 } from "../../console/primitives";
 import { fmt, type Go, type LinkProps, type SelectTab } from "../../console/routes";
-import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { feedFormatLabel } from "./download-url";
+import { DailySummariesSection, FeedHistoryTab, FeedPendingUpdateBanner } from "./feed-history";
+import { FeedSettingsTab } from "./feed-settings";
 import { bundleTakesFeedRuleType, LivePermanentRule, type PermanentRuleType } from "./permanent-rule";
 import { useLiveSession } from "./provider";
 import { shouldSelectLiveRow } from "./resources";
@@ -93,11 +89,6 @@ const CATEGORY_OPTIONS: { value: Category; label: string }[] = [
   { value: "privacy", label: CATEGORY.privacy?.label ?? "Privacy" },
   { value: "mixed", label: CATEGORY.mixed?.label ?? "Mixed" },
 ];
-const MODE_OPTIONS: { value: Mode; label: string }[] = [
-  { value: "replace", label: FEED_MODE.replace?.label ?? "Replace" },
-  { value: "aggregate", label: FEED_MODE.aggregate?.label ?? "Keep adding" },
-  { value: "drop", label: FEED_MODE.drop?.label ?? "Not stored" },
-];
 
 function stateToneForFeed(state: ReturnType<typeof feedState>): string {
   if (state === "failing" || state === "rejected") return "red";
@@ -107,10 +98,6 @@ function stateToneForFeed(state: ReturnType<typeof feedState>): string {
   return "gray";
 }
 
-function isoDayDaysAgo(days: number): string {
-  return new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10);
-}
-
 function CreateManualFeedPanel({ go }: { go: Go }) {
   const { notify } = useLiveSession();
   const saveFeed = useSaveEntity("feeds");
@@ -118,11 +105,16 @@ function CreateManualFeedPanel({ go }: { go: Go }) {
   const [format, setFormat] = useState<FeedFormat>("adblock");
   const [category, setCategory] = useState<Category>("mixed");
   const [domainsAs, setDomainsAs] = useState<"exact" | "subdomains">("exact");
+  const [strictHostnames, setStrictHostnames] = useState(false);
 
   const id = slugFromName(name);
 
   async function handleCreate() {
     if (!name.trim() || !id) throw new Error("Enter a feed name.");
+    const formatOptions = {
+      ...(format === "plain" ? { domains_as: domainsAs } : {}),
+      ...(strictHostnames ? { strict_hostnames: true } : {}),
+    };
     try {
       await saveFeed.mutateAsync({
         body: {
@@ -131,7 +123,7 @@ function CreateManualFeedPanel({ go }: { go: Go }) {
           format,
           category,
           enabled: true,
-          ...(format === "plain" ? { format_options: { domains_as: domainsAs } } : {}),
+          ...(Object.keys(formatOptions).length > 0 ? { format_options: formatOptions } : {}),
         },
       });
       notify(`Created manual feed ${name.trim()}`);
@@ -153,6 +145,7 @@ function CreateManualFeedPanel({ go }: { go: Go }) {
         setFormat("adblock");
         setCategory("mixed");
         setDomainsAs("exact");
+        setStrictHostnames(false);
       }}
       apply={handleCreate}
     >
@@ -178,6 +171,12 @@ function CreateManualFeedPanel({ go }: { go: Go }) {
           />
         </div>
       )}
+      <Toggle
+        label="Strict hostnames"
+        help="Require valid IDNA2008 hostname literals when parsing entries."
+        value={strictHostnames}
+        onChange={setStrictHostnames}
+      />
       <div className="field">
         <span>Category</span>
         <Choice
@@ -511,7 +510,7 @@ export function LiveFeedsPage({
               const state = feedState(f, st);
               const total = sum(st?.totals);
               const sigs = st?.original_signatures ?? 0;
-              const updated = st?.last_change ?? st?.latest_run?.updated_at;
+              const updated = st?.last_change;
               return (
                 <tr
                   key={id}
@@ -585,65 +584,6 @@ function ActiveMatchKindsSection({
   );
 }
 
-function DailySummariesSection({ feedId }: { feedId: string }) {
-  const [days, setDays] = useState(30);
-  const from = useMemo(() => isoDayDaysAgo(days), [days]);
-  const summariesQuery = useFeedSummaries(feedId, { from });
-  const reversed = useMemo(() => (summariesQuery.data ?? []).slice().reverse(), [summariesQuery.data]);
-  const { items, pager } = useListPage(reversed, "days", 14);
-
-  return (
-    <Section
-      title="Daily change summaries"
-      action={
-        <Choice
-          small
-          label="Summary range"
-          value={String(days)}
-          onChange={(v) => setDays(Number(v))}
-          options={[
-            { value: "7", label: "7 days" },
-            { value: "30", label: "30 days" },
-            { value: "90", label: "90 days" },
-          ]}
-        />
-      }
-    >
-      {summariesQuery.isPending && <p>Loading daily summaries…</p>}
-      {summariesQuery.error && <Note severity="warning">{errorMessage(summariesQuery.error)}</Note>}
-      {!summariesQuery.isPending && reversed.length === 0 && (
-        <p className="muted">No daily summaries recorded in this window yet.</p>
-      )}
-      {items.length > 0 && (
-        <>
-          <div className="check-history">
-            <ol>
-              {items.map((row) => (
-                <li key={row.day}>
-                  <div className="row">
-                    <strong>{escapeControl(row.day)}</strong>
-                    <span>
-                      {fmt(row.active_total)} active
-                      {row.active_signatures > 0 ? ` · ${fmt(row.active_signatures)} IDS` : ""}
-                    </span>
-                  </div>
-                  <div className="under">
-                    +{fmt(row.added)} / -{fmt(row.removed)} · {fmt(row.applied_runs)} applied
-                    {row.held_runs > 0 ? ` · ${fmt(row.held_runs)} held` : ""}
-                    {row.rejected_runs > 0 ? ` · ${fmt(row.rejected_runs)} rejected` : ""}
-                    {row.parse_errors > 0 ? ` · ${fmt(row.parse_errors)} parse errors` : ""}
-                  </div>
-                </li>
-              ))}
-            </ol>
-          </div>
-          {pager}
-        </>
-      )}
-    </Section>
-  );
-}
-
 function acceptOutcomeMessage(outcome: { state?: string; reason?: string | null; gate?: string | null }): {
   error?: string;
   notice?: string;
@@ -657,37 +597,18 @@ function acceptOutcomeMessage(outcome: { state?: string; reason?: string | null;
   return { notice: "Held update submitted" };
 }
 
-function FeedPendingUpdateBanner({
-  pending,
-  relatedAlertId,
-  go,
-}: {
-  pending: NonNullable<FeedStatus["pending_update"]>;
-  relatedAlertId: number | undefined;
-  go: Go;
-}) {
-  const gateInfo = pending.gate ? UPDATE_GATE[pending.gate] : undefined;
-  const when = pending.since ?? pending.downloaded_at;
+function manualSavedFileValue(status: FeedStatus | undefined) {
+  if (!status?.saved_at) return "Not saved yet";
+  const shortVersion = status.version ? status.version.slice(0, 8) : null;
+  const differsFromActive = !status.last_change || status.saved_at !== status.last_change;
   return (
-    <Note
-      severity={pending.status === "rejected" ? "critical" : "warning"}
-      title={
-        <>
-          {pending.status === "rejected" ? "Update rejected" : "Update held"}
-          {gateInfo ? ` · ${gateInfo.label}` : ""}
-          {when ? <> · {relativeTime(when)}</> : null}
-        </>
-      }
-      action={
-        relatedAlertId !== undefined && (
-          <a className="text-link" {...go.link("alerts", String(relatedAlertId))}>
-            View alert
-          </a>
-        )
-      }
-    >
-      <p>{escapeControl(pending.reason || gateInfo?.help || "The previous active version stays in use.")}</p>
-    </Note>
+    <>
+      {timestamp(status.saved_at)}
+      {shortVersion ? <> · <code>{escapeControl(shortVersion)}</code></> : null}
+      {differsFromActive && (
+        <small className="muted"> ({status.last_change ? "newer than active run" : "not active"})</small>
+      )}
+    </>
   );
 }
 
@@ -696,11 +617,13 @@ function FeedOverviewTab({
   status,
   bundles,
   go,
+  onInspectRun,
 }: {
   feed: FeedDef & { id: string };
   status: FeedStatus | undefined;
   bundles: readonly BundleDef[];
   go: Go;
+  onInspectRun: (runId: number) => void;
 }) {
   const { notify } = useLiveSession();
   const openAlertsQuery = useOpenAlerts();
@@ -712,6 +635,9 @@ function FeedOverviewTab({
   const pending = status?.pending_update;
   const usedBundles = bundlesOf(feed.id, [...bundles]);
   const relatedAlert = (openAlertsQuery.data ?? []).find((a) => a.feed === feed.id);
+  const isManual = !feed.provider;
+  const activeTotal = status ? sum(status.totals) : null;
+  const activeSigs = status?.original_signatures ?? 0;
 
   async function handleAccept() {
     if (!pending?.blob) return;
@@ -744,6 +670,33 @@ function FeedOverviewTab({
     }
   }
 
+  const detailRows: FactRow[] = [
+    { label: "ID", value: escapeControl(feed.id) },
+    { label: "Format", value: feedFormatLabel(feed.format) },
+    { label: "Category", value: CATEGORY[feed.category ?? "mixed"]?.label ?? escapeControl(feed.category ?? "mixed") },
+    { label: "Source", value: feed.provider ? escapeControl(feed.provider) : "Manual" },
+    ...(isManual
+      ? [{ label: "Saved file", value: manualSavedFileValue(status) }]
+      : [
+          ...(feed.file ? [{ label: "Provider file", value: escapeControl(feed.file) }] : []),
+          { label: "Last check", value: status?.last_check ? relativeTime(status.last_check) : "—" },
+          { label: "Last download", value: status?.last_download ? timestamp(status.last_download) : "—" },
+          { label: "Next check", value: status?.next_check ? timestamp(status.next_check) : "—" },
+        ]),
+    {
+      label: "Active entries",
+      value:
+        activeTotal !== null
+          ? `${fmt(activeTotal)}${activeSigs > 0 ? ` (+${fmt(activeSigs)} IDS)` : ""}`
+          : "—",
+    },
+    { label: "Last change", value: status?.last_change ? timestamp(status.last_change) : "—" },
+    {
+      label: "24h decided / also matched",
+      value: status ? `${fmt(status.hits_24h.decisive)} / ${fmt(status.hits_24h.also_matched)}` : "—",
+    },
+  ];
+
   return (
     <>
       <Identity icon={<List size={22} />} title={escapeControl(feed.name || feed.id)}>
@@ -753,7 +706,20 @@ function FeedOverviewTab({
 
       {actionError && <Note severity="warning">{actionError}</Note>}
 
-      {pending && <FeedPendingUpdateBanner pending={pending} relatedAlertId={relatedAlert?.id} go={go} />}
+      {isManual && status?.manual_retry_at && (
+        <Note severity="warning" title="Manual save retry scheduled">
+          <p>Core will retry reading the saved file at {timestamp(status.manual_retry_at)}.</p>
+        </Note>
+      )}
+
+      {pending && (
+        <FeedPendingUpdateBanner
+          pending={pending}
+          relatedAlertId={relatedAlert?.id}
+          go={go}
+          onInspectRun={onInspectRun}
+        />
+      )}
 
       <QuickActions>
         {pending && pending.actions.includes("accept") && pending.blob && (
@@ -776,20 +742,7 @@ function FeedOverviewTab({
       </QuickActions>
 
       <Section title="Details">
-        <FactList
-          rows={[
-            { label: "ID", value: escapeControl(feed.id) },
-            { label: "Format", value: feedFormatLabel(feed.format) },
-            { label: "Category", value: CATEGORY[feed.category ?? "mixed"]?.label ?? escapeControl(feed.category ?? "mixed") },
-            { label: "Source", value: feed.provider ? escapeControl(feed.provider) : "Manual" },
-            ...(feed.file ? [{ label: "Provider file", value: escapeControl(feed.file) }] : []),
-            { label: "Last change", value: status?.last_change ? timestamp(status.last_change) : "—" },
-            {
-              label: "24h decided / also matched",
-              value: status ? `${fmt(status.hits_24h.decisive)} / ${fmt(status.hits_24h.also_matched)}` : "—",
-            },
-          ]}
-        />
+        <FactList rows={detailRows} />
         {feed.provider && (
           <LinkRow go={go} page="providers" id={feed.provider} label={`Provider · ${escapeControl(feed.provider)}`} />
         )}
@@ -1177,265 +1130,6 @@ function FeedRecordsTab({
   );
 }
 
-function runCountsLine(row: RunRow): string {
-  const added = sum(row.added);
-  const removed = sum(row.removed);
-  const parts = [`+${fmt(added)} / -${fmt(removed)}`];
-  const parseErrors = row.parse?.errors ?? 0;
-  if (parseErrors > 0) parts.push(`${fmt(parseErrors)} parse errors`);
-  const sigAdded = row.sig_added ?? 0;
-  const sigRemoved = row.sig_removed ?? 0;
-  if (sigAdded > 0 || sigRemoved > 0) {
-    parts.push(`IDS +${fmt(sigAdded)}/-${fmt(sigRemoved)}`);
-  }
-  return parts.join(" · ");
-}
-
-function FeedHistoryTab({ feedId }: { feedId: string }) {
-  const runsQuery = useFeedRuns(feedId, { limit: 30 });
-  if (runsQuery.isPending) return <p>Loading update history…</p>;
-  if (runsQuery.error) {
-    return (
-      <Note severity="warning" title="Could not load update history">
-        <p>{errorMessage(runsQuery.error)}</p>
-      </Note>
-    );
-  }
-  const runs = runsQuery.data.items;
-  if (runs.length === 0) return <p className="muted">No updates recorded yet.</p>;
-  return (
-    <Section title="Update history">
-      <div className="check-history">
-        <ol>
-          {runs.map((row) => {
-            const statusKey = row.status ?? "";
-            const kindKey = row.kind ?? "";
-            const statusLabel = statusKey ? (UPDATE_STATUS[statusKey]?.label ?? escapeControl(statusKey)) : "Unknown";
-            const kindLabel = kindKey ? (UPDATE_KIND[kindKey]?.label ?? escapeControl(kindKey)) : "Update";
-            const gateLabel = row.gate ? (UPDATE_GATE[row.gate]?.label ?? escapeControl(row.gate)) : null;
-            const when = row.updated_at ?? row.downloaded_at ?? row.confirmed_at;
-            return (
-              <li key={row.id}>
-                <div className="row">
-                  <span>
-                    <strong>#{row.id}</strong> · {kindLabel}
-                    {when ? <> · {timestamp(when)}</> : null}
-                  </span>
-                  <State tone={runStatusTone(statusKey)}>{statusLabel}</State>
-                </div>
-                <div className="under">
-                  {runCountsLine(row)}
-                  {gateLabel ? ` · Gate: ${gateLabel}` : ""}
-                </div>
-                {row.error && <div className="under">{escapeControl(row.error)}</div>}
-              </li>
-            );
-          })}
-        </ol>
-      </div>
-    </Section>
-  );
-}
-
-interface FeedSettingsDraft {
-  name?: string;
-  enabled?: boolean;
-  category?: Category;
-  dnsMode?: Mode;
-  ipMode?: Mode;
-  browserMode?: Mode;
-  suricataMode?: Mode;
-  suricataExpire?: string;
-}
-
-function runStatusTone(statusKey: string): string {
-  if (statusKey === "accepted") return "green";
-  if (statusKey === "rejected") return "red";
-  return "amber";
-}
-
-function applyFeedModesDraft(
-  modes: FeedDef["modes"],
-  isSuricata: boolean,
-  draft: FeedSettingsDraft,
-): FeedDef["modes"] {
-  const nextModes = { ...modes };
-  if (draft.dnsMode !== undefined) nextModes.dns = { ...modes?.dns, mode: draft.dnsMode };
-  if (draft.ipMode !== undefined) nextModes.ip = { ...modes?.ip, mode: draft.ipMode };
-  if (draft.browserMode !== undefined) nextModes.browser = { ...modes?.browser, mode: draft.browserMode };
-  if (isSuricata && (draft.suricataMode !== undefined || draft.suricataExpire !== undefined)) {
-    const sMode = draft.suricataMode ?? modes?.suricata?.mode ?? "replace";
-    const sExp = (draft.suricataExpire ?? modes?.suricata?.expire_after ?? "").trim();
-    nextModes.suricata = {
-      mode: sMode,
-      ...(sMode === "aggregate" && sExp ? { expire_after: sExp } : {}),
-    };
-  }
-  return nextModes;
-}
-
-function hasModeDraftChanges(draft: FeedSettingsDraft): boolean {
-  return (
-    draft.dnsMode !== undefined ||
-    draft.ipMode !== undefined ||
-    draft.browserMode !== undefined ||
-    draft.suricataMode !== undefined ||
-    draft.suricataExpire !== undefined
-  );
-}
-
-function applyFeedDraft(stored: FeedDef, feed: FeedDef, draft: FeedSettingsDraft): FeedDef {
-  const next: FeedDef = { ...stored };
-  if (draft.name !== undefined) next.name = draft.name.trim();
-  if (draft.enabled !== undefined) next.enabled = draft.enabled;
-  if (draft.category !== undefined) next.category = draft.category;
-  if (hasModeDraftChanges(draft)) {
-    next.modes = applyFeedModesDraft(stored.modes, feed.format === "suricata", draft);
-  }
-  return next;
-}
-
-function FeedSettingsTab({ feed, go }: { feed: FeedDef & { id: string }; go: Go }) {
-  const { notify } = useLiveSession();
-  const modifyFeed = useModifyEntity("feeds");
-  const deleteFeed = useDeleteEntity("feeds");
-  const [draft, setDraft] = useState<FeedSettingsDraft>({});
-
-  const name = draft.name ?? feed.name ?? "";
-  const enabled = draft.enabled ?? feed.enabled !== false;
-  const category = draft.category ?? feed.category ?? "mixed";
-  const dnsMode = draft.dnsMode ?? feed.modes?.dns?.mode ?? "replace";
-  const ipMode = draft.ipMode ?? feed.modes?.ip?.mode ?? "replace";
-  const browserMode = draft.browserMode ?? feed.modes?.browser?.mode ?? "replace";
-  const suricataMode = draft.suricataMode ?? feed.modes?.suricata?.mode ?? "replace";
-  const suricataExpire = draft.suricataExpire ?? feed.modes?.suricata?.expire_after ?? "";
-
-  const dirty =
-    (draft.name !== undefined && draft.name.trim() !== (feed.name ?? "").trim()) ||
-    (draft.enabled !== undefined && draft.enabled !== (feed.enabled !== false)) ||
-    (draft.category !== undefined && draft.category !== (feed.category ?? "mixed")) ||
-    (draft.dnsMode !== undefined && draft.dnsMode !== (feed.modes?.dns?.mode ?? "replace")) ||
-    (draft.ipMode !== undefined && draft.ipMode !== (feed.modes?.ip?.mode ?? "replace")) ||
-    (draft.browserMode !== undefined && draft.browserMode !== (feed.modes?.browser?.mode ?? "replace")) ||
-    (feed.format === "suricata" &&
-      ((draft.suricataMode !== undefined && draft.suricataMode !== (feed.modes?.suricata?.mode ?? "replace")) ||
-        (suricataMode === "aggregate" &&
-          draft.suricataExpire !== undefined &&
-          draft.suricataExpire.trim() !== (feed.modes?.suricata?.expire_after ?? "").trim())));
-
-  async function handleSave() {
-    try {
-      await modifyFeed.mutateAsync({
-        id: feed.id,
-        change: (stored) => applyFeedDraft(stored, feed, draft),
-      });
-      setDraft({});
-      notify("Feed saved");
-    } catch (e) {
-      throw new Error(mapWriteError(e).message, { cause: e });
-    }
-  }
-
-  async function handleDelete() {
-    try {
-      await deleteFeed.mutateAsync(feed.id);
-      notify(`Deleted ${feed.name || feed.id}`);
-      go("feeds");
-    } catch (e) {
-      throw new Error(mapWriteError(e).message, { cause: e });
-    }
-  }
-
-  return (
-    <>
-      <InlineEdit dirty={dirty} cancel={() => setDraft({})} apply={handleSave}>
-        <label className="field">
-          <span>Name</span>
-          <input value={name} maxLength={100} onChange={(e) => setDraft((d) => ({ ...d, name: e.target.value }))} />
-        </label>
-        <Toggle label="Enabled" value={enabled} onChange={(v) => setDraft((d) => ({ ...d, enabled: v }))} />
-        <div className="field">
-          <span>Category</span>
-          <Choice
-            label="Category"
-            value={category}
-            options={CATEGORY_OPTIONS}
-            onChange={(v) => setDraft((d) => ({ ...d, category: v as Category }))}
-          />
-        </div>
-        <div className="field">
-          <span>DNS rules mode</span>
-          <Choice
-            label="DNS rules mode"
-            value={dnsMode}
-            options={MODE_OPTIONS}
-            onChange={(v) => setDraft((d) => ({ ...d, dnsMode: v as Mode }))}
-          />
-        </div>
-        <div className="field">
-          <span>IP rules mode</span>
-          <Choice
-            label="IP rules mode"
-            value={ipMode}
-            options={MODE_OPTIONS}
-            onChange={(v) => setDraft((d) => ({ ...d, ipMode: v as Mode }))}
-          />
-        </div>
-        {feed.format === "adblock" && (
-          <div className="field">
-            <span>Browser rules mode</span>
-            <Choice
-              label="Browser rules mode"
-              value={browserMode}
-              options={MODE_OPTIONS}
-              onChange={(v) => setDraft((d) => ({ ...d, browserMode: v as Mode }))}
-            />
-          </div>
-        )}
-        {feed.format === "suricata" && (
-          <>
-            <div className="field">
-              <span>Original Suricata signatures</span>
-              <Choice
-                label="Original Suricata signatures"
-                value={suricataMode}
-                options={MODE_OPTIONS}
-                onChange={(v) => setDraft((d) => ({ ...d, suricataMode: v as Mode }))}
-              />
-            </div>
-            {suricataMode === "aggregate" && (
-              <label className="field">
-                <span>Signature expiry (e.g. 30d)</span>
-                <input
-                  value={suricataExpire}
-                  placeholder="Optional duration (e.g. 30d)"
-                  onChange={(e) => setDraft((d) => ({ ...d, suricataExpire: e.target.value }))}
-                />
-              </label>
-            )}
-          </>
-        )}
-      </InlineEdit>
-
-      {!feed.system && (
-        <QuickActions>
-          <Action
-            label="Delete feed"
-            title="Delete this feed?"
-            submit="Delete feed"
-            danger
-            deletesRecord
-            icon={<Trash2 size={15} />}
-            apply={handleDelete}
-          >
-            <p>Delete {escapeControl(feed.name || feed.id)}.</p>
-          </Action>
-        </QuickActions>
-      )}
-    </>
-  );
-}
-
 export function LiveFeedInspector({
   feedId,
   tab,
@@ -1453,8 +1147,10 @@ export function LiveFeedInspector({
   const bundlesQuery = useEntities("bundles");
   const profilesQuery = useEntities("profiles");
   const statusQuery = useFeedStatus(feedId);
+  const [selectedRun, setSelectedRun] = useState<{ feedId: string; runId: number } | null>(null);
 
   const feed = feedsQuery.data?.find((f): f is FeedDef & { id: string } => f.id === feedId);
+  const selectedRunId = selectedRun?.feedId === feedId ? selectedRun.runId : null;
 
   function renderContent() {
     if (feedsQuery.isPending) return <div className="tab-body"><p>Loading feed…</p></div>;
@@ -1480,7 +1176,18 @@ export function LiveFeedInspector({
     const items: PanelItem[] = [
       {
         label: "Overview",
-        content: <FeedOverviewTab feed={feed} status={statusQuery.data} bundles={bundlesQuery.data ?? []} go={go} />,
+        content: (
+          <FeedOverviewTab
+            feed={feed}
+            status={statusQuery.data}
+            bundles={bundlesQuery.data ?? []}
+            go={go}
+            onInspectRun={(runId) => {
+              setSelectedRun({ feedId: feed.id, runId });
+              setTab("History");
+            }}
+          />
+        ),
       },
       {
         label: "Records",
@@ -1493,8 +1200,29 @@ export function LiveFeedInspector({
           />
         ),
       },
-      { label: "History", content: <FeedHistoryTab feedId={feed.id} /> },
-      { label: "Settings", content: <FeedSettingsTab key={feed.id} feed={feed} go={go} /> },
+      {
+        label: "History",
+        content: (
+          <FeedHistoryTab
+            key={feed.id}
+            feedId={feed.id}
+            selectedRunId={selectedRunId}
+            onSelectRun={(runId) => setSelectedRun(runId === null ? null : { feedId: feed.id, runId })}
+          />
+        ),
+      },
+      {
+        label: "Settings",
+        content: (
+          <FeedSettingsTab
+            key={feed.id}
+            feed={feed}
+            status={statusQuery.data}
+            active={tab === "Settings"}
+            go={go}
+          />
+        ),
+      },
     ];
     return <Panels items={items} tab={tab} setTab={setTab} />;
   }

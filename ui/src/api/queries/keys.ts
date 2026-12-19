@@ -82,6 +82,7 @@ export const qk = {
   /** Every feed's status with when each read was sent (`useFeedStatusesRead`): under `feedStatus`, so it refreshes with it. */
   feedStatusRead: ["feeds", "status", "read"] as const,
   feedFormats: ["feeds", "formats"] as const,
+  feedResolved: (id: string) => ["config", "feeds", "resolved", id] as const,
   feed: (id: string, part: string) => ["feeds", id, part] as const,
   /**
    * A manual feed's file (up to the download cap): outside the `feeds` prefix, so the events and
