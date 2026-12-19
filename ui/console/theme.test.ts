@@ -1,11 +1,93 @@
 // WCAG contrast checks for both redesigned console theme palettes (dark and light) in styles.css,
-// including 12%–14% tinted pill/badge compositing and profile colour token coverage.
+// including tinted pill/badge compositing over primary and secondary/accent surfaces and profile colour coverage.
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { PROFILE_COLOUR } from "../src/lib/terms";
 
 const css = readFileSync(path.resolve(import.meta.dirname, "styles.css"), "utf8");
+const strippedCss = css.replace(/\/\*[\s\S]*?\*\//g, "");
+
+function splitTopLevelCommas(input: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (ch === "(" || ch === "[") depth++;
+    else if ((ch === ")" || ch === "]") && depth > 0) depth--;
+    else if (ch === "," && depth === 0) {
+      parts.push(input.slice(start, i).trim().replace(/\s+/g, " "));
+      start = i + 1;
+    }
+  }
+  parts.push(input.slice(start).trim().replace(/\s+/g, " "));
+  return parts.filter(Boolean);
+}
+
+interface CssRule {
+  selectors: string[];
+  backgrounds: string[];
+}
+
+function parseCssRules(source: string): CssRule[] {
+  const rules: CssRule[] = [];
+  for (const [, rawSelector, body] of source.matchAll(/([^{}]+)\{([^{}]+)\}/g)) {
+    const selectors = splitTopLevelCommas(rawSelector!);
+    const backgrounds = [...body!.matchAll(/(?:^|[;\s])background(?:-color)?:\s*([^;{}]+)/g)].map((m) => m[1]!.trim());
+    if (backgrounds.length > 0) rules.push({ selectors, backgrounds });
+  }
+  return rules;
+}
+
+const cssRules = parseCssRules(strippedCss);
+
+function stripBracketed(selector: string): string {
+  let out = "";
+  let depth = 0;
+  for (const ch of selector) {
+    if (ch === "(" || ch === "[") depth++;
+    else if ((ch === ")" || ch === "]") && depth > 0) depth--;
+    else if (depth === 0) out += ch;
+  }
+  return out;
+}
+
+function selectorCompoundParts(selector: string): string[] {
+  return stripBracketed(selector).split(/[\s>+~]+/).filter(Boolean);
+}
+
+function hasClass(compound: string, className: string): boolean {
+  return compound.split(":")[0]!.split(".").slice(1).includes(className);
+}
+
+function targetsClass(selector: string, className: string): boolean {
+  const parts = selectorCompoundParts(selector);
+  const last = parts.at(-1);
+  return last !== undefined && hasClass(last, className);
+}
+
+function targetsNavlinkBadge(selector: string): boolean {
+  const parts = selectorCompoundParts(selector);
+  const last = parts.at(-1);
+  return (
+    last !== undefined &&
+    last.split(":")[0]!.split(".")[0] === "b" &&
+    parts.slice(0, -1).some((part) => hasClass(part, "navlink"))
+  );
+}
+
+function parseColorMixBackground(expr: string): { toneVar: string; pct: number; baseSurface: string | null } | null {
+  const match = /^in\s+srgb,\s*var\(--([a-z0-9-]+)\)\s+(\d+(?:\.\d+)?)%,\s*(transparent|var\(--([a-z0-9-]+)\))$/.exec(
+    expr.trim(),
+  );
+  if (!match) return null;
+  return {
+    toneVar: match[1]!,
+    pct: Number(match[2]!),
+    baseSurface: match[4] ?? null,
+  };
+}
 
 function tokens(selector: string): Record<string, string> {
   const start = css.indexOf(`${selector} {`);
@@ -60,6 +142,7 @@ const TONE_TOKENS = ["mint", "coral", "gold", "violet", "aqua", "teal", "pink", 
 const ALL_PILL_TONES = ["blue", ...TONE_TOKENS, "sub"] as const;
 const MAX_TINT_PERCENT = 14;
 const TINT_PERCENTAGES = [12, MAX_TINT_PERCENT] as const;
+const OPAQUE_TINT_SURFACES = new Set(["canvas", "surface"]);
 
 describe("console theme palettes (styles.css)", () => {
   const dark = tokens(":root");
@@ -96,7 +179,7 @@ describe("console theme palettes (styles.css)", () => {
     });
   });
 
-  describe("tinted pill and badge contrast (color-mix(in srgb, var(--tone) 12%..14%, transparent))", () => {
+  describe("tinted pill and badge contrast (12%..14% sRGB tints)", () => {
     const tintedPairs = ALL_PILL_TONES.flatMap((tone) =>
       (["canvas", "surface"] as const).flatMap((bg) =>
         TINT_PERCENTAGES.map((pct) => [tone, pct, bg] as const),
@@ -115,16 +198,60 @@ describe("console theme palettes (styles.css)", () => {
     });
 
     it("keeps every color-mix tinted background in styles.css within the tested 14% sRGB tint ceiling", () => {
-      const strippedCss = css.replace(/\/\*[\s\S]*?\*\//g, "");
       const tintedBackgrounds = [...strippedCss.matchAll(/background(?:-color)?:\s*color-mix\(([^;{}]+)\)/g)];
       expect(tintedBackgrounds.length).toBeGreaterThan(0);
       for (const [, expr] of tintedBackgrounds) {
-        const match = /^in\s+srgb,\s*var\(--[a-z0-9-]+\)\s+(\d+(?:\.\d+)?)%,\s*transparent$/.exec(expr!.trim());
-        expect(match, `unexpected tinted background color-mix(${expr})`).not.toBeNull();
-        expect(Number(match![1]), `color-mix(${expr}) exceeds ${MAX_TINT_PERCENT}%`).toBeLessThanOrEqual(MAX_TINT_PERCENT);
+        const parsed = parseColorMixBackground(expr!);
+        expect(parsed, `unexpected tinted background color-mix(${expr})`).not.toBeNull();
+        expect(parsed!.pct, `color-mix(${expr}) exceeds ${MAX_TINT_PERCENT}%`).toBeLessThanOrEqual(MAX_TINT_PERCENT);
+        if (parsed!.baseSurface !== null) {
+          expect(
+            OPAQUE_TINT_SURFACES.has(parsed!.baseSurface),
+            `color-mix(${expr}) uses untested base surface --${parsed!.baseSurface}`,
+          ).toBe(true);
+        }
       }
     });
 
+    // Tinted pills/badges that render over --surface2, --active, or --wash must composite against an
+    // opaque --canvas/--surface base so their rendered background is independent of the parent surface.
+    const opaqueTintedRules: readonly (readonly [string, (sel: string) => boolean, readonly (typeof ALL_PILL_TONES)[number][]])[] = [
+      [".profile", (sel) => targetsClass(sel, "profile"), ALL_PILL_TONES],
+      [".navlink b", targetsNavlinkBadge, ["coral"]],
+      [".timing-total", (sel) => targetsClass(sel, "timing-total"), ALL_PILL_TONES],
+    ];
+
+    it.each(opaqueTintedRules)(
+      "%s composites against an opaque --canvas/--surface base so it reaches at least 4.5:1 over --surface2, --active, and --wash",
+      (label, matchesSelector, tones) => {
+        const matchingBackgrounds = cssRules
+          .filter((rule) => rule.selectors.some(matchesSelector))
+          .flatMap((rule) => rule.backgrounds);
+        const colorMixValues = matchingBackgrounds
+          .map((value) => /^color-mix\((.+)\)$/.exec(value)?.[1])
+          .filter((expr): expr is string => expr !== undefined);
+        expect(colorMixValues.length, `expected color-mix background on ${label}`).toBeGreaterThan(0);
+        for (const bg of matchingBackgrounds) {
+          if (/^color-mix\(/.test(bg)) continue;
+          // Non-color-mix overrides (e.g. responsive solid `.navlink b`) must stay opaque, never transparent/var(--wash).
+          expect(bg, `unexpected non-opaque background "${bg}" on ${label}`).not.toMatch(/transparent|--(?:wash|active|surface2|hover)\b/);
+        }
+        for (const expr of colorMixValues) {
+          const parsed = parseColorMixBackground(expr);
+          expect(parsed, `unexpected color-mix(${expr}) on ${label}`).not.toBeNull();
+          expect(parsed!.baseSurface, `${label} must not composite against transparent`).not.toBeNull();
+          expect(OPAQUE_TINT_SURFACES.has(parsed!.baseSurface!)).toBe(true);
+          for (const palette of [dark, light]) {
+            const base = hexToRgb(palette[parsed!.baseSurface!]!);
+            for (const tone of tones) {
+              const fg = hexToRgb(palette[tone]!);
+              const bg = mixSrgb(fg, base, parsed!.pct / 100);
+              expect(contrastRgb(fg, bg)).toBeGreaterThanOrEqual(4.5);
+            }
+          }
+        }
+      },
+    );
   });
 
   it("primary and destructive button fills reach at least 4.5:1 with white text at rest and on hover", () => {
@@ -145,7 +272,6 @@ describe("console theme palettes (styles.css)", () => {
   });
 
   it("preserves keyboard focus outlines on search input and time-range options and keeps diagnostics headings in the accessibility tree under 600px", () => {
-    const strippedCss = css.replace(/\/\*[\s\S]*?\*\//g, "");
     expect(strippedCss).not.toMatch(/\.find-input\s+input\s*\{[^}]*outline\s*:\s*(?:0|none)\b/);
     expect(strippedCss).toMatch(/\.find-input\s+input:focus-visible\s*\{[^}]*outline\s*:\s*2px\s+solid\s+var\(--blue\)/);
     expect(strippedCss).toMatch(/\.time-picker\s+\.option:focus-visible\s*\{[^}]*outline\s*:\s*2px\s+solid\s+var\(--blue\)/);
