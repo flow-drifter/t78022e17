@@ -1,4 +1,4 @@
-// Browser layout, CSP, demo isolation, route parity, live Core HTTP/WS integration, navigation,
+// Browser layout, CSP, demo isolation, route coverage, stubbed Core HTTP/WS integration, navigation,
 // theme, responsive, keyboard, touch, and overlay checks against both the embedded live build
 // (ui/dist) and the standalone demo build (ui/dist-demo) served with Core's Content-Security-Policy.
 import assert from "node:assert/strict";
@@ -48,34 +48,6 @@ const ALL_PAGES = [
   ["queues", "SQS queues"],
 ];
 
-const LIVE_CONNECTED_PAGES = new Set([
-  "overview",
-  "health",
-  "queries",
-  "alerts",
-  "clients",
-  "unifi",
-  "networks",
-  "profiles",
-  "feeds",
-  "bundles",
-  "upstreams",
-  "groups",
-  "proxies",
-  "providers",
-  "lookups",
-  "stores",
-  "ca",
-  "browser",
-  "ids",
-  "diagnostics",
-  "settings",
-  "admin",
-  "backup",
-  "secrets",
-  "queues",
-]);
-
 let liveServer;
 let demoServer;
 let liveURL;
@@ -110,12 +82,17 @@ after(async () => {
   await rm(distDemo, { recursive: true, force: true });
 });
 
-function attachDemoErrorListeners(page) {
+function attachPageErrorListeners(page) {
   const errors = [];
   page.on("pageerror", (error) => errors.push(`pageerror: ${error.message}`));
   page.on("console", (message) => {
     if (message.type() === "error") errors.push(`console: ${message.text()}`);
   });
+  return errors;
+}
+
+function attachDemoErrorListeners(page) {
+  const errors = attachPageErrorListeners(page);
   page.on("request", (request) => {
     if (["fetch", "xhr"].includes(request.resourceType())) errors.push(`unexpected request: ${request.url()}`);
   });
@@ -804,11 +781,7 @@ test("live ui/dist excludes demo markers, preserves external assets and licences
   const page = await browser.newPage();
   t.after(() => page.close());
   page.setDefaultTimeout(10_000);
-  const errors = [];
-  page.on("pageerror", (error) => errors.push(error.message));
-  page.on("console", (message) => {
-    if (message.type() === "error") errors.push(message.text());
-  });
+  const errors = attachPageErrorListeners(page);
   await installLiveCoreStub(page, { startSignedIn: false });
 
   for (const width of [1280, 390, 320]) {
@@ -826,15 +799,11 @@ test("live ui/dist excludes demo markers, preserves external assets and licences
   assert.deepEqual(errors.filter((e) => !/status of 401 \(Unauthorized\)/.test(e)), []);
 });
 
-test("live ui/dist verifies route parity across all 26 routes, prototype safety, real API traffic, and responsive bounds", async (t) => {
+test("live ui/dist checks 26 routes, unavailable pages, prototype safety, stubbed API traffic and responsive bounds", async (t) => {
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
   t.after(() => page.close());
   page.setDefaultTimeout(10_000);
-  const errors = [];
-  page.on("pageerror", (error) => errors.push(error.message));
-  page.on("console", (message) => {
-    if (message.type() === "error") errors.push(message.text());
-  });
+  const errors = attachPageErrorListeners(page);
   const live = await installLiveCoreStub(page, { startSignedIn: false });
 
   await page.goto(liveURL + "/");
@@ -854,9 +823,9 @@ test("live ui/dist verifies route parity across all 26 routes, prototype safety,
     await page.getByRole("heading", { name: heading, level: 1 }).waitFor();
     assert.equal(await page.locator("#demo-notice").count(), 0);
     assert.equal(await page.locator(".demo").count(), 0);
-    if (!LIVE_CONNECTED_PAGES.has(slug)) {
-      await page.getByText(`${heading} is not connected yet`).waitFor();
-    }
+    // Forward zones is the only remaining placeholder (#1057). Every other route must
+    // render its live screen even though the shell provides the same heading for both.
+    assert.equal(await page.locator(".unavailable-page").count(), slug === "zones" ? 1 : 0, routePath);
     assert.deepEqual(await layoutBoundsViolations(page), [], `live ${routePath} at 1280px`);
     assert.deepEqual(await controlsWithoutPointer(page), [], `live pointer cursors on ${routePath}`);
   }
@@ -912,15 +881,11 @@ test("live ui/dist verifies route parity across all 26 routes, prototype safety,
   assert.deepEqual(realErrors, []);
 });
 
-test("live ui/dist handles real Core writes, 422 inline errors, theme saves, WS event refresh, API error isolation, keyboard/touch, and logout", async (t) => {
+test("live ui/dist handles stubbed Core writes, 422 inline errors, theme saves, WS event refresh, API error isolation, keyboard/touch, and logout", async (t) => {
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
   t.after(() => page.close());
   page.setDefaultTimeout(10_000);
-  const errors = [];
-  page.on("pageerror", (error) => errors.push(error.message));
-  page.on("console", (message) => {
-    if (message.type() === "error") errors.push(message.text());
-  });
+  const errors = attachPageErrorListeners(page);
   const live = await installLiveCoreStub(page, { startSignedIn: true });
 
   // 1. Administration: Core 422 inline field error, then valid PUT /settings carrying X-Picket-Dataset.
