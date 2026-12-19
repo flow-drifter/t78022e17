@@ -4,169 +4,22 @@
 //! `min_interval: "0s"`, in-flight arrival queueing, partial failure retention + backoff across
 //! restart, full-check fallbacks (`First`, `Backstop`, `Check now`), and status privacy.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use jiff::Timestamp;
-use picket_provider_sdk::download::{
-    CheckError, CheckOutcome, Ctx, DownloadModule, FeedFormat, FileCheck, Normalized, ProviderCheck,
-    SqsAttribute, SqsDelivery,
-};
-use serde_json::{Value, json};
+use picket_download::testkit::{SqsPayloadTestModule, SqsPayloadTestState};
+use picket_provider_sdk::download::{SqsAttribute, SqsDelivery};
+use serde_json::json;
 use tokio::sync::oneshot;
-use tokio_util::sync::CancellationToken;
 
 use super::*;
-
-type HoldGate = (oneshot::Sender<()>, CancellationToken);
-
-#[derive(Default)]
-struct SharedState {
-    seen: Mutex<Vec<Option<SqsDelivery>>>,
-    fail_once: AtomicBool,
-    hold_next: Mutex<Option<HoldGate>>,
-    version: Mutex<u32>,
-}
-
-struct PayloadModule {
-    shared: Arc<SharedState>,
-}
-
-#[async_trait::async_trait]
-impl DownloadModule for PayloadModule {
-    fn id(&self) -> &'static str {
-        "sqs_payload_test"
-    }
-
-    fn config_schema(&self) -> schemars::Schema {
-        schemars::json_schema!({"type": "object"})
-    }
-
-    fn location(&self, cfg: &Value) -> String {
-        cfg.get("location")
-            .and_then(Value::as_str)
-            .unwrap_or("https://lists.example/folders")
-            .to_owned()
-    }
-
-    fn receives_sqs_messages(&self) -> bool {
-        true
-    }
-
-    fn default_files(&self) -> Vec<(String, Value)> {
-        vec![
-            ("group-a.txt".into(), json!({"format": "plain"})),
-            ("group-b.txt".into(), json!({"format": "plain"})),
-        ]
-    }
-
-    fn formats(&self) -> &'static [FeedFormat] {
-        &[FeedFormat::Plain]
-    }
-
-    fn normalize_config(&self, cfg: &Value) -> Result<Normalized, String> {
-        Ok(Normalized {
-            config: cfg.clone(),
-            notice: None,
-        })
-    }
-
-    async fn check(
-        &self,
-        ctx: &Ctx,
-        _cfg: &Value,
-        _state: Option<&Value>,
-        feeds: &[FileCheck],
-        _select: &[String],
-    ) -> Result<ProviderCheck, CheckError> {
-        let delivery = ctx.sqs().cloned();
-        self.shared.seen.lock().unwrap().push(delivery.clone());
-        let gate = self.shared.hold_next.lock().unwrap().take();
-        if let Some((entered, release)) = gate {
-            entered.send(()).ok();
-            tokio::select! {
-                () = release.cancelled() => {}
-                () = ctx.cancel.cancelled() => {
-                    return Err(CheckError::Failed(anyhow::anyhow!("cancelled")));
-                }
-            }
-        }
-        let fail = self.shared.fail_once.swap(false, Ordering::AcqRel);
-        let ver = {
-            let mut g = self.shared.version.lock().unwrap();
-            *g += 1;
-            *g
-        };
-        let groups: Option<HashSet<String>> =
-            delivery
-                .as_ref()
-                .and_then(SqsDelivery::complete_messages)
-                .map(|msgs| {
-                    msgs.iter()
-                        .filter_map(|m| {
-                            m.json()
-                                .ok()
-                                .and_then(|v| v.get("group").and_then(Value::as_str).map(str::to_owned))
-                        })
-                        .collect()
-                });
-
-        let mut files = Vec::with_capacity(feeds.len());
-        for fc in feeds {
-            if fail && fc.file == "group-a.txt" {
-                files.push((
-                    fc.file.clone(),
-                    Err(CheckError::Failed(anyhow::anyhow!("simulated partial failure"))),
-                ));
-                continue;
-            }
-            let should_update = match &groups {
-                None => true,
-                Some(set) => set.contains(fc.file.trim_end_matches(".txt")),
-            };
-            if should_update || fc.last.is_none() {
-                let mut w = ctx.stage_file().await?;
-                w.write(format!("v{ver}.{}.example\n", fc.file.trim_end_matches(".txt")).as_bytes())
-                    .await?;
-                let staged = w.finish().await?;
-                let bytes = staged.size();
-                files.push((
-                    fc.file.clone(),
-                    Ok(CheckOutcome::Changed {
-                        updated_at: ctx.now,
-                        version: format!("v{ver}"),
-                        state: json!({"v": ver}),
-                        change_times: vec![],
-                        file: staged,
-                        bytes,
-                        method: "full",
-                    }),
-                ));
-            } else {
-                files.push((
-                    fc.file.clone(),
-                    Ok(CheckOutcome::Unchanged {
-                        state: None,
-                        observed: vec![],
-                        bytes: 0,
-                        method: "conditional",
-                    }),
-                ));
-            }
-        }
-        Ok(ProviderCheck {
-            state: json!({"v": ver}),
-            files,
-            listing: None,
-        })
-    }
-}
 
 fn payload_opts(
     srv: &TestServer,
     time: &picket_core::clock::ManualTime,
-    shared: Arc<SharedState>,
+    shared: Arc<SqsPayloadTestState>,
 ) -> picket_core::run::StartOptions {
     let mut opts = picket_core::run::StartOptions {
         release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
@@ -175,7 +28,7 @@ fn payload_opts(
         ..Default::default()
     };
     Arc::make_mut(&mut opts.modules.downloads)
-        .register(Arc::new(PayloadModule { shared }))
+        .register(Arc::new(SqsPayloadTestModule::new("sqs_payload_test", shared)))
         .unwrap();
     opts
 }
@@ -243,7 +96,7 @@ async fn advance_until(
 async fn sqs_payload_delivery_attributes_failure_backoff_restart_and_full_check_fallbacks() {
     let (srv, q, _) = servers().await;
     let time = picket_core::clock::ManualTime::new();
-    let shared = Arc::new(SharedState::default());
+    let shared = Arc::new(SqsPayloadTestState::default());
     let c = common::start_core_with(
         Some(json!({"web": {"tls": "off"}})),
         payload_opts(&srv, &time, Arc::clone(&shared)),
@@ -411,12 +264,12 @@ async fn sqs_payload_delivery_attributes_failure_backoff_restart_and_full_check_
     //    ingesting check #3's file when `m4`'s check starts, Core retains `m4` for the owed
     //    catch-up check until `group-a` is also covered.)
     let (entered_tx, entered_rx) = oneshot::channel();
-    let release = CancellationToken::new();
-    *shared.hold_next.lock().unwrap() = Some((entered_tx, release.clone()));
+    let (release_tx, release_rx) = oneshot::channel();
+    *shared.hold_next.lock().unwrap() = Some((entered_tx, release_rx));
     q.lock().unwrap().push_body("m3", r#"{"group":"group-a"}"#);
     wait_signal("check #3 entered", entered_rx).await;
     q.lock().unwrap().push_body("m4", r#"{"group":"group-b"}"#);
-    release.cancel();
+    release_tx.send(()).ok();
     wait_until("follow-up check delivered and consumed m4", || async {
         let saw_m4 = shared.seen.lock().unwrap().iter().skip(2).any(|d| {
             d.as_ref()

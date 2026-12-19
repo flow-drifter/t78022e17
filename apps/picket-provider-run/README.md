@@ -243,7 +243,7 @@ Times are UTC, `YYYY-MM-DDTHH:MM:SS.ffffffZ`. The file is for one module (anothe
   new location, as core starts a new epoch), the module's state, last check, cooldown, failure count, pending nudge, pending SQS payloads and the files' last runs start
   afresh; the records stay.
 - `sqs_recent_ids`: the last 1,000 SQS message IDs seen per `queue_url`, used to ignore redeliveries across restarts. Receipt handles and unmatched message bodies are never stored.
-- `sqs_pending_messages`, `sqs_pending_message_attributes`: matched SQS payloads persisted before deletion for modules opting into `DownloadModule::receives_sqs_messages()`, cleared on clean check completion.
+- `feed_provider_sqs_messages`, `feed_provider_sqs_message_attributes`: matched SQS payloads persisted before deletion (same schema as core) for modules opting into `DownloadModule::receives_sqs_messages()`, cleared on clean check completion.
 
 - `provider_secrets`, `provider_tasks`: the provider's own secrets and maintenance tasks
   ([the SDK's README](../../crates/picket-provider-sdk/README.md#provider-secrets-and-maintenance-tasks)),

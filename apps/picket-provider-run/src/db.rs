@@ -11,18 +11,22 @@
 //! - `provider_secrets`, `provider_tasks`: the provider's own secrets and maintenance tasks, as
 //!   core keeps them (`crate::store`).
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::io::BufRead;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use jiff::Timestamp;
-use picket_core::feeds::sqs::{MAX_PENDING_BYTES, MAX_PENDING_MESSAGES};
-use picket_download::{FeedFormat, LastRun, SqsAttribute, SqsAttributeValue, SqsDelivery, SqsMessage};
+use picket_core::feeds::sqs as sqs_rows;
+use picket_download::{FeedFormat, LastRun, SqsDelivery, SqsMessage};
 use picket_provider_sdk::time::{format_micros, parse};
 use picket_rules::formats::{Directive, parse_directive};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::Value;
+
+/// Synthetic provider id used in the shared `feed_provider_sqs_messages` tables (`picket-provider-run`
+/// holds one provider per SQLite file).
+const RUNNER_PROVIDER: &str = "provider";
 
 /// `PRAGMA user_version` of the schema below (and core's provider store tables). Picket is
 /// pre-release: a file of another version is refused, not upgraded.
@@ -76,25 +80,6 @@ CREATE TABLE sqs_recent_ids (
     message_id TEXT NOT NULL,
     UNIQUE (queue_url, message_id)
 );
-CREATE TABLE sqs_pending_messages (
-    seq INTEGER PRIMARY KEY,
-    queue_url TEXT NOT NULL,
-    message_id TEXT NOT NULL,
-    body TEXT NOT NULL,
-    sent_at TEXT,
-    message_group_id TEXT,
-    received_at TEXT NOT NULL,
-    byte_len INTEGER NOT NULL,
-    UNIQUE (queue_url, message_id)
-);
-CREATE TABLE sqs_pending_message_attributes (
-    message_seq INTEGER NOT NULL,
-    name TEXT NOT NULL,
-    data_type TEXT NOT NULL,
-    string_value TEXT,
-    binary_value BLOB,
-    PRIMARY KEY (message_seq, name)
-);
 ";
 
 pub fn ts(t: Timestamp) -> String {
@@ -124,6 +109,7 @@ pub fn open(path: &Path) -> Result<Connection> {
         0 => {
             tx.execute_batch(SCHEMA)?;
             tx.execute_batch(picket_core::feeds::provider_store::TABLES)?;
+            tx.execute_batch(sqs_rows::PENDING_TABLES)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         SCHEMA_VERSION => {}
@@ -165,8 +151,7 @@ pub fn bind_provider(tx: &Transaction<'_>, module: &str, location: &str) -> Resu
                  WHERE id = 1",
                 [location],
             )?;
-            tx.execute("DELETE FROM sqs_pending_message_attributes", [])?;
-            tx.execute("DELETE FROM sqs_pending_messages", [])?;
+            sqs_rows::delete_pending_rows(tx, RUNNER_PROVIDER)?;
             tx.execute(
                 "UPDATE files SET updated_at = NULL, version = NULL, state = NULL",
                 [],
@@ -251,14 +236,7 @@ pub fn finish_check(
     cooldown_until: Option<Timestamp>,
 ) -> Result<()> {
     if consume_sqs {
-        tx.execute(
-            "DELETE FROM sqs_pending_message_attributes WHERE message_seq <= ?1",
-            params![seen_nudge_seq],
-        )?;
-        tx.execute(
-            "DELETE FROM sqs_pending_messages WHERE seq <= ?1",
-            params![seen_nudge_seq],
-        )?;
+        sqs_rows::consume_pending_rows(tx, RUNNER_PROVIDER, seen_nudge_seq)?;
     }
     tx.execute(
         "UPDATE provider
@@ -283,30 +261,12 @@ pub fn finish_check(
 /// never delivers messages from an old queue.
 pub fn purge_other_queue_pending(c: &mut Connection, queue_url: &str) -> Result<()> {
     let tx = write_tx(c)?;
-    let has_other: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqs_pending_messages WHERE queue_url != ?1)",
-        [queue_url],
-        |r| r.get(0),
-    )?;
-    if has_other {
+    let (removed, empty) = sqs_rows::delete_other_queue_pending_rows(&tx, RUNNER_PROVIDER, queue_url)?;
+    if removed && empty {
         tx.execute(
-            "DELETE FROM sqs_pending_message_attributes
-             WHERE message_seq IN (SELECT seq FROM sqs_pending_messages WHERE queue_url != ?1)",
-            [queue_url],
+            "UPDATE provider SET nudged_at = NULL, sqs_overflow_seq = 0 WHERE id = 1",
+            [],
         )?;
-        tx.execute(
-            "DELETE FROM sqs_pending_messages WHERE queue_url != ?1",
-            [queue_url],
-        )?;
-        let any_left: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqs_pending_messages)", [], |r| {
-            r.get(0)
-        })?;
-        if !any_left {
-            tx.execute(
-                "UPDATE provider SET nudged_at = NULL, sqs_overflow_seq = 0 WHERE id = 1",
-                [],
-            )?;
-        }
     }
     tx.commit()?;
     Ok(())
@@ -319,77 +279,12 @@ pub fn load_pending_sqs_delivery(
     max_seq: i64,
     overflow_seq: i64,
 ) -> Result<Option<SqsDelivery>> {
-    let truncated = overflow_seq > 0 && overflow_seq <= max_seq;
-    let mut stmt = c.prepare(
-        "SELECT seq, message_id, body, sent_at, message_group_id, received_at
-         FROM sqs_pending_messages
-         WHERE seq <= ?1
-         ORDER BY seq ASC",
-    )?;
-    let mut rows: Vec<(i64, SqsMessage)> = Vec::new();
-    let mut q = stmt.query(params![max_seq])?;
-    while let Some(r) = q.next()? {
-        let seq: i64 = r.get(0)?;
-        let id: String = r.get(1)?;
-        let body: String = r.get(2)?;
-        let sent_at = read_ts(r.get(3)?)?;
-        let message_group_id: Option<String> = r.get(4)?;
-        let received_at = read_ts(Some(r.get::<_, String>(5)?))?.unwrap_or(Timestamp::UNIX_EPOCH);
-        rows.push((
-            seq,
-            SqsMessage {
-                id,
-                body,
-                sent_at,
-                message_group_id,
-                received_at,
-                attributes: BTreeMap::new(),
-            },
-        ));
-    }
-    drop(q);
-    drop(stmt);
-    if rows.is_empty() && !truncated {
-        return Ok(None);
-    }
-    if !rows.is_empty() {
-        let mut by_seq: HashMap<i64, usize> = HashMap::with_capacity(rows.len());
-        for (idx, (seq, _)) in rows.iter().enumerate() {
-            by_seq.insert(*seq, idx);
-        }
-        let mut attr_stmt = c.prepare(
-            "SELECT message_seq, name, data_type, string_value, binary_value
-             FROM sqs_pending_message_attributes
-             WHERE message_seq <= ?1
-             ORDER BY message_seq ASC, name ASC",
-        )?;
-        let mut attrs = attr_stmt.query(params![max_seq])?;
-        while let Some(r) = attrs.next()? {
-            let seq: i64 = r.get(0)?;
-            let Some(&idx) = by_seq.get(&seq) else {
-                continue;
-            };
-            let name: String = r.get(1)?;
-            let data_type: String = r.get(2)?;
-            let str_val: Option<String> = r.get(3)?;
-            let bin_val: Option<Vec<u8>> = r.get(4)?;
-            let value = if let Some(s) = str_val {
-                SqsAttributeValue::String(s)
-            } else if let Some(b) = bin_val {
-                SqsAttributeValue::Binary(b.into())
-            } else {
-                continue;
-            };
-            rows[idx]
-                .1
-                .attributes
-                .insert(name, SqsAttribute::typed(data_type, value));
-        }
-    }
-    Ok(Some(SqsDelivery {
-        messages: rows.into_iter().map(|(_, m)| m).collect(),
-        truncated,
-    }))
+    Ok(sqs_rows::load_pending_delivery(
+        c,
+        RUNNER_PROVIDER,
+        max_seq,
+        overflow_seq,
+    )?)
 }
 
 /// Reads whether a pending SQS nudge is already stored and, if not, the recent message ids for
@@ -411,6 +306,63 @@ pub fn sqs_poll_state(c: &Connection, queue_url: &str) -> Result<(VecDeque<Strin
     Ok((ids, false))
 }
 
+fn record_recent_ids(tx: &Transaction<'_>, queue_url: &str, message_ids: &[String]) -> Result<()> {
+    if message_ids.is_empty() {
+        return Ok(());
+    }
+    {
+        let mut insert =
+            tx.prepare_cached("INSERT OR IGNORE INTO sqs_recent_ids(queue_url, message_id) VALUES (?1, ?2)")?;
+        for id in message_ids {
+            insert.execute(params![queue_url, id])?;
+        }
+    }
+    let limit = i64::try_from(sqs_rows::RECENT_IDS).unwrap_or(i64::MAX);
+    tx.execute(
+        "DELETE FROM sqs_recent_ids
+         WHERE queue_url = ?1 AND seq NOT IN (
+             SELECT seq FROM sqs_recent_ids WHERE queue_url = ?1 ORDER BY seq DESC LIMIT ?2
+         )",
+        params![queue_url, limit],
+    )?;
+    Ok(())
+}
+
+fn record_matched_nudge(
+    tx: &Transaction<'_>,
+    queue_url: &str,
+    at: Timestamp,
+    matched_messages: &[SqsMessage],
+) -> Result<()> {
+    if matched_messages.is_empty() {
+        tx.execute(
+            "UPDATE provider SET nudged_at = ?1, nudge_seq = nudge_seq + 1 WHERE id = 1",
+            params![ts(at)],
+        )?;
+        return Ok(());
+    }
+    let (seq, overflow_seq): (i64, i64) = tx.query_row(
+        "SELECT nudge_seq, sqs_overflow_seq FROM provider WHERE id = 1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let (seq, overflow_seq) = sqs_rows::insert_pending_messages(
+        tx,
+        RUNNER_PROVIDER,
+        queue_url,
+        matched_messages,
+        seq,
+        overflow_seq,
+    )?;
+    tx.execute(
+        "UPDATE provider
+         SET nudged_at = ?1, nudge_seq = ?2, sqs_overflow_seq = ?3
+         WHERE id = 1",
+        params![ts(at), seq, overflow_seq],
+    )?;
+    Ok(())
+}
+
 /// Atomically records newly received SQS message ids (bounded to Core's `RECENT_IDS`), persists
 /// matched message payloads when the module opts into `DownloadModule::receives_sqs_messages()`,
 /// and marks a durable pending trigger in `provider.nudged_at` before the caller deletes the batch
@@ -423,104 +375,9 @@ pub fn record_sqs_messages(
     matched_messages: &[SqsMessage],
 ) -> Result<()> {
     let tx = write_tx(c)?;
-    if !message_ids.is_empty() {
-        {
-            let mut insert = tx.prepare_cached(
-                "INSERT OR IGNORE INTO sqs_recent_ids(queue_url, message_id) VALUES (?1, ?2)",
-            )?;
-            for id in message_ids {
-                insert.execute(params![queue_url, id])?;
-            }
-        }
-        let limit = i64::try_from(picket_core::feeds::sqs::RECENT_IDS).unwrap_or(i64::MAX);
-        tx.execute(
-            "DELETE FROM sqs_recent_ids
-             WHERE queue_url = ?1 AND seq NOT IN (
-                 SELECT seq FROM sqs_recent_ids WHERE queue_url = ?1 ORDER BY seq DESC LIMIT ?2
-             )",
-            params![queue_url, limit],
-        )?;
-    }
+    record_recent_ids(&tx, queue_url, message_ids)?;
     if let Some(at) = matched_at {
-        if matched_messages.is_empty() {
-            tx.execute(
-                "UPDATE provider SET nudged_at = ?1, nudge_seq = nudge_seq + 1 WHERE id = 1",
-                params![ts(at)],
-            )?;
-        } else {
-            let (mut seq, mut overflow_seq): (i64, i64) = tx.query_row(
-                "SELECT nudge_seq, sqs_overflow_seq FROM provider WHERE id = 1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
-            let (mut pending_count, mut pending_bytes): (usize, usize) = tx.query_row(
-                "SELECT count(*), coalesce(sum(byte_len), 0) FROM sqs_pending_messages",
-                [],
-                |r| {
-                    Ok((
-                        usize::try_from(r.get::<_, i64>(0)?.max(0)).unwrap_or(usize::MAX),
-                        usize::try_from(r.get::<_, i64>(1)?.max(0)).unwrap_or(usize::MAX),
-                    ))
-                },
-            )?;
-            for m in matched_messages {
-                let exists: bool = tx.query_row(
-                    "SELECT EXISTS(
-                        SELECT 1 FROM sqs_pending_messages WHERE queue_url = ?1 AND message_id = ?2
-                     )",
-                    params![queue_url, m.id],
-                    |r| r.get(0),
-                )?;
-                if exists {
-                    continue;
-                }
-                seq = seq.saturating_add(1);
-                let byte_len = m.byte_len();
-                if overflow_seq == 0
-                    && pending_count < MAX_PENDING_MESSAGES
-                    && pending_bytes.saturating_add(byte_len) <= MAX_PENDING_BYTES
-                {
-                    tx.execute(
-                        "INSERT INTO sqs_pending_messages(
-                             seq, queue_url, message_id, body, sent_at,
-                             message_group_id, received_at, byte_len
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                        params![
-                            seq,
-                            queue_url,
-                            m.id,
-                            m.body,
-                            m.sent_at.map(ts),
-                            m.message_group_id,
-                            ts(m.received_at),
-                            i64::try_from(byte_len).unwrap_or(i64::MAX),
-                        ],
-                    )?;
-                    for (name, attr) in &m.attributes {
-                        let (str_val, bin_val) = match &attr.value {
-                            SqsAttributeValue::String(s) => (Some(s.as_str()), None),
-                            SqsAttributeValue::Binary(b) => (None, Some(b.as_ref())),
-                        };
-                        tx.execute(
-                            "INSERT INTO sqs_pending_message_attributes(
-                                 message_seq, name, data_type, string_value, binary_value
-                             ) VALUES (?1, ?2, ?3, ?4, ?5)",
-                            params![seq, name, attr.data_type, str_val, bin_val],
-                        )?;
-                    }
-                    pending_count = pending_count.saturating_add(1);
-                    pending_bytes = pending_bytes.saturating_add(byte_len);
-                } else {
-                    overflow_seq = seq;
-                }
-            }
-            tx.execute(
-                "UPDATE provider
-                 SET nudged_at = ?1, nudge_seq = ?2, sqs_overflow_seq = ?3
-                 WHERE id = 1",
-                params![ts(at), seq, overflow_seq],
-            )?;
-        }
+        record_matched_nudge(&tx, queue_url, at, matched_messages)?;
     }
     tx.commit()?;
     Ok(())

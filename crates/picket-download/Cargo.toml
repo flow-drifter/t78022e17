@@ -35,7 +35,7 @@ tokio-rustls.workspace = true
 
 [features]
 # `testkit::http_options`: the host client against the SDK's test server; `TestRelay`.
-testkit = ["picket-provider-sdk/testkit", "picket-proxy/testkit"]
+testkit = ["picket-provider-sdk/testkit", "picket-proxy/testkit", "tokio/sync", "tokio/macros"]
 
 [dev-dependencies]
 picket-provider-sdk = { workspace = true, features = ["testkit"] }
