@@ -7,7 +7,8 @@ import { icons } from "./icons";
 import { EdgePerformance } from "./performance";
 import { EdgeSettings, EdgeDetails } from "./edges";
 
-import { Action, ActionHint, InlineEdit, MembershipChoices, NameCard } from "./actions";
+import { Action, InlineEdit, MembershipChoices, NameCard } from "./actions";
+import { TouchHint } from "./hint";
 import { useState, type ReactNode } from "react";
 import type { NetworkPolicy, ProfileFirewall } from "../src/api/schema";
 import { Settings, Info, ListPlus, BrickWallShield, ArrowRight, Network, Wifi, Cable, ArrowUpRight } from "lucide-react";
@@ -35,6 +36,7 @@ import {
   QueryList,
   State,
   ProfileLabel,
+  ProfileList,
   profileOptions,
 } from "./shared";
 import {
@@ -127,12 +129,12 @@ export function AccessStatus({
   if (!inTable) return <State tone="amber">{label}</State>;
   const hint = accessHint(refusal, missing, label);
   return (
-    <ActionHint hint={hint}>
+    <TouchHint hint={hint}>
       <button type="button" title="" aria-label={label} className="state amber">
         <AlertIcon severity="warning" size={16} />
         {!hasProfiles && label}
       </button>
-    </ActionHint>
+    </TouchHint>
   );
 }
 function DeviceProfile({ d, data, go }: { d: Station; data: Data; go?: Go }) {
@@ -142,13 +144,7 @@ function DeviceProfile({ d, data, go }: { d: Station; data: Data; go?: Go }) {
 function NamedProfiles({ d, data, go }: { d: Station; data: Data; go?: Go }) {
   const named = d.effective[0]?.named;
   if (!named?.profiles.length) return <AccessStatus refusal={named?.refusal} />;
-  return (
-    <div className="chips">
-      {named.profiles.map((id) => (
-        <ProfileLabel key={id} data={data} id={id} go={go} />
-      ))}
-    </div>
-  );
+  return <ProfileList data={data} ids={named.profiles} label="Named DoH / DoT profiles" go={go} />;
 }
 function PendingAdoption() {
   return (
@@ -366,10 +362,11 @@ function DeviceAccessBody({
               {!profile && inherited && (
                 <div className="chips">
                   <small>From network</small>
-                  {inheritedProfiles.map((b) => (
-                    <ProfileLabel key={b.id} id={b.profile} data={data} />
-                  ))}
-                  {!inheritedProfiles.length && "None"}
+                  <ProfileList
+                    data={data}
+                    ids={inheritedProfiles.map((b) => b.profile)}
+                    label="Profiles from network"
+                  />
                 </div>
               )}
             </Section>
@@ -555,9 +552,7 @@ function DeviceAssignmentNotice({ d, p, ctx }: { d: Station; p: ReturnType<typeo
     <Note severity="warning" title={reason(refusal)}>
       {refusal === "group_conflict" ? (
         <>
-          {d.profiles.map((id) => (
-            <ProfileLabel key={id} data={data} id={id} />
-          ))}{" "}
+          <ProfileList data={data} ids={d.profiles} label={"Profiles for " + d.name} go={go} />{" "}
           are assigned by UniFi client groups. DNS requests without a profile name are refused until you{" "}
           <a className="text-link" {...setTab.link("Settings")}>
             choose a default
@@ -652,9 +647,11 @@ function DeviceProtectionSection({
           {net && p.selected === "network_profile" && !!inheritedProfiles.length && (
             <p>
               {net.name} supplies{" "}
-              {inheritedProfiles.map((b) => (
-                <ProfileLabel key={b.id} id={b.profile} data={data} />
-              ))}{" "}
+              <ProfileList
+                data={data}
+                ids={inheritedProfiles.map((b) => b.profile)}
+                label="Profiles from network"
+              />{" "}
               for named requests.
             </p>
           )}
@@ -890,11 +887,11 @@ function NetworkPreviewSection({
             {!sameProfiles(c.before.named.profiles, c.after.named.profiles) && (
               <div>
                 <small>Named DoH / DoT after saving</small>
-                <span className="chips">
-                  {c.after.named.profiles.length
-                    ? c.after.named.profiles.map((id) => <ProfileLabel key={id} data={data} id={id} />)
-                    : "None"}
-                </span>
+                <ProfileList
+                  data={data}
+                  ids={c.after.named.profiles}
+                  label="Named DoH / DoT after saving"
+                />
               </div>
             )}
           </div>
@@ -1062,11 +1059,11 @@ function NetworkAccess({ n, ctx, rule }: { n: Net; ctx: DetailProps; rule?: Data
           {n.bindings.some((b) => b.additional) && (
             <p>
               Additional profiles{" "}
-              {n.bindings
-                .filter((b) => b.additional)
-                .map((b) => (
-                  <ProfileLabel key={b.id} data={data} id={b.profile} />
-                ))}
+              <ProfileList
+                data={data}
+                ids={n.bindings.filter((b) => b.additional).map((b) => b.profile)}
+                label="Additional profiles"
+              />
             </p>
           )}
         </Note>
@@ -1166,7 +1163,14 @@ export function NetworkDetails({ n, ctx }: { n: Net; ctx: DetailProps }) {
                     { label: "Default profile", value: networkDefaultProfileValue(primary, paused, data, go) },
                     {
                       label: "Additional profiles",
-                      value: additional.length ? additional.map((b) => <ProfileLabel key={b.id} data={data} go={go} id={b.profile} />) : "None",
+                      value: (
+                        <ProfileList
+                          data={data}
+                          go={go}
+                          ids={additional.map((b) => b.profile)}
+                          label="Additional profiles"
+                        />
+                      ),
                     },
                     { label: "Subnet", value: n.subnets?.join(", ") },
                   ]}

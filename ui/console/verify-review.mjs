@@ -110,11 +110,45 @@ try {
     const names = await at(".workspace tbody td:nth-child(3)").allInnerTexts();
     assert.ok(names.length && names.every((name) => (name === "Home gateway") !== clients));
     if (clients) {
+      const firstDomain = await at(".workspace tbody td:first-child .name > span").first().innerText();
       await click("Filter");
       assert.equal(await at(".pop .clear-filter").innerText(), "Clients via Home gateway");
+      // Text search refines the active gateway scope without discarding it.
+      await field("Search queries").fill(firstDomain);
+      assert.equal(await at(".pop .clear-filter").innerText(), "Clients via Home gateway");
+      assert.equal(await at(".filter-chips .clear-filter").count(), 2);
+      const scopedDevices = await at(".workspace tbody td:nth-child(3)").allInnerTexts();
+      assert.ok(scopedDevices.length > 0 && scopedDevices.every((name) => name !== "Home gateway"));
+      await field("Search queries").fill("");
       await at(".pop .clear-filter").click();
       assert.equal(await at(".filter-chips .clear-filter").count(), 0);
+      // Literal prefix text in Search queries stays text across reload without overwriting facets.
+      await click("Profiles");
+      await at(".filter-results").getByRole("button", { name: "Default", exact: true }).click();
+      await field("Search queries").fill("profile:ki");
       await page.keyboard.press("Escape");
+      await page.reload();
+      await click("Filter");
+      assert.equal(await field("Search queries").inputValue(), "profile:ki");
+      assert.equal(await at(".filter-chips .profile").innerText(), "Default");
+      await click("Clear all");
+      await page.keyboard.press("Escape");
+      // Global search "Search Queries for …" keeps prefix-like terms as literal query text.
+      await click("Search Picket");
+      await field("Search everywhere").fill("profile:ki");
+      await page.getByRole("link", { name: /Search Queries for/ }).click();
+      await click("Filter");
+      assert.equal(await field("Search queries").inputValue(), "profile:ki");
+      assert.equal(await at(".filter-chips .profile").count(), 0);
+      await click("Clear all");
+      await page.keyboard.press("Escape");
+      // Unresolved provider/served scope IDs remain constrained with a clearable chip instead of leaking all rows.
+      const baseHref = page.url().split("#")[0];
+      await page.goto(baseHref + "#queries?provider=removed-provider");
+      assert.equal(await at(".workspace tbody tr").count(), 0);
+      assert.equal(await at(".filter-chips .clear-filter").innerText(), "Lookup provider · removed-provider");
+      await at(".filter-chips .clear-filter").click();
+      assert.ok((await at(".workspace tbody tr").count()) > 0);
     }
     await nav("unifi");
   }
@@ -142,7 +176,7 @@ try {
   await trial.click();
   assert.equal(await at(".filter-chips .clear-filter").count(), 0);
   assert.equal(await trial.getAttribute("aria-pressed"), "false");
-  await field("Search trials").fill("social networks");
+  assert.equal(await at(".filter-list input[type=search]").count(), 0);
   await trial.click();
   await page.keyboard.press("Escape");
   await page.reload();
@@ -556,6 +590,25 @@ try {
     }
   }
   await page.setViewportSize({ width: 320, height: 568 });
+  await nav("overview");
+  await at(".dashboard-figures button").first().waitFor();
+  const figureWidths = await at(".dashboard-figures button").evaluateAll((btns) =>
+    btns.map((b) => ({ text: b.querySelector("small")?.textContent, w: b.clientWidth, sw: b.scrollWidth })),
+  );
+  assert.ok(figureWidths.every((b) => b.sw <= b.w), JSON.stringify(figureWidths));
+  await nav("clients");
+  const conflict = at(".grid tr").filter({ hasText: "Family laptop" }).getByRole("button", { name: "Profile conflict" });
+  await conflict.tap();
+  const conflictTip = page.getByRole("tooltip").filter({ hasText: "Profile conflict" });
+  await conflictTip.waitFor();
+  await conflict.tap();
+  await conflictTip.waitFor({ state: "hidden" });
+  assert.ok(await at(".device-label small .state").evaluateAll((els) => els.length > 0 && els.every((el) => {
+    const svg = el.querySelector("svg")?.getBoundingClientRect();
+    const r = el.getBoundingClientRect();
+    return svg?.width === 13 && svg.top - r.top <= 3;
+  })));
+  await nav("queries");
   await click("Filter");
   const devices = at(".filter-results button");
   for (let i = 1; i <= 10; i++) await devices.nth(i).click();

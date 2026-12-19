@@ -103,7 +103,7 @@ export function Overview({ data, go, range }: { data: Data; go: Go; range: TimeS
               <AlertIcon severity={a.severity} state={a.state} />
               <span>
                 {a.name}
-                <small>{relativeTime(a.last_seen)}</small>
+                <small>{relativeTime(a.last_seen, undefined, { inline: true })}</small>
               </span>
             </a>
           ))}
@@ -127,9 +127,9 @@ export function Overview({ data, go, range }: { data: Data; go: Go; range: TimeS
             />
             <div className={range.hours ? "ticks" : "ticks zoomed"}>
               {[0, 12, 24, 36].map((i) => (
-                <span key={i}>{timestamp(required(changes[i], "chart point").time, windowTime(required(changes[i], "chart point").time))}</span>
+                <span key={i}>{timestamp(required(changes[i], "chart point").time, windowTime(required(changes[i], "chart point").time), { inline: true })}</span>
               ))}
-              <span>{timestamp(range.to, range.hours ? "Now" : windowTime(range.to))}</span>
+              <span>{timestamp(range.to, range.hours ? "Now" : windowTime(range.to), { inline: true })}</span>
             </div>
           </div>
           <small className="sample-label">Illustrative updates across all {data.feeds.length} feeds</small>

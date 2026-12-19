@@ -211,12 +211,12 @@ try {
     await btn("Component");
     const publish = "picket_core::edges::publish";
     const hub = "picket_core::edges::hub";
-    await fill("Search components", "publish");
+    await fill("Filter components", "publish");
     await btn(publish);
     const targets = () => at(".log-lines tbody small").allTextContents();
     assert.deepEqual([...new Set(await targets())], [publish]);
-    assert.equal(await field("Search components").inputValue(), "publish");
-    await fill("Search components", "hub");
+    assert.equal(await field("Filter components").inputValue(), "publish");
+    await fill("Filter components", "hub");
     await btn(hub);
     assert.deepEqual(new Set(await targets()), new Set([publish, hub]));
     await btn("Severity");

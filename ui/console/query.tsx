@@ -6,7 +6,7 @@ import { traceOf } from "../demo/trace";
 import { rowOutcome, words, type Span } from "../src/features/queries/waterfall-outcomes";
 import { ruleSafe, ruleFor, ruleReach, type RuleReach } from "../src/features/bundles/rule";
 import { ActionHint, PanelAction, QuickActions, UnavailableAction } from "./actions";
-import { Choice, DeviceLabel, FactList, profileChips, Section, ProfileLabel, decisionTone, withUniqueKeys } from "./shared";
+import { Choice, DeviceLabel, FactList, ProfileList, Section, ProfileLabel, decisionTone, withUniqueKeys } from "./shared";
 import type { DetailProps } from "./inventory";
 import { lookupId, names, MAX_ALLOW_HOURS, type Log } from "./model";
 
@@ -325,7 +325,7 @@ function RuleReachDetails({
         return (
           <FactList key={bundle.id} rows={[
             { label: block ? "Block bundle" : "Allow bundle", value: bundle.name },
-            { label: "Used by", value: profileChips(data, users.map(({ profile }) => profile), "Profiles using " + (bundle.name ?? "this bundle")) },
+            { label: "Used by", value: <ProfileList data={data} ids={users.flatMap(({ profile }) => profile.id ?? [])} label={"Profiles using " + (bundle.name ?? "this bundle")} empty="No profiles" /> },
           ]} />
         );
       })}
@@ -333,12 +333,12 @@ function RuleReachDetails({
         !block && (bundle.purpose ?? "block") === "block" ? (
           <FactList key={bundle.id} rows={[
             { label: "Exception in", value: <>{bundle.name} only</> },
-            { label: "Used by", value: profileChips(data, profiles, "Profiles using " + (bundle.name ?? "this bundle")) },
+            { label: "Used by", value: <ProfileList data={data} ids={profiles.flatMap((profile) => profile.id ?? [])} label={"Profiles using " + (bundle.name ?? "this bundle")} empty="No profiles" /> },
           ]} />
         ) : <p key={bundle.id}>{bundle.name} · {what}</p>
       )}
       {uncovered.length > 0 && (
-        <FactList rows={[{ label: "Not covered", value: profileChips(data, uncovered.map(({ profile }) => profile), "Profiles still blocked") }]} />
+        <FactList rows={[{ label: "Not covered", value: <ProfileList data={data} ids={uncovered.flatMap(({ profile }) => profile.id ?? [])} label="Profiles still blocked" empty="No profiles" /> }]} />
       )}
     </>
   );

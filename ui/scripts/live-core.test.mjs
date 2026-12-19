@@ -172,10 +172,11 @@ test("embedded live UI completes first login, short password setup, theme save, 
   });
   assert.equal(createBundle.status(), 201, await createBundle.text());
 
-  await page.goto(core.adminUrl + "/bundles/e2e-block");
+  await page.goto(core.adminUrl + "/bundles/e2e-block?q=e2e");
   await page.getByRole("heading", { name: "Bundles" }).waitFor();
   await page.waitForFunction(() => !document.querySelector(".live-status"));
   await page.locator(".inspector").getByText("Bundle details").waitFor();
+  assert.equal(await page.locator(".inspector .identity h2").innerText(), "Block bundle");
 
   const readBundleVersion = () =>
     page.evaluate(() => {
@@ -204,14 +205,75 @@ test("embedded live UI completes first login, short password setup, theme save, 
     }
     return false;
   }, versionBefore);
+  // WS refresh preserved URL search and selection.
+  assert.equal(new URL(page.url()).pathname + new URL(page.url()).search, "/bundles/e2e-block?q=e2e");
+
+  // 4c. Repeat key verify-links.mjs checks against live Core routes: middle-click new tab, search/filter reload,
+  //     Back navigation, live Finder middle-click, and exact timestamps without per-cell tab stops.
+  await page.getByLabel("Close details").click();
+  assert.equal(new URL(page.url()).pathname + new URL(page.url()).search, "/bundles?q=e2e");
+  const bundleRowLink = page.locator(".grid tbody a.row-link", { hasText: "E2E block" });
+  assert.equal(await bundleRowLink.getAttribute("href"), "/bundles/e2e-block?q=e2e");
+  const [bundleTab] = await Promise.all([
+    context.waitForEvent("page"),
+    bundleRowLink.click({ button: "middle" }),
+  ]);
+  await bundleTab.locator(".inspector .identity h2").waitFor();
+  assert.equal(new URL(bundleTab.url()).pathname + new URL(bundleTab.url()).search, "/bundles/e2e-block?q=e2e");
+  assert.equal(await bundleTab.locator(".inspector .identity h2").innerText(), "Block bundle");
+  await bundleTab.getByLabel("Close details").click();
+  assert.equal(new URL(bundleTab.url()).pathname + new URL(bundleTab.url()).search, "/bundles?q=e2e");
+  assert.equal(await bundleTab.getByLabel("Search bundles", { exact: true }).inputValue(), "e2e");
+  await bundleTab.close();
+  assert.equal(await page.locator(".inspector").count(), 0);
 
   // 5. Real Core Diagnostics and Alerts load cleanly, and supported/unavailable routes render honestly.
   await page.goto(core.adminUrl + "/diagnostics/core");
   await page.getByRole("heading", { name: "Diagnostics" }).waitFor();
   await page.locator(".log-lines tbody tr").first().waitFor();
+  assert.equal(await page.locator('.log-lines tbody .time-trigger[tabindex="0"]').count(), 1);
+  const firstDiagTrigger = page.locator('.log-lines tbody .time-trigger[tabindex="0"]');
+  await firstDiagTrigger.focus();
+  if ((await page.locator(".log-lines tbody tr").count()) > 1) {
+    await firstDiagTrigger.press("ArrowDown");
+    assert.equal(await page.locator('.log-lines tbody tr:nth-child(2) .time-trigger[tabindex="0"]').count(), 1);
+  }
+  await page.locator('.log-lines tbody .time-trigger[tabindex="0"]').press("Enter");
+  await page.locator(".time-hint", { hasText: /UTC/ }).waitFor();
+  await page.keyboard.press("Escape");
+
+  await page.getByLabel("Search logs", { exact: true }).fill("picket");
+  await page.waitForURL(/[?&]q=picket/);
+  await page.reload();
+  await page.getByRole("heading", { name: "Diagnostics" }).waitFor();
+  assert.equal(await page.getByLabel("Search logs", { exact: true }).inputValue(), "picket");
 
   await page.goto(core.adminUrl + "/alerts");
   await page.getByRole("heading", { name: "Alerts" }).waitFor();
+  assert.equal(await page.locator("tbody .time-trigger").count(), 0);
+  await page.goBack();
+  await page.getByRole("heading", { name: "Diagnostics" }).waitFor();
+  assert.equal(new URL(page.url()).pathname + new URL(page.url()).search, "/diagnostics/core?q=picket");
+  assert.equal(await page.getByLabel("Search logs", { exact: true }).inputValue(), "picket");
+  await page.goForward();
+  await page.getByRole("heading", { name: "Alerts" }).waitFor();
+
+  await page.keyboard.press("Control+k");
+  await page.getByLabel("Search everywhere").fill("E2E block");
+  const finderBundle = page.locator(".matches a", { hasText: "E2E block" }).first();
+  const [finderTab] = await Promise.all([
+    context.waitForEvent("page"),
+    finderBundle.click({ button: "middle" }),
+  ]);
+  await finderTab.locator(".inspector").getByText("Bundle details").waitFor();
+  assert.equal(new URL(finderTab.url()).pathname, "/bundles/e2e-block");
+  await finderTab.close();
+  assert.equal(new URL(page.url()).pathname, "/alerts");
+  await page.keyboard.press("Escape");
+
+  await page.goto(core.adminUrl + "/overview");
+  await page.getByRole("heading", { name: "Overview" }).waitFor();
+  assert.equal(await page.locator("a .time-trigger").count(), 0);
 
   await page.goto(core.adminUrl + "/profiles");
   await page.getByText("Profiles is not connected yet").waitFor();

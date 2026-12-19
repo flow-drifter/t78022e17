@@ -1,12 +1,12 @@
 import { useRef, useState } from "react";
-import { ArrowUpRight, Info, Search } from "lucide-react";
+import { ArrowUpRight, Info } from "lucide-react";
 import { escapeControl } from "../src/lib/text";
 import { DataTable, limit } from "./table";
 import { CopyValue } from "./copy";
 import { icons } from "./icons";
 import type { DetailProps } from "./inventory";
 import { fmt, purpose, type Bundle } from "./model";
-import { Choice, Note, Pop, Toggle } from "./shared";
+import { Choice, ListSearch, Note, Pop, Toggle } from "./shared";
 
 function omittedCount(report: NonNullable<Bundle["coverage"]>) {
   return report.omitted.reduce((total, group) => total + group.rules.length, 0);
@@ -49,11 +49,12 @@ export function CoverageDetails({ id, ctx }: { id?: string; ctx: DetailProps }) 
         ))}
       </fieldset>
       <div className="record-tools">
-        <label className="source-search">
-          <Search />
-          <input type="search" aria-label="Search coverage" placeholder="Search rules, feeds or reasons" value={query}
-            onChange={(e) => { search(e.target.value); changePage(0); }} />
-        </label>
+        <ListSearch
+          label="Search coverage"
+          placeholder="Search rules, feeds or reasons"
+          value={query}
+          onChange={(e) => { search(e.target.value); changePage(0); }}
+        />
       </div>
       <DataTable label="Suricata coverage" className="records" count={rows.length} total={all.length}
         start={start} setPage={changePage} noun={rows.length === 1 ? "rule" : "rules"}

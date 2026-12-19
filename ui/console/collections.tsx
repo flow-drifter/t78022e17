@@ -8,7 +8,7 @@ import { supportsPresets, presetLabel } from "./layers";
 import { newKind, catalogPages, isArea, specs, fieldName, fieldValue } from "./catalog";
 import { icons } from "./icons";
 import { saveFile } from "./recovery";
-import { useMemo, useState, useRef, useEffect, type ReactNode } from "react";
+import { useMemo, useState, useRef, useEffect, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import {
   ArrowDown,
   ArrowUp,
@@ -27,6 +27,7 @@ import {
   servedForClients,
   fmt,
   location,
+  lowerLabel,
   mainBinding,
   memory,
   names,
@@ -61,6 +62,7 @@ import {
   State,
   Toggle,
   ProfileLabel,
+  ProfileList,
   decisionColours,
   Outcome,
   Activity,
@@ -141,7 +143,7 @@ function catalogTable(data: Data, page: keyof typeof catalogPages): Table {
       const preset = withPreset ? presetLabel(page, item.values) : "";
       const cells = spec.columns.map((k) => {
         const field = value(item, k);
-        return k === "updated" && item.values.updated ? timeCell(field, relativeTime(field)) : cell(field);
+        return k === "updated" && item.values.updated ? timeCell(field, relativeTime(field, undefined, { inline: true })) : cell(field);
       });
       return {
         id: item.id,
@@ -173,7 +175,7 @@ function standaloneDeviceRow(d: Extract<Data["unifi"][number], { standalone: Dat
   const issue = standaloneIssue(e);
   return {
     id: d.id,
-    search: [e.name, e.id, "gateway no controller", e.guard.status].join(" "),
+    search: [e.name, d.id, e.id, "gateway no controller", e.guard.status, issue].join(" "),
     values: { type: [kind], guard: [e.guard.status] },
     tags: [e.online ? "Online" : "Offline", "Gateways", ...(issue || e.guard.status === "Not installed" ? ["Needs attention"] : [])],
     cells: [
@@ -187,7 +189,7 @@ function standaloneDeviceRow(d: Extract<Data["unifi"][number], { standalone: Dat
       cell(-1, "—"),
       cell(-1, "—"),
       cell(-1, "—"),
-      timeCell(e.lastSeen / 1000, relativeTime(e.lastSeen / 1000)),
+      timeCell(e.lastSeen / 1000, relativeTime(e.lastSeen / 1000, undefined, { inline: true })),
     ],
   };
 }
@@ -251,21 +253,22 @@ function stationDeviceRow(
     },
     tags,
     search: [
-      d.name, ip, d.mac, asClient(d).hostname, network, location(d), kind, edge?.guard.status,
-      d.uplink?.essid, p?.profile, access, data.edge(d.edge), data.parent(d)?.name, p?.refusal && reason(p.refusal),
+      d.name, d.id, ...(d.ips ?? []), d.mac, asClient(d).hostname, network, location(d), kind, edge?.guard.status,
+      d.uplink?.essid, p?.profile, access, data.edge(d.edge), data.parent(d)?.name, p?.refusal && reason(p.refusal), issue,
     ].join(" "),
     cells: [
       deviceCell(d, issue),
       ...(clients ? [] : [cell(kind), guardCell(edge)]),
       cell(
         access,
-        <div className="chips">
-          {!p?.profile && <AccessStatus refusal={p?.refusal} missing={!p} inTable hasProfiles={profiles.length > 0} />}
-          {profiles.slice(0, 3).map((id) => (
-            <ProfileLabel key={id} id={id} data={data} />
-          ))}
-          {profiles.length > 3 && <small>+{profiles.length - 3} more</small>}
-        </div>,
+        <ProfileList
+          data={data}
+          ids={profiles}
+          label={"Profiles for " + d.name}
+          empty={null}
+          preview
+          leading={!p?.profile && <AccessStatus refusal={p?.refusal} missing={!p} inTable hasProfiles={profiles.length > 0} />}
+        />,
       ),
       cell(ip, <span className="num">{ip}</span>),
       stationNetworkCell(isGateway, clients, network, data, d.edge),
@@ -273,7 +276,7 @@ function stationDeviceRow(
       cell(requests.length, <Activity logs={requests} range={range} size="mini" />),
       cell(requests.length),
       cell(requests.filter((l) => l.decision === "block").length),
-      timeCell(d.last_seen ?? 0, relativeTime(d.last_seen)),
+      timeCell(d.last_seen ?? 0, relativeTime(d.last_seen, undefined, { inline: true })),
     ],
   };
 }
@@ -352,7 +355,7 @@ function networksTable(data: Data, byProfile: FilterGroup): Table {
         id: n.id,
         values: { profile: n.bindings.filter((b) => b.state === "active").map((b) => b.profile) },
         tags: [id ? "Assigned" : "Unassigned"],
-        search: [n.name, id === NO_DEFAULT ? "None" : id, n.vlan, data.edge(n.edge), n.subnets?.join()].join(" "),
+        search: [n.name, n.id, id === NO_DEFAULT ? "None" : id, n.vlan, data.edge(n.edge), n.subnets?.join()].join(" "),
         cells: [
           nameCell(n.name, <icons.networks />),
           cell(n.vlan ?? "—"),
@@ -457,7 +460,7 @@ function feedsTable(data: Data): Table {
           cell(f.category ?? "mixed", categoryName(f.category)),
           cell(count, fmt(count)),
           cell(f.status.hits_24h.decisive),
-          timeCell(updated ?? "", relativeTime(updated)),
+          timeCell(updated ?? "", relativeTime(updated, undefined, { inline: true })),
         ],
       };
     }),
@@ -508,7 +511,7 @@ function bundlesTable(data: Data): Table {
           cell(b.feeds?.length || 0),
           cell(edge ? b.keys : -1, edge ? fmt(b.keys) : "—"),
           cell(edge ? b.ram : -1, edge ? memory(b.ram) : "—"),
-          timeCell(b.build.built_at ?? "", relativeTime(b.build.built_at)),
+          timeCell(b.build.built_at ?? "", relativeTime(b.build.built_at, undefined, { inline: true })),
           cell(status.label, <State attention={status.tone === "red"} tone={status.tone}>{status.label}</State>),
         ],
       };
@@ -586,7 +589,7 @@ function queriesTable(data: Data, logs: Log[], byProfile: FilterGroup): Table {
     filters: [],
     rows: logs.map((l) => {
       const { device, trial } = required(sources.get(l.id), "query source");
-      const stamp = timestamp(l.ts);
+      const stamp = timestamp(l.ts, undefined, { inline: true });
       const domain = data.display(l.qname);
       const lookup = [];
       if (lookupsOf(l).length) lookup.push("inline");
@@ -655,7 +658,7 @@ function alertsTable(data: Data): Table {
     rows: data.alerts.map((a) => ({
       id: a.id,
       values: { type: [a.type], area: [a.area], severity: [a.severity] },
-      search: [a.title, a.type, a.severity, a.area, a.kind].join(" "),
+      search: [a.title, a.id, a.type, a.severity, a.area, a.kind].join(" "),
       tags: [a.state === "open" ? "Open" : "Resolved"],
       cells: [
         nameCell(a.name, <AlertIcon severity={a.severity} state={a.state} />),
@@ -663,7 +666,7 @@ function alertsTable(data: Data): Table {
         cell(a.type, capitalise(a.type)),
         cell(a.area, capitalise(a.area)),
         cell(severityRank[a.severity], capitalise(a.severity)),
-        timeCell(a.last_seen, relativeTime(a.last_seen)),
+        timeCell(a.last_seen, relativeTime(a.last_seen, undefined, { inline: true })),
       ],
     })),
   };
@@ -699,7 +702,7 @@ function table(data: Data, page: List, range: TimeSpan): Table {
   }
 }
 const itemNames: Record<List, string> = {
-  ...(Object.fromEntries(Object.entries(catalogPages).map(([key, name]) => [key, name.toLowerCase()])) as Record<
+  ...(Object.fromEntries(Object.entries(catalogPages).map(([key, name]) => [key, lowerLabel(name)])) as Record<
     keyof typeof catalogPages,
     string
   >),
@@ -713,33 +716,113 @@ const itemNames: Record<List, string> = {
   alerts: "alerts",
 };
 const singular = (page: List) => (page === "queries" ? "query" : itemNames[page].slice(0, -1));
-export type ListFilters = Selections & { decision?: string[]; quick?: string[] };
+export type ListFilters = Selections & {
+  decision?: string[];
+  quick?: string[];
+  exact?: string[];
+  provider?: string[];
+  served?: string[];
+};
 const emptyFilters: ListFilters = {};
 
-function filterLabelFor(params: {
-  gateway?: Station;
-  lookup?: Data["lookups"][number];
-  exact: boolean;
-  term: string;
-  search: string;
-  data: Data;
-}) {
-  const { gateway, lookup, exact, term, search, data } = params;
-  if (gateway) return "Clients via " + gateway.name;
-  if (lookup) return "Lookup provider · " + lookup.name;
-  return data.display(exact ? term : search);
+function usesLookupProvider(log: Log | undefined, id: string) {
+  if (!log) return false;
+  return lookupsOf(log).some((x) => x.provider === id) || (log.async_waterfall?.spans ?? []).some((x) => x.provider === id);
 }
 
-function rowMatchesTerm(r: Row, term: string, gateway: Station | undefined, exact: boolean) {
-  if (!term) return true;
-  if (gateway) return Boolean(r.log && servedForClients(r.log, gateway));
-  if (exact) return r.log?.qname.toLowerCase() === term;
-  return r.search.toLowerCase().includes(term);
+function rowMatchesScope(
+  r: Row,
+  term: string,
+  servedId: string | undefined,
+  gateway: Station | undefined,
+  providerId: string | undefined,
+  exactName: string | undefined,
+) {
+  if (servedId && !(gateway && r.log && servedForClients(r.log, gateway))) return false;
+  if (providerId && !usesLookupProvider(r.log, providerId)) return false;
+  if (exactName && r.log?.qname.toLowerCase() !== exactName.trim().toLowerCase().replaceAll("[.]", ".")) return false;
+  if (term && !r.search.toLowerCase().includes(term)) return false;
+  return true;
 }
 
-function computePageStart(current: number, offset: number, total: number) {
+function computePageStart(current: number, listPage: number | undefined, manualPage: number | undefined, total: number) {
+  const lastStart = Math.floor(Math.max(0, total - 1) / limit) * limit;
+  if (manualPage !== undefined) return Math.min((manualPage - 1) * limit, lastStart);
   if (current >= 0) return Math.floor(current / limit) * limit;
-  return offset >= total ? 0 : offset;
+  if (listPage) return Math.min((listPage - 1) * limit, lastStart);
+  return 0;
+}
+
+type QueryScopeKey = "served" | "provider" | "exact";
+type QueryScopeEntry = { key: QueryScopeKey; label: string };
+
+function resolveQueryScope(page: List, selected: ListFilters, data: Data) {
+  if (page !== "queries") {
+    return {
+      exactName: undefined,
+      providerId: undefined,
+      servedId: undefined,
+      gateway: undefined,
+      scopeEntries: [] as QueryScopeEntry[],
+    };
+  }
+  const exactName = selected.exact?.[0];
+  const providerId = selected.provider?.[0];
+  const servedId = selected.served?.[0];
+  const lookup = providerId ? data.lookups.find((p) => p.id === providerId) : undefined;
+  const gateway = servedId
+    ? data.managed.find((d) => "is_gateway" in d && d.is_gateway && d.id === servedId)
+    : undefined;
+  const scopeEntries: QueryScopeEntry[] = [];
+  if (servedId) scopeEntries.push({ key: "served", label: "Clients via " + (gateway?.name ?? servedId) });
+  if (providerId) scopeEntries.push({ key: "provider", label: "Lookup provider · " + (lookup?.name ?? providerId) });
+  if (exactName) scopeEntries.push({ key: "exact", label: data.display(exactName) });
+  return { exactName, providerId, servedId, gateway, scopeEntries };
+}
+
+function nextSegments(page: List, selected: ListFilters, filters: string[], initialAlertView: string, term: string) {
+  if (page === "queries") return (selected.decision ?? []).filter((d) => Object.hasOwn(decisionColours, d));
+  if (selected.quick) return selected.quick.filter((value) => filters.includes(value));
+  if (page !== "alerts" || term) return [];
+  return [initialAlertView];
+}
+
+function sortCollectionRows(rows: Row[], sort: { col: number; desc: boolean }) {
+  if (sort.col < 0) return rows;
+  const direction = sort.desc ? -1 : 1;
+  return rows.toSorted((a, b) => {
+    const x = a.cells[sort.col]?.key ?? "";
+    const y = b.cells[sort.col]?.key ?? "";
+    if (typeof x === "number" && typeof y === "number") return direction * (x - y);
+    return direction * String(x).localeCompare(String(y), undefined, { numeric: true });
+  });
+}
+
+function keptToolbarFilters(selected: ListFilters): ListFilters | undefined {
+  const kept: ListFilters = {};
+  if (selected.quick) kept.quick = selected.quick;
+  if (selected.decision) kept.decision = selected.decision;
+  return Object.keys(kept).length ? kept : undefined;
+}
+
+function shouldSelectRow(event: ReactMouseEvent<HTMLTableRowElement>) {
+  if (!(event.target instanceof Element)) return true;
+  return event.currentTarget.contains(event.target) && !event.target.closest("a, button");
+}
+
+function renderScopeChips(entries: QueryScopeEntry[], dropScope: (key: QueryScopeKey) => void) {
+  if (!entries.length) return false;
+  return entries.map(({ key, label }) => (
+    <button
+      key={key}
+      className="clear-filter"
+      aria-label={"Clear filter " + label}
+      onClick={() => dropScope(key)}
+    >
+      {label}
+      <X size={13} />
+    </button>
+  ));
 }
 
 function columnSortAria(sort: { col: number; desc: boolean }, i: number) {
@@ -769,18 +852,19 @@ function CollectionToolbar({
   groups,
   selected,
   term,
+  hasScope,
   search,
-  searchChip,
+  scopeChips,
   updateScope,
   reset,
   changeFilter,
-  clearFilters,
+  clearPopover,
   headers,
   hide,
   setHide,
   filteredCount,
   exportQueries,
-}: {
+}: Readonly<{
   page: List;
   matches: Row[];
   filters: string[];
@@ -792,18 +876,19 @@ function CollectionToolbar({
   groups: FilterGroup[];
   selected: ListFilters;
   term: string;
+  hasScope: boolean;
   search: string;
-  searchChip: ReactNode;
+  scopeChips: ReactNode;
   updateScope: (search: string, filters?: ListFilters) => void;
   reset: () => void;
   changeFilter: (kind: FilterKind, id: string) => void;
-  clearFilters: () => void;
+  clearPopover: () => void;
   headers: Column[];
   hide: number[];
   setHide: (next: number[]) => void;
   filteredCount: number;
   exportQueries: () => void;
-}) {
+}>) {
   return (
     <div className="toolbar">
       {page === "queries" ? (
@@ -851,20 +936,25 @@ function CollectionToolbar({
         )}
         <Pop
           label="Filter"
-          active={!!activeGroups.length || !!segments.length || !!term}
+          active={!!activeGroups.length || !!term || hasScope}
           trigger={<Funnel size={16} />}
           buttonClass="tool"
         >
-          {page === "queries" && searchChip}
+          {page === "queries" && scopeChips}
           <FilterPanel
             groups={groups}
             selected={selected}
             onChange={changeFilter}
-            clear={clearFilters}
-            search={page !== "queries" && (
-              <ListSearch label={"Search " + pages[page].toLowerCase()} value={search}
-                onChange={(e) => { updateScope(e.target.value, selected); reset(); }} />
-            )}
+            clear={clearPopover}
+            search={
+              <ListSearch
+                className="table-search"
+                label={"Search " + lowerLabel(pages[page])}
+                placeholder={page === "queries" ? "Search domain, IP, device or answer" : "Search " + lowerLabel(pages[page])}
+                value={search}
+                onChange={(e) => { updateScope(e.target.value, selected); reset(); }}
+              />
+            }
           />
         </Pop>
         <Pop label="Table columns" trigger={<Columns3 size={16} />} buttonClass="tool">
@@ -905,14 +995,16 @@ function FilterChipList({
   selected,
   data,
   changeFilter,
+  scopeChips,
   searchChip,
-}: {
+}: Readonly<{
   activeGroups: FilterGroup[];
   selected: ListFilters;
   data: Data;
   changeFilter: (kind: FilterKind, id: string) => void;
+  scopeChips: ReactNode;
   searchChip: ReactNode;
-}) {
+}>) {
   return (
     <div className="filter-chips">
       {activeGroups.map(({ kind, options }) =>
@@ -932,6 +1024,7 @@ function FilterChipList({
           );
         }),
       )}
+      {scopeChips}
       {searchChip}
     </div>
   );
@@ -941,15 +1034,15 @@ function exportQuerySnapshot(params: {
   activeGroups: FilterGroup[];
   selected: ListFilters;
   segments: string[];
-  gateway?: Station;
-  lookup?: Data["lookups"][number];
-  exact: boolean;
+  servedId?: string;
+  providerId?: string;
+  exactName?: string;
   term: string;
   search: string;
   range: TimeSpan;
   filtered: Row[];
 }) {
-  const { activeGroups, selected, segments, gateway, lookup, exact, term, search, range, filtered } = params;
+  const { activeGroups, selected, segments, servedId, providerId, exactName, term, search, range, filtered } = params;
   // Capture the current result before pagination, including the exact window used by Follow or zoom.
   const exported = new Date().toISOString();
   const criteria: Record<string, unknown> = {};
@@ -961,10 +1054,10 @@ function exportQuerySnapshot(params: {
     }) : ids;
   }
   if (segments.length) criteria.decision = segments;
-  if (gateway) criteria.clients_via = gateway.id;
-  else if (lookup) criteria.lookup_provider = lookup.id;
-  else if (exact) criteria.name = term;
-  else if (term) criteria.search = search;
+  if (servedId) criteria.clients_via = servedId;
+  if (providerId) criteria.lookup_provider = providerId;
+  if (exactName) criteria.name = exactName.trim().toLowerCase().replaceAll("[.]", ".");
+  if (term) criteria.search = search;
   const snapshot = {
     exported_at: exported,
     range: { from: new Date(range.from).toISOString(), to: new Date(range.to).toISOString() },
@@ -1018,7 +1111,7 @@ function CollectionEmptyState({
     <div className="empty">
       <Search />
       <h3>
-        {hasRows ? "No matching" : "No"} {itemNames[page].toLowerCase()}
+        {hasRows ? "No matching" : "No"} {itemNames[page]}
       </h3>
       {!hasRows && page === "queries" && (
         <p>{zoomed ? "Reset zoom or choose a wider time range." : "Choose a wider time range."}</p>
@@ -1081,9 +1174,11 @@ export function Collection({
   select,
   search,
   filters: selected = emptyFilters,
+  listPage,
+  setListPage,
   updateScope,
   order,
-}: {
+}: Readonly<{
   page: List;
   data: Data;
   range: TimeSpan;
@@ -1096,73 +1191,81 @@ export function Collection({
   select: (id?: string) => void;
   search: string;
   filters?: ListFilters;
+  listPage?: number;
+  setListPage: (page?: number) => void;
   updateScope: (search: string, filters?: ListFilters) => void;
   order: (ids: string[]) => void;
-}) {
+}>) {
   const { headers, rows, filters, groups, sort: initial } = useMemo(() => table(data, page, range), [data, page, range]);
   const [initialAlertView] = useState(() =>
     page === "alerts" && data.alerts.find((a) => a.id === id)?.state === "resolved" ? "Resolved" : "Open",
   );
-  const segments = useMemo(() => {
-    if (page === "queries") return (selected.decision ?? []).filter((d) => Object.hasOwn(decisionColours, d));
-    if (selected.quick) return selected.quick.filter((value) => filters.includes(value));
-    if (page !== "alerts") return [];
-    return [initialAlertView];
-  }, [page, selected, filters, initialAlertView]);
-  const exact = page === "queries" && search.startsWith("name:");
-  const lookup = page === "queries" ? data.lookups.find((p) => search === "lookup:" + p.id) : undefined;
-  const gateway = page === "queries" ? data.managed.find((d) => "is_gateway" in d && d.is_gateway && search === "served:" + d.id) : undefined;
-  const term = (exact ? search.slice(5) : search).trim().toLowerCase().replaceAll("[.]", ".");
-  const filterLabel = filterLabelFor({ gateway, lookup, exact, term, search, data });
+  const { exactName, providerId, servedId, gateway, scopeEntries } = useMemo(
+    () => resolveQueryScope(page, selected, data),
+    [page, selected, data],
+  );
+  const term = search.trim().toLowerCase().replaceAll("[.]", ".");
+  const segments = useMemo(
+    () => nextSegments(page, selected, filters, initialAlertView, term),
+    [page, selected, filters, initialAlertView, term],
+  );
   const activeGroups = useMemo(() => groups.filter(({ kind }) => selected[kind]?.length), [groups, selected]);
   const [hide, setHide] = useState<number[]>([]);
   const [sort, setSort] = useState({ col: initial ?? -1, desc: initial !== undefined });
   useEffect(() => {
     if (following) setSort({ col: -1, desc: false });
   }, [following]);
-  const [offset, setOffset] = useState(0);
+  const [manualPage, setManualPage] = useState<number>();
+  const anchor = `${id ?? ""}|${range.from}:${range.to}`;
+  const [manualAnchor, setManualAnchor] = useState(anchor);
+  const staleManual = manualAnchor !== anchor || (manualPage !== undefined && manualPage !== (listPage ?? 1));
+  const effectiveManualPage = staleManual ? undefined : manualPage;
+  if (manualAnchor !== anchor) setManualAnchor(anchor);
+  if (effectiveManualPage !== manualPage) setManualPage(effectiveManualPage);
   const frame = useRef<HTMLDivElement>(null);
+  const prevRange = useRef(`${range.from}:${range.to}`);
   useEffect(() => {
-    reset();
-  }, [range]);
+    const span = `${range.from}:${range.to}`;
+    if (prevRange.current === span) return;
+    prevRange.current = span;
+    if (frame.current) frame.current.scrollTop = 0;
+  }, [range.from, range.to]);
   const matches = useMemo(
     () =>
       rows.filter(
         (r) =>
-          rowMatchesTerm(r, term, gateway, exact) &&
-          activeGroups.every(({ kind }) => r.values?.[kind]?.some((id) => selected[kind]?.includes(id))),
+          rowMatchesScope(r, term, servedId, gateway, providerId, exactName) &&
+          activeGroups.every(({ kind }) => r.values?.[kind]?.some((v) => selected[kind]?.includes(v))),
       ),
-    [rows, term, exact, activeGroups, selected, gateway],
+    [rows, term, servedId, gateway, providerId, exactName, activeGroups, selected],
   );
   const filtered = useMemo(
     () =>
-      matches
-        .filter((r) => !segments.length || r.tags.some((tag) => segments.includes(tag)))
-        .sort((a, b) => {
-          if (sort.col < 0) return 0;
-          const x = a.cells[sort.col]?.key ?? "",
-            y = b.cells[sort.col]?.key ?? "";
-          return (
-            (sort.desc ? -1 : 1) *
-            (typeof x === "number" && typeof y === "number"
-              ? x - y
-              : String(x).localeCompare(String(y), undefined, { numeric: true }))
-          );
-        }),
+      sortCollectionRows(
+        matches.filter((r) => !segments.length || r.tags.some((tag) => segments.includes(tag))),
+        sort,
+      ),
     [matches, segments, sort],
   );
   const ids = useMemo(() => filtered.map((r) => r.id), [filtered]);
   const current = ids.indexOf(id || "");
   const [width, measure] = useState(940);
-  const start = computePageStart(current, offset, ids.length);
+  const start = computePageStart(current, listPage, effectiveManualPage, ids.length);
   useEffect(() => {
     order(ids);
   }, [ids, order]);
   useEffect(() => {
     scrollSelectedRowIntoView(frame.current, id);
   }, [id, start, width]);
-  function reset() {
-    setOffset(0);
+  useEffect(() => {
+    if (effectiveManualPage !== undefined || current < 0) return;
+    const shownPage = Math.floor(start / limit) + 1;
+    const expectedPage = shownPage > 1 ? shownPage : undefined;
+    if (expectedPage !== listPage) setListPage(expectedPage);
+  }, [effectiveManualPage, current, listPage, start, setListPage]);
+  function reset(clearPage = false) {
+    setManualPage(undefined);
+    if (clearPage) setListPage(undefined);
     if (frame.current) frame.current.scrollTop = 0;
   }
   const { visible, min } = computeVisibleColumns(headers, hide, width);
@@ -1178,34 +1281,47 @@ export function Collection({
     inlineGuard = page === "unifi" && folded(2),
     inlineFeedStatus = page === "feeds" && folded(1);
   function exportQueries() {
-    exportQuerySnapshot({ activeGroups, selected, segments, gateway, lookup, exact, term, search, range, filtered });
+    exportQuerySnapshot({ activeGroups, selected, segments, servedId, providerId, exactName, term, search, range, filtered });
   }
-  function changeFilter(kind: FilterKind, id: string) {
-    const next = { ...selected, [kind]: toggle(selected[kind] ?? [], id) };
+  function changeFilter(kind: FilterKind, v: string) {
+    const next = { ...selected, [kind]: toggle(selected[kind] ?? [], v) };
     updateScope(search, next);
     reset();
   }
+  function dropScope(key: QueryScopeKey) {
+    const next = { ...selected };
+    Reflect.deleteProperty(next, key);
+    updateScope(search, Object.keys(next).length ? next : undefined);
+    reset();
+  }
+  const scopeChips = renderScopeChips(scopeEntries, dropScope);
+  const searchLabel = data.display(search);
   const searchChip = term && (
     <button
       className="clear-filter"
-      aria-label={"Clear filter " + filterLabel}
+      aria-label={"Clear filter " + searchLabel}
       onClick={() => {
         updateScope("", selected);
         reset();
       }}
     >
-      {filterLabel}
+      {searchLabel}
       <X size={13} />
     </button>
   );
+  function clearPopover() {
+    updateScope("", keptToolbarFilters(selected));
+    reset();
+  }
   function clearFilters() {
     updateScope("", page === "alerts" ? { quick: ["All"] } : undefined);
     reset();
   }
   const setPage = (at: number) => {
     if (following) pause();
-    select();
-    setOffset(at);
+    const nextPage = Math.floor(at / limit) + 1;
+    setManualPage(nextPage);
+    setListPage(nextPage);
     if (frame.current) frame.current.scrollTop = 0;
   };
   return (
@@ -1222,12 +1338,13 @@ export function Collection({
         groups={groups}
         selected={selected}
         term={term}
+        hasScope={scopeEntries.length > 0}
         search={search}
-        searchChip={searchChip}
+        scopeChips={scopeChips}
         updateScope={updateScope}
         reset={reset}
         changeFilter={changeFilter}
-        clearFilters={clearFilters}
+        clearPopover={clearPopover}
         headers={headers}
         hide={hide}
         setHide={setHide}
@@ -1239,6 +1356,7 @@ export function Collection({
         selected={selected}
         data={data}
         changeFilter={changeFilter}
+        scopeChips={scopeChips}
         searchChip={searchChip}
       />
       <div className="grid-scroll" ref={frame} onScroll={(e) => { if (following && e.currentTarget.scrollTop > 0) pause(); }}>
@@ -1260,7 +1378,7 @@ export function Collection({
               zoomed={zoomed}
               onClear={() => {
                 clearFilters();
-                if (page === "queries") onZoom();
+                if (page === "queries" && zoomed) onZoom();
               }}
             />
           }
@@ -1287,7 +1405,7 @@ export function Collection({
                     onClick={() => {
                       if (following) pause();
                       setSort({ col: i, desc: sort.col === i ? !sort.desc : false });
-                      reset();
+                      reset(true);
                     }}
                   >
                     {title}
@@ -1303,7 +1421,7 @@ export function Collection({
                 key={r.id}
                 aria-selected={id === r.id}
                 onClick={(e) => {
-                  if (!(e.target as Element).closest("a, button")) select(r.id);
+                  if (shouldSelectRow(e)) select(r.id);
                 }}
               >
                 {visible.map(({ i, right }) => {

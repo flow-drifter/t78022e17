@@ -140,7 +140,7 @@ function OpenAlertsCard({ go }: { go: Go }) {
                 page="alerts"
                 id={String(a.id)}
                 label={escapeControl(a.title)}
-                meta={relativeTime(a.last_seen)}
+                meta={relativeTime(a.last_seen, undefined, { inline: true })}
                 icon={<AlertIcon severity={asSeverity(a.severity)} state={a.state} size={16} />}
               />
             ))}

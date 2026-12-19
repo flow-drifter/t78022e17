@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useState } from "react";
-import { Download, Search } from "lucide-react";
+import { Download } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import { client, download, unwrap } from "@/api/http";
 import { useEdges } from "@/api/queries/edges";
@@ -16,10 +16,10 @@ import {
   type Severity,
 } from "@/features/diagnostics/search";
 import { escapeControl } from "@/lib/text";
-import { Choice, Note, Toggle, alertTone, type ChoiceOption } from "../../console/primitives";
-import { fmt, type Go } from "../../console/routes";
+import { Choice, ListSearch, Note, Toggle, alertTone, type ChoiceOption } from "../../console/primitives";
+import { fmt, type Go, type LiveFilters } from "../../console/routes";
 import { capitalise } from "../../console/table";
-import { timestamp } from "../../console/time";
+import { nextTimeRowIndex, timestamp } from "../../console/time";
 
 const LOG_TONE: Record<string, string> = {
   error: alertTone.critical,
@@ -115,16 +115,7 @@ function DiagnosticsToolbar({
             onChange={(next) => onSeverityChange(next as Severity | "all")}
           />
           <Toggle label="Follow" value={follow} onChange={onFollowChange} />
-          <label className="source-search">
-            <Search />
-            <input
-              type="search"
-              aria-label="Search logs"
-              placeholder="Search logs"
-              value={term}
-              onChange={(e) => onTermChange(e.target.value)}
-            />
-          </label>
+          <ListSearch label="Search logs" value={term} onChange={(e) => onTermChange(e.target.value)} />
           <button
             type="button"
             className="tool"
@@ -166,7 +157,7 @@ function DiagnosticsLogTable({
   onRetry,
   onLoadMore,
   go,
-}: {
+}: Readonly<{
   source: string;
   rows: DiagRow[];
   gaps: string[];
@@ -176,7 +167,9 @@ function DiagnosticsLogTable({
   onRetry: () => void;
   onLoadMore: () => void;
   go: Go;
-}) {
+}>) {
+  const [activeTimeRow, setActiveTimeRow] = useState(0);
+  const focusedTimeRow = Math.min(activeTimeRow, Math.max(0, rows.length - 1));
   return (
     <>
       {gaps.length > 0 && (
@@ -217,11 +210,26 @@ function DiagnosticsLogTable({
             </tr>
           </thead>
           <tbody>
-            {rows.map((row) => {
+            {rows.map((row, rowIndex) => {
               const target = rowTargetOf(row);
               return (
                 <tr key={row.id}>
-                  <td>{timestamp(row.at)}</td>
+                  <td>
+                    {timestamp(row.at, undefined, {
+                      tabIndex: rowIndex === focusedTimeRow ? 0 : -1,
+                      onFocus: () => setActiveTimeRow(rowIndex),
+                      onKeyDown(event) {
+                        const targetIndex = nextTimeRowIndex(event.key, rowIndex, rows.length);
+                        if (targetIndex < 0 || targetIndex === rowIndex) return;
+                        event.preventDefault();
+                        setActiveTimeRow(targetIndex);
+                        const buttons = event.currentTarget
+                          .closest("tbody")
+                          ?.querySelectorAll<HTMLButtonElement>(".time-trigger");
+                        buttons?.[targetIndex]?.focus();
+                      },
+                    })}
+                  </td>
                   <td className={LOG_TONE[row.severity] ?? "muted"}>{capitalise(row.severity)}</td>
                   <td>
                     {escapeControl(row.text)}
@@ -366,41 +374,65 @@ async function exportDiagnosticsLogs(source: string, filter: DiagnosticsFilter, 
   );
 }
 
+function asDiagWindow(value: string | undefined): DiagWindow {
+  return WINDOWS.includes(value as DiagWindow) ? (value as DiagWindow) : "24h";
+}
+
+function asDiagSeverity(value: string | undefined): Severity | "all" {
+  return SEVERITIES.includes(value as Severity) ? (value as Severity) : "all";
+}
+
+function asDiagProcess(value: string | undefined): EdgeProcess {
+  return PROCESSES.includes(value as EdgeProcess) ? (value as EdgeProcess) : "edge";
+}
+
 export function LiveDiagnosticsPage({
   source = "core",
-  initialSearch,
+  search,
+  filters,
+  onRouteChange,
   go,
-}: {
+}: Readonly<{
   source?: string;
-  initialSearch: string;
+  search: string;
+  filters?: LiveFilters;
+  onRouteChange: (patch: { search?: string; filters?: LiveFilters }) => void;
   go: Go;
-}) {
+}>) {
   const edgesQuery = useEdges();
   const edges = edgesQuery.data ?? [];
   const selectedEdge = source !== "core" ? edges.find((e) => e.id === source) : undefined;
   const offline = source !== "core" && selectedEdge !== undefined && !selectedEdge.status?.online;
   const awaitingEdgeState = source !== "core" && edgesQuery.isPending && selectedEdge === undefined;
 
-  const [windowKey, setWindowKey] = useState<DiagWindow>("24h");
-  const [windowFrom, setWindowFrom] = useState(() =>
-    new Date(Date.now() - WINDOW_SECONDS["24h"] * 1000).toISOString(),
+  const windowKey = asDiagWindow(filters?.window);
+  const severity = asDiagSeverity(filters?.severity);
+  const processName = asDiagProcess(filters?.process);
+  const [anchorMs, setAnchorMs] = useState(() => Date.now());
+  const windowFrom = useMemo(
+    () => new Date(anchorMs - WINDOW_SECONDS[windowKey] * 1000).toISOString(),
+    [anchorMs, windowKey],
   );
-  const [severity, setSeverity] = useState<Severity | "all">("all");
-  const [processName, setProcessName] = useState<EdgeProcess>("edge");
-  const [term, setTerm] = useState(initialSearch);
   const [follow, setFollow] = useState(false);
   const [exportError, setExportError] = useState("");
   const [exporting, setExporting] = useState(false);
+
+  function setFilterKey(key: "window" | "severity" | "process", value: string, defaultValue: string) {
+    const next: LiveFilters = { ...filters };
+    if (value === defaultValue) Reflect.deleteProperty(next, key);
+    else next[key] = value;
+    onRouteChange({ filters: Object.keys(next).length > 0 ? next : undefined });
+  }
 
   const filter = useMemo<DiagnosticsFilter>(
     () => ({
       window: windowKey,
       from: windowFrom,
       severity: severity === "all" ? undefined : severity,
-      q: term.trim() || undefined,
+      q: search.trim() || undefined,
       ...(source !== "core" ? { process: processName } : {}),
     }),
-    [windowKey, windowFrom, severity, term, source, processName],
+    [windowKey, windowFrom, severity, search, source, processName],
   );
 
   async function handleExport() {
@@ -425,17 +457,17 @@ export function LiveDiagnosticsPage({
         windowKey={windowKey}
         severity={severity}
         follow={follow}
-        term={term}
+        term={search}
         exporting={exporting}
         onSourceChange={(next) => go("diagnostics", next)}
-        onProcessChange={setProcessName}
+        onProcessChange={(next) => setFilterKey("process", next, "edge")}
         onWindowChange={(win) => {
-          setWindowKey(win);
-          setWindowFrom(new Date(Date.now() - WINDOW_SECONDS[win] * 1000).toISOString());
+          setAnchorMs(Date.now());
+          setFilterKey("window", win, "24h");
         }}
-        onSeverityChange={setSeverity}
+        onSeverityChange={(next) => setFilterKey("severity", next, "all")}
         onFollowChange={setFollow}
-        onTermChange={setTerm}
+        onTermChange={(next) => onRouteChange({ search: next })}
         onExport={() => void handleExport()}
       />
 

@@ -2,7 +2,7 @@ import { Popover } from "@base-ui/react/popover";
 import { escapeControl } from "../src/lib/text";
 import { required } from "../demo/required";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Check, ChevronDown, Funnel, Info, Pencil, Plus, Search, Trash, X } from "lucide-react";
+import { Check, ChevronDown, Funnel, Info, Pencil, Plus, Trash, X } from "lucide-react";
 import { InlineEdit } from "./actions";
 import { exampleRule, parseList, ruleValue, sourceRows, writeSource, type SourceRow } from "./feed-files";
 import type { DetailProps } from "./inventory";
@@ -11,7 +11,7 @@ import { PermanentRule } from "./query";
 import { isIpAddress } from "../src/lib/ip";
 import { ruleFor, ruleReach, type RuleReach } from "../src/features/bundles/rule";
 import { relativeTime } from "./time";
-import { FactList, Pop, Toggle } from "./shared";
+import { FactList, ListSearch, Pop, Toggle } from "./shared";
 import { DataTable, FilterPanel, SelectPage, limit, toggle } from "./table";
 
 function recordKindAt(feed: Feed, lines: SourceRow[], i: number, dns: number, ip: number) {
@@ -334,16 +334,11 @@ function RecordToolbar({
 }) {
   return (
     <div className="record-tools">
-      <label className="source-search">
-        <Search />
-        <input
-          type="search"
-          aria-label="Search records"
-          placeholder="Search records"
-          value={query}
-          onChange={(e) => onQueryChange(e.target.value)}
-        />
-      </label>
+      <ListSearch
+        label="Search records"
+        value={query}
+        onChange={(e) => onQueryChange(e.target.value)}
+      />
       {options.length > 1 && (
         <Pop label="Filter records" buttonClass="tool" active={!!types.length} trigger={<Funnel size={16} />}>
           <FilterPanel

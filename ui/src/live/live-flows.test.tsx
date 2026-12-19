@@ -670,4 +670,213 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
     expect(await screen.findByText(/Gateway logs are unavailable while disconnected/i)).toBeInTheDocument();
     expect(api.calls.some((c) => c.path === "/diagnostics/edges/e-offline")).toBe(false);
   });
+
+  it("syncs live alert search and filters to the URL, matches alert IDs, and keeps table timestamps inline", async () => {
+    const alerts = [
+      {
+        id: 101,
+        kind: "edge_offline",
+        dedupe_key: "edge_offline:e-1",
+        title: "Cabin gateway offline",
+        type: "operational",
+        area: "health",
+        severity: "warning",
+        edge: "e-1",
+        bundle: null,
+        feed: null,
+        feed_provider: null,
+        first_seen: "2026-11-24T01:00:00Z",
+        last_seen: "2026-11-24T01:10:00Z",
+        count: 1,
+        state: "resolved",
+        resolved_by_hand: true,
+        details: {},
+      },
+      {
+        id: 202,
+        kind: "feed_held",
+        dedupe_key: "feed_held:f-1",
+        title: "Partner threat list held",
+        type: "operational",
+        area: "lists",
+        severity: "critical",
+        edge: null,
+        bundle: null,
+        feed: "f-1",
+        feed_provider: null,
+        first_seen: "2026-11-24T02:00:00Z",
+        last_seen: "2026-11-24T02:05:00Z",
+        count: 1,
+        state: "open",
+        resolved_by_hand: false,
+        details: {},
+      },
+    ];
+    mockApi([
+      {
+        method: "GET",
+        path: "/alerts",
+        body: (req: Call) => {
+          const state = req.query.get("state");
+          const filtered = state ? alerts.filter((a) => a.state === state) : alerts;
+          return { items: filtered, next_cursor: null };
+        },
+      },
+      { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/alerts/101",
+        body: { alert: alerts[0], history: [], history_dropped: 0 },
+      },
+    ]);
+
+    renderLive("/alerts?q=101&state=resolved");
+    expect(await screen.findByText("Cabin gateway offline")).toBeInTheDocument();
+    expect(screen.queryByText("Partner threat list held")).not.toBeInTheDocument();
+    // Table cells keep timestamps inline without adding per-cell tab stops.
+    expect(document.querySelectorAll("tbody .time-trigger")).toHaveLength(0);
+
+    // Row link preserves active search and filters for middle-click/new-tab navigation.
+    const rowLink = screen.getByRole("link", { name: /Cabin gateway offline/ });
+    expect(rowLink).toHaveAttribute("href", "/alerts/101?q=101&state=resolved");
+    fireEvent.click(rowLink);
+    expect(await screen.findByText("Alert summary")).toBeInTheDocument();
+    expect(document.querySelectorAll(".inspector .time-trigger").length).toBeGreaterThan(0);
+
+    // Closing the inspector preserves active search and filters in the URL.
+    fireEvent.click(screen.getByRole("button", { name: "Close details" }));
+    expect(window.location.pathname + window.location.search).toBe("/alerts?q=101&state=resolved");
+  });
+
+  it("includes resolved alerts, alert IDs, bundles and lookups in live global search with contiguous groups", async () => {
+    const alerts = Array.from({ length: 6 }, (_, i) => ({
+      id: 100 + i,
+      kind: "feed_held",
+      dedupe_key: `feed_held:f-${i}`,
+      title: `Match item alert ${i}`,
+      type: "operational",
+      area: "lists",
+      severity: "warning",
+      edge: null,
+      bundle: null,
+      feed: null,
+      feed_provider: null,
+      first_seen: "2026-11-24T01:00:00Z",
+      last_seen: "2026-11-24T01:05:00Z",
+      count: 1,
+      state: i === 0 ? "resolved" : "open",
+      resolved_by_hand: i === 0,
+      details: {},
+    }));
+    mockApi([
+      {
+        method: "GET",
+        path: "/alerts",
+        body: (req: Call) => {
+          if (req.query.get("state") === "open") {
+            return { items: alerts.slice(1), next_cursor: null };
+          }
+          if (req.query.get("cursor") === "page2") {
+            return { items: [alerts[0]], next_cursor: null };
+          }
+          return { items: alerts.slice(1), next_cursor: "page2" };
+        },
+      },
+      { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/bundles",
+        body: { items: [{ id: "match-bundle", name: "Match item bundle", purpose: "block", feeds: [] }], next_cursor: null },
+      },
+      {
+        method: "GET",
+        path: "/lookup-providers",
+        body: { items: [{ id: "match-lookup", name: "Match item lookup", module: "dns", category: "security" }], next_cursor: null },
+      },
+    ]);
+
+    renderLive("/overview");
+    await screen.findByRole("heading", { name: "Overview" });
+    // Overview link rows must not nest interactive time buttons inside anchors.
+    expect(document.querySelectorAll("a .time-trigger")).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "Search Picket" }));
+    const searchBox = await screen.findByLabelText("Search everywhere");
+    fireEvent.change(searchBox, { target: { value: "Match item" } });
+
+    expect(await screen.findByText("Match item bundle")).toBeInTheDocument();
+    expect(screen.getByText("Match item lookup")).toBeInTheDocument();
+    const showAll = await screen.findByRole("link", { name: /Show matches in Alerts/ });
+    expect(showAll).toHaveAttribute("href", "/alerts?q=Match+item");
+    // Open alerts take priority in the top-5 preview; narrowing to the page-2 resolved alert still finds it.
+    fireEvent.change(searchBox, { target: { value: "Match item alert 0" } });
+    expect(await screen.findByText("Resolved alert")).toBeInTheDocument();
+    fireEvent.change(searchBox, { target: { value: "Match item" } });
+    fireEvent.click(await screen.findByRole("link", { name: /Show matches in Alerts/ }));
+    expect(await screen.findByRole("heading", { name: "Alerts" })).toBeInTheDocument();
+    expect(window.location.pathname + window.location.search).toBe("/alerts?q=Match+item");
+  });
+
+  it("uses a single roving tab stop for live diagnostics timestamps and syncs filters to the URL", async () => {
+    mockApi([
+      { method: "GET", path: "/alerts", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/diagnostics/core",
+        body: {
+          items: [
+            { id: 1, at: "2026-11-24T01:00:00Z", severity: "info", target: "core", text: "first line" },
+            { id: 2, at: "2026-11-24T01:01:00Z", severity: "warn", target: "core", text: "second line" },
+          ],
+          next_cursor: null,
+          gap: null,
+        },
+      },
+    ]);
+
+    renderLive("/diagnostics/core?q=line&severity=info");
+    expect(await screen.findByText("first line")).toBeInTheDocument();
+    expect(screen.getByLabelText("Search logs")).toHaveValue("line");
+
+    const triggers = Array.from(document.querySelectorAll<HTMLButtonElement>(".log-lines tbody .time-trigger"));
+    expect(triggers).toHaveLength(2);
+    expect(triggers.filter((el) => el.tabIndex === 0)).toHaveLength(1);
+    expect(triggers[0]?.tabIndex).toBe(0);
+    expect(triggers[1]?.tabIndex).toBe(-1);
+
+    triggers[0]!.focus();
+    fireEvent.keyDown(triggers[0]!, { key: "ArrowDown" });
+    expect(triggers[0]?.tabIndex).toBe(-1);
+    expect(triggers[1]?.tabIndex).toBe(0);
+  });
+
+  it("uses consistent bundle headings and preserves UniFi casing on live resource search", async () => {
+    mockApi([
+      { method: "GET", path: "/alerts", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/edges",
+        body: {
+          items: [{ id: "e-home", name: "Home gateway", status: { edge: "e-home", online: true, last_seen: "2026-11-24T01:00:00Z", conditions: [] } }],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/bundles",
+        body: { items: [{ id: "b-block", name: "Common blocks", purpose: "block", feeds: [] }], next_cursor: null },
+      },
+      { method: "GET", path: "/bundles/status", body: { items: [{ bundle: "b-block", status: "ready", head: "abcdef1234567890", built_at: "2026-11-24T01:00:00Z" }] } },
+    ]);
+
+    renderLive("/unifi");
+    expect(await screen.findByLabelText("Search UniFi devices")).toBeInTheDocument();
+    expect(document.querySelectorAll("tbody .time-trigger")).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole("link", { name: "Bundles" }));
+    expect(await screen.findByText("Common blocks")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("link", { name: /Common blocks/ }));
+    expect(await screen.findByRole("heading", { name: "Block bundle", level: 2 })).toBeInTheDocument();
+  });
 });

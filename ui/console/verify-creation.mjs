@@ -29,6 +29,13 @@ try {
   await open("providers/partner-threats/settings");
   await field("Name").fill("Private feeds");
   await auth();
+  const parentBody = page.locator(".inspector").first().locator(".tab-body");
+  await field("Proxy").scrollIntoViewIfNeeded();
+  const scrollBefore = await parentBody.evaluate((el) => {
+    if (!el.scrollTop) el.scrollTop = Math.min(80, Math.max(0, el.scrollHeight - el.clientHeight));
+    return el.scrollTop;
+  });
+  assert.ok(scrollBefore > 0);
   await choose("Proxy", "+ Create proxy");
   await field("Name").fill("Office proxy");
   await field("IP address and port").fill("192.0.2.10:443");
@@ -57,13 +64,38 @@ try {
   await field("Reachable from Core").click();
   await button("Create proxy").click();
   assert.match(await panel.getByRole("alert").innerText(), /reachable from Core/);
-  await field("Reachable from Core").click();
+  // Verify rejected nested creation + cancel leaves catalogue, selection, draft, scroll and focus intact.
+  await button("Cancel").click();
+  await page.locator('[aria-label="Proxy"]:focus').waitFor();
+  assert.equal(await parentBody.evaluate((el) => el.scrollTop), scrollBefore);
+  assert.equal(await field("Proxy").innerText(), "Direct");
+  assert.equal(await field("Name").inputValue(), "Private feeds");
+  await field("Proxy").click();
+  assert.equal(await page.getByRole("option", { name: "Office proxy", exact: true }).count(), 0);
+  await page.getByRole("option", { name: "+ Create proxy", exact: true }).click();
+  await field("Name").fill("Office proxy");
+  await field("IP address and port").fill("192.0.2.10:443");
   await button("Create proxy").click();
+  await page.locator('[aria-label="Proxy"]:focus').waitFor();
+  assert.equal(await parentBody.evaluate((el) => el.scrollTop), scrollBefore);
   assert.equal(await field("Proxy").innerText(), "Office proxy");
   assert.equal(await field("Name").inputValue(), "Private feeds");
   assert.equal(new URL(page.url()).hash, "#providers/partner-threats/settings");
+  // Cancelling parent keeps the independently created proxy in the catalogue.
+  await button("Cancel").click();
+  assert.equal(await field("Proxy").innerText(), "Direct");
+  await field("Proxy").click();
+  await page.getByRole("option", { name: "Office proxy", exact: true }).click();
+  await field("Name").fill("Private feeds");
   await button("Apply Changes").click();
   await page.locator(".toast").getByText("Changes saved").waitFor();
+  // Verify trust store Updated timestamp is exposed as a keyboard/touch time trigger in the inspector.
+  await page.locator('.manage-nav a[href="#stores"]').click();
+  await page.locator(".grid tbody a").filter({ hasText: "Office roots" }).click();
+  const updatedTrigger = panel.locator(".facts div").filter({ hasText: "Updated" }).locator(".time-trigger");
+  await updatedTrigger.click();
+  await page.locator(".time-hint").filter({ hasText: /UTC/ }).waitFor();
+  await page.keyboard.press("Escape");
   await open("new/zones");
   await field("Name").fill("Office");
   await field("Domain").fill("office.example");
@@ -110,6 +142,8 @@ try {
   assert.ok(await icons.count() > 1);
   assert.equal(await page.locator(".workspace tbody .name svg.gray").count(), await icons.count());
   const resolved = page.locator(".workspace tbody tr").filter({ hasText: "apply saved settings" });
+  // Table cells must not add per-cell tab stops for timestamps.
+  assert.equal(await page.locator(".workspace tbody .time-trigger").count(), 0);
   const lastSeen = resolved.locator("time");
   await lastSeen.hover();
   const tooltip = page.locator(".time-hint");
@@ -146,6 +180,54 @@ try {
   await relative.hover();
   await tooltip.waitFor();
   assert.ok((await tooltip.innerText()).includes(new Date(await relative.getAttribute("datetime")).toISOString().slice(11, 19) + " UTC"));
+  await page.mouse.move(0, 0);
+  await tooltip.waitFor({ state: "hidden" });
+  // Keyboard access to exact timestamp in inspector without hover.
+  const trigger = panel.locator(".facts .time-trigger").first();
+  assert.notEqual(await trigger.getAttribute("aria-haspopup"), "dialog");
+  await trigger.focus();
+  await trigger.press("Enter");
+  await tooltip.waitFor();
+  assert.match(await tooltip.innerText(), /UTC\+10:00\n[^\n]+ UTC$/);
+  await page.keyboard.press("Escape");
+  await tooltip.waitFor({ state: "hidden" });
+  // Diagnostics uses a single roving tab stop for timestamps and supports keyboard/touch access.
+  await page.goto(new URL("../../target/console/Picket.html#diagnostics", import.meta.url).href);
+  await page.reload();
+  await page.locator(".log-lines tbody .time-trigger").first().waitFor();
+  assert.equal(await page.locator('.log-lines tbody .time-trigger[tabindex="0"]').count(), 1);
+  const diagFirst = page.locator('.log-lines tbody .time-trigger[tabindex="0"]');
+  await diagFirst.focus();
+  await diagFirst.press("ArrowDown");
+  assert.equal(await page.locator('.log-lines tbody tr:nth-child(2) .time-trigger[tabindex="0"]').count(), 1);
+  await tooltip.waitFor();
+  assert.ok((await tooltip.innerText()).includes("UTC+10:00\n"));
+  await page.keyboard.press("Escape");
+  await tooltip.waitFor({ state: "hidden" });
+  await page.keyboard.press("Enter");
+  await tooltip.waitFor();
+  await page.keyboard.press("Escape");
+  await tooltip.waitFor({ state: "hidden" });
+  // Clicking another row updates the roving tab stop.
+  await page.locator(".log-lines tbody tr:nth-child(4) .time-trigger").click();
+  assert.equal(await page.locator('.log-lines tbody tr:nth-child(4) .time-trigger[tabindex="0"]').count(), 1);
+  assert.equal(await page.locator('.log-lines tbody .time-trigger[tabindex="0"]').count(), 1);
+  await page.keyboard.press("Escape");
+  // Touch tap access to exact timestamp on a touch context.
+  const touchPage = await browser.newPage({ timezoneId: "Australia/Brisbane", hasTouch: true, viewport: { width: 390, height: 844 } });
+  try {
+    await touchPage.goto(new URL("../../target/console/Picket.html#alerts/102/evidence", import.meta.url).href);
+    const touchTrigger = touchPage.locator(".inspector .facts .time-trigger").first();
+    await touchTrigger.tap();
+    const touchTip = touchPage.locator(".time-hint");
+    await touchTip.waitFor();
+    assert.ok((await touchTip.innerText()).includes("UTC+10:00\n"));
+    await touchTrigger.tap();
+    await touchTip.waitFor({ state: "hidden" });
+  } finally {
+    await touchPage.close();
+  }
+  await open("alerts/102/evidence");
   await button("Export evidence").hover();
   await page.getByRole("tooltip").filter({ hasText: "JSON file" }).waitFor();
   assert.equal(await panel.locator(".quick-actions .action").count(), 3);

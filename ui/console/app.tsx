@@ -30,9 +30,9 @@ import { SystemSettings, settingsSections } from "./settings";
 import { icons } from "./icons";
 import { Details } from "./details";
 import { Collection, type ListFilters } from "./collections";
-import { filterKinds } from "./table";
+import { filterKinds, limit } from "./table";
 import { Overview } from "./overview";
-import { pages, session, recent, preset, type TimeSpan, type Data, type Page, type List, type Go, type SelectTab } from "./model";
+import { pages, lowerLabel, session, recent, preset, type TimeSpan, type Data, type Page, type List, type Go, type SelectTab } from "./model";
 import { hasTable, isManagement, link, routeModes, tabPaths, titles, type LinkProps } from "./routes";
 import { ConsoleShell, SignedOutFrame, useApplyTheme, useBrowserDark, type Theme } from "./shell";
 import { readQueryWindow, TimePicker, writeQueryWindow } from "./period";
@@ -47,6 +47,7 @@ type Route = {
   id?: string;
   search: string;
   filters?: ListFilters;
+  listPage?: number;
   from?: string;
   field?: string;
   tab?: string;
@@ -59,6 +60,9 @@ function queryScope(search: string, filters: ListFilters = {}) {
   if (search.startsWith("device:")) return { search: "", filters: { ...filters, device: [search.slice(7)] } };
   if (search.startsWith("profile:")) return { search: "", filters: { ...filters, profile: [search.slice(8)] } };
   if (search.startsWith("trial:")) return { search: "", filters: { ...filters, trial: [search.slice(6)] } };
+  if (search.startsWith("name:")) return { search: "", filters: { ...filters, exact: [search.slice(5)] } };
+  if (search.startsWith("lookup:")) return { search: "", filters: { ...filters, provider: [search.slice(7)] } };
+  if (search.startsWith("served:")) return { search: "", filters: { ...filters, served: [search.slice(7)] } };
   return { search, filters };
 }
 function routeField(page: string, standalone: boolean, second?: string, third?: string, fourth?: string) {
@@ -69,7 +73,7 @@ function routeField(page: string, standalone: boolean, second?: string, third?: 
 
 function readRouteFilters(params: URLSearchParams) {
   const filters: ListFilters = {};
-  for (const key of [...filterKinds, "quick", "decision"] as const) {
+  for (const key of [...filterKinds, "quick", "decision", "exact", "provider", "served"] as const) {
     if (params.has(key)) filters[key] = params.getAll(key);
   }
   return filters;
@@ -85,13 +89,17 @@ function readRoute(): Route {
   const params = new URLSearchParams(query);
   const search = params.get("q") || "";
   const filters = readRouteFilters(params);
+  const pageParam = Number(params.get("page"));
+  const listPage = Number.isInteger(pageParam) && pageParam > 1 ? pageParam : undefined;
   return {
     page: Object.hasOwn(pages, page) ? (page as Page) : "clients",
     id: create || standalone ? undefined : second,
     tab: modes.get(third ?? ""),
     field,
     overrides: params.has("overrides"),
-    ...(page === "queries" ? queryScope(search, filters) : { search, filters }),
+    listPage,
+    search,
+    filters,
     from: create && third === "duplicate" ? second : undefined,
     create,
   };
@@ -101,13 +109,14 @@ function routePathSegments(route: Route, mode?: string) {
   return route.from ? [route.page, route.from, "duplicate"] : ["new", route.page];
 }
 function pathOf(route: Route, period: TimeSpan, zoom?: TimeSpan) {
-  const { filters, page, search, tab, overrides, create } = route;
+  const { filters, page, search, listPage, tab, overrides, create } = route;
   const params = new URLSearchParams();
   if (overrides) params.set("overrides", "1");
   if (search) params.set("q", search);
   for (const [kind, selected] of Object.entries(filters ?? {})) {
     for (const value of selected) params.append(kind, value);
   }
+  if (listPage && listPage > 1) params.set("page", String(listPage));
   if (page === "queries" || (!create && (zoom || period.hours !== 24) && activityPages.includes(page))) {
     writeQueryWindow(params, period, zoom);
   }
@@ -153,31 +162,39 @@ function finderItemFields(item: Data[(typeof FINDER_INVENTORY_PAGES)[number]][nu
   if ("mac" in item) fields.push(item.mac, ...(item.ips ?? []));
   if ("hostname" in item && item.hostname) fields.push(item.hostname);
   if ("subnets" in item) fields.push(...(item.subnets ?? []));
+  if ("kind" in item && item.kind) fields.push(item.kind);
   return fields;
 }
 
-function collectInventoryFinderResults(
+function exactFirstHits(items: FinderResult[], needle: string) {
+  return items.toSorted((a, b) => Number(b.name.toLowerCase() === needle) - Number(a.name.toLowerCase() === needle));
+}
+
+function collectInventoryFinderGroups(
   data: Data,
   needle: string,
   uuid: string | undefined,
   term: string,
-  results: FinderResult[],
+  exactUuid: FinderResult[],
+  matchedGroups: FinderResult[][],
 ) {
   for (const page of FINDER_INVENTORY_PAGES) {
-    const first = results.length;
+    const matches: FinderResult[] = [];
     for (const item of data[page]) {
       const fields = finderItemFields(item);
       if (uuid && item.id.toLowerCase().replaceAll("-", "") === uuid) {
-        results.unshift({ page, id: item.id, name: item.name });
+        exactUuid.unshift({ page, id: item.id, name: item.name });
       } else if (fields.join(" ").toLowerCase().includes(needle)) {
-        results.push({ page, id: item.id, name: item.name });
+        matches.push({ page, id: item.id, name: item.name });
       }
     }
-    if (!uuid && results.length - first > 5) {
-      const matches = results.splice(first);
-      matches.sort((a, b) => Number(b.name.toLowerCase() === needle) - Number(a.name.toLowerCase() === needle));
-      results.push(...matches.slice(0, 5), { page, name: "Show matches in " + pages[page], search: term.trim() });
-    }
+    if (!matches.length) continue;
+    const ordered = uuid ? matches : exactFirstHits(matches, needle);
+    matchedGroups.push(
+      !uuid && ordered.length > 5
+        ? [...ordered.slice(0, 5), { page, name: "Show matches in " + pages[page], search: term.trim() }]
+        : ordered,
+    );
   }
 }
 
@@ -192,42 +209,40 @@ function collectChosenTargetResults(chosen: SettingHit, object: string) {
   return results;
 }
 
-function collectUuidLookupResults(data: Data, uuid: string, results: FinderResult[]) {
+function collectUuidLookupResults(data: Data, uuid: string, exactUuid: FinderResult[]) {
   for (const { id, name, effectiveRules } of data.lookups) {
     const index = effectiveRules.findIndex((rule) => rule.id === uuid);
-    if (index >= 0) results.unshift({ page: "lookups", id, name, rule: index + 1 });
+    if (index >= 0) exactUuid.unshift({ page: "lookups", id, name, rule: index + 1 });
   }
 }
 
-function collectSettingAndQueryResults(params: {
-  data: Data;
-  settings: SettingHit[];
-  range: TimeSpan;
-  needle: string;
-  uuid?: string;
-  term: string;
-  results: FinderResult[];
-}) {
-  const { data, settings, range, needle, uuid, term, results } = params;
-  const words = needle.replaceAll("-", " ");
-  for (const hit of settings) {
-    if ([hit.name, hit.aliases].some((text) => text?.toLowerCase().replaceAll("-", " ").includes(words))) {
-      results.push({ ...hit, setting: hit.targets ? hit : undefined });
-    }
-  }
-  if (!uuid) results.sort((a, b) => Number(b.name.toLowerCase() === needle) - Number(a.name.toLowerCase() === needle));
-  // Keep Enter on a direct inventory hit, and keep the query action visible for broad matches.
-  results.splice(results.length ? 1 : 0, 0, {
-    page: "queries",
-    name: `Search Queries for “${term.trim()}”`,
-    search: term.trim(),
-  });
+function buildQueryFinderGroup(data: Data, range: TimeSpan, needle: string, term: string) {
+  const queryGroup: FinderResult[] = [
+    {
+      page: "queries",
+      name: `Search Queries for “${term.trim()}”`,
+      search: term.trim(),
+    },
+  ];
   const domains = new Set(recent(data.queries, range).map((q) => q.qname));
   for (const name of domains) {
     if (name.toLowerCase() !== needle && name.toLowerCase().includes(needle)) {
-      results.push({ page: "queries", name, search: name });
+      queryGroup.push({ page: "queries", name, search: name });
+      if (queryGroup.length >= 6) break;
     }
   }
+  return queryGroup;
+}
+
+function collectSettingFinderHits(settings: SettingHit[], needle: string) {
+  const words = needle.replaceAll("-", " ");
+  const settingHits: FinderResult[] = [];
+  for (const hit of settings) {
+    if ([hit.name, hit.aliases].some((text) => text?.toLowerCase().replaceAll("-", " ").includes(words))) {
+      settingHits.push({ ...hit, setting: hit.targets ? hit : undefined });
+    }
+  }
+  return settingHits;
 }
 
 function collectFinderResults(params: {
@@ -240,21 +255,32 @@ function collectFinderResults(params: {
 }) {
   const { data, settings, range, chosen, object, term } = params;
   if (chosen) return collectChosenTargetResults(chosen, object);
-  const results: FinderResult[] = [];
   const needle = term.trim().toLowerCase().replaceAll("[.]", ".");
+  const pageHits: FinderResult[] = [];
   for (const [page, name] of Object.entries(pages)) {
-    if (pageMatchesFinder(page, name, needle)) results.push({ page: page as Page, name });
+    if (pageMatchesFinder(page, name, needle)) pageHits.push({ page: page as Page, name });
   }
-  if (!needle) return results;
+  if (!needle) return pageHits;
+  for (const { id, name } of settingsSections) {
+    if (name.toLowerCase().includes(needle)) pageHits.push({ page: "settings", id, name });
+  }
+  const matchedGroups: FinderResult[][] = [];
+  if (pageHits.length) matchedGroups.push(exactFirstHits(pageHits, needle));
   const compact = needle.replaceAll("-", "");
   const uuid = /^[a-f0-9]{32}$/.test(compact) ? compact : undefined;
-  for (const { id, name } of settingsSections) {
-    if (name.toLowerCase().includes(needle)) results.push({ page: "settings", id, name });
-  }
-  collectInventoryFinderResults(data, needle, uuid, term, results);
-  if (uuid) collectUuidLookupResults(data, uuid, results);
-  collectSettingAndQueryResults({ data, settings, range, needle, uuid, term, results });
-  return results;
+  const exactUuid: FinderResult[] = [];
+  collectInventoryFinderGroups(data, needle, uuid, term, exactUuid, matchedGroups);
+  if (uuid) collectUuidLookupResults(data, uuid, exactUuid);
+  const settingHits = collectSettingFinderHits(settings, needle);
+  if (settingHits.length) matchedGroups.push(exactFirstHits(settingHits, needle));
+  const orderedGroups = uuid
+    ? matchedGroups
+    : matchedGroups.toSorted((a, b) => Number(b[0]?.name.toLowerCase() === needle) - Number(a[0]?.name.toLowerCase() === needle));
+  if (exactUuid.length) orderedGroups.unshift(exactUuid);
+  // Keep Enter on a direct inventory hit while keeping every search group intact.
+  const queryGroup = buildQueryFinderGroup(data, range, needle, term);
+  orderedGroups.splice(orderedGroups.length ? 1 : 0, 0, queryGroup);
+  return orderedGroups.flat();
 }
 
 function finderResultDetail(item: FinderResult, range: TimeSpan) {
@@ -288,18 +314,20 @@ function FinderResultRow({
   term,
   chosen,
   go,
+  searchLink,
   selectSetting,
   onKeyDown,
-}: {
+}: Readonly<{
   item: FinderResult;
   data: Data;
   range: TimeSpan;
   term: string;
   chosen?: SettingHit;
   go: Go;
+  searchLink: (page: Page, search: string) => LinkProps;
   selectSetting: (hit: SettingHit) => void;
   onKeyDown: (e: ReactKeyboardEvent<HTMLElement>) => void;
-}) {
+}>) {
   const { page, name, id, search, rule, field, setting } = item;
   const Icon = icons[page];
   if (setting) {
@@ -312,7 +340,10 @@ function FinderResultRow({
   const feed = page === "feeds" && id ? data.feeds.find((f) => f.id === id) : undefined;
   const alert = page === "alerts" && id ? data.alerts.find((a) => a.id === id) : undefined;
   const device = id && (page === "clients" || page === "unifi") ? data[page].find((d) => d.id === id) : undefined;
-  const linkProps = go.link(page, id, search, rule || chosen ? "Settings" : undefined, field && fieldPath(field));
+  const targetTab = rule || chosen ? "Settings" : undefined;
+  const linkProps = search && !id
+    ? searchLink(page, search)
+    : go.link(page, id, search, targetTab, field && fieldPath(field));
   return (
     <a
       className={search && search === term.trim() ? "query-action" : undefined}
@@ -332,7 +363,19 @@ function FinderResultRow({
     </a>
   );
 }
-function Finder({ data, range, go, close }: { data: Data; range: TimeSpan; go: Go; close: () => void }) {
+function Finder({
+  data,
+  range,
+  go,
+  searchLink,
+  close,
+}: Readonly<{
+  data: Data;
+  range: TimeSpan;
+  go: Go;
+  searchLink: (page: Page, search: string) => LinkProps;
+  close: () => void;
+}>) {
   const input = useRef<HTMLInputElement>(null);
   const [term, setTerm] = useState("");
   const settings = useMemo(() => settingIndex(data), [data]);
@@ -372,7 +415,7 @@ function Finder({ data, range, go, close }: { data: Data; range: TimeSpan; go: G
             <input
               ref={input}
               aria-label="Search everywhere"
-              placeholder={chosen ? "Search " + pages[chosen.page].toLowerCase() : "Search pages, settings, devices and queries"}
+              placeholder={chosen ? "Search " + lowerLabel(pages[chosen.page]) : "Search pages, settings, devices and queries"}
               value={chosen ? object : term}
               onChange={(e) => (chosen ? setObject : setTerm)(e.target.value)}
               onKeyDown={(e) => {
@@ -402,6 +445,7 @@ function Finder({ data, range, go, close }: { data: Data; range: TimeSpan; go: G
                 term={term}
                 chosen={chosen}
                 go={go}
+                searchLink={searchLink}
                 selectSetting={selectSetting}
                 onKeyDown={onMatchKeyDown}
               />
@@ -608,10 +652,12 @@ function WorkspacePageContent({
           onZoom={setZoom}
           zoomed={!!zoom}
           id={id}
-          select={(rowId) => (rowId ? selectRow(rowId) : navigate({ page, search, filters }))}
+          select={(rowId) => (rowId ? selectRow(rowId) : navigate({ page, search, filters, listPage: route.listPage }))}
           search={search}
           filters={filters}
-          updateScope={(nextSearch, nextFilters) => navigate({ ...route, search: nextSearch, filters: nextFilters }, true)}
+          listPage={route.listPage}
+          setListPage={(nextPage) => navigate({ ...route, listPage: nextPage && nextPage > 1 ? nextPage : undefined }, true)}
+          updateScope={(nextSearch, nextFilters) => navigate({ ...route, search: nextSearch, filters: nextFilters, listPage: undefined }, true)}
           order={setIds}
         />
       );
@@ -623,10 +669,10 @@ function dismissDestination(
   route: Route,
   copyFromId?: string,
 ): Route {
-  const { page, id, search, filters } = route;
+  const { page, id, search, filters, listPage } = route;
   if (coverage) return { page, id, search };
-  if (copyFromId) return { page, search, filters, id: copyFromId, tab: "Settings" };
-  return { page, search, filters };
+  if (copyFromId) return { page, search, filters, listPage, id: copyFromId, tab: "Settings" };
+  return { page, search, filters, listPage };
 }
 
 function PageHeading({
@@ -639,12 +685,14 @@ function PageHeading({
   id,
   search,
   filters,
+  listPage,
   range,
   showClock,
   navigate,
+  applyPeriod,
   setWindow,
   setFollow,
-}: {
+}: Readonly<{
   page: Page;
   data: Data;
   createTitle: string;
@@ -654,12 +702,14 @@ function PageHeading({
   id?: string;
   search: string;
   filters?: ListFilters;
+  listPage?: number;
   range: TimeSpan;
   showClock: boolean;
-  navigate: (next: Route) => void;
+  navigate: (next: Route, replace?: boolean) => void;
+  applyPeriod: (next: TimeSpan) => void;
   setWindow: (next: { period: TimeSpan; zoom?: TimeSpan }) => void;
   setFollow: (next: boolean) => void;
-}) {
+}>) {
   if (page === "settings") return null;
   return (
     <div className="page-heading">
@@ -676,7 +726,7 @@ function PageHeading({
           value={following}
           onChange={(on) => {
             if (on) {
-              if (id) navigate({ page, search, filters });
+              if (id || listPage) navigate({ page, search, filters }, !id);
               setWindow({ period: preset(range.hours ?? 24, Date.now()) });
             }
             setFollow(on);
@@ -686,10 +736,7 @@ function PageHeading({
       {showClock && (
         <TimePicker
           range={range}
-          apply={(next) => {
-            setFollow(false);
-            setWindow({ period: next });
-          }}
+          apply={applyPeriod}
         />
       )}
     </div>
@@ -752,6 +799,8 @@ function App() {
     return () => clearTimeout(timer);
   }, [demo, data]);
   const [route, setRoute] = useState<Route>(() => initialConsoleRoute(data));
+  const routeRef = useRef(route);
+  routeRef.current = route;
   const { page, id, search, create } = route;
   const { theme, choice, saveTheme } = useConsoleTheme(signedOut);
   const inManagement = isManagement(page);
@@ -759,7 +808,15 @@ function App() {
   const [compact, setCompact] = useState(false);
 
   const [{ period, zoom }, setWindow] = useState<{ period: TimeSpan; zoom?: TimeSpan }>(() => initialQueryWindow(page));
-  const setZoom = (nextZoom?: TimeSpan) => setWindow({ period, zoom: nextZoom });
+  const setZoom = (nextZoom?: TimeSpan) => {
+    setWindow({ period, zoom: nextZoom });
+    if (routeRef.current.listPage) navigate({ ...routeRef.current, listPage: undefined }, true);
+  };
+  const applyPeriod = (next: TimeSpan) => {
+    setFollow(false);
+    setWindow({ period: next });
+    if (routeRef.current.listPage) navigate({ ...routeRef.current, listPage: undefined }, true);
+  };
   const currentPath = pathOf(route, period, zoom);
   // A cancelled traversal must return to the existing entry. Pushing a new
   // one here would discard every entry ahead of the attempted destination.
@@ -834,6 +891,7 @@ function App() {
       setWindow(target);
       say("Showing the last 72 hours to include this query.");
     }
+    routeRef.current = next;
     setRoute(next);
 
     // Embedded previews can have an opaque origin. They still support in-memory navigation.
@@ -852,7 +910,7 @@ function App() {
     return { page: destPage, id: destId, tab: destTab, field: destField, ...(destPage === "queries" ? queryScope(destSearch) : { search: destSearch }) };
   }
   function openDestination(next: Route) {
-    const byName = next.page === "queries" && !next.id && next.search.startsWith("name:");
+    const byName = next.page === "queries" && !next.id && !!next.filters?.exact?.length;
     navigate(next, false, finder || byName);
     if (finder) setFinder(false);
     if (mobileNav) setMobileNav(false);
@@ -888,7 +946,17 @@ function App() {
   }
   const position = useRef<{ top: number; section?: string; groups: boolean[] } | null>(null);
   function rowRoute(nextId: string): Route {
-    return { ...route, field: undefined, create: false, from: undefined, id: nextId, tab: found ? route.tab : undefined };
+    const nextIndex = ids.indexOf(nextId);
+    const nextPage = nextIndex >= 0 ? Math.floor(nextIndex / limit) + 1 : undefined;
+    return {
+      ...route,
+      field: undefined,
+      create: false,
+      from: undefined,
+      id: nextId,
+      listPage: nextPage && nextPage > 1 ? nextPage : undefined,
+      tab: found ? route.tab : undefined,
+    };
   }
   function selectRow(nextId: string, replace = false) {
     if (nextId === id) return;
@@ -944,7 +1012,8 @@ function App() {
       }
       createDependency(undefined);
       setManageMode(undefined);
-      setRoute(next);
+      routeRef.current = next;
+    setRoute(next);
     }
     window.addEventListener("popstate", onPop);
     window.addEventListener("beforeunload", beforeUnload);
@@ -1021,7 +1090,7 @@ function App() {
     demo,
     changed,
     copyFrom,
-    duplicate: (from: string) => routeLink({ page, create: true, search, filters: route.filters, from }),
+    duplicate: (from: string) => routeLink({ page, create: true, search, filters: route.filters, listPage: route.listPage, from }),
     overridesOnly: !!route.overrides,
     toggleOverrides: () => navigate({ ...route, field: undefined, overrides: !route.overrides }, true),
   };
@@ -1094,7 +1163,19 @@ function App() {
         <>
           {dependency && <DependencyPanel request={dependency} context={ctx} close={() => createDependency(undefined)} />}
           {dialog}
-          {finder && <Finder data={data} range={range} go={go} close={() => setFinder(false)} />}
+          {finder && (
+            <Finder
+              data={data}
+              range={range}
+              go={go}
+              searchLink={(destPage, destSearch) =>
+                link(pathOf({ page: destPage, search: destSearch }, period, zoom), () =>
+                  openDestination({ page: destPage, search: destSearch }),
+                )
+              }
+              close={() => setFinder(false)}
+            />
+          )}
         </>
       }
     >
@@ -1103,14 +1184,16 @@ function App() {
         data={data}
         createTitle={createTitle}
         kind={kind}
-        createLink={routeLink({ page, search, filters: route.filters, create: true })}
+        createLink={routeLink({ page, search, filters: route.filters, listPage: route.listPage, create: true })}
         following={following}
         id={id}
         search={search}
         filters={route.filters}
+        listPage={route.listPage}
         range={range}
         showClock={showClock}
         navigate={navigate}
+        applyPeriod={applyPeriod}
         setWindow={setWindow}
         setFollow={setFollow}
       />

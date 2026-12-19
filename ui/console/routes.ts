@@ -134,6 +134,8 @@ export const names: Record<string, string> = {
 };
 
 export const countLabel = (n: number, singular: string) => `${n} ${singular}${n === 1 ? "" : "s"}`;
+export const lowerLabel = (label: string) => label.replace(/\b[A-Z][a-z]+\b/g, (word) => word.toLowerCase());
+export const bundlePurpose = (p?: string) => ({ allow: "Allow", block: "Block" })[p ?? "block"] || names[p ?? "block"] || (p ?? "block");
 export const fmt = (n: number) => n.toLocaleString("en-US");
 
 export function age(t?: string | number | null, at = Date.now()): string {
@@ -178,12 +180,26 @@ export function link(href: string, activate: () => void): LinkProps {
   };
 }
 
+export const LIVE_FILTER_KEYS = ["state", "severity", "area", "window", "process"] as const;
+export type LiveFilterKey = (typeof LIVE_FILTER_KEYS)[number];
+export type LiveFilters = Partial<Record<LiveFilterKey, string>>;
+
 export interface LiveRoute {
   page: Page;
   id?: string;
   search: string;
+  filters?: LiveFilters;
   tab?: string;
   notFound?: string;
+}
+
+function readLiveFilters(params: URLSearchParams): LiveFilters | undefined {
+  const filters: LiveFilters = {};
+  for (const key of LIVE_FILTER_KEYS) {
+    const value = params.get(key);
+    if (value) filters[key] = value;
+  }
+  return Object.keys(filters).length > 0 ? filters : undefined;
 }
 
 function decodeSegment(segment: string | undefined): string | undefined {
@@ -208,7 +224,8 @@ export function readLiveRoute(loc: Pick<Location, "pathname" | "search"> = windo
   const rawQuery = loc.search.startsWith("?") ? loc.search.slice(1) : loc.search;
   const params = new URLSearchParams(rawQuery);
   const search = params.get("q") ?? "";
-  if (!rawPath) return { page: "overview", search };
+  const filters = readLiveFilters(params);
+  if (!rawPath) return { page: "overview", search, filters };
 
   const [firstRaw = "", secondRaw, thirdRaw] = rawPath.split("/");
   const first = decodeSegment(firstRaw) ?? "";
@@ -224,14 +241,19 @@ export function readLiveRoute(loc: Pick<Location, "pathname" | "search"> = windo
     id: second,
     tab: third ? routeModes.get(third) : undefined,
     search,
+    filters,
   };
 }
 
-export function livePathOf({ page, id, search, tab }: LiveRoute): string {
+export function livePathOf({ page, id, search, filters, tab }: LiveRoute): string {
   const mode = tab ? tabPaths.get(tab) : undefined;
   const parts = [page, id, mode].filter((s): s is string => Boolean(s)).map(encodeURIComponent);
   const params = new URLSearchParams();
   if (search) params.set("q", search);
+  for (const key of LIVE_FILTER_KEYS) {
+    const value = filters?.[key];
+    if (value) params.set(key, value);
+  }
   const qs = params.toString();
   return "/" + parts.join("/") + (qs ? "?" + qs : "");
 }

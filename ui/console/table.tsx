@@ -18,6 +18,8 @@ const PLURALS: Partial<Record<FilterKind, string>> = {
   severity: "severities",
 };
 const pluralOf = (kind: FilterKind) => PLURALS[kind] ?? kind + "s";
+const PLURAL_HEADINGS = new Set<FilterKind>(["device", "profile", "trial", "bundle", "feed"]);
+const groupHeading = (kind: FilterKind) => capitalise(PLURAL_HEADINGS.has(kind) ? pluralOf(kind) : kind);
 export { toggle } from "./chart-filters";
 export function SelectPage<T extends string | number>({
   items,
@@ -87,12 +89,15 @@ function FilterChoices({
   return (
     <fieldset className="filter-list" aria-label={"Filter by " + kind}>
       {searchable && <ListSearch
-        label={"Search " + plural}
-        placeholder={kind === "device" ? "Search by name, IP or MAC" : "Search " + plural}
+        label={"Filter " + plural}
+        placeholder={kind === "device" ? "Filter by name, IP or MAC" : "Filter " + plural}
         value={search}
         onChange={(e) => setSearch(e.target.value)}
         onKeyDown={(e) => {
-          if (e.key === "Enter" && results.length === 1 && results[0] && !e.nativeEvent.isComposing) onChange(results[0].id);
+          if (e.key === "Enter" && results.length === 1 && results[0] && !e.nativeEvent.isComposing) {
+            e.preventDefault();
+            onChange(results[0].id);
+          }
         }}
       />}
       <div className="filter-results">{choices}</div>
@@ -120,22 +125,24 @@ export function FilterPanel({
       <button className="text-link reset-filters" onClick={clear}>
         Clear all
       </button>
-      {groups.length > 1 && (
+      {groups.length > 1 ? (
         <fieldset className="segments" aria-label="Filter type">
           {groups.map(({ kind }) => (
             <button key={kind} aria-pressed={current === kind} onClick={() => show(kind)}>
-              {capitalise(kind === "device" || kind === "profile" || kind === "trial" ? pluralOf(kind) : kind)}
+              {groupHeading(kind)}
               {!!selected[kind]?.length && <span>{selected[kind].length}</span>}
             </button>
           ))}
         </fieldset>
+      ) : (
+        search && groups[0] && <div className="filter-group-label">{groupHeading(groups[0].kind)}</div>
       )}
       {groups.map(
         (group) =>
           group.kind === current && (
             <FilterChoices
               key={group.kind}
-              searchable={!search || group.options.length > 6}
+              searchable={group.options.length > 6}
               {...group}
               value={selected[group.kind] ?? []}
               onChange={(id) => onChange(group.kind, id)}

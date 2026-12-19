@@ -1,4 +1,5 @@
-import { ActionHint } from "./hint";
+import type { FocusEventHandler, KeyboardEventHandler } from "react";
+import { ActionHint, TouchHint } from "./hint";
 import { age, queryTime } from "./routes";
 
 const zone = new Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -8,6 +9,12 @@ const utc = new Intl.DateTimeFormat("en-GB", {
 });
 
 type Instant = string | number;
+export type TimeOptions = {
+  inline?: boolean;
+  tabIndex?: number;
+  onFocus?: FocusEventHandler<HTMLButtonElement>;
+  onKeyDown?: KeyboardEventHandler<HTMLButtonElement>;
+};
 
 export function fullTime(value: Instant) {
   const date = new Date(value);
@@ -21,20 +28,45 @@ export function fullTime(value: Instant) {
 }
 
 // Keep the machine-readable instant and both time zones even on compact labels.
-export function timestamp(value: Instant, label?: string) {
+export function timestamp(value: Instant, label?: string, options?: TimeOptions) {
   const date = new Date(value);
   if (!Number.isFinite(date.getTime())) return "—";
   const text = label ?? queryTime(value);
   const title = fullTime(value);
+  const element = (
+    <time dateTime={date.toISOString()} title="" aria-label={text + " · " + title}>
+      {text}
+    </time>
+  );
+  if (options?.inline) {
+    return <ActionHint hint={<span className="time-hint">{title}</span>}>{element}</ActionHint>;
+  }
   return (
-    <ActionHint hint={<span className="time-hint">{title}</span>}>
-      <time dateTime={date.toISOString()} title="" aria-label={text + " · " + title}>{text}</time>
-    </ActionHint>
+    <TouchHint hint={<span className="time-hint">{title}</span>}>
+      <button
+        type="button"
+        className="time-trigger"
+        tabIndex={options?.tabIndex}
+        onFocus={options?.onFocus}
+        onKeyDown={options?.onKeyDown}
+      >
+        {element}
+      </button>
+    </TouchHint>
   );
 }
 
 // Device and edge APIs report Unix seconds. Other numeric instants are milliseconds.
-export function relativeTime(value?: Instant | null, at?: number) {
+export function relativeTime(value?: Instant | null, at?: number, options?: TimeOptions) {
   if (!value) return "—";
-  return timestamp(typeof value === "number" ? value * 1000 : value, age(value, at));
+  return timestamp(typeof value === "number" ? value * 1000 : value, age(value, at), options);
+}
+
+// Compute the next row index for roving-tabindex timestamp tables (Diagnostics).
+export function nextTimeRowIndex(key: string, rowIndex: number, count: number) {
+  if (key === "Home") return 0;
+  if (key === "End") return count - 1;
+  if (key === "ArrowDown") return Math.min(count - 1, rowIndex + 1);
+  if (key === "ArrowUp") return Math.max(0, rowIndex - 1);
+  return -1;
 }

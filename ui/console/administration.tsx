@@ -1,15 +1,15 @@
-import { timestamp } from "./time";
+import { nextTimeRowIndex, timestamp } from "./time";
 import { escapeControl } from "../src/lib/text";
 import { hasControlCharacter, PASSWORD_CONTROL_HINT, validateNewPassword } from "../src/lib/password";
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Server, Clock, Download, Funnel, FingerprintPattern, KeyRound, Search } from "lucide-react";
+import { Server, Clock, Download, Funnel, FingerprintPattern, KeyRound } from "lucide-react";
 import { corePortDefaults, isDnsLabel } from "./model";
 import { CopyValue } from "./copy";
 import { PROCESSES, SEVERITIES, WINDOWS, WINDOW_SECONDS } from "../src/features/diagnostics/search";
 import { InlineEdit } from "./actions";
 import type { DetailProps } from "./inventory";
 import { saveFile } from "./recovery";
-import { alertTone, Choice, GatewayLabel, Note, SettingLabel, SettingInput, InheritedField, Pop, Toggle, editMark } from "./shared";
+import { alertTone, Choice, GatewayLabel, ListSearch, Note, SettingLabel, SettingInput, InheritedField, Pop, Toggle, editMark } from "./shared";
 import { capitalise, DataTable, FilterPanel, limit, toggle, type FilterGroup, type Selections } from "./table";
 
 type Context = Pick<DetailProps, "demo" | "data" | "changed" | "go">;
@@ -356,6 +356,9 @@ export function Diagnostics({ ctx, source = "core", search }: { ctx: Context; so
       [l.text, l.target, l.severity].some((part) => part.toLowerCase().includes(needle)),
   );
   const start = offset >= rows.length ? 0 : offset;
+  const visibleRows = rows.slice(start, start + limit);
+  const [activeTimeRow, setActiveTimeRow] = useState(0);
+  const focusedTimeRow = Math.min(activeTimeRow, Math.max(0, visibleRows.length - 1));
   const scroll = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     if (scroll.current) scroll.current.scrollTop = 0;
@@ -405,19 +408,14 @@ export function Diagnostics({ ctx, source = "core", search }: { ctx: Context; so
                 }
               }}
             />
-            <label className="source-search">
-              <Search />
-              <input
-                type="search"
-                aria-label="Search logs"
-                placeholder="Search logs"
-                value={term}
-                onChange={(e) => {
-                  setTerm(e.target.value);
-                  setOffset(0);
-                }}
-              />
-            </label>
+            <ListSearch
+              label="Search logs"
+              value={term}
+              onChange={(e) => {
+                setTerm(e.target.value);
+                setOffset(0);
+              }}
+            />
             <Pop label="Filter" active={!!levels.length || !!components.length} buttonClass="tool" trigger={<Funnel size={16} />}>
               <FilterPanel
                 groups={groups}
@@ -481,9 +479,21 @@ export function Diagnostics({ ctx, source = "core", search }: { ctx: Context; so
               </tr>
             </thead>
             <tbody>
-              {rows.slice(start, start + limit).map((l) => (
+              {visibleRows.map((l, rowIndex) => (
                 <tr key={l.id}>
-                  <td>{timestamp(l.at)}</td>
+                  <td>
+                    {timestamp(l.at, undefined, {
+                      tabIndex: rowIndex === focusedTimeRow ? 0 : -1,
+                      onFocus: () => setActiveTimeRow(rowIndex),
+                      onKeyDown(event) {
+                        const targetIndex = nextTimeRowIndex(event.key, rowIndex, visibleRows.length);
+                        if (targetIndex < 0 || targetIndex === rowIndex) return;
+                        event.preventDefault();
+                        setActiveTimeRow(targetIndex);
+                        scroll.current?.querySelectorAll<HTMLButtonElement>("tbody .time-trigger")[targetIndex]?.focus();
+                      },
+                    })}
+                  </td>
                   <td className={logTone[l.severity]}>{capitalise(l.severity)}</td>
                   <td>
                     {escapeControl(l.text)}

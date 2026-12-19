@@ -251,7 +251,7 @@ function SettingFieldControl({
     return (
       <Choice
         label={label}
-        inherited={sectionId === "crosscheck" ? "Select a group" : undefined}
+        inherited={sectionId === "resolver" ? undefined : "Select a group"}
         options={options}
         unavailable={(group) => unavailable(group, sectionId === "crosscheck")}
         create={{ page: "groups", open: createDependency, encrypted: true, independent: sectionId === "crosscheck" }}
