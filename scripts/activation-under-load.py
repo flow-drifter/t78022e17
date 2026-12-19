@@ -56,8 +56,9 @@ def build():
 
 
 def spin():
+    # Busy work for one CPU until the process is stopped: no sleep, no I/O.
     while True:
-        pass
+        continue
 
 
 def write_and_sync(path):
