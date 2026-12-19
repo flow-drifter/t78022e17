@@ -2011,6 +2011,39 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
 .bars .missing {
   background: repeating-linear-gradient(120deg, transparent 0 3px, var(--edge) 3px 5px);
 }
+.chart-threshold {
+  position: absolute;
+  left: 0;
+  right: 0;
+  border-top: 1.5px dashed var(--amber);
+  pointer-events: none;
+}
+.chart-threshold.blue {
+  border-top-color: var(--blue);
+}
+.status-queues {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+}
+.status-queue-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  padding: 6px 0;
+  border-top: 1px solid var(--line);
+  font-size: 12.5px;
+}
+.status-queue-row small {
+  color: var(--sub);
+}
+.status-alerts {
+  display: grid;
+  gap: 8px;
+  margin: 10px 0;
+}
 .chart-empty {
   position: absolute;
   inset: 0;

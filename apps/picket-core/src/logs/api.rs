@@ -32,20 +32,26 @@ fn map_err(e: anyhow::Error) -> ApiError {
 }
 
 /// The MAC of the device a filter names by its controller's ID; the log names devices by MAC.
-async fn filter_mac(s: &SharedState, id: &str) -> ApiResult<String> {
+async fn filter_mac(s: &SharedState, field: &str, id: &str) -> ApiResult<String> {
     crate::unifi::known_devices(s)
         .await?
         .mac(id)
         .map(str::to_owned)
         .ok_or_else(|| {
-            ApiError::bad_request("device: no edge's UniFi controller lists a device with this ID")
+            ApiError::bad_request(format!(
+                "{field}: no edge's UniFi controller lists a device with this ID"
+            ))
         })
 }
 
 /// [`filter_mac`] of an optional filter.
 pub(crate) async fn device_filter(s: &SharedState, id: Option<String>) -> ApiResult<Option<String>> {
+    device_filter_named(s, "device", id).await
+}
+
+async fn device_filter_named(s: &SharedState, field: &str, id: Option<String>) -> ApiResult<Option<String>> {
     match id.filter(|id| !id.is_empty()) {
-        Some(id) => Ok(Some(filter_mac(s, &id).await?)),
+        Some(id) => Ok(Some(filter_mac(s, field, &id).await?)),
         None => Ok(None),
     }
 }
@@ -97,11 +103,24 @@ fn scope(
     Ok((sc, used))
 }
 
+async fn resolve_device_filters(s: &SharedState, q: &mut query::LogQuery) -> ApiResult<()> {
+    let has_device = q.device.as_deref().is_some_and(|id| !id.is_empty());
+    let has_exclude = q.exclude_device.as_deref().is_some_and(|id| !id.is_empty());
+    if has_device && has_exclude {
+        return Err(ApiError::bad_request(
+            "send either device or exclude_device, not both",
+        ));
+    }
+    q.device = device_filter(s, q.device.take()).await?;
+    q.exclude_device = device_filter_named(s, "exclude_device", q.exclude_device.take()).await?;
+    Ok(())
+}
+
 async fn search(
     State(s): State<SharedState>,
     ApiQuery(mut q): ApiQuery<query::LogQuery>,
 ) -> ApiResult<Json<query::LogPage>> {
-    q.device = device_filter(&s, q.device).await?;
+    resolve_device_filters(&s, &mut q).await?;
     let store = s.logs.writer().store().clone();
     let retention = s.settings().retention.query_logs.as_duration();
     let clock = s.clock.clone();
@@ -120,7 +139,7 @@ async fn totals(
     let retention = s.settings().retention.query_logs.as_duration();
     let most = q.most.unwrap_or(false);
     let mut q: query::LogQuery = q.into();
-    q.device = device_filter(&s, q.device).await?;
+    resolve_device_filters(&s, &mut q).await?;
     let clock = s.clock.clone();
     let edge = q.edge.clone();
     let mut t = tokio::task::spawn_blocking(move || query::totals(&store, &q, most, retention, clock.now()))
@@ -395,7 +414,7 @@ async fn summary(
         q.device.filter(|d| !d.is_empty()),
         q.profile.filter(|p| !p.is_empty()),
     ) {
-        (Some(d), None) => Subject::Device(filter_mac(&s, &d).await?),
+        (Some(d), None) => Subject::Device(filter_mac(&s, "device", &d).await?),
         (None, Some(p)) if p.len() <= 128 => Subject::Profile(p),
         _ => return Err(ApiError::bad_request("name one device or one profile")),
     };

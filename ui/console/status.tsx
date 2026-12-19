@@ -1,152 +1,308 @@
 import { required } from "../demo/required";
 import { timestamp, relativeTime } from "./time";
-import { useMemo, type ReactNode } from "react";
-import { ChevronDown, Cpu, HardDrive, ListChecks, ScrollText, TriangleExclamationPoint, type LucideIcon } from "lucide-react";
+import { useMemo, useState, type ReactNode } from "react";
+import { Cpu, HardDrive, ListChecks, ScrollText, TriangleExclamationPoint } from "lucide-react";
 import type { Chart } from "../src/api/schema";
-import { fmt, windowTime, type Data, type Session } from "./model";
+import { formatBytes } from "../src/lib/format";
+import { diskAlertSummary, type DiskAlertSummary } from "../src/features/status/catalogue";
+import {
+  buildCoreResources,
+  chartIntervals,
+  type CoreResourceSummary,
+} from "../src/features/status/metrics";
+import {
+  summarizeBackgroundQueues,
+  type BackgroundQueuesSummary,
+} from "../src/features/status/queues";
+import { fmt, preset, rangeLabel, tickTime, type Data, type Go, type Session, type TimeSpan } from "./model";
 import { delivery } from "./delivery";
 import { CorePerformance } from "./performance";
-import { ChartBars, FactList, SettingLabel } from "./shared";
+import { AlertLink, ChartBars, FactList, Note, SettingLabel, State, type FactRow } from "./shared";
+import {
+  buildQueueFacts,
+  buildStorageFacts,
+  deliveryLineKey,
+  deliveryLineLabel,
+  formatLostCount,
+  QueueDepthHistory,
+  QueueRowsList,
+  rangeSpanSuffix,
+  StatusRow,
+} from "./status-parts";
 
-function StatusRow({
-  icon: Icon,
-  title,
-  summary,
-  children,
-}: {
-  icon: LucideIcon;
-  title: string;
-  summary: ReactNode;
-  children: ReactNode;
-}) {
-  return (
-    <details name="diagnostics">
-      <summary>
-        <Icon size={17} />
-        <strong>{title}</strong>
-        <span>{summary}</span>
-        <ChevronDown size={15} />
-      </summary>
-      <div className="diagnostics">{children}</div>
-    </details>
-  );
-}
+function DeliveryStatusRow({
+  deliveryResult,
+  data,
+  range,
+}: Readonly<{
+  deliveryResult: ReturnType<typeof delivery>;
+  data: Data;
+  range: TimeSpan;
+}>) {
+  const { points, lines, last, gap, lost } = deliveryResult;
+  const suffix = rangeSpanSuffix(range);
+  const windowText = rangeLabel(range);
+  const tick = tickTime(range);
 
-function size(bytes?: number | null) {
-  if (bytes == null) return "—";
-  if (bytes >= 2 ** 30) return (bytes / 2 ** 30).toFixed(1) + " GiB";
-  return `${Math.round(bytes / 2 ** 20)} MiB`;
-}
-
-function deliverySummary(gap: string | undefined, lost: number | null) {
-  if (gap) return <span className="amber">{gap}</span>;
-  if (lost) {
-    return (
+  let summary: ReactNode = `No losses in ${suffix}`;
+  if (gap) {
+    summary = <span className="amber">{gap}</span>;
+  } else if (lost) {
+    summary = (
       <b>
         <TriangleExclamationPoint size={14} />
-        {fmt(lost)} lost in 24h
+        {formatLostCount(lost)} lost in {suffix}
       </b>
     );
   }
-  return "No losses in 24h";
+
+  return (
+    <StatusRow icon={ScrollText} title="Query log delivery" summary={summary}>
+      {gap && (
+        <p>
+          {last ? (
+            <>Last complete interval ended {timestamp(last.end)}. Stripes mark missing readings.</>
+          ) : (
+            "No complete readings in this time range."
+          )}
+        </p>
+      )}
+      <FactList
+        rows={lines.map(({ line, total }) => {
+          const edgeName = data.edges.find((e) => e.id === line.edge)?.name ?? line.edge ?? "Core";
+          return {
+            key: deliveryLineKey(line),
+            label: deliveryLineLabel(line, edgeName),
+            value: total === null ? "—" : formatLostCount(total),
+          };
+        })}
+      />
+      {last && lost !== 0 && (
+        <>
+          <ChartBars
+            summary={`Lost query records (${windowText})`}
+            unit="Records lost"
+            points={points.map((p) => ({ ...p, parts: p.total === null ? [] : [["gold", p.total, "Lost"]] }))}
+          />
+          <div className="ticks">
+            <span>
+              {timestamp(required(points[0], "first point").time, tick(required(points[0], "first point").time), {
+                inline: true,
+              })}
+            </span>
+            <span>
+              {timestamp(required(points.at(-1), "last point").end, tick(required(points.at(-1), "last point").end), {
+                inline: true,
+              })}
+            </span>
+          </div>
+        </>
+      )}
+    </StatusRow>
+  );
 }
 
-// Lane depths already cover the scheduler. Adding its individual queues would count work twice.
-function JobHistory({ chart, intervals }: { chart: Chart; intervals: { time: number; end: number }[] }) {
-  const lanes = ["light", "heavy"].map((queue) => new Map(
-    chart.series.find((s) => s.name === "queue_depth" && s.labels.queue === queue)?.points,
-  ));
-  const points = intervals.map(({ time, end }) => {
-    const [light, heavy] = lanes.map((lane) => lane.get(time / 1000));
-    return { time, end, total: light == null || heavy == null ? null : light + heavy };
-  });
-  const first = points[0];
-  const last = points.at(-1);
-  const complete = points.flatMap((p) => p.total ?? []);
-  if (!first || !last || !complete.length) return <p>No queue readings in the last 24 hours.</p>;
+function BackgroundJobsStatusRow({
+  queueSummary,
+  chart,
+  intervals,
+  range,
+  data,
+  go,
+}: Readonly<{
+  queueSummary: BackgroundQueuesSummary;
+  chart: Chart;
+  intervals: { time: number; end: number }[];
+  range: TimeSpan;
+  data: Data;
+  go?: Go;
+}>) {
+  const needsAttention = queueSummary.attentionRows.length > 0 || queueSummary.relatedAlerts.length > 0;
+  const rows = buildQueueFacts(queueSummary);
+  const summary: ReactNode = needsAttention ? (
+    <State attention tone={queueSummary.tone === "critical" ? "red" : "amber"}>
+      {fmt(queueSummary.waitingNow)} waiting · Needs attention
+    </State>
+  ) : (
+    `${fmt(queueSummary.waitingNow)} waiting`
+  );
+
   return (
-    <>
-      <div className="section-title">
-        <strong>Peak · {fmt(Math.max(...complete))} waiting</strong>
-        <small>Last 24 hours</small>
-      </div>
-      {complete.length !== points.length && <p className="amber">
-        {last.total === null ? "Stale data" : "Incomplete data"} · Stripes mark missing readings.
-      </p>}
-      <ChartBars empty="No jobs waiting" summary="Core jobs waiting in the last 24 hours" unit="Jobs waiting"
-        points={points.map((p) => ({ ...p, parts: p.total === null ? [] : [["blue-fill", p.total, "Waiting"]] }))} />
-      <div className="ticks">
-        <span>{timestamp(first.time, windowTime(first.time), { inline: true })}</span>
-        <span>{timestamp(last.end, windowTime(last.end), { inline: true })}</span>
-      </div>
-    </>
+    <StatusRow icon={ListChecks} title="Background jobs" summary={summary}>
+      <FactList rows={rows} />
+      {needsAttention && (
+        <div className="status-alerts">
+          {queueSummary.relatedAlerts.map((alert) => {
+            const full = data.alerts.find((a) => a.id === alert.id);
+            return (
+              <Note
+                key={String(alert.id)}
+                severity={alert.severity === "critical" ? "critical" : "warning"}
+                title={alert.title ?? alert.name ?? alert.kind}
+                action={full && go ? <AlertLink alert={full} go={go} /> : undefined}
+              >
+                <p>Sustained background queue issue reported by Core.</p>
+              </Note>
+            );
+          })}
+          {queueSummary.attentionRows
+            .filter((row) => row.interventionReasons.length > 0)
+            .map((row) => (
+              <Note
+                key={row.id}
+                severity={row.tone === "critical" ? "critical" : "warning"}
+                title={`${row.name} · ${row.statusLabel}`}
+              >
+                <p>{row.interventionReasons.join(" · ")}</p>
+              </Note>
+            ))}
+        </div>
+      )}
+      <QueueDepthHistory chart={chart} intervals={intervals} range={range} headingPrefix="Peak" />
+      <QueueRowsList rows={queueSummary.rows} />
+    </StatusRow>
+  );
+}
+
+function StorageStatusRow({
+  coreResources,
+  diskAlert,
+  chart,
+  intervals,
+  data,
+  go,
+}: Readonly<{
+  coreResources: CoreResourceSummary;
+  diskAlert: DiskAlertSummary;
+  chart: Chart;
+  intervals: { time: number; end: number }[];
+  data: Data;
+  go?: Go;
+}>) {
+  const evidenceAlert = data.alerts.find((a) => a.kind === "alert_evidence_full" && a.state === "open");
+  const freeText = formatBytes(coreResources.diskFreeBytes);
+  const summary: ReactNode = diskAlert.openAlert ? (
+    <State attention tone={diskAlert.openAlert.severity === "critical" ? "red" : "amber"}>
+      {freeText} free · Low disk
+    </State>
+  ) : (
+    freeText + " free"
+  );
+  const rows = buildStorageFacts(coreResources, diskAlert, chart, intervals);
+
+  return (
+    <StatusRow icon={HardDrive} title="Storage" summary={summary}>
+      {diskAlert.openAlert && (
+        <div className="status-alerts">
+          <Note
+            severity={diskAlert.openAlert.severity === "critical" ? "critical" : "warning"}
+            title={diskAlert.openAlert.title ?? diskAlert.openAlert.name ?? "Core disk space low"}
+            action={
+              go ? (
+                <AlertLink alert={data.alerts.find((a) => a.id === diskAlert.openAlert?.id)} go={go} />
+              ) : undefined
+            }
+          >
+            <p>Free space on Core’s data filesystem crossed the low-disk alert threshold.</p>
+          </Note>
+        </div>
+      )}
+      {evidenceAlert && (
+        <div className="status-alerts">
+          <Note
+            severity={evidenceAlert.severity === "critical" ? "critical" : "warning"}
+            title={evidenceAlert.name}
+            action={go ? <AlertLink alert={evidenceAlert} go={go} /> : undefined}
+          >
+            <p>Alert evidence storage reached its configured limit.</p>
+          </Note>
+        </div>
+      )}
+      <FactList rows={rows} />
+    </StatusRow>
   );
 }
 
 // Keep the high-volume metrics request local to this page.
-export function SystemStatus({ demo, data }: { demo: Session; data: Data }) {
-  const { core, jobs, chart } = useMemo(() => demo.systemStatus(), [demo]);
-  const latest = (name: string) => chart.series.find((s) => s.name === name)?.points.at(-1)?.[1];
-  const { points, lines, last, gap, lost } = useMemo(() => delivery(chart, Date.now()), [chart]);
+export function SystemStatus({
+  demo,
+  data,
+  range: propRange,
+  go,
+}: Readonly<{
+  demo: Session;
+  data: Data;
+  range?: TimeSpan;
+  go?: Go;
+}>) {
+  const [defaultRange] = useState<TimeSpan>(() => preset(24));
+  const range = propRange ?? defaultRange;
+  const { core, jobs, chart, queues, alertKinds } = useMemo(
+    () => demo.systemStatus(range),
+    [demo, range],
+  );
+  const intervals = useMemo(
+    () => chartIntervals(chart, range, { completedOnly: true, now: range.to }),
+    [chart, range],
+  );
+  const deliveryResult = useMemo(
+    () => delivery(chart, range.to, intervals),
+    [chart, range.to, intervals],
+  );
+  const coreResources = useMemo(
+    () => buildCoreResources(chart, intervals),
+    [chart, intervals],
+  );
+  const diskAlert = useMemo(
+    () => diskAlertSummary(alertKinds, data.alerts, coreResources.diskSizeBytes),
+    [alertKinds, data.alerts, coreResources.diskSizeBytes],
+  );
+  const queueSummary = useMemo(
+    () => summarizeBackgroundQueues(queues, jobs, data.alerts),
+    [queues, jobs, data.alerts],
+  );
+
+  const coreFacts: FactRow[] = [
+    ...(core.started_at ? [{ label: "Started", value: relativeTime(core.started_at) }] : []),
+    ...(coreResources.cpuCount !== null ? [{ label: "Processor cores", value: fmt(coreResources.cpuCount) }] : []),
+    ...(coreResources.containerMemLimitBytes !== null
+      ? [{ label: "Container memory limit", value: formatBytes(coreResources.containerMemLimitBytes) }]
+      : []),
+  ];
+
   return (
     <div className="system-status">
       <div>
         <StatusRow icon={Cpu} title="Picket Core" summary={"v" + core.version}>
-          {core.started_at && <FactList rows={[{ label: "Started", value: relativeTime(core.started_at) }]} />}
+          <FactList rows={coreFacts} />
           <div className="section-title">
-            <strong><SettingLabel label="Resource usage" help="Select Picket Core or Other to isolate its share across all three charts. CPU is a share of all cores. Core memory is resident memory and disk usage estimates the size of Core’s data directory. Grey bars show totals without a breakdown." /></strong>
-            <small>Last 24 hours</small>
-          </div>
-          <CorePerformance chart={chart} intervals={points} />
-        </StatusRow>
-        <StatusRow
-          icon={ScrollText}
-          title="Query log delivery"
-          summary={deliverySummary(gap, lost)}
-        >
-          {gap && (
-            <p>
-              {last
-                ? <>Last complete interval ended {timestamp(last.end)}. Stripes mark missing readings.</>
-                : "No complete readings in the last 24 hours."}
-            </p>
-          )}
-          <FactList
-            rows={lines.map(({ line, total }) => ({
-              label:
-                (data.edges.find((e) => e.id === line.edge)?.name ?? line.edge ?? "Core") +
-                " · " +
-                (line.labels.reason ?? "dropped").replaceAll("_", " "),
-              value: total === null ? "—" : fmt(total),
-            }))}
-          />
-          {last && lost !== 0 && (
-            <>
-              <ChartBars
-                summary="Lost query records in the last 24 hours"
-                unit="Records lost"
-                points={points.map((p) => ({ ...p, parts: p.total === null ? [] : [["gold", p.total, "Lost"]] }))}
+            <strong>
+              <SettingLabel
+                label="Resource usage"
+                help="Select Picket Core or Other to isolate its share across all three charts. CPU is a share of all cores. Core memory is resident memory and disk usage estimates the size of Core’s data directory. Grey bars show totals without a breakdown."
               />
-              <div className="ticks">
-                <span>{timestamp(required(points[0], "first point").time, windowTime(required(points[0], "first point").time), { inline: true })}</span>
-                <span>{timestamp(required(points.at(-1), "last point").end, windowTime(required(points.at(-1), "last point").end), { inline: true })}</span>
-              </div>
-            </>
-          )}
+            </strong>
+            <small>{rangeLabel(range)}</small>
+          </div>
+          <CorePerformance summary={coreResources} diskAlert={diskAlert} range={range} />
         </StatusRow>
-        <StatusRow icon={ListChecks} title="Background jobs" summary={`${jobs.light_depth + jobs.heavy_depth} waiting`}>
-          <JobHistory chart={chart} intervals={points} />
-        </StatusRow>
-        <StatusRow icon={HardDrive} title="Storage" summary={size(latest("core_disk_free")) + " free"}>
-          <FactList
-            rows={[
-              { label: "Disk capacity", value: size(latest("core_disk_size")) },
-              ...chart.series
-                .filter((s) => s.name === "db_bytes")
-                .map((s) => ({ label: "Database · " + (s.labels.db ?? "Unknown"), value: size(s.points.at(-1)?.[1]) })),
-            ]}
-          />
-        </StatusRow>
+        <DeliveryStatusRow deliveryResult={deliveryResult} data={data} range={range} />
+        <BackgroundJobsStatusRow
+          queueSummary={queueSummary}
+          chart={chart}
+          intervals={intervals}
+          range={range}
+          data={data}
+          go={go}
+        />
+        <StorageStatusRow
+          coreResources={coreResources}
+          diskAlert={diskAlert}
+          chart={chart}
+          intervals={intervals}
+          data={data}
+          go={go}
+        />
       </div>
     </div>
   );

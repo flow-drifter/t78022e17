@@ -12732,7 +12732,7 @@
         "type": "array"
       },
       "MostOf": {
-        "description": "The names and devices with the most of the records counted, ten of each.",
+        "description": "The names, devices and profiles with the most of the records counted (top 10 for names and\ndevices, up to 100 for profiles).",
         "properties": {
           "blocked_names": {
             "description": "By the records that were blocked.",
@@ -12753,12 +12753,20 @@
               "$ref": "#/components/schemas/TopItem"
             },
             "type": "array"
+          },
+          "profiles": {
+            "description": "Up to 100 profiles with the most queries (omitting records with no profile).",
+            "items": {
+              "$ref": "#/components/schemas/TopItem"
+            },
+            "type": "array"
           }
         },
         "required": [
           "names",
           "blocked_names",
-          "devices"
+          "devices",
+          "profiles"
         ],
         "type": "object"
       },
@@ -31581,6 +31589,15 @@
             }
           },
           {
+            "description": "Exclude the controller's ID of a client or UniFi device (for example a gateway's own\nrequests when viewing client traffic served by that gateway); not with `device`.",
+            "in": "query",
+            "name": "exclude_device",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "description": "Oldest event time (RFC 3339); default the retention window's start.",
             "in": "query",
             "name": "from",
@@ -31733,6 +31750,15 @@
             "description": "An edge id (all or absent: every edge).",
             "in": "query",
             "name": "edge",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Exclude this controller device ID (for example a gateway's own requests); not with `device`.",
+            "in": "query",
+            "name": "exclude_device",
             "required": false,
             "schema": {
               "type": "string"
@@ -34252,7 +34278,25 @@
         "operationId": "listQueues",
         "parameters": [
           {
-            "description": "Window for dropped work. Scan depths come from the most recent completed sample.",
+            "description": "The range's start, inclusive (RFC 3339 with an offset, e.g. `2026-11-29T06:36:52Z`). Not\nwith `window`.",
+            "in": "query",
+            "name": "from",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The range's end, exclusive (RFC 3339 with an offset); with `from` left out of it, now.\nOnly with `from`.",
+            "in": "query",
+            "name": "to",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Window for dropped work (not with from and to). Scan depths come from the most recent completed sample.",
             "in": "query",
             "name": "window",
             "required": false,
@@ -34314,7 +34358,25 @@
             }
           },
           {
-            "description": "Window for dropped work. Scan depths come from the most recent completed sample.",
+            "description": "The range's start, inclusive (RFC 3339 with an offset, e.g. `2026-11-29T06:36:52Z`). Not\nwith `window`.",
+            "in": "query",
+            "name": "from",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The range's end, exclusive (RFC 3339 with an offset); with `from` left out of it, now.\nOnly with `from`.",
+            "in": "query",
+            "name": "to",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Window for dropped work (not with from and to). Scan depths come from the most recent completed sample.",
             "in": "query",
             "name": "window",
             "required": false,

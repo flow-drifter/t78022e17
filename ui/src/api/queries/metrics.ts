@@ -1,28 +1,31 @@
-// Metric charts.
+// Metric charts, retention coverage, and background queues.
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { client, unwrap } from "../http";
-import { ApiError, isNotAvailable } from "../errors";
+import { ApiError } from "../errors";
 import { isNotBuiltSeries, unknownSeriesOf } from "../availability";
 import type { Chart, Window } from "../types";
 import { qk } from "./keys";
 
+/** Explicit half-open `[from, to)` RFC 3339 time range for Core metrics and queues. */
+export interface MetricsTimeRange {
+  from: string;
+  to: string;
+}
+
 /** A chart, and the series asked for that this core doesn't record yet. */
 export type ChartData = Chart & { unavailable: string[] };
 
-/**
- * Asks for a chart's series (api.md §7 `GET metrics`) in one call. When core answers
- * `422 unknown series` for a series core.md §10 names but this core doesn't record yet
- * (api/availability.ts), that series is left out and the rest asked for again, so one such series
- * doesn't blank the chart; only when none is left is the chart "not available yet". Any other
- * unknown series is an error.
- */
-export async function fetchChart(series: string[], window: Window, edge: string, signal?: AbortSignal): Promise<ChartData> {
+async function fetchMetricsWithUnavailable(
+  series: readonly string[],
+  queryOf: (seriesParam: string) => { series: string; window?: Window; from?: string; to?: string; edge: string },
+  signal?: AbortSignal,
+): Promise<ChartData> {
   let ask = [...series];
   const unavailable: string[] = [];
   for (;;) {
     try {
       const chart = await unwrap(
-        client.GET("/api/ui/v1/metrics", { params: { query: { series: ask.join(","), window, edge } }, signal }),
+        client.GET("/api/ui/v1/metrics", { params: { query: queryOf(ask.join(",")) }, signal }),
       );
       return { ...chart, unavailable };
     } catch (e) {
@@ -35,7 +38,30 @@ export async function fetchChart(series: string[], window: Window, edge: string,
   }
 }
 
-/** One chart's series over a window; each chart asks separately. */
+/**
+ * Asks for a chart's series (`GET /api/ui/v1/metrics`) over a preset window.
+ */
+export async function fetchChart(series: string[], window: Window, edge: string, signal?: AbortSignal): Promise<ChartData> {
+  return fetchMetricsWithUnavailable(series, (seriesParam) => ({ series: seriesParam, window, edge }), signal);
+}
+
+/**
+ * Asks for a chart's series (`GET /api/ui/v1/metrics`) over an explicit `[from, to)` range.
+ */
+export async function fetchChartRange(
+  series: readonly string[],
+  range: MetricsTimeRange,
+  edge: string,
+  signal?: AbortSignal,
+): Promise<ChartData> {
+  return fetchMetricsWithUnavailable(
+    series,
+    (seriesParam) => ({ series: seriesParam, from: range.from, to: range.to, edge }),
+    signal,
+  );
+}
+
+/** One chart's series over a preset window; each chart asks separately. */
 export function useMetrics(
   series: string[],
   window: Window,
@@ -48,6 +74,55 @@ export function useMetrics(
     enabled: (opts.enabled ?? true) && series.length > 0,
     refetchInterval: opts.refetchInterval,
     placeholderData: keepPreviousData,
-    retry: (count, e) => !isNotAvailable(e) && count < 2,
+  });
+}
+
+/**
+ * One chart's series over an explicit `[from, to)` range. Keeps previous data only when asked
+ * (e.g. while a live preset window ticks forward); errors always surface immediately.
+ */
+export function useMetricsRange(
+  series: readonly string[],
+  range: MetricsTimeRange,
+  edge: string,
+  opts: { enabled?: boolean; refetchInterval?: number; keepPrevious?: boolean } = {},
+) {
+  const { from, to } = range;
+  return useQuery({
+    queryKey: qk.metricsRange(series, from, to, edge),
+    queryFn: ({ signal }) => fetchChartRange(series, { from, to }, edge, signal),
+    enabled: (opts.enabled ?? true) && series.length > 0,
+    refetchInterval: opts.refetchInterval,
+    placeholderData: opts.keepPrevious ? keepPreviousData : undefined,
+  });
+}
+
+/** Retention coverage across Core's time-scoped stores (`GET /api/ui/v1/coverage`). */
+export function useCoverage(opts: { enabled?: boolean } = {}) {
+  return useQuery({
+    queryKey: qk.coverage,
+    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/coverage", { signal })),
+    enabled: opts.enabled ?? true,
+    staleTime: 60_000,
+  });
+}
+
+/** Background queue status and windowed drop counts (`GET /api/ui/v1/queues`) over `[from, to)`. */
+export function useQueues(
+  range: MetricsTimeRange,
+  opts: { enabled?: boolean; refetchInterval?: number; keepPrevious?: boolean } = {},
+) {
+  return useQuery({
+    queryKey: qk.queues(range.from, range.to),
+    queryFn: ({ signal }) =>
+      unwrap(
+        client.GET("/api/ui/v1/queues", {
+          params: { query: { from: range.from, to: range.to } },
+          signal,
+        }),
+      ),
+    enabled: opts.enabled ?? true,
+    refetchInterval: opts.refetchInterval,
+    placeholderData: opts.keepPrevious ? keepPreviousData : undefined,
   });
 }

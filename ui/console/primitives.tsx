@@ -386,13 +386,13 @@ export function ListSearch({ label, className, ...props }: Readonly<ComponentPro
   );
 }
 
-export type FactRow = { label: string; value: ReactNode };
+export type FactRow = { key?: string; label: string; value: ReactNode };
 
-export function FactList({ rows }: { rows: readonly FactRow[] }) {
+export function FactList({ rows }: Readonly<{ rows: readonly FactRow[] }>) {
   return (
     <dl className="facts">
-      {rows.map(({ label: name, value }) => (
-        <div key={name}>
+      {rows.map(({ key, label: name, value }) => (
+        <div key={key ?? name}>
           <dt>{name}</dt>
           <dd>{value ?? "—"}</dd>
         </div>

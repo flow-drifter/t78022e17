@@ -214,7 +214,33 @@ export function mockApi(routes: Route[] = []) {
     }
     const w5 = req.method === "GET" ? w5Get(path, url.searchParams) : undefined;
     if (w5 !== undefined) return respond(200, w5);
-    if (req.method === "GET" && path === "/metrics") return respond(200, { step_s: 300, series: [] });
+    if (req.method === "GET" && path === "/metrics") {
+      return respond(200, {
+        step_s: 300,
+        series: [],
+        range: {
+          from: url.searchParams.get("from") ?? "2026-11-23T01:00:00Z",
+          to: url.searchParams.get("to") ?? "2026-11-24T01:00:00Z",
+          step_s: 300,
+          retained_from: null,
+          clipped: false,
+          complete: true,
+          incomplete_reason: null,
+        },
+      });
+    }
+    if (req.method === "GET" && path === "/queues") return respond(200, []);
+    if (req.method === "GET" && path === "/coverage") {
+      return respond(200, {
+        query_logs: { retained_from: null, retention_s: 259200, sample_s: null },
+        metrics: { retained_from: null, retention_s: 259200, sample_s: 30 },
+        alerts: { retained_from: null, retention_s: null, sample_s: null },
+        dnssec_results: { retained_from: null, retention_s: 259200, sample_s: null },
+      });
+    }
+    if (req.method === "GET" && (path === "/unifi/clients" || path === "/unifi/devices")) {
+      return respond(200, []);
+    }
     // The shell's startup reads: a signed-in browser and its local account preferences.
     if (req.method === "GET" && path === "/session") {
       return respond(200, { user: "admin", provider: "local", created_at: "2026-11-24T01:00:00.000000Z", expires_at: "2026-11-24T13:00:00.000000Z", idle_timeout_s: 3600, id: "c2Vzc2lvbi1BLWlkLTAwMQ" });

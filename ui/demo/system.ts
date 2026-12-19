@@ -11,10 +11,11 @@ import { edgeRetentionH } from "../src/test/local-core";
 import type { components } from "../src/api/schema";
 import type { SecretView } from "../src/api/types";
 import { PROXIES, SQS_QUEUES } from "./connections";
-import { feedEntries, hex, iso, type DemoState } from "./seed";
+import { feedEntries, hex, iso, lastSeenOf, type DemoState } from "./seed";
 import { providerView } from "../src/test/feed-core";
 import { feedBlocks, savedIntent } from "./lists";
-import { badWindow, windowOf } from "./window";
+import { parseDuration } from "../src/lib/format";
+import { rangeOf } from "./window";
 import openapi from "../src/api/openapi.json";
 
 interface Answer {
@@ -71,9 +72,9 @@ function queues(q: URLSearchParams, now: number, id?: string): Answer {
   const rows = QUEUE_ROWS.map(queue => ["attribution", "retro_match"].includes(queue.id) ? { ...queue, sampled_at: iso(now) } : queue);
   const row = rows.find(queue => queue.id === id);
   if (id !== undefined && !row) return refuse(404, "not_found", "unknown queue");
-  const seconds = windowOf(q);
-  if (seconds === null) return badWindow;
-  const dropped = { window_s: seconds, by_reason: {} };
+  const parsed = rangeOf(q, now);
+  if (!parsed.ok) return parsed.answer;
+  const dropped = { window_s: parsed.range.spanS, by_reason: {} };
   if (!row) return ok(rows.map(queue => ({ ...queue, dropped })));
   const running = row.in_flight > 0 ? RUNNING_JOB : null;
   const detail: components["schemas"]["QueueDetail"] = {
@@ -85,6 +86,13 @@ function queues(q: URLSearchParams, now: number, id?: string): Answer {
 }
 
 const MIB = 1024 * 1024;
+const DEMO_CORE_DISK_SIZE = 49_000 * MIB;
+const DEMO_CORE_DISK_LOW = Math.max(2 * 1024 * MIB, Math.floor(DEMO_CORE_DISK_SIZE * 0.1));
+const DEMO_CORE_CGROUP_LIMIT = 1_024 * MIB;
+const DEMO_CORE_HOST_MEM = 8_192 * MIB;
+const DEMO_EDGE_CGROUP_LIMIT = 768 * MIB;
+const DEMO_EDGE_HOST_MEM = 3_000_000_000;
+const DEMO_EDGE_MEM_LOW = 512 * MIB;
 
 interface SystemState {
   /** The settings as stored: core's captured ones with the demo's saves applied. */
@@ -269,14 +277,10 @@ const tokenOf =
     return { ...p, config: { ...(p.config as Rec), token: "${secret:github_token}" } };
   };
 
-/** A chart line of plausible values around `base`, one point per step, ending now. */
-function line(name: string, labels: Record<string, string>, q: URLSearchParams, now: number, base: number, shape: (i: number, n: number) => number) {
-  // Only `/metrics` draws these, and the inner answer has refused any window core does not know.
-  const span = windowOf(q) ?? 86_400;
-  const step = span <= 3600 ? 60 : span <= 21_600 ? 300 : span <= 86_400 ? 900 : 3600;
-  const start = Math.floor((now / 1000 - span) / step) * step;
-  const n = Math.ceil(span / step);
-  return { step, line: { name, labels, edge: null, points: Array.from({ length: n }, (_, i) => [start + i * step, Math.max(0, Math.round(base * shape(i, n)))] as [number, number]) } };
+function offlineCutoffOf(entry: DemoState["edges"][number] | undefined): number | null {
+  if (!entry || entry.online) return null;
+  const lastSeen = lastSeenOf(entry);
+  return lastSeen === null ? -Infinity : Date.parse(lastSeen);
 }
 
 function edgePhase(edge: string) {
@@ -285,12 +289,42 @@ function edgePhase(edge: string) {
   return 11;
 }
 
-// An edge-filtered chart represents just that gateway's readings.
-function dnsMetric(name: string, q: URLSearchParams, now: number, base: number, shape: (i: number, n: number) => number) {
+/** A chart line of plausible values around `base`, one point per step, aligned to the requested range. */
+function line(name: string, labels: Record<string, string>, q: URLSearchParams, now: number, base: number, shape: (i: number, n: number) => number, cutoffMs: number | null = null) {
+  const parsed = rangeOf(q, now);
+  const step = parsed.ok ? parsed.range.stepS : 900;
+  const span = parsed.ok ? parsed.range.spanS : 86_400;
+  const endAt = parsed.ok ? parsed.range.to : now;
+  const start = parsed.ok && parsed.range.explicit
+    ? Math.floor(parsed.range.from / 1000 / step) * step
+    : Math.floor((endAt / 1000 - span) / step) * step;
+  const end = parsed.ok && parsed.range.explicit
+    ? Math.ceil(parsed.range.to / 1000 / step) * step
+    : start + Math.ceil(span / step) * step;
+  const n = Math.max(1, Math.round((end - start) / step));
+  return {
+    step,
+    line: {
+      name,
+      labels,
+      edge: null,
+      points: Array.from({ length: n }, (_, i): [number, number | null] => {
+        const ts = start + i * step;
+        if (cutoffMs !== null && ts * 1000 > cutoffMs) return [ts, null];
+        return [ts, Math.max(0, Math.round(base * shape(i, n)))];
+      }),
+    },
+  };
+}
+
+// An edge-filtered chart represents just that gateway's readings, with null gaps when offline.
+function dnsMetric(name: string, q: URLSearchParams, now: number, s: DemoState, base: number, shape: (i: number, n: number) => number) {
   const edge = q.get("edge");
-  if (!edge) return line(name, {}, q, now, base, shape);
+  if (!edge || edge === "all") return line(name, {}, q, now, base, shape);
   const phase = edgePhase(edge);
-  return perEdge(name, edge, q, now, base, (i, n) => shape(i + phase, n));
+  const cutoff = offlineCutoffOf(s.edges.find((e) => e.def.id === edge));
+  const made = line(name, { edge }, q, now, base, (i, n) => shape(i + phase, n), cutoff);
+  return { ...made, line: { ...made.line, edge } as unknown as typeof made.line };
 }
 
 const flat = (wobble: number, phase = 0) => (i: number) => 1 + Math.sin(i * 0.37 + phase) * wobble;
@@ -320,7 +354,11 @@ const AUDITED: [cls: string, outcome: string, base: number][] = [["secure", "", 
 /** The series of core's own state the demo gives values to. Any other series is the inner answer's. */
 const CORE_SERIES: Record<string, (q: URLSearchParams, now: number, s: DemoState) => ReturnType<typeof line>[]> = {
   core_rss: (q, now) => [line("core_rss", {}, q, now, 182 * MIB, flat(0.04))],
-  core_cpu_ms: (q, now) => [line("core_cpu_ms", {}, q, now, 4_200, flat(0.5))],
+  core_cpu_ms: (q, now) => {
+    const parsed = rangeOf(q, now);
+    const step = parsed.ok ? parsed.range.stepS : 900;
+    return [line("core_cpu_ms", {}, q, now, Math.round((4_200 * step) / 900), flat(0.5))];
+  },
   core_disk_used: (q, now) => [line("core_disk_used", {}, q, now, 2_300 * MIB, growing(0.03))],
   core_disk_free: (q, now) => [line("core_disk_free", {}, q, now, 41_000 * MIB, growing(-0.002))],
   db_bytes: (q, now) => [line("db_bytes", { db: "core" }, q, now, 38 * MIB, growing(0.01)), line("db_bytes", { db: "metrics" }, q, now, 410 * MIB, growing(0.02)), line("db_bytes", { db: "logs" }, q, now, 1_640 * MIB, growing(0.04))],
@@ -332,7 +370,7 @@ const CORE_SERIES: Record<string, (q: URLSearchParams, now: number, s: DemoState
   // A ratio of a few hundredths, which `line` would round away.
   core_host_cpu_busy_ratio: (q, now) => {
     const made = line("core_host_cpu_busy_ratio", {}, q, now, 70, flat(0.4));
-    for (const p of made.line.points) p[1] /= 1000;
+    for (const p of made.line.points) if (p[1] !== null) p[1] /= 1000;
     return [made];
   },
   core_host_zram_mem_used: (q, now) => [line("core_host_zram_mem_used", {}, q, now, 12 * MIB, flat(0.1))],
@@ -386,11 +424,11 @@ const CORE_SERIES: Record<string, (q: URLSearchParams, now: number, s: DemoState
   "job_ms.p99": (q, now) => ["feed_ingest", "bundle_build"].map((kind, k) => line("job_ms.p99", { kind }, q, now, [3_800, 9_500][k] ?? 0, flat(0.3, k))),
   // The totals Overview computes, in proportion to each other.
   queries: (q, now) => [line("queries", {}, q, now, 82, flat(0.3))],
-  cache_hits: (q, now) => [dnsMetric("cache_hits", q, now, 51, flat(0.3))],
-  cache_misses: (q, now) => [dnsMetric("cache_misses", q, now, 24, flat(0.3, 1))],
+  cache_hits: (q, now, s) => [dnsMetric("cache_hits", q, now, s, 51, flat(0.3))],
+  cache_misses: (q, now, s) => [dnsMetric("cache_misses", q, now, s, 24, flat(0.3, 1))],
   "by_decision.block": (q, now) => [line("by_decision.block", {}, q, now, 11, flat(0.4, 2))],
-  "latency_us.p50": (q, now) => [dnsMetric("latency_us.p50", q, now, 900, flat(0.2))],
-  "latency_us.p99": (q, now) => [dnsMetric("latency_us.p99", q, now, 14_000, flat(0.3, 1))],
+  "latency_us.p50": (q, now, s) => [dnsMetric("latency_us.p50", q, now, s, 900, flat(0.2))],
+  "latency_us.p99": (q, now, s) => [dnsMetric("latency_us.p99", q, now, s, 14_000, flat(0.3, 1))],
   stale_served: (q, now) => [line("stale_served", {}, q, now, 1, (i) => (i % 37 === 0 ? 1 : 0))],
   queries_by_transport: (q, now) => ["udp", "dot", "doh"].map((transport, k) => line("queries_by_transport", { transport }, q, now, [40, 9, 22][k] ?? 0, flat(0.4, k))),
   "upstream.queries": (q, now) => ["cloudflare--doh-v4a", "cloudflare--dot-v4a"].map((upstream, k) => line("upstream.queries", { upstream }, q, now, [30, 11][k] ?? 0, flat(0.4, k))),
@@ -425,7 +463,7 @@ const CORE_SERIES: Record<string, (q: URLSearchParams, now: number, s: DemoState
       const made = line("feed_hits", { feed: f.id ?? "", role: "decisive" }, q, now, 0, flat(0));
       for (const r of feedBlocks(s, f.id ?? "")) {
         const point = made.line.points[Math.floor((Date.parse(r.ts) / 1000 - required(made.line.points[0], "first metric point")[0]) / made.step)];
-        if (point) point[1] += 1;
+        if (point && point[1] !== null) point[1] += 1;
       }
       return made;
     }),
@@ -500,6 +538,34 @@ export function withSystem(inner: Inner): Inner {
       }
       if (path === "/instance/backup") return refuse(403, "forbidden", "the demo has no instance to back up");
       if (path === "/settings") return settingsView();
+      if (path === "/alert-kinds") {
+        const raw = s.fixtures["/alert-kinds"] as components["schemas"]["AlertKindView"][] | undefined;
+        if (raw) {
+          const delays = ((st.settings.alerts as Rec | undefined)?.delays ?? {}) as Record<string, string>;
+          const evidenceMib = ((st.settings.alerts as Rec | undefined)?.evidence_total_mib as number | undefined) ?? 128;
+          return ok(
+            raw.map((entry) => {
+              const hasOverride = entry.delay.applicable && Object.hasOwn(delays, entry.kind);
+              const parsed = hasOverride ? parseDuration(delays[entry.kind]) : null;
+              let effective_s: number | null = null;
+              if (entry.delay.applicable) {
+                effective_s = parsed !== null ? Math.round(parsed) : (entry.delay.default_s ?? null);
+              }
+              let boundary = entry.boundary;
+              if (entry.kind === "core_disk_low" && boundary) {
+                boundary = { ...boundary, value: DEMO_CORE_DISK_LOW };
+              } else if (entry.kind === "alert_evidence_full" && boundary) {
+                boundary = { ...boundary, value: evidenceMib * MIB };
+              }
+              return {
+                ...entry,
+                delay: { ...entry.delay, effective_s, overridden: hasOverride },
+                boundary,
+              };
+            }),
+          );
+        }
+      }
       const a = inner(s, method, rawPath, q, body, now);
       if (a.status !== 200) return a;
       if (path === "/feed-providers") return ok({ ...(a.body as Rec), items: ((a.body as { items: Rec[] }).items ?? []).map(tokenOf(s)) });
@@ -512,11 +578,39 @@ export function withSystem(inner: Inner): Inner {
         if (inner2.status === 200) return ok(providerView(tokenOf(s)(inner2.body as Rec)));
       }
       if (path === "/metrics") {
-        const m = a.body as { step_s: number; series: { name: string }[] };
-        const names = (q.get("series") ?? "").split(",").filter((n) => Object.hasOwn(CORE_SERIES, n));
-        if (names.length === 0) return a;
+        const m = a.body as { step_s: number; series: { name: string }[]; boundaries?: unknown[] };
+        const requested = (q.get("series") ?? "").split(",").filter(Boolean);
+        const names = requested.filter((n) => Object.hasOwn(CORE_SERIES, n));
         const made = names.flatMap((n) => CORE_SERIES[n]?.(q, now, s) ?? []);
-        return ok({ ...m, series: [...m.series.filter((l) => !names.includes(l.name)), ...made.map((x) => x.line)] });
+        const delays = ((st.settings.alerts as Rec | undefined)?.delays ?? {}) as Record<string, string>;
+        const diskDelay = Object.hasOwn(delays, "core_disk_low") ? Math.round(parseDuration(delays.core_disk_low) ?? 0) : 0;
+        const edgeMemDelay = Object.hasOwn(delays, "edge_memory_low") ? Math.round(parseDuration(delays.edge_memory_low) ?? 0) : 0;
+        const edge = q.get("edge");
+        const edgeVal = edge && edge !== "all" && edge !== "each" ? edge : null;
+        const boundaries: unknown[] = [...(m.boundaries ?? [])];
+        for (const name of requested) {
+          if (name === "core_disk_free") {
+            boundaries.push({ series: name, kind: "alert_boundary", label: "Core disk space low alert", direction: "below", value: DEMO_CORE_DISK_LOW, unit: "bytes", edge: null, alert_kind: "core_disk_low", delay_s: diskDelay, recovers: null, source: "disk_size", as_of: "current" });
+          } else if (name === "core_disk_used") {
+            boundaries.push({ series: name, kind: "limit", label: "Disk size", direction: "above", value: DEMO_CORE_DISK_SIZE, unit: "bytes", edge: null, alert_kind: null, delay_s: null, recovers: null, source: "disk_size", as_of: "current" });
+          } else if (name === "core_rss") {
+            boundaries.push({ series: name, kind: "limit", label: "Memory limit", direction: "above", value: DEMO_CORE_CGROUP_LIMIT, unit: "bytes", edge: null, alert_kind: null, delay_s: null, recovers: null, source: "cgroup", as_of: "current" });
+          } else if (name === "core_host_mem_available") {
+            boundaries.push({ series: name, kind: "limit", label: "Host memory", direction: "above", value: DEMO_CORE_HOST_MEM, unit: "bytes", edge: null, alert_kind: null, delay_s: null, recovers: null, source: "host", as_of: "current" });
+          } else if ((name === "rss" || name === "cgroup_mem.unit") && edgeVal) {
+            boundaries.push({ series: name, kind: "limit", label: "Memory limit", direction: "above", value: DEMO_EDGE_CGROUP_LIMIT, unit: "bytes", edge: edgeVal, alert_kind: null, delay_s: null, recovers: null, source: "edge_report", as_of: "current" });
+          } else if (name === "mem_available" && edgeVal) {
+            boundaries.push(
+              { series: name, kind: "limit", label: "Host memory", direction: "above", value: DEMO_EDGE_HOST_MEM, unit: "bytes", edge: edgeVal, alert_kind: null, delay_s: null, recovers: null, source: "edge_report", as_of: "current" },
+              { series: name, kind: "alert_boundary", label: "Edge low on memory alert", direction: "below", value: DEMO_EDGE_MEM_LOW, unit: "bytes", edge: null, alert_kind: "edge_memory_low", delay_s: edgeMemDelay, recovers: null, source: "fixed", as_of: "current" },
+            );
+          }
+        }
+        return ok({
+          ...m,
+          series: names.length === 0 ? m.series : [...m.series.filter((l) => !names.includes(l.name)), ...made.map((x) => x.line)],
+          boundaries,
+        });
       }
       return a;
     }

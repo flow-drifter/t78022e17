@@ -1,0 +1,656 @@
+import { describe, expect, it } from "vitest";
+import type { Chart } from "@/api/types";
+import {
+  buildCoreResources,
+  buildEdgePerformance,
+  buildOverviewDnsMetrics,
+  buildOverviewRecordChanges,
+  chartIntervals,
+  filesystemUsedGib,
+  hostCpuPercent,
+  hostUsedMemoryMib,
+  metricsRangeParams,
+  normalizeProcessCpuPercent,
+  resourceUsage,
+  summarizeLogDelivery,
+} from "./metrics";
+
+const MIB = 1024 * 1024;
+const GIB = 1024 * 1024 * 1024;
+
+function makeChart(
+  step_s: number,
+  series: Chart["series"],
+  extra: Partial<Chart> = {},
+): Chart {
+  return {
+    step_s,
+    series,
+    range: {
+      from: "2026-12-18T00:00:00Z",
+      to: "2026-12-18T01:00:00Z",
+      step_s,
+      retained_from: "2026-12-15T00:00:00Z",
+      clipped: false,
+      complete: true,
+      incomplete_reason: null,
+    },
+    boundaries: [],
+    scopes: {},
+    stale_after_s: {},
+    ...extra,
+  };
+}
+
+describe("metricsRangeParams and chartIntervals", () => {
+  it("always sends explicit RFC 3339 from/to so every panel shares one resolved range", () => {
+    const now = Date.parse("2026-12-19T12:00:00Z");
+    expect(metricsRangeParams({ from: now - 3600_000, to: now, hours: 1 })).toEqual({
+      from: "2026-12-19T11:00:00.000Z",
+      to: "2026-12-19T12:00:00.000Z",
+    });
+    expect(metricsRangeParams({ from: now - 48 * 3600_000, to: now, hours: 48 })).toEqual({
+      from: "2026-12-17T12:00:00.000Z",
+      to: "2026-12-19T12:00:00.000Z",
+    });
+
+    const histEnd = now - 3 * 3600_000;
+    expect(metricsRangeParams({ from: histEnd - 24 * 3600_000, to: histEnd, hours: 24 })).toEqual({
+      from: "2026-12-18T09:00:00.000Z",
+      to: "2026-12-19T09:00:00.000Z",
+    });
+
+    expect(metricsRangeParams({ from: now - 10 * 60_000, to: now - 5 * 60_000 })).toEqual({
+      from: "2026-12-19T11:50:00.000Z",
+      to: "2026-12-19T11:55:00.000Z",
+    });
+  });
+
+  it("aligns intervals from returned points, drops in-progress tail steps when completedOnly is set, and never collapses short custom ranges", () => {
+    const t0 = Date.parse("2026-12-19T10:00:00Z");
+    const emptyChart = makeChart(60, [], {
+      range: {
+        from: new Date(t0 + 15_000).toISOString(),
+        to: new Date(t0 + 45_000).toISOString(),
+        step_s: 60,
+        retained_from: null,
+        clipped: false,
+        complete: true,
+        incomplete_reason: null,
+      },
+    });
+    const intervals = chartIntervals(emptyChart);
+    expect(intervals).toEqual([{ time: t0, end: t0 + 60_000 }]);
+
+    // Unaligned custom range [00:00:20, 00:01:20) with 30s steps excludes steps starting before `from`
+    // and steps ending after `to`, keeping only [00:00:30, 00:01:00).
+    const u0 = Date.parse("2026-12-19T00:00:00Z");
+    const unalignedChart = makeChart(
+      30,
+      [
+        {
+          name: "queries",
+          labels: {},
+          edge: null,
+          points: [[u0 / 1000, 500], [(u0 + 30_000) / 1000, 42], [(u0 + 60_000) / 1000, 999]],
+        },
+      ],
+      {
+        range: {
+          from: "2026-12-19T00:00:20Z",
+          to: "2026-12-19T00:01:20Z",
+          step_s: 30,
+          retained_from: null,
+          clipped: false,
+          complete: true,
+          incomplete_reason: null,
+        },
+      },
+    );
+    const bounded = chartIntervals(unalignedChart, undefined, { completedOnly: true });
+    expect(bounded).toEqual([{ time: u0 + 30_000, end: u0 + 60_000 }]);
+    expect(buildOverviewDnsMetrics(unalignedChart).totals.total).toBe(42);
+
+    // When no complete interval fits inside the range, completedOnly returns [] instead of an unfinished step.
+    expect(chartIntervals(emptyChart, undefined, { completedOnly: true })).toEqual([]);
+
+    // Partial in-progress last step (30s into a 300s step) is dropped so process CPU isn't understated,
+    // and summary gauges ignore excluded tail values (e.g. diskFreeBytes stays 80, not excluded tail 5).
+    const step0 = t0 / 1000;
+    const step1 = step0 + 300;
+    const step2 = step0 + 600;
+    const partialChart = makeChart(
+      300,
+      [
+        { name: "core_host_cpu_busy_ratio", labels: {}, edge: null, points: [[step0, 0.2], [step1, 0.2], [step2, 0.2]] },
+        { name: "core_host_cpu_count", labels: {}, edge: null, points: [[step0, 4], [step1, 4], [step2, 4]] },
+        // Full 300s steps had 60_000 ms (5%); partial step2 only accumulated 6_000 ms (0.5%) so far.
+        { name: "core_cpu_ms", labels: {}, edge: null, points: [[step0, 60_000], [step1, 60_000], [step2, 6_000]] },
+        { name: "core_disk_free", labels: {}, edge: null, points: [[step0, 90], [step1, 80], [step2, 5]] },
+      ],
+      {
+        range: {
+          from: new Date(t0).toISOString(),
+          to: new Date(step2 * 1000 + 30_000).toISOString(),
+          step_s: 300,
+          retained_from: null,
+          clipped: false,
+          complete: true,
+          incomplete_reason: null,
+        },
+      },
+    );
+    const completed = chartIntervals(partialChart, undefined, { completedOnly: true, now: step2 * 1000 + 30_000 });
+    expect(completed).toEqual([
+      { time: step0 * 1000, end: step1 * 1000 },
+      { time: step1 * 1000, end: step2 * 1000 },
+    ]);
+    const res = buildCoreResources(partialChart, completed);
+    expect(res.points).toHaveLength(2);
+    expect(res.points[1]?.cpu.parts[0]).toEqual(["mint", 5, "Picket Core"]);
+    expect(res.diskFreeBytes).toBe(80);
+  });
+});
+
+describe("CPU, memory, disk normalisation and breakdown rules", () => {
+  it("normalises process CPU by elapsed step time and processor count", () => {
+    // 1 core fully busy for 300 s on a 4-core machine = 25% of host CPU.
+    expect(normalizeProcessCpuPercent(300_000, 300_000, 4)).toBeCloseTo(25, 6);
+    expect(normalizeProcessCpuPercent(15_000, 60_000, 2)).toBeCloseTo(12.5, 6);
+    expect(normalizeProcessCpuPercent(null, 60_000, 4)).toBeNull();
+    expect(normalizeProcessCpuPercent(1000, 60_000, 0)).toBeNull();
+    expect(normalizeProcessCpuPercent(1000, 60_000, null)).toBeNull();
+    expect(normalizeProcessCpuPercent(-5, 60_000, 4)).toBeNull();
+    expect(normalizeProcessCpuPercent(1000, 0, 4)).toBeNull();
+  });
+
+  it("validates host CPU busy ratio, host memory used, and filesystem used", () => {
+    expect(hostCpuPercent(0.425)).toBeCloseTo(42.5, 6);
+    expect(hostCpuPercent(1.0001)).toBe(100);
+    expect(hostCpuPercent(-0.1)).toBeNull();
+    expect(hostCpuPercent(null)).toBeNull();
+
+    expect(hostUsedMemoryMib(8_192 * MIB, 5_192 * MIB)).toBe(3_000);
+    expect(hostUsedMemoryMib(null, 5_000 * MIB)).toBeNull();
+    expect(hostUsedMemoryMib(8_192 * MIB, null)).toBeNull();
+    expect(hostUsedMemoryMib(4_000 * MIB, 5_000 * MIB)).toBeNull();
+    expect(hostUsedMemoryMib(0, 0)).toBeNull();
+
+    expect(filesystemUsedGib(100 * GIB, 60 * GIB)).toBe(40);
+    expect(filesystemUsedGib(100 * GIB, 120 * GIB)).toBeNull();
+    expect(filesystemUsedGib(null, 60 * GIB)).toBeNull();
+  });
+
+  it("subtracts processes without double counting, omits invalid breakdowns, and leaves gaps on unknown totals", () => {
+    // Unknown total -> gap.
+    expect(resourceUsage("core", null, 10)).toEqual({ total: null, parts: [] });
+    expect(resourceUsage("core", -1, 10)).toEqual({ total: null, parts: [] });
+
+    // Core valid breakdown: Host 40%, Picket Core 12.34% -> Other 27.66%.
+    const core = resourceUsage("core", 40, 12.34);
+    expect(core.total).toBe(40);
+    expect(core.note).toBeUndefined();
+    expect(core.parts).toEqual([
+      ["mint", 12.34, "Picket Core"],
+      ["blue-fill", 27.66, "Other"],
+    ]);
+
+    // Edge valid breakdown: Router 50%, Edge 12%, Helper 3% -> Other 35%.
+    const edge = resourceUsage("edge", 50, 12, 3);
+    expect(edge.total).toBe(50);
+    expect(edge.parts).toEqual([
+      ["mint", 12, "Picket Edge"],
+      ["violet", 3, "Firewall helper"],
+      ["blue-fill", 35, "Other"],
+    ]);
+
+    // Missing process or helper sample -> grey Host/Router total, breakdown omitted.
+    expect(resourceUsage("core", 40, null)).toEqual({
+      total: 40,
+      parts: [["sub", 40, "Host"]],
+      note: "Breakdown unavailable",
+    });
+    expect(resourceUsage("edge", 50, 12, null)).toEqual({
+      total: 50,
+      parts: [["sub", 50, "Router"]],
+      note: "Breakdown unavailable",
+    });
+
+    // Parts exceed total (e.g. overlapping RSS or sampling skew) -> omit breakdown.
+    expect(resourceUsage("core", 100, 105)).toEqual({
+      total: 100,
+      parts: [["sub", 100, "Host"]],
+      note: "Breakdown unavailable",
+    });
+    expect(resourceUsage("edge", 100, 70, 35)).toEqual({
+      total: 100,
+      parts: [["sub", 100, "Router"]],
+      note: "Breakdown unavailable",
+    });
+  });
+
+  it("builds aligned Core resources including container memory limits, missing totals, and data-directory estimates", () => {
+    const t0 = 1_700_000_000;
+    const t1 = t0 + 300;
+    const t2 = t0 + 600;
+    const intervals = [
+      { time: t0 * 1000, end: t1 * 1000 },
+      { time: t1 * 1000, end: t2 * 1000 },
+      { time: t2 * 1000, end: (t2 + 300) * 1000 },
+    ];
+    const chart = makeChart(
+      300,
+      [
+        { name: "core_host_cpu_busy_ratio", labels: {}, edge: null, points: [[t0, 0.25], [t1, null], [t2, 0.1]] },
+        { name: "core_host_cpu_count", labels: {}, edge: null, points: [[t0, 4], [t1, 4], [t2, 4]] },
+        // t0: 60_000 ms / (300_000 ms * 4) = 5% of host CPU; t2: 200_000 ms = 16.67% > 10% host -> omit breakdown!
+        { name: "core_cpu_ms", labels: {}, edge: null, points: [[t0, 60_000], [t1, 60_000], [t2, 200_000]] },
+        { name: "core_host_mem_size", labels: {}, edge: null, points: [[t0, 8192 * MIB], [t1, null], [t2, 8192 * MIB]] },
+        { name: "core_host_mem_available", labels: {}, edge: null, points: [[t0, 6192 * MIB], [t1, 6192 * MIB], [t2, 6192 * MIB]] },
+        { name: "core_rss", labels: {}, edge: null, points: [[t0, 200 * MIB], [t1, 200 * MIB], [t2, null]] },
+        { name: "core_cgroup_mem_limit", labels: {}, edge: null, points: [[t0, 1024 * MIB], [t2, 1024 * MIB]] },
+        { name: "core_disk_size", labels: {}, edge: null, points: [[t0, 100 * GIB], [t1, null], [t2, 100 * GIB]] },
+        { name: "core_disk_free", labels: {}, edge: null, points: [[t0, 70 * GIB], [t1, 70 * GIB], [t2, 70 * GIB]] },
+        { name: "core_disk_used", labels: {}, edge: null, points: [[t0, 5 * GIB], [t1, 5 * GIB], [t2, 5 * GIB]] },
+      ],
+    );
+
+    const res = buildCoreResources(chart, intervals);
+    expect(res.containerMemLimitBytes).toBe(1024 * MIB);
+    expect(res.cpuCount).toBe(4);
+    expect(res.diskSizeBytes).toBe(100 * GIB);
+    expect(res.diskFreeBytes).toBe(70 * GIB);
+    expect(res.diskUsedBytes).toBe(5 * GIB);
+
+    // Step 0: full breakdown across CPU (5% Core + 20% Other = 25%), Memory (200 + 1800 = 2000 MiB), Disk (5 + 25 = 30 GiB).
+    expect(res.points[0]?.cpu).toEqual({
+      total: 25,
+      parts: [["mint", 5, "Picket Core"], ["blue-fill", 20, "Other"]],
+    });
+    expect(res.points[0]?.memory).toEqual({
+      total: 2000,
+      parts: [["mint", 200, "Picket Core"], ["blue-fill", 1800, "Other"]],
+    });
+    expect(res.points[0]?.disk).toEqual({
+      total: 30,
+      parts: [["mint", 5, "Picket Core"], ["blue-fill", 25, "Other"]],
+    });
+
+    // Step 1: unknown host totals -> gaps (total: null) even though process values exist.
+    expect(res.points[1]?.cpu.total).toBeNull();
+    expect(res.points[1]?.memory.total).toBeNull();
+    expect(res.points[1]?.disk?.total).toBeNull();
+
+    // Step 2: CPU process exceeds host total -> omitted breakdown; Memory process absent -> omitted breakdown.
+    expect(res.points[2]?.cpu).toEqual({ total: 10, parts: [["sub", 10, "Host"]], note: "Breakdown unavailable" });
+    expect(res.points[2]?.memory).toEqual({ total: 2000, parts: [["sub", 2000, "Host"]], note: "Breakdown unavailable" });
+  });
+
+  it("builds gateway cache hit ratios, latency percentiles, CPU/memory breakdowns, and distinguishes zero-lookup intervals from gaps", () => {
+    const t0 = 1_700_000_000;
+    const t1 = t0 + 60;
+    const t2 = t0 + 120;
+    const intervals = [
+      { time: t0 * 1000, end: t1 * 1000 },
+      { time: t1 * 1000, end: t2 * 1000 },
+      { time: t2 * 1000, end: (t2 + 60) * 1000 },
+    ];
+    const chart = makeChart(
+      60,
+      [
+        { name: "cache_hits", labels: {}, edge: "e-home", points: [[t0, 75], [t1, 0], [t2, null]] },
+        { name: "cache_misses", labels: {}, edge: "e-home", points: [[t0, 25], [t1, 0], [t2, null]] },
+        { name: "latency_us.p50", labels: {}, edge: "e-home", points: [[t0, 1250], [t1, null], [t2, null]] },
+        { name: "latency_us.p99", labels: {}, edge: "e-home", points: [[t0, 18500], [t1, null], [t2, null]] },
+        { name: "host_cpu_busy_ratio", labels: {}, edge: "e-home", points: [[t0, 0.2], [t1, 0.2], [t2, null]] },
+        { name: "host_cpu_count", labels: {}, edge: "e-home", points: [[t0, 2], [t1, 2], [t2, null]] },
+        // 6_000 ms / (60_000 * 2) = 5%, helper 1_200 ms = 1% -> Other 14%.
+        { name: "cpu_ms.edge", labels: {}, edge: "e-home", points: [[t0, 6_000], [t1, 6_000], [t2, null]] },
+        { name: "cpu_ms.helper", labels: {}, edge: "e-home", points: [[t0, 1_200], [t1, null], [t2, null]] },
+        { name: "host_mem_size", labels: {}, edge: "e-home", points: [[t0, 2048 * MIB], [t1, 2048 * MIB], [t2, null]] },
+        { name: "mem_available", labels: {}, edge: "e-home", points: [[t0, 1048 * MIB], [t1, 1048 * MIB], [t2, null]] },
+        { name: "rss", labels: {}, edge: "e-home", points: [[t0, 200 * MIB], [t1, 200 * MIB], [t2, null]] },
+        { name: "cgroup_mem.helper_rss", labels: {}, edge: "e-home", points: [[t0, 20 * MIB], [t1, 20 * MIB], [t2, null]] },
+        // Fleet-wide (edge: null) lines must never be merged into a single gateway's readings.
+        { name: "host_cpu_busy_ratio", labels: {}, edge: null, points: [[t0, 0.99], [t1, 0.99], [t2, 0.99]] },
+      ],
+      {
+        boundaries: [
+          {
+            series: "rss",
+            kind: "limit",
+            label: "Memory limit",
+            direction: "above",
+            value: 512 * MIB,
+            unit: "bytes",
+            edge: "e-home",
+            alert_kind: null,
+            delay_s: null,
+            recovers: null,
+            source: "edge_report",
+            as_of: "current",
+          },
+        ],
+      },
+    );
+
+    const p50 = buildEdgePerformance(chart, "e-home", intervals, { tail: false });
+    expect(p50.overallHitRate).toBe(75);
+    expect(p50.totalHits).toBe(75);
+    expect(p50.totalLookups).toBe(100);
+    expect(p50.lastLatency).toEqual({ time: t0 * 1000, ms: 1.25 });
+    expect(p50.containerMemLimitBytes).toBe(512 * MIB);
+    // t1 had 0 hits and 0 misses -> not a missing gap, marked noLookups=true.
+    expect(p50.points[1]?.noLookups).toBe(true);
+    expect(p50.points[1]?.hits).toBe(0);
+    expect(p50.points[2]?.noLookups).toBe(false);
+    expect(p50.points[2]?.hits).toBeNull();
+    // CPU breakdown at t0 (5 + 1 + 14 = 20), omitted at t1 because helper CPU absent, gap at t2.
+    expect(p50.points[0]?.cpu).toEqual({
+      total: 20,
+      parts: [["mint", 5, "Picket Edge"], ["violet", 1, "Firewall helper"], ["blue-fill", 14, "Other"]],
+    });
+    expect(p50.points[1]?.cpu.note).toBe("Breakdown unavailable");
+    expect(p50.points[2]?.cpu.total).toBeNull();
+    // Memory breakdown at t0 (200 + 20 + 780 = 1000 MiB).
+    expect(p50.points[0]?.memory).toEqual({
+      total: 1000,
+      parts: [["mint", 200, "Picket Edge"], ["violet", 20, "Firewall helper"], ["blue-fill", 780, "Other"]],
+    });
+
+    const p99 = buildEdgePerformance(chart, "e-home", intervals, { tail: true });
+    expect(p99.lastLatency).toEqual({ time: t0 * 1000, ms: 18.5 });
+  });
+
+  it("maps Overview DNS totals without fractional rounding drift, ignores in-progress tail steps, and preserves gaps", () => {
+    const t0 = 1_700_000_000;
+    const t1 = t0 + 300;
+    const t2 = t0 + 600;
+    const t3 = t0 + 900;
+    const dnsChart = makeChart(
+      300,
+      [
+        // Fractional counter splits sum cleanly without per-step rounding drift; t3 is in progress.
+        { name: "queries", labels: {}, edge: null, points: [[t0, 100.4], [t1, null], [t2, 50.4], [t3, null]] },
+        { name: "by_decision.allow", labels: {}, edge: null, points: [[t0, 80.4], [t1, null], [t2, 45.4], [t3, null]] },
+        { name: "by_decision.block", labels: {}, edge: null, points: [[t0, 20], [t1, null], [t2, 5], [t3, null]] },
+      ],
+      {
+        range: {
+          from: new Date(t0 * 1000).toISOString(),
+          to: new Date(t3 * 1000 + 30_000).toISOString(),
+          step_s: 300,
+          retained_from: null,
+          clipped: false,
+          complete: true,
+          incomplete_reason: null,
+        },
+      },
+    );
+    const dns = buildOverviewDnsMetrics(dnsChart, undefined, { now: t3 * 1000 + 30_000 });
+    expect(dns.points).toHaveLength(3);
+    expect(dns.hasSamples).toBe(true);
+    expect(dns.hasGaps).toBe(true);
+    expect(dns.stale).toBe(false);
+    // Raw sums: 150.8 -> 151, 125.8 -> 126 (per-step rounding would have produced 150 and 125).
+    expect(dns.totals).toEqual({ total: 151, allowed: 126, blocked: 25, refused: 0, failed: 0, rewritten: 0 });
+    expect(dns.points[1]?.total).toBeNull();
+
+    const changeChart = makeChart(
+      300,
+      [
+        { name: "feed_records_added", labels: { feed: "f1", type: "dns" }, edge: null, points: [[t0, 10], [t1, null], [t2, 3]] },
+        { name: "feed_records_added", labels: { feed: "f2", type: "dns" }, edge: null, points: [[t0, 5], [t1, null], [t2, 0]] },
+        { name: "feed_records_deleted", labels: { feed: "f1", type: "dns" }, edge: null, points: [[t0, 2], [t1, null], [t2, 1]] },
+      ],
+      {
+        range: {
+          from: new Date(t0 * 1000).toISOString(),
+          to: new Date((t2 + 300) * 1000).toISOString(),
+          step_s: 300,
+          retained_from: null,
+          clipped: false,
+          complete: true,
+          incomplete_reason: null,
+        },
+      },
+    );
+    const changes = buildOverviewRecordChanges(changeChart, undefined, { now: (t2 + 300) * 1000 });
+    expect(changes[0]).toMatchObject({ added: 15, removed: 2, changes: 17 });
+    expect("total" in changes[0]!).toBe(false);
+    expect(changes[1]).toMatchObject({ added: null, removed: null, changes: null });
+    expect(changes[2]).toMatchObject({ added: 3, removed: 1, changes: 4 });
+  });
+});
+
+describe("summarizeLogDelivery", () => {
+  const intervals = [
+    { time: 1_700_000_000_000, end: 1_700_000_300_000 },
+    { time: 1_700_000_300_000, end: 1_700_000_600_000 },
+  ];
+
+  it("reports zero losses when Core and every registered edge reported with no drop series", () => {
+    const chart: Pick<Chart, "step_s" | "series"> = {
+      step_s: 300,
+      series: [
+        {
+          name: "core_rss",
+          labels: {},
+          edge: null,
+          points: [
+            [1_700_000_000, 64_000_000],
+            [1_700_000_300, 64_000_000],
+          ],
+        },
+        {
+          name: "queries",
+          labels: {},
+          edge: "e-home",
+          points: [
+            [1_700_000_000, 12],
+            [1_700_000_300, 15],
+          ],
+        },
+      ],
+    };
+    const res = summarizeLogDelivery(chart, intervals, ["e-home"]);
+    expect(res.gap).toBeUndefined();
+    expect(res.lost).toBe(0);
+    expect(res.missingEdgeIds).toEqual([]);
+  });
+
+  it("flags stale/incomplete gaps when a registered edge drops out even with zero drop series", () => {
+    const chart: Pick<Chart, "step_s" | "series"> = {
+      step_s: 300,
+      series: [
+        {
+          name: "core_rss",
+          labels: {},
+          edge: null,
+          points: [
+            [1_700_000_000, 64_000_000],
+            [1_700_000_300, 64_000_000],
+          ],
+        },
+        {
+          name: "queries",
+          labels: {},
+          edge: "e-home",
+          points: [
+            [1_700_000_000, 12],
+            [1_700_000_300, null],
+          ],
+        },
+      ],
+    };
+    const res = summarizeLogDelivery(chart, intervals, ["e-home"]);
+    expect(res.gap).toBe("Stale data");
+    expect(res.lost).toBeNull();
+    expect(res.missingEdgeIds).toEqual(["e-home"]);
+  });
+
+  it("sums log_dropped and logs.dropped across edges when all readings are complete", () => {
+    const chart: Pick<Chart, "step_s" | "series"> = {
+      step_s: 300,
+      series: [
+        {
+          name: "core_rss",
+          labels: {},
+          edge: null,
+          points: [
+            [1_700_000_000, 64_000_000],
+            [1_700_000_300, 64_000_000],
+          ],
+        },
+        {
+          name: "queries",
+          labels: {},
+          edge: "e-home",
+          points: [
+            [1_700_000_000, 12],
+            [1_700_000_300, 15],
+          ],
+        },
+        {
+          name: "log_dropped",
+          labels: { reason: "invalid" },
+          edge: "e-home",
+          points: [
+            [1_700_000_000, 2],
+            [1_700_000_300, 0],
+          ],
+        },
+        {
+          name: "logs.dropped",
+          labels: { reason: "spool_full" },
+          edge: "e-home",
+          points: [
+            [1_700_000_000, 0],
+            [1_700_000_300, 5],
+          ],
+        },
+      ],
+    };
+    const res = summarizeLogDelivery(chart, intervals, ["e-home"]);
+    expect(res.gap).toBeUndefined();
+    expect(res.lost).toBe(7);
+    expect(res.lines).toHaveLength(2);
+  });
+
+  it("does not report false gaps before an edge existed, for never-seen edges, or after an edge was deleted", () => {
+    const three = [
+      { time: 1_700_000_000_000, end: 1_700_000_300_000 },
+      { time: 1_700_000_300_000, end: 1_700_000_600_000 },
+      { time: 1_700_000_600_000, end: 1_700_000_900_000 },
+    ];
+    const chart: Pick<Chart, "step_s" | "series"> = {
+      step_s: 300,
+      series: [
+        {
+          name: "core_rss",
+          labels: {},
+          edge: null,
+          points: [
+            [1_700_000_000, 64_000_000],
+            [1_700_000_300, 64_000_000],
+            [1_700_000_600, 64_000_000],
+          ],
+        },
+        {
+          name: "queries",
+          labels: {},
+          edge: "e-new",
+          points: [
+            [1_700_000_300, 4],
+            [1_700_000_600, 8],
+          ],
+        },
+        {
+          name: "queries",
+          labels: {},
+          edge: "e-deleted",
+          points: [
+            [1_700_000_000, 9],
+            [1_700_000_300, 7],
+          ],
+        },
+        {
+          name: "log_dropped",
+          labels: { reason: "too_old" },
+          edge: "e-new",
+          points: [[1_700_000_600, 3]],
+        },
+      ],
+    };
+
+    const res = summarizeLogDelivery(chart, three, [
+      {
+        id: "e-new",
+        createdAt: new Date(1_700_000_300_000).toISOString(),
+        lastSeen: new Date(1_700_000_900_000).toISOString(),
+      },
+      { id: "e-never", createdAt: new Date(1_700_000_000_000).toISOString(), lastSeen: null },
+    ]);
+    expect(res.gap).toBeUndefined();
+    expect(res.lost).toBe(3);
+    expect(res.missingEdgeIds).toEqual([]);
+  });
+
+  it("never accepts a drop line as Core presence when core_rss and core_disk_used are absent", () => {
+    const chart: Pick<Chart, "step_s" | "series"> = {
+      step_s: 300,
+      series: [
+        {
+          name: "logs.dropped",
+          labels: { reason: "spool_full" },
+          edge: "e-home",
+          points: [
+            [1_700_000_000, 0],
+            [1_700_000_300, 0],
+          ],
+        },
+        {
+          name: "queries",
+          labels: {},
+          edge: "e-home",
+          points: [
+            [1_700_000_000, 10],
+            [1_700_000_300, 12],
+          ],
+        },
+      ],
+    };
+    const res = summarizeLogDelivery(chart, intervals, ["e-home"]);
+    expect(res.gap).toBe("Data unavailable");
+    expect(res.lost).toBeNull();
+  });
+
+  it("accepts core_disk_used as Core presence fallback when core_rss is absent", () => {
+    const chart: Pick<Chart, "step_s" | "series"> = {
+      step_s: 300,
+      series: [
+        {
+          name: "core_disk_used",
+          labels: {},
+          edge: null,
+          points: [
+            [1_700_000_000, 1024],
+            [1_700_000_300, 1024],
+          ],
+        },
+        {
+          name: "queries",
+          labels: {},
+          edge: "e-home",
+          points: [
+            [1_700_000_000, 10],
+            [1_700_000_300, 12],
+          ],
+        },
+      ],
+    };
+    const res = summarizeLogDelivery(chart, intervals, ["e-home"]);
+    expect(res.gap).toBeUndefined();
+    expect(res.lost).toBe(0);
+  });
+});

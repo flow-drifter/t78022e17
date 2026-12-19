@@ -83,10 +83,12 @@ test("embedded live UI completes first login, short password setup, theme save, 
     if (message.type() === "error") errors.push(message.text());
   });
   page.on("response", (res) => {
+    const url = new URL(res.url());
     if (res.status() === 401) {
-      status401.push(`${res.request().method()} ${new URL(res.url()).pathname}`);
+      status401.push(`${res.request().method()} ${url.pathname}`);
     } else if (res.status() === 422) {
-      status422.push(`${res.request().method()} ${new URL(res.url()).pathname}`);
+      const historicalTag = url.searchParams.get("from")?.startsWith("2020-01-01") ? " (outside retention)" : "";
+      status422.push(`${res.request().method()} ${url.pathname}${historicalTag}`);
     }
   });
   page.on("websocket", (ws) => wsUrls.push(ws.url()));
@@ -227,7 +229,65 @@ test("embedded live UI completes first login, short password setup, theme save, 
   await bundleTab.close();
   assert.equal(await page.locator(".inspector").count(), 0);
 
-  // 5. Real Core Diagnostics and Alerts load cleanly, and supported/unavailable routes render honestly.
+  // 5. Real Core Overview telemetry, System status, Clients, Profiles, Diagnostics, and Alerts load cleanly.
+  await page.goto(core.adminUrl + "/");
+  await page.getByRole("heading", { name: "Overview" }).waitFor();
+  await page.getByRole("heading", { name: /DNS activity/ }).waitFor();
+  await page.getByRole("heading", { name: "Record changes" }).waitFor();
+  await page.getByRole("heading", { name: "Devices & profiles" }).waitFor();
+
+  // Switch time range preset and confirm URL + real metrics query succeed with zero 4xx/5xx.
+  const presetMetrics = page.waitForResponse(
+    (res) =>
+      res.request().method() === "GET" &&
+      new URL(res.url()).pathname === "/api/ui/v1/metrics" &&
+      new URL(res.url()).searchParams.has("from") &&
+      new URL(res.url()).searchParams.has("to") &&
+      res.status() === 200,
+  );
+  await page.getByRole("button", { name: "Time range" }).click();
+  await page.getByRole("button", { name: "Last 6 hours" }).click();
+  await presetMetrics;
+  assert.match(page.url(), /window=6h/);
+
+  // Navigate to System status and verify Core resources, queues, delivery, and catalogue thresholds load against Core.
+  const queuesRes = page.waitForResponse(
+    (res) =>
+      res.request().method() === "GET" &&
+      new URL(res.url()).pathname === "/api/ui/v1/queues" &&
+      new URL(res.url()).searchParams.has("from") &&
+      new URL(res.url()).searchParams.has("to") &&
+      res.status() === 200,
+  );
+  await page.goto(core.adminUrl + "/health?window=6h");
+  await page.getByRole("heading", { name: "System status" }).waitFor();
+  await queuesRes;
+  await page.getByText("Resource usage", { exact: true }).waitFor();
+  await page.getByText("Background jobs", { exact: true }).waitFor();
+  await page.getByText("Storage", { exact: true }).waitFor();
+  await page.getByText("Alert thresholds & delays", { exact: true }).waitFor();
+
+  // Navigating to a non-time-scoped page does not leak ?window=6h into its URL.
+  await page.getByRole("link", { name: /^Alerts/ }).first().click();
+  await page.getByRole("heading", { name: "Alerts" }).waitFor();
+  assert.equal(new URL(page.url()).searchParams.has("window"), false);
+
+  // Explicit custom historical range older than retention triggers real Core 422 range_not_retained and recovers on Reset.
+  await page.goto(
+    core.adminUrl + "/health?from=2020-01-01T00:00:00.000Z&to=2020-01-01T02:00:00.000Z",
+  );
+  await page.getByRole("heading", { name: "System status" }).waitFor();
+  await page.getByText("Outside retained history").first().waitFor();
+  await page.getByRole("button", { name: "Reset to last 24 hours" }).first().click();
+  await page.getByText("Outside retained history").first().waitFor({ state: "detached" });
+
+  await page.goto(core.adminUrl + "/clients");
+  await page.getByRole("heading", { name: "Client Devices" }).waitFor();
+  assert.equal(await page.locator("tbody .time-trigger").count(), 0);
+
+  await page.goto(core.adminUrl + "/profiles");
+  await page.getByRole("heading", { name: "Profiles" }).waitFor();
+
   await page.goto(core.adminUrl + "/diagnostics/core");
   await page.getByRole("heading", { name: "Diagnostics" }).waitFor();
   await page.locator(".log-lines tbody tr").first().waitFor();
@@ -275,8 +335,8 @@ test("embedded live UI completes first login, short password setup, theme save, 
   await page.getByRole("heading", { name: "Overview" }).waitFor();
   assert.equal(await page.locator("a .time-trigger").count(), 0);
 
-  await page.goto(core.adminUrl + "/profiles");
-  await page.getByText("Profiles is not connected yet").waitFor();
+  await page.goto(core.adminUrl + "/networks");
+  await page.getByText("Networks is not connected yet").waitFor();
 
   await page.goto(core.adminUrl + "/does-not-exist");
   await page.getByRole("heading", { name: "Page not found", level: 1 }).waitFor();
@@ -297,9 +357,18 @@ test("embedded live UI completes first login, short password setup, theme save, 
   await page.locator('html[data-theme="dark"]').waitFor();
 
   // Only the expected 401s (initial unauthenticated GET /session + intentional wrong-password POST /session)
-  // and the expected 422 (intentional invalid session_idle PUT /settings validated by Core) should appear.
+  // and the expected 422s (intentional invalid PUT /settings + intentional out-of-retention 2020 /metrics & /queues)
+  // should appear.
   assert.deepEqual(status401, ["GET /api/ui/v1/session", "POST /api/ui/v1/session"]);
-  assert.deepEqual(status422, ["PUT /api/ui/v1/settings"]);
+  const unique422 = new Set(status422);
+  assert.deepEqual(
+    unique422,
+    new Set([
+      "PUT /api/ui/v1/settings",
+      "GET /api/ui/v1/metrics (outside retention)",
+      "GET /api/ui/v1/queues (outside retention)",
+    ]),
+  );
   const unexpectedErrors = errors.filter((e) => !/status of (401|422) \(/.test(e));
   assert.deepEqual(unexpectedErrors, []);
 });

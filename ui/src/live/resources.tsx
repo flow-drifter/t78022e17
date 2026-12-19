@@ -13,14 +13,26 @@ import {
   LinkRow,
   ListSearch,
   Note,
+  Panels,
   QuickActions,
   Section,
   State,
   UnavailableAction,
   type FactRow,
 } from "../../console/primitives";
-import { bundlePurpose, fmt, lowerLabel, pages, type Go, type LinkProps, type Page } from "../../console/routes";
+import {
+  bundlePurpose,
+  fmt,
+  lowerLabel,
+  pages,
+  type Go,
+  type LinkProps,
+  type Page,
+  type SelectTab,
+} from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
+import type { TimeSpan } from "../../console/time-span";
+import { LiveEdgeActivity, LiveEdgePerformance } from "./edge-telemetry";
 
 function connectionBadgeTone(tone: string): string {
   if (tone === "ok") return "green";
@@ -132,7 +144,7 @@ export function LiveEdgesPage({
   );
 }
 
-function EdgeActivationFailureSection({ failure, go }: { failure: ActivationFailure; go: Go }) {
+function EdgeActivationFailureSection({ failure, go }: Readonly<{ failure: ActivationFailure; go: Go }>) {
   const rows: FactRow[] = [];
   if (failure.component) rows.push({ label: "Component", value: escapeControl(failure.component) });
   if (failure.id) rows.push({ label: "Resource", value: escapeControl(failure.id) });
@@ -186,12 +198,12 @@ function EdgeStatusDetails({
   online,
   status,
   go,
-}: {
+}: Readonly<{
   edgeId: string;
   online: boolean;
   status: EdgeStatusView;
   go: Go;
-}) {
+}>) {
   const rel = releaseOf(status);
   const conditions = conditionsOf(status.conditions);
   const activation = status.activation;
@@ -285,14 +297,73 @@ function EdgeStatusDetails({
   );
 }
 
-export function LiveEdgeInspector({ edgeId, go, dismiss }: { edgeId: string; go: Go; dismiss: () => void }) {
+export function LiveEdgeInspector({
+  edgeId,
+  tab,
+  setTab,
+  range,
+  onRangeChange,
+  go,
+  dismiss,
+}: Readonly<{
+  edgeId: string;
+  tab: string;
+  setTab: SelectTab;
+  range: TimeSpan;
+  onRangeChange: (next: TimeSpan) => void;
+  go: Go;
+  dismiss: () => void;
+}>) {
   const edgesQuery = useEdges();
   const statusQuery = useEdgeStatus(edgeId);
   const edge = edgesQuery.data?.find((e) => e.id === edgeId);
   const status = statusQuery.data;
   const conn = connectionWords(status?.online ?? edge?.status?.online, status?.last_seen ?? edge?.status?.last_seen);
   const online = status?.online ?? edge?.status?.online ?? false;
+  const hasReported = Boolean(status?.last_seen ?? edge?.status?.last_seen ?? online);
   const displayName = escapeControl(edge?.name || status?.name || edgeId);
+
+  const overviewContent = (
+    <>
+      <Identity icon={<Router size={22} />} title={displayName}>
+        <State tone={connectionBadgeTone(conn.tone)}>{conn.word}</State>
+        {status?.last_seen && <> · {relativeTime(status.last_seen)}</>}
+      </Identity>
+
+      {statusQuery.error && (
+        <Note severity="critical" title="Could not load gateway status">
+          <p>{errorMessage(statusQuery.error)}</p>
+          <div className="live-banner-actions">
+            <button type="button" className="action secondary" onClick={() => void statusQuery.refetch()}>
+              Retry
+            </button>
+          </div>
+        </Note>
+      )}
+
+      {statusQuery.isPending && !status && <p>Loading gateway status…</p>}
+
+      {status && <EdgeStatusDetails edgeId={edgeId} online={online} status={status} go={go} />}
+
+      <Section title="Diagnostics">
+        <LinkRow
+          go={go}
+          page="diagnostics"
+          id={online ? edgeId : "core"}
+          search={online ? "" : edgeId}
+          label={online ? "Open gateway logs" : "Search Core logs for this gateway"}
+          meta="Diagnostics"
+          icon={<ScrollText size={16} />}
+        />
+      </Section>
+
+      <QuickActions>
+        <UnavailableAction reason="Gateway configuration changes are not connected yet.">
+          Edit gateway
+        </UnavailableAction>
+      </QuickActions>
+    </>
+  );
 
   return (
     <>
@@ -303,45 +374,40 @@ export function LiveEdgeInspector({ edgeId, go, dismiss }: { edgeId: string; go:
         </button>
       </div>
       <div className="panel-body">
-        <div className="tab-body">
-          <Identity icon={<Router size={22} />} title={displayName}>
-            <State tone={connectionBadgeTone(conn.tone)}>{conn.word}</State>
-            {status?.last_seen && <> · {relativeTime(status.last_seen)}</>}
-          </Identity>
-
-          {statusQuery.error && (
-            <Note severity="critical" title="Could not load gateway status">
-              <p>{errorMessage(statusQuery.error)}</p>
-              <div className="live-banner-actions">
-                <button type="button" className="action secondary" onClick={() => void statusQuery.refetch()}>
-                  Retry
-                </button>
-              </div>
-            </Note>
-          )}
-
-          {statusQuery.isPending && !status && <p>Loading gateway status…</p>}
-
-          {status && <EdgeStatusDetails edgeId={edgeId} online={online} status={status} go={go} />}
-
-          <Section title="Diagnostics">
-            <LinkRow
-              go={go}
-              page="diagnostics"
-              id={online ? edgeId : "core"}
-              search={online ? "" : edgeId}
-              label={online ? "Open gateway logs" : "Search Core logs for this gateway"}
-              meta="Diagnostics"
-              icon={<ScrollText size={16} />}
-            />
-          </Section>
-
-          <QuickActions>
-            <UnavailableAction reason="Gateway configuration changes are not connected yet.">
-              Edit gateway
-            </UnavailableAction>
-          </QuickActions>
-        </div>
+        <Panels
+          tab={tab}
+          setTab={setTab}
+          items={[
+            { label: "Overview", content: overviewContent },
+            {
+              label: "Activity",
+              content: (
+                <LiveEdgeActivity
+                  edgeId={edgeId}
+                  edge={edge}
+                  edgesLoading={edgesQuery.isPending}
+                  edgesError={edgesQuery.error}
+                  onRetryEdges={() => void edgesQuery.refetch()}
+                  range={range}
+                  onRangeChange={onRangeChange}
+                  go={go}
+                />
+              ),
+            },
+            {
+              label: "Performance",
+              content: (
+                <LiveEdgePerformance
+                  edgeId={edgeId}
+                  online={online}
+                  hasReported={hasReported}
+                  range={range}
+                  onRangeChange={onRangeChange}
+                />
+              ),
+            },
+          ]}
+        />
       </div>
     </>
   );
@@ -448,7 +514,7 @@ function BundleInspectorBody({
   isError,
   error,
   onRetry,
-}: {
+}: Readonly<{
   bundleId: string;
   bundle: BundleDef | undefined;
   status: BundleStatus | undefined;
@@ -456,7 +522,7 @@ function BundleInspectorBody({
   isError: boolean;
   error: unknown;
   onRetry: () => void;
-}) {
+}>) {
   if (isPending) return <p>Loading bundle…</p>;
   if (isError && !bundle) {
     return (
@@ -518,7 +584,7 @@ function BundleInspectorBody({
   );
 }
 
-export function LiveBundleInspector({ bundleId, dismiss }: { bundleId: string; dismiss: () => void }) {
+export function LiveBundleInspector({ bundleId, dismiss }: Readonly<{ bundleId: string; dismiss: () => void }>) {
   const bundlesQuery = useEntities("bundles");
   const statusesQuery = useBundleStatuses();
   const bundle = bundlesQuery.data?.find((b) => b.id === bundleId);
@@ -639,7 +705,7 @@ export function LiveLookupsPage({
   );
 }
 
-export function LiveLookupInspector({ providerId, dismiss }: { providerId: string; dismiss: () => void }) {
+export function LiveLookupInspector({ providerId, dismiss }: Readonly<{ providerId: string; dismiss: () => void }>) {
   const providersQuery = useEntities("lookup-providers");
   const provider = providersQuery.data?.find((p) => p.id === providerId);
 
@@ -715,7 +781,7 @@ export function LiveLookupInspector({ providerId, dismiss }: { providerId: strin
   );
 }
 
-export function UnavailablePage({ page, go }: { page: Page; go: Go }) {
+export function UnavailablePage({ page, go }: Readonly<{ page: Page; go: Go }>) {
   return (
     <div className="live-scroll">
       <div className="unavailable-page">
@@ -743,7 +809,7 @@ export function UnavailablePage({ page, go }: { page: Page; go: Go }) {
   );
 }
 
-export function NotFoundPage({ path, go }: { path: string; go: Go }) {
+export function NotFoundPage({ path, go }: Readonly<{ path: string; go: Go }>) {
   return (
     <div className="live-scroll">
       <div className="unavailable-page">

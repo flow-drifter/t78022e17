@@ -1,0 +1,564 @@
+import { useMemo, useState, type ReactNode } from "react";
+import { useEntities } from "@/api/queries/entities";
+import { useMetricsRange } from "@/api/queries/metrics";
+import { useLogsPage, useLogTotals, type LogTotalsView } from "@/api/queries/telemetry";
+import type { ChartLine, EdgeView, LogRecord, TopItem } from "@/api/types";
+import {
+  buildEdgePerformance,
+  chartIntervals,
+  EDGE_PERFORMANCE_SERIES,
+  metricsRangeParams,
+} from "@/features/status/metrics";
+import { escapeControl } from "@/lib/text";
+import { ChartFilters, ChartTotal, decisionColours } from "../../console/chart-filters";
+import { ChartBars, type ChartPart, type ChartPoint } from "../../console/charts";
+import { FactList, LinkRow, Note, Section, State } from "../../console/primitives";
+import { EdgePerformanceView } from "../../console/resource-charts";
+import { fmt, names, type Go } from "../../console/routes";
+import { relativeTime, timestamp } from "../../console/time";
+import { rangeLabel, tickTime, type TimeSpan } from "../../console/time-span";
+import { ClippedRangeNote, RangeErrorNote } from "./time-range";
+
+const DECISION_ORDER = [
+  { key: "allow", label: "Allowed", colour: "blue", bar: "blue-fill" },
+  { key: "block", label: "Blocked", colour: "red", bar: "coral" },
+  { key: "refused", label: "Refused", colour: "amber", bar: "gold" },
+  { key: "servfail", label: "Failed", colour: "violet", bar: "violet" },
+  { key: "rewrite", label: "Rewritten", colour: "teal", bar: "teal" },
+] as const;
+
+function recordLinePoints(
+  line: ChartLine,
+  rangeEndMs: number,
+  timestamps: Set<number>,
+  byDecision: Map<string, Map<number, number | null>>,
+): void {
+  const decision = line.labels.decision;
+  if (!decision) return;
+  let map = byDecision.get(decision);
+  if (!map) {
+    map = new Map();
+    byDecision.set(decision, map);
+  }
+  for (const [ts, val] of line.points) {
+    // Clamp to the half-open [from, to) range so an exact step-boundary `to` does not add an extra bucket.
+    if (ts * 1000 >= rangeEndMs) continue;
+    timestamps.add(ts);
+    if (val !== null && Number.isFinite(val)) {
+      map.set(ts, (map.get(ts) ?? 0) + val);
+    } else if (!map.has(ts)) {
+      map.set(ts, null);
+    }
+  }
+}
+
+function buildDecisionPointAt(
+  ts: number,
+  stepMs: number,
+  byDecision: ReadonlyMap<string, ReadonlyMap<number, number | null>>,
+  activeDecisions: readonly (typeof DECISION_ORDER)[number][],
+): ChartPoint {
+  const parts: ChartPart[] = [];
+  let total = 0;
+  for (const item of activeDecisions) {
+    const map = byDecision.get(item.key);
+    if (!map?.has(ts)) continue;
+    const v = map.get(ts);
+    if (v === null || v === undefined) {
+      return { time: ts * 1000, end: ts * 1000 + stepMs, total: null, parts: [], missing: true };
+    }
+    const count = Math.round(v);
+    total += count;
+    parts.push([item.bar, count, item.label]);
+  }
+  return { time: ts * 1000, end: ts * 1000 + stepMs, total, parts };
+}
+
+export function buildDecisionLinePoints(
+  lines: readonly ChartLine[],
+  stepS: number,
+  range: TimeSpan,
+  selectedLabels: readonly string[],
+): ChartPoint[] {
+  const stepMs = Math.max(1, stepS) * 1000;
+  const timestamps = new Set<number>();
+  const byDecision = new Map<string, Map<number, number | null>>();
+  for (const line of lines) {
+    recordLinePoints(line, range.to, timestamps, byDecision);
+  }
+  const sorted = [...timestamps].sort((a, b) => a - b);
+  if (sorted.length === 0) {
+    const start = Math.floor(range.from / stepMs) * stepMs;
+    const end = Math.ceil(range.to / stepMs) * stepMs;
+    const count = Math.max(1, Math.min(288, Math.round((end - start) / stepMs)));
+    return Array.from({ length: count }, (_, i) => ({
+      time: start + i * stepMs,
+      end: start + (i + 1) * stepMs,
+      total: 0,
+      parts: [],
+    }));
+  }
+  const activeDecisions =
+    selectedLabels.length > 0 ? DECISION_ORDER.filter((item) => selectedLabels.includes(item.label)) : DECISION_ORDER;
+  return sorted.map((ts) => buildDecisionPointAt(ts, stepMs, byDecision, activeDecisions));
+}
+
+function classifyLogTotalsRetention(
+  totals: Pick<LogTotalsView, "from" | "to">,
+  range: TimeSpan,
+): "expired" | "clipped" | "full" {
+  const fromMs = Date.parse(totals.from);
+  const toMs = Date.parse(totals.to);
+  if (!Number.isFinite(fromMs) || !Number.isFinite(toMs)) return "full";
+  if (fromMs >= toMs) return "expired";
+  if (fromMs - range.from > 60_000) return "clipped";
+  return "full";
+}
+
+export function LiveDecisionSummary({
+  totals,
+  range,
+  summaryLabel,
+}: Readonly<{
+  totals: Pick<LogTotalsView, "total" | "by_decision" | "over_time" | "step_s" | "complete" | "from" | "to">;
+  range: TimeSpan;
+  summaryLabel: string;
+}>) {
+  const [selected, setSelected] = useState<string[]>([]);
+  const retentionState = useMemo(() => classifyLogTotalsRetention(totals, range), [totals, range]);
+  const countsByLabel = useMemo(() => {
+    const out = new Map<string, number>();
+    for (const item of DECISION_ORDER) {
+      out.set(item.label, totals.by_decision[item.key] ?? 0);
+    }
+    return out;
+  }, [totals.by_decision]);
+
+  const visibleTotal = useMemo(() => {
+    if (!selected.length) return totals.total;
+    return selected.reduce((sum, label) => sum + (countsByLabel.get(label) ?? 0), 0);
+  }, [selected, totals.total, countsByLabel]);
+
+  const blocked = totals.by_decision.block ?? 0;
+  const blockRate = totals.total > 0 ? ((100 * blocked) / totals.total).toFixed(1) + "%" : "—";
+  const points = useMemo(
+    () => buildDecisionLinePoints(totals.over_time, totals.step_s, range, selected),
+    [totals.over_time, totals.step_s, range, selected],
+  );
+  const first = points[0];
+  const last = points.at(-1);
+  const hasGaps = points.some((p) => p.missing || p.total === null);
+  const tick = tickTime(range);
+
+  if (retentionState === "expired") {
+    return (
+      <Note severity="warning" title="Outside retained query logs">
+        <p>Query logs for this range are no longer retained (oldest retained: {timestamp(totals.from)}).</p>
+      </Note>
+    );
+  }
+
+  return (
+    <>
+      {retentionState === "clipped" && (
+        <Note title="Showing retained query logs">
+          <p>Older query logs in this range are no longer retained. Showing from {timestamp(totals.from)}.</p>
+        </Note>
+      )}
+      {!totals.complete && (
+        <Note title="Partial log totals">
+          <p>Core reached its partition scan limit for this range; older records are omitted.</p>
+        </Note>
+      )}
+      <div className="chart-context">
+        <ChartTotal total={totals.total} visible={visibleTotal} />
+        <small>Block rate {blockRate}</small>
+      </div>
+      <ChartFilters
+        className="decision-figures figures panel-figures"
+        label="Filter by decision"
+        items={DECISION_ORDER.map(({ label, colour }) => ({ id: label, colour }))}
+        selected={selected}
+        onChange={setSelected}
+      >
+        {(label) => (
+          <>
+            <small>{label}</small>
+            <strong>{fmt(countsByLabel.get(label) ?? 0)}</strong>
+          </>
+        )}
+      </ChartFilters>
+      {hasGaps && (
+        <p className="amber">
+          {last?.missing || last?.total === null ? "Stale data" : "Incomplete data"} · Stripes mark missing readings.
+        </p>
+      )}
+      <ChartBars
+        unit="Queries"
+        summary={`${summaryLabel} (${rangeLabel(range)})`}
+        points={points}
+      />
+      {first && last && (
+        <div className="ticks">
+          <span>{timestamp(first.time, tick(first.time), { inline: true })}</span>
+          <span>{timestamp(last.end ?? range.to, tick(last.end ?? range.to), { inline: true })}</span>
+        </div>
+      )}
+    </>
+  );
+}
+
+function decisionLabelAndTone(decision: string): { label: string; tone: string } {
+  const label = names[decision] ?? decision;
+  const tone = decisionColours[label] ?? "gray";
+  return { label, tone };
+}
+
+export interface RecentQueriesPaging {
+  hasNextPage: boolean;
+  loading: boolean;
+  loadingMore: boolean;
+  onLoadMore: () => void;
+}
+
+export function LiveRecentQueriesSection({
+  records,
+  isPending,
+  error,
+  paging,
+  onRetry,
+  onResetRange,
+}: Readonly<{
+  records: readonly LogRecord[];
+  isPending: boolean;
+  error: unknown;
+  paging: RecentQueriesPaging;
+  onRetry: () => void;
+  onResetRange?: (next: TimeSpan) => void;
+}>) {
+  let body: ReactNode;
+  if (error && records.length === 0) {
+    body = (
+      <RangeErrorNote
+        error={error}
+        title="Could not load recent queries"
+        onRetry={onRetry}
+        onResetRange={onResetRange}
+      />
+    );
+  } else if (isPending && records.length === 0) {
+    body = <p>Loading recent queries…</p>;
+  } else if (records.length === 0) {
+    body = <p>No queries recorded in this time range.</p>;
+  } else {
+    body = (
+      <>
+        <div className="status-queues">
+          {records.map((rec) => {
+            const { label, tone } = decisionLabelAndTone(rec.decision);
+            const metaParts = [rec.qtype, rec.profile ? `profile ${escapeControl(rec.profile)}` : null].filter(Boolean);
+            return (
+              <div className="status-queue-row" key={rec.id}>
+                <div>
+                  <strong>{escapeControl(rec.qname)}</strong>
+                  <div>
+                    <small>
+                      {relativeTime(rec.ts)}
+                      {metaParts.length > 0 ? ` · ${metaParts.join(" · ")}` : ""}
+                    </small>
+                  </div>
+                </div>
+                <State tone={tone}>{label}</State>
+              </div>
+            );
+          })}
+        </div>
+        {Boolean(error) && (
+          <RangeErrorNote
+            error={error}
+            title="Could not load more queries"
+            onRetry={paging.onLoadMore}
+            onResetRange={onResetRange}
+          />
+        )}
+        {paging.hasNextPage && (
+          <div className="live-banner-actions">
+            <button
+              type="button"
+              className="action secondary"
+              disabled={paging.loading}
+              onClick={paging.onLoadMore}
+            >
+              {paging.loadingMore ? "Loading more…" : "Load more queries"}
+            </button>
+          </div>
+        )}
+      </>
+    );
+  }
+
+  return <Section title="Recent queries">{body}</Section>;
+}
+
+export function LiveTopDomainsSection({
+  requested,
+  blocked,
+}: Readonly<{
+  requested: readonly TopItem[];
+  blocked: readonly TopItem[];
+}>) {
+  const [showBlocked, setShowBlocked] = useState(false);
+  const items = showBlocked ? blocked : requested;
+  const emptyLabel = showBlocked ? "No blocked queries" : "No queries";
+  return (
+    <Section
+      title="Top domains"
+      action={
+        <fieldset className="segments domain-scope" aria-label="Top domains">
+          <button type="button" aria-pressed={!showBlocked} onClick={() => setShowBlocked(false)}>
+            Requested
+          </button>
+          <button type="button" aria-pressed={showBlocked} onClick={() => setShowBlocked(true)}>
+            Blocked
+          </button>
+        </fieldset>
+      }
+    >
+      {items.length > 0 ? (
+        <FactList
+          rows={items.slice(0, 10).map((item, idx) => ({
+            key: `${idx}:${item.key}`,
+            label: escapeControl(item.key),
+            value: fmt(item.count),
+          }))}
+        />
+      ) : (
+        <p>{emptyLabel} in this time range.</p>
+      )}
+    </Section>
+  );
+}
+
+export function LiveEdgeActivity({
+  edgeId,
+  edge,
+  edgesLoading = false,
+  edgesError,
+  onRetryEdges,
+  range,
+  onRangeChange,
+  go,
+}: Readonly<{
+  edgeId: string;
+  edge: EdgeView | undefined;
+  edgesLoading?: boolean;
+  edgesError?: unknown;
+  onRetryEdges?: () => void;
+  range: TimeSpan;
+  onRangeChange: (next: TimeSpan) => void;
+  go: Go;
+}>) {
+  const gatewayId = edge?.gateway_id ?? null;
+  const [clientTraffic, setClientTraffic] = useState(false);
+  const rangeParams = useMemo(() => metricsRangeParams(range), [range]);
+  const keepPrevious = Boolean(range.hours);
+  const ready = !edgesLoading && !(edgesError && !edge);
+
+  const scopeFilter = useMemo(() => {
+    if (!ready) return null;
+    if (!gatewayId) return { edge: edgeId };
+    return clientTraffic
+      ? { edge: edgeId, exclude_device: gatewayId }
+      : { edge: edgeId, device: gatewayId };
+  }, [ready, edgeId, gatewayId, clientTraffic]);
+
+  const totalsQuery = useLogTotals(scopeFilter ? { ...rangeParams, ...scopeFilter, most: true } : null, {
+    keepPrevious,
+  });
+  const logsQuery = useLogsPage(scopeFilter ? { ...rangeParams, ...scopeFilter } : null, { limit: 25 });
+  const profilesQuery = useEntities("profiles");
+
+  const profileNames = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of profilesQuery.data ?? []) {
+      if (p.id) map.set(p.id, escapeControl(p.name || p.id));
+    }
+    return map;
+  }, [profilesQuery.data]);
+
+  const records = useMemo(
+    () => (logsQuery.data?.pages ?? []).flatMap((p) => p.items),
+    [logsQuery.data],
+  );
+  const totals = totalsQuery.data;
+  const most = totals?.most ?? null;
+  const profilesUsed = most?.profiles ?? [];
+
+  if (edgesLoading && !edge) {
+    return (
+      <Section title="DNS activity" action={<small>{rangeLabel(range)}</small>}>
+        <p>Loading gateway details…</p>
+      </Section>
+    );
+  }
+  if (edgesError && !edge) {
+    return (
+      <Section title="DNS activity" action={<small>{rangeLabel(range)}</small>}>
+        <RangeErrorNote
+          error={edgesError}
+          title="Could not load gateway details"
+          onRetry={() => onRetryEdges?.()}
+          onResetRange={onRangeChange}
+        />
+      </Section>
+    );
+  }
+
+  let activityBody: ReactNode;
+  if (totalsQuery.error) {
+    activityBody = (
+      <RangeErrorNote
+        error={totalsQuery.error}
+        title="Could not load gateway DNS activity"
+        onRetry={() => void totalsQuery.refetch()}
+        onResetRange={onRangeChange}
+      />
+    );
+  } else if (totalsQuery.isPending || !totals) {
+    activityBody = <p>Loading gateway DNS activity…</p>;
+  } else {
+    activityBody = (
+      <LiveDecisionSummary
+        totals={totals}
+        range={range}
+        summaryLabel={clientTraffic ? "Client DNS requests" : "Gateway DNS activity"}
+      />
+    );
+  }
+
+  return (
+    <>
+      {gatewayId ? (
+        <fieldset className="segments traffic-scope" aria-label="DNS traffic">
+          <button type="button" aria-pressed={!clientTraffic} onClick={() => setClientTraffic(false)}>
+            Gateway’s own
+          </button>
+          <button type="button" aria-pressed={clientTraffic} onClick={() => setClientTraffic(true)}>
+            Client requests
+          </button>
+        </fieldset>
+      ) : (
+        <Note title="Combined gateway traffic">
+          <p>
+            No UniFi gateway identity is linked to this edge yet, so all queries handled by this gateway are shown
+            together.
+          </p>
+        </Note>
+      )}
+      <Section title="DNS activity" action={<small>{rangeLabel(range)}</small>}>
+        {activityBody}
+      </Section>
+      <LiveRecentQueriesSection
+        records={records}
+        isPending={logsQuery.isPending}
+        error={logsQuery.error}
+        paging={{
+          hasNextPage: logsQuery.hasNextPage,
+          loading: logsQuery.isFetching,
+          loadingMore: logsQuery.isFetchingNextPage,
+          onLoadMore: () => void logsQuery.fetchNextPage(),
+        }}
+        onRetry={() => void logsQuery.refetch()}
+        onResetRange={onRangeChange}
+      />
+      {most && <LiveTopDomainsSection requested={most.names} blocked={most.blocked_names} />}
+      {profilesUsed.length > 0 && (
+        <Section
+          title="Profiles used"
+          action={<small>{profilesUsed.length >= 100 ? "Top 100 profiles" : "Queries"}</small>}
+        >
+          {profilesUsed.map((item) => (
+            <LinkRow
+              key={item.key}
+              go={go}
+              page="profiles"
+              id={item.key}
+              label={profileNames.get(item.key) ?? escapeControl(item.key)}
+              meta={fmt(item.count)}
+            />
+          ))}
+        </Section>
+      )}
+    </>
+  );
+}
+
+export function LiveEdgePerformance({
+  edgeId,
+  online,
+  hasReported,
+  range,
+  onRangeChange,
+}: Readonly<{
+  edgeId: string;
+  online: boolean;
+  hasReported: boolean;
+  range: TimeSpan;
+  onRangeChange: (next: TimeSpan) => void;
+}>) {
+  const [tail, setTail] = useState(false);
+  const rangeParams = useMemo(() => metricsRangeParams(range), [range]);
+  const metricsQuery = useMetricsRange(EDGE_PERFORMANCE_SERIES, rangeParams, edgeId, {
+    enabled: hasReported,
+    keepPrevious: Boolean(range.hours),
+  });
+  const chart = metricsQuery.data;
+
+  const intervals = useMemo(
+    () => (chart ? chartIntervals(chart, range, { completedOnly: true, now: range.to }) : []),
+    [chart, range],
+  );
+  const perf = useMemo(
+    () => (chart ? buildEdgePerformance(chart, edgeId, intervals, { tail }) : null),
+    [chart, edgeId, intervals, tail],
+  );
+
+  if (!hasReported) {
+    return (
+      <Section title="DNS performance">
+        <p>Waiting for the first gateway report.</p>
+      </Section>
+    );
+  }
+  if (metricsQuery.error) {
+    return (
+      <RangeErrorNote
+        error={metricsQuery.error}
+        title="Could not load gateway performance"
+        onRetry={() => void metricsQuery.refetch()}
+        onResetRange={onRangeChange}
+      />
+    );
+  }
+  if (metricsQuery.isPending || !chart || !perf) {
+    return (
+      <Section title="DNS performance">
+        <p>Loading gateway performance…</p>
+      </Section>
+    );
+  }
+  return (
+    <>
+      <ClippedRangeNote range={chart.range} />
+      <EdgePerformanceView
+        perf={perf}
+        stepS={chart.step_s}
+        range={range}
+        online={online}
+        hasReported={hasReported}
+        tail={tail}
+        onTailChange={setTail}
+      />
+    </>
+  );
+}

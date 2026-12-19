@@ -16,7 +16,7 @@ import type { ConnectionState } from "@/api/events";
 import { useAllAlerts, useOpenAlerts } from "@/api/queries/alerts";
 import { useEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
-import type { Alert, BundleDef, EdgeView, LookupProviderDef } from "@/api/types";
+import type { Alert, BundleDef, EdgeView, LookupProviderDef, ProfileDef } from "@/api/types";
 import { escapeControl } from "@/lib/text";
 import { hasDraft, useDiscardPrompt } from "../../console/drafts";
 import { icons } from "../../console/icons";
@@ -27,6 +27,7 @@ import {
   livePathOf,
   pages,
   readLiveRoute,
+  TIME_SCOPED_PAGES,
   type Go,
   type LinkProps,
   type LiveFilters,
@@ -37,6 +38,12 @@ import {
 import { ConsoleShell, SignedOutFrame } from "../../console/shell";
 import { LiveAdministration } from "./administration";
 import { LiveAlertInspector, LiveAlertsPage } from "./alerts";
+import {
+  LiveClientInspector,
+  LiveClientsPage,
+  LiveProfileInspector,
+  LiveProfilesPage,
+} from "./devices-profiles";
 import { LiveDiagnosticsPage } from "./diagnostics";
 import { LiveOverview } from "./overview";
 import { LiveProvider, useLiveSession } from "./provider";
@@ -56,6 +63,9 @@ import {
   SignInScreen,
   SignOutFailureBanner,
 } from "./sign-in";
+import { LiveSystemStatus } from "./status";
+import { LiveTimePicker } from "./time-range";
+import { DEFAULT_PRESET_HOURS, presetRange, type TimeSpan } from "../../console/time-span";
 
 interface FinderResult {
   page: Page;
@@ -70,6 +80,7 @@ interface FinderResult {
 function pageMatchesFinder(page: Page, label: string, needle: string): boolean {
   if (!needle || label.toLowerCase().includes(needle)) return true;
   if (page === "admin" && "password session instance identity".includes(needle)) return true;
+  if (page === "health" && "status resources cpu memory disk storage queues jobs delivery".includes(needle)) return true;
   return page === "diagnostics" && "logs".includes(needle);
 }
 
@@ -137,9 +148,22 @@ function collectAlertFinderResults(alerts: Alert[] | undefined, needle: string, 
   return capFinderGroup("alerts", ordered, term);
 }
 
+function collectProfileFinderResults(profiles: ProfileDef[] | undefined, needle: string, term: string): FinderResult[] {
+  const matches: FinderResult[] = [];
+  for (const p of profiles ?? []) {
+    const id = p.id ?? "";
+    const name = p.name || id;
+    if (id && (name.toLowerCase().includes(needle) || id.toLowerCase().includes(needle))) {
+      matches.push({ page: "profiles", id, name: escapeControl(name), detail: "Profile" });
+    }
+  }
+  return capFinderGroup("profiles", matches, term);
+}
+
 function buildFinderResults(
   term: string,
   edges: EdgeView[] | undefined,
+  profiles: ProfileDef[] | undefined,
   bundles: BundleDef[] | undefined,
   lookups: LookupProviderDef[] | undefined,
   alerts: Alert[] | undefined,
@@ -157,6 +181,7 @@ function buildFinderResults(
   const groups = [
     pageHits,
     collectEdgeFinderResults(edges, needle, trimmed),
+    collectProfileFinderResults(profiles, needle, trimmed),
     collectBundleFinderResults(bundles, needle, trimmed),
     collectLookupFinderResults(lookups, needle, trimmed),
     collectAlertFinderResults(alerts, needle, trimmed),
@@ -217,12 +242,21 @@ function LiveFinder({ go, close }: Readonly<{ go: Go; close: () => void }>) {
   const [term, setTerm] = useState("");
   const alertsQuery = useAllAlerts();
   const edgesQuery = useEdges();
+  const profilesQuery = useEntities("profiles");
   const bundlesQuery = useEntities("bundles");
   const lookupsQuery = useEntities("lookup-providers");
 
   const results = useMemo(
-    () => buildFinderResults(term, edgesQuery.data, bundlesQuery.data, lookupsQuery.data, alertsQuery.data),
-    [term, edgesQuery.data, bundlesQuery.data, lookupsQuery.data, alertsQuery.data],
+    () =>
+      buildFinderResults(
+        term,
+        edgesQuery.data,
+        profilesQuery.data,
+        bundlesQuery.data,
+        lookupsQuery.data,
+        alertsQuery.data,
+      ),
+    [term, edgesQuery.data, profilesQuery.data, bundlesQuery.data, lookupsQuery.data, alertsQuery.data],
   );
 
   return (
@@ -390,6 +424,8 @@ function LiveInspectorContent({
   id,
   tab,
   setTab,
+  range,
+  onRangeChange,
   go,
   dismiss,
 }: {
@@ -397,6 +433,8 @@ function LiveInspectorContent({
   id: string;
   tab: string;
   setTab: SelectTab;
+  range: TimeSpan;
+  onRangeChange: (next: TimeSpan) => void;
   go: Go;
   dismiss: () => void;
 }) {
@@ -404,7 +442,26 @@ function LiveInspectorContent({
     return <LiveAlertInspector key={id} alertId={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
   }
   if (page === "unifi") {
-    return <LiveEdgeInspector key={id} edgeId={id} go={go} dismiss={dismiss} />;
+    return (
+      <LiveEdgeInspector
+        key={id}
+        edgeId={id}
+        tab={tab}
+        setTab={setTab}
+        range={range}
+        onRangeChange={onRangeChange}
+        go={go}
+        dismiss={dismiss}
+      />
+    );
+  }
+  if (page === "clients") {
+    return <LiveClientInspector key={id} clientId={id} range={range} onRangeChange={onRangeChange} dismiss={dismiss} />;
+  }
+  if (page === "profiles") {
+    return (
+      <LiveProfileInspector key={id} profileId={id} range={range} onRangeChange={onRangeChange} dismiss={dismiss} />
+    );
   }
   if (page === "bundles") {
     return <LiveBundleInspector key={id} bundleId={id} dismiss={dismiss} />;
@@ -414,12 +471,16 @@ function LiveInspectorContent({
 
 function LivePageContent({
   route,
+  range,
+  onRangeChange,
   go,
   rowLink,
   selectRow,
   updateRoute,
 }: Readonly<{
   route: LiveRoute;
+  range: TimeSpan;
+  onRangeChange: (next: TimeSpan) => void;
   go: Go;
   rowLink: (targetPage: Page) => (rowId: string) => LinkProps;
   selectRow: (targetPage: Page) => (rowId: string) => void;
@@ -427,7 +488,8 @@ function LivePageContent({
 }>) {
   const { page, id, search, filters, notFound } = route;
   if (notFound) return <NotFoundPage path={notFound} go={go} />;
-  if (page === "overview") return <LiveOverview go={go} />;
+  if (page === "overview") return <LiveOverview go={go} range={range} onRangeChange={onRangeChange} />;
+  if (page === "health") return <LiveSystemStatus range={range} onRangeChange={onRangeChange} go={go} />;
   if (page === "admin") return <LiveAdministration />;
   if (page === "alerts") {
     return (
@@ -486,11 +548,43 @@ function LivePageContent({
       />
     );
   }
+  if (page === "clients") {
+    return (
+      <LiveClientsPage
+        selectedId={id}
+        rowLink={rowLink("clients")}
+        selectRow={selectRow("clients")}
+        search={search}
+        onSearchChange={(next) => updateRoute({ search: next })}
+        range={range}
+        onRangeChange={onRangeChange}
+      />
+    );
+  }
+  if (page === "profiles") {
+    return (
+      <LiveProfilesPage
+        selectedId={id}
+        rowLink={rowLink("profiles")}
+        selectRow={selectRow("profiles")}
+        search={search}
+        onSearchChange={(next) => updateRoute({ search: next })}
+        range={range}
+        onRangeChange={onRangeChange}
+      />
+    );
+  }
   return <UnavailablePage page={page} go={go} />;
 }
 
-function destination([nextPage, nextId, nextSearch = "", nextTab]: Parameters<Go>): LiveRoute {
-  return { page: nextPage, id: nextId, search: nextSearch, tab: nextTab };
+function destination([nextPage, nextId, nextSearch = "", nextTab]: Parameters<Go>, range?: TimeSpan): LiveRoute {
+  return {
+    page: nextPage,
+    id: nextId,
+    search: nextSearch,
+    tab: nextTab,
+    ...(TIME_SCOPED_PAGES.has(nextPage) && range ? { range } : {}),
+  };
 }
 
 function isFinderShortcutKey(e: KeyboardEvent, typing: boolean): boolean {
@@ -566,12 +660,19 @@ function handleLivePopState(
   onCommit(next);
 }
 
+const PRESET_REFRESH_MS = 30_000;
+
 function useLiveRouter(
+  active: boolean,
   guard: (fn: () => void) => void,
   onClearManageMode: () => void,
   onCloseMenus: () => void,
 ) {
   const [route, setRoute] = useState<LiveRoute>(() => readLiveRoute());
+  const [activeRange, setActiveRange] = useState<TimeSpan>(
+    () => route.range ?? presetRange(DEFAULT_PRESET_HOURS),
+  );
+  const range = route.range ?? activeRange;
   const { page, id, search, filters } = route;
 
   useLayoutEffect(() => {
@@ -579,10 +680,23 @@ function useLiveRouter(
     history.replaceState({ picketIndex: liveHistoryIndex }, "");
   }, []);
 
+  // Advance relative preset windows ("Last N hours") periodically so live views do not freeze at initial load time.
+  const presetHours = range.hours;
+  useEffect(() => {
+    if (!active || presetHours === undefined) return;
+    const timer = window.setInterval(() => {
+      const next = presetRange(presetHours, Date.now());
+      setActiveRange(next);
+      setRoute((cur) => (cur.range?.hours === presetHours ? { ...cur, range: next } : cur));
+    }, PRESET_REFRESH_MS);
+    return () => window.clearInterval(timer);
+  }, [active, presetHours]);
+
   function commitRoute(next: LiveRoute, replace = false) {
     if (page !== next.page && (!isManagement(page) || !isManagement(next.page))) {
       onClearManageMode();
     }
+    if (next.range) setActiveRange(next.range);
     setRoute(next);
     syncHistoryUrl(livePathOf(next), replace);
   }
@@ -596,14 +710,16 @@ function useLiveRouter(
     commitRoute({ ...route, ...patch }, true);
   }
 
+  const carriedRange = range.hours === DEFAULT_PRESET_HOURS ? undefined : range;
+
   const go: Go = Object.assign(
     (...args: Parameters<Go>) => {
-      navigate(destination(args));
+      navigate(destination(args, carriedRange));
       onCloseMenus();
     },
     {
       link: (...args: Parameters<Go>) => {
-        const next = destination(args);
+        const next = destination(args, carriedRange);
         return link(livePathOf(next), () => {
           navigate(next);
           onCloseMenus();
@@ -622,27 +738,48 @@ function useLiveRouter(
     },
   );
 
+  function setRange(nextRange: TimeSpan) {
+    setActiveRange(nextRange);
+    commitRoute({ ...route, range: nextRange }, true);
+  }
+
   function dismissInspector() {
     const opener = document.querySelector<HTMLElement>(".workspace tr[aria-selected=true] a");
     guard(() => {
-      commitRoute({ page, search, filters }, true);
+      commitRoute(
+        { page, search, filters, ...(TIME_SCOPED_PAGES.has(page) && route.range ? { range: route.range } : {}) },
+        true,
+      );
       requestAnimationFrame(() => opener?.focus({ preventScroll: true }));
     });
   }
 
   const rowLink = (targetPage: Page) => (rowId: string) => {
-    const next: LiveRoute = { page: targetPage, id: rowId, search, filters };
+    const next: LiveRoute = {
+      page: targetPage,
+      id: rowId,
+      search,
+      filters,
+      ...(TIME_SCOPED_PAGES.has(targetPage) && route.range ? { range: route.range } : {}),
+    };
     return link(livePathOf(next), () => navigate(next));
   };
 
   const selectRow = (targetPage: Page) => (rowId: string) => {
-    navigate({ page: targetPage, id: rowId, search, filters });
+    navigate({
+      page: targetPage,
+      id: rowId,
+      search,
+      filters,
+      ...(TIME_SCOPED_PAGES.has(targetPage) && route.range ? { range: route.range } : {}),
+    });
   };
 
   useEffect(() => {
     const onPop = (event: PopStateEvent) =>
       handleLivePopState(event, page, id, (next) => {
         onClearManageMode();
+        if (next.range) setActiveRange(next.range);
         setRoute(next);
       });
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
@@ -656,7 +793,7 @@ function useLiveRouter(
     };
   }, [page, id, onClearManageMode]);
 
-  return { route, go, setTab, dismissInspector, rowLink, selectRow, updateRoute };
+  return { route, range, setRange, go, setTab, dismissInspector, rowLink, selectRow, updateRoute };
 }
 
 function ConnectionStatusBadge({ connection }: { connection: ConnectionState }) {
@@ -701,7 +838,8 @@ function LiveAuthenticatedShell({
   const { guard, dialog } = useDiscardPrompt();
   const clearManageMode = useCallback(() => setManageMode(undefined), []);
 
-  const { route, go, setTab, dismissInspector, rowLink, selectRow, updateRoute } = useLiveRouter(
+  const { route, range, setRange, go, setTab, dismissInspector, rowLink, selectRow, updateRoute } = useLiveRouter(
+    active,
     guard,
     clearManageMode,
     () => {
@@ -719,7 +857,12 @@ function LiveAuthenticatedShell({
   const inspecting =
     !notFound &&
     Boolean(id) &&
-    (page === "alerts" || page === "unifi" || page === "bundles" || page === "lookups");
+    (page === "alerts" ||
+      page === "unifi" ||
+      page === "clients" ||
+      page === "profiles" ||
+      page === "bundles" ||
+      page === "lookups");
 
   useEffect(() => {
     if (!active) return;
@@ -740,6 +883,8 @@ function LiveAuthenticatedShell({
           id={id}
           tab={tab}
           setTab={setTab}
+          range={range}
+          onRangeChange={setRange}
           go={go}
           dismiss={dismissInspector}
         />
@@ -790,8 +935,17 @@ function LiveAuthenticatedShell({
     >
       <div className="page-heading">
         <h1>{notFound ? "Page not found" : pages[page]}</h1>
+        {!notFound && TIME_SCOPED_PAGES.has(page) && <LiveTimePicker range={range} onChange={setRange} />}
       </div>
-      <LivePageContent route={route} go={go} rowLink={rowLink} selectRow={selectRow} updateRoute={updateRoute} />
+      <LivePageContent
+        route={route}
+        range={range}
+        onRangeChange={setRange}
+        go={go}
+        rowLink={rowLink}
+        selectRow={selectRow}
+        updateRoute={updateRoute}
+      />
     </ConsoleShell>
   );
 }

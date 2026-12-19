@@ -55,7 +55,14 @@ import { initInvestigate, trimStoreToCap } from "../demo/investigate";
 import { intents } from "../demo/intents";
 import { globMatches } from "../demo/lists";
 import { handle } from "../demo/api";
+import {
+  CORE_RESOURCE_SERIES,
+  EDGE_PERFORMANCE_SERIES,
+  metricsRangeParams,
+} from "../src/features/status/metrics";
+import type { QueueRow } from "../src/features/status/queues";
 import type {
+  AlertKindView,
   LookupProviderDef,
   EdgeDef,
   ResolvedView,
@@ -898,6 +905,24 @@ export function session() {
     if ((profile.trial_bundles?.length ?? 0) > trialLimit) throw Error("A profile can have up to 64 trials.");
     return Object.fromEntries(Object.entries<unknown>(profile).filter(([, value]) => value !== undefined));
   }
+  function emptyChart(range: TimeSpan): Chart {
+    return {
+      step_s: 60,
+      series: [],
+      boundaries: [],
+      scopes: {},
+      stale_after_s: {},
+      range: {
+        from: new Date(range.from).toISOString(),
+        to: new Date(range.to).toISOString(),
+        step_s: 60,
+        retained_from: null,
+        clipped: false,
+        complete: true,
+        incomplete_reason: null,
+      },
+    };
+  }
   function api(path: string, method = "GET", body?: unknown, params = new URLSearchParams()): unknown {
     const reply = handle(state, method, path, params, body, Date.now());
     if (reply.status >= 400) throw new Error((reply.body as { error: { message: string } }).error.message);
@@ -1454,31 +1479,32 @@ export function session() {
       return (latest && !page.items.some((r) => r.id === latest.id) ? [latest, ...page.items] : page.items).slice(0, 10);
     },
     performance(edge: string, range: TimeSpan) {
-      // Simulate a historical metrics window ending at the selected instant.
-      const hours = [1, 6, 24, 72].find((h) => h * 3600000 >= range.to - range.from) ?? 72;
       const params = new URLSearchParams({
-        edge, window: `${hours}h`,
-        series: [
-          "cache_hits", "cache_misses", "latency_us.p50", "latency_us.p99",
-          "host_cpu_busy_ratio", "host_cpu_count", "host_mem_size", "mem_available",
-          "cpu_ms.edge", "cpu_ms.helper", "rss", "cgroup_mem.helper_rss",
-        ].join(","),
+        edge,
+        ...metricsRangeParams(range),
+        series: EDGE_PERFORMANCE_SERIES.join(","),
       });
-      return handle(state, "GET", "/metrics", params, undefined, range.to).body as Chart;
+      const reply = handle(state, "GET", "/metrics", params, undefined, Math.max(Date.now(), range.to));
+      if (reply.status >= 400) return emptyChart(range);
+      return reply.body as Chart;
     },
-    systemStatus() {
-      const params = new URLSearchParams({
-        window: "24h",
-        series: [
-          "core_rss", "core_cpu_ms", "core_host_cpu_busy_ratio", "core_host_cpu_count", "core_host_mem_size",
-          "core_host_mem_available", "core_disk_free", "core_disk_size", "core_disk_used", "db_bytes",
-          "log_dropped", "logs.dropped", "queue_depth",
-        ].join(","),
+    systemStatus(range?: TimeSpan) {
+      const active = range ?? preset(24, Date.now());
+      const rangeParams = metricsRangeParams(active);
+      const metricsParams = new URLSearchParams({
+        ...rangeParams,
+        series: CORE_RESOURCE_SERIES.join(","),
       });
+      const queueParams = new URLSearchParams(rangeParams);
+      const clock = Math.max(Date.now(), range?.to ?? 0);
+      const metricsReply = handle(state, "GET", "/metrics", metricsParams, undefined, clock);
+      const queuesReply = handle(state, "GET", "/queues", queueParams, undefined, clock);
       return {
         core,
         jobs: api("/jobs") as JobsView,
-        chart: api("/metrics", "GET", undefined, params) as Chart,
+        queues: queuesReply.status >= 400 ? [] : (queuesReply.body as QueueRow[]),
+        alertKinds: api("/alert-kinds") as AlertKindView[],
+        chart: metricsReply.status >= 400 ? emptyChart(active) : (metricsReply.body as Chart),
       };
     },
     saveSettings({ firewall, ...patch }: Record<string, Record<string, unknown>>, nextSafety: SafetySettings, resolver?: string | null) {
