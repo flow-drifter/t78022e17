@@ -2,7 +2,7 @@ import { ChartFilters, ChartTotal, DecisionFilters, decisionColours } from "./ch
 import { required } from "../demo/required";
 import { timestamp } from "./time";
 import { newKind } from "./catalog";
-import { useId, useRef, useState, type ComponentProps, type ReactNode } from "react";
+import { createContext, useId, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { DeviceArt } from "./art";
 import { Select } from "@base-ui/react/select";
 import { Popover } from "@base-ui/react/popover";
@@ -53,6 +53,18 @@ import {
   type SelectTab,
   type TimeSpan,
 } from "./model";
+
+export const ClearErrorContext = createContext<(() => void) | undefined>(undefined);
+
+export function withUniqueKeys<T>(items: readonly T[], baseKey: (item: T) => string) {
+  const counts = new Map<string, number>();
+  return items.map((item) => {
+    const base = baseKey(item);
+    const seen = counts.get(base) ?? 0;
+    counts.set(base, seen + 1);
+    return { item, key: seen === 0 ? base : `${base}#${seen}` };
+  });
+}
 
 export function editMark(edited?: boolean) {
   return edited ? { "data-edited": true, "aria-description": "Unsaved change" } : {};
@@ -174,7 +186,7 @@ export function InheritedField({
   const caption = <SettingLabel label={label} help={help} />;
   const { unit } = settingCaption(label);
   return (
-    <div className={"inherited-field" + (inline ? " edge-field" : "")} role="group" aria-label={label + " · " + status}>
+    <fieldset className={"inherited-field" + (inline ? " edge-field" : "")} aria-label={label + " · " + status}>
       <div className={Icon ? "field-source section-title" : "field-source"}>
         {Icon ? <h3><Icon size={16} aria-hidden />{caption}</h3> : caption}
         {description && <small className="field-description">{description}</small>}
@@ -194,7 +206,7 @@ export function InheritedField({
           <RotateCcw size={14} />
         </button>
       )}
-    </div>
+    </fieldset>
   );
 }
 
@@ -218,6 +230,8 @@ export type Dependency = {
   independent?: boolean;
 };
 
+export type ChoiceOption = { value: string; label: ReactNode };
+
 export function Choice({
   value,
   options,
@@ -230,7 +244,7 @@ export function Choice({
   edited,
 }: {
   value: string;
-  options: [string, ReactNode][];
+  options: readonly ChoiceOption[];
   label: string;
   onChange: (id: string) => void;
   small?: boolean;
@@ -240,8 +254,10 @@ export function Choice({
   edited?: boolean;
 }) {
   const trigger = useRef<HTMLButtonElement>(null);
-  const selected = options.find(([id]) => id === value)?.[1];
-  if (create) options = [...options, ["$create", <span className="blue">+ Create {newKind(create.page)}</span>]];
+  const selected = options.find((opt) => opt.value === value)?.label;
+  const items: ChoiceOption[] = create
+    ? [...options, { value: "$create", label: <span className="blue">+ Create {newKind(create.page)}</span> }]
+    : [...options];
   return (
     <Select.Root
       modal={false}
@@ -252,7 +268,7 @@ export function Choice({
           open({ ...request, select: onChange, trigger });
         } else if (v !== null) onChange(v);
       }}
-      items={options.map(([value, label]) => ({ value, label }))}
+      items={items}
     >
       <Select.Trigger ref={trigger} {...editMark(edited)} className={"choice" + (small ? " small" : "")} aria-label={label}>
         <Select.Value
@@ -270,11 +286,11 @@ export function Choice({
         <Select.Positioner className="floating" sideOffset={6} align="start" alignItemWithTrigger={false}>
           <Select.Popup className="popup choices">
             <Select.List>
-              {options.map(([value, label]) => {
-                const reason = unavailable?.(value);
+              {items.map((opt) => {
+                const reason = unavailable?.(opt.value);
                 return (
-                  <Select.Item className="option" key={value} value={value} disabled={!!reason}>
-                    <Select.ItemText>{label}</Select.ItemText>
+                  <Select.Item className="option" key={opt.value} value={opt.value} disabled={!!reason}>
+                    <Select.ItemText>{opt.label}</Select.ItemText>
                     {reason ? <small>{reason}</small> : <Check className="single-check" aria-hidden size={14} />}
                   </Select.Item>
                 );
@@ -363,23 +379,25 @@ const panelIcons = {
   Settings,
   Assignments: Network,
 };
+export type PanelItem = { label: keyof typeof panelIcons; content: ReactNode };
+
 export function Panels({
   items,
   tab,
   setTab,
 }: {
-  items: (readonly [keyof typeof panelIcons, ReactNode])[];
+  items: readonly PanelItem[];
   tab: string;
   setTab: SelectTab;
 }) {
   return (
     <Tabs.Root
       className="detail-tabs"
-      value={items.some(([n]) => n === tab) ? tab : items[0]?.[0] ?? ""}
+      value={items.some((item) => item.label === tab) ? tab : items[0]?.label ?? ""}
       onValueChange={(v) => setTab(String(v))}
     >
       <Tabs.List className="tabs" aria-label="Details">
-        {items.map(([n]) => {
+        {items.map(({ label: n }) => {
           const Icon = panelIcons[n];
           return (
             <Tabs.Tab
@@ -401,9 +419,9 @@ export function Panels({
           );
         })}
       </Tabs.List>
-      {items.map(([n, child]) => (
+      {items.map(({ label: n, content }) => (
         <Tabs.Panel data-panel={n} keepMounted={n === "Settings" || n === "Records"} className="tab-body" value={n} key={n}>
-          {child}
+          {content}
         </Tabs.Panel>
       ))}
     </Tabs.Root>
@@ -491,8 +509,8 @@ export function profileChips(data: Data, profiles: { id?: string }[], label: str
   );
 }
 
-export function profileOptions(data: Data): [string, ReactNode][] {
-  return data.profiles.map((p) => [p.id, <ProfileLabel key={p.id} data={data} id={p.id} />]);
+export function profileOptions(data: Data): ChoiceOption[] {
+  return data.profiles.map((p) => ({ value: p.id, label: <ProfileLabel data={data} id={p.id} /> }));
 }
 export function ProfileLabel({ data, id, go }: { data: Data; id?: string | null; go?: Go }) {
   const p = data.profiles.find((x) => x.id === id);
@@ -506,10 +524,12 @@ export function ProfileLabel({ data, id, go }: { data: Data; id?: string | null;
     chip
   );
 }
-export function FactList({ rows }: { rows: (readonly [string, ReactNode])[] }) {
+export type FactRow = { label: string; value: ReactNode };
+
+export function FactList({ rows }: { rows: readonly FactRow[] }) {
   return (
     <dl className="facts">
-      {rows.map(([name, value]) => (
+      {rows.map(({ label: name, value }) => (
         <div key={name}>
           <dt>{name}</dt>
           <dd>{value ?? "—"}</dd>
@@ -790,16 +810,18 @@ export type ChartPoint = { time: number; end?: number; total: number | null; par
 
 const day = new Intl.DateTimeFormat("en-GB", { day: "2-digit", month: "short" });
 const clock = new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+function formatClockStamp(t: number, precise: boolean) {
+  const label = clock.format(t);
+  if (!precise) return label.slice(0, 5);
+  const ms = Math.floor(t % 1000);
+  return ms ? label + "." + String(ms).padStart(3, "0") : label;
+}
+
 export function interval({ time, end }: Pick<ChartPoint, "time" | "end">) {
   if (end === undefined) return day.format(time);
-  const precise = time % 60000 || end % 60000;
-  const stamp = (t: number) => {
-    const label = clock.format(t);
-    const ms = Math.floor(t % 1000);
-    return !precise ? label.slice(0, 5) : ms ? label + "." + String(ms).padStart(3, "0") : label;
-  };
+  const precise = Boolean(time % 60000 || end % 60000);
   const next = day.format(time) !== day.format(end) ? day.format(end) + " " : "";
-  return day.format(time) + " " + stamp(time) + " – " + next + stamp(end);
+  return day.format(time) + " " + formatClockStamp(time, precise) + " – " + next + formatClockStamp(end, precise);
 }
 
 // Keep the primary series first in the tooltip and on top of the stack.
@@ -813,6 +835,98 @@ function BarStack({ peak, values }: { peak: number; values: ChartPart[] }) {
           count > 0 && <span key={colour} style={{ background: `var(--${colour})`, flex: count, order: i === 0 ? 1 : 0 }} />,
       )}
     </div>
+  );
+}
+
+function describeChartPoint(p: ChartPoint, unit: string) {
+  return [
+    interval(p),
+    p.total == null ? "Data unavailable" : unit + " " + fmt(p.total),
+    ...(p.parts.length > 1 ? p.parts.map(([, count, label]) => label + " " + fmt(count)) : []),
+    p.note,
+  ]
+    .filter(Boolean)
+    .join(", ");
+}
+
+function nextChartIndex(key: string, current: number, length: number): number | null {
+  if (key === "Home") return 0;
+  if (key === "End") return length - 1;
+  if (key === "ArrowLeft" || key === "ArrowDown") return Math.max(0, current - 1);
+  if (key === "ArrowRight" || key === "ArrowUp") return Math.min(length - 1, current + 1);
+  return null;
+}
+
+function MiniChartBars({ points, summary, peak }: { points: ChartPoint[]; summary: string; peak: number }) {
+  return (
+    <figure className="bars mini" aria-label={summary} title={summary}>
+      {points.map((p) => (
+        <div key={`${p.time}-${p.end ?? ""}`} className={"bucket" + (p.total === null ? " missing" : "")}>
+          <BarStack peak={peak} values={p.parts} />
+        </div>
+      ))}
+    </figure>
+  );
+}
+
+function ChartTooltip({
+  points,
+  point,
+  hover,
+  lo,
+  hi,
+  unit,
+}: {
+  points: ChartPoint[];
+  point: ChartPoint;
+  hover: number;
+  lo: number;
+  hi: number;
+  unit: string;
+}) {
+  const spanSelection = lo >= 0 && hi > lo ? { start: points[lo], end: points[hi] } : undefined;
+  return (
+    <div
+      className="chart-tip"
+      aria-hidden="true"
+      data-side={hover < points.length / 2 ? "right" : "left"}
+      style={{ "--position": `${((hover + 0.5) / points.length) * 100}%` } as React.CSSProperties}
+    >
+      {spanSelection?.start && spanSelection.end ? (
+        interval({ ...spanSelection.start, end: spanSelection.end.end })
+      ) : (
+        <ChartTooltipPoint point={point} unit={unit} />
+      )}
+    </div>
+  );
+}
+
+function ChartTooltipPoint({ point, unit }: { point: ChartPoint; unit: string }) {
+  return (
+    <>
+      <strong>{interval(point)}</strong>
+      {point.total === null ? (
+        "Data unavailable"
+      ) : (
+        <>
+          <div>
+            {unit}
+            <b>{fmt(point.total)}</b>
+          </div>
+          {point.parts.length > 1 && (
+            <div className="chart-values">
+              {point.parts.map(([tone, count, label]) => (
+                <span key={label}>
+                  {label}
+                  <b style={{ color: tone === "blue-fill" ? "var(--blue)" : "var(--" + tone + ")" }}>{fmt(count)}</b>
+                </span>
+              ))}
+            </div>
+          )}
+          {point.note}
+        </>
+      )}
+    </>
   );
 }
 
@@ -838,22 +952,16 @@ export function ChartBars({
   const [hover, setHover] = useState<number | null>(null);
   const [anchor, setAnchor] = useState<number | null>(null);
   const touchStart = useRef(0);
-  const point = hover === null ? undefined : points[hover];
   const max = Math.max(peak ?? 1, ...points.map((p) => p.total ?? 0));
-  const describe = (p: ChartPoint) =>
-    [
-      interval(p),
-      p.total == null ? "Data unavailable" : unit + " " + fmt(p.total),
-      ...(p.parts.length > 1 ? p.parts.map(([, count, label]) => label + " " + fmt(count)) : []),
-      p.note,
-    ]
-      .filter(Boolean)
-      .join(", ");
   const first = points[0];
   if (!first) return <p>Data unavailable</p>;
+  if (mini) return <MiniChartBars points={points} summary={summary} peak={max} />;
+
+  const point = hover === null ? undefined : points[hover];
   const lo = Math.min(anchor ?? -1, hover ?? -1);
   const hi = Math.max(anchor ?? -1, hover ?? -1);
   const selectable = !!zoom;
+  const emptyText = empty ?? (unit === "Changes" ? "No record changes" : "No queries recorded");
   const indexAt = (e: React.PointerEvent<HTMLDivElement>) => {
     const box = e.currentTarget.getBoundingClientRect();
     return Math.min(points.length - 1, Math.max(0, Math.floor(((e.clientX - box.left) * points.length) / box.width)));
@@ -874,40 +982,51 @@ export function ChartBars({
     if (duration < range.to - range.from) zoom.select({ from, to: from + duration });
     cancel();
   }
+  function handleKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
+    const i = hover ?? 0;
+    const next = nextChartIndex(e.key, i, points.length);
+    if (selectable && (e.key === "Enter" || e.key === " ")) {
+      select(anchor ?? i, i);
+    } else if (e.key === "Escape") {
+      cancel();
+    } else if (next !== null) {
+      setAnchor(selectable && e.shiftKey ? (anchor ?? i) : null);
+      setHover(next);
+    } else {
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+  }
   return (
     <div
-      className={"bars " + (mini ? "mini" : className)}
-      role={mini ? "img" : "slider"}
+      className={"bars " + className}
+      role="slider"
       aria-label={summary}
-      aria-valuemin={mini ? undefined : 1}
-      aria-valuemax={mini ? undefined : points.length}
-      aria-valuenow={mini ? undefined : (hover ?? 0) + 1}
-      aria-valuetext={mini ? undefined : describe(point ?? first)}
-      tabIndex={mini ? undefined : 0}
-      title={mini ? summary : undefined}
+      aria-valuemin={1}
+      aria-valuemax={points.length}
+      aria-valuenow={(hover ?? 0) + 1}
+      aria-valuetext={describeChartPoint(point ?? first, unit)}
+      tabIndex={0}
       data-zoom={selectable || undefined}
-      onFocus={mini ? undefined : () => setHover((index) => index ?? 0)}
-      onPointerMove={mini ? undefined : (e) => setHover(indexAt(e))}
-      onPointerEnter={mini ? undefined : (e) => setHover(indexAt(e))}
+      onFocus={() => setHover((index) => index ?? 0)}
+      onPointerMove={(e) => setHover(indexAt(e))}
+      onPointerEnter={(e) => setHover(indexAt(e))}
       onPointerLeave={(e) => {
         if (e.pointerType !== "touch" && anchor === null) setHover(null);
       }}
-      onPointerDown={
-        !mini
-          ? (e) => {
-              if (e.button !== 0 || !e.isPrimary) return;
-              if (e.pointerType === "touch") {
-                touchStart.current = e.clientX;
-                e.currentTarget.focus({ preventScroll: true });
-              }
-              setHover(indexAt(e));
-              if (selectable) {
-                e.currentTarget.setPointerCapture(e.pointerId);
-                setAnchor(indexAt(e));
-              }
-            }
-          : undefined
-      }
+      onPointerDown={(e) => {
+        if (e.button !== 0 || !e.isPrimary) return;
+        if (e.pointerType === "touch") {
+          touchStart.current = e.clientX;
+          e.currentTarget.focus({ preventScroll: true });
+        }
+        setHover(indexAt(e));
+        if (selectable) {
+          e.currentTarget.setPointerCapture(e.pointerId);
+          setAnchor(indexAt(e));
+        }
+      }}
       onPointerCancel={cancel}
       onPointerUp={(e) => {
         if (anchor === null || !e.isPrimary) return;
@@ -917,83 +1036,18 @@ export function ChartBars({
         } else select(anchor, indexAt(e));
       }}
       onBlur={cancel}
-      onKeyDown={
-        !mini
-          ? (e) => {
-              const i = hover ?? 0;
-              if (selectable && (e.key === "Enter" || e.key === " ")) select(anchor ?? i, i);
-              else if (e.key === "Escape") cancel();
-              else if (["ArrowLeft", "ArrowRight", "ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) {
-                setAnchor(selectable && e.shiftKey ? (anchor ?? i) : null);
-                setHover(
-                  e.key === "Home"
-                    ? 0
-                    : e.key === "End"
-                      ? points.length - 1
-                      : Math.max(
-                          0,
-                          Math.min(points.length - 1, i + (e.key === "ArrowLeft" || e.key === "ArrowDown" ? -1 : 1)),
-                        ),
-                );
-              } else return;
-              e.preventDefault();
-              e.stopPropagation();
-            }
-          : undefined
-      }
+      onKeyDown={handleKeyDown}
     >
-      {points.map((p, i) => (
-        <div
-          key={i}
-          className={
-            "bucket" +
-            (p.total === null ? " missing" : "") +
-            (i === hover || (lo >= 0 && i >= lo && i <= hi) ? " marked" : "")
-          }
-        >
-          <BarStack peak={max} values={p.parts} />
-        </div>
-      ))}
-      {!mini && !point && points.every((p) => p.total === 0) && (
-        <small className="chart-empty">{empty ?? (unit === "Changes" ? "No record changes" : "No queries recorded")}</small>
-      )}
-      {point && hover !== null && (
-        <div
-          className="chart-tip"
-          aria-hidden="true"
-          data-side={hover < points.length / 2 ? "right" : "left"}
-          style={{ "--position": `${((hover + 0.5) / points.length) * 100}%` } as React.CSSProperties}
-        >
-          {lo >= 0 && hi > lo && points[lo] && points[hi] ? (
-            interval({ ...points[lo], end: points[hi].end })
-          ) : (
-            <>
-              <strong>{interval(point)}</strong>
-              {point.total === null ? (
-                "Data unavailable"
-              ) : (
-                <>
-                  <div>
-                    {unit}
-                    <b>{fmt(point.total)}</b>
-                  </div>
-                  {point.parts.length > 1 && (
-                    <div className="chart-values">
-                      {point.parts.map(([tone, count, label]) => (
-                        <span key={label}>
-                          {label}
-                          <b style={{ color: tone === "blue-fill" ? "var(--blue)" : "var(--" + tone + ")" }}>{fmt(count)}</b>
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                  {point.note}
-                </>
-              )}
-            </>
-          )}
-        </div>
-      )}
+      {points.map((p, i) => {
+        const marked = i === hover || (lo >= 0 && i >= lo && i <= hi);
+        return (
+          <div key={`${p.time}-${p.end ?? ""}`} className={"bucket" + (p.total === null ? " missing" : "") + (marked ? " marked" : "")}>
+            <BarStack peak={max} values={p.parts} />
+          </div>
+        );
+      })}
+      {!point && points.every((p) => p.total === 0) && <small className="chart-empty">{emptyText}</small>}
+      {point && hover !== null && <ChartTooltip points={points} point={point} hover={hover} lo={lo} hi={hi} unit={unit} />}
     </div>
   );
 }
@@ -1048,60 +1102,118 @@ type ActivityProps = { range: TimeSpan } & (
   | { logs: { ts: string; decision: string }[]; size: "lookup"; meanMs: number | null }
 );
 
-export function Activity(props: ActivityProps) {
-  const { logs: source, range, size } = props;
-  const [selected, select] = useState<string[]>([]);
-  const lookup = size === "lookup";
-  const outcome = ({ decision }: { decision: string }) => lookup
-    ? decision === "block" ? "Block verdicts" : decision === "servfail" ? "Failed" : "Other verdicts"
-    : names[decision] ?? decision;
-  const logs = selected.length ? source.filter((row) => selected.includes(outcome(row))) : source;
-  const mini = size === "mini";
-  const timeline = size === "timeline";
-  const points = buckets(logs, range, size === "large" || timeline ? 48 : 24);
-  const max = Math.max(1, ...points.map((p) => p.total));
+function activityOutcome(decision: string, lookup: boolean) {
+  if (!lookup) return names[decision] ?? decision;
+  if (decision === "block") return "Block verdicts";
+  if (decision === "servfail") return "Failed";
+  return "Other verdicts";
+}
+
+function activityCountLabel(n: number, lookup: boolean) {
+  if (lookup) return `${fmt(n)} ${n === 1 ? "lookup" : "lookups"}`;
+  return `${fmt(n)} ${n === 1 ? "query" : "queries"}`;
+}
+
+function activitySummary(
+  points: ReturnType<typeof buckets>,
+  range: TimeSpan,
+  logCount: number,
+  lookup: boolean,
+) {
   const blocked = points.reduce((sum, p) => sum + p.blocked, 0);
   const refused = points.reduce((sum, p) => sum + p.refused, 0);
   const rewritten = points.reduce((sum, p) => sum + p.rewritten, 0);
   const failed = points.reduce((sum, p) => sum + p.failed, 0);
-  const countLabel = (n: number) =>
-    fmt(n) + " " + (lookup ? (n === 1 ? "lookup" : "lookups") : n === 1 ? "query" : "queries");
-  const total = countLabel(logs.length);
   const time = tickTime(range);
   const period = range.hours ? rangeLabel(range) : time(range.from) + " – " + time(range.to);
-  const counts = (blocked: number, refused: number, failed: number) =>
-    lookup
-      ? `${fmt(blocked)} block verdicts · ${fmt(failed)} failed`
-      : `${fmt(blocked)} blocked · ${fmt(refused)} refused · ${fmt(failed)} failed · ${fmt(rewritten)} rewritten`;
-  const summary = `${period} · ${total} · ${counts(blocked, refused, failed)}`;
+  const counts = lookup
+    ? `${fmt(blocked)} block verdicts · ${fmt(failed)} failed`
+    : `${fmt(blocked)} blocked · ${fmt(refused)} refused · ${fmt(failed)} failed · ${fmt(rewritten)} rewritten`;
+  return `${period} · ${activityCountLabel(logCount, lookup)} · ${counts}`;
+}
+
+function buildActivityParts(p: ReturnType<typeof buckets>[number], lookup: boolean): ChartPart[] {
+  const parts: ChartPart[] = [
+    ["blue-fill", p.total - p.blocked - p.refused - p.failed - p.rewritten, lookup ? "Other verdicts" : "Allowed"],
+    ["coral", p.blocked, lookup ? "Block verdicts" : "Blocked"],
+  ];
+  if (!lookup) parts.push(["gold", p.refused, "Refused"]);
+  parts.push(["violet", p.failed, "Failed"]);
+  if (!lookup) parts.push(["teal", p.rewritten, "Rewritten"]);
+  return parts;
+}
+
+function ActivityHeader({
+  props,
+  visibleCount,
+  selected,
+  onSelect,
+}: {
+  props: ActivityProps;
+  visibleCount: number;
+  selected: string[];
+  onSelect: (next: string[]) => void;
+}) {
+  if (props.size === "large") return <>{props.figures}</>;
+  const lookup = props.size === "lookup";
+  const source = props.logs;
+  const blockRate = source.length
+    ? ((100 * source.filter((row) => row.decision === "block").length) / source.length).toFixed(1) + "%"
+    : "—";
+  const avgTime = props.size === "lookup" && props.meanMs !== null ? `${Number(props.meanMs.toFixed(1))} ms` : "—";
+  return (
+    <>
+      <div className="chart-context">
+        <ChartTotal total={source.length} visible={visibleCount} lookup={lookup} />
+        {props.size === "lookup" ? (
+          <small title="Average duration of all timed provider calls, excluding cached results">
+            Avg. time {avgTime}
+          </small>
+        ) : (
+          <small>Block rate {blockRate}</small>
+        )}
+      </div>
+      <DecisionFilters
+        decisions={source.map((row) => activityOutcome(row.decision, lookup))}
+        selected={selected}
+        onChange={onSelect}
+        layout={lookup ? "lookup" : "panel"}
+      />
+    </>
+  );
+}
+
+export function Activity(props: ActivityProps) {
+  const { logs: source, range, size } = props;
+  const [selected, select] = useState<string[]>([]);
+  const lookup = size === "lookup";
+  const logs = selected.length ? source.filter((row) => selected.includes(activityOutcome(row.decision, lookup))) : source;
+  const mini = size === "mini";
+  const timeline = size === "timeline";
+  const points = buckets(logs, range, size === "large" || timeline ? 48 : 24);
+  const max = Math.max(1, ...points.map((p) => p.total));
+  const time = tickTime(range);
+  const zoom = timeline && range.to - range.from > shortestRange ? { range, select: props.onZoom } : undefined;
   const bars = (
     <ChartBars
       mini={mini}
       unit={lookup ? "Lookups" : "Queries"}
-      summary={summary}
-      zoom={timeline && range.to - range.from > shortestRange ? { range, select: props.onZoom } : undefined}
-      points={points.map((p) => ({
-        ...p,
-        parts: [
-          ["blue-fill", p.total - p.blocked - p.refused - p.failed - p.rewritten, lookup ? "Other verdicts" : "Allowed"],
-          ["coral", p.blocked, lookup ? "Block verdicts" : "Blocked"],
-          ...(!lookup ? [["gold", p.refused, "Refused"] as ChartPart] : []),
-          ["violet", p.failed, "Failed"],
-          ...(!lookup ? [["teal", p.rewritten, "Rewritten"] as ChartPart] : []),
-        ],
-      }))}
+      summary={activitySummary(points, range, logs.length, lookup)}
+      zoom={zoom}
+      points={points.map((p) => ({ ...p, parts: buildActivityParts(p, lookup) }))}
     />
   );
   if (mini) return bars;
   const ticks = (
     <div className={range.hours ? "ticks" : "ticks zoomed"}>
-      {[0, 1, 2, 3].map((i) => (
-        <span key={i}>{timestamp(required(points[(i * points.length) / 4], "chart point").time, time(required(points[(i * points.length) / 4], "chart point").time))}</span>
-      ))}
+      {[0, 1, 2, 3].map((i) => {
+        const pt = required(points[(i * points.length) / 4], "chart point");
+        return <span key={i}>{timestamp(pt.time, time(pt.time))}</span>;
+      })}
       <span>{timestamp(range.to, range.hours ? "Now" : time(range.to))}</span>
     </div>
   );
-  if (timeline)
+  if (timeline) {
     return (
       <section className="volume" aria-label="Queries over time">
         <div className="scale" aria-hidden="true">
@@ -1113,25 +1225,10 @@ export function Activity(props: ActivityProps) {
         {ticks}
       </section>
     );
+  }
   return (
     <div className={"activity" + (size === "large" ? " large" : "")}>
-      {size === "large" ? (
-        props.figures
-      ) : (
-        <>
-          <div className="chart-context">
-            <ChartTotal total={source.length} visible={logs.length} lookup={lookup} />
-            {size === "lookup" ? (
-              <small title="Average duration of all timed provider calls, excluding cached results">
-                Avg. time {props.meanMs === null ? "—" : `${Number(props.meanMs.toFixed(1))} ms`}
-              </small>
-            ) : (
-              <small>Block rate {source.length ? (100 * source.filter((row) => row.decision === "block").length / source.length).toFixed(1) + "%" : "—"}</small>
-            )}
-          </div>
-          <DecisionFilters decisions={source.map(outcome)} selected={selected} onChange={select} layout={lookup ? "lookup" : "panel"} />
-        </>
-      )}
+      <ActivityHeader props={props} visibleCount={logs.length} selected={selected} onSelect={select} />
       {bars}
       {ticks}
     </div>

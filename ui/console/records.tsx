@@ -1,7 +1,7 @@
 import { Popover } from "@base-ui/react/popover";
 import { escapeControl } from "../src/lib/text";
 import { required } from "../demo/required";
-import { useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Check, ChevronDown, Funnel, Info, Pencil, Plus, Search, Trash, X } from "lucide-react";
 import { InlineEdit } from "./actions";
 import { exampleRule, parseList, ruleValue, sourceRows, writeSource, type SourceRow } from "./feed-files";
@@ -9,10 +9,52 @@ import type { DetailProps } from "./inventory";
 import { isDnsLabel, type Feed } from "./model";
 import { PermanentRule } from "./query";
 import { isIpAddress } from "../src/lib/ip";
-import { ruleFor, ruleReach } from "../src/features/bundles/rule";
+import { ruleFor, ruleReach, type RuleReach } from "../src/features/bundles/rule";
 import { relativeTime } from "./time";
 import { FactList, Pop, Toggle } from "./shared";
 import { DataTable, FilterPanel, SelectPage, limit, toggle } from "./table";
+
+function recordKindAt(feed: Feed, lines: SourceRow[], i: number, dns: number, ip: number) {
+  if (lines[i]?.comment) return "Comment";
+  if (feed.format === "suricata") return "IDS";
+  if (feed.provider) {
+    if (i < dns) return "DNS";
+    return i < dns + ip ? "IP" : "Browser";
+  }
+  const record = feed.recordKinds.get(ruleValue(lines[i]?.text ?? "", feed.format));
+  if (record === "ip") return "IP";
+  return record === "browser" ? "Browser" : "DNS";
+}
+
+function recordTextAt(feed: Feed, lines: SourceRow[], i: number, dns: number, ip: number) {
+  if (i < lines.length) return lines[i]?.text ?? "";
+  if (feed.format === "suricata") return `Sample signature ${i + 1}`;
+  if (i < dns) return `||${feed.id}-${i + 1}.example^`;
+  if (i < dns + ip) return "192.0.2.0/24";
+  return `example.org##.promo-${i - dns - ip + 1}`;
+}
+
+function filterBrowseMatches(
+  total: number,
+  types: string[],
+  term: string,
+  domain: string,
+  editing: number | undefined,
+  kind: (i: number) => string,
+  text: (i: number) => string,
+) {
+  const matches: number[] = [];
+  for (let i = 0; i < total; i++) {
+    if (types.length && i !== editing && !types.includes(kind(i))) continue;
+    if (!term || i === editing) {
+      matches.push(i);
+      continue;
+    }
+    const line = text(i).toLowerCase();
+    if (line.includes(term) || (domain !== term && line.includes(domain))) matches.push(i);
+  }
+  return matches;
+}
 
 // Only a few provider rules are captured in the offline fixture. Generate the rest
 // on demand for browsing, without inserting synthetic matches into policy checks.
@@ -21,35 +63,12 @@ function browse(feed: Feed, lines: SourceRow[], types: string[], query: string, 
   const dns = totals.dns ?? 0;
   const ip = totals.ip ?? 0;
   const total = feed.provider ? Math.max(lines.length, dns + ip + (totals.browser ?? 0)) : lines.length;
-  const kind = (i: number) => {
-    if (lines[i]?.comment) return "Comment";
-    if (feed.format === "suricata") return "IDS";
-    if (feed.provider) return i < dns ? "DNS" : i < dns + ip ? "IP" : "Browser";
-    const record = feed.recordKinds.get(ruleValue(lines[i]?.text ?? "", feed.format));
-    return record === "ip" ? "IP" : record === "browser" ? "Browser" : "DNS";
-  };
-  function text(i: number) {
-    if (i < lines.length) return lines[i]?.text ?? "";
-    if (feed.format === "suricata") return `Sample signature ${(i + 1)}`;
-    if (i < dns) return `||${feed.id}-${(i + 1)}.example^`;
-    if (i < dns + ip) return "192.0.2.0/24";
-    return `example.org##.promo-${(i - dns - ip + 1)}`;
-  }
+  const kind = (i: number) => recordKindAt(feed, lines, i, dns, ip);
+  const text = (i: number) => recordTextAt(feed, lines, i, dns, ip);
   const term = query.trim().toLowerCase();
   const domain = term.replaceAll("[.]", ".");
-  const matches: number[] = [];
   const filtering = types.length > 0 || !!term;
-  if (filtering) {
-    for (let i = 0; i < total; i++) {
-      if (types.length && i !== editing && !types.includes(kind(i))) continue;
-      if (!term || i === editing) {
-        matches.push(i);
-        continue;
-      }
-      const line = text(i).toLowerCase();
-      if (line.includes(term) || (domain !== term && line.includes(domain))) matches.push(i);
-    }
-  }
+  const matches = filtering ? filterBrowseMatches(total, types, term, domain, editing, kind, text) : [];
   const count = filtering ? matches.length : total;
   return {
     count,
@@ -60,6 +79,300 @@ function browse(feed: Feed, lines: SourceRow[], types: string[], query: string, 
         return { i, type: kind(i), text: text(i) };
       }),
   };
+}
+
+function recordTypeOptions(feed: Feed, lines: SourceRow[], hasComments: boolean) {
+  const options = feed.format === "suricata"
+    ? []
+    : ["DNS", "IP", "Browser"].filter((_, i) => [feed.status.totals.dns, feed.status.totals.ip, feed.status.totals.browser][i]);
+  if (hasComments) {
+    if (feed.format === "suricata" && lines.some((line) => !line.comment)) options.push("IDS");
+    options.push("Comment");
+  }
+  return options;
+}
+
+function recordsNoun(hasComments: boolean, count: number) {
+  if (hasComments) return count === 1 ? "line" : "lines";
+  return count === 1 ? "record" : "records";
+}
+
+function recordHeading(feed: Feed, misp: boolean) {
+  if (misp) return "MISP · " + (feed.mispType ?? "Values");
+  if (feed.format === "suricata") return "Suricata signature";
+  return "Rule";
+}
+
+function recordEffect(
+  feed: Feed,
+  type: string,
+  text: string,
+  does: string | undefined,
+  blocking: boolean,
+) {
+  if (feed.format === "misp-warninglist") return "Reference only";
+  if (type === "IDS") return "IDS signature";
+  if (type === "Browser") return "Browser filter";
+  if (does === "rewrite") return "Rewrite DNS answer";
+  if (does === "allow") return "Allow exception";
+  if (/^\|\|[\w.-]+\^$/.test(text)) return blocking ? "Block name and subdomains" : "Match name and subdomains";
+  if (type === "IP") return "Match address or range";
+  return "Match DNS name";
+}
+
+function recordEditorPlaceholder(comment: boolean | undefined, misp: boolean, feed: Feed) {
+  if (comment) return "Comment";
+  if (misp) return feed.mispType;
+  return exampleRule(feed.format);
+}
+
+function canAllowRecord(
+  blocking: boolean,
+  hasDraft: boolean,
+  type: string,
+  rule: DetailProps["data"]["rules"][number] | undefined,
+  domain: string | undefined,
+) {
+  return (
+    blocking &&
+    !hasDraft &&
+    type === "DNS" &&
+    rule?.does === "block" &&
+    !!domain &&
+    domain.includes(".") &&
+    domain.split(".").every(isDnsLabel) &&
+    !isIpAddress(domain) &&
+    rule.text.toLowerCase() === ruleFor("block", domain)
+  );
+}
+
+function RecordCellEditor({
+  text,
+  comment,
+  misp,
+  feed,
+  hasFile,
+  onChangeText,
+  onInsertAbove,
+  onToggleComment,
+}: {
+  text: string;
+  comment?: boolean;
+  misp: boolean;
+  feed: Feed;
+  hasFile: boolean;
+  onChangeText: (next: string) => void;
+  onInsertAbove: () => void;
+  onToggleComment: (next: boolean) => void;
+}) {
+  const inputRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    inputRef.current?.focus();
+  }, []);
+  return (
+    <div className="record-editor">
+      <input
+        ref={inputRef}
+        required={!comment}
+        aria-label={comment ? "Comment text" : "Rule"}
+        value={text}
+        placeholder={recordEditorPlaceholder(comment, misp, feed)}
+        onChange={(e) => onChangeText(e.target.value)}
+      />
+      {hasFile && (
+        <div className="line-tools">
+          <button type="button" className="text-link" onClick={onInsertAbove}>
+            <Plus /> Insert above
+          </button>
+          <Toggle label="Comment" value={!!comment} onChange={onToggleComment} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function RecordRow({
+  i,
+  type,
+  text,
+  line,
+  rule,
+  feed,
+  ctx,
+  misp,
+  editable,
+  hasFile,
+  hasDraft,
+  showTypeColumn,
+  blocking,
+  blockingReach,
+  active,
+  selected,
+  onToggleSelect,
+  onEdit,
+  onUpdate,
+  onInsertAbove,
+}: {
+  i: number;
+  type: string;
+  text: string;
+  line: SourceRow | undefined;
+  rule: DetailProps["data"]["rules"][number] | undefined;
+  feed: Feed;
+  ctx: DetailProps;
+  misp: boolean;
+  editable: boolean;
+  hasFile: boolean;
+  hasDraft: boolean;
+  showTypeColumn: boolean;
+  blocking: boolean;
+  blockingReach?: RuleReach;
+  active: boolean;
+  selected: boolean;
+  onToggleSelect: () => void;
+  onEdit: (next?: number) => void;
+  onUpdate: (patch: Partial<SourceRow>) => void;
+  onInsertAbove: () => void;
+}) {
+  const display = escapeControl(text);
+  const firstSeen = rule && ctx.demo.firstSeen(rule);
+  const domain = rule?.name.replace(/\.$/, "");
+  const allow = canAllowRecord(blocking, hasDraft, type, rule, domain);
+  const effect = recordEffect(feed, type, text, rule?.does, blocking);
+  const commentPrefix = line?.marker ?? (feed.format === "adblock" ? "! " : "# ");
+  const retained = feed.retainedRule === text ? feed.modes?.dns?.expire_after || "never" : undefined;
+  let cell: ReactNode;
+  if (active) {
+    cell = (
+      <RecordCellEditor
+        text={text}
+        comment={line?.comment}
+        misp={misp}
+        feed={feed}
+        hasFile={hasFile}
+        onChangeText={(next) => onUpdate({ text: next })}
+        onInsertAbove={onInsertAbove}
+        onToggleComment={(comment) => onUpdate({ comment })}
+      />
+    );
+  } else if (line?.comment) {
+    cell = (
+      <button className="rule-text muted" type="button" onClick={() => onEdit(i)}>
+        {commentPrefix}
+        {display}
+      </button>
+    );
+  } else {
+    cell = (
+      <RecordInfo
+        key={text}
+        text={display}
+        source={feed.file || feed.providerName || "Manual list"}
+        type={type}
+        firstSeen={firstSeen}
+        effect={effect}
+        retained={retained}
+        action={allow && domain && <PermanentRule action="allow" name={domain} ctx={ctx} blockingReach={blockingReach} />}
+      />
+    );
+  }
+  const editLabel = (active ? "Finish editing " : "Edit ") + display;
+  const editIcon = active ? <Check /> : <Pencil />;
+  return (
+    <tr aria-selected={selected}>
+      {editable && (
+        <td>
+          <input
+            type="checkbox"
+            aria-label={"Select " + display}
+            checked={selected}
+            onChange={onToggleSelect}
+          />
+        </td>
+      )}
+      <td>{cell}</td>
+      {editable ? (
+        <td>
+          <button
+            type="button"
+            className="icon"
+            aria-label={editLabel}
+            onClick={() => onEdit(active ? undefined : i)}
+          >
+            {editIcon}
+          </button>
+        </td>
+      ) : (
+        showTypeColumn && <td className="muted">{type}</td>
+      )}
+    </tr>
+  );
+}
+
+function RecordToolbar({
+  query,
+  onQueryChange,
+  options,
+  types,
+  onTypesChange,
+  editable,
+  selectedCount,
+  onRemoveSelected,
+  onClearSelected,
+  onInsertTop,
+}: {
+  query: string;
+  onQueryChange: (next: string) => void;
+  options: string[];
+  types: string[];
+  onTypesChange: (next: string[]) => void;
+  editable: boolean;
+  selectedCount: number;
+  onRemoveSelected: () => void;
+  onClearSelected: () => void;
+  onInsertTop: () => void;
+}) {
+  return (
+    <div className="record-tools">
+      <label className="source-search">
+        <Search />
+        <input
+          type="search"
+          aria-label="Search records"
+          placeholder="Search records"
+          value={query}
+          onChange={(e) => onQueryChange(e.target.value)}
+        />
+      </label>
+      {options.length > 1 && (
+        <Pop label="Filter records" buttonClass="tool" active={!!types.length} trigger={<Funnel size={16} />}>
+          <FilterPanel
+            groups={[{ kind: "type", options: options.map((id) => ({ id, label: id, text: id })) }]}
+            selected={{ type: types }}
+            onChange={(_, v) => onTypesChange(toggle(types, v))}
+            clear={() => onTypesChange([])}
+          />
+        </Pop>
+      )}
+      {editable &&
+        (selectedCount ? (
+          <>
+            <button className="action secondary danger" onClick={onRemoveSelected}>
+              <Trash />
+              Remove {selectedCount}
+            </button>
+            <button className="tool" aria-label="Clear selection" title="Clear selection" onClick={onClearSelected}>
+              <X size={16} />
+            </button>
+          </>
+        ) : (
+          <button className="action secondary" onClick={onInsertTop}>
+            <Plus />
+            Add
+          </button>
+        ))}
+    </div>
+  );
 }
 
 export function FeedRecords({ feed, ctx, children }: { feed: Feed; ctx: DetailProps; children: ReactNode }) {
@@ -83,14 +396,8 @@ export function FeedRecords({ feed, ctx, children }: { feed: Feed; ctx: DetailPr
   const result = useMemo(() => browse(feed, lines, types, query, editing), [feed, lines, types, query, editing]);
   const start = Math.min(offset, Math.floor(Math.max(0, result.count - 1) / limit) * limit);
   const rows = result.page(start);
-  const options = feed.format === "suricata" ? [] : ["DNS", "IP", "Browser"].filter(
-    (_, i) => [feed.status.totals.dns, feed.status.totals.ip, feed.status.totals.browser][i],
-  );
   const hasComments = lines.some((line) => line.comment);
-  if (hasComments) {
-    if (feed.format === "suricata" && lines.some((line) => !line.comment)) options.push("IDS");
-    options.push("Comment");
-  }
+  const options = recordTypeOptions(feed, lines, hasComments);
   function changePage(next: number) {
     setOffset(next);
     edit(undefined);
@@ -130,11 +437,11 @@ export function FeedRecords({ feed, ctx, children }: { feed: Feed; ctx: DetailPr
     if (!draft || !editable) return;
     if (draft.base.length !== saved.length || draft.base.some((line, i) => saved[i]?.text !== line.text || saved[i].comment !== line.comment))
       throw Error("This list changed. Cancel and review the latest records first.");
-    const active = (rows: SourceRow[]) => rows.filter((row) => !row.comment)
+    const active = (list: SourceRow[]) => list.filter((row) => !row.comment)
       .map((row) => misp ? row.text : ruleValue(row.text.trim(), feed.format));
     const values = active(lines);
     const input = file ? writeSource(lines, feed.format, file) : JSON.stringify({ type: feed.mispType, list: values });
-    const rules = values.length ? parseList(input, feed.format, feed, true) : [];
+    const parsed = values.length ? parseList(input, feed.format, feed, true) : [];
     // Imported files may already repeat a rule. Keep those lines intact.
     const existing = new Map<string, number>();
     for (const value of active(saved)) existing.set(value, (existing.get(value) ?? 0) + 1);
@@ -143,60 +450,31 @@ export function FeedRecords({ feed, ctx, children }: { feed: Feed; ctx: DetailPr
       existing.set(value, remaining - 1);
       return remaining === 0;
     });
-    if (rules.length !== new Set(values).size || duplicate)
+    if (parsed.length !== new Set(values).size || duplicate)
       throw Error("Use one unique rule per row. Remove empty or duplicate rows.");
-    ctx.demo.importRules(feed.id, rules, true, file ? input : undefined);
+    ctx.demo.importRules(feed.id, parsed, true, file ? input : undefined);
     cancel();
     ctx.changed("Records updated");
   }
   if (ctx.tab !== "Records") return draft ? <span hidden data-unsaved data-dirty /> : null;
+  const showTypeColumn = options.length > 1;
   return (
     <div className="feed-records" ref={top}>
-      <div className="record-tools">
-        <label className="source-search">
-          <Search />
-          <input
-            type="search"
-            aria-label="Search records"
-            placeholder="Search records"
-            value={query}
-            onChange={(e) => {
-              search(e.target.value);
-              changePage(0);
-            }}
-          />
-        </label>
-        {options.length > 1 && (
-          <Pop label="Filter records" buttonClass="tool" active={!!types.length} trigger={<Funnel size={16} />}>
-            <FilterPanel
-              groups={[{ kind: "type", options: options.map((id) => ({ id, label: id, text: id })) }]}
-              selected={{ type: types }}
-              onChange={(_, v) => changeTypes(toggle(types, v))}
-              clear={() => changeTypes([])}
-            />
-          </Pop>
-        )}
-        {editable &&
-          (selected.length ? (
-            <>
-              <button className="action secondary danger" onClick={() => remove(selected)}>
-                <Trash />
-                Remove {selected.length}
-              </button>
-              <button className="tool" aria-label="Clear selection" title="Clear selection" onClick={() => select([])}>
-                <X size={16} />
-              </button>
-            </>
-          ) : (
-            <button
-              className="action secondary"
-              onClick={() => insert(0)}
-            >
-              <Plus />
-              Add
-            </button>
-          ))}
-      </div>
+      <RecordToolbar
+        query={query}
+        onQueryChange={(next) => {
+          search(next);
+          changePage(0);
+        }}
+        options={options}
+        types={types}
+        onTypesChange={changeTypes}
+        editable={editable}
+        selectedCount={selected.length}
+        onRemoveSelected={() => remove(selected)}
+        onClearSelected={() => select([])}
+        onInsertTop={() => insert(0)}
+      />
       {types.length > 0 && (
         <div className="filter-chips">
           {types.map((t) => (
@@ -228,13 +506,13 @@ export function FeedRecords({ feed, ctx, children }: { feed: Feed; ctx: DetailPr
           total={result.total}
           start={start}
           setPage={changePage}
-          noun={hasComments ? (result.count === 1 ? "line" : "lines") : result.count === 1 ? "record" : "records"}
+          noun={recordsNoun(hasComments, result.count)}
           empty={<p className="muted">{query || types.length ? "No matching records." : "No records yet."}</p>}
         >
           <colgroup>
             {editable && <col style={{ width: 32 }} />}
             <col />
-            {(editable || options.length > 1) && <col style={{ width: editable ? 38 : 68 }} />}
+            {(editable || showTypeColumn) && <col style={{ width: editable ? 38 : 68 }} />}
           </colgroup>
           <thead>
             <tr>
@@ -243,83 +521,37 @@ export function FeedRecords({ feed, ctx, children }: { feed: Feed; ctx: DetailPr
                   <SelectPage items={rows.map((r) => r.i)} selected={selected} onChange={select} />
                 </th>
               )}
-              <th>{misp ? "MISP · " + (feed.mispType ?? "Values") : feed.format === "suricata" ? "Suricata signature" : "Rule"}</th>
-              {editable ? <th aria-label="Actions" /> : options.length > 1 && <th>Type</th>}
+              <th>{recordHeading(feed, misp)}</th>
+              {editable ? <th aria-label="Actions" /> : showTypeColumn && <th>Type</th>}
             </tr>
           </thead>
           <tbody>
             {rows.map(({ i, type, text }) => {
-              const active = editing === i;
-              const display = escapeControl(text);
               const line = lines[i];
-              const rule = rules.get(ruleValue(text, feed.format));
-              const firstSeen = rule && ctx.demo.firstSeen(rule);
-              const domain = rule?.name.replace(/\.$/, "");
-              const allow = blocking && !draft && type === "DNS" && rule?.does === "block" && domain &&
-                domain.includes(".") && domain.split(".").every(isDnsLabel) && !isIpAddress(domain) &&
-                rule.text.toLowerCase() === ruleFor("block", domain);
-              const effect = feed.format === "misp-warninglist" ? "Reference only"
-                : type === "IDS" ? "IDS signature" : type === "Browser" ? "Browser filter"
-                : rule?.does === "rewrite" ? "Rewrite DNS answer" : rule?.does === "allow" ? "Allow exception"
-                : /^\|\|[\w.-]+\^$/.test(text) ? (blocking ? "Block name and subdomains" : "Match name and subdomains")
-                : type === "IP" ? "Match address or range" : "Match DNS name";
-              const update = (patch: Partial<SourceRow>) => change(lines.with(i, { ...required(line, "record"), ...patch }));
               return (
-                <tr key={i} aria-selected={selected.includes(i)}>
-                  {editable && (
-                    <td>
-                      <input
-                        type="checkbox"
-                        aria-label={"Select " + display}
-                        checked={selected.includes(i)}
-                        onChange={() => select(selected.includes(i) ? selected.filter((n) => n !== i) : [...selected, i])}
-                      />
-                    </td>
-                  )}
-                  <td>
-                    {active ? (
-                      <div className="record-editor">
-                        <input
-                          autoFocus
-                          required={!line?.comment}
-                          aria-label={line?.comment ? "Comment text" : "Rule"}
-                          value={text}
-                          placeholder={line?.comment ? "Comment" : misp ? feed.mispType : exampleRule(feed.format)}
-                          onChange={(e) => update({ text: e.target.value })}
-                        />
-                        {file && (
-                          <div className="line-tools">
-                            <button type="button" className="text-link" onClick={() => insert(i)}>
-                              <Plus /> Insert above
-                            </button>
-                            <Toggle label="Comment" value={!!line?.comment} onChange={(comment) => update({ comment })} />
-                          </div>
-                        )}
-                      </div>
-                    ) : line?.comment ? (
-                      <button className="rule-text muted" type="button" onClick={() => edit(i)}>{line.marker ?? (feed.format === "adblock" ? "! " : "# ")}{display}</button>
-                    ) : (
-                      <RecordInfo key={text} text={display} source={feed.file || feed.providerName || "Manual list"}
-                        type={type} firstSeen={firstSeen} effect={effect}
-                        retained={feed.retainedRule === text ? feed.modes?.dns?.expire_after || "never" : undefined}
-                        action={allow && <PermanentRule action="allow" name={domain} ctx={ctx} blockingReach={blockingReach} />} />
-                    )}
-                  </td>
-                  {editable ? (
-                    <td>
-                      <button
-                        type="button"
-                        className="icon"
-                        aria-label={(active ? "Finish editing " : "Edit ") + display}
-                        onClick={() => edit(active ? undefined : i)}
-                      >
-                        {active ? <Check /> : <Pencil />}
-                      </button>
-                    </td>
-                  ) : (
-                    options.length > 1 && <td className="muted">{type}</td>
-                  )}
-                </tr>
+                <RecordRow
+                  key={i}
+                  i={i}
+                  type={type}
+                  text={text}
+                  line={line}
+                  rule={rules.get(ruleValue(text, feed.format))}
+                  feed={feed}
+                  ctx={ctx}
+                  misp={misp}
+                  editable={editable}
+                  hasFile={!!file}
+                  hasDraft={!!draft}
+                  showTypeColumn={showTypeColumn}
+                  blocking={blocking}
+                  blockingReach={blockingReach}
+                  active={editing === i}
+                  selected={selected.includes(i)}
+                  onToggleSelect={() => select(selected.includes(i) ? selected.filter((n) => n !== i) : [...selected, i])}
+                  onEdit={edit}
+                  onUpdate={(patch) => change(lines.with(i, { ...required(line, "record"), ...patch }))}
+                  onInsertAbove={() => insert(i)}
+                />
               );
             })}
           </tbody>
@@ -344,10 +576,10 @@ function RecordInfo({ text, source, type, firstSeen, effect, action, retained }:
           <Popover.Positioner className="rule-positioner" sideOffset={5} collisionPadding={10}>
             <Popover.Popup className="popup record-info" aria-label="Rule details" initialFocus={false}>
               <FactList rows={[
-                ["Source", escapeControl(source)],
-                ["Type", type],
-                ["Effect", effect],
-                ["First seen", firstSeen ? relativeTime(firstSeen) : "Not recorded"],
+                { label: "Source", value: escapeControl(source) },
+                { label: "Type", value: type },
+                { label: "Effect", value: effect },
+                { label: "First seen", value: firstSeen ? relativeTime(firstSeen) : "Not recorded" },
               ]} />
               {retained && <p>Missing from the latest list. {retained === "never" ? "Aggregate keeps it indefinitely." : "Aggregate keeps it for " + retained + " after removal."}</p>}
               {action}

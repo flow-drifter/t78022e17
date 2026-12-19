@@ -66,29 +66,24 @@ import {
 import { DeviceDetails, NetworkDetails, StationList, TopDomains, type DetailProps } from "./inventory";
 import { DeviceLabel, GatewayLabel, UnknownDevice } from "./shared";
 
-export const profileRole = (p: Profile, id: string) =>
-  p.trial_bundles?.includes(id) ? "Trial" : p.allow?.includes(id) ? "Allow" : "Block";
+export function profileRole(p: Profile, id: string) {
+  if (p.trial_bundles?.includes(id)) return "Trial";
+  if (p.allow?.includes(id)) return "Allow";
+  return "Block";
+}
 export const edgeBuild = (b: Bundle) => ["block", "allow"].includes(b.purpose);
-function checkName({ demo, data }: DetailProps, profile: Profile, input: string): [string, string] {
-  const name = wireName(input);
-  if (
-    !name ||
-    isAddress(name) ||
-    name.length > 253 ||
-    name.split(".").some((label) => !/^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$/.test(label))
-  )
-    return ["Invalid name", "Enter a domain such as ads.example.net."];
-  const explanations: PreviewInput["explanations"] = Object.create(null) as PreviewInput["explanations"];
-  for (const id of bundlesToExplain(profile)) {
-    if (data.bundles.some((b) => b.id === id)) explanations[id] = demo.explain(id, { qname: name, qtype: "A" });
-  }
-  const { decision, steps } = previewFromLists({
-    name,
-    profile,
-    explanations,
-    qtype: "A",
-    forwardZones: data.zones.map(({ id, values }) => ({ id, zone: String(values.zone), group: String(values.group) })),
-  });
+
+function isValidDomainName(name: string | null): name is string {
+  if (!name || isAddress(name) || name.length > 253) return false;
+  return name.split(".").every((label) => /^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$/.test(label));
+}
+
+function formatCheckDecision(
+  result: ReturnType<typeof previewFromLists>,
+  explanations: PreviewInput["explanations"],
+  data: DetailProps["data"],
+): [string, string] {
+  const { decision, steps } = result;
   const bundle = (id: string) => data.bundles.find((b) => b.id === id)?.name ?? id;
   switch (decision.kind) {
     case "local":
@@ -117,6 +112,23 @@ function checkName({ demo, data }: DetailProps, profile: Profile, input: string)
   }
 }
 
+function checkName({ demo, data }: DetailProps, profile: Profile, input: string): [string, string] {
+  const name = wireName(input);
+  if (!isValidDomainName(name)) return ["Invalid name", "Enter a domain such as ads.example.net."];
+  const explanations: PreviewInput["explanations"] = Object.create(null) as PreviewInput["explanations"];
+  for (const id of bundlesToExplain(profile)) {
+    if (data.bundles.some((b) => b.id === id)) explanations[id] = demo.explain(id, { qname: name, qtype: "A" });
+  }
+  const result = previewFromLists({
+    name,
+    profile,
+    explanations,
+    qtype: "A",
+    forwardZones: data.zones.map(({ id, values }) => ({ id, zone: String(values.zone), group: String(values.group) })),
+  });
+  return formatCheckDecision(result, explanations, data);
+}
+
 function ProfileCheck({ p, ctx }: { p: Profile; ctx: DetailProps }) {
   return (
     <Section title="Check a name">
@@ -127,7 +139,7 @@ function ProfileCheck({ p, ctx }: { p: Profile; ctx: DetailProps }) {
 }
 function DomainCheck({ run, pending }: { run: (name: string) => [string, string]; pending: boolean }) {
   const [result, setResult] = useState<[string, string]>();
-  const output = useRef<HTMLDivElement>(null);
+  const output = useRef<HTMLOutputElement>(null);
   useLayoutEffect(() => {
     if (result) output.current?.scrollIntoView({ block: "nearest" });
   }, [result]);
@@ -154,7 +166,7 @@ function DomainCheck({ run, pending }: { run: (name: string) => [string, string]
           Check
         </button>
       </form>
-      <div ref={output} role="status" className="check-result">
+      <output ref={output} className="check-result">
         {result && (
           <>
             <State tone={decisionColours[result[0]] ?? (result[0] === "Invalid name" ? "amber" : "gray")}>{result[0]}</State>{" "}
@@ -163,7 +175,7 @@ function DomainCheck({ run, pending }: { run: (name: string) => [string, string]
               <p>This check uses current lists. The published rules may give a different result until the next build.</p>}
           </>
         )}
-      </div>
+      </output>
     </>
   );
 }
@@ -198,6 +210,12 @@ function StartTrial({ feed, ctx }: { feed: Feed; ctx: DetailProps }) {
   );
 }
 
+function trialRangeNote(started: number, range: DetailProps["range"]) {
+  if (started >= range.to) return " · Outside this time range";
+  if (started > range.from) return " · Earlier queries excluded";
+  return "";
+}
+
 function TrialSummary({ p, ctx, logs }: { p: Profile; ctx: DetailProps; logs: Log[] }) {
   const [selected, select] = useState("");
   const [destination, choose] = useState("");
@@ -220,13 +238,20 @@ function TrialSummary({ p, ctx, logs }: { p: Profile; ctx: DetailProps; logs: Lo
     ctx.demo.editProfile(p.id, { trial_bundles: next.trial_bundles, ...(enforce && { block: next.block }) });
     ctx.changed(enforce ? "Now enforcing " + name : "Stopped trial of " + name);
   }
+  const promoteDetails = target ? (
+    <>
+      <p>Add missing feeds to {target.name}. Existing feed settings stay unchanged.</p>
+      <FactList rows={[{ label: "Used by", value: profileChips(ctx.data, affected, "Profiles using " + target.name) }]} />
+    </>
+  ) : (
+    <p>Keep this bundle and enable blocking for {p.name}.</p>
+  );
   return (
     <Section title="Bundle trial" action={<small>{rangeLabel(ctx.range)}</small>}>
       {bundles.length === 1 ? <strong>{name}</strong> : (
-        <Choice label="Trial bundle" value={id} onChange={select} options={bundles.map((b) => [b.id, b.name])} />
+        <Choice label="Trial bundle" value={id} onChange={select} options={bundles.map((b) => ({ value: b.id, label: b.name }))} />
       )}
-      {started !== undefined && <p>Started {timestamp(started)}{started >= ctx.range.to
-        ? " · Outside this time range" : started > ctx.range.from ? " · Earlier queries excluded" : ""}</p>}
+      {started !== undefined && <p>Started {timestamp(started)}{trialRangeNote(started, ctx.range)}</p>}
       <div className="trial-stats">
         <span>Would block<b>{fmt(matches.length)}</b></span>
         <span>Devices<b>{fmt(clients.size)}</b></span>
@@ -252,12 +277,9 @@ function TrialSummary({ p, ctx, logs }: { p: Profile; ctx: DetailProps; logs: Lo
             <div className="field">
               <span>Block bundle</span>
               <Choice label="Block bundle" value={destination} onChange={choose}
-                options={[["", "Keep as a separate bundle"], ...targets.map((b): [string, string] => [b.id, b.name])]} />
+                options={[{ value: "", label: "Keep as a separate bundle" }, ...targets.map((b) => ({ value: b.id, label: b.name }))]} />
             </div>
-            {target ? <>
-              <p>Add missing feeds to {target.name}. Existing feed settings stay unchanged.</p>
-              <FactList rows={[["Used by", profileChips(ctx.data, affected, "Profiles using " + target.name)]]} />
-            </> : <p>Keep this bundle and enable blocking for {p.name}.</p>}
+            {promoteDetails}
           </PanelAction>
         ) : <Action label="Enforce" title="Enforce this bundle?" submit="Enforce" apply={() => finish(true)}>
           Move {name} into the block bundles for {p.name}. Matching requests from any device using this profile can be blocked.
@@ -285,9 +307,9 @@ export function ProfileDetails({ p, ctx }: { p: Profile; ctx: DetailProps }) {
         tab={tab}
         setTab={setTab}
         items={[
-          [
-            "Overview",
-            <>
+          {
+            label: "Overview",
+            content: <>
               <Section title="Recorded activity" action={<small>{rangeLabel(range)}</small>}>
                 <Activity logs={logs} range={range} />
               </Section>
@@ -298,10 +320,10 @@ export function ProfileDetails({ p, ctx }: { p: Profile; ctx: DetailProps }) {
               <TopDomains logs={logs} data={data} />
               <ProfileCheck key={p.id} p={p} ctx={ctx} />
             </>,
-          ],
-          [
-            "Assignments",
-            <>
+          },
+          {
+            label: "Assignments",
+            content: <>
               <Section title="Network defaults">
                 <RelatedList noun="networks">
                   {networks.map((n) => (
@@ -317,8 +339,8 @@ export function ProfileDetails({ p, ctx }: { p: Profile; ctx: DetailProps }) {
                 <StationList list={data.managed.filter((d) => policy(d)?.profile === p.id)} go={go} />
               </Section>
             </>,
-          ],
-          ["Settings", <Manage key={p.trial_bundles?.join("/")} record={{ page: "profiles", item: p }} ctx={ctx} />],
+          },
+          { label: "Settings", content: <Manage key={p.trial_bundles?.join("/")} record={{ page: "profiles", item: p }} ctx={ctx} /> },
         ]}
       />
     </>
@@ -340,9 +362,9 @@ function Trend({ f }: { f: Feed }) {
           value={String(days)}
           onChange={(v) => setDays(+v)}
           options={[
-            ["7", "7 days"],
-            ["30", "30 days"],
-            ["90", "90 days"],
+            { value: "7", label: "7 days" },
+            { value: "30", label: "30 days" },
+            { value: "90", label: "90 days" },
           ]}
         />
       }
@@ -398,16 +420,26 @@ function DnsBreakdown({ count, regex = Math.floor(count * 0.002), collapsible = 
     </>
   );
 }
+function findFeedFailureAlert(f: Feed, rejected: Feed["status"]["latest_run"], alerts: DetailProps["data"]["alerts"]) {
+  if (rejected) return alerts.find((a) => a.state === "open" && matchesUpdate(a, f, rejected.id));
+  const feedAlert = alerts.find((a) => a.state === "open" && a.kind === "feed_down" && a.feed === f.id);
+  if (feedAlert) return feedAlert;
+  return f.provider ? providerFailure(alerts, f.provider) : undefined;
+}
+
+function idsModeDescription(mode: Feed["idsMode"]) {
+  if (mode === "drop") return "Original signatures are excluded from bundle downloads.";
+  if (mode === "aggregate") return "Bundles retain missing signatures until their configured expiry.";
+  return "Bundles publish the latest original signatures in a separate .rules file.";
+}
+
 export function FeedDetails({ f, ctx }: { f: Feed; ctx: DetailProps }) {
   const { go, data } = ctx;
   const s = f.status,
     pending = s.pending_update;
   const rejected = s.latest_run?.status === "rejected" ? s.latest_run : undefined;
   const heldAlert = data.alerts.find((a) => matchesUpdate(a, f, pending?.run));
-  const failure = rejected
-    ? data.alerts.find((a) => a.state === "open" && matchesUpdate(a, f, rejected.id))
-    : data.alerts.find((a) => a.state === "open" && a.kind === "feed_down" && a.feed === f.id)
-      ?? (f.provider ? providerFailure(data.alerts, f.provider) : undefined);
+  const failure = findFeedFailureAlert(f, rejected, data.alerts);
   const used = data.bundles.filter((b) => b.feeds?.some((m) => m.feed === f.id));
   const canTrial = f.enabled !== false && acceptsFeed("block", f.format);
   return (
@@ -416,9 +448,9 @@ export function FeedDetails({ f, ctx }: { f: Feed; ctx: DetailProps }) {
         tab={ctx.tab}
         setTab={ctx.setTab}
         items={[
-          [
-            "Overview",
-            <>
+          {
+            label: "Overview",
+            content: <>
               <FeedIdentity feed={f} total={feedCount(f)} go={go} />
               {f.enabled === false && <Note>Feed disabled</Note>}
               {f.enabled && (rejected || f.failedCheck) && (
@@ -460,24 +492,24 @@ export function FeedDetails({ f, ctx }: { f: Feed; ctx: DetailProps }) {
               <Section title="Query matches" action={<small>{rangeLabel(preset(24))}</small>}>
                 <FactList
                   rows={[
-                    ["Decided the reply", fmt(s.hits_24h.decisive)],
-                    ["Also matched", fmt(s.hits_24h.also_matched)],
+                    { label: "Decided the reply", value: fmt(s.hits_24h.decisive) },
+                    { label: "Also matched", value: fmt(s.hits_24h.also_matched) },
                   ]}
                 />
               </Section>
               <FeedHistory demo={ctx.demo} feed={f} />
               {f.provider && <Trend f={f} />}
             </>,
-          ],
-          [
-            "Records",
-            <FeedRecords key={f.recordVersion} feed={f} ctx={ctx}>
+          },
+          {
+            label: "Records",
+            content: <FeedRecords key={f.recordVersion} feed={f} ctx={ctx}>
               <section className="section">
                 <FactList
                   rows={[
-                    ["DNS rules", fmt(s.totals.dns ?? 0)],
-                    ["IPs and ranges", fmt(s.totals.ip ?? 0)],
-                    ["Browser rules", fmt(s.totals.browser ?? 0)],
+                    { label: "DNS rules", value: fmt(s.totals.dns ?? 0) },
+                    { label: "IPs and ranges", value: fmt(s.totals.ip ?? 0) },
+                    { label: "Browser rules", value: fmt(s.totals.browser ?? 0) },
                   ]}
                 />
                 <DnsBreakdown count={s.totals.dns ?? 0} regex={f.regex} />
@@ -485,18 +517,14 @@ export function FeedDetails({ f, ctx }: { f: Feed; ctx: DetailProps }) {
               {f.format === "suricata" && (
                 <Section title="IDS source rules" action={<strong>{f.idsRules == null ? "—" : fmt(f.idsRules)}</strong>}>
                   <p>
-                    {f.idsMode === "drop"
-                      ? "Original signatures are excluded from bundle downloads."
-                      : f.idsMode === "aggregate"
-                        ? "Bundles retain missing signatures until their configured expiry."
-                        : "Bundles publish the latest original signatures in a separate .rules file."}
+                    {idsModeDescription(f.idsMode)}
                     {" "}DNS and IP matches are counted separately.
                   </p>
                 </Section>
               )}
             </FeedRecords>,
-          ],
-          ["Settings", <Manage record={{ page: "feeds", item: f }} ctx={ctx} />],
+          },
+          { label: "Settings", content: <Manage record={{ page: "feeds", item: f }} ctx={ctx} /> },
         ]}
       />{" "}
     </>
@@ -524,6 +552,82 @@ export function buildState({ build, behind }: Bundle) {
   return { label: "Built", tone: "green" };
 }
 
+function BundleBuildSummary({ b }: { b: Bundle }) {
+  if (edgeBuild(b)) {
+    return (
+      <>
+        <div className="figures">
+          <div>
+            <small>Compiled records</small>
+            <strong>{fmt(b.keys)}</strong>
+          </div>
+          <div>
+            <small>RAM per edge</small>
+            <strong>{memory(b.ram)}</strong>
+          </div>
+        </div>
+        <FactList
+          rows={[
+            { label: "Disk-backed pages", value: memory(b.disk) },
+            { label: "Memory cap", value: b.hot_max_mib ? `${b.hot_max_mib} MiB` : "None" },
+          ]}
+        />
+        <DnsBreakdown count={b.keys} collapsible />
+      </>
+    );
+  }
+  if (b.purpose === "ids") {
+    return (
+      <p>
+        {b.rulesUrl
+          ? "IDS only. This bundle doesn’t filter DNS queries."
+          : "Choose a Suricata feed that publishes signatures."}
+      </p>
+    );
+  }
+  if (b.purpose === "lookup_scope") {
+    return <p>These rules select which names a lookup provider checks. They don’t block or allow queries on their own.</p>;
+  }
+  return <p>This bundle has no DNS memory allocation on an edge.</p>;
+}
+
+function BundleUsageSection({ b, sources, used, ctx }: { b: Bundle; sources: Feed[]; used: Profile[]; ctx: DetailProps }) {
+  const { go, data } = ctx;
+  if (b.purpose === "reference") {
+    return (
+      <Section title="Feeds checked against this bundle">
+        <RelatedList noun="feeds">
+          {sources.map((f) => (
+            <FeedLink key={f.id} feed={f} go={go} />
+          ))}
+        </RelatedList>
+        {!sources.length && <p>No feeds are checked against this bundle.</p>}
+        <a className="text-link" {...go.link("settings", "safety")}>
+          Safety settings
+        </a>
+      </Section>
+    );
+  }
+  if (!edgeBuild(b)) return null;
+  return (
+    <Section title="Profiles using this bundle">
+      <RelatedList noun="profiles">
+        {used.map((p) => (
+          <LinkRow
+            key={p.id}
+            go={go}
+            page="profiles"
+            id={p.id}
+            label={<ProfileLabel data={data} id={p.id} />}
+            meta={profileRole(p, b.id)}
+          />
+        ))}
+      </RelatedList>
+      {!used.length && <p>No direct profile assignments.</p>}
+    </Section>
+  );
+}
+
 export function BundleDetails({ b, ctx }: { b: Bundle; ctx: DetailProps }) {
   const { go, data } = ctx;
   const status = buildState(b);
@@ -536,9 +640,9 @@ export function BundleDetails({ b, ctx }: { b: Bundle; ctx: DetailProps }) {
         tab={ctx.tab}
         setTab={ctx.setTab}
         items={[
-          [
-            "Overview",
-            <>
+          {
+            label: "Overview",
+            content: <>
               <Identity icon={<div className="emblem"><icons.bundles /></div>}>
                 <State tone={status.tone}>{status.label}</State>
                 {b.build.built_at && (
@@ -551,37 +655,7 @@ export function BundleDetails({ b, ctx }: { b: Bundle; ctx: DetailProps }) {
               </Identity>
               {b.build.error && <Note severity="warning">{escapeControl(b.build.error)}</Note>}
               <Section title="Latest build" action={<small>{purpose(b.purpose)}</small>}>
-                {edgeBuild(b) ? (
-                  <>
-                    <div className="figures">
-                      <div>
-                        <small>Compiled records</small>
-                        <strong>{fmt(b.keys)}</strong>
-                      </div>
-                      <div>
-                        <small>RAM per edge</small>
-                        <strong>{memory(b.ram)}</strong>
-                      </div>
-                    </div>
-                    <FactList
-                      rows={[
-                        ["Disk-backed pages", memory(b.disk)],
-                        ["Memory cap", b.hot_max_mib ? `${b.hot_max_mib} MiB` : "None"],
-                      ]}
-                    />
-                    <DnsBreakdown count={b.keys} collapsible />
-                  </>
-                ) : b.purpose === "ids" ? (
-                  <p>
-                    {b.rulesUrl
-                      ? "IDS only. This bundle doesn’t filter DNS queries."
-                      : "Choose a Suricata feed that publishes signatures."}
-                  </p>
-                ) : b.purpose === "lookup_scope" ? (
-                  <p>These rules select which names a lookup provider checks. They don’t block or allow queries on their own.</p>
-                ) : (
-                  <p>This bundle has no DNS memory allocation on an edge.</p>
-                )}
+                <BundleBuildSummary b={b} />
                 {(b.suricata_rules !== undefined || b.rulesUrl) && (
                   <a className="text-link" {...go.link("ids", b.id)}>
                     Suricata downloads <ArrowUpRight size={14} />
@@ -604,37 +678,7 @@ export function BundleDetails({ b, ctx }: { b: Bundle; ctx: DetailProps }) {
                 </ActionHint>
               </QuickActions>
               {b.purpose !== "ids" && <BundleCheck key={b.id} b={b} ctx={ctx} />}
-              {b.purpose === "reference" ? (
-                <Section title="Feeds checked against this bundle">
-                  <RelatedList noun="feeds">
-                    {sources.map((f) => (
-                      <FeedLink key={f.id} feed={f} go={go} />
-                    ))}
-                  </RelatedList>
-                  {!sources.length && <p>No feeds are checked against this bundle.</p>}
-                  <a className="text-link" {...go.link("settings", "safety")}>
-                    Safety settings
-                  </a>
-                </Section>
-              ) : (
-                edgeBuild(b) && (
-                  <Section title="Profiles using this bundle">
-                    <RelatedList noun="profiles">
-                      {used.map((p) => (
-                        <LinkRow
-                          key={p.id}
-                          go={go}
-                          page="profiles"
-                          id={p.id}
-                          label={<ProfileLabel data={data} id={p.id} />}
-                          meta={profileRole(p, b.id)}
-                        />
-                      ))}
-                    </RelatedList>
-                    {!used.length && <p>No direct profile assignments.</p>}
-                  </Section>
-                )
-              )}
+              <BundleUsageSection b={b} sources={sources} used={used} ctx={ctx} />
               {(providers.length > 0 || b.purpose === "lookup_scope") && (
                 <Section title="Lookup providers using this bundle">
                   <RelatedList noun="providers">
@@ -654,8 +698,8 @@ export function BundleDetails({ b, ctx }: { b: Bundle; ctx: DetailProps }) {
                 </Section>
               )}
             </>,
-          ],
-          ["Settings", <Manage record={{ page: "bundles", item: b }} ctx={ctx} />],
+          },
+          { label: "Settings", content: <Manage record={{ page: "bundles", item: b }} ctx={ctx} /> },
         ]}
       />{" "}
     </>
@@ -668,6 +712,12 @@ function cachedAnswer(upstream: Log["upstream"]) {
   if (answer?.cached !== true) return "Not recorded";
   if (answer.stale === true) return "Yes · Stale";
   return answer.stale === false ? "Yes · Fresh" : "Yes";
+}
+
+function dnssecOutcomeTone(outcome: string) {
+  if (outcome === "bogus") return "red";
+  if (outcome === "secure") return "green";
+  return "muted";
 }
 
 function Record({ l, ctx }: { l: Log; ctx: DetailProps }) {
@@ -702,17 +752,17 @@ function Record({ l, ctx }: { l: Log; ctx: DetailProps }) {
       <Section title="Recorded decision" action={<AlertLink alert={alert} go={go} />}>
         <FactList
           rows={[
-            ...(temporary ? [["Reason", "Temporary allow"] as const] : []),
-            ...(l.refusal && isPolicyRefusal(l.refusal) ? [["Reason", reason(l.refusal)] as const] : []),
-            ["Protocol", l.proto.toUpperCase()],
-            ["Source IP", l.source_addr],
-            ["Device", device ? <DeviceLabel device={device} go={go} /> : <UnknownDevice />],
-            ["Gateway", <GatewayLabel data={data} edge={l.edge} go={go} />],
-            ["Profile", <ProfileLabel data={data} id={l.profile} go={go} />],
-            ["Assignment", assignmentAtQuery(l)],
-            ["Response", l.rcode],
-            ["Answer", l.answers.map(data.display).join(", ") || "—"],
-            ["Cached answer", cachedAnswer(l.upstream)],
+            ...(temporary ? [{ label: "Reason", value: "Temporary allow" }] : []),
+            ...(l.refusal && isPolicyRefusal(l.refusal) ? [{ label: "Reason", value: reason(l.refusal) }] : []),
+            { label: "Protocol", value: l.proto.toUpperCase() },
+            { label: "Source IP", value: l.source_addr },
+            { label: "Device", value: device ? <DeviceLabel device={device} go={go} /> : <UnknownDevice /> },
+            { label: "Gateway", value: <GatewayLabel data={data} edge={l.edge} go={go} /> },
+            { label: "Profile", value: <ProfileLabel data={data} id={l.profile} go={go} /> },
+            { label: "Assignment", value: assignmentAtQuery(l) },
+            { label: "Response", value: l.rcode },
+            { label: "Answer", value: l.answers.map(data.display).join(", ") || "—" },
+            { label: "Cached answer", value: cachedAnswer(l.upstream) },
           ]}
         />
         {bundle && data.bundles.some((b) => b.id === bundle) && (
@@ -742,14 +792,16 @@ function Record({ l, ctx }: { l: Log; ctx: DetailProps }) {
         <Section title="Latest DNSSEC check" action={dnssecAlert && <AlertLink alert={dnssecAlert} go={go} />}>
           <FactList
             rows={[
-              [
-                "Domain result · " + check.qtype,
-                <State tone={check.outcome === "bogus" ? "red" : check.outcome === "secure" ? "green" : "muted"}>
-                  {check.outcome.charAt(0).toUpperCase() + check.outcome.slice(1)}
-                </State>,
-              ],
-              ["Checked", timestamp(check.at)],
-              ["Validator group", data.groups.find((g) => g.id === check.group)?.name ?? check.group ?? "—"],
+              {
+                label: "Domain result · " + check.qtype,
+                value: (
+                  <State tone={dnssecOutcomeTone(check.outcome)}>
+                    {check.outcome.charAt(0).toUpperCase() + check.outcome.slice(1)}
+                  </State>
+                ),
+              },
+              { label: "Checked", value: timestamp(check.at) },
+              { label: "Validator group", value: data.groups.find((g) => g.id === check.group)?.name ?? check.group ?? "—" },
             ]}
           />
           {proof && <p>{escapeControl(proof)}</p>}
@@ -762,8 +814,8 @@ function Record({ l, ctx }: { l: Log; ctx: DetailProps }) {
       tab={ctx.tab}
       setTab={ctx.setTab}
       items={[
-        ["Overview", overview],
-        ["Timeline", <QueryTimeline log={l} lookups={data.lookups} />],
+        { label: "Overview", content: overview },
+        { label: "Timeline", content: <QueryTimeline log={l} lookups={data.lookups} /> },
       ]}
     />
   );

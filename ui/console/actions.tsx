@@ -11,7 +11,7 @@ import { feedCategories, usesReference } from "./safety";
 import { acceptsFeed, formatNames, formatOptions, exampleRule, importedSource, parseList, downloadList } from "./feed-files";
 import { slugFromName } from "../src/lib/ids";
 import type { BundleFeed, Category, FeedFormat, BundlePurpose } from "../src/api/schema";
-import { useEffect, useId, useState, type ReactNode } from "react";
+import { useCallback, useContext, useEffect, useId, useState, type ReactNode } from "react";
 import { Combobox } from "@base-ui/react/combobox";
 import { ActionHint } from "./hint";
 import { Dialog } from "@base-ui/react/dialog";
@@ -36,6 +36,7 @@ import {
   feedSource,
   editMark,
   Choice,
+  ClearErrorContext,
   MultiCheck,
   Section,
   SettingsGroup,
@@ -121,6 +122,7 @@ export function Action({
   const [open, setOpen] = useState(false);
   const [blocked, setBlocked] = useState(false);
   const [error, setError] = useState("");
+  const submitClass = "primary action" + (danger ? " destructive" : "");
   return (
     <Dialog.Root
       open={open}
@@ -166,7 +168,7 @@ export function Action({
               )}
               <div className="editor-footer">
                 <Dialog.Close className="secondary action">Cancel</Dialog.Close>
-                <button type="submit" className={"primary action" + (danger ? " destructive" : "")}>
+                <button type="submit" className={submitClass}>
                   {submit}
                 </button>
               </div>
@@ -234,13 +236,15 @@ function ProfileColours({
         value={value}
         edited={edited}
         onChange={(id) => choose(id as ProfileColour)}
-        options={COLOURS.map((colour) => [
-          colour,
-          <span className={"colour-option " + colour}>
-            <i aria-hidden />
-            {PROFILE_COLOUR[colour].label}
-          </span>,
-        ])}
+        options={COLOURS.map((colour) => ({
+          value: colour,
+          label: (
+            <span className={"colour-option " + colour}>
+              <i aria-hidden />
+              {PROFILE_COLOUR[colour].label}
+            </span>
+          ),
+        }))}
       />
     </div>
   );
@@ -331,6 +335,7 @@ export function InlineEdit({
   children: ReactNode;
 }) {
   const [error, setError] = useState("");
+  const clearError = useCallback(() => setError(""), []);
   // A successful create or an explicit Cancel may navigate synchronously.
   function finish(form: HTMLFormElement, action: () => void) {
     form.dataset.finishing = "";
@@ -342,9 +347,6 @@ export function InlineEdit({
     } finally {
       delete form.dataset.finishing;
     }
-  }
-  function clearSourceError(target: EventTarget) {
-    if (target instanceof Element && target.closest('.source-heading button[aria-pressed="false"]')) setError("");
   }
   return (
     <form
@@ -359,17 +361,13 @@ export function InlineEdit({
         if (group) group.open = true;
       }}
       onChange={() => setError("")}
-      onClick={(e) => clearSourceError(e.target)}
-      onKeyDown={(e) => {
-        if (e.key === "Enter" || e.key === " ") clearSourceError(e.target);
-      }}
       onSubmit={(e) => {
         e.preventDefault();
         e.stopPropagation();
         if (dirty && !submitDisabled) finish(e.currentTarget, apply);
       }}
     >
-      {children}
+      <ClearErrorContext.Provider value={clearError}>{children}</ClearErrorContext.Provider>
       {dirty && (
         <div className="inline-footer">
           {error && (
@@ -390,6 +388,124 @@ export function InlineEdit({
 }
 
 const maxListBytes = 4 * 1024 * 1024;
+
+function listInputLabel(provider: boolean, fromFile: boolean, format: FeedFormat) {
+  if (provider) return "Picket export";
+  if (fromFile) return "List file";
+  return format === "misp-warninglist" ? "MISP warning list (JSON)" : "One rule per line";
+}
+
+function listInputHelp(provider: boolean, fromFile: boolean, format: FeedFormat) {
+  if (provider) return "Only matching Picket exports can be merged. Provider settings stay unchanged.";
+  if (fromFile) return "Choose a list in the selected format or a matching Picket export.";
+  if (format === "suricata") return "The demo previews simple DNS and IP matches only.";
+  if (format === "misp-warninglist") return "Use a JSON list with a type and a list of values. Only reference bundles can use these feeds.";
+  return undefined;
+}
+
+function ListInputField({
+  format,
+  provider,
+  fromFile,
+  setFromFile,
+  typed,
+  setTyped,
+  file,
+  fileText,
+  error,
+  onSelectFile,
+  clearFile,
+}: {
+  format: FeedFormat;
+  provider: boolean;
+  fromFile: boolean;
+  setFromFile: (v: boolean) => void;
+  typed: string;
+  setTyped: (v: string) => void;
+  file?: File;
+  fileText: string | null;
+  error: string;
+  onSelectFile: (selected: File) => void;
+  clearFile: () => void;
+}) {
+  const clearError = useContext(ClearErrorContext);
+  const label = listInputLabel(provider, fromFile, format);
+  const help = listInputHelp(provider, fromFile, format);
+  const placeholder = provider ? "Paste a Picket export" : exampleRule(format);
+  return (
+    <div className="field">
+      <div className="source-heading">
+        {label}
+        <fieldset className="segments" aria-label="Import source">
+          <button
+            type="button"
+            aria-pressed={!fromFile}
+            onClick={() => {
+              if (fromFile) {
+                clearError?.();
+              }
+              setFromFile(false);
+            }}
+          >
+            {provider ? "Text" : "Rules"}
+          </button>
+          <button
+            type="button"
+            aria-pressed={fromFile}
+            onClick={() => {
+              if (!fromFile) {
+                clearError?.();
+              }
+              setFromFile(true);
+            }}
+          >
+            File
+          </button>
+        </fieldset>
+      </div>
+      {fromFile ? (
+        <>
+          <div className="feed-file">
+            <label className="action secondary">
+              <Upload />
+              Choose file
+              <input
+                type="file"
+                aria-label="Choose file"
+                onChange={(e) => {
+                  const selected = e.target.files?.[0];
+                  e.target.value = "";
+                  if (selected) onSelectFile(selected);
+                }}
+              />
+            </label>
+            {file && (
+              <>
+                <span title={file.name}>{file.name}</span>
+                <button type="button" className="text-link" onClick={clearFile}>
+                  Remove
+                </button>
+              </>
+            )}
+          </div>
+          {error && (
+            <div role="alert"><Note severity="warning" title="File not loaded">{error}</Note></div>
+          )}
+          {file && fileText === null && !error && <p>Reading file…</p>}
+        </>
+      ) : (
+        <textarea
+          aria-label={label}
+          placeholder={placeholder}
+          value={typed}
+          onChange={(e) => setTyped(e.target.value)}
+        />
+      )}
+      {help && <p>{help}</p>}
+    </div>
+  );
+}
+
 function useListInput(format: FeedFormat, provider: boolean) {
   const [fromFile, setFromFile] = useState(false);
   const [typed, setTyped] = useState("");
@@ -397,8 +513,7 @@ function useListInput(format: FeedFormat, provider: boolean) {
   const [file, pick] = useState<File>();
   const [error, report] = useState("");
   useEffect(() => {
-    if (!file) return;
-    if (file.size > maxListBytes) return;
+    if (!file || file.size > maxListBytes) return;
     let cancelled = false;
     void file.arrayBuffer().then(
       (bytes) => {
@@ -425,72 +540,33 @@ function useListInput(format: FeedFormat, provider: boolean) {
     setFromFile(false);
     setTyped("");
   }
-  const ruleLabel = format === "misp-warninglist" ? "MISP warning list (JSON)" : "One rule per line";
-  const label = provider ? "Picket export" : fromFile ? "List file" : ruleLabel;
+  function onSelectFile(selected: File) {
+    write(null);
+    report(selected.size > maxListBytes ? "This file is too large for the offline demo. Choose a file up to 4 MiB." : "");
+    pick(selected);
+  }
   const input = (
-    <div className="field">
-      <div className="source-heading">
-        {label}
-        <div className="segments" role="group" aria-label="Import source">
-          <button type="button" aria-pressed={!fromFile} onClick={() => setFromFile(false)}>
-            {provider ? "Text" : "Rules"}
-          </button>
-          <button type="button" aria-pressed={fromFile} onClick={() => setFromFile(true)}>File</button>
-        </div>
-      </div>
-      {fromFile ? (
-        <>
-          <div className="feed-file">
-            <label className="action secondary">
-              <Upload />
-              Choose file
-              <input
-                type="file"
-                aria-label="Choose file"
-                onChange={(e) => {
-                  const selected = e.target.files?.[0];
-                  e.target.value = "";
-                  if (!selected) return;
-                  write(null);
-                  report(selected.size > maxListBytes ? "This file is too large for the offline demo. Choose a file up to 4 MiB." : "");
-                  pick(selected);
-                }}
-              />
-            </label>
-            {file && (
-              <>
-                <span title={file.name}>{file.name}</span>
-                <button type="button" className="text-link" onClick={clearFile}>
-                  Remove
-                </button>
-              </>
-            )}
-          </div>
-          {error && (
-            <div role="alert"><Note severity="warning" title="File not loaded">{error}</Note></div>
-          )}
-          {file && fileText === null && !error && <p>Reading file…</p>}
-        </>
-      ) : (
-        <textarea
-          aria-label={label}
-          placeholder={provider ? "Paste a Picket export" : exampleRule(format)}
-          value={typed}
-          onChange={(e) => setTyped(e.target.value)}
-        />
-      )}
-      {provider ? (
-        <p>Only matching Picket exports can be merged. Provider settings stay unchanged.</p>
-      ) : fromFile ? (
-        <p>Choose a list in the selected format or a matching Picket export.</p>
-      ) : format === "suricata" ? (
-        <p>The demo previews simple DNS and IP matches only.</p>
-      ) : format === "misp-warninglist" && (
-        <p>Use a JSON list with a type and a list of values. Only reference bundles can use these feeds.</p>
-      )}
-    </div>
+    <ListInputField
+      format={format}
+      provider={provider}
+      fromFile={fromFile}
+      setFromFile={setFromFile}
+      typed={typed}
+      setTyped={setTyped}
+      file={file}
+      fileText={fileText}
+      error={error}
+      onSelectFile={onSelectFile}
+      clearFile={clearFile}
+    />
   );
   return { input, resetInput, rules: fromFile ? fileText : typed, pendingImport: !!file || !!typed.trim() };
+}
+
+function exportFormatButtonLabel(format?: FeedFormat) {
+  if (format === "suricata") return "Rules file";
+  if (format === "misp-warninglist") return "MISP list";
+  return "List file";
 }
 
 function ExportRules({ feed, ctx }: { feed: Feed; ctx: DetailProps }) {
@@ -509,7 +585,7 @@ function ExportRules({ feed, ctx }: { feed: Feed; ctx: DetailProps }) {
       <div className="feed-file">
         <button type="button" className="action secondary" onClick={() => downloadList(feed, available, false, partial)}>
           <Download />
-          {feed.format === "suricata" ? "Rules file" : feed.format === "misp-warninglist" ? "MISP list" : "List file"}
+          {exportFormatButtonLabel(feed.format)}
         </button>
         <button type="button" className="action secondary" disabled={!available.length} onClick={() => downloadList(feed, available, true, partial)}>
           <Download />
@@ -517,6 +593,166 @@ function ExportRules({ feed, ctx }: { feed: Feed; ctx: DetailProps }) {
         </button>
       </div>
     </>
+  );
+}
+
+function feedSaveMessage(params: {
+  settingsDirty: boolean;
+  feed?: Feed;
+  name: string;
+  added: number;
+  replace: boolean;
+  pendingImport: boolean;
+}) {
+  const { settingsDirty, feed, name, added, replace, pendingImport } = params;
+  if (settingsDirty) return feed ? "Changes saved" : "Created " + name.trim();
+  if (added) return "Imported " + countLabel(added, "rule");
+  if (replace && pendingImport) return "Imported comments only. No active rules.";
+  return "No new rules";
+}
+
+function feedSubmitLabel(feed: Feed | undefined, importing: boolean, settingsDirty: boolean, replace: boolean) {
+  if (!feed) return "Create feed";
+  if (!importing || settingsDirty) return "Apply Changes";
+  return replace ? "Replace rules" : "Merge rules";
+}
+
+function validateFeedSaveInput(params: {
+  feed?: Feed;
+  repository: boolean;
+  path: string;
+  resolved?: FeedFormat;
+  pendingImport: boolean;
+  importing: boolean;
+  rules: string | null;
+  openImport: () => void;
+}) {
+  const { feed, repository, path, resolved, pendingImport, importing, rules, openImport } = params;
+  if (!feed && repository && !path) throw Error("Enter a repository file.");
+  if (!resolved) throw Error("Choose the file format.");
+  if (feed && pendingImport && !importing) {
+    openImport();
+    throw Error("Review the pending import before applying changes.");
+  }
+  if (pendingImport && hasDraft()) throw Error("Apply or cancel your changes in Records before importing.");
+  if (rules === null) throw Error("Wait for a valid file or remove it.");
+  if (pendingImport && !rules.trim()) throw Error("The selected input is empty. Switch back to review your draft.");
+}
+
+function NewFeedImportSection({
+  ctx,
+  provider,
+  repository,
+  file,
+  path,
+  detected,
+  resolved,
+  formatFields,
+  onSelectProvider,
+  onChangeFile,
+  onSelectFormat,
+}: {
+  ctx: DetailProps;
+  provider: string;
+  repository: boolean;
+  file: string;
+  path: string;
+  detected?: FeedFormat;
+  resolved?: FeedFormat;
+  formatFields: ReactNode;
+  onSelectProvider: (v: string) => void;
+  onChangeFile: (v: string) => void;
+  onSelectFormat: (v: FeedFormat) => void;
+}) {
+  return (
+    <Section title="Import settings" icon={Download}>
+      <div className="field">
+        Source
+        <Choice
+          label="Source"
+          value={provider}
+          onChange={onSelectProvider}
+          options={[{ value: "", label: "Manual" }, ...ctx.data.providers.map((p) => ({ value: p.id, label: p.name }))]}
+        />
+      </div>
+      {repository && <NameField label="Repository file" name={file} set={onChangeFile} />}
+      {detected ? (
+        <div className="meta-row"><span>Detected format</span><span>{formatNames[detected]}</span></div>
+      ) : path && (
+        <div className="field">
+          Format
+          <Choice label="Format" value={resolved ?? ""} inherited="Choose format…"
+            onChange={(v) => onSelectFormat(v as FeedFormat)} options={formatOptions} />
+          {provider && <small>Couldn’t determine the format from this file.</small>}
+        </div>
+      )}
+      {resolved && formatFields}
+      {provider && <p>Provider updates use example data. The preview makes no downloads.</p>}
+    </Section>
+  );
+}
+
+function FeedTransferSection({
+  feed,
+  ctx,
+  provider,
+  transfer,
+  show,
+  importing,
+  pendingImport,
+  replace,
+  setReplace,
+  input,
+}: {
+  feed: Feed;
+  ctx: DetailProps;
+  provider: string;
+  transfer?: "Import" | "Export";
+  show: (next?: "Import" | "Export") => void;
+  importing: boolean;
+  pendingImport: boolean;
+  replace: boolean;
+  setReplace: (v: boolean) => void;
+  input: ReactNode;
+}) {
+  return (
+    <Section title="Import and export" icon={ArrowLeftRight} action={<small>{feed.idsRules == null ? fmt(feedCount(feed)) + " active" : countLabel(feed.idsRules, "signature")}</small>}>
+      <div className="feed-file">
+        {(["Import", "Export"] as const).map((action) => (
+          <button
+            type="button"
+            className="action secondary"
+            key={action}
+            aria-expanded={transfer === action}
+            onClick={() => show(action === transfer ? undefined : action)}
+          >
+            {action === "Import" ? <Upload /> : <Download />}
+            {action}
+          </button>
+        ))}
+      </div>
+      {(importing || pendingImport) && (
+        <div hidden={!importing}>
+          {!provider && (
+            <div className="field">
+              Mode
+              <Choice
+                label="Mode"
+                value={replace ? "replace" : "merge"}
+                onChange={(v) => setReplace(v === "replace")}
+                options={[
+                  { value: "merge", label: "Merge" },
+                  { value: "replace", label: "Replace" },
+                ]}
+              />
+            </div>
+          )}
+          {replace && <Note severity="warning">This replaces all active records in {feed.name}.</Note>}
+          {input}
+        </div>
+      )}
+      {transfer === "Export" && <ExportRules feed={feed} ctx={ctx} />}
+    </Section>
   );
 }
 
@@ -551,20 +787,13 @@ export function FeedSettings({ feed, ctx, cancelNew }: { feed?: Feed; ctx: Detai
     setReplace(false);
   }
   function save() {
-    if (!feed && repository && !path) throw Error("Enter a repository file.");
-    if (!resolved) throw Error("Choose the file format.");
-    if (feed && pendingImport && !importing) {
-      show("Import");
-      throw Error("Review the pending import before applying changes.");
-    }
-    if (pendingImport && hasDraft()) throw Error("Apply or cancel your changes in Records before importing.");
-    if (rules === null) throw Error("Wait for a valid file or remove it.");
-    if (pendingImport && !rules.trim()) throw Error("The selected input is empty. Switch back to review your draft.");
-    const lines = rules.trim() ? parseList(rules, format, feed, replace) : [];
+    validateFeedSaveInput({ feed, repository, path, resolved, pendingImport, importing, rules, openImport: () => show("Import") });
+    const ruleText = rules ?? "";
+    const lines = ruleText.trim() ? parseList(ruleText, format, feed, replace) : [];
     const changes = { name: name.trim(), enabled, category, ...handling.changes() };
     if (feed) {
       if (settingsDirty) ctx.demo.editFeed(id, changes);
-    } else
+    } else {
       ctx.demo.createFeed({
         ...changes,
         id,
@@ -572,26 +801,20 @@ export function FeedSettings({ feed, ctx, cancelNew }: { feed?: Feed; ctx: Detai
         file: provider ? file.trim() || "response" : null,
         format,
       });
-    const added = pendingImport ? ctx.demo.importRules(id, lines, replace || (!feed && !provider), importedSource(rules, format)) : 0;
+    }
+    const added = pendingImport ? ctx.demo.importRules(id, lines, replace || (!feed && !provider), importedSource(ruleText, format)) : 0;
     resetTransfer();
     set(name.trim());
-    ctx.changed(
-      settingsDirty
-        ? feed ? "Changes saved" : "Created " + name.trim()
-        : added
-          ? "Imported " + countLabel(added, "rule")
-          : replace && pendingImport ? "Imported comments only. No active rules." : "No new rules",
-    );
+    ctx.changed(feedSaveMessage({ settingsDirty, feed, name, added, replace, pendingImport }));
     if (!feed) ctx.go("feeds", id);
   }
+  const hasNewUnsaved = !!(handling.dirty || name || provider || file || pendingImport || !enabled || category !== "mixed" || format !== "adblock");
   return (
     <InlineEdit
-      unsaved={
-        feed ? undefined : !!(handling.dirty || name || provider || file || pendingImport || !enabled || category !== "mixed" || format !== "adblock")
-      }
+      unsaved={feed ? undefined : hasNewUnsaved}
       dirty={settingsDirty || pendingImport}
       apply={save}
-      submit={!feed ? "Create feed" : !importing || settingsDirty ? "Apply Changes" : replace ? "Replace rules" : "Merge rules"}
+      submit={feedSubmitLabel(feed, importing, settingsDirty, replace)}
       cancel={
         cancelNew ??
         (() => {
@@ -612,91 +835,46 @@ export function FeedSettings({ feed, ctx, cancelNew }: { feed?: Feed; ctx: Detai
             value={category}
             onChange={(v) => setCategory(v as Category)}
             edited={!!feed && category !== feed.category}
-            options={feedCategories.map((c) => [c, <FeedCategory category={c} />])}
+            options={feedCategories.map((c) => ({ value: c, label: <FeedCategory category={c} /> }))}
           />
         </div>
         <Toggle label="Enabled" edited={!!feed && enabled !== (feed.enabled !== false)} value={enabled} onChange={toggle} />
         {feed && handling.formatFields}
       </NameCard>
       {!feed && (
-        <Section title="Import settings" icon={Download}>
-          <div className="field">
-            Source
-            <Choice
-              label="Source"
-              value={provider}
-              onChange={(v) => {
-                if (v === provider || !discardInput()) return;
-                setProvider(v);
-                setFormat(undefined);
-                setFile("");
-              }}
-              options={[["", "Manual"], ...ctx.data.providers.map((p) => [p.id, p.name] as [string, string])]}
-            />
-          </div>
-          {repository && (
-            <NameField label="Repository file" name={file} set={(v) => { setFile(v); setFormat(undefined); }} />
-          )}
-          {detected ? (
-            <div className="meta-row"><span>Detected format</span><span>{formatNames[detected]}</span></div>
-          ) : path && (
-            <div className="field">
-              Format
-              <Choice label="Format" value={resolved ?? ""} inherited="Choose format…"
-                onChange={(v) => setFormat(v as FeedFormat)} options={formatOptions} />
-              {provider && <small>Couldn’t determine the format from this file.</small>}
-            </div>
-          )}
-          {resolved && handling.formatFields}
-          {provider && <p>Provider updates use example data. The preview makes no downloads.</p>}
-        </Section>
+        <NewFeedImportSection
+          ctx={ctx}
+          provider={provider}
+          repository={repository}
+          file={file}
+          path={path}
+          detected={detected}
+          resolved={resolved}
+          formatFields={handling.formatFields}
+          onSelectProvider={(v) => {
+            if (v === provider || !discardInput()) return;
+            setProvider(v);
+            setFormat(undefined);
+            setFile("");
+          }}
+          onChangeFile={(v) => { setFile(v); setFormat(undefined); }}
+          onSelectFormat={setFormat}
+        />
       )}
       {resolved && handling.fields}
       {feed && (
-        <Section title="Import and export" icon={ArrowLeftRight} action={<small>{feed.idsRules == null ? fmt(feedCount(feed)) + " active" : countLabel(feed.idsRules, "signature")}</small>}>
-          <div className="feed-file">
-            {(["Import", "Export"] as const).map((action) => {
-              const label = (
-                <>
-                  {action === "Import" ? <Upload /> : <Download />}
-                  {action}
-                </>
-              );
-              return (
-                <button
-                  type="button"
-                  className="action secondary"
-                  key={action}
-                  aria-expanded={transfer === action}
-                  onClick={() => show(action === transfer ? undefined : action)}
-                >
-                  {label}
-                </button>
-              );
-            })}
-          </div>
-          {(importing || pendingImport) && (
-            <div hidden={!importing}>
-              {!provider && (
-                <div className="field">
-                  Mode
-                  <Choice
-                    label="Mode"
-                    value={replace ? "replace" : "merge"}
-                    onChange={(v) => setReplace(v === "replace")}
-                    options={[
-                      ["merge", "Merge"],
-                      ["replace", "Replace"],
-                    ]}
-                  />
-                </div>
-              )}
-              {replace && <Note severity="warning">This replaces all active records in {feed.name}.</Note>}
-              {input}
-            </div>
-          )}
-          {transfer === "Export" && <ExportRules feed={feed} ctx={ctx} />}
-        </Section>
+        <FeedTransferSection
+          feed={feed}
+          ctx={ctx}
+          provider={provider}
+          transfer={transfer}
+          show={show}
+          importing={importing}
+          pendingImport={pendingImport}
+          replace={replace}
+          setReplace={setReplace}
+          input={input}
+        />
       )}
       {!feed && !provider && (
         <Section title="Import a list" icon={Upload}>
@@ -753,6 +931,61 @@ export function OrderButtons<T>({
   });
 }
 
+function membershipDisplayLimit(
+  showAll: boolean | undefined,
+  chosen: { id: string; name: string; icon?: ReactNode }[],
+) {
+  if (showAll) return chosen.length;
+  if (chosen.some((o) => !!o.icon || o.name.length > 13) && chosen.length > 2) return 1;
+  return 3;
+}
+
+function MembershipSelectionChips({
+  ordered,
+  summary,
+  title,
+  chosen,
+  expanded,
+  limit,
+  openRecord,
+  onToggleExpand,
+}: {
+  ordered?: boolean;
+  summary?: string;
+  title: string;
+  chosen: { id: string; name: string; label?: ReactNode; icon?: ReactNode }[];
+  expanded: boolean;
+  limit: number;
+  openRecord?: (id: string) => LinkProps;
+  onToggleExpand: () => void;
+}) {
+  if (ordered && chosen.length > 1) return `${chosen.length} providers`;
+  if (summary !== undefined) return summary;
+  const shown = expanded ? chosen : chosen.slice(0, limit);
+  return (
+    <>
+      {" "}
+      {!chosen.length && <span className="muted">Select {title.toLowerCase()}</span>}
+      {shown.map((o) => (
+        <span className="choice-tag" key={o.id} title={o.name}>
+          {o.icon}
+          <span className="tag-text">{o.label ?? o.name}</span>
+          {openRecord && (
+            <a aria-label={"Open " + o.name} title={"Open " + o.name} {...openRecord(o.id)}>
+              <ArrowUpRight size={14} />
+            </a>
+          )}
+        </span>
+      ))}
+      {chosen.length > limit && (
+        <button type="button" className="show-tags" aria-expanded={expanded} onClick={onToggleExpand}>
+          {expanded ? "Show fewer" : `+${chosen.length - limit} more`}
+        </button>
+      )}
+    </>
+  );
+}
+
 export function MembershipChoices({
   title,
   options,
@@ -784,7 +1017,7 @@ export function MembershipChoices({
   const items = options.map((o) => o.id).sort((a, b) => Number(pinned.has(b)) - Number(pinned.has(a)));
   const chosen = selected.flatMap((id) => byId.get(id) ?? []);
   // Keep space for an identifiable name when labels are long or include icons.
-  const limit = showAll ? chosen.length : chosen.some((o) => !!o.icon || o.name.length > 13) && chosen.length > 2 ? 1 : 3;
+  const limit = membershipDisplayLimit(showAll, chosen);
   return (
     <>
       <Combobox.Root
@@ -809,34 +1042,16 @@ export function MembershipChoices({
       >
         <div className="choice multi-choice" data-label={title}>
           <span className={showAll || expanded ? "chips" : "chips collapsed"}>
-            {ordered && chosen.length > 1
-              ? `${chosen.length} providers`
-              : (summary ?? (
-                  <>
-                    {" "}
-                    {!chosen.length && <span className="muted">Select {title.toLowerCase()}</span>}
-                    {(expanded ? chosen : chosen.slice(0, limit)).map((o) => (
-                      <span className="choice-tag" key={o.id} title={o.name}>
-                        {o.icon}
-                        <span className="tag-text">{o.label ?? o.name}</span>
-                        {openRecord && (
-                          <a
-                            aria-label={"Open " + o.name}
-                            title={"Open " + o.name}
-                            {...openRecord(o.id)}
-                          >
-                            <ArrowUpRight size={14} />
-                          </a>
-                        )}
-                      </span>
-                    ))}
-                    {chosen.length > limit && (
-                      <button type="button" className="show-tags" aria-expanded={expanded} onClick={() => expand(!expanded)}>
-                        {expanded ? "Show fewer" : `+${(chosen.length - limit)} more`}
-                      </button>
-                    )}
-                  </>
-                ))}{" "}
+            <MembershipSelectionChips
+              ordered={ordered}
+              summary={summary}
+              title={title}
+              chosen={chosen}
+              expanded={expanded}
+              limit={limit}
+              openRecord={openRecord}
+              onToggleExpand={() => expand(!expanded)}
+            />{" "}
           </span>
           <Combobox.Trigger {...editMark(edited)} className="multi-trigger" aria-label={title}>
             <Combobox.Icon>
@@ -889,155 +1104,389 @@ export function MembershipChoices({
 type RecordProps = { page: "profiles"; item: Profile } | { page: "bundles"; item: Bundle } | { page: "feeds"; item: Feed };
 const changedList = (a: string[], b: string[]) => a.length !== b.length || a.some((v, i) => v !== b[i]);
 
-function Membership({
-  record,
-  ctx,
+function ruleTypesForFormat(format?: FeedFormat) {
+  if (format === "hosts") return ["dns"];
+  if (format === "adblock") return ["dns", "ip", "browser"];
+  return ["dns", "ip"];
+}
+
+function suricataBundleNote(purpose: BundlePurpose, idsMode?: Feed["idsMode"]) {
+  if (!publishesIds(purpose)) return "Only extracted DNS and IP rules are available for this bundle.";
+  if (idsMode === "drop") return "This feed ignores original Suricata (IDS) signatures.";
+  return "Suricata (IDS) rules are published in a separate file.";
+}
+
+function ProfileIdentityFields({
+  dnsName,
+  savedDns,
+  renaming,
+  dns,
+  colour,
+  originalColour,
   cancelNew,
+  setDns,
+  choose,
 }: {
-  record:
-    | { page: "profiles"; item: Profile }
-    | { page: "bundles"; item: Pick<Bundle, "id" | "name" | "purpose" | "feeds" | "hot_max_mib"> };
-  ctx: DetailProps;
+  dnsName: string;
+  savedDns: string;
+  renaming: boolean;
+  dns: ReturnType<typeof encryptedDns>;
+  colour: ProfileColour;
+  originalColour: ProfileColour;
   cancelNew?: () => void;
+  setDns: (v: string) => void;
+  choose: (c: ProfileColour) => void;
 }) {
-  const { data, demo, changed } = ctx;
-  const {
-    item: { id, name: original },
-  } = record;
-  const profile = record.page === "profiles" ? record.item : undefined;
-  const bundle = record.page === "bundles" ? record.item : undefined;
-  const [purpose, setPurpose] = useState<BundlePurpose>(bundle?.purpose ?? "block");
-  const initialCap = String(bundle?.hot_max_mib ?? "");
-  const capId = useId();
-  const [cap, setCap] = useState(initialCap);
-  const [source, setSource] = useState("");
-  const [options, setOptions] = useState<Record<string, BundleFeed>>({});
-  const [upstream, setUpstream] = useState(profile?.upstream_group ?? "");
-  const [zones, setZones] = useState(profile?.forward_zones ?? []);
-  const providers = (timing: string) =>
-    (profile?.lookup_providers ?? []).filter((l) => l.timing === timing).flatMap((l) => l.provider ?? []);
-  const [before, setBefore] = useState(providers("before_answer"));
-  const [after, setAfter] = useState(providers("after_answer"));
-  const attachments = [...before, ...after].map((provider) => ({
-    ...profile?.lookup_providers?.find((l) => l.provider === provider),
-    provider,
-    timing: before.includes(provider) ? ("before_answer" as const) : ("after_answer" as const),
-  }));
-  const originalColour = profile?.colour ?? COLOURS[0];
-  const [colour, choose] = useState(originalColour);
+  return (
+    <>
+      <label className="field">
+        <span>DNS name</span>
+        <input
+          {...editMark(renaming)}
+          required
+          maxLength={63}
+          placeholder="e.g. guests-office"
+          value={dnsName}
+          onChange={(e) => setDns(e.target.value)}
+        />
+      </label>
+      {renaming && (
+        <Note title="Update clients that use this DNS name">
+          <p>
+            Once gateways apply the change, they’ll refuse requests using the old DoH path or DoT name. Ordinary DNS and
+            UniFi assignments stay the same.
+          </p>
+          {isDnsLabel(dnsName) && (
+            <>
+              <p>
+                DoH path
+                <br />
+                <code>
+                  /dns-query/{savedDns} → /dns-query/{dnsName}
+                </code>
+              </p>
+              <p>
+                DoT server
+                <br />
+                <code>
+                  {dns ? dotName(dns, savedDns) : savedDns} → {dns ? dotName(dns, dnsName) : dnsName}
+                </code>
+              </p>
+            </>
+          )}
+        </Note>
+      )}
+      <ProfileColours edited={!cancelNew && colour !== originalColour} value={colour} choose={choose} />
+    </>
+  );
+}
 
-  const view = profile ? demo.profileView(ctx.copyFrom?.id ?? id) : undefined;
-  const rules = useProfilePolicy(profile, view?.stored, view?.inherited);
-  const dns = encryptedDns(data.settings.settings);
-  const originalLog = view?.stored.query_log ?? "";
-  const [log, setLog] = useState<string>(originalLog);
-  const inherited = view?.inherited.query_log;
-  const inheritedLog = (inherited && QUERY_LOG[inherited]?.label) || "Not set";
-  const [name, set] = ctx.nameDraft;
-  const savedDns = profile?.dns_name ?? id;
-  const [typedDns, setDns] = useState<string>();
-  const dnsName = typedDns ?? (cancelNew ? slugFromName(name, 63) : savedDns);
-  const renaming = !!profile && !cancelNew && dnsName !== savedDns;
-  const initial = profile?.block ?? bundle?.feeds?.flatMap((f) => f.feed ?? []) ?? [];
-  const [selected, select] = useState(initial);
-  const members = selected.map((feed) => options[feed] ?? bundle?.feeds?.find((m) => m.feed === feed) ?? { feed });
-  const current = members.find((m) => m.feed === source) ?? members[0];
-  const edgeBundle = purpose === "block" || purpose === "allow";
-  const sourceFeed = current && data.feeds.find((f) => f.id === current.feed);
+function BundleMembersSection({
+  ctx,
+  purpose,
+  edgeBundle,
+  bundlesChanged,
+  dirty,
+  cancelNew,
+  selected,
+  select,
+  capId,
+  cap,
+  initialCap,
+  setCap,
+  current,
+  setSource,
+  sourceFeed,
+  updateSource,
+}: {
+  ctx: DetailProps;
+  purpose: BundlePurpose;
+  edgeBundle: boolean;
+  bundlesChanged: boolean;
+  dirty: boolean;
+  cancelNew?: () => void;
+  selected: string[];
+  select: (ids: string[]) => void;
+  capId: string;
+  cap: string;
+  initialCap: string;
+  setCap: (v: string) => void;
+  current?: BundleFeed;
+  setSource: (v: string) => void;
+  sourceFeed?: Feed;
+  updateSource: (patch: Partial<BundleFeed>) => void;
+}) {
+  const { data } = ctx;
   const format = sourceFeed?.format;
-  const types = format === "hosts" ? ["dns"] : format === "adblock" ? ["dns", "ip", "browser"] : ["dns", "ip"];
-  function updateSource(patch: Partial<BundleFeed>) {
-    if (current?.feed) setOptions({ ...options, [current.feed]: { ...current, ...patch } });
-  }
-  const [allowed, setAllowed] = useState(profile?.allow ?? []);
-  const [trials, setTrials] = useState(profile?.trial_bundles ?? []);
-  const eligible = profile
-    ? trialChoices(
-        {
-          block: selected,
-          trial_bundles: [],
-          lookup_providers: valuesOf({ ...profile, lookup_providers: attachments }).lookup_providers,
-        },
-        data.bundles,
-        data.lookupProviders,
-      )
-        .filter((c) => !c.blocked)
-        .map((c) => c.bundle.id)
-    : [];
-  const usedBy = bundle ? data.profiles.filter((p) => profileBundles(p).includes(id)) : [];
-  const identityChanged = renaming || colour !== originalColour || name !== original;
-  const bundlesChanged =
-    changedList(initial, selected) ||
-    changedList(profile?.allow ?? [], allowed) ||
-    changedList(profile?.trial_bundles ?? [], trials);
-  const routingChanged =
-    upstream !== (profile?.upstream_group ?? "") ||
-    changedList(zones, profile?.forward_zones ?? []) ||
-    changedList(before, providers("before_answer")) ||
-    changedList(after, providers("after_answer"));
-  const dirty =
-    purpose !== (bundle?.purpose ?? "block") ||
-    (cancelNew && profile && typedDns !== undefined && typedDns !== slugFromName(name, 63)) ||
-    !!Object.keys(options).length ||
-    rules.dirty ||
-    routingChanged ||
-    cap !== initialCap ||
-    identityChanged ||
-    bundlesChanged ||
-    log !== originalLog;
-  const showOverrides = !!profile && (!cancelNew || !!ctx.copyFrom);
-  const filtered = showOverrides && ctx.overridesOnly;
-  const overrideCount = rules.v.$overrides.length + (log ? 1 : 0);
-  function save() {
-    if (profile) {
-      if (trials.some((t) => !eligible.includes(t)))
-        throw Error("A trial bundle is in use by a before-answer lookup. Change the trial or provider scope first.");
-      const changes = {
-        ...rules.changes(),
-        name: name.trim(),
-        colour,
-        dns_name: dnsName,
-        upstream_group: upstream,
-        forward_zones: zones,
-        lookup_providers: attachments,
-        allow: allowed,
-        block: selected,
-        trial_bundles: trials,
-        query_log: log ? (log as Profile["query_log"]) : undefined,
-      };
-      if (cancelNew) {
-        const id = demo.createProfile(changes);
-        changed("Created " + changes.name);
-        ctx.go("profiles", id);
-        return;
-      }
-      demo.editProfile(id, changes);
-      rules.discard();
-    }
-    if (bundle) {
-      const limit = cap ? Number(cap) : null;
-      const extra = { hot_max_mib: limit, feeds: members };
-      if (members.some((m) => m.rule_types?.length === 0)) throw Error("Choose at least one rule type for each source feed.");
-      if (cancelNew) {
-        demo.createBundle({
-          id,
-          name: name.trim(),
-          purpose,
-          ...extra,
-        });
-        changed("Created " + name.trim());
-        ctx.go("bundles", id);
-        return;
-      }
-      demo.editBundle(id, name.trim(), extra);
-      setOptions({});
-      setCap(String(limit ?? ""));
-    }
-    set(name.trim());
-    changed("Changes saved");
-  }
-  const title = profile ? "Profile" : "Bundle";
+  const types = ruleTypesForFormat(format);
+  return (
+    <>
+      <Section title="Source feeds" icon={icons.feeds}>
+        <MembershipChoices
+          title="Source feeds"
+          edited={bundlesChanged}
+          options={data.feeds
+            .filter((f) => acceptsFeed(purpose, f.format))
+            .map((o) => ({
+              id: o.id,
+              name: o.name,
+              icon: <FeedIcon feed={o} />,
+              meta: o.enabled === false ? "Disabled" : feedSource(o),
+            }))}
+          selected={selected}
+          select={select}
+          openRecord={dirty ? undefined : (id) => ctx.go.link("feeds", id)}
+        />
+        {purpose === "allow" && (
+          <p>Manual allows are intentional exceptions. Only provider feeds raise alerts when they override a block.</p>
+        )}
+        {purpose === "reference" && (
+          <p>These lists flag potential mistakes in block feeds. They never allow a domain on their own.</p>
+        )}
+        {purpose === "ids" && <p>Each feed’s rule handling determines which Suricata signatures are published.</p>}
+      </Section>
+      {purpose !== "ids" && (edgeBundle || current) && (
+        <SettingsGroup title="Advanced" icon={icons.settings}>
+          {edgeBundle && (
+            <div className="field">
+              <SettingLabel label="Memory cap (MiB)" htmlFor={capId}
+                help="Limit the memory this bundle can use on each gateway. Leave blank to apply only the gateway’s overall bundle budget." />
+              <SettingInput id={capId} aria-label="Memory cap (MiB)"
+                type="number"
+                min="1"
+                placeholder="No cap"
+                value={cap}
+                {...editMark(!cancelNew && cap !== initialCap)}
+                onChange={(e) => setCap(e.target.value)}
+              />
+            </div>
+          )}
+          {current && (
+            <>
+              <div className="field">
+                Source feed
+                <Choice
+                  label="Source feed"
+                  value={current.feed ?? ""}
+                  options={selected.map((id) => {
+                    const f = required(data.feeds.find((f) => f.id === id), "source feed");
+                    return {
+                      value: id,
+                      label: (
+                        <span className="row">
+                          <FeedIcon feed={f} />
+                          {f.name}
+                        </span>
+                      ),
+                    };
+                  })}
+                  onChange={setSource}
+                />
+              </div>
+              <div className="field">
+                <SettingLabel label="Rule types" help="Choose which kinds of rules from this feed go into the bundle. Other bundles using the same feed keep their own selection." />
+                <MembershipChoices
+                  title="Rule types"
+                  showAll
+                  options={types.map((id, i) => ({ id, name: ["DNS", "IP", "Browser"][i] ?? id }))}
+                  selected={current.rule_types?.filter((type) => types.includes(type)) ?? types}
+                  select={(ids) =>
+                    updateSource({ rule_types: ids.length === types.length ? null : (ids as BundleFeed["rule_types"]) })
+                  }
+                />
+                {format === "suricata" && <small>{suricataBundleNote(purpose, sourceFeed?.idsMode)}</small>}
+              </div>
+              {purpose === "block" && (
+                <div className="field">
+                  <SettingLabel label="Storage" help="Memory avoids disk reads. Disk uses less memory. Automatic keeps frequently matched entries in memory within the bundle’s cap." />
+                  <Choice
+                    label="Storage"
+                    value={current.tier ?? "hot"}
+                    options={[
+                      { value: "hot", label: "Memory" },
+                      { value: "cold", label: "Disk" },
+                      { value: "auto", label: "Automatic" },
+                    ]}
+                    onChange={(v) => updateSource({ tier: v as BundleFeed["tier"] })}
+                  />
+                </div>
+              )}
+            </>
+          )}
+        </SettingsGroup>
+      )}
+    </>
+  );
+}
 
+function ProfileDnsSection({
+  ctx,
+  profile,
+  view,
+  filtered,
+  cancelNew,
+  upstream,
+  setUpstream,
+  log,
+  originalLog,
+  inheritedLog,
+  setLog,
+}: {
+  ctx: DetailProps;
+  profile: Profile;
+  view: ReturnType<DetailProps["demo"]["profileView"]>;
+  filtered: boolean;
+  cancelNew?: () => void;
+  upstream: string;
+  setUpstream: (v: string) => void;
+  log: string;
+  originalLog: string;
+  inheritedLog: string;
+  setLog: (v: string) => void;
+}) {
+  if (filtered && !log && log === originalLog) return null;
+  return (
+    <Section title="DNS settings" icon={Server}>
+      {!filtered && (
+        <div className="field">
+          Upstream group
+          <Choice
+            label="Upstream group"
+            create={{ page: "groups", open: ctx.createDependency }}
+            value={upstream}
+            options={ctx.data.groups.map((g) => ({ value: g.id, label: g.name }))}
+            onChange={setUpstream}
+            edited={!cancelNew && upstream !== profile.upstream_group}
+          />
+        </div>
+      )}
+      <InheritedField
+        label="Query log"
+        help="Choose which future requests appear in Queries. Active trials always record matches. Existing records stay until their retention period ends."
+        source={view.source("query_log")}
+        baseline={inheritedLog}
+        reset={log ? () => setLog("") : undefined}
+      >
+        <Choice
+          label="Query log"
+          value={log}
+          inherited={inheritedLog}
+          edited={!cancelNew && log !== originalLog}
+          onChange={setLog}
+          options={Object.entries(QUERY_LOG).map(([key, entry]) => ({ value: key, label: entry.label }))}
+        />
+      </InheritedField>
+    </Section>
+  );
+}
+
+function ProfileRoutingSection({
+  ctx,
+  profile,
+  filtered,
+  routingChanged,
+  cancelNew,
+  zones,
+  setZones,
+  before,
+  setBefore,
+  after,
+  setAfter,
+  savedBefore,
+  savedAfter,
+}: {
+  ctx: DetailProps;
+  profile: Profile;
+  filtered: boolean;
+  routingChanged: boolean;
+  cancelNew?: () => void;
+  zones: string[];
+  setZones: (ids: string[]) => void;
+  before: string[];
+  setBefore: (ids: string[]) => void;
+  after: string[];
+  setAfter: (ids: string[]) => void;
+  savedBefore: string[];
+  savedAfter: string[];
+}) {
+  if (filtered && !routingChanged) return null;
+  const { data } = ctx;
+  return (
+    <SettingsGroup title="Routing and lookups" icon={Route} open={filtered}>
+      {data.zones.length > 0 && (
+        <div className="field">
+          <SettingLabel label="Forward zones" help="Send names under these domains to their own upstream groups. Other names use the profile’s usual group." />
+          <MembershipChoices
+            title="Forward zones"
+            options={data.zones}
+            selected={zones}
+            select={setZones}
+            edited={!cancelNew && changedList(zones, profile.forward_zones ?? [])}
+          />
+        </div>
+      )}
+      <div className="field">
+        <SettingLabel label="Before answering" help="The gateway waits for a verdict within its time limit. A block verdict can stop the request before the device receives an answer." />
+        <MembershipChoices
+          ordered
+          title="Before answering"
+          options={data.lookups.filter((l) => !after.includes(l.id))}
+          selected={before}
+          select={setBefore}
+          edited={!cancelNew && changedList(before, savedBefore)}
+        />
+      </div>
+      <div className="field">
+        <SettingLabel label="After answering" help="Core checks the name after the device receives its answer. A match can raise an alert, but the reply has already been sent." />
+        <MembershipChoices
+          ordered
+          title="After answering"
+          options={data.lookups.filter((l) => !before.includes(l.id))}
+          selected={after}
+          select={setAfter}
+          edited={!cancelNew && changedList(after, savedAfter)}
+        />
+      </div>
+    </SettingsGroup>
+  );
+}
+
+function ProfileBundlesSection({
+  ctx,
+  profile,
+  filtered,
+  bundlesChanged,
+  dirty,
+  cancelNew,
+  initial,
+  selected,
+  select,
+  allowed,
+  setAllowed,
+  trials,
+  setTrials,
+  eligible,
+  log,
+  inherited,
+}: {
+  ctx: DetailProps;
+  profile: Profile;
+  filtered: boolean;
+  bundlesChanged: boolean;
+  dirty: boolean;
+  cancelNew?: () => void;
+  initial: string[];
+  selected: string[];
+  select: (ids: string[]) => void;
+  allowed: string[];
+  setAllowed: (ids: string[]) => void;
+  trials: string[];
+  setTrials: (ids: string[]) => void;
+  eligible: (string | undefined)[];
+  log: string;
+  inherited?: string;
+}) {
+  if (filtered && !bundlesChanged) return null;
   function bundleField(
     title: string,
     saved: string[],
@@ -1052,7 +1501,7 @@ function Membership({
         <MembershipChoices
           title={title}
           edited={!cancelNew && changedList(saved, value)}
-          options={data.bundles
+          options={ctx.data.bundles
             .filter(filter)
             .map((b) => ({ id: b.id, name: b.name, meta: countLabel(b.feeds?.length ?? 0, "feed") }))}
           selected={value}
@@ -1062,6 +1511,323 @@ function Membership({
       </div>
     );
   }
+  return (
+    <Section title="Filtering bundles" icon={icons.bundles}>
+      {bundleField("Allow bundles", profile.allow ?? [], (b) => b.purpose === "allow", allowed, setAllowed,
+        "An allow rule takes priority when the same name also matches a block bundle. Answer checks can still block a returned address.")}
+      {bundleField("Block bundles", initial, (b) => b.purpose === "block" && !trials.includes(b.id), selected, select,
+        "Matching requests are blocked using this profile’s block response. Use a trial first to see which queries would be affected.")}
+      {bundleField(
+        "Trial bundles",
+        profile.trial_bundles ?? [],
+        (b) => eligible.includes(b.id) || trials.includes(b.id),
+        trials,
+        setTrials,
+        "Record what these bundles would block without changing DNS replies. Trial matches follow short-term retention.",
+      )}
+      {trials.some((id) => !profile.trial_bundles?.includes(id)) && (log || inherited) !== "all" && (
+        <p>Trial matches are recorded even when query logging is off.</p>
+      )}
+    </Section>
+  );
+}
+
+function computeMembershipState(params: {
+  profile?: Profile;
+  bundle?: Pick<Bundle, "id" | "name" | "purpose" | "feeds" | "hot_max_mib">;
+  name: string;
+  original: string;
+  purpose: BundlePurpose;
+  cap: string;
+  initialCap: string;
+  options: Record<string, BundleFeed>;
+  upstream: string;
+  zones: string[];
+  before: string[];
+  after: string[];
+  savedBefore: string[];
+  savedAfter: string[];
+  colour: ProfileColour;
+  originalColour: ProfileColour;
+  log: string;
+  originalLog: string;
+  typedDns?: string;
+  savedDns: string;
+  initial: string[];
+  selected: string[];
+  allowed: string[];
+  trials: string[];
+  rulesDirty: boolean;
+  overridesCount: number;
+  cancelNew?: () => void;
+  hasCopyFrom: boolean;
+  overridesOnly: boolean;
+}) {
+  const {
+    profile, bundle, name, original, purpose, cap, initialCap, options, upstream, zones,
+    before, after, savedBefore, savedAfter, colour, originalColour, log, originalLog,
+    typedDns, savedDns, initial, selected, allowed, trials, rulesDirty, overridesCount,
+    cancelNew, hasCopyFrom, overridesOnly,
+  } = params;
+  const dnsName = typedDns ?? (cancelNew ? slugFromName(name, 63) : savedDns);
+  const renaming = !!profile && !cancelNew && dnsName !== savedDns;
+  const identityChanged = renaming || colour !== originalColour || name !== original;
+  const bundlesChanged =
+    changedList(initial, selected) ||
+    changedList(profile?.allow ?? [], allowed) ||
+    changedList(profile?.trial_bundles ?? [], trials);
+  const routingChanged =
+    upstream !== (profile?.upstream_group ?? "") ||
+    changedList(zones, profile?.forward_zones ?? []) ||
+    changedList(before, savedBefore) ||
+    changedList(after, savedAfter);
+  const dirty =
+    purpose !== (bundle?.purpose ?? "block") ||
+    Boolean(cancelNew && profile && typedDns !== undefined && typedDns !== slugFromName(name, 63)) ||
+    !!Object.keys(options).length ||
+    rulesDirty ||
+    routingChanged ||
+    cap !== initialCap ||
+    identityChanged ||
+    bundlesChanged ||
+    log !== originalLog;
+  const showOverrides = !!profile && (!cancelNew || hasCopyFrom);
+  return {
+    dnsName,
+    renaming,
+    identityChanged,
+    bundlesChanged,
+    routingChanged,
+    dirty,
+    showOverrides,
+    filtered: showOverrides && overridesOnly,
+    overrideCount: overridesCount + (log ? 1 : 0),
+  };
+}
+
+function eligibleTrialIds(
+  profile: Profile | undefined,
+  selected: string[],
+  attachments: NonNullable<Profile["lookup_providers"]>,
+  data: DetailProps["data"],
+) {
+  if (!profile) return [];
+  return trialChoices(
+    { block: selected, trial_bundles: [], lookup_providers: valuesOf({ ...profile, lookup_providers: attachments }).lookup_providers },
+    data.bundles,
+    data.lookupProviders,
+  ).filter((c) => !c.blocked).map((c) => c.bundle.id);
+}
+
+function MembershipIdentityCard({
+  filtered,
+  identityChanged,
+  cancelNew,
+  original,
+  name,
+  set,
+  profile,
+  bundle,
+  dnsName,
+  savedDns,
+  renaming,
+  dns,
+  colour,
+  originalColour,
+  setDns,
+  choose,
+  purpose,
+  setPurpose,
+  select,
+  setCap,
+  setOptions,
+  edgeBundle,
+  usedByCount,
+}: {
+  filtered: boolean;
+  identityChanged: boolean;
+  cancelNew?: () => void;
+  original: string;
+  name: string;
+  set: (v: string) => void;
+  profile?: Profile;
+  bundle?: Pick<Bundle, "id" | "name" | "purpose" | "feeds" | "hot_max_mib">;
+  dnsName: string;
+  savedDns: string;
+  renaming: boolean;
+  dns: ReturnType<typeof encryptedDns>;
+  colour: ProfileColour;
+  originalColour: ProfileColour;
+  setDns: (v: string) => void;
+  choose: (c: ProfileColour) => void;
+  purpose: BundlePurpose;
+  setPurpose: (p: BundlePurpose) => void;
+  select: (ids: string[]) => void;
+  setCap: (v: string) => void;
+  setOptions: (opts: Record<string, BundleFeed>) => void;
+  edgeBundle: boolean;
+  usedByCount: number;
+}) {
+  if (filtered && !identityChanged) return null;
+  const usedByText = usedByCount === 1 ? "one profile" : `${usedByCount} profiles`;
+  return (
+    <NameCard saved={cancelNew ? undefined : original} name={name} set={set}>
+      {profile && (
+        <ProfileIdentityFields
+          dnsName={dnsName}
+          savedDns={savedDns}
+          renaming={renaming}
+          dns={dns}
+          colour={colour}
+          originalColour={originalColour}
+          cancelNew={cancelNew}
+          setDns={setDns}
+          choose={choose}
+        />
+      )}
+      {bundle && cancelNew && (
+        <div className="field">
+          Purpose
+          <Choice
+            label="Purpose"
+            value={purpose}
+            onChange={(v) => {
+              setPurpose(v as BundlePurpose);
+              select([]);
+              setCap("");
+              setOptions({});
+            }}
+            options={[
+              { value: "block", label: "Block" },
+              { value: "allow", label: "Allow" },
+              { value: "reference", label: "Reference" },
+              { value: "lookup_scope", label: "Lookup scope" },
+              { value: "ids", label: "IDS" },
+            ]}
+          />
+        </div>
+      )}
+      {bundle && !cancelNew && edgeBundle && <p>Changes affect {usedByText} using this bundle.</p>}
+    </NameCard>
+  );
+}
+
+function Membership({
+  record,
+  ctx,
+  cancelNew,
+}: {
+  record:
+    | { page: "profiles"; item: Profile }
+    | { page: "bundles"; item: Pick<Bundle, "id" | "name" | "purpose" | "feeds" | "hot_max_mib"> };
+  ctx: DetailProps;
+  cancelNew?: () => void;
+}) {
+  const { data, demo, changed } = ctx;
+  const { item: { id, name: original } } = record;
+  const profile = record.page === "profiles" ? record.item : undefined;
+  const bundle = record.page === "bundles" ? record.item : undefined;
+  const [purpose, setPurpose] = useState<BundlePurpose>(bundle?.purpose ?? "block");
+  const initialCap = String(bundle?.hot_max_mib ?? "");
+  const capId = useId();
+  const [cap, setCap] = useState(initialCap);
+  const [source, setSource] = useState("");
+  const [options, setOptions] = useState<Record<string, BundleFeed>>({});
+  const [upstream, setUpstream] = useState(profile?.upstream_group ?? "");
+  const [zones, setZones] = useState(profile?.forward_zones ?? []);
+  const providers = (timing: string) =>
+    (profile?.lookup_providers ?? []).filter((l) => l.timing === timing).flatMap((l) => l.provider ?? []);
+  const savedBefore = providers("before_answer");
+  const savedAfter = providers("after_answer");
+  const [before, setBefore] = useState(savedBefore);
+  const [after, setAfter] = useState(savedAfter);
+  const attachments = [...before, ...after].map((provider) => ({
+    ...profile?.lookup_providers?.find((l) => l.provider === provider),
+    provider,
+    timing: before.includes(provider) ? ("before_answer" as const) : ("after_answer" as const),
+  }));
+  const originalColour = profile?.colour ?? COLOURS[0];
+  const [colour, choose] = useState(originalColour);
+  const view = profile ? demo.profileView(ctx.copyFrom?.id ?? id) : undefined;
+  const rules = useProfilePolicy(profile, view?.stored, view?.inherited);
+  const dns = encryptedDns(data.settings.settings);
+  const originalLog = view?.stored.query_log ?? "";
+  const [log, setLog] = useState<string>(originalLog);
+  const inherited = view?.inherited.query_log;
+  const inheritedLog = (inherited && QUERY_LOG[inherited]?.label) || "Not set";
+  const [name, set] = ctx.nameDraft;
+  const savedDns = profile?.dns_name ?? id;
+  const [typedDns, setDns] = useState<string>();
+  const initial = profile?.block ?? bundle?.feeds?.flatMap((f) => f.feed ?? []) ?? [];
+  const [selected, select] = useState(initial);
+  const members = selected.map((feed) => options[feed] ?? bundle?.feeds?.find((m) => m.feed === feed) ?? { feed });
+  const current = members.find((m) => m.feed === source) ?? members[0];
+  const edgeBundle = purpose === "block" || purpose === "allow";
+  const sourceFeed = current && data.feeds.find((f) => f.id === current.feed);
+  function updateSource(patch: Partial<BundleFeed>) {
+    if (current?.feed) setOptions({ ...options, [current.feed]: { ...current, ...patch } });
+  }
+  const [allowed, setAllowed] = useState(profile?.allow ?? []);
+  const [trials, setTrials] = useState(profile?.trial_bundles ?? []);
+  const eligible = eligibleTrialIds(profile, selected, attachments, data);
+  const usedBy = bundle ? data.profiles.filter((p) => profileBundles(p).includes(id)) : [];
+  const state = computeMembershipState({
+    profile, bundle, name, original, purpose, cap, initialCap, options, upstream, zones,
+    before, after, savedBefore, savedAfter, colour, originalColour, log, originalLog,
+    typedDns, savedDns, initial, selected, allowed, trials,
+    rulesDirty: rules.dirty, overridesCount: rules.v.$overrides.length,
+    cancelNew, hasCopyFrom: !!ctx.copyFrom, overridesOnly: ctx.overridesOnly,
+  });
+  const { dnsName, renaming, identityChanged, bundlesChanged, routingChanged, dirty, showOverrides, filtered, overrideCount } = state;
+  function saveProfile() {
+    if (trials.some((t) => !eligible.includes(t))) {
+      throw Error("A trial bundle is in use by a before-answer lookup. Change the trial or provider scope first.");
+    }
+    const changes = {
+      ...rules.changes(),
+      name: name.trim(),
+      colour,
+      dns_name: dnsName,
+      upstream_group: upstream,
+      forward_zones: zones,
+      lookup_providers: attachments,
+      allow: allowed,
+      block: selected,
+      trial_bundles: trials,
+      query_log: log ? (log as Profile["query_log"]) : undefined,
+    };
+    if (cancelNew) {
+      const createdId = demo.createProfile(changes);
+      changed("Created " + changes.name);
+      ctx.go("profiles", createdId);
+      return true;
+    }
+    demo.editProfile(id, changes);
+    rules.discard();
+    return false;
+  }
+  function saveBundle() {
+    const limit = cap ? Number(cap) : null;
+    const extra = { hot_max_mib: limit, feeds: members };
+    if (members.some((m) => m.rule_types?.length === 0)) throw Error("Choose at least one rule type for each source feed.");
+    if (cancelNew) {
+      demo.createBundle({ id, name: name.trim(), purpose, ...extra });
+      changed("Created " + name.trim());
+      ctx.go("bundles", id);
+      return true;
+    }
+    demo.editBundle(id, name.trim(), extra);
+    setOptions({});
+    setCap(String(limit ?? ""));
+    return false;
+  }
+  function save() {
+    if (profile && saveProfile()) return;
+    if (bundle && saveBundle()) return;
+    set(name.trim());
+    changed("Changes saved");
+  }
+  const title = profile ? "Profile" : "Bundle";
   return (
     <InlineEdit
       dirty={!!cancelNew || dirty}
@@ -1077,8 +1843,8 @@ function Membership({
           setZones(profile?.forward_zones ?? []);
           setCap(initialCap);
           setOptions({});
-          setBefore(providers("before_answer"));
-          setAfter(providers("after_answer"));
+          setBefore(savedBefore);
+          setAfter(savedAfter);
           choose(originalColour);
           setLog(originalLog);
           rules.discard();
@@ -1089,273 +1855,102 @@ function Membership({
       }
     >
       {showOverrides && <OverrideFilter title="Profile settings" count={overrideCount} pending={rules.dirty || log !== originalLog} ctx={ctx} />}
-      {(!filtered || identityChanged) && (
-        <NameCard saved={cancelNew ? undefined : original} name={name} set={set}>
-          {profile && (
-            <>
-              <label className="field">
-                DNS name
-                <input
-                  {...editMark(renaming)}
-                  required
-                  maxLength={63}
-                  placeholder="e.g. guests-office"
-                  value={dnsName}
-                  onChange={(e) => setDns(e.target.value)}
-                />
-              </label>
-              {renaming && (
-                <Note title="Update clients that use this DNS name">
-                  <p>
-                    Once gateways apply the change, they’ll refuse requests using the old DoH path or DoT name. Ordinary DNS and
-                    UniFi assignments stay the same.
-                  </p>
-                  {isDnsLabel(dnsName) && (
-                    <>
-                      <p>
-                        DoH path
-                        <br />
-                        <code>
-                          /dns-query/{savedDns} → /dns-query/{dnsName}
-                        </code>
-                      </p>
-                      <p>
-                        DoT server
-                        <br />
-                        <code>
-                          {dns ? dotName(dns, savedDns) : savedDns} → {dns ? dotName(dns, dnsName) : dnsName}
-                        </code>
-                      </p>
-                    </>
-                  )}
-                </Note>
-              )}
-              <ProfileColours edited={!cancelNew && colour !== originalColour} value={colour} choose={choose} />
-            </>
-          )}
-          {bundle && cancelNew && (
-            <div className="field">
-              Purpose
-              <Choice
-                label="Purpose"
-                value={purpose}
-                onChange={(v) => {
-                  setPurpose(v as BundlePurpose);
-                  select([]);
-                  setCap("");
-                  setOptions({});
-                }}
-                options={[
-                  ["block", "Block"],
-                  ["allow", "Allow"],
-                  ["reference", "Reference"],
-                  ["lookup_scope", "Lookup scope"],
-                  ["ids", "IDS"],
-                ]}
-              />
-            </div>
-          )}
-          {bundle && !cancelNew && ["allow", "block"].includes(purpose) && (
-            <p>Changes affect {usedBy.length === 1 ? "one profile" : `${usedBy.length} profiles`} using this bundle.</p>
-          )}
-        </NameCard>
-      )}
+      <MembershipIdentityCard
+        filtered={filtered}
+        identityChanged={identityChanged}
+        cancelNew={cancelNew}
+        original={original}
+        name={name}
+        set={set}
+        profile={profile}
+        bundle={bundle}
+        dnsName={dnsName}
+        savedDns={savedDns}
+        renaming={renaming}
+        dns={dns}
+        colour={colour}
+        originalColour={originalColour}
+        setDns={setDns}
+        choose={choose}
+        purpose={purpose}
+        setPurpose={setPurpose}
+        select={select}
+        setCap={setCap}
+        setOptions={setOptions}
+        edgeBundle={edgeBundle}
+        usedByCount={usedBy.length}
+      />
       {profile ? (
-        (!filtered || bundlesChanged) && (
-          <Section title="Filtering bundles" icon={icons.bundles}>
-            {bundleField("Allow bundles", profile.allow ?? [], (b) => b.purpose === "allow", allowed, setAllowed,
-              "An allow rule takes priority when the same name also matches a block bundle. Answer checks can still block a returned address.")}
-            {bundleField("Block bundles", initial, (b) => b.purpose === "block" && !trials.includes(b.id), selected, select,
-              "Matching requests are blocked using this profile’s block response. Use a trial first to see which queries would be affected.")}
-            {bundleField(
-              "Trial bundles",
-              profile.trial_bundles ?? [],
-              (b) => eligible.includes(b.id) || trials.includes(b.id),
-              trials,
-              setTrials,
-              "Record what these bundles would block without changing DNS replies. Trial matches follow short-term retention.",
-            )}
-            {trials.some((id) => !profile.trial_bundles?.includes(id)) && (log || inherited) !== "all" && (
-              <p>Trial matches are recorded even when query logging is off.</p>
-            )}
-          </Section>
-        )
+        <ProfileBundlesSection
+          ctx={ctx}
+          profile={profile}
+          filtered={filtered}
+          bundlesChanged={bundlesChanged}
+          dirty={dirty}
+          cancelNew={cancelNew}
+          initial={initial}
+          selected={selected}
+          select={select}
+          allowed={allowed}
+          setAllowed={setAllowed}
+          trials={trials}
+          setTrials={setTrials}
+          eligible={eligible}
+          log={log}
+          inherited={inherited}
+        />
       ) : (
-        <>
-          <Section title="Source feeds" icon={icons.feeds}>
-            <MembershipChoices
-              title="Source feeds"
-              edited={bundlesChanged}
-              options={data.feeds
-                .filter((f) => acceptsFeed(purpose, f.format))
-                .map((o) => ({
-                  id: o.id,
-                  name: o.name,
-                  icon: <FeedIcon feed={o} />,
-                  meta: o.enabled === false ? "Disabled" : feedSource(o),
-                }))}
-              selected={selected}
-              select={select}
-              openRecord={dirty ? undefined : (id) => ctx.go.link("feeds", id)}
-            />
-            {purpose === "allow" && (
-              <p>Manual allows are intentional exceptions. Only provider feeds raise alerts when they override a block.</p>
-            )}
-            {purpose === "reference" && (
-              <p>These lists flag potential mistakes in block feeds. They never allow a domain on their own.</p>
-            )}
-            {purpose === "ids" && <p>Each feed’s rule handling determines which Suricata signatures are published.</p>}
-          </Section>
-          {purpose !== "ids" && (edgeBundle || current) && (
-            <SettingsGroup title="Advanced" icon={icons.settings}>
-              {edgeBundle && (
-                <div className="field">
-                  <SettingLabel label="Memory cap (MiB)" htmlFor={capId}
-                    help="Limit the memory this bundle can use on each gateway. Leave blank to apply only the gateway’s overall bundle budget." />
-                  <SettingInput id={capId} aria-label="Memory cap (MiB)"
-                    type="number"
-                    min="1"
-                    placeholder="No cap"
-                    value={cap}
-                    {...editMark(!cancelNew && cap !== initialCap)}
-                    onChange={(e) => setCap(e.target.value)}
-                  />
-                </div>
-              )}
-
-              {current && (
-                <>
-                  <div className="field">
-                    Source feed
-                    <Choice
-                      label="Source feed"
-                      value={current.feed ?? ""}
-                      options={selected.map((id) => {
-                        const f = required(data.feeds.find((f) => f.id === id), "source feed");
-                        return [
-                          id,
-                          <span className="row">
-                            <FeedIcon feed={f} />
-                            {f.name}
-                          </span>,
-                        ];
-                      })}
-                      onChange={setSource}
-                    />
-                  </div>
-                  <div className="field">
-                    <SettingLabel label="Rule types" help="Choose which kinds of rules from this feed go into the bundle. Other bundles using the same feed keep their own selection." />
-                    <MembershipChoices
-                      title="Rule types"
-                      showAll
-                      options={types.map((id, i) => ({ id, name: ["DNS", "IP", "Browser"][i] ?? id }))}
-                      selected={current.rule_types?.filter((type) => types.includes(type)) ?? types}
-                      select={(ids) =>
-                        updateSource({ rule_types: ids.length === types.length ? null : (ids as BundleFeed["rule_types"]) })
-                      }
-                    />
-                    {format === "suricata" && (
-                      <small>
-                        {publishesIds(purpose)
-                          ? sourceFeed?.idsMode === "drop"
-                            ? "This feed ignores original Suricata (IDS) signatures."
-                            : "Suricata (IDS) rules are published in a separate file."
-                          : "Only extracted DNS and IP rules are available for this bundle."}
-                      </small>
-                    )}
-                  </div>
-                  {purpose === "block" && (
-                    <div className="field">
-                      <SettingLabel label="Storage" help="Memory avoids disk reads. Disk uses less memory. Automatic keeps frequently matched entries in memory within the bundle’s cap." />
-                      <Choice
-                        label="Storage"
-                        value={current.tier ?? "hot"}
-                        options={[
-                          ["hot", "Memory"],
-                          ["cold", "Disk"],
-                          ["auto", "Automatic"],
-                        ]}
-                        onChange={(v) => updateSource({ tier: v as BundleFeed["tier"] })}
-                      />
-                    </div>
-                  )}
-                </>
-              )}
-            </SettingsGroup>
-          )}
-        </>
+        <BundleMembersSection
+          ctx={ctx}
+          purpose={purpose}
+          edgeBundle={edgeBundle}
+          bundlesChanged={bundlesChanged}
+          dirty={dirty}
+          cancelNew={cancelNew}
+          selected={selected}
+          select={select}
+          capId={capId}
+          cap={cap}
+          initialCap={initialCap}
+          setCap={setCap}
+          current={current}
+          setSource={setSource}
+          sourceFeed={sourceFeed}
+          updateSource={updateSource}
+        />
       )}
-      {profile && view && (!filtered || log || log !== originalLog) && (
-        <Section title="DNS settings" icon={Server}>
-          {!filtered && (
-            <div className="field">
-              Upstream group
-              <Choice
-                label="Upstream group"
-                create={{ page: "groups", open: ctx.createDependency }}
-                value={upstream}
-                options={data.groups.map((g) => [g.id, g.name])}
-                onChange={setUpstream}
-                edited={!cancelNew && upstream !== profile.upstream_group}
-              />
-            </div>
-          )}
-          <InheritedField
-            label="Query log"
-            help="Choose which future requests appear in Queries. Active trials always record matches. Existing records stay until their retention period ends."
-            source={view.source("query_log")}
-            baseline={inheritedLog}
-            reset={log ? () => setLog("") : undefined}
-          >
-            <Choice
-              label="Query log"
-              value={log}
-              inherited={inheritedLog}
-              edited={!cancelNew && log !== originalLog}
-              onChange={setLog}
-              options={Object.entries(QUERY_LOG).map(([key, entry]) => [key, entry.label])}
-            />
-          </InheritedField>
-        </Section>
+      {profile && view && (
+        <ProfileDnsSection
+          ctx={ctx}
+          profile={profile}
+          view={view}
+          filtered={filtered}
+          cancelNew={cancelNew}
+          upstream={upstream}
+          setUpstream={setUpstream}
+          log={log}
+          originalLog={originalLog}
+          inheritedLog={inheritedLog}
+          setLog={setLog}
+        />
       )}
       {profile && <ProfilePolicy policy={rules} data={data} filtered={filtered} />}
-      {profile && (!filtered || routingChanged) && (
-        <SettingsGroup title="Routing and lookups" icon={Route} open={filtered}>
-          {data.zones.length > 0 && (
-            <div className="field">
-              <SettingLabel label="Forward zones" help="Send names under these domains to their own upstream groups. Other names use the profile’s usual group." />
-              <MembershipChoices
-                title="Forward zones"
-                options={data.zones}
-                selected={zones}
-                select={setZones}
-                edited={!cancelNew && changedList(zones, profile.forward_zones ?? [])}
-              />
-            </div>
-          )}
-          <div className="field">
-            <SettingLabel label="Before answering" help="The gateway waits for a verdict within its time limit. A block verdict can stop the request before the device receives an answer." />
-            <MembershipChoices
-              ordered
-              title="Before answering"
-              options={data.lookups.filter((l) => !after.includes(l.id))}
-              selected={before}
-              select={setBefore}
-              edited={!cancelNew && changedList(before, providers("before_answer"))}
-            />
-          </div>
-          <div className="field">
-            <SettingLabel label="After answering" help="Core checks the name after the device receives its answer. A match can raise an alert, but the reply has already been sent." />
-            <MembershipChoices
-              ordered
-              title="After answering"
-              options={data.lookups.filter((l) => !before.includes(l.id))}
-              selected={after}
-              select={setAfter}
-              edited={!cancelNew && changedList(after, providers("after_answer"))}
-            />
-          </div>
-        </SettingsGroup>
+      {profile && (
+        <ProfileRoutingSection
+          ctx={ctx}
+          profile={profile}
+          filtered={filtered}
+          routingChanged={routingChanged}
+          cancelNew={cancelNew}
+          zones={zones}
+          setZones={setZones}
+          before={before}
+          setBefore={setBefore}
+          after={after}
+          setAfter={setAfter}
+          savedBefore={savedBefore}
+          savedAfter={savedAfter}
+        />
       )}
       {profile && !cancelNew && !filtered && <DnsAddresses data={data} name={savedDns} />}
       {!cancelNew && !filtered && <Duplicate page={record.page} dirty={dirty} link={ctx.duplicate(id)} />}
@@ -1363,26 +1958,28 @@ function Membership({
   );
 }
 
-export function Manage({ record, ctx }: { record: RecordProps; ctx: DetailProps }) {
+function recordDependencies(record: RecordProps, data: DetailProps["data"]) {
+  const { page, item } = record;
+  if (page === "profiles") return data.networks.filter((n) => n.bindings.some((b) => b.profile === item.id));
+  if (page === "bundles") return data.profiles.filter((p) => profileBundles(p).includes(item.id));
+  return data.bundles.filter((b) => b.feeds?.some((f) => f.feed === item.id));
+}
+
+function deleteBlockedReason(record: RecordProps, ctx: DetailProps): ReactNode {
   const { page, item } = record;
   const { demo, data } = ctx;
-  const id = item.id;
-  const dependencies =
-    page === "profiles"
-      ? data.networks.filter((n) => n.bindings.some((b) => b.profile === id))
-      : page === "bundles"
-        ? data.profiles.filter((p) => profileBundles(p).includes(id))
-        : data.bundles.filter((b) => b.feeds?.some((f) => f.feed === id));
-  const checkedBy = page === "bundles" && usesReference(data.safety, id);
-  const providers = page === "bundles" ? demo.lookupUsers(id) : [];
-  const reason = item.system ? (
-    "System " + page + " cannot be deleted."
-  ) : checkedBy ? (
-    "Remove this reference bundle from Settings → Safety checks first."
-  ) : providers.length ? (
-    "Remove this bundle from the lookup scope of " + providers.map((p) => p.name).join(", ") + " first."
-  ) : dependencies.length ? (
-    page === "bundles" ? (
+  if (item.system) return "System " + page + " cannot be deleted.";
+  if (page === "bundles" && usesReference(data.safety, item.id)) {
+    return "Remove this reference bundle from Settings → Safety checks first.";
+  }
+  const providers = page === "bundles" ? demo.lookupUsers(item.id) : [];
+  if (providers.length) {
+    return "Remove this bundle from the lookup scope of " + providers.map((p) => p.name).join(", ") + " first.";
+  }
+  const dependencies = recordDependencies(record, data);
+  if (!dependencies.length) return "";
+  if (page === "bundles") {
+    return (
       <>
         Remove this bundle from {dependencies.length === 1 ? "profile" : "profiles"}{" "}
         {dependencies.map((v) => (
@@ -1390,25 +1987,27 @@ export function Manage({ record, ctx }: { record: RecordProps; ctx: DetailProps 
         ))}{" "}
         before deleting.
       </>
-    ) : (
-      "Remove from " +
-      (page === "profiles" ? "networks " : "bundles ") +
-      dependencies.map((v) => v.name).join(", ") +
-      " before deleting."
-    )
-  ) : (
-    ""
-  );
+    );
+  }
+  const kind = page === "profiles" ? "networks " : "bundles ";
+  return "Remove from " + kind + dependencies.map((v) => v.name).join(", ") + " before deleting.";
+}
+
+function deleteExtraNote(record: RecordProps) {
+  if (record.page === "feeds" && record.item.provider) return "Its file will be excluded from future provider updates.";
+  if (record.page === "profiles") return "Device group and tag assignments for this profile will also be removed.";
+  return "";
+}
+
+export function Manage({ record, ctx }: { record: RecordProps; ctx: DetailProps }) {
+  const { page, item } = record;
+  const reason = deleteBlockedReason(record, ctx);
   return (
     <>
       {page === "feeds" ? <FeedSettings feed={item} ctx={ctx} /> : <Membership record={record} ctx={ctx} />}
       {!(page === "profiles" && ctx.overridesOnly) && (
         <DeleteResource page={page} item={item} reason={reason} ctx={ctx}>
-          {page === "feeds" && item.provider
-            ? "Its file will be excluded from future provider updates."
-            : page === "profiles"
-              ? "Device group and tag assignments for this profile will also be removed."
-              : ""}
+          {deleteExtraNote(record)}
         </DeleteResource>
       )}
     </>

@@ -8,7 +8,7 @@ import type { Feed } from "./model";
 export const formatNames: Record<FeedFormat, string> = {
   adblock: "Adblock", hosts: "Hosts", plain: "Plain", suricata: "Suricata IDS", "misp-warninglist": "MISP warning list",
 };
-export const formatOptions = Object.entries(formatNames);
+export const formatOptions = Object.entries(formatNames).map(([value, label]) => ({ value, label }));
 
 export type ImportedRule = {
   text: string;
@@ -63,22 +63,31 @@ function signature(text: string): ImportedRule | undefined {
   return rule;
 }
 
+function parseMispRule(base: ImportedRule, text: string, mispType?: string): ImportedRule | undefined {
+  if (mispType === "cidr") return address(text) ? { ...base, recordKind: "ip", mispType } : undefined;
+  if (mispType === "regex" || mispType === "substring") return { ...base, recordKind: mispType, mispType };
+  return domain.test(text) ? { ...base, name: text.toLowerCase(), mispType } : undefined;
+}
+
+function parseAdblockRule(base: ImportedRule, text: string): ImportedRule | undefined {
+  if (/^\/.+\/$/.test(text)) return { ...base, recordKind: "regex" };
+  if (/##.+/.test(text)) return { ...base, recordKind: "browser" };
+  const adblock = /^(@@)?\|\|([a-z0-9_.-]+)\^(?:\$dnsrewrite=NOERROR;CNAME;([a-z0-9_.-]+))?$/i.exec(text);
+  if (!adblock?.[2] || !domain.test(adblock[2])) return undefined;
+  const cname = adblock[3];
+  let does: ImportedRule["does"] = "block";
+  if (cname) does = "rewrite";
+  else if (adblock[1]) does = "allow";
+  return { text, name: adblock[2].toLowerCase(), does, cname };
+}
+
 function parseRule(text: string, format: FeedFormat, mispType?: string): ImportedRule | undefined {
   const base: ImportedRule = { text, name: "", does: "block" };
   if (format === "suricata") return signature(text);
-  if (format === "misp-warninglist") {
-    if (mispType === "cidr") return address(text) ? { ...base, recordKind: "ip", mispType } : undefined;
-    if (mispType === "regex" || mispType === "substring") return { ...base, recordKind: mispType, mispType };
-    return domain.test(text) ? { ...base, name: text.toLowerCase(), mispType } : undefined;
-  }
+  if (format === "misp-warninglist") return parseMispRule(base, text, mispType);
   if (format === "adblock") {
-    if (/^\/.+\/$/.test(text)) return { ...base, recordKind: "regex" };
-    if (/##.+/.test(text)) return { ...base, recordKind: "browser" };
-    const adblock = /^(@@)?\|\|([a-z0-9_.-]+)\^(?:\$dnsrewrite=NOERROR;CNAME;([a-z0-9_.-]+))?$/i.exec(text);
-    if (adblock?.[2] && domain.test(adblock[2])) {
-      const cname = adblock[3];
-      return { text, name: adblock[2].toLowerCase(), does: cname ? "rewrite" : adblock[1] ? "allow" : "block", cname };
-    }
+    const adblock = parseAdblockRule(base, text);
+    if (adblock) return adblock;
   }
   if (format !== "hosts" && address(text)) return { ...base, recordKind: "ip" };
   const name = format === "hosts" ? /^(?:0\.0\.0\.0|127\.0\.0\.1|::)\s+(\S+)$/.exec(text)?.[1] : text;
@@ -127,9 +136,23 @@ function isComment(text: string, format: FeedFormat) {
   return /^[!#]/.test(text) || (format === "plain" && text.startsWith(";"));
 }
 
+function stripInlineComment(text: string, markers: string) {
+  let wsStart = -1;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i] ?? "";
+    if (/\s/.test(ch)) {
+      if (wsStart < 0) wsStart = i;
+      continue;
+    }
+    if (wsStart >= 0 && markers.includes(ch)) return text.slice(0, wsStart);
+    wsStart = -1;
+  }
+  return text;
+}
+
 export function ruleValue(text: string, format: FeedFormat) {
-  if (format === "hosts") return text.replace(/\s+#.*$/, "");
-  if (format === "plain") return text.replace(/\s+[#!;].*$/, "");
+  if (format === "hosts") return stripInlineComment(text, "#");
+  if (format === "plain") return stripInlineComment(text, "#!;");
   return text;
 }
 
@@ -154,43 +177,54 @@ export function importedSource(input: string, format: FeedFormat) {
   return input.replace(/^[!#] picket-feed-export: 1\r?\n[!#] feed: .*\r?\n[!#] name: .*\r?\n[!#] format: .*\r?\n[!#] format_options: .*\r?\n[!#] category: .*\r?\n(?:\r?\n)?/, "");
 }
 
-export function parseList(input: string, format: FeedFormat, target?: Feed, replace = false): ImportedRule[] {
-  const { kind, declared } = inspectImport(input);
-  const exported = kind === "json-export" || kind === "file-export" || kind === "misp-export";
-  if (target?.provider && !exported) throw Error("Provider feeds require a Picket export.");
-  if (exported && !declared?.format) throw Error("The export is missing its feed format.");
-  const mismatch = importMismatch(declared, target ?? { format });
-  if (mismatch) throw Error(mismatch);
-  let lines: string[];
-  let mispType: string | undefined;
-  if (kind === "json-export") {
-    const json: unknown = JSON.parse(input);
-    if (!json || typeof json !== "object" || !("picket_feed_export" in json) || !("entries" in json))
-      throw Error("Choose a valid Picket JSON export.");
-    const { picket_feed_export, entries } = json;
-    if (picket_feed_export !== 1 || !Array.isArray(entries) ||
-      !entries.every((e: unknown): e is { raw: string } => !!e && typeof e === "object" && "raw" in e && typeof e.raw === "string" && !/[\r\n]/.test(e.raw)))
-      throw Error("Choose a valid Picket JSON export.");
-    lines = entries.map((e) => e.raw);
-    mispType = declared?.misp_type;
-  } else if (format === "misp-warninglist") {
-    if (kind !== "misp-export" && kind !== "misp-list") throw Error("Choose a MISP warning list in JSON format.");
-    const json: unknown = JSON.parse(input);
-    if (!json || typeof json !== "object" || !("list" in json) || !("type" in json) || typeof json.type !== "string")
-      throw Error("Choose a MISP warning list in JSON format.");
-    const { type, list } = json;
-    if (!Array.isArray(list) || !list.every((line: unknown): line is string => typeof line === "string" && !/[\r\n]/.test(line)))
-      throw Error("The warning list must contain single-line strings.");
-    lines = list;
-    mispType = type;
-  } else if (kind === "file-export" || kind === "list") lines = input.split(/\r?\n/);
-  else throw Error("Choose a list or a Picket export.");
-  if (format === "misp-warninglist") {
-    if (!mispType || !["hostname", "string", "cidr", "substring", "regex"].includes(mispType))
-      throw Error("Choose a MISP list of type hostname, string, cidr, substring or regex.");
-    if (!replace && target?.mispType && target.mispType !== mispType)
-      throw Error("Only lists of the same MISP type can be merged.");
+const MISP_TYPES = new Set(["hostname", "string", "cidr", "substring", "regex"]);
+
+function isSingleLineRawEntry(entry: unknown): entry is { raw: string } {
+  return !!entry && typeof entry === "object" && "raw" in entry && typeof entry.raw === "string" && !/[\r\n]/.test(entry.raw);
+}
+
+function parseJsonExportLines(input: string, declaredMispType?: string) {
+  const json: unknown = JSON.parse(input);
+  if (!json || typeof json !== "object" || !("picket_feed_export" in json) || !("entries" in json)) {
+    throw Error("Choose a valid Picket JSON export.");
   }
+  const { picket_feed_export, entries } = json;
+  if (picket_feed_export !== 1 || !Array.isArray(entries) || !entries.every(isSingleLineRawEntry)) {
+    throw Error("Choose a valid Picket JSON export.");
+  }
+  return { lines: entries.map((e) => e.raw), mispType: declaredMispType };
+}
+
+function parseMispWarningListLines(input: string, kind: string) {
+  if (kind !== "misp-export" && kind !== "misp-list") throw Error("Choose a MISP warning list in JSON format.");
+  const json: unknown = JSON.parse(input);
+  if (!json || typeof json !== "object" || !("list" in json) || !("type" in json) || typeof json.type !== "string") {
+    throw Error("Choose a MISP warning list in JSON format.");
+  }
+  const { type, list } = json;
+  if (!Array.isArray(list) || !list.every((line: unknown): line is string => typeof line === "string" && !/[\r\n]/.test(line))) {
+    throw Error("The warning list must contain single-line strings.");
+  }
+  return { lines: list, mispType: type };
+}
+
+function extractImportLines(input: string, format: FeedFormat, kind: string, declaredMispType?: string) {
+  if (kind === "json-export") return parseJsonExportLines(input, declaredMispType);
+  if (format === "misp-warninglist") return parseMispWarningListLines(input, kind);
+  if (kind === "file-export" || kind === "list") return { lines: input.split(/\r?\n/), mispType: undefined };
+  throw Error("Choose a list or a Picket export.");
+}
+
+function validateMispType(mispType: string | undefined, target: Feed | undefined, replace: boolean) {
+  if (!mispType || !MISP_TYPES.has(mispType)) {
+    throw Error("Choose a MISP list of type hostname, string, cidr, substring or regex.");
+  }
+  if (!replace && target?.mispType && target.mispType !== mispType) {
+    throw Error("Only lists of the same MISP type can be merged.");
+  }
+}
+
+function collectImportedRules(lines: string[], format: FeedFormat, mispType?: string) {
   const rules = new Map<string, ImportedRule>();
   for (const [i, raw] of lines.entries()) {
     const text = mispType ? raw : raw.trim();
@@ -200,35 +234,63 @@ export function parseList(input: string, format: FeedFormat, target?: Feed, repl
     if (!rule) throw Error(`Unsupported ${format} rule on line ${(i + 1)}. No changes made.`);
     rules.set(value, rule);
   }
-  // A manual list can have all its rules commented out.
-  if (!rules.size) {
-    const commentsOnly = (kind === "list" || kind === "file-export") && (!target || replace) && importedSource(input, format)?.trim();
-    if (!commentsOnly) throw Error("Include at least one rule.");
-  }
   return [...rules.values()];
 }
 
-export function downloadList(feed: Feed, rules: string[], json: boolean, partial: boolean) {
+export function parseList(input: string, format: FeedFormat, target?: Feed, replace = false): ImportedRule[] {
+  const { kind, declared } = inspectImport(input);
+  const exported = kind === "json-export" || kind === "file-export" || kind === "misp-export";
+  if (target?.provider && !exported) throw Error("Provider feeds require a Picket export.");
+  if (exported && !declared?.format) throw Error("The export is missing its feed format.");
+  const mismatch = importMismatch(declared, target ?? { format });
+  if (mismatch) throw Error(mismatch);
+  const { lines, mispType } = extractImportLines(input, format, kind, declared?.misp_type);
+  if (format === "misp-warninglist") validateMispType(mispType, target, replace);
+  const rules = collectImportedRules(lines, format, mispType);
+  // A manual list can have all its rules commented out.
+  if (!rules.length) {
+    const isTextImport = kind === "list" || kind === "file-export";
+    const commentsOnly = isTextImport && (!target || replace) && importedSource(input, format)?.trim();
+    if (!commentsOnly) throw Error("Include at least one rule.");
+  }
+  return rules;
+}
+
+function formatExportContent(feed: Feed, rules: string[], json: boolean) {
   const { id, name, category, format, format_options = {}, provider } = feed;
   const settings = { id, name, category, format, format_options, provider, misp_type: feed.mispType };
   const exported_at = new Date().toISOString();
-  const misp = format === "misp-warninglist";
+  if (json) {
+    return JSON.stringify({ picket_feed_export: 1, exported_at, feed: settings, entries: rules.map((raw) => ({ raw })) }, null, 2);
+  }
+  if (format === "misp-warninglist") {
+    return JSON.stringify({ name, type: feed.mispType, picket_feed: settings, list: rules }, null, 2);
+  }
   const marker = format === "hosts" || format === "suricata" ? "#" : "!";
-  const content = json
-    ? JSON.stringify({ picket_feed_export: 1, exported_at, feed: settings, entries: rules.map((raw) => ({ raw })) }, null, 2)
-    : misp ? JSON.stringify({ name, type: feed.mispType, picket_feed: settings, list: rules }, null, 2)
-    : [
-        marker + " picket-feed-export: 1",
-        marker + " feed: " + id,
-        marker + " name: " + name,
-        marker + " format: " + format,
-        marker + " format_options: " + JSON.stringify(format_options),
-        marker + " category: " + (category ?? "mixed"),
-        "",
-        feed.source ?? rules.join("\n") + "\n",
-      ].join("\n");
+  return [
+    marker + " picket-feed-export: 1",
+    marker + " feed: " + id,
+    marker + " name: " + name,
+    marker + " format: " + format,
+    marker + " format_options: " + JSON.stringify(format_options),
+    marker + " category: " + (category ?? "mixed"),
+    "",
+    feed.source ?? rules.join("\n") + "\n",
+  ].join("\n");
+}
+
+function exportExtension(format: FeedFormat, json: boolean) {
+  if (json || format === "misp-warninglist") return ".json";
+  if (format === "suricata") return ".rules";
+  return ".txt";
+}
+
+export function downloadList(feed: Feed, rules: string[], json: boolean, partial: boolean) {
+  const { name, format } = feed;
+  const misp = format === "misp-warninglist";
+  const content = formatExportContent(feed, rules, json);
   const link = document.createElement("a");
-  link.download = (slugFromName(name) || "feed") + (partial ? "-sample" : "") + (json || misp ? ".json" : format === "suricata" ? ".rules" : ".txt");
+  link.download = (slugFromName(name) || "feed") + (partial ? "-sample" : "") + exportExtension(format, json);
   link.href = URL.createObjectURL(new Blob([content], { type: json || misp ? "application/json" : "text/plain" }));
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 1000);

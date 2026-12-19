@@ -127,19 +127,30 @@ type Inventory = ReturnType<typeof seedUniFi>;
 const isDevice = (d: Station): d is Station & DeviceView => "adoption" in d;
 const assignment = (u: Inventory) => "demo-" + u.revision;
 
+function resolveOrdinaryAccess(
+  profiles: string[],
+  profile: string | undefined,
+  device: boolean,
+): EffectiveView["ordinary"] {
+  if (profiles.length > 1) return { refusal: device ? "tag_conflict" : "group_conflict" };
+  let selected: "device_tag" | "group_profile" | "network_profile" = "network_profile";
+  if (profiles.length) selected = device ? "device_tag" : "group_profile";
+  const chosen = profiles[0] ?? profile;
+  if (chosen === NO_DEFAULT) return { refusal: "default_none", selected };
+  if (chosen) return { profile: chosen, selected };
+  return { refusal: device ? "device_untagged" : "network_unassigned" };
+}
+
 function access(d: Station, bindings: BindingView[], revision: string, edge = home): EffectiveView {
   const { profiles, allowed } = d;
   const base = { edge, assignment: revision };
   const device = isDevice(d);
-  if (device && d.adoption === "pending") return { ...base, ordinary: { refusal: "pending_adoption" }, named: { profiles: [], refusal: "pending_adoption" } };
+  if (device && d.adoption === "pending") {
+    return { ...base, ordinary: { refusal: "pending_adoption" }, named: { profiles: [], refusal: "pending_adoption" } };
+  }
   const network = device ? [] : bindings.filter(b => b.state === "active" && b.object === d.network_id);
   const profile = network.find(b => !b.additional)?.profile;
-  const selected = profiles.length ? (device ? "device_tag" : "group_profile") : "network_profile";
-  let ordinary: EffectiveView["ordinary"];
-  if (profiles.length > 1) ordinary = { refusal: device ? "tag_conflict" : "group_conflict" };
-  else if ((profiles[0] ?? profile) === NO_DEFAULT) ordinary = { refusal: "default_none", selected };
-  else if (profiles.length || profile) ordinary = { profile: profiles[0] ?? profile, selected };
-  else ordinary = { refusal: device ? "device_untagged" : "network_unassigned" };
+  const ordinary = resolveOrdinaryAccess(profiles, profile, device);
   const inherited = profiles.length || !profile ? [] : network.map(b => b.profile);
   const named = [...new Set([...inherited, ...profiles, ...allowed])].filter(id => id !== NO_DEFAULT).sort((a, b) => a.localeCompare(b));
   return { ...base, ordinary, named: { profiles: named, refusal: named.length ? null : ordinary.refusal } };

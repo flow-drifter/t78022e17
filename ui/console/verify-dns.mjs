@@ -153,10 +153,10 @@ try {
   assert.match(await assignment.innerText(), /Waiting for Home gateway to confirm Kids/);
   await choose("Default profile", "Default");
   assert.match(await assignment.innerText(), /cancel the pending request for Kids/);
-  assert.equal(await defaults.locator("p").count(), 1);
+  assert.equal(await defaults.locator("p, output").count(), 1);
   await choose("Default profile", "None");
   assert.match(await assignment.innerText(), /Kids.*blocks DNS without a profile name/);
-  assert.equal(await defaults.locator("p").count(), 1);
+  assert.equal(await defaults.locator("p, output").count(), 1);
   await click("Cancel");
   assert.match(await assignment.innerText(), /Waiting for Home gateway to confirm Kids/);
   await multi("Additional profiles", "Guests");

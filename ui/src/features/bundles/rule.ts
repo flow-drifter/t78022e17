@@ -27,6 +27,22 @@ export interface RuleReach {
   elsewhere: { bundle: BundleDef; what: string; profiles: ProfileDef[] }[];
 }
 
+function elsewhereReason(action: Action, kind: string) {
+  if (action === "allow" && kind === "block") {
+    return "the line is an exception there: it passes the name over this block bundle only";
+  }
+  if (action === "block" && kind === "allow") {
+    return "a block line does nothing in an allow bundle";
+  }
+  return "the line changes what this bundle covers (a lookup's scope, or its findings), not what is blocked";
+}
+
+function profilesUsingBundle(kind: string, bundleId: string, profiles: ProfileDef[]) {
+  if (kind === "block") return profiles.filter((p) => (p.block ?? []).includes(bundleId));
+  if (kind === "allow") return profiles.filter((p) => (p.allow ?? []).includes(bundleId));
+  return [];
+}
+
 /**
  * Whom a rule added to `feed` reaches: the bundles holding the feed whose action is the rule's,
  * and the profiles that list one of them; and every other bundle that holds the feed, where the
@@ -46,13 +62,11 @@ export function ruleReach(action: Action, feed: string, bundles: BundleDef[], pr
     .filter((b) => (b.purpose ?? "block") !== action && (b.feeds ?? []).some((f) => f.feed === feed))
     .map((b) => {
       const kind = b.purpose ?? "block";
-      const what =
-        action === "allow" && kind === "block"
-          ? "the line is an exception there: it passes the name over this block bundle only"
-          : action === "block" && kind === "allow"
-            ? "a block line does nothing in an allow bundle"
-            : "the line changes what this bundle covers (a lookup's scope, or its findings), not what is blocked";
-      return { bundle: b, what, profiles: kind === "block" ? profiles.filter((p) => (p.block ?? []).includes(b.id ?? "")) : kind === "allow" ? profiles.filter((p) => (p.allow ?? []).includes(b.id ?? "")) : [] };
+      return {
+        bundle: b,
+        what: elsewhereReason(action, kind),
+        profiles: profilesUsingBundle(kind, b.id ?? "", profiles),
+      };
     });
   return { bundles: holding, profiles: used, elsewhere };
 }

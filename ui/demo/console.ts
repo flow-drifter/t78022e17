@@ -57,6 +57,30 @@ function fixtures() {
   return Object.fromEntries(paths.map((key) => [key, source[key]]));
 }
 
+function reviewDataModule() {
+  const empty = placeholderBuilds()[0]?.view.sha256;
+  const certificates = Object.fromEntries(
+    [...HOME_CA_PEM.matchAll(/-----BEGIN CERTIFICATE-----([^-]+)-----END CERTIFICATE-----/g)]
+      .map(([pem, body = ""]) => [body.replace(/\s/g, ""), certificateSummary(pem)]),
+  );
+  const extensions = packagedBuilds(path.resolve("../browser-extension/dist")).map(({ view, body }) => ({
+    ...view,
+    href: view.sha256 === empty ? null : "data:application/octet-stream;base64," + body.toString("base64"),
+  }));
+  return `export const certificates = ${JSON.stringify(certificates)}; export const extensions = ${JSON.stringify(extensions)}; export default ${JSON.stringify(fixtures())}`;
+}
+
+export const consoleTestFixtures: Plugin = {
+  name: "review-test-fixtures",
+  enforce: "pre",
+  resolveId(id) {
+    if (id === "virtual:review-data") return "\0review-data";
+  },
+  load(id) {
+    if (id === "\0review-data") return reviewDataModule();
+  },
+};
+
 export const consoleFixtures: Plugin = {
   name: "review-fixtures",
   enforce: "pre",
@@ -79,17 +103,6 @@ export const consoleFixtures: Plugin = {
     if (id === "\0review-schemas") return "export default " + JSON.stringify(reviewSchemas());
     if (id === "\0no-archives") return "export const placeholderBuilds=()=>[]";
     if (id === "\0no-certificates") return "export const withNetwork=inner=>inner";
-    if (id === "\0review-data") {
-      const empty = placeholderBuilds()[0]?.view.sha256;
-      const certificates = Object.fromEntries(
-        [...HOME_CA_PEM.matchAll(/-----BEGIN CERTIFICATE-----([^-]+)-----END CERTIFICATE-----/g)]
-          .map(([pem, body = ""]) => [body.replace(/\s/g, ""), certificateSummary(pem)]),
-      );
-      const extensions = packagedBuilds(path.resolve("../browser-extension/dist")).map(({ view, body }) => ({
-        ...view,
-        href: view.sha256 === empty ? null : "data:application/octet-stream;base64," + body.toString("base64"),
-      }));
-      return `export const certificates = ${JSON.stringify(certificates)}; export const extensions = ${JSON.stringify(extensions)}; export default ${JSON.stringify(fixtures())}`;
-    }
+    if (id === "\0review-data") return reviewDataModule();
   },
 };

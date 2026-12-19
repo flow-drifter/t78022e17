@@ -104,10 +104,10 @@ export function EdgePerformance({ edge, demo, range }: {
       </div>
       <div className="edge-metric">
         <div className="section-title"><strong>DNS latency</strong>
-          <div className="segments" role="group" aria-label="DNS latency">
+          <fieldset className="segments" aria-label="DNS latency">
             <button aria-pressed={!tail} onClick={() => setTail(false)}>Median</button>
             <button aria-pressed={tail} onClick={() => setTail(true)}>99th percentile</button>
-          </div>
+          </fieldset>
         </div>
         {last?.latency != null ? <>
           <div className="under">Last reading · {fmt(last.latency / 1000)} ms · {timestamp(last.time, tick(last.time))}</div>
@@ -127,6 +127,12 @@ export function EdgePerformance({ edge, demo, range }: {
   </>;
 }
 
+const RESOURCE_META = {
+  cpu: { label: "CPU", unit: "%" },
+  memory: { label: "Memory", unit: " MiB" },
+  disk: { label: "Disk used", unit: " GiB" },
+} as const;
+
 function ResourceCharts({ points, host, ticks }: { points: Sample[]; host: "Host" | "Router"; ticks: ReactNode }) {
   const [selected, select] = useState<string[]>([]);
   const metrics: ("cpu" | "memory" | "disk")[] = host === "Host" ? ["cpu", "memory", "disk"] : ["cpu", "memory"];
@@ -136,8 +142,7 @@ function ResourceCharts({ points, host, ticks }: { points: Sample[]; host: "Host
       {(name) => <><i className="chart-key" />{name}</>}
     </ChartFilters>
     {metrics.map((key) => {
-      const label = key === "cpu" ? "CPU" : key === "memory" ? "Memory" : "Disk used";
-      const unit = key === "cpu" ? "%" : key === "memory" ? " MiB" : " GiB";
+      const { label, unit } = RESOURCE_META[key];
       const samples = points.map(({ time, end, [key]: reading }) => {
         if (!reading) return { time, end, total: null, parts: [] };
         if (!selected.length) return { time, end, ...reading };

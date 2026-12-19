@@ -78,7 +78,7 @@ function Access({ ctx }: { ctx: Context }) {
     <InlineEdit dirty={dirty} cancel={() => set({})} apply={apply}>
       <div className="field">
         <SettingLabel label={accessFields[0]} help="Core uses this certificate for administration, downloads and HTTPS metrics. Certificate changes take effect after restart." />
-        <Choice label={accessFields[0]} value={values.tls} options={[["managed", "Managed by LAN CA"], ["file", "Certificate files on Core"]]}
+        <Choice label={accessFields[0]} value={values.tls} options={[{ value: "managed", label: "Managed by LAN CA" }, { value: "file", label: "Certificate files on Core" }]}
           onChange={(tls) => set({ ...draft, tls: tls === "file" ? "file" : "managed" })} />
       </div>
       {files && <>
@@ -369,6 +369,8 @@ export function Diagnostics({ ctx, source = "core", search }: { ctx: Context; so
       "text/plain",
     );
   }
+  const entryNoun = rows.length === 1 ? "entry" : "entries";
+  const emptyText = missing.length ? "No matches in the available entries." : "No matching log entries.";
   return (
     <>
       <div className="log-tools">
@@ -376,8 +378,8 @@ export function Diagnostics({ ctx, source = "core", search }: { ctx: Context; so
           label="Log source"
           value={source}
           options={[
-            ["core", "Picket Core"],
-            ...data.edges.map((e) => [e.id, <GatewayLabel key={e.id} data={data} edge={e.id} />] as [string, React.ReactNode]),
+            { value: "core", label: "Picket Core" },
+            ...data.edges.map((e) => ({ value: e.id, label: <GatewayLabel data={data} edge={e.id} /> })),
           ]}
           onChange={(id) => go("diagnostics", id)}
         />
@@ -386,7 +388,7 @@ export function Diagnostics({ ctx, source = "core", search }: { ctx: Context; so
             <Choice
               label="Log range"
               value={range}
-              options={WINDOWS.map((w) => [w, "Last " + w])}
+              options={WINDOWS.map((w) => ({ value: w, label: "Last " + w }))}
               onChange={(r) => {
                 setRange(r);
                 setNow(Date.now());
@@ -444,11 +446,11 @@ export function Diagnostics({ ctx, source = "core", search }: { ctx: Context; so
         )}
       </div>
       {!!missing.length && (
-        <div className="log-gap" role="status">
+        <output className="log-gap">
           <Note title={missing.every((g) => g.reason === "removed") ? "Log retention" : "Log availability"}>
             {[...new Set(missing.map((g) => g.reason))].map((reason) => <div key={reason}>{gapReasons[reason]}</div>)}
           </Note>
-        </div>
+        </output>
       )}
       {offline ? (
         <div className="log-empty">
@@ -469,8 +471,8 @@ export function Diagnostics({ ctx, source = "core", search }: { ctx: Context; so
               setFollow(false);
               setOffset(n);
             }}
-            noun={rows.length === 1 ? "entry" : "entries"}
-            empty={<p className="log-empty">{missing.length ? "No matches in the available entries." : "No matching log entries."}</p>}
+            noun={entryNoun}
+            empty={<p className="log-empty">{emptyText}</p>}
           >
             <thead>
               <tr>

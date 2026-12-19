@@ -8,7 +8,7 @@ import { EdgePerformance } from "./performance";
 import { EdgeSettings, EdgeDetails } from "./edges";
 
 import { Action, ActionHint, InlineEdit, MembershipChoices, NameCard } from "./actions";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import type { NetworkPolicy, ProfileFirewall } from "../src/api/schema";
 import { Settings, Info, ListPlus, BrickWallShield, ArrowRight, Network, Wifi, Cable, ArrowUpRight } from "lucide-react";
 import { DeviceArt, deviceKind } from "./art";
@@ -78,19 +78,23 @@ export interface DetailProps {
   changed: (label: string) => void;
 }
 export function Connection({ d }: { d: Station }) {
-  return d.uplink?.essid ? (
-    <span className="connection">
-      <Wifi />
-      {d.uplink.essid}
-    </span>
-  ) : d.uplink?.port ? (
-    <span className="connection">
-      <Cable />
-      Port {d.uplink.port}
-    </span>
-  ) : (
-    <span className="muted">—</span>
-  );
+  if (d.uplink?.essid) {
+    return (
+      <span className="connection">
+        <Wifi />
+        {d.uplink.essid}
+      </span>
+    );
+  }
+  if (d.uplink?.port) {
+    return (
+      <span className="connection">
+        <Cable />
+        Port {d.uplink.port}
+      </span>
+    );
+  }
+  return <span className="muted">—</span>;
 }
 const missingAssignment = "Core hasn’t issued a DNS assignment for the gateway. Picket can’t confirm which profiles apply to this device.";
 export function accessLabel(refusal?: string | null, missing = false) {
@@ -98,6 +102,13 @@ export function accessLabel(refusal?: string | null, missing = false) {
   if (refusal === "default_none") return "None";
   if (refusal === "network_unassigned") return "Blocked";
   return refusal ? reason(refusal) : "—";
+}
+function accessHint(refusal: string | null | undefined, missing: boolean, label: string) {
+  if (missing) return missingAssignment;
+  if (refusal === "group_conflict") {
+    return "Profile conflict. Multiple UniFi groups assign different profiles, so DNS requests without a profile name are refused.";
+  }
+  return label + ". DNS requests without a profile name are refused.";
 }
 export function AccessStatus({
   refusal,
@@ -114,11 +125,7 @@ export function AccessStatus({
   const label = accessLabel(refusal, missing);
   if (isPolicyRefusal(refusal)) return <State>{hasProfiles ? "Named only" : label}</State>;
   if (!inTable) return <State tone="amber">{label}</State>;
-  const hint = missing
-    ? missingAssignment
-    : refusal === "group_conflict"
-      ? "Profile conflict. Multiple UniFi groups assign different profiles, so DNS requests without a profile name are refused."
-      : label + ". DNS requests without a profile name are refused.";
+  const hint = accessHint(refusal, missing, label);
   return (
     <ActionHint hint={hint}>
       <button type="button" title="" aria-label={label} className="state amber">
@@ -156,7 +163,7 @@ const noDefault = "Only named DoH or DoT requests for additional profiles are al
 const additionalHelp = "Other profiles this device can request by name over DoH or DoT.";
 
 function defaultOptions(data: Data): ReturnType<typeof profileOptions> {
-  return [[NO_DEFAULT, "None"], ...profileOptions(data)];
+  return [{ value: NO_DEFAULT, label: "None" }, ...profileOptions(data)];
 }
 
 function networkProfiles(network?: Net) {
@@ -187,6 +194,192 @@ function AdditionalProfiles({ data, profile, saved, selected, select }: {
   );
 }
 
+function networkBaselineLabel(inherited?: string) {
+  if (inherited === NO_DEFAULT) return "None";
+  if (!inherited) return "Unmanaged";
+  return undefined;
+}
+
+function defaultChoiceInherited(params: {
+  profile: string;
+  network?: Net;
+  baseline?: string;
+  inherited?: string;
+  data: Data;
+}) {
+  const { profile, network, baseline, inherited, data } = params;
+  if (profile === "?") return "Choose one profile";
+  if (!network) return "Unassigned";
+  return baseline ?? <ProfileLabel data={data} id={inherited} />;
+}
+
+function pendingProfileMessage(edgeName: string, requestedName: string, unchanged: boolean, refusesDefault: boolean) {
+  if (unchanged) return `Waiting for ${edgeName} to confirm ${requestedName}.`;
+  if (refusesDefault) return `Saving cancels the request for ${requestedName} and blocks DNS without a profile name.`;
+  return `Saving will cancel the pending request for ${requestedName}.`;
+}
+
+function buildDeviceProfileNotice(params: {
+  profile: string;
+  initial: string;
+  requested?: { id: string; name: string };
+  edgeName: string;
+  refusesDefault: boolean;
+}) {
+  const { profile, initial, requested, edgeName, refusesDefault } = params;
+  if (profile === "?") {
+    return (
+      <Note severity="warning" title={reason("group_conflict")}>
+        Choose a single default to resolve the conflict.
+      </Note>
+    );
+  }
+  if (!requested) return null;
+  return (
+    <output className="status-text field-info">
+      <Info size={14} aria-hidden />
+      <span>{pendingProfileMessage(edgeName, requested.name, profile === initial, refusesDefault)}</span>
+    </output>
+  );
+}
+
+function deviceDefaultHelp(inherited: string | undefined, refusesDefault: boolean) {
+  if (!inherited) return "UniFi handles this network’s DNS. These permissions apply only to requests reaching Picket.";
+  return refusesDefault ? noDefault : defaultHelp;
+}
+
+function DeviceDefaultProfileSection({
+  network,
+  filtered,
+  profile,
+  initial,
+  baseline,
+  inherited,
+  data,
+  setProfile,
+  dns,
+  profileNotice,
+  refusesDefault,
+}: {
+  network?: Net;
+  filtered: boolean;
+  profile: string;
+  initial: string;
+  baseline?: string;
+  inherited?: string;
+  data: Data;
+  setProfile: (value: string) => void;
+  dns: ReactNode;
+  profileNotice: ReactNode;
+  refusesDefault: boolean;
+}) {
+  if (!network) {
+    return (
+      <Section title="Default profile" icon={icons.profiles}>
+        {dns}
+        {profileNotice ?? <p>{refusesDefault ? noDefault : defaultHelp}</p>}
+      </Section>
+    );
+  }
+  if (filtered && !profile && profile === initial) return null;
+  return (
+    <section className="section">
+      <InheritedField
+        headingIcon={icons.profiles}
+        label="Default profile"
+        help="DNS, DoH and DoT use this profile unless the device requests another permitted profile by name. Choosing a profile or None replaces the network’s default and additional profiles. Choose Network default to inherit both."
+        source="Network default"
+        resetLabel="Use network default"
+        baseline={baseline ?? data.profiles.find((p) => p.id === inherited)?.name ?? "Unassigned"}
+        reset={profile ? () => setProfile("") : undefined}
+      >
+        {dns}
+      </InheritedField>
+      {profileNotice ?? <p>{deviceDefaultHelp(inherited, refusesDefault)}</p>}
+    </section>
+  );
+}
+
+function DeviceAccessBody({
+  d,
+  ctx,
+  network,
+  filtered,
+  name,
+  setName,
+  pending,
+  profile,
+  initial,
+  baseline,
+  inherited,
+  inheritedProfiles,
+  setProfile,
+  dns,
+  profileNotice,
+  refusesDefault,
+  extrasChanged,
+  additional,
+}: {
+  d: Station;
+  ctx: DetailProps;
+  network?: Net;
+  filtered: boolean;
+  name: string;
+  setName: (value: string) => void;
+  pending: boolean;
+  profile: string;
+  initial: string;
+  baseline?: string;
+  inherited?: string;
+  inheritedProfiles: ReturnType<typeof networkProfiles>;
+  setProfile: (value: string) => void;
+  dns: ReactNode;
+  profileNotice: ReactNode;
+  refusesDefault: boolean;
+  extrasChanged: boolean;
+  additional: ReactNode;
+}) {
+  const { data } = ctx;
+  return (
+    <>
+      {network && <OverrideFilter title="Client settings" count={profile ? 1 : 0} pending={profile !== initial} ctx={ctx} />}
+      {(!filtered || name !== d.name) && <NameCard saved={d.name} name={name} set={setName} />}
+      {pending ? <PendingAdoption /> : (
+        <>
+          <DeviceDefaultProfileSection
+            network={network}
+            filtered={filtered}
+            profile={profile}
+            initial={initial}
+            baseline={baseline}
+            inherited={inherited}
+            data={data}
+            setProfile={setProfile}
+            dns={dns}
+            profileNotice={profileNotice}
+            refusesDefault={refusesDefault}
+          />
+          {profile !== "?" && (!filtered || extrasChanged) && (
+            <Section title="Additional profiles" icon={ListPlus}>
+              {additional}
+              <p>{additionalHelp}</p>
+              {!profile && inherited && (
+                <div className="chips">
+                  <small>From network</small>
+                  {inheritedProfiles.map((b) => (
+                    <ProfileLabel key={b.id} id={b.profile} data={data} />
+                  ))}
+                  {!inheritedProfiles.length && "None"}
+                </div>
+              )}
+            </Section>
+          )}
+        </>
+      )}
+    </>
+  );
+}
+
 function DeviceAccess({ d, ctx, edge }: { d: Station; ctx: DetailProps; edge?: Data["edges"][number] }) {
   const { data, changed, demo } = ctx;
   const [name, setName] = ctx.nameDraft;
@@ -198,15 +391,15 @@ function DeviceAccess({ d, ctx, edge }: { d: Station; ctx: DetailProps; edge?: D
   const network = data.networkOf(d);
   const inherited = network && mainBinding(network)?.profile;
   const inheritedProfiles = networkProfiles(network).filter((b) => b.additional);
-  const baseline = inherited === NO_DEFAULT ? "None" : !inherited ? "Unmanaged" : undefined;
+  const baseline = networkBaselineLabel(inherited);
   const options = defaultOptions(data);
-  if (network) options.unshift(["", "Network default"]);
+  if (network) options.unshift({ value: "", label: "Network default" });
   const filtered = !!network && ctx.overridesOnly;
   const dns = (
     <Choice
       label="Default profile"
       value={profile}
-      inherited={profile === "?" ? "Choose one profile" : network ? baseline ?? <ProfileLabel data={data} id={inherited} /> : "Unassigned"}
+      inherited={defaultChoiceInherited({ profile, network, baseline, inherited, data })}
       edited={profile !== initial}
       onChange={setProfile}
       options={options}
@@ -215,7 +408,7 @@ function DeviceAccess({ d, ctx, edge }: { d: Station; ctx: DetailProps; edge?: D
   const extras = allowed.filter((id) => id !== profile);
   const extrasChanged = !sameProfiles(extras, d.allowed);
   const edited = profile !== "?" && (profile !== initial || extrasChanged);
-  if (!data.active(d.edge))
+  if (!data.active(d.edge)) {
     return edge ? (
       <EdgeSettings edge={edge} ctx={ctx} />
     ) : (
@@ -223,6 +416,7 @@ function DeviceAccess({ d, ctx, edge }: { d: Station; ctx: DetailProps; edge?: D
         Settings are unavailable until the gateway reconnects.
       </OfflineNotice>
     );
+  }
   const dirty = edited || name !== d.name;
   function cancel() {
     setName(d.name);
@@ -242,20 +436,13 @@ function DeviceAccess({ d, ctx, edge }: { d: Station; ctx: DetailProps; edge?: D
   );
   const pending = policy(d)?.refusal === "pending_adoption";
   const refusesDefault = (profile || inherited) === NO_DEFAULT;
-  const profileNotice = profile === "?" ? (
-    <Note severity="warning" title={reason("group_conflict")}>
-      Choose a single default to resolve the conflict.
-    </Note>
-  ) : requested ? (
-    <p className="field-info" role="status">
-      <Info size={14} aria-hidden />
-      <span>{profile === initial
-        ? `Waiting for ${data.edge(d.edge)} to confirm ${requested.name}.`
-        : refusesDefault
-          ? `Saving cancels the request for ${requested.name} and blocks DNS without a profile name.`
-          : `Saving will cancel the pending request for ${requested.name}.`}</span>
-    </p>
-  ) : null;
+  const profileNotice = buildDeviceProfileNotice({
+    profile,
+    initial,
+    requested,
+    edgeName: data.edge(d.edge),
+    refusesDefault,
+  });
   if (edge) {
     return (
       <EdgeSettings edge={edge} ctx={ctx} device={{ dirty, apply, cancel }}>
@@ -286,56 +473,26 @@ function DeviceAccess({ d, ctx, edge }: { d: Station; ctx: DetailProps; edge?: D
         changed("Changes saved");
       }}
     >
-      {network && <OverrideFilter title="Client settings" count={profile ? 1 : 0} pending={profile !== initial} ctx={ctx} />}
-      {(!filtered || name !== d.name) && <NameCard saved={d.name} name={name} set={setName} />}
-      {pending ? <PendingAdoption /> : (
-        <>
-          {network ? (
-            (!filtered || profile || profile !== initial) && (
-              <section className="section">
-                <InheritedField
-                  headingIcon={icons.profiles}
-                  label="Default profile"
-                  help="DNS, DoH and DoT use this profile unless the device requests another permitted profile by name. Choosing a profile or None replaces the network’s default and additional profiles. Choose Network default to inherit both."
-                  source="Network default"
-                  resetLabel="Use network default"
-                  baseline={baseline ?? data.profiles.find((p) => p.id === inherited)?.name ?? "Unassigned"}
-                  reset={profile ? () => setProfile("") : undefined}
-                >
-                  {dns}
-                </InheritedField>
-                {profileNotice ?? (
-                  <p>
-                    {!inherited
-                      ? "UniFi handles this network’s DNS. These permissions apply only to requests reaching Picket."
-                      : refusesDefault ? noDefault : defaultHelp}
-                  </p>
-                )}
-              </section>
-            )
-          ) : (
-            <Section title="Default profile" icon={icons.profiles}>
-              {dns}
-              {profileNotice ?? <p>{refusesDefault ? noDefault : defaultHelp}</p>}
-            </Section>
-          )}
-          {profile !== "?" && (!filtered || extrasChanged) && (
-            <Section title="Additional profiles" icon={ListPlus}>
-              {additional}
-              <p>{additionalHelp}</p>
-              {!profile && inherited && (
-                <div className="chips">
-                  <small>From network</small>
-                  {inheritedProfiles.map((b) => (
-                    <ProfileLabel key={b.id} id={b.profile} data={data} />
-                  ))}
-                  {!inheritedProfiles.length && "None"}
-                </div>
-              )}
-            </Section>
-          )}
-        </>
-      )}
+      <DeviceAccessBody
+        d={d}
+        ctx={ctx}
+        network={network}
+        filtered={filtered}
+        name={name}
+        setName={setName}
+        pending={pending}
+        profile={profile}
+        initial={initial}
+        baseline={baseline}
+        inherited={inherited}
+        inheritedProfiles={inheritedProfiles}
+        setProfile={setProfile}
+        dns={dns}
+        profileNotice={profileNotice}
+        refusesDefault={refusesDefault}
+        extrasChanged={extrasChanged}
+        additional={additional}
+      />
     </InlineEdit>
   );
 }
@@ -344,15 +501,16 @@ export function TopDomains({ logs, data }: { logs: Log[]; data: Data }) {
   const matching = blocked ? logs.filter((l) => l.decision === "block") : logs;
   const top = [...groupBy(matching, (l) => l.qname)]
     .sort(([, a], [, b]) => b.length - a.length).slice(0, 5);
+  const emptyLabel = blocked ? "No blocked queries" : "No queries";
   return (
     <Section title="Top domains" action={
-      <div className="segments domain-scope" role="group" aria-label="Top domains">
+      <fieldset className="segments domain-scope" aria-label="Top domains">
         <button aria-pressed={!blocked} onClick={() => setBlocked(false)}>Requested</button>
         <button aria-pressed={blocked} onClick={() => setBlocked(true)}>Blocked</button>
-      </div>
+      </fieldset>
     }>
-      {top.length ? <FactList rows={top.map(([name, hits]) => [data.display(name), hits.length])} />
-        : <p>{blocked ? "No blocked queries" : "No queries"} in this time range.</p>}
+      {top.length ? <FactList rows={top.map(([name, hits]) => ({ label: data.display(name), value: hits.length }))} />
+        : <p>{emptyLabel} in this time range.</p>}
     </Section>
   );
 }
@@ -366,6 +524,204 @@ function InventoryNotice({ ctx, edge }: { ctx: DetailProps; edge: string }) {
       {site.observed_at && <>Last updated {relativeTime(site.observed_at)}. </>}
       Check the controller connection on {gateway.name}.
     </Note>
+  );
+}
+
+function assignedByLabel(refusal: string | null | undefined, selected: string | null | undefined) {
+  if (refusal === "group_conflict") return "Conflicting client groups";
+  if (selected === "network_profile") return "Network default";
+  if (selected === "device_tag") return "Device tag";
+  if (selected === "group_profile") return "Client group";
+  return "—";
+}
+
+function DeviceAssignmentNotice({ d, p, ctx }: { d: Station; p: ReturnType<typeof policy>; ctx: DetailProps }) {
+  const { data, go, setTab } = ctx;
+  const refusal = p?.refusal;
+  if (!p) {
+    return (
+      <Note
+        severity="warning"
+        title="No assignment"
+        action={<a className="text-link" {...go.link("diagnostics", "core", d.edge)}>View logs <ArrowUpRight size={14} /></a>}
+      >
+        {missingAssignment}
+      </Note>
+    );
+  }
+  if (refusal === "pending_adoption") return <PendingAdoption />;
+  if (!refusal || isPolicyRefusal(refusal)) return null;
+  return (
+    <Note severity="warning" title={reason(refusal)}>
+      {refusal === "group_conflict" ? (
+        <>
+          {d.profiles.map((id) => (
+            <ProfileLabel key={id} data={data} id={id} />
+          ))}{" "}
+          are assigned by UniFi client groups. DNS requests without a profile name are refused until you{" "}
+          <a className="text-link" {...setTab.link("Settings")}>
+            choose a default
+          </a>{" "}
+          for this device.
+        </>
+      ) : (
+        "Picket refuses DNS requests from this device when no profile is named."
+      )}
+    </Note>
+  );
+}
+
+function DeviceAllowsSection({ d, allows, ctx }: { d: Station; allows: ReturnType<Data["allowsFor"]>; ctx: DetailProps }) {
+  const { data, go } = ctx;
+  if (!allows.length) return null;
+  return (
+    <Section title="Temporary allows">
+      {allows.map((a) => (
+        <div className="client-allow" key={a.allow_id}>
+          <div>
+            {a.kind === "dns" ? (
+              <a
+                className="text-link"
+                title="Find in Queries"
+                {...go.link("queries", undefined, a.target)}
+              >
+                {data.display(a.target)} <ArrowUpRight />
+              </a>
+            ) : (
+              <strong>{data.display(a.target)}</strong>
+            )}
+            <small>
+              {a.kind.toUpperCase()} {a.profile && <ProfileLabel id={a.profile} data={data} go={go} />}
+            </small>
+            <small>Expires {timestamp(a.expires_at)}</small>
+          </div>
+          {a.revoke_pending ? (
+            <small>Revocation pending</small>
+          ) : (
+            <Action
+              danger
+              label="Revoke"
+              title="Revoke temporary access?"
+              submit="Revoke access"
+              apply={() => {
+                ctx.demo.revoke(a.edge, a.allow_id);
+                ctx.changed("Revocation requested");
+              }}
+            >
+              <p>
+                Access to {data.display(a.target)} for {d.name} ends when the gateway receives the request.
+              </p>
+            </Action>
+          )}
+        </div>
+      ))}
+    </Section>
+  );
+}
+
+function DeviceProtectionSection({
+  d,
+  p,
+  net,
+  inheritedProfiles,
+  ctx,
+}: {
+  d: Station;
+  p: NonNullable<ReturnType<typeof policy>>;
+  net?: Net;
+  inheritedProfiles: ReturnType<typeof networkProfiles>;
+  ctx: DetailProps;
+}) {
+  const { data, go } = ctx;
+  const refusal = p.refusal;
+  const assignmentRow = refusal === "network_unassigned"
+    ? { label: "Reason", value: reason(refusal) }
+    : { label: "Assigned by", value: assignedByLabel(refusal, p.selected) };
+  return (
+    <Section title="Effective protection">
+      <FactList
+        rows={[
+          { label: "Default profile", value: <DeviceProfile d={d} data={data} go={go} /> },
+          assignmentRow,
+          { label: "Named DoH / DoT", value: <NamedProfiles d={d} data={data} go={go} /> },
+        ]}
+      />
+      {(!!d.effective[0]?.named.profiles.length || refusal === "default_none") && (
+        <details className="access-source">
+          <summary>How profiles are assigned</summary>
+          {net && p.selected === "network_profile" && !!inheritedProfiles.length && (
+            <p>
+              {net.name} supplies{" "}
+              {inheritedProfiles.map((b) => (
+                <ProfileLabel key={b.id} id={b.profile} data={data} />
+              ))}{" "}
+              for named requests.
+            </p>
+          )}
+          {(d.profiles.length > 0 || d.allowed.length > 0) && (
+            <>
+              <strong>{"adoption" in d ? "UniFi device tags" : "UniFi client groups"}</strong>
+              {d.profiles.map((id) => (
+                <code key={id}>{id === NO_DEFAULT ? NO_DEFAULT : "Picket:Default:" + id}</code>
+              ))}
+              {d.allowed.map((id) => (
+                <code key={id}>Picket:Allow:{id}</code>
+              ))}
+            </>
+          )}
+          {refusal === "default_none" ? (
+            <p>{noDefault}</p>
+          ) : d.profiles.length > 0 && (
+            <p>Each default profile can be requested by name. DNS requests without a profile name require a single default.</p>
+          )}
+          {d.allowed.length > 0 && <p>Allow permits requests for a profile by name over DoH or DoT. It leaves the default profile unchanged.</p>}
+        </details>
+      )}
+    </Section>
+  );
+}
+
+function DeviceConnectionSection({
+  d,
+  net,
+  parent,
+  gatewayEdge,
+  ctx,
+}: {
+  d: Station;
+  net?: Net;
+  parent?: Station;
+  gatewayEdge?: Data["edges"][number];
+  ctx: DetailProps;
+}) {
+  const { data, go } = ctx;
+  const rows = [
+    { label: "IP address", value: d.ips?.join(", ") },
+    { label: "MAC address", value: <code>{d.mac.toUpperCase()}</code> },
+    ...(net
+      ? [{
+        label: "Network",
+        value: (
+          <a className="text-link" {...go.link("networks", net.id)}>
+            {net.name}
+            <ArrowUpRight />
+          </a>
+        ),
+      }]
+      : []),
+    ...(!gatewayEdge ? [{ label: "Gateway", value: <GatewayLabel data={data} edge={d.edge} go={go} /> }] : []),
+    ...(parent
+      ? [
+        { label: "Connected via", value: <DeviceLabel device={parent} go={go} /> },
+        { label: "Uplink", value: <Connection d={d} /> },
+      ]
+      : []),
+    { label: "Last seen", value: relativeTime(d.last_seen) },
+  ];
+  return (
+    <Section title="Connection">
+      <FactList rows={rows} />
+    </Section>
   );
 }
 
@@ -386,7 +742,6 @@ export function DeviceDetails({ d, ctx }: { d: Station; ctx: DetailProps }) {
     data.queries.filter((l) => served ? servedForClients(l, d) : l.device === d.mac && l.edge === d.edge),
     range,
   );
-  const refusal = p?.refusal;
   const used = [...groupBy(logs, (l) => l.profile ?? "")].filter(([id]) => id);
 
   const activity = (
@@ -400,9 +755,9 @@ export function DeviceDetails({ d, ctx }: { d: Station; ctx: DetailProps }) {
         tab={tab}
         setTab={setTab}
         items={[
-          [
-            "Overview",
-            <>
+          {
+            label: "Overview",
+            content: <>
               <Identity icon={<DeviceArt device={d} size={66} />} title={deviceKind(d)}>
                 <State tone={online(d) ? "green" : "gray"}>{online(d) ? "Online" : "Offline"}</State>
               </Identity>
@@ -413,34 +768,7 @@ export function DeviceDetails({ d, ctx }: { d: Station; ctx: DetailProps }) {
                 </OfflineNotice>
               )}
               {gatewayEdge && <EdgeDetails edge={gatewayEdge} ctx={ctx} />}
-              {!p ? (
-                <Note
-                  severity="warning"
-                  title="No assignment"
-                  action={<a className="text-link" {...go.link("diagnostics", "core", d.edge)}>View logs <ArrowUpRight size={14} /></a>}
-                >
-                  {missingAssignment}
-                </Note>
-              ) : refusal === "pending_adoption" ? (
-                <PendingAdoption />
-              ) : refusal && !isPolicyRefusal(refusal) ? (
-                <Note severity="warning" title={reason(refusal)}>
-                  {refusal === "group_conflict" ? (
-                    <>
-                      {d.profiles.map((id) => (
-                        <ProfileLabel key={id} data={data} id={id} />
-                      ))}{" "}
-                      are assigned by UniFi client groups. DNS requests without a profile name are refused until you{" "}
-                      <a className="text-link" {...setTab.link("Settings")}>
-                        choose a default
-                      </a>{" "}
-                      for this device.
-                    </>
-                  ) : (
-                    "Picket refuses DNS requests from this device when no profile is named."
-                  )}
-                </Note>
-              ) : null}
+              <DeviceAssignmentNotice d={d} p={p} ctx={ctx} />
               {pending && (
                 <Note title="Assignment pending">
                   Waiting for {data.edge(d.edge)} to confirm <ProfileLabel data={data} id={pending.id} />. Effective protection shows the last confirmed profile.
@@ -452,144 +780,24 @@ export function DeviceDetails({ d, ctx }: { d: Station; ctx: DetailProps }) {
                   {data.display(request.name)} · {request.refusal ?? "Waiting for gateway confirmation. Access hasn’t been granted yet."}
                 </Note>
               )}
-              {!!allows.length && (
-                <Section title="Temporary allows">
-                  {allows.map((a) => (
-                    <div className="client-allow" key={a.allow_id}>
-                      <div>
-                        {a.kind === "dns" ? (
-                          <a
-                            className="text-link"
-                            title="Find in Queries"
-                            {...go.link("queries", undefined, a.target)}
-                          >
-                            {data.display(a.target)} <ArrowUpRight />
-                          </a>
-                        ) : (
-                          <strong>{data.display(a.target)}</strong>
-                        )}
-                        <small>
-                          {a.kind.toUpperCase()} {a.profile && <ProfileLabel id={a.profile} data={data} go={go} />}
-                        </small>
-                        <small>Expires {timestamp(a.expires_at)}</small>
-                      </div>
-                      {a.revoke_pending ? (
-                        <small>Revocation pending</small>
-                      ) : (
-                        <Action
-                          danger
-                          label="Revoke"
-                          title="Revoke temporary access?"
-                          submit="Revoke access"
-                          apply={() => {
-                            ctx.demo.revoke(a.edge, a.allow_id);
-                            ctx.changed("Revocation requested");
-                          }}
-                        >
-                          <p>
-                            Access to {data.display(a.target)} for {d.name} ends when the gateway receives the request.
-                          </p>
-                        </Action>
-                      )}
-                    </div>
-                  ))}
-                </Section>
-              )}
-              {p && <Section title="Effective protection">
-                <FactList
-                  rows={[
-                    ["Default profile", <DeviceProfile d={d} data={data} go={go} />],
-                    refusal === "network_unassigned"
-                      ? ["Reason", reason(refusal)]
-                      : [
-                          "Assigned by",
-                          refusal === "group_conflict"
-                            ? "Conflicting client groups"
-                            : p.selected === "network_profile"
-                              ? "Network default"
-                              : p.selected === "device_tag"
-                                ? "Device tag"
-                                : p.selected === "group_profile"
-                                  ? "Client group"
-                                  : "—",
-                        ],
-                    ["Named DoH / DoT", <NamedProfiles d={d} data={data} go={go} />],
-                  ]}
-                />
-                {(!!d.effective[0]?.named.profiles.length || refusal === "default_none") && (
-                  <details className="access-source">
-                    <summary>How profiles are assigned</summary>
-                    {net && p.selected === "network_profile" && !!inheritedProfiles.length && (
-                      <p>
-                        {net.name} supplies{" "}
-                        {inheritedProfiles.map((b) => (
-                          <ProfileLabel key={b.id} id={b.profile} data={data} />
-                        ))}{" "}
-                        for named requests.
-                      </p>
-                    )}
-                    {(d.profiles.length > 0 || d.allowed.length > 0) && (
-                      <>
-                        <strong>{"adoption" in d ? "UniFi device tags" : "UniFi client groups"}</strong>
-                        {d.profiles.map((id) => (
-                          <code key={id}>{id === NO_DEFAULT ? NO_DEFAULT : "Picket:Default:" + id}</code>
-                        ))}
-                        {d.allowed.map((id) => (
-                          <code key={id}>Picket:Allow:{id}</code>
-                        ))}
-                      </>
-                    )}
-                    {refusal === "default_none" ? (
-                      <p>{noDefault}</p>
-                    ) : d.profiles.length > 0 && (
-                      <p>Each default profile can be requested by name. DNS requests without a profile name require a single default.</p>
-                    )}
-                    {d.allowed.length > 0 && <p>Allow permits requests for a profile by name over DoH or DoT. It leaves the default profile unchanged.</p>}
-                  </details>
-                )}
-              </Section>}
-              <Section title="Connection">
-                <FactList
-                  rows={[
-                    ["IP address", d.ips?.join(", ")],
-                    ["MAC address", <code>{d.mac.toUpperCase()}</code>],
-                    ...(net
-                      ? [
-                          [
-                            "Network",
-                            <a className="text-link" {...go.link("networks", net.id)}>
-                              {net.name}
-                              <ArrowUpRight />
-                            </a>,
-                          ] as const,
-                        ]
-                      : []),
-                    ...(!gatewayEdge ? [["Gateway", <GatewayLabel data={data} edge={d.edge} go={go} />] as const] : []),
-                    ...(parent
-                      ? [
-                          ["Connected via", <DeviceLabel device={parent} go={go} />] as const,
-                          ["Uplink", <Connection d={d} />] as const,
-                        ]
-                      : []),
-                    ["Last seen", relativeTime(d.last_seen)],
-                  ]}
-                />
-              </Section>
+              <DeviceAllowsSection d={d} allows={allows} ctx={ctx} />
+              {p && <DeviceProtectionSection d={d} p={p} net={net} inheritedProfiles={inheritedProfiles} ctx={ctx} />}
+              <DeviceConnectionSection d={d} net={net} parent={parent} gatewayEdge={gatewayEdge} ctx={ctx} />
               {peers.length > 0 && (
                 <Section title="Connected devices">
                   <StationList list={peers} go={go} />
                 </Section>
               )}
             </>,
-          ],
-          [
-            "Activity",
-            <>
+          },
+          {
+            label: "Activity",
+            content: <>
               {gatewayEdge && (
-                <div className="segments traffic-scope" role="group" aria-label="DNS traffic">
+                <fieldset className="segments traffic-scope" aria-label="DNS traffic">
                   <button aria-pressed={!clients} onClick={() => setClients(false)}>Gateway’s own</button>
                   <button aria-pressed={clients} onClick={() => setClients(true)}>Client requests</button>
-                </div>
+                </fieldset>
               )}
               {activity}
               <Section title="Recent queries">
@@ -609,9 +817,9 @@ export function DeviceDetails({ d, ctx }: { d: Station; ctx: DetailProps }) {
                 </Section>
               )}
             </>,
-          ],
-          ...(gatewayEdge ? [["Performance", <EdgePerformance edge={gatewayEdge} demo={ctx.demo} range={range} />] as const] : []),
-          ["Settings", <DeviceAccess d={d} ctx={ctx} edge={gatewayEdge} />],
+          },
+          ...(gatewayEdge ? [{ label: "Performance" as const, content: <EdgePerformance edge={gatewayEdge} demo={ctx.demo} range={range} /> }] : []),
+          { label: "Settings", content: <DeviceAccess d={d} ctx={ctx} edge={gatewayEdge} /> },
         ]}
       />
     </>
@@ -633,6 +841,155 @@ const firewallDefaults: Required<NetworkFirewall> = {
   add_entries: true, granularity: "per_device", on_full: "reply_anyway", confirm_before_answer: false,
 };
 export type DemoPolicy = NetworkPolicy & { firewall?: NetworkFirewall };
+
+function networkProfileHelp(value: string) {
+  if (!value) return "UniFi handles DNS on this network.";
+  if (value === NO_DEFAULT) return noDefault;
+  return "Clients that inherit this profile use it for DNS, DoH and DoT. They can also request it by name.";
+}
+
+function destinationHelp(destination?: DemoPolicy["destination"]) {
+  if (destination === "enforce") return "Block connections to destinations outside the allowed set.";
+  if (destination === "monitor") return "Record what would be blocked without stopping connections.";
+  return "Picket does not restrict destinations on this network.";
+}
+
+function previewProfileDisplay(profile: string | null | undefined, managed: boolean, data: Data) {
+  if (profile) return <ProfileLabel data={data} id={profile} />;
+  return managed ? "None" : "Unmanaged";
+}
+
+function NetworkPreviewSection({
+  n,
+  preview,
+  current,
+  value,
+  data,
+}: {
+  n: Net;
+  preview: ReturnType<Session["preview"]>;
+  current: string;
+  value: string;
+  data: Data;
+}) {
+  return (
+    <Section title={`Affected devices · ${preview.changes.length}`} icon={icons.clients}>
+      {preview.changes.map((c) => {
+        const device = data.stations.find((d) => d.edge === n.edge && d.mac === c.id);
+        const ordinaryChanged = c.before.ordinary.profile !== c.after.ordinary.profile || c.before.ordinary.refusal !== c.after.ordinary.refusal;
+        return (
+          <div className="change" key={c.id}>
+            {device ? <DeviceLabel device={device} /> : <strong>{c.name}</strong>}
+            {ordinaryChanged && (
+              <div>
+                {previewProfileDisplay(c.before.ordinary.profile, !!current, data)}
+                <ArrowRight size={14} />
+                {previewProfileDisplay(c.after.ordinary.profile, !!value, data)}
+              </div>
+            )}
+            {!sameProfiles(c.before.named.profiles, c.after.named.profiles) && (
+              <div>
+                <small>Named DoH / DoT after saving</small>
+                <span className="chips">
+                  {c.after.named.profiles.length
+                    ? c.after.named.profiles.map((id) => <ProfileLabel key={id} data={data} id={id} />)
+                    : "None"}
+                </span>
+              </div>
+            )}
+          </div>
+        );
+      })}
+      {!preview.changes.length && <p>No listed device would change profiles.</p>}
+    </Section>
+  );
+}
+
+function NetworkPolicySection({
+  draft,
+  savedPolicy,
+  setDraft,
+}: {
+  draft: DemoPolicy;
+  savedPolicy: NetworkPolicy;
+  setDraft: (next: DemoPolicy) => void;
+}) {
+  return (
+    <Section title="Network policy" icon={BrickWallShield}>
+      <div className="field">
+        <SettingLabel label="IPv6 DNS" help="Redirect sends DNS requests made over IPv6 to Picket. Reject refuses them. Devices can still look up IPv6 addresses over IPv4." />
+        <Choice
+          label="IPv6 DNS"
+          edited={(draft.ipv6 ?? "reject") !== (savedPolicy.ipv6 ?? "reject")}
+          options={[
+            { value: "reject", label: "Reject" },
+            { value: "redirect", label: "Redirect" },
+          ]}
+          value={draft.ipv6 ?? "reject"}
+          onChange={(ipv6) => setDraft({ ...draft, ipv6: ipv6 === "redirect" ? "redirect" : "reject" })}
+        />
+      </div>
+      <div className="field">
+        <SettingLabel label="Destination firewall" help="Controls which IP addresses devices can connect to. Monitor records connections that Enforce would block. Off leaves DNS filtering in place." />
+        <fieldset className="segments traffic-scope" aria-label="Destination firewall">
+          {(["off", "monitor", "enforce"] as const).map((destination) => (
+            <button type="button" key={destination} aria-pressed={(draft.destination ?? "off") === destination}
+              onClick={() => setDraft({ ...draft, destination })}>
+              {destination.charAt(0).toUpperCase() + destination.slice(1)}
+            </button>
+          ))}
+        </fieldset>
+      </div>
+      <p>{destinationHelp(draft.destination)}</p>
+    </Section>
+  );
+}
+
+function FirewallAdvancedSection({
+  destination,
+  firewall,
+  configure,
+}: {
+  destination: DemoPolicy["destination"];
+  firewall: Required<NetworkFirewall>;
+  configure: (changes: NetworkFirewall) => void;
+}) {
+  const enforceSection = destination === "enforce" && (
+    <>
+      <Toggle label="Confirm access before answering"
+        help="Wait for the firewall to allow the returned addresses before sending the DNS reply. This can delay the reply while the gateway confirms access."
+        value={firewall.confirm_before_answer}
+        onChange={(confirm_before_answer) => configure({ confirm_before_answer })} />
+      {firewall.confirm_before_answer ? <p>Return SERVFAIL if any address cannot be confirmed, including when the set is full.</p> : (
+        <div className="field">
+          <SettingLabel label="When the set is full" help="If the firewall has no room for another allowed IP address, Picket can send the DNS answer even though the connection may fail, or return a DNS error (SERVFAIL)." />
+          <Choice label="When the set is full" value={firewall.on_full}
+            options={[{ value: "reply_anyway", label: "Send the answer" }, { value: "servfail", label: "Return SERVFAIL" }]}
+            onChange={(v) => configure({ on_full: v === "servfail" ? v : "reply_anyway" })} />
+        </div>
+      )}
+    </>
+  );
+  return (
+    <SettingsGroup title="Advanced" icon={Settings} summary="Destination firewall">
+      <Toggle label="Allow addresses from DNS answers"
+        help="Add IP addresses returned by Picket to the firewall’s allowed destinations for the lifetime of the DNS answer plus the global grace period set in Settings → Destination firewall."
+        value={firewall.add_entries}
+        onChange={(add_entries) => configure({ add_entries, confirm_before_answer: false })} />
+      {firewall.add_entries ? (
+        <>
+          <div className="field">
+            <SettingLabel label="Allow access for" help="Requesting device limits access to the device that looked up the address. All devices lets one lookup open access for everyone on the gateway." />
+            <Choice label="Allow access for" value={firewall.granularity}
+              options={[{ value: "per_device", label: "Requesting device" }, { value: "global", label: "All devices on this gateway" }]}
+              onChange={(value) => configure({ granularity: value === "global" ? "global" : "per_device" })} />
+          </div>
+          {enforceSection}
+        </>
+      ) : <p>DNS answers will not open firewall access for devices on this network.</p>}
+    </SettingsGroup>
+  );
+}
 
 function NetworkAccess({ n, ctx, rule }: { n: Net; ctx: DetailProps; rule?: Data["policies"][number] }) {
   const { data, demo, changed } = ctx;
@@ -669,12 +1026,13 @@ function NetworkAccess({ n, ctx, rule }: { n: Net; ctx: DetailProps; rule?: Data
       setError((e as Error).message);
     }
   }
-  if (!data.active(n.edge))
+  if (!data.active(n.edge)) {
     return (
       <OfflineNotice edge={n.edge} ctx={ctx}>
         The last reported configuration is shown.
       </OfflineNotice>
     );
+  }
   return (
     <InlineEdit
       dirty={paused || !!preview || !!policyChanged}
@@ -718,17 +1076,13 @@ function NetworkAccess({ n, ctx, rule }: { n: Net; ctx: DetailProps; rule?: Data
           value={value}
           label="Default profile"
           edited={value !== current}
-          options={[["", "Unmanaged"], ...defaultOptions(data)]}
+          options={[{ value: "", label: "Unmanaged" }, ...defaultOptions(data)]}
           onChange={(v) => change(v, allowed)}
         />
         {!value && current ? (
           <Note severity="warning">Unmanaged removes all network profiles and returns DNS to UniFi.</Note>
         ) : (
-          <p>
-            {!value ? "UniFi handles DNS on this network." : value === NO_DEFAULT
-              ? noDefault
-              : "Clients that inherit this profile use it for DNS, DoH and DoT. They can also request it by name."}
-          </p>
+          <p>{networkProfileHelp(value)}</p>
         )}
       </Section>
       {value && (
@@ -737,106 +1091,28 @@ function NetworkAccess({ n, ctx, rule }: { n: Net; ctx: DetailProps; rule?: Data
           <p>Clients that inherit this network can request these profiles by name over DoH or DoT.</p>
         </Section>
       )}
-      {preview && (
-        <Section title={`Affected devices · ${preview.changes.length}`} icon={icons.clients}>
-          {preview.changes.map((c) => {
-            const device = data.stations.find((d) => d.edge === n.edge && d.mac === c.id);
-            return (
-              <div className="change" key={c.id}>
-                {device ? <DeviceLabel device={device} /> : <strong>{c.name}</strong>}
-                {c.before.ordinary.profile !== c.after.ordinary.profile || c.before.ordinary.refusal !== c.after.ordinary.refusal ? (
-                  <div>
-                    {c.before.ordinary.profile ? <ProfileLabel data={data} id={c.before.ordinary.profile} /> : current ? "None" : "Unmanaged"}
-                    <ArrowRight size={14} />
-                    {c.after.ordinary.profile ? <ProfileLabel data={data} id={c.after.ordinary.profile} /> : value ? "None" : "Unmanaged"}
-                  </div>
-                ) : null}
-                {!sameProfiles(c.before.named.profiles, c.after.named.profiles) && (
-                  <div>
-                    <small>Named DoH / DoT after saving</small>
-                    <span className="chips">
-                      {c.after.named.profiles.length
-                        ? c.after.named.profiles.map((id) => <ProfileLabel key={id} data={data} id={id} />)
-                        : "None"}
-                    </span>
-                  </div>
-                )}
-              </div>
-            );
-          })}
-          {!preview.changes.length && <p>No listed device would change profiles.</p>}
-        </Section>
-      )}
+      {preview && <NetworkPreviewSection n={n} preview={preview} current={current} value={value} data={data} />}
       {error && <Note severity="warning">{error}</Note>}
-      {draft && rule?.editable && (
-        <Section title="Network policy" icon={BrickWallShield}>
-          <div className="field">
-            <SettingLabel label="IPv6 DNS" help="Redirect sends DNS requests made over IPv6 to Picket. Reject refuses them. Devices can still look up IPv6 addresses over IPv4." />
-            <Choice
-              label="IPv6 DNS"
-              edited={(draft.ipv6 ?? "reject") !== (rule.policy.ipv6 ?? "reject")}
-              options={[
-                ["reject", "Reject"],
-                ["redirect", "Redirect"],
-              ]}
-              value={draft.ipv6 ?? "reject"}
-              onChange={(ipv6) => setDraft({ ...draft, ipv6: ipv6 === "redirect" ? "redirect" : "reject" })}
-            />
-          </div>
-          <div className="field">
-            <SettingLabel label="Destination firewall" help="Controls which IP addresses devices can connect to. Monitor records connections that Enforce would block. Off leaves DNS filtering in place." />
-            <div className="segments traffic-scope" role="group" aria-label="Destination firewall">
-              {(["off", "monitor", "enforce"] as const).map((destination) => (
-                <button type="button" key={destination} aria-pressed={(draft.destination ?? "off") === destination}
-                  onClick={() => setDraft({ ...draft, destination })}>
-                  {destination.charAt(0).toUpperCase() + destination.slice(1)}
-                </button>
-              ))}
-            </div>
-          </div>
-          <p>{draft.destination === "enforce" ? "Block connections to destinations outside the allowed set."
-            : draft.destination === "monitor" ? "Record what would be blocked without stopping connections."
-              : "Picket does not restrict destinations on this network."}</p>
-        </Section>
-      )}
+      {draft && rule?.editable && <NetworkPolicySection draft={draft} savedPolicy={rule.policy} setDraft={setDraft} />}
       {rule?.editable && draft?.destination && draft.destination !== "off" && (
-        <SettingsGroup title="Advanced" icon={Settings} summary="Destination firewall">
-          <Toggle label="Allow addresses from DNS answers"
-            help="Add IP addresses returned by Picket to the firewall’s allowed destinations for the lifetime of the DNS answer plus the global grace period set in Settings → Destination firewall."
-            value={firewall.add_entries}
-            onChange={(add_entries) => configure({ add_entries, confirm_before_answer: false })} />
-          {firewall.add_entries ? <>
-            <div className="field">
-              <SettingLabel label="Allow access for" help="Requesting device limits access to the device that looked up the address. All devices lets one lookup open access for everyone on the gateway." />
-              <Choice label="Allow access for" value={firewall.granularity}
-                options={[["per_device", "Requesting device"], ["global", "All devices on this gateway"]]}
-                onChange={(value) => configure({ granularity: value === "global" ? "global" : "per_device" })} />
-            </div>
-            {draft.destination === "enforce" && <>
-              <Toggle label="Confirm access before answering"
-                help="Wait for the firewall to allow the returned addresses before sending the DNS reply. This can delay the reply while the gateway confirms access."
-                value={firewall.confirm_before_answer}
-                onChange={(confirm_before_answer) => configure({ confirm_before_answer })} />
-              {firewall.confirm_before_answer ? <p>Return SERVFAIL if any address cannot be confirmed, including when the set is full.</p> :
-                <div className="field">
-                  <SettingLabel label="When the set is full" help="If the firewall has no room for another allowed IP address, Picket can send the DNS answer even though the connection may fail, or return a DNS error (SERVFAIL)." />
-                  <Choice label="When the set is full" value={firewall.on_full}
-                    options={[["reply_anyway", "Send the answer"], ["servfail", "Return SERVFAIL"]]}
-                    onChange={(v) => configure({ on_full: v === "servfail" ? v : "reply_anyway" })} />
-                </div>}
-            </>}
-          </> : <p>DNS answers will not open firewall access for devices on this network.</p>}
-        </SettingsGroup>
+        <FirewallAdvancedSection destination={draft.destination} firewall={firewall} configure={configure} />
       )}
     </InlineEdit>
   );
 }
+
+function networkDefaultProfileValue(primary: string | undefined, paused: boolean, data: Data, go: Go) {
+  if (primary === NO_DEFAULT) return "None";
+  if (primary) return <ProfileLabel data={data} go={go} id={primary} />;
+  return paused ? "Paused" : "Unmanaged";
+}
+
 export function NetworkDetails({ n, ctx }: { n: Net; ctx: DetailProps }) {
   const { data, go, tab, setTab } = ctx;
   const rule = data.policies.find((p) => p.network === n.id && p.edge === n.edge);
   const primary = mainBinding(n)?.profile;
   const additional = networkProfiles(n).filter((b) => b.additional);
-  const paused = rule?.suspended || n.bindings.some((b) => b.state === "controller_changed");
+  const paused = Boolean(rule?.suspended || n.bindings.some((b) => b.state === "controller_changed"));
   const gateway = data.edges.find((e) => e.id === n.edge);
   const pending = !paused && gateway?.connection?.state === "pending";
   const alerts = data.alerts.filter((a) =>
@@ -849,9 +1125,9 @@ export function NetworkDetails({ n, ctx }: { n: Net; ctx: DetailProps }) {
         tab={tab}
         setTab={setTab}
         items={[
-          [
-            "Overview",
-            <>
+          {
+            label: "Overview",
+            content: <>
               <Identity icon={<div className="emblem"><Network /></div>} title={`VLAN ${n.vlan}`}>
                 {data.edge(n.edge)}
               </Identity>
@@ -887,15 +1163,12 @@ export function NetworkDetails({ n, ctx }: { n: Net; ctx: DetailProps }) {
               <Section title="Network status">
                 <FactList
                   rows={[
-                    [
-                      "Default profile",
-                      primary === NO_DEFAULT ? "None" : primary ? <ProfileLabel data={data} go={go} id={primary} /> : paused ? "Paused" : "Unmanaged",
-                    ],
-                    [
-                      "Additional profiles",
-                      additional.length ? additional.map((b) => <ProfileLabel key={b.id} data={data} go={go} id={b.profile} />) : "None",
-                    ],
-                    ["Subnet", n.subnets?.join(", ")],
+                    { label: "Default profile", value: networkDefaultProfileValue(primary, paused, data, go) },
+                    {
+                      label: "Additional profiles",
+                      value: additional.length ? additional.map((b) => <ProfileLabel key={b.id} data={data} go={go} id={b.profile} />) : "None",
+                    },
+                    { label: "Subnet", value: n.subnets?.join(", ") },
                   ]}
                 />
               </Section>
@@ -903,8 +1176,8 @@ export function NetworkDetails({ n, ctx }: { n: Net; ctx: DetailProps }) {
                 <StationList go={go} list={devices} />
               </Section>
             </>,
-          ],
-          ["Settings", <NetworkAccess n={n} ctx={ctx} rule={rule} />],
+          },
+          { label: "Settings", content: <NetworkAccess n={n} ctx={ctx} rule={rule} /> },
         ]}
       />
     </>

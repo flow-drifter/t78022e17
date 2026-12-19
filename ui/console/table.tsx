@@ -11,8 +11,13 @@ type FilterOption = { id: string; text: string; label: ReactNode; chip?: ReactNo
 export type FilterGroup = { kind: FilterKind; options: FilterOption[] };
 export type Selections = Partial<Record<FilterKind, string[]>>;
 export const capitalise = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
-const pluralOf = (kind: FilterKind) =>
-  kind === "status" ? "statuses" : kind === "access" ? "clients" : kind === "category" ? "categories" : kind === "severity" ? "severities" : kind + "s";
+const PLURALS: Partial<Record<FilterKind, string>> = {
+  status: "statuses",
+  access: "clients",
+  category: "categories",
+  severity: "severities",
+};
+const pluralOf = (kind: FilterKind) => PLURALS[kind] ?? kind + "s";
 export { toggle } from "./chart-filters";
 export function SelectPage<T extends string | number>({
   items,
@@ -76,11 +81,11 @@ function FilterChoices({
           <MultiCheck /> {label}
         </button>
       ))}
-      {!results.length && <p role="status">No matching {plural}</p>}
+      {!results.length && <output className="status-text">No matching {plural}</output>}
     </>
   );
   return (
-    <div className="filter-list" role="group" aria-label={"Filter by " + kind}>
+    <fieldset className="filter-list" aria-label={"Filter by " + kind}>
       {searchable && <ListSearch
         label={"Search " + plural}
         placeholder={kind === "device" ? "Search by name, IP or MAC" : "Search " + plural}
@@ -91,7 +96,7 @@ function FilterChoices({
         }}
       />}
       <div className="filter-results">{choices}</div>
-    </div>
+    </fieldset>
   );
 }
 
@@ -116,14 +121,14 @@ export function FilterPanel({
         Clear all
       </button>
       {groups.length > 1 && (
-        <div className="segments" role="group" aria-label="Filter type">
+        <fieldset className="segments" aria-label="Filter type">
           {groups.map(({ kind }) => (
             <button key={kind} aria-pressed={current === kind} onClick={() => show(kind)}>
               {capitalise(kind === "device" || kind === "profile" || kind === "trial" ? pluralOf(kind) : kind)}
               {!!selected[kind]?.length && <span>{selected[kind].length}</span>}
             </button>
           ))}
-        </div>
+        </fieldset>
       )}
       {groups.map(
         (group) =>
@@ -152,18 +157,22 @@ type PageRange = {
   action?: ReactNode;
 };
 
+function paginationPrefix(count: number, start: number, pageSize: number) {
+  if (count > pageSize) {
+    const endRange = pageSize === 1 ? "" : "–" + fmt(Math.min(count, start + pageSize));
+    return "Showing " + fmt(start + 1) + endRange + " of ";
+  }
+  return count > 1 ? "Showing all " : "Showing ";
+}
+
 export function Pagination({ count, total, start, setPage, noun, action, pageSize = limit }: PageRange & { pageSize?: number }) {
   return (
     <footer className="list-foot">
-      <span role="status">
-        {count > pageSize
-          ? "Showing " + fmt(start + 1) + (pageSize === 1 ? "" : "–" + fmt(Math.min(count, start + pageSize))) + " of "
-          : count > 1
-            ? "Showing all "
-            : "Showing "}
+      <output>
+        {paginationPrefix(count, start, pageSize)}
         {fmt(count)} {count < total && count <= pageSize ? "matching " : ""}
         {noun}
-      </span>
+      </output>
       {action}
       {count > pageSize && (
         <div className="row">

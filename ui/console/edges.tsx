@@ -106,6 +106,46 @@ const fields = Object.values(sections).flatMap((s) => s.settings);
 
 export const edgeLabels = fields.map(([, label]) => label);
 
+function fieldText(value: unknown, fallback = "") {
+  return typeof value === "string" || typeof value === "number" || typeof value === "boolean" ? String(value) : fallback;
+}
+
+function formatEdgeBaseline(baseline: unknown) {
+  if (typeof baseline === "boolean") return baseline ? "On" : "Off";
+  return fieldText(baseline, "No cap");
+}
+
+function applyNumericEdgeSetting(
+  root: Record<string, unknown>,
+  draft: unknown,
+  item: (typeof sections)[keyof typeof sections]["settings"][number],
+) {
+  const [key, label, , min, max] = item;
+  const raw = at(draft, key);
+  if (raw === undefined || min === undefined || max === undefined) return;
+  const n = Number(raw);
+  const unlimited = key === "logging.ssd_spool_max_mib" && (raw === "" || raw === null);
+  if (!unlimited && (raw === "" || !Number.isInteger(n) || n < min || n > max)) {
+    throw Error(`${label} must be a whole number from ${min} to ${max}.`);
+  }
+  const [parent, leaf] = key.split(".") as [string, string?];
+  const group = leaf ? (root[parent] as Record<string, unknown>) : root;
+  group[leaf ?? parent] = unlimited ? null : n;
+}
+
+function applyNumericEdgeSettings(draft: unknown, next: unknown) {
+  const root = next as Record<string, unknown>;
+  for (const { settings: items } of Object.values(sections)) {
+    for (const item of items) applyNumericEdgeSetting(root, draft, item);
+  }
+}
+
+function guardTone(status: GuardReport["status"]) {
+  if (status === "Enforcing") return "green";
+  if (status === "Not installed") return "amber";
+  return "gray";
+}
+
 function ConnectToCore({ data }: { data: Data }) {
   return (
     <Section title="Connect to Core" icon={ServerCog}>
@@ -148,8 +188,8 @@ export function NewEdge({ ctx, cancel }: { ctx: DetailProps; cancel: () => void 
                 label="Registration"
                 value={request?.key ?? ""}
                 options={[
-                  ["", "Enter fingerprint"],
-                  ...pending.map((p) => [p.key, p.claimed_name || p.addr || p.key] as [string, string]),
+                  { value: "", label: "Enter fingerprint" },
+                  ...pending.map((p) => ({ value: p.key, label: p.claimed_name || p.addr || p.key })),
                 ]}
                 onChange={(value) => {
                   const selected = pending.find((p) => p.key === value);
@@ -164,8 +204,8 @@ export function NewEdge({ ctx, cancel }: { ctx: DetailProps; cancel: () => void 
             <>
               <FactList
                 rows={[
-                  ["Reported address", request.addr || "Unknown"],
-                  ["Last request", relativeTime(request.last_seen)],
+                  { label: "Reported address", value: request.addr || "Unknown" },
+                  { label: "Last request", value: relativeTime(request.last_seen) },
                 ]}
               />
               <code className="rule">{request.key}</code>
@@ -242,7 +282,11 @@ export function EdgeSettings({
     const next = structuredClone(draft);
     const [parent, leaf] = key.split(".") as [string, string?];
     const root = next as Record<string, unknown>;
-    const group = leaf ? ((root[parent] ??= {}) as Record<string, unknown>) : root;
+    let group = root;
+    if (leaf) {
+      root[parent] ??= {};
+      group = root[parent] as Record<string, unknown>;
+    }
     if (value === undefined) {
       Reflect.deleteProperty(group, leaf ?? parent);
       if (leaf && !Object.keys(group).length) Reflect.deleteProperty(root, parent);
@@ -252,47 +296,27 @@ export function EdgeSettings({
   function save() {
     const next = structuredClone(draft);
     next.name = name.trim();
-    if (!next.name) {
-      throw Error("Enter the edge name.");
-    }
-    for (const { settings: items } of Object.values(sections)) {
-      for (const [key, label, , min, max] of items) {
-        const raw = at(draft, key);
-        if (raw === undefined || min === undefined || max === undefined) continue;
-        const n = Number(raw);
-        const unlimited = key === "logging.ssd_spool_max_mib" && (raw === "" || raw === null);
-        if (!unlimited && (raw === "" || !Number.isInteger(n) || n < min || n > max)) {
-          throw Error(`${label} must be a whole number from ${min} to ${max}.`);
-        }
-        const [parent, leaf] = key.split(".") as [string, string?];
-        const root = next as Record<string, unknown>;
-        const group = leaf ? (root[parent] as Record<string, unknown>) : root;
-        group[leaf ?? parent] = unlimited ? null : n;
-      }
-    }
+    if (!next.name) throw Error("Enter the edge name.");
+    applyNumericEdgeSettings(draft, next);
     if (clear) next.unifi = { ...next.unifi, networks: [] };
     if (replace) next.key = "SHA256:" + btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32)))).slice(0, 43);
     if (dirty) demo.saveEdge(edge.id, next, device?.dirty ? device.apply : undefined);
     else if (device?.dirty) device.apply();
-    if (connectionChanged)
-      demo.connect(
-        id,
-        choices.find((s) => s.id === secret),
-      );
+    if (connectionChanged) {
+      demo.connect(id, choices.find((s) => s.id === secret));
+    }
     set(next);
     setName(next.name);
     setClear(false);
     setReplace(false);
     changed("Changes saved");
   }
-  function fieldText(value: unknown, fallback = "") {
-    return typeof value === "string" || typeof value === "number" || typeof value === "boolean" ? String(value) : fallback;
-  }
   function renderSetting([key, label, help, min, max]: Setting) {
     const override = at(draft, key);
     const baseline = at(inherited, key);
     const value = override === undefined ? baseline : override;
     const edited = isEdited(key);
+    const placeholder = key === "logging.ssd_spool_max_mib" ? "No cap" : undefined;
     return (
       <InheritedField
         inline
@@ -300,7 +324,7 @@ export function EdgeSettings({
         label={label}
         help={help}
         source={view.source(key)}
-        baseline={typeof baseline === "boolean" ? (baseline ? "On" : "Off") : fieldText(baseline, "No cap")}
+        baseline={formatEdgeBaseline(baseline)}
         reset={override !== undefined ? () => edit(key) : undefined}
       >
         {min === undefined ? (
@@ -312,7 +336,7 @@ export function EdgeSettings({
             type="number"
             min={min}
             max={max}
-            placeholder={key === "logging.ssd_spool_max_mib" ? "No cap" : undefined}
+            placeholder={placeholder}
             value={fieldText(value)}
             onChange={(e) => edit(key, e.target.value)}
           />
@@ -326,8 +350,11 @@ export function EdgeSettings({
     if (before === undefined || after === undefined) return before !== after;
     return fieldText(before) !== fieldText(after);
   }
-  const nameField = <NameField label="Edge name" saved={stored.name ?? ""} name={name} set={setName} />;
   const dirty = clear || replace || name !== stored.name || fields.some(([key]) => isEdited(key));
+  const secretLabel = secret ? "Edit secret" : "Manage secrets";
+  const secretLink = ctx.go.link("secrets", secret || undefined, "", secret ? "Settings" : undefined);
+  const secretDisabled = connectionChanged || dirty || !!device?.dirty;
+  const nameField = <NameField label="Edge name" saved={stored.name ?? ""} name={name} set={setName} />;
   return (
     <>
       <InlineEdit
@@ -381,15 +408,15 @@ export function EdgeSettings({
                       value={secret}
                       edited={connectionChanged}
                       onChange={selectSecret}
-                      options={[["", "Not connected"], ...choices.map((s) => [s.id, s.name] as [string, string])]}
+                      options={[{ value: "", label: "Not connected" }, ...choices.map((s) => ({ value: s.id, label: s.name }))]}
                     />
-                    {connectionChanged || dirty || device?.dirty ? (
+                    {secretDisabled ? (
                       <button type="button" className="text-link" disabled>
-                        {secret ? "Edit secret" : "Manage secrets"} <ArrowUpRight />
+                        {secretLabel} <ArrowUpRight />
                       </button>
                     ) : (
-                      <a className="text-link" {...ctx.go.link("secrets", secret || undefined, "", secret ? "Settings" : undefined)}>
-                        {secret ? "Edit secret" : "Manage secrets"} <ArrowUpRight />
+                      <a className="text-link" {...secretLink}>
+                        {secretLabel} <ArrowUpRight />
                       </a>
                     )}
                   </div>
@@ -409,7 +436,7 @@ export function EdgeSettings({
                   {policyCount > 0 && (
                     <label className="risk">
                       <input type="checkbox" checked={clear} onChange={(e) => setClear(e.target.checked)} />
-                      Clear {policyLabel} on save
+                      <span>Clear {policyLabel} on save</span>
                     </label>
                   )}
                   {clear && (
@@ -431,7 +458,7 @@ export function EdgeSettings({
                   <code className="rule">{edge.key}</code>
                   <label className="risk">
                     <input type="checkbox" checked={replace} onChange={(e) => setReplace(e.target.checked)} />
-                    Replace with a new demo fingerprint on save
+                    <span>Replace with a new demo fingerprint on save</span>
                   </label>
                 </>
               )}
@@ -478,7 +505,7 @@ function EdgeActions({ edge, ctx }: Props) {
 }
 export function GuardStatus({ report }: { report: GuardReport }) {
   return (
-    <State attention={report.status === "Not installed"} tone={report.status === "Enforcing" ? "green" : report.status === "Not installed" ? "amber" : "gray"}>
+    <State attention={report.status === "Not installed"} tone={guardTone(report.status)}>
       {report.status}
     </State>
   );
@@ -493,22 +520,54 @@ function GuardDetails({ edge, ctx }: Props) {
         <p>Install Picket Guard on this gateway to enforce outbound traffic rules.</p>
       </Note>
     );
+  const missingReport = edge.online ? "No Guard report received." : "Guard status cannot be verified.";
   return (
     <Section title="Picket Guard" action={<GuardStatus report={report} />}>
       {report.status === "Enforcing" ? (
         <FactList
           rows={[
-            ["Version", report.version],
-            ["Last self-test", relativeTime(report.checkedAt / 1000)],
-            ["Repairs", report.repairs],
+            { label: "Version", value: report.version },
+            { label: "Last self-test", value: relativeTime(report.checkedAt / 1000) },
+            { label: "Repairs", value: report.repairs },
           ]}
         />
       ) : (
-        <p>{edge.online ? "No Guard report received." : "Guard status cannot be verified."}</p>
+        <p>{missingReport}</p>
       )}
     </Section>
   );
 }
+
+function EdgeConnectivity({ edge, ctx }: Props) {
+  if (edge.online) {
+    return (
+      <Section title="Picket edge" action={<State tone="green">Online</State>}>
+        <FactList
+          rows={[
+            ...(edge.gateway && edge.gateway.name !== edge.name ? [{ label: "Edge name", value: edge.name }] : []),
+            { label: "Version", value: edge.edgeVersion },
+            { label: "Last seen", value: relativeTime(edge.lastSeen / 1000) },
+          ]}
+        />
+      </Section>
+    );
+  }
+  if (edge.lastSeen) {
+    const staleNote = edge.connection?.site ? "UniFi inventory may be out of date." : "Settings may be out of date.";
+    return (
+      <OfflineNotice edge={edge.id} ctx={ctx}>
+        Picket edge {edge.edgeVersion} last reported {relativeTime(edge.lastSeen / 1000)}. {staleNote}
+      </OfflineNotice>
+    );
+  }
+  return (
+    <>
+      <Note>Waiting for the first report from this edge.</Note>
+      <ConnectToCore data={ctx.data} />
+    </>
+  );
+}
+
 export function EdgeDetails({ edge, ctx }: Props) {
   const networks = ctx.data.networks.filter((n) => n.edge === edge.id);
   const { delay } = edge;
@@ -519,26 +578,7 @@ export function EdgeDetails({ edge, ctx }: Props) {
           Some devices may need to retry their connections.
         </Note>
       )}
-      {edge.online ? (
-        <Section title="Picket edge" action={<State tone="green">Online</State>}>
-          <FactList
-            rows={[
-              ...(edge.gateway && edge.gateway.name !== edge.name ? [["Edge name", edge.name] as const] : []),
-              ["Version", edge.edgeVersion],
-              ["Last seen", relativeTime(edge.lastSeen / 1000)],
-            ]}
-          />
-        </Section>
-      ) : edge.lastSeen ? (
-        <OfflineNotice edge={edge.id} ctx={ctx}>
-          Picket edge {edge.edgeVersion} last reported {relativeTime(edge.lastSeen / 1000)}. {edge.connection?.site ? "UniFi inventory may be out of date." : "Settings may be out of date."}
-        </OfflineNotice>
-      ) : (
-        <>
-          <Note>Waiting for the first report from this edge.</Note>
-          <ConnectToCore data={ctx.data} />
-        </>
-      )}
+      <EdgeConnectivity edge={edge} ctx={ctx} />
       <QuickActions>
         <a className="action secondary" {...ctx.go.link("diagnostics", edge.id)}>
           <ScrollText /> Gateway logs
@@ -577,17 +617,19 @@ export function StandaloneGateway({ edge, ctx }: Props) {
       tab={ctx.tab}
       setTab={ctx.setTab}
       items={[
-        [
-          "Overview",
-          <>
-            <Identity icon={<DeviceArt device={{ name: edge.name, model: "Gateway" }} size={66} />} title="Gateway">
-              No UniFi controller
-            </Identity>
-            <EdgeDetails edge={edge} ctx={ctx} />
-          </>,
-        ],
-        ["Performance", <EdgePerformance edge={edge} demo={ctx.demo} range={ctx.range} />],
-        ["Settings", <EdgeSettings edge={edge} ctx={ctx} />],
+        {
+          label: "Overview",
+          content: (
+            <>
+              <Identity icon={<DeviceArt device={{ name: edge.name, model: "Gateway" }} size={66} />} title="Gateway">
+                No UniFi controller
+              </Identity>
+              <EdgeDetails edge={edge} ctx={ctx} />
+            </>
+          ),
+        },
+        { label: "Performance", content: <EdgePerformance edge={edge} demo={ctx.demo} range={ctx.range} /> },
+        { label: "Settings", content: <EdgeSettings edge={edge} ctx={ctx} /> },
       ]}
     />
   );

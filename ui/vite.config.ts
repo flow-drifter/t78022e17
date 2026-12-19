@@ -2,11 +2,11 @@
 import path from "node:path";
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
-import { consoleFixtures } from "./demo/console.ts";
+import { consoleFixtures, consoleTestFixtures } from "./demo/console.ts";
 
 // Until #993 lands, both entry points use local data. Never proxy a demo edit to Core.
 export default defineConfig(({ mode }) => ({
-  plugins: [react(), ...(mode === "test" ? [] : [consoleFixtures])],
+  plugins: [react(), mode === "test" ? consoleTestFixtures : consoleFixtures],
   resolve: {
     alias: { "@": path.resolve(import.meta.dirname, "src") },
   },
@@ -25,7 +25,7 @@ export default defineConfig(({ mode }) => ({
     setupFiles: ["./src/test/setup.ts"],
     css: false,
     restoreMocks: true,
-    include: ["src/**/*.test.{ts,tsx}", "demo/**/*.test.ts", "dev/**/*.test.ts"],
+    include: ["src/**/*.test.{ts,tsx}", "console/**/*.test.{ts,tsx}", "demo/**/*.test.ts", "dev/**/*.test.ts"],
     // Whole-app tests wait up to 8 s per step under a loaded machine; CI's shared runner (the Rust
     // job runs beside this one) took over 15 s for the longest flows.
     testTimeout: 45_000,
@@ -34,7 +34,7 @@ export default defineConfig(({ mode }) => ({
     coverage: {
       provider: "v8",
       include: ["src/**/*.{ts,tsx}", "console/**/*.{ts,tsx}"],
-      exclude: ["src/**/*.test.{ts,tsx}", "src/**/testing.ts", "src/test/**"],
+      exclude: ["src/**/*.test.{ts,tsx}", "console/**/*.test.{ts,tsx}", "src/**/testing.ts", "src/test/**"],
       reporter: [["cobertura", { projectRoot: path.resolve(import.meta.dirname, "..") }], "text-summary"],
     },
   },

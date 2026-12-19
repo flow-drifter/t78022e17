@@ -276,11 +276,17 @@ function line(name: string, labels: Record<string, string>, q: URLSearchParams, 
   return { step, line: { name, labels, edge: null, points: Array.from({ length: n }, (_, i) => [start + i * step, Math.max(0, Math.round(base * shape(i, n)))] as [number, number]) } };
 }
 
+function edgePhase(edge: string) {
+  if (edge === "e-home") return 0;
+  if (edge === "e-office") return 4;
+  return 11;
+}
+
 // An edge-filtered chart represents just that gateway's readings.
 function dnsMetric(name: string, q: URLSearchParams, now: number, base: number, shape: (i: number, n: number) => number) {
   const edge = q.get("edge");
   if (!edge) return line(name, {}, q, now, base, shape);
-  const phase = edge === "e-home" ? 0 : edge === "e-office" ? 4 : 11;
+  const phase = edgePhase(edge);
   return perEdge(name, edge, q, now, base, (i, n) => shape(i + phase, n));
 }
 

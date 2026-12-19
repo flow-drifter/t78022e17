@@ -20,7 +20,7 @@ export function ChartFilters({
 }) {
   // The empty filter shows every category. Its first click isolates one series.
   return (
-    <div className={className} role="group" aria-label={label}>
+    <fieldset className={className} aria-label={label}>
       {summary}
       {items.map(({ id, colour }) => {
         const active = !selected.length || selected.includes(id);
@@ -34,15 +34,20 @@ export function ChartFilters({
           </button>
         );
       })}
-    </div>
+    </fieldset>
   );
+}
+
+function chartUnitLabel(total: number, lookup: boolean) {
+  if (lookup) return total === 1 ? "lookup" : "lookups";
+  return total === 1 ? "query" : "queries";
 }
 
 export function ChartTotal({ total, visible, lookup = false }: { total: number; visible: number; lookup?: boolean }) {
   return (
     <small className="chart-total">
       {visible !== total && fmt(visible) + " of "}
-      <span>{fmt(total)}</span> {lookup ? (total === 1 ? "lookup" : "lookups") : total === 1 ? "query" : "queries"}
+      <span>{fmt(total)}</span> {chartUnitLabel(total, lookup)}
     </small>
   );
 }

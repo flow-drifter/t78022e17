@@ -1,4 +1,4 @@
-import { useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Pencil } from "lucide-react";
 import { isArea, newKind } from "./catalog";
 import type { DetailProps } from "./inventory";
@@ -40,6 +40,11 @@ export function RecordTitle({
   const [text, edit] = useState<string>();
   const [error, warn] = useState("");
   const trigger = useRef<HTMLButtonElement>(null);
+  const input = useRef<HTMLInputElement>(null);
+  const editing = text !== undefined;
+  useEffect(() => {
+    if (editing) input.current?.focus();
+  }, [editing]);
   if (!rename)
     return (
       <strong className={page === "queries" ? "query-title" : undefined} title={saved}>
@@ -89,10 +94,10 @@ export function RecordTitle({
     <div className="title-edit">
       <Pencil aria-hidden size={13} />
       <input
+        ref={input}
         aria-label="Rename"
         maxLength={100}
         value={text}
-        autoFocus
         onFocus={(e) => e.currentTarget.select()}
         aria-invalid={!!error}
         onChange={(e) => {

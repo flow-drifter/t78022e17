@@ -119,8 +119,15 @@ h2,
 h3,
 p,
 dl,
-dd {
+dd,
+figure {
   margin: 0;
+}
+fieldset {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-inline-size: 0;
 }
 h1,
 h2,
@@ -146,12 +153,16 @@ h3,
   letter-spacing: -0.15px;
 }
 p,
+.status-text,
 .hint {
   color: var(--muted);
   font-size: 12px;
   line-height: 1.55;
   margin: 9px 0;
   overflow-wrap: anywhere;
+}
+.status-text {
+  display: block;
 }
 small,
 .muted {
@@ -585,8 +596,6 @@ kbd svg {
   color: var(--muted);
   font-size: 12px;
   gap: 7px;
-}
-.period {
   min-height: 28px;
   white-space: nowrap;
 }
@@ -718,7 +727,7 @@ kbd svg {
   background: none;
   color: var(--ink);
   padding: 0;
-  font-size: 12.5px;
+  font-size: 14px;
 }
 input::placeholder {
   color: var(--sub);
@@ -807,7 +816,7 @@ input::placeholder {
   background: var(--wash);
   color: var(--blue);
 }
-.filter-results p {
+.filter-results :is(p, output) {
   padding: 12px;
   text-align: center;
   color: var(--muted);
@@ -1413,7 +1422,7 @@ a:hover .profile {
   width: fit-content;
   margin-top: 12px;
 }
-.section > p:last-child {
+.section > :is(p, .status-text):last-child {
   margin-bottom: 0;
 }
 .facts,
@@ -1582,7 +1591,7 @@ a:hover .profile {
 .rule-check > div + .rule,
 .facts + .rule,
 .rule + .rule,
-.section > :is(.facts, .rule) + p,
+.section > :is(.facts, .rule) + :is(p, .status-text),
 .facts + .check-history {
   margin-top: 12px;
 }
@@ -2256,9 +2265,6 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   gap: 10px;
   border-bottom: 1px solid var(--edge);
 }
-.find-input input {
-  font-size: 14px;
-}
 .matches {
   overflow: auto;
   max-height: 62dvh;
@@ -2512,14 +2518,12 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   }
   .inspector {
     top: calc(var(--bar) + var(--nav-height));
+    width: 100%;
+    border: 0;
   }
 
   .inspecting .workspace {
     visibility: hidden;
-  }
-  .inspector {
-    width: 100%;
-    border: 0;
   }
   .facts > div {
     font-size: 13px;
@@ -2852,6 +2856,7 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   min-width: 0;
 }
 .check-result:not(:empty) {
+  display: block;
   margin-top: 10px;
   color: var(--muted);
   overflow-wrap: anywhere;
@@ -3110,6 +3115,8 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   align-items: center;
   gap: 6px;
   margin-top: 10px;
+  justify-content: space-between;
+  padding: 7px 0;
 }
 .inherited-field {
   display: grid;
@@ -3230,10 +3237,6 @@ input[type="number"]::-webkit-outer-spin-button {
 .inherited-field .reset-field {
   color: var(--blue);
   width: 24px;
-}
-.meta-row {
-  justify-content: space-between;
-  padding: 7px 0;
 }
 .meta-row > span {
   color: var(--muted);
@@ -3698,6 +3701,8 @@ input[type="number"]::-webkit-outer-spin-button {
   display: flex;
   align-items: center;
   gap: 10px;
+  font-size: 15px;
+  padding: 0 0 14px;
 }
 .system-settings .inline-edit {
   overflow: auto;
@@ -3711,10 +3716,6 @@ input[type="number"]::-webkit-outer-spin-button {
   border: 1px solid var(--line);
   border-radius: 9px;
   margin-bottom: 14px;
-}
-.system-settings h2 {
-  font-size: 15px;
-  padding: 0 0 14px;
 }
 .system-settings h2 svg,
 .browser-integration h2 svg {
@@ -4023,7 +4024,7 @@ input[type="number"]::-webkit-outer-spin-button {
 .subscription button:hover {
   background: var(--surface);
 }
-.subscription [role="status"] {
+.subscription output {
   grid-column: 1 / -1;
   color: var(--muted);
   font-size: 12px;
@@ -4043,7 +4044,7 @@ input[type="number"]::-webkit-outer-spin-button {
   margin-top: 6px;
 }
 .inline-edit .ttl-fields .field { margin: 0; }
-.settings-group .inherited-field > p,
+.settings-group .inherited-field > :is(p, .status-text),
 .ttl-fields { grid-column: 1/-1; }
 .ttl-fields {
   display: grid;
@@ -4099,7 +4100,7 @@ input[type="number"]::-webkit-outer-spin-button {
 }
 .schedule-time .choice { flex: 1; min-width: 0; }
 .schedule-time input[type="time"] { width: 116px; }
-.schedule small { font-size: 11.5px; font-weight: 420; }
+.schedule :is(small, output) { font-size: 11.5px; font-weight: 420; }
 .schedule input[aria-invalid="true"] { box-shadow: inset 0 0 0 1px var(--coral); }
 .rule-toggle span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
@@ -4281,7 +4282,7 @@ input[type="number"]::-webkit-outer-spin-button {
 .provider-files .text-link {font-weight:600}
 .admin-page .subscription {margin-top:16px}
 .admin-page .subscription small {display:block;margin-bottom:6px}
-.admin-page .field input {background:var(--canvas);border:1px solid var(--line);border-radius:6px;color:var(--ink);padding:9px 11px}
+.admin-page .field input {background:var(--canvas);border:1px solid var(--line);border-radius:6px;color:var(--ink);padding:9px 11px;width:100%;min-width:0}
 .admin-page .settings-group p {margin-bottom:0}
 
 .rejected-line, .section > .check-advice {
@@ -4343,7 +4344,7 @@ input[type="number"]::-webkit-outer-spin-button {
 .log-lines th:nth-child(2) {width:86px}
 .log-lines td:last-child {white-space:normal;overflow-wrap:anywhere;padding-block:8px;line-height:1.5}
 .log-lines small {display:block;color:var(--muted);font-family:var(--font-mono)}
-.log-gap {padding:0 var(--pad) 12px}
+.log-gap {display:block;padding:0 var(--pad) 12px}
 .log-empty {padding:14px var(--pad);color:var(--muted)}
 @container workspace (max-width:600px) {
   .log-lines tr {display:grid;grid-template-columns:1fr auto;padding:8px var(--pad);border-bottom:1px solid var(--line)}
@@ -4363,7 +4364,6 @@ input[type="number"]::-webkit-outer-spin-button {
 .resource-key button[aria-pressed="true"] {color:var(--ink)}
 .resource-bars .bar-stack span {min-height:1px}
 .resource-bars .chart-tip .chart-values {grid-template-columns:1fr}
-.admin-page .field input {width:100%; min-width:0}
 .access-fields .inline-edit {margin-top:14px}
 .access-fields .note + .field {margin-top:12px}
 .access-fields .choice {background:var(--canvas);border:1px solid var(--line)}

@@ -9,6 +9,13 @@ function sum(values: (number | null)[]) {
   return total;
 }
 
+function deliveryGap(points: { end: number; total: number | null }[], last: { end: number } | undefined, end: number) {
+  if (!last) return "Data unavailable";
+  if (last.end < end) return "Stale data";
+  if (points.some((p) => p.total === null)) return "Incomplete data";
+  return undefined;
+}
+
 // The 24-hour counter chart ends at the last completed step. A missing
 // reading must leave a gap even if another gateway reported a zero.
 export function delivery(chart: Pick<Chart, "step_s" | "series">, now: number) {
@@ -29,13 +36,7 @@ export function delivery(chart: Pick<Chart, "step_s" | "series">, now: number) {
     return { time, end: time + step, total };
   });
   const last = points.findLast((p) => p.total !== null);
-  const gap = !last
-    ? "Data unavailable"
-    : last.end < end
-      ? "Stale data"
-      : points.some((p) => p.total === null)
-        ? "Incomplete data"
-        : undefined;
+  const gap = deliveryGap(points, last, end);
   const lost = sum(points.map((p) => p.total));
   return { points, lines, last, gap, lost };
 }

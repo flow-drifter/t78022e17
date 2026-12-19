@@ -6,7 +6,7 @@ import { isIpAddress } from "../src/lib/ip";
 import { PanelAction, ActionHint, OrderButtons, QuickActions } from "./actions";
 import { AlertLink, FactList, Note, interval, Activity, QueryList, Choice, Section, SettingLabel, TestResult } from "./shared";
 import { ruleId, type DnsRule, type Entry, type Values } from "./catalog";
-import { lookupsOf, rangeLabel, recent, type Data } from "./model";
+import { lookupsOf, rangeLabel, recent, type Data, type Log } from "./model";
 import type { DetailProps } from "./inventory";
 
 const conditions = {
@@ -43,6 +43,29 @@ export function validateHeader(v: Values) {
   )
     throw Error("Choose a valid HTTP header that the client does not set.");
 }
+function isValidConditionValue(key: Condition, value: string) {
+  if (!value.trim()) return false;
+  if (key === "ede_text") return new TextEncoder().encode(value).length <= 256;
+  const parts = value.split(",").map((s) => s.trim());
+  if (parts.length > 64 || parts.some((s) => !s)) return false;
+  if (key === "rcode") return parts.every((s) => /^(NOERROR|NXDOMAIN|SERVFAIL|REFUSED)$/.test(s));
+  if (key === "ede") return value === "none" || parts.every((s) => /^\d+$/.test(s) && Number(s) <= 65535);
+  if (key === "answers_in") return parts.every(address);
+  if (key === "cname_suffix") return parts.every(domain);
+  return true;
+}
+
+function validateLookupRule(rule: DnsRule, index: number) {
+  const prefix = `Rule ${index + 1} — `;
+  if (!Object.keys(rule.when).length) throw Error(prefix + "Add a condition.");
+  for (const key of keys) {
+    const value = rule.when[key];
+    if (value !== undefined && !isValidConditionValue(key, value)) {
+      throw Error(prefix + "Check “" + conditions[key][0] + "”.");
+    }
+  }
+}
+
 export function validateLookup(data: Data, v: Values, rules: DnsRule[]) {
   const problem = dnsGroups(data).lookupProblem(v);
   if (problem) throw Error(problem);
@@ -51,29 +74,7 @@ export function validateLookup(data: Data, v: Values, rules: DnsRule[]) {
     return;
   }
   if (v.test && !domain(String(v.test))) throw Error("Enter a valid self-test name.");
-  for (const [i, rule] of rules.entries()) {
-    const fail = (message: string) => {
-      throw Error(`Rule ${(i + 1)} — ${message}`);
-    };
-    if (!Object.keys(rule.when).length) fail("Add a condition.");
-    for (const key of keys) {
-      const value = rule.when[key];
-      if (value === undefined) continue;
-      const parts = value.split(",").map((s) => s.trim());
-      if (
-        !value.trim() ||
-        (key === "ede_text"
-          ? new TextEncoder().encode(value).length > 256
-          : parts.length > 64 ||
-            parts.some((s) => !s) ||
-            (key === "rcode" && !parts.every((s) => /^(NOERROR|NXDOMAIN|SERVFAIL|REFUSED)$/.test(s))) ||
-            (key === "ede" && value !== "none" && !parts.every((s) => /^\d+$/.test(s) && Number(s) <= 65535)) ||
-            (key === "answers_in" && !parts.every(address)) ||
-            (key === "cname_suffix" && !parts.every(domain)))
-      )
-        fail("Check “" + conditions[key][0] + "”.");
-    }
-  }
+  for (const [i, rule] of rules.entries()) validateLookupRule(rule, i);
 }
 
 const edeNames = new Map([
@@ -142,9 +143,9 @@ export function VerdictRules({ rules, change }: { rules: DnsRule[]; change: (rul
                     label="Verdict"
                     value={rule.verdict}
                     options={[
-                      ["block", "Block"],
-                      ["clean", "Clean"],
-                      ["unknown", "Unknown"],
+                      { value: "block", label: "Block" },
+                      { value: "clean", label: "Clean" },
+                      { value: "unknown", label: "Unknown" },
                     ]}
                     onChange={(v) => patch({ verdict: v as DnsRule["verdict"] })}
                   />
@@ -165,8 +166,8 @@ export function VerdictRules({ rules, change }: { rules: DnsRule[]; change: (rul
                           <Choice
                             label={label}
                             options={[
-                              ["true", "Present"],
-                              ["false", "Absent"],
+                              { value: "true", label: "Present" },
+                              { value: "false", label: "Absent" },
                             ]}
                             value={rule.when[key] ?? ""}
                             onChange={(v) => condition(key, v)}
@@ -187,7 +188,7 @@ export function VerdictRules({ rules, change }: { rules: DnsRule[]; change: (rul
                     label="Add condition"
                     inherited="Add condition…"
                     value=""
-                    options={remaining.map((k) => [k, conditions[k][0]])}
+                    options={remaining.map((k) => ({ value: k, label: conditions[k][0] }))}
                     onChange={(v) => condition(v as Condition, v === "soa" ? "true" : "")}
                   />
                 )}
@@ -225,34 +226,60 @@ export function VerdictRules({ rules, change }: { rules: DnsRule[]; change: (rul
   );
 }
 
+type LookupCheckSample = { ts: string; decision: string; ms: number | null };
+
+function collectInlineLookupChecks(
+  log: Log,
+  id: string,
+  checks: LookupCheckSample[],
+  totals: { hits: number; requests: number },
+) {
+  for (const l of lookupsOf(log)) {
+    if (l.provider !== id) continue;
+    if (l.source === "cache") totals.hits++;
+    if (l.source === "cache" || l.source === "provider") totals.requests++;
+    checks.push({
+      ts: log.ts,
+      decision: l.timed_out || l.verdict === "error" ? "servfail" : (l.verdict ?? "servfail"),
+      ms: l.source === "cache" ? null : l.ms,
+    });
+  }
+}
+
+function collectAsyncLookupChecks(log: Log, id: string, checks: LookupCheckSample[]) {
+  for (const l of log.async_waterfall?.spans ?? []) {
+    if (l.provider !== id) continue;
+    const ms = l.start_us != null && l.end_us != null ? (l.end_us - l.start_us) / 1000 : null;
+    checks.push({
+      ts: log.ts,
+      decision: ["error", "timeout"].includes(l.outcome) ? "servfail" : l.outcome,
+      ms,
+    });
+  }
+}
+
+function lookupRangeAction(resetZoom: (() => void) | undefined, range: DetailProps["range"]) {
+  if (resetZoom) return <button className="text-link" onClick={resetZoom}>Reset zoom</button>;
+  if (range.hours) return <small>{rangeLabel(range)}</small>;
+  return undefined;
+}
+
 export function LookupOverview({ item, ctx }: { item: Entry; ctx: DetailProps }) {
   const { id } = item;
   const { range, go, data } = ctx;
   // A background verdict can differ from the answer the client already received.
   const { retryAt, alertId } = ctx.demo.lookupStatus.get(id) ?? {};
-  let hits = 0, requests = 0;
-  const checks: { ts: string; decision: string; ms: number | null }[] = [];
+  const totals = { hits: 0, requests: 0 };
+  const checks: LookupCheckSample[] = [];
   const logs = recent(data.queries, range).filter((log) => {
     const before = checks.length;
-    for (const l of lookupsOf(log)) {
-      if (l.provider !== id) continue;
-      if (l.source === "cache") hits++;
-      if (l.source === "cache" || l.source === "provider") requests++;
-      checks.push({
-        ts: log.ts,
-        decision: l.timed_out || l.verdict === "error" ? "servfail" : (l.verdict ?? "servfail"),
-        ms: l.source === "cache" ? null : l.ms,
-      });
-    }
-    for (const l of log.async_waterfall?.spans ?? []) {
-      if (l.provider !== id) continue;
-      const ms = l.start_us != null && l.end_us != null ? (l.end_us - l.start_us) / 1000 : null;
-      checks.push({ ts: log.ts, decision: ["error", "timeout"].includes(l.outcome) ? "servfail" : l.outcome, ms });
-    }
+    collectInlineLookupChecks(log, id, checks, totals);
+    collectAsyncLookupChecks(log, id, checks);
     return checks.length > before;
   });
   const timed = checks.flatMap((c) => c.ms ?? []);
   const meanMs = timed.length ? timed.reduce((a, b) => a + b, 0) / timed.length : null;
+  const cacheHitRate = totals.requests ? ((100 * totals.hits / totals.requests).toFixed(1) + "%") : "No cache data";
   return (
     <>
       {retryAt && retryAt > Date.now() && item.values.enabled !== "No" && (
@@ -262,17 +289,15 @@ export function LookupOverview({ item, ctx }: { item: Entry; ctx: DetailProps })
       )}
       <Section
         title="Lookup activity"
-        action={ctx.resetZoom ? (
-          <button className="text-link" onClick={ctx.resetZoom}>Reset zoom</button>
-        ) : range.hours ? <small>{rangeLabel(range)}</small> : undefined}
+        action={lookupRangeAction(ctx.resetZoom, range)}
       >
         {!range.hours && <p>{interval({ time: range.from, end: range.to })}</p>}
         {checks.length ? (
           <>
             <Activity logs={checks} size="lookup" range={range} meanMs={meanMs} />
             <FactList rows={[
-              ["Cache hit rate", requests ? ((100 * hits / requests).toFixed(1) + "%") : "No cache data"],
-              ["Errors and timeouts", checks.filter((c) => c.decision === "servfail").length],
+              { label: "Cache hit rate", value: cacheHitRate },
+              { label: "Errors and timeouts", value: checks.filter((c) => c.decision === "servfail").length },
             ]} />
           </>
         ) : (
@@ -331,8 +356,8 @@ function LookupActions({ item, ctx }: { item: Entry; ctx: DetailProps }) {
               value={scope}
               onChange={setScope}
               options={[
-                ["", "Core and all gateways"],
-                ...data.edges.filter((e) => e.online).map((e) => [e.id, e.name] as [string, string]),
+                { value: "", label: "Core and all gateways" },
+                ...data.edges.filter((e) => e.online).map((e) => ({ value: e.id, label: e.name })),
               ]}
             />
           </div>
@@ -347,9 +372,9 @@ function LookupActions({ item, ctx }: { item: Entry; ctx: DetailProps }) {
         </TestResult>
       )}
       {flush && (
-        <p role="status">
+        <output className="status-text">
           Cache cleared (demo) · {flush.edge ? data.edge(flush.edge) : "Core and all gateways"} · {timestamp(flush.at)}
-        </p>
+        </output>
       )}
     </>
   );

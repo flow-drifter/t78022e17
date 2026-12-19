@@ -6,33 +6,50 @@ import { ArrowUpRight } from "lucide-react";
 import { AlertIcon, Activity, ChangeChart, Section } from "./shared";
 import { names, feedCount, tickTime, type TimeSpan, history, sampleRandom, recent, type Data, type Go } from "./model";
 
+type ChangeBucket = { time: number; added: number; removed: number };
+
+function addDailyBatches(
+  points: ChangeBucket[],
+  daily: { time: number; added: number; removed: number },
+  random: () => number,
+  start: number,
+  to: number,
+  span: number,
+) {
+  const minute = 60_000;
+  let added = daily.added;
+  let removed = daily.removed;
+  for (let batch = 0; batch < 4; batch++) {
+    const time = daily.time - (1 + batch * 360 + Math.floor(random() * 360)) * minute;
+    const portion = batch === 3 ? 1 : (0.5 + random()) / (4 - batch);
+    const a = Math.round(added * portion);
+    const r = Math.round(removed * portion);
+    added -= a;
+    removed -= r;
+    if (time < start || time >= to) continue;
+    const point = points[Math.floor(((time - start) * points.length) / span)];
+    if (!point) continue;
+    point.added += a;
+    point.removed += r;
+  }
+}
+
 // Split each illustrative day into four staggered updates. Use the
 // same events for every window, and keep proposed changes to held updates out.
 function recordChanges(data: Data, range: TimeSpan) {
-  const minute = 60_000;
   const { from: start, to } = range;
   const span = to - start;
-  const points = Array.from({ length: 48 }, (_, i) => ({ time: start + (i * span) / 48, added: 0, removed: 0 }));
+  const points: ChangeBucket[] = Array.from({ length: 48 }, (_, i) => ({
+    time: start + (i * span) / 48,
+    added: 0,
+    removed: 0,
+  }));
   for (const f of data.feeds) {
     // The seeded manual lists had no edits during this window.
     if (!f.provider || f.enabled === false) continue;
     const random = sampleRandom("updates-" + f.id);
     for (const daily of history(f.id, feedCount(f), 3)) {
-      let added = daily.added,
-        removed = daily.removed;
-      for (let batch = 0; batch < 4; batch++) {
-        const time = daily.time - (1 + batch * 360 + Math.floor(random() * 360)) * minute;
-        const portion = batch === 3 ? 1 : (0.5 + random()) / (4 - batch);
-        const a = Math.round(added * portion),
-          r = Math.round(removed * portion);
-        added -= a;
-        removed -= r;
-        if (time < start || time >= to) continue;
-        const point = points[Math.floor(((time - start) * points.length) / span)];
-        if (!point) continue;
-        point.added += a;
-        point.removed += r;
-      }
+      addDailyBatches(points, daily, random, start, to, span);
     }
   }
   return points;
@@ -46,6 +63,7 @@ export function Overview({ data, go, range }: { data: Data; go: Go; range: TimeS
   const changes = recordChanges(data, range);
   const open = data.alerts.filter((a) => a.state === "open");
   const windowTime = tickTime(range);
+  const alertLinkLabel = open.length === 1 ? "View 1 alert" : `View all ${open.length} alerts`;
   return (
     <div className="dashboard">
       <div className="dash-card wide">
@@ -73,7 +91,7 @@ export function Overview({ data, go, range }: { data: Data; go: Go; range: TimeS
           action={
             open.length > 0 ? (
               <a className="text-link" {...go.link("alerts")}>
-                {open.length === 1 ? "View 1 alert" : `View all ${open.length} alerts`} <ArrowUpRight />
+                {alertLinkLabel} <ArrowUpRight />
               </a>
             ) : (
               <small>No open alerts</small>

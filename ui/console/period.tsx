@@ -62,11 +62,11 @@ function CustomRange({ range, apply }: Props) {
     >
       <Popover.Title className="pop-title">Custom time range</Popover.Title>
       <label>
-        From
+        <span>From</span>
         <input {...limits} value={start} onChange={(e) => setStart(e.target.value)} />
       </label>
       <label>
-        To
+        <span>To</span>
         <input {...limits} value={end} onChange={(e) => setEnd(e.target.value)} />
       </label>
       <small className={valid ? "" : "amber"}>Choose at least one minute within the last 72 hours.</small>

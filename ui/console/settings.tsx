@@ -109,29 +109,191 @@ export const settingsSections: { id: string; name: string; icon: typeof Database
 
 const defaults = { ...(at(fixtures["/settings"], "settings") as object), firewall: { grace_s: defaultGrace } };
 type Change = string | boolean | null;
+type SectionField = Field & { path: string };
+
+function readSettingValue(obj: unknown, path: string) {
+  const raw = at(obj, path === "resolver" ? "resolver.group" : path);
+  if (path === "resolver") return typeof raw === "string" ? raw : "system";
+  const value = typeof raw === "string" || typeof raw === "number" || typeof raw === "boolean" ? String(raw) : "";
+  if (path === "dnssec.dedupe_window") {
+    const seconds = parseDuration(value);
+    return seconds && seconds % 3600 === 0 ? `${seconds / 3600}h` : value;
+  }
+  return path.startsWith("retention.") ? value.replace(/d$/, "") : value;
+}
+
+function parseSettingPatchValue(edit: Change, type: Field["type"]): unknown {
+  if (edit === null) return null;
+  if (type === "days") return `${edit}d`;
+  if (type) return edit;
+  return Number(edit);
+}
+
+function validateDurationEdit(edit: Change) {
+  if (edit === null) return;
+  const seconds = parseDuration(String(edit));
+  if (seconds === null || !Number.isInteger(seconds) || seconds < 60 || seconds > 30 * 86400) {
+    throw Error("Enter an audit repeat interval from 1m to 30d, for example 72h.");
+  }
+}
+
+function applySettingFieldToPatch(
+  patch: Record<string, Record<string, unknown>>,
+  sectionId: string,
+  field: SectionField,
+  edit: Change,
+  retentionKeys: string[],
+) {
+  if (field.type === "duration") validateDurationEdit(edit);
+  const value = parseSettingPatchValue(edit, field.type);
+  patch[sectionId] ??= {};
+  const group = patch[sectionId];
+  // The demo API still exposes one duration per record type. Keep its count limits independent.
+  if (sectionId === "retention" && field.key === "query_logs") {
+    for (const key of retentionKeys) {
+      if (key !== "feed_checks" && key !== "raw_downloads_previous") group[key] = value;
+    }
+  } else if (field.key === "audit.enabled") {
+    group.audit = { enabled: value };
+  } else {
+    group[field.key] = value;
+  }
+}
+
+function buildSettingsPatch(
+  sections: { id: string; fields: SectionField[] }[],
+  edits: Record<string, Change>,
+  retentionKeys: string[],
+  crosscheckEnabled: boolean | undefined,
+) {
+  const patch: Record<string, Record<string, unknown>> = {};
+  for (const { id, fields } of sections) {
+    for (const field of fields) {
+      const edit = edits[field.path];
+      if (edit === undefined || field.path === "resolver") continue;
+      applySettingFieldToPatch(patch, id, field, edit, retentionKeys);
+    }
+  }
+  if (!crosscheckEnabled && patch.crosscheck) patch.crosscheck.group = null;
+  return patch;
+}
+
+function SafetyFieldRow({
+  category,
+  label,
+  references,
+  safety,
+  savedSafety,
+  onSelect,
+}: {
+  category: keyof SafetySettings;
+  label: string;
+  references: DetailProps["data"]["bundles"];
+  safety: SafetySettings;
+  savedSafety: SafetySettings;
+  onSelect: (ids: string[]) => void;
+}) {
+  const differs = (base: SafetySettings) => {
+    const ids = safety[category];
+    return ids.length !== base[category].length || ids.some((id) => !base[category].includes(id));
+  };
+  const baseline = references
+    .filter((b) => defaultSafety[category].includes(b.id))
+    .map((b) => b.name)
+    .join(", ") || "Off";
+  return (
+    <InheritedField
+      inline
+      label={label}
+      baseline={baseline}
+      reset={differs(defaultSafety) ? () => onSelect(defaultSafety[category]) : undefined}
+    >
+      <MembershipChoices
+        title={label + " reference bundles"}
+        options={references}
+        selected={safety[category]}
+        select={onSelect}
+        edited={differs(savedSafety)}
+        summary={safety[category].length ? undefined : "Off"}
+      />
+    </InheritedField>
+  );
+}
+
+function SettingFieldControl({
+  sectionId,
+  field,
+  value,
+  edited,
+  groups,
+  unavailable,
+  createDependency,
+  onUpdate,
+}: {
+  sectionId: string;
+  field: SectionField;
+  value: string;
+  edited: boolean;
+  groups: DetailProps["data"]["groups"];
+  unavailable: (group: string, crosscheck: boolean) => string | undefined;
+  createDependency: DetailProps["createDependency"];
+  onUpdate: (next: Change) => void;
+}) {
+  const { label, type, min, max } = field;
+  if (type === "toggle") {
+    return <Toggle inline label={label} value={value === "true"} onChange={onUpdate} edited={edited} />;
+  }
+  if (type === "group") {
+    const options = [
+      ...(sectionId === "resolver" ? [{ value: "system", label: "Use system DNS" }] : []),
+      ...groups.map((g) => ({ value: g.id, label: g.name })),
+    ];
+    return (
+      <Choice
+        label={label}
+        inherited={sectionId === "crosscheck" ? "Select a group" : undefined}
+        options={options}
+        unavailable={(group) => unavailable(group, sectionId === "crosscheck")}
+        create={{ page: "groups", open: createDependency, encrypted: true, independent: sectionId === "crosscheck" }}
+        value={value}
+        onChange={(v) => onUpdate(sectionId === "resolver" && v === "system" ? null : v)}
+        edited={edited}
+      />
+    );
+  }
+  return (
+    <SettingInput
+      aria-label={label}
+      type={type === "duration" ? "text" : "number"}
+      min={type === "duration" ? undefined : min ?? 1}
+      max={max}
+      required
+      value={value}
+      onChange={(e) => onUpdate(e.target.value)}
+      {...editMark(edited)}
+    />
+  );
+}
+
 export function SystemSettings({ ctx, section }: { ctx: Omit<DetailProps, "nameDraft">; section?: string }) {
   const { data, demo, changed, overridesOnly } = ctx;
   const { settings, stored } = data.settings;
   const [edits, setEdits] = useState<Record<string, Change>>({});
-  function read(obj: unknown, path: string) {
-    const raw = at(obj, path === "resolver" ? "resolver.group" : path);
-    if (path === "resolver") return typeof raw === "string" ? raw : "system";
-    const value = typeof raw === "string" || typeof raw === "number" || typeof raw === "boolean" ? String(raw) : "";
-    if (path === "dnssec.dedupe_window") {
-      const seconds = parseDuration(value);
-      return seconds && seconds % 3600 === 0 ? `${seconds / 3600}h` : value;
-    }
-    return path.startsWith("retention.") ? value.replace(/d$/, "") : value;
-  }
   const [safety, setSafety] = useState(data.safety);
   const references = data.bundles.filter((b) => b.purpose === "reference");
   function differs(category: keyof SafetySettings, base: SafetySettings) {
     const ids = safety[category];
     return ids.length !== base[category].length || ids.some((id) => !base[category].includes(id));
   }
-  const modified = ({ path, category }: { path: string; category?: keyof SafetySettings }) =>
-    category ? differs(category, defaultSafety) : Object.hasOwn(edits, path) ? edits[path] !== null : stored.includes(path);
-  const sections = settingsSections.map((s) => ({ ...s, fields: s.fields.map((f) => ({ ...f, path: s.id === "resolver" ? s.id : s.id + "." + f.key })) }));
+  function modified({ path, category }: { path: string; category?: keyof SafetySettings }) {
+    if (category) return differs(category, defaultSafety);
+    if (Object.hasOwn(edits, path)) return edits[path] !== null;
+    return stored.includes(path);
+  }
+  const sections = settingsSections.map((s) => ({
+    ...s,
+    fields: s.fields.map((f) => ({ ...f, path: s.id === "resolver" ? s.id : s.id + "." + f.key })),
+  }));
 
   useLayoutEffect(() => {
     if (section) document.getElementById("settings-" + section)?.scrollIntoView({ block: "start" });
@@ -143,7 +305,7 @@ export function SystemSettings({ ctx, section }: { ctx: Omit<DetailProps, "nameD
     .filter((f) => (f.path !== "crosscheck.group" || enabled) && modified(f)).length;
   function update(key: string, next: Change) {
     const changes = { ...edits };
-    if (stored.includes(key) ? String(next) === read(settings, key) : next === null) Reflect.deleteProperty(changes, key);
+    if (stored.includes(key) ? String(next) === readSettingValue(settings, key) : next === null) Reflect.deleteProperty(changes, key);
     else changes[key] = next;
     if (key === "crosscheck.enabled" && !next) {
       if (!stored.includes("crosscheck.group")) Reflect.deleteProperty(changes, "crosscheck.group");
@@ -152,37 +314,25 @@ export function SystemSettings({ ctx, section }: { ctx: Omit<DetailProps, "nameD
     }
     setEdits(changes);
   }
-  function apply() {
+  function validateGroupSelections() {
     const second = edits["crosscheck.group"] === undefined ? settings.crosscheck?.group : edits["crosscheck.group"];
     // A saved, paused group must not prevent changes to unrelated settings.
-    if (enabled && !(pause && second === settings.crosscheck?.group) && !independent.some((g) => g.id === second))
+    if (enabled && !(pause && second === settings.crosscheck?.group) && !independent.some((g) => g.id === second)) {
       throw Error("Choose an independent encrypted upstream group for cross-checks.");
-    const audit = edits["dnssec.group"] === undefined ? settings.dnssec?.group : edits["dnssec.group"] ?? read(defaults, "dnssec.group");
-    if (audit && !encrypted.some((g) => g.id === audit))
+    }
+    const audit = edits["dnssec.group"] === undefined
+      ? settings.dnssec?.group
+      : edits["dnssec.group"] ?? readSettingValue(defaults, "dnssec.group");
+    if (audit && !encrypted.some((g) => g.id === audit)) {
       throw Error("Choose an encrypted group accessible to Core for the DNSSEC audit.");
-    if (edits.resolver && !encrypted.some((g) => g.id === edits.resolver))
+    }
+    if (edits.resolver && !encrypted.some((g) => g.id === edits.resolver)) {
       throw Error("Choose an encrypted upstream group accessible to Core.");
-    const patch: Record<string, Record<string, unknown>> = {};
-    for (const { id, fields } of sections)
-      for (const { path, key, type } of fields) {
-        const edit = edits[path];
-        if (edit === undefined || path === "resolver") continue;
-        if (type === "duration" && edit !== null) {
-          const seconds = parseDuration(String(edit));
-          if (seconds === null || !Number.isInteger(seconds) || seconds < 60 || seconds > 30 * 86400)
-            throw Error("Enter an audit repeat interval from 1m to 30d, for example 72h.");
-        }
-        const value = edit === null ? null : type === "days" ? `${edit}d` : type ? edit : Number(edit);
-        const group = (patch[id] ??= {});
-        // The demo API still exposes one duration per record type. Keep its count limits independent.
-        if (id === "retention" && key === "query_logs") {
-          for (const field of Object.keys(settings.retention ?? {})) {
-            if (field !== "feed_checks" && field !== "raw_downloads_previous") group[field] = value;
-          }
-        } else if (key === "audit.enabled") group.audit = { enabled: value };
-        else group[key] = value;
-      }
-    if (!enabled && patch.crosscheck) patch.crosscheck.group = null;
+    }
+  }
+  function apply() {
+    validateGroupSelections();
+    const patch = buildSettingsPatch(sections, edits, Object.keys(settings.retention ?? {}), enabled);
     demo.saveSettings(patch, safety, edits.resolver as string | null | undefined);
     setEdits({});
     changed("Changes saved");
@@ -224,74 +374,44 @@ export function SystemSettings({ ctx, section }: { ctx: Omit<DetailProps, "nameD
                 DNS answers.
               </p>
             )}
-            {fields.map(({ label, path, type, min, max, category, includes, help }) => {
-              if (category) {
-                const select = (ids: string[]) => setSafety({ ...safety, [category]: ids });
+            {fields.map((field) => {
+              if (field.category) {
+                const category = field.category;
                 return (
-                  <InheritedField
-                    key={path}
-                    inline
-                    label={label}
-                    baseline={
-                      references
-                        .filter((b) => defaultSafety[category].includes(b.id))
-                        .map((b) => b.name)
-                        .join(", ") || "Off"
-                    }
-                    reset={differs(category, defaultSafety) ? () => select(defaultSafety[category]) : undefined}
-                  >
-                    <MembershipChoices
-                      title={label + " reference bundles"}
-                      options={references}
-                      selected={safety[category]}
-                      select={select}
-                      edited={differs(category, data.safety)}
-                      summary={safety[category].length ? undefined : "Off"}
-                    />
-                  </InheritedField>
+                  <SafetyFieldRow
+                    key={field.path}
+                    category={category}
+                    label={field.label}
+                    references={references}
+                    safety={safety}
+                    savedSafety={data.safety}
+                    onSelect={(ids) => setSafety({ ...safety, [category]: ids })}
+                  />
                 );
               }
-              const edited = Object.hasOwn(edits, path);
-              const baseline = read(defaults, path);
-              const value = edited ? String(edits[path] ?? baseline) : read(settings, path);
+              const edited = Object.hasOwn(edits, field.path);
+              const baseline = readSettingValue(defaults, field.path);
+              const value = edited ? String(edits[field.path] ?? baseline) : readSettingValue(settings, field.path);
               return (
                 <InheritedField
-                  key={path}
-                  label={label}
+                  key={field.path}
+                  label={field.label}
                   inline
-                  baseline={path === "resolver" ? "Use system DNS" : baseline}
-                  description={includes}
-                  help={help}
-                  reset={modified({ path }) ? () => update(path, null) : undefined}
+                  baseline={field.path === "resolver" ? "Use system DNS" : baseline}
+                  description={field.includes}
+                  help={field.help}
+                  reset={modified(field) ? () => update(field.path, null) : undefined}
                 >
-                  {type === "toggle" ? (
-                    <Toggle inline label={label} value={value === "true"} onChange={(v) => update(path, v)} edited={edited} />
-                  ) : type === "group" ? (
-                    <Choice
-                      label={label}
-                      inherited={id === "crosscheck" ? "Select a group" : undefined}
-                      options={[
-                        ...(id === "resolver" ? [["system", "Use system DNS"] as [string, string]] : []),
-                        ...data.groups.map((g): [string, string] => [g.id, g.name]),
-                      ]}
-                      unavailable={(group) => unavailable(group, id === "crosscheck")}
-                      create={{ page: "groups", open: ctx.createDependency, encrypted: true, independent: id === "crosscheck" }}
-                      value={value}
-                      onChange={(v) => update(path, id === "resolver" && v === "system" ? null : v)}
-                      edited={edited}
-                    />
-                  ) : (
-                    <SettingInput
-                      aria-label={label}
-                      type={type === "duration" ? "text" : "number"}
-                      min={type === "duration" ? undefined : min ?? 1}
-                      max={max}
-                      required
-                      value={value}
-                      onChange={(e) => update(path, e.target.value)}
-                      {...editMark(edited)}
-                    />
-                  )}
+                  <SettingFieldControl
+                    sectionId={id}
+                    field={field}
+                    value={value}
+                    edited={edited}
+                    groups={data.groups}
+                    unavailable={unavailable}
+                    createDependency={ctx.createDependency}
+                    onUpdate={(next) => update(field.path, next)}
+                  />
                 </InheritedField>
               );
             })}

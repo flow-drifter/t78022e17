@@ -1,14 +1,14 @@
 import { Fragment, useState } from "react";
 import { timestamp } from "./time";
 import { nextRuns } from "../src/lib/cron";
-import { Choice, editMark } from "./shared";
+import { Choice, editMark, type ChoiceOption } from "./shared";
 
-const intervals: [string, string][] = [
-  ["*/15 * * * *", "Every 15 minutes"],
-  ["*/30 * * * *", "Every 30 minutes"],
-  ["0 * * * *", "Every hour"],
-  ["0 */6 * * *", "Every 6 hours"],
-  ["0 */12 * * *", "Every 12 hours"],
+const intervals: ChoiceOption[] = [
+  { value: "*/15 * * * *", label: "Every 15 minutes" },
+  { value: "*/30 * * * *", label: "Every 30 minutes" },
+  { value: "0 * * * *", label: "Every hour" },
+  { value: "0 */6 * * *", label: "Every 6 hours" },
+  { value: "0 */12 * * *", label: "Every 12 hours" },
 ];
 const weekdays = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 const date = new Intl.DateTimeFormat("en-GB", {
@@ -43,13 +43,18 @@ export function Schedule({
   function selection() {
     if (trigger && trigger !== "Cron") return trigger;
     if (manual === value) return "custom";
-    if (intervals.some(([id]) => id === cron)) return cron;
+    if (intervals.some((opt) => opt.value === cron)) return cron;
     if (!timed) return "custom";
     return timed[3] === "*" ? "daily" : "weekly";
   }
   const mode = selection();
-  const options: [string, string][] = [...intervals, ["daily", "Daily"], ["weekly", "Weekly"], ["custom", "Custom cron"]];
-  if (trigger) options.unshift(["Dynamic", "Dynamic"], ["SQS", "SQS"]);
+  const options: ChoiceOption[] = [
+    ...intervals,
+    { value: "daily", label: "Daily" },
+    { value: "weekly", label: "Weekly" },
+    { value: "custom", label: "Custom cron" },
+  ];
+  if (trigger) options.unshift({ value: "Dynamic", label: "Dynamic" }, { value: "SQS", label: "SQS" });
   const runs = scheduled ? nextRuns(cron, 2) : null;
   function setTime(time: string, weekday: string) {
     if (!time) return;
@@ -76,7 +81,7 @@ export function Schedule({
             <Choice
               label="Run on"
               value={day}
-              options={weekdays.map((name, i) => [String(i), name])}
+              options={weekdays.map((name, i) => ({ value: String(i), label: name }))}
               onChange={(d) => setTime(at, d)}
             />
           )}
@@ -105,14 +110,27 @@ export function Schedule({
         />
       )}
       {scheduled && (
-        <small role="status" className={runs ? "muted" : "red"}>
-          {!runs
-            ? "Use five fields in UTC, e.g. 0 4 * * *"
-            : runs.length
-              ? <>Next {runs.map((d, i) => <Fragment key={+d}>{i > 0 && " · "}{timestamp(+d, date.format(d).replace(",", ""))}</Fragment>)} UTC</>
-              : "No runs in the next two years."}
-        </small>
+        <output className={runs ? "muted" : "red"}>
+          {scheduleStatusMessage(runs)}
+        </output>
       )}
     </div>
+  );
+}
+
+function scheduleStatusMessage(runs: Date[] | null) {
+  if (!runs) return "Use five fields in UTC, e.g. 0 4 * * *";
+  if (!runs.length) return "No runs in the next two years.";
+  return (
+    <>
+      Next{" "}
+      {runs.map((d, i) => (
+        <Fragment key={+d}>
+          {i > 0 && " · "}
+          {timestamp(+d, date.format(d).replace(",", ""))}
+        </Fragment>
+      ))}{" "}
+      UTC
+    </>
   );
 }

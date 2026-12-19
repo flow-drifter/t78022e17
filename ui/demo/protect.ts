@@ -127,26 +127,61 @@ function trialResults(s: DemoState, q: URLSearchParams, span: number, now: numbe
   };
 }
 
+function trialStepSeconds(span: number) {
+  if (span <= 3600) return 60;
+  if (span <= 21_600) return 300;
+  if (span <= 86_400) return 900;
+  return 3600;
+}
+
+function recordTrialPoint(
+  lines: Map<string, { profile: string; bundle: string; points: [number, number][] }>,
+  profile: string | null | undefined,
+  bundle: string,
+  bucket: number,
+  start: number,
+  step: number,
+  n: number,
+) {
+  const key = `${String(profile)}\n${bundle}`;
+  let line = lines.get(key);
+  if (!line) {
+    line = {
+      profile: profile ?? "",
+      bundle,
+      points: Array.from({ length: n }, (_, k): [number, number] => [start + k * step, 0]),
+    };
+    lines.set(key, line);
+  }
+  const point = line.points[bucket];
+  if (point) point[1] += 1;
+}
+
 /** `trial_would_block`: one line per profile and bundle on trial, counted when each query happened. */
 function trialMetric(s: DemoState, q: URLSearchParams, span: number, now: number) {
-  const step = span <= 3600 ? 60 : span <= 21_600 ? 300 : span <= 86_400 ? 900 : 3600;
+  const step = trialStepSeconds(span);
   const start = Math.floor((now / 1000 - span) / step) * step;
   const n = Math.ceil(span / step);
-  const edge = q.get("edge");
+  const rawEdge = q.get("edge");
+  const edge = rawEdge && rawEdge !== "all" ? rawEdge : null;
   const lines = new Map<string, { profile: string; bundle: string; points: [number, number][] }>();
   for (const r of s.logs) {
-    if (edge && edge !== "all" && r.edge !== edge) continue;
+    if (edge && r.edge !== edge) continue;
     const i = Math.floor((Date.parse(r.ts) / 1000 - start) / step);
     if (i < 0 || i >= n) continue;
     for (const w of wouldBlocks(s, r)) {
-      const key = `${r.profile}\n${w.bundle}`;
-      const line = lines.get(key) ?? { profile: r.profile ?? "", bundle: w.bundle, points: Array.from({ length: n }, (_, k): [number, number] => [start + k * step, 0]) };
-      const point = line.points[i];
-      if (point) point[1] += 1;
-      lines.set(key, line);
+      recordTrialPoint(lines, r.profile, w.bundle, i, start, step, n);
     }
   }
-  return { step_s: step, series: [...lines.values()].map((l) => ({ name: "trial_would_block", labels: { profile: l.profile, bundle: l.bundle }, edge: edge && edge !== "all" ? edge : null, points: l.points })) };
+  return {
+    step_s: step,
+    series: [...lines.values()].map((l) => ({
+      name: "trial_would_block",
+      labels: { profile: l.profile, bundle: l.bundle },
+      edge,
+      points: l.points,
+    })),
+  };
 }
 
 const refused = (issues: { field?: string; code: string; message: string }[], profile: string): Answer => ({
