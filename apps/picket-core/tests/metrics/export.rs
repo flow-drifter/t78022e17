@@ -303,6 +303,9 @@ const NOT_METRICS: &[&str] = &[
     "unifi_hint",
     // UniFi network policies as applied: read directly from the edge's heartbeat, not a series.
     "unifi_networks",
+    // Positive external health check reports (#991): stored in `edge_external_health` and shown in
+    // the edge's status (`EdgeStatusView.external_health`), not a series.
+    "external_health",
 ];
 
 /// Heartbeat fields core records under a series name of its own (A-15): the host's values, the
