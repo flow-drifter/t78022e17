@@ -1041,17 +1041,25 @@ export function PanelAction({
   submitDisabled,
   icon,
   onOpen,
+  onOpenChange,
 }: ActionProps & { compact?: boolean; submitDisabled?: boolean; onOpen?: () => void }) {
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+
+  function setPanelOpen(next: boolean) {
+    if (next === open) return;
+    if (next) onOpen?.();
+    setOpen(next);
+    onOpenChange?.(next);
+  }
+
   return (
     <Dialog.Root
       open={open}
       disablePointerDismissal
       onOpenChange={(next) => {
         if (busy && !next) return;
-        if (next) onOpen?.();
-        setOpen(next);
+        setPanelOpen(next);
       }}
     >
       <ActionHint hint={hint}>
@@ -1076,13 +1084,13 @@ export function PanelAction({
                 submit={submit}
                 submitDisabled={submitDisabled}
                 cancel={() => {
-                  if (!busy) setOpen(false);
+                  if (!busy) setPanelOpen(false);
                 }}
                 apply={async () => {
                   setBusy(true);
                   try {
                     await apply();
-                    setOpen(false);
+                    setPanelOpen(false);
                   } finally {
                     setBusy(false);
                   }

@@ -1,0 +1,587 @@
+// Regression tests for live feed imports (latest-input invalidation, reverse completion order,
+// switching to pasted text, cancelling, and error isolation) and the manual file editor (first
+// save on a new manual feed with expected 404, real load errors, and 409 version conflicts).
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import { qk } from "@/api/queries/keys";
+import { makeQueryClient } from "@/lib/query-client";
+import fixtures from "@/test/fixtures/core.json";
+import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
+import { LiveApp } from "./app";
+
+function renderLive(path: string) {
+  window.history.replaceState(null, "", path);
+  const qc = makeQueryClient({ retry: false });
+  return { qc, ...render(<LiveApp queryClient={qc} />) };
+}
+
+function deferredFile(name: string, content: string) {
+  let resolveGate!: () => void;
+  let rejectGate!: (err: Error) => void;
+  const gate = new Promise<void>((resolve, reject) => {
+    resolveGate = resolve;
+    rejectGate = reject;
+  });
+  const file = new File([content], name, { type: "text/plain" });
+  const origSlice = file.slice.bind(file);
+  vi.spyOn(file, "slice").mockImplementation((...args) => {
+    const blob = origSlice(...args);
+    const origText = blob.text.bind(blob);
+    vi.spyOn(blob, "text").mockImplementation(async () => {
+      await gate;
+      return origText();
+    });
+    return blob;
+  });
+  return {
+    file,
+    resolve: () => resolveGate(),
+    reject: (message: string) => rejectGate(new Error(message)),
+  };
+}
+
+async function flushMicrotasks() {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  });
+}
+
+async function readCallBodyText(call: Call | undefined): Promise<string> {
+  if (!call) return "";
+  if (typeof call.body === "string") return call.body;
+  if (call.body instanceof Blob) return await call.body.text();
+  return "";
+}
+
+function manualFeedRoutes(id: string, name: string) {
+  return [
+    {
+      method: "GET" as const,
+      path: "/feeds",
+      body: {
+        items: [{ id, name, format: "adblock", category: "mixed", enabled: true }],
+        next_cursor: null,
+      },
+    },
+    { method: "GET" as const, path: "/feed-status", body: { items: [], next_cursor: null } },
+    {
+      method: "GET" as const,
+      path: `/feeds/${id}/status`,
+      body: { ...fixtures["/feeds/manual-block/status"], feed: id, name },
+    },
+    { method: "GET" as const, path: `/feeds/${id}/summaries`, body: [] },
+    { method: "GET" as const, path: `/feeds/${id}/entries`, body: { items: [], next_cursor: null } },
+    { method: "GET" as const, path: "/bundles", body: { items: [], next_cursor: null } },
+    { method: "GET" as const, path: "/profiles", body: { items: [], next_cursor: null } },
+  ];
+}
+
+async function reopenManualEditor(beforeReopen: () => void) {
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  await waitFor(() => {
+    expect(screen.queryByLabelText("Manual feed rules")).not.toBeInTheDocument();
+  });
+  beforeReopen();
+  fireEvent.click(screen.getByRole("button", { name: "Edit file" }));
+}
+
+function manualFileReply(file: { content: string; version: string } | null) {
+  if (!file) {
+    return reply(404, { error: { code: "not_found", message: "the feed has no file yet" } });
+  }
+  return {
+    content: file.content,
+    version: file.version,
+    saved_at: "2026-12-19T12:00:00Z",
+    size: file.content.length,
+  };
+}
+
+async function expectConflictAndLoadLatest(
+  textarea: HTMLTextAreaElement,
+  draftValue: string,
+  remoteVersion: string,
+  remoteContent: string,
+) {
+  expect(await screen.findByText(new RegExp(`the file changed \\(version ${remoteVersion}\\)`, "i"))).toBeInTheDocument();
+  expect(await screen.findByText("File changed elsewhere")).toBeInTheDocument();
+  // Operator's draft stays intact until they choose Load latest.
+  expect(textarea.value).toBe(draftValue);
+
+  fireEvent.click(screen.getByRole("button", { name: "Load latest" }));
+  await waitFor(() => {
+    expect(textarea.value).toBe(remoteContent);
+    expect(screen.queryByText("File changed elsewhere")).not.toBeInTheDocument();
+  });
+}
+
+function submitImportButton(): HTMLButtonElement {
+  const buttons = screen.getAllByRole<HTMLButtonElement>("button", { name: "Import" });
+  return buttons.at(-1)!;
+}
+
+async function openNewFeedImport(importedFeedId = "imported", extraRoutes: Route[] = []) {
+  const api = mockApi([
+    { method: "GET", path: "/feeds", body: { items: [], next_cursor: null } },
+    { method: "GET", path: "/feed-status", body: { items: [], next_cursor: null } },
+    ...extraRoutes,
+    {
+      method: "POST",
+      path: "/feeds/import",
+      body: { feed: importedFeedId, created: true, mode: "replace", added: 1, removed: 0, unchanged: 0, errors: 0 },
+    },
+  ]);
+
+  renderLive("/feeds");
+  fireEvent.click(await screen.findByRole("button", { name: "Import feed" }));
+  return {
+    api,
+    fileInput: screen.getByLabelText<HTMLInputElement>("Import file"),
+    textarea: screen.getByLabelText<HTMLTextAreaElement>("Import content"),
+  };
+}
+
+describe("live feed import input invalidation and latest-choice semantics (#1065)", () => {
+  it("invalidates a prior file immediately while a second file is inspecting and blocks saving stale content after failure", async () => {
+    const { api, fileInput, textarea } = await openNewFeedImport("imported", [
+      {
+        method: "GET",
+        path: "/settings",
+        pure: true,
+        body: {
+          version: "v1",
+          stored: ["feeds"],
+          release_keys: [],
+          settings: { feeds: { max_download_mib: 1 } },
+          lanca: { zones: ["home.arpa"], fingerprint: "SHA256:test", clock_synced: true, listeners: [] },
+        },
+      },
+    ]);
+
+    const first = new File(["||first.example^\n"], "first.txt", { type: "text/plain" });
+    fireEvent.change(fileInput, { target: { files: [first] } });
+
+    expect(await screen.findByText(/Detected input:.*first\.txt/)).toBeInTheDocument();
+    expect(submitImportButton()).toBeEnabled();
+
+    // Selecting a second slow file must immediately invalidate `first.txt` so it cannot be submitted.
+    const second = deferredFile("second.txt", "||second.example^\n");
+    fireEvent.change(fileInput, { target: { files: [second.file] } });
+
+    expect(screen.getByText("Reading file…")).toBeInTheDocument();
+    expect(screen.queryByText(/first\.txt/)).not.toBeInTheDocument();
+    expect(submitImportButton()).toBeDisabled();
+
+    // Failing the second file must leave no stale prior file eligible for import.
+    second.reject("could not read second.txt");
+    expect(await screen.findByText("could not read second.txt")).toBeInTheDocument();
+    expect(screen.queryByText("Reading file…")).not.toBeInTheDocument();
+    expect(submitImportButton()).toBeDisabled();
+    expect(api.calls.filter((c) => c.method === "POST" && c.path === "/feeds/import")).toHaveLength(0);
+
+    // Selecting an oversized file after valid pasted text also invalidates the pasted text.
+    fireEvent.change(textarea, { target: { value: "||pasted-valid.example^\n" } });
+    expect(submitImportButton()).toBeEnabled();
+
+    const oversized = new File(["x".repeat(1024 * 1024 + 64)], "huge.txt", { type: "text/plain" });
+    fireEvent.change(fileInput, { target: { files: [oversized] } });
+
+    expect(await screen.findByText(/core takes at most/i)).toBeInTheDocument();
+    expect(textarea.value).toBe("");
+    expect(submitImportButton()).toBeDisabled();
+    expect(api.calls.filter((c) => c.method === "POST" && c.path === "/feeds/import")).toHaveLength(0);
+  });
+
+  it("ignores out-of-order earlier completions, keeps the reading note on the latest file, and imports the latest choice", async () => {
+    const { api, fileInput } = await openNewFeedImport("latest-list");
+    const first = deferredFile("first.txt", "||first.example^\n");
+    const second = deferredFile("second.txt", "||second.example^\n");
+
+    fireEvent.change(fileInput, { target: { files: [first.file] } });
+    fireEvent.change(fileInput, { target: { files: [second.file] } });
+
+    // First completes while second is still reading: reading indicator must remain and first must be ignored.
+    first.resolve();
+    await flushMicrotasks();
+    expect(screen.getByText("Reading file…")).toBeInTheDocument();
+    expect(screen.queryByText(/first\.txt/)).not.toBeInTheDocument();
+    expect(submitImportButton()).toBeDisabled();
+
+    // Second completes: now ready with second.txt.
+    second.resolve();
+    expect(await screen.findByText(/Detected input:.*second\.txt/)).toBeInTheDocument();
+    expect(screen.queryByText("Reading file…")).not.toBeInTheDocument();
+    expect(submitImportButton()).toBeEnabled();
+
+    // Reverse completion order: third starts slow, fourth finishes first, then third settles late.
+    const third = deferredFile("third.txt", "||third.example^\n");
+    const fourth = new File(["||fourth.example^\n"], "fourth.txt", { type: "text/plain" });
+    fireEvent.change(fileInput, { target: { files: [third.file] } });
+    expect(submitImportButton()).toBeDisabled();
+    fireEvent.change(fileInput, { target: { files: [fourth] } });
+
+    expect(await screen.findByText(/Detected input:.*fourth\.txt/)).toBeInTheDocument();
+    expect(submitImportButton()).toBeEnabled();
+
+    third.resolve();
+    await flushMicrotasks();
+    expect(screen.getByText(/Detected input:.*fourth\.txt/)).toBeInTheDocument();
+    expect(screen.queryByText(/third\.txt/)).not.toBeInTheDocument();
+
+    fireEvent.click(submitImportButton());
+    await waitFor(() => {
+      expect(api.calls.some((c) => c.method === "POST" && c.path === "/feeds/import")).toBe(true);
+    });
+    const post = api.calls.find((c) => c.method === "POST" && c.path === "/feeds/import");
+    expect(await readCallBodyText(post)).toBe("||fourth.example^\n");
+  });
+
+  it("keeps pasted text when a prior slow file later resolves or fails, and imports the pasted text", async () => {
+    const { api, fileInput, textarea } = await openNewFeedImport("pasted-list");
+
+    // Start slow file 1, switch to pasted text, then let slow file 1 resolve late.
+    const slowSuccess = deferredFile("late-ok.txt", "||late-file.example^\n");
+    fireEvent.change(fileInput, { target: { files: [slowSuccess.file] } });
+    expect(screen.getByText("Reading file…")).toBeInTheDocument();
+
+    fireEvent.change(textarea, { target: { value: "||pasted-one.example^\n" } });
+    expect(screen.queryByText("Reading file…")).not.toBeInTheDocument();
+    expect(submitImportButton()).toBeEnabled();
+
+    slowSuccess.resolve();
+    await flushMicrotasks();
+    expect(textarea.value).toBe("||pasted-one.example^\n");
+    expect(screen.queryByText(/late-ok\.txt/)).not.toBeInTheDocument();
+
+    // Start slow file 2, switch to pasted text, then let slow file 2 reject late.
+    const slowFailure = deferredFile("late-fail.txt", "||fail.example^\n");
+    fireEvent.change(fileInput, { target: { files: [slowFailure.file] } });
+    expect(submitImportButton()).toBeDisabled();
+
+    fireEvent.change(textarea, { target: { value: "||pasted-final.example^\n" } });
+    expect(submitImportButton()).toBeEnabled();
+
+    slowFailure.reject("stale read failure");
+    await flushMicrotasks();
+    expect(textarea.value).toBe("||pasted-final.example^\n");
+    expect(screen.queryByText("stale read failure")).not.toBeInTheDocument();
+    expect(submitImportButton()).toBeEnabled();
+
+    fireEvent.click(submitImportButton());
+    await waitFor(() => {
+      expect(api.calls.some((c) => c.method === "POST" && c.path === "/feeds/import")).toBe(true);
+    });
+    const post = api.calls.find((c) => c.method === "POST" && c.path === "/feeds/import");
+    expect(await readCallBodyText(post)).toBe("||pasted-final.example^\n");
+  });
+
+  it("ignores late completions after clearing the file input or cancelling and reopening the panel", async () => {
+    await openNewFeedImport();
+
+    // 1. Clearing the file input cancels the reading state and ignores late completion.
+    const cleared = deferredFile("cleared.txt", "||cleared.example^\n");
+    fireEvent.change(screen.getByLabelText("Import file"), { target: { files: [cleared.file] } });
+    expect(screen.getByText("Reading file…")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("Import file"), { target: { files: [] } });
+    expect(screen.queryByText("Reading file…")).not.toBeInTheDocument();
+    expect(submitImportButton()).toBeDisabled();
+
+    cleared.resolve();
+    await flushMicrotasks();
+    expect(screen.queryByText(/cleared\.txt/)).not.toBeInTheDocument();
+    expect(submitImportButton()).toBeDisabled();
+
+    // 2. Cancelling while inspecting prevents late completion from populating the reopened panel.
+    const cancelledOk = deferredFile("cancelled-ok.txt", "||cancelled.example^\n");
+    fireEvent.change(screen.getByLabelText("Import file"), { target: { files: [cancelledOk.file] } });
+    expect(screen.getByText("Reading file…")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => {
+      expect(screen.queryByLabelText("Import file")).not.toBeInTheDocument();
+    });
+
+    // Reopen before the cancelled file settles, then resolve it.
+    fireEvent.click(screen.getByRole("button", { name: "Import feed" }));
+    expect(await screen.findByLabelText("Import file")).toBeInTheDocument();
+    expect(submitImportButton()).toBeDisabled();
+
+    cancelledOk.resolve();
+    await flushMicrotasks();
+    expect(screen.queryByText(/cancelled-ok\.txt/)).not.toBeInTheDocument();
+    expect(submitImportButton()).toBeDisabled();
+
+    // 3. Closing via the header close button while inspecting ignores late rejection too.
+    const cancelledErr = deferredFile("cancelled-err.txt", "||err.example^\n");
+    fireEvent.change(screen.getByLabelText("Import file"), { target: { files: [cancelledErr.file] } });
+    expect(screen.getByText("Reading file…")).toBeInTheDocument();
+
+    const closeButtons = screen.getAllByRole("button", { name: "Close details" });
+    fireEvent.click(closeButtons.at(-1)!);
+    await waitFor(() => {
+      expect(screen.queryByLabelText("Import file")).not.toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Import feed" }));
+    expect(await screen.findByLabelText("Import file")).toBeInTheDocument();
+
+    cancelledErr.reject("late cancel error");
+    await flushMicrotasks();
+    expect(screen.queryByText("late cancel error")).not.toBeInTheDocument();
+    expect(submitImportButton()).toBeDisabled();
+  });
+
+  it("waits for an existing manual feed's file version refetch before enabling Import", async () => {
+    let releaseVersion!: () => void;
+    const versionGate = new Promise<void>((resolve) => {
+      releaseVersion = resolve;
+    });
+
+    const api = mockApi([
+      ...manualFeedRoutes("manual-ver", "Manual ver"),
+      {
+        method: "GET",
+        path: "/feeds/manual-ver/file",
+        body: async () => {
+          await versionGate;
+          return {
+            content: "||old.example^\n",
+            version: "ver-fresh",
+            saved_at: "2026-12-19T12:00:00Z",
+            size: 15,
+          };
+        },
+      },
+      {
+        method: "POST",
+        path: "/feeds/manual-ver/import",
+        body: { feed: "manual-ver", created: false, mode: "merge", added: 1, removed: 0, unchanged: 0, errors: 0 },
+      },
+    ]);
+
+    renderLive("/feeds/manual-ver/records");
+    fireEvent.click(await screen.findByRole("button", { name: "Import" }));
+
+    fireEvent.change(await screen.findByLabelText("Import content"), { target: { value: "||new.example^\n" } });
+    // File version is still loading, so Import stays disabled rather than sending a missing base_version.
+    expect(submitImportButton()).toBeDisabled();
+
+    releaseVersion();
+    await waitFor(() => expect(submitImportButton()).toBeEnabled());
+
+    fireEvent.click(submitImportButton());
+    await waitFor(() => {
+      const post = api.calls.find((c) => c.method === "POST" && c.path === "/feeds/manual-ver/import");
+      expect(post?.query.get("base_version")).toBe("ver-fresh");
+    });
+  });
+});
+
+describe("live manual file editor for new feeds, load errors, and version conflicts (#1065)", () => {
+  it("permits editing and saving a brand-new manual feed without a file (404), then sends base_version on subsequent saves", async () => {
+    let savedFile: { content: string; version: string } | null = null;
+
+    const api = mockApi([
+      ...manualFeedRoutes("manual-new", "Manual new"),
+      {
+        method: "GET",
+        path: "/feeds/manual-new/file",
+        body: () => manualFileReply(savedFile),
+      },
+      {
+        method: "PUT",
+        path: "/feeds/manual-new/file",
+        body: (call: Call) => {
+          const content = typeof call.body === "string" ? call.body : "";
+          const nextVersion = savedFile ? "ver-2" : "ver-1";
+          savedFile = { content, version: nextVersion };
+          return { version: nextVersion, saved_at: "2026-12-19T12:00:00Z", size: content.length };
+        },
+      },
+    ]);
+
+    renderLive("/feeds/manual-new/records");
+    fireEvent.click(await screen.findByRole("button", { name: "Edit file" }));
+
+    const textarea = await screen.findByLabelText<HTMLTextAreaElement>("Manual feed rules");
+    await waitFor(() => {
+      expect(textarea).toBeEnabled();
+    });
+    expect(textarea.value).toBe("");
+    expect(screen.queryByText("Could not load file")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Save file" })).toBeEnabled();
+
+    fireEvent.change(textarea, { target: { value: "||first-rule.example^\n" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save file" }));
+
+    expect(await screen.findByText("Feed file saved")).toBeInTheDocument();
+    const firstPut = api.calls.find((c) => c.method === "PUT" && c.path === "/feeds/manual-new/file");
+    expect(firstPut?.query.get("base_version")).toBeNull();
+    expect(firstPut?.body).toBe("||first-rule.example^\n");
+
+    // Reopen: loads the saved content and sends base_version on the second save.
+    fireEvent.click(screen.getByRole("button", { name: "Edit file" }));
+    const reloadedTextarea = await screen.findByLabelText<HTMLTextAreaElement>("Manual feed rules");
+    await waitFor(() => {
+      expect(reloadedTextarea).toBeEnabled();
+      expect(reloadedTextarea.value).toBe("||first-rule.example^\n");
+    });
+
+    fireEvent.change(reloadedTextarea, { target: { value: "||first-rule.example^\n||second-rule.example^\n" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save file" }));
+
+    await waitFor(() => {
+      const puts = api.calls.filter((c) => c.method === "PUT" && c.path === "/feeds/manual-new/file");
+      expect(puts).toHaveLength(2);
+      expect(puts[1]?.query.get("base_version")).toBe("ver-1");
+      expect(puts[1]?.body).toBe("||first-rule.example^\n||second-rule.example^\n");
+    });
+  });
+
+  it("keeps real load errors visible, blocks saving stale cached content on reopen failure, recovers on background refetch, and rejects unexpected 404s", async () => {
+    let mode: "500" | "ok" | "reopen-500" | "deleted-404" | "proxy-404" = "500";
+
+    mockApi([
+      ...manualFeedRoutes("manual-err", "Manual err"),
+      {
+        method: "GET",
+        path: "/feeds/manual-err/file",
+        body: () => {
+          if (mode === "500") {
+            return reply(500, { error: { code: "internal", message: "blob store unavailable" } });
+          }
+          if (mode === "reopen-500") {
+            return reply(500, { error: { code: "internal", message: "disk offline" } });
+          }
+          if (mode === "deleted-404") {
+            return reply(404, { error: { code: "not_found", message: 'no feed "manual-err"' } });
+          }
+          if (mode === "proxy-404") {
+            return reply(404, "not found");
+          }
+          return {
+            content: "||cached.example^\n",
+            version: "ver-1",
+            saved_at: "2026-12-19T12:00:00Z",
+            size: 18,
+          };
+        },
+      },
+    ]);
+
+    const { qc } = renderLive("/feeds/manual-err/records");
+    fireEvent.click(await screen.findByRole("button", { name: "Edit file" }));
+
+    expect(await screen.findByText("Could not load file")).toBeInTheDocument();
+    expect(screen.getByText("blob store unavailable")).toBeInTheDocument();
+    expect(screen.getByLabelText("Manual feed rules")).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Save file" })).toBeDisabled();
+
+    // Background refetch (e.g. invalidation or focus) after an initial 500 error unlocks the editor.
+    mode = "ok";
+    await act(async () => {
+      await qc.invalidateQueries({ queryKey: qk.manualFile("manual-err") });
+    });
+    const textarea = screen.getByLabelText<HTMLTextAreaElement>("Manual feed rules");
+    await waitFor(() => {
+      expect(textarea).toBeEnabled();
+      expect(textarea.value).toBe("||cached.example^\n");
+    });
+    expect(screen.queryByText("Could not load file")).not.toBeInTheDocument();
+
+    // Close and reopen while Core returns 500: cached content must NOT become editable or savable.
+    await reopenManualEditor(() => {
+      mode = "reopen-500";
+    });
+    expect(await screen.findByText("disk offline")).toBeInTheDocument();
+    expect(screen.getByLabelText<HTMLTextAreaElement>("Manual feed rules").value).toBe("");
+    expect(screen.getByLabelText("Manual feed rules")).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Save file" })).toBeDisabled();
+
+    // Retry button also recovers when Core responds again.
+    mode = "ok";
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => {
+      expect(screen.getByLabelText<HTMLTextAreaElement>("Manual feed rules")).toBeEnabled();
+      expect(screen.getByLabelText<HTMLTextAreaElement>("Manual feed rules").value).toBe("||cached.example^\n");
+    });
+
+    // Close and reopen when Core returns 404 for a deleted feed: must stay a real load error.
+    await reopenManualEditor(() => {
+      mode = "deleted-404";
+    });
+    expect(await screen.findByText('no feed "manual-err"')).toBeInTheDocument();
+    expect(screen.getByText("Could not load file")).toBeInTheDocument();
+    expect(screen.getByLabelText("Manual feed rules")).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Save file" })).toBeDisabled();
+
+    // An unexpected non-Core 404 (e.g. reverse proxy) must also stay a load error, not an empty new file.
+    await reopenManualEditor(() => {
+      mode = "proxy-404";
+    });
+    expect(await screen.findByText("Could not load file")).toBeInTheDocument();
+    expect(screen.getByLabelText("Manual feed rules")).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Save file" })).toBeDisabled();
+  });
+
+  it("keeps 409 version conflicts visible for new and existing manual feeds and recovers with Load latest", async () => {
+    let remoteFile: { content: string; version: string } | null = null;
+
+    const api = mockApi([
+      ...manualFeedRoutes("manual-conflict", "Manual conflict"),
+      {
+        method: "GET",
+        path: "/feeds/manual-conflict/file",
+        body: () => manualFileReply(remoteFile),
+      },
+      {
+        method: "PUT",
+        path: "/feeds/manual-conflict/file",
+        refuses: true,
+        body: (call: Call) => {
+          const base = call.query.get("base_version");
+          const current = remoteFile?.version ?? null;
+          if (base !== current) {
+            return reply(409, {
+              error: {
+                code: "conflict",
+                message: `the file changed (version ${current ?? "none"}); reload it and save again`,
+              },
+            });
+          }
+          const content = typeof call.body === "string" ? call.body : "";
+          const nextVersion = current ? `${current}-next` : "ver-1";
+          remoteFile = { content, version: nextVersion };
+          return { version: nextVersion, saved_at: "2026-12-19T12:00:00Z", size: content.length };
+        },
+      },
+    ]);
+
+    renderLive("/feeds/manual-conflict/records");
+    fireEvent.click(await screen.findByRole("button", { name: "Edit file" }));
+
+    // 1. Conflict on first save (started from 404, another writer created ver-remote-1 first).
+    const textarea = await screen.findByLabelText<HTMLTextAreaElement>("Manual feed rules");
+    await waitFor(() => expect(textarea).toBeEnabled());
+    fireEvent.change(textarea, { target: { value: "||my-draft.example^\n" } });
+
+    remoteFile = { content: "||remote-first.example^\n", version: "ver-remote-1" };
+    fireEvent.click(screen.getByRole("button", { name: "Save file" }));
+    await expectConflictAndLoadLatest(textarea, "||my-draft.example^\n", "ver-remote-1", "||remote-first.example^\n");
+
+    // 2. Conflict on existing version (ver-remote-1 -> ver-remote-2), then Load latest and save.
+    fireEvent.change(textarea, { target: { value: "||second-draft.example^\n" } });
+    remoteFile = { content: "||remote-second.example^\n", version: "ver-remote-2" };
+    fireEvent.click(screen.getByRole("button", { name: "Save file" }));
+    await expectConflictAndLoadLatest(textarea, "||second-draft.example^\n", "ver-remote-2", "||remote-second.example^\n");
+
+    fireEvent.change(textarea, { target: { value: "||remote-second.example^\n||merged.example^\n" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save file" }));
+
+    expect(await screen.findByText("Feed file saved")).toBeInTheDocument();
+    const lastPut = api.calls.filter((c) => c.method === "PUT" && c.path === "/feeds/manual-conflict/file").at(-1);
+    expect(lastPut?.query.get("base_version")).toBe("ver-remote-2");
+    expect(lastPut?.body).toBe("||remote-second.example^\n||merged.example^\n");
+  });
+});
