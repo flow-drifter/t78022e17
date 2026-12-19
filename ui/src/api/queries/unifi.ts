@@ -90,9 +90,7 @@ export function useUnifiWrites(
       unwrap(client.GET("/api/ui/v1/unifi/writes", { params: { query: edge ? { edge } : {} }, signal })),
     enabled: opts.enabled ?? true,
     refetchInterval:
-      opts.refetchInterval !== undefined
-        ? opts.refetchInterval
-        : (query) => (query.state.data?.some(isPendingControllerWrite) ? 3_000 : 30_000),
+      opts.refetchInterval ?? ((query) => (query.state.data?.some(isPendingControllerWrite) ? 3_000 : 30_000)),
   });
 }
 

@@ -42,7 +42,7 @@ export interface ResolvedWriteReceipt {
 
 function listAllNewerThan(writes: readonly WriteView[], write: WriteView): boolean {
   if (writes.length < MAX_WRITES_LISTED) return false;
-  const oldest = writes[writes.length - 1];
+  const oldest = writes.at(-1);
   if (!oldest) return false;
   const oldestMs = Date.parse(oldest.requested_at);
   const initialMs = Date.parse(write.requested_at);
@@ -104,7 +104,7 @@ export function useTrackedWriteReceipt(
   }, [current, writes, edgeUnifi, edgeOnline]);
 
   useEffect(() => {
-    if (!resolved || resolved.write.state !== "verified") return;
+    if (resolved?.write.state !== "verified") return;
     if (invalidatedRef.current.has(resolved.write.id)) return;
     invalidatedRef.current.add(resolved.write.id);
     const nonWrites = { queryKey: ["unifi"], predicate: (q: { queryKey: readonly unknown[] }) => q.queryKey[1] !== "writes" };
@@ -259,6 +259,382 @@ interface AcceptedProfileTarget {
   allowed: string[];
 }
 
+const PROFILE_COPY = {
+  device: {
+    capability: "tags",
+    noun: "device",
+    collection: "tags",
+    noneDefaultLabel: "No default tag",
+    defaultOptionLabel: "No default tag",
+    conflictError: "Choose a single default profile (or none / no default tag) to resolve the conflict before saving.",
+    queuedNotice: "Profile change queued for UniFi controller",
+  },
+  client: {
+    capability: "groups",
+    noun: "client",
+    collection: "groups",
+    noneDefaultLabel: "Network default",
+    defaultOptionLabel: "Network default (inherit)",
+    conflictError: "Choose a single default profile (or inherit/none) to resolve the conflict before saving.",
+    queuedNotice: "Client profile change queued for UniFi controller",
+  },
+} as const;
+
+const RENAME_COPY = {
+  device: {
+    label: "UniFi device name",
+    placeholder: "Leave blank to use model name",
+    queuedNotice: "UniFi device rename queued",
+    help: "Updates this device’s name on its gateway’s UniFi controller (leave blank to clear the custom name). The device may briefly re-provision.",
+  },
+  client: {
+    label: "UniFi client alias",
+    placeholder: "Leave blank to clear alias",
+    queuedNotice: "UniFi client rename queued",
+    help: "Updates this client’s alias on its gateway’s UniFi controller (leave blank to clear the alias).",
+  },
+} as const;
+
+function profileSectionTitle(kind: "client" | "device", isGateway: boolean): string {
+  if (isGateway) return "Gateway profile tags";
+  return kind === "device" ? "Device profile tags" : "Client profile assignment";
+}
+
+function resolveProfileDefault(value: string): string | null {
+  return value === CONFLICT_PROFILE || !value ? null : value;
+}
+
+function findInFlightProfileWrite(
+  writes: readonly WriteView[] | undefined,
+  edge: string,
+  generation: string,
+  mac: string | null | undefined,
+  edgeUnifi: UnifiEdgeStatus | undefined,
+  edgeOnline: boolean | undefined,
+): WriteView | undefined {
+  if (!mac || !writes) return undefined;
+  const lower = mac.toLowerCase();
+  return writes.find(
+    (w) =>
+      w.edge === edge &&
+      w.generation === generation &&
+      "set_profiles" in w.op &&
+      w.op.set_profiles.mac.toLowerCase() === lower &&
+      classifyUnifiWrite(w, writes, { edgeUnifi, edgeOnline }).inFlight,
+  );
+}
+
+function resolveProfileBaseline(
+  savedDefault: string,
+  savedAllowedNorm: string[],
+  accepted: AcceptedProfileTarget | null,
+  acceptedActive: boolean,
+  existingInFlight: WriteView | undefined,
+): { profile: string; allowed: string[] } {
+  if (acceptedActive && accepted) {
+    return { profile: accepted.profile, allowed: accepted.allowed };
+  }
+  if (existingInFlight && "set_profiles" in existingInFlight.op) {
+    const profile = existingInFlight.op.set_profiles.profile ?? "";
+    return {
+      profile,
+      allowed: normalizeAllowedProfiles(
+        existingInFlight.op.set_profiles.profile ?? null,
+        existingInFlight.op.set_profiles.allowed ?? [],
+      ),
+    };
+  }
+  return { profile: savedDefault, allowed: savedAllowedNorm };
+}
+
+function buildProfileOptions(
+  kind: "client" | "device",
+  selectedProfile: string,
+  profiles: readonly ProfileDef[],
+): { value: string; label: string }[] {
+  const options: { value: string; label: string }[] = [];
+  if (selectedProfile === CONFLICT_PROFILE) {
+    options.push({ value: CONFLICT_PROFILE, label: "Conflicting defaults (choose one)" });
+  }
+  options.push(
+    { value: "", label: PROFILE_COPY[kind].defaultOptionLabel },
+    { value: NONE_PROFILE, label: "None (refuse ordinary DNS)" },
+  );
+  for (const p of profiles) {
+    if (p.id && p.id !== NONE_PROFILE) {
+      options.push({ value: p.id, label: p.name || p.id });
+    }
+  }
+  return options;
+}
+
+function findInFlightRenameWrite(
+  writes: readonly WriteView[] | undefined,
+  kind: "client" | "device",
+  edge: string,
+  generation: string,
+  mac: string | null | undefined,
+  edgeUnifi: UnifiEdgeStatus | undefined,
+  edgeOnline: boolean | undefined,
+): WriteView | undefined {
+  if (!mac || !writes) return undefined;
+  const lower = mac.toLowerCase();
+  return writes.find((w) => {
+    if (w.edge !== edge || w.generation !== generation) return false;
+    const matches =
+      kind === "device"
+        ? "rename_device" in w.op && w.op.rename_device.mac.toLowerCase() === lower
+        : "rename_client" in w.op && w.op.rename_client.mac.toLowerCase() === lower;
+    return matches && classifyUnifiWrite(w, writes, { edgeUnifi, edgeOnline }).inFlight;
+  });
+}
+
+function resolveRenameBaseline(
+  savedName: string,
+  accepted: AcceptedRenameTarget | null,
+  acceptedActive: boolean,
+  existingInFlight: WriteView | undefined,
+): string {
+  if (acceptedActive && accepted) return accepted.name;
+  if (!existingInFlight) return savedName;
+  if ("rename_device" in existingInFlight.op) return existingInFlight.op.rename_device.name;
+  if ("rename_client" in existingInFlight.op) return existingInFlight.op.rename_client.name;
+  return savedName;
+}
+
+function toggleAllowedProfile(current: readonly string[], pid: string, checked: boolean): string[] {
+  return checked ? [...current, pid] : current.filter((x) => x !== pid);
+}
+
+function assertWriteReady(guard: WriteGuard, inFlight: boolean, inFlightMessage: string): void {
+  if (guard.blocked && guard.reason) {
+    throw new Error(guard.reason);
+  }
+  if (inFlight) {
+    throw new Error(inFlightMessage);
+  }
+}
+
+function useInventoryChangeSync(opts: {
+  sourceKey: string;
+  matchesAccepted: boolean;
+  hasDraft: boolean;
+  acceptedGeneration: string | undefined;
+  generation: string;
+  changedNotice: string;
+  onMatched: () => void;
+  onDraftReset: (notice: string) => void;
+  onClearAccepted: () => void;
+}) {
+  const [prevSource, setPrevSource] = useState(opts.sourceKey);
+  if (opts.sourceKey === prevSource) return;
+  setPrevSource(opts.sourceKey);
+  if (opts.matchesAccepted) {
+    opts.onMatched();
+    return;
+  }
+  if (opts.hasDraft) {
+    opts.onDraftReset(opts.changedNotice);
+  }
+  if (opts.acceptedGeneration && opts.acceptedGeneration !== opts.generation) {
+    opts.onClearAccepted();
+  }
+}
+
+function buildProfileWriteBody(opts: {
+  edge: string;
+  generation: string;
+  mac: string;
+  selectedProfile: string;
+  selectedAllowed: readonly string[];
+  conflictError: string;
+}): { body: WriteBody; desiredAllowed: string[] } {
+  if (opts.selectedProfile === CONFLICT_PROFILE) {
+    throw new Error(opts.conflictError);
+  }
+  const desiredProfile = opts.selectedProfile || null;
+  const desiredAllowed = normalizeAllowedProfiles(desiredProfile, opts.selectedAllowed);
+  return {
+    desiredAllowed,
+    body: {
+      edge: opts.edge,
+      generation: opts.generation,
+      op: {
+        set_profiles: {
+          mac: opts.mac,
+          profile: desiredProfile,
+          allowed: desiredAllowed,
+        },
+      },
+    },
+  };
+}
+
+function buildRenameWriteBody(opts: {
+  kind: "client" | "device";
+  edge: string;
+  generation: string;
+  mac: string;
+  name: string;
+}): WriteBody {
+  return {
+    edge: opts.edge,
+    generation: opts.generation,
+    op:
+      opts.kind === "device"
+        ? { rename_device: { mac: opts.mac, name: opts.name } }
+        : { rename_client: { mac: opts.mac, name: opts.name } },
+  };
+}
+
+function ProfileAssignmentHelp({ kind }: Readonly<{ kind: "client" | "device" }>) {
+  if (kind === "device") {
+    return (
+      <p>
+        Assign <code>Picket:Default:&lt;id&gt;</code> and <code>Picket:Allow:&lt;id&gt;</code> tags on this gateway’s
+        UniFi controller. Changes stay pending until confirmed by a complete read and activated on the gateway.
+      </p>
+    );
+  }
+  return (
+    <p>
+      Choosing a direct profile or <strong>None</strong> replaces the network’s inherited default and additional
+      profiles with <code>Picket:Default:&lt;id&gt;</code> on this gateway’s controller. Changes stay pending until
+      confirmed by the controller and activated on the gateway.
+    </p>
+  );
+}
+
+function WriteGuardAndInventoryNotices({
+  guard,
+  guardTitle,
+  inventoryNotice,
+}: Readonly<{
+  guard: WriteGuard;
+  guardTitle: string;
+  inventoryNotice: string;
+}>) {
+  return (
+    <>
+      {guard.blocked && guard.reason && (
+        <Note severity="warning" title={guardTitle}>
+          <p>{guard.reason}</p>
+        </Note>
+      )}
+      {inventoryNotice && (
+        <Note title="Inventory updated">
+          <p>{inventoryNotice}</p>
+        </Note>
+      )}
+    </>
+  );
+}
+
+function ProfileAllowedCheckboxes({
+  profiles,
+  selectedProfile,
+  selectedAllowed,
+  canEdit,
+  onToggle,
+}: Readonly<{
+  profiles: readonly ProfileDef[];
+  selectedProfile: string;
+  selectedAllowed: readonly string[];
+  canEdit: boolean;
+  onToggle: (pid: string, checked: boolean) => void;
+}>) {
+  const candidates = profiles.filter((p) => p.id && p.id !== NONE_PROFILE && p.id !== selectedProfile);
+  return (
+    <fieldset className="field">
+      <legend>Additional named DoH / DoT profiles</legend>
+      {candidates.map((p) => {
+        const pid = p.id as string;
+        return (
+          <label key={pid} className="row">
+            <input
+              type="checkbox"
+              checked={selectedAllowed.includes(pid)}
+              disabled={!canEdit}
+              onChange={(e) => onToggle(pid, e.target.checked)}
+            />
+            <span>
+              {escapeControl(p.name || pid)} (<code>Picket:Allow:{escapeControl(pid)}</code>)
+            </span>
+          </label>
+        );
+      })}
+    </fieldset>
+  );
+}
+
+function isProfileAcceptedMatch(
+  accepted: AcceptedProfileTarget | null,
+  generation: string,
+  savedDefault: string,
+  savedAllowedNorm: readonly string[],
+): boolean {
+  return (
+    accepted?.generation === generation &&
+    savedDefault === accepted.profile &&
+    sameStringList(savedAllowedNorm, accepted.allowed)
+  );
+}
+
+function isRenameAcceptedMatch(
+  accepted: AcceptedRenameTarget | null,
+  kind: "client" | "device",
+  generation: string,
+  savedName: string,
+): boolean {
+  if (accepted?.generation !== generation) return false;
+  return savedName === accepted.name || (kind === "device" && accepted.name === "");
+}
+
+function isAcceptedReceiptActive(
+  acceptedGeneration: string | undefined,
+  generation: string,
+  resolved: ResolvedWriteReceipt | null,
+): boolean {
+  return (
+    acceptedGeneration === generation &&
+    resolved !== null &&
+    isReceiptSuppressing(resolved.classified.kind)
+  );
+}
+
+function isProfileDraftDirty(
+  draft: ProfileDraft | null,
+  selectedProfile: string,
+  selectedAllowed: readonly string[],
+  baseline: { profile: string; allowed: readonly string[] },
+): boolean {
+  if (draft === null) return false;
+  return selectedProfile !== baseline.profile || !sameStringList(selectedAllowed, baseline.allowed);
+}
+
+function ConflictingDefaultProfilesNote({
+  savedProfiles,
+  noun,
+  collection,
+  noneDefaultLabel,
+}: Readonly<{
+  savedProfiles: readonly string[];
+  noun: string;
+  collection: string;
+  noneDefaultLabel: string;
+}>) {
+  if (savedProfiles.length <= 1) return null;
+  return (
+    <Note severity="warning" title="Conflicting default profiles">
+      <p>
+        This {noun} currently belongs to multiple <code>Picket:Default:*</code> {collection} (
+        {savedProfiles.map((p) => escapeControl(p)).join(", ")}). Choose one default profile, None, or{" "}
+        {noneDefaultLabel} before saving changes.
+      </p>
+    </Note>
+  );
+}
+
 export function UnifiProfileAssignmentSection({
   kind,
   isGateway = false,
@@ -289,196 +665,118 @@ export function UnifiProfileAssignmentSection({
   const { notify } = useLiveSession();
   const postWrite = usePostUnifiWrite();
   const tracked = useTrackedWriteReceipt(writes, edgeUnifi, edgeOnline);
+  const copy = PROFILE_COPY[kind];
 
   const hasDefaultConflict = savedProfiles.length > 1;
   const savedDefault = hasDefaultConflict ? CONFLICT_PROFILE : (savedProfiles[0] ?? "");
   const savedAllowedNorm = useMemo(
-    () => normalizeAllowedProfiles(savedDefault === CONFLICT_PROFILE ? null : savedDefault || null, savedAllowed),
+    () => normalizeAllowedProfiles(resolveProfileDefault(savedDefault), savedAllowed),
     [savedDefault, savedAllowed],
   );
   const sourceKey = `${generation}|${savedDefault}|${savedAllowedNorm.join(",")}`;
 
   const [draft, setDraft] = useState<ProfileDraft | null>(null);
   const [accepted, setAccepted] = useState<AcceptedProfileTarget | null>(null);
-  const [prevSource, setPrevSource] = useState(sourceKey);
   const [inventoryNotice, setInventoryNotice] = useState("");
 
-  if (sourceKey !== prevSource) {
-    setPrevSource(sourceKey);
-    const matchesAccepted =
-      accepted !== null &&
-      accepted.generation === generation &&
-      savedDefault === accepted.profile &&
-      sameStringList(savedAllowedNorm, accepted.allowed);
-    if (matchesAccepted) {
+  useInventoryChangeSync({
+    sourceKey,
+    matchesAccepted: isProfileAcceptedMatch(accepted, generation, savedDefault, savedAllowedNorm),
+    hasDraft: draft !== null,
+    acceptedGeneration: accepted?.generation,
+    generation,
+    changedNotice: "Controller inventory changed; fields were refreshed to the latest values.",
+    onMatched: () => {
       setDraft(null);
       setAccepted(null);
       setInventoryNotice("");
-    } else {
-      if (draft !== null) {
-        setDraft(null);
-        setInventoryNotice("Controller inventory changed; fields were refreshed to the latest values.");
-      }
-      if (accepted !== null && accepted.generation !== generation) {
-        setAccepted(null);
-      }
-    }
-  }
+    },
+    onDraftReset: (notice) => {
+      setDraft(null);
+      setInventoryNotice(notice);
+    },
+    onClearAccepted: () => setAccepted(null),
+  });
 
-  const existingInFlight = useMemo(() => {
-    if (!mac || !writes) return undefined;
-    const lower = mac.toLowerCase();
-    return writes.find(
-      (w) =>
-        w.edge === edge &&
-        w.generation === generation &&
-        "set_profiles" in w.op &&
-        w.op.set_profiles.mac.toLowerCase() === lower &&
-        classifyUnifiWrite(w, writes, { edgeUnifi, edgeOnline }).inFlight,
-    );
-  }, [writes, edge, generation, mac, edgeUnifi, edgeOnline]);
-
-  const activeReceipt = pickActiveReceipt(tracked.resolved, existingInFlight, writes, edgeUnifi, edgeOnline);
-
-  const acceptedActive =
-    accepted !== null &&
-    accepted.generation === generation &&
-    tracked.resolved !== null &&
-    isReceiptSuppressing(tracked.resolved.classified.kind);
-
-  let baselineProfile = savedDefault;
-  let baselineAllowed = savedAllowedNorm;
-  if (acceptedActive) {
-    baselineProfile = accepted.profile;
-    baselineAllowed = accepted.allowed;
-  } else if (existingInFlight && "set_profiles" in existingInFlight.op) {
-    baselineProfile = existingInFlight.op.set_profiles.profile ?? "";
-    baselineAllowed = normalizeAllowedProfiles(
-      existingInFlight.op.set_profiles.profile ?? null,
-      existingInFlight.op.set_profiles.allowed ?? [],
-    );
-  }
-
-  const selectedProfile = draft?.profile ?? baselineProfile;
-  const selectedAllowedRaw = draft?.allowed ?? baselineAllowed;
-  const selectedAllowed = normalizeAllowedProfiles(
-    selectedProfile === CONFLICT_PROFILE ? null : selectedProfile || null,
-    selectedAllowedRaw,
+  const existingInFlight = useMemo(
+    () => findInFlightProfileWrite(writes, edge, generation, mac, edgeUnifi, edgeOnline),
+    [writes, edge, generation, mac, edgeUnifi, edgeOnline],
   );
+  const activeReceipt = pickActiveReceipt(tracked.resolved, existingInFlight, writes, edgeUnifi, edgeOnline);
+  const acceptedActive = isAcceptedReceiptActive(accepted?.generation, generation, tracked.resolved);
+
+  const baseline = resolveProfileBaseline(savedDefault, savedAllowedNorm, accepted, acceptedActive, existingInFlight);
+  const selectedProfile = draft?.profile ?? baseline.profile;
+  const selectedAllowedRaw = draft?.allowed ?? baseline.allowed;
+  const selectedAllowed = normalizeAllowedProfiles(resolveProfileDefault(selectedProfile), selectedAllowedRaw);
 
   const guard = checkWriteGuard({
     edgeUnifi,
     statusError,
     generation,
-    capability: kind === "device" ? "tags" : "groups",
+    capability: copy.capability,
   });
   const inFlight = Boolean(activeReceipt?.classified.inFlight);
   const canEdit = Boolean(mac) && !guard.blocked && !inFlight;
-
-  const dirty =
-    draft !== null &&
-    (selectedProfile !== baselineProfile || !sameStringList(selectedAllowed, baselineAllowed));
-
-  const profileOptions = [
-    ...(selectedProfile === CONFLICT_PROFILE
-      ? [{ value: CONFLICT_PROFILE, label: "Conflicting defaults (choose one)" }]
-      : []),
-    { value: "", label: kind === "device" ? "No default tag" : "Network default (inherit)" },
-    { value: NONE_PROFILE, label: "None (refuse ordinary DNS)" },
-    ...profiles
-      .filter((p) => p.id && p.id !== NONE_PROFILE)
-      .map((p) => ({ value: p.id as string, label: p.name || (p.id as string) })),
-  ];
+  const dirty = isProfileDraftDirty(draft, selectedProfile, selectedAllowed, baseline);
+  const profileOptions = buildProfileOptions(kind, selectedProfile, profiles);
 
   async function saveProfiles() {
     if (!mac) return;
-    if (guard.blocked && guard.reason) {
-      throw new Error(guard.reason);
-    }
-    if (inFlight) {
-      throw new Error("A profile change is already waiting on the UniFi controller.");
-    }
-    if (selectedProfile === CONFLICT_PROFILE) {
-      throw new Error(
-        kind === "device"
-          ? "Choose a single default profile (or none / no default tag) to resolve the conflict before saving."
-          : "Choose a single default profile (or inherit/none) to resolve the conflict before saving.",
-      );
-    }
-    const desiredProfile = selectedProfile || null;
-    const desiredAllowed = normalizeAllowedProfiles(desiredProfile, selectedAllowed);
-    const listSnapshot = writes;
-    const body: WriteBody = {
+    assertWriteReady(guard, inFlight, "A profile change is already waiting on the UniFi controller.");
+    const { body, desiredAllowed } = buildProfileWriteBody({
       edge,
       generation,
-      op: {
-        set_profiles: {
-          mac,
-          profile: desiredProfile,
-          allowed: desiredAllowed,
-        },
-      },
-    };
+      mac,
+      selectedProfile,
+      selectedAllowed,
+      conflictError: copy.conflictError,
+    });
+    const listSnapshot = writes;
     try {
       const receipt = await postWrite.mutateAsync(body);
       setInventoryNotice("");
       setAccepted({ generation, profile: selectedProfile, allowed: desiredAllowed });
       setDraft({ profile: selectedProfile, allowed: desiredAllowed });
       tracked.record(receipt, listSnapshot);
-      notify(
-        kind === "device"
-          ? "Profile change queued for UniFi controller"
-          : "Client profile change queued for UniFi controller",
-      );
+      notify(copy.queuedNotice);
     } catch (e) {
       throw new Error(mapWriteError(e).message, { cause: e });
     }
   }
 
-  const title = isGateway
-    ? "Gateway profile tags"
-    : kind === "device"
-      ? "Device profile tags"
-      : "Client profile assignment";
+  function handleDefaultProfileChange(next: string) {
+    if (!canEdit) return;
+    setInventoryNotice("");
+    setDraft({
+      profile: next,
+      allowed: normalizeAllowedProfiles(resolveProfileDefault(next), selectedAllowedRaw),
+    });
+  }
+
+  function handleAllowedToggle(pid: string, checked: boolean) {
+    setInventoryNotice("");
+    setDraft({
+      profile: selectedProfile,
+      allowed: toggleAllowedProfile(selectedAllowed, pid, checked),
+    });
+  }
 
   return (
-    <Section title={title}>
-      {hasDefaultConflict && (
-        <Note severity="warning" title="Conflicting default profiles">
-          <p>
-            This {kind === "device" ? "device" : "client"} currently belongs to multiple{" "}
-            <code>Picket:Default:*</code> {kind === "device" ? "tags" : "groups"} (
-            {savedProfiles.map((p) => escapeControl(p)).join(", ")}). Choose one default profile, None, or{" "}
-            {kind === "device" ? "No default tag" : "Network default"} before saving changes.
-          </p>
-        </Note>
-      )}
-      {guard.blocked && guard.reason && (
-        <Note severity="warning" title="UniFi writes unavailable">
-          <p>{guard.reason}</p>
-        </Note>
-      )}
-      {inventoryNotice && (
-        <Note title="Inventory updated">
-          <p>{inventoryNotice}</p>
-        </Note>
-      )}
+    <Section title={profileSectionTitle(kind, isGateway)}>
+      <ConflictingDefaultProfilesNote
+        savedProfiles={savedProfiles}
+        noun={copy.noun}
+        collection={copy.collection}
+        noneDefaultLabel={copy.noneDefaultLabel}
+      />
+      <WriteGuardAndInventoryNotices
+        guard={guard}
+        guardTitle="UniFi writes unavailable"
+        inventoryNotice={inventoryNotice}
+      />
       {isGateway && <p>{GATEWAY_OWN_TRAFFIC_NOTE}</p>}
-      <p>
-        {kind === "device" ? (
-          <>
-            Assign <code>Picket:Default:&lt;id&gt;</code> and <code>Picket:Allow:&lt;id&gt;</code> tags on this
-            gateway’s UniFi controller. Changes stay pending until confirmed by a complete read and activated on the
-            gateway.
-          </>
-        ) : (
-          <>
-            Choosing a direct profile or <strong>None</strong> replaces the network’s inherited default and additional
-            profiles with <code>Picket:Default:&lt;id&gt;</code> on this gateway’s controller. Changes stay pending
-            until confirmed by the controller and activated on the gateway.
-          </>
-        )}
-      </p>
+      <ProfileAssignmentHelp kind={kind} />
       {activeReceipt && (
         <UnifiWriteStatusNote
           write={activeReceipt.write}
@@ -504,46 +802,16 @@ export function UnifiProfileAssignmentSection({
               value={selectedProfile}
               options={profileOptions}
               disabled={!canEdit}
-              onChange={(next) => {
-                if (!canEdit) return;
-                setInventoryNotice("");
-                setDraft({
-                  profile: next,
-                  allowed: normalizeAllowedProfiles(next === CONFLICT_PROFILE ? null : next || null, selectedAllowedRaw),
-                });
-              }}
+              onChange={handleDefaultProfileChange}
             />
           </div>
-          <fieldset className="field">
-            <legend>Additional named DoH / DoT profiles</legend>
-            {profiles
-              .filter((p) => p.id && p.id !== NONE_PROFILE && p.id !== selectedProfile)
-              .map((p) => {
-                const pid = p.id as string;
-                const checked = selectedAllowed.includes(pid);
-                return (
-                  <label key={pid} className="row">
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      disabled={!canEdit}
-                      onChange={(e) => {
-                        setInventoryNotice("");
-                        setDraft({
-                          profile: selectedProfile,
-                          allowed: e.target.checked
-                            ? [...selectedAllowed, pid]
-                            : selectedAllowed.filter((x) => x !== pid),
-                        });
-                      }}
-                    />
-                    <span>
-                      {escapeControl(p.name || pid)} (<code>Picket:Allow:{escapeControl(pid)}</code>)
-                    </span>
-                  </label>
-                );
-              })}
-          </fieldset>
+          <ProfileAllowedCheckboxes
+            profiles={profiles}
+            selectedProfile={selectedProfile}
+            selectedAllowed={selectedAllowed}
+            canEdit={canEdit}
+            onToggle={handleAllowedToggle}
+          />
         </fieldset>
       </InlineEdit>
     </Section>
@@ -579,65 +847,43 @@ export function UnifiRenameSection({
   const { notify } = useLiveSession();
   const postWrite = usePostUnifiWrite();
   const tracked = useTrackedWriteReceipt(writes, edgeUnifi, edgeOnline);
+  const copy = RENAME_COPY[kind];
 
   const sourceKey = `${generation}|${savedName}`;
   const [draftName, setDraftName] = useState<string | null>(null);
   const [accepted, setAccepted] = useState<AcceptedRenameTarget | null>(null);
-  const [prevSource, setPrevSource] = useState(sourceKey);
   const [inventoryNotice, setInventoryNotice] = useState("");
   const [fieldError, setFieldError] = useState("");
 
-  if (sourceKey !== prevSource) {
-    setPrevSource(sourceKey);
-    const sameGen = accepted !== null && accepted.generation === generation;
-    const matchesAccepted =
-      sameGen && (savedName === accepted.name || (kind === "device" && accepted.name === ""));
-    if (matchesAccepted) {
+  useInventoryChangeSync({
+    sourceKey,
+    matchesAccepted: isRenameAcceptedMatch(accepted, kind, generation, savedName),
+    hasDraft: draftName !== null,
+    acceptedGeneration: accepted?.generation,
+    generation,
+    changedNotice: "Controller inventory changed; name was refreshed to the latest value.",
+    onMatched: () => {
       setDraftName(null);
       setAccepted(null);
       setInventoryNotice("");
       setFieldError("");
-    } else {
-      if (draftName !== null) {
-        setDraftName(null);
-        setFieldError("");
-        setInventoryNotice("Controller inventory changed; name was refreshed to the latest value.");
-      }
-      if (accepted !== null && accepted.generation !== generation) {
-        setAccepted(null);
-      }
-    }
-  }
+    },
+    onDraftReset: (notice) => {
+      setDraftName(null);
+      setFieldError("");
+      setInventoryNotice(notice);
+    },
+    onClearAccepted: () => setAccepted(null),
+  });
 
-  const existingInFlight = useMemo(() => {
-    if (!mac || !writes) return undefined;
-    const lower = mac.toLowerCase();
-    return writes.find((w) => {
-      if (w.edge !== edge || w.generation !== generation) return false;
-      const matches =
-        kind === "device"
-          ? "rename_device" in w.op && w.op.rename_device.mac.toLowerCase() === lower
-          : "rename_client" in w.op && w.op.rename_client.mac.toLowerCase() === lower;
-      return matches && classifyUnifiWrite(w, writes, { edgeUnifi, edgeOnline }).inFlight;
-    });
-  }, [writes, edge, generation, mac, kind, edgeUnifi, edgeOnline]);
-
+  const existingInFlight = useMemo(
+    () => findInFlightRenameWrite(writes, kind, edge, generation, mac, edgeUnifi, edgeOnline),
+    [writes, kind, edge, generation, mac, edgeUnifi, edgeOnline],
+  );
   const activeReceipt = pickActiveReceipt(tracked.resolved, existingInFlight, writes, edgeUnifi, edgeOnline);
+  const acceptedActive = isAcceptedReceiptActive(accepted?.generation, generation, tracked.resolved);
 
-  const acceptedActive =
-    accepted !== null &&
-    accepted.generation === generation &&
-    tracked.resolved !== null &&
-    isReceiptSuppressing(tracked.resolved.classified.kind);
-
-  let baselineName = savedName;
-  if (acceptedActive) {
-    baselineName = accepted.name;
-  } else if (existingInFlight) {
-    if ("rename_device" in existingInFlight.op) baselineName = existingInFlight.op.rename_device.name;
-    else if ("rename_client" in existingInFlight.op) baselineName = existingInFlight.op.rename_client.name;
-  }
-
+  const baselineName = resolveRenameBaseline(savedName, accepted, acceptedActive, existingInFlight);
   const value = draftName ?? baselineName;
   const trimmed = value.trim();
   const guard = checkWriteGuard({ edgeUnifi, statusError, generation });
@@ -648,59 +894,36 @@ export function UnifiRenameSection({
   async function submitRename() {
     setFieldError("");
     if (!mac) return;
-    if (guard.blocked && guard.reason) {
-      throw new Error(guard.reason);
-    }
-    if (inFlight) {
-      throw new Error("A rename request is already waiting on the UniFi controller.");
-    }
+    assertWriteReady(guard, inFlight, "A rename request is already waiting on the UniFi controller.");
     const validationError = validateUnifiName(trimmed);
     if (validationError) {
       setFieldError(validationError);
       throw new Error(validationError);
     }
     const listSnapshot = writes;
-    const body: WriteBody = {
-      edge,
-      generation,
-      op:
-        kind === "device"
-          ? { rename_device: { mac, name: trimmed } }
-          : { rename_client: { mac, name: trimmed } },
-    };
+    const body = buildRenameWriteBody({ kind, edge, generation, mac, name: trimmed });
     try {
       const receipt = await postWrite.mutateAsync(body);
       setInventoryNotice("");
       setAccepted({ generation, name: trimmed });
       setDraftName(trimmed);
       tracked.record(receipt, listSnapshot);
-      notify(kind === "device" ? "UniFi device rename queued" : "UniFi client rename queued");
+      notify(copy.queuedNotice);
     } catch (e) {
       const fb = mapWriteError(e);
-      if (fb.fields["op.name"]) setFieldError(fb.fields["op.name"]);
+      setFieldError(fb.fields["op.name"] ?? "");
       throw new Error(fb.message, { cause: e });
     }
   }
 
-  const label = kind === "device" ? "UniFi device name" : "UniFi client alias";
-  const help =
-    kind === "device"
-      ? "Updates this device’s name on its gateway’s UniFi controller (leave blank to clear the custom name). The device may briefly re-provision."
-      : "Updates this client’s alias on its gateway’s UniFi controller (leave blank to clear the alias).";
-
   return (
-    <Section title={kind === "device" ? "UniFi device name" : "UniFi client alias"}>
-      {guard.blocked && guard.reason && (
-        <Note severity="warning" title="UniFi rename unavailable">
-          <p>{guard.reason}</p>
-        </Note>
-      )}
-      {inventoryNotice && (
-        <Note title="Inventory updated">
-          <p>{inventoryNotice}</p>
-        </Note>
-      )}
-      <p>{help}</p>
+    <Section title={copy.label}>
+      <WriteGuardAndInventoryNotices
+        guard={guard}
+        guardTitle="UniFi rename unavailable"
+        inventoryNotice={inventoryNotice}
+      />
+      <p>{copy.help}</p>
       {activeReceipt && (
         <UnifiWriteStatusNote write={activeReceipt.write} classified={activeReceipt.classified} />
       )}
@@ -716,13 +939,13 @@ export function UnifiRenameSection({
         submit="Rename in UniFi"
       >
         <label className="field">
-          {label}
+          {copy.label}
           <SettingInput
-            aria-label={label}
+            aria-label={copy.label}
             value={value}
             maxLength={MAX_UNIFI_NAME_BYTES}
             disabled={!canEdit}
-            placeholder={kind === "device" ? "Leave blank to use model name" : "Leave blank to clear alias"}
+            placeholder={copy.placeholder}
             onChange={(e) => {
               setInventoryNotice("");
               setFieldError("");
@@ -742,32 +965,41 @@ interface LeftBehindGroup {
   profile: string | null;
 }
 
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function nonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value ? value : null;
+}
+
+function parseLeftBehindGroup(item: unknown): LeftBehindGroup | null {
+  const rec = asRecord(item);
+  const id = nonEmptyString(rec?.id);
+  if (!id) return null;
+  return {
+    id,
+    name: nonEmptyString(rec?.name) ?? id,
+    profile: nonEmptyString(rec?.profile),
+  };
+}
+
 function parseLeftBehindDetails(alert: Alert): {
   edge: string;
   generation: string;
   mac: string;
   groups: LeftBehindGroup[];
 } {
-  const details =
-    alert.details && typeof alert.details === "object" && !Array.isArray(alert.details)
-      ? (alert.details as Record<string, unknown>)
-      : {};
-  const edge = typeof details.edge === "string" && details.edge ? details.edge : (alert.edge ?? "");
-  const generation = typeof details.generation === "string" ? details.generation : "";
-  const mac = typeof details.mac === "string" ? details.mac : "";
-  const rawGroups = Array.isArray(details.groups) ? details.groups : [];
-  const groups: LeftBehindGroup[] = [];
-  for (const item of rawGroups) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-    const rec = item as Record<string, unknown>;
-    if (typeof rec.id !== "string" || !rec.id) continue;
-    groups.push({
-      id: rec.id,
-      name: typeof rec.name === "string" && rec.name ? rec.name : rec.id,
-      profile: typeof rec.profile === "string" && rec.profile ? rec.profile : null,
-    });
-  }
-  return { edge, generation, mac, groups };
+  const details = asRecord(alert.details);
+  const rawGroups = Array.isArray(details?.groups) ? details.groups : [];
+  return {
+    edge: nonEmptyString(details?.edge) ?? alert.edge ?? "",
+    generation: typeof details?.generation === "string" ? details.generation : "",
+    mac: typeof details?.mac === "string" ? details.mac : "",
+    groups: rawGroups.map(parseLeftBehindGroup).filter((g): g is LeftBehindGroup => g !== null),
+  };
 }
 
 function LeftBehindGroupRow({
@@ -810,11 +1042,9 @@ function LeftBehindGroupRow({
   // Block only while a removal for this generation is in flight or currently active (confirmed
   // absent in the gateway's live snapshot). If a removed membership reappears and the alert
   // reopens, Core marks the old write inactive so the operator can remove it again.
-  const alreadyQueuedOrActive = Boolean(
-    activeReceipt &&
-      activeReceipt.write.generation === generation &&
-      (activeReceipt.classified.inFlight || activeReceipt.classified.kind === "active"),
-  );
+  const alreadyQueuedOrActive =
+    activeReceipt?.write.generation === generation &&
+    (activeReceipt.classified.inFlight || activeReceipt.classified.kind === "active");
   // Keep <Action> mounted while postWrite is in flight so it can display rejection errors in its dialog.
   const blocked = !alertOpen || guard.blocked || alreadyQueuedOrActive;
 
