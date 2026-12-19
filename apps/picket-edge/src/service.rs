@@ -831,7 +831,7 @@ impl Running {
             tracing::warn!("log shipper didn't stop in time; some buffered records may be lost");
         }
         #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
-        let _ = std::fs::remove_file(&self.socket);
+        let _ = tokio::fs::remove_file(&self.socket).await;
     }
 
     /// Waits for SIGTERM/SIGINT (exit 0) or a critical task's failure (exit 1), then shuts down.

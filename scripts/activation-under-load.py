@@ -56,9 +56,8 @@ def build():
 
 
 def spin():
-    n = 0
     while True:
-        n += 1
+        pass
 
 
 def write_and_sync(path):

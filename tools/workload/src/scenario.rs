@@ -1100,14 +1100,15 @@ async fn setup(args: &RunArgs, p: &Profile, work: &Path, sampler: &Sampler) -> R
         .trim()
         .to_string();
     let cfg = work.join("edge.json");
-    std::fs::write(
+    tokio::fs::write(
         &cfg,
         serde_json::to_vec_pretty(&json!({
             "core_url": format!("https://127.0.0.1:{edge_api}"),
             "core_key": fingerprint,
             "updates_enabled": false,
         }))?,
-    )?;
+    )
+    .await?;
     let mut edges = Vec::new();
     for i in 0..edge_count {
         let suffix = edge_suffix(i);
@@ -3691,8 +3692,8 @@ pub async fn run(args: RunArgs) -> Result<()> {
 
     for rep in replace_range {
         let work = work_root.join(format!("run-{rep}"));
-        let _ = std::fs::remove_dir_all(&work);
-        std::fs::create_dir_all(&work)?;
+        let _ = tokio::fs::remove_dir_all(&work).await;
+        tokio::fs::create_dir_all(&work).await?;
         eprintln!("run {rep}: starting");
         let (l1, _, _) = procstat::loadavg();
         let r = run_once(&args, &p, &inputs, &mix, rep, &work).await;
@@ -3723,11 +3724,11 @@ pub async fn run(args: RunArgs) -> Result<()> {
             }
         }
         if !args.keep_work {
-            let _ = std::fs::remove_dir_all(&work);
+            let _ = tokio::fs::remove_dir_all(&work).await;
         }
     }
     if !args.keep_work {
-        let _ = std::fs::remove_dir(&work_root);
+        let _ = tokio::fs::remove_dir(&work_root).await;
     }
     // Validate the complete combined set (retained + newly staged) and write the staged summary
     // before publishing the entire generation transactionally with rollback on any error.
