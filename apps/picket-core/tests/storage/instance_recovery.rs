@@ -679,6 +679,68 @@ fn walkdir(d: &Path) -> Vec<PathBuf> {
     out
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_secrets_in_recovery_are_checked_without_administrator_secrets() {
+    use picket_core::config::SecretsKey;
+
+    const VALUE: &str = "synthetic-recovery-token";
+    let srv = server().await;
+    let (a, _) = populated(&srv).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("b.tar.zst");
+    std::fs::write(&file, backup_bytes(&a).await).unwrap();
+    let d = tmp.path().join("unpacked");
+    let (m, _) = unpacked(&file, &d);
+    let data = d.join("data");
+    let db = data.join("core.db");
+    {
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.execute("DELETE FROM secrets", []).unwrap();
+        let key = SecretsKey::load(&data).unwrap().unwrap();
+        picket_core::feeds::provider_store::put_secret(
+            &c,
+            Some(&key),
+            "p",
+            "refresh",
+            VALUE,
+            picket_download::store::Expect::Absent,
+            picket_core::clock::host_now(),
+        )
+        .unwrap()
+        .unwrap();
+    }
+    let good = repack(&d, &m, |_| {});
+    let (target, _, _, _) = common::init_dir();
+    let recover = |bytes: &[u8]| {
+        let out = recover_dir(target.path(), bytes);
+        let state = recovery::read_state(target.path()).unwrap();
+        for log in [&out.stdout, &out.stderr, &serde_json::to_vec(&state).unwrap()] {
+            assert!(!String::from_utf8_lossy(log).contains(VALUE));
+        }
+        (out, state)
+    };
+    std::fs::remove_file(data.join("secrets.key")).unwrap();
+    SecretsKey::create(&data).unwrap();
+    let (out, state) = recover(&repack(&d, &m, |_| {}));
+    assert_eq!(out.status.code(), Some(1));
+    assert!(state.current.is_none());
+    assert_eq!(state.recent[0].phase, recovery::Phase::Rejected);
+    let want = "provider p secret refresh doesn't open with its secrets.key";
+    assert!(String::from_utf8_lossy(&out.stderr).contains(want));
+    assert!(state.recent[0].error.as_deref().unwrap().contains(want));
+
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .execute("UPDATE provider_secrets SET value_enc = zeroblob(65536)", [])
+        .unwrap();
+    let (out, _) = recover(&repack(&d, &m, |_| {}));
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("provider p secret refresh is larger"));
+
+    let (out, _) = recover(&good);
+    assert!(out.status.success());
+}
+
 /// #81 acceptance: invalid or unsupported candidates are rejected before activation, and leave
 /// the instance as it was.
 #[tokio::test(flavor = "multi_thread")]
@@ -730,6 +792,21 @@ async fn invalid_backups_are_refused_and_change_nothing() {
         "secrets.key",
         repack(&d, &m, |_| {}),
         "doesn't open with its secrets.key",
+    ));
+    // An administrator secret copied under the same name isn't a provider secret.
+    let (d, m) = fresh("provider-secret");
+    rusqlite::Connection::open(d.join("data/core.db"))
+        .unwrap()
+        .execute(
+            "INSERT INTO provider_secrets(provider_id, name, value_enc, version, updated_at)
+             SELECT 'p', name, value_enc, 1, updated_at FROM secrets WHERE name = 's1'",
+            [],
+        )
+        .unwrap();
+    cases.push((
+        "provider secret",
+        repack(&d, &m, |_| {}),
+        "provider p secret s1 doesn't open with its secrets.key",
     ));
     // A feed segment another file replaced (whole: its own trailing hash matches), and one whose
     // bytes changed.
