@@ -2169,6 +2169,63 @@ test("demo phone layouts, mobile navigation, dense tables, and touch interaction
   assert.deepEqual(errors, []);
 });
 
+for (const app of ["live", "demo"]) {
+  test(`${app} shortcuts resume after selection and stay suppressed under open overlays`, async (t) => {
+    const page = await browser.newPage();
+    t.after(() => page.close());
+    page.setDefaultTimeout(10_000);
+    if (app === "live") await installLiveCoreStub(page, { startSignedIn: true });
+    await page.goto(app === "live" ? liveURL + "/upstreams" : demoURL + "#upstreams");
+    const rows = page.locator("main.workspace tbody tr");
+    await rows.first().locator("a").first().click();
+    const inspector = page.locator("aside.inspector");
+
+    // Dispatch outside the overlay to exercise the document-wide check. Finder
+    // prevents the default action when it handles Ctrl+K.
+    const ctrlKHandled = () => page.evaluate(() =>
+      !document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true, cancelable: true })),
+    );
+    async function chooseHealthSource() {
+      await inspector.getByLabel("Health source").click();
+      await page.getByRole("listbox").waitFor();
+      assert.equal(await ctrlKHandled(), false);
+      await page.getByRole("option").nth(1).click();
+      await page.locator(".floating[hidden]").waitFor({ state: "attached" });
+    }
+    await chooseHealthSource();
+
+    // A hidden Select must not mask a second, open positioner.
+    await page.getByRole("button", { name: "Switch theme" }).click();
+    await page.locator(".theme-menu").waitFor();
+    assert.equal(await ctrlKHandled(), false);
+    await page.keyboard.press("Escape");
+    await page.locator(".theme-menu").waitFor({ state: "hidden" });
+    assert.ok(await inspector.isVisible());
+
+    const finder = page.getByLabel("Search everywhere");
+    for (const key of ["Control+k", "Meta+k", "/"]) {
+      await page.keyboard.press(key);
+      await finder.waitFor();
+      assert.equal(await ctrlKHandled(), false);
+      await page.keyboard.press("Escape");
+      await finder.waitFor({ state: "hidden" });
+      assert.ok(await inspector.isVisible());
+    }
+
+    if (app === "demo") {
+      for (const [key, index] of [["ArrowDown", 1], ["ArrowUp", 0]]) {
+        await inspector.getByRole("button", { name: "Close details" }).focus();
+        await page.keyboard.press(key);
+        await rows.nth(index).and(page.locator('[aria-selected="true"]')).waitFor();
+        // Each row mounts a new inspector, so close its Select before the next shortcut.
+        await chooseHealthSource();
+      }
+    }
+    await page.keyboard.press("Escape");
+    await inspector.waitFor({ state: "detached" });
+  });
+}
+
 test("demo keyboard focus enters the inspector, cycles rows with arrows, and returns to the opener on Escape", async (t) => {
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
   t.after(() => page.close());

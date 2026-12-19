@@ -35,7 +35,7 @@ import { filterKinds, limit } from "./table";
 import { Overview } from "./overview";
 import { pages, lowerLabel, session, recent, preset, type TimeSpan, type Data, type Page, type List, type Go, type SelectTab } from "./model";
 import { hasTable, link, navigationIndex, routeModes, shouldResetManageMode, tabPaths, titles, type LinkProps } from "./routes";
-import { ConsoleShell, SignedOutFrame, useApplyTheme, useBrowserDark, type Theme } from "./shell";
+import { ConsoleShell, overlayBlocksShortcut, SignedOutFrame, useApplyTheme, useBrowserDark, type Theme } from "./shell";
 import { readQueryWindow, TimePicker, writeQueryWindow } from "./period";
 import { DeviceLabel, ProfileLabel, FeedIcon, AlertIcon, Toggle } from "./shared";
 import { Administration, Diagnostics } from "./administration";
@@ -543,9 +543,7 @@ function handleAppKeydown(
   },
 ) {
   const target = e.target as HTMLElement;
-  if (e.defaultPrevented || document.querySelector("[role=dialog],.floating") || target.closest(".floating,[role=dialog]")) {
-    return;
-  }
+  if (e.defaultPrevented || overlayBlocksShortcut(target)) return;
   // The inspector overlays the table. Shift+Tab from its first control should
   // return to the selected row without visiting the pager underneath it.
   tryInspectorShiftTab(e, target, handlers.panel, handlers.panelOpener);
