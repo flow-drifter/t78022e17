@@ -70,8 +70,30 @@ fn aad(name: &str) -> Vec<u8> {
     format!("picket-secret:{name}").into_bytes()
 }
 
+/// The associated data of a feed provider's own secret: bound to the provider and the name, and
+/// apart from the administrator's secrets, so a row copied to another provider, another name or
+/// the `secrets` table doesn't decrypt. A provider secret's name has no `:`, so the pair is
+/// unambiguous.
+fn provider_aad(provider: &str, name: &str) -> Vec<u8> {
+    format!("picket-provider-secret:{provider}:{name}").into_bytes()
+}
+
 /// Encodes a value for storage.
 pub fn seal(key: Option<&SecretsKey>, name: &str, value: &str) -> Result<Vec<u8>> {
+    seal_with(key, aad(name), value)
+}
+
+/// Encodes a feed provider's own secret for storage (`provider_secrets`).
+pub fn seal_provider(key: Option<&SecretsKey>, provider: &str, name: &str, value: &str) -> Result<Vec<u8>> {
+    seal_with(key, provider_aad(provider, name), value)
+}
+
+/// Decodes a feed provider's own secret.
+pub fn open_provider(key: Option<&SecretsKey>, provider: &str, name: &str, stored: &[u8]) -> Result<String> {
+    open_with(key, name, provider_aad(provider, name), stored)
+}
+
+fn seal_with(key: Option<&SecretsKey>, aad: Vec<u8>, value: &str) -> Result<Vec<u8>> {
     if value.len() > MAX_SECRET_LEN {
         bail!("a secret value is at most {MAX_SECRET_LEN} bytes");
     }
@@ -86,7 +108,7 @@ pub fn seal(key: Option<&SecretsKey>, name: &str, value: &str) -> Result<Vec<u8>
             ct.extend_from_slice(value.as_bytes());
             let nonce = k
                 .cipher
-                .seal_in_place_append_tag(Aad::from(aad(name)), &mut ct)
+                .seal_in_place_append_tag(Aad::from(aad), &mut ct)
                 .map_err(|_| anyhow!("secret encryption failed"))?;
             let mut out = Vec::with_capacity(1 + NONCE_LEN + ct.len());
             out.push(FORMAT_AES_GCM_SIV);
@@ -99,6 +121,10 @@ pub fn seal(key: Option<&SecretsKey>, name: &str, value: &str) -> Result<Vec<u8>
 
 /// Decodes a stored value.
 pub fn open(key: Option<&SecretsKey>, name: &str, stored: &[u8]) -> Result<String> {
+    open_with(key, name, aad(name), stored)
+}
+
+fn open_with(key: Option<&SecretsKey>, name: &str, aad: Vec<u8>, stored: &[u8]) -> Result<String> {
     match stored.split_first() {
         Some((&FORMAT_PLAIN, rest)) => Ok(String::from_utf8(rest.to_vec())?),
         Some((&FORMAT_AES_GCM_SIV, rest)) => {
@@ -111,7 +137,7 @@ pub fn open(key: Option<&SecretsKey>, name: &str, stored: &[u8]) -> Result<Strin
             let mut buf = ct.to_vec();
             let pt = k
                 .cipher
-                .open_in_place(nonce, Aad::from(aad(name)), &mut buf)
+                .open_in_place(nonce, Aad::from(aad), &mut buf)
                 .map_err(|_| anyhow!("secret {name:?} doesn't decrypt with secrets.key"))?;
             Ok(String::from_utf8(pt.to_vec())?)
         }
@@ -149,6 +175,23 @@ mod tests {
         // Another key can't read it.
         let other = SecretsKey::from_bytes(&[9u8; 32]).unwrap();
         assert!(open(Some(&other), "am_rt", &sealed).is_err());
+    }
+
+    /// A provider's own secret decrypts only for its provider and name, never as an
+    /// administrator's secret.
+    #[test]
+    fn a_provider_secret_is_bound_to_its_provider_and_name() {
+        let k = SecretsKey::from_bytes(&[7u8; 32]).unwrap();
+        let sealed = seal_provider(Some(&k), "lists", "refresh", "token-123").unwrap();
+        assert!(!sealed.windows(9).any(|w| w == b"token-123"));
+        assert_eq!(
+            open_provider(Some(&k), "lists", "refresh", &sealed).unwrap(),
+            "token-123"
+        );
+        assert!(open_provider(Some(&k), "other", "refresh", &sealed).is_err());
+        assert!(open_provider(Some(&k), "lists", "access", &sealed).is_err());
+        assert!(open(Some(&k), "refresh", &sealed).is_err());
+        assert!(open(Some(&k), "picket-provider-secret:lists:refresh", &sealed).is_err());
     }
 
     #[test]

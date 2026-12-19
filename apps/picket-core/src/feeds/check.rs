@@ -534,7 +534,15 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
             .is_some_and(|s| s.provider == f.provider && s.file == f.file)
     });
     let started = tokio::time::Instant::now();
-    let prepared = prepare(state, &pdef, &pstate, generations.route).await;
+    let store = super::provider_store::DbStore::bound(
+        state,
+        super::provider_store::Bound {
+            provider: provider.to_owned(),
+            creation_gen: generations.route.creation_gen,
+            source_gen: provider_gen,
+        },
+    );
+    let prepared = prepare(state, &pdef, pstate.last_ok_at, generations.route, store).await;
     let (ctx, cfg, redactor) = match prepared {
         Ok(p) => p,
         Err(e) => {
@@ -674,8 +682,11 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
             Err(e) => Err(e.to_string()),
         }
     };
+    // The config's secrets, then the provider's own ones the check read or wrote (remembered
+    // process-wide by its store).
+    let redact_text = |t: &str| picket_lookup::secrets::redact_resolved(&redactor.redact(t));
     let redact = |e: CheckError| match e {
-        CheckError::Failed(err) => CheckError::Failed(anyhow!(redactor.redact(&format!("{err:#}")))),
+        CheckError::Failed(err) => CheckError::Failed(anyhow!(redact_text(&format!("{err:#}")))),
         other => other,
     };
     let (history, outcome, incomplete, cooldown) = match h.await {
@@ -696,12 +707,7 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
                     .collect();
                 pc
             });
-            (
-                history,
-                outcome,
-                incomplete.map(|i| redactor.redact(&i)),
-                cooldown,
-            )
+            (history, outcome, incomplete.map(|i| redact_text(&i)), cooldown)
         }
         Err(e) => (
             vec![],
@@ -1298,12 +1304,14 @@ async fn finish_feeds(
     Ok(())
 }
 
-/// The module's context, its config with secrets resolved, and the redactor for its errors.
-async fn prepare(
+/// The module's context (with the provider's own store), its config with secrets resolved, and
+/// the redactor for its errors: a check's, and a maintenance task's ([`super::upkeep`]).
+pub(super) async fn prepare(
     state: &SharedState,
     pdef: &FeedProviderDef,
-    pstate: &store::ProviderState,
+    last_ok: Option<Timestamp>,
     revision: super::proxy::RouteRevision,
+    provider_store: std::sync::Arc<dyn crate::modules::download::store::Store>,
 ) -> Result<(Ctx, Value, picket_lookup::secrets::Redactor)> {
     let settings = state.settings();
     let http = state
@@ -1351,8 +1359,9 @@ async fn prepare(
         max,
         state.shutdown.child_token(),
     )
-    .with_now(state.clock.now(), pstate.last_ok_at)
-    .with_cooldown_gate(gate);
+    .with_now(state.clock.now(), last_ok)
+    .with_cooldown_gate(gate)
+    .with_store(provider_store);
     Ok((ctx, r.config, r.redactor))
 }
 

@@ -73,6 +73,7 @@ pub mod metrics;
 pub mod misp;
 pub mod pending;
 pub mod presets;
+pub mod provider_store;
 pub(crate) mod proxy;
 pub mod purge;
 pub mod rebuild;
@@ -87,6 +88,7 @@ pub mod store;
 pub mod testkit;
 pub mod transfer;
 pub mod types;
+pub mod upkeep;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -535,6 +537,8 @@ pub struct Feeds {
     pub(crate) sqs: sqs::Tasks,
     /// The merge or fold of a feed's store in progress ([`maintain`]).
     pub(crate) maintain: Arc<maintain::Maintain>,
+    /// The providers' maintenance tasks under way ([`upkeep`]).
+    pub(crate) upkeep: Arc<upkeep::Claims>,
     /// Held by [`Feeds::reload`] from its read of the definitions to its last step: reloads run
     /// one at a time, in the order they read the configuration.
     reloading: Arc<tokio::sync::Mutex<()>>,
@@ -599,6 +603,7 @@ impl Feeds {
             spooled: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             sqs: sqs::Tasks::default(),
             maintain: Arc::default(),
+            upkeep: Arc::default(),
             reloading: Arc::default(),
         }
     }
@@ -3106,6 +3111,7 @@ pub async fn start(state: &SharedState) -> anyhow::Result<()> {
     resume_imports(state).await;
     rebuild::spawn_watch(state);
     spawn_loop(state.clone());
+    tokio::spawn(crate::queues::run::<upkeep::Upkeep>(state.clone()));
     spawn_config_watch(state.clone(), config);
     spawn_timers(state.clone());
     Ok(())

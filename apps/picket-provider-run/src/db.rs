@@ -8,6 +8,8 @@
 //!   list was last confirmed (`seen_at`: its lines carry that `last_seen_at`).
 //! - `runs`: one row per file per check.
 //! - `records`: one row per distinct line per file.
+//! - `provider_secrets`, `provider_tasks`: the provider's own secrets and maintenance tasks, as
+//!   core keeps them (`crate::store`).
 
 use std::io::BufRead;
 use std::path::Path;
@@ -19,9 +21,9 @@ use picket_provider_sdk::time::{format_micros, parse};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::Value;
 
-/// `PRAGMA user_version` of the schema below. Picket is pre-release: a file of another version
-/// is refused, not upgraded.
-const SCHEMA_VERSION: i64 = 1;
+/// `PRAGMA user_version` of the schema below (and core's provider store tables). Picket is
+/// pre-release: a file of another version is refused, not upgraded.
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE provider (
@@ -81,6 +83,7 @@ pub fn open(path: &Path) -> Result<Connection> {
     match version {
         0 => {
             tx.execute_batch(SCHEMA)?;
+            tx.execute_batch(picket_core::feeds::provider_store::TABLES)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         SCHEMA_VERSION => {}

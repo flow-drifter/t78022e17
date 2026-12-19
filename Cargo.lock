@@ -2425,6 +2425,7 @@ dependencies = [
  "reference-download",
  "reference-lookup",
  "rusqlite",
+ "schemars",
  "serde",
  "serde_json",
  "tempfile",

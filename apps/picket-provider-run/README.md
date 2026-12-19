@@ -62,7 +62,7 @@ CI (`packages.yml`) builds the default image and keeps it as a workflow artifact
 | Command | What it does |
 |---|---|
 | `check --module <id> --config cfg.json [--stage-dir <dir>]` | One download check. Prints the route, each file's outcome and version, and a changed file's staged path (left in `--stage-dir`, default the temporary directory), size and line count. Fails when a file's check failed. |
-| `collect --module <id> --config cfg.json --db x.sqlite [--every 1h]` | A check now, then one each `--every` after each check started (`90s`, `30m`, `1h`, `1d`; a server's cooldown or rate limit waits longer). Without `--every`, one check. Records every line in the database; prints each run. |
+| `collect --module <id> --config cfg.json --db x.sqlite [--every 1h]` | A check now, then one each `--every` after each check started (`90s`, `30m`, `1h`, `1d`; a server's cooldown or rate limit waits longer), and the provider's maintenance tasks as they fall due in between. Without `--every`, one check, then the tasks due once it is done. Records every line in the database; prints each run. |
 | `import --db x.sqlite --file <name> --format <fmt> [--first-seen <date>] <path>` | Loads an existing list into the database. |
 | `export --db x.sqlite --file <name> [--since <date>] [--until <date>] [--seen-since <date>]` | Writes a file Picket's feed import takes, to standard output. |
 | `lookup --module <id> --config cfg.json [--timeout 10s] <name>...` | Looks each name up and prints its verdict, its detail and how long it took. Fails when a lookup failed. |
@@ -186,6 +186,14 @@ Times are UTC, `YYYY-MM-DDTHH:MM:SS.ffffffZ`. The file is for one module (anothe
 - `provider`: the `module`, its `location` and its `state`. When the config points elsewhere (a
   new location, as core starts a new epoch), the module's state and the files' last runs start
   afresh; the records stay.
+
+- `provider_secrets`, `provider_tasks`: the provider's own secrets and maintenance tasks
+  ([the SDK's README](../../crates/picket-provider-sdk/README.md#provider-secrets-and-maintenance-tasks)),
+  as core keeps them. Values are sealed with `secrets.key` beside the database (created on
+  first use, readable by its owner only, and shared by the databases in that directory): keep it
+  with the database, which can't be read without it. `collect` runs each task as core does and
+  prints its outcome (`maintenance renew: ok`); `check` has no database, so a module that needs
+  the store fails there.
 
 Lines are kept raw: the runner doesn't parse rule types. Picket parses them when the export is
 imported, so there is one parser. A file's format only says which lines are comments, as Picket

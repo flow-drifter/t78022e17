@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{FileSpec, Prepared, RunConfig};
 use crate::db;
+use crate::store::RunStore;
 use crate::{Runner, say};
 
 /// A download provider ready to check: the module, its stored config (references in place), the
@@ -60,17 +61,29 @@ impl Provider {
         })
     }
 
-    /// One check: the module's result, and a cooldown it met.
-    async fn check(
+    /// A check's or a maintenance task's context, with the provider's store when there is one.
+    fn ctx(
         &self,
         staging: &Path,
         cancel: CancellationToken,
-        state: Option<&Value>,
-        last: Vec<Option<LastRun>>,
         last_ok: Option<Timestamp>,
-    ) -> (Result<ProviderCheck, CheckError>, Option<Timestamp>) {
+        store: Option<&Arc<RunStore>>,
+    ) -> Ctx {
         let ctx = Ctx::new(self.http.clone(), &self.id, staging, self.max_download, cancel)
             .with_now(Timestamp::now(), last_ok);
+        match store {
+            Some(s) => ctx.with_store(s.clone()),
+            None => ctx,
+        }
+    }
+
+    /// One check: the module's result, and a cooldown it met.
+    async fn check(
+        &self,
+        ctx: Ctx,
+        state: Option<&Value>,
+        last: Vec<Option<LastRun>>,
+    ) -> (Result<ProviderCheck, CheckError>, Option<Timestamp>) {
         let feeds: Vec<FileCheck> = self
             .files
             .iter()
@@ -178,15 +191,10 @@ pub async fn check(
     let p = Provider::new(runner, module, config)?;
     let stage_dir = stage_dir.unwrap_or_else(std::env::temp_dir);
     say(out, format_args!("route: {}", p.prepared.route))?;
-    let (result, cooldown) = p
-        .check(
-            &stage_dir,
-            runner.shutdown.child_token(),
-            None,
-            vec![None; p.files.len()],
-            None,
-        )
-        .await;
+    // No database, so no provider store: a module that needs one fails here (`collect` keeps
+    // one).
+    let ctx = p.ctx(&stage_dir, runner.shutdown.child_token(), None, None);
+    let (result, cooldown) = p.check(ctx, None, vec![None; p.files.len()]).await;
     if let Some(until) = cooldown {
         say(out, format_args!("cooldown: until {until}"))?;
     }
@@ -275,12 +283,15 @@ pub async fn collect(
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or(Path::new("."))
         .to_path_buf();
+    let store = RunStore::open(db_path, &p.id)?;
     let shutdown = runner.shutdown.clone();
     loop {
         let started = Timestamp::now();
-        let (next_conn, wait) = run_once(&p, conn, &staging, shutdown.child_token(), out).await?;
+        let (next_conn, wait) = run_once(&p, conn, &staging, &store, shutdown.child_token(), out).await?;
         conn = next_conn;
         let Some(every) = every else {
+            // Tasks the check made due at once run before the one check's run ends.
+            maintain_due(&p, &staging, &store, shutdown.child_token(), out).await?;
             return Ok(());
         };
         let mut next = started + jiff::SignedDuration::try_from(every)?;
@@ -288,13 +299,60 @@ pub async fn collect(
             next = next.max(until);
         }
         say(out, format_args!("next check: {next}"))?;
-        let sleep = next.duration_since(Timestamp::now());
-        let sleep = Duration::try_from(sleep).unwrap_or(Duration::ZERO);
-        tokio::select! {
-            () = shutdown.cancelled() => return Ok(()),
-            () = tokio::time::sleep(sleep) => {}
+        // Until the next check, the provider's maintenance tasks as they fall due.
+        loop {
+            let task = maintain_due(&p, &staging, &store, shutdown.child_token(), out).await?;
+            let wake = task.map_or(next, |t| t.min(next));
+            let sleep = Duration::try_from(wake.duration_since(Timestamp::now())).unwrap_or(Duration::ZERO);
+            tokio::select! {
+                () = shutdown.cancelled() => return Ok(()),
+                () = tokio::time::sleep(sleep) => {}
+            }
+            if wake >= next {
+                break;
+            }
         }
     }
+}
+
+/// Runs the provider's maintenance tasks due now, as core does (`DownloadModule::maintain`), each
+/// outcome printed; returns when the next task is due.
+async fn maintain_due(
+    p: &Provider,
+    staging: &Path,
+    store: &Arc<RunStore>,
+    cancel: CancellationToken,
+    out: &mut (dyn Write + Send),
+) -> Result<Option<Timestamp>> {
+    let now = Timestamp::now();
+    for task in store.due(now)? {
+        let Some((lease, rev)) = store.lease(&task, now)? else {
+            continue;
+        };
+        let ctx = p.ctx(staging, cancel.clone(), None, Some(store));
+        let r = tokio::time::timeout(
+            picket_core::feeds::upkeep::DEADLINE,
+            p.module.maintain(&ctx, &p.prepared.config, &task),
+        )
+        .await
+        .unwrap_or_else(|_| Err(anyhow!("the task timed out")));
+        match r {
+            Ok(()) => {
+                store.succeeded(&task, rev, &lease)?;
+                say(out, format_args!("maintenance {task}: ok"))?;
+            }
+            Err(e) => say(
+                out,
+                format_args!(
+                    "maintenance {task}: failed (runs again at {}): {}",
+                    lease.retry_at,
+                    error_text(&e)
+                ),
+            )?,
+        }
+    }
+    // Read again: a run may have scheduled a task, or rescheduled itself.
+    store.next()
 }
 
 /// One collect run: the check, then every file's outcome recorded. Returns the connection and
@@ -303,6 +361,7 @@ async fn run_once(
     p: &Provider,
     mut conn: rusqlite::Connection,
     staging: &Path,
+    store: &Arc<RunStore>,
     cancel: CancellationToken,
     out: &mut (dyn Write + Send),
 ) -> Result<(rusqlite::Connection, Option<Timestamp>)> {
@@ -312,7 +371,8 @@ async fn run_once(
     for (file, _) in &p.files {
         last.push(db::last_run(&conn, file)?);
     }
-    let (mut result, cooldown) = p.check(staging, cancel, state.as_ref(), last, last_ok).await;
+    let ctx = p.ctx(staging, cancel, last_ok, Some(store));
+    let (mut result, cooldown) = p.check(ctx, state.as_ref(), last).await;
     // A server cooldown, or the latest rate limit the provider or a file met.
     let limits = match &result {
         Err(CheckError::RateLimited { until }) => vec![*until],
