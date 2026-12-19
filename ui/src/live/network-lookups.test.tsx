@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { makeQueryClient } from "@/lib/query-client";
-import { mockApi, reply, type Call } from "@/test/mock-api";
+import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import { LiveApp } from "./app";
 import { buildLookupPayload, emptyLookupIntent, parseEdeInput, validateLookupDraft } from "./lookup-editor";
 
@@ -9,6 +9,70 @@ function renderLive(path: string) {
   window.history.replaceState(null, "", path);
   const qc = makeQueryClient({ retry: false });
   return { qc, ...render(<LiveApp queryClient={qc} />) };
+}
+
+function dnsLookupSupportRoutes(
+  providerId: string,
+  opts: { cacheGeneration?: string; modules?: unknown[]; withGroup?: boolean } = {},
+): Route[] {
+  const emptyList = { items: [], next_cursor: null };
+  return [
+    { method: "GET", path: "/lookup-modules", pure: true, body: opts.modules ?? [] },
+    {
+      method: "GET",
+      path: "/upstream-groups",
+      pure: true,
+      body: opts.withGroup
+        ? {
+            items: [{ id: "g-dns", name: "DNS Group", upstreams: ["u-1"], strategy: "failover", optimistic: false, exclude: [], members: [] }],
+            next_cursor: null,
+          }
+        : emptyList,
+    },
+    {
+      method: "GET",
+      path: "/upstreams",
+      pure: true,
+      body: opts.withGroup
+        ? {
+            items: [{ id: "u-1", name: "DoT 1", protocol: "dot", ip: "9.9.9.9", port: 853, tls_host: "dns.quad9.net", operator: "quad9", block_page_ips: [] }],
+            next_cursor: null,
+          }
+        : emptyList,
+    },
+    { method: "GET", path: "/proxies", pure: true, body: emptyList },
+    { method: "GET", path: "/bundles", pure: true, body: emptyList },
+    { method: "GET", path: "/secrets", pure: true, body: emptyList },
+    { method: "GET", path: "/trust-stores", pure: true, body: emptyList },
+    { method: "GET", path: "/edges", pure: true, body: emptyList },
+    { method: "GET", path: "/logs", pure: true, body: emptyList },
+    {
+      method: "GET",
+      path: `/lookup-providers/${providerId}/status`,
+      pure: true,
+      body: {
+        provider: providerId,
+        module: "dns",
+        state: "active",
+        cache_generation: opts.cacheGeneration ?? "gen-1",
+        flush_state: "confirmed",
+        flush_history: [],
+        verdicts: 0,
+        blocks: 0,
+        queue: 0,
+        instances: [],
+        open_alerts: [],
+      },
+    },
+  ];
+}
+
+async function selectChoiceOption(label: string, optionName: string) {
+  fireEvent.click(screen.getByRole("combobox", { name: label }));
+  const opt = await screen.findByRole("option", { name: optionName });
+  fireEvent.pointerDown(opt);
+  fireEvent.pointerUp(opt);
+  fireEvent.click(opt);
 }
 
 describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup providers", () => {
@@ -1460,49 +1524,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
           next_cursor: null,
         }),
       },
-      { method: "GET", path: "/lookup-modules", pure: true, body: [] },
-      {
-        method: "GET",
-        path: "/upstream-groups",
-        pure: true,
-        body: {
-          items: [{ id: "g-dns", name: "DNS Group", upstreams: ["u-1"], strategy: "failover", optimistic: false, exclude: [], members: [] }],
-          next_cursor: null,
-        },
-      },
-      {
-        method: "GET",
-        path: "/upstreams",
-        pure: true,
-        body: {
-          items: [{ id: "u-1", name: "DoT 1", protocol: "dot", ip: "9.9.9.9", port: 853, tls_host: "dns.quad9.net", operator: "quad9", block_page_ips: [] }],
-          next_cursor: null,
-        },
-      },
-      { method: "GET", path: "/proxies", pure: true, body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/bundles", pure: true, body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/secrets", pure: true, body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/trust-stores", pure: true, body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/edges", pure: true, body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/logs", pure: true, body: { items: [], next_cursor: null } },
-      {
-        method: "GET",
-        path: "/lookup-providers/dns-overlap/status",
-        pure: true,
-        body: {
-          provider: "dns-overlap",
-          module: "dns",
-          state: "active",
-          cache_generation: "gen-o1",
-          flush_state: "confirmed",
-          flush_history: [],
-          verdicts: 0,
-          blocks: 0,
-          queue: 0,
-          instances: [],
-          open_alerts: [],
-        },
-      },
+      ...dnsLookupSupportRoutes("dns-overlap", { cacheGeneration: "gen-o1", withGroup: true }),
       {
         method: "GET",
         path: "/lookup-providers/dns-overlap/resolved",
@@ -1550,11 +1572,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     fireEvent.click(screen.getByRole("button", { name: "Move rule 2 up" }));
     expect(screen.getByLabelText("Rule 1 EDE text")).toHaveValue("allowlist override");
     expect(screen.getByLabelText("Rule 2 EDE text")).toHaveValue("blocked by policy");
-    fireEvent.click(screen.getByRole("combobox", { name: "Rule 1 verdict" }));
-    const blockOpt = await screen.findByRole("option", { name: "Block" });
-    fireEvent.pointerDown(blockOpt);
-    fireEvent.pointerUp(blockOpt);
-    fireEvent.click(blockOpt);
+    await selectChoiceOption("Rule 1 verdict", "Block");
     expect(screen.getByRole("combobox", { name: "Rule 1 verdict" })).toHaveTextContent("Block");
     fireEvent.change(screen.getByLabelText("Rule 1 EDE text"), { target: { value: "temporary edit" } });
     fireEvent.change(screen.getByLabelText("Rule 1 CNAME suffix"), { target: { value: "" } });
@@ -1577,11 +1595,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     expect(screen.getByLabelText("Rule 1 reason")).toHaveValue("Policy exception");
     expect(screen.getByLabelText("Rule 2 reason")).toHaveValue("Broad EDE 15 block");
 
-    fireEvent.click(screen.getByRole("combobox", { name: "Rule 2 verdict" }));
-    const unknownOpt = await screen.findByRole("option", { name: "Unknown" });
-    fireEvent.pointerDown(unknownOpt);
-    fireEvent.pointerUp(unknownOpt);
-    fireEvent.click(unknownOpt);
+    await selectChoiceOption("Rule 2 verdict", "Unknown");
 
     fireEvent.change(screen.getByLabelText("Rule 1 ede"), { target: { value: "0, 15, 65535" } });
     fireEvent.change(screen.getByLabelText("Rule 1 EDE text"), { target: { value: " custom exception " } });
@@ -1664,98 +1678,22 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     const postBodies: Record<string, unknown>[] = [];
     let rejectNextPut = false;
 
+    const valRule = { id: "11111111111111111111111111111111", verdict: "block", when: { ede: [15] } };
+    const valStored = { id: "dns-val", name: "Validated DNS", module: "dns", config: { servers: { group: "g-dns" }, rules: [valRule] } };
+
     mockApi([
       {
         method: "GET",
         path: "/lookup-providers",
         pure: true,
-        body: {
-          items: [
-            {
-              id: "dns-val",
-              name: "Validated DNS",
-              module: "dns",
-              category: "security",
-              config: {
-                servers: { group: "g-dns" },
-                rules: [{ id: "11111111111111111111111111111111", verdict: "block", when: { ede: [15] } }],
-              },
-              cache_generation: "gen-v1",
-            },
-          ],
-          next_cursor: null,
-        },
+        body: { items: [{ ...valStored, category: "security", cache_generation: "gen-v1" }], next_cursor: null },
       },
-      { method: "GET", path: "/lookup-modules", pure: true, body: [] },
-      {
-        method: "GET",
-        path: "/upstream-groups",
-        pure: true,
-        body: {
-          items: [{ id: "g-dns", name: "DNS Group", upstreams: ["u-1"], strategy: "failover", optimistic: false, exclude: [], members: [] }],
-          next_cursor: null,
-        },
-      },
-      {
-        method: "GET",
-        path: "/upstreams",
-        pure: true,
-        body: {
-          items: [{ id: "u-1", name: "DoT 1", protocol: "dot", ip: "9.9.9.9", port: 853, tls_host: "dns.quad9.net", operator: "quad9", block_page_ips: [] }],
-          next_cursor: null,
-        },
-      },
-      { method: "GET", path: "/proxies", pure: true, body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/bundles", pure: true, body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/secrets", pure: true, body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/trust-stores", pure: true, body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/edges", pure: true, body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/logs", pure: true, body: { items: [], next_cursor: null } },
-      {
-        method: "GET",
-        path: "/lookup-providers/dns-val/status",
-        pure: true,
-        body: {
-          provider: "dns-val",
-          module: "dns",
-          state: "active",
-          cache_generation: "gen-v1",
-          flush_state: "confirmed",
-          flush_history: [],
-          verdicts: 0,
-          blocks: 0,
-          queue: 0,
-          instances: [],
-          open_alerts: [],
-        },
-      },
+      ...dnsLookupSupportRoutes("dns-val", { cacheGeneration: "gen-v1", withGroup: true }),
       {
         method: "GET",
         path: "/lookup-providers/dns-val/resolved",
         pure: true,
-        body: {
-          stored: {
-            id: "dns-val",
-            name: "Validated DNS",
-            module: "dns",
-            config: {
-              servers: { group: "g-dns" },
-              rules: [{ id: "11111111111111111111111111111111", verdict: "block", when: { ede: [15] } }],
-            },
-          },
-          inherited: {},
-          effective: {
-            id: "dns-val",
-            name: "Validated DNS",
-            module: "dns",
-            config: {
-              servers: { group: "g-dns" },
-              rules: [{ id: "11111111111111111111111111111111", verdict: "block", when: { ede: [15] } }],
-            },
-          },
-          provenance: {},
-          layers: [],
-        },
+        body: { stored: valStored, inherited: {}, effective: valStored, provenance: {}, layers: [] },
       },
       {
         method: "PUT",
@@ -1943,76 +1881,25 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
       { id: idSecond, verdict: "unknown", reason: "No EDE NXDOMAIN", when: { rcode: ["NXDOMAIN"], ede: "none", soa: false } },
     ];
 
+    const presetStored = { id: "q9-rules", name: "Quad9 Rules", module: "dns", preset: { id: "quad9", params: { transport: "dot" } } };
+    const presetEffective = { ...presetStored, category: "security", config: { qtype: "A", rules: presetRules } };
+
     mockApi([
       {
         method: "GET",
         path: "/lookup-providers",
         pure: true,
-        body: {
-          items: [
-            {
-              id: "q9-rules",
-              name: "Quad9 Rules",
-              module: "dns",
-              category: "security",
-              preset: { id: "quad9", params: { transport: "dot" } },
-              config: { qtype: "A", rules: presetRules },
-              cache_generation: "gen-q9r",
-            },
-          ],
-          next_cursor: null,
-        },
+        body: { items: [{ ...presetEffective, cache_generation: "gen-q9r" }], next_cursor: null },
       },
-      { method: "GET", path: "/lookup-modules", pure: true, body: [{ id: "dns", title: "DNS", presets: [{ id: "quad9", title: "Quad9" }] }] },
-      { method: "GET", path: "/upstream-groups", pure: true, body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/upstreams", pure: true, body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/proxies", pure: true, body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/bundles", pure: true, body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/secrets", pure: true, body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/trust-stores", pure: true, body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/edges", pure: true, body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/logs", pure: true, body: { items: [], next_cursor: null } },
-      {
-        method: "GET",
-        path: "/lookup-providers/q9-rules/status",
-        pure: true,
-        body: {
-          provider: "q9-rules",
-          module: "dns",
-          state: "active",
-          cache_generation: "gen-q9r",
-          flush_state: "confirmed",
-          flush_history: [],
-          verdicts: 0,
-          blocks: 0,
-          queue: 0,
-          instances: [],
-          open_alerts: [],
-        },
-      },
+      ...dnsLookupSupportRoutes("q9-rules", {
+        cacheGeneration: "gen-q9r",
+        modules: [{ id: "dns", title: "DNS", presets: [{ id: "quad9", title: "Quad9" }] }],
+      }),
       {
         method: "GET",
         path: "/lookup-providers/q9-rules/resolved",
         pure: true,
-        body: {
-          stored: {
-            id: "q9-rules",
-            name: "Quad9 Rules",
-            module: "dns",
-            preset: { id: "quad9", params: { transport: "dot" } },
-          },
-          inherited: {},
-          effective: {
-            id: "q9-rules",
-            name: "Quad9 Rules",
-            module: "dns",
-            category: "security",
-            preset: { id: "quad9", params: { transport: "dot" } },
-            config: { qtype: "A", rules: presetRules },
-          },
-          provenance: {},
-          layers: [],
-        },
+        body: { stored: presetStored, inherited: {}, effective: presetEffective, provenance: {}, layers: [] },
       },
       {
         method: "POST",
