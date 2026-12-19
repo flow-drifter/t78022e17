@@ -27,6 +27,53 @@ const DECISION_ORDER = [
   { key: "rewrite", label: "Rewritten", colour: "teal", bar: "teal" },
 ] as const;
 
+function recordLinePoints(
+  line: ChartLine,
+  rangeEndMs: number,
+  timestamps: Set<number>,
+  byDecision: Map<string, Map<number, number | null>>,
+): void {
+  const decision = line.labels.decision;
+  if (!decision) return;
+  let map = byDecision.get(decision);
+  if (!map) {
+    map = new Map();
+    byDecision.set(decision, map);
+  }
+  for (const [ts, val] of line.points) {
+    // Clamp to the half-open [from, to) range so an exact step-boundary `to` does not add an extra bucket.
+    if (ts * 1000 >= rangeEndMs) continue;
+    timestamps.add(ts);
+    if (val !== null && Number.isFinite(val)) {
+      map.set(ts, (map.get(ts) ?? 0) + val);
+    } else if (!map.has(ts)) {
+      map.set(ts, null);
+    }
+  }
+}
+
+function buildDecisionPointAt(
+  ts: number,
+  stepMs: number,
+  byDecision: ReadonlyMap<string, ReadonlyMap<number, number | null>>,
+  activeDecisions: readonly (typeof DECISION_ORDER)[number][],
+): ChartPoint {
+  const parts: ChartPart[] = [];
+  let total = 0;
+  for (const item of activeDecisions) {
+    const map = byDecision.get(item.key);
+    if (!map?.has(ts)) continue;
+    const v = map.get(ts);
+    if (v === null || v === undefined) {
+      return { time: ts * 1000, end: ts * 1000 + stepMs, total: null, parts: [], missing: true };
+    }
+    const count = Math.round(v);
+    total += count;
+    parts.push([item.bar, count, item.label]);
+  }
+  return { time: ts * 1000, end: ts * 1000 + stepMs, total, parts };
+}
+
 export function buildDecisionLinePoints(
   lines: readonly ChartLine[],
   stepS: number,
@@ -37,24 +84,7 @@ export function buildDecisionLinePoints(
   const timestamps = new Set<number>();
   const byDecision = new Map<string, Map<number, number | null>>();
   for (const line of lines) {
-    const decision = line.labels.decision;
-    if (!decision) continue;
-    let map = byDecision.get(decision);
-    if (!map) {
-      map = new Map();
-      byDecision.set(decision, map);
-    }
-    for (const [ts, val] of line.points) {
-      // Clamp to the half-open [from, to) range so an exact step-boundary `to` does not add an extra bucket.
-      const tsMs = ts * 1000;
-      if (tsMs >= range.to) continue;
-      timestamps.add(ts);
-      if (val !== null && Number.isFinite(val)) {
-        map.set(ts, (map.get(ts) ?? 0) + val);
-      } else if (!map.has(ts)) {
-        map.set(ts, null);
-      }
-    }
+    recordLinePoints(line, range.to, timestamps, byDecision);
   }
   const sorted = [...timestamps].sort((a, b) => a - b);
   if (sorted.length === 0) {
@@ -68,40 +98,9 @@ export function buildDecisionLinePoints(
       parts: [],
     }));
   }
-
-  return sorted.map((ts) => {
-    const parts: ChartPart[] = [];
-    let total = 0;
-    let hasMissing = false;
-    for (const item of DECISION_ORDER) {
-      if (selectedLabels.length > 0 && !selectedLabels.includes(item.label)) continue;
-      const map = byDecision.get(item.key);
-      if (!map?.has(ts)) continue;
-      const v = map.get(ts);
-      if (v === null || v === undefined) {
-        hasMissing = true;
-        continue;
-      }
-      const count = Math.round(v);
-      total += count;
-      parts.push([item.bar, count, item.label]);
-    }
-    if (hasMissing) {
-      return {
-        time: ts * 1000,
-        end: ts * 1000 + stepMs,
-        total: null,
-        parts: [],
-        missing: true,
-      };
-    }
-    return {
-      time: ts * 1000,
-      end: ts * 1000 + stepMs,
-      total,
-      parts,
-    };
-  });
+  const activeDecisions =
+    selectedLabels.length > 0 ? DECISION_ORDER.filter((item) => selectedLabels.includes(item.label)) : DECISION_ORDER;
+  return sorted.map((ts) => buildDecisionPointAt(ts, stepMs, byDecision, activeDecisions));
 }
 
 function classifyLogTotalsRetention(

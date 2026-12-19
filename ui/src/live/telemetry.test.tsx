@@ -42,6 +42,10 @@ function makeQueueRow(id: string, name: string, overrides: Record<string, unknow
 }
 
 describe("live Core telemetry: Overview, System status, Gateway Activity/Performance, Clients & Profiles", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it("wires live Overview DNS totals, gaps, record changes, active devices/profiles, and 422 range_not_retained recovery", async () => {
     const baseMs = Math.floor(Date.now() / 300_000) * 300_000 - 3_600_000;
     const t0 = Math.floor(baseMs / 1000);
@@ -669,10 +673,6 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     fireEvent.click(await screen.findByRole("link", { name: /Kids/i }));
     expect(await screen.findByText("Active devices reached")).toBeInTheDocument();
     expect(await screen.findByText("84")).toBeInTheDocument();
-  });
-
-  afterEach(() => {
-    vi.useRealTimers();
   });
 
   it("advances relative preset windows periodically while leaving fixed historical ranges stationary", async () => {

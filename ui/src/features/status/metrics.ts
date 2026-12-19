@@ -761,6 +761,47 @@ function normalizeExpectedEdges(
   return out;
 }
 
+function resolveDeletedEdgeWindow(
+  edgeId: string,
+  vals: (number | null)[] | null,
+  firstIdx: number,
+  lastIdx: number,
+  dropLinesForEdge: readonly (number | null)[][],
+  intervalCount: number,
+): EdgeDeliveryWindow | null {
+  if (firstIdx !== -1) {
+    return { id: edgeId, values: vals, expectStart: firstIdx, expectEnd: lastIdx };
+  }
+  let firstDrop = intervalCount;
+  let lastDrop = -1;
+  for (const dropVals of dropLinesForEdge) {
+    const f = dropVals.findIndex((v) => v !== null);
+    const l = dropVals.findLastIndex((v) => v !== null);
+    if (f !== -1) firstDrop = Math.min(firstDrop, f);
+    if (l !== -1) lastDrop = Math.max(lastDrop, l);
+  }
+  if (lastDrop === -1) return null;
+  return { id: edgeId, values: vals, expectStart: firstDrop, expectEnd: lastDrop };
+}
+
+function resolveRegisteredEdgeWindow(
+  edgeId: string,
+  meta: ExpectedDeliveryEdge,
+  intervals: readonly StepInterval[],
+  vals: (number | null)[] | null,
+  firstIdx: number,
+): EdgeDeliveryWindow | null {
+  const createdMs = parseFiniteTimestampMs(meta.createdAt);
+  if (createdMs === null) {
+    const start = firstIdx === -1 ? 0 : firstIdx;
+    return { id: edgeId, values: vals, expectStart: start, expectEnd: intervals.length - 1 };
+  }
+  const createdIdx = intervals.findIndex((iv) => iv.end > createdMs);
+  if (createdIdx === -1) return null;
+  const start = firstIdx !== -1 && createdIdx === 0 ? 0 : Math.max(createdIdx, firstIdx);
+  return { id: edgeId, values: vals, expectStart: start, expectEnd: intervals.length - 1 };
+}
+
 function resolveEdgeWindow(
   edgeId: string,
   meta: ExpectedDeliveryEdge | undefined,
@@ -770,39 +811,62 @@ function resolveEdgeWindow(
 ): EdgeDeliveryWindow | null {
   if (intervals.length === 0) return null;
   const firstIdx = vals ? vals.findIndex((v) => v !== null) : -1;
-  const lastIdx = vals ? vals.findLastIndex((v) => v !== null) : -1;
-
   if (!meta) {
-    // Deleted or historical-only edge seen in chart series: only expect readings across its observed lifetime.
-    if (firstIdx !== -1) {
-      return { id: edgeId, values: vals, expectStart: firstIdx, expectEnd: lastIdx };
-    }
-    let firstDrop = intervals.length;
-    let lastDrop = -1;
-    for (const dropVals of dropLinesForEdge) {
-      const f = dropVals.findIndex((v) => v !== null);
-      const l = dropVals.findLastIndex((v) => v !== null);
-      if (f !== -1) firstDrop = Math.min(firstDrop, f);
-      if (l !== -1) lastDrop = Math.max(lastDrop, l);
-    }
-    if (lastDrop === -1) return null;
-    return { id: edgeId, values: vals, expectStart: firstDrop, expectEnd: lastDrop };
+    const lastIdx = vals ? vals.findLastIndex((v) => v !== null) : -1;
+    return resolveDeletedEdgeWindow(edgeId, vals, firstIdx, lastIdx, dropLinesForEdge, intervals.length);
   }
+  return resolveRegisteredEdgeWindow(edgeId, meta, intervals, vals, firstIdx);
+}
 
-  const createdMs = parseFiniteTimestampMs(meta.createdAt);
-  if (createdMs !== null) {
-    const createdIdx = intervals.findIndex((iv) => iv.end > createdMs);
-    if (createdIdx === -1) return null;
-    if (firstIdx !== -1) {
-      const start = createdIdx > 0 ? Math.max(createdIdx, firstIdx) : 0;
-      return { id: edgeId, values: vals, expectStart: start, expectEnd: intervals.length - 1 };
-    }
-    return { id: edgeId, values: vals, expectStart: createdIdx, expectEnd: intervals.length - 1 };
+function hasMissingEdgeReading(win: EdgeDeliveryWindow): boolean {
+  if (!win.values) return true;
+  for (let i = win.expectStart; i <= win.expectEnd; i++) {
+    if (win.values[i] === null) return true;
   }
+  return false;
+}
 
-  // Without createdAt, expect from first reported point inside the range (or full range if previously seen but silent).
-  const start = firstIdx !== -1 ? firstIdx : 0;
-  return { id: edgeId, values: vals, expectStart: start, expectEnd: intervals.length - 1 };
+function isEdgeWindowOkAt(win: EdgeDeliveryWindow, i: number): boolean {
+  if (i < win.expectStart || i > win.expectEnd) return true;
+  return win.values !== null && win.values[i] !== null;
+}
+
+function computeDeliveryPoint(
+  { time, end }: StepInterval,
+  i: number,
+  coreOk: boolean,
+  edgeWindows: readonly EdgeDeliveryWindow[],
+  rawDropLines: readonly { values: readonly (number | null)[] }[],
+): LogDeliveryPoint {
+  if (!coreOk || edgeWindows.some((win) => !isEdgeWindowOkAt(win, i))) {
+    return { time, end, total: null };
+  }
+  let stepTotal = 0;
+  for (const entry of rawDropLines) {
+    const v = entry.values[i];
+    if (v !== null && v !== undefined && Number.isFinite(v)) {
+      stepTotal += v;
+    }
+  }
+  return { time, end, total: stepTotal };
+}
+
+function summarizeDropLine(
+  line: ChartLine,
+  values: (number | null)[],
+  intervalCount: number,
+  coreOkAt: readonly boolean[],
+  edgeWindowById: ReadonlyMap<string, EdgeDeliveryWindow>,
+): LogDeliveryLine {
+  const edgeWin = line.name === "logs.dropped" && line.edge ? edgeWindowById.get(line.edge) : undefined;
+  let total = 0;
+  for (let i = 0; i < intervalCount; i++) {
+    const sourceOk = line.name === "log_dropped" ? Boolean(coreOkAt[i]) : !edgeWin || isEdgeWindowOkAt(edgeWin, i);
+    if (!sourceOk) return { line, values, total: null };
+    const v = values[i];
+    if (v !== null && v !== undefined && Number.isFinite(v)) total += v;
+  }
+  return { line, values, total };
 }
 
 function classifyDeliveryGap(
@@ -860,58 +924,12 @@ export function summarizeLogDelivery(
     }
   }
 
-  const missingEdgeIds = edgeWindows
-    .filter((win) => {
-      if (!win.values) return true;
-      for (let i = win.expectStart; i <= win.expectEnd; i++) {
-        if (win.values[i] === null) return true;
-      }
-      return false;
-    })
-    .map((win) => win.id);
-
-  const coreOkAt = intervals.map(
-    (_, i) => corePresenceLines.length > 0 && corePresenceLines.some((vals) => vals[i] !== null),
+  const missingEdgeIds = edgeWindows.filter(hasMissingEdgeReading).map((win) => win.id);
+  const coreOkAt = intervals.map((_, i) => corePresenceLines.some((vals) => vals[i] !== null));
+  const points = intervals.map((iv, i) => computeDeliveryPoint(iv, i, Boolean(coreOkAt[i]), edgeWindows, rawDropLines));
+  const lines = rawDropLines.map(({ line, values }) =>
+    summarizeDropLine(line, values, intervals.length, coreOkAt, edgeWindowById),
   );
-
-  const points: LogDeliveryPoint[] = intervals.map(({ time, end }, i) => {
-    if (!coreOkAt[i]) return { time, end, total: null };
-    for (const win of edgeWindows) {
-      if (i >= win.expectStart && i <= win.expectEnd && (!win.values || win.values[i] === null)) {
-        return { time, end, total: null };
-      }
-    }
-    let stepTotal = 0;
-    for (const entry of rawDropLines) {
-      const v = entry.values[i];
-      if (v !== null && v !== undefined && Number.isFinite(v)) {
-        stepTotal += v;
-      }
-    }
-    return { time, end, total: stepTotal };
-  });
-
-  const lines: LogDeliveryLine[] = rawDropLines.map(({ line, values }) => {
-    const edgeWin = line.name === "logs.dropped" && line.edge ? edgeWindowById.get(line.edge) : undefined;
-    let total = 0;
-    let incomplete = false;
-    for (let i = 0; i < intervals.length; i++) {
-      const sourceOk =
-        line.name === "log_dropped"
-          ? Boolean(coreOkAt[i])
-          : !edgeWin ||
-            i < edgeWin.expectStart ||
-            i > edgeWin.expectEnd ||
-            (edgeWin.values !== null && edgeWin.values[i] !== null);
-      if (!sourceOk) {
-        incomplete = true;
-        break;
-      }
-      const v = values[i];
-      if (v !== null && v !== undefined && Number.isFinite(v)) total += v;
-    }
-    return { line, values, total: incomplete ? null : total };
-  });
 
   const end = intervals.at(-1)?.end ?? 0;
   const last = points.findLast((p) => p.total !== null);

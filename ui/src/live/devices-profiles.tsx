@@ -281,6 +281,78 @@ export function LiveClientsPage({
   );
 }
 
+function resolveClientLogFilter(
+  row: MergedClientRow | undefined,
+  inventoryPending: boolean,
+  clientId: string,
+): { device: string } | { source_addr: string } | null {
+  if (row?.controllerId) return { device: row.controllerId };
+  if (row && row.address !== "—") return { source_addr: row.address };
+  if (!row && !inventoryPending && isIpLiteral(clientId)) return { source_addr: clientId };
+  return null;
+}
+
+function ClientIdentityStatus({ row }: Readonly<{ row: MergedClientRow | undefined }>) {
+  if (!row || row.active === null) {
+    return <span>Observed in logs</span>;
+  }
+  return <State tone={row.active ? "green" : "gray"}>{row.active ? "Online" : "Offline"}</State>;
+}
+
+function ClientDetailsSection({ row }: Readonly<{ row: MergedClientRow }>) {
+  return (
+    <Section title="Device details">
+      <FactList
+        rows={[
+          { label: "Address", value: escapeControl(row.address) },
+          ...(row.mac ? [{ label: "MAC address", value: <code>{row.mac.toUpperCase()}</code> }] : []),
+          { label: "Queries in range", value: fmt(row.queries) },
+          { label: "Blocked in range", value: fmt(row.blocked) },
+          {
+            label: "Assigned profiles",
+            value: row.profiles.length > 0 ? row.profiles.map(escapeControl).join(", ") : "—",
+          },
+        ]}
+      />
+    </Section>
+  );
+}
+
+function ClientActivityContent({
+  inventoryPending,
+  hasFilter,
+  error,
+  isPending,
+  totals,
+  range,
+  onRetry,
+  onResetRange,
+}: Readonly<{
+  inventoryPending: boolean;
+  hasFilter: boolean;
+  error: unknown;
+  isPending: boolean;
+  totals: ReturnType<typeof useLogTotals>["data"];
+  range: TimeSpan;
+  onRetry: () => void;
+  onResetRange: (next: TimeSpan) => void;
+}>) {
+  if (inventoryPending) return <p>Loading device details…</p>;
+  if (!hasFilter) return <p>Controller ID or source address is not available for detailed log filtering.</p>;
+  if (error) {
+    return (
+      <RangeErrorNote
+        error={error}
+        title="Could not load device DNS activity"
+        onRetry={onRetry}
+        onResetRange={onResetRange}
+      />
+    );
+  }
+  if (isPending || !totals) return <p>Loading device DNS activity…</p>;
+  return <LiveDecisionSummary totals={totals} range={range} summaryLabel="Device DNS activity" />;
+}
+
 export function LiveClientInspector({
   clientId,
   range,
@@ -305,13 +377,10 @@ export function LiveClientInspector({
   const row = rows.find((r) => r.rowId === clientId);
   const inventoryPending = (seenQuery.isPending || unifiQuery.isPending) && !row;
   const inventoryError = seenQuery.error ?? unifiQuery.error;
-
-  const logFilter = useMemo(() => {
-    if (row?.controllerId) return { device: row.controllerId };
-    if (row && row.address !== "—") return { source_addr: row.address };
-    if (!row && !inventoryPending && isIpLiteral(clientId)) return { source_addr: clientId };
-    return null;
-  }, [row, inventoryPending, clientId]);
+  const logFilter = useMemo(
+    () => resolveClientLogFilter(row, inventoryPending, clientId),
+    [row, inventoryPending, clientId],
+  );
 
   const totalsQuery = useLogTotals(logFilter ? { ...rangeParams, ...logFilter, most: true } : null, {
     keepPrevious,
@@ -322,28 +391,6 @@ export function LiveClientInspector({
     [logsQuery.data],
   );
   const displayName = row?.name ?? escapeControl(clientId);
-
-  let activityContent: ReactNode;
-  if (inventoryPending) {
-    activityContent = <p>Loading device details…</p>;
-  } else if (!logFilter) {
-    activityContent = <p>Controller ID or source address is not available for detailed log filtering.</p>;
-  } else if (totalsQuery.error) {
-    activityContent = (
-      <RangeErrorNote
-        error={totalsQuery.error}
-        title="Could not load device DNS activity"
-        onRetry={() => void totalsQuery.refetch()}
-        onResetRange={onRangeChange}
-      />
-    );
-  } else if (totalsQuery.isPending) {
-    activityContent = <p>Loading device DNS activity…</p>;
-  } else {
-    activityContent = (
-      <LiveDecisionSummary totals={totalsQuery.data} range={range} summaryLabel="Device DNS activity" />
-    );
-  }
 
   return (
     <>
@@ -356,11 +403,7 @@ export function LiveClientInspector({
       <div className="panel-body">
         <div className="tab-body">
           <Identity icon={<Monitor size={22} />} title={displayName}>
-            {row?.active !== null && row !== undefined ? (
-              <State tone={row.active ? "green" : "gray"}>{row.active ? "Online" : "Offline"}</State>
-            ) : (
-              <span>Observed in logs</span>
-            )}
+            <ClientIdentityStatus row={row} />
             {row?.lastSeen && <> · {relativeTime(row.lastSeen)}</>}
           </Identity>
           {Boolean(inventoryError) && (
@@ -375,24 +418,18 @@ export function LiveClientInspector({
             />
           )}
           <ClippedRangeNote range={firstPage?.range} />
-          {row && (
-            <Section title="Device details">
-              <FactList
-                rows={[
-                  { label: "Address", value: escapeControl(row.address) },
-                  ...(row.mac ? [{ label: "MAC address", value: <code>{row.mac.toUpperCase()}</code> }] : []),
-                  { label: "Queries in range", value: fmt(row.queries) },
-                  { label: "Blocked in range", value: fmt(row.blocked) },
-                  {
-                    label: "Assigned profiles",
-                    value: row.profiles.length > 0 ? row.profiles.map(escapeControl).join(", ") : "—",
-                  },
-                ]}
-              />
-            </Section>
-          )}
+          {row && <ClientDetailsSection row={row} />}
           <Section title="DNS activity" action={<small>{rangeLabel(range)}</small>}>
-            {activityContent}
+            <ClientActivityContent
+              inventoryPending={inventoryPending}
+              hasFilter={logFilter !== null}
+              error={totalsQuery.error}
+              isPending={totalsQuery.isPending}
+              totals={totalsQuery.data}
+              range={range}
+              onRetry={() => void totalsQuery.refetch()}
+              onResetRange={onRangeChange}
+            />
           </Section>
           {logFilter && (
             <LiveRecentQueriesSection
