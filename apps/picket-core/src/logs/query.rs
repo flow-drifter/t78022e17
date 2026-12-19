@@ -214,8 +214,10 @@ pub struct LogQuery {
     /// The deciding bundle.
     pub bundle: Option<String>,
     /// The records a trial of this bundle counted (a would-block of it; with `profile=`, that
-    /// profile's trial): the queries behind a trial's figures (A-31).
+    /// profile's trial): the queries behind a trial's figures.
     pub would_block: Option<String>,
+    /// Records decided by or checked against this lookup provider.
+    pub lookup_provider: Option<String>,
     /// The `next_cursor` of the previous page.
     #[schemars(length(min = 1))]
     pub cursor: Option<String>,
@@ -238,6 +240,7 @@ struct Filters {
     profile: Option<String>,
     bundle: Option<String>,
     would_block: Option<String>,
+    lookup_provider: Option<String>,
 }
 
 impl Filters {
@@ -273,6 +276,7 @@ impl Filters {
             profile: short("profile", &q.profile, 128)?,
             bundle: short("bundle", &q.bundle, 128)?,
             would_block: short("would_block", &q.would_block, 128)?,
+            lookup_provider: short("lookup_provider", &q.lookup_provider, 128)?,
         })
     }
 
@@ -335,6 +339,13 @@ impl Filters {
             add(
                 " AND EXISTS (SELECT 1 FROM would_blocks w WHERE w.edge_id = e.edge_id AND w.boot = e.boot AND w.seq = e.seq AND w.bundle_id = ?)",
                 Box::new(b.clone()),
+                &mut clause,
+            );
+        }
+        if let Some(lp) = &self.lookup_provider {
+            add(
+                " AND ((e.reason_json IS NOT NULL AND json_valid(e.reason_json) AND json_extract(e.reason_json, '$.provider') = ?) OR (e.lookups_json IS NOT NULL AND json_valid(e.lookups_json) AND EXISTS (SELECT 1 FROM json_each(e.lookups_json) j WHERE json_extract(j.value, '$.provider') = ?)))",
+                Box::new(lp.clone()),
                 &mut clause,
             );
         }
@@ -406,6 +417,8 @@ pub struct LogTotalsQuery {
     pub bundle: Option<String>,
     /// The records a trial of this bundle counted.
     pub would_block: Option<String>,
+    /// Records decided by or checked against this lookup provider.
+    pub lookup_provider: Option<String>,
     /// Also the names and devices with the most of them.
     pub most: Option<bool>,
 }
@@ -425,6 +438,7 @@ impl From<LogTotalsQuery> for LogQuery {
             profile: q.profile,
             bundle: q.bundle,
             would_block: q.would_block,
+            lookup_provider: q.lookup_provider,
             cursor: None,
             limit: None,
         }

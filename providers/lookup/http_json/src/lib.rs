@@ -43,8 +43,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use picket_provider_sdk::cron::parse_cron;
 use picket_provider_sdk::lookup::{
-    Answer, HttpError, HttpRequest, HttpResponse, LookupCtx, LookupError, LookupModule, Verdict,
+    Answer, HttpError, HttpRequest, HttpResponse, LookupCtx, LookupError, LookupModule, SelfTest, Verdict,
+    check_name,
 };
 
 use picket_provider_sdk::json_match::{Comparison, Condition, JsonPath};
@@ -110,6 +112,8 @@ pub struct RawConfig {
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
     pub verdict: RawVerdict,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_test: Option<SelfTest>,
 }
 
 /// Unknown keys are refused: a misspelt comparison key would be stored and never run.
@@ -153,6 +157,7 @@ pub struct Config {
     clean_if: Option<Condition>,
     /// A Block's reason: the path and the `block_if` text.
     reason: String,
+    self_test: Option<SelfTest>,
 }
 
 impl std::fmt::Debug for Config {
@@ -263,6 +268,21 @@ impl TryFrom<RawConfig> for Config {
             Some(b) => format!("{} {b}", raw.verdict.path),
             None => String::new(),
         };
+        let self_test = match raw.self_test {
+            Some(t) => {
+                let Some(name) = check_name(&t.name) else {
+                    return Err(err(
+                        "self_test.name: a name of letters, digits, hyphens and underscores",
+                    ));
+                };
+                parse_cron(&t.cron).map_err(|e| err(format!("self_test.cron: {e}")))?;
+                Some(SelfTest {
+                    name: name.into_owned(),
+                    ..t
+                })
+            }
+            None => None,
+        };
         Ok(Self {
             method: raw.method,
             url: raw.url,
@@ -270,6 +290,7 @@ impl TryFrom<RawConfig> for Config {
             block_if,
             clean_if,
             reason,
+            self_test,
         })
     }
 }
@@ -363,6 +384,7 @@ pub fn interpret(
 ) -> Result<Answer, LookupError> {
     let r = match resp {
         Ok(r) => r,
+        Err(HttpError::RouteUnavailable(m)) => return Err(LookupError::RouteUnavailable(m)),
         Err(HttpError::Refused(m)) => return Err(LookupError::Other(anyhow!("request refused: {m}"))),
         Err(e) => return Err(LookupError::Failed(anyhow!("{e}"))),
     };
@@ -371,6 +393,11 @@ pub fn interpret(
             verdict,
             detail: None,
         })
+    };
+    let retry_after = || {
+        r.headers
+            .get(RETRY_AFTER)
+            .and_then(|v| retry_after::parse(v.as_bytes(), now))
     };
     match r.status {
         200 => {
@@ -383,13 +410,21 @@ pub fn interpret(
                 .map_err(|_| LookupError::Failed(anyhow!("HTTP 200 with a body that isn't JSON")))?;
             answer(cfg.decide(&doc))
         }
+        401 => Err(LookupError::InvalidCredentials(anyhow!("HTTP 401 Unauthorized"))),
+        403 => Err(LookupError::Refused {
+            retry_after: retry_after(),
+            message: "HTTP 403 Forbidden".into(),
+        }),
         404 => answer(Verdict::Unknown),
         429 => Err(LookupError::Rejected {
-            retry_after: r
-                .headers
-                .get(RETRY_AFTER)
-                .and_then(|v| retry_after::parse(v.as_bytes(), now)),
+            retry_after: retry_after(),
         }),
+        503 => match retry_after() {
+            Some(ra) => Err(LookupError::Rejected {
+                retry_after: Some(ra),
+            }),
+            None => Err(LookupError::Failed(anyhow!("HTTP 503"))),
+        },
         500..=599 => Err(LookupError::Failed(anyhow!("HTTP {}", r.status))),
         s => Err(LookupError::Other(anyhow!("unexpected HTTP status {s}"))),
     }
@@ -412,6 +447,12 @@ impl LookupModule for Module {
         let req = cfg.request(name)?;
         let resp = ctx.http().send(req).await;
         interpret(&cfg, resp, ctx.now())
+    }
+
+    fn self_test(&self, cfg: &Value) -> Option<SelfTest> {
+        serde_json::from_value::<Config>(cfg.clone())
+            .ok()
+            .and_then(|c| c.self_test)
     }
 }
 

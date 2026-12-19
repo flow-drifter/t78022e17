@@ -227,7 +227,14 @@ function defaultPortForTransport(transport: string) {
 }
 
 function applyPresetUpdate(page: Area, own: Values, next: Values, value?: string | string[]) {
-  if (page === "upstreams" && value) delete next.operator;
+  if (page === "upstreams" && value) {
+    delete next.operator;
+    if (!own.preset) {
+      for (const field of ["transport", "ip", "port", "host", "path", "trust"]) {
+        Reflect.deleteProperty(next, field);
+      }
+    }
+  }
   if (page === "lookups" && value === "cloudflare-security") next.group = "cloudflare-security";
   if (page === "lookups" && value === "quad9" && own.preset === "cloudflare-security" && own.group === "cloudflare-security") {
     next.group = "quad9";
@@ -309,7 +316,7 @@ function validateHttpJsonLookup(draft: Values) {
 }
 
 function validateFieldFormat(field: Field, value: unknown, data: DetailProps["data"]) {
-  if (field.key === "operator" && !providerName.test(String(value).trim())) {
+  if (field.key === "operator" && !providerName.test(String(value).trim().toLowerCase())) {
     throw Error("Use 1 to 64 letters, digits, dots, underscores or hyphens for DNS provider.");
   }
   if (field.key === "blockTTL" || field.key === "cleanTTL") {
@@ -890,6 +897,9 @@ function validateCatalogPageSave(params: {
   const values = { ...own };
   for (const field of definitions) {
     validateCatalogFieldValue({ field, draft, own, values, includedCount, data });
+  }
+  if (page === "upstreams" && typeof values.operator === "string") {
+    values.operator = values.operator.toLowerCase();
   }
   if (page === "providers") validateProviderSave(values, draft);
   if (page === "lookups") validateLookup(data, { ...baseline, ...values }, customRules ?? presetRules);

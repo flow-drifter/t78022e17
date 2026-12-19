@@ -335,7 +335,10 @@ pub fn proxy_secrets(model: &Model, ids: &BTreeSet<String>) -> Vec<String> {
 /// A proxy as an edge reaches it (#66): its credentials as `${secret:name}` references (a
 /// typed username as itself, an mTLS relay's client certificate as its PEM), resolved against
 /// the edge's sealed envelope; an HTTPS proxy's or relay's trust store as its certificates.
-fn edge_proxy(model: &Model, p: &crate::config::model::ProxyDef) -> picket_api::edge_config::Proxy {
+pub(crate) fn edge_proxy(
+    model: &Model,
+    p: &crate::config::model::ProxyDef,
+) -> picket_api::edge_config::Proxy {
     use crate::config::model::{ProxyAuth, ProxyProtocol};
     use picket_api::edge_config::ProxyProtocol as Wire;
     let reference = |name: &str| format!("{}{name}}}", picket_lookup::secrets::SECRET_PREFIX);
@@ -571,7 +574,7 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
                     proxy: def.proxy.clone(),
                 },
             );
-            // Edges get only the proxies of the groups they run (#66).
+            // Edges get only the proxies of the groups they run (validation checks reachability).
             if let Some(p) = def.proxy.as_ref().and_then(|p| model.proxies.get(p)) {
                 cfg.proxies.insert(p.id.clone(), edge_proxy(model, p));
             }
@@ -642,7 +645,7 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
             if let Some(p) = crate::config::shared::provider_proxy(lp).and_then(|p| model.proxies.get(p)) {
                 cfg.proxies.insert(p.id.clone(), edge_proxy(model, p));
             }
-            // A `dns` provider's servers dial through their group's route (#66).
+            // A `dns` provider's servers dial through their group's route.
             if let Some(p) = crate::config::shared::lookup_group(lp)
                 .and_then(|g| model.upstream_groups.get(g)?.proxy.as_ref())
                 .and_then(|p| model.proxies.get(p))

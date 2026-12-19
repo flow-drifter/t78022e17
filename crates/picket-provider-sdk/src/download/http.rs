@@ -30,6 +30,8 @@ pub enum HttpError {
     Timeout(&'static str),
     #[error("{0}")]
     Refused(String),
+    #[error("{0}")]
+    RouteUnavailable(String),
     #[error("provider route changed")]
     RouteChanged,
     #[error("the body is larger than {0} bytes")]

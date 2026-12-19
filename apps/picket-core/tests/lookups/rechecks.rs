@@ -544,7 +544,8 @@ async fn every_recheck_call_is_reserved_and_counted() {
     );
     let generation = picket_core::lookups::flush(&s.c.state, "q9", Actor::cli())
         .await
-        .unwrap();
+        .unwrap()
+        .cache_generation;
     wait_for("the new generation", 10, || async {
         s.generation("q9") == generation
     })

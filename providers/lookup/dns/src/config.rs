@@ -27,6 +27,8 @@ pub const MAX_RULES: usize = 32;
 pub const MAX_LIST: usize = 64;
 /// The longest `ede_text`.
 pub const MAX_EDE_TEXT: usize = 256;
+/// The longest custom match `reason` on a DNS rule.
+pub const MAX_RULE_REASON: usize = 256;
 /// The largest `trust_store` (PEM text).
 pub const MAX_TRUST_STORE: usize = 64 * 1024;
 /// The longest DoH path.
@@ -150,19 +152,25 @@ impl Qtype {
     }
 }
 
-/// A rule: an `id` (`[a-z0-9_]{1,32}`), one or more conditions, and a verdict.
+/// A rule: a stable 32-lowercase-hex UUID `id`, one or more conditions, an optional human-readable
+/// match `reason`, and a verdict. DNS rules do not carry manual scores (scores come only from
+/// providers such as HTTP reputation APIs).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RawRule {
-    #[schemars(regex(pattern = r"^[a-z0-9_]{1,32}$"))]
+    #[schemars(regex(pattern = r"^[0-9a-f]{32}$"))]
     pub id: String,
     pub when: RawWhen,
     pub verdict: RuleVerdict,
-    /// A Block's score.
+    /// Human-readable match reason surfaced on Block verdicts (optional; synthesized from `when`
+    /// conditions when omitted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub score: Option<f32>,
+    #[schemars(length(min = 1, max = 256))]
+    pub reason: Option<String>,
 }
 
-/// A rule's verdict: `block` (a Block whose reason is the rule's id), `clean` or `unknown`.
+/// A rule's verdict: `block` (a Block carrying a readable match reason, without a manual score),
+/// `clean` or `unknown`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum RuleVerdict {
@@ -275,7 +283,7 @@ pub struct Rule {
     pub id: String,
     pub when: When,
     pub verdict: RuleVerdict,
-    pub score: Option<f32>,
+    pub reason: String,
 }
 
 /// Checked conditions.
@@ -488,11 +496,58 @@ fn server(top: UpstreamProtocol, s: &RawServer) -> Result<Server, String> {
 }
 
 fn rule_id_ok(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 32
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn summarize_when(w: &RawWhen) -> String {
+    let mut parts = Vec::new();
+    if let Some(rc) = &w.rcode {
+        let names: Vec<&str> = rc
+            .iter()
+            .map(|r| match r {
+                RcodeName::NoError => "NOERROR",
+                RcodeName::NxDomain => "NXDOMAIN",
+                RcodeName::ServFail => "SERVFAIL",
+                RcodeName::Refused => "REFUSED",
+            })
+            .collect();
+        parts.push(names.join(" or "));
+    }
+    if let Some(ede) = &w.ede {
+        match ede {
+            EdeCond::Codes(codes) => {
+                let list: Vec<String> = codes.iter().map(ToString::to_string).collect();
+                parts.push(format!("EDE {}", list.join(", ")));
+            }
+            EdeCond::Keyword(EdeKeyword::None) => parts.push("no EDE".into()),
+        }
+    }
+    if let Some(text) = &w.ede_text {
+        parts.push(format!("EDE text contains {text:?}"));
+    }
+    if let Some(nets) = &w.answers_in {
+        parts.push(format!("answers in {}", nets.join(", ")));
+    }
+    if let Some(suffixes) = &w.cname_suffix {
+        parts.push(format!("CNAME under {}", suffixes.join(", ")));
+    }
+    if let Some(soa) = w.soa {
+        parts.push(if soa {
+            "with SOA".into()
+        } else {
+            "without SOA".into()
+        });
+    }
+    let summary = parts.join(", ");
+    if summary.len() <= MAX_RULE_REASON {
+        summary
+    } else {
+        let mut end = MAX_RULE_REASON;
+        while end > 0 && !summary.is_char_boundary(end) {
+            end -= 1;
+        }
+        summary[..end].to_owned()
+    }
 }
 
 fn list<T>(field: &str, v: &[T]) -> Result<(), String> {
@@ -504,16 +559,21 @@ fn list<T>(field: &str, v: &[T]) -> Result<(), String> {
 
 fn rule(r: &RawRule) -> Result<Rule, String> {
     if !rule_id_ok(&r.id) {
-        return Err("id: 1 to 32 of a-z, 0-9 and _".into());
+        return Err("id: 32 lowercase hex digits (UUID without hyphens)".into());
     }
-    if let Some(s) = r.score {
-        if r.verdict != RuleVerdict::Block {
-            return Err("score: only for a block verdict".into());
+    let custom_reason = match &r.reason {
+        Some(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() || trimmed.len() > MAX_RULE_REASON {
+                return Err(format!("reason: 1 to {MAX_RULE_REASON} bytes"));
+            }
+            if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                return Err("reason: must not contain control characters".into());
+            }
+            Some(trimmed.to_owned())
         }
-        if !s.is_finite() {
-            return Err("score: a finite number".into());
-        }
-    }
+        None => None,
+    };
     let w = &r.when;
     let mut when = When::default();
     let mut any = false;
@@ -582,7 +642,7 @@ fn rule(r: &RawRule) -> Result<Rule, String> {
         id: r.id.clone(),
         when,
         verdict: r.verdict,
-        score: r.score,
+        reason: custom_reason.unwrap_or_else(|| summarize_when(&r.when)),
     })
 }
 

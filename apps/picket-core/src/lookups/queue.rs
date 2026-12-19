@@ -361,6 +361,18 @@ fn write_row(
     ctx: &ItemCtx,
     now: &str,
 ) -> rusqlite::Result<()> {
+    write_row_route(tx, provider, name, attempts, ctx, now, false)
+}
+
+fn write_row_route(
+    tx: &Transaction<'_>,
+    provider: &str,
+    name: &str,
+    attempts: i64,
+    ctx: &ItemCtx,
+    now: &str,
+    waiting_route: bool,
+) -> rusqlite::Result<()> {
     let Some((next_at, class, reason)) = ctx.schedule() else {
         tx.execute(
             "DELETE FROM lookup_queue WHERE provider_id = ?1 AND name = ?2",
@@ -370,13 +382,92 @@ fn write_row(
     };
     let json = serde_json::to_string(ctx).unwrap_or_else(|_| "{}".into());
     tx.execute(
-        "INSERT INTO lookup_queue(provider_id, name, reason, first_seen, attempts, next_at, context_json, class, trace_key)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        "INSERT INTO lookup_queue(provider_id, name, reason, first_seen, attempts, next_at, context_json, class, trace_key, waiting_route)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT(provider_id, name) DO UPDATE SET reason = excluded.reason, attempts = excluded.attempts,
-             next_at = excluded.next_at, context_json = excluded.context_json, class = excluded.class, trace_key = excluded.trace_key",
-        params![provider, name, reason, now, attempts, next_at, json, class, ctx.trace_key],
+             next_at = excluded.next_at, context_json = excluded.context_json, class = excluded.class,
+             trace_key = excluded.trace_key, waiting_route = excluded.waiting_route",
+        params![
+            provider,
+            name,
+            reason,
+            now,
+            attempts,
+            next_at,
+            json,
+            class,
+            ctx.trace_key,
+            waiting_route
+        ],
     )?;
     Ok(())
+}
+
+/// Clears route-unavailable backoff on queued lookup rows waiting for a usable route so they run
+/// immediately once Core's routes change.
+pub(crate) async fn wake_route_blocked(state: &SharedState) -> anyhow::Result<usize> {
+    let has_waiting = state
+        .db
+        .read(|c| {
+            let w: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM lookup_queue WHERE waiting_route = 1)",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok::<_, anyhow::Error>(w)
+        })
+        .await?;
+    if !has_waiting {
+        return Ok(0);
+    }
+    let now = crate::util::ts(&state.lookups.now());
+    state
+        .db
+        .write(move |c| {
+            let tx = c.transaction()?;
+            struct RouteBlockedRow {
+                provider: String,
+                name: String,
+                attempts: i64,
+                raw: Option<String>,
+                trace_key: Option<String>,
+            }
+            let rows: Vec<RouteBlockedRow> = {
+                let mut st = tx.prepare(
+                    "SELECT provider_id, name, attempts, context_json, trace_key
+                     FROM lookup_queue WHERE waiting_route = 1",
+                )?;
+                st.query_map([], |r| {
+                    Ok(RouteBlockedRow {
+                        provider: r.get(0)?,
+                        name: r.get(1)?,
+                        attempts: r.get(2)?,
+                        raw: r.get(3)?,
+                        trace_key: r.get(4)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?
+            };
+            let count = rows.len();
+            for RouteBlockedRow {
+                provider,
+                name,
+                attempts,
+                raw,
+                trace_key,
+            } in rows
+            {
+                let mut ctx: ItemCtx = raw
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+                ctx.trace_key = trace_key;
+                ctx.retry_at = None;
+                write_row_route(&tx, &provider, &name, attempts, &ctx, &now, false)?;
+            }
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(count)
+        })
+        .await
 }
 
 /// Queues work for (provider, name) inside the caller's transaction (module docs). `room`: what
@@ -651,9 +742,11 @@ async fn dispatch(state: &SharedState) -> anyhow::Result<Duration> {
     for provider in state.lookups.model().lookup_providers.keys() {
         use picket_lookup::client::Refusal;
         let wait = match state.lookups.queue_refusal(provider) {
-            Some(Refusal::Paused { until } | Refusal::BreakerOpen { until }) => {
-                until.saturating_duration_since(tokio::time::Instant::now())
-            }
+            Some(
+                Refusal::Paused { until }
+                | Refusal::BreakerOpen { until }
+                | Refusal::InvalidCredentials { until },
+            ) => until.saturating_duration_since(tokio::time::Instant::now()),
             // A token is due at `retry_in`. A full provider waits for a released claim
             // (CAPACITY_RECHECK).
             Some(Refusal::Limits { retry_in }) => retry_in.unwrap_or(CAPACITY_RECHECK),
@@ -927,6 +1020,8 @@ struct Outcome {
     retry_at: Option<Option<String>>,
     /// A reload wait can follow a generation change; attempt and provider backoffs cannot.
     reload_wait: bool,
+    /// Deferred solely because Core had no usable route to this provider.
+    waiting_route: bool,
     last_error: Option<Option<String>>,
     /// A re-check reserved a share of this day's `max_per_day` but its call doesn't count: give
     /// it back.
@@ -1088,7 +1183,7 @@ fn apply_in(
         Some(super::waterfall::Covered { work, after, through })
     });
     let gone = ctx.is_empty();
-    write_row(tx, p, n, attempts, &ctx, now)?;
+    write_row_route(tx, p, n, attempts, &ctx, now, o.waiting_route)?;
     if let Completion::Dropped(reason) = completion
         && (need.is_some() || !cleared.is_empty())
     {
@@ -1398,8 +1493,18 @@ async fn process_snapshot(
                 ))
             })
             .await?;
+        let is_live = live.is_some();
         if let Some(status) = live.or(skip) {
-            if let Some(why) = skip {
+            if is_live {
+                state.lookups.record_cache_hit(provider);
+                count(
+                    state,
+                    &mut metrics,
+                    "lookup_cache_hits",
+                    &[("provider", provider)],
+                );
+                state.metrics.count(&state.metrics_db, metrics).await;
+            } else if let Some(why) = skip {
                 tracing::debug!(provider, why, kind = ?need.kind, "a queued lookup makes no call");
                 count(
                     state,
@@ -1457,6 +1562,15 @@ async fn process_snapshot(
     // The call: at most one (a generation that moves on during it ends the lookup), so the
     // reservation above stands for exactly this call. A re-check always calls and its result
     // replaces the entry.
+    if !recheck {
+        state.lookups.record_cache_miss(provider);
+        count(
+            state,
+            &mut metrics,
+            "lookup_cache_misses",
+            &[("provider", provider)],
+        );
+    }
     let call_start = crate::util::ts(&state.lookups.now());
     let started = super::waterfall::tick();
     let out = client
@@ -1657,6 +1771,36 @@ async fn process_snapshot(
             }
         }
         AsyncResult::Error {
+            kind: ErrorKind::RouteUnavailable,
+            message,
+            ..
+        } => {
+            // Sender has no route: wait for routes to recover without burning an attempt or
+            // counting a provider failure.
+            let next = now + jiff::SignedDuration::from_secs(30);
+            o.retry_at = Some(Some(crate::util::ts(&next)));
+            o.waiting_route = true;
+            o.last_error = Some(Some(crate::util::sanitize_for_message(&message, 300)));
+        }
+        AsyncResult::Error {
+            kind: ErrorKind::InvalidCredentials,
+            message,
+            ..
+        } => {
+            count(state, &mut metrics, "lookup_calls", &[("provider", provider)]);
+            count(
+                state,
+                &mut metrics,
+                "lookup_auth_errors",
+                &[("provider", provider)],
+            );
+            count(state, &mut metrics, "lookup_errors", &[("provider", provider)]);
+            let d = jiff::SignedDuration::try_from(picket_lookup::client::FIRST_PAUSE)
+                .unwrap_or(jiff::SignedDuration::from_secs(60));
+            o.retry_at = Some(Some(crate::util::ts(&(now + d))));
+            o.last_error = Some(Some(crate::util::sanitize_for_message(&message, 300)));
+        }
+        AsyncResult::Error {
             kind,
             message,
             timed_out,
@@ -1664,12 +1808,14 @@ async fn process_snapshot(
             // Made and not rejected: it counts against max_per_day.
             keep_reservation = true;
             count(state, &mut metrics, "lookup_calls", &[("provider", provider)]);
+            if kind == ErrorKind::Refused {
+                count(state, &mut metrics, "lookup_refused", &[("provider", provider)]);
+            }
             if timed_out {
                 count(state, &mut metrics, "lookup_timeouts", &[("provider", provider)]);
             } else {
                 count(state, &mut metrics, "lookup_errors", &[("provider", provider)]);
             }
-            let _ = kind == ErrorKind::Failed;
             if let Ok(n) = crate::queues::RetryBudget(i64::from(p.settings.after_answer_max_attempts))
                 .after_failure(attempts)
             {
@@ -1714,7 +1860,9 @@ async fn process_snapshot(
                 now + jiff::SignedDuration::try_from(d).unwrap_or(jiff::SignedDuration::from_secs(60));
             o.retry_at = Some(Some(crate::util::ts(&until)));
         }
-        AsyncResult::Paused { until } | AsyncResult::BreakerOpen { until } => {
+        AsyncResult::Paused { until }
+        | AsyncResult::BreakerOpen { until }
+        | AsyncResult::InvalidCredentials { until } => {
             let d = until.saturating_duration_since(tokio::time::Instant::now());
             let wall = now + jiff::SignedDuration::try_from(d).unwrap_or_default();
             o.retry_at = Some(Some(crate::util::ts(&wall)));

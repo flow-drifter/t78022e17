@@ -158,15 +158,18 @@ impl ChainResolver for GroupResolver {
                 }
             }
             let at = format!("{} ({}:{})", m.upstream, m.server.ip, m.server.port);
+            let started = std::time::Instant::now();
             match client.query(&m.server, &query, REQUEST_TIMEOUT).await {
                 Ok(answer) if replies_to(&answer, &query) => match usable(&answer) {
                     Ok(()) => {
+                        gc.record_metric(&group.id, m, true, started.elapsed());
                         gc.answered(asking, m);
                         return Ok((answer, Some(answered_by(&group, m))));
                     }
                     // REFUSED (a member that won't answer this core, an access list say),
                     // SERVFAIL, or a reply that doesn't parse: the next member is asked.
                     Err(why) => {
+                        gc.record_metric(&group.id, m, false, started.elapsed());
                         gc.failed(asking, m, Failure::Request);
                         reached = Some(format!("{at}: {why}"));
                         if Message::from_vec(&answer).is_ok() {
@@ -175,14 +178,21 @@ impl ChainResolver for GroupResolver {
                     }
                 },
                 Ok(_) => {
+                    gc.record_metric(&group.id, m, false, started.elapsed());
                     gc.failed(asking, m, Failure::Request);
                     reached = Some(format!("{at}: an answer that isn't the reply to the query"));
                 }
+                Err(DnsClientError::RouteUnavailable(why)) => {
+                    // Confirmed unroutable on Core: skip without counting a connection failure.
+                    unreachable = format!("{at}: {why}");
+                }
                 Err(DnsClientError::Connect(e)) => {
+                    gc.record_metric(&group.id, m, false, started.elapsed());
                     gc.failed(asking, m, Failure::Unreachable);
                     unreachable = format!("{at}: {e}");
                 }
                 Err(e) => {
+                    gc.record_metric(&group.id, m, false, started.elapsed());
                     gc.failed(asking, m, Failure::Request);
                     reached = Some(format!("{at}: {e}"));
                 }

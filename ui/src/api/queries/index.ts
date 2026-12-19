@@ -10,5 +10,7 @@ export * from "./edges";
 export * from "./alerts";
 export * from "./metrics";
 export * from "./lists";
+export * from "./network";
+export * from "./lookups";
 export * from "./unifi";
 export * from "./telemetry";

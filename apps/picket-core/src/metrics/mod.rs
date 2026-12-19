@@ -147,6 +147,8 @@ pub const HEARTBEAT_SERIES: &[Series] = &[
     s("lookups.late", Counter, E_PROVIDER),
     s("lookups.errors", Counter, E_PROVIDER),
     s("lookups.rejected", Counter, E_PROVIDER),
+    s("lookups.refused", Counter, E_PROVIDER),
+    s("lookups.auth_errors", Counter, E_PROVIDER),
     s("lookups.breaker_open", Gauge, E_PROVIDER),
     s("lookups.paused", Counter, E_PROVIDER),
     s("lookups.cache_hits", Counter, E_PROVIDER),
@@ -228,6 +230,10 @@ pub const CORE_SERIES: &[Series] = &[
     s("lookup_timeouts", CoreCounter, PROVIDER),
     s("lookup_errors", CoreCounter, PROVIDER),
     s("lookup_rejected", CoreCounter, PROVIDER),
+    s("lookup_refused", CoreCounter, PROVIDER),
+    s("lookup_auth_errors", CoreCounter, PROVIDER),
+    s("lookup_cache_hits", CoreCounter, PROVIDER),
+    s("lookup_cache_misses", CoreCounter, PROVIDER),
     s("lookup_verdicts", CoreCounter, PROVIDER_RESULT),
     s("lookup_dropped", CoreCounter, &["provider", "reason"]),
     s("lookup_queue", CoreGauge, PROVIDER),
@@ -293,6 +299,9 @@ pub const CORE_SERIES: &[Series] = &[
     // (`retention`): free_before, freed, free_after, reserve, build_work, wal_before, wal_after
     s("core_db_maintenance", CoreGauge, &["measure"]),
     s("job_ms", CoreHistogram, &["kind"]),
+    s("core_upstream_queries", CoreCounter, &["upstream"]),
+    s("core_upstream_errors", CoreCounter, &["upstream"]),
+    s("core_upstream_rtt_ms", CoreHistogram, &["upstream"]),
 ];
 
 /// The accounting boundary of a series' values (A-15): `process` (one process), `service` (its
@@ -616,6 +625,8 @@ pub struct Metrics {
     pub started: tokio::time::Instant,
     /// Job durations since the last sample (`job_ms`, [`resources`]).
     pub jobs: resources::JobTimes,
+    /// Core's own outbound upstream query counts and latencies (`core_upstream_*`).
+    pub upstreams: std::sync::Arc<resources::CoreUpstreamMetrics>,
     /// Each host's last CPU reading, busy and total ticks, by edge (`""`: core's own host), for
     /// `host_cpu_busy_ratio` (A-15).
     cpu_prev: Mutex<HashMap<String, (u64, u64)>>,
@@ -631,6 +642,7 @@ impl Default for Metrics {
             core_boot: picket_api::ids::new_boot_id(),
             started: tokio::time::Instant::now(),
             jobs: resources::JobTimes::default(),
+            upstreams: std::sync::Arc::new(resources::CoreUpstreamMetrics::default()),
             cpu_prev: Mutex::new(HashMap::new()),
             cpu_last: Mutex::new(HashMap::new()),
         }

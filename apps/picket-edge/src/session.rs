@@ -224,6 +224,7 @@ async fn session(
     let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + t.ping, t.ping);
     let mut last_rx = Instant::now();
     let (diag_tx, mut diag_rx) = tokio::sync::mpsc::channel::<Reply>(1);
+    let (probe_tx, mut probe_rx) = tokio::sync::mpsc::channel::<picket_api::session::ProxyProbeReply>(4);
     loop {
         tokio::select! {
             msg = stream.next() => {
@@ -235,6 +236,30 @@ async fn session(
                             if let Some(busy) = read_diag(edge, req, diag_tx.clone()) {
                                 send(&mut sink, &SessionMessage::DiagReply(Box::new(busy)), t.write).await?;
                             }
+                        }
+                        Ok(SessionMessage::ProxyProbeRequest(req)) => {
+                            let e = Arc::clone(edge);
+                            let tx = probe_tx.clone();
+                            tokio::spawn(async move {
+                                let deadline = Instant::now() + Duration::from_secs(5);
+                                let (state, reason) = e
+                                    .dns
+                                    .pool
+                                    .routes
+                                    .probe_proxy(&req.proxy, &e.dns.pool.route_selector, deadline)
+                                    .await;
+                                #[expect(
+                                    clippy::let_underscore_must_use,
+                                    reason = "session may have closed while proxy probe ran"
+                                )]
+                                let _ = tx
+                                    .send(picket_api::session::ProxyProbeReply {
+                                        id: req.id,
+                                        state,
+                                        reason,
+                                    })
+                                    .await;
+                            });
                         }
                         Ok(_) => {}
                         Err(e) => tracing::debug!("ignoring a bad session message: {}", crate::diag::cap(e)),
@@ -252,6 +277,9 @@ async fn session(
             }
             Some(reply) = diag_rx.recv() => {
                 send(&mut sink, &SessionMessage::DiagReply(Box::new(reply)), t.write).await?;
+            }
+            Some(reply) = probe_rx.recv() => {
+                send(&mut sink, &SessionMessage::ProxyProbeReply(reply), t.write).await?;
             }
             _ = hb.tick() => {
                 let h = heartbeat(edge, helper_cpu, &mut interfaces_sent).await;

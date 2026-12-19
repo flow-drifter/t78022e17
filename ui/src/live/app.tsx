@@ -45,18 +45,19 @@ import {
   LiveProfilesPage,
 } from "./devices-profiles";
 import { LiveDiagnosticsPage } from "./diagnostics";
+import { LiveLookupInspector, LiveLookupsPage } from "./lookups";
 import { LiveOverview } from "./overview";
 import { LiveProvider, useLiveSession } from "./provider";
+import { LiveProxiesPage, LiveProxyInspector } from "./proxies";
 import {
   LiveBundleInspector,
   LiveBundlesPage,
   LiveEdgeInspector,
   LiveEdgesPage,
-  LiveLookupInspector,
-  LiveLookupsPage,
   NotFoundPage,
   UnavailablePage,
 } from "./resources";
+import { LiveSettingsPage } from "./settings";
 import {
   FirstRunSetup,
   IncompleteSignOutBanner,
@@ -66,6 +67,12 @@ import {
 import { LiveSystemStatus } from "./status";
 import { LiveTimePicker } from "./time-range";
 import { DEFAULT_PRESET_HOURS, presetRange, type TimeSpan } from "../../console/time-span";
+import {
+  LiveUpstreamGroupInspector,
+  LiveUpstreamGroupsPage,
+  LiveUpstreamInspector,
+  LiveUpstreamsPage,
+} from "./upstreams";
 
 interface FinderResult {
   page: Page;
@@ -148,26 +155,47 @@ function collectAlertFinderResults(alerts: Alert[] | undefined, needle: string, 
   return capFinderGroup("alerts", ordered, term);
 }
 
-function collectProfileFinderResults(profiles: ProfileDef[] | undefined, needle: string, term: string): FinderResult[] {
+function collectNamedFinderResults(
+  items: { id?: string; name?: string }[] | undefined,
+  page: Page,
+  detail: string,
+  needle: string,
+  term: string,
+): FinderResult[] {
   const matches: FinderResult[] = [];
-  for (const p of profiles ?? []) {
-    const id = p.id ?? "";
-    const name = p.name || id;
+  for (const item of items ?? []) {
+    const id = item.id ?? "";
+    const name = item.name || id;
     if (id && (name.toLowerCase().includes(needle) || id.toLowerCase().includes(needle))) {
-      matches.push({ page: "profiles", id, name: escapeControl(name), detail: "Profile" });
+      matches.push({ page, id, name: escapeControl(name), detail });
     }
   }
-  return capFinderGroup("profiles", matches, term);
+  return capFinderGroup(page, matches, term);
 }
 
-function buildFinderResults(
-  term: string,
-  edges: EdgeView[] | undefined,
-  profiles: ProfileDef[] | undefined,
-  bundles: BundleDef[] | undefined,
-  lookups: LookupProviderDef[] | undefined,
-  alerts: Alert[] | undefined,
-): FinderResult[] {
+type FinderInputs = {
+  term: string;
+  edges: EdgeView[] | undefined;
+  profiles: ProfileDef[] | undefined;
+  bundles: BundleDef[] | undefined;
+  upstreams: { id?: string; name?: string }[] | undefined;
+  groups: { id?: string; name?: string }[] | undefined;
+  proxies: { id?: string; name?: string }[] | undefined;
+  lookups: LookupProviderDef[] | undefined;
+  alerts: Alert[] | undefined;
+};
+
+function buildFinderResults({
+  term,
+  edges,
+  profiles,
+  bundles,
+  upstreams,
+  groups,
+  proxies,
+  lookups,
+  alerts,
+}: FinderInputs): FinderResult[] {
   const trimmed = term.trim();
   const needle = trimmed.toLowerCase();
   const pageHits: FinderResult[] = [];
@@ -178,15 +206,18 @@ function buildFinderResults(
     }
   }
   if (!needle) return pageHits.slice(0, 40);
-  const groups = [
+  const resultGroups = [
     pageHits,
     collectEdgeFinderResults(edges, needle, trimmed),
-    collectProfileFinderResults(profiles, needle, trimmed),
+    collectNamedFinderResults(profiles, "profiles", "Profile", needle, trimmed),
     collectBundleFinderResults(bundles, needle, trimmed),
+    collectNamedFinderResults(upstreams, "upstreams", "Upstream", needle, trimmed),
+    collectNamedFinderResults(groups, "groups", "Upstream group", needle, trimmed),
+    collectNamedFinderResults(proxies, "proxies", "Proxy", needle, trimmed),
     collectLookupFinderResults(lookups, needle, trimmed),
     collectAlertFinderResults(alerts, needle, trimmed),
   ];
-  return groups.flat().slice(0, 40);
+  return resultGroups.flat().slice(0, 40);
 }
 
 function moveFinderFocus(e: ReactKeyboardEvent<HTMLAnchorElement>, input: HTMLInputElement | null) {
@@ -241,22 +272,40 @@ function LiveFinder({ go, close }: Readonly<{ go: Go; close: () => void }>) {
   const input = useRef<HTMLInputElement>(null);
   const [term, setTerm] = useState("");
   const alertsQuery = useAllAlerts();
+  const openAlertsQuery = useOpenAlerts();
   const edgesQuery = useEdges();
   const profilesQuery = useEntities("profiles");
   const bundlesQuery = useEntities("bundles");
+  const upstreamsQuery = useEntities("upstreams");
+  const groupsQuery = useEntities("upstream-groups");
+  const proxiesQuery = useEntities("proxies");
   const lookupsQuery = useEntities("lookup-providers");
 
+  const alerts = alertsQuery.data ?? openAlertsQuery.data;
   const results = useMemo(
     () =>
-      buildFinderResults(
+      buildFinderResults({
         term,
-        edgesQuery.data,
-        profilesQuery.data,
-        bundlesQuery.data,
-        lookupsQuery.data,
-        alertsQuery.data,
-      ),
-    [term, edgesQuery.data, profilesQuery.data, bundlesQuery.data, lookupsQuery.data, alertsQuery.data],
+        edges: edgesQuery.data,
+        profiles: profilesQuery.data,
+        bundles: bundlesQuery.data,
+        upstreams: upstreamsQuery.data,
+        groups: groupsQuery.data,
+        proxies: proxiesQuery.data,
+        lookups: lookupsQuery.data,
+        alerts,
+      }),
+    [
+      term,
+      edgesQuery.data,
+      profilesQuery.data,
+      bundlesQuery.data,
+      upstreamsQuery.data,
+      groupsQuery.data,
+      proxiesQuery.data,
+      lookupsQuery.data,
+      alerts,
+    ],
   );
 
   return (
@@ -270,7 +319,7 @@ function LiveFinder({ go, close }: Readonly<{ go: Go; close: () => void }>) {
             <input
               ref={input}
               aria-label="Search everywhere"
-              placeholder="Search pages, alerts, gateways, bundles and lookups"
+              placeholder="Search pages, alerts, gateways, bundles, upstreams, proxies and lookups"
               value={term}
               onChange={(e) => setTerm(e.target.value)}
               onKeyDown={handleFinderInputKey}
@@ -466,7 +515,16 @@ function LiveInspectorContent({
   if (page === "bundles") {
     return <LiveBundleInspector key={id} bundleId={id} dismiss={dismiss} />;
   }
-  return <LiveLookupInspector key={id} providerId={id} dismiss={dismiss} />;
+  if (page === "upstreams") {
+    return <LiveUpstreamInspector key={id} upstreamId={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
+  }
+  if (page === "groups") {
+    return <LiveUpstreamGroupInspector key={id} groupId={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
+  }
+  if (page === "proxies") {
+    return <LiveProxyInspector key={id} proxyId={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
+  }
+  return <LiveLookupInspector key={id} providerId={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
 }
 
 function LivePageContent({
@@ -491,6 +549,7 @@ function LivePageContent({
   if (page === "overview") return <LiveOverview go={go} range={range} onRangeChange={onRangeChange} />;
   if (page === "health") return <LiveSystemStatus range={range} onRangeChange={onRangeChange} go={go} />;
   if (page === "admin") return <LiveAdministration />;
+  if (page === "settings") return <LiveSettingsPage go={go} />;
   if (page === "alerts") {
     return (
       <LiveAlertsPage
@@ -537,6 +596,42 @@ function LivePageContent({
       />
     );
   }
+  if (page === "upstreams") {
+    return (
+      <LiveUpstreamsPage
+        selectedId={id}
+        rowLink={rowLink("upstreams")}
+        selectRow={selectRow("upstreams")}
+        search={search}
+        onSearchChange={(next) => updateRoute({ search: next })}
+        go={go}
+      />
+    );
+  }
+  if (page === "groups") {
+    return (
+      <LiveUpstreamGroupsPage
+        selectedId={id}
+        rowLink={rowLink("groups")}
+        selectRow={selectRow("groups")}
+        search={search}
+        onSearchChange={(next) => updateRoute({ search: next })}
+        go={go}
+      />
+    );
+  }
+  if (page === "proxies") {
+    return (
+      <LiveProxiesPage
+        selectedId={id}
+        rowLink={rowLink("proxies")}
+        selectRow={selectRow("proxies")}
+        search={search}
+        onSearchChange={(next) => updateRoute({ search: next })}
+        go={go}
+      />
+    );
+  }
   if (page === "lookups") {
     return (
       <LiveLookupsPage
@@ -545,6 +640,7 @@ function LivePageContent({
         selectRow={selectRow("lookups")}
         search={search}
         onSearchChange={(next) => updateRoute({ search: next })}
+        go={go}
       />
     );
   }
@@ -862,6 +958,9 @@ function LiveAuthenticatedShell({
       page === "clients" ||
       page === "profiles" ||
       page === "bundles" ||
+      page === "upstreams" ||
+      page === "groups" ||
+      page === "proxies" ||
       page === "lookups");
 
   useEffect(() => {

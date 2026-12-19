@@ -277,8 +277,16 @@ impl EdgeHttpClient {
                 .names
                 .lookup_in(&dest.name, self.dns_group.as_deref())
                 .await
-                .map_err(HttpError::Connect)?,
+                .map_err(|e| match e {
+                    super::lookups::ResolveError::RouteUnavailable(r) => HttpError::RouteUnavailable(r),
+                    super::lookups::ResolveError::Other(m) => HttpError::Connect(m),
+                })?,
         };
+        let addrs = self
+            .names
+            .route_selector()
+            .filter_ips(addrs)
+            .map_err(|skip| HttpError::RouteUnavailable(skip.description().into()))?;
         let mut last = HttpError::Connect("no address".into());
         for ip in addrs.into_iter().take(4) {
             let limit = deadline.min(Instant::now() + CONNECT_TIMEOUT);
@@ -333,6 +341,14 @@ impl EdgeHttpClient {
         dest: &Dest,
         deadline: Instant,
     ) -> Result<(Sender, Tag), HttpError> {
+        if let Some(skip) = self
+            .names
+            .route_selector()
+            .check_proxy(route.address().ip(), true)
+            .skip_reason()
+        {
+            return Err(HttpError::RouteUnavailable(skip.description().into()));
+        }
         let destination = match dest.ip {
             Some(ip) => picket_proxy::Destination::Address(SocketAddr::new(ip, o.port)),
             None => picket_proxy::Destination::Name {

@@ -102,6 +102,8 @@ struct Polls {
     tasks: HashMap<String, Task>,
     /// Queues polled since their streaks last ended: one that is no longer wanted ends them.
     polled: HashSet<String>,
+    /// Explicit route-skip reason while a queue's poll is deferred due to route unavailability.
+    skipped_reasons: HashMap<String, String>,
     /// The first sync has run: until then, every queue (and every one with an open
     /// `sqs_queue_down`) is taken as polled, so one a previous run left with an open alert and
     /// no enabled subscriber ends it.
@@ -166,7 +168,26 @@ impl Tasks {
         let mut m = self.inner.lock().await;
         if m.tasks.get(queue).is_some_and(|t| t.generation == generation) {
             m.tasks.remove(queue);
+            m.skipped_reasons.remove(queue);
         }
+    }
+
+    async fn set_skipped_reason(&self, queue: &str, reason: Option<String>) {
+        let mut m = self.inner.lock().await;
+        match reason {
+            Some(r) => {
+                m.skipped_reasons.insert(queue.to_owned(), r);
+            }
+            None => {
+                m.skipped_reasons.remove(queue);
+            }
+        }
+    }
+
+    /// Explicit route-skip reason if the queue's active poller is currently deferred due to an
+    /// unavailable route or disabled proxy access.
+    pub async fn skipped_reason(&self, queue: &str) -> Option<String> {
+        self.inner.lock().await.skipped_reasons.get(queue).cloned()
     }
 }
 
@@ -218,6 +239,8 @@ pub async fn sync(state: &SharedState) {
         t.cancel.cancel();
         false
     });
+    let polls = &mut *m;
+    polls.skipped_reasons.retain(|id, _| polls.tasks.contains_key(id));
     if !std::mem::replace(&mut m.started, true) {
         m.polled.extend(defined.iter().cloned());
         // A queue deleted before its alert was resolved (core stopped in between).
@@ -508,8 +531,18 @@ pub fn document(body: &str) -> Result<Value, &'static str> {
 
 /// An error a reply carries, without anything the queue sent beyond its error type.
 #[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-struct SqsError(String);
+enum SqsError {
+    #[error("{0}")]
+    Failed(String),
+    #[error("{0}")]
+    RouteUnavailable(String),
+}
+
+impl SqsError {
+    fn is_route_unavailable(&self) -> bool {
+        matches!(self, Self::RouteUnavailable(_))
+    }
+}
 
 /// The bounded fields Picket retains from an SDK message.
 #[derive(Clone, Debug)]
@@ -543,6 +576,8 @@ struct DeleteRound {
     stale: Vec<MessageIds>,
     /// What went wrong, if anything did.
     error: Option<String>,
+    /// True when a delete attempt was skipped because Core had no usable route.
+    route_unavailable: bool,
 }
 
 /// One message whose delete waits for a retry.
@@ -652,6 +687,10 @@ impl Pending {
                 msg.push_str("; it is deleted when its message comes back with a fresh receipt handle");
             }
             return Streak::Failing(msg);
+        }
+        if round.route_unavailable {
+            self.next_try = Some(now + Duration::from_secs(30));
+            return Streak::Unchanged;
         }
         if self.entries.is_empty() {
             self.failures = 0;
@@ -1029,9 +1068,9 @@ async fn creds(state: &SharedState, q: &SqsQueueDef) -> Result<Credentials, SqsE
         .config
         .secret_values(q.secret_refs())
         .await
-        .map_err(|_| SqsError("the AWS keys' secrets can't be read".into()))?;
+        .map_err(|_| SqsError::Failed("the AWS keys' secrets can't be read".into()))?;
     let r = picket_lookup::secrets::resolve(&v, &values)
-        .map_err(|_| SqsError("the AWS keys' secrets have no value yet".into()))?;
+        .map_err(|_| SqsError::Failed("the AWS keys' secrets have no value yet".into()))?;
     let get = |k: &str| {
         r.config
             .get(k)
@@ -1041,7 +1080,7 @@ async fn creds(state: &SharedState, q: &SqsQueueDef) -> Result<Credentials, SqsE
     };
     let (id, key) = (get("a"), get("s"));
     if id.is_empty() || key.is_empty() {
-        return Err(SqsError("the AWS keys' secrets have no value yet".into()));
+        return Err(SqsError::Failed("the AWS keys' secrets have no value yet".into()));
     }
     Ok(Credentials::new(id, key, None, None, "picket"))
 }
@@ -1065,6 +1104,7 @@ async fn poll(state: SharedState, owner: Arc<PollOwner>, cancel: CancellationTok
     }
     let mut failures = 0u32;
     let mut pending = Pending::default();
+    let mut route_changes = state.routes.subscribe();
     tracing::info!(queue = %queue, "SQS queue polling");
     if record(&state, &owner, &cancel, Event::Start).await == Recorded::Gone {
         return true;
@@ -1110,8 +1150,28 @@ async fn poll(state: SharedState, owner: Arc<PollOwner>, cancel: CancellationTok
             r = client::receive(&client, &owner.queue.queue_url) => r,
         };
         let msgs = match r {
-            Ok(messages) => messages,
+            Ok(messages) => {
+                state.feeds.sqs.set_skipped_reason(queue, None).await;
+                messages
+            }
+            Err(e) if e.is_route_unavailable() => {
+                let reason = e.to_string();
+                let prev = state.feeds.sqs.skipped_reason(queue).await;
+                if prev.as_deref() != Some(reason.as_str()) {
+                    tracing::info!(queue = %queue, reason = %reason, "SQS poll skipped: route unavailable");
+                }
+                state.feeds.sqs.set_skipped_reason(queue, Some(reason)).await;
+                tokio::select! {
+                    _ = cancel.cancelled() => return false,
+                    _ = route_changes.changed() => {
+                        pending.next_try = None;
+                    }
+                    _ = sleep(&state, &cancel, Duration::from_secs(30)) => {}
+                }
+                continue;
+            }
             Err(e) => {
+                state.feeds.sqs.set_skipped_reason(queue, None).await;
                 failures += 1;
                 if record(&state, &owner, &cancel, Event::ReceiveFailed(&e.to_string())).await
                     == Recorded::Gone
@@ -1306,6 +1366,7 @@ mod tests {
             retry: vec![m("a", "ra1")],
             stale: vec![m("b", "rb1")],
             error: Some("x".into()),
+            route_unavailable: false,
         };
         assert!(matches!(p.settle(&tried, &round, t0), Streak::Failing(_)));
         assert_eq!(ids(&p), ["a", "b"]);
@@ -1805,5 +1866,51 @@ mod tests {
         assert_eq!(outcome, Recorded::Gone);
         assert_eq!(state.alerts.dropped(), 0);
         assert!(alert_events(&events).is_empty(), "{events:?}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn skipped_reason_tracks_active_route_skips_and_clears_on_recovery_or_exit() {
+        let tasks = Tasks::default();
+        assert_eq!(tasks.skipped_reason("q1").await, None);
+
+        tasks
+            .set_skipped_reason("q1", Some("proxy route unavailable on wlan0".into()))
+            .await;
+        assert_eq!(
+            tasks.skipped_reason("q1").await.as_deref(),
+            Some("proxy route unavailable on wlan0")
+        );
+
+        // Recovery clears the active skip reason.
+        tasks.set_skipped_reason("q1", None).await;
+        assert_eq!(tasks.skipped_reason("q1").await, None);
+
+        // Ending a registered task drops its skip reason too.
+        {
+            let mut m = tasks.inner.lock().await;
+            m.tasks.insert(
+                "q1".into(),
+                Task {
+                    owner: Arc::new(PollOwner {
+                        queue: SqsQueueDef {
+                            id: "q1".into(),
+                            name: "Queue 1".into(),
+                            queue_url: "https://sqs.us-east-1.amazonaws.com/123456789012/q1".into(),
+                            access_key_id: "${secret:aws_id}".into(),
+                            secret_access_key: "${secret:sqs_key}".into(),
+                            proxy: None,
+                        },
+                        poll_gen: 1,
+                    }),
+                    cancel: CancellationToken::new(),
+                    generation: 7,
+                    handle: tokio::spawn(async {}),
+                },
+            );
+            m.skipped_reasons
+                .insert("q1".into(), "proxy disabled for core".into());
+        }
+        tasks.ended("q1", 7).await;
+        assert_eq!(tasks.skipped_reason("q1").await, None);
     }
 }

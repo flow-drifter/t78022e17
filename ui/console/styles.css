@@ -4622,3 +4622,30 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
   gap: 8px;
   margin-top: 8px;
 }
+.live-subcard {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-top: 8px;
+}
+.live-settings-stack {
+  display: grid;
+  gap: 14px;
+  max-width: 780px;
+}
+.live-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.live-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--canvas);
+  font-size: 12px;
+}

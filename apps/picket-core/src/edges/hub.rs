@@ -100,6 +100,10 @@ pub const HELLO_REFILL: std::time::Duration = std::time::Duration::from_secs(30)
 pub const DIAG_IN_FLIGHT: usize = 4;
 /// How long core waits for an edge's page.
 pub const DIAG_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long core waits for an edge's on-demand proxy probe reply.
+pub const PROXY_PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(6);
+/// Maximum concurrent proxy probes in flight per edge.
+const MAX_PROXY_PROBES_PER_EDGE: usize = 4;
 
 /// Why [`Hub::diag_page`] got no page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,6 +135,23 @@ impl Drop for DiagInFlight<'_> {
             && slot.diag_pending.as_ref().is_some_and(|(id, _)| *id == self.id)
         {
             slot.diag_pending = None;
+        }
+    }
+}
+
+struct ProbeInFlight<'a> {
+    hub: &'a Hub,
+    edge: &'a str,
+    session: u64,
+    id: String,
+}
+
+impl Drop for ProbeInFlight<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut s) = self.hub.sessions.lock()
+            && let Some(slot) = s.get_mut(self.edge).filter(|slot| slot.id == self.session)
+        {
+            slot.probe_pending.remove(&self.id);
         }
     }
 }
@@ -257,6 +278,10 @@ struct Slot {
     diag: mpsc::Sender<picket_api::diag::Request>,
     /// The request in flight, and where its reply goes.
     diag_pending: Option<(u64, oneshot::Sender<picket_api::diag::Reply>)>,
+    /// On-demand proxy probe requests for the session to send.
+    probe: mpsc::Sender<picket_api::session::ProxyProbeRequest>,
+    /// Proxy probes in flight on this session, keyed by request id.
+    probe_pending: HashMap<String, oneshot::Sender<picket_api::session::ProxyProbeReply>>,
 }
 
 /// A session's link to the hub.
@@ -268,6 +293,8 @@ pub struct SessionHandle {
     pub close: CancellationToken,
     /// Diagnostic requests to send to the edge ([`Hub::diag_page`]).
     pub diag: mpsc::Receiver<picket_api::diag::Request>,
+    /// Proxy probe requests to send to the edge ([`Hub::probe_proxy`]).
+    pub probe: mpsc::Receiver<picket_api::session::ProxyProbeRequest>,
 }
 
 /// A connected session, for display.
@@ -894,6 +921,7 @@ impl Hub {
         let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = watch::channel(None);
         let (diag_tx, diag_rx) = mpsc::channel(1);
+        let (probe_tx, probe_rx) = mpsc::channel(MAX_PROXY_PROBES_PER_EDGE);
         let close = CancellationToken::new();
         let slot = Slot {
             id,
@@ -905,6 +933,8 @@ impl Hub {
             close: close.clone(),
             diag: diag_tx,
             diag_pending: None,
+            probe: probe_tx,
+            probe_pending: HashMap::new(),
         };
         if let Some(old) = sessions.insert(edge.to_string(), slot) {
             old.close.cancel();
@@ -915,6 +945,7 @@ impl Hub {
             changed: rx,
             close,
             diag: diag_rx,
+            probe: probe_rx,
         })
     }
 
@@ -1111,6 +1142,80 @@ impl Hub {
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "the reader may have stopped waiting"
+            )]
+            let _ = tx.send(reply);
+        }
+    }
+
+    /// Asks `edge`'s active session to run a single on-demand connectivity probe of `proxy`.
+    pub async fn probe_proxy(
+        &self,
+        edge: &str,
+        proxy_id: &str,
+        proxy: picket_api::edge_config::Proxy,
+    ) -> (picket_api::session::ProxyProbeState, Option<String>) {
+        use picket_api::session::{ProxyProbeRequest, ProxyProbeState};
+        let (session, id, rx) = {
+            let Ok(mut sessions) = self.sessions.lock() else {
+                return (
+                    ProxyProbeState::Offline,
+                    Some("edge session table unavailable".into()),
+                );
+            };
+            let Some(slot) = sessions.get_mut(edge) else {
+                return (ProxyProbeState::Offline, Some("edge is offline".into()));
+            };
+            if slot.probe_pending.len() >= MAX_PROXY_PROBES_PER_EDGE {
+                return (
+                    ProxyProbeState::Unreachable,
+                    Some("too many proxy probes in flight on this edge".into()),
+                );
+            }
+            let id = (self.next.fetch_add(1, Ordering::Relaxed) + 1).to_string();
+            let req = ProxyProbeRequest {
+                id: id.clone(),
+                proxy_id: proxy_id.to_owned(),
+                proxy,
+            };
+            if slot.probe.try_send(req).is_err() {
+                return (
+                    ProxyProbeState::Unreachable,
+                    Some("edge probe queue is busy".into()),
+                );
+            }
+            let (tx, rx) = oneshot::channel();
+            slot.probe_pending.insert(id.clone(), tx);
+            (slot.id, id, rx)
+        };
+        let _clear = ProbeInFlight {
+            hub: self,
+            edge,
+            session,
+            id,
+        };
+        match tokio::time::timeout(PROXY_PROBE_DEADLINE, rx).await {
+            Err(_) => (
+                ProxyProbeState::Unreachable,
+                Some("edge did not answer the proxy probe in time".into()),
+            ),
+            Ok(Err(_)) => (
+                ProxyProbeState::Offline,
+                Some("edge session ended before answering the probe".into()),
+            ),
+            Ok(Ok(reply)) => (reply.state, reply.reason),
+        }
+    }
+
+    /// Delivers `reply` from session `session` of `edge` to the caller awaiting it.
+    pub fn proxy_probe_reply(&self, edge: &str, session: u64, reply: picket_api::session::ProxyProbeReply) {
+        let waiting = self.sessions.lock().ok().and_then(|mut s| {
+            let slot = s.get_mut(edge).filter(|slot| slot.id == session)?;
+            slot.probe_pending.remove(&reply.id)
+        });
+        if let Some(tx) = waiting {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "caller may have timed out before probe reply arrived"
             )]
             let _ = tx.send(reply);
         }

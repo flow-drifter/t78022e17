@@ -150,6 +150,8 @@ pub struct AppState {
     pub recovery: Arc<crate::recovery::Runtime>,
     /// The UniFi integration's parsed snapshots (#729).
     pub unifi: crate::unifi::Runtime,
+    /// Sender-specific kernel route checker for Core's own outbound traffic.
+    pub routes: Arc<picket_proxy::RouteSelector>,
     pub shutdown: CancellationToken,
 }
 

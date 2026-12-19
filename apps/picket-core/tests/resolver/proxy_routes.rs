@@ -1154,3 +1154,157 @@ async fn an_mtls_relay_that_refuses_the_client_certificate_raises_proxy_unreacha
         "a download through the relay resolves it"
     );
 }
+
+/// Sender-specific upstream/group health (`GET /upstreams/{id}/health`, `GET /upstream-groups/{id}/health`),
+/// Core `settings.resolver` route selection skipping confirmed-unreachable IPv6 members with zero errors,
+/// and on-demand `POST /proxies/{id}/test` across Core and registered edges.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sender_health_route_selection_and_proxy_test() {
+    use picket_proxy::{RouteProbe, RouteSelector, RouteSkipReason, RouteStatus};
+    use std::net::IpAddr;
+
+    #[derive(Debug)]
+    struct Ipv4OnlyProbe;
+    impl RouteProbe for Ipv4OnlyProbe {
+        fn probe(&self, ip: IpAddr) -> RouteStatus {
+            match ip {
+                IpAddr::V4(_) => RouteStatus::Routable,
+                IpAddr::V6(_) => RouteStatus::Unreachable(RouteSkipReason::NoIpv6Route),
+            }
+        }
+    }
+
+    let lists = TestServer::start(&["lists.example"], |_| Reply::ok("a.example\n")).await;
+    let (v4_doh, ca) = doh("resolver.example").await;
+    let socks = Proxy::start(Kind::Socks5).await;
+
+    let mut feed_http = picket_download::testkit::http_options(&lists);
+    feed_http.resolve.clear();
+    feed_http.test_dns_port = lists.addr.port();
+    let routes = RouteSelector::with_probe(Arc::new(Ipv4OnlyProbe));
+    let c = common::start_core_with(
+        Some(json!({"web": {"tls": "off"}})),
+        picket_core::run::StartOptions {
+            feed_http,
+            route_selector: Some(routes),
+            ..options()
+        },
+    )
+    .await;
+
+    let edge_off = common::edge::FakeEdge::registered(&c, "edge-off").await;
+    let edge_dis = common::edge::FakeEdge::registered(&c, "edge-dis").await;
+
+    send(
+        &c,
+        Method::POST,
+        "/trust-stores",
+        json!({"id": "ca", "name": "CA", "pem": ca}),
+    )
+    .await;
+    // IPv6 upstream (unreachable on IPv4-only Core) listed FIRST, followed by reachable IPv4 DoH.
+    send(
+        &c,
+        Method::POST,
+        "/upstreams",
+        json!({"id": "u-v6", "name": "IPv6 DoH", "protocol": "doh",
+               "ip": "2001:db8::53", "port": 443, "tls_host": "resolver.example", "path": "/dns-query",
+               "trust_store": "ca", "operator": "op-a"}),
+    )
+    .await;
+    send(
+        &c,
+        Method::POST,
+        "/upstreams",
+        json!({"id": "u-v4", "name": "IPv4 DoH", "protocol": "doh",
+               "ip": v4_doh.addr.ip(), "port": v4_doh.addr.port(), "tls_host": "resolver.example", "path": "/dns-query",
+               "trust_store": "ca", "operator": "op-a"}),
+    )
+    .await;
+    send(
+        &c,
+        Method::POST,
+        "/upstream-groups",
+        json!({"id": "g-core", "name": "Core DNS", "upstreams": ["u-v6", "u-v4"], "strategy": "failover"}),
+    )
+    .await;
+    send(
+        &c,
+        Method::PUT,
+        "/settings",
+        json!({"resolver": {"group": "g-core"}}),
+    )
+    .await;
+
+    // Trigger a Core feed download that resolves lists.example via settings.resolver:
+    // u-v6 must be skipped with zero queries/errors, and u-v4 answers cleanly.
+    provider(&c, "p1", "lists.example").await;
+    assert!(
+        eventually(|| async { accepted_runs(&c, "p1").await >= 1 }).await,
+        "download succeeded via reachable IPv4 member"
+    );
+
+    // Core health for u-v6 reports skipped with zero queries/errors.
+    let (st, h_v6) = get(&c, "/upstreams/u-v6/health?sender=core").await;
+    assert_eq!(st, StatusCode::OK, "{h_v6}");
+    let p_v6 = &h_v6["paths"][0];
+    assert_eq!(p_v6["state"], "skipped", "{h_v6}");
+    assert_eq!(p_v6["skipped_reason"], "No IPv6 route from this sender.");
+    assert_eq!(p_v6["queries_24h"], 0);
+    assert_eq!(p_v6["errors_24h"], 0);
+
+    // Core health for u-v4 reports healthy with >=1 observed query and 0 errors.
+    let (st, h_v4) = get(&c, "/upstreams/u-v4/health?sender=core").await;
+    assert_eq!(st, StatusCode::OK, "{h_v4}");
+    let p_v4 = &h_v4["paths"][0];
+    assert_eq!(p_v4["state"], "healthy", "{h_v4}");
+    assert!(p_v4["queries_24h"].as_u64().unwrap() >= 1, "{h_v4}");
+    assert_eq!(p_v4["errors_24h"], 0);
+
+    // Group health preserves member order [u-v6, u-v4].
+    let (st, gh) = get(&c, "/upstream-groups/g-core/health?sender=core").await;
+    assert_eq!(st, StatusCode::OK, "{gh}");
+    let members = gh["members"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[0]["upstream_id"], "u-v6");
+    assert_eq!(members[0]["state"], "skipped");
+    assert_eq!(members[1]["upstream_id"], "u-v4");
+    assert_eq!(members[1]["state"], "healthy");
+
+    // Offline edge reports state=offline on health endpoint.
+    let (st, gh_off) = get(
+        &c,
+        &format!("/upstream-groups/g-core/health?sender={}", edge_off.id),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{gh_off}");
+    assert_eq!(gh_off["online"], false);
+    assert_eq!(gh_off["members"][0]["state"], "offline");
+
+    // On-demand proxy test: Core reaches local SOCKS5 proxy, edge-off is offline (allowed),
+    // edge-dis is disabled (not in reachable_from.edges).
+    send(
+        &c,
+        Method::POST,
+        "/proxies",
+        json!({
+            "id": "px1",
+            "name": "Local SOCKS",
+            "protocol": "socks5",
+            "address": socks.addr.to_string(),
+            "reachable_from": {"core": true, "edges": [edge_off.id]}
+        }),
+    )
+    .await;
+    let r = common::feeds::ui(&c, Method::POST, "/proxies/px1/test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let pt: Value = r.json().await.unwrap();
+    let senders = pt["senders"].as_array().unwrap();
+    let by_sender = |id: &str| senders.iter().find(|s| s["sender"] == id).unwrap();
+    assert_eq!(by_sender("core")["state"], "reachable", "{pt}");
+    assert_eq!(by_sender(&edge_off.id)["state"], "offline", "{pt}");
+    assert_eq!(by_sender(&edge_dis.id)["state"], "disabled", "{pt}");
+}

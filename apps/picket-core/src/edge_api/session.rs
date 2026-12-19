@@ -274,6 +274,9 @@ async fn session(
             Some(req) = handle.diag.recv() => {
                 send_json(sink, &SessionMessage::DiagRequest(req)).await?;
             }
+            Some(req) = handle.probe.recv() => {
+                send_json(sink, &SessionMessage::ProxyProbeRequest(Box::new(req))).await?;
+            }
             _ = ping.tick() => {
                 if last_rx.elapsed() > SILENCE {
                     anyhow::bail!("nothing from the edge for {:?}", last_rx.elapsed());
@@ -295,6 +298,9 @@ async fn session(
                             }
                         }
                         Ok(Incoming::DiagReply(r)) => state.edges.hub.diag_reply(&reg.id, handle.id, *r),
+                        Ok(Incoming::ProxyProbeReply(r)) => {
+                            state.edges.hub.proxy_probe_reply(&reg.id, handle.id, r)
+                        }
                         // One hello per session; other types change nothing.
                         Ok(Incoming::Hello(_)) | Ok(Incoming::Other) => {}
                         Err(e) => tracing::debug!(edge = %reg.id, "ignoring a bad session message: {e}"),

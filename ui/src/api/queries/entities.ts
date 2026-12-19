@@ -122,6 +122,9 @@ export async function composedWrite<T, R>(compose: () => Promise<Composed<T>>, p
 const INTENT_READ: Partial<Record<EntityKind, (id: string) => Promise<{ stored: unknown; revision?: string | null }>>> = {
   feeds: (id) => unwrap(client.GET("/api/ui/v1/feeds/{id}/resolved", { params: { path: { id } } })).then((v) => ({ stored: v.stored })),
   "feed-providers": (id) => unwrap(client.GET("/api/ui/v1/feed-providers/{id}/resolved", { params: { path: { id } } })).then((v) => ({ stored: v.stored })),
+  "lookup-providers": (id) => unwrap(client.GET("/api/ui/v1/lookup-providers/{id}/resolved", { params: { path: { id } } })).then((v) => ({ stored: v.stored })),
+  upstreams: (id) => unwrap(client.GET("/api/ui/v1/upstreams/{id}/resolved", { params: { path: { id } } })).then((v) => ({ stored: v.stored })),
+  "upstream-groups": (id) => unwrap(client.GET("/api/ui/v1/upstream-groups/{id}/resolved", { params: { path: { id } } })).then((v) => ({ stored: v.stored })),
   // #71: a profile's identity, relationships and the behaviour it sets, with the revision a write
   // from it is conditional on.
   // Core refuses a view over an intent it can't read; one without an object is refused here, so a
@@ -214,6 +217,15 @@ function refreshConfig(qc: ReturnType<typeof useQueryClient>, kind?: EntityKind)
     void qc.invalidateQueries({ queryKey: ["bundles"] });
     void qc.invalidateQueries({ queryKey: qk.browserLists });
     void qc.invalidateQueries({ queryKey: qk.safety_findings_by_reference });
+  }
+  if (!kind || kind === "upstreams" || kind === "upstream-groups" || kind === "proxies" || kind === "profiles" || kind === "forward-zones") {
+    void qc.invalidateQueries({ queryKey: ["upstreams"] });
+    void qc.invalidateQueries({ queryKey: ["upstream-groups"] });
+    void qc.invalidateQueries({ queryKey: qk.settings });
+    void qc.invalidateQueries({ queryKey: qk.dnssecQueue });
+  }
+  if (!kind || kind === "lookup-providers" || kind === "proxies" || kind === "upstream-groups") {
+    void qc.invalidateQueries({ queryKey: ["lookup-providers"] });
   }
   if (!kind) void qc.invalidateQueries({ queryKey: qk.edges });
   // What a device gets by the configuration is core's (`configured`, a device's protection, A-4).

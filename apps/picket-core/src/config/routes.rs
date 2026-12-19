@@ -35,7 +35,8 @@ use futures_util::future::BoxFuture;
 use picket_download::client::resolver::{Dialer, Dialers};
 use picket_download::client::{HttpRoute, ProxyTrust};
 use picket_proxy::{
-    Credentials, Destination, HttpConnect, MtlsTunnel, ProxyTls, Socks5, StreamRoute, Tunnel,
+    Credentials, Destination, HttpConnect, MtlsTunnel, ProxyTls, RouteSelector, RouteSkipReason, RouteStatus,
+    Socks5, StreamRoute, Tunnel,
 };
 use tokio::time::Instant;
 
@@ -127,15 +128,25 @@ impl Reach {
 pub struct ProxyDialer {
     refs: Arc<ArcSwap<Refs>>,
     sources: Arc<Sources>,
+    routes: Arc<RouteSelector>,
     reach: Arc<Reach>,
 }
 
 impl ProxyDialer {
     pub fn new(refs: Arc<ArcSwap<Refs>>, sources: Arc<Sources>) -> Arc<Self> {
+        Self::with_routes(refs, sources, RouteSelector::system())
+    }
+
+    pub fn with_routes(
+        refs: Arc<ArcSwap<Refs>>,
+        sources: Arc<Sources>,
+        routes: Arc<RouteSelector>,
+    ) -> Arc<Self> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         Arc::new(Self {
             refs,
             sources,
+            routes,
             reach: Arc::new(Reach {
                 last: Mutex::default(),
                 probed: Mutex::default(),
@@ -143,6 +154,60 @@ impl ProxyDialer {
                 rx: Mutex::new(Some(rx)),
             }),
         })
+    }
+
+    /// Checks whether Core is allowed to use proxy `id` and has a usable kernel route to its
+    /// next-hop address.
+    pub fn proxy_route_status(&self, id: &str) -> RouteStatus {
+        let Some(p) = self.refs.load().proxies.get(id).cloned() else {
+            return RouteStatus::Unknown;
+        };
+        self.routes
+            .check_proxy(p.def.address.ip(), p.def.reachable_from.core)
+    }
+
+    /// Runs a single connectivity check from Core to proxy `id` without modifying reach alert state.
+    pub async fn probe_once(
+        &self,
+        id: &str,
+        deadline: Instant,
+    ) -> (picket_api::session::ProxyProbeState, Option<String>) {
+        use picket_api::session::ProxyProbeState;
+        let Some(p) = self.refs.load().proxies.get(id).cloned() else {
+            return (ProxyProbeState::Unreachable, Some("proxy does not exist".into()));
+        };
+        if !p.def.reachable_from.core {
+            return (
+                ProxyProbeState::Disabled,
+                Some(RouteSkipReason::ProxyAccessDisabled.description().into()),
+            );
+        }
+        if let Some(skip) = self.routes.check_proxy(p.def.address.ip(), true).skip_reason() {
+            return (ProxyProbeState::Skipped, Some(skip.description().into()));
+        }
+        let route = match p.def.protocol {
+            ProxyProtocol::MtlsTunnel => match tokio::time::timeout_at(deadline, self.route(id)).await {
+                Ok(r) => r,
+                Err(_) => Err("credentials weren't read in time".into()),
+            },
+            _ => Self::stream_route(&p, None),
+        };
+        let route = match route {
+            Ok(route) => route,
+            Err(e) => {
+                return (
+                    ProxyProbeState::Unreachable,
+                    Some(crate::util::sanitize_for_message(&e, 300)),
+                );
+            }
+        };
+        match route.reach(deadline).await {
+            Ok(()) => (ProxyProbeState::Reachable, None),
+            Err(e) => (
+                ProxyProbeState::Unreachable,
+                Some(crate::util::sanitize_for_message(&e.to_string(), 300)),
+            ),
+        }
     }
 
     /// Forgets what connections found about proxies `keep` refuses (deleted ones): a proxy made
@@ -248,6 +313,11 @@ impl ProxyDialer {
 
     /// Opens a tunnel through proxy `id` to `destination` by `deadline`.
     pub async fn tunnel(&self, id: &str, destination: SocketAddr, deadline: Instant) -> io::Result<Tunnel> {
+        if let Some(skip) = self.proxy_route_status(id).skip_reason() {
+            return Err(io::Error::other(
+                picket_download::client::resolver::RouteUnavailableError(skip),
+            ));
+        }
         let fail = |e: String| io::Error::other(format!("proxy {id}: {e}"));
         // Reading the proxy (its credentials from their sources) is bounded by the same deadline.
         let route = tokio::time::timeout_at(deadline, self.route(id))
@@ -275,6 +345,9 @@ impl ProxyDialer {
     /// credentials needed, but for an mTLS relay's client key) and notes what it found. A proxy
     /// that is gone isn't checked.
     async fn probe(&self, id: &str) {
+        if self.proxy_route_status(id).skip_reason().is_some() {
+            return;
+        }
         let Some(p) = self.refs.load().proxies.get(id).cloned() else {
             return;
         };
@@ -317,6 +390,10 @@ impl Dialer for ProxyDialer {
         // and say what it found about the proxy.
         let dial = tokio::spawn(async move { me.tunnel(&proxy, destination, deadline).await });
         Box::pin(async move { dial.await.map_err(io::Error::other)? })
+    }
+
+    fn route_status(&self, proxy: &str) -> RouteStatus {
+        self.proxy_route_status(proxy)
     }
 
     fn http_outcome(&self, proxy: &str, answered: bool) {

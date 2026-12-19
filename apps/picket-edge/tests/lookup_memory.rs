@@ -76,7 +76,7 @@ fn provider(module: &str, config: &Value) -> Value {
 
 fn dns_config() -> Value {
     json!({"transport": "udp", "servers": [{"ip": "127.0.0.1", "port": 9}], "qtype": "A",
-        "rules": [{"id": "blocked", "when": {"ede": [15]}, "verdict": "block"}]})
+        "rules": [{"id": "00000000000000000000000000000001", "when": {"ede": [15]}, "verdict": "block"}]})
 }
 
 fn http_config(port: u16) -> Value {

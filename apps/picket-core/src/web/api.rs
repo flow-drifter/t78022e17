@@ -282,6 +282,21 @@ pub struct FeedProviderSaveQuery {
     pub delete_unselected: Option<bool>,
 }
 
+fn affects_crosscheck_independence(kind: EntityKind) -> bool {
+    matches!(
+        kind,
+        EntityKind::Profile | EntityKind::ForwardZone | EntityKind::Upstream | EntityKind::UpstreamGroup
+    )
+}
+
+async fn reconcile_crosscheck_if_needed(state: &SharedState, kind: EntityKind) {
+    if affects_crosscheck_independence(kind)
+        && let Err(e) = crate::dnssec::crosscheck::reconcile_pause(state).await
+    {
+        tracing::warn!(error = %format!("{e:#}"), "reconciling crosscheck_paused alert failed");
+    }
+}
+
 async fn create_entity(
     state: SharedState,
     kind: EntityKind,
@@ -292,6 +307,7 @@ async fn create_entity(
         .config
         .apply(kind, Change::Create(body), actor, None)
         .await?;
+    reconcile_crosscheck_if_needed(&state, kind).await;
     let out = crate::edges::effects::fill(&state, out).await;
     Ok((StatusCode::CREATED, Json(out)).into_response())
 }
@@ -308,6 +324,7 @@ async fn update_entity(
         .config
         .apply_with(kind, Change::Update(id, body), actor, opts)
         .await?;
+    reconcile_crosscheck_if_needed(&state, kind).await;
     Ok(Json(crate::edges::effects::fill(&state, out).await))
 }
 
@@ -318,6 +335,7 @@ async fn delete_entity(
     id: String,
 ) -> ApiResult<Json<Outcome>> {
     let out = state.config.apply(kind, Change::Delete(id), actor, None).await?;
+    reconcile_crosscheck_if_needed(&state, kind).await;
     Ok(Json(crate::edges::effects::fill(&state, out).await))
 }
 
@@ -1077,9 +1095,14 @@ pub struct SettingsView {
     /// `Outcome.effects`. Null on a read, for an empty patch or a LAN CA
     /// rotation, and where core could not work them out.
     pub effects: Option<crate::config::store::Effects>,
+    /// True while independent DNS checks are enabled and paused by provider overlap.
+    pub crosscheck_paused: bool,
+    /// Provider overlaps currently pausing independent DNS checks (empty when not paused).
+    pub crosscheck_conflicts: Vec<crate::config::validate::CrosscheckConflict>,
 }
 
 async fn settings_view(state: &SharedState, s: crate::settings::Snapshot) -> ApiResult<SettingsView> {
+    let refs = state.config.refs();
     Ok(SettingsView {
         effects: None,
         version: s.version(),
@@ -1088,6 +1111,8 @@ async fn settings_view(state: &SharedState, s: crate::settings::Snapshot) -> Api
         release_keys: crate::settings::release_keys(),
         read_only: Vec::new(),
         lanca: crate::lanca::rotation::view(state).await?,
+        crosscheck_paused: refs.crosscheck_paused(),
+        crosscheck_conflicts: refs.crosscheck_conflicts.clone(),
     })
 }
 
@@ -1168,6 +1193,9 @@ async fn put_settings(
                 }
             };
             let new = crate::lanca::rotation::rotate_from_base(&s, z, patch, from, actor(peer), base).await?;
+            if let Err(e) = crate::dnssec::crosscheck::reconcile_pause(&s).await {
+                tracing::warn!(error = %format!("{e:#}"), "reconciling crosscheck_paused alert failed");
+            }
             return Ok(Json(settings_view(&s, new).await?));
         }
     }
@@ -1178,6 +1206,9 @@ async fn put_settings(
         return Ok(Json(settings_view(&s, current).await?));
     }
     let (new, done) = s.config.patch_settings_from(patch, actor(peer), base).await?;
+    if let Err(e) = crate::dnssec::crosscheck::reconcile_pause(&s).await {
+        tracing::warn!(error = %format!("{e:#}"), "reconciling crosscheck_paused alert failed");
+    }
     let effects = crate::edges::effects::committed(&s, &done).await;
     Ok(Json(SettingsView {
         effects,

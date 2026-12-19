@@ -238,3 +238,373 @@ async fn a_provider_save_clears_cached_verdicts_only_when_asked() {
     save("?clear_cached_verdicts=true").await;
     assert_ne!(generation().await, g0, "true clears them");
 }
+
+/// Requested vs confirmed cache flushes (both full provider flush and single-edge RAM flush),
+/// shared lookup scopes view, invalid-credentials alert vs throttling, HTTP score preservation in
+/// `category_answered`, and `GET /logs?lookup_provider=` filtering.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn flush_confirmation_auth_alerts_scopes_scores_and_log_filter() {
+    use common::edge::FakeEdge;
+    use jiff::Timestamp;
+    use picket_lookup::{Answer, LookupError, Verdict};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let c = core().await;
+    let edge = FakeEdge::registered(&c, "edge-1").await;
+
+    // Scripted http_json module: starts answering Block with numeric score 8.5, then switches to
+    // InvalidCredentials (HTTP 401) on demand.
+    let fail_auth = Arc::new(AtomicBool::new(false));
+    let fa = fail_auth.clone();
+    let module = picket_lookup::testkit::ScriptedModule::new("http_json", move |_cfg, _name, _n| {
+        let broken = fa.load(Ordering::SeqCst);
+        Box::pin(async move {
+            if broken {
+                Err(LookupError::InvalidCredentials(anyhow::anyhow!(
+                    "HTTP 401 Unauthorized"
+                )))
+            } else {
+                Ok(Answer {
+                    verdict: Verdict::Block {
+                        score: Some(8.5),
+                        reason: "$.risk >= 7".into(),
+                    },
+                    detail: None,
+                })
+            }
+        })
+    });
+    let mut reg = picket_core::modules::lookup::builtin();
+    reg.insert(module);
+    c.state.lookups.set_registry(&c.state, reg).await;
+
+    // Create scope bundle, sync provider `sync1`, and async-only provider `async1`.
+    let r = ui(&c, Method::POST, "/feeds")
+        .json(&json!({"id": "f-scope", "name": "Scope feed"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    let r = ui(&c, Method::POST, "/bundles")
+        .json(&json!({"id": "b-scope", "name": "Scope bundle", "purpose": "lookup_scope", "feeds": [{"feed": "f-scope"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    let r = ui(&c, Method::PUT, "/secrets/api_tok")
+        .json(&json!({"value": "tok-1"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    for id in ["sync1", "async1"] {
+        let mut body = http_json(id);
+        body["config"]["headers"] = json!({"Authorization": "Bearer ${secret:api_tok}"});
+        let r = ui(&c, Method::POST, "/lookup-providers")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    }
+
+    // Attach sync1 to default + kids (shared) with per-profile restrictions, async1 to default only.
+    let r = ui(&c, Method::PUT, "/profiles/default")
+        .json(&json!({
+            "id": "default",
+            "name": "Default",
+            "lookup_providers": [
+                {"provider": "sync1", "timing": "before_answer", "exclude_bundles": ["b-scope"]},
+                {"provider": "async1", "timing": "after_answer"}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    let r = ui(&c, Method::POST, "/profiles")
+        .json(&json!({
+            "id": "kids",
+            "name": "Kids",
+            "lookup_providers": [
+                {"provider": "sync1", "timing": "before_answer", "include_bundles": ["b-scope"]}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+
+    // 1. GET /profiles/default/lookup-scopes exposes shared_profiles and attachment bundle lists.
+    let (st, scopes) = get(&c, "/profiles/default/lookup-scopes").await;
+    assert_eq!(st, StatusCode::OK, "{scopes}");
+    let items = scopes["items"].as_array().unwrap();
+    let sync_scope = items.iter().find(|i| i["provider"] == "sync1").unwrap();
+    assert_eq!(sync_scope["shared_profiles"], json!(["kids"]));
+    assert_eq!(sync_scope["attachment_exclude_bundles"], json!(["b-scope"]));
+    assert_eq!(sync_scope["attachment_include_bundles"], json!([]));
+
+    // 2. Async-only provider flush confirms immediately (no edge caches it).
+    let r = ui(&c, Method::POST, "/lookup-providers/async1/flush")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let fl_async: Value = r.json().await.unwrap();
+    let async_gen_after_flush = fl_async["cache_generation"].as_str().unwrap().to_string();
+    assert_eq!(fl_async["confirmed"], json!(true), "{fl_async}");
+    assert_eq!(fl_async["pending_edges"], json!([]), "{fl_async}");
+
+    // 3. Sync provider flush starts pending until edge-1 reports the new cache_generation.
+    let r = ui(&c, Method::POST, "/lookup-providers/sync1/flush")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let fl_sync: Value = r.json().await.unwrap();
+    let new_gen = fl_sync["cache_generation"].as_str().unwrap().to_string();
+    assert_eq!(fl_sync["confirmed"], json!(false), "{fl_sync}");
+    assert_eq!(fl_sync["pending_edges"], json!([edge.id]), "{fl_sync}");
+
+    let (_, st_pending) = get(&c, "/lookup-providers/sync1/status").await;
+    assert_eq!(st_pending["flush_state"], "pending", "{st_pending}");
+    assert_eq!(st_pending["flush_history"][0]["confirmed"], json!(false));
+
+    // An edge heartbeat still reporting an older generation (or an extreme retry_after_s) must
+    // neither falsely confirm the pending flush nor overflow/panic timestamp calculation.
+    let now = Timestamp::now();
+    c.state.edges.hub.update_live(&edge.id, |live| {
+        live.heartbeat_at = Some(now);
+        live.heartbeat = Some(Arc::new(picket_api::session::Heartbeat {
+            boot: "b1".into(),
+            ts: now,
+            metrics: picket_api::session::Metrics {
+                lookups: [(
+                    "sync1".to_owned(),
+                    picket_api::session::LookupMetrics {
+                        cache_generation: Some("0000000000000001".into()),
+                        state: picket_api::session::LookupClientState::RateLimited,
+                        retry_after_s: Some(u64::MAX / 2),
+                        ..Default::default()
+                    },
+                )]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+    });
+    let (st_still_pending_code, st_still_pending) = get(&c, "/lookup-providers/sync1/status").await;
+    assert_eq!(st_still_pending_code, StatusCode::OK, "{st_still_pending}");
+    assert_eq!(st_still_pending["flush_state"], "pending", "{st_still_pending}");
+    assert_eq!(st_still_pending["flush_history"][0]["confirmed"], json!(false));
+
+    // Edge heartbeat reporting the new cache_generation confirms the flush on demand.
+    c.state.edges.hub.update_live(&edge.id, |live| {
+        live.heartbeat_at = Some(now);
+        live.heartbeat = Some(Arc::new(picket_api::session::Heartbeat {
+            boot: "b1".into(),
+            ts: now,
+            metrics: picket_api::session::Metrics {
+                lookups: [(
+                    "sync1".to_owned(),
+                    picket_api::session::LookupMetrics {
+                        cache_generation: Some(new_gen.clone()),
+                        cache_hits: 3,
+                        cache_misses: 1,
+                        state: picket_api::session::LookupClientState::Active,
+                        ..Default::default()
+                    },
+                )]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+    });
+    let (_, st_confirmed) = get(&c, "/lookup-providers/sync1/status").await;
+    assert_eq!(st_confirmed["flush_state"], "confirmed", "{st_confirmed}");
+    assert_eq!(st_confirmed["flush_history"][0]["confirmed"], json!(true));
+    assert!(st_confirmed["flush_history"][0]["confirmed_at"].is_string());
+
+    // 4. Per-edge flush records scope="edge" pending row, confirmed once applied.flush_lookups acks it.
+    let r = ui(&c, Method::POST, &format!("/edges/{}/flush", edge.id))
+        .json(&json!({"kind": "lookups", "provider": "sync1"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
+    let edge_fl: Value = r.json().await.unwrap();
+    let req_id = edge_fl["request_id"].as_str().unwrap().to_string();
+    let (_, st_edge_pending) = get(&c, "/lookup-providers/sync1/status").await;
+    assert_eq!(st_edge_pending["flush_state"], "pending", "{st_edge_pending}");
+    assert_eq!(st_edge_pending["flush_history"][0]["scope"], "edge");
+    assert_eq!(st_edge_pending["flush_history"][0]["edge"], edge.id);
+    assert_eq!(st_edge_pending["flush_history"][0]["confirmed"], json!(false));
+
+    c.state.edges.hub.update_live(&edge.id, |live| {
+        live.heartbeat_at = Some(now);
+        live.applied
+            .flush_lookups
+            .insert("sync1".to_owned(), req_id.clone());
+        live.heartbeat = Some(Arc::new(picket_api::session::Heartbeat {
+            boot: "b1".into(),
+            ts: now,
+            applied: picket_api::session::Applied {
+                flush_lookups: [("sync1".to_owned(), req_id)].into_iter().collect(),
+                ..Default::default()
+            },
+            metrics: picket_api::session::Metrics {
+                lookups: [(
+                    "sync1".to_owned(),
+                    picket_api::session::LookupMetrics {
+                        cache_generation: Some(new_gen.clone()),
+                        ..Default::default()
+                    },
+                )]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+    });
+    let (_, st_edge_confirmed) = get(&c, "/lookup-providers/sync1/status").await;
+    assert_eq!(
+        st_edge_confirmed["flush_state"], "confirmed",
+        "{st_edge_confirmed}"
+    );
+    assert_eq!(st_edge_confirmed["flush_history"][0]["confirmed"], json!(true));
+
+    // 5. InvalidCredentials raises lookup_provider_auth_failed immediately without
+    // lookup_provider_down, keeps cached verdicts usable, and auto-resolves on secret rotation.
+    // Wait until the flush reload has installed the client for `async_gen_after_flush` so a
+    // trailing reload cannot replace the client mid-check.
+    common::wait::poll("async1 client matches post-flush generation", || async {
+        c.state
+            .lookups
+            .client("async1")
+            .is_some_and(|cl| cl.generation().as_ref() == async_gen_after_flush.as_str())
+    })
+    .await;
+    let client = c.state.lookups.client("async1").unwrap();
+    fail_auth.store(true, Ordering::SeqCst);
+    let res = client
+        .lookup_async("auth-fail.example", picket_lookup::AsyncOptions::default())
+        .await;
+    assert!(
+        matches!(
+            res.result,
+            picket_lookup::AsyncResult::Error {
+                kind: picket_lookup::ErrorKind::InvalidCredentials,
+                ..
+            }
+        ),
+        "{res:?}"
+    );
+    picket_core::lookups::sample_once(&c.state).await.unwrap();
+    let (_, st_auth) = get(&c, "/lookup-providers/async1/status").await;
+    assert_eq!(st_auth["state"], "invalid_credentials", "{st_auth}");
+    assert_eq!(st_auth["auth_errors"], 1);
+    assert!(
+        st_auth["open_alerts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "lookup_provider_auth_failed"),
+        "{st_auth}"
+    );
+    assert!(
+        !st_auth["open_alerts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "lookup_provider_down"),
+        "invalid credentials must not raise lookup_provider_down: {st_auth}"
+    );
+    // Rotate secret -> clears auth gate immediately and sample_once resolves the alert.
+    fail_auth.store(false, Ordering::SeqCst);
+    let r = ui(&c, Method::PUT, "/secrets/api_tok")
+        .json(&json!({"value": "tok-2"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    common::wait::poll("async1 auth state clears after secret rotation", || async {
+        c.state
+            .lookups
+            .client("async1")
+            .is_some_and(|cl| cl.state().0 == picket_api::session::LookupClientState::Active)
+    })
+    .await;
+    picket_core::lookups::sample_once(&c.state).await.unwrap();
+    let (_, st_rec) = get(&c, "/lookup-providers/async1/status").await;
+    assert_eq!(st_rec["state"], "active", "{st_rec}");
+    assert!(st_rec["open_alerts"].as_array().unwrap().is_empty(), "{st_rec}");
+
+    // 6. HTTP score preserved in lookup_blocks and category_answered alert details,
+    // and GET /logs?lookup_provider= + GET /logs/totals?lookup_provider= filter correctly.
+    let now_s = picket_api::time::format_micros(&now);
+    let mut q_sync = common::edge::query("b1", 1, &now_s, "blocked-by-sync.example", None);
+    q_sync["profile"] = json!("default");
+    q_sync["rcode"] = json!("NXDOMAIN");
+    q_sync["decision"] = json!("block");
+    q_sync["answers"] = json!([]);
+    q_sync["reason"] = json!({"step": 4, "kind": "lookup", "provider": "sync1", "stage": "query"});
+    q_sync["lookups"] = json!([{"provider": "sync1", "verdict": "block", "score": 8.5, "reason": "$.risk >= 7", "cached": false, "gen": new_gen, "ms": 12, "timed_out": false, "retry": false}]);
+
+    let mut q_checked = common::edge::query("b1", 2, &now_s, "checked-by-sync.example", None);
+    q_checked["profile"] = json!("default");
+    q_checked["lookups"] = json!([{"provider": "sync1", "verdict": "clean", "cached": true, "gen": new_gen, "ms": 0, "timed_out": false, "retry": false}]);
+
+    let mut q_other = common::edge::query("b1", 3, &now_s, "scored-answer.example", None);
+    q_other["profile"] = json!("default");
+    let resp = edge.post_logs(&[q_sync, q_checked, q_other]).await;
+    assert_eq!(resp.status(), StatusCode::OK, "{}", resp.text().await.unwrap());
+
+    let (st, logs_sync) = get(&c, "/logs?lookup_provider=sync1").await;
+    assert_eq!(st, StatusCode::OK, "{logs_sync}");
+    let matched_names: Vec<&str> = logs_sync["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["qname"].as_str().unwrap())
+        .collect();
+    assert_eq!(matched_names.len(), 2, "{logs_sync}");
+    assert!(matched_names.contains(&"blocked-by-sync.example"));
+    assert!(matched_names.contains(&"checked-by-sync.example"));
+
+    let (st, totals_sync) = get(&c, "/logs/totals?lookup_provider=sync1").await;
+    assert_eq!(st, StatusCode::OK, "{totals_sync}");
+    assert_eq!(totals_sync["total"], 2, "{totals_sync}");
+
+    // Async lookup on scored-answer.example stores Block with score=8.5 and raises category_answered with score.
+    let async_gen = c.state.lookups.client("async1").unwrap().generation().to_string();
+    let late = json!({
+        "t": "lookup", "ts": now_s, "boot": "b1", "seq": 4, "profile": "default",
+        "qname": "scored-answer.example", "provider": "async1", "verdict": "block",
+        "score": 8.5, "reason": "$.risk >= 7", "obtained_at": now_s, "gen": async_gen, "ms": 20
+    });
+    let resp = edge.post_logs(&[late]).await;
+    assert_eq!(resp.status(), StatusCode::OK, "{}", resp.text().await.unwrap());
+    common::wait::poll("category_answered alert with preserved score", || async {
+        let (_, alerts) = get(&c, "/alerts?state=open").await;
+        alerts["items"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|a| a["kind"] == "category_answered"))
+    })
+    .await;
+    let (_, alerts) = get(&c, "/alerts?state=open").await;
+    let ans_alert = alerts["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["kind"] == "category_answered")
+        .unwrap();
+    assert_eq!(ans_alert["details"]["score"], json!(8.5), "{ans_alert}");
+}

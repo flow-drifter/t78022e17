@@ -73,7 +73,7 @@ try {
   await choose("Preset", "Picket defaults");
   await field("Name").fill("Office resolver");
   await choose("Protocol", "UDP");
-  await field("IP address").fill("192.0.2.53");
+  await field("IP address").fill("192.168.1.53");
   await click("Create upstream");
   await p.getByText("Enter a value for DNS provider.").waitFor();
   await provider.fill("office dns");
@@ -293,7 +293,7 @@ try {
   await field("Name").fill("Second alternate");
   await choose("DNS provider", "separate-dns");
   await choose("Protocol", "UDP");
-  await field("IP address").fill("192.0.2.43");
+  await field("IP address").fill("192.168.1.43");
   await click("Create upstream");
   await p.waitForURL(/#upstreams\//);
   const second = new URL(p.url()).hash.slice(1).split("/")[1];
@@ -324,7 +324,7 @@ try {
   await provider.press("Tab");
   await field("Name").fill("Third alternate");
   await choose("Protocol", "UDP");
-  await field("IP address").fill("192.0.2.44");
+  await field("IP address").fill("192.168.1.44");
   await click("Create upstream");
   await p.waitForURL(/#upstreams\//);
   const third = new URL(p.url()).hash.slice(1).split("/")[1];

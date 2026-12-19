@@ -226,6 +226,9 @@ struct Spec {
     /// settings), not with one that only re-resolves secrets: a [`ClientSnapshot`]'s call runs
     /// under the current spec while this is still its own.
     definition: u64,
+    /// Moves on whenever credentials or provider config change so late 401 responses from an
+    /// in-flight call started before secret rotation cannot re-latch `AuthGate`.
+    auth_epoch: u64,
     module_id: String,
     module: Option<Arc<dyn LookupModule>>,
     raw_config: Value,
@@ -248,6 +251,7 @@ type FlightKey = (Arc<str>, u64);
 struct Flight {
     gen_key: u64,
     epoch: u64,
+    auth_epoch: u64,
     /// The verdict-set activation count when the call started: a call that spans an activation
     /// doesn't fill the RAM tier.
     activation: u64,
@@ -287,6 +291,16 @@ enum CallResult {
     },
     Rejected {
         retry_after: Option<Duration>,
+    },
+    Refused {
+        retry_after: Option<Duration>,
+        message: Arc<str>,
+    },
+    InvalidCredentials {
+        message: Arc<str>,
+    },
+    RouteUnavailable {
+        message: Arc<str>,
     },
     Cancelled,
 }
@@ -468,7 +482,7 @@ impl LookupClient {
         let ram = (opts.role == Role::Edge).then(|| RamTier::new(&spec.settings.cache));
         let adm = Admission::new(&spec.settings, now);
         let id: Arc<str> = spec.id.as_str().into();
-        let built = build_spec(&spec, secrets, &opts, &cancel, None, 0);
+        let built = build_spec(&spec, secrets, &opts, &cancel, None, 0, 0);
         let gen_key = built.gen_key;
         let inner = Arc::new(Inner {
             id,
@@ -567,9 +581,24 @@ impl LookupClient {
         } else {
             old.definition
         };
-        let built = build_spec(&spec, secrets, &opts, &self.inner.cancel, keep_ctx, definition);
+        let mut built = build_spec(
+            &spec,
+            secrets,
+            &opts,
+            &self.inner.cancel,
+            keep_ctx,
+            definition,
+            old.auth_epoch,
+        );
+        let credentials_or_config_changed = config_changed || old.resolved != built.resolved;
+        if credentials_or_config_changed {
+            built.auth_epoch = old.auth_epoch.wrapping_add(1);
+        }
         let gen_key = built.gen_key;
         self.inner.spec.store(Arc::new(built));
+        if credentials_or_config_changed {
+            lock(&self.inner.adm).clear_auth_failure();
+        }
         if generation_changed {
             // Waiters on calls of the old generation start again under this one.
             self.inner.gen_tx.send_replace(gen_key);
@@ -676,17 +705,32 @@ impl LookupClient {
         dropped
     }
 
-    /// The heartbeat's `lookups.<provider>` (api.md §3).
+    /// The heartbeat's `lookups.<provider>`.
     pub fn metrics(&self) -> LookupMetrics {
-        let breaker_open = lock(&self.inner.adm).breaker_open(Instant::now());
+        let now = Instant::now();
+        let (breaker_open, state, retry_at) = {
+            let adm = lock(&self.inner.adm);
+            let (st, until) = adm.state(now);
+            (adm.breaker_open(now), st, until)
+        };
+        let retry_after_s = retry_at.map(|t| t.saturating_duration_since(now).as_secs());
+        let generation = self.generation().to_string();
         let ram = self
             .inner
             .ram
             .as_ref()
             .map(|r| (r.evictions(), r.len(), r.bytes()));
-        let mut m = self.inner.metrics.snapshot(breaker_open, ram);
+        let mut m = self
+            .inner
+            .metrics
+            .snapshot(breaker_open, state, retry_after_s, generation, ram);
         m.inflight = Some(u64::from(self.inflight()));
         m
+    }
+
+    /// Current health/backoff state and next retry deadline (if gated).
+    pub fn state(&self) -> (picket_api::session::LookupClientState, Option<Instant>) {
+        lock(&self.inner.adm).state(Instant::now())
     }
 
     /// Until when the provider is paused after a rejection (providers.md §4 "Rejections"), while
@@ -807,7 +851,8 @@ impl LookupClient {
             SetRead::Miss => {}
         }
         if let Some(kind) = cached_error {
-            Metrics::inc(&m.cache_hits);
+            // Cached errors stop repeated live calls during error_ttl_s without counting as a
+            // verdict cache hit.
             return decided(SyncResult::Error {
                 kind,
                 message: "an error cached in the RAM tier".into(),
@@ -848,6 +893,14 @@ impl LookupClient {
                 Some((SyncResult::Rejected { paused: true }, generation))
             }
             Err(Refusal::BreakerOpen { .. }) => Some((SyncResult::BreakerOpen, generation)),
+            Err(Refusal::InvalidCredentials { .. }) => Some((
+                SyncResult::Error {
+                    kind: ErrorKind::InvalidCredentials,
+                    message: "provider credentials rejected or missing".into(),
+                    cached: false,
+                },
+                generation,
+            )),
             Err(Refusal::Limits { .. }) => Some((SyncResult::LimitsExhausted, generation)),
             Ok((flight, joined)) => {
                 let r = self
@@ -863,8 +916,11 @@ impl LookupClient {
         let now = Instant::now();
         let epoch = self.inner.epoch.load(Ordering::Acquire);
         let mut flights = lock(&self.inner.flights);
-        // While paused, sync lookups apply the fail mode at once (providers.md §4), even ones
-        // that would join the probe.
+        // While credential backoff or pause is active, sync lookups apply fail_mode immediately
+        // instead of joining an in-flight probe.
+        if let Some(until) = lock(&self.inner.adm).auth_failed_until(now) {
+            return Err(Refusal::InvalidCredentials { until });
+        }
         if let Some(until) = lock(&self.inner.adm).paused_until(now) {
             return Err(Refusal::Paused { until });
         }
@@ -973,6 +1029,21 @@ impl LookupClient {
                 cached: false,
             },
             CallResult::Rejected { .. } => SyncResult::Rejected { paused: false },
+            CallResult::Refused { message, .. } => SyncResult::Error {
+                kind: ErrorKind::Refused,
+                message: message.clone(),
+                cached: false,
+            },
+            CallResult::InvalidCredentials { message } => SyncResult::Error {
+                kind: ErrorKind::InvalidCredentials,
+                message: message.clone(),
+                cached: false,
+            },
+            CallResult::RouteUnavailable { message } => SyncResult::Error {
+                kind: ErrorKind::RouteUnavailable,
+                message: message.clone(),
+                cached: false,
+            },
             CallResult::Cancelled => SyncResult::Error {
                 kind: ErrorKind::Other,
                 message: "cancelled".into(),
@@ -1065,10 +1136,18 @@ impl LookupClient {
     pub async fn run_self_test(&self) -> Option<SelfTestRun> {
         let spec = self.inner.spec.load_full();
         let module = spec.module.as_ref()?;
-        // A test's name and schedule don't depend on secrets: with one missing, the test still
-        // runs, and its call fails: an error the operator sees (#148).
-        let cfg = spec.resolved.as_deref().unwrap_or(&spec.raw_config);
-        let test = module.self_test(cfg)?;
+        // A test's name and schedule never depend on secrets: refuse secret references in
+        // `self_test` and substitute dummy placeholders for unrelated fields (such as a secret in
+        // a DoH path or URL host) so real secret values can never enter self-test metadata.
+        if spec
+            .raw_config
+            .get("self_test")
+            .is_some_and(|st| !secrets::referenced_names(st).is_ok_and(|names| names.is_empty()))
+        {
+            return None;
+        }
+        let cfg = secrets::with_placeholders(&spec.raw_config).ok()?;
+        let test = module.self_test(&cfg)?;
         let outcome = self
             .lookup_async_inner(
                 &test.name,
@@ -1223,6 +1302,9 @@ impl LookupClient {
                     Err(Refusal::BreakerOpen { until }) => {
                         return Some((AsyncResult::BreakerOpen { until }, spec.generation.clone()));
                     }
+                    Err(Refusal::InvalidCredentials { until }) => {
+                        return Some((AsyncResult::InvalidCredentials { until }, spec.generation.clone()));
+                    }
                     Err(Refusal::Limits { retry_in }) if matches!(call.mode, AsyncMode::Queued(_)) => {
                         return Some((
                             AsyncResult::WaitingForCapacity { retry_in },
@@ -1305,6 +1387,21 @@ impl LookupClient {
             CallResult::Rejected { retry_after } => AsyncResult::Rejected {
                 retry_after: *retry_after,
             },
+            CallResult::Refused { message, .. } => AsyncResult::Error {
+                kind: ErrorKind::Refused,
+                message: message.clone(),
+                timed_out: false,
+            },
+            CallResult::InvalidCredentials { message } => AsyncResult::Error {
+                kind: ErrorKind::InvalidCredentials,
+                message: message.clone(),
+                timed_out: false,
+            },
+            CallResult::RouteUnavailable { message } => AsyncResult::Error {
+                kind: ErrorKind::RouteUnavailable,
+                message: message.clone(),
+                timed_out: false,
+            },
             CallResult::Cancelled => AsyncResult::Cancelled,
         };
         Some((result, generation))
@@ -1364,6 +1461,7 @@ impl Flight {
         Self {
             gen_key: spec.gen_key,
             epoch,
+            auth_epoch: spec.auth_epoch,
             activation,
             limit: async_timeout(&spec.settings),
             generation: spec.generation.clone(),
@@ -1394,6 +1492,7 @@ fn build_spec(
     cancel: &CancellationToken,
     keep_ctx: Option<Arc<LookupCtx>>,
     definition: u64,
+    auth_epoch: u64,
 ) -> Spec {
     let module = opts.registry.get(&spec.module);
     let (resolved, redactor) = match secrets::resolve(&spec.config, secrets) {
@@ -1420,6 +1519,7 @@ fn build_spec(
         generation: spec.generation.as_str().into(),
         gen_key: generation_key(&spec.generation),
         definition,
+        auth_epoch,
         module_id: spec.module.clone(),
         module,
         raw_config: spec.config.clone(),
@@ -1442,7 +1542,10 @@ async fn run_module(inner: &Inner, spec: &Spec, name: &str) -> (CallResult, bool
     };
     let (module, cfg) = match (&spec.module, &spec.resolved) {
         (Some(m), Ok(c)) => (m, c),
-        (_, Err(msg)) => return (other(msg), false),
+        (Some(_), Err(msg)) => {
+            return (CallResult::InvalidCredentials { message: msg.clone() }, false);
+        }
+        (None, Err(msg)) => return (other(msg), false),
         (None, Ok(_)) => return (other("unknown lookup module"), false),
     };
     let limit = async_timeout(&spec.settings);
@@ -1482,6 +1585,17 @@ fn error_result(e: LookupError, redactor: &Redactor) -> CallResult {
     };
     match e {
         LookupError::Rejected { retry_after } => CallResult::Rejected { retry_after },
+        LookupError::Refused {
+            retry_after,
+            message: msg,
+        } => CallResult::Refused {
+            retry_after,
+            message: cut(&redactor.redact(&msg), MAX_MESSAGE).into(),
+        },
+        LookupError::InvalidCredentials(e) => CallResult::InvalidCredentials { message: message(&e) },
+        LookupError::RouteUnavailable(msg) => CallResult::RouteUnavailable {
+            message: cut(&redactor.redact(&msg), MAX_MESSAGE).into(),
+        },
         LookupError::Failed(e) => CallResult::Error {
             kind: ErrorKind::Failed,
             message: message(&e),
@@ -1552,22 +1666,67 @@ impl CallGuard {
                 ..
             } => Finish::Failed,
             CallResult::Error {
+                kind: ErrorKind::Refused,
+                ..
+            } => Finish::Refused(None),
+            CallResult::Error {
+                kind: ErrorKind::InvalidCredentials,
+                ..
+            } => Finish::InvalidCredentials,
+            CallResult::Error {
+                kind: ErrorKind::RouteUnavailable,
+                ..
+            } => Finish::RouteUnavailable,
+            CallResult::Error {
                 kind: ErrorKind::Other,
                 ..
             }
             | CallResult::Cancelled => Finish::Other,
             CallResult::Rejected { retry_after } => Finish::Rejected(*retry_after),
+            CallResult::Refused { retry_after, .. } => Finish::Refused(*retry_after),
+            CallResult::InvalidCredentials { .. } => Finish::InvalidCredentials,
+            CallResult::RouteUnavailable { .. } => Finish::RouteUnavailable,
         };
-        if !matches!(result, CallResult::Cancelled) {
+        if !matches!(
+            result,
+            CallResult::Cancelled | CallResult::RouteUnavailable { .. }
+        ) {
             m.record_call(elapsed);
         }
         match &result {
+            CallResult::Error {
+                kind: ErrorKind::RouteUnavailable,
+                ..
+            }
+            | CallResult::RouteUnavailable { .. }
+            | CallResult::Answer { .. }
+            | CallResult::Cancelled => {}
             CallResult::Error { .. } => Metrics::inc(&m.errors),
             CallResult::Rejected { .. } => Metrics::inc(&m.rejected),
-            CallResult::Answer { .. } | CallResult::Cancelled => {}
+            CallResult::Refused { .. } => {
+                Metrics::inc(&m.refused);
+                Metrics::inc(&m.errors);
+            }
+            CallResult::InvalidCredentials { .. } => {
+                Metrics::inc(&m.auth_errors);
+                Metrics::inc(&m.errors);
+            }
         }
-        let current = inner.spec.load_full();
-        lock(&inner.adm).finish(self.ticket, finish, Instant::now(), &current.settings);
+        // Lock admission before reading `current` so secret rotation (`spec.store` -> `adm.clear`)
+        // is strictly ordered with a late in-flight 401 completion.
+        let current = {
+            let mut adm = lock(&inner.adm);
+            let current = inner.spec.load_full();
+            let finish = if matches!(finish, Finish::InvalidCredentials)
+                && self.flight.auth_epoch != current.auth_epoch
+            {
+                Finish::Other
+            } else {
+                finish
+            };
+            adm.finish(self.ticket, finish, Instant::now(), &current.settings);
+            current
+        };
         inner.adm_notify.notify_waiters();
 
         // A verdict carries the generation current when its call started, and isn't stored if
@@ -1587,9 +1746,18 @@ impl CallGuard {
                 CallResult::Answer {
                     verdict, obtained_at, ..
                 } => Some((RamResult::Verdict(verdict.clone()), *obtained_at)),
-                // Errors are cached on the edge only (providers.md §4), for error_ttl_s.
-                CallResult::Error { kind, .. } => Some((RamResult::Error(*kind), inner.clock.now())),
-                CallResult::Rejected { .. } | CallResult::Cancelled => None,
+                // Errors are cached on the edge only, for error_ttl_s; skip caching route
+                // unavailability and credential errors so recovery is immediate.
+                CallResult::Error {
+                    kind: kind @ (ErrorKind::Failed | ErrorKind::Other | ErrorKind::Refused),
+                    ..
+                } => Some((RamResult::Error(*kind), inner.clock.now())),
+                CallResult::Refused { .. } => Some((RamResult::Error(ErrorKind::Refused), inner.clock.now())),
+                CallResult::Error { .. }
+                | CallResult::InvalidCredentials { .. }
+                | CallResult::RouteUnavailable { .. }
+                | CallResult::Rejected { .. }
+                | CallResult::Cancelled => None,
             };
             if let Some((result, obtained_at)) = entry {
                 ram.insert(

@@ -1,4 +1,3 @@
-import type { MouseEvent as ReactMouseEvent } from "react";
 import { ArrowUpRight, Layers, Radar, Router, ScrollText, X } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import { useEdges, useEdgeStatus } from "@/api/queries/edges";
@@ -33,23 +32,12 @@ import {
 import { relativeTime, timestamp } from "../../console/time";
 import type { TimeSpan } from "../../console/time-span";
 import { LiveEdgeActivity, LiveEdgePerformance } from "./edge-telemetry";
+import { liveListCount, shouldSelectLiveRow } from "./helpers";
 
 function connectionBadgeTone(tone: string): string {
   if (tone === "ok") return "green";
   if (tone === "critical") return "red";
   return "amber";
-}
-
-function shouldSelectLiveRow(event: ReactMouseEvent<HTMLTableRowElement>): boolean {
-  if (!(event.target instanceof Element)) return true;
-  return event.currentTarget.contains(event.target) && !event.target.closest("a, button");
-}
-
-function liveListCount(shown: number, total: number, singular: string, plural: string): string {
-  if (shown === total) {
-    return `Showing ${fmt(total)} ${total === 1 ? singular : plural} (read-only)`;
-  }
-  return `Showing ${fmt(shown)} of ${fmt(total)} ${plural} (read-only)`;
 }
 
 export function LiveEdgesPage({
@@ -138,7 +126,7 @@ export function LiveEdgesPage({
         )}
       </div>
       <footer className="live-pager">
-        <output>{liveListCount(visible.length, edges.length, "gateway", "gateways")}</output>
+        <output>{liveListCount(visible.length, edges.length, "gateway", "gateways", " (read-only)")}</output>
       </footer>
     </>
   );
@@ -500,7 +488,7 @@ export function LiveBundlesPage({
         )}
       </div>
       <footer className="live-pager">
-        <output>{liveListCount(visible.length, bundles.length, "bundle", "bundles")}</output>
+        <output>{liveListCount(visible.length, bundles.length, "bundle", "bundles", " (read-only)")}</output>
       </footer>
     </>
   );
@@ -610,172 +598,6 @@ export function LiveBundleInspector({ bundleId, dismiss }: Readonly<{ bundleId: 
             onRetry={() => void bundlesQuery.refetch()}
           />
         </div>
-      </div>
-    </>
-  );
-}
-
-export function LiveLookupsPage({
-  selectedId,
-  rowLink,
-  selectRow,
-  search,
-  onSearchChange,
-}: Readonly<{
-  selectedId?: string;
-  rowLink: (id: string) => LinkProps;
-  selectRow: (id: string) => void;
-  search: string;
-  onSearchChange: (next: string) => void;
-}>) {
-  const providersQuery = useEntities("lookup-providers");
-  const providers = providersQuery.data ?? [];
-  const needle = search.trim().toLowerCase();
-  const visible = needle
-    ? providers.filter((p) =>
-        [p.name, p.id, p.module, p.category].some((v) => typeof v === "string" && v.toLowerCase().includes(needle)),
-      )
-    : providers;
-
-  return (
-    <>
-      <div className="log-tools">
-        <ListSearch
-          label={"Search " + lowerLabel(pages.lookups)}
-          value={search}
-          onChange={(e) => onSearchChange(e.target.value)}
-        />
-      </div>
-      {providersQuery.error && (
-        <div className="log-gap" role="alert">
-          <Note severity="critical" title="Could not load lookup providers">
-            <p>{errorMessage(providersQuery.error)}</p>
-            <div className="live-banner-actions">
-              <button type="button" className="action secondary" onClick={() => void providersQuery.refetch()}>
-                Retry
-              </button>
-            </div>
-          </Note>
-        </div>
-      )}
-      <div className="grid-scroll">
-        <table aria-label="Lookup providers" className="grid lookups">
-          <thead>
-            <tr>
-              <th>Provider</th>
-              <th>Module</th>
-              <th>Category</th>
-            </tr>
-          </thead>
-          <tbody>
-            {visible.map((p) => {
-              const id = p.id ?? "";
-              return (
-                <tr
-                  key={id}
-                  aria-selected={selectedId === id || undefined}
-                  onClick={(event) => {
-                    if (shouldSelectLiveRow(event)) selectRow(id);
-                  }}
-                >
-                  <td>
-                    <a className="row-link" {...rowLink(id)}>
-                      <Radar size={16} />
-                      <span>{escapeControl(p.name || id)}</span>
-                    </a>
-                  </td>
-                  <td>{escapeControl(p.module ?? "—")}</td>
-                  <td>{escapeControl(p.category ?? "—")}</td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-        {providersQuery.isPending && <p className="log-empty">Loading lookup providers…</p>}
-        {!providersQuery.isPending && !providersQuery.error && visible.length === 0 && (
-          <p className="log-empty">
-            {providers.length > 0 ? "No matching lookup providers." : "No lookup providers configured."}
-          </p>
-        )}
-      </div>
-      <footer className="live-pager">
-        <output>{liveListCount(visible.length, providers.length, "provider", "providers")}</output>
-      </footer>
-    </>
-  );
-}
-
-export function LiveLookupInspector({ providerId, dismiss }: Readonly<{ providerId: string; dismiss: () => void }>) {
-  const providersQuery = useEntities("lookup-providers");
-  const provider = providersQuery.data?.find((p) => p.id === providerId);
-
-  function renderBody() {
-    if (providersQuery.isPending) return <p>Loading lookup provider…</p>;
-    if (providersQuery.isError && !provider) {
-      return (
-        <Note severity="critical" title="Could not load lookup provider">
-          <p>{errorMessage(providersQuery.error)}</p>
-          <div className="live-banner-actions">
-            <button type="button" className="action secondary" onClick={() => void providersQuery.refetch()}>
-              Retry
-            </button>
-          </div>
-        </Note>
-      );
-    }
-    if (!provider) {
-      return (
-        <Note severity="warning" title="Lookup provider not found">
-          <p>Core has no lookup provider named {escapeControl(providerId)}.</p>
-        </Note>
-      );
-    }
-    return (
-      <>
-        {providersQuery.isError && (
-          <Note
-            severity="warning"
-            title="Could not refresh lookup provider"
-            action={
-              <button type="button" className="text-link" onClick={() => void providersQuery.refetch()}>
-                Retry
-              </button>
-            }
-          >
-            <p>{errorMessage(providersQuery.error)}</p>
-          </Note>
-        )}
-        <Identity icon={<Radar size={22} />} title={escapeControl(provider.name || providerId)}>
-          <span>{escapeControl(provider.module ?? "—")}</span>
-        </Identity>
-        <Section title="Provider details">
-          <FactList
-            rows={[
-              { label: "ID", value: escapeControl(providerId) },
-              { label: "Module", value: escapeControl(provider.module ?? "—") },
-              { label: "Category", value: escapeControl(provider.category ?? "—") },
-            ]}
-          />
-        </Section>
-        <QuickActions>
-          <UnavailableAction reason="Lookup provider editing is not connected yet.">
-            Edit lookup provider
-          </UnavailableAction>
-        </QuickActions>
-      </>
-    );
-  }
-
-  return (
-    <>
-      <div className="panel-head">
-        <strong>{escapeControl(provider?.name || providerId)}</strong>
-        <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
-          <X />
-        </button>
-      </div>
-      <div className="panel-body">
-        <div className="tab-body">{renderBody()}</div>
       </div>
     </>
   );

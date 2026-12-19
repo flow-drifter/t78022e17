@@ -68,9 +68,8 @@ function applyLookupLayer(
   sources: Record<string, string>,
   fields: FieldWriter,
 ): DnsRule[] {
-  // The offline resolver exposes the shared provider defaults through DNS.
-  // HTTP has no preset and takes its method from its own module schema.
-  const view = resolve("/lookup-modules/dns/resolve", "POST", { preset });
+  const mod = String(v.module || "dns");
+  const view = resolve(`/lookup-modules/${mod}/resolve`, "POST", mod === "dns" ? { preset } : {});
   fields(view, {
     category: "category",
     failure: "fail_mode",
@@ -84,8 +83,8 @@ function applyLookupLayer(
   });
   baseline.blockTTL = formatCacheTtl(baseline.blockTTL);
   baseline.cleanTTL = formatCacheTtl(baseline.cleanTTL);
-  if (v.module !== "dns") {
-    const schema = lookupModules.find((m) => m.id === v.module)?.config_schema as {
+  if (mod !== "dns") {
+    const schema = lookupModules.find((m) => m.id === mod)?.config_schema as {
       properties: { method: { default: string } };
     };
     baseline.method = schema.properties.method.default;
@@ -93,6 +92,8 @@ function applyLookupLayer(
     baseline.auth = "Bearer token";
     baseline.dnsGroup = "";
     sources.dnsGroup = "Picket default";
+    baseline.expected = "block";
+    baseline.schedule = "0 * * * *";
     return [];
   }
   fields(view, {

@@ -244,6 +244,7 @@ fn outcome_of_error(e: &CheckError) -> String {
     match e {
         CheckError::Missing => "missing (the provider no longer has this file)".to_owned(),
         CheckError::RateLimited { .. } => format!("rate-limited: {}", error_text(e)),
+        CheckError::RouteUnavailable(_) => format!("route-unavailable: {}", error_text(e)),
         CheckError::Failed(_) => format!("failed: {}", error_text(e)),
     }
 }
@@ -529,6 +530,7 @@ fn error_outcome(e: &CheckError) -> (&'static str, Option<String>) {
     match e {
         CheckError::Missing => ("missing", None),
         CheckError::RateLimited { .. } => ("rate-limited", Some(error_text(e))),
+        CheckError::RouteUnavailable(_) => ("route-unavailable", Some(error_text(e))),
         CheckError::Failed(_) => ("failed", Some(error_text(e))),
     }
 }

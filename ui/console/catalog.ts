@@ -155,18 +155,17 @@ export const specs: Record<Area, Spec> = {
     fields: [
       { key: "module", label: "Module", options: lookupModules.map((m) => m.id) },
       category,
-      { ...group, optional: true, empty: "Individual upstreams", when: dns },
-      { key: "servers", label: "DNS servers", many: true, ref: "upstreams", when: (v) => dns(v) && !v.group },
+      { ...group, when: dns },
       { key: "qtype", label: "DNS lookup type", help: "The record type Picket asks this provider for. Query types under Lookup scope control which client requests trigger a check.", options: ["A", "AAAA"], when: dns },
-      { key: "test", label: "Self-test name", help: "Use a domain with a known result. The test compares the provider’s reply with the expected verdict.", optional: true, when: dns, section: "Self-test" },
+      { key: "test", label: "Self-test name", help: "Use a domain with a known result. The test compares the provider’s reply with the expected verdict.", optional: true, when: (v) => dns(v) || http(v), section: "Self-test" },
       {
         key: "expected",
         label: "Expected verdict",
         options: ["block", "clean"],
-        when: (v) => dns(v) && !!v.test,
+        when: (v) => (dns(v) || http(v)) && !!v.test,
         section: "Self-test",
       },
-      { key: "schedule", label: "Schedule (UTC)", help: "Sets when Core runs the self-test. This schedule does not limit checks triggered by client requests.", when: (v) => dns(v) && !!v.test, section: "Self-test" },
+      { key: "schedule", label: "Schedule (UTC)", help: "Sets when Core runs the self-test. This schedule does not limit checks triggered by client requests.", when: (v) => (dns(v) || http(v)) && !!v.test, section: "Self-test" },
       {
         key: "url",
         label: "HTTPS URL",
@@ -200,7 +199,7 @@ export const specs: Record<Area, Spec> = {
       },
       {
         key: "timeout", section: "Advanced", label: "Before answer timeout (ms)", type: "number", min: 1, max: 10000,
-        help: "How long the gateway waits for this provider. The profile’s remaining lookup budget can shorten the wait.",
+        help: "How long the gateway waits for this provider from query start. All before-answer providers run in parallel, capped by the profile’s before-answer lookup budget.",
       },
       {
         key: "background", section: "Advanced", label: "Request timeout (ms)", type: "number", min: 1, max: 120000,

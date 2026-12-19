@@ -77,14 +77,15 @@ function dnsPresetLayer(fixtures: Record<string, unknown>, preset: unknown): { i
  * (test/layers.ts), so what a draft sets is in `effective` and `provenance`. Null for a preset the
  * demo cannot build.
  */
-function dnsDraft(fixtures: Record<string, unknown>, body: unknown) {
-  const draft: Rec = { ...((body ?? {}) as Rec), module: "dns" };
-  const preset = dnsPresetLayer(fixtures, draft.preset);
+function lookupDraft(fixtures: Record<string, unknown>, module: string, body: unknown) {
+  const draft: Rec = { ...((body ?? {}) as Rec), module };
+  const preset = module === "dns" ? dnsPresetLayer(fixtures, draft.preset) : null;
   if (preset === undefined) return null;
   const defaults = (fixtures["POST /lookup-providers/resolve (dns)"] as { body: { inherited: Rec } }).body.inherited;
+  const base = module === "dns" ? defaults : { ...defaults, config: { method: "GET" } };
   const managed = Object.fromEntries(Object.entries(draft).filter(([k]) => LOOKUP_MANAGED.includes(k)));
   const overrides = Object.fromEntries(Object.entries(draft).filter(([k]) => !LOOKUP_MANAGED.includes(k)));
-  const { inherited, effective, provenance } = resolveLayers(defaults, preset, overrides);
+  const { inherited, effective, provenance } = resolveLayers(base, preset, overrides);
   const title = ({ quad9: "Quad9", "cloudflare-security": "Cloudflare Security" } as Record<string, string>)[preset?.id ?? ""] ?? "NextDNS";
   return {
     stored: draft,
@@ -621,8 +622,8 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
   if (method === "POST" && path === "/profile-drafts/resolve") return ok(profileIntentView((body ?? {}) as Record<string, unknown>));
   // A draft's view has the installation's log retention, as core gives it (#71).
   if (method === "POST" && path === "/edge-drafts/resolve") return ok(edgeIntentView((body ?? {}) as Record<string, unknown>, demoRetentionH(s)));
-  if (method === "POST" && path === "/lookup-modules/dns/resolve") {
-    const view = dnsDraft(s.fixtures, body);
+  if (method === "POST" && (path === "/lookup-modules/dns/resolve" || path === "/lookup-modules/http_json/resolve")) {
+    const view = lookupDraft(s.fixtures, seg[1] ?? "dns", body);
     if (view) return ok(view);
   }
   if (method === "PUT" && seg[0] === "bundles" && seg.length === 2) {

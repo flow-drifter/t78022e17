@@ -746,7 +746,7 @@ try {
   await fill("DNS provider", "lan");
   await choose("Protocol", "UDP");
   assert.equal(await field("Port").inputValue(), "53");
-  await fill("IP address", "192.0.2.53");
+  await fill("IP address", "192.168.1.53");
   await save("Create upstream");
   await nav("Upstream groups");
   await create("upstream group", "Office DNS");
@@ -848,8 +848,7 @@ try {
   await nav("Lookup providers");
   await create("lookup provider", "Local reputation");
   await defaultSkip();
-  await choose("Upstream group", "Individual upstreams");
-  await multi("DNS servers", "Office resolver");
+  await choose("Upstream group", "Office DNS");
   await expandSettings("Verdict rules");
   await btn("Add rule");
   assert.equal(await field("Rule ID").count(), 0);
@@ -879,7 +878,7 @@ try {
   await btn("Test now");
   assert.match(await panel.innerText(), /Failed.*test.example/s);
   await edit();
-  assert.match(await panel.innerText(), /Office resolver/);
+  assert.match(await panel.innerText(), /Office DNS/);
   await expandSettings("Self-test");
   assert.equal(await field("Schedule (UTC)").innerText(), "Weekly");
   assert.equal(await field("Run on").innerText(), "Wednesday");
@@ -890,8 +889,6 @@ try {
   assert.equal(await field("Authority SOA").innerText(), "Absent");
   const ruleId = (await panel.locator(".rule-edit").getAttribute("id")).slice(5);
   assert.match(ruleId, /^[a-f0-9]{32}$/);
-  await choose("Upstream group", "Office DNS");
-  await save();
   await close();
   await findById(ruleId, /Local reputation.*Verdict rule 1/s);
   await panel.locator(".name-card").getByLabel("Name", { exact: true }).waitFor();
@@ -1363,7 +1360,7 @@ try {
   await btn("Clear cache");
   await choose("Clear on", "Home gateway");
   await page.getByRole("dialog").getByRole("button", { name: "Clear cache", exact: true }).click();
-  assert.match(await panel.innerText(), /Cache cleared.*Home gateway/);
+  assert.match(await panel.innerText(), /Cache clear requested.*Home gateway/);
   await close();
   await row("Quad9");
   assert.match(await panel.locator(".quick-actions + .section").innerText(), /Last test · Demo.*Passed.*isitblocked.org/s);
@@ -1388,7 +1385,7 @@ try {
   assert.match(await panel.locator(".rule-toggle").first().innerText(), /EDE 16/);
   await btn("1 override");
   await save("Create lookup provider");
-  assert.doesNotMatch(await panel.innerText(), /Cache cleared|Passed/);
+  assert.doesNotMatch(await panel.innerText(), /Cache clear requested|Cache cleared|Passed/);
   await edit();
   await expandSettings("Verdict rules");
   await panel.locator(".rule-toggle").nth(1).click();

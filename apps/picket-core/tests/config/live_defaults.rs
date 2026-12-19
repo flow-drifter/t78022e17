@@ -215,7 +215,12 @@ async fn providers_inherit_from_defaults_and_presets() {
     assert_eq!(v["effective"]["category"], "security", "{v}");
     assert_eq!(
         v["effective"]["config"]["rules"],
-        json!([{"id": "blocked", "when": {"ede": [15, 16, 17]}, "verdict": "block"}])
+        json!([{
+            "id": picket_lookup_dns::presets::CLOUDFLARE_SECURITY_BLOCKED_RULE_ID,
+            "reason": "Blocked (EDE 15, 16, or 17)",
+            "when": {"ede": [15, 16, 17]},
+            "verdict": "block"
+        }])
     );
     assert_eq!(
         v["effective"]["config"]["self_test"]["name"],

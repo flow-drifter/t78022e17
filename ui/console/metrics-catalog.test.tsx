@@ -62,12 +62,14 @@ const ACCOUNTED_NON_CONSOLE_SERIES = new Set([
   "fw_repairs", "fw_drift", "activations_failed", "tls_refused_unlogged", "convergence_lag_s",
   "upstream.queries", "upstream.hedges", "upstream.rtt_ms", "upstream.errors",
   "upstream.invalid", "upstream.scrubbed",
+  "core_upstream_queries", "core_upstream_errors", "core_upstream_rtt_ms",
   // Lookup providers & rechecks (#1000/#1005)
   "lookups.calls", "lookups.call_ms", "lookups.timeouts", "lookups.late", "lookups.errors",
-  "lookups.rejected", "lookups.breaker_open", "lookups.paused", "lookups.cache_hits",
-  "lookups.set_hits", "lookups.cache_misses", "lookups.evictions", "lookups.entries",
+  "lookups.rejected", "lookups.refused", "lookups.auth_errors", "lookups.breaker_open", "lookups.paused",
+  "lookups.cache_hits", "lookups.set_hits", "lookups.cache_misses", "lookups.evictions", "lookups.entries",
   "lookups.bytes", "lookups.inflight", "lookup_calls", "lookup_timeouts", "lookup_errors",
-  "lookup_rejected", "lookup_verdicts", "lookup_dropped", "lookup_queue",
+  "lookup_rejected", "lookup_refused", "lookup_auth_errors", "lookup_cache_hits", "lookup_cache_misses",
+  "lookup_verdicts", "lookup_dropped", "lookup_queue",
   "lookup_breaker_open", "lookup_paused", "rechecks", "recheck_blocks", "lookup_call_ms",
   // Cold storage, spool, bundle RAM & edge disk/cgroup/swap (Prometheus / retired walls)
   "cold.blocks", "cold.unchecked", "cold.page_reads", "spool.bytes", "spool.oldest_ts",

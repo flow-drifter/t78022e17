@@ -344,6 +344,8 @@ struct ProviderRt {
     trigger_next: Option<Timestamp>,
     /// Checks in a row that failed before anything could be recorded (in-memory backoff).
     setup_failures: u32,
+    /// Fallback retry deadline when a check was deferred because Core had no usable route.
+    route_retry_at: Option<Timestamp>,
     /// Loaded from the stored state at start, before the first reload gave it its definition.
     restored: bool,
     generations: ProviderGenerations,
@@ -448,14 +450,25 @@ fn recompute_due_in(i: &mut Inner, provider: &str, now: Timestamp) {
         now_wanted: p.force || p.cause.is_some_and(Cause::now_wanted),
     });
     // An explicit retry holds whatever the schedule says.
-    p.due = Some(match p.retry_at {
+    let mut next_due = match p.retry_at {
         Some(r) if r > now => due.max(r),
         Some(_) => {
             p.retry_at = None;
             due
         }
         None => due,
-    });
+    };
+    // A route-unavailable deferral holds full skips until `r` (preventing spin-loops) and
+    // pulls partial skips back to `r` instead of waiting for a long cron interval.
+    if let Some(r) = p.route_retry_at {
+        if r > now {
+            next_due = p.retry_at.map_or(r, |explicit| r.max(explicit));
+        } else {
+            p.route_retry_at = None;
+            next_due = next_due.min(now);
+        }
+    }
+    p.due = Some(next_due);
 }
 
 fn schedule_retry_delay(attempts: u32) -> jiff::SignedDuration {
@@ -1209,9 +1222,48 @@ impl Feeds {
         self.with(|i| {
             if let Some(p) = i.providers.get_mut(provider) {
                 p.due = Some(at);
+                p.route_retry_at = None;
             }
         });
         self.claims.wake.notify_one();
+    }
+
+    /// Defers a provider check because Core currently has no route to reach it, so `recompute_due`
+    /// preserves the backoff window and route changes can wake it immediately.
+    pub(crate) fn set_route_waiting(&self, provider: &str, at: Timestamp) {
+        self.with(|i| {
+            if let Some(p) = i.providers.get_mut(provider) {
+                p.route_retry_at = Some(at);
+                p.due = Some(at);
+            }
+        });
+        self.claims.wake.notify_one();
+    }
+
+    /// Advances every feed provider currently waiting on route recovery.
+    pub(crate) fn wake_route_waiting(&self, now: Timestamp) {
+        let mut woke = false;
+        self.with(|i| {
+            let waiting: Vec<String> = i
+                .providers
+                .iter_mut()
+                .filter_map(|(id, p)| {
+                    if p.route_retry_at.take().is_some() {
+                        p.force = true;
+                        Some(id.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for id in waiting {
+                recompute_due_in(i, &id, now);
+                woke = true;
+            }
+        });
+        if woke {
+            self.claims.wake.notify_one();
+        }
     }
 
     /// Recomputes a provider's due time from its trigger, its feeds' asks and what made it due
@@ -1922,6 +1974,7 @@ impl Feeds {
                     p.checking = true;
                     p.force = false;
                     p.retry_at = None;
+                    p.route_retry_at = None;
                     p.edited_during = false;
                     let first = std::mem::take(&mut p.first);
                     let cause = match p.cause.take() {
@@ -2885,6 +2938,7 @@ fn start_decision(
     p.force = false;
     p.first = false;
     p.retry_at = None;
+    p.route_retry_at = None;
     p.edited_during = false;
     Ok(())
 }
@@ -3116,6 +3170,23 @@ pub async fn start(state: &SharedState) -> anyhow::Result<()> {
     tokio::spawn(crate::queues::run::<upkeep::Upkeep>(state.clone()));
     spawn_config_watch(state.clone(), config);
     spawn_timers(state.clone());
+    {
+        let st = state.clone();
+        let mut route_changes = state.routes.subscribe();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = st.shutdown.cancelled() => return,
+                    r = route_changes.changed() => {
+                        if r.is_err() {
+                            return;
+                        }
+                        st.feeds.wake_route_waiting(st.clock.now());
+                    }
+                }
+            }
+        });
+    }
     Ok(())
 }
 

@@ -3455,6 +3455,41 @@
         },
         "type": "object"
       },
+      "CrosscheckConflict": {
+        "description": "One overlap between the independent check group and an upstream forwarding device DNS.",
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "forwarding_groups": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "forwarding_upstream": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "upstream": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "upstream",
+          "forwarding_upstream",
+          "forwarding_groups",
+          "detail",
+          "message"
+        ],
+        "type": "object"
+      },
       "CrosscheckQueueItem": {
         "description": "One queued cross-check of an unsigned answer (the DNSSEC page's\ncross-check queue, `GET dnssec/queue`'s `crosscheck_items`, earliest due first). Each (qname,\nqtype, check) is queued once; later records the same check flags join it.",
         "properties": {
@@ -4539,6 +4574,13 @@
       "DnssecQueue": {
         "description": "The DNSSEC and cross-check queues.",
         "properties": {
+          "crosscheck_conflicts": {
+            "description": "Provider overlaps currently pausing independent DNS checks (empty when not paused).",
+            "items": {
+              "$ref": "#/components/schemas/CrosscheckConflict"
+            },
+            "type": "array"
+          },
           "crosscheck_depth": {
             "description": "Items in `crosscheck_queue`.",
             "format": "int64",
@@ -4550,6 +4592,10 @@
               "$ref": "#/components/schemas/CrosscheckQueueItem"
             },
             "type": "array"
+          },
+          "crosscheck_paused": {
+            "description": "True while independent DNS checks are enabled and paused by provider overlap.",
+            "type": "boolean"
           },
           "depth": {
             "description": "Items in `dnssec_queue`.",
@@ -4567,7 +4613,9 @@
           "items",
           "depth",
           "crosscheck_depth",
-          "crosscheck_items"
+          "crosscheck_items",
+          "crosscheck_paused",
+          "crosscheck_conflicts"
         ],
         "type": "object"
       },
@@ -8232,6 +8280,77 @@
         ],
         "type": "string"
       },
+      "GroupMemberHealth": {
+        "description": "Sender-specific 24 h health of one member inside an upstream group.",
+        "properties": {
+          "errors_24h": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ip": {
+            "format": "ip",
+            "type": "string"
+          },
+          "median_ms": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "operator": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "owned": {
+            "type": "boolean"
+          },
+          "port": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "protocol": {
+            "$ref": "#/components/schemas/UpstreamProtocol"
+          },
+          "queries_24h": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "skipped_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/UpstreamHealthState"
+          },
+          "upstream_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "upstream_id",
+          "name",
+          "protocol",
+          "ip",
+          "port",
+          "owned",
+          "state",
+          "queries_24h",
+          "errors_24h"
+        ],
+        "type": "object"
+      },
       "GroupRef": {
         "additionalProperties": false,
         "description": "A shared upstream group by id.",
@@ -10407,11 +10526,83 @@
         },
         "type": "object"
       },
-      "LookupFlushed": {
-        "description": "A flush's result: the provider's new `cache_generation`.",
+      "LookupClientState": {
+        "description": "Backoff / health state of one lookup provider instance (core or an edge).",
+        "enum": [
+          "active",
+          "rate_limited",
+          "refused",
+          "breaker_open",
+          "invalid_credentials"
+        ],
+        "type": "string"
+      },
+      "LookupFlushRecord": {
+        "description": "One recorded lookup cache flush request and its confirmation status.",
         "properties": {
           "cache_generation": {
             "type": "string"
+          },
+          "confirmed": {
+            "type": "boolean"
+          },
+          "confirmed_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "edge": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "requested_at": {
+            "type": "string"
+          },
+          "scope": {
+            "description": "`all` (Core and every edge) or `edge` (one edge's RAM tier).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "scope",
+          "cache_generation",
+          "requested_at",
+          "confirmed"
+        ],
+        "type": "object"
+      },
+      "LookupFlushState": {
+        "description": "Whether a cache flush has been confirmed by every target running the provider.",
+        "enum": [
+          "pending",
+          "confirmed"
+        ],
+        "type": "string"
+      },
+      "LookupFlushed": {
+        "description": "A flush's result: the provider's new `cache_generation` and whether every target has already\nconfirmed it.",
+        "properties": {
+          "cache_generation": {
+            "type": "string"
+          },
+          "confirmed": {
+            "description": "True when no edge runs this provider synchronously (or there are no edges), so clearing\nCore's verdicts completed the flush immediately. False while edges still need to apply the\nnew `cache_generation`.",
+            "type": "boolean"
+          },
+          "pending_edges": {
+            "description": "Edges that run this provider synchronously and have not yet reported the new generation.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "provider": {
             "type": "string"
@@ -10419,15 +10610,39 @@
         },
         "required": [
           "provider",
-          "cache_generation"
+          "cache_generation",
+          "confirmed",
+          "pending_edges"
         ],
         "type": "object"
       },
       "LookupInstance": {
-        "description": "One running instance of a lookup provider (A-27).",
+        "description": "One running instance of a lookup provider.",
         "properties": {
+          "auth_errors": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "breaker_open": {
             "type": "boolean"
+          },
+          "cache_generation": {
+            "description": "The provider `cache_generation` this instance currently runs, if reported.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cache_hits": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cache_misses": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           },
           "calls": {
             "description": "Running totals since the instance's process started.",
@@ -10439,6 +10654,10 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "flush_state": {
+            "$ref": "#/components/schemas/LookupFlushState",
+            "description": "Whether this instance has confirmed the provider's latest flush state."
           },
           "in_flight": {
             "description": "Calls in flight when reported, against `limits.max_inflight`; null from an edge that\ndoesn't report it.",
@@ -10453,6 +10672,16 @@
             "description": "Core: always; an edge: a hello or heartbeat within the last 90 s. An offline edge's\nfigures are its last report's.",
             "type": "boolean"
           },
+          "paused": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "refused": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "rejected": {
             "format": "uint64",
             "minimum": 0,
@@ -10462,6 +10691,27 @@
             "description": "When the figures were taken: now for core, the heartbeat's time for an edge.",
             "type": "string"
           },
+          "retry_at": {
+            "description": "When the next backoff/probe window expires on this instance, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "set_hits": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/components/schemas/LookupClientState",
+            "description": "Instance runtime state: `active`, `rate_limited`, `refused`, `breaker_open`, or\n`invalid_credentials`."
+          },
+          "timeouts": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "where": {
             "description": "`core`, or the edge's id.",
             "type": "string"
@@ -10470,10 +10720,19 @@
         "required": [
           "where",
           "online",
+          "state",
           "calls",
           "errors",
+          "timeouts",
           "rejected",
+          "refused",
+          "auth_errors",
+          "paused",
+          "cache_hits",
+          "set_hits",
+          "cache_misses",
           "breaker_open",
+          "flush_state",
           "reported_at"
         ],
         "type": "object"
@@ -10549,6 +10808,31 @@
           "$ref": "#/components/schemas/LookupModuleInfo"
         },
         "type": "array"
+      },
+      "LookupOpenAlert": {
+        "description": "An open operational alert concerning this lookup provider.",
+        "properties": {
+          "id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "severity": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "title",
+          "severity"
+        ],
+        "type": "object"
       },
       "LookupPresetInfo": {
         "description": "A lookup module preset.",
@@ -10752,6 +11036,12 @@
       "LookupProviderStatus": {
         "description": "A lookup provider's status on core, with its queue.",
         "properties": {
+          "auth_errors": {
+            "description": "Calls that ended in authentication failure (HTTP 401 or missing secret).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "blocks": {
             "format": "int64",
             "type": "integer"
@@ -10762,6 +11052,18 @@
           },
           "cache_generation": {
             "type": "string"
+          },
+          "cache_hits": {
+            "description": "Core verdict-store cache hits since Core started.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cache_misses": {
+            "description": "Core verdict-store cache misses that triggered a live call since Core started.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           },
           "calls": {
             "description": "Core's calls since it started.",
@@ -10783,6 +11085,17 @@
             "minimum": 0,
             "type": "integer"
           },
+          "flush_history": {
+            "description": "Most recent flush requests and confirmations for this provider (newest first, up to 20).",
+            "items": {
+              "$ref": "#/components/schemas/LookupFlushRecord"
+            },
+            "type": "array"
+          },
+          "flush_state": {
+            "$ref": "#/components/schemas/LookupFlushState",
+            "description": "Whether all recorded flushes and running instances have confirmed the latest cache state."
+          },
           "instances": {
             "description": "Where the provider runs now, each with its own figures: core when it has a client, then\neach edge whose last heartbeat reports the provider.",
             "items": {
@@ -10803,10 +11116,25 @@
           },
           "limits": {
             "$ref": "#/components/schemas/LookupLimits",
-            "description": "The limits each running instance enforces on its own (A-27): core and every edge that\nruns the provider `before_answer` each have this many calls in flight and this rate."
+            "description": "The limits each running instance enforces on its own: core and every edge that\nruns the provider `before_answer` each have this many calls in flight and this rate."
           },
           "module": {
             "type": "string"
+          },
+          "open_alert_id": {
+            "description": "The first open operational alert for this provider, if any.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "open_alerts": {
+            "description": "All currently open operational alerts for this provider.",
+            "items": {
+              "$ref": "#/components/schemas/LookupOpenAlert"
+            },
+            "type": "array"
           },
           "paused_until": {
             "description": "Paused after a rejection until about this time, as core last saw it.",
@@ -10831,13 +11159,30 @@
             "description": "By what drives each item: `retry`, `after_answer`, `recheck`.",
             "type": "object"
           },
+          "refused": {
+            "description": "Calls that ended in provider refusal (HTTP 403 or unmatched DNS REFUSED).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "rejected": {
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
           },
+          "retry_at": {
+            "description": "When the earliest active backoff/probe window expires, if degraded.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "self_test": {
             "description": "The module's self-test for this config: name, expected verdict, cron."
+          },
+          "state": {
+            "$ref": "#/components/schemas/LookupClientState",
+            "description": "Overall provider health across Core and online edges: `active`, `rate_limited`, `refused`,\n`breaker_open`, or `invalid_credentials`."
           },
           "timeouts": {
             "description": "Of `errors`, the calls that ran out of `after_answer_timeout_ms`.",
@@ -10869,16 +11214,24 @@
           "provider",
           "module",
           "cache_generation",
+          "state",
           "breaker",
           "calls",
           "errors",
           "timeouts",
           "rejected",
+          "refused",
+          "auth_errors",
+          "cache_hits",
+          "cache_misses",
           "queue",
           "queue_by_reason",
           "verdicts",
           "tombstones",
           "blocks",
+          "open_alerts",
+          "flush_state",
+          "flush_history",
           "limits",
           "instances"
         ],
@@ -10924,6 +11277,20 @@
       "LookupScopeItem": {
         "description": "A profile's attachment of a lookup provider with its effective scope.",
         "properties": {
+          "attachment_exclude_bundles": {
+            "description": "Per-profile attachment exclude bundles applied on top of the provider's own scope.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "attachment_include_bundles": {
+            "description": "Per-profile attachment include bundles applied on top of the provider's own scope.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "effective_scope": {
             "anyOf": [
               {
@@ -10942,6 +11309,13 @@
           "provider": {
             "type": "string"
           },
+          "shared_profiles": {
+            "description": "Other profiles that also attach this provider (excluding the queried profile).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "timing": {
             "$ref": "#/components/schemas/LookupTiming"
           }
@@ -10949,7 +11323,10 @@
         "required": [
           "provider",
           "timing",
-          "exists"
+          "exists",
+          "shared_profiles",
+          "attachment_include_bundles",
+          "attachment_exclude_bundles"
         ],
         "type": "object"
       },
@@ -11299,6 +11676,8 @@
           "lookups.late",
           "lookups.errors",
           "lookups.rejected",
+          "lookups.refused",
+          "lookups.auth_errors",
           "lookups.breaker_open",
           "lookups.paused",
           "lookups.cache_hits",
@@ -11364,6 +11743,10 @@
           "lookup_timeouts",
           "lookup_errors",
           "lookup_rejected",
+          "lookup_refused",
+          "lookup_auth_errors",
+          "lookup_cache_hits",
+          "lookup_cache_misses",
           "lookup_verdicts",
           "lookup_dropped",
           "lookup_queue",
@@ -11408,7 +11791,10 @@
           "db_bytes",
           "store_bytes",
           "core_db_maintenance",
-          "job_ms"
+          "job_ms",
+          "core_upstream_queries",
+          "core_upstream_errors",
+          "core_upstream_rtt_ms"
         ],
         "type": "string",
         "x-picket-export-only": {
@@ -11783,6 +12169,27 @@
             "kind": "coregauge",
             "labels": []
           },
+          "core_upstream_errors": {
+            "family": "picket_core_upstream_errors_total",
+            "kind": "corecounter",
+            "labels": [
+              "upstream"
+            ]
+          },
+          "core_upstream_queries": {
+            "family": "picket_core_upstream_queries_total",
+            "kind": "corecounter",
+            "labels": [
+              "upstream"
+            ]
+          },
+          "core_upstream_rtt_ms": {
+            "family": "picket_core_upstream_rtt_ms",
+            "kind": "corehistogram",
+            "labels": [
+              "upstream"
+            ]
+          },
           "cpu_ms.edge": {
             "family": "picket_cpu_ms_edge_total",
             "kind": "counter",
@@ -12139,9 +12546,30 @@
               "reason"
             ]
           },
+          "lookup_auth_errors": {
+            "family": "picket_lookup_auth_errors_total",
+            "kind": "corecounter",
+            "labels": [
+              "provider"
+            ]
+          },
           "lookup_breaker_open": {
             "family": "picket_lookup_breaker_open",
             "kind": "coregauge",
+            "labels": [
+              "provider"
+            ]
+          },
+          "lookup_cache_hits": {
+            "family": "picket_lookup_cache_hits_total",
+            "kind": "corecounter",
+            "labels": [
+              "provider"
+            ]
+          },
+          "lookup_cache_misses": {
+            "family": "picket_lookup_cache_misses_total",
+            "kind": "corecounter",
             "labels": [
               "provider"
             ]
@@ -12189,6 +12617,13 @@
               "provider"
             ]
           },
+          "lookup_refused": {
+            "family": "picket_lookup_refused_total",
+            "kind": "corecounter",
+            "labels": [
+              "provider"
+            ]
+          },
           "lookup_rejected": {
             "family": "picket_lookup_rejected_total",
             "kind": "corecounter",
@@ -12209,6 +12644,14 @@
             "labels": [
               "provider",
               "result"
+            ]
+          },
+          "lookups.auth_errors": {
+            "family": "picket_lookups_auth_errors_total",
+            "kind": "counter",
+            "labels": [
+              "edge",
+              "provider"
             ]
           },
           "lookups.breaker_open": {
@@ -12301,6 +12744,14 @@
           },
           "lookups.paused": {
             "family": "picket_lookups_paused_total",
+            "kind": "counter",
+            "labels": [
+              "edge",
+              "provider"
+            ]
+          },
+          "lookups.refused": {
+            "family": "picket_lookups_refused_total",
             "kind": "counter",
             "labels": [
               "edge",
@@ -15928,6 +16379,17 @@
         ],
         "type": "object"
       },
+      "ProxyProbeState": {
+        "description": "Outcome of an edge or core proxy reachability probe.",
+        "enum": [
+          "reachable",
+          "unreachable",
+          "skipped",
+          "disabled",
+          "offline"
+        ],
+        "type": "string"
+      },
       "ProxyProtocol": {
         "description": "Protocol spoken to the proxy. Existing objects use SOCKS5.",
         "oneOf": [
@@ -15945,6 +16407,51 @@
             "type": "string"
           }
         ]
+      },
+      "ProxySenderProbe": {
+        "description": "On-demand probe result for one sender (`\"core\"` or an edge id) against a proxy.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sender": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/ProxyProbeState"
+          }
+        },
+        "required": [
+          "sender",
+          "name",
+          "state"
+        ],
+        "type": "object"
+      },
+      "ProxyTestResult": {
+        "description": "Result of `POST /proxies/{id}/test` across Core and all registered edges.",
+        "properties": {
+          "proxy_id": {
+            "type": "string"
+          },
+          "senders": {
+            "items": {
+              "$ref": "#/components/schemas/ProxySenderProbe"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "proxy_id",
+          "senders"
+        ],
+        "type": "object"
       },
       "PslSection": {
         "description": "PSL section for a public-suffix finding.",
@@ -16383,6 +16890,13 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "skipped_reason": {
+            "description": "Explicit reason while polling is skipped because no usable route exists.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "subscribers": {
             "description": "The feed providers subscribed to it, enabled or not.",
@@ -20087,6 +20601,17 @@
       "SettingsView": {
         "description": "Settings with what can't be changed here, and the LAN CA's state.",
         "properties": {
+          "crosscheck_conflicts": {
+            "description": "Provider overlaps currently pausing independent DNS checks (empty when not paused).",
+            "items": {
+              "$ref": "#/components/schemas/CrosscheckConflict"
+            },
+            "type": "array"
+          },
+          "crosscheck_paused": {
+            "description": "True while independent DNS checks are enabled and paused by provider overlap.",
+            "type": "boolean"
+          },
           "effects": {
             "anyOf": [
               {
@@ -20137,7 +20662,9 @@
           "release_keys",
           "read_only",
           "lanca",
-          "stored"
+          "stored",
+          "crosscheck_paused",
+          "crosscheck_conflicts"
         ],
         "type": "object"
       },
@@ -22343,6 +22870,166 @@
         "description": "An upstream group as a save would send it: its managed fields (id, name, preset), its own upstreams, the slots it excludes and its other overrides only.",
         "type": "object"
       },
+      "UpstreamGroupHealth": {
+        "description": "Sender-specific 24 h health of an upstream group, preserving member order.",
+        "properties": {
+          "group_id": {
+            "type": "string"
+          },
+          "members": {
+            "items": {
+              "$ref": "#/components/schemas/GroupMemberHealth"
+            },
+            "type": "array"
+          },
+          "online": {
+            "type": "boolean"
+          },
+          "proxy": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "proxy_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "proxy_skipped_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sender": {
+            "type": "string"
+          },
+          "sender_name": {
+            "type": "string"
+          },
+          "strategy": {
+            "$ref": "#/components/schemas/GroupStrategy"
+          }
+        },
+        "required": [
+          "group_id",
+          "sender",
+          "sender_name",
+          "online",
+          "strategy",
+          "members"
+        ],
+        "type": "object"
+      },
+      "UpstreamHealth": {
+        "description": "Sender-specific 24 h health of an upstream, split by Direct vs each routed proxy path.",
+        "properties": {
+          "online": {
+            "type": "boolean"
+          },
+          "paths": {
+            "items": {
+              "$ref": "#/components/schemas/UpstreamPathHealth"
+            },
+            "type": "array"
+          },
+          "sender": {
+            "type": "string"
+          },
+          "sender_name": {
+            "type": "string"
+          },
+          "upstream_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "upstream_id",
+          "sender",
+          "sender_name",
+          "online",
+          "paths"
+        ],
+        "type": "object"
+      },
+      "UpstreamHealthState": {
+        "description": "Observed health state of an upstream path on a specific sender.",
+        "enum": [
+          "healthy",
+          "errors",
+          "no_data",
+          "skipped",
+          "offline"
+        ],
+        "type": "string"
+      },
+      "UpstreamPathHealth": {
+        "description": "Health of one concrete path to an upstream (`Direct` or `Via <proxy>`) over the last 24 h.",
+        "properties": {
+          "errors_24h": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "group": {
+            "description": "Upstream group id when this path runs through a group's proxy; null for direct use.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "label": {
+            "description": "Human-readable route label (`\"Direct\"` or `\"Via <proxy name>\"`).",
+            "type": "string"
+          },
+          "median_ms": {
+            "description": "Median response latency in milliseconds over observed traffic in the last 24 h, if any.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "proxy": {
+            "description": "Proxy id when routed through a proxy; null for direct use.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "proxy_name": {
+            "description": "Proxy display name when routed through a proxy.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "queries_24h": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "skipped_reason": {
+            "description": "Explicit reason when this sender skips dialing this path (e.g. no IPv6 route, proxy access disabled).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/UpstreamHealthState"
+          }
+        },
+        "required": [
+          "label",
+          "state",
+          "queries_24h",
+          "errors_24h"
+        ],
+        "type": "object"
+      },
       "UpstreamPresetInfo": {
         "description": "A preset as `GET upstream-presets` and `GET upstream-group-presets` list it.",
         "properties": {
@@ -22624,6 +23311,7 @@
               "rate_limited",
               "provider_busy",
               "circuit_open",
+              "invalid_credentials",
               "clock_unsynchronised",
               "scheduled",
               "retry_backoff",
@@ -23815,8 +24503,10 @@
                 "bundle_guardrail",
                 "safety_finding",
                 "lookup_provider_down",
+                "lookup_provider_auth_failed",
                 "lookup_self_test_failed",
                 "dnssec_unavailable",
+                "crosscheck_paused",
                 "lanca_listener_other_root",
                 "trust_store_certificate_expiring",
                 "trust_store_certificate_expired",
@@ -26479,6 +27169,16 @@
             }
           },
           {
+            "description": "Filter to results for this exact DNS name (case-insensitive, trailing dot ignored).",
+            "in": "query",
+            "name": "name",
+            "required": false,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
             "description": "secure, insecure, bogus or indeterminate.",
             "in": "query",
             "name": "outcome",
@@ -26490,6 +27190,16 @@
                 "bogus",
                 "indeterminate"
               ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "Filter to results for this DNS query type (for example `A`, `AAAA`, `TXT`).",
+            "in": "query",
+            "name": "qtype",
+            "required": false,
+            "schema": {
+              "minLength": 1,
               "type": "string"
             }
           },
@@ -31618,6 +32328,15 @@
             }
           },
           {
+            "description": "Records decided by or checked against this lookup provider.",
+            "in": "query",
+            "name": "lookup_provider",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "description": "How qname matches: exact, suffix (default: the name and every name below it) or\nsubstring.",
             "in": "query",
             "name": "match",
@@ -31668,7 +32387,7 @@
             }
           },
           {
-            "description": "The records a trial of this bundle counted (a would-block of it; with `profile=`, that\nprofile's trial): the queries behind a trial's figures (A-31).",
+            "description": "The records a trial of this bundle counted (a would-block of it; with `profile=`, that\nprofile's trial): the queries behind a trial's figures.",
             "in": "query",
             "name": "would_block",
             "required": false,
@@ -31768,6 +32487,15 @@
             "description": "Oldest event time (RFC 3339); default the retention window's start.",
             "in": "query",
             "name": "from",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Records decided by or checked against this lookup provider.",
+            "in": "query",
+            "name": "lookup_provider",
             "required": false,
             "schema": {
               "type": "string"
@@ -34172,6 +34900,72 @@
           }
         ],
         "summary": "Replace one of the proxies",
+        "tags": [
+          "proxies"
+        ]
+      }
+    },
+    "/api/ui/v1/proxies/{id}/test": {
+      "post": {
+        "operationId": "testProxy",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProxyTestResult"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "Runs an on-demand connectivity check against a proxy from Core and every registered edge, reporting reachable, unreachable, skipped, disabled, or offline per sender",
         "tags": [
           "proxies"
         ]
@@ -37622,6 +38416,59 @@
         ]
       }
     },
+    "/api/ui/v1/upstream-groups/{id}/health": {
+      "get": {
+        "operationId": "getUpstreamGroupHealth",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Sender to report health for: `\"core\"` (default) or a registered edge id.",
+            "in": "query",
+            "name": "sender",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpstreamGroupHealth"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Observed 24 h health of an upstream group's members for a selected sender (core or an edge), preserving member order",
+        "tags": [
+          "upstreams"
+        ]
+      }
+    },
     "/api/ui/v1/upstream-groups/{id}/resolved": {
       "get": {
         "operationId": "getUpstreamGroupResolved",
@@ -38003,6 +38850,59 @@
           }
         ],
         "summary": "Replace one of the upstreams",
+        "tags": [
+          "upstreams"
+        ]
+      }
+    },
+    "/api/ui/v1/upstreams/{id}/health": {
+      "get": {
+        "operationId": "getUpstreamHealth",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Sender to report health for: `\"core\"` (default) or a registered edge id.",
+            "in": "query",
+            "name": "sender",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpstreamHealth"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Observed 24 h health of an upstream for a selected sender (core or an edge), split by direct vs proxied paths, with explicit route skip reasons",
         "tags": [
           "upstreams"
         ]

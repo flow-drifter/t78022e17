@@ -765,6 +765,138 @@ fn core_steps(c: &Connection, grid: Grid) -> rusqlite::Result<Vec<bool>> {
     Ok(up)
 }
 
+/// Aggregated upstream query counts and RTT histogram over a time window.
+#[derive(Clone, Debug, Default)]
+pub struct UpstreamWindowTotals {
+    pub queries: u64,
+    pub errors: u64,
+    pub rtt_ms: Histogram,
+}
+
+fn find_series_id(c: &Connection, name: &str, labels: &Labels) -> rusqlite::Result<Option<i64>> {
+    let lj = serde_json::to_string(labels).unwrap_or_else(|_| "{}".into());
+    c.prepare_cached("SELECT id FROM series WHERE name = ?1 AND labels_json = ?2")?
+        .query_row(params![name, lj], |r| r.get(0))
+        .optional()
+}
+
+/// Sums Core's stored upstream metrics (`core_upstream_*`) for `key` (`<upstream>` or
+/// `<upstream>@<group>`) in `[from_ms, to_ms]`.
+pub fn core_upstream_window_totals(
+    c: &Connection,
+    key: &str,
+    from_ms: i64,
+    to_ms: i64,
+) -> rusqlite::Result<UpstreamWindowTotals> {
+    let lbl = super::labels("", &[("upstream", key)]);
+    let mut out = UpstreamWindowTotals::default();
+    if let Some(id) = find_series_id(c, "core_upstream_queries", &lbl)? {
+        let sum: f64 = in_window_points(c, id, from_ms, to_ms)?
+            .into_iter()
+            .map(|(_, v)| v.max(0.0))
+            .sum();
+        out.queries = crate::util::f64_to_u64(sum);
+    }
+    if let Some(id) = find_series_id(c, "core_upstream_errors", &lbl)? {
+        let sum: f64 = in_window_points(c, id, from_ms, to_ms)?
+            .into_iter()
+            .map(|(_, v)| v.max(0.0))
+            .sum();
+        out.errors = crate::util::f64_to_u64(sum);
+    }
+    if let Some(id) = find_series_id(c, "core_upstream_rtt_ms", &lbl)? {
+        for (_, h) in in_window_hists(c, id, from_ms, to_ms)? {
+            out.rtt_ms.add(&h);
+        }
+    }
+    Ok(out)
+}
+
+/// Sums an edge's stored heartbeat upstream metrics (`upstream.*`) for `key` (`<upstream>` or
+/// `<upstream>@<group>`) in `[from_ms, to_ms]`, optionally folding in an unstored live heartbeat.
+pub fn edge_upstream_window_totals(
+    c: &Connection,
+    edge: &str,
+    key: &str,
+    from_ms: i64,
+    to_ms: i64,
+    live: Option<(&str, i64, &picket_api::session::UpstreamMetrics)>,
+) -> rusqlite::Result<UpstreamWindowTotals> {
+    let live = live.filter(|(_, ts, _)| *ts >= from_ms && *ts <= to_ms);
+    let lbl = super::labels(edge, &[("upstream", key)]);
+    let smp = samples(c, edge, from_ms, to_ms)?;
+    let mut out = UpstreamWindowTotals::default();
+
+    let sum_counter = |series_name: &str, live_val: Option<u64>| -> rusqlite::Result<u64> {
+        let Some(id) = find_series_id(c, series_name, &lbl)? else {
+            return Ok(live_val.unwrap_or(0));
+        };
+        let mut prev: Option<(i64, f64, String)> = baseline_point(c, id, edge, from_ms)?;
+        let mut total = 0.0_f64;
+        for (ts, v) in in_window_points(c, id, from_ms, to_ms)? {
+            let Some((_, boot)) = covered(&smp, ts) else {
+                continue;
+            };
+            let delta = match prev.as_ref().filter(|p| p.2 == boot) {
+                Some((_, pv, _)) => (v - pv).max(0.0),
+                None => v.max(0.0),
+            };
+            total += delta;
+            prev = Some((ts, v, boot));
+        }
+        if let (Some((live_boot, live_ts, _)), Some(lv)) = (live, live_val) {
+            let unstored = match prev.as_ref() {
+                Some((pts, pv, pb)) if pb == live_boot => {
+                    if live_ts > *pts {
+                        ((lv as f64) - pv).max(0.0)
+                    } else {
+                        0.0
+                    }
+                }
+                Some((pts, _, _)) if live_ts > *pts => lv as f64,
+                None => lv as f64,
+                _ => 0.0,
+            };
+            total += unstored;
+        }
+        Ok(crate::util::f64_to_u64(total))
+    };
+
+    out.queries = sum_counter("upstream.queries", live.map(|(_, _, u)| u.queries))?;
+    out.errors = sum_counter("upstream.errors", live.map(|(_, _, u)| u.errors))?;
+
+    if let Some(id) = find_series_id(c, "upstream.rtt_ms", &lbl)? {
+        let mut prev: Option<(i64, Histogram, String)> = baseline_hist(c, id, edge, from_ms)?;
+        for (ts, h) in in_window_hists(c, id, from_ms, to_ms)? {
+            let Some((_, boot)) = covered(&smp, ts) else {
+                continue;
+            };
+            let delta = match prev.as_ref().filter(|p| p.2 == boot) {
+                Some((_, ph, _)) => h.delta(ph),
+                None => h.clone(),
+            };
+            out.rtt_ms.add(&delta);
+            prev = Some((ts, h, boot));
+        }
+        if let Some((live_boot, live_ts, u)) = live {
+            match prev.as_ref() {
+                Some((pts, ph, pb)) if pb == live_boot && live_ts > *pts => {
+                    out.rtt_ms.add(&u.rtt_ms.delta(ph));
+                }
+                Some((pts, _, pb)) if pb != live_boot && live_ts > *pts => {
+                    out.rtt_ms.add(&u.rtt_ms);
+                }
+                None => out.rtt_ms.add(&u.rtt_ms),
+                _ => {}
+            }
+        }
+    } else if let Some((_, _, u)) = live {
+        out.rtt_ms.add(&u.rtt_ms);
+    }
+
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

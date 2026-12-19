@@ -69,11 +69,11 @@ function validateLookupRule(rule: DnsRule, index: number) {
 export function validateLookup(data: Data, v: Values, rules: DnsRule[]) {
   const problem = dnsGroups(data).lookupProblem(v);
   if (problem) throw Error(problem);
+  if (v.test && !domain(String(v.test))) throw Error("Enter a valid self-test name.");
   if (v.module === "http_json") {
     validateHeader(v);
     return;
   }
-  if (v.test && !domain(String(v.test))) throw Error("Enter a valid self-test name.");
   for (const [i, rule] of rules.entries()) validateLookupRule(rule, i);
 }
 
@@ -318,7 +318,7 @@ function LookupActions({ item, ctx }: { item: Entry; ctx: DetailProps }) {
   const { data, demo, changed } = ctx;
   const [scope, setScope] = useState("");
   const { last, flush } = demo.lookupStatus.get(item.id) ?? {};
-  const test = item.values.module === "dns" && item.values.test;
+  const test = (item.values.module === "dns" || item.values.module === "http_json") && item.values.test;
   return (
     <>
       <QuickActions>
@@ -346,7 +346,7 @@ function LookupActions({ item, ctx }: { item: Entry; ctx: DetailProps }) {
           submit="Clear cache"
           apply={() => {
             demo.clearLookup(item.id, scope);
-            changed("Simulated cache cleared");
+            changed("Cache clear requested (demo)");
           }}
         >
           <div className="field">
@@ -373,7 +373,7 @@ function LookupActions({ item, ctx }: { item: Entry; ctx: DetailProps }) {
       )}
       {flush && (
         <output className="status-text">
-          Cache cleared (demo) · {flush.edge ? data.edge(flush.edge) : "Core and all gateways"} · {timestamp(flush.at)}
+          Cache clear requested (demo) · {flush.edge ? data.edge(flush.edge) : "Core and all gateways"} · {timestamp(flush.at)}
         </output>
       )}
     </>

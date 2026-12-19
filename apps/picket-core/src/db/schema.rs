@@ -182,9 +182,11 @@ pub struct Schema {
 /// external health status and versions reported by edges (#991).
 /// Version 69: a feed provider keeps its own secrets (`provider_secrets`) and maintenance tasks
 /// (`provider_tasks`) (#1041).
+/// Version 70: adds `dnssec_results_qname_qtype_id`, `lookup_blocks.score`, `lookup_flushes`, and
+/// `waiting_route` on `lookup_queue` and `crosscheck_queue` (#999, #1000).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 69,
+    version: 70,
     sql: CORE_SQL,
 };
 
@@ -1525,6 +1527,7 @@ CREATE TABLE lookup_queue (
     -- class orders the queue (core.md §7 Order: 0 retries, 1 async attachments, 2 re-checks);
     -- context_json holds the item's pending lookup, its re-check deadlines and who asked.
     class INTEGER NOT NULL DEFAULT 1,
+    waiting_route INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (provider_id, name)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX lookup_queue_next ON lookup_queue(next_at);
@@ -1572,6 +1575,7 @@ CREATE TABLE lookup_blocks (
     name TEXT NOT NULL,
     obtained_at TEXT NOT NULL,
     source TEXT NOT NULL,
+    score REAL,
     reason TEXT,
     detail_json TEXT,
     -- answers_checked: core has matched the Block against the answers already in the window
@@ -1584,6 +1588,21 @@ CREATE TABLE lookup_blocks (
 CREATE UNIQUE INDEX lookup_blocks_dedupe ON lookup_blocks(provider_id, name, obtained_at);
 CREATE INDEX lookup_blocks_name ON lookup_blocks(name);
 CREATE INDEX lookup_blocks_obtained ON lookup_blocks(obtained_at);
+
+-- Explicit cache flush requests (global cache_generation advances and per-edge RAM flushes),
+-- tracking requested time separately from confirmation once relevant edges report the generation
+-- or applied flush request id.
+CREATE TABLE lookup_flushes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    provider_id TEXT NOT NULL,
+    scope TEXT NOT NULL CHECK (scope IN ('all', 'edge')),
+    edge_id TEXT,
+    request_id TEXT,
+    cache_generation TEXT NOT NULL,
+    requested_at TEXT NOT NULL,
+    confirmed_at TEXT
+) STRICT;
+CREATE INDEX lookup_flushes_provider ON lookup_flushes(provider_id, id DESC);
 
 CREATE TABLE verdict_sets (
     provider_id TEXT NOT NULL,
@@ -1634,6 +1653,7 @@ CREATE TABLE dnssec_results (
 CREATE INDEX dnssec_results_at ON dnssec_results(at);
 CREATE INDEX dnssec_results_answer ON dnssec_results(answer_id, received_at);
 CREATE INDEX dnssec_results_name ON dnssec_results(qname, qtype, at) WHERE answer_id IS NULL;
+CREATE INDEX dnssec_results_qname_qtype_id ON dnssec_results(qname, qtype, id DESC);
 
 CREATE TABLE crosscheck_queue (
     qname TEXT NOT NULL,
@@ -1645,6 +1665,7 @@ CREATE TABLE crosscheck_queue (
     context_json TEXT,
     edge_id TEXT NOT NULL DEFAULT '',
     stamped INTEGER NOT NULL DEFAULT 1,
+    waiting_route INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (qname, qtype, "check")
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX crosscheck_queue_next ON crosscheck_queue(next_at);
@@ -2751,6 +2772,7 @@ mod tests {
         "log_progress",
         "lookup_answers_counted",
         "lookup_blocks",
+        "lookup_flushes",
         "lookup_ingested",
         "lookup_providers",
         "lookup_queue",

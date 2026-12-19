@@ -86,6 +86,7 @@ pub fn resolver_upstream(m: &Model, u: &UpstreamDef) -> Option<ResolverUpstream>
     };
     let trust = super::trust::roots_of(m, u.trust_store.as_deref());
     Some(ResolverUpstream {
+        id: u.id.clone(),
         protocol,
         ip: u.ip,
         port: u.port,
@@ -462,18 +463,41 @@ pub struct Refs {
     pub block_page_ips: Vec<std::net::IpAddr>,
     /// Every proxy as core dials it (#66): what a routed connection reads when it opens.
     pub proxies: BTreeMap<String, ProxyRef>,
+    /// Whether independent DNS checks are enabled and which group they name.
+    pub crosscheck_enabled: bool,
+    pub crosscheck_group: Option<String>,
+    /// Current independence overlaps between `crosscheck_group` and forwarding upstreams when
+    /// enabled; non-empty pauses independent checks until the overlap clears or checks are off.
+    pub crosscheck_conflicts: Vec<super::validate::CrosscheckConflict>,
     /// Read from core.db. Until then (`Refs::default()`) core's resolver is a group with no
     /// member, which builds no client: nothing falls back to the host's resolver.
     pub loaded: bool,
 }
 
-/// The references of a model that holds at least the settings, upstreams and groups.
+impl Refs {
+    /// True while independent DNS checks are enabled but paused by a provider overlap.
+    pub fn crosscheck_paused(&self) -> bool {
+        self.crosscheck_enabled && !self.crosscheck_conflicts.is_empty()
+    }
+}
+
+/// The references of a model that holds at least the settings, upstreams, groups, profiles and
+/// forward zones.
 pub fn refs(m: &Model) -> Refs {
+    let crosscheck_enabled = m.settings.crosscheck.enabled;
+    let crosscheck_group = m.settings.crosscheck.group.clone();
+    let crosscheck_conflicts = match (crosscheck_enabled, crosscheck_group.as_deref()) {
+        (true, Some(g)) => super::validate::crosscheck_conflicts(m, g),
+        _ => Vec::new(),
+    };
     Refs {
         core_resolver: core_resolver(m),
         crosscheck: crosscheck(m),
         dnssec: Some(dnssec(m)),
         loaded: true,
+        crosscheck_enabled,
+        crosscheck_group,
+        crosscheck_conflicts,
         upstreams: m
             .upstreams
             .values()
@@ -505,14 +529,13 @@ pub fn refs(m: &Model) -> Refs {
     }
 }
 
-/// Reads what [`refs`] needs (settings, upstreams, groups, trust stores, proxies and secrets'
-/// revisions only).
+/// Reads what [`refs`] needs (settings, upstreams, groups, profiles, forward zones, trust stores,
+/// proxies and secrets' revisions only).
 pub fn load_refs(c: &rusqlite::Connection) -> anyhow::Result<Refs> {
     use super::model::EntityKind;
     // A stored resolver that can't be read never becomes its open default: the references stay
     // unread (core's resolver builds no client) and are read again until the row is fixed.
-    // One read transaction: the settings, upstreams (with their groups and owned members), trust
-    // stores and proxies all as of the same commit.
+    // One read transaction: all referenced entities as of the same commit.
     let tx = c.unchecked_transaction()?;
     let unreadable = crate::settings::unreadable_fail_closed(&tx)?;
     anyhow::ensure!(
@@ -521,6 +544,9 @@ pub fn load_refs(c: &rusqlite::Connection) -> anyhow::Result<Refs> {
         unreadable.join(", ")
     );
     let mut m = super::store::load_selected(&tx, Some(EntityKind::Upstream), &Default::default())?;
+    m.profiles = super::store::load_selected(&tx, Some(EntityKind::Profile), &Default::default())?.profiles;
+    m.forward_zones =
+        super::store::load_selected(&tx, Some(EntityKind::ForwardZone), &Default::default())?.forward_zones;
     m.trust_stores =
         super::store::load_selected(&tx, Some(EntityKind::TrustStore), &Default::default())?.trust_stores;
     m.proxies = super::store::load_selected(&tx, Some(EntityKind::Proxy), &Default::default())?.proxies;

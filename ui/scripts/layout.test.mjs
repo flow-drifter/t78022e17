@@ -56,8 +56,12 @@ const LIVE_CONNECTED_PAGES = new Set([
   "unifi",
   "profiles",
   "bundles",
+  "upstreams",
+  "groups",
+  "proxies",
   "lookups",
   "diagnostics",
+  "settings",
   "admin",
 ]);
 
@@ -501,6 +505,77 @@ async function installLiveCoreStub(page, { startSignedIn = false } = {}) {
         most: { names: [], blocked_names: [], devices: [], profiles: [] },
       });
     }
+    if (apiPath === "/lookup-modules" && req.method() === "GET") {
+      return json(200, []);
+    }
+    if (apiPath === "/upstreams" && req.method() === "GET") {
+      return json(200, {
+        items: [
+          {
+            id: "u-cf",
+            name: "Cloudflare DoT",
+            protocol: "dot",
+            ip: "1.1.1.1",
+            port: 853,
+            operator: "cloudflare",
+          },
+        ],
+        next_cursor: null,
+      });
+    }
+    if (apiPath === "/upstream-presets" && req.method() === "GET") {
+      return json(200, []);
+    }
+    if (apiPath === "/upstream-groups" && req.method() === "GET") {
+      return json(200, {
+        items: [
+          {
+            id: "g-cf",
+            name: "Cloudflare",
+            upstreams: ["u-cf"],
+            strategy: "fastest",
+            optimistic: true,
+            exclude: [],
+            members: [],
+          },
+        ],
+        next_cursor: null,
+      });
+    }
+    if (apiPath === "/upstream-group-presets" && req.method() === "GET") {
+      return json(200, []);
+    }
+    if (apiPath === "/proxies" && req.method() === "GET") {
+      return json(200, {
+        items: [
+          {
+            id: "px-1",
+            name: "Lab Proxy",
+            protocol: "socks5",
+            address: "192.0.2.10:1080",
+            reachable_from: { core: true, edges: "all" },
+          },
+        ],
+        next_cursor: null,
+      });
+    }
+    if (
+      ["/trust-stores", "/secrets", "/forward-zones"].includes(apiPath) &&
+      req.method() === "GET"
+    ) {
+      return json(200, { items: [], next_cursor: null });
+    }
+    if (apiPath === "/dnssec/queue" && req.method() === "GET") {
+      return json(200, {
+        depth: 0,
+        crosscheck_depth: 0,
+        crosscheck_paused: false,
+        items: [],
+      });
+    }
+    if (apiPath === "/dnssec/results" && req.method() === "GET") {
+      return json(200, { items: [], next_cursor: null });
+    }
     if (apiPath === "/diagnostics/core" && req.method() === "GET") {
       if (state.failDiagnostics) {
         return json(500, { error: { code: "internal", message: "diagnostics store unavailable" } });
@@ -635,6 +710,11 @@ test("live ui/dist verifies route parity across all 26 routes, prototype safety,
       ["/clients", "Client Devices"],
       ["/unifi", "UniFi Devices"],
       ["/profiles", "Profiles"],
+      ["/upstreams", "Upstreams"],
+      ["/groups", "Upstream groups"],
+      ["/proxies", "Proxies"],
+      ["/lookups", "Lookup providers"],
+      ["/settings", "Settings"],
       ["/diagnostics/core", "Diagnostics"],
       ["/admin", "Administration"],
     ]) {

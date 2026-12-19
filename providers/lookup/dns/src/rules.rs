@@ -69,8 +69,8 @@ impl Rule {
     fn verdict(&self) -> Verdict {
         match self.verdict {
             RuleVerdict::Block => Verdict::Block {
-                score: self.score,
-                reason: self.id.clone(),
+                score: None,
+                reason: self.reason.clone(),
             },
             RuleVerdict::Clean => Verdict::Clean,
             RuleVerdict::Unknown => Verdict::Unknown,

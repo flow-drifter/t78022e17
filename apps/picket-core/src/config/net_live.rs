@@ -113,6 +113,21 @@ pub fn preset_layer(kind: Kind, preset: Option<&Value>) -> Result<Option<PresetL
     .map_err(|e| format!("preset {id:?}: {}", msg(e)))
 }
 
+/// Canonical lowercase operator identity, trimmed of leading and trailing whitespace.
+pub fn normalize_operator(s: &str) -> String {
+    s.trim().to_ascii_lowercase()
+}
+
+fn normalize_upstream_stored(stored: &Value) -> Value {
+    let mut stored = stored.clone();
+    if let Some(o) = stored.as_object_mut()
+        && let Some(Value::String(op)) = o.get_mut("operator")
+    {
+        *op = normalize_operator(op);
+    }
+    stored
+}
+
 /// A body's managed fields and its overrides; read-only fields are dropped.
 pub fn split(kind: Kind, body: &Value) -> (Map<String, Value>, Value) {
     let mut managed = Map::new();
@@ -124,6 +139,12 @@ pub fn split(kind: Kind, body: &Value) -> (Map<String, Value>, Value) {
             }
             if kind.managed().contains(&k.as_str()) {
                 managed.insert(k.clone(), v.clone());
+            } else if kind == Kind::Upstream && k == "operator" {
+                let normalized = match v {
+                    Value::String(op) => Value::String(normalize_operator(op)),
+                    other => other.clone(),
+                };
+                stored.insert(k.clone(), normalized);
             } else {
                 stored.insert(k.clone(), v.clone());
             }
@@ -177,10 +198,14 @@ pub fn resolve_upstream(
     managed: &Map<String, Value>,
     stored: &Value,
 ) -> Result<(UpstreamDef, Resolved, Option<PresetLayer>), String> {
-    let (r, preset) = layered(Kind::Upstream, managed, stored)?;
+    let stored = normalize_upstream_stored(stored);
+    let (r, preset) = layered(Kind::Upstream, managed, &stored)?;
     let mut def: UpstreamDef =
         serde_json::from_value(with_managed(&r.effective, managed)).map_err(|e| format!("upstream: {e}"))?;
-    def.stored = Some(stored.clone());
+    if let Some(op) = &mut def.operator {
+        *op = normalize_operator(op);
+    }
+    def.stored = Some(stored);
     Ok((def, r, preset))
 }
 
@@ -289,7 +314,7 @@ pub fn managed_of_group(g: &UpstreamGroupDef) -> Map<String, Value> {
 /// An upstream's stored overrides: its intent, else every inheritable field it holds.
 pub fn stored_of_upstream(u: &UpstreamDef) -> Value {
     if let Some(s) = &u.stored {
-        return s.clone();
+        return normalize_upstream_stored(s);
     }
     split(
         Kind::Upstream,
@@ -354,6 +379,11 @@ pub fn refreshed_group(g: UpstreamGroupDef) -> UpstreamGroupDef {
 /// `GET upstreams/{id}/resolved`, `GET upstream-groups/{id}/resolved` and the draft forms: the
 /// intent, what it inherits, what it runs with, and where each field comes from.
 pub fn view(kind: Kind, managed: &Map<String, Value>, stored: &Value) -> View {
+    let stored = if kind == Kind::Upstream {
+        normalize_upstream_stored(stored)
+    } else {
+        stored.clone()
+    };
     let (preset, preset_problem) = match preset_layer(kind, managed.get("preset")) {
         Ok(p) => (p, None),
         Err(e) => (None, Some(e)),
@@ -361,7 +391,7 @@ pub fn view(kind: Kind, managed: &Map<String, Value>, stored: &Value) -> View {
     let r = layers::resolve(
         &defaults(kind),
         preset.as_ref().map(|p| (p.id.as_str(), &p.layer)),
-        stored,
+        &stored,
     );
     let mut effective = with_managed(&r.effective, managed);
     if kind == Kind::Group {
@@ -416,7 +446,7 @@ pub fn view(kind: Kind, managed: &Map<String, Value>, stored: &Value) -> View {
         title: None,
     });
     View {
-        stored: with_managed(stored, managed),
+        stored: with_managed(&stored, managed),
         inherited: r.inherited,
         effective,
         provenance: r.provenance,

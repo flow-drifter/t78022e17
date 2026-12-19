@@ -1244,6 +1244,7 @@ impl DownloadModule for Module {
                         results[*i] = Some(Err(match &e {
                             CheckError::RateLimited { until } => CheckError::RateLimited { until: *until },
                             CheckError::Missing => CheckError::Missing,
+                            CheckError::RouteUnavailable(why) => CheckError::RouteUnavailable(why.clone()),
                             CheckError::Failed(_) => failed(&msg),
                         }));
                     }
@@ -1308,7 +1309,9 @@ impl DownloadModule for Module {
                 // Core pauses the module on it (providers.md §2): the error carries it.
                 Err(e @ CheckError::RateLimited { .. }) => return Err(anyhow::Error::new(e)),
                 Err(CheckError::Failed(e)) => return Err(e),
-                Err(e @ CheckError::Missing) => return Err(anyhow::Error::new(e)),
+                Err(e @ (CheckError::Missing | CheckError::RouteUnavailable(_))) => {
+                    return Err(anyhow::Error::new(e));
+                }
             };
             let n = commits.len();
             // Root commits are history rewrites, not changes (feed-scheduling.md §6).

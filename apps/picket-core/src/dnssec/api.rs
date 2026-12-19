@@ -50,6 +50,10 @@ pub struct DnssecQueue {
     pub crosscheck_depth: i64,
     /// The first `limit` of them, earliest due first.
     pub crosscheck_items: Vec<super::crosscheck::CrosscheckQueueItem>,
+    /// True while independent DNS checks are enabled and paused by provider overlap.
+    pub crosscheck_paused: bool,
+    /// Provider overlaps currently pausing independent DNS checks (empty when not paused).
+    pub crosscheck_conflicts: Vec<crate::config::validate::CrosscheckConflict>,
 }
 
 /// The most items `GET dnssec/queue` lists and `GET dnssec/results` pages at a time (`limit`,
@@ -75,6 +79,7 @@ async fn get_queue(
         s.db.read(move |c| Ok::<_, anyhow::Error>(queue::list(c, limit)?))
             .await?;
     let (cc_items, cc_depth) = super::crosscheck::queue_view(&s, limit).await?;
+    let refs = s.config.refs();
     Ok(Json(DnssecQueue {
         items: items
             .into_iter()
@@ -95,6 +100,8 @@ async fn get_queue(
         depth,
         crosscheck_depth: cc_depth,
         crosscheck_items: cc_items,
+        crosscheck_paused: refs.crosscheck_paused(),
+        crosscheck_conflicts: refs.crosscheck_conflicts.clone(),
     }))
 }
 
@@ -141,6 +148,12 @@ pub struct ResultQuery {
     /// secure, insecure, bogus or indeterminate.
     #[schemars(extend("enum" = ["secure", "insecure", "bogus", "indeterminate"]))]
     pub outcome: Option<String>,
+    /// Filter to results for this exact DNS name (case-insensitive, trailing dot ignored).
+    #[schemars(length(min = 1, max = 255))]
+    pub name: Option<String>,
+    /// Filter to results for this DNS query type (for example `A`, `AAAA`, `TXT`).
+    #[schemars(length(min = 1, max = 32))]
+    pub qtype: Option<String>,
     /// The `next_cursor` of the previous page.
     #[schemars(length(min = 1))]
     pub cursor: Option<String>,
@@ -177,6 +190,16 @@ async fn get_results(
         None => i64::MAX,
     };
     let outcome = q.outcome.clone();
+    let name = q
+        .name
+        .as_deref()
+        .map(|n| n.trim().trim_end_matches('.').to_ascii_lowercase())
+        .filter(|n| !n.is_empty());
+    let qtype = q
+        .qtype
+        .as_deref()
+        .map(|t| t.trim().to_ascii_uppercase())
+        .filter(|t| !t.is_empty());
     let range = q.range.parse(false, s.clock.now())?;
     let (from, to) = (
         range.map(|r| crate::util::ts(&r.from)),
@@ -186,12 +209,21 @@ async fn get_results(
         s.db.read(move |c| {
             let mut st = c.prepare(
                 "SELECT id, qname, qtype, outcome, detail, answer_id, received_at, at FROM dnssec_results
-                 WHERE id < ?1 AND (?2 IS NULL OR outcome = ?2) AND (?4 IS NULL OR at >= ?4) AND (?5 IS NULL OR at < ?5)
+                 WHERE id < ?1
+                   AND (?2 IS NULL OR outcome = ?2)
+                   AND (?4 IS NULL OR at >= ?4)
+                   AND (?5 IS NULL OR at < ?5)
+                   AND (?6 IS NULL OR qname = ?6)
+                   AND (?7 IS NULL OR qtype = ?7)
                  ORDER BY id DESC LIMIT ?3",
             )?;
-            let rows = st.query_map(params![before, outcome, limit + 1, from, to], result_row)?;
+            let rows = st.query_map(
+                params![before, outcome, limit + 1, from, to, name, qtype],
+                result_row,
+            )?;
             let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-            let oldest: Option<String> = c.query_row("SELECT min(at) FROM dnssec_results", [], |r| r.get(0))?;
+            let oldest: Option<String> =
+                c.query_row("SELECT min(at) FROM dnssec_results", [], |r| r.get(0))?;
             Ok::<_, anyhow::Error>((rows, oldest))
         })
         .await?;

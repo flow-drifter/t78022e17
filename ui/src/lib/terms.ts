@@ -26,6 +26,7 @@ type Terms = Record<string, Term>;
 export const QUEUE_WAIT = {
   rate_limited: { label: "Provider rate limited" },
   circuit_open: { label: "Provider circuit open" },
+  invalid_credentials: { label: "Invalid credentials" },
   upstream_unreachable: { label: "Waiting for a reachable upstream" },
   clock_unsynchronised: { label: "Clock not synchronised" },
   scheduled: { label: "Scheduled" },
@@ -608,6 +609,7 @@ export const ALERT_KIND: Record<string, string> = {
   category_answered: "Answered name found bad later",
   category_blocked: "Blocked request on an alerting list",
   core_disk_low: "Core is low on disk space",
+  crosscheck_paused: "Independent DNS checks paused",
   dnssec_bogus: "DNSSEC validation failed",
   dnssec_unavailable: "The DNSSEC audit is not progressing",
   edge_activation_failed: "Edge could not apply a version",
@@ -666,6 +668,7 @@ export const ALERT_KIND: Record<string, string> = {
   feed_rules_dropped: "Rules dropped by the rule policy",
   feed_stale: "Feed has not changed for too long",
   lookup_provider_down: "A lookup provider cannot be reached",
+  lookup_provider_auth_failed: "Lookup provider credentials failed",
   lookup_self_test_failed: "Lookup provider self-test failed",
   recovery_unavailable: "Edge could not restore the previous rules after activation failed",
   release_invalid: "Software release failed verification",

@@ -1772,6 +1772,18 @@ export type Crosscheck = {
 };
 
 /**
+ * One overlap between the independent check group and an upstream forwarding device DNS.
+ */
+export type CrosscheckConflict = {
+    code: string;
+    detail: string;
+    forwarding_groups: Array<string>;
+    forwarding_upstream: string;
+    message: string;
+    upstream: string;
+};
+
+/**
  * One queued cross-check of an unsigned answer (the DNSSEC page's
  * cross-check queue, `GET dnssec/queue`'s `crosscheck_items`, earliest due first). Each (qname,
  * qtype, check) is queued once; later records the same check flags join it.
@@ -2301,6 +2313,10 @@ export type DnssecEvent = {
  */
 export type DnssecQueue = {
     /**
+     * Provider overlaps currently pausing independent DNS checks (empty when not paused).
+     */
+    crosscheck_conflicts: Array<CrosscheckConflict>;
+    /**
      * Items in `crosscheck_queue`.
      */
     crosscheck_depth: number;
@@ -2308,6 +2324,10 @@ export type DnssecQueue = {
      * The first `limit` of them, earliest due first.
      */
     crosscheck_items: Array<CrosscheckQueueItem>;
+    /**
+     * True while independent DNS checks are enabled and paused by provider overlap.
+     */
+    crosscheck_paused: boolean;
     /**
      * Items in `dnssec_queue`.
      */
@@ -4197,6 +4217,24 @@ export type GrantState = 'requested' | 'made' | 'refused' | 'expired' | 'revoked
 export type GroupKind = 'client_group' | 'device_tag';
 
 /**
+ * Sender-specific 24 h health of one member inside an upstream group.
+ */
+export type GroupMemberHealth = {
+    errors_24h: number;
+    ip: string;
+    median_ms?: number | null;
+    name: string;
+    operator?: string | null;
+    owned: boolean;
+    port: number;
+    protocol: UpstreamProtocol;
+    queries_24h: number;
+    skipped_reason?: string | null;
+    state: UpstreamHealthState;
+    upstream_id: string;
+};
+
+/**
  * A shared upstream group by id.
  */
 export type GroupRef = {
@@ -5329,23 +5367,71 @@ export type LookupAttachment = {
 };
 
 /**
- * A flush's result: the provider's new `cache_generation`.
+ * Backoff / health state of one lookup provider instance (core or an edge).
+ */
+export type LookupClientState = 'active' | 'rate_limited' | 'refused' | 'breaker_open' | 'invalid_credentials';
+
+/**
+ * One recorded lookup cache flush request and its confirmation status.
+ */
+export type LookupFlushRecord = {
+    cache_generation: string;
+    confirmed: boolean;
+    confirmed_at?: string | null;
+    edge?: string | null;
+    id: number;
+    requested_at: string;
+    /**
+     * `all` (Core and every edge) or `edge` (one edge's RAM tier).
+     */
+    scope: string;
+};
+
+/**
+ * Whether a cache flush has been confirmed by every target running the provider.
+ */
+export type LookupFlushState = 'pending' | 'confirmed';
+
+/**
+ * A flush's result: the provider's new `cache_generation` and whether every target has already
+ * confirmed it.
  */
 export type LookupFlushed = {
     cache_generation: string;
+    /**
+     * True when no edge runs this provider synchronously (or there are no edges), so clearing
+     * Core's verdicts completed the flush immediately. False while edges still need to apply the
+     * new `cache_generation`.
+     */
+    confirmed: boolean;
+    /**
+     * Edges that run this provider synchronously and have not yet reported the new generation.
+     */
+    pending_edges: Array<string>;
     provider: string;
 };
 
 /**
- * One running instance of a lookup provider (A-27).
+ * One running instance of a lookup provider.
  */
 export type LookupInstance = {
+    auth_errors: number;
     breaker_open: boolean;
+    /**
+     * The provider `cache_generation` this instance currently runs, if reported.
+     */
+    cache_generation?: string | null;
+    cache_hits: number;
+    cache_misses: number;
     /**
      * Running totals since the instance's process started.
      */
     calls: number;
     errors: number;
+    /**
+     * Whether this instance has confirmed the provider's latest flush state.
+     */
+    flush_state: LookupFlushState;
     /**
      * Calls in flight when reported, against `limits.max_inflight`; null from an edge that
      * doesn't report it.
@@ -5356,11 +5442,24 @@ export type LookupInstance = {
      * figures are its last report's.
      */
     online: boolean;
+    paused: number;
+    refused: number;
     rejected: number;
     /**
      * When the figures were taken: now for core, the heartbeat's time for an edge.
      */
     reported_at: string;
+    /**
+     * When the next backoff/probe window expires on this instance, if any.
+     */
+    retry_at?: string | null;
+    set_hits: number;
+    /**
+     * Instance runtime state: `active`, `rate_limited`, `refused`, `breaker_open`, or
+     * `invalid_credentials`.
+     */
+    state: LookupClientState;
+    timeouts: number;
     /**
      * `core`, or the edge's id.
      */
@@ -5395,6 +5494,16 @@ export type LookupModuleInfo = {
 };
 
 export type LookupModuleInfoList = Array<LookupModuleInfo>;
+
+/**
+ * An open operational alert concerning this lookup provider.
+ */
+export type LookupOpenAlert = {
+    id: number;
+    kind: string;
+    severity: string;
+    title: string;
+};
 
 /**
  * A lookup module preset.
@@ -5503,12 +5612,24 @@ export type LookupProviderDraft = {
  * A lookup provider's status on core, with its queue.
  */
 export type LookupProviderStatus = {
+    /**
+     * Calls that ended in authentication failure (HTTP 401 or missing secret).
+     */
+    auth_errors: number;
     blocks: number;
     /**
      * `closed` or `open`.
      */
     breaker: string;
     cache_generation: string;
+    /**
+     * Core verdict-store cache hits since Core started.
+     */
+    cache_hits: number;
+    /**
+     * Core verdict-store cache misses that triggered a live call since Core started.
+     */
+    cache_misses: number;
     /**
      * Core's calls since it started.
      */
@@ -5522,6 +5643,14 @@ export type LookupProviderStatus = {
      */
     errors: number;
     /**
+     * Most recent flush requests and confirmations for this provider (newest first, up to 20).
+     */
+    flush_history: Array<LookupFlushRecord>;
+    /**
+     * Whether all recorded flushes and running instances have confirmed the latest cache state.
+     */
+    flush_state: LookupFlushState;
+    /**
      * Where the provider runs now, each with its own figures: core when it has a client, then
      * each edge whose last heartbeat reports the provider.
      */
@@ -5529,11 +5658,19 @@ export type LookupProviderStatus = {
     last_self_test?: unknown;
     latency_ms?: LookupLatency | null;
     /**
-     * The limits each running instance enforces on its own (A-27): core and every edge that
+     * The limits each running instance enforces on its own: core and every edge that
      * runs the provider `before_answer` each have this many calls in flight and this rate.
      */
     limits: LookupLimits;
     module: string;
+    /**
+     * The first open operational alert for this provider, if any.
+     */
+    open_alert_id?: number | null;
+    /**
+     * All currently open operational alerts for this provider.
+     */
+    open_alerts: Array<LookupOpenAlert>;
     /**
      * Paused after a rejection until about this time, as core last saw it.
      */
@@ -5549,11 +5686,24 @@ export type LookupProviderStatus = {
     queue_by_reason: {
         [key: string]: number;
     };
+    /**
+     * Calls that ended in provider refusal (HTTP 403 or unmatched DNS REFUSED).
+     */
+    refused: number;
     rejected: number;
+    /**
+     * When the earliest active backoff/probe window expires, if degraded.
+     */
+    retry_at?: string | null;
     /**
      * The module's self-test for this config: name, expected verdict, cron.
      */
     self_test?: unknown;
+    /**
+     * Overall provider health across Core and online edges: `active`, `rate_limited`, `refused`,
+     * `breaker_open`, or `invalid_credentials`.
+     */
+    state: LookupClientState;
     /**
      * Of `errors`, the calls that ran out of `after_answer_timeout_ms`.
      */
@@ -5586,6 +5736,14 @@ export type LookupScope = {
  */
 export type LookupScopeItem = {
     /**
+     * Per-profile attachment exclude bundles applied on top of the provider's own scope.
+     */
+    attachment_exclude_bundles: Array<string>;
+    /**
+     * Per-profile attachment include bundles applied on top of the provider's own scope.
+     */
+    attachment_include_bundles: Array<string>;
+    /**
      * Null when the provider doesn't exist.
      */
     effective_scope?: EffectiveScope | null;
@@ -5594,6 +5752,10 @@ export type LookupScopeItem = {
      */
     exists: boolean;
     provider: string;
+    /**
+     * Other profiles that also attach this provider (excluding the queried profile).
+     */
+    shared_profiles: Array<string>;
     timing: LookupTiming;
 };
 
@@ -5721,7 +5883,7 @@ export type MatcherStage = {
 /**
  * A series core records, by its base name: a heartbeat field path with map keys left out (`upstream.queries`; ask `upstream.<id>.queries` for one key), or core's own series name. A histogram (`histogram`, `corehistogram`) is charted as `<name>.p50` or `<name>.p99`. `x-picket-series` gives each one's kind, label keys and Prometheus family in `GET /metrics`; `x-picket-export-only` the families only the export holds (the job lanes, `GET jobs`; each bundle's current version's statistics, `GET bundles/{id}/versions`).
  */
-export type MetricSeries = 'queries' | 'by_decision.allow' | 'by_decision.block' | 'by_decision.rewrite' | 'by_decision.refused' | 'by_decision.servfail' | 'rejected' | 'refused' | 'cache_hits' | 'cache_misses' | 'stale_served' | 'latency_us' | 'panics' | 'fw_ack_late' | 'fw_servfail' | 'upstream.queries' | 'upstream.hedges' | 'upstream.rtt_ms' | 'upstream.errors' | 'upstream.invalid' | 'upstream.scrubbed' | 'lookups.calls' | 'lookups.call_ms' | 'lookups.timeouts' | 'lookups.late' | 'lookups.errors' | 'lookups.rejected' | 'lookups.breaker_open' | 'lookups.paused' | 'lookups.cache_hits' | 'lookups.set_hits' | 'lookups.cache_misses' | 'lookups.evictions' | 'lookups.entries' | 'lookups.bytes' | 'lookups.inflight' | 'cold.blocks' | 'cold.unchecked' | 'cold.page_reads' | 'spool.bytes' | 'spool.oldest_ts' | 'logs.dropped' | 'rss' | 'bundle_mem' | 'mem_available' | 'cpu_ms.edge' | 'cpu_ms.helper' | 'cgroup_mem.unit' | 'cgroup_mem.helper_rss' | 'disk.data_dir.used' | 'disk.data_dir.free' | 'disk.ssd_dir.used' | 'disk.ssd_dir.free' | 'disk.data_dir.size' | 'disk.data_dir.reserved' | 'disk.ssd_dir.size' | 'disk.ssd_dir.reserved' | 'disk.data_dir.floor' | 'disk.ssd_dir.floor' | 'disk.ssd_dir.parts' | 'host_mem_size' | 'host_swap_size' | 'host_swap_used' | 'host_zram_mem_used' | 'host_cpu_busy_ratio' | 'host_cpu_count' | 'cgroup_mem_limit' | 'cgroup_cpu_throttled_ms' | 'fw.entries' | 'fw.max' | 'fw.rejects' | 'fw.mon_rejects' | 'log_records' | 'log_dropped' | 'log_answer_missing' | 'log_checks' | 'queries_by_transport' | 'activations_failed' | 'fw_repairs' | 'tls_refused_unlogged' | 'fw_drift' | 'convergence_lag_s' | 'feed_checks' | 'feed_records_added' | 'feed_records_deleted' | 'feed_records' | 'feed_parse_errors' | 'feed_held_runs' | 'lookup_calls' | 'lookup_timeouts' | 'lookup_errors' | 'lookup_rejected' | 'lookup_verdicts' | 'lookup_dropped' | 'lookup_queue' | 'lookup_breaker_open' | 'lookup_paused' | 'rechecks' | 'recheck_blocks' | 'lookup_call_ms' | 'queue_depth' | 'queue_dropped' | 'verdict_set_deltas' | 'verdict_set_bases' | 'verdict_set_records' | 'verdict_set_overlay_bytes' | 'feed_hits' | 'trial_would_block' | 'retro_hits' | 'wire_mismatch' | 'cold_missed_blocks' | 'attribution_self_checks' | 'evidence_bytes' | 'analysis_skipped' | 'dnssec_results' | 'dnssec_fallback' | 'dnssec_answers' | 'dnssec_coverage' | 'dnssec_dropped' | 'crosscheck' | 'core_rss' | 'core_cpu_ms' | 'core_disk_used' | 'core_disk_free' | 'core_disk_size' | 'core_host_mem_size' | 'core_host_mem_available' | 'core_host_swap_size' | 'core_host_swap_used' | 'core_host_zram_mem_used' | 'core_host_cpu_busy_ratio' | 'core_host_cpu_count' | 'core_cgroup_mem_limit' | 'db_bytes' | 'store_bytes' | 'core_db_maintenance' | 'job_ms';
+export type MetricSeries = 'queries' | 'by_decision.allow' | 'by_decision.block' | 'by_decision.rewrite' | 'by_decision.refused' | 'by_decision.servfail' | 'rejected' | 'refused' | 'cache_hits' | 'cache_misses' | 'stale_served' | 'latency_us' | 'panics' | 'fw_ack_late' | 'fw_servfail' | 'upstream.queries' | 'upstream.hedges' | 'upstream.rtt_ms' | 'upstream.errors' | 'upstream.invalid' | 'upstream.scrubbed' | 'lookups.calls' | 'lookups.call_ms' | 'lookups.timeouts' | 'lookups.late' | 'lookups.errors' | 'lookups.rejected' | 'lookups.refused' | 'lookups.auth_errors' | 'lookups.breaker_open' | 'lookups.paused' | 'lookups.cache_hits' | 'lookups.set_hits' | 'lookups.cache_misses' | 'lookups.evictions' | 'lookups.entries' | 'lookups.bytes' | 'lookups.inflight' | 'cold.blocks' | 'cold.unchecked' | 'cold.page_reads' | 'spool.bytes' | 'spool.oldest_ts' | 'logs.dropped' | 'rss' | 'bundle_mem' | 'mem_available' | 'cpu_ms.edge' | 'cpu_ms.helper' | 'cgroup_mem.unit' | 'cgroup_mem.helper_rss' | 'disk.data_dir.used' | 'disk.data_dir.free' | 'disk.ssd_dir.used' | 'disk.ssd_dir.free' | 'disk.data_dir.size' | 'disk.data_dir.reserved' | 'disk.ssd_dir.size' | 'disk.ssd_dir.reserved' | 'disk.data_dir.floor' | 'disk.ssd_dir.floor' | 'disk.ssd_dir.parts' | 'host_mem_size' | 'host_swap_size' | 'host_swap_used' | 'host_zram_mem_used' | 'host_cpu_busy_ratio' | 'host_cpu_count' | 'cgroup_mem_limit' | 'cgroup_cpu_throttled_ms' | 'fw.entries' | 'fw.max' | 'fw.rejects' | 'fw.mon_rejects' | 'log_records' | 'log_dropped' | 'log_answer_missing' | 'log_checks' | 'queries_by_transport' | 'activations_failed' | 'fw_repairs' | 'tls_refused_unlogged' | 'fw_drift' | 'convergence_lag_s' | 'feed_checks' | 'feed_records_added' | 'feed_records_deleted' | 'feed_records' | 'feed_parse_errors' | 'feed_held_runs' | 'lookup_calls' | 'lookup_timeouts' | 'lookup_errors' | 'lookup_rejected' | 'lookup_refused' | 'lookup_auth_errors' | 'lookup_cache_hits' | 'lookup_cache_misses' | 'lookup_verdicts' | 'lookup_dropped' | 'lookup_queue' | 'lookup_breaker_open' | 'lookup_paused' | 'rechecks' | 'recheck_blocks' | 'lookup_call_ms' | 'queue_depth' | 'queue_dropped' | 'verdict_set_deltas' | 'verdict_set_bases' | 'verdict_set_records' | 'verdict_set_overlay_bytes' | 'feed_hits' | 'trial_would_block' | 'retro_hits' | 'wire_mismatch' | 'cold_missed_blocks' | 'attribution_self_checks' | 'evidence_bytes' | 'analysis_skipped' | 'dnssec_results' | 'dnssec_fallback' | 'dnssec_answers' | 'dnssec_coverage' | 'dnssec_dropped' | 'crosscheck' | 'core_rss' | 'core_cpu_ms' | 'core_disk_used' | 'core_disk_free' | 'core_disk_size' | 'core_host_mem_size' | 'core_host_mem_available' | 'core_host_swap_size' | 'core_host_swap_used' | 'core_host_zram_mem_used' | 'core_host_cpu_busy_ratio' | 'core_host_cpu_count' | 'core_cgroup_mem_limit' | 'db_bytes' | 'store_bytes' | 'core_db_maintenance' | 'job_ms' | 'core_upstream_queries' | 'core_upstream_errors' | 'core_upstream_rtt_ms';
 
 /**
  * The Prometheus export (`GET /metrics`) on a port of its own.
@@ -7260,9 +7422,32 @@ export type ProxyDefPage = {
 };
 
 /**
+ * Outcome of an edge or core proxy reachability probe.
+ */
+export type ProxyProbeState = 'reachable' | 'unreachable' | 'skipped' | 'disabled' | 'offline';
+
+/**
  * Protocol spoken to the proxy. Existing objects use SOCKS5.
  */
 export type ProxyProtocol = 'socks5' | 'http' | 'https' | 'mtls_tunnel';
+
+/**
+ * On-demand probe result for one sender (`"core"` or an edge id) against a proxy.
+ */
+export type ProxySenderProbe = {
+    name: string;
+    reason?: string | null;
+    sender: string;
+    state: ProxyProbeState;
+};
+
+/**
+ * Result of `POST /proxies/{id}/test` across Core and all registered edges.
+ */
+export type ProxyTestResult = {
+    proxy_id: string;
+    senders: Array<ProxySenderProbe>;
+};
 
 /**
  * PSL section for a public-suffix finding.
@@ -7457,6 +7642,10 @@ export type QueueStatus = {
      * Messages received in all (each id once).
      */
     received: number;
+    /**
+     * Explicit reason while polling is skipped because no usable route exists.
+     */
+    skipped_reason?: string | null;
     /**
      * The feed providers subscribed to it, enabled or not.
      */
@@ -9033,6 +9222,14 @@ export type SettingsPatch = {
  */
 export type SettingsView = {
     /**
+     * Provider overlaps currently pausing independent DNS checks (empty when not paused).
+     */
+    crosscheck_conflicts: Array<CrosscheckConflict>;
+    /**
+     * True while independent DNS checks are enabled and paused by provider overlap.
+     */
+    crosscheck_paused: boolean;
+    /**
      * `PUT settings`: what the change sets in motion, as a configuration write's
      * `Outcome.effects`. Null on a read, for an empty patch or a LAN CA
      * rotation, and where core could not work them out.
@@ -10087,6 +10284,70 @@ export type UpstreamGroupDraft = {
 };
 
 /**
+ * Sender-specific 24 h health of an upstream group, preserving member order.
+ */
+export type UpstreamGroupHealth = {
+    group_id: string;
+    members: Array<GroupMemberHealth>;
+    online: boolean;
+    proxy?: string | null;
+    proxy_name?: string | null;
+    proxy_skipped_reason?: string | null;
+    sender: string;
+    sender_name: string;
+    strategy: GroupStrategy;
+};
+
+/**
+ * Sender-specific 24 h health of an upstream, split by Direct vs each routed proxy path.
+ */
+export type UpstreamHealth = {
+    online: boolean;
+    paths: Array<UpstreamPathHealth>;
+    sender: string;
+    sender_name: string;
+    upstream_id: string;
+};
+
+/**
+ * Observed health state of an upstream path on a specific sender.
+ */
+export type UpstreamHealthState = 'healthy' | 'errors' | 'no_data' | 'skipped' | 'offline';
+
+/**
+ * Health of one concrete path to an upstream (`Direct` or `Via <proxy>`) over the last 24 h.
+ */
+export type UpstreamPathHealth = {
+    errors_24h: number;
+    /**
+     * Upstream group id when this path runs through a group's proxy; null for direct use.
+     */
+    group?: string | null;
+    /**
+     * Human-readable route label (`"Direct"` or `"Via <proxy name>"`).
+     */
+    label: string;
+    /**
+     * Median response latency in milliseconds over observed traffic in the last 24 h, if any.
+     */
+    median_ms?: number | null;
+    /**
+     * Proxy id when routed through a proxy; null for direct use.
+     */
+    proxy?: string | null;
+    /**
+     * Proxy display name when routed through a proxy.
+     */
+    proxy_name?: string | null;
+    queries_24h: number;
+    /**
+     * Explicit reason when this sender skips dialing this path (e.g. no IPv6 route, proxy access disabled).
+     */
+    skipped_reason?: string | null;
+    state: UpstreamHealthState;
+};
+
+/**
  * A preset as `GET upstream-presets` and `GET upstream-group-presets` list it.
  */
 export type UpstreamPresetInfo = {
@@ -10227,7 +10488,7 @@ export type Waiting = {
     secrets_empty: number;
 };
 
-export type WaitingReason = 'rate_limited' | 'provider_busy' | 'circuit_open' | 'clock_unsynchronised' | 'scheduled' | 'retry_backoff' | 'lane_full' | 'disabled' | 'not_configured' | 'upstream_unreachable';
+export type WaitingReason = 'rate_limited' | 'provider_busy' | 'circuit_open' | 'invalid_credentials' | 'clock_unsynchronised' | 'scheduled' | 'retry_backoff' | 'lane_full' | 'disabled' | 'not_configured' | 'upstream_unreachable';
 
 /**
  * A condition on its way to an alert.
@@ -10711,7 +10972,7 @@ export type ListAlertsData = {
         /**
          * An alert kind.
          */
-        kind?: 'dnssec_bogus' | 'upstream_disagrees' | 'category_answered' | 'category_blocked' | 'broad_allow' | 'upstream_invalid_spike' | 'edge_key_mismatch' | 'feed_rules_dropped' | 'feed_redirect_added' | 'ui_auth_failures' | 'edge_offline' | 'edge_update_failed' | 'edge_activation_failed' | 'recovery_unavailable' | 'edge_listener_failed' | 'edge_upstream_down' | 'edge_spool_evicting' | 'edge_memory_low' | 'edge_fw_set_full' | 'edge_fw_repairs' | 'edge_fw_ack_late' | 'edge_fw_drift' | 'edge_helper_unreachable' | 'edge_ssd_unavailable' | 'edge_diag_off_ssd' | 'edge_spool_off_ssd' | 'edge_cold_unchecked' | 'edge_crash_loop' | 'edge_panic' | 'edge_redirect_missing' | 'edge_unifi_conflict' | 'edge_fw_layout_unknown' | 'edge_fw_catch_all' | 'edge_helper_disabled' | 'edge_page_file_refetched' | 'edge_tls_version_refused' | 'edge_firmware_unsupported' | 'edge_firmware_check_failed' | 'edge_secrets_unavailable' | 'edge_oom_killed' | 'edge_unifi_assignment' | 'edge_unifi_nat' | 'edge_unifi_controller' | 'edge_unifi_assignment_conflict' | 'unifi_read_failed' | 'unifi_snapshot_stale' | 'unifi_snapshot_expired' | 'unifi_profile_object' | 'unifi_member_without_client' | 'edge_proxy_unreachable' | 'edge_external_health_failed' | 'edge_external_health_repaired' | 'edge_ap_guard_deploy_failed' | 'proxy_unreachable' | 'release_invalid' | 'feed_provider_down' | 'feed_down' | 'feed_stale' | 'feed_added' | 'sqs_queue_down' | 'feed_provider_listing_incomplete' | 'feed_limit_reached' | 'feed_held' | 'feed_rebuilt' | 'bundle_build_failed' | 'bundle_over_budget' | 'bundle_cold_share' | 'broad_block' | 'allow_override' | 'bundle_guardrail' | 'safety_finding' | 'lookup_provider_down' | 'lookup_self_test_failed' | 'dnssec_unavailable' | 'lanca_listener_other_root' | 'trust_store_certificate_expiring' | 'trust_store_certificate_expired' | 'attribution_mismatch' | 'attribution_unavailable' | 'wire_mismatch' | 'transition_false_block' | 'transition_false_allow' | 'core_disk_low' | 'alert_evidence_full';
+        kind?: 'dnssec_bogus' | 'upstream_disagrees' | 'category_answered' | 'category_blocked' | 'broad_allow' | 'upstream_invalid_spike' | 'edge_key_mismatch' | 'feed_rules_dropped' | 'feed_redirect_added' | 'ui_auth_failures' | 'edge_offline' | 'edge_update_failed' | 'edge_activation_failed' | 'recovery_unavailable' | 'edge_listener_failed' | 'edge_upstream_down' | 'edge_spool_evicting' | 'edge_memory_low' | 'edge_fw_set_full' | 'edge_fw_repairs' | 'edge_fw_ack_late' | 'edge_fw_drift' | 'edge_helper_unreachable' | 'edge_ssd_unavailable' | 'edge_diag_off_ssd' | 'edge_spool_off_ssd' | 'edge_cold_unchecked' | 'edge_crash_loop' | 'edge_panic' | 'edge_redirect_missing' | 'edge_unifi_conflict' | 'edge_fw_layout_unknown' | 'edge_fw_catch_all' | 'edge_helper_disabled' | 'edge_page_file_refetched' | 'edge_tls_version_refused' | 'edge_firmware_unsupported' | 'edge_firmware_check_failed' | 'edge_secrets_unavailable' | 'edge_oom_killed' | 'edge_unifi_assignment' | 'edge_unifi_nat' | 'edge_unifi_controller' | 'edge_unifi_assignment_conflict' | 'unifi_read_failed' | 'unifi_snapshot_stale' | 'unifi_snapshot_expired' | 'unifi_profile_object' | 'unifi_member_without_client' | 'edge_proxy_unreachable' | 'edge_external_health_failed' | 'edge_external_health_repaired' | 'edge_ap_guard_deploy_failed' | 'proxy_unreachable' | 'release_invalid' | 'feed_provider_down' | 'feed_down' | 'feed_stale' | 'feed_added' | 'sqs_queue_down' | 'feed_provider_listing_incomplete' | 'feed_limit_reached' | 'feed_held' | 'feed_rebuilt' | 'bundle_build_failed' | 'bundle_over_budget' | 'bundle_cold_share' | 'broad_block' | 'allow_override' | 'bundle_guardrail' | 'safety_finding' | 'lookup_provider_down' | 'lookup_provider_auth_failed' | 'lookup_self_test_failed' | 'dnssec_unavailable' | 'crosscheck_paused' | 'lanca_listener_other_root' | 'trust_store_certificate_expiring' | 'trust_store_certificate_expired' | 'attribution_mismatch' | 'attribution_unavailable' | 'wire_mismatch' | 'transition_false_block' | 'transition_false_allow' | 'core_disk_low' | 'alert_evidence_full';
         /**
          * Items per page (default 100, 1 to 500; else 400).
          */
@@ -12356,9 +12617,17 @@ export type ListDnssecResultsData = {
          */
         limit?: number;
         /**
+         * Filter to results for this exact DNS name (case-insensitive, trailing dot ignored).
+         */
+        name?: string;
+        /**
          * secure, insecure, bogus or indeterminate.
          */
         outcome?: 'secure' | 'insecure' | 'bogus' | 'indeterminate';
+        /**
+         * Filter to results for this DNS query type (for example `A`, `AAAA`, `TXT`).
+         */
+        qtype?: string;
         /**
          * The range's end, exclusive (RFC 3339 with an offset); with `from` left out of it, now.
          * Only with `from`.
@@ -15548,6 +15817,10 @@ export type SearchLogsData = {
          */
         limit?: number;
         /**
+         * Records decided by or checked against this lookup provider.
+         */
+        lookup_provider?: string;
+        /**
          * How qname matches: exact, suffix (default: the name and every name below it) or
          * substring.
          */
@@ -15570,7 +15843,7 @@ export type SearchLogsData = {
         to?: string;
         /**
          * The records a trial of this bundle counted (a would-block of it; with `profile=`, that
-         * profile's trial): the queries behind a trial's figures (A-31).
+         * profile's trial): the queries behind a trial's figures.
          */
         would_block?: string;
     };
@@ -15628,6 +15901,10 @@ export type GetLogTotalsData = {
          * Oldest event time (RFC 3339); default the retention window's start.
          */
         from?: string;
+        /**
+         * Records decided by or checked against this lookup provider.
+         */
+        lookup_provider?: string;
         /**
          * How qname matches: exact, suffix (default) or substring.
          */
@@ -17142,6 +17419,52 @@ export type PutProxiesResponses = {
 };
 
 export type PutProxiesResponse = PutProxiesResponses[keyof PutProxiesResponses];
+
+export type TestProxyData = {
+    body?: never;
+    headers: {
+        'X-Picket-UI': '1';
+        /**
+         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
+         */
+        'X-Picket-Dataset'?: string;
+    };
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/api/ui/v1/proxies/{id}/test';
+};
+
+export type TestProxyErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     */
+    409: Error;
+    /**
+     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
+     */
+    503: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type TestProxyError = TestProxyErrors[keyof TestProxyErrors];
+
+export type TestProxyResponses = {
+    /**
+     * Success
+     */
+    200: ProxyTestResult;
+};
+
+export type TestProxyResponse = TestProxyResponses[keyof TestProxyResponses];
 
 export type GetQuerySummaryData = {
     body?: never;
@@ -19357,6 +19680,42 @@ export type PutUpstreamGroupsResponses = {
 
 export type PutUpstreamGroupsResponse = PutUpstreamGroupsResponses[keyof PutUpstreamGroupsResponses];
 
+export type GetUpstreamGroupHealthData = {
+    body?: never;
+    path: {
+        id: string;
+    };
+    query?: {
+        /**
+         * Sender to report health for: `"core"` (default) or a registered edge id.
+         */
+        sender?: string;
+    };
+    url: '/api/ui/v1/upstream-groups/{id}/health';
+};
+
+export type GetUpstreamGroupHealthErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type GetUpstreamGroupHealthError = GetUpstreamGroupHealthErrors[keyof GetUpstreamGroupHealthErrors];
+
+export type GetUpstreamGroupHealthResponses = {
+    /**
+     * Success
+     */
+    200: UpstreamGroupHealth;
+};
+
+export type GetUpstreamGroupHealthResponse = GetUpstreamGroupHealthResponses[keyof GetUpstreamGroupHealthResponses];
+
 export type GetUpstreamGroupResolvedData = {
     body?: never;
     path: {
@@ -19622,6 +19981,42 @@ export type PutUpstreamsResponses = {
 
 export type PutUpstreamsResponse = PutUpstreamsResponses[keyof PutUpstreamsResponses];
 
+export type GetUpstreamHealthData = {
+    body?: never;
+    path: {
+        id: string;
+    };
+    query?: {
+        /**
+         * Sender to report health for: `"core"` (default) or a registered edge id.
+         */
+        sender?: string;
+    };
+    url: '/api/ui/v1/upstreams/{id}/health';
+};
+
+export type GetUpstreamHealthErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type GetUpstreamHealthError = GetUpstreamHealthErrors[keyof GetUpstreamHealthErrors];
+
+export type GetUpstreamHealthResponses = {
+    /**
+     * Success
+     */
+    200: UpstreamHealth;
+};
+
+export type GetUpstreamHealthResponse = GetUpstreamHealthResponses[keyof GetUpstreamHealthResponses];
+
 export type GetUpstreamResolvedData = {
     body?: never;
     path: {
@@ -19748,6 +20143,7 @@ export interface components {
     ControllerView: ControllerView;
     Coverage: Coverage;
     Crosscheck: Crosscheck;
+    CrosscheckConflict: CrosscheckConflict;
     CrosscheckQueueItem: CrosscheckQueueItem;
     DecodedMessage: DecodedMessage;
     DecodedQuestion: DecodedQuestion;
@@ -19866,6 +20262,7 @@ export interface components {
     GrantPreview: GrantPreview;
     GrantState: GrantState;
     GroupKind: GroupKind;
+    GroupMemberHealth: GroupMemberHealth;
     GroupRef: GroupRef;
     GroupStrategy: GroupStrategy;
     HeavyQueue: HeavyQueue;
@@ -19921,12 +20318,16 @@ export interface components {
     LoggingConfig: LoggingConfig;
     Login: Login;
     LookupAttachment: LookupAttachment;
+    LookupClientState: LookupClientState;
+    LookupFlushRecord: LookupFlushRecord;
+    LookupFlushState: LookupFlushState;
     LookupFlushed: LookupFlushed;
     LookupInstance: LookupInstance;
     LookupLatency: LookupLatency;
     LookupLimits: LookupLimits;
     LookupModuleInfo: LookupModuleInfo;
     LookupModuleInfoList: LookupModuleInfoList;
+    LookupOpenAlert: LookupOpenAlert;
     LookupPresetInfo: LookupPresetInfo;
     LookupProviderDef: LookupProviderDef;
     LookupProviderDefPage: LookupProviderDefPage;
@@ -20029,7 +20430,10 @@ export interface components {
     ProxyAuth: ProxyAuth;
     ProxyDef: ProxyDef;
     ProxyDefPage: ProxyDefPage;
+    ProxyProbeState: ProxyProbeState;
     ProxyProtocol: ProxyProtocol;
+    ProxySenderProbe: ProxySenderProbe;
+    ProxyTestResult: ProxyTestResult;
     PslSection: PslSection;
     PublicSuffixRule: PublicSuffixRule;
     PublicSuffixRulePage: PublicSuffixRulePage;
@@ -20176,6 +20580,10 @@ export interface components {
     UpstreamGroupDef: UpstreamGroupDef;
     UpstreamGroupDefPage: UpstreamGroupDefPage;
     UpstreamGroupDraft: UpstreamGroupDraft;
+    UpstreamGroupHealth: UpstreamGroupHealth;
+    UpstreamHealth: UpstreamHealth;
+    UpstreamHealthState: UpstreamHealthState;
+    UpstreamPathHealth: UpstreamPathHealth;
     UpstreamPresetInfo: UpstreamPresetInfo;
     UpstreamProtocol: UpstreamProtocol;
     VerdictCacheSettings: VerdictCacheSettings;
@@ -20355,6 +20763,7 @@ export interface operations {
   deleteProxies: { method: "DELETE"; data: DeleteProxiesData; response: DeleteProxiesResponse };
   getProxies: { method: "GET"; data: GetProxiesData; response: GetProxiesResponse };
   putProxies: { method: "PUT"; data: PutProxiesData; response: PutProxiesResponse };
+  testProxy: { method: "POST"; data: TestProxyData; response: TestProxyResponse };
   getQuerySummary: { method: "GET"; data: GetQuerySummaryData; response: GetQuerySummaryResponse };
   listQueues: { method: "GET"; data: ListQueuesData; response: ListQueuesResponse };
   getQueue: { method: "GET"; data: GetQueueData; response: GetQueueResponse };
@@ -20409,6 +20818,7 @@ export interface operations {
   deleteUpstreamGroups: { method: "DELETE"; data: DeleteUpstreamGroupsData; response: DeleteUpstreamGroupsResponse };
   getUpstreamGroups: { method: "GET"; data: GetUpstreamGroupsData; response: GetUpstreamGroupsResponse };
   putUpstreamGroups: { method: "PUT"; data: PutUpstreamGroupsData; response: PutUpstreamGroupsResponse };
+  getUpstreamGroupHealth: { method: "GET"; data: GetUpstreamGroupHealthData; response: GetUpstreamGroupHealthResponse };
   getUpstreamGroupResolved: { method: "GET"; data: GetUpstreamGroupResolvedData; response: GetUpstreamGroupResolvedResponse };
   listUpstreamPresets: { method: "GET"; data: ListUpstreamPresetsData; response: ListUpstreamPresetsResponse };
   listUpstreams: { method: "GET"; data: ListUpstreamsData; response: ListUpstreamsResponse };
@@ -20416,5 +20826,6 @@ export interface operations {
   deleteUpstreams: { method: "DELETE"; data: DeleteUpstreamsData; response: DeleteUpstreamsResponse };
   getUpstreams: { method: "GET"; data: GetUpstreamsData; response: GetUpstreamsResponse };
   putUpstreams: { method: "PUT"; data: PutUpstreamsData; response: PutUpstreamsResponse };
+  getUpstreamHealth: { method: "GET"; data: GetUpstreamHealthData; response: GetUpstreamHealthResponse };
   getUpstreamResolved: { method: "GET"; data: GetUpstreamResolvedData; response: GetUpstreamResolvedResponse };
 }

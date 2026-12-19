@@ -128,9 +128,33 @@ pub async fn flush(state: &AppState, edge: &str, provider: Option<String>) -> Co
             if !edge_exists(&tx, &edge_s)? {
                 return Err(CoreError::NotFound(format!("no edge {edge_s:?}")));
             }
+            let now_s = clock.now_ts();
             let id = match provider.as_deref() {
-                None => upsert(&tx, &edge_s, kind::FLUSH_DNS, "", None, None, &clock.now_ts())?,
-                Some(p) => upsert(&tx, &edge_s, kind::FLUSH_LOOKUPS, p, None, None, &clock.now_ts())?,
+                None => upsert(&tx, &edge_s, kind::FLUSH_DNS, "", None, None, &now_s)?,
+                Some(p) => {
+                    let id = upsert(&tx, &edge_s, kind::FLUSH_LOOKUPS, p, None, None, &now_s)?;
+                    let generation: String = tx
+                        .query_row(
+                            "SELECT cache_generation FROM lookup_providers WHERE id = ?1",
+                            [p],
+                            |r| r.get(0),
+                        )
+                        .optional()?
+                        .unwrap_or_default();
+                    crate::lookups::record_flush_in(
+                        &tx,
+                        &crate::lookups::FlushInsert {
+                            provider_id: p,
+                            scope: "edge",
+                            edge_id: Some(&edge_s),
+                            request_id: Some(&id),
+                            cache_generation: &generation,
+                            requested_at: &now_s,
+                            confirmed_at: None,
+                        },
+                    )?;
+                    id
+                }
             };
             tx.commit()?;
             Ok::<_, CoreError>(id)

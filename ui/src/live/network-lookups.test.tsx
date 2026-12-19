@@ -1,0 +1,1052 @@
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import { makeQueryClient } from "@/lib/query-client";
+import { mockApi, reply, type Call } from "@/test/mock-api";
+import { LiveApp } from "./app";
+
+function renderLive(path: string) {
+  window.history.replaceState(null, "", path);
+  const qc = makeQueryClient({ retry: false });
+  return { qc, ...render(<LiveApp queryClient={qc} />) };
+}
+
+describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup providers", () => {
+  it("shows sender-specific 24h upstream health with route skip reasons and normalizes operator on save", async () => {
+    let savedBody: Record<string, unknown> | undefined;
+    const api = mockApi([
+      {
+        method: "GET",
+        path: "/edges",
+        body: {
+          items: [
+            {
+              id: "e-home",
+              name: "Home gateway",
+              status: { edge: "e-home", online: true, last_seen: "2026-11-24T01:05:00Z", conditions: [] },
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/upstreams",
+        body: {
+          items: [
+            {
+              id: "u-v6",
+              name: "Quad9 IPv6",
+              protocol: "dot",
+              ip: "2620:fe::fe",
+              port: 853,
+              tls_host: "dns.quad9.net",
+              operator: "quad9",
+              block_page_ips: [],
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/upstream-groups",
+        body: {
+          items: [
+            {
+              id: "g-main",
+              name: "Main DNS",
+              upstreams: ["u-v6"],
+              strategy: "failover",
+              optimistic: true,
+              exclude: [],
+              members: [],
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/upstreams/u-v6/health",
+        body: (c: Call) => {
+          const sender = c.query.get("sender") ?? "core";
+          if (sender === "e-home") {
+            return {
+              upstream_id: "u-v6",
+              sender: "e-home",
+              sender_name: "Home gateway",
+              online: true,
+              paths: [
+                {
+                  label: "Direct",
+                  group: null,
+                  proxy: null,
+                  proxy_name: null,
+                  state: "skipped",
+                  skipped_reason: "No IPv6 route from this host.",
+                  queries_24h: 0,
+                  errors_24h: 0,
+                  median_ms: null,
+                },
+              ],
+            };
+          }
+          return {
+            upstream_id: "u-v6",
+            sender: "core",
+            sender_name: "Core",
+            online: true,
+            paths: [
+              {
+                label: "Direct",
+                group: null,
+                proxy: null,
+                proxy_name: null,
+                state: "healthy",
+                skipped_reason: null,
+                queries_24h: 42,
+                errors_24h: 0,
+                median_ms: 14.5,
+              },
+            ],
+          };
+        },
+      },
+      {
+        method: "GET",
+        path: "/upstreams/u-v6/resolved",
+        body: {
+          stored: {
+            id: "u-v6",
+            name: "Quad9 IPv6",
+            protocol: "dot",
+            ip: "2620:fe::fe",
+            port: 853,
+            tls_host: "dns.quad9.net",
+            operator: "quad9",
+          },
+          inherited: {},
+          effective: {
+            id: "u-v6",
+            name: "Quad9 IPv6",
+            protocol: "dot",
+            ip: "2620:fe::fe",
+            port: 853,
+            tls_host: "dns.quad9.net",
+            operator: "quad9",
+          },
+          provenance: {},
+          layers: [],
+        },
+      },
+      {
+        method: "PUT",
+        path: "/upstreams/u-v6",
+        body: (c: Call) => {
+          savedBody = c.body as Record<string, unknown>;
+          return { id: "u-v6", entity: savedBody, warnings: [] };
+        },
+      },
+    ]);
+
+    renderLive("/upstreams/u-v6");
+    expect(await screen.findByText("Healthy")).toBeInTheDocument();
+    expect(screen.getByText("14.5 ms")).toBeInTheDocument();
+    expect(screen.getByText("Cannot delete while in use")).toBeInTheDocument();
+
+    // Switch to Settings tab and verify lowercase operator normalization.
+    fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+    const opInput = await screen.findByLabelText("DNS provider");
+    fireEvent.change(opInput, { target: { value: "  MyCustomDNS  " } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(savedBody).toBeDefined());
+    expect(savedBody?.operator).toBe("mycustomdns");
+    expect(api.calls.some((c) => c.method === "GET" && c.path === "/upstreams/u-v6/health")).toBe(true);
+  });
+
+  it("runs live proxy reachability probes across Core and gateways", async () => {
+    const api = mockApi([
+      {
+        method: "GET",
+        path: "/edges",
+        body: {
+          items: [
+            {
+              id: "e-home",
+              name: "Home gateway",
+              status: { edge: "e-home", online: true, last_seen: "2026-11-24T01:05:00Z", conditions: [] },
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/proxies",
+        body: {
+          items: [
+            {
+              id: "px-lab",
+              name: "Lab SOCKS",
+              protocol: "socks5",
+              address: "192.0.2.10:1080",
+              reachable_from: { core: true, edges: ["e-home"] },
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "POST",
+        path: "/proxies/px-lab/test",
+        body: {
+          proxy_id: "px-lab",
+          senders: [
+            { sender: "core", name: "Core", state: "reachable", reason: null },
+            {
+              sender: "e-home",
+              name: "Home gateway",
+              state: "skipped",
+              reason: "No IPv4 route from this host.",
+            },
+          ],
+        },
+      },
+    ]);
+
+    renderLive("/proxies/px-lab");
+    expect(await screen.findByRole("heading", { name: "Lab SOCKS" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Test reachability/i }));
+    expect(await screen.findByText("Reachable")).toBeInTheDocument();
+    expect(screen.getByText(/No IPv4 route from this host/i)).toBeInTheDocument();
+    expect(api.calls.some((c) => c.method === "POST" && c.path === "/proxies/px-lab/test")).toBe(true);
+  });
+
+  it("surfaces crosscheck_paused banner with alert link and allows unrelated DNSSEC edits in live Settings", async () => {
+    let putBody: Record<string, unknown> | null = null;
+    mockApi([
+      {
+        method: "GET",
+        path: "/settings",
+        pure: true,
+        body: () => ({
+          version: "v10",
+          stored: [],
+          release_keys: [],
+          crosscheck_paused: true,
+          crosscheck_conflicts: [
+            {
+              upstream: "cf-1",
+              forwarding_upstream: "cf-2",
+              forwarding_groups: ["g-cf"],
+              code: "same_operator",
+              message: "Both use operator cloudflare",
+              detail: "Both use operator cloudflare",
+            },
+          ],
+          settings: {
+            dnssec: { audit: { enabled: true }, group: "g-cf", dedupe_window: "24h", max_per_minute: 120 },
+            crosscheck: { enabled: true, group: "g-cf" },
+            retention: { dnssec_results: "1w" },
+          },
+          lanca: { zones: [], fingerprint: "SHA256:test", clock_synced: true, listeners: [] },
+        }),
+      },
+      {
+        method: "PUT",
+        path: "/settings",
+        body: (c: Call) => {
+          putBody = c.body as Record<string, unknown>;
+          return {
+            version: "v11",
+            stored: ["dnssec.dedupe_window"],
+            release_keys: [],
+            crosscheck_paused: true,
+            crosscheck_conflicts: [],
+            settings: {
+              dnssec: { audit: { enabled: true }, group: "g-cf", dedupe_window: "12h", max_per_minute: 120 },
+              crosscheck: { enabled: true, group: "g-cf" },
+              retention: { dnssec_results: "30d" },
+            },
+            lanca: { zones: [], fingerprint: "SHA256:test", clock_synced: true, listeners: [] },
+          };
+        },
+      },
+      {
+        method: "GET",
+        path: "/alerts",
+        body: {
+          items: [
+            {
+              id: 88,
+              kind: "crosscheck_paused",
+              dedupe_key: "crosscheck_paused",
+              title: "Independent DNS checks paused",
+              type: "operational",
+              area: "health",
+              severity: "warning",
+              edge: null,
+              bundle: null,
+              feed: null,
+              feed_provider: null,
+              first_seen: "2026-11-24T01:00:00Z",
+              last_seen: "2026-11-24T01:01:00Z",
+              count: 1,
+              state: "open",
+              resolved_by_hand: false,
+              details: {},
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/dnssec/queue",
+        body: {
+          items: [],
+          depth: 3,
+          crosscheck_depth: 1,
+          crosscheck_items: [],
+          crosscheck_paused: true,
+          crosscheck_conflicts: [],
+        },
+      },
+      {
+        method: "GET",
+        path: "/dnssec/results",
+        body: {
+          items: [
+            {
+              id: 1,
+              name: "signed.example",
+              qtype: "A",
+              outcome: "secure",
+              kind: "answer",
+              zone: null,
+              ede: null,
+              ede_text: null,
+              proof: null,
+              group: "g-cf",
+              edges: [],
+              clients: [],
+              groups: [],
+              answer_id: null,
+              received_at: null,
+              at: "2026-11-24T01:00:00Z",
+            },
+          ],
+          next_cursor: null,
+          range: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/upstream-groups",
+        body: {
+          items: [{ id: "g-cf", name: "Cloudflare", upstreams: ["u-cf"], strategy: "fastest", optimistic: true, exclude: [], members: [] }],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/upstreams",
+        body: {
+          items: [{ id: "u-cf", name: "CF 1", protocol: "dot", ip: "1.1.1.1", port: 853, tls_host: "one.one.one.one", operator: "cloudflare", block_page_ips: [] }],
+          next_cursor: null,
+        },
+      },
+    ]);
+
+    renderLive("/settings");
+    expect(await screen.findByText("Independent checks paused")).toBeInTheDocument();
+    expect(screen.getByText("Both use operator cloudflare")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Open alert/i })).toHaveAttribute("href", "/alerts/88");
+    expect(screen.getByText("signed.example")).toBeInTheDocument();
+    expect(screen.getByLabelText<HTMLInputElement>("DNSSEC history retention").value).toBe("7d");
+
+    // Unrelated DNSSEC edit still saves cleanly while crosscheck is paused.
+    const repeatInput = screen.getByLabelText("Audit repeat interval");
+    fireEvent.change(repeatInput, { target: { value: "12h" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText("Settings saved")).toBeInTheDocument();
+    expect(putBody).toEqual({ dnssec: { dedupe_window: "12h" } });
+  });
+
+  it("wires live lookup provider status, backoff alert link, Test now, pending vs confirmed flush, and score/reason logs", async () => {
+    const api = mockApi([
+      {
+        method: "GET",
+        path: "/edges",
+        body: {
+          items: [
+            {
+              id: "e-home",
+              name: "Home gateway",
+              status: { edge: "e-home", online: true, last_seen: "2026-11-24T01:05:00Z", conditions: [] },
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/lookup-providers",
+        body: {
+          items: [
+            {
+              id: "rep-http",
+              name: "Reputation API",
+              module: "http_json",
+              category: "security",
+              config: {
+                method: "GET",
+                url: "https://api.example.net/v1/{domain}",
+                headers: { Authorization: "Bearer ${secret:rep_key}" },
+                verdict: { path: "$.score", block_if: ">= 7.0", clean_if: "< 4.0" },
+                self_test: { name: "bad.test.example", expect: "block", cron: "0 */6 * * *" },
+              },
+              cache_generation: "gen-0001",
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/lookup-providers/rep-http/status",
+        body: {
+          provider: "rep-http",
+          module: "http_json",
+          cache_generation: "gen-0001",
+          state: "refused",
+          retry_at: "2026-11-24T02:00:00Z",
+          breaker: "closed",
+          paused_until: "2026-11-24T02:00:00Z",
+          calls: 120,
+          errors: 4,
+          timeouts: 1,
+          rejected: 2,
+          refused: 5,
+          auth_errors: 0,
+          cache_hits: 90,
+          cache_misses: 30,
+          error_rate: 0.03,
+          latency_ms: { p50: 25, p99: 80 },
+          queue: 2,
+          queue_by_reason: { retry: 2 },
+          verdicts: 55,
+          tombstones: 0,
+          blocks: 3,
+          verdict_set: null,
+          last_self_test: null,
+          self_test: { name: "bad.test.example", expect: "block", cron: "0 */6 * * *" },
+          open_alert_id: 91,
+          open_alerts: [
+            {
+              id: 91,
+              kind: "lookup_provider_down",
+              title: "Reputation API refusing requests",
+              severity: "warning",
+            },
+          ],
+          flush_state: "confirmed",
+          flush_history: [
+            {
+              id: 1,
+              scope: "all",
+              edge: null,
+              cache_generation: "gen-0001",
+              requested_at: "2026-11-24T00:30:00Z",
+              confirmed_at: "2026-11-24T00:30:05Z",
+              confirmed: true,
+            },
+          ],
+          limits: { max_inflight: 64, rps: 50, burst: 300 },
+          instances: [
+            {
+              where: "core",
+              online: true,
+              state: "refused",
+              retry_at: "2026-11-24T02:00:00Z",
+              calls: 120,
+              errors: 4,
+              timeouts: 1,
+              rejected: 2,
+              refused: 5,
+              auth_errors: 0,
+              paused: 1,
+              cache_hits: 90,
+              set_hits: 0,
+              cache_misses: 30,
+              breaker_open: false,
+              in_flight: 0,
+              cache_generation: "gen-0001",
+              flush_state: "confirmed",
+              reported_at: "2026-11-24T01:05:00Z",
+            },
+          ],
+        },
+      },
+      {
+        method: "GET",
+        path: "/logs",
+        body: {
+          items: [
+            {
+              id: "2026112401:e-home:b1:1",
+              ts: "2026-11-24T01:04:00Z",
+              edge: "e-home",
+              boot: "b1",
+              seq: 1,
+              listener: "lan",
+              proto: "udp",
+              source_addr: "192.0.2.5",
+              qname: "phish.example",
+              qtype: "A",
+              rcode: "NXDOMAIN",
+              do: false,
+              tc: false,
+              truncated: false,
+              incomplete: false,
+              answer_missing: false,
+              answers: [],
+              cname: [],
+              cold_unchecked: [],
+              targets: [],
+              decision: "block",
+              reason: {
+                kind: "lookup",
+                provider: "rep-http",
+                score: 9.2,
+                reason: "$.score >= 7.0",
+              },
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "POST",
+        path: "/lookup-providers/rep-http/test",
+        body: {
+          at: "2026-11-24T01:06:00Z",
+          name: "bad.test.example",
+          expect: "block",
+          verdict: "block",
+          result: "pass",
+          state: "ok",
+          trigger: "manual",
+          reason: "$.score >= 7.0",
+          why: null,
+          detail: null,
+          next_at: "2026-11-24T06:00:00Z",
+        },
+      },
+      {
+        method: "POST",
+        path: "/lookup-providers/rep-http/flush",
+        body: {
+          provider: "rep-http",
+          cache_generation: "gen-0002",
+          confirmed: false,
+          pending_edges: ["e-home"],
+        },
+      },
+      {
+        method: "GET",
+        path: "/lookup-providers/rep-http/resolved",
+        body: {
+          stored: {},
+          inherited: {},
+          effective: {
+            id: "rep-http",
+            name: "Reputation API",
+            module: "http_json",
+            config: {
+              method: "GET",
+              url: "https://api.example.net/v1/{domain}",
+              headers: { Authorization: "Bearer ${secret:rep_key}" },
+              verdict: { path: "$.score", block_if: ">= 7.0", clean_if: "< 4.0" },
+              self_test: { name: "bad.test.example", expect: "block", cron: "0 */6 * * *" },
+            },
+          },
+          provenance: {},
+          layers: [],
+        },
+      },
+      {
+        method: "PUT",
+        path: "/lookup-providers/rep-http",
+        refuses: true,
+        body: () =>
+          reply(422, {
+            error: {
+              code: "invalid",
+              message: "shared scope widened",
+              issues: [
+                {
+                  severity: "error",
+                  entity: "lookup_provider",
+                  id: "rep-http",
+                  field: "settings.scope",
+                  code: "scope_widened_shared",
+                  message: "cannot widen shared provider scope across attached profiles",
+                },
+              ],
+            },
+          }),
+      },
+    ]);
+
+    renderLive("/lookups/rep-http");
+    expect(await screen.findByText("Provider refusing requests")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Open alert/i })).toHaveAttribute("href", "/alerts/91");
+    expect(screen.getByText(/score 9\.2/i)).toBeInTheDocument();
+    expect(screen.getByText(/\$\.score >= 7\.0/i)).toBeInTheDocument();
+
+    // Live self-test
+    fireEvent.click(screen.getByRole("button", { name: /Test now/i }));
+    expect(await screen.findByText("Self-test finished: pass")).toBeInTheDocument();
+
+    // Live cache flush separates pending from confirmed
+    fireEvent.click(screen.getByRole("button", { name: /Clear cache/i }));
+    expect(await screen.findByText("Cache flush requested (pending confirmation)")).toBeInTheDocument();
+    expect(screen.getByText(/waiting on gateways: e-home/i)).toBeInTheDocument();
+
+    // Pre-save scope error surfaced inline in Settings tab
+    fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+    const nameInput = await screen.findByLabelText("Name");
+    fireEvent.change(nameInput, { target: { value: "Reputation API v2" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => {
+      const inlineError = document.querySelector(".field-error");
+      expect(inlineError?.textContent).toMatch(/cannot widen shared provider scope across attached profiles/i);
+    });
+    expect(api.calls.some((c) => c.method === "GET" && c.path === "/logs" && c.query.get("lookup_provider") === "rep-http")).toBe(true);
+  });
+
+  it("preserves sparse stored intent and unmodeled fields when renaming a preset lookup provider", async () => {
+    let sentBody: Record<string, unknown> | undefined;
+    mockApi([
+      {
+        method: "GET",
+        path: "/lookup-providers",
+        body: {
+          items: [
+            {
+              id: "q9",
+              name: "Quad9",
+              module: "dns",
+              category: "security",
+              preset: { id: "quad9", params: { transport: "dot" } },
+              config: { qtype: "A", rules: [], self_test: { name: "bad.example", expect: "block", cron: "0 */6 * * *" } },
+              cache_generation: "gen-q9",
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/lookup-providers/q9/status",
+        body: {
+          provider: "q9",
+          module: "dns",
+          cache_generation: "gen-q9",
+          state: "active",
+          retry_at: null,
+          breaker: "closed",
+          paused_until: null,
+          calls: 1,
+          errors: 0,
+          timeouts: 0,
+          rejected: 0,
+          refused: 0,
+          auth_errors: 0,
+          cache_hits: 0,
+          cache_misses: 1,
+          error_rate: 0,
+          latency_ms: null,
+          queue: 0,
+          queue_by_reason: {},
+          verdicts: 1,
+          tombstones: 0,
+          blocks: 0,
+          verdict_set: null,
+          last_self_test: null,
+          self_test: { name: "bad.example", expect: "block", cron: "0 */6 * * *" },
+          open_alert_id: null,
+          open_alerts: [],
+          flush_state: "confirmed",
+          flush_history: [],
+          limits: { max_inflight: 64, rps: 50, burst: 300 },
+          instances: [],
+        },
+      },
+      {
+        method: "GET",
+        path: "/lookup-providers/q9/resolved",
+        body: {
+          stored: {
+            id: "q9",
+            name: "Quad9",
+            module: "dns",
+            preset: { id: "quad9", params: { transport: "dot" } },
+            limits: { max_inflight: 32, rps: 25, burst: 100 },
+            cache: { max_mib: 4 },
+          },
+          inherited: {},
+          effective: {
+            id: "q9",
+            name: "Quad9",
+            module: "dns",
+            category: "security",
+            preset: { id: "quad9", params: { transport: "dot" } },
+            before_answer_timeout_ms: 150,
+            cache: { block_ttl_s: 86400, clean_ttl_s: 21600, unknown_ttl_s: 60, error_ttl_s: 30, max_mib: 4 },
+            config: {
+              qtype: "A",
+              rules: [{ id: "0123456789abcdef0123456789abcdef", verdict: "block", when: { rcode: ["NXDOMAIN"] } }],
+              self_test: { name: "bad.example", expect: "block", cron: "0 */6 * * *" },
+            },
+          },
+          provenance: {},
+          layers: [],
+        },
+      },
+      {
+        method: "PUT",
+        path: "/lookup-providers/q9",
+        body: (c: Call) => {
+          sentBody = c.body as Record<string, unknown>;
+          return { id: "q9", entity: sentBody, warnings: [] };
+        },
+      },
+    ]);
+
+    renderLive("/lookups/q9/settings");
+    const nameInput = await screen.findByLabelText("Name");
+    fireEvent.change(nameInput, { target: { value: "Quad9 Renamed" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(sentBody).toBeDefined());
+    expect(sentBody).toEqual({
+      id: "q9",
+      name: "Quad9 Renamed",
+      module: "dns",
+      preset: { id: "quad9", params: { transport: "dot" } },
+      limits: { max_inflight: 32, rps: 25, burst: 100 },
+      cache: { max_mib: 4 },
+    });
+  });
+
+  it("syncs search to the URL and selects rows on click across live upstreams, proxies, and lookups", async () => {
+    mockApi([
+      {
+        method: "GET",
+        path: "/upstreams",
+        body: {
+          items: [
+            { id: "u-cf", name: "Cloudflare DoT", protocol: "dot", ip: "1.1.1.1", port: 853, operator: "cloudflare" },
+            { id: "u-q9", name: "Quad9 DoT", protocol: "dot", ip: "9.9.9.9", port: 853, operator: "quad9" },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/upstreams/presets", body: [] },
+      { method: "GET", path: "/trust-stores", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/upstream-groups", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/forward-zones", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/upstreams/u-q9/health", body: { upstream_id: "u-q9", sender: "core", paths: [] } },
+      {
+        method: "GET",
+        path: "/upstreams/u-q9/resolved",
+        body: { stored: { id: "u-q9", name: "Quad9 DoT", protocol: "dot", ip: "9.9.9.9", port: 853 }, inherited: {}, effective: {}, provenance: {}, layers: [] },
+      },
+    ]);
+
+    renderLive("/upstreams?q=quad");
+    expect(await screen.findByText("Quad9 DoT")).toBeInTheDocument();
+    expect(screen.queryByText("Cloudflare DoT")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Search upstreams")).toHaveValue("quad");
+    expect(screen.getByText("Showing 1 of 2 upstreams")).toBeInTheDocument();
+
+    // Clicking a non-link cell selects the row while preserving ?q=quad.
+    fireEvent.click(screen.getByText("DOT · 9.9.9.9:853"));
+    expect(await screen.findByText("Endpoint health")).toBeInTheDocument();
+    expect(window.location.pathname + window.location.search).toBe("/upstreams/u-q9?q=quad");
+  });
+
+  it("applies lookup preset previews across renders and omits qtype override when creating a preset provider", async () => {
+    let createdBody: Record<string, unknown> | undefined;
+    const api = mockApi([
+      { method: "GET", path: "/lookup-providers", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/lookup-modules",
+        body: [
+          {
+            id: "dns",
+            title: "DNS resolver",
+            presets: [{ id: "quad9", title: "Quad9 Threat Blocking" }],
+          },
+        ],
+      },
+      { method: "GET", path: "/upstream-groups", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/upstreams", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/proxies", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/secrets", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/trust-stores", body: { items: [], next_cursor: null } },
+      {
+        method: "POST",
+        path: "/lookup-modules/dns/resolve",
+        body: () => ({
+          stored: {},
+          inherited: {},
+          effective: {
+            category: "security",
+            config: {
+              qtype: "A",
+              rules: [{ id: "0123456789abcdef0123456789abcdef", verdict: "block", reason: "Quad9 block", when: { rcode: ["NXDOMAIN"] } }],
+              self_test: { name: "bad.quad9.example", expect: "block", cron: "0 */6 * * *" },
+            },
+          },
+          provenance: {},
+          layers: [],
+        }),
+      },
+      {
+        method: "POST",
+        path: "/lookup-providers",
+        body: (c: Call) => {
+          createdBody = c.body as Record<string, unknown>;
+          return { id: "quad9-live", entity: createdBody, warnings: [] };
+        },
+      },
+    ]);
+
+    renderLive("/lookups");
+    fireEvent.click(await screen.findByRole("button", { name: /New lookup provider/i }));
+    fireEvent.change(await screen.findByLabelText("Name"), { target: { value: "Quad9 Live" } });
+
+    // Select preset via Base UI Choice trigger -> option (pointer + click sequence).
+    fireEvent.click(screen.getByRole("combobox", { name: "Lookup preset" }));
+    const presetOpt = await screen.findByRole("option", { name: "Quad9 Threat Blocking" });
+    fireEvent.pointerDown(presetOpt);
+    fireEvent.pointerUp(presetOpt);
+    fireEvent.click(presetOpt);
+
+    await waitFor(() =>
+      expect(api.calls.some((c) => c.method === "POST" && c.path === "/lookup-modules/dns/resolve")).toBe(true),
+    );
+    // Preview response must survive re-render and populate effective self-test domain.
+    expect(await screen.findByDisplayValue("bad.quad9.example")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Create provider" }));
+    await waitFor(() => expect(createdBody).toBeDefined());
+    expect(createdBody).toEqual({
+      id: "quad9-live",
+      name: "Quad9 Live",
+      module: "dns",
+      preset: { id: "quad9", params: { transport: "dot" } },
+    });
+  });
+
+  it("preserves raw spaces, commas, self-test visibility, HTTP header rows, and partial flush pending state", async () => {
+    let savedDnsBody: Record<string, unknown> | undefined;
+    let savedHttpBody: Record<string, unknown> | undefined;
+    mockApi([
+      {
+        method: "GET",
+        path: "/lookup-providers",
+        body: {
+          items: [
+            { id: "dns-custom", name: "Custom DNS", module: "dns", category: "security", config: { qtype: "A", rules: [] }, cache_generation: "gen-d1" },
+            { id: "http-custom", name: "Custom HTTP", module: "http_json", category: "security", config: { method: "GET", url: "https://api.example/{domain}", headers: {}, verdict: { path: "$.score" } }, cache_generation: "gen-h1" },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/lookup-modules", body: [] },
+      { method: "GET", path: "/upstream-groups", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/upstreams", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/proxies", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/secrets", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/trust-stores", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/logs", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/lookup-providers/dns-custom/status",
+        body: {
+          provider: "dns-custom",
+          state: "active",
+          cache_generation: "gen-d2",
+          flush_state: "pending",
+          flush_history: [
+            { id: 2, scope: "edge", edge: "e-fast", cache_generation: "gen-d2", requested_at: "2026-11-24T01:00:00Z", confirmed: true, confirmed_at: "2026-11-24T01:00:05Z" },
+            { id: 1, scope: "all", edge: null, cache_generation: "gen-d2", requested_at: "2026-11-24T01:00:00Z", confirmed: false, confirmed_at: null },
+          ],
+          verdicts: 0,
+          blocks: 0,
+          queue: 0,
+          instances: [],
+          open_alerts: [],
+        },
+      },
+      {
+        method: "POST",
+        path: "/lookup-providers/dns-custom/flush",
+        body: { cache_generation: "gen-d2", confirmed: false, pending_edges: ["e-slow"] },
+      },
+      {
+        method: "GET",
+        path: "/lookup-providers/dns-custom/resolved",
+        body: {
+          stored: {
+            id: "dns-custom",
+            name: "Custom DNS",
+            module: "dns",
+            config: {
+              rules: [{ id: "0123456789abcdef0123456789abcdef", verdict: "block", reason: "", when: { rcode: ["NXDOMAIN"] } }],
+              self_test: { name: "bad.example", expect: "block", cron: "0 */6 * * *" },
+            },
+          },
+          inherited: {},
+          effective: {
+            id: "dns-custom",
+            name: "Custom DNS",
+            module: "dns",
+            config: {
+              rules: [{ id: "0123456789abcdef0123456789abcdef", verdict: "block", reason: "", when: { rcode: ["NXDOMAIN"] } }],
+              self_test: { name: "bad.example", expect: "block", cron: "0 */6 * * *" },
+            },
+          },
+          provenance: {},
+          layers: [],
+        },
+      },
+      {
+        method: "PUT",
+        path: "/lookup-providers/dns-custom",
+        body: (c: Call) => {
+          savedDnsBody = c.body as Record<string, unknown>;
+          return { id: "dns-custom", entity: savedDnsBody, warnings: [] };
+        },
+      },
+      {
+        method: "GET",
+        path: "/lookup-providers/http-custom/status",
+        body: {
+          provider: "http-custom",
+          state: "active",
+          cache_generation: "gen-h1",
+          flush_state: "confirmed",
+          flush_history: [],
+          verdicts: 0,
+          blocks: 0,
+          queue: 0,
+          instances: [],
+          open_alerts: [],
+        },
+      },
+      {
+        method: "GET",
+        path: "/lookup-providers/http-custom/resolved",
+        body: {
+          stored: {
+            id: "http-custom",
+            name: "Custom HTTP",
+            module: "http_json",
+            config: { method: "GET", url: "https://api.example/{domain}", headers: {}, verdict: { path: "$.score" } },
+          },
+          inherited: {},
+          effective: {
+            id: "http-custom",
+            name: "Custom HTTP",
+            module: "http_json",
+            config: { method: "GET", url: "https://api.example/{domain}", headers: {}, verdict: { path: "$.score" } },
+          },
+          provenance: {},
+          layers: [],
+        },
+      },
+      {
+        method: "PUT",
+        path: "/lookup-providers/http-custom",
+        body: (c: Call) => {
+          savedHttpBody = c.body as Record<string, unknown>;
+          return { id: "http-custom", entity: savedHttpBody, warnings: [] };
+        },
+      },
+    ]);
+
+    // 1. Flush receipt stays pending when only one scope in flush_history is confirmed.
+    renderLive("/lookups/dns-custom");
+    fireEvent.click(await screen.findByRole("button", { name: /Clear cache/i }));
+    expect(await screen.findByText("Cache flush requested (pending confirmation)")).toBeInTheDocument();
+    expect(screen.queryByText("Cache flush confirmed")).not.toBeInTheDocument();
+
+    // 2. Typing spaces, commas, clearing qtypes, and clearing self-test domain preserve interactive editing.
+    fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+    const reasonInput = await screen.findByLabelText("Rule 1 reason");
+    fireEvent.change(reasonInput, { target: { value: "Quad9 " } });
+    expect(reasonInput).toHaveValue("Quad9 ");
+    fireEvent.change(reasonInput, { target: { value: "Quad9 malware" } });
+
+    const rcodeInput = screen.getByLabelText("Rule 1 rcode");
+    fireEvent.change(rcodeInput, { target: { value: "NOERROR, " } });
+    expect(rcodeInput).toHaveValue("NOERROR, ");
+    fireEvent.change(rcodeInput, { target: { value: "NOERROR, NXDOMAIN" } });
+
+    const qtypesInput = screen.getByLabelText("Scope query types");
+    fireEvent.change(qtypesInput, { target: { value: "" } });
+    expect(qtypesInput).toHaveValue("");
+    fireEvent.change(qtypesInput, { target: { value: "A, " } });
+    expect(qtypesInput).toHaveValue("A, ");
+    fireEvent.change(qtypesInput, { target: { value: "A, AAAA" } });
+
+    const stInput = screen.getByLabelText("Test domain");
+    fireEvent.change(stInput, { target: { value: "" } });
+    expect(screen.getByLabelText("Test domain")).toHaveValue("");
+    fireEvent.change(stInput, { target: { value: "check.example" } });
+
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(savedDnsBody).toBeDefined());
+    expect(savedDnsBody).toMatchObject({
+      config: {
+        rules: [{ reason: "Quad9 malware", when: { rcode: ["NOERROR", "NXDOMAIN"] } }],
+        self_test: { name: "check.example", expect: "block", cron: "0 */6 * * *" },
+      },
+      scope: { qtypes: ["A", "AAAA"] },
+    });
+
+    // 3. HTTP headers survive empty names and adding multiple rows without collapsing.
+    fireEvent.click(screen.getByRole("link", { name: /Custom HTTP/ }));
+    fireEvent.click(await screen.findByRole("tab", { name: "Settings" }));
+    const addHeaderBtn = await screen.findByRole("button", { name: /Add header/i });
+    fireEvent.click(addHeaderBtn);
+    fireEvent.click(addHeaderBtn);
+    const h1Name = screen.getByLabelText("Header 1 name");
+    const h2Name = screen.getByLabelText("Header 2 name");
+    expect(h1Name).toHaveValue("");
+    expect(h2Name).toHaveValue("");
+    fireEvent.change(h1Name, { target: { value: "X-Api-Key" } });
+    fireEvent.change(h1Name, { target: { value: "" } });
+    expect(screen.getByLabelText("Header 1 name")).toHaveValue("");
+    fireEvent.change(h1Name, { target: { value: "X-Api-Key" } });
+    fireEvent.change(screen.getByLabelText("Header 1 value"), { target: { value: "val-1" } });
+    fireEvent.change(h2Name, { target: { value: "X-Tenant" } });
+    fireEvent.change(screen.getByLabelText("Header 2 value"), { target: { value: "t-2" } });
+
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(savedHttpBody).toBeDefined());
+    expect(savedHttpBody).toMatchObject({
+      config: { headers: { "X-Api-Key": "val-1", "X-Tenant": "t-2" } },
+    });
+  });
+});

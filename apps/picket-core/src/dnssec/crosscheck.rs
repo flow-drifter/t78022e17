@@ -179,7 +179,7 @@ fn record(gc: &super::group::GroupClient, asking: Asking, member: &CoreMember, a
         Asked::Retry(_, how) => gc.failed(asking, member, *how),
         Asked::NoAnswer(_, Some(a)) if a.rcode == "REFUSED" => gc.failed(asking, member, Failure::Request),
         Asked::Answer(_) => gc.answered(asking, member),
-        Asked::NoAnswer(..) => {}
+        Asked::NoAnswer(..) | Asked::RouteUnavailable(_) => {}
     }
 }
 
@@ -481,6 +481,8 @@ pub enum Asked {
     /// A member that couldn't be reached, a timeout or a transport error: retried. How it failed
     /// teaches the shared client ([`super::group::Failure`]).
     Retry(String, Failure),
+    /// Confirmed unroutable on Core: wait for a usable route without counting an attempt or failure.
+    RouteUnavailable(String),
 }
 
 /// True when `m` holds an RRset of `qtype` at `qname` or at the end of its CNAME chain.
@@ -523,6 +525,9 @@ pub async fn ask(client: &dyn DnsServerClient, s: &DnsServer, qname: &str, qtype
     };
     let wire = match client.query(s, &buf[..n], QUERY_TIMEOUT).await {
         Ok(w) => w,
+        Err(DnsClientError::RouteUnavailable(why)) => {
+            return Asked::RouteUnavailable(why);
+        }
         Err(DnsClientError::TooLarge) => {
             return Asked::NoAnswer("an answer over the size limit".into(), None);
         }
@@ -586,7 +591,7 @@ pub fn judge(check: Check, asked: &Asked, block_page: &[IpAddr]) -> &'static str
                 }
             }
         },
-        Asked::NoAnswer(..) | Asked::Retry(..) => "no_answer",
+        Asked::NoAnswer(..) | Asked::Retry(..) | Asked::RouteUnavailable(_) => "no_answer",
     }
 }
 
@@ -611,6 +616,93 @@ impl ItemQueue for Checks {
         }
         Ok(super::TICK)
     }
+}
+
+/// Dedupe key of the single operational warning opened while independent checks are paused.
+pub const PAUSED_ALERT_KEY: &str = "crosscheck_paused";
+
+/// Reconciles the `crosscheck_paused` alert with the current configuration references and wakes
+/// the cross-check loop when an overlap clears so queued requests are rechecked immediately.
+pub async fn reconcile_pause(state: &SharedState) -> anyhow::Result<()> {
+    let config = state.config.clone();
+    let alerts = state.alerts.clone();
+    let (ch, wake) = state
+        .db
+        .write(move |c| {
+            // Read config refs on the DB writer thread so rapid concurrent edits cannot
+            // reconcile stale pause state after a newer commit already cleared it.
+            let refs = config.refs();
+            if !refs.loaded {
+                return Ok::<_, anyhow::Error>((Changes::default(), false));
+            }
+            let paused = refs.crosscheck_paused();
+            let group = refs.crosscheck_group.clone();
+            let enabled = refs.crosscheck_enabled;
+            let conflicts = refs.crosscheck_conflicts.clone();
+            let tx = c.transaction()?;
+            let mut ch = Changes::default();
+            let mut wake = false;
+            if paused {
+                let reason = conflicts
+                    .first()
+                    .map(|c| c.message.clone())
+                    .unwrap_or_else(|| "Independent DNS check group overlaps device DNS forwarding.".into());
+                let spec = RaiseSpec::new(
+                    "crosscheck_paused",
+                    Severity::Warning,
+                    PAUSED_ALERT_KEY,
+                    "Independent DNS checks paused",
+                    serde_json::json!({
+                        "group": group,
+                        "reason": reason,
+                        "conflicts": conflicts,
+                        "status": "paused",
+                    }),
+                );
+                if crate::alerts::Alerts::is_open_in(&tx, PAUSED_ALERT_KEY)? {
+                    alerts.refresh_open_in(&tx, &spec, &mut ch)?;
+                } else {
+                    alerts.raise_in(&tx, &spec, &mut ch)?;
+                }
+            } else if crate::alerts::Alerts::is_open_in(&tx, PAUSED_ALERT_KEY)? {
+                let status = if enabled && group.is_some() {
+                    "resumed"
+                } else {
+                    "disabled"
+                };
+                let detail = serde_json::json!({
+                    "group": group,
+                    "status": status,
+                });
+                alerts.resolve_in(&tx, PAUSED_ALERT_KEY, Some(&detail), &mut ch)?;
+                wake = status == "resumed";
+            }
+            tx.commit()?;
+            alerts.committed(&ch);
+            Ok::<_, anyhow::Error>((ch, wake))
+        })
+        .await?;
+    state.alerts.announce(ch);
+    if wake {
+        state.dnssec.crosscheck.claims.wake.notify_one();
+    }
+    Ok(())
+}
+
+/// Watches configuration changes and keeps `crosscheck_paused` in sync at start and on every commit.
+pub(super) fn spawn_pause_watch(state: SharedState) {
+    tokio::spawn(async move {
+        let mut changes = state.config.subscribe();
+        loop {
+            if let Err(e) = reconcile_pause(&state).await {
+                tracing::warn!(error = %format!("{e:#}"), "reconciling crosscheck_paused alert failed");
+            }
+            tokio::select! {
+                _ = state.shutdown.cancelled() => return,
+                changed = changes.changed() => if changed.is_err() { return },
+            }
+        }
+    });
 }
 
 /// One turn of the cross-check queue.
@@ -674,7 +766,13 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
         flush_counts(state).await;
     }
     let cc = settings.crosscheck.clone();
-    let group = state.config.refs().crosscheck.clone();
+    let refs = state.config.refs();
+    // Provider overlap pauses only independent checks; keep queued items intact for recheck on
+    // recovery while ordinary DNS and DNSSEC validation continue.
+    if refs.crosscheck_paused() {
+        return Ok(0);
+    }
+    let group = refs.crosscheck.clone();
     let (true, Some(group), Some(client)) = (cc.enabled, group, state.dnssec.group.client()) else {
         return Ok(0);
     };
@@ -760,25 +858,43 @@ async fn check_item(
     let refs = st.config.refs();
     // The group, or the references, may have changed while the context was read: the item stays
     // queued for the next turn, with no attempt spent.
-    if !refs.loaded || refs.crosscheck.as_ref() != Some(&group) {
+    if !refs.loaded || refs.crosscheck_paused() || refs.crosscheck.as_ref() != Some(&group) {
         return Ok(());
     }
     let attempt = usize::try_from(it.attempts).unwrap_or(0);
-    let picked = ctx.answered.independent_of(&refs).map(|answered| {
-        gc.pick(&group, attempt, |m: &CoreMember| {
-            !answered.iter().any(|f| f.shares(&m.identity))
-        })
-        .cloned()
-    });
-    let (asked, member) = match picked {
-        Some(Some(member)) => {
-            let asking = gc.asking();
-            let asked = ask(client.as_ref(), &member.server, &it.qname, &it.qtype).await;
-            record(gc, asking, &member, &asked);
-            (asked, Some(member))
-        }
-        Some(None) => (Asked::NoAnswer(NOT_INDEPENDENT.into(), None), None),
+    let (asked, member) = match ctx.answered.independent_of(&refs) {
         None => (Asked::NoAnswer(NOT_KNOWN.into(), None), None),
+        Some(answered) => {
+            let has_independent = group
+                .members
+                .iter()
+                .any(|m| !answered.iter().any(|f| f.shares(&m.identity)));
+            match gc
+                .pick(&group, attempt, |m: &CoreMember| {
+                    !answered.iter().any(|f| f.shares(&m.identity))
+                })
+                .cloned()
+            {
+                Some(member) => {
+                    let asking = gc.asking();
+                    let started = std::time::Instant::now();
+                    let asked = ask(client.as_ref(), &member.server, &it.qname, &it.qtype).await;
+                    if !matches!(asked, Asked::RouteUnavailable(_)) {
+                        let ok = matches!(asked, Asked::Answer(_));
+                        gc.record_metric(&group.id, &member, ok, started.elapsed());
+                    }
+                    record(gc, asking, &member, &asked);
+                    (asked, Some(member))
+                }
+                None if has_independent => (
+                    Asked::RouteUnavailable(
+                        "no independent member of the cross-check group has a usable route from core".into(),
+                    ),
+                    None,
+                ),
+                None => (Asked::NoAnswer(NOT_INDEPENDENT.into(), None), None),
+            }
+        }
     };
     let by = AskedBy {
         group: group.id.clone(),
@@ -857,12 +973,23 @@ async fn apply(state: &SharedState, results: Vec<(Item, Asked, AskedBy)>) -> any
             // changes without a DNSSEC result).
             let mut changed = crate::web::events::DnssecQueuedEvent::default();
             for (it, asked, by) in &results {
+                if matches!(asked, Asked::RouteUnavailable(_)) {
+                    let next = crate::util::ts(
+                        &(now + jiff::SignedDuration::from_secs(30)),
+                    );
+                    tx.execute(
+                        "UPDATE crosscheck_queue SET next_at = ?4, waiting_route = 1 WHERE qname = ?1 AND qtype = ?2 AND \"check\" = ?3",
+                        params![it.qname, it.qtype, it.check.as_str(), next],
+                    )?;
+                    changed.crosscheck_retried += 1;
+                    continue;
+                }
                 if let Asked::Retry(..) = asked
                     && let Ok(attempt) = crate::queues::RetryBudget(MAX_ATTEMPTS).after_failure(it.attempts)
                 {
                     let next = crate::util::ts(&(now + jiff::SignedDuration::try_from(backoff(attempt)).unwrap_or_default()));
                     tx.execute(
-                        "UPDATE crosscheck_queue SET attempts = ?4, next_at = ?5 WHERE qname = ?1 AND qtype = ?2 AND \"check\" = ?3",
+                        "UPDATE crosscheck_queue SET attempts = ?4, next_at = ?5, waiting_route = 0 WHERE qname = ?1 AND qtype = ?2 AND \"check\" = ?3",
                         params![it.qname, it.qtype, it.check.as_str(), attempt, next],
                     )?;
                     changed.crosscheck_retried += 1;
@@ -885,7 +1012,7 @@ async fn apply(state: &SharedState, results: Vec<(Item, Asked, AskedBy)>) -> any
                 let asked = match next_step(by, &ctx, &refs) {
                     Next::Retry(after) => {
                         tx.execute(
-                            "UPDATE crosscheck_queue SET next_at = ?4 WHERE qname = ?1 AND qtype = ?2 AND \"check\" = ?3",
+                            "UPDATE crosscheck_queue SET next_at = ?4, waiting_route = 0 WHERE qname = ?1 AND qtype = ?2 AND \"check\" = ?3",
                             params![it.qname, it.qtype, it.check.as_str(), crate::util::ts(&(now + after))],
                         )?;
                         changed.crosscheck_retried += 1;
@@ -948,6 +1075,11 @@ fn next_step(by: &AskedBy, ctx: &Context, refs: &crate::config::shared::Refs) ->
     // what a block page is: the item waits for them, unchanged.
     if !refs.loaded {
         return Next::Retry(jiff::SignedDuration::from_secs(30));
+    }
+    // If an overlap paused independent checks while this check had no independent member, keep
+    // the item queued so it is rechecked on recovery instead of ending with no answer.
+    if refs.crosscheck_paused() && by.member.is_none() {
+        return Next::Retry(jiff::SignedDuration::ZERO);
     }
     let shares = |v: &[crate::config::shared::Identity], m: &crate::config::shared::Identity| {
         v.iter().any(|f| f.shares(m))

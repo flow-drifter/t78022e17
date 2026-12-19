@@ -63,10 +63,13 @@ fuzz_target!(|data: &[u8]| {
             }
         }
         (200, Err(LookupError::Failed(_))) => {}
+        (401, Err(LookupError::InvalidCredentials(_))) => {}
+        (403, Err(LookupError::Refused { .. })) => {}
         (404, Ok(a)) => assert_eq!(a.verdict, Verdict::Unknown),
         (429, Err(LookupError::Rejected { .. })) => {}
+        (503, Err(LookupError::Rejected { retry_after: Some(_) })) => {}
         (500..=599, Err(LookupError::Failed(_))) => {}
-        (s, Err(LookupError::Other(_))) if !matches!(s, 200 | 404 | 429 | 500..=599) => {}
+        (s, Err(LookupError::Other(_))) if !matches!(s, 200 | 401 | 403 | 404 | 429 | 500..=599) => {}
         _ => panic!("status {status} gave {r:?}"),
     }
 });

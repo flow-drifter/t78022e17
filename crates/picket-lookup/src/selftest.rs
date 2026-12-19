@@ -62,9 +62,19 @@ impl SelfTestResult {
             AsyncResult::Answer { verdict, detail, .. } => (verdict.clone(), detail.clone()),
             AsyncResult::Cached { verdict, .. } => (verdict.clone(), None),
             AsyncResult::NameCheck => (StoredVerdict::Unknown, None),
+            AsyncResult::Error {
+                kind: crate::client::ErrorKind::RouteUnavailable,
+                message,
+                ..
+            } => return inconclusive(message),
             AsyncResult::Error { message, .. } => {
                 return Self::Error {
                     why: message.to_string(),
+                };
+            }
+            AsyncResult::InvalidCredentials { .. } => {
+                return Self::Error {
+                    why: "provider credentials rejected or missing".into(),
                 };
             }
             AsyncResult::Rejected { .. } => return inconclusive("rate-limited by the provider"),

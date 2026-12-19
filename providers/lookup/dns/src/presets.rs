@@ -92,15 +92,24 @@ fn params<T: for<'de> Deserialize<'de> + Default>(v: &Value) -> anyhow::Result<T
     serde_json::from_value(v.clone()).context("invalid preset parameters")
 }
 
+/// Stable 32-lowercase-hex rule UUIDs for bundled presets.
+pub const QUAD9_BLOCKED_RULE_ID: &str = "d0a90000000040008000000000000001";
+pub const QUAD9_CENSORED_RULE_ID: &str = "d0a90000000040008000000000000002";
+pub const QUAD9_FILTERED_RULE_ID: &str = "d0a90000000040008000000000000003";
+pub const QUAD9_NXDOMAIN_NO_SOA_RULE_ID: &str = "d0a90000000040008000000000000004";
+pub const CLOUDFLARE_SECURITY_BLOCKED_RULE_ID: &str = "cf5ec000000040008000000000000001";
+pub const NEXTDNS_BLOCKED_RULE_ID: &str = "aecd0000000040008000000000000001";
+pub const NEXTDNS_SINKHOLE_RULE_ID: &str = "aecd0000000040008000000000000002";
+
 /// What the `quad9` preset builds: Quad9's rules, query type and self-test.
 pub fn quad9_preset() -> Value {
     json!({
         "qtype": "A",
         "rules": [
-            {"id": "blocked",  "when": {"ede": [15]}, "verdict": "block"},
-            {"id": "censored", "when": {"ede": [16]}, "verdict": "block"},
-            {"id": "filtered", "when": {"ede": [17]}, "verdict": "block"},
-            {"id": "nxdomain_without_soa", "when": {"rcode": ["NXDOMAIN"], "soa": false, "ede": "none"}, "verdict": "unknown"}
+            {"id": QUAD9_BLOCKED_RULE_ID, "reason": "Blocked (EDE 15)", "when": {"ede": [15]}, "verdict": "block"},
+            {"id": QUAD9_CENSORED_RULE_ID, "reason": "Censored (EDE 16)", "when": {"ede": [16]}, "verdict": "block"},
+            {"id": QUAD9_FILTERED_RULE_ID, "reason": "Filtered (EDE 17)", "when": {"ede": [17]}, "verdict": "block"},
+            {"id": QUAD9_NXDOMAIN_NO_SOA_RULE_ID, "reason": "NXDOMAIN without SOA", "when": {"rcode": ["NXDOMAIN"], "soa": false, "ede": "none"}, "verdict": "unknown"}
         ],
         "self_test": {"name": "isitblocked.org", "expect": "block", "cron": HOURLY}
     })
@@ -136,7 +145,7 @@ pub fn cloudflare_security_preset() -> Value {
     json!({
         "qtype": "A",
         "rules": [
-            {"id": "blocked", "when": {"ede": [15, 16, 17]}, "verdict": "block"}
+            {"id": CLOUDFLARE_SECURITY_BLOCKED_RULE_ID, "reason": "Blocked (EDE 15, 16, or 17)", "when": {"ede": [15, 16, 17]}, "verdict": "block"}
         ],
         "self_test": {"name": "malware.testcategory.com", "expect": "block", "cron": HOURLY}
     })
@@ -172,8 +181,8 @@ pub fn nextdns_preset(self_test: Option<&str>) -> anyhow::Result<Value> {
     let mut cfg = json!({
         "qtype": "A",
         "rules": [
-            {"id": "blocked",  "when": {"ede": [15, 16, 17]}, "verdict": "block"},
-            {"id": "sinkhole", "when": {"answers_in": ["0.0.0.0", "::"]}, "verdict": "block"}
+            {"id": NEXTDNS_BLOCKED_RULE_ID, "reason": "Blocked (EDE 15, 16, or 17)", "when": {"ede": [15, 16, 17]}, "verdict": "block"},
+            {"id": NEXTDNS_SINKHOLE_RULE_ID, "reason": "Sinkholed (0.0.0.0 or ::)", "when": {"answers_in": ["0.0.0.0", "::"]}, "verdict": "block"}
         ]
     });
     if let Some(name) = self_test.map(str::trim).filter(|n| !n.is_empty()) {

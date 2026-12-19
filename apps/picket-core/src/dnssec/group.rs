@@ -56,6 +56,9 @@ fn key(m: &CoreMember) -> Key {
 #[derive(Default)]
 pub struct GroupClient {
     client: Mutex<Option<Arc<dyn DnsServerClient>>>,
+    routes: Mutex<Option<Arc<picket_proxy::RouteSelector>>>,
+    dialer: Mutex<Option<crate::modules::download::client::resolver::Dialers>>,
+    observer: Mutex<Option<crate::modules::download::client::resolver::UpstreamObserver>>,
     /// Members that failed recently: until when they are passed over, and how they failed.
     failed: Mutex<HashMap<Key, (Instant, Failure)>>,
     /// Moves on with every [`GroupClient::reset`] (under the `failed` lock).
@@ -70,10 +73,40 @@ pub struct Asking(u64);
 impl GroupClient {
     /// Builds core's `DnsServerClient` unless a test set one.
     pub fn init(&self, opts: &crate::modules::download::client::HttpOptions) {
+        if let Ok(mut r) = self.routes.lock() {
+            *r = opts.routes.clone();
+        }
+        if let Ok(mut d) = self.dialer.lock() {
+            *d = opts.dialer.clone();
+        }
+        if let Ok(mut o) = self.observer.lock() {
+            *o = opts.resolver_observer.clone();
+        }
         if let Ok(mut g) = self.client.lock()
             && g.is_none()
         {
             *g = Some(Arc::new(crate::lookups::clients::CoreDns::new(opts)));
+        }
+    }
+
+    /// Returns an explicit skip reason when `m` is confirmed unreachable on Core's routing table
+    /// (or its group proxy is disabled/unroutable from Core).
+    pub fn member_skip_reason(&self, m: &CoreMember) -> Option<picket_proxy::RouteSkipReason> {
+        if let Some(proxy) = &m.server.proxy {
+            let dialer = self.dialer.lock().ok()?.clone()?;
+            return dialer.0.route_status(proxy).skip_reason();
+        }
+        let routes = self.routes.lock().ok()?.clone()?;
+        routes.check(m.server.ip).skip_reason()
+    }
+
+    /// Records an actual network query outcome for Core upstream health metrics.
+    pub fn record_metric(&self, group_id: &str, m: &CoreMember, ok: bool, rtt: Duration) {
+        if let Ok(g) = self.observer.lock()
+            && let Some(obs) = g.as_ref()
+        {
+            let routed_group = m.server.proxy.as_ref().map(|_| group_id);
+            (obs.0)(&m.upstream, routed_group, ok, rtt);
         }
     }
 
@@ -110,7 +143,11 @@ impl GroupClient {
         eligible: impl Fn(&CoreMember) -> bool,
     ) -> Vec<&'a CoreMember> {
         let failed = self.current();
-        let ok: Vec<&CoreMember> = group.members.iter().filter(|m| eligible(m)).collect();
+        let ok: Vec<&CoreMember> = group
+            .members
+            .iter()
+            .filter(|m| eligible(m) && self.member_skip_reason(m).is_none())
+            .collect();
         let n = ok.len();
         let rotated = (0..n).map(|i| ok[(start + i) % n]);
         let (fresh, passed): (Vec<_>, Vec<_>) = rotated.partition(|m| !failed.contains_key(&key(m)));
@@ -123,7 +160,7 @@ impl GroupClient {
         group
             .members
             .iter()
-            .filter(|m| !failed.contains_key(&key(m)))
+            .filter(|m| self.member_skip_reason(m).is_none() && !failed.contains_key(&key(m)))
             .collect()
     }
 
@@ -145,9 +182,10 @@ impl GroupClient {
     pub fn all_unreachable(&self, group: &CoreGroup) -> bool {
         let failed = self.current();
         group.members.iter().all(|m| {
-            failed
-                .get(&key(m))
-                .is_some_and(|(_, f)| *f == Failure::Unreachable)
+            self.member_skip_reason(m).is_some()
+                || failed
+                    .get(&key(m))
+                    .is_some_and(|(_, f)| *f == Failure::Unreachable)
         })
     }
 

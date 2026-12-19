@@ -21,6 +21,8 @@ pub enum SessionMessage {
     Heartbeat(Box<Heartbeat>),
     DiagRequest(crate::diag::Request),
     DiagReply(Box<crate::diag::Reply>),
+    ProxyProbeRequest(Box<ProxyProbeRequest>),
+    ProxyProbeReply(ProxyProbeReply),
     Unknown,
 }
 
@@ -47,6 +49,10 @@ impl<'de> Deserialize<'de> for SessionMessage {
             "heartbeat" => Self::Heartbeat(Box::new(serde_json::from_value(data).map_err(err)?)),
             "diag_request" => Self::DiagRequest(serde_json::from_value(data).map_err(err)?),
             "diag_reply" => Self::DiagReply(Box::new(serde_json::from_value(data).map_err(err)?)),
+            "proxy_probe_request" => {
+                Self::ProxyProbeRequest(Box::new(serde_json::from_value(data).map_err(err)?))
+            }
+            "proxy_probe_reply" => Self::ProxyProbeReply(serde_json::from_value(data).map_err(err)?),
             _ => Self::Unknown,
         })
     }
@@ -561,6 +567,46 @@ pub struct ByDecision {
     pub servfail: u64,
 }
 
+/// Core -> edge on-demand proxy reachability probe request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyProbeRequest {
+    pub id: String,
+    pub proxy_id: String,
+    pub proxy: crate::edge_config::Proxy,
+}
+
+/// Outcome of an edge or core proxy reachability probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyProbeState {
+    Reachable,
+    Unreachable,
+    Skipped,
+    Disabled,
+    Offline,
+}
+
+/// Edge -> core reply to [`ProxyProbeRequest`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyProbeReply {
+    pub id: String,
+    pub state: ProxyProbeState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Backoff / health state of one lookup provider instance (core or an edge).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LookupClientState {
+    #[default]
+    Active,
+    RateLimited,
+    Refused,
+    BreakerOpen,
+    InvalidCredentials,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UpstreamMetrics {
@@ -569,11 +615,12 @@ pub struct UpstreamMetrics {
     pub rtt_ms: Histogram,
     pub errors: u64,
     pub invalid: BTreeMap<String, u64>,
-    /// Records the scrub removed from this upstream's valid answers, by reason (edge.md §7 step
-    /// 3: "Scrub removals are counted"). Running totals; left out when empty. Not yet in api.md
-    /// §3 (owner to add).
+    /// Records the scrub removed from this upstream's valid answers, by reason.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub scrubbed: BTreeMap<String, u64>,
+    /// Present when this sender currently skips this upstream because no usable route exists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -585,6 +632,10 @@ pub struct LookupMetrics {
     pub late: u64,
     pub errors: u64,
     pub rejected: u64,
+    /// Access refusals (HTTP 403, unmatched DNS REFUSED).
+    pub refused: u64,
+    /// Credential failures (HTTP 401, missing secret).
+    pub auth_errors: u64,
     /// Gauge: 1 while the breaker is open.
     pub breaker_open: u64,
     pub paused: u64,
@@ -596,10 +647,17 @@ pub struct LookupMetrics {
     pub entries: u64,
     /// Gauge.
     pub bytes: u64,
-    /// Gauge: provider calls in flight when the heartbeat was made (UI need A-27: each instance
-    /// keeps its own `max_inflight`). Left out by an edge that doesn't report it.
+    /// Gauge: provider calls in flight when the heartbeat was made.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inflight: Option<u64>,
+    /// Current backoff or credential state on this sender.
+    pub state: LookupClientState,
+    /// Seconds until the next probe or retry on this sender while backed off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_s: Option<u64>,
+    /// Active cache generation for this provider on this sender.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_generation: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
