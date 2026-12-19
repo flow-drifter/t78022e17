@@ -82,12 +82,17 @@ after(async () => {
   await rm(distDemo, { recursive: true, force: true });
 });
 
-function attachDemoErrorListeners(page) {
+function attachPageErrorListeners(page) {
   const errors = [];
   page.on("pageerror", (error) => errors.push(`pageerror: ${error.message}`));
   page.on("console", (message) => {
     if (message.type() === "error") errors.push(`console: ${message.text()}`);
   });
+  return errors;
+}
+
+function attachDemoErrorListeners(page) {
+  const errors = attachPageErrorListeners(page);
   page.on("request", (request) => {
     if (["fetch", "xhr"].includes(request.resourceType())) errors.push(`unexpected request: ${request.url()}`);
   });
@@ -776,11 +781,7 @@ test("live ui/dist excludes demo markers, preserves external assets and licences
   const page = await browser.newPage();
   t.after(() => page.close());
   page.setDefaultTimeout(10_000);
-  const errors = [];
-  page.on("pageerror", (error) => errors.push(error.message));
-  page.on("console", (message) => {
-    if (message.type() === "error") errors.push(message.text());
-  });
+  const errors = attachPageErrorListeners(page);
   await installLiveCoreStub(page, { startSignedIn: false });
 
   for (const width of [1280, 390, 320]) {
@@ -802,11 +803,7 @@ test("live ui/dist checks 26 routes, unavailable pages, prototype safety, stubbe
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
   t.after(() => page.close());
   page.setDefaultTimeout(10_000);
-  const errors = [];
-  page.on("pageerror", (error) => errors.push(error.message));
-  page.on("console", (message) => {
-    if (message.type() === "error") errors.push(message.text());
-  });
+  const errors = attachPageErrorListeners(page);
   const live = await installLiveCoreStub(page, { startSignedIn: false });
 
   await page.goto(liveURL + "/");
@@ -888,11 +885,7 @@ test("live ui/dist handles stubbed Core writes, 422 inline errors, theme saves, 
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
   t.after(() => page.close());
   page.setDefaultTimeout(10_000);
-  const errors = [];
-  page.on("pageerror", (error) => errors.push(error.message));
-  page.on("console", (message) => {
-    if (message.type() === "error") errors.push(message.text());
-  });
+  const errors = attachPageErrorListeners(page);
   const live = await installLiveCoreStub(page, { startSignedIn: true });
 
   // 1. Administration: Core 422 inline field error, then valid PUT /settings carrying X-Picket-Dataset.
