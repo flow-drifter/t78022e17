@@ -1,5 +1,5 @@
 // WCAG contrast checks for both redesigned console theme palettes (dark and light) in styles.css,
-// including 12%-tinted pill/badge compositing and profile colour token coverage.
+// including 12%–14% tinted pill/badge compositing and profile colour token coverage.
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -58,9 +58,8 @@ const CORE_SURFACES = ["canvas", "surface", "raised"] as const;
 const TEXT_TOKENS = ["ink", "text", "muted", "sub", "blue"] as const;
 const TONE_TOKENS = ["mint", "coral", "gold", "violet", "aqua", "teal", "pink", "olive", "magenta", "brown"] as const;
 const ALL_PILL_TONES = ["blue", ...TONE_TOKENS, "sub"] as const;
-// Light-theme 12%-tinted pills currently below 4.5:1 are tracked in #1039.
-const LIGHT_TINT_TRACKED_1039 = new Set(["blue", "mint", "coral", "gold", "sub"]);
-const LIGHT_TINT_PASSING = ALL_PILL_TONES.filter((t) => !LIGHT_TINT_TRACKED_1039.has(t));
+const MAX_TINT_PERCENT = 14;
+const TINT_PERCENTAGES = [12, MAX_TINT_PERCENT] as const;
 
 describe("console theme palettes (styles.css)", () => {
   const dark = tokens(":root");
@@ -83,7 +82,7 @@ describe("console theme palettes (styles.css)", () => {
       expect(contrast(palette[fg]!, palette.surface2!)).toBeGreaterThanOrEqual(4.5);
     });
 
-    const tonePairs = TONE_TOKENS.flatMap((fg) => (["canvas", "surface"] as const).map((bg) => [fg, bg] as const));
+    const tonePairs = TONE_TOKENS.flatMap((fg) => (["canvas", "surface", "surface2"] as const).map((bg) => [fg, bg] as const));
     it.each(tonePairs)("semantic/profile tone --%s on --%s reaches at least 4.5:1", (fg, bg) => {
       expect(contrast(palette[fg]!, palette[bg]!)).toBeGreaterThanOrEqual(4.5);
     });
@@ -93,37 +92,39 @@ describe("console theme palettes (styles.css)", () => {
     });
   });
 
-  describe("12%-tinted pill and badge contrast (color-mix(in srgb, var(--tone) 12%, transparent))", () => {
-    const darkPairs = ALL_PILL_TONES.flatMap((tone) => (["canvas", "surface"] as const).map((bg) => [tone, bg] as const));
-    it.each(darkPairs)("dark --%s on 12%% tinted --%s reaches at least 4.5:1", (tone, bg) => {
-      const fg = hexToRgb(dark[tone]!);
-      const tinted = mixSrgb(fg, hexToRgb(dark[bg]!), 0.12);
-      expect(contrastRgb(fg, tinted)).toBeGreaterThanOrEqual(4.5);
+  describe("tinted pill and badge contrast (color-mix(in srgb, var(--tone) 12%..14%, transparent))", () => {
+    const tintedPairs = ALL_PILL_TONES.flatMap((tone) =>
+      (["canvas", "surface"] as const).flatMap((bg) =>
+        TINT_PERCENTAGES.map((pct) => [tone, pct, bg] as const),
+      ),
+    );
+
+    describe.each([
+      ["dark", dark],
+      ["light", light],
+    ])("%s theme", (_name, palette) => {
+      it.each(tintedPairs)("--%s on %i%% tinted --%s reaches at least 4.5:1", (tone, pct, bg) => {
+        const fg = hexToRgb(palette[tone]!);
+        const tinted = mixSrgb(fg, hexToRgb(palette[bg]!), pct / 100);
+        expect(contrastRgb(fg, tinted)).toBeGreaterThanOrEqual(4.5);
+      });
     });
 
-    const lightPassingPairs = LIGHT_TINT_PASSING.flatMap((tone) => (["canvas", "surface"] as const).map((bg) => [tone, bg] as const));
-    it.each(lightPassingPairs)("light --%s on 12%% tinted --%s reaches at least 4.5:1", (tone, bg) => {
-      const fg = hexToRgb(light[tone]!);
-      const tinted = mixSrgb(fg, hexToRgb(light[bg]!), 0.12);
-      expect(contrastRgb(fg, tinted)).toBeGreaterThanOrEqual(4.5);
+    it("keeps every color-mix tinted background in styles.css within the tested 14% sRGB tint ceiling", () => {
+      const strippedCss = css.replace(/\/\*[\s\S]*?\*\//g, "");
+      const tintedBackgrounds = [...strippedCss.matchAll(/background(?:-color)?:\s*color-mix\(([^;{}]+)\)/g)];
+      expect(tintedBackgrounds.length).toBeGreaterThan(0);
+      for (const [, expr] of tintedBackgrounds) {
+        const match = /^in\s+srgb,\s*var\(--[a-z0-9-]+\)\s+(\d+(?:\.\d+)?)%,\s*transparent$/.exec(expr!.trim());
+        expect(match, `unexpected tinted background color-mix(${expr})`).not.toBeNull();
+        expect(Number(match![1]), `color-mix(${expr}) exceeds ${MAX_TINT_PERCENT}%`).toBeLessThanOrEqual(MAX_TINT_PERCENT);
+      }
     });
 
-    it("guards tracked light-theme shortfalls (#1015 primary hover, #1025 inline alert, #1039 tinted pills) against further regression", () => {
+    it("guards tracked light-theme shortfall (#1015 primary hover) against further regression", () => {
       const primaryHover = /\.primary:enabled:hover\s*\{[^}]*background:\s*(#[0-9a-fA-F]{6})/.exec(css)?.[1];
       expect(primaryHover).toBeDefined();
       expect(contrast("#ffffff", primaryHover!)).toBeGreaterThanOrEqual(3.9);
-
-      // .title-edit [role="alert"] uses --coral on --surface2 (~4.33:1 in light mode, tracked in #1025).
-      expect(contrast(light.coral!, light.surface2!)).toBeGreaterThanOrEqual(4.3);
-
-      // Five light-mode 12%-tinted tones tracked in #1039 must not drop below their measured baseline floor.
-      for (const tone of LIGHT_TINT_TRACKED_1039) {
-        const fg = hexToRgb(light[tone]!);
-        for (const bg of ["canvas", "surface"] as const) {
-          const tinted = mixSrgb(fg, hexToRgb(light[bg]!), 0.12);
-          expect(contrastRgb(fg, tinted), `light --${tone} on 12% --${bg}`).toBeGreaterThanOrEqual(3.8);
-        }
-      }
     });
   });
 
