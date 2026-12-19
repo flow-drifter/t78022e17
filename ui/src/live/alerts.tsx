@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   ArrowUpRight,
@@ -37,7 +37,7 @@ import {
   type AlertSeverity,
   type FactRow,
 } from "../../console/primitives";
-import { fmt, type Go, type LinkProps, type SelectTab } from "../../console/routes";
+import { fmt, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
 import { capitalise, useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { useLiveSession } from "./provider";
@@ -592,9 +592,29 @@ export function LiveAlertInspector({
 
 function matchesAlertSearch(alert: Alert, needle: string): boolean {
   if (!needle) return true;
-  return [alert.title, alert.kind, alert.edge, alert.bundle, alert.feed, alert.area, alert.severity]
+  return [String(alert.id), alert.title, alert.kind, alert.edge, alert.bundle, alert.feed, alert.area, alert.severity]
     .filter((v): v is string => typeof v === "string")
     .some((v) => v.toLowerCase().includes(needle));
+}
+
+function asAlertState(value: string | undefined): "all" | "open" | "resolved" {
+  if (value === "open" || value === "resolved") return value;
+  return "all";
+}
+
+function asAlertSeverityFilter(value: string | undefined): "all" | AlertSeverity {
+  if (value === "critical" || value === "warning" || value === "info") return value;
+  return "all";
+}
+
+function asAlertAreaFilter(value: string | undefined): "all" | "health" | "lists" | "traffic" {
+  if (value === "health" || value === "lists" || value === "traffic") return value;
+  return "all";
+}
+
+function shouldSelectLiveRow(event: ReactMouseEvent<HTMLTableRowElement>): boolean {
+  if (!(event.target instanceof Element)) return true;
+  return event.currentTarget.contains(event.target) && !event.target.closest("a, button");
 }
 
 function AlertsFilterBar({
@@ -658,16 +678,28 @@ function AlertsFilterBar({
 export function LiveAlertsPage({
   selectedId,
   rowLink,
-  initialSearch,
-}: {
+  selectRow,
+  search,
+  filters,
+  onRouteChange,
+}: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
-  initialSearch: string;
-}) {
-  const [stateFilter, setStateFilter] = useState<"all" | "open" | "resolved">("all");
-  const [severityFilter, setSeverityFilter] = useState<"all" | AlertSeverity>("all");
-  const [areaFilter, setAreaFilter] = useState<"all" | "health" | "lists" | "traffic">("all");
-  const [search, setSearch] = useState(initialSearch);
+  selectRow: (id: string) => void;
+  search: string;
+  filters?: LiveFilters;
+  onRouteChange: (patch: { search?: string; filters?: LiveFilters }) => void;
+}>) {
+  const stateFilter = asAlertState(filters?.state);
+  const severityFilter = asAlertSeverityFilter(filters?.severity);
+  const areaFilter = asAlertAreaFilter(filters?.area);
+
+  function setFilterKey(key: "state" | "severity" | "area", value: string) {
+    const next: LiveFilters = { ...filters };
+    if (value === "all") Reflect.deleteProperty(next, key);
+    else next[key] = value;
+    onRouteChange({ filters: Object.keys(next).length > 0 ? next : undefined });
+  }
 
   const filter = useMemo<AlertFilter>(
     () => ({
@@ -696,10 +728,10 @@ export function LiveAlertsPage({
         severityFilter={severityFilter}
         areaFilter={areaFilter}
         search={search}
-        onStateChange={setStateFilter}
-        onSeverityChange={setSeverityFilter}
-        onAreaChange={setAreaFilter}
-        onSearchChange={setSearch}
+        onStateChange={(v) => setFilterKey("state", v)}
+        onSeverityChange={(v) => setFilterKey("severity", v)}
+        onAreaChange={(v) => setFilterKey("area", v)}
+        onSearchChange={(next) => onRouteChange({ search: next })}
       />
 
       {alertsQuery.error && (
@@ -730,7 +762,13 @@ export function LiveAlertsPage({
               const sev = asSeverity(a.severity);
               const id = String(a.id);
               return (
-                <tr key={a.id} aria-selected={selectedId === id || undefined}>
+                <tr
+                  key={a.id}
+                  aria-selected={selectedId === id || undefined}
+                  onClick={(e) => {
+                    if (shouldSelectLiveRow(e)) selectRow(id);
+                  }}
+                >
                   <td>
                     <a className="row-link" {...rowLink(id)}>
                       <AlertIcon severity={sev} state={a.state} size={16} />
@@ -743,7 +781,7 @@ export function LiveAlertsPage({
                     </State>
                   </td>
                   <td>{edgeName(edgesQuery.data, a.edge)}</td>
-                  <td>{relativeTime(a.last_seen)}</td>
+                  <td>{relativeTime(a.last_seen, undefined, { inline: true })}</td>
                 </tr>
               );
             })}

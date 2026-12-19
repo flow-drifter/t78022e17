@@ -206,13 +206,13 @@ try {
   assert.match(await panel(), /Family tablet/);
   for (const list of ["clients", "unifi", "networks", "queries", "alerts", "profiles", "feeds", "bundles"]) {
     await nav(list);
+    if (list === "alerts") assert.equal(await at('button[aria-label="Filter"].selected').count(), 0);
     await button("Filter");
-    if (list !== "queries") {
-      const search = at(".filter-panel > .source-search input");
-      await search.fill("no-such-record");
-      assert.equal(await at(".grid tbody tr").count(), 0, list);
-      await search.fill("");
-    }
+    const search = at(".filter-panel > .table-search input");
+    await search.fill("no-such-record");
+    assert.equal(await at(".grid tbody tr").count(), 0, list);
+    assert.equal(await at('button[aria-label="Filter"].selected').count(), 1, list);
+    await search.fill("");
     const optionSearch = at(".filter-list input[type=search]");
     if (await optionSearch.count()) {
       await optionSearch.fill("no-such-option");
@@ -220,6 +220,15 @@ try {
       await optionSearch.fill("");
     }
     assert.ok((await at(".filter-results button").count()) > 1, list);
+    if (["networks", "profiles", "bundles"].includes(list)) {
+      assert.equal(await at(".filter-group-label").count(), 1, list);
+    }
+    if (["networks", "unifi", "alerts", "feeds"].includes(list)) {
+      assert.equal(await optionSearch.count(), 0, list);
+    }
+    if (["profiles", "bundles", "queries"].includes(list)) {
+      assert.equal(await optionSearch.count(), 1, list);
+    }
     const option = at(".filter-results button").nth(1);
     const tick = option.locator(".multi-check");
     const checkPosition = (await tick.boundingBox()).x;
@@ -229,9 +238,63 @@ try {
     assert.equal(await at(".filter-chips button").count(), 1, list);
     await button("Clear all");
     assert.equal(await at(".filter-chips button").count(), 0, list);
+    if (list === "alerts") assert.match(await at(".toolbar .segments [aria-pressed=true]").innerText(), /Open/);
     await page.keyboard.press("Escape");
     assert.ok(await at(".list-foot").isVisible());
   }
+  // Verify UniFi and SQS casing, warning subtitle search, and resolved alert search.
+  await nav("unifi");
+  await button("Filter");
+  assert.equal(await byLabel("Search UniFi devices").count(), 1);
+  await byLabel("Search UniFi devices").fill("Firewall delay");
+  assert.equal(await at(".grid tbody tr").count(), 1);
+  assert.match(await at(".grid tbody").innerText(), /Home gateway/);
+  await byLabel("Search UniFi devices").fill("Gateway offline");
+  assert.equal(await at(".grid tbody tr").count(), 1);
+  assert.match(await at(".grid tbody").innerText(), /Cabin gateway/);
+  await button("Clear all");
+  await page.keyboard.press("Escape");
+  await nav("clients");
+  await button("Filter");
+  await byLabel("Search client devices").fill("Temporary allow refused");
+  assert.equal(await at(".grid tbody tr").count(), 1);
+  assert.match(await at(".grid tbody").innerText(), /Test VM/);
+  await button("Clear all");
+  await page.keyboard.press("Escape");
+  await page.goto(base + "#queues");
+  await button("Filter");
+  assert.equal(await byLabel("Search SQS queues").count(), 1);
+  assert.match(await at(".list-foot").innerText(), /SQS queue/);
+  await byLabel("Search SQS queues").fill("no-such-queue");
+  assert.match(await at(".empty h3").innerText(), /No matching SQS queues/);
+  await button("Clear all");
+  await page.keyboard.press("Escape");
+  await nav("alerts");
+  await button("Filter");
+  await byLabel("Search alerts").fill("apply saved settings");
+  assert.equal(await at(".grid tbody tr").count(), 1);
+  assert.match(await at(".toolbar .segments [aria-pressed=true]").innerText(), /All/);
+  await button("Clear all");
+  assert.match(await at(".toolbar .segments [aria-pressed=true]").innerText(), /Open/);
+  await page.keyboard.press("Escape");
+  await button("Search Picket");
+  await byLabel("Search everywhere").fill("10");
+  await page.getByRole("link", { name: /Show matches in Alerts/ }).click();
+  await page.waitForURL(/#alerts\?q=10/);
+  assert.ok((await at(".grid tbody tr").count()) >= 6);
+  // Quick filters stay separate from Filter popover state and Clear all on Queries.
+  await nav("queries");
+  await at(".decisions button").filter({ hasText: /Blocked/i }).click();
+  assert.equal(await at('button[aria-label="Filter"].selected').count(), 0);
+  await button("Filter");
+  await byLabel("Search queries").fill("ads.example.net");
+  assert.equal(await at('button[aria-label="Filter"].selected').count(), 1);
+  assert.ok((await at(".grid tbody tr").count()) > 0);
+  await button("Clear all");
+  assert.equal(await at('button[aria-label="Filter"].selected').count(), 0);
+  assert.equal(await at('.decisions button[aria-pressed="true"]').count(), 1);
+  await page.keyboard.press("Escape");
+  await at(".decisions button").filter({ hasText: /Blocked/i }).click();
   await nav("overview");
   assert.equal(await at("header .lucide-bell").count(), 0);
   assert.equal(await at('a.navlink[href="#alerts"]').count(), 1);
@@ -616,7 +679,7 @@ try {
   await choose("Time range", "Last 24 hours");
   await button("Filter");
   assert.equal(await at(".pop [role=combobox]").count(), 0);
-  const findDevice = byLabel("Search devices");
+  const findDevice = byLabel("Filter devices");
   await findDevice.fill("missing-device");
   await at(".filter-results").getByRole("status").waitFor();
   for (const term of ["family tablet", "emma-tablet", "192.168.1.140"]) {
@@ -1182,11 +1245,11 @@ try {
   await nav("queries");
   await button("Filter");
   await button("Profiles");
-  await byLabel("Search profiles").fill("study-4");
+  await byLabel("Filter profiles").fill("study-4");
   await at(".filter-results button").click();
   assert.equal(await at(".filter-chips .profile").innerText(), "Study group 4");
   await button("Devices");
-  await byLabel("Search devices").fill("Family tablet");
+  await byLabel("Filter devices").fill("Family tablet");
   await at(".filter-results button").click();
   assert.equal(await at(".filter-chips button").count(), 2);
   await page.keyboard.press("Escape");
@@ -1216,7 +1279,10 @@ try {
   await confirm("Delete", "Delete feed");
   assert.equal(await at(".grid").getByText("Test list").count(), 0);
   await nav("bundles");
+  await row("Common blocks");
+  assert.equal(await at(".inspector .identity h2").innerText(), "Block bundle");
   await row("Common allows");
+  assert.equal(await at(".inspector .identity h2").innerText(), "Allow bundle");
   await tab("Settings");
   const deleteControl = page.getByRole("button", { name: "Delete", exact: true });
   assert.ok(await deleteControl.isDisabled());
@@ -1269,9 +1335,29 @@ try {
   await button("Show fewer");
   await button("Cancel");
   await multi.click();
-  await byLabel("Search source feeds").fill("Social");
+  const feedSearch = byLabel("Search source feeds");
+  await feedSearch.fill("zzz-no-feed");
+  await feedSearch.press("Enter");
+  assert.equal(await at(".multi-options").isVisible(), true);
+  assert.equal(await feedSearch.inputValue(), "zzz-no-feed");
+  await feedSearch.fill("Social");
   assert.equal(await at(".multi-options [role=option]").count(), 1);
-  await multiOption("Social networks").click();
+  await feedSearch.press("Enter");
+  assert.equal(await multiOption("Social networks").getAttribute("aria-selected"), "true");
+  await feedSearch.press("Enter");
+  assert.equal(await multiOption("Social networks").getAttribute("aria-selected"), "false");
+  await feedSearch.press("Enter");
+  assert.equal(await multiOption("Social networks").getAttribute("aria-selected"), "true");
+  await feedSearch.fill("HaGeZi");
+  const matchingFeeds = at(".multi-options [role=option]");
+  const firstFeed = await matchingFeeds.first().getAttribute("aria-label");
+  const lastFeed = await matchingFeeds.last().getAttribute("aria-label");
+  const totalFeeds = await matchingFeeds.count();
+  assert.ok(totalFeeds > 1);
+  for (let i = 1; i < totalFeeds; i++) await feedSearch.press("ArrowDown");
+  assert.equal(await at(".multi-options [role=option][data-highlighted]").getAttribute("aria-label"), lastFeed);
+  await feedSearch.press("ArrowDown");
+  assert.equal(await at(".multi-options [role=option][data-highlighted]").getAttribute("aria-label"), firstFeed);
   await closeMulti();
   assert.match(await multi.innerText(), /Social networks/);
   await button("Cancel");

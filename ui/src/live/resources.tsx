@@ -1,3 +1,4 @@
+import type { MouseEvent as ReactMouseEvent } from "react";
 import { ArrowUpRight, Layers, Radar, Router, ScrollText, X } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import { useEdges, useEdgeStatus } from "@/api/queries/edges";
@@ -10,6 +11,7 @@ import {
   FactList,
   Identity,
   LinkRow,
+  ListSearch,
   Note,
   QuickActions,
   Section,
@@ -17,7 +19,7 @@ import {
   UnavailableAction,
   type FactRow,
 } from "../../console/primitives";
-import { fmt, pages, type Go, type LinkProps, type Page } from "../../console/routes";
+import { bundlePurpose, fmt, lowerLabel, pages, type Go, type LinkProps, type Page } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 
 function connectionBadgeTone(tone: string): string {
@@ -26,18 +28,50 @@ function connectionBadgeTone(tone: string): string {
   return "amber";
 }
 
+function shouldSelectLiveRow(event: ReactMouseEvent<HTMLTableRowElement>): boolean {
+  if (!(event.target instanceof Element)) return true;
+  return event.currentTarget.contains(event.target) && !event.target.closest("a, button");
+}
+
+function liveListCount(shown: number, total: number, singular: string, plural: string): string {
+  if (shown === total) {
+    return `Showing ${fmt(total)} ${total === 1 ? singular : plural} (read-only)`;
+  }
+  return `Showing ${fmt(shown)} of ${fmt(total)} ${plural} (read-only)`;
+}
+
 export function LiveEdgesPage({
   selectedId,
   rowLink,
-}: {
+  selectRow,
+  search,
+  onSearchChange,
+}: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
-}) {
+  selectRow: (id: string) => void;
+  search: string;
+  onSearchChange: (next: string) => void;
+}>) {
   const edgesQuery = useEdges();
   const edges = edgesQuery.data ?? [];
+  const needle = search.trim().toLowerCase();
+  const visible = needle
+    ? edges.filter((e) => {
+        const conn = connectionWords(e.status?.online, e.status?.last_seen);
+        return [e.name, e.id, conn.word].some((v) => typeof v === "string" && v.toLowerCase().includes(needle));
+      })
+    : edges;
 
   return (
     <>
+      <div className="log-tools">
+        <ListSearch
+          label={"Search " + lowerLabel(pages.unifi)}
+          value={search}
+          onChange={(e) => onSearchChange(e.target.value)}
+        />
+      </div>
       {edgesQuery.error && (
         <div className="log-gap" role="alert">
           <Note severity="critical" title="Could not load gateways">
@@ -60,11 +94,17 @@ export function LiveEdgesPage({
             </tr>
           </thead>
           <tbody>
-            {edges.map((e) => {
+            {visible.map((e) => {
               const id = e.id ?? "";
               const conn = connectionWords(e.status?.online, e.status?.last_seen);
               return (
-                <tr key={id} aria-selected={selectedId === id || undefined}>
+                <tr
+                  key={id}
+                  aria-selected={selectedId === id || undefined}
+                  onClick={(event) => {
+                    if (shouldSelectLiveRow(event)) selectRow(id);
+                  }}
+                >
                   <td>
                     <a className="row-link" {...rowLink(id)}>
                       <Router size={16} />
@@ -74,21 +114,19 @@ export function LiveEdgesPage({
                   <td>
                     <State tone={connectionBadgeTone(conn.tone)}>{conn.word}</State>
                   </td>
-                  <td>{relativeTime(e.status?.last_seen)}</td>
+                  <td>{relativeTime(e.status?.last_seen, undefined, { inline: true })}</td>
                 </tr>
               );
             })}
           </tbody>
         </table>
         {edgesQuery.isPending && <p className="log-empty">Loading gateways…</p>}
-        {!edgesQuery.isPending && !edgesQuery.error && edges.length === 0 && (
-          <p className="log-empty">No gateways registered.</p>
+        {!edgesQuery.isPending && !edgesQuery.error && visible.length === 0 && (
+          <p className="log-empty">{edges.length > 0 ? "No matching UniFi devices." : "No gateways registered."}</p>
         )}
       </div>
       <footer className="live-pager">
-        <output>
-          Showing {fmt(edges.length)} {edges.length === 1 ? "gateway" : "gateways"} (read-only)
-        </output>
+        <output>{liveListCount(visible.length, edges.length, "gateway", "gateways")}</output>
       </footer>
     </>
   );
@@ -252,17 +290,38 @@ export function LiveEdgeInspector({ edgeId, go, dismiss }: { edgeId: string; go:
 export function LiveBundlesPage({
   selectedId,
   rowLink,
-}: {
+  selectRow,
+  search,
+  onSearchChange,
+}: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
-}) {
+  selectRow: (id: string) => void;
+  search: string;
+  onSearchChange: (next: string) => void;
+}>) {
   const bundlesQuery = useEntities("bundles");
   const statusesQuery = useBundleStatuses();
   const bundles = bundlesQuery.data ?? [];
   const statuses = new Map((statusesQuery.data ?? []).map((s) => [s.bundle, s]));
+  const needle = search.trim().toLowerCase();
+  const visible = needle
+    ? bundles.filter((b) => {
+        const id = b.id ?? "";
+        const st = statuses.get(id);
+        return [b.name, id, b.purpose, st?.status].some((v) => typeof v === "string" && v.toLowerCase().includes(needle));
+      })
+    : bundles;
 
   return (
     <>
+      <div className="log-tools">
+        <ListSearch
+          label={"Search " + lowerLabel(pages.bundles)}
+          value={search}
+          onChange={(e) => onSearchChange(e.target.value)}
+        />
+      </div>
       {bundlesQuery.error && (
         <div className="log-gap" role="alert">
           <Note severity="critical" title="Could not load bundles">
@@ -285,11 +344,17 @@ export function LiveBundlesPage({
             </tr>
           </thead>
           <tbody>
-            {bundles.map((b) => {
+            {visible.map((b) => {
               const id = b.id ?? "";
               const st = statuses.get(id);
               return (
-                <tr key={id} aria-selected={selectedId === id || undefined}>
+                <tr
+                  key={id}
+                  aria-selected={selectedId === id || undefined}
+                  onClick={(event) => {
+                    if (shouldSelectLiveRow(event)) selectRow(id);
+                  }}
+                >
                   <td>
                     <a className="row-link" {...rowLink(id)}>
                       <Layers size={16} />
@@ -304,14 +369,12 @@ export function LiveBundlesPage({
           </tbody>
         </table>
         {bundlesQuery.isPending && <p className="log-empty">Loading bundles…</p>}
-        {!bundlesQuery.isPending && !bundlesQuery.error && bundles.length === 0 && (
-          <p className="log-empty">No bundles configured.</p>
+        {!bundlesQuery.isPending && !bundlesQuery.error && visible.length === 0 && (
+          <p className="log-empty">{bundles.length > 0 ? "No matching bundles." : "No bundles configured."}</p>
         )}
       </div>
       <footer className="live-pager">
-        <output>
-          Showing {fmt(bundles.length)} {bundles.length === 1 ? "bundle" : "bundles"} (read-only)
-        </output>
+        <output>{liveListCount(visible.length, bundles.length, "bundle", "bundles")}</output>
       </footer>
     </>
   );
@@ -369,8 +432,8 @@ function BundleInspectorBody({
           <p>{errorMessage(error)}</p>
         </Note>
       )}
-      <Identity icon={<Layers size={22} />} title={escapeControl(bundle.name || bundleId)}>
-        <span>{escapeControl(bundle.purpose ?? "block")}</span>
+      <Identity icon={<Layers size={22} />} title={`${bundlePurpose(bundle.purpose)} bundle`}>
+        <span>{escapeControl(bundle.name || bundleId)}</span>
         {status && <> · {escapeControl(status.status)}</>}
       </Identity>
       <Section title="Bundle details">
@@ -429,15 +492,34 @@ export function LiveBundleInspector({ bundleId, dismiss }: { bundleId: string; d
 export function LiveLookupsPage({
   selectedId,
   rowLink,
-}: {
+  selectRow,
+  search,
+  onSearchChange,
+}: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
-}) {
+  selectRow: (id: string) => void;
+  search: string;
+  onSearchChange: (next: string) => void;
+}>) {
   const providersQuery = useEntities("lookup-providers");
   const providers = providersQuery.data ?? [];
+  const needle = search.trim().toLowerCase();
+  const visible = needle
+    ? providers.filter((p) =>
+        [p.name, p.id, p.module, p.category].some((v) => typeof v === "string" && v.toLowerCase().includes(needle)),
+      )
+    : providers;
 
   return (
     <>
+      <div className="log-tools">
+        <ListSearch
+          label={"Search " + lowerLabel(pages.lookups)}
+          value={search}
+          onChange={(e) => onSearchChange(e.target.value)}
+        />
+      </div>
       {providersQuery.error && (
         <div className="log-gap" role="alert">
           <Note severity="critical" title="Could not load lookup providers">
@@ -460,10 +542,16 @@ export function LiveLookupsPage({
             </tr>
           </thead>
           <tbody>
-            {providers.map((p) => {
+            {visible.map((p) => {
               const id = p.id ?? "";
               return (
-                <tr key={id} aria-selected={selectedId === id || undefined}>
+                <tr
+                  key={id}
+                  aria-selected={selectedId === id || undefined}
+                  onClick={(event) => {
+                    if (shouldSelectLiveRow(event)) selectRow(id);
+                  }}
+                >
                   <td>
                     <a className="row-link" {...rowLink(id)}>
                       <Radar size={16} />
@@ -478,14 +566,14 @@ export function LiveLookupsPage({
           </tbody>
         </table>
         {providersQuery.isPending && <p className="log-empty">Loading lookup providers…</p>}
-        {!providersQuery.isPending && !providersQuery.error && providers.length === 0 && (
-          <p className="log-empty">No lookup providers configured.</p>
+        {!providersQuery.isPending && !providersQuery.error && visible.length === 0 && (
+          <p className="log-empty">
+            {providers.length > 0 ? "No matching lookup providers." : "No lookup providers configured."}
+          </p>
         )}
       </div>
       <footer className="live-pager">
-        <output>
-          Showing {fmt(providers.length)} {providers.length === 1 ? "provider" : "providers"} (read-only)
-        </output>
+        <output>{liveListCount(visible.length, providers.length, "provider", "providers")}</output>
       </footer>
     </>
   );

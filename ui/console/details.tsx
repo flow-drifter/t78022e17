@@ -57,8 +57,8 @@ import {
   Outcome,
   Panels,
   ProfileLabel,
+  ProfileList,
   profileOptions,
-  profileChips,
   QueryList,
   Section,
   State,
@@ -241,7 +241,7 @@ function TrialSummary({ p, ctx, logs }: { p: Profile; ctx: DetailProps; logs: Lo
   const promoteDetails = target ? (
     <>
       <p>Add missing feeds to {target.name}. Existing feed settings stay unchanged.</p>
-      <FactList rows={[{ label: "Used by", value: profileChips(ctx.data, affected, "Profiles using " + target.name) }]} />
+      <FactList rows={[{ label: "Used by", value: <ProfileList data={ctx.data} ids={affected.map((p) => p.id)} label={"Profiles using " + target.name} empty="No profiles" /> }]} />
     </>
   ) : (
     <p>Keep this bundle and enable blocking for {p.name}.</p>
@@ -371,9 +371,9 @@ function Trend({ f }: { f: Feed }) {
     >
       <ChangeChart key={days} series={series} label={`Illustrative changes over ${days} days`} />
       <div className="ticks">
-        <span>{timestamp(start.time, day(start.time))}</span>
-        <span>{timestamp(middle.time, day(middle.time))}</span>
-        <span>{timestamp(end.time, "Today")}</span>
+        <span>{timestamp(start.time, day(start.time), { inline: true })}</span>
+        <span>{timestamp(middle.time, day(middle.time), { inline: true })}</span>
+        <span>{timestamp(end.time, "Today", { inline: true })}</span>
       </div>
       <p>Illustrative daily history for this design. The current total comes from the demo.</p>
     </Section>
@@ -643,7 +643,10 @@ export function BundleDetails({ b, ctx }: { b: Bundle; ctx: DetailProps }) {
           {
             label: "Overview",
             content: <>
-              <Identity icon={<div className="emblem"><icons.bundles /></div>}>
+              <Identity
+                icon={<div className="emblem"><icons.bundles /></div>}
+                title={b.trial_profile ? "Trial bundle" : purpose(b.purpose) + " bundle"}
+              >
                 <State tone={status.tone}>{status.label}</State>
                 {b.build.built_at && (
                   <span>
@@ -654,7 +657,7 @@ export function BundleDetails({ b, ctx }: { b: Bundle; ctx: DetailProps }) {
                 )}
               </Identity>
               {b.build.error && <Note severity="warning">{escapeControl(b.build.error)}</Note>}
-              <Section title="Latest build" action={<small>{purpose(b.purpose)}</small>}>
+              <Section title="Latest build" action={b.trial_profile ? <small>{purpose(b.purpose)}</small> : undefined}>
                 <BundleBuildSummary b={b} />
                 {(b.suricata_rules !== undefined || b.rulesUrl) && (
                   <a className="text-link" {...go.link("ids", b.id)}>

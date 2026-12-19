@@ -52,7 +52,7 @@ export function CorePerformance({ chart, intervals }: { chart: Chart; intervals:
   });
   return <ResourceCharts points={points} host="Host" ticks={
     <div className="ticks">{[points[0]?.time, points.at(-1)?.end].map((t) =>
-      t != null && <span key={t}>{timestamp(t, windowTime(t))}</span>)}</div>
+      t != null && <span key={t}>{timestamp(t, windowTime(t), { inline: true })}</span>)}</div>
   } />;
 }
 
@@ -83,7 +83,7 @@ export function EdgePerformance({ edge, demo, range }: {
   const count = points.reduce((n, p) => p.hits == null || p.misses == null ? n : n + p.hits + p.misses, 0);
   const hits = points.reduce((n, p) => p.misses == null ? n : n + (p.hits ?? 0), 0);
   const tick = tickTime(range);
-  const ticks = <div className="ticks">{timestamp(start, tick(start))}{timestamp(end, tick(end))}</div>;
+  const ticks = <div className="ticks">{timestamp(start, tick(start), { inline: true })}{timestamp(end, tick(end), { inline: true })}</div>;
   const last = points.findLast((point) => point.latency != null);
   const metric = tail ? "99th percentile" : "Median";
   return <>

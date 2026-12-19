@@ -1387,6 +1387,9 @@ function CatalogOverview({ page, item, ctx }: Props) {
             </div>
           ))}
           {item.values.roots === "Yes" && <p>{rootsNote}</p>}
+          {typeof item.values.updated === "string" && item.values.updated && (
+            <FactList rows={[{ label: "Updated", value: updatedLabel }]} />
+          )}
         </Section>
       )}
       <Section title="Usage">

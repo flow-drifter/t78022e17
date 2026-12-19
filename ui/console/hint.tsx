@@ -1,4 +1,5 @@
-import { useId, type ReactElement, type ReactNode } from "react";
+import { useId, useState, type ReactElement, type ReactNode } from "react";
+import { Popover } from "@base-ui/react/popover";
 import { Tooltip } from "@base-ui/react/tooltip";
 
 export function ActionHint({
@@ -23,5 +24,40 @@ export function ActionHint({
         </Tooltip.Positioner>
       </Tooltip.Portal>
     </Tooltip.Root>
+  );
+}
+
+export function TouchHint({
+  hint,
+  children,
+}: Readonly<{
+  hint: ReactNode;
+  children: ReactElement;
+}>) {
+  const description = useId();
+  const [open, setOpen] = useState(false);
+  if (!hint) return children;
+  return (
+    <Popover.Root modal={false} open={open} onOpenChange={setOpen}>
+      <Popover.Trigger
+        openOnHover
+        delay={200}
+        closeDelay={0}
+        aria-haspopup={false}
+        aria-describedby={open ? description : undefined}
+        onFocus={(e) => {
+          if (e.currentTarget.matches(":focus-visible")) setOpen(true);
+        }}
+        onBlur={() => setOpen(false)}
+        render={children}
+      />
+      <Popover.Portal>
+        <Popover.Positioner className="action-hint" side="bottom" align="center" sideOffset={6} collisionPadding={10}>
+          <Popover.Popup id={description} role="tooltip" className="popup action-description" initialFocus={false}>
+            {hint}
+          </Popover.Popup>
+        </Popover.Positioner>
+      </Popover.Portal>
+    </Popover.Root>
   );
 }

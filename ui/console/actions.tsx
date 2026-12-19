@@ -13,7 +13,7 @@ import { feedCategories, usesReference } from "./safety";
 import { acceptsFeed, formatNames, formatOptions, exampleRule, importedSource, parseList, downloadList } from "./feed-files";
 import { slugFromName } from "../src/lib/ids";
 import type { BundleFeed, Category, FeedFormat, BundlePurpose } from "../src/api/schema";
-import { useContext, useEffect, useId, useState, type ReactNode } from "react";
+import { useContext, useEffect, useId, useState, type ComponentProps, type ReactNode } from "react";
 import { Combobox } from "@base-ui/react/combobox";
 import { Dialog } from "@base-ui/react/dialog";
 import { COLOURS, nextColour, trialChoices, valuesOf, type ProfileColour } from "../src/features/profiles/model";
@@ -24,6 +24,7 @@ import {
   feedCount,
   fmt,
   countLabel,
+  lowerLabel,
   publishesIds,
   profileBundles,
   type Feed,
@@ -802,7 +803,7 @@ function MembershipSelectionChips({
   return (
     <>
       {" "}
-      {!chosen.length && <span className="muted">Select {title.toLowerCase()}</span>}
+      {!chosen.length && <span className="muted">Select {lowerLabel(title)}</span>}
       {shown.map((o) => (
         <span className="choice-tag" key={o.id} title={o.name}>
           {o.icon}
@@ -821,6 +822,22 @@ function MembershipSelectionChips({
       )}
     </>
   );
+}
+
+function handleSingleMatchEnter(
+  e: Parameters<NonNullable<ComponentProps<typeof Combobox.Input>["onKeyDown"]>>[0],
+  filtered: string[],
+  selected: string[],
+  select: (ids: string[]) => void,
+) {
+  if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
+  if (e.currentTarget.getAttribute("aria-activedescendant")) return;
+  e.preventDefault();
+  e.preventBaseUIHandler();
+  if (filtered.length === 1 && filtered[0]) {
+    const only = filtered[0];
+    select(selected.includes(only) ? selected.filter((v) => v !== only) : [...selected, only]);
+  }
 }
 
 export function MembershipChoices({
@@ -846,12 +863,18 @@ export function MembershipChoices({
 }) {
   const [expanded, expand] = useState(false);
   const byId = new Map(options.map((o) => [o.id, o]));
-  const searchLabel = "Search " + title.toLowerCase();
+  const lowerTitle = lowerLabel(title);
+  const searchLabel = "Search " + lowerTitle;
   // Put existing selections first when opening, then keep the rows still while picking.
   const [snapshot, pin] = useState<Set<string>>();
   const pinned = snapshot ?? new Set(selected);
   const [search, setSearch] = useState("");
   const items = options.map((o) => o.id).sort((a, b) => Number(pinned.has(b)) - Number(pinned.has(a)));
+  const matches = (id: string, query: string) => {
+    const o = byId.get(id);
+    return [o?.name, id, o?.meta].join(" ").toLowerCase().includes(query.trim().toLowerCase());
+  };
+  const filtered = search.trim() ? items.filter((id) => matches(id, search)) : items;
   const chosen = selected.flatMap((id) => byId.get(id) ?? []);
   // Keep space for an identifiable name when labels are long or include icons.
   const limit = membershipDisplayLimit(showAll, chosen);
@@ -860,6 +883,7 @@ export function MembershipChoices({
       <Combobox.Root
         multiple
         modal={false}
+        autoHighlight
         items={items}
         value={selected}
         onValueChange={select}
@@ -872,10 +896,7 @@ export function MembershipChoices({
           if (!details.isItemPress) setSearch(value);
         }}
         itemToStringLabel={(id) => byId.get(id)?.name ?? id}
-        filter={(id, query) => {
-          const o = byId.get(id);
-          return [o?.name, id, o?.meta].join(" ").toLowerCase().includes(query.trim().toLowerCase());
-        }}
+        filter={matches}
       >
         <div className="choice multi-choice" data-label={title}>
           <span className={showAll || expanded ? "chips" : "chips collapsed"}>
@@ -901,9 +922,14 @@ export function MembershipChoices({
             <Combobox.Popup className="popup choices multi-options">
               <label className="source-search">
                 <Search />
-                <Combobox.Input type="search" aria-label={searchLabel} placeholder={searchLabel} />
+                <Combobox.Input
+                  type="search"
+                  aria-label={searchLabel}
+                  placeholder={searchLabel}
+                  onKeyDown={(e) => handleSingleMatchEnter(e, filtered, selected, select)}
+                />
               </label>
-              <Combobox.Empty>No matching {title.toLowerCase()}</Combobox.Empty>
+              <Combobox.Empty>No matching {lowerTitle}</Combobox.Empty>
               <Combobox.List aria-label={title}>
                 {(id: string) => {
                   const o = byId.get(id);
@@ -1189,6 +1215,7 @@ function ProfileDnsSection({
           Upstream group
           <Choice
             label="Upstream group"
+            inherited="Select a group"
             create={{ page: "groups", open: ctx.createDependency }}
             value={upstream}
             options={ctx.data.groups.map((g) => ({ value: g.id, label: g.name }))}

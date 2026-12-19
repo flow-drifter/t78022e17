@@ -49,7 +49,7 @@ function checkOutcomeLabel(last: CheckView | undefined, failed: boolean, failure
 export function FeedHistory({ demo, feed }: { demo: Session; feed: Feed }) {
   const rows = demo.feedUpdates(feed);
   if (!rows.length) return null;
-  return <SettingsGroup title="Recent updates" summary={relativeTime(rows[0]?.updated_at)} icon={RotateCcwClock}>
+  return <SettingsGroup title="Recent updates" summary={relativeTime(rows[0]?.updated_at, undefined, { inline: true })} icon={RotateCcwClock}>
     <HistoryList key={rows[0]?.id} rows={rows} noun="updates" render={(row) => {
       const status = row.resolution?.how ?? row.status;
       const label = updateStatusLabel(status);

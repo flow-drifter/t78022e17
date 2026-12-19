@@ -180,29 +180,89 @@ export function GatewayLabel({ data, edge, go }: { data: Data; edge: string; go?
   return gateway ? <DeviceLabel device={gateway} go={go} /> : data.edge(edge);
 }
 
-function ProfileChoices({ data, profiles }: { data: Data; profiles: { id?: string }[] }) {
+function ProfileChoices({ data, ids, go }: Readonly<{ data: Data; ids: string[]; go?: Go }>) {
   const [search, setSearch] = useState("");
   const term = search.trim().toLowerCase();
-  const ids = new Set(profiles.map((p) => p.id));
-  const visible = data.profiles.filter((p) => ids.has(p.id) && p.name.toLowerCase().includes(term));
-  return <>
-    {profiles.length > 10 && <ListSearch label="Search profiles" value={search} onChange={(e) => setSearch(e.target.value)} />}
-    <div className="scope-profiles">
-      {visible.map((p) => <ProfileLabel key={p.id} id={p.id} data={data} />)}
-      {!visible.length && <p>No matching profiles</p>}
-    </div>
-  </>;
+  const items = ids.flatMap((id) => data.profiles.find((p) => p.id === id) ?? []);
+  const visible = term
+    ? items.filter((p) => [p.name, p.id, p.dns_name].join(" ").toLowerCase().includes(term))
+    : items;
+  return (
+    <>
+      {items.length > 6 && <ListSearch label="Filter profiles" value={search} onChange={(e) => setSearch(e.target.value)} />}
+      <div className="scope-profiles">
+        {visible.map((p) => <ProfileLabel key={p.id} id={p.id} data={data} go={go} />)}
+        {!visible.length && <p>No matching profiles</p>}
+      </div>
+    </>
+  );
 }
 
-export function profileChips(data: Data, profiles: { id?: string }[], label: string) {
-  if (!profiles.length) return "No profiles";
-  return profiles.length <= 3 ? (
-    <span className="chips">{profiles.map((p) => <ProfileLabel key={p.id} id={p.id} data={data} />)}</span>
-  ) : (
-    <Pop label={label} buttonClass="text-link"
-      trigger={<>{profiles.length} profiles <ChevronDown size={14} aria-hidden /></>}>
-      <ProfileChoices data={data} profiles={profiles} />
-    </Pop>
+export function ProfileList({
+  data,
+  ids,
+  label,
+  go,
+  empty = "None",
+  limit = 3,
+  preview = false,
+  leading,
+}: Readonly<{
+  data: Data;
+  ids: string[];
+  label: string;
+  go?: Go;
+  empty?: ReactNode;
+  limit?: number;
+  preview?: boolean;
+  leading?: ReactNode;
+}>) {
+  if (!ids.length) return leading ? <div className="chips">{leading}</div> : empty;
+  const overflow = ids.length > limit;
+  if (preview) {
+    return (
+      <div className="chips">
+        {leading}
+        {ids.slice(0, limit).map((id) => (
+          <ProfileLabel key={id} id={id} data={data} go={go} />
+        ))}
+        {overflow && (
+          <Pop
+            label={label}
+            triggerLabel={`+${ids.length - limit} more, ${label}`}
+            buttonClass="text-link"
+            trigger={<>+{ids.length - limit} more</>}
+          >
+            <ProfileChoices data={data} ids={ids} go={go} />
+          </Pop>
+        )}
+      </div>
+    );
+  }
+  if (overflow) {
+    const button = (
+      <Pop
+        label={label}
+        triggerLabel={`${ids.length} profiles, ${label}`}
+        buttonClass="text-link"
+        trigger={
+          <>
+            {ids.length} profiles <ChevronDown size={14} aria-hidden />
+          </>
+        }
+      >
+        <ProfileChoices data={data} ids={ids} go={go} />
+      </Pop>
+    );
+    return leading ? <span className="chips">{leading}{button}</span> : button;
+  }
+  return (
+    <span className="chips">
+      {leading}
+      {ids.map((id) => (
+        <ProfileLabel key={id} id={id} data={data} go={go} />
+      ))}
+    </span>
   );
 }
 
@@ -754,9 +814,9 @@ export function Activity(props: ActivityProps) {
     <div className={range.hours ? "ticks" : "ticks zoomed"}>
       {[0, 1, 2, 3].map((i) => {
         const pt = required(points[(i * points.length) / 4], "chart point");
-        return <span key={i}>{timestamp(pt.time, time(pt.time))}</span>;
+        return <span key={i}>{timestamp(pt.time, time(pt.time), { inline: true })}</span>;
       })}
-      <span>{timestamp(range.to, range.hours ? "Now" : time(range.to))}</span>
+      <span>{timestamp(range.to, range.hours ? "Now" : time(range.to), { inline: true })}</span>
     </div>
   );
   if (timeline) {
@@ -792,7 +852,7 @@ export function QueryList({ data, logs, go, scope }: { data: Data; logs: Log[]; 
           label={
             <>
               <span className="domain">{data.display(l.qname)}</span>
-              <small className="query-stamp">{timestamp(l.ts)}</small>
+              <small className="query-stamp">{timestamp(l.ts, undefined, { inline: true })}</small>
             </>
           }
           meta={<Outcome l={l} />}

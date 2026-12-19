@@ -2,7 +2,7 @@ import { timestamp } from "./time";
 import { CheckResults } from "./checks";
 import { escapeControl } from "../src/lib/text";
 import { useState } from "react";
-import { ChevronDown, Funnel, RefreshCw, Search, X } from "lucide-react";
+import { ChevronDown, Funnel, RefreshCw, X } from "lucide-react";
 import type { FeedFormat } from "../src/api/schema";
 import { acceptsFeed, formatNames, formatOptions } from "./feed-files";
 import { globMatches } from "../demo/lists";
@@ -11,7 +11,7 @@ import { providerFailure, profileBundles } from "./model";
 import type { Entry } from "./catalog";
 import type { DetailProps } from "./inventory";
 import { ActionHint, QuickActions } from "./actions";
-import { AlertLink, Choice, Note, Pop } from "./shared";
+import { AlertLink, Choice, ListSearch, Note, Pop } from "./shared";
 import { DataTable, FilterPanel, SelectPage, limit, toggle } from "./table";
 
 type Props = { item: Entry; ctx: DetailProps };
@@ -294,19 +294,15 @@ export function ProviderFiles(props: Props & { editing: boolean }) {
   return (
     <div className="feed-records provider-files">
       <div className="record-tools">
-        <label className="source-search">
-          <Search />
-          <input
-            type="search"
-            aria-label="Search files"
-            placeholder={paths.length ? "Search files" : "Search files or folders"}
-            value={q}
-            onChange={(e) => {
-              search(e.target.value);
-              page(0);
-            }}
-          />
-        </label>
+        <ListSearch
+          label="Search files"
+          placeholder={paths.length ? "Search files" : "Search files or folders"}
+          value={q}
+          onChange={(e) => {
+            search(e.target.value);
+            page(0);
+          }}
+        />
         {!!paths.length && (
           <button
             className="text-link"

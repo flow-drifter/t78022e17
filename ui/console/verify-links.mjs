@@ -20,8 +20,12 @@ try {
     ["networks", "Guest", "Assigned", "profile=guests"],
     ["clients", "Family", "Online", "profile=kids"],
     ["unifi", "Home", "Gateways", "type=Gateway"],
+    ["alerts", "living-room-tv", "Open", "type=security"],
+    ["feeds", "HaGeZi", "Provider", "category=privacy"],
+    ["bundles", "Common", "Block", "feed=hagezi-pro"],
   ]) {
     await show(list + "?q=" + term + "&" + filter);
+    assert.equal(await at('.navlink[href="#' + list + '"]').getAttribute("aria-current"), "page");
     await at(".segments button").filter({ hasText: new RegExp("^" + quick) }).click();
     const row = at(".grid tbody tr").first();
     const link = row.locator("a").first();
@@ -34,13 +38,147 @@ try {
     assert.equal(params.get(key), value);
     const tab = await openTab(row, { button: "middle", position: { x: 260, y: 16 } });
     assert.equal(tab.url(), base + href);
-    assert.match(await tab.locator(".panel-head").innerText(), new RegExp(term));
+    assert.match(await tab.locator(".inspector").innerText(), new RegExp(term, "i"));
     await tab.getByLabel("Close details").click();
     await tab.getByRole("button", { name: "Clear " + key + " filter" }).waitFor();
     assert.deepEqual(await tab.locator(".grid tbody td:first-child > a").allInnerTexts(), await at(".grid tbody td:first-child > a").allInnerTexts());
     await tab.close();
     assert.equal(await at(".inspector").count(), 0);
   }
+  // Verify management active indicator and pagination across reload, middle-click, selection and Back.
+  await show("providers");
+  assert.equal(await at(".manage-link").getAttribute("aria-current"), "location");
+  assert.equal(await at('.manage-nav a[href="#providers"]').getAttribute("aria-current"), "page");
+  await show("queries");
+  await page.getByRole("button", { name: "Next page", exact: true }).click();
+  await page.waitForURL(/[?&]page=2/);
+  const page2Url = page.url();
+  const page2First = await at(".grid tbody td:first-child > a").first().innerText();
+  await page.reload();
+  assert.equal(page.url(), page2Url);
+  assert.equal(await at(".grid tbody td:first-child > a").first().innerText(), page2First);
+  const page2Tab = await openTab(at(".grid tbody tr").first(), { button: "middle", position: { x: 200, y: 16 } });
+  assert.match(page2Tab.url(), /[?&]page=2/);
+  await page2Tab.getByLabel("Close details").click();
+  assert.match(page2Tab.url(), /[?&]page=2/);
+  await page2Tab.close();
+  await at(".grid tbody td:first-child > a").first().click();
+  await at(".inspector").waitFor();
+  const selectedUrl = page.url();
+  assert.match(selectedUrl, /[?&]page=2/);
+  // Reload and Back preserve both the selected query and its page.
+  await page.reload();
+  assert.equal(page.url(), selectedUrl);
+  assert.equal(await at(".inspector").isVisible(), true);
+  assert.equal(await at(".grid tbody td:first-child > a").first().innerText(), page2First);
+  await page.getByRole("link", { name: "Same name", exact: true }).click();
+  await at(".clear-filter").waitFor();
+  await page.goBack();
+  await page.waitForURL(selectedUrl);
+  assert.equal(await at(".inspector").isVisible(), true);
+  await page.goBack();
+  await page.waitForURL(page2Url);
+  await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+  assert.equal(page.url(), page2Url);
+  assert.equal(await at(".inspector").count(), 0);
+  assert.equal(await at(".grid tbody td:first-child > a").first().innerText(), page2First);
+  // Leaving a paginated list and going Back restores page 2 without a selected row.
+  await at('.navlink[href="#alerts"]').click();
+  await page.waitForURL(/#alerts$/);
+  await page.goBack();
+  await page.waitForURL(page2Url);
+  await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+  assert.equal(page.url(), page2Url);
+  assert.equal(await at(".grid tbody td:first-child > a").first().innerText(), page2First);
+  // Reloading or middle-clicking a page-2 selection from a locally sorted view shows the row's restored page.
+  await show("queries");
+  const defaultPage1Hrefs = new Set(
+    await at(".grid tbody td:first-child > a").evaluateAll((els) => els.map((a) => a.getAttribute("href")?.split("?")[0])),
+  );
+  await at(".grid thead th").first().getByRole("button").click();
+  await page.getByRole("button", { name: "Next page", exact: true }).click();
+  await page.waitForURL(/[?&]page=2/);
+  const sortedPage2Hrefs = await at(".grid tbody td:first-child > a").evaluateAll((els) =>
+    els.map((a) => a.getAttribute("href")?.split("?")[0]),
+  );
+  const movedIndex = sortedPage2Hrefs.findIndex((href) => defaultPage1Hrefs.has(href));
+  assert.ok(movedIndex >= 0);
+  const movedHref = sortedPage2Hrefs[movedIndex];
+  const movedRow = at(".grid tbody tr").nth(movedIndex);
+  const movedTab = await openTab(movedRow, { button: "middle", position: { x: 200, y: 16 } });
+  assert.equal(await movedTab.locator(".inspector").isVisible(), true);
+  assert.equal(await movedTab.locator(".grid tbody tr[aria-selected=true]").count(), 1);
+  assert.equal(
+    (await movedTab.locator(".grid tbody tr[aria-selected=true] td:first-child > a").getAttribute("href"))?.split("?")[0],
+    movedHref,
+  );
+  await movedTab.close();
+  await movedRow.locator("td:first-child > a").click();
+  await at(".inspector").waitFor();
+  assert.match(page.url(), /[?&]page=2/);
+  await page.reload();
+  await at(".inspector").waitFor();
+  assert.equal(await at(".grid tbody tr[aria-selected=true]").count(), 1);
+  assert.equal(
+    (await at(".grid tbody tr[aria-selected=true] td:first-child > a").getAttribute("href"))?.split("?")[0],
+    movedHref,
+  );
+  await page.getByLabel("Close details").click();
+  assert.equal(await at(".inspector").count(), 0);
+  const restoredHrefs = await at(".grid tbody td:first-child > a").evaluateAll((els) =>
+    els.map((a) => a.getAttribute("href")?.split("?")[0]),
+  );
+  assert.ok(restoredHrefs.includes(movedHref));
+  // External page resets (Follow, active nav link, time range) clear manual page state and return to page 1.
+  await show("queries");
+  const page1First = await at(".grid tbody td:first-child > a").first().innerText();
+  await page.getByRole("button", { name: "Next page", exact: true }).click();
+  await page.waitForURL(/[?&]page=2/);
+  assert.notEqual(await at(".grid tbody td:first-child > a").first().innerText(), page1First);
+  await at('.navlink[href^="#queries"]').click();
+  await page.waitForURL((url) => !url.hash.includes("page=2"));
+  assert.equal(await at(".grid tbody td:first-child > a").first().innerText(), page1First);
+  await page.getByRole("button", { name: "Next page", exact: true }).click();
+  await page.waitForURL(/[?&]page=2/);
+  await page.getByRole("switch", { name: "Follow" }).click();
+  await page.waitForURL((url) => !url.hash.includes("page=2"));
+  assert.equal(await at(".grid tbody td:first-child > a").first().innerText(), page1First);
+  await page.getByRole("switch", { name: "Follow" }).click();
+  await page.getByRole("button", { name: "Next page", exact: true }).click();
+  await page.waitForURL(/[?&]page=2/);
+  await page.getByRole("button", { name: "Time range" }).click();
+  await page.getByRole("button", { name: "Last 72 hours", exact: true }).click();
+  await page.waitForURL((url) => !url.hash.includes("page=2"));
+  assert.match(await at(".list-foot").innerText(), /Showing 1–50 of/);
+  // Reverse direction: a sorted page-1 row whose default position is on page 2 syncs ?page=2 on reload.
+  await show("queries");
+  const defaultPage1Set = new Set(
+    await at(".grid tbody td:first-child > a").evaluateAll((els) => els.map((a) => a.getAttribute("href")?.split("?")[0])),
+  );
+  await at(".grid thead th").first().getByRole("button").click();
+  const sortedPage1Hrefs = await at(".grid tbody td:first-child > a").evaluateAll((els) =>
+    els.map((a) => a.getAttribute("href")?.split("?")[0]),
+  );
+  const reverseIndex = sortedPage1Hrefs.findIndex((href) => !defaultPage1Set.has(href));
+  assert.ok(reverseIndex >= 0);
+  const reverseHref = sortedPage1Hrefs[reverseIndex];
+  await at(".grid tbody tr").nth(reverseIndex).locator("td:first-child > a").click();
+  await at(".inspector").waitFor();
+  assert.doesNotMatch(page.url(), /[?&]page=/);
+  await page.reload();
+  await at(".inspector").waitFor();
+  await page.waitForURL(/[?&]page=/);
+  assert.equal(
+    (await at(".grid tbody tr[aria-selected=true] td:first-child > a").getAttribute("href"))?.split("?")[0],
+    reverseHref,
+  );
+  await page.getByLabel("Close details").click();
+  assert.equal(await at(".inspector").count(), 0);
+  const reverseRestoredHrefs = await at(".grid tbody td:first-child > a").evaluateAll((els) =>
+    els.map((a) => a.getAttribute("href")?.split("?")[0]),
+  );
+  assert.ok(reverseRestoredHrefs.includes(reverseHref));
+  await show("unifi");
   await at(".grid tbody a").first().click();
   const settings = page.getByRole("tab", { name: "Settings" });
   const other = await openTab(settings, { modifiers: ["Control"] });

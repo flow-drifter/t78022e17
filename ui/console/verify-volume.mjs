@@ -29,6 +29,8 @@ const result = await build({
             const id = "office-" + String(n).padStart(3, "0");
             state.profiles.push({ ...structuredClone(profile), id, name: "Office DNS profile " + id, dns_name: id });
           }
+          const tv = state.unifi.stations.find((d) => d.name === "Living room TV");
+          if (tv) tv.allowed = [...(tv.allowed ?? []), ...Array.from({ length: 12 }, (_, i) => "office-" + String(i + 1).padStart(3, "0"))];
           for (let n = 1; n <= 250; n++) {
             const id = "list-" + String(n).padStart(3, "0");
             state.feeds.push({ ...structuredClone(feed), id, name: "Supplementary manual feed " + id });
@@ -60,6 +62,20 @@ try {
         for (let n = 1; n < pages; n++) await next.click();
         assert.ok(await next.isDisabled());
         await page.locator("tbody").getByText(route === "profiles" ? /office-060/ : /list-250/).first().waitFor();
+        if (route === "profiles") {
+          await create.click();
+          await page.waitForURL(/#new\/profiles\?page=2/);
+          await page.getByRole("button", { name: "Cancel", exact: true }).click();
+          await page.waitForURL(/#profiles\?page=2/);
+          await page.locator("tbody").getByText(/office-060/).first().waitFor();
+          await page.locator("tbody a").filter({ hasText: /office-060/ }).first().click();
+          await page.waitForURL(/#profiles\/office-060\?page=2/);
+          await page.getByRole("tab", { name: "Settings" }).click();
+          await page.getByRole("link", { name: "Duplicate profile" }).click();
+          await page.waitForURL(/#profiles\/office-060\/duplicate\?page=2/);
+          await page.getByRole("button", { name: "Cancel", exact: true }).click();
+          await page.waitForURL(/#profiles\/office-060\/settings\?page=2/);
+        }
       }
     }
     for (const [route, title] of [["groups/cloudflare", "Usage"], ["bundles/block-common", "Profiles using this bundle"]]) {
@@ -87,8 +103,36 @@ try {
       await options.getByRole("option", { name: new RegExp(id) }).click();
       assert.equal(await search.inputValue(), "list-24");
     }
+    await search.fill("list-250");
+    await search.press("Enter");
+    assert.equal(await options.getByRole("option", { name: /list-250/ }).getAttribute("aria-selected"), "true");
+    await search.fill("list-24");
+    const filteredOptions = options.getByRole("option");
+    const firstOption = await filteredOptions.first().getAttribute("aria-label");
+    const lastOption = await filteredOptions.last().getAttribute("aria-label");
+    const filteredCount = await filteredOptions.count();
+    for (let i = 1; i < filteredCount; i++) await search.press("ArrowDown");
+    assert.equal(await options.locator("[role=option][data-highlighted]").getAttribute("aria-label"), lastOption);
+    await search.press("ArrowDown");
+    assert.equal(await options.locator("[role=option][data-highlighted]").getAttribute("aria-label"), firstOption);
     await page.keyboard.press("Escape");
     await page.getByRole("button", { name: "Cancel", exact: true }).click();
+    // Exercise consolidated ProfileList overflow popover on 50+ profiles.
+    await page.goto(file.href + "#clients");
+    const tvRow = page.locator("tbody tr").filter({ hasText: "Living room TV" });
+    await tvRow.getByRole("button", { name: /^\+\d{1,3} more/ }).click();
+    const filterProfiles = page.getByLabel("Filter profiles", { exact: true });
+    await filterProfiles.click();
+    assert.equal(await page.locator(".inspector").count(), 0);
+    await filterProfiles.fill("office-012");
+    await page.locator(".pop .profile").filter({ hasText: "Office DNS profile office-012" }).waitFor();
+    assert.equal(await page.locator(".inspector").count(), 0);
+    await page.keyboard.press("Escape");
+    await tvRow.locator("a").first().click();
+    await page.locator(".inspector").getByRole("button", { name: /^\d{1,3} profiles/ }).first().click();
+    await page.getByLabel("Filter profiles", { exact: true }).fill("office-012");
+    await page.locator(".pop a").filter({ hasText: "Office DNS profile office-012" }).click();
+    await page.waitForURL(/#profiles\/office-012/);
     await page.goto(file.href + "#feeds");
     await page.getByRole("button", { name: "Filter", exact: true }).click();
     await page.getByLabel("Search feeds", { exact: true }).fill("list-250");
@@ -97,6 +141,10 @@ try {
     await page.keyboard.press("Escape");
     await page.getByRole("button", { name: "Search Picket" }).first().click();
     await page.getByLabel("Search everywhere").fill("Office DNS profile");
+    // Global search keeps all profile matches and "Show matches in Profiles" contiguous.
+    const matchLabels = await page.locator(".matches a small").allInnerTexts();
+    const firstNonProfile = matchLabels.findIndex((label) => label !== "Profiles" && label !== "Filter");
+    assert.ok(firstNonProfile === -1 || matchLabels.slice(firstNonProfile).every((label) => label !== "Profiles"));
     await page.getByRole("link", { name: /Show matches in Profiles/ }).click();
     await page.locator(".list-foot").getByText(/of 60 profiles/).waitFor();
     assert.deepEqual(errors, []);

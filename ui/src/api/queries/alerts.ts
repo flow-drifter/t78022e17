@@ -100,6 +100,18 @@ export function useOpenAlerts(refetchInterval?: number, enabled = true) {
   });
 }
 
+/** All alerts (open and resolved, bounded), for global search. */
+export function useAllAlerts(enabled = true) {
+  return useQuery({
+    enabled,
+    queryKey: qk.alerts({ all: true }),
+    queryFn: ({ signal }) =>
+      fetchAllPages<Alert>((cursor) =>
+        unwrap(client.GET("/api/ui/v1/alerts", { params: { query: { cursor, limit: 500 } }, signal })),
+      ),
+  });
+}
+
 export function useAlertMutation<V>(fn: (v: V) => Promise<unknown>) {
   const qc = useQueryClient();
   return useMutation({

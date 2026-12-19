@@ -13,9 +13,10 @@ import { Dialog } from "@base-ui/react/dialog";
 import { Search, X } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import type { ConnectionState } from "@/api/events";
-import { useOpenAlerts } from "@/api/queries/alerts";
+import { useAllAlerts, useOpenAlerts } from "@/api/queries/alerts";
 import { useEdges } from "@/api/queries/edges";
-import type { Alert, EdgeView } from "@/api/types";
+import { useEntities } from "@/api/queries/entities";
+import type { Alert, BundleDef, EdgeView, LookupProviderDef } from "@/api/types";
 import { escapeControl } from "@/lib/text";
 import { hasDraft, useDiscardPrompt } from "../../console/drafts";
 import { icons } from "../../console/icons";
@@ -28,6 +29,7 @@ import {
   readLiveRoute,
   type Go,
   type LinkProps,
+  type LiveFilters,
   type LiveRoute,
   type Page,
   type SelectTab,
@@ -59,8 +61,10 @@ interface FinderResult {
   page: Page;
   name: string;
   id?: string;
+  search?: string;
   detail: string;
   severity?: "critical" | "warning" | "info";
+  state?: string;
 }
 
 function pageMatchesFinder(page: Page, label: string, needle: string): boolean {
@@ -69,42 +73,95 @@ function pageMatchesFinder(page: Page, label: string, needle: string): boolean {
   return page === "diagnostics" && "logs".includes(needle);
 }
 
-function collectEdgeFinderResults(edges: EdgeView[] | undefined, needle: string, out: FinderResult[]) {
+function capFinderGroup(page: Page, matches: FinderResult[], term: string): FinderResult[] {
+  if (matches.length <= 5) return matches;
+  return [...matches.slice(0, 5), { page, name: "Show matches in " + pages[page], search: term, detail: "Filter" }];
+}
+
+function collectEdgeFinderResults(edges: EdgeView[] | undefined, needle: string, term: string): FinderResult[] {
+  const matches: FinderResult[] = [];
   for (const e of edges ?? []) {
     const id = e.id ?? "";
     const name = e.name || id;
     if (id && (name.toLowerCase().includes(needle) || id.toLowerCase().includes(needle))) {
-      out.push({ page: "unifi", id, name: escapeControl(name), detail: "Gateway" });
+      matches.push({ page: "unifi", id, name: escapeControl(name), detail: "Gateway" });
     }
   }
+  return capFinderGroup("unifi", matches, term);
 }
 
-function collectAlertFinderResults(alerts: Alert[] | undefined, needle: string, out: FinderResult[]) {
+function collectBundleFinderResults(bundles: BundleDef[] | undefined, needle: string, term: string): FinderResult[] {
+  const matches: FinderResult[] = [];
+  for (const b of bundles ?? []) {
+    const id = b.id ?? "";
+    const name = b.name || id;
+    if (id && [name, id, b.purpose].some((v) => typeof v === "string" && v.toLowerCase().includes(needle))) {
+      matches.push({ page: "bundles", id, name: escapeControl(name), detail: "Bundles" });
+    }
+  }
+  return capFinderGroup("bundles", matches, term);
+}
+
+function collectLookupFinderResults(
+  lookups: LookupProviderDef[] | undefined,
+  needle: string,
+  term: string,
+): FinderResult[] {
+  const matches: FinderResult[] = [];
+  for (const p of lookups ?? []) {
+    const id = p.id ?? "";
+    const name = p.name || id;
+    if (id && [name, id, p.module, p.category].some((v) => typeof v === "string" && v.toLowerCase().includes(needle))) {
+      matches.push({ page: "lookups", id, name: escapeControl(name), detail: "Lookup providers" });
+    }
+  }
+  return capFinderGroup("lookups", matches, term);
+}
+
+function collectAlertFinderResults(alerts: Alert[] | undefined, needle: string, term: string): FinderResult[] {
+  const matches: FinderResult[] = [];
   for (const a of alerts ?? []) {
-    if (!a.title.toLowerCase().includes(needle) && !a.kind.toLowerCase().includes(needle)) continue;
+    const fields = [String(a.id), a.title, a.kind, a.area, a.severity];
+    if (!fields.some((v) => v.toLowerCase().includes(needle))) continue;
     const severity = a.severity === "critical" || a.severity === "warning" ? a.severity : "info";
-    out.push({
+    matches.push({
       page: "alerts",
       id: String(a.id),
       name: escapeControl(a.title),
-      detail: "Open alert",
+      detail: a.state === "open" ? "Open alert" : "Resolved alert",
       severity,
+      state: a.state,
     });
   }
+  const ordered = matches.toSorted((a, b) => Number(b.state === "open") - Number(a.state === "open"));
+  return capFinderGroup("alerts", ordered, term);
 }
 
-function buildFinderResults(needle: string, edges: EdgeView[] | undefined, alerts: Alert[] | undefined): FinderResult[] {
-  const out: FinderResult[] = [];
+function buildFinderResults(
+  term: string,
+  edges: EdgeView[] | undefined,
+  bundles: BundleDef[] | undefined,
+  lookups: LookupProviderDef[] | undefined,
+  alerts: Alert[] | undefined,
+): FinderResult[] {
+  const trimmed = term.trim();
+  const needle = trimmed.toLowerCase();
+  const pageHits: FinderResult[] = [];
   for (const [key, label] of Object.entries(pages)) {
     const page = key as Page;
     if (pageMatchesFinder(page, label, needle)) {
-      out.push({ page, name: label, detail: "Page" });
+      pageHits.push({ page, name: label, detail: "Page" });
     }
   }
-  if (!needle) return out.slice(0, 40);
-  collectEdgeFinderResults(edges, needle, out);
-  collectAlertFinderResults(alerts, needle, out);
-  return out.slice(0, 40);
+  if (!needle) return pageHits.slice(0, 40);
+  const groups = [
+    pageHits,
+    collectEdgeFinderResults(edges, needle, trimmed),
+    collectBundleFinderResults(bundles, needle, trimmed),
+    collectLookupFinderResults(lookups, needle, trimmed),
+    collectAlertFinderResults(alerts, needle, trimmed),
+  ];
+  return groups.flat().slice(0, 40);
 }
 
 function moveFinderFocus(e: ReactKeyboardEvent<HTMLAnchorElement>, input: HTMLInputElement | null) {
@@ -135,32 +192,37 @@ function LiveFinderRow({
   result,
   go,
   onKeyDown,
-}: {
+}: Readonly<{
   result: FinderResult;
   go: Go;
   onKeyDown: (e: ReactKeyboardEvent<HTMLAnchorElement>) => void;
-}) {
+}>) {
   const Icon = icons[result.page];
-  const linkProps = go.link(result.page, result.id);
+  const linkProps = go.link(result.page, result.id, result.search);
   return (
     <a href={linkProps.href} onClick={linkProps.onClick} onKeyDown={onKeyDown}>
-      {result.severity ? <AlertIcon severity={result.severity} state="open" size={16} /> : <Icon size={16} />}
+      {result.severity ? (
+        <AlertIcon severity={result.severity} state={result.state ?? "open"} size={16} />
+      ) : (
+        <Icon size={16} />
+      )}
       <span>{result.name}</span>
       <small>{result.detail}</small>
     </a>
   );
 }
 
-function LiveFinder({ go, close }: { go: Go; close: () => void }) {
+function LiveFinder({ go, close }: Readonly<{ go: Go; close: () => void }>) {
   const input = useRef<HTMLInputElement>(null);
   const [term, setTerm] = useState("");
-  const alertsQuery = useOpenAlerts();
+  const alertsQuery = useAllAlerts();
   const edgesQuery = useEdges();
+  const bundlesQuery = useEntities("bundles");
+  const lookupsQuery = useEntities("lookup-providers");
 
-  const needle = term.trim().toLowerCase();
   const results = useMemo(
-    () => buildFinderResults(needle, edgesQuery.data, alertsQuery.data),
-    [needle, edgesQuery.data, alertsQuery.data],
+    () => buildFinderResults(term, edgesQuery.data, bundlesQuery.data, lookupsQuery.data, alertsQuery.data),
+    [term, edgesQuery.data, bundlesQuery.data, lookupsQuery.data, alertsQuery.data],
   );
 
   return (
@@ -174,7 +236,7 @@ function LiveFinder({ go, close }: { go: Go; close: () => void }) {
             <input
               ref={input}
               aria-label="Search everywhere"
-              placeholder="Search pages, open alerts and gateways"
+              placeholder="Search pages, alerts, gateways, bundles and lookups"
               value={term}
               onChange={(e) => setTerm(e.target.value)}
               onKeyDown={handleFinderInputKey}
@@ -187,7 +249,7 @@ function LiveFinder({ go, close }: { go: Go; close: () => void }) {
             {results.length === 0 && <p>No matching pages or live items.</p>}
             {results.map((r) => (
               <LiveFinderRow
-                key={`${r.page}:${r.id ?? ""}:${r.name}`}
+                key={`${r.page}:${r.id ?? ""}:${r.search ?? ""}:${r.name}`}
                 result={r}
                 go={go}
                 onKeyDown={(e) => moveFinderFocus(e, input.current)}
@@ -354,22 +416,76 @@ function LivePageContent({
   route,
   go,
   rowLink,
-}: {
+  selectRow,
+  updateRoute,
+}: Readonly<{
   route: LiveRoute;
   go: Go;
   rowLink: (targetPage: Page) => (rowId: string) => LinkProps;
-}) {
-  const { page, id, search, notFound } = route;
+  selectRow: (targetPage: Page) => (rowId: string) => void;
+  updateRoute: (patch: { search?: string; filters?: LiveFilters }) => void;
+}>) {
+  const { page, id, search, filters, notFound } = route;
   if (notFound) return <NotFoundPage path={notFound} go={go} />;
   if (page === "overview") return <LiveOverview go={go} />;
   if (page === "admin") return <LiveAdministration />;
-  if (page === "alerts") return <LiveAlertsPage selectedId={id} rowLink={rowLink("alerts")} initialSearch={search} />;
-  if (page === "diagnostics") {
-    return <LiveDiagnosticsPage key={`${id ?? "core"}:${search}`} source={id ?? "core"} initialSearch={search} go={go} />;
+  if (page === "alerts") {
+    return (
+      <LiveAlertsPage
+        selectedId={id}
+        rowLink={rowLink("alerts")}
+        selectRow={selectRow("alerts")}
+        search={search}
+        filters={filters}
+        onRouteChange={updateRoute}
+      />
+    );
   }
-  if (page === "unifi") return <LiveEdgesPage selectedId={id} rowLink={rowLink("unifi")} />;
-  if (page === "bundles") return <LiveBundlesPage selectedId={id} rowLink={rowLink("bundles")} />;
-  if (page === "lookups") return <LiveLookupsPage selectedId={id} rowLink={rowLink("lookups")} />;
+  if (page === "diagnostics") {
+    return (
+      <LiveDiagnosticsPage
+        key={id ?? "core"}
+        source={id ?? "core"}
+        search={search}
+        filters={filters}
+        onRouteChange={updateRoute}
+        go={go}
+      />
+    );
+  }
+  if (page === "unifi") {
+    return (
+      <LiveEdgesPage
+        selectedId={id}
+        rowLink={rowLink("unifi")}
+        selectRow={selectRow("unifi")}
+        search={search}
+        onSearchChange={(next) => updateRoute({ search: next })}
+      />
+    );
+  }
+  if (page === "bundles") {
+    return (
+      <LiveBundlesPage
+        selectedId={id}
+        rowLink={rowLink("bundles")}
+        selectRow={selectRow("bundles")}
+        search={search}
+        onSearchChange={(next) => updateRoute({ search: next })}
+      />
+    );
+  }
+  if (page === "lookups") {
+    return (
+      <LiveLookupsPage
+        selectedId={id}
+        rowLink={rowLink("lookups")}
+        selectRow={selectRow("lookups")}
+        search={search}
+        onSearchChange={(next) => updateRoute({ search: next })}
+      />
+    );
+  }
   return <UnavailablePage page={page} go={go} />;
 }
 
@@ -456,7 +572,7 @@ function useLiveRouter(
   onCloseMenus: () => void,
 ) {
   const [route, setRoute] = useState<LiveRoute>(() => readLiveRoute());
-  const { page, id, search } = route;
+  const { page, id, search, filters } = route;
 
   useLayoutEffect(() => {
     liveHistoryIndex = navigationIndex(history.state) ?? 0;
@@ -474,6 +590,10 @@ function useLiveRouter(
   function navigate(next: LiveRoute, replace = false) {
     if (page !== next.page || id !== next.id) guard(() => commitRoute(next, replace));
     else commitRoute(next, replace);
+  }
+
+  function updateRoute(patch: { search?: string; filters?: LiveFilters }) {
+    commitRoute({ ...route, ...patch }, true);
   }
 
   const go: Go = Object.assign(
@@ -503,12 +623,20 @@ function useLiveRouter(
   );
 
   function dismissInspector() {
-    guard(() => commitRoute({ page, search }, true));
+    const opener = document.querySelector<HTMLElement>(".workspace tr[aria-selected=true] a");
+    guard(() => {
+      commitRoute({ page, search, filters }, true);
+      requestAnimationFrame(() => opener?.focus({ preventScroll: true }));
+    });
   }
 
   const rowLink = (targetPage: Page) => (rowId: string) => {
-    const next: LiveRoute = { page: targetPage, id: rowId, search };
+    const next: LiveRoute = { page: targetPage, id: rowId, search, filters };
     return link(livePathOf(next), () => navigate(next));
+  };
+
+  const selectRow = (targetPage: Page) => (rowId: string) => {
+    navigate({ page: targetPage, id: rowId, search, filters });
   };
 
   useEffect(() => {
@@ -528,7 +656,7 @@ function useLiveRouter(
     };
   }, [page, id, onClearManageMode]);
 
-  return { route, go, setTab, dismissInspector, rowLink };
+  return { route, go, setTab, dismissInspector, rowLink, selectRow, updateRoute };
 }
 
 function ConnectionStatusBadge({ connection }: { connection: ConnectionState }) {
@@ -573,7 +701,7 @@ function LiveAuthenticatedShell({
   const { guard, dialog } = useDiscardPrompt();
   const clearManageMode = useCallback(() => setManageMode(undefined), []);
 
-  const { route, go, setTab, dismissInspector, rowLink } = useLiveRouter(
+  const { route, go, setTab, dismissInspector, rowLink, selectRow, updateRoute } = useLiveRouter(
     guard,
     clearManageMode,
     () => {
@@ -663,7 +791,7 @@ function LiveAuthenticatedShell({
       <div className="page-heading">
         <h1>{notFound ? "Page not found" : pages[page]}</h1>
       </div>
-      <LivePageContent route={route} go={go} rowLink={rowLink} />
+      <LivePageContent route={route} go={go} rowLink={rowLink} selectRow={selectRow} updateRoute={updateRoute} />
     </ConsoleShell>
   );
 }

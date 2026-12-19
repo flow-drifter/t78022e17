@@ -239,19 +239,21 @@ export function Choice({
 export function Pop({
   trigger,
   label,
+  triggerLabel,
   children,
   active = false,
   buttonClass = "icon",
-}: {
+}: Readonly<{
   trigger: ReactNode;
   label: string;
+  triggerLabel?: string;
   children: ReactNode;
   active?: boolean;
   buttonClass?: string;
-}) {
+}>) {
   return (
     <Popover.Root modal={false}>
-      <Popover.Trigger className={buttonClass + (active ? " selected" : "")} aria-label={label} title={label}>
+      <Popover.Trigger className={buttonClass + (active ? " selected" : "")} aria-label={triggerLabel ?? label} title={label}>
         {trigger}
       </Popover.Trigger>
       <Popover.Portal>
@@ -375,9 +377,9 @@ export function State({ tone = "gray", attention, children }: { tone?: string; a
   );
 }
 
-export function ListSearch({ label, ...props }: ComponentProps<"input"> & { label: string }) {
+export function ListSearch({ label, className, ...props }: Readonly<ComponentProps<"input"> & { label: string }>) {
   return (
-    <label className="source-search">
+    <label className={className ? "source-search " + className : "source-search"}>
       <Search />
       <input type="search" aria-label={label} placeholder={label} {...props} />
     </label>
@@ -450,12 +452,12 @@ export function Section({
   );
 }
 
-export function Identity({ icon, title, children }: { icon: ReactNode; title?: ReactNode; children: ReactNode }) {
+export function Identity({ icon, title, children }: Readonly<{ icon: ReactNode; title: ReactNode; children: ReactNode }>) {
   return (
     <div className="identity">
       {icon}
       <div>
-        {title && <h2>{title}</h2>}
+        <h2>{title}</h2>
         <div className="under">{children}</div>
       </div>
     </div>

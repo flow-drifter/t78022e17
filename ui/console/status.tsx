@@ -76,8 +76,8 @@ function JobHistory({ chart, intervals }: { chart: Chart; intervals: { time: num
       <ChartBars empty="No jobs waiting" summary="Core jobs waiting in the last 24 hours" unit="Jobs waiting"
         points={points.map((p) => ({ ...p, parts: p.total === null ? [] : [["blue-fill", p.total, "Waiting"]] }))} />
       <div className="ticks">
-        <span>{timestamp(first.time, windowTime(first.time))}</span>
-        <span>{timestamp(last.end, windowTime(last.end))}</span>
+        <span>{timestamp(first.time, windowTime(first.time), { inline: true })}</span>
+        <span>{timestamp(last.end, windowTime(last.end), { inline: true })}</span>
       </div>
     </>
   );
@@ -128,8 +128,8 @@ export function SystemStatus({ demo, data }: { demo: Session; data: Data }) {
                 points={points.map((p) => ({ ...p, parts: p.total === null ? [] : [["gold", p.total, "Lost"]] }))}
               />
               <div className="ticks">
-                <span>{timestamp(required(points[0], "first point").time, windowTime(required(points[0], "first point").time))}</span>
-                <span>{timestamp(required(points.at(-1), "last point").end, windowTime(required(points.at(-1), "last point").end))}</span>
+                <span>{timestamp(required(points[0], "first point").time, windowTime(required(points[0], "first point").time), { inline: true })}</span>
+                <span>{timestamp(required(points.at(-1), "last point").end, windowTime(required(points.at(-1), "last point").end), { inline: true })}</span>
               </div>
             </>
           )}
