@@ -1058,7 +1058,6 @@ fn evaluate(
                     .edges
                     .get(&b.edge)
                     .is_some_and(|def| crate::unifi::nat::cleanup_pending(unifi, m, def)),
-                chrome_major: picket_provider_sdk::user_agent::chrome_major(),
                 ..Default::default()
             };
             let r = crate::edges::render::render(m, &b.edge, &state)

@@ -572,8 +572,6 @@ async fn start_opened(
         .await
         .map_err(|e| failed(format!("cannot start async lookups: {e:#}")))?;
     crate::dnssec::start(&state, &state.feeds.base_http_options());
-    // Chrome's current major version for the outbound `User-Agent`: at start and daily.
-    crate::chrome::spawn(state.clone());
 
     let web = web_bound.serve(state.clone());
     let (edge, _) = edge_bound.serve(state.clone());
@@ -727,7 +725,10 @@ pub async fn run_with_modules(
         modules,
         ..StartOptions::default()
     };
-    let (_state, _info) = start_with(&data_dir, shutdown.clone(), opts).await?;
+    let (state, _info) = start_with(&data_dir, shutdown.clone(), opts).await?;
+    // Chrome's current major version for the outbound `User-Agent`, at start and daily. Only a
+    // serving core reads it: cores that tests start make no request to the internet.
+    crate::chrome::spawn(state.clone());
     wait_for_signal().await;
     tracing::info!("stopping");
     shutdown.cancel();

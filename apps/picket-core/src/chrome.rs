@@ -29,7 +29,13 @@ const MAX_BODY: usize = 64 << 10;
 pub fn spawn(state: SharedState) {
     tokio::spawn(async move {
         loop {
-            let wait = match refresh(&state).await {
+            // A read that stalls doesn't hold the state (and the data directory) past shutdown.
+            let read = tokio::select! {
+                biased;
+                _ = state.shutdown.cancelled() => return,
+                r = refresh(&state) => r,
+            };
+            let wait = match read {
                 Ok(_) => REFRESH_EVERY,
                 Err(e) => {
                     tracing::info!(
@@ -71,7 +77,7 @@ pub async fn update(http: &Http) -> anyhow::Result<u16> {
 }
 
 /// The major version of the release with the largest share in a releases answer; the higher one
-/// on a tie.
+/// on a tie. A release with no share (not rolled out, or rolled back) doesn't count.
 fn stable_major(body: &[u8]) -> Option<u16> {
     #[derive(Deserialize)]
     struct Releases {
@@ -88,6 +94,7 @@ fn stable_major(body: &[u8]) -> Option<u16> {
     answer
         .releases
         .iter()
+        .filter(|r| r.fraction > 0.0)
         .filter_map(|r| Some((r.fraction, r.version.split('.').next()?.parse::<u16>().ok()?)))
         .max_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
         .map(|(_, major)| major)
@@ -97,7 +104,7 @@ fn stable_major(body: &[u8]) -> Option<u16> {
 mod tests {
     use super::*;
     use picket_provider_sdk::testkit::{Reply, TestServer};
-    use picket_provider_sdk::user_agent::CHROME_MAJOR;
+    use picket_provider_sdk::user_agent::{CHROME_MAJOR, chrome_user_agent};
 
     fn answer(releases: &[(&str, f64)]) -> String {
         let releases: Vec<_> = releases
@@ -123,12 +130,18 @@ mod tests {
             "a tie goes to the newer one"
         );
         assert_eq!(stable_major(answer(&[]).as_bytes()), None);
+        assert_eq!(
+            stable_major(answer(&[("160.0.0.1", 0.0)]).as_bytes()),
+            None,
+            "no share"
+        );
         assert_eq!(stable_major(answer(&[("x.1", 1.0)]).as_bytes()), None);
         assert_eq!(stable_major(b"<html>"), None);
     }
 
     /// The read goes through core's download client, sends the current `User-Agent`, and names
-    /// what it read; a refused or failed answer keeps the version named before.
+    /// what it read, which the same client sends from its next request on; a refused or failed
+    /// answer keeps the version named before.
     #[tokio::test]
     async fn an_answer_names_the_major_and_a_bad_one_keeps_it() {
         let next = CHROME_MAJOR + 2;
@@ -147,10 +160,9 @@ mod tests {
             seen[0].path,
             "/v1/chrome/platforms/win/channels/stable/versions/all/releases"
         );
-        assert_eq!(
-            seen[0].all("user-agent"),
-            [picket_provider_sdk::user_agent::chrome_user_agent(CHROME_MAJOR)]
-        );
+        assert_eq!(seen[0].all("user-agent"), [chrome_user_agent(CHROME_MAJOR)]);
+        update(&http).await.unwrap();
+        assert_eq!(srv.seen()[1].all("user-agent"), [chrome_user_agent(next)]);
 
         let srv = TestServer::start(&["versionhistory.googleapis.com"], |_| {
             Reply::ok(answer(&[("9999.0.0.1", 1.0)]))

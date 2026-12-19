@@ -804,6 +804,11 @@ impl Publisher {
             })
             .await?;
         let n = restored.len();
+        // The Chrome version core last published, until it reads the current one again, so a
+        // restart serves the same configs.
+        if let Some(major) = restored.iter().map(|p| p.config.chrome_major).max() {
+            picket_provider_sdk::user_agent::set_chrome_major(major);
+        }
         if let Ok(mut cur) = self.current.lock() {
             for p in restored {
                 cur.objects.insert(p.edge.clone(), Arc::new(p));
@@ -915,7 +920,7 @@ impl Publisher {
             unifi_issued,
             unifi_networks: crate::unifi::nat::applied(&shared.unifi, &shared.model, def),
             dns_cleanup_pending: crate::unifi::nat::cleanup_pending(&shared.unifi, &shared.model, def),
-            chrome_major: picket_provider_sdk::user_agent::chrome_major(),
+            chrome_major: shared.chrome_major,
         })
     }
 
@@ -1938,6 +1943,8 @@ pub struct SharedInputs {
     pub guard_release: Option<picket_api::edge_config::GuardReleaseOffer>,
     /// The LAN CA's current root (`EdgeConfig.lanca_root`, core.md §11).
     pub lanca_root: String,
+    /// The Chrome major version core's outbound `User-Agent` names now (`EdgeConfig.chrome_major`).
+    pub chrome_major: u16,
     /// The administration port this core run actually bound (`state.services`), for `EdgeConfig.core_ui`.
     pub web_listener: Option<crate::edges::render::CoreWebListener>,
     /// Core's own private addresses.
@@ -2068,6 +2075,7 @@ impl SharedInputs {
             release: state.edges.releases.offer(),
             guard_release: state.edges.releases.guard_offer(),
             lanca_root: state.lanca.load().fingerprint(),
+            chrome_major: picket_provider_sdk::user_agent::chrome_major(),
             web_listener: state
                 .services
                 .get()
@@ -2637,6 +2645,7 @@ mod tests {
             release: None,
             guard_release: None,
             lanca_root: String::new(),
+            chrome_major: 0,
             web_listener: None,
             core_ips: Vec::new(),
             unifi: crate::unifi::Inputs::default(),

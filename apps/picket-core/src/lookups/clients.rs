@@ -1094,6 +1094,34 @@ mod tests {
         assert!(matches!(r, Err(HttpError::Refused(_))), "{r:?}");
     }
 
+    /// A lookup request carries the current `User-Agent`, once, unless the provider sets its own.
+    #[tokio::test]
+    async fn http_sends_the_user_agent_unless_the_request_sets_one() {
+        use picket_provider_sdk::testkit::{Reply, TestServer};
+        let srv = TestServer::start(&["lookup.example"], |_| Reply::ok("{}")).await;
+        let h = CoreHttp::new(&picket_download::testkit::http_options(&srv)).unwrap();
+        let req = |agent: Option<&'static str>| {
+            let mut headers = http::HeaderMap::new();
+            if let Some(a) = agent {
+                headers.insert(http::header::USER_AGENT, http::HeaderValue::from_static(a));
+            }
+            HttpRequest {
+                method: http::Method::GET,
+                url: url::Url::parse("https://lookup.example/v1/x").unwrap(),
+                headers,
+                body: None,
+                timeout: Duration::from_secs(5),
+                max_body: 1024,
+            }
+        };
+        assert_eq!(h.send(req(None)).await.unwrap().status, 200);
+        assert_eq!(h.send(req(Some("lookup-agent/1"))).await.unwrap().status, 200);
+        let seen = srv.seen();
+        let agent = picket_provider_sdk::user_agent();
+        assert_eq!(seen[0].all("user-agent"), [agent.to_str().unwrap()]);
+        assert_eq!(seen[1].all("user-agent"), ["lookup-agent/1"]);
+    }
+
     /// L9 (README §2 "Settings reach their user"; core.md §11): a provider's existing HTTP client
     /// follows core's current options: after a change, its next request connects where the new
     /// options say (here a host override standing in for a new `resolver`).
