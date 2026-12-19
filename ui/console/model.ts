@@ -48,7 +48,7 @@ export {
   type Page,
   type SelectTab,
 };
-import { feedRuns, includesDns, recordManualRun, seed, LISTED, hex, startBuild, type DemoBundle } from "../demo/seed";
+import { feedRuns, includesDns, queryLogged, recordManualRun, seed, LISTED, hex, startBuild, type DemoBundle } from "../demo/seed";
 import { demoRetentionH } from "../demo/system";
 import { trialStarted, wouldBlocks } from "../demo/protect";
 import { initInvestigate, trimStoreToCap } from "../demo/investigate";
@@ -540,6 +540,17 @@ function buildSeededQueries(state: SeedState, replies: Map<string, string[]>) {
   const queries: (Log & { name: string })[] = [...state.logs, ...earlier, ...rewrites]
     .sort((a, b) => b.ts.localeCompare(a.ts))
     .map((l) => ({ ...l, name: l.qname, returnedRecords: replies.get(l.id), trials: wouldBlocks(state, l) }));
+  // Replay live Follow samples from the union of unfiltered 24h traffic, seeded investigation logs,
+  // and rewrites (deduplicated by id), so Follow includes both alert fixtures and unadmitted profile traffic.
+  const seenTraffic = new Set(state.traffic.map((l) => l.id));
+  const replay: (Log & { name: string })[] = [
+    ...state.traffic,
+    ...state.logs.filter((l) => !seenTraffic.has(l.id)),
+    ...rewrites,
+  ]
+    .filter((l) => !l.refusal && Date.parse(l.ts) >= now - day)
+    .sort((a, b) => b.ts.localeCompare(a.ts))
+    .map((l) => ({ ...l, name: l.qname, returnedRecords: replies.get(l.id) }));
   // The offline seed only supplies inline checks. Pair one live lookup with
   // illustrative core timings from the shared lookup example in query-log.test.tsx.
   const example: Log | undefined = queries.find(
@@ -573,7 +584,7 @@ function buildSeededQueries(state: SeedState, replies: Map<string, string[]>) {
         queued_us: 0, start_us: 4000, end_us: 18000 }],
     };
   }
-  return { queries, retryAt };
+  return { queries, replay, retryAt };
 }
 
 function normalizeSeededCatalog(state: SeedState, catalog: DemoCatalog) {
@@ -953,9 +964,7 @@ export function session() {
   let graceSeconds: number | undefined;
   const { sampleCoverage, seen } = seedSampleRulesAndCoverage(state, investigation, ids, community);
   seedGuardAlerts(state, investigation);
-  const day = 86400000;
-  const { queries, retryAt } = buildSeededQueries(state, replies);
-  const replay = queries.filter((l) => !l.refusal && Date.parse(l.ts) >= now - day);
+  const { queries, replay, retryAt } = buildSeededQueries(state, replies);
   const flushed = new Map<string, Set<string>>();
   let sequence = 0;
   // Match the JSON request boundary. A reset removes the key from stored intent.
@@ -1635,13 +1644,10 @@ export function session() {
         if (!warm.has(key)) row.upstream = { ...row.upstream, cached: false, stale: false };
         warm.add(key);
       }
-      // Simulate admission after trial matching. A match keeps the same row once,
-      // even if multiple trials or the normal query log also need it.
+      // Simulate admission after trial matching using the shared edge query_admitted rules.
+      // A match keeps the same row once, even if multiple trials or the normal query log also need it.
       const level = state.profiles.find((p) => p.id === row.profile)?.query_log ?? "all";
-      const problem = ["block", "rewrite", "refused"].includes(row.decision) ||
-        (row.fw as { servfail?: string } | undefined)?.servfail != null || row.cold_unchecked.length > 0 ||
-        lookupsOf(row).some((l) => l.timed_out || l.retry || ["error", "rejected", "timeout"].includes(l.verdict ?? ""));
-      if (row.trials.length || level === "all" || (level === "blocked_and_problems" && problem)) queries.unshift(row);
+      if (queryLogged(level, row, lookupsOf(row))) queries.unshift(row);
       const cutoff = timestamp - demoRetentionH(state) * 3600000;
       while (Date.parse(queries.at(-1)?.ts ?? "") < cutoff) queries.pop();
       return timestamp + 1;

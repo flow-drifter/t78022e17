@@ -1,4 +1,5 @@
 import { ListOrdered } from "lucide-react";
+import { canonicalIp } from "../src/features/network/addresses";
 import { OrderButtons } from "./actions";
 import type { Entry, Values } from "./catalog";
 import { proxyAllows } from "./connections";
@@ -7,9 +8,17 @@ import type { DetailProps } from "./inventory";
 import { fmt } from "./model";
 import { Choice, FactList, GatewayLabel, LinkRow, Section, SettingsGroup } from "./shared";
 
+function canonicalAddress(raw: Values[string] | undefined) {
+  const text = String(raw ?? "").trim();
+  return canonicalIp(text) ?? text;
+}
+
+function formatEndpoint(transport: Values[string] | undefined, ip: string, port: Values[string] | undefined) {
+  return `${String(transport)} · ${(ip.includes(":") ? "[" + ip + "]" : ip)}:${String(port)}`;
+}
+
 function endpoint(v: Values) {
-  const ip = String(v.ip ?? "");
-  return `${String(v.transport)} · ${(ip.includes(":") ? "[" + ip + "]" : ip)}:${String(v.port)}`;
+  return formatEndpoint(v.transport, canonicalAddress(v.ip), v.port);
 }
 
 // Captured examples belong to the endpoint. A newly entered address has no history.
@@ -23,16 +32,16 @@ const observations: Record<string, [number, number, number]> = {
   "DoH · 1.1.1.1:443": [53, 0, 10.6],
 };
 
-function expectedObservationHost(v: Values) {
+function expectedObservationHost(v: Values, ip: string) {
   if (v.transport === "DoH") return "cloudflare-dns.com";
-  const quad9 = v.ip === "9.9.9.9" || v.ip === "149.112.112.112";
+  const quad9 = ip === "9.9.9.9" || ip === "149.112.112.112";
   return quad9 ? "dns.quad9.net" : "one.one.one.one";
 }
 
-function observation(v: Values) {
-  const key = endpoint(v);
+function observation(v: Values, ip: string) {
+  const key = formatEndpoint(v.transport, ip, v.port);
   if (!Object.hasOwn(observations, key)) return;
-  const host = expectedObservationHost(v);
+  const host = expectedObservationHost(v, ip);
   if (host === v.host && (v.transport !== "DoH" || v.path === "/dns-query")) return observations[key];
 }
 
@@ -51,7 +60,7 @@ function missingHealthMessage(reason: string | undefined, state: React.ReactNode
 // Only model Internet routes for the demo resolver addresses. A custom resolver
 // could be on a LAN or VPN. Production needs the actual route from each sender.
 const wanAddresses = new Set(presetsFor("groups", {}).flatMap(({ id }) =>
-  groupServers(id, { preset: id, configuration: "example" }).map((s) => s.values.ip),
+  groupServers(id, { preset: id, configuration: "example" }).map((s) => canonicalAddress(s.values.ip)),
 ));
 
 function sourceFor(ctx: DetailProps) {
@@ -73,11 +82,12 @@ function sourceFor(ctx: DetailProps) {
         // The proxy makes the onward connection. Direct samples do not describe this path.
         return { state: "No data" };
       }
-      const ipv6 = String(v.ip).includes(":");
-      if (wanAddresses.has(v.ip) && missing === (ipv6 ? "IPv6" : "IPv4"))
+      const ip = canonicalAddress(v.ip);
+      const ipv6 = ip.includes(":");
+      if (wanAddresses.has(ip) && missing === (ipv6 ? "IPv6" : "IPv4"))
         return { state: "Skipped", reason: `No ${missing} route from this gateway.` };
       const expectedSource = ipv6 ? "core" : "e-home";
-      const sample = source === expectedSource ? observation(v) : undefined;
+      const sample = source === expectedSource ? observation(v, ip) : undefined;
       if (!sample) return { state: "No data" };
       const errorNoun = sample[1] === 1 ? "error" : "errors";
       const state = sample[1] ? <span className="amber">{sample[1]} {errorNoun}</span>
@@ -132,7 +142,7 @@ export function ServerList({ item, ctx }: Props) {
     {proxy && <p>Via {proxy.name}</p>}
     {reason && <p>{reason}</p>}
     {rows.map((s, i) => <LinkRow key={s.id} page="upstreams" go={ctx.go} id={s.id}
-      label={<span className="endpoint-name">{failover && `${i + 1}. `}{s.owner ? `${String(s.values.transport)} ${String(s.values.ip)}` : s.name}</span>} meta={s.state} />)}
+      label={<span className="endpoint-name">{failover && `${i + 1}. `}{s.owner ? `${String(s.values.transport)} ${canonicalAddress(s.values.ip)}` : s.name}</span>} meta={s.state} />)}
   </Section>;
 }
 

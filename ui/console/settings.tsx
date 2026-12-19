@@ -119,13 +119,42 @@ function readSettingValue(obj: unknown, path: string) {
     const seconds = parseDuration(value);
     return seconds && seconds % 3600 === 0 ? `${seconds / 3600}h` : value;
   }
-  return path.startsWith("retention.") ? value.replace(/d$/, "") : value;
+  if (path.startsWith("retention.")) {
+    // Core writes exact whole-week durations such as 7d as "1w" and allows hours such as "72h".
+    const seconds = parseDuration(value);
+    if (seconds !== null && seconds > 0 && seconds % 86400 === 0) return String(seconds / 86400);
+    return value.replace(/d$/, "");
+  }
+  return value;
 }
 
-function parseSettingPatchValue(edit: Change, type: Field["type"]): unknown {
+const NUMERIC_INPUT = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+function daysRangeError(label: string, min: number, max?: number) {
+  return max !== undefined
+    ? `Enter a whole number of days from ${min} to ${max} for ${label}.`
+    : `Enter a whole number of days (${min} or more) for ${label}.`;
+}
+
+export function parseDaysSetting(edit: Change, field: Pick<Field, "label" | "min" | "max">): string | null {
   if (edit === null) return null;
-  if (type === "days") return `${edit}d`;
-  if (type) return edit;
+  const raw = String(edit).trim();
+  const min = field.min ?? 1;
+  const max = field.max;
+  if (!NUMERIC_INPUT.test(raw)) {
+    throw Error(daysRangeError(field.label, min, max));
+  }
+  const days = Number(raw);
+  if (!Number.isInteger(days) || days < min || (max !== undefined && days > max)) {
+    throw Error(daysRangeError(field.label, min, max));
+  }
+  return `${days}d`;
+}
+
+function parseSettingPatchValue(edit: Change, field: SectionField): unknown {
+  if (edit === null) return null;
+  if (field.type === "days") return parseDaysSetting(edit, field);
+  if (field.type) return edit;
   return Number(edit);
 }
 
@@ -144,7 +173,7 @@ function applySettingFieldToPatch(
   edit: Change,
 ) {
   if (field.type === "duration") validateDurationEdit(edit);
-  const value = parseSettingPatchValue(edit, field.type);
+  const value = parseSettingPatchValue(edit, field);
   patch[sectionId] ??= {};
   const group = patch[sectionId];
   if (field.key === "audit.enabled") {

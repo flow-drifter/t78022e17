@@ -911,12 +911,16 @@ function validateCatalogPageSave(params: {
     values.operator = values.operator.toLowerCase();
   }
   if (page === "providers") validateProviderSave(values, draft);
-  if (page === "lookups") validateLookup(data, { ...baseline, ...values }, customRules ?? presetRules);
+  let normalizedRules = customRules;
+  if (page === "lookups") {
+    const validated = validateLookup(data, { ...baseline, ...values }, customRules ?? presetRules);
+    if (customRules) normalizedRules = validated;
+  }
   if (dependency?.coreRequired && draft.core !== "Yes") throw Error("This proxy must be reachable from Core.");
   validateDnsRoutingSave({ page, id, name, draft, data, dependency });
   validateConnection(page, id, values, data);
   delete values.value;
-  return values;
+  return { values, rules: normalizedRules };
 }
 
 function CatalogConfigurationSection({
@@ -1160,18 +1164,20 @@ export function CatalogEditor({
     set(applyCatalogFieldUpdate(page, own, baseline, key, value));
   }
   function save() {
-    const values = validateCatalogPageSave({
+    const { values, rules } = validateCatalogPageSave({
       page, id, name, problem, draft, own, baseline, definitions,
       includedCount: included.length, customRules, presetRules, data, dependency,
     });
     const title = name.trim();
+    const savedRules = isDns ? rules : undefined;
     demo.saveEntry(
       page,
-      { id, name: title, values, rules: isDns ? customRules : undefined },
+      { id, name: title, values, rules: savedRules },
       !item,
       !!String(draft.value ?? "").trim(),
     );
     set(values);
+    if (isDns && rules !== customRules) setRules(rules);
     setName(title);
     changed(item ? "Changes saved" : "Created " + title);
     if (dependency) dependency.select(id);

@@ -171,17 +171,19 @@ function parentsOf(u: Inventory, uplink: Station["uplink"]): DeviceContext["pare
 // living room an hour ago, after the answers that the delayed feed alert reports.
 export function captureQueries(s: DemoState) {
   const u = s.unifi;
-  for (const r of s.logs) {
+  const seen = new Set(s.logs);
+  const apply = (r: DemoState["logs"][number], storeContext: boolean) => {
     const d = u.stations.find(d => d.edge === r.edge && d.mac === r.device);
-    if (!d) continue;
+    if (!d) return;
     const client = isDevice(d) ? undefined : d;
     const earlier = client?.hostname === "kids-console" && Date.parse(r.ts) < s.startedAt - 3600000;
     const link = earlier ? desk : d.uplink;
     const policy = access(d, u.bindings, earlier ? "home-41" : assignment(u), d.edge);
     const facts = { mac: d.mac, device_key: "mac:" + d.mac, assignment: policy.assignment, network: client?.network_id,
       selected: policy.ordinary.selected, refusal: policy.ordinary.refusal };
-    const located = link ? "observed" : "unknown";
     Object.assign(r, facts);
+    if (!storeContext) return;
+    const located = link ? "observed" : "unknown";
     const neighbours = u.stations.filter(other => other !== d && link?.port != null &&
       other.uplink?.port === link.port && other.uplink.switch_mac === link.switch_mac)
       .map(other => ({ name: other.name, mac: other.mac, device: isDevice(other) }));
@@ -191,7 +193,9 @@ export function captureQueries(s: DemoState) {
       located_at: link ? r.ts : null, resolved_at: r.ts, membership: [...d.profiles, ...d.allowed], membership_at: r.ts, flags: [], neighbours,
       parents: parentsOf(u, link),
     });
-  }
+  };
+  for (const r of s.logs) apply(r, true);
+  for (const r of s.traffic) if (!seen.has(r)) apply(r, false);
 }
 
 /** `GET unifi/status`: every edge with a controller. */

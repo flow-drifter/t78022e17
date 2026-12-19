@@ -7,7 +7,7 @@ import { required } from "./required";
 import type { Alert, BundleDef, BundleFeed, EdgeView, FeedDef, LogRecord, ProfileDef, SeenDevice } from "../src/api/types";
 import { feedDefaults } from "../src/test/feed-core";
 import { placeholderBuilds, type DemoBuild } from "./extension";
-import { STEPS_US } from "./trace";
+import { lookupsOf, STEPS_US } from "./trace";
 import { homePolicies, mac, ordinaryAccess, seedUniFi } from "./unifi";
 import { initInvestigate } from "./investigate";
 
@@ -100,6 +100,8 @@ export interface DemoState {
   builtSince: DemoBundle[];
   devices: SeenDevice[];
   logs: LogRecord[];
+  /** Unfiltered generated query traffic used for live Follow replay before query_log admission. */
+  traffic: LogRecord[];
   alerts: Alert[];
   /** The configuration each edge is served: its id, when core named it and when the edge applied it. */
   config: Record<string, { id: string; namedAt: number; activeAt: number | null }>;
@@ -459,19 +461,93 @@ function logQuery(rand: Rand, dev: SeenDevice, i: number, ts: number, prof: stri
 /** How many queries the devices seen on the network share; the other devices' are numbered after them. */
 const SEEN_QUERIES = 260;
 
+export interface QueryLookupSignal {
+  verdict?: string | null;
+  timed_out?: boolean;
+  rejected?: boolean | null;
+  retry?: boolean;
+}
+
+export interface QueryAdmissionRecord {
+  decision: string;
+  fw?: unknown;
+  cold_unchecked?: readonly string[] | null;
+  lookups?: readonly QueryLookupSignal[];
+  provider_lookups?: readonly QueryLookupSignal[];
+}
+
+function hasFirewallServfail(fw: unknown): boolean {
+  if (!fw || typeof fw !== "object") return false;
+  const servfail = (fw as { servfail?: unknown }).servfail;
+  return servfail != null && servfail !== "";
+}
+
+function hasLookupFailure(lookups: readonly QueryLookupSignal[]): boolean {
+  return lookups.some(
+    (l) =>
+      l.timed_out === true ||
+      l.rejected === true ||
+      l.retry === true ||
+      l.verdict === "timeout" ||
+      l.verdict === "error" ||
+      l.verdict === "rejected",
+  );
+}
+
+/**
+ * Mirrors `query_admitted` in `apps/picket-edge/src/logs/mod.rs`:
+ * `all` admits every query, `none` admits none, and `blocked_and_problems` admits blocks,
+ * rewrites, refused queries, firewall SERVFAIL (`fw.servfail`), lookup failures, and unchecked
+ * cold lookups while excluding ordinary allowed queries and plain upstream SERVFAIL timeouts.
+ */
+export function queryAdmitted(
+  level: ProfileDef["query_log"] | null | undefined,
+  q: QueryAdmissionRecord,
+  lookups: readonly QueryLookupSignal[] = [],
+): boolean {
+  const mode = level ?? "all";
+  if (mode === "all") return true;
+  if (mode === "none") return false;
+  if (q.decision === "block" || q.decision === "rewrite" || q.decision === "refused") return true;
+  if (hasFirewallServfail(q.fw)) return true;
+  if ((q.cold_unchecked?.length ?? 0) > 0) return true;
+  return hasLookupFailure([...(q.lookups ?? []), ...(q.provider_lookups ?? []), ...lookups]);
+}
+
+/** Whether a query record is emitted by the edge: admitted by `query_log` or captured for an active trial hit. */
+export function queryLogged(
+  level: ProfileDef["query_log"] | null | undefined,
+  q: QueryAdmissionRecord & { trials?: readonly unknown[] },
+  lookups: readonly QueryLookupSignal[] = [],
+): boolean {
+  return queryAdmitted(level, q, lookups) || (q.trials?.length ?? 0) > 0;
+}
+
 /**
  * A day of queries over plain DNS from a client or device the controllers list, `n` its place there:
  * under the profile its network, group or tag gives it, and refused where that gives none.
  */
-function listedQueries(rand: Rand, dev: SeenDevice, n: number, lastSeen: number, prof: ProfileDef | undefined, unifiDevice: boolean): LogRecord[] {
+function listedQueries(
+  rand: Rand,
+  dev: SeenDevice,
+  n: number,
+  lastSeen: number,
+  prof: ProfileDef | undefined,
+  unifiDevice: boolean,
+): { logs: LogRecord[]; traffic: LogRecord[] } {
   const logs: LogRecord[] = [];
+  const traffic: LogRecord[] = [];
   for (let i = 0; i < 24; i++) {
     const asked: Sample = unifiDevice ? { qname: pick(rand, DEVICE_NAMES), decision: "allow", reason: null, answers: ["203.0.113.10"] } : sampleQuery(rand, prof?.id === "kids");
-    if (prof?.query_log === "blocked_and_problems" && asked.decision === "allow") continue;
-    const ts = lastSeen - Math.floor(rand() ** 1.6 * 24 * HOUR) - i * 137;
-    logs.push(logQuery(rand, dev, SEEN_QUERIES + n * 24 + i, ts, prof?.id ?? null, prof ? asked : { ...asked, decision: "refused", reason: null, answers: [] }, true));
+    const sample = prof ? asked : { ...asked, decision: "refused" as const, reason: null, answers: [] };
+    // Keep the main PRNG stream deterministic for admitted rows by using an isolated per-row PRNG for unadmitted traffic.
+    const recRand = queryAdmitted(prof?.query_log, sample) ? rand : mulberry32(20261129 ^ ((n + 1) * 1009 + i * 37));
+    const ts = lastSeen - Math.floor(recRand() ** 1.6 * 24 * HOUR) - i * 137;
+    const record = logQuery(recRand, dev, SEEN_QUERIES + n * 24 + i, ts, prof?.id ?? null, sample, true);
+    traffic.push(record);
+    if (queryAdmitted(prof?.query_log, record, lookupsOf(record))) logs.push(record);
   }
-  return logs;
+  return { logs, traffic };
 }
 
 export function seed(fixtures: Fixtures, now = Date.now(), consoleIcon?: string): DemoState {
@@ -556,12 +632,16 @@ export function seed(fixtures: Fixtures, now = Date.now(), consoleIcon?: string)
   // A day of queries: mostly allowed, with the blocks the lists above explain.
   const rand = mulberry32(20261129);
   const logs: LogRecord[] = [];
+  const traffic: LogRecord[] = [];
+  const profileLogLevel = (id: string | null) => profiles.find((p) => p.id === id)?.query_log;
   for (let i = 0; i < SEEN_QUERIES; i++) {
     const dev = pick(rand, devices);
     const offline = dev.edge === "e-cabin";
     const ts = now - Math.floor((offline ? 3 * HOUR + 20 * MIN : 0) + rand() ** 1.6 * 26 * HOUR) - i * 137;
     const prof = profileOf[dev.key] ?? "default";
-    logs.push(logQuery(rand, dev, i, ts, prof, sampleQuery(rand, prof === "kids"), false));
+    const record = logQuery(rand, dev, i, ts, prof, sampleQuery(rand, prof === "kids"), false);
+    traffic.push(record);
+    if (queryAdmitted(profileLogLevel(prof), record, lookupsOf(record))) logs.push(record);
   }
   // The other clients and devices the controllers list.
   const unifi = seedUniFi(devices, now, consoleIcon);
@@ -571,9 +651,12 @@ export function seed(fixtures: Fixtures, now = Date.now(), consoleIcon?: string)
     const dev: SeenDevice = { key: d.mac, mac: d.mac, macs: [d.mac], addresses: d.ips ?? [], edge: d.edge, last_seen: iso(lastSeen), queries: 0, blocked: 0 };
     devices.push(dev);
     const gets = ordinaryAccess(unifi, d).profile;
-    logs.push(...listedQueries(rand, dev, n, lastSeen, profiles.find((p) => p.id === gets), "adoption" in d));
+    const listed = listedQueries(rand, dev, n, lastSeen, profiles.find((p) => p.id === gets), "adoption" in d);
+    logs.push(...listed.logs);
+    traffic.push(...listed.traffic);
   }
   logs.sort((a, b) => compareKeyDesc(logCursorKey(a), logCursorKey(b)));
+  traffic.sort((a, b) => compareKeyDesc(logCursorKey(a), logCursorKey(b)));
   for (const d of devices) d.queries = logs.filter((r) => r.device === d.key).length;
 
   let alertId = 100;
@@ -623,7 +706,7 @@ export function seed(fixtures: Fixtures, now = Date.now(), consoleIcon?: string)
   // The offline edge missed the last change: core names it, the edge has not applied it.
   config["e-cabin"] = { id: hex("config:1"), namedAt: now - 2 * HOUR, activeAt: null };
 
-  const state: DemoState = { startedAt: now, fixtures, unifi, edges, profiles, bundles, feeds, ended: {}, manualRuns: new Map(), builtSince: [], devices, logs, alerts, config, configSeq: 1, extension: placeholderBuilds };
+  const state: DemoState = { startedAt: now, fixtures, unifi, edges, profiles, bundles, feeds, ended: {}, manualRuns: new Map(), builtSince: [], devices, logs, traffic, alerts, config, configSeq: 1, extension: placeholderBuilds };
   attachLogWatcher(state);
   const { rules } = initInvestigate(state, now);
   // The first manual runs must predate both the kids’ bundle and the trial build.
