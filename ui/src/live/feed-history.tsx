@@ -146,7 +146,21 @@ function formatCountRecord(counts: Record<string, number> | undefined): string {
     .join(" · ");
 }
 
-function ParseDetailsBlock({ parse }: { parse: ParseSummary }) {
+function rebuildSummaryText(rb: NonNullable<ParseSummary["rebuild"]>): string {
+  const parts: string[] = [];
+  if (rb.why) parts.push(escapeControl(rb.why));
+  if (rb.entries_read !== undefined || rb.entries_before !== undefined) {
+    parts.push(`entries ${fmt(rb.entries_read ?? 0)}/${fmt(rb.entries_before ?? 0)}`);
+  }
+  if (rb.records_read !== undefined || rb.records_expected !== undefined) {
+    parts.push(`records ${fmt(rb.records_read ?? 0)}/${fmt(rb.records_expected ?? 0)}`);
+  }
+  if (rb.downloads !== undefined) parts.push(`downloads applied: ${fmt(rb.downloads)}`);
+  if (rb.downloads_skipped) parts.push(`downloads skipped: ${fmt(rb.downloads_skipped)}`);
+  return parts.join(" · ");
+}
+
+function parseDetailRows(parse: ParseSummary): FactRow[] {
   const rows: FactRow[] = [];
   if (parse.lines !== undefined || parse.rule_lines !== undefined) {
     rows.push({
@@ -154,15 +168,9 @@ function ParseDetailsBlock({ parse }: { parse: ParseSummary }) {
       value: `${fmt(parse.lines ?? 0)} / ${fmt(parse.rule_lines ?? 0)}`,
     });
   }
-  if (parse.kept !== undefined) {
-    rows.push({ label: "Entries kept", value: fmt(parse.kept) });
-  }
-  if (parse.errors !== undefined) {
-    rows.push({ label: "Unreadable lines", value: fmt(parse.errors) });
-  }
-  if (parse.misp_type) {
-    rows.push({ label: "MISP warninglist type", value: escapeControl(parse.misp_type) });
-  }
+  if (parse.kept !== undefined) rows.push({ label: "Entries kept", value: fmt(parse.kept) });
+  if (parse.errors !== undefined) rows.push({ label: "Unreadable lines", value: fmt(parse.errors) });
+  if (parse.misp_type) rows.push({ label: "MISP warninglist type", value: escapeControl(parse.misp_type) });
   if (parse.expires_secs != null && parse.expires_secs > 0) {
     rows.push({ label: "Declared expiry", value: formatSeconds(parse.expires_secs) });
   }
@@ -170,36 +178,21 @@ function ParseDetailsBlock({ parse }: { parse: ParseSummary }) {
   if (warningText) rows.push({ label: "Parse warnings", value: warningText });
   const noticeText = formatCountRecord(parse.notices);
   if (noticeText) rows.push({ label: "Parse notices", value: noticeText });
-  if (parse.suffix_snapshot) {
-    rows.push({ label: "Public suffix snapshot", value: escapeControl(parse.suffix_snapshot) });
-  }
-  if (parse.root_snapshot) {
-    rows.push({ label: "IANA root snapshot", value: escapeControl(parse.root_snapshot) });
-  }
+  if (parse.suffix_snapshot) rows.push({ label: "Public suffix snapshot", value: escapeControl(parse.suffix_snapshot) });
+  if (parse.root_snapshot) rows.push({ label: "IANA root snapshot", value: escapeControl(parse.root_snapshot) });
   if (parse.import_skipped && sum(parse.import_skipped) > 0) {
     rows.push({
       label: "Skipped import types",
       value: `DNS ${fmt(parse.import_skipped.dns ?? 0)} · IP ${fmt(parse.import_skipped.ip ?? 0)} · Browser ${fmt(parse.import_skipped.browser ?? 0)}`,
     });
   }
-  if (parse.rebuild) {
-    const rb = parse.rebuild;
-    const summaryParts = [
-      rb.why ? escapeControl(rb.why) : null,
-      rb.entries_read !== undefined || rb.entries_before !== undefined
-        ? `entries ${fmt(rb.entries_read ?? 0)}/${fmt(rb.entries_before ?? 0)}`
-        : null,
-      rb.records_read !== undefined || rb.records_expected !== undefined
-        ? `records ${fmt(rb.records_read ?? 0)}/${fmt(rb.records_expected ?? 0)}`
-        : null,
-      rb.downloads !== undefined ? `downloads applied: ${fmt(rb.downloads)}` : null,
-      rb.downloads_skipped ? `downloads skipped: ${fmt(rb.downloads_skipped)}` : null,
-    ].filter(Boolean);
-    if (summaryParts.length > 0) {
-      rows.push({ label: "Rebuild summary", value: summaryParts.join(" · ") });
-    }
-  }
+  const rebuildText = parse.rebuild ? rebuildSummaryText(parse.rebuild) : "";
+  if (rebuildText) rows.push({ label: "Rebuild summary", value: rebuildText });
+  return rows;
+}
 
+function ParseDetailsBlock({ parse }: Readonly<{ parse: ParseSummary }>) {
+  const rows = parseDetailRows(parse);
   const errorSamples = parse.error_samples ?? [];
   const noticeSamples = parse.notice_samples ?? [];
   if (rows.length === 0 && errorSamples.length === 0 && noticeSamples.length === 0) return null;
@@ -376,15 +369,55 @@ export function DailySummariesSection({ feedId }: { feedId: string }) {
   );
 }
 
+function runMetaRows(run: RunRow): FactRow[] {
+  const statusKey = run.status ?? "";
+  const kindKey = run.kind ?? "";
+  const statusLabel = statusKey ? (UPDATE_STATUS[statusKey]?.label ?? escapeControl(statusKey)) : "Unknown";
+  const kindLabel = kindKey ? (UPDATE_KIND[kindKey]?.label ?? escapeControl(kindKey)) : "Update";
+  const gLabel = gateLabel(run.gate);
+  const rows: FactRow[] = [
+    { label: "Status", value: <State tone={runStatusTone(statusKey)}>{statusLabel}</State> },
+    { label: "Kind", value: kindLabel },
+  ];
+  if (gLabel) rows.push({ label: run.gate_kind === "outcome" ? "Outcome" : "Gate", value: gLabel });
+  if (run.source_run) rows.push({ label: "Applied from run", value: `#${run.source_run}` });
+  if (run.resolution) rows.push({ label: "Resolution", value: resolutionSummary(run.resolution) });
+  if (run.updated_at) rows.push({ label: "Source updated", value: timestamp(run.updated_at) });
+  if (run.downloaded_at) rows.push({ label: "Downloaded / read", value: timestamp(run.downloaded_at) });
+  if (run.confirmed_at) rows.push({ label: "Applied / confirmed", value: timestamp(run.confirmed_at) });
+  if (run.version) rows.push({ label: "Version", value: <code>{escapeControl(run.version.slice(0, 16))}</code> });
+  return rows;
+}
+
+function runCountRows(run: RunRow): FactRow[] {
+  const formatDelta = (added: number, removed: number, total: number) =>
+    `+${fmt(added)} / -${fmt(removed)} (${fmt(total)} total)`;
+  const rows: FactRow[] = [
+    { label: RULE_TYPE.dns?.label ?? "DNS", value: formatDelta(run.added.dns ?? 0, run.removed.dns ?? 0, run.total.dns ?? 0) },
+    { label: RULE_TYPE.ip?.label ?? "IP", value: formatDelta(run.added.ip ?? 0, run.removed.ip ?? 0, run.total.ip ?? 0) },
+    {
+      label: RULE_TYPE.browser?.label ?? "Browser",
+      value: formatDelta(run.added.browser ?? 0, run.removed.browser ?? 0, run.total.browser ?? 0),
+    },
+  ];
+  const sigAdded = run.sig_added ?? 0;
+  const sigRemoved = run.sig_removed ?? 0;
+  const sigTotal = run.sig_total ?? 0;
+  if (sigAdded > 0 || sigRemoved > 0 || sigTotal > 0) {
+    rows.push({ label: "Suricata signatures", value: formatDelta(sigAdded, sigRemoved, sigTotal) });
+  }
+  return rows;
+}
+
 function FeedRunDetailPanel({
   feedId,
   runId,
   onClose,
-}: {
+}: Readonly<{
   feedId: string;
   runId: number;
   onClose: () => void;
-}) {
+}>) {
   const detailQuery = useFeedRun(feedId, runId);
 
   if (detailQuery.isPending) {
@@ -419,48 +452,7 @@ function FeedRunDetailPanel({
   }
 
   const { run, policy_drops } = detailQuery.data;
-  const statusKey = run.status ?? "";
-  const kindKey = run.kind ?? "";
-  const statusLabel = statusKey ? (UPDATE_STATUS[statusKey]?.label ?? escapeControl(statusKey)) : "Unknown";
-  const kindLabel = kindKey ? (UPDATE_KIND[kindKey]?.label ?? escapeControl(kindKey)) : "Update";
-  const gLabel = gateLabel(run.gate);
   const gateHelp = run.gate ? UPDATE_GATE[run.gate]?.help : undefined;
-
-  const metaRows: FactRow[] = [
-    { label: "Status", value: <State tone={runStatusTone(statusKey)}>{statusLabel}</State> },
-    { label: "Kind", value: kindLabel },
-    ...(gLabel ? [{ label: run.gate_kind === "outcome" ? "Outcome" : "Gate", value: gLabel }] : []),
-    ...(run.source_run ? [{ label: "Applied from run", value: `#${run.source_run}` }] : []),
-    ...(run.resolution ? [{ label: "Resolution", value: resolutionSummary(run.resolution) }] : []),
-    ...(run.updated_at ? [{ label: "Source updated", value: timestamp(run.updated_at) }] : []),
-    ...(run.downloaded_at ? [{ label: "Downloaded / read", value: timestamp(run.downloaded_at) }] : []),
-    ...(run.confirmed_at ? [{ label: "Applied / confirmed", value: timestamp(run.confirmed_at) }] : []),
-    ...(run.version ? [{ label: "Version", value: <code>{escapeControl(run.version.slice(0, 16))}</code> }] : []),
-  ];
-
-  const countRows: FactRow[] = [
-    {
-      label: RULE_TYPE.dns?.label ?? "DNS",
-      value: `+${fmt(run.added.dns ?? 0)} / -${fmt(run.removed.dns ?? 0)} (${fmt(run.total.dns ?? 0)} total)`,
-    },
-    {
-      label: RULE_TYPE.ip?.label ?? "IP",
-      value: `+${fmt(run.added.ip ?? 0)} / -${fmt(run.removed.ip ?? 0)} (${fmt(run.total.ip ?? 0)} total)`,
-    },
-    {
-      label: RULE_TYPE.browser?.label ?? "Browser",
-      value: `+${fmt(run.added.browser ?? 0)} / -${fmt(run.removed.browser ?? 0)} (${fmt(run.total.browser ?? 0)} total)`,
-    },
-    ...((run.sig_added ?? 0) > 0 || (run.sig_removed ?? 0) > 0 || (run.sig_total ?? 0) > 0
-      ? [
-          {
-            label: "Suricata signatures",
-            value: `+${fmt(run.sig_added ?? 0)} / -${fmt(run.sig_removed ?? 0)} (${fmt(run.sig_total ?? 0)} total)`,
-          },
-        ]
-      : []),
-  ];
-
   const policyCounts = Object.entries(run.policy_dropped).filter(([, count]) => count > 0);
 
   return (
@@ -472,15 +464,15 @@ function FeedRunDetailPanel({
         </button>
       </div>
       {run.error && (
-        <Note severity={statusKey === "rejected" ? "critical" : "warning"}>
+        <Note severity={run.status === "rejected" ? "critical" : "warning"}>
           <p>{escapeControl(run.error)}</p>
           {gateHelp && <p className="under">{gateHelp}</p>}
         </Note>
       )}
-      <FactList rows={metaRows} />
+      <FactList rows={runMetaRows(run)} />
       <div className="run-detail-block">
         <strong>Entry counts</strong>
-        <FactList rows={countRows} />
+        <FactList rows={runCountRows(run)} />
       </div>
       {run.parse && <ParseDetailsBlock parse={run.parse} />}
       {(policyCounts.length > 0 || policy_drops.length > 0) && (

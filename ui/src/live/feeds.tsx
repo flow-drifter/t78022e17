@@ -612,19 +612,51 @@ function manualSavedFileValue(status: FeedStatus | undefined) {
   );
 }
 
+function activeEntriesLabel(status: FeedStatus | undefined): string {
+  if (!status) return "—";
+  const total = fmt(sum(status.totals));
+  const sigs = status.original_signatures;
+  return sigs > 0 ? `${total} (+${fmt(sigs)} IDS)` : total;
+}
+
+function buildFeedDetailRows(feed: FeedDef & { id: string }, status: FeedStatus | undefined): FactRow[] {
+  const isManual = !feed.provider;
+  const sourceRows: FactRow[] = isManual
+    ? [{ label: "Saved file", value: manualSavedFileValue(status) }]
+    : [
+        ...(feed.file ? [{ label: "Provider file", value: escapeControl(feed.file) }] : []),
+        { label: "Last check", value: status?.last_check ? relativeTime(status.last_check) : "—" },
+        { label: "Last download", value: status?.last_download ? timestamp(status.last_download) : "—" },
+        { label: "Next check", value: status?.next_check ? timestamp(status.next_check) : "—" },
+      ];
+  return [
+    { label: "ID", value: escapeControl(feed.id) },
+    { label: "Format", value: feedFormatLabel(feed.format) },
+    { label: "Category", value: CATEGORY[feed.category ?? "mixed"]?.label ?? escapeControl(feed.category ?? "mixed") },
+    { label: "Source", value: feed.provider ? escapeControl(feed.provider) : "Manual" },
+    ...sourceRows,
+    { label: "Active entries", value: activeEntriesLabel(status) },
+    { label: "Last change", value: status?.last_change ? timestamp(status.last_change) : "—" },
+    {
+      label: "24h decided / also matched",
+      value: status ? `${fmt(status.hits_24h.decisive)} / ${fmt(status.hits_24h.also_matched)}` : "—",
+    },
+  ];
+}
+
 function FeedOverviewTab({
   feed,
   status,
   bundles,
   go,
   onInspectRun,
-}: {
+}: Readonly<{
   feed: FeedDef & { id: string };
   status: FeedStatus | undefined;
   bundles: readonly BundleDef[];
   go: Go;
   onInspectRun: (runId: number) => void;
-}) {
+}>) {
   const { notify } = useLiveSession();
   const openAlertsQuery = useOpenAlerts();
   const acceptRun = useAcceptFeedRun();
@@ -636,8 +668,6 @@ function FeedOverviewTab({
   const usedBundles = bundlesOf(feed.id, [...bundles]);
   const relatedAlert = (openAlertsQuery.data ?? []).find((a) => a.feed === feed.id);
   const isManual = !feed.provider;
-  const activeTotal = status ? sum(status.totals) : null;
-  const activeSigs = status?.original_signatures ?? 0;
 
   async function handleAccept() {
     if (!pending?.blob) return;
@@ -670,32 +700,7 @@ function FeedOverviewTab({
     }
   }
 
-  const detailRows: FactRow[] = [
-    { label: "ID", value: escapeControl(feed.id) },
-    { label: "Format", value: feedFormatLabel(feed.format) },
-    { label: "Category", value: CATEGORY[feed.category ?? "mixed"]?.label ?? escapeControl(feed.category ?? "mixed") },
-    { label: "Source", value: feed.provider ? escapeControl(feed.provider) : "Manual" },
-    ...(isManual
-      ? [{ label: "Saved file", value: manualSavedFileValue(status) }]
-      : [
-          ...(feed.file ? [{ label: "Provider file", value: escapeControl(feed.file) }] : []),
-          { label: "Last check", value: status?.last_check ? relativeTime(status.last_check) : "—" },
-          { label: "Last download", value: status?.last_download ? timestamp(status.last_download) : "—" },
-          { label: "Next check", value: status?.next_check ? timestamp(status.next_check) : "—" },
-        ]),
-    {
-      label: "Active entries",
-      value:
-        activeTotal !== null
-          ? `${fmt(activeTotal)}${activeSigs > 0 ? ` (+${fmt(activeSigs)} IDS)` : ""}`
-          : "—",
-    },
-    { label: "Last change", value: status?.last_change ? timestamp(status.last_change) : "—" },
-    {
-      label: "24h decided / also matched",
-      value: status ? `${fmt(status.hits_24h.decisive)} / ${fmt(status.hits_24h.also_matched)}` : "—",
-    },
-  ];
+  const detailRows = buildFeedDetailRows(feed, status);
 
   return (
     <>

@@ -34,7 +34,7 @@ import { useLiveSession } from "./provider";
 import { mapWriteError } from "./write-feedback";
 
 export const RESET_FIELD = Symbol("reset-feed-field");
-export type FieldDraft<T> = T | typeof RESET_FIELD | undefined;
+export type FieldDraft<T> = T | typeof RESET_FIELD;
 
 export type FeedModeKey = "dns" | "ip" | "browser" | "suricata";
 export type GateKey = keyof UpdateGates;
@@ -142,6 +142,8 @@ const GATE_SPECS: readonly GateSpec[] = [
   GATE_SPEC_BY_KEY.max_entries,
 ];
 
+const MANUAL_GATE_SPECS: readonly GateSpec[] = GATE_SPECS.filter((g) => !g.providerOnly);
+
 const CATEGORY_OPTIONS: { value: Category; label: string }[] = [
   { value: "security", label: CATEGORY.security?.label ?? "Security" },
   { value: "privacy", label: CATEGORY.privacy?.label ?? "Privacy" },
@@ -173,6 +175,15 @@ const MODE_SHORT_LABELS: Record<FeedModeKey, string> = {
   suricata: "IDS",
 };
 
+function parseDurationTerm(digits: string, unit: string): number | null {
+  const mult = DURATION_UNITS[unit];
+  if (!digits || mult === undefined) return null;
+  const amount = Number(digits);
+  const part = amount * mult;
+  if (!Number.isSafeInteger(amount) || !Number.isSafeInteger(part)) return null;
+  return part;
+}
+
 /**
  * Parses a Core duration string (`DurationStr::parse` in `crates/picket-api/src/duration.rs`):
  * a non-negative integer of seconds, or concatenated `<integer><unit>` terms with lowercase
@@ -185,18 +196,19 @@ export function parseCoreDuration(raw: string): number | null {
     const n = Number(s);
     return Number.isSafeInteger(n) ? n : null;
   }
-  if (!/^(\d+[smhdw])+$/.test(s)) return null;
   let total = 0;
-  for (const match of s.matchAll(/(\d+)([smhdw])/g)) {
-    const amount = Number(match[1]);
-    const unit = match[2];
-    const mult = unit ? DURATION_UNITS[unit] : undefined;
-    if (!Number.isSafeInteger(amount) || mult === undefined) return null;
-    const part = amount * mult;
-    if (!Number.isSafeInteger(part) || !Number.isSafeInteger(total + part)) return null;
+  let digits = "";
+  for (const ch of s) {
+    if (ch >= "0" && ch <= "9") {
+      digits += ch;
+      continue;
+    }
+    const part = parseDurationTerm(digits, ch);
+    if (part === null || !Number.isSafeInteger(total + part)) return null;
     total += part;
+    digits = "";
   }
-  return total;
+  return digits ? null : total;
 }
 
 export function ratioToPercentString(ratio: number | null | undefined): string {
@@ -306,10 +318,6 @@ export function domainsAsApplies(
   return format === "plain";
 }
 
-function applicableGates(isManual: boolean): readonly GateSpec[] {
-  return isManual ? GATE_SPECS.filter((g) => !g.providerOnly) : GATE_SPECS;
-}
-
 function isStoredOverride(
   stored: FeedDef,
   section: "format_options" | "update_gates" | "modes",
@@ -327,14 +335,14 @@ function formatGateValue(kind: GateKind, raw: number | string | null | undefined
   return String(raw);
 }
 
-function resolveFieldValue<T>(draftVal: FieldDraft<T>, effectiveVal: T, inheritedVal: T): T {
+function resolveFieldValue<T>(draftVal: FieldDraft<T> | undefined, effectiveVal: T, inheritedVal: T): T {
   if (draftVal === RESET_FIELD) return inheritedVal;
   if (draftVal !== undefined) return draftVal;
   return effectiveVal;
 }
 
 function isFieldEdited<T>(
-  draftVal: FieldDraft<T>,
+  draftVal: FieldDraft<T> | undefined,
   storedOverride: boolean,
   equalsEffective: (val: T) => boolean,
 ): boolean {
@@ -354,7 +362,7 @@ function modeSpecValue(spec: ModeSpec | undefined, fallbackMode: Mode): { mode: 
 }
 
 function isModeSpecEdited(
-  draftEntry: FieldDraft<{ mode: Mode; expire_after: string }>,
+  draftEntry: FieldDraft<{ mode: Mode; expire_after: string }> | undefined,
   effSpec: { mode: Mode; expire_after: string },
   storedOverride: boolean,
 ): boolean {
@@ -364,31 +372,33 @@ function isModeSpecEdited(
   });
 }
 
+function validateRequiredPercent(trimmed: string): string | null {
+  const pct = parsePercentInput(trimmed);
+  return pct === null || pct < 0 || pct > 100 ? "Enter a percentage from 0 to 100." : null;
+}
+
+function validateOptionalDropPercent(trimmed: string): string | null {
+  if (trimmed === "") return null;
+  const pct = parsePercentInput(trimmed);
+  return pct === null || pct <= 0 || pct > 100
+    ? "Enter a percentage above 0 and up to 100, or leave blank to turn off."
+    : null;
+}
+
+function validateIntGate(spec: GateSpec, trimmed: string): string | null {
+  if (spec.kind === "nullable_int" && trimmed === "") return null;
+  if (parseNonNegativeIntInput(trimmed) !== null) return null;
+  if (spec.kind === "int") return "Enter a whole number of 0 or more.";
+  return spec.key === "min_entries"
+    ? "Enter a whole number of 0 or more, or leave blank for no minimum."
+    : "Enter a whole number of 0 or more, or leave blank for no maximum.";
+}
+
 function validateSingleGate(spec: GateSpec, raw: string): string | null {
   const trimmed = raw.trim();
-  if (spec.kind === "percent") {
-    const pct = parsePercentInput(trimmed);
-    return pct === null || pct < 0 || pct > 100 ? "Enter a percentage from 0 to 100." : null;
-  }
-  if (spec.kind === "nullable_percent") {
-    if (trimmed === "") return null;
-    const pct = parsePercentInput(trimmed);
-    return pct === null || pct <= 0 || pct > 100
-      ? "Enter a percentage above 0 and up to 100, or leave blank to turn off."
-      : null;
-  }
-  if (spec.kind === "int") {
-    return parseNonNegativeIntInput(trimmed) === null ? "Enter a whole number of 0 or more." : null;
-  }
-  if (spec.kind === "nullable_int") {
-    if (trimmed === "") return null;
-    if (parseNonNegativeIntInput(trimmed) === null) {
-      return spec.key === "min_entries"
-        ? "Enter a whole number of 0 or more, or leave blank for no minimum."
-        : "Enter a whole number of 0 or more, or leave blank for no maximum.";
-    }
-    return null;
-  }
+  if (spec.kind === "percent") return validateRequiredPercent(trimmed);
+  if (spec.kind === "nullable_percent") return validateOptionalDropPercent(trimmed);
+  if (spec.kind === "int" || spec.kind === "nullable_int") return validateIntGate(spec, trimmed);
   const secs = parseCoreDuration(trimmed);
   return secs === null || secs > MAX_CONFIRM_AFTER_SECONDS
     ? "Enter a duration from 0s to 7d (e.g. 1h, 30m, 2d)."
@@ -401,40 +411,55 @@ function gateStringFor(spec: GateSpec, layers: FeedPolicyLayers, draft: FeedSett
   return resolveFieldValue(draft.gates?.[spec.key], eff, inherited);
 }
 
+function validateEntryCountRange(
+  layers: FeedPolicyLayers,
+  draft: FeedSettingsDraft,
+  errors: Record<string, string>,
+) {
+  const minStr = gateStringFor(GATE_SPEC_BY_KEY.min_entries, layers, draft).trim();
+  const maxStr = gateStringFor(GATE_SPEC_BY_KEY.max_entries, layers, draft).trim();
+  const minVal = minStr === "" ? null : parseNonNegativeIntInput(minStr);
+  const maxVal = maxStr === "" ? null : parseNonNegativeIntInput(maxStr);
+  if (minVal !== null && maxVal !== null && minVal > maxVal) {
+    errors["update_gates.max_entries"] = "Most entries must be at least fewest entries.";
+  }
+}
+
+function validateModeExpiries(
+  layers: FeedPolicyLayers,
+  draft: FeedSettingsDraft,
+  options: FeedSettingsValidationOptions,
+  errors: Record<string, string>,
+) {
+  for (const key of applicableModesForFeed(options.format, options.applicable)) {
+    const inherited = modeSpecValue(layers.inherited.modes?.[key], key === "browser" ? "drop" : "replace");
+    const eff = modeSpecValue(layers.effective.modes?.[key], inherited.mode);
+    const current = resolveFieldValue(draft.modes?.[key], eff, inherited);
+    if (current.mode !== "aggregate" || current.expire_after.trim() === "") continue;
+    const secs = parseCoreDuration(current.expire_after);
+    if (secs === null || secs < MIN_EXPIRE_AFTER_SECONDS || secs > MAX_EXPIRE_AFTER_SECONDS) {
+      errors[`modes.${key}`] = "Enter an expiry between 1h and 366d, or leave blank to keep indefinitely.";
+    }
+  }
+}
+
 export function validateFeedSettings(
   layers: FeedPolicyLayers,
   draft: FeedSettingsDraft,
   options: FeedSettingsValidationOptions,
 ): Record<string, string> {
   const errors: Record<string, string> = {};
+  const specs = options.isManual ? MANUAL_GATE_SPECS : GATE_SPECS;
 
-  for (const spec of applicableGates(options.isManual)) {
+  for (const spec of specs) {
     const err = validateSingleGate(spec, gateStringFor(spec, layers, draft));
     if (err) errors[`update_gates.${spec.key}`] = err;
   }
 
   if (!options.isManual) {
-    const minStr = gateStringFor(GATE_SPEC_BY_KEY.min_entries, layers, draft).trim();
-    const maxStr = gateStringFor(GATE_SPEC_BY_KEY.max_entries, layers, draft).trim();
-    const minVal = minStr === "" ? null : parseNonNegativeIntInput(minStr);
-    const maxVal = maxStr === "" ? null : parseNonNegativeIntInput(maxStr);
-    if (minVal !== null && maxVal !== null && minVal > maxVal) {
-      errors["update_gates.max_entries"] = "Most entries must be at least fewest entries.";
-    }
+    validateEntryCountRange(layers, draft, errors);
   }
-
-  for (const key of applicableModesForFeed(options.format, options.applicable)) {
-    const inherited = modeSpecValue(layers.inherited.modes?.[key], key === "browser" ? "drop" : "replace");
-    const eff = modeSpecValue(layers.effective.modes?.[key], inherited.mode);
-    const current = resolveFieldValue(draft.modes?.[key], eff, inherited);
-    if (current.mode === "aggregate" && current.expire_after.trim() !== "") {
-      const secs = parseCoreDuration(current.expire_after);
-      if (secs === null || secs < MIN_EXPIRE_AFTER_SECONDS || secs > MAX_EXPIRE_AFTER_SECONDS) {
-        errors[`modes.${key}`] = "Enter an expiry between 1h and 366d, or leave blank to keep indefinitely.";
-      }
-    }
-  }
-
+  validateModeExpiries(layers, draft, options, errors);
   return errors;
 }
 
@@ -483,7 +508,8 @@ function applyUpdateGatesDraft(
   if (!draftGates || Object.keys(draftGates).length === 0) return stored;
   let next: UpdateGates = { ...stored };
   let touched = false;
-  for (const spec of applicableGates(isManual)) {
+  const specs = isManual ? MANUAL_GATE_SPECS : GATE_SPECS;
+  for (const spec of specs) {
     const val = draftGates[spec.key];
     if (val === undefined) continue;
     touched = true;
@@ -563,6 +589,53 @@ export function applyFeedSettingsDraft(
   return next;
 }
 
+function isFormatOptionsDirty(
+  layers: FeedPolicyLayers,
+  draft: FeedSettingsDraft,
+  options: FeedSettingsValidationOptions,
+): boolean {
+  const inheritedDomainsAs = layers.inherited.format_options?.domains_as ?? "exact";
+  const effDomainsAs = layers.effective.format_options?.domains_as ?? inheritedDomainsAs;
+  if (
+    domainsAsApplies(options.format, options.applicable) &&
+    isFieldEdited(draft.domainsAs, isStoredOverride(layers.stored, "format_options", "domains_as"), (v) => v === effDomainsAs)
+  ) {
+    return true;
+  }
+  const inheritedStrict = layers.inherited.format_options?.strict_hostnames ?? false;
+  const effStrict = layers.effective.format_options?.strict_hostnames ?? inheritedStrict;
+  return isFieldEdited(
+    draft.strictHostnames,
+    isStoredOverride(layers.stored, "format_options", "strict_hostnames"),
+    (v) => v === effStrict,
+  );
+}
+
+function isGatesDirty(
+  layers: FeedPolicyLayers,
+  draft: FeedSettingsDraft,
+  specs: readonly GateSpec[],
+): boolean {
+  return specs.some((spec) => {
+    const eff = formatGateValue(spec.kind, layers.effective.update_gates?.[spec.key]);
+    const storedOverride = isStoredOverride(layers.stored, "update_gates", spec.key);
+    return isFieldEdited(draft.gates?.[spec.key], storedOverride, (v) => isGateValueEqual(spec.kind, v, eff));
+  });
+}
+
+function isModesDirty(
+  layers: FeedPolicyLayers,
+  draft: FeedSettingsDraft,
+  options: FeedSettingsValidationOptions,
+): boolean {
+  return applicableModesForFeed(options.format, options.applicable).some((key) => {
+    const inherited = modeSpecValue(layers.inherited.modes?.[key], key === "browser" ? "drop" : "replace");
+    const eff = modeSpecValue(layers.effective.modes?.[key], inherited.mode);
+    const storedOverride = isStoredOverride(layers.stored, "modes", key);
+    return isModeSpecEdited(draft.modes?.[key], eff, storedOverride);
+  });
+}
+
 export function isFeedSettingsDirty(
   feed: FeedDef,
   layers: FeedPolicyLayers,
@@ -572,43 +645,15 @@ export function isFeedSettingsDirty(
   if (draft.name !== undefined && draft.name.trim() !== (feed.name ?? "").trim()) return true;
   if (draft.enabled !== undefined && draft.enabled !== (feed.enabled !== false)) return true;
   if (draft.category !== undefined && draft.category !== (feed.category ?? "mixed")) return true;
-
-  const inheritedDomainsAs = layers.inherited.format_options?.domains_as ?? "exact";
-  const effDomainsAs = layers.effective.format_options?.domains_as ?? inheritedDomainsAs;
-  if (
-    domainsAsApplies(options.format, options.applicable) &&
-    isFieldEdited(draft.domainsAs, isStoredOverride(layers.stored, "format_options", "domains_as"), (v) => v === effDomainsAs)
-  ) {
-    return true;
-  }
-
-  const inheritedStrict = layers.inherited.format_options?.strict_hostnames ?? false;
-  const effStrict = layers.effective.format_options?.strict_hostnames ?? inheritedStrict;
-  if (
-    isFieldEdited(draft.strictHostnames, isStoredOverride(layers.stored, "format_options", "strict_hostnames"), (v) => v === effStrict)
-  ) {
-    return true;
-  }
-
-  for (const spec of applicableGates(options.isManual)) {
-    const eff = formatGateValue(spec.kind, layers.effective.update_gates?.[spec.key]);
-    const storedOverride = isStoredOverride(layers.stored, "update_gates", spec.key);
-    if (isFieldEdited(draft.gates?.[spec.key], storedOverride, (v) => isGateValueEqual(spec.kind, v, eff))) {
-      return true;
-    }
-  }
-
-  for (const key of applicableModesForFeed(options.format, options.applicable)) {
-    const inherited = modeSpecValue(layers.inherited.modes?.[key], key === "browser" ? "drop" : "replace");
-    const eff = modeSpecValue(layers.effective.modes?.[key], inherited.mode);
-    const storedOverride = isStoredOverride(layers.stored, "modes", key);
-    if (isModeSpecEdited(draft.modes?.[key], eff, storedOverride)) return true;
-  }
-
-  return false;
+  const specs = options.isManual ? MANUAL_GATE_SPECS : GATE_SPECS;
+  return (
+    isFormatOptionsDirty(layers, draft, options) ||
+    isGatesDirty(layers, draft, specs) ||
+    isModesDirty(layers, draft, options)
+  );
 }
 
-function FieldError({ message }: { message?: string }) {
+function FieldError({ message }: Readonly<{ message?: string }>) {
   if (!message) return null;
   return (
     <span className="field-error" role="alert">
@@ -617,7 +662,7 @@ function FieldError({ message }: { message?: string }) {
   );
 }
 
-function fieldIsOverridden(draftValue: FieldDraft<unknown>, storedOverride: boolean, edited: boolean): boolean {
+function fieldIsOverridden(draftValue: unknown, storedOverride: boolean, edited: boolean): boolean {
   if (draftValue === RESET_FIELD) return false;
   return storedOverride || edited;
 }
@@ -640,7 +685,7 @@ function GateInputField({
   id: string;
   spec: GateSpec;
   layers: FeedPolicyLayers;
-  draftValue: FieldDraft<string>;
+  draftValue: FieldDraft<string> | undefined;
   error?: string;
   onChange: (value: string) => void;
   onReset: () => void;
@@ -850,7 +895,7 @@ function FeedSettingsForm({
     () => applicableModesForFeed(feed.format, status?.applicable),
     [feed.format, status?.applicable],
   );
-  const gates = applicableGates(isManual);
+  const gates = isManual ? MANUAL_GATE_SPECS : GATE_SPECS;
 
   const name = draft.name ?? feed.name ?? "";
   const enabled = draft.enabled ?? feed.enabled !== false;
