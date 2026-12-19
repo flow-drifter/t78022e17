@@ -1781,7 +1781,7 @@ export function UpstreamGroupCreateForm({
   isActive,
   onCreated,
   onCancel,
-}: {
+}: Readonly<{
   requirements?: ProposedGroupRequirements;
   submitLabel?: string;
   formClassName?: string;
@@ -1789,7 +1789,7 @@ export function UpstreamGroupCreateForm({
   isActive?: () => boolean;
   onCreated: (id: string) => void;
   onCancel: () => void;
-}) {
+}>) {
   const { notify } = useLiveSession();
   const fieldPrefix = useId();
   const submittingRef = useRef(false);

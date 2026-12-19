@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { qk } from "@/api/queries/keys";
 import type { ForwardZoneDef, ProfileDef, ProxyDef, UpstreamDef, UpstreamGroupDef } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
-import { mockApi, type Call } from "@/test/mock-api";
+import { mockApi, type Call, type Route } from "@/test/mock-api";
 import { NetStore } from "@/test/net-model";
 import { LiveApp } from "./app";
 import {
@@ -47,6 +47,88 @@ async function chooseOption(comboboxName: string, optionName: string | RegExp, s
   fireEvent.pointerUp(opt);
   fireEvent.click(opt);
   await waitFor(() => expect(screen.queryByRole("listbox")).not.toBeInTheDocument());
+}
+
+function makeSettingsResponse(overrides?: {
+  version?: string;
+  stored?: string[];
+  shortTerm?: string;
+  dnssecGroup?: string;
+  crosscheckEnabled?: boolean;
+  crosscheckGroup?: string | null;
+}) {
+  return {
+    version: overrides?.version ?? "v1",
+    stored: overrides?.stored ?? [],
+    read_only: [],
+    release_keys: [],
+    crosscheck_paused: false,
+    crosscheck_conflicts: [],
+    settings: {
+      retention: { short_term: overrides?.shortTerm ?? "3d", long_term: "60d", raw_downloads_previous: 2 },
+      feeds: { max_download_mib: 256, max_per_provider: 50 },
+      dnssec: { audit: { enabled: true }, group: overrides?.dnssecGroup ?? "cloudflare", dedupe_window: "1d", max_per_minute: 120 },
+      crosscheck: {
+        enabled: overrides?.crosscheckEnabled ?? false,
+        group: overrides?.crosscheckGroup ?? null,
+        dedupe_window: "1d",
+        max_per_minute: 60,
+        negative: true,
+        sinkhole: true,
+      },
+      resolver: "system",
+      metrics: { enabled: false, port: 9464, bind: null },
+    },
+    lanca: { zones: ["home.arpa"], fingerprint: "SHA256:test", clock_synced: true, listeners: [] },
+  };
+}
+
+function makeEmptyDnssecRoutes(): Route[] {
+  return [
+    { method: "GET", path: "/forward-zones", pure: true, body: { items: [], next_cursor: null } },
+    { method: "GET", path: "/alerts", pure: true, body: { items: [], next_cursor: null } },
+    {
+      method: "GET",
+      path: "/dnssec/queue",
+      pure: true,
+      body: { items: [], depth: 0, crosscheck_depth: 0, crosscheck_items: [], crosscheck_paused: false, crosscheck_conflicts: [] },
+    },
+    { method: "GET", path: "/dnssec/results", pure: true, body: { items: [], next_cursor: null, range: null } },
+  ];
+}
+
+function mockUpstreamIdentityEnv(initialUpstreams: Record<string, unknown>[]) {
+  const store = new NetStore(initialUpstreams, []);
+  const createdBodies: Record<string, unknown>[] = [];
+  const updatedBodies: Record<string, unknown>[] = [];
+  mockApi([
+    { method: "GET", path: "/upstreams", pure: true, body: () => ({ items: store.allUpstreams(), next_cursor: null }) },
+    {
+      method: "POST",
+      path: "/upstreams",
+      status: 201,
+      body: (c: Call) => {
+        const body = c.body as Record<string, unknown>;
+        createdBodies.push(body);
+        store.upstreams.push(body);
+        return { id: String(body.id), entity: store.upstream(String(body.id)) ?? body, warnings: [] };
+      },
+    },
+    {
+      method: "PUT",
+      path: "/upstreams/q9-preset",
+      body: (c: Call) => {
+        const body = c.body as Record<string, unknown>;
+        updatedBodies.push(body);
+        return { id: "q9-preset", entity: body, warnings: [] };
+      },
+    },
+    { method: "GET", path: "/upstream-groups", pure: true, body: { items: [], next_cursor: null } },
+    { method: "GET", path: "/trust-stores", pure: true, body: { items: [], next_cursor: null } },
+    { method: "GET", path: "/edges", pure: true, body: { items: [], next_cursor: null } },
+    { method: "GET", path: "/upstreams/q9-preset/health", pure: true, body: { upstream_id: "q9-preset", sender: "core", paths: [] } },
+  ]);
+  return { createdBodies, updatedBodies };
 }
 
 function makeCrosscheckScenario(initial?: {
@@ -438,23 +520,7 @@ describe("live #1067 shared DNS group eligibility and inline creation", () => {
         method: "GET",
         path: "/settings",
         pure: true,
-        body: () => ({
-          version: "v1",
-          stored: ["dnssec.group"],
-          read_only: [],
-          release_keys: [],
-          crosscheck_paused: false,
-          crosscheck_conflicts: [],
-          settings: {
-            retention: { short_term: "3d", long_term: "60d", raw_downloads_previous: 2 },
-            feeds: { max_download_mib: 256, max_per_provider: 50 },
-            dnssec: { audit: { enabled: true }, group: "deleted-group", dedupe_window: "1d", max_per_minute: 120 },
-            crosscheck: { enabled: false, group: null, dedupe_window: "1d", max_per_minute: 60, negative: true, sinkhole: true },
-            resolver: "system",
-            metrics: { enabled: false, port: 9464, bind: null },
-          },
-          lanca: { zones: ["home.arpa"], fingerprint: "SHA256:test", clock_synced: true, listeners: [] },
-        }),
+        body: () => makeSettingsResponse({ stored: ["dnssec.group"], dnssecGroup: "deleted-group" }),
       },
       { method: "PUT", path: "/settings", body: () => ({}) },
       { method: "GET", path: "/upstreams", pure: true, body: () => ({ items: store.allUpstreams(), next_cursor: null }) },
@@ -466,10 +532,7 @@ describe("live #1067 shared DNS group eligibility and inline creation", () => {
         pure: true,
         body: { items: [{ id: "default", name: "Default", upstream_group: "cloudflare" }], next_cursor: null },
       },
-      { method: "GET", path: "/forward-zones", pure: true, body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/alerts", pure: true, body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/dnssec/queue", pure: true, body: { items: [], depth: 0, crosscheck_depth: 0, crosscheck_items: [], crosscheck_paused: false, crosscheck_conflicts: [] } },
-      { method: "GET", path: "/dnssec/results", pure: true, body: { items: [], next_cursor: null, range: null } },
+      ...makeEmptyDnssecRoutes(),
     ]);
 
     const { qc } = renderLive("/settings");
@@ -552,50 +615,19 @@ describe("live #1067 shared DNS group eligibility and inline creation", () => {
     let savedSettingsPatch: Record<string, unknown> | undefined;
 
     const api = mockApi([
-      {
-        method: "GET",
-        path: "/settings",
-        pure: true,
-        body: () => ({
-          version: "v1",
-          stored: [],
-          read_only: [],
-          release_keys: [],
-          crosscheck_paused: false,
-          crosscheck_conflicts: [],
-          settings: {
-            retention: { short_term: "3d", long_term: "60d", raw_downloads_previous: 2 },
-            feeds: { max_download_mib: 256, max_per_provider: 50 },
-            dnssec: { audit: { enabled: true }, group: "cloudflare", dedupe_window: "1d", max_per_minute: 120 },
-            crosscheck: { enabled: false, group: null, dedupe_window: "1d", max_per_minute: 60, negative: true, sinkhole: true },
-            resolver: "system",
-            metrics: { enabled: false, port: 9464, bind: null },
-          },
-          lanca: { zones: ["home.arpa"], fingerprint: "SHA256:test", clock_synced: true, listeners: [] },
-        }),
-      },
+      { method: "GET", path: "/settings", pure: true, body: () => makeSettingsResponse() },
       {
         method: "PUT",
         path: "/settings",
         body: (c: Call) => {
           savedSettingsPatch = c.body as Record<string, unknown>;
-          return {
+          return makeSettingsResponse({
             version: "v2",
             stored: ["retention.short_term", "crosscheck.enabled", "crosscheck.group"],
-            read_only: [],
-            release_keys: [],
-            crosscheck_paused: false,
-            crosscheck_conflicts: [],
-            settings: {
-              retention: { short_term: "5d", long_term: "60d", raw_downloads_previous: 2 },
-              feeds: { max_download_mib: 256, max_per_provider: 50 },
-              dnssec: { audit: { enabled: true }, group: "cloudflare", dedupe_window: "1d", max_per_minute: 120 },
-              crosscheck: { enabled: true, group: "independent-quad9", dedupe_window: "1d", max_per_minute: 60, negative: true, sinkhole: true },
-              resolver: "system",
-              metrics: { enabled: false, port: 9464, bind: null },
-            },
-            lanca: { zones: ["home.arpa"], fingerprint: "SHA256:test", clock_synced: true, listeners: [] },
-          };
+            shortTerm: "5d",
+            crosscheckEnabled: true,
+            crosscheckGroup: "independent-quad9",
+          });
         },
       },
       { method: "GET", path: "/upstreams", pure: true, body: () => ({ items: store.allUpstreams(), next_cursor: null }) },
@@ -628,10 +660,7 @@ describe("live #1067 shared DNS group eligibility and inline creation", () => {
         pure: true,
         body: { items: [{ id: "default", name: "Default", upstream_group: "cloudflare" }], next_cursor: null },
       },
-      { method: "GET", path: "/forward-zones", pure: true, body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/alerts", pure: true, body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/dnssec/queue", pure: true, body: { items: [], depth: 0, crosscheck_depth: 0, crosscheck_items: [], crosscheck_paused: false, crosscheck_conflicts: [] } },
-      { method: "GET", path: "/dnssec/results", pure: true, body: { items: [], next_cursor: null, range: null } },
+      ...makeEmptyDnssecRoutes(),
     ]);
 
     const { qc } = renderLive("/settings");
@@ -725,36 +754,12 @@ describe("live #1067 shared DNS group eligibility and inline creation", () => {
     const store = new NetStore([], [{ id: "cloudflare", name: "Cloudflare", preset: { id: "cloudflare", params: {} } }]);
 
     const api = mockApi([
-      {
-        method: "GET",
-        path: "/settings",
-        pure: true,
-        body: {
-          version: "v1",
-          stored: [],
-          read_only: [],
-          release_keys: [],
-          crosscheck_paused: false,
-          crosscheck_conflicts: [],
-          settings: {
-            retention: { short_term: "3d", long_term: "60d", raw_downloads_previous: 2 },
-            feeds: { max_download_mib: 256, max_per_provider: 50 },
-            dnssec: { audit: { enabled: true }, group: "cloudflare", dedupe_window: "1d", max_per_minute: 120 },
-            crosscheck: { enabled: false, group: null, dedupe_window: "1d", max_per_minute: 60, negative: true, sinkhole: true },
-            resolver: "system",
-            metrics: { enabled: false, port: 9464, bind: null },
-          },
-          lanca: { zones: ["home.arpa"], fingerprint: "SHA256:test", clock_synced: true, listeners: [] },
-        },
-      },
+      { method: "GET", path: "/settings", pure: true, body: makeSettingsResponse() },
       { method: "GET", path: "/upstreams", pure: true, body: () => ({ items: store.allUpstreams(), next_cursor: null }) },
       { method: "GET", path: "/upstream-groups", pure: true, body: () => ({ items: store.allGroups(), next_cursor: null }) },
       { method: "GET", path: "/proxies", pure: true, body: { items: [], next_cursor: null } },
       { method: "GET", path: "/profiles", pure: true, body: () => profilesDeferred },
-      { method: "GET", path: "/forward-zones", pure: true, body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/alerts", pure: true, body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/dnssec/queue", pure: true, body: { items: [], depth: 0, crosscheck_depth: 0, crosscheck_items: [], crosscheck_paused: false, crosscheck_conflicts: [] } },
-      { method: "GET", path: "/dnssec/results", pure: true, body: { items: [], next_cursor: null, range: null } },
+      ...makeEmptyDnssecRoutes(),
     ]);
 
     renderLive("/settings");
@@ -859,28 +864,7 @@ describe("live #1067 shared DNS group eligibility and inline creation", () => {
     ];
 
     mockApi([
-      {
-        method: "GET",
-        path: "/settings",
-        pure: true,
-        body: {
-          version: "v1",
-          stored: [],
-          read_only: [],
-          release_keys: [],
-          crosscheck_paused: false,
-          crosscheck_conflicts: [],
-          settings: {
-            retention: { short_term: "3d", long_term: "60d", raw_downloads_previous: 2 },
-            feeds: { max_download_mib: 256, max_per_provider: 50 },
-            dnssec: { audit: { enabled: true }, group: "cloudflare", dedupe_window: "1d", max_per_minute: 120 },
-            crosscheck: { enabled: false, group: null, dedupe_window: "1d", max_per_minute: 60, negative: true, sinkhole: true },
-            resolver: "system",
-            metrics: { enabled: false, port: 9464, bind: null },
-          },
-          lanca: { zones: ["home.arpa"], fingerprint: "SHA256:test", clock_synced: true, listeners: [] },
-        },
-      },
+      { method: "GET", path: "/settings", pure: true, body: makeSettingsResponse() },
       { method: "GET", path: "/upstreams", pure: true, body: () => ({ items: store.allUpstreams(), next_cursor: null }) },
       { method: "GET", path: "/upstream-groups", pure: true, body: () => ({ items: store.allGroups(), next_cursor: null }) },
       { method: "GET", path: "/proxies", pure: true, body: { items: proxies, next_cursor: null } },
@@ -912,45 +896,12 @@ describe("live #1067 shared DNS group eligibility and inline creation", () => {
 
 describe("live #1067 upstream provider identity", () => {
   it("hides editable DNS provider on preset upstreams and omits operator when editing or creating presets", async () => {
-    const store = new NetStore(
-      [
-        {
-          id: "q9-preset",
-          name: "Quad9 Preset",
-          preset: { id: "quad9", params: { transport: "dot", address: "v4a" } },
-        },
-      ],
-      [],
-    );
-    const createdBodies: Record<string, unknown>[] = [];
-    const updatedBodies: Record<string, unknown>[] = [];
-
-    mockApi([
-      { method: "GET", path: "/upstreams", pure: true, body: () => ({ items: store.allUpstreams(), next_cursor: null }) },
+    const { createdBodies, updatedBodies } = mockUpstreamIdentityEnv([
       {
-        method: "POST",
-        path: "/upstreams",
-        status: 201,
-        body: (c: Call) => {
-          const body = c.body as Record<string, unknown>;
-          createdBodies.push(body);
-          store.upstreams.push(body);
-          return { id: String(body.id), entity: store.upstream(String(body.id)) ?? body, warnings: [] };
-        },
+        id: "q9-preset",
+        name: "Quad9 Preset",
+        preset: { id: "quad9", params: { transport: "dot", address: "v4a" } },
       },
-      {
-        method: "PUT",
-        path: "/upstreams/q9-preset",
-        body: (c: Call) => {
-          const body = c.body as Record<string, unknown>;
-          updatedBodies.push(body);
-          return { id: "q9-preset", entity: body, warnings: [] };
-        },
-      },
-      { method: "GET", path: "/upstream-groups", pure: true, body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/trust-stores", pure: true, body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/edges", pure: true, body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/upstreams/q9-preset/health", pure: true, body: { upstream_id: "q9-preset", sender: "core", paths: [] } },
     ]);
 
     renderLive("/upstreams");
@@ -980,33 +931,12 @@ describe("live #1067 upstream provider identity", () => {
   });
 
   it("requires valid custom DNS provider in UpstreamSettingsForm without duplicating the validation error", async () => {
-    const store = new NetStore(
-      [
-        {
-          id: "q9-preset",
-          name: "Quad9 Preset",
-          preset: { id: "quad9", params: { transport: "dot", address: "v4a" } },
-        },
-      ],
-      [],
-    );
-    const updatedBodies: Record<string, unknown>[] = [];
-
-    mockApi([
-      { method: "GET", path: "/upstreams", pure: true, body: () => ({ items: store.allUpstreams(), next_cursor: null }) },
+    const { updatedBodies } = mockUpstreamIdentityEnv([
       {
-        method: "PUT",
-        path: "/upstreams/q9-preset",
-        body: (c: Call) => {
-          const body = c.body as Record<string, unknown>;
-          updatedBodies.push(body);
-          return { id: "q9-preset", entity: body, warnings: [] };
-        },
+        id: "q9-preset",
+        name: "Quad9 Preset",
+        preset: { id: "quad9", params: { transport: "dot", address: "v4a" } },
       },
-      { method: "GET", path: "/upstream-groups", pure: true, body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/trust-stores", pure: true, body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/edges", pure: true, body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/upstreams/q9-preset/health", pure: true, body: { upstream_id: "q9-preset", sender: "core", paths: [] } },
     ]);
 
     renderLive("/upstreams/q9-preset");
@@ -1038,26 +968,7 @@ describe("live #1067 upstream provider identity", () => {
   });
 
   it("explains why DNS provider identity matters and reuses custom and preset names case-insensitively", async () => {
-    const store = new NetStore([], []);
-    const createdBodies: Record<string, unknown>[] = [];
-
-    mockApi([
-      { method: "GET", path: "/upstreams", pure: true, body: () => ({ items: store.allUpstreams(), next_cursor: null }) },
-      {
-        method: "POST",
-        path: "/upstreams",
-        status: 201,
-        body: (c: Call) => {
-          const body = c.body as Record<string, unknown>;
-          createdBodies.push(body);
-          store.upstreams.push(body);
-          return { id: String(body.id), entity: store.upstream(String(body.id)) ?? body, warnings: [] };
-        },
-      },
-      { method: "GET", path: "/upstream-groups", pure: true, body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/trust-stores", pure: true, body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/edges", pure: true, body: { items: [], next_cursor: null } },
-    ]);
+    const { createdBodies } = mockUpstreamIdentityEnv([]);
 
     renderLive("/upstreams");
     fireEvent.click(await screen.findByRole("button", { name: /New upstream/i }));

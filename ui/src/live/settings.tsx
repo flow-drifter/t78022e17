@@ -327,6 +327,41 @@ function resolveEffectiveSetting(view: SettingsView, edits: Record<string, EditV
   return edit;
 }
 
+function validateCrosscheckGroupEdit(
+  group: string,
+  view: SettingsView,
+  dnsGroups: LiveDnsGroups,
+  readiness: DnsGroupReadiness,
+): string | null {
+  if (!group) {
+    return "Choose an independent encrypted upstream group for cross-checks.";
+  }
+  if (readiness.crosscheckReady) {
+    const savedEnabled = Boolean(view.settings.crosscheck?.enabled);
+    const allowPausedGroup =
+      savedEnabled && view.crosscheck_paused ? (view.settings.crosscheck?.group ?? undefined) : undefined;
+    return dnsGroups.validateEncryptedGroup(group, { crosscheck: true, allowPausedGroup });
+  }
+  if (readiness.groupsReady) {
+    const baseProblem = dnsGroups.validateEncryptedGroup(group);
+    if (baseProblem) return baseProblem;
+  }
+  if (readiness.crosscheckLoading) {
+    return "Still loading upstream groups and forwarding paths. Try again in a moment.";
+  }
+  return null;
+}
+
+function validateEncryptedSettingGroup(
+  group: string,
+  dnsGroups: LiveDnsGroups,
+  readiness: DnsGroupReadiness,
+): string | null {
+  if (readiness.groupsReady) return dnsGroups.validateEncryptedGroup(group);
+  if (readiness.groupsLoading) return "Still loading upstream groups. Try again in a moment.";
+  return null;
+}
+
 function validateDnsGroupEdits(
   edits: Record<string, EditValue>,
   view: SettingsView,
@@ -335,44 +370,22 @@ function validateDnsGroupEdits(
   readiness: DnsGroupReadiness,
 ) {
   const crosscheckEnabled = Boolean(resolveEffectiveSetting(view, edits, "crosscheck.enabled"));
-  if (crosscheckEnabled && (Object.hasOwn(edits, "crosscheck.enabled") || Object.hasOwn(edits, "crosscheck.group"))) {
+  const crosscheckEdited = Object.hasOwn(edits, "crosscheck.enabled") || Object.hasOwn(edits, "crosscheck.group");
+  if (crosscheckEnabled && crosscheckEdited) {
     const group = String(resolveEffectiveSetting(view, edits, "crosscheck.group"));
-    if (!group) {
-      errors["crosscheck.group"] = "Choose an independent encrypted upstream group for cross-checks.";
-    } else if (readiness.crosscheckReady) {
-      const savedEnabled = Boolean(view.settings.crosscheck?.enabled);
-      const allowPausedGroup =
-        savedEnabled && view.crosscheck_paused ? (view.settings.crosscheck?.group ?? undefined) : undefined;
-      const problem = dnsGroups.validateEncryptedGroup(group, { crosscheck: true, allowPausedGroup });
-      if (problem) errors["crosscheck.group"] = problem;
-    } else {
-      const baseProblem = readiness.groupsReady ? dnsGroups.validateEncryptedGroup(group) : null;
-      if (baseProblem) {
-        errors["crosscheck.group"] = baseProblem;
-      } else if (readiness.crosscheckLoading) {
-        errors["crosscheck.group"] = "Still loading upstream groups and forwarding paths. Try again in a moment.";
-      }
-    }
+    const problem = validateCrosscheckGroupEdit(group, view, dnsGroups, readiness);
+    if (problem) errors["crosscheck.group"] = problem;
   }
   if (Object.hasOwn(edits, "dnssec.group")) {
-    if (readiness.groupsReady) {
-      const group = String(resolveEffectiveSetting(view, edits, "dnssec.group") || "cloudflare");
-      const problem = dnsGroups.validateEncryptedGroup(group);
-      if (problem) errors["dnssec.group"] = problem;
-    } else if (readiness.groupsLoading) {
-      errors["dnssec.group"] = "Still loading upstream groups. Try again in a moment.";
-    }
+    const group = String(resolveEffectiveSetting(view, edits, "dnssec.group") || "cloudflare");
+    const problem = validateEncryptedSettingGroup(group, dnsGroups, readiness);
+    if (problem) errors["dnssec.group"] = problem;
   }
   if (Object.hasOwn(edits, "resolver")) {
     const resolver = String(resolveEffectiveSetting(view, edits, "resolver") || SYSTEM_RESOLVER_SENTINEL);
-    if (resolver !== SYSTEM_RESOLVER_SENTINEL) {
-      if (readiness.groupsReady) {
-        const problem = dnsGroups.validateEncryptedGroup(resolver);
-        if (problem) errors.resolver = problem;
-      } else if (readiness.groupsLoading) {
-        errors.resolver = "Still loading upstream groups. Try again in a moment.";
-      }
-    }
+    const problem =
+      resolver === SYSTEM_RESOLVER_SENTINEL ? null : validateEncryptedSettingGroup(resolver, dnsGroups, readiness);
+    if (problem) errors.resolver = problem;
   }
 }
 
