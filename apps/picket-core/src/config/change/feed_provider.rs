@@ -227,11 +227,12 @@ impl Handler for FeedProvider {
                 }
             }
         }
-        if !p.enabled {
-            // A disabled provider runs no maintenance: its pending tasks go (a source or route
-            // change took them above).
-            crate::feeds::provider_store::delete_tasks(tx, id)?;
-        }
+        // A disabled provider runs no maintenance: its pending tasks go (a source or route change
+        // took them above).
+        tx.execute(
+            "DELETE FROM provider_tasks WHERE provider_id = ?1 AND NOT ?2",
+            params![id, p.enabled],
+        )?;
         let trigger_changed = old.is_some_and(|o| o.trigger != p.trigger);
         if trigger_changed || old.is_some_and(|o| o.enabled != p.enabled) {
             // A poller must lose its receipts even if two edits restore identical settings
