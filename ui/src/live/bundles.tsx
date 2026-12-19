@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { ArrowUpRight, Layers, Plus, RefreshCw, Search, Trash2, X } from "lucide-react";
 import { errorMessage } from "@/api/errors";
@@ -154,7 +154,7 @@ function useBundleBuild(bundleId: string) {
       const res = await buildNow.mutateAsync(bundleId);
       if (reqId !== reqIdRef.current) return;
       const answered = readOrder(res);
-      setAsk((prev) => (prev && prev.id === reqId ? { ...prev, answered, attempt: res.attempt } : prev));
+      setAsk((prev) => (prev?.id === reqId ? { ...prev, answered, attempt: res.attempt } : prev));
       notify("Bundle build queued");
     } catch (e) {
       if (reqId !== reqIdRef.current) return;
@@ -837,54 +837,49 @@ function BundleSettingsPanel({
 function BundleBuildStatusNote({
   progress,
   onDismiss,
-}: {
+}: Readonly<{
   progress: BundleBuildProgress;
   onDismiss: () => void;
-}) {
+}>) {
   const dismissButton = (
     <button type="button" className="text-link" onClick={onDismiss}>
       Dismiss
     </button>
   );
 
+  let note: ReactNode;
   if (progress.state === "queued") {
-    return (
-      <div role="status" aria-label="Bundle build status">
-        <Note title="Build queued">
-          <p>Build request accepted and waiting for its turn.</p>
-        </Note>
-      </div>
+    note = (
+      <Note title="Build queued">
+        <p>Build request accepted and waiting for its turn.</p>
+      </Note>
     );
-  }
-
-  if (progress.state === "running") {
-    return (
-      <div role="status" aria-label="Bundle build status">
-        <Note title="Build in progress">
-          <p>Building this bundle now.</p>
-        </Note>
-      </div>
+  } else if (progress.state === "running") {
+    note = (
+      <Note title="Build in progress">
+        <p>Building this bundle now.</p>
+      </Note>
     );
-  }
-
-  if (progress.state === "failed") {
-    return (
-      <div role="status" aria-label="Bundle build status">
-        <Note severity="critical" title="Build failed" action={dismissButton}>
-          <p>{progress.error ? escapeControl(progress.error) : "The requested bundle build failed."}</p>
-          <p>{failedBuildEffect(progress.previous)}</p>
-        </Note>
-      </div>
+  } else if (progress.state === "failed") {
+    note = (
+      <Note severity="critical" title="Build failed" action={dismissButton}>
+        <p>{progress.error ? escapeControl(progress.error) : "The requested bundle build failed."}</p>
+        <p>{failedBuildEffect(progress.previous)}</p>
+      </Note>
     );
-  }
-
-  const took = progress.ms === null ? "" : ` in ${formatSeconds(progress.ms / 1000)}`;
-  return (
-    <div role="status" aria-label="Bundle build status">
+  } else {
+    const took = progress.ms === null ? "" : ` in ${formatSeconds(progress.ms / 1000)}`;
+    note = (
       <Note title="Build finished" action={dismissButton}>
         <p>Bundle build completed{took}.</p>
       </Note>
-    </div>
+    );
+  }
+
+  return (
+    <output style={{ display: "block" }} aria-label="Bundle build status">
+      {note}
+    </output>
   );
 }
 

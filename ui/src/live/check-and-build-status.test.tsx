@@ -120,6 +120,39 @@ function makeBundleBase(overrides: Partial<BundleDetail> = {}): BundleDetail {
   };
 }
 
+function getCalls(api: ReturnType<typeof mockApi>, path: string) {
+  return api.calls.filter((c) => c.method === "GET" && c.path === path);
+}
+
+function makeBundleRoutes(detailFn: () => BundleDetail, postRoute: { status?: number; body: unknown }) {
+  return [
+    {
+      method: "GET",
+      path: "/bundles",
+      body: { items: [{ id: "block-common", name: "Common block", purpose: "block", feeds: [] }], next_cursor: null },
+    },
+    { method: "GET", path: "/bundle-status", body: () => [detailFn()] },
+    { method: "GET", path: "/bundles/block-common/status", body: () => detailFn() },
+    {
+      method: "GET",
+      path: "/bundles/block-common/safety-findings",
+      body: {
+        alerts: [],
+        findings: { items: [], next_cursor: null },
+        counts: { warn: 0, allow: 0, complete: true },
+      },
+    },
+    { method: "GET", path: "/feeds", body: { items: [], next_cursor: null } },
+    { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
+    {
+      method: "POST",
+      path: "/bundles/block-common/build",
+      status: postRoute.status ?? 202,
+      body: postRoute.body,
+    },
+  ];
+}
+
 describe("live provider check and bundle build status reporting (#1092)", () => {
   afterEach(() => {
     vi.useRealTimers();
@@ -168,13 +201,11 @@ describe("live provider check and bundle build status reporting (#1092)", () => 
     expect(screen.getByText(/Provider check scheduled for/)).toBeInTheDocument();
 
     // Before the scheduled time arrives, no spurious background polling runs.
-    const readsBeforeDue = api.calls.filter((c) => c.method === "GET" && c.path === "/feed-providers/hagezi/status").length;
+    const readsBeforeDue = getCalls(api, "/feed-providers/hagezi/status").length;
     await act(async () => {
       await vi.advanceTimersByTimeAsync(5 * 60_000);
     });
-    expect(api.calls.filter((c) => c.method === "GET" && c.path === "/feed-providers/hagezi/status").length).toBe(
-      readsBeforeDue,
-    );
+    expect(getCalls(api, "/feed-providers/hagezi/status")).toHaveLength(readsBeforeDue);
     expect(screen.getByRole("status", { name: "Provider check status" })).toHaveTextContent("Check scheduled");
 
     // When the scheduled time arrives, Core starts the check -> UI transitions to work in progress.
@@ -212,13 +243,11 @@ describe("live provider check and bundle build status reporting (#1092)", () => 
     });
     expect(await screen.findByText("Failed")).toBeInTheDocument();
 
-    const readsAfterDone = api.calls.filter((c) => c.method === "GET" && c.path === "/feed-providers/hagezi/status").length;
+    const readsAfterDone = getCalls(api, "/feed-providers/hagezi/status").length;
     await act(async () => {
       await vi.advanceTimersByTimeAsync(9000);
     });
-    expect(api.calls.filter((c) => c.method === "GET" && c.path === "/feed-providers/hagezi/status").length).toBe(
-      readsAfterDone,
-    );
+    expect(getCalls(api, "/feed-providers/hagezi/status")).toHaveLength(readsAfterDone);
   });
 
   it("queues a provider check while one is running, keeps queued distinct from in progress, and shows completion automatically", async () => {
@@ -284,13 +313,11 @@ describe("live provider check and bundle build status reporting (#1092)", () => 
       expect(screen.getAllByText("Successful")).toHaveLength(3);
     });
 
-    const readsAfterDone = api.calls.filter((c) => c.method === "GET" && c.path === "/feed-providers/hagezi/status").length;
+    const readsAfterDone = getCalls(api, "/feed-providers/hagezi/status").length;
     await act(async () => {
       await vi.advanceTimersByTimeAsync(6000);
     });
-    expect(api.calls.filter((c) => c.method === "GET" && c.path === "/feed-providers/hagezi/status").length).toBe(
-      readsAfterDone,
-    );
+    expect(getCalls(api, "/feed-providers/hagezi/status")).toHaveLength(readsAfterDone);
   });
 
   it("moves a queued check deferred by min_interval to scheduled instead of reporting the running check as finished", async () => {
@@ -511,28 +538,15 @@ describe("live provider check and bundle build status reporting (#1092)", () => 
   it("keeps a queued bundle build distinct from in progress and finished across delayed WebSocket events", async () => {
     let detail = makeBundleBase({ attempt: 4, building: false, head: "aaaa111122223333" });
 
-    mockApi([
-      {
-        method: "GET",
-        path: "/bundles",
-        body: { items: [{ id: "block-common", name: "Common block", purpose: "block", feeds: [] }], next_cursor: null },
-      },
-      { method: "GET", path: "/bundle-status", body: () => [detail] },
-      { method: "GET", path: "/bundles/block-common/status", body: () => detail },
-      { method: "GET", path: "/bundles/block-common/safety-findings", body: { alerts: [], findings: { items: [], next_cursor: null }, counts: { warn: 0, allow: 0, complete: true } } },
-      { method: "GET", path: "/feeds", body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
-      {
-        method: "POST",
-        path: "/bundles/block-common/build",
-        status: 202,
+    mockApi(
+      makeBundleRoutes(() => detail, {
         body: () => {
           const attempt = detail.attempt;
           detail = { ...detail, building: true };
           return { bundle: "block-common", queued: true, attempt };
         },
-      },
-    ]);
+      }),
+    );
 
     renderLive("/bundles/block-common");
     const buildBtn = await screen.findByRole("button", { name: "Build now" });
@@ -597,28 +611,15 @@ describe("live provider check and bundle build status reporting (#1092)", () => 
   it("polls a delayed bundle build while the event socket is closed and stops polling after completion", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     let detail = makeBundleBase({ attempt: 1, building: false, head: "1111222233334444" });
-    const api = mockApi([
-      {
-        method: "GET",
-        path: "/bundles",
-        body: { items: [{ id: "block-common", name: "Common block", purpose: "block", feeds: [] }], next_cursor: null },
-      },
-      { method: "GET", path: "/bundle-status", body: () => [detail] },
-      { method: "GET", path: "/bundles/block-common/status", body: () => detail },
-      { method: "GET", path: "/bundles/block-common/safety-findings", body: { alerts: [], findings: { items: [], next_cursor: null }, counts: { warn: 0, allow: 0, complete: true } } },
-      { method: "GET", path: "/feeds", body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
-      {
-        method: "POST",
-        path: "/bundles/block-common/build",
-        status: 202,
+    const api = mockApi(
+      makeBundleRoutes(() => detail, {
         body: () => {
           const attempt = detail.attempt;
           detail = { ...detail, building: true };
           return { bundle: "block-common", queued: true, attempt };
         },
-      },
-    ]);
+      }),
+    );
 
     renderLive("/bundles/block-common");
     const buildBtn = await screen.findByRole("button", { name: "Build now" });
@@ -650,13 +651,11 @@ describe("live provider check and bundle build status reporting (#1092)", () => 
     });
     expect(await screen.findByText("cccc555566667777")).toBeInTheDocument();
 
-    const readsAfterDone = api.calls.filter((c) => c.method === "GET" && c.path === "/bundles/block-common/status").length;
+    const readsAfterDone = getCalls(api, "/bundles/block-common/status").length;
     await act(async () => {
       await vi.advanceTimersByTimeAsync(9000);
     });
-    expect(api.calls.filter((c) => c.method === "GET" && c.path === "/bundles/block-common/status").length).toBe(
-      readsAfterDone,
-    );
+    expect(getCalls(api, "/bundles/block-common/status")).toHaveLength(readsAfterDone);
   });
 
   it("handles a scheduled check without a timestamp and a fast build that finishes before the response returns", async () => {
@@ -700,21 +699,8 @@ describe("live provider check and bundle build status reporting (#1092)", () => 
 
     // Fast bundle build that finishes on Core before POST /build even answers.
     let detail = makeBundleBase({ attempt: 7, building: false, head: "dddd111122223333" });
-    mockApi([
-      {
-        method: "GET",
-        path: "/bundles",
-        body: { items: [{ id: "block-common", name: "Common block", purpose: "block", feeds: [] }], next_cursor: null },
-      },
-      { method: "GET", path: "/bundle-status", body: () => [detail] },
-      { method: "GET", path: "/bundles/block-common/status", body: () => detail },
-      { method: "GET", path: "/bundles/block-common/safety-findings", body: { alerts: [], findings: { items: [], next_cursor: null }, counts: { warn: 0, allow: 0, complete: true } } },
-      { method: "GET", path: "/feeds", body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
-      {
-        method: "POST",
-        path: "/bundles/block-common/build",
-        status: 202,
+    mockApi(
+      makeBundleRoutes(() => detail, {
         body: () => {
           const priorAttempt = detail.attempt;
           detail = {
@@ -726,8 +712,8 @@ describe("live provider check and bundle build status reporting (#1092)", () => 
           };
           return { bundle: "block-common", queued: true, attempt: priorAttempt };
         },
-      },
-    ]);
+      }),
+    );
 
     renderLive("/bundles/block-common");
     const buildBtn = await screen.findByRole("button", { name: "Build now" });
@@ -752,28 +738,15 @@ describe("live provider check and bundle build status reporting (#1092)", () => 
       previous: "version",
     });
 
-    mockApi([
-      {
-        method: "GET",
-        path: "/bundles",
-        body: { items: [{ id: "block-common", name: "Common block", purpose: "block", feeds: [] }], next_cursor: null },
-      },
-      { method: "GET", path: "/bundle-status", body: () => [detail] },
-      { method: "GET", path: "/bundles/block-common/status", body: () => detail },
-      { method: "GET", path: "/bundles/block-common/safety-findings", body: { alerts: [], findings: { items: [], next_cursor: null }, counts: { warn: 0, allow: 0, complete: true } } },
-      { method: "GET", path: "/feeds", body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
-      {
-        method: "POST",
-        path: "/bundles/block-common/build",
-        status: 202,
+    mockApi(
+      makeBundleRoutes(() => detail, {
         body: () => {
           const attempt = detail.attempt;
           detail = { ...detail, building: true };
           return { bundle: "block-common", queued: true, attempt };
         },
-      },
-    ]);
+      }),
+    );
 
     renderLive("/bundles/block-common");
     const buildBtn = await screen.findByRole("button", { name: "Build now" });
@@ -803,24 +776,12 @@ describe("live provider check and bundle build status reporting (#1092)", () => 
 
   it("keeps rejected bundle build requests as errors without showing queued progress", async () => {
     const detail = makeBundleBase({ attempt: 1, building: false });
-    mockApi([
-      {
-        method: "GET",
-        path: "/bundles",
-        body: { items: [{ id: "block-common", name: "Common block", purpose: "block", feeds: [] }], next_cursor: null },
-      },
-      { method: "GET", path: "/bundle-status", body: [detail] },
-      { method: "GET", path: "/bundles/block-common/status", body: detail },
-      { method: "GET", path: "/bundles/block-common/safety-findings", body: { alerts: [], findings: { items: [], next_cursor: null }, counts: { warn: 0, allow: 0, complete: true } } },
-      { method: "GET", path: "/feeds", body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
-      {
-        method: "POST",
-        path: "/bundles/block-common/build",
+    mockApi(
+      makeBundleRoutes(() => detail, {
         status: 503,
         body: { error: { code: "busy", message: "the heavy lane is full" } },
-      },
-    ]);
+      }),
+    );
 
     renderLive("/bundles/block-common");
     const buildBtn = await screen.findByRole("button", { name: "Build now" });
