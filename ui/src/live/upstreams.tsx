@@ -1045,8 +1045,8 @@ export function LiveUpstreamsPage({
             <tr>
               <th>Upstream</th>
               <th>Endpoint</th>
-              <th>Provider</th>
-              <th>Source</th>
+              <th className="col-secondary">Provider</th>
+              <th className="col-secondary">Source</th>
             </tr>
           </thead>
           <tbody>
@@ -1071,8 +1071,8 @@ export function LiveUpstreamsPage({
                     </a>
                   </td>
                   <td>{formatEndpoint(u.protocol, u.ip, u.port)}</td>
-                  <td>{u.operator ? escapeControl(u.operator) : "—"}</td>
-                  <td>{sourceText}</td>
+                  <td className="col-secondary">{u.operator ? escapeControl(u.operator) : "—"}</td>
+                  <td className="col-secondary">{sourceText}</td>
                 </tr>
               );
             })}
@@ -2149,8 +2149,8 @@ export function LiveUpstreamGroupsPage({
             <tr>
               <th>Group</th>
               <th>Members</th>
-              <th>Strategy</th>
-              <th>Route</th>
+              <th className="col-secondary">Strategy</th>
+              <th className="col-secondary">Route</th>
             </tr>
           </thead>
           <tbody>
@@ -2176,8 +2176,8 @@ export function LiveUpstreamGroupsPage({
                   <td>
                     {fmt(g.upstreams?.length ?? 0)} ({kind})
                   </td>
-                  <td>{strategyLabel(g.strategy)}</td>
-                  <td>{routeLabel}</td>
+                  <td className="col-secondary">{strategyLabel(g.strategy)}</td>
+                  <td className="col-secondary">{routeLabel}</td>
                 </tr>
               );
             })}

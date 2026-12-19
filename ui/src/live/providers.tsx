@@ -541,11 +541,11 @@ export function LiveProvidersPage({
           <thead>
             <tr>
               <th>Provider</th>
-              <th>Module</th>
-              <th>Status</th>
-              <th>Schedule</th>
-              <th>Feeds</th>
-              <th>Last check</th>
+              <th className="col-secondary">Module</th>
+              <th className="col-status">Status</th>
+              <th className="col-secondary">Schedule</th>
+              <th className="col-secondary">Feeds</th>
+              <th className="col-time">Last check</th>
             </tr>
           </thead>
           <tbody>
@@ -567,12 +567,12 @@ export function LiveProvidersPage({
                       <span>{escapeControl(p.name || id)}</span>
                     </a>
                   </td>
-                  <td>{escapeControl(p.module ?? "—")}</td>
+                  <td className="col-secondary">{escapeControl(p.module ?? "—")}</td>
                   <td>
                     <State tone={badge.tone}>{badge.label}</State>
                   </td>
-                  <td>{triggerSummary(p)}</td>
-                  <td>{st ? fmt(st.feeds.length) : "—"}</td>
+                  <td className="col-secondary">{triggerSummary(p)}</td>
+                  <td className="col-secondary">{st ? fmt(st.feeds.length) : "—"}</td>
                   <td>{st?.last_check ? relativeTime(st.last_check, undefined, { inline: true }) : "—"}</td>
                 </tr>
               );

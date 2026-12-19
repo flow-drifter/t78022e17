@@ -496,11 +496,11 @@ export function LiveFeedsPage({
           <thead>
             <tr>
               <th>Feed</th>
-              <th>Status</th>
-              <th>Source</th>
-              <th>Category</th>
-              <th>Records</th>
-              <th>Updated</th>
+              <th className="col-status">Status</th>
+              <th className="col-secondary">Source</th>
+              <th className="col-secondary">Category</th>
+              <th className="col-secondary">Records</th>
+              <th className="col-time">Updated</th>
             </tr>
           </thead>
           <tbody>
@@ -528,9 +528,9 @@ export function LiveFeedsPage({
                   <td>
                     <State tone={stateToneForFeed(state)}>{state ? FEED_STATE[state].label : "—"}</State>
                   </td>
-                  <td>{f.provider ? escapeControl(f.provider) : "Manual"}</td>
-                  <td>{CATEGORY[f.category ?? "mixed"]?.label ?? escapeControl(f.category ?? "mixed")}</td>
-                  <td>
+                  <td className="col-secondary">{f.provider ? escapeControl(f.provider) : "Manual"}</td>
+                  <td className="col-secondary">{CATEGORY[f.category ?? "mixed"]?.label ?? escapeControl(f.category ?? "mixed")}</td>
+                  <td className="col-secondary">
                     {fmt(total)}
                     {sigs > 0 && <small className="muted"> (+{fmt(sigs)} IDS)</small>}
                   </td>

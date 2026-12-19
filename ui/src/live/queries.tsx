@@ -769,10 +769,10 @@ export function LiveQueriesPage({
           <thead>
             <tr>
               <th>Domain</th>
-              <th>Decision</th>
-              <th>Client</th>
-              <th>Gateway</th>
-              <th>Time</th>
+              <th className="col-status">Decision</th>
+              <th className="col-secondary">Client</th>
+              <th className="col-secondary">Gateway</th>
+              <th className="col-time">Time</th>
             </tr>
           </thead>
           <tbody>
@@ -798,8 +798,8 @@ export function LiveQueriesPage({
                   <td>
                     <State tone={decisionTone(r.decision)}>{names[r.decision] ?? escapeControl(r.decision)}</State>
                   </td>
-                  <td>{clientLabel}</td>
-                  <td>{edgeMap.get(r.edge) ?? escapeControl(r.edge)}</td>
+                  <td className="col-secondary">{clientLabel}</td>
+                  <td className="col-secondary">{edgeMap.get(r.edge) ?? escapeControl(r.edge)}</td>
                   <td>{relativeTime(r.ts, undefined, { inline: true })}</td>
                 </tr>
               );

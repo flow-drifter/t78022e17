@@ -1852,10 +1852,10 @@ export function LiveAlertsPage({
           <thead>
             <tr>
               <th>Alert</th>
-              <th>State</th>
-              <th>Occurrences</th>
-              <th>Gateway</th>
-              <th>Last seen</th>
+              <th className="col-status">State</th>
+              <th className="col-secondary">Occurrences</th>
+              <th className="col-secondary">Gateway</th>
+              <th className="col-time">Last seen</th>
             </tr>
           </thead>
           <tbody>
@@ -1881,8 +1881,8 @@ export function LiveAlertsPage({
                       {alertStateLabel(a.state === "open", a.resolved_by_hand, true)}
                     </State>
                   </td>
-                  <td>{fmt(a.count)}</td>
-                  <td>{edgeName(edgesQuery.data, a.edge)}</td>
+                  <td className="col-secondary">{fmt(a.count)}</td>
+                  <td className="col-secondary">{edgeName(edgesQuery.data, a.edge)}</td>
                   <td>{relativeTime(a.last_seen, undefined, { inline: true })}</td>
                 </tr>
               );

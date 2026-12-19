@@ -150,9 +150,9 @@ export function LiveProxiesPage({
           <thead>
             <tr>
               <th>Proxy</th>
-              <th>Protocol</th>
+              <th className="col-secondary">Protocol</th>
               <th>Address</th>
-              <th>Reachable from</th>
+              <th className="col-secondary">Reachable from</th>
             </tr>
           </thead>
           <tbody>
@@ -173,11 +173,11 @@ export function LiveProxiesPage({
                       <span>{escapeControl(p.name || p.id)}</span>
                     </a>
                   </td>
-                  <td>{protocolLabel(p.protocol)}</td>
+                  <td className="col-secondary">{protocolLabel(p.protocol)}</td>
                   <td>
                     <code>{escapeControl(p.address)}</code>
                   </td>
-                  <td>
+                  <td className="col-secondary">
                     <span className="row">
                       <span>{coreAllowed ? "Core" : "Edges only"} · {edgeReachLabel(p.reachable_from)}</span>
                       {alerts.length > 0 && <State tone="amber">Unreachable</State>}

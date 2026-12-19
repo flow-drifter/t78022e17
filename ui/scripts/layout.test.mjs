@@ -114,18 +114,35 @@ function controlsWithoutPointer(page, scope = "body") {
 
 /**
  * Checks container bounds, clipped controls outside independent horizontal scroll boxes, and
- * table-cell control containment (catching overflows hidden by `.console { overflow: hidden }`).
+ * table-cell/inspector text and control containment (catching overflows hidden by `.console { overflow: hidden }`
+ * or `td { overflow: hidden }`).
  */
-async function layoutBoundsViolations(page) {
+async function layoutBoundsViolations(page, { checkTableHorizontalFit = false } = {}) {
   // Wait two animation frames so ResizeObserver-driven responsive column folding settles before measuring.
   await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-  return page.evaluate(() => {
+  return page.evaluate((enforceTableFit) => {
     const issues = [];
     const vw = window.innerWidth;
+    const labelOf = (el) => (el.getAttribute("aria-label") ?? el.textContent ?? "").trim().slice(0, 40);
+    const innerBounds = (el) => {
+      const box = el.getBoundingClientRect();
+      const css = getComputedStyle(el);
+      return [
+        box.left + parseFloat(css.paddingLeft) + parseFloat(css.borderLeftWidth),
+        box.right - parseFloat(css.paddingRight) - parseFloat(css.borderRightWidth),
+      ];
+    };
+    const outside = (rect, [left, right]) => rect.width > 1 && (rect.left < left - 0.5 || rect.right > right + 0.5);
+    const textOverflows = (el, bounds) => {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      return [...range.getClientRects()].some((r) => outside(r, bounds));
+    };
+
     if (document.documentElement.scrollWidth > vw + 1) {
       issues.push(`document scrollWidth ${document.documentElement.scrollWidth} > ${vw}`);
     }
-    for (const sel of ["header.top", "main.workspace", "aside.inspector", ".grid-scroll"]) {
+    for (const sel of ["header.top", "main.workspace", "aside.inspector", ".grid-scroll", ".mobile-nav"]) {
       for (const el of document.querySelectorAll(sel)) {
         if (!el.checkVisibility({ checkOpacity: true })) continue;
         const r = el.getBoundingClientRect();
@@ -133,35 +150,99 @@ async function layoutBoundsViolations(page) {
         if (r.left < -1 || r.right > vw + 1) {
           issues.push(`${sel} extends outside viewport [${r.left.toFixed(1)}, ${r.right.toFixed(1)}] vs 0..${vw}`);
         }
+        if (enforceTableFit && sel === ".grid-scroll" && el.scrollWidth > el.clientWidth + 1) {
+          issues.push(`.grid-scroll overflows horizontally (${el.scrollWidth} > ${el.clientWidth})`);
+        }
       }
     }
-    // Check visible controls outside horizontally scrollable containers stay within viewport, and
-    // interactive controls, status badges, and timestamps inside table cells stay within their cell.
-    const controls = document.querySelectorAll(
-      "header.top button, header.top a, main.workspace button, .grid-scroll td a, .grid-scroll td .state, .grid-scroll td time, aside.inspector button, aside.inspector input, aside.inspector select",
+
+    // Check table cells: row links, controls, status badges, and timestamps must stay inside their
+    // cell's content box, and status badges/timestamps/buttons must never clip their own text.
+    const tableItems = document.querySelectorAll(
+      ".grid-scroll td a, .grid-scroll td button, .grid-scroll td .state, .grid-scroll td time",
     );
-    for (const el of controls) {
+    for (const el of tableItems) {
       if (!el.checkVisibility({ checkOpacity: true })) continue;
       const r = el.getBoundingClientRect();
       if (r.width === 0 || r.height === 0) continue;
-      if (el.closest(".grid-scroll")) {
-        const td = el.closest("td, th");
-        if (td) {
-          const cell = td.getBoundingClientRect();
-          if (r.left < cell.left - 1 || r.right > cell.right + 1) {
-            issues.push(`table control clipped by cell: ${(el.getAttribute("aria-label") ?? el.textContent).trim().slice(0, 30)}`);
-          }
-        }
+      const td = el.closest("td, th");
+      if (!td) continue;
+      const cell = innerBounds(td);
+      const rects = [...el.getClientRects()];
+      if (rects.some((rect) => outside(rect, cell))) {
+        issues.push(`table element clipped by cell: ${labelOf(el)}`);
         continue;
       }
-      if (r.left < -1 || r.right > vw + 1) {
+      const strictText = el.matches(".state, time, button");
+      if (strictText) {
+        const oy = getComputedStyle(el).overflowY;
+        const clippedY = (oy === "hidden" || oy === "clip") && el.scrollHeight > el.clientHeight + 1;
+        if (textOverflows(el, cell) || textOverflows(el, innerBounds(el)) || el.scrollWidth > el.clientWidth + 1 || clippedY) {
+          issues.push(`table text clipped: ${labelOf(el)}`);
+        }
+      } else if (el.matches("a.row-link")) {
+        if (el.scrollWidth > el.clientWidth + 1) {
+          issues.push(`table link overflows cell: ${labelOf(el)}`);
+        } else {
+          const span = el.querySelector(":scope > span");
+          if (span) {
+            const visibleW = span.getBoundingClientRect().width;
+            const minLegible = Math.min(span.scrollWidth, 64);
+            if (visibleW + 1 < minLegible) {
+              issues.push(`table link text crushed (${visibleW.toFixed(1)}px < ${minLegible.toFixed(1)}px): ${labelOf(el)}`);
+            }
+          }
+        }
+      }
+    }
+
+    // Check visible controls, status labels, timestamps, and inspector/drawer text outside tables.
+    const controls = document.querySelectorAll(
+      [
+        "header.top button",
+        "header.top a",
+        "main.workspace button",
+        "main.workspace .state",
+        'main.workspace input:not([type="hidden"]):not(.sr):not([aria-hidden="true"])',
+        "aside.inspector button",
+        "aside.inspector a",
+        'aside.inspector input:not([type="hidden"]):not(.sr):not([aria-hidden="true"])',
+        "aside.inspector select",
+        "aside.inspector .state",
+        "aside.inspector time",
+        "aside.inspector .check-history .row > span",
+        "aside.inspector .check-history .under",
+        "aside.inspector .facts dd",
+        ".mobile-nav button",
+        ".mobile-nav a",
+      ].join(", "),
+    );
+    for (const el of controls) {
+      if (el.closest(".grid-scroll")) continue;
+      if (!el.checkVisibility({ checkOpacity: true })) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width === 0 || r.height === 0) continue;
+      const host = el.closest("aside.inspector, .mobile-nav");
+      const hostBounds = host ? [host.getBoundingClientRect().left, host.getBoundingClientRect().right] : [0, vw];
+      if (r.left < hostBounds[0] - 1 || r.right > hostBounds[1] + 1) {
         issues.push(
-          `control extends outside viewport: ${(el.getAttribute("aria-label") ?? el.textContent).trim().slice(0, 30)} (${r.left.toFixed(1)}..${r.right.toFixed(1)} vs ${vw})`,
+          `control extends outside container: ${labelOf(el)} (${r.left.toFixed(1)}..${r.right.toFixed(1)} vs ${hostBounds[0].toFixed(1)}..${hostBounds[1].toFixed(1)})`,
         );
+        continue;
+      }
+      const strictLabel = el.matches(".state, time, .check-history .row > span, .check-history .under, .facts dd");
+      if (strictLabel) {
+        const oy = getComputedStyle(el).overflowY;
+        const clippedY = (oy === "hidden" || oy === "clip") && el.scrollHeight > el.clientHeight + 1;
+        if (textOverflows(el, hostBounds) || textOverflows(el, innerBounds(el)) || el.scrollWidth > el.clientWidth + 1 || clippedY) {
+          issues.push(`status or detail text clipped: ${labelOf(el)}`);
+        }
+      } else if (el.matches(".choice") && el.scrollWidth > el.clientWidth + 1) {
+        issues.push(`choice control clipped: ${labelOf(el)}`);
       }
     }
     return issues;
-  });
+  }, checkTableHorizontalFit);
 }
 
 /** Samples layout coordinates across requestAnimationFrame while `action` runs. */
@@ -197,17 +278,149 @@ async function stableBackground(page, action) {
   assert.ok(shift <= 0.5, `Background shifted by ${shift}px`);
 }
 
-/** Installs realistic Core HTTP & WebSocket handlers on a Playwright page for testing live ui/dist. */
-async function installLiveCoreStub(page, { startSignedIn = false, edgeDns = { name: "dns.home.arpa" } } = {}) {
-  const state = {
-    signedIn: startSignedIn,
-    savedTheme: null,
-    idle: "1h",
-    settingsVersion: "v1",
-    failDiagnostics: false,
-    sockets: [],
-    requests: [],
-    putDatasetHeaders: [],
+function relativeIso(offsetMinutes) {
+  return new Date(Date.now() + offsetMinutes * 60_000).toISOString();
+}
+
+const LIVE_QUERY_ID = "2026121913_gw-1_b1_42";
+
+function buildDefaultLiveFixtures(populated) {
+  const nowMinus8 = relativeIso(-8);
+  const nowMinus10 = relativeIso(-10);
+  const nowMinus12 = relativeIso(-12);
+  const nowMinus13 = relativeIso(-13);
+  const nowMinus23 = relativeIso(-23);
+  const nowMinus32 = relativeIso(-32);
+  const nowMinus45 = relativeIso(-45);
+  const nowMinus90 = relativeIso(-90);
+  const nowPlus50 = relativeIso(50);
+
+  if (!populated) {
+    return {
+      alerts: [],
+      edges: [],
+      bundles: [],
+      bundleStatuses: [],
+      profiles: [],
+      upstreams: [],
+      upstreamGroups: [],
+      forwardZones: [],
+      proxies: [],
+      lookupProviders: [],
+      knownDevices: [],
+      logs: [],
+      logDetails: {},
+      logTotals: {
+        total: 0,
+        by_decision: { allow: 0, block: 0, rewrite: 0, refused: 0, servfail: 0 },
+        complete: true,
+        over_time: [],
+        step_s: 300,
+        most: { names: [], blocked_names: [], devices: [], profiles: [] },
+      },
+      feeds: [],
+      feedStatuses: [],
+      feedSummaries: {},
+      feedProviders: [],
+      feedProviderStatuses: [],
+      providerChecks: {},
+      diagnostics: [],
+    };
+  }
+
+  const logRow = {
+    id: LIVE_QUERY_ID,
+    ts: nowMinus12,
+    edge: "gw-1",
+    boot: "b1",
+    seq: 42,
+    listener: "lan",
+    proto: "udp",
+    source_addr: "192.0.2.15",
+    device: "aa:bb:cc:dd:ee:01",
+    device_key: "mac:aa:bb:cc:dd:ee:01",
+    mac: "aa:bb:cc:dd:ee:01",
+    network: "lan",
+    profile: "default",
+    selected: "default",
+    assignment: null,
+    refusal: null,
+    qname: "tracker.analytics.example",
+    qtype: "A",
+    rcode: "NXDOMAIN",
+    decision: "block",
+    reason: { kind: "bundle", bundle: "core-block", stage: "query" },
+    answers: [],
+    cname: [],
+    targets: [],
+    tc: false,
+    do: true,
+    truncated: false,
+    answer_missing: false,
+    incomplete: false,
+    answer_id: null,
+    wire_check: null,
+    cold_check: null,
+    cold_unchecked: [],
+  };
+
+  const feedStatus = {
+    feed: "hagezi-pro",
+    name: "HaGeZi Pro",
+    enabled: true,
+    manual: false,
+    provider: "gh-lists",
+    file: "pro.txt",
+    busy: false,
+    failures: 2,
+    failures_24h: 2,
+    failing_since: nowMinus45,
+    checks_24h: 4,
+    changes_7d: 1,
+    last_change: nowMinus32,
+    last_check: nowMinus10,
+    last_download: nowMinus32,
+    last_ok: nowMinus90,
+    delay: { samples: 0 },
+    hits_24h: { decisive: 12, also_matched: 3 },
+    totals: { dns: 1200, ip: 0, browser: 0 },
+    original_signatures: 0,
+    active_by_kind: {
+      dns_exact: 200,
+      dns_subdomains: 1000,
+      dns_pattern: 0,
+      dns_regex: 0,
+      dns_rewrite: 0,
+      dns_exception: 0,
+      ip_literal: 0,
+      ip_range: 0,
+      browser_network: 0,
+      browser_cosmetic: 0,
+      browser_other: 0,
+    },
+    applicable: {},
+    pending_update: null,
+  };
+
+  const providerStatus = {
+    provider: "gh-lists",
+    name: "GitHub Lists",
+    module: "github",
+    enabled: true,
+    checking: false,
+    checks_24h: 6,
+    failures_24h: 2,
+    failing_since: nowMinus45,
+    last_check: nowMinus10,
+    last_ok: nowMinus90,
+    next_check: nowPlus50,
+    feeds: ["hagezi-pro"],
+    listing_incomplete: false,
+    skipped: { provider_cap: 0, install_limit: 0, pending: 0 },
+    trigger: "dynamic",
+  };
+
+  return {
     alerts: [
       {
         id: 1,
@@ -224,11 +437,220 @@ async function installLiveCoreStub(page, { startSignedIn = false, edgeDns = { na
         bundle: null,
         feed: null,
         feed_provider: null,
-        first_seen: "2026-11-24T01:00:00Z",
-        last_seen: "2026-11-24T02:00:00Z",
+        first_seen: nowMinus90,
+        last_seen: nowMinus23,
         count: 1,
       },
     ],
+    edges: [
+      {
+        id: "gw-1",
+        name: "Workshop Gateway",
+        status: {
+          online: true,
+          last_seen: nowMinus13,
+          version: "0.2.0",
+          config_version: 2,
+          conditions: [],
+          bundles: [],
+        },
+      },
+    ],
+    bundles: [
+      { id: "core-block", name: "Core Blocklist", purpose: "block", suricata_rules: false, feeds: [{ feed: "hagezi-pro" }] },
+    ],
+    bundleStatuses: [
+      {
+        bundle: "core-block",
+        purpose: "block",
+        status: "ok",
+        building: false,
+        attempt: 1,
+        head: "abcdef0123456789abcdef0123456789",
+        built_at: nowMinus32,
+        behind_feeds: [],
+        open_alerts: 0,
+        previous: "version",
+        compiled_totals: {
+          dns_keys: 1200,
+          hot_keys: 1200,
+          cold_keys: 0,
+          wildcard_patterns: 0,
+          regex_patterns: 0,
+          rich_rules: 0,
+          ip_runs: 0,
+          browser_rules: 0,
+          suricata_signatures: 0,
+        },
+      },
+    ],
+    profiles: [{ id: "default", name: "Default", upstream_group: "g-cf", forward_zones: ["home-lan"] }],
+    upstreams: [
+      {
+        id: "u-cf",
+        name: "Cloudflare DoT",
+        protocol: "dot",
+        ip: "1.1.1.1",
+        port: 853,
+        operator: "cloudflare",
+      },
+    ],
+    upstreamGroups: [
+      {
+        id: "g-cf",
+        name: "Cloudflare",
+        upstreams: ["u-cf"],
+        strategy: "fastest",
+        optimistic: true,
+        exclude: [],
+        members: [],
+      },
+    ],
+    forwardZones: [{ id: "home-lan", zone: "home.arpa", group: "g-cf", fallback: "none" }],
+    proxies: [
+      {
+        id: "px-1",
+        name: "Lab Proxy",
+        protocol: "socks5",
+        address: "192.0.2.10:1080",
+        reachable_from: { core: true, edges: "all" },
+      },
+    ],
+    lookupProviders: [{ id: "lp-1", name: "DNSBL Check", module: "dns", category: "malware", enabled: true }],
+    knownDevices: [{ id: "dev-1", edge: "gw-1", mac: "aa:bb:cc:dd:ee:01", name: "Workstation", unifi_device: false }],
+    logs: [logRow],
+    logDetails: {
+      [LIVE_QUERY_ID]: {
+        ...logRow,
+        device_id: "dev-1",
+        device_context: null,
+        context: {
+          profile_selection: { listener: "lan", reason: "default" },
+          policy: { edge_config: "cfg-1", edge_config_recorded: "cfg-1", bundles: {} },
+          since: { profile_changed: false, bundle_changed: [], complete: true },
+        },
+        response: { incomplete: false, approximate: false, records: [], decoded: null },
+        answer: null,
+        attribution: {
+          state: "complete",
+          self_check: "ok",
+          self_check_reason: null,
+          unavailable: [],
+          decisive: [1, "core-block"],
+          matches: [
+            {
+              feed: "hagezi-pro",
+              text: "||tracker.analytics.example^",
+              line: 12,
+              format: "adblock",
+              role: "decisive",
+            },
+          ],
+        },
+        would_blocks: [],
+        lookups: [],
+        trace: null,
+        async_waterfall: null,
+      },
+    },
+    logTotals: {
+      total: 42,
+      by_decision: { allow: 30, block: 12, rewrite: 0, refused: 0, servfail: 0 },
+      complete: true,
+      over_time: [],
+      step_s: 300,
+      most: { names: [], blocked_names: [], devices: [], profiles: [] },
+    },
+    feeds: [
+      {
+        id: "hagezi-pro",
+        name: "HaGeZi Pro",
+        format: "adblock",
+        category: "security",
+        provider: "gh-lists",
+        file: "pro.txt",
+        enabled: true,
+      },
+    ],
+    feedStatuses: [feedStatus],
+    feedSummaries: {
+      "hagezi-pro": [
+        {
+          feed_id: "hagezi-pro",
+          day: nowMinus32.slice(0, 10),
+          active_total: 1200,
+          active_signatures: 0,
+          added: 14,
+          removed: 2,
+          applied_runs: 1,
+          held_runs: 0,
+          rejected_runs: 0,
+          parse_errors: 0,
+          updated_at: nowMinus32,
+        },
+      ],
+    },
+    feedProviders: [
+      {
+        id: "gh-lists",
+        name: "GitHub Lists",
+        module: "github",
+        enabled: true,
+        trigger: { kind: "dynamic" },
+        files: [{ match: "pro.txt" }],
+      },
+    ],
+    feedProviderStatuses: [providerStatus],
+    providerChecks: {
+      "gh-lists": [
+        {
+          id: 99,
+          t: nowMinus10,
+          ok: false,
+          cause: "trigger",
+          duration_ms: 410,
+          error: "HTTP 503 Service Unavailable from upstream mirror",
+          archive_refusal: null,
+        },
+        {
+          id: 98,
+          t: nowMinus90,
+          ok: true,
+          cause: "trigger",
+          duration_ms: 185,
+          error: null,
+          archive_refusal: null,
+        },
+      ],
+    },
+    diagnostics: [
+      {
+        id: "log-1",
+        at: nowMinus8,
+        severity: "info",
+        component: "web",
+        text: "live admin endpoint ready",
+      },
+    ],
+  };
+}
+
+/** Installs realistic Core HTTP & WebSocket handlers on a Playwright page for testing live ui/dist. */
+async function installLiveCoreStub(
+  page,
+  { startSignedIn = false, populated = true, fixtures = {}, edgeDns = { name: "dns.home.arpa" } } = {},
+) {
+  const data = { ...buildDefaultLiveFixtures(populated), ...fixtures };
+  const state = {
+    signedIn: startSignedIn,
+    savedTheme: null,
+    idle: "1h",
+    settingsVersion: "v1",
+    failDiagnostics: false,
+    sockets: [],
+    requests: [],
+    putDatasetHeaders: [],
+    alerts: data.alerts,
   };
 
   await page.routeWebSocket("**/api/ui/v1/events", (ws) => {
@@ -421,56 +843,38 @@ async function installLiveCoreStub(page, { startSignedIn = false, edgeDns = { na
       });
     }
     if (apiPath === "/logs" && req.method() === "GET") {
-      return json(200, { items: [], next_cursor: null });
+      return json(200, { items: data.logs, next_cursor: null });
     }
     if (apiPath === "/logs/totals" && req.method() === "GET") {
       return json(200, {
-        total: 0,
-        by_decision: { allow: 0, block: 0, rewrite: 0, refused: 0, servfail: 0 },
-        complete: true,
-        from: url.searchParams.get("from") ?? "2026-11-23T01:00:00Z",
-        to: url.searchParams.get("to") ?? "2026-11-24T01:00:00Z",
-        over_time: [],
-        step_s: 300,
-        most: { names: [], blocked_names: [], devices: [], profiles: [] },
+        ...data.logTotals,
+        from: url.searchParams.get("from") ?? relativeIso(-1440),
+        to: url.searchParams.get("to") ?? relativeIso(0),
       });
     }
+    if (apiPath.startsWith("/logs/") && req.method() === "GET") {
+      const id = decodeURIComponent(apiPath.slice("/logs/".length));
+      const detail = data.logDetails[id];
+      if (!detail) return json(404, { error: { code: "not_found", message: "query record not found" } });
+      return json(200, detail);
+    }
     if (apiPath === "/unifi/known-devices" && req.method() === "GET") {
-      return json(200, []);
+      return json(200, data.knownDevices);
     }
     if (apiPath === "/allow-grants" && req.method() === "GET") {
       return json(200, { items: [], next_cursor: null });
     }
     if (apiPath === "/edges" && req.method() === "GET") {
-      return json(200, {
-        items: [
-          {
-            id: "gw-1",
-            name: "Workshop Gateway",
-            status: {
-              online: true,
-              last_seen: "2026-11-24T02:00:00Z",
-              version: "0.2.0",
-              config_version: 2,
-              conditions: [],
-              bundles: [],
-            },
-          },
-        ],
-      });
+      return json(200, { items: data.edges });
     }
     if (apiPath === "/edges/gw-1/status" && req.method() === "GET") {
-      return json(200, {
-        id: "gw-1",
-        online: true,
-        last_seen: "2026-11-24T02:00:00Z",
-        version: "0.2.0",
-        config_version: 2,
-        conditions: [],
-        bundles: [],
-      });
+      const edge = data.edges.find((e) => e.id === "gw-1");
+      if (!edge) return json(404, { error: { code: "not_found", message: "edge not found" } });
+      return json(200, { id: edge.id, ...edge.status });
     }
     if (apiPath === "/edges/gw-1/resolved" && req.method() === "GET") {
+      const edge = data.edges.find((e) => e.id === "gw-1");
+      if (!edge) return json(404, { error: { code: "not_found", message: "edge not found" } });
       return json(200, {
         stored: { id: "gw-1", name: "Workshop Gateway", key: "SHA256:test" },
         effective: { id: "gw-1", name: "Workshop Gateway", key: "SHA256:test", auto_update: true, firewall: { ack_wait_ms: 20 } },
@@ -503,91 +907,116 @@ async function installLiveCoreStub(page, { startSignedIn = false, edgeDns = { na
       return json(200, { edges: [] });
     }
     if (apiPath === "/bundles" && req.method() === "GET") {
-      return json(200, {
-        items: [{ id: "core-block", name: "Core Blocklist", purpose: "block", suricata_rules: false, feeds: [] }],
-        next_cursor: null,
-      });
+      return json(200, { items: data.bundles, next_cursor: null });
     }
     if (apiPath === "/bundle-status" && req.method() === "GET") {
-      return json(200, [
-        {
-          bundle: "core-block",
-          purpose: "block",
-          status: "ok",
-          building: false,
-          attempt: 1,
-          head: "abcdef0123456789abcdef0123456789",
-          built_at: "2026-11-24T02:00:00Z",
-          behind_feeds: [],
-          open_alerts: 0,
-          previous: "version",
-          compiled_totals: {
-            dns_keys: 1200,
-            hot_keys: 1200,
-            cold_keys: 0,
-            wildcard_patterns: 0,
-            regex_patterns: 0,
-            rich_rules: 0,
-            ip_runs: 0,
-            browser_rules: 0,
-            suricata_signatures: 0,
-          },
-        },
-      ]);
+      return json(200, data.bundleStatuses);
     }
     if (apiPath === "/bundles/core-block/status" && req.method() === "GET") {
+      const status = data.bundleStatuses.find((b) => b.bundle === "core-block");
+      if (!status) return json(404, { error: { code: "not_found", message: "bundle not found" } });
       return json(200, {
-        bundle: "core-block",
-        purpose: "block",
-        status: "ok",
-        building: false,
-        attempt: 1,
-        head: "abcdef0123456789abcdef0123456789",
-        built_at: "2026-11-24T02:00:00Z",
-        behind_feeds: [],
-        open_alerts: 0,
-        previous: "version",
+        ...status,
         feed_runs: {},
         shards: [],
         ip_shards: [],
         edges: {},
         safety_checks: [],
-        compiled_totals: {
-          dns_keys: 1200,
-          hot_keys: 1200,
-          cold_keys: 0,
-          wildcard_patterns: 0,
-          regex_patterns: 0,
-          rich_rules: 0,
-          ip_runs: 0,
-          browser_rules: 0,
-          suricata_signatures: 0,
-        },
       });
     }
-    if (apiPath === "/feeds" || apiPath === "/feed-status" || apiPath === "/feed-providers" || apiPath === "/feed-provider-status" || apiPath === "/sqs-queues" || apiPath === "/secrets") {
+    if (apiPath === "/feeds" && req.method() === "GET") {
+      return json(200, { items: data.feeds, next_cursor: null });
+    }
+    if (apiPath === "/feed-status" && req.method() === "GET") {
+      return json(200, { items: data.feedStatuses, next_cursor: null });
+    }
+    if (apiPath.startsWith("/feeds/") && apiPath.endsWith("/status") && req.method() === "GET") {
+      const id = decodeURIComponent(apiPath.slice("/feeds/".length, -"/status".length));
+      const status = data.feedStatuses.find((s) => s.feed === id);
+      if (!status) return json(404, { error: { code: "not_found", message: "feed status not found" } });
+      return json(200, status);
+    }
+    if (apiPath.startsWith("/feeds/") && apiPath.endsWith("/summaries") && req.method() === "GET") {
+      const id = decodeURIComponent(apiPath.slice("/feeds/".length, -"/summaries".length));
+      return json(200, data.feedSummaries[id] ?? []);
+    }
+    if (apiPath.startsWith("/feeds/") && apiPath.endsWith("/resolved") && req.method() === "GET") {
+      const id = decodeURIComponent(apiPath.slice("/feeds/".length, -"/resolved".length));
+      const feed = data.feeds.find((f) => f.id === id);
+      if (!feed) return json(404, { error: { code: "not_found", message: "feed not found" } });
+      return json(200, { stored: feed, effective: feed, inherited: {}, revision: `rev-feed-${id}` });
+    }
+    if (apiPath.startsWith("/feeds/") && (apiPath.endsWith("/runs") || apiPath.endsWith("/entries")) && req.method() === "GET") {
       return json(200, { items: [], next_cursor: null });
     }
-    if (apiPath === "/feed-presets" || apiPath === "/download-modules" || apiPath === "/browser-lists" || apiPath === "/safety-findings") {
+    if (apiPath === "/feed-providers" && req.method() === "GET") {
+      return json(200, { items: data.feedProviders, next_cursor: null });
+    }
+    if (apiPath === "/feed-provider-status" && req.method() === "GET") {
+      return json(200, { items: data.feedProviderStatuses, next_cursor: null });
+    }
+    if (apiPath.startsWith("/feed-providers/") && apiPath.endsWith("/status") && req.method() === "GET") {
+      const id = decodeURIComponent(apiPath.slice("/feed-providers/".length, -"/status".length));
+      const status = data.feedProviderStatuses.find((s) => s.provider === id);
+      if (!status) return json(404, { error: { code: "not_found", message: "provider status not found" } });
+      return json(200, status);
+    }
+    if (apiPath.startsWith("/feed-providers/") && apiPath.endsWith("/checks") && req.method() === "GET") {
+      const id = decodeURIComponent(apiPath.slice("/feed-providers/".length, -"/checks".length));
+      return json(200, { items: data.providerChecks[id] ?? [], next_cursor: null });
+    }
+    if (apiPath.startsWith("/feed-providers/") && apiPath.endsWith("/listing") && req.method() === "GET") {
+      return json(200, { items: [], prefixes: [], next_cursor: null, listing: null });
+    }
+    if (apiPath.startsWith("/feed-providers/") && apiPath.endsWith("/skipped") && req.method() === "GET") {
+      return json(200, { items: [], next_cursor: null, counts: { provider_cap: 0, install_limit: 0, pending: 0 } });
+    }
+    if (apiPath === "/sqs-queues" || apiPath === "/secrets") {
+      return json(200, { items: [], next_cursor: null });
+    }
+    if (apiPath === "/feed-presets" || apiPath === "/feed-formats" || apiPath === "/download-modules" || apiPath === "/browser-lists" || apiPath === "/safety-findings") {
       return json(200, []);
     }
     if (apiPath === "/browser-extension") {
       return json(200, { items: [] });
     }
     if (apiPath === "/lookup-providers" && req.method() === "GET") {
-      return json(200, {
-        items: [{ id: "lp-1", name: "DNSBL Check", module: "dns", category: "malware", enabled: true }],
-      });
+      return json(200, { items: data.lookupProviders, next_cursor: null });
     }
     if (apiPath === "/profiles" && req.method() === "GET") {
-      return json(200, { items: [{ id: "default", name: "Default", upstream_group: "g-cf", forward_zones: ["home-lan"] }], next_cursor: null });
+      return json(200, { items: data.profiles, next_cursor: null });
     }
     if (apiPath === "/profiles/default/resolved" && req.method() === "GET") {
+      const profile = data.profiles.find((p) => p.id === "default");
+      if (!profile) return json(404, { error: { code: "not_found", message: "profile not found" } });
       return json(200, {
-        stored: { id: "default", name: "Default", upstream_group: "g-cf", forward_zones: ["home-lan"] },
-        effective: { id: "default", name: "Default", upstream_group: "g-cf", forward_zones: ["home-lan"] },
+        stored: profile,
+        effective: profile,
         inherited: {},
         revision: "rev-profile-default",
+      });
+    }
+    if (apiPath === "/profiles/default/reach" && req.method() === "GET") {
+      return json(200, {
+        profile: "default",
+        devices: data.knownDevices.map((d) => ({
+          device: d.mac,
+          selected: "default",
+          queries: 42,
+          last_seen: relativeIso(-12),
+        })),
+        by_reason: data.knownDevices.length ? { default: data.knownDevices.length } : {},
+        devices_total: data.knownDevices.length,
+        complete: true,
+        range: {
+          from: url.searchParams.get("from") ?? relativeIso(-1440),
+          to: url.searchParams.get("to") ?? relativeIso(0),
+          step_s: 300,
+          retained_from: null,
+          clipped: false,
+          complete: true,
+          incomplete_reason: null,
+        },
       });
     }
     if (apiPath === "/queues" && req.method() === "GET") {
@@ -602,10 +1031,7 @@ async function installLiveCoreStub(page, { startSignedIn = false, edgeDns = { na
       return json(200, { items: [], next_cursor: null });
     }
     if (apiPath === "/forward-zones" && req.method() === "GET") {
-      return json(200, {
-        items: [{ id: "home-lan", zone: "home.arpa", group: "g-cf", fallback: "none" }],
-        next_cursor: null,
-      });
+      return json(200, { items: data.forwardZones, next_cursor: null });
     }
     if (apiPath === "/instance/recovery" && req.method() === "GET") {
       return json(200, { dataset: "d-layout-1", current: null, recent: [] });
@@ -654,55 +1080,19 @@ async function installLiveCoreStub(page, { startSignedIn = false, edgeDns = { na
       return json(200, []);
     }
     if (apiPath === "/upstreams" && req.method() === "GET") {
-      return json(200, {
-        items: [
-          {
-            id: "u-cf",
-            name: "Cloudflare DoT",
-            protocol: "dot",
-            ip: "1.1.1.1",
-            port: 853,
-            operator: "cloudflare",
-          },
-        ],
-        next_cursor: null,
-      });
+      return json(200, { items: data.upstreams, next_cursor: null });
     }
     if (apiPath === "/upstream-presets" && req.method() === "GET") {
       return json(200, []);
     }
     if (apiPath === "/upstream-groups" && req.method() === "GET") {
-      return json(200, {
-        items: [
-          {
-            id: "g-cf",
-            name: "Cloudflare",
-            upstreams: ["u-cf"],
-            strategy: "fastest",
-            optimistic: true,
-            exclude: [],
-            members: [],
-          },
-        ],
-        next_cursor: null,
-      });
+      return json(200, { items: data.upstreamGroups, next_cursor: null });
     }
     if (apiPath === "/upstream-group-presets" && req.method() === "GET") {
       return json(200, []);
     }
     if (apiPath === "/proxies" && req.method() === "GET") {
-      return json(200, {
-        items: [
-          {
-            id: "px-1",
-            name: "Lab Proxy",
-            protocol: "socks5",
-            address: "192.0.2.10:1080",
-            reachable_from: { core: true, edges: "all" },
-          },
-        ],
-        next_cursor: null,
-      });
+      return json(200, { items: data.proxies, next_cursor: null });
     }
     if (apiPath === "/dnssec/queue" && req.method() === "GET") {
       return json(200, {
@@ -720,15 +1110,7 @@ async function installLiveCoreStub(page, { startSignedIn = false, edgeDns = { na
         return json(500, { error: { code: "internal", message: "diagnostics store unavailable" } });
       }
       return json(200, {
-        items: [
-          {
-            id: "log-1",
-            at: "2026-11-24T02:00:00Z",
-            severity: "info",
-            component: "web",
-            text: "live admin endpoint ready",
-          },
-        ],
+        items: data.diagnostics,
         next_cursor: null,
         gaps: [],
       });
@@ -800,7 +1182,7 @@ test("live ui/dist excludes demo markers, preserves external assets and licences
   assert.deepEqual(errors.filter((e) => !/status of 401 \(Unauthorized\)/.test(e)), []);
 });
 
-test("live ui/dist verifies route parity across all 26 routes, prototype safety, real API traffic, and responsive bounds", async (t) => {
+test("live ui/dist verifies route parity across all 26 routes, prototype safety, real API traffic, and desktop bounds", async (t) => {
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
   t.after(() => page.close());
   page.setDefaultTimeout(10_000);
@@ -856,50 +1238,12 @@ test("live ui/dist verifies route parity across all 26 routes, prototype safety,
   await page.getByRole("heading", { name: "Alerts", level: 1 }).waitFor();
   await page.locator("aside.inspector").waitFor();
 
-  // Verify populated live screens fit phone (390px and 320px) without clipped controls or overflow.
-  for (const width of [390, 320]) {
-    await page.setViewportSize({ width, height: 800 });
-    for (const [routePath, heading] of [
-      ["/overview", "Overview"],
-      ["/health", "System status"],
-      ["/queries", "Queries"],
-      ["/alerts", "Alerts"],
-      ["/clients", "Client Devices"],
-      ["/unifi", "UniFi Devices"],
-      ["/networks", "Networks"],
-      ["/profiles", "Profiles"],
-      ["/feeds", "Feeds"],
-      ["/bundles", "Bundles"],
-      ["/providers", "Feed providers"],
-      ["/upstreams", "Upstreams"],
-      ["/groups", "Upstream groups"],
-      ["/zones", "Forward zones"],
-      ["/proxies", "Proxies"],
-      ["/lookups", "Lookup providers"],
-      ["/browser", "Browser integration"],
-      ["/ids", "IDS integration"],
-      ["/diagnostics/core", "Diagnostics"],
-      ["/settings", "Settings"],
-      ["/admin", "Administration"],
-    ]) {
-      await page.goto(liveURL + routePath);
-      await page.getByRole("heading", { name: heading, level: 1 }).waitFor();
-      assert.deepEqual(await layoutBoundsViolations(page), [], `live ${routePath} at ${width}px`);
-    }
-    for (const [routePath, inspectorLabel] of [
-      ["/zones/home-lan", "home.arpa"],
-      ["/new/zones", "New forward zone"],
-      ["/profiles/default/settings", "Default"],
-    ]) {
-      await page.goto(liveURL + routePath);
-      await page.locator("aside.inspector").getByText(inspectorLabel, { exact: true }).first().waitFor();
-      assert.deepEqual(await layoutBoundsViolations(page), [], `live ${routePath} at ${width}px`);
-    }
-  }
-
   assert.ok(live.requests.includes("GET /alerts"), "expected GET /alerts");
   assert.ok(live.requests.includes("GET /edges"), "expected GET /edges");
   assert.ok(live.requests.includes("GET /bundles"), "expected GET /bundles");
+  assert.ok(live.requests.includes("GET /logs"), "expected GET /logs");
+  assert.ok(live.requests.includes("GET /feeds"), "expected GET /feeds");
+  assert.ok(live.requests.includes("GET /feed-providers"), "expected GET /feed-providers");
   assert.ok(live.requests.includes("GET /lookup-providers"), "expected GET /lookup-providers");
   assert.ok(live.requests.includes("GET /diagnostics/core"), "expected GET /diagnostics/core");
   assert.ok(live.requests.includes("GET /settings"), "expected GET /settings");
@@ -907,7 +1251,356 @@ test("live ui/dist verifies route parity across all 26 routes, prototype safety,
   assert.deepEqual(realErrors, []);
 });
 
-test("live ui/dist handles real Core writes, 422 inline errors, theme saves, WS event refresh, API error isolation, keyboard/touch, and logout", async (t) => {
+async function assertPopulatedLiveRow(page, { rowText, statusText, requireTime = false, contextLabel, timeout }) {
+  const waitOpts = timeout ? { state: "visible", timeout } : { state: "visible" };
+  const row = page.locator("main.workspace tbody tr", { hasText: rowText }).first();
+  await row.waitFor(waitOpts);
+  if (statusText) {
+    await row.locator(".state", { hasText: statusText }).first().waitFor(waitOpts);
+  }
+  if (requireTime) {
+    await row.locator("time").first().waitFor(waitOpts);
+  }
+  assert.deepEqual(
+    await layoutBoundsViolations(page, { checkTableHorizontalFit: true }),
+    [],
+    contextLabel,
+  );
+  return row;
+}
+
+async function verifyLiveProviderPhoneFlow(page, width, { navigate = true, timeout } = {}) {
+  const waitOpts = timeout ? { state: "visible", timeout } : { state: "visible" };
+  if (navigate) {
+    await page.goto(liveURL + "/providers");
+  }
+  await page.getByRole("heading", { name: "Feed providers", level: 1 }).waitFor(waitOpts);
+  const providerRow = await assertPopulatedLiveRow(page, {
+    rowText: "GitHub Lists",
+    statusText: "Failing",
+    requireTime: true,
+    contextLabel: `live /providers at ${width}px`,
+    timeout,
+  });
+  await providerRow.locator("a.row-link").tap();
+  const inspector = page.locator("aside.inspector");
+  await inspector.waitFor(waitOpts);
+  await inspector.locator(".state", { hasText: "Failing" }).first().waitFor(waitOpts);
+  const failedCheck = inspector.locator(".check-history li", { hasText: "Failed" }).first();
+  await failedCheck.waitFor(waitOpts);
+  await failedCheck.getByText("HTTP 503 Service Unavailable from upstream mirror").waitFor(waitOpts);
+  await failedCheck.locator("time").first().waitFor(waitOpts);
+  assert.deepEqual(await layoutBoundsViolations(page), [], `live /providers/gh-lists at ${width}px`);
+
+  // Tap the failed check timestamp trigger to verify the touch tooltip stays within the phone viewport.
+  await failedCheck.locator("button.time-trigger").first().tap();
+  const timeTooltip = page.getByRole("tooltip").first();
+  await timeTooltip.waitFor(waitOpts);
+  const tipBox = await timeTooltip.boundingBox();
+  assert.ok(tipBox && tipBox.x >= -1 && tipBox.x + tipBox.width <= width + 1, `timestamp tooltip fits ${width}px`);
+  await inspector.getByRole("button", { name: "Close details" }).tap();
+  await inspector.waitFor({ state: "detached" });
+}
+
+async function verifyLiveFeedPhoneFlow(page, width, { timeout } = {}) {
+  const waitOpts = timeout ? { state: "visible", timeout } : { state: "visible" };
+  await page.goto(liveURL + "/feeds");
+  await page.getByRole("heading", { name: "Feeds", level: 1 }).waitFor(waitOpts);
+  const feedRow = await assertPopulatedLiveRow(page, {
+    rowText: "HaGeZi Pro",
+    statusText: "Checks failing",
+    requireTime: true,
+    contextLabel: `live /feeds at ${width}px`,
+    timeout,
+  });
+  await feedRow.locator("a.row-link").tap();
+  const inspector = page.locator("aside.inspector");
+  await inspector.waitFor(waitOpts);
+  await inspector.locator(".state", { hasText: "Checks failing" }).first().waitFor(waitOpts);
+  await inspector.getByText("Exact domains", { exact: true }).waitFor(waitOpts);
+  await inspector.locator("time").first().waitFor(waitOpts);
+  assert.deepEqual(await layoutBoundsViolations(page), [], `live /feeds/hagezi-pro at ${width}px`);
+  await inspector.getByRole("button", { name: "Close details" }).tap();
+  await inspector.waitFor({ state: "detached" });
+}
+
+async function verifyLiveQueryPhoneFlow(page, width, { timeout } = {}) {
+  const waitOpts = timeout ? { state: "visible", timeout } : { state: "visible" };
+  await page.goto(liveURL + "/queries");
+  await page.getByRole("heading", { name: "Queries", level: 1 }).waitFor(waitOpts);
+  const queryRow = await assertPopulatedLiveRow(page, {
+    rowText: "tracker.analytics.example",
+    statusText: "Blocked",
+    requireTime: true,
+    contextLabel: `live /queries at ${width}px`,
+    timeout,
+  });
+  await queryRow.locator("a.row-link").tap();
+  const inspector = page.locator("aside.inspector");
+  await inspector.waitFor(waitOpts);
+  await inspector.locator(".state", { hasText: "Blocked" }).first().waitFor(waitOpts);
+  await inspector.getByText("||tracker.analytics.example^").first().waitFor(waitOpts);
+  assert.deepEqual(await layoutBoundsViolations(page), [], `live /queries/${LIVE_QUERY_ID} at ${width}px`);
+  await inspector.getByRole("button", { name: "Close details" }).tap();
+  await inspector.waitFor({ state: "detached" });
+}
+
+async function verifyPopulatedLivePhoneViewport(page, width) {
+  const inspector = page.locator("aside.inspector");
+
+  // 1. Overview renders populated alert before opening the mobile drawer via touch tap.
+  await page.goto(liveURL + "/overview");
+  await page.getByRole("heading", { name: "Overview", level: 1 }).waitFor();
+  await page.getByText("Workshop gateway offline").first().waitFor({ state: "visible" });
+  assert.deepEqual(await layoutBoundsViolations(page, { checkTableHorizontalFit: true }), [], `live /overview at ${width}px`);
+
+  await page.getByRole("button", { name: /More/ }).tap();
+  const drawer = page.getByRole("dialog", { name: "Navigation" });
+  await drawer.waitFor({ state: "visible" });
+  assert.deepEqual(await layoutBoundsViolations(page), [], `live mobile drawer open at ${width}px`);
+  await drawer.getByRole("link", { name: "Feed providers" }).tap();
+  await drawer.waitFor({ state: "hidden" });
+
+  // 2–4. Populated Feed providers (with failed check & timestamp), Feeds, and Queries.
+  await verifyLiveProviderPhoneFlow(page, width, { navigate: false });
+  await verifyLiveFeedPhoneFlow(page, width);
+  await verifyLiveQueryPhoneFlow(page, width);
+
+  // 5. Remaining populated live tables and inspectors require concrete rendered data before measuring.
+  for (const [routePath, heading, rowText, statusText, requireTime] of [
+    ["/alerts", "Alerts", "Workshop gateway offline", "Open", true],
+    ["/unifi", "UniFi Devices", "Workshop Gateway", "Online", true],
+    ["/bundles", "Bundles", "Core Blocklist", "Built", false],
+    ["/upstreams", "Upstreams", "Cloudflare DoT", null, false],
+    ["/groups", "Upstream groups", "Cloudflare", null, false],
+    ["/proxies", "Proxies", "Lab Proxy", null, false],
+    ["/lookups", "Lookup providers", "DNSBL Check", null, false],
+    ["/diagnostics/core", "Diagnostics", "live admin endpoint ready", null, true],
+  ]) {
+    await page.goto(liveURL + routePath);
+    await page.getByRole("heading", { name: heading, level: 1 }).waitFor();
+    await assertPopulatedLiveRow(page, {
+      rowText,
+      statusText,
+      requireTime,
+      contextLabel: `live ${routePath} at ${width}px`,
+    });
+  }
+
+  // Profiles and Forward zones: tap rows to open details and settings tabs.
+  await page.goto(liveURL + "/profiles");
+  await page.getByRole("heading", { name: "Profiles", level: 1 }).waitFor();
+  const profileRow = await assertPopulatedLiveRow(page, {
+    rowText: "Default",
+    contextLabel: `live /profiles at ${width}px`,
+  });
+  await profileRow.locator("a.row-link").tap();
+  await inspector.waitFor({ state: "visible" });
+  await inspector.getByRole("tab", { name: "Settings" }).tap();
+  await inspector.getByText("Default", { exact: true }).first().waitFor({ state: "visible" });
+  assert.deepEqual(await layoutBoundsViolations(page), [], `live /profiles/default/settings at ${width}px`);
+  await inspector.getByRole("button", { name: "Close details" }).tap();
+  await inspector.waitFor({ state: "detached" });
+
+  await page.goto(liveURL + "/zones");
+  await page.getByRole("heading", { name: "Forward zones", level: 1 }).waitFor();
+  const zoneRow = await assertPopulatedLiveRow(page, {
+    rowText: "home.arpa",
+    contextLabel: `live /zones at ${width}px`,
+  });
+  await zoneRow.locator("a.row-link").tap();
+  await inspector.getByText("home.arpa", { exact: true }).first().waitFor({ state: "visible" });
+  assert.deepEqual(await layoutBoundsViolations(page), [], `live /zones/home-lan at ${width}px`);
+  await inspector.getByRole("button", { name: "Close details" }).tap();
+  await inspector.waitFor({ state: "detached" });
+
+  await page.goto(liveURL + "/new/zones");
+  await inspector.getByText("New forward zone", { exact: true }).first().waitFor({ state: "visible" });
+  assert.deepEqual(await layoutBoundsViolations(page), [], `live /new/zones at ${width}px`);
+
+  await page.goto(liveURL + "/health");
+  await page.getByRole("heading", { name: "System status", level: 1 }).waitFor();
+  await page.getByText("Background jobs").first().waitFor({ state: "visible" });
+  await page.getByText("v0.2.0").first().waitFor({ state: "visible" });
+  assert.deepEqual(await layoutBoundsViolations(page), [], `live /health at ${width}px`);
+
+  await page.goto(liveURL + "/settings");
+  await page.getByRole("heading", { name: "Settings", level: 1 }).waitFor();
+  await page.getByText("DNSSEC audit").first().waitFor({ state: "visible" });
+  assert.deepEqual(await layoutBoundsViolations(page), [], `live /settings at ${width}px`);
+
+  await page.goto(liveURL + "/admin");
+  await page.getByRole("heading", { name: "Administration", level: 1 }).waitFor();
+  await page.getByRole("spinbutton", { name: "Idle timeout (minutes)" }).waitFor({ state: "visible" });
+  assert.deepEqual(await layoutBoundsViolations(page), [], `live /admin at ${width}px`);
+}
+
+test("live ui/dist populated phone layouts and touch controls fit 320px and 390px viewports", async (t) => {
+  for (const width of [320, 390]) {
+    const page = await browser.newPage({ isMobile: true, hasTouch: true, viewport: { width, height: 844 } });
+    t.after(() => page.close());
+    page.setDefaultTimeout(10_000);
+    const errors = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    page.on("console", (message) => {
+      if (message.type() === "error") errors.push(message.text());
+    });
+    const live = await installLiveCoreStub(page, { startSignedIn: true, populated: true });
+
+    await verifyPopulatedLivePhoneViewport(page, width);
+
+    assert.ok(live.requests.includes("GET /logs"), `expected GET /logs at ${width}px`);
+    assert.ok(live.requests.includes(`GET /logs/${LIVE_QUERY_ID}`), `expected GET /logs/${LIVE_QUERY_ID} at ${width}px`);
+    assert.ok(live.requests.includes("GET /feeds"), `expected GET /feeds at ${width}px`);
+    assert.ok(live.requests.includes("GET /feed-status"), `expected GET /feed-status at ${width}px`);
+    assert.ok(live.requests.includes("GET /feeds/hagezi-pro/status"), `expected GET /feeds/hagezi-pro/status at ${width}px`);
+    assert.ok(live.requests.includes("GET /feed-providers"), `expected GET /feed-providers at ${width}px`);
+    assert.ok(live.requests.includes("GET /feed-provider-status"), `expected GET /feed-provider-status at ${width}px`);
+    assert.ok(live.requests.includes("GET /feed-providers/gh-lists/checks"), `expected GET /feed-providers/gh-lists/checks at ${width}px`);
+    assert.deepEqual(errors, [], `unexpected errors at ${width}px`);
+  }
+});
+
+test("live ui/dist empty states fit 320px and 390px phone viewports separately from populated checks", async (t) => {
+  const emptyScreens = [
+    ["/queries", "Queries", "No matching queries in this interval.", true],
+    ["/feeds", "Feeds", "No feeds found.", true],
+    ["/providers", "Feed providers", "No feed providers configured.", true],
+    ["/alerts", "Alerts", "No alerts.", true],
+    ["/clients", "Client Devices", "No client devices seen yet.", true],
+    ["/networks", "Networks", "No UniFi networks reported yet. Connect a UniFi controller on a gateway.", true],
+    ["/browser", "Browser integration", "Build unavailable", false],
+    ["/ids", "IDS integration", "Suricata", false],
+  ];
+
+  for (const width of [320, 390]) {
+    const page = await browser.newPage({ isMobile: true, hasTouch: true, viewport: { width, height: 844 } });
+    t.after(() => page.close());
+    page.setDefaultTimeout(10_000);
+    const errors = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    page.on("console", (message) => {
+      if (message.type() === "error") errors.push(message.text());
+    });
+    await installLiveCoreStub(page, { startSignedIn: true, populated: false });
+
+    for (const [routePath, heading, emptyText, hasTable] of emptyScreens) {
+      await page.goto(liveURL + routePath);
+      await page.getByRole("heading", { name: heading, level: 1 }).waitFor();
+      await page.getByText(emptyText).first().waitFor({ state: "visible" });
+      if (hasTable) {
+        assert.equal(await page.locator("main.workspace tbody tr").count(), 0, `${routePath} must stay empty at ${width}px`);
+      }
+      assert.deepEqual(
+        await layoutBoundsViolations(page, { checkTableHorizontalFit: true }),
+        [],
+        `live empty ${routePath} at ${width}px`,
+      );
+    }
+    assert.deepEqual(errors, [], `unexpected empty-state errors at ${width}px`);
+  }
+});
+
+test("layoutBoundsViolations fails on clipped status labels and populated live checks fail when fixtures are missing", async (t) => {
+  // 1. Clipping a status label (either by narrowing its table cell or constraining .state directly) must fail.
+  const clipPage = await browser.newPage({ isMobile: true, hasTouch: true, viewport: { width: 320, height: 844 } });
+  t.after(() => clipPage.close());
+  clipPage.setDefaultTimeout(10_000);
+  await installLiveCoreStub(clipPage, { startSignedIn: true, populated: true });
+  await clipPage.goto(liveURL + "/feeds");
+  await assertPopulatedLiveRow(clipPage, {
+    rowText: "HaGeZi Pro",
+    statusText: "Checks failing",
+    requireTime: true,
+    contextLabel: "baseline /feeds before clip check",
+  });
+
+  const cellClipStyle = await clipPage.addStyleTag({ content: ".grid.feeds .col-status { width: 24px !important; }" });
+  const cellClipViolations = await layoutBoundsViolations(clipPage, { checkTableHorizontalFit: true });
+  assert.ok(
+    cellClipViolations.some((v) => v.includes("Checks failing")),
+    `expected cell-clipped status label violation, got ${JSON.stringify(cellClipViolations)}`,
+  );
+  await cellClipStyle.evaluate((el) => el.remove());
+
+  const selfClipStyle = await clipPage.addStyleTag({
+    content: ".grid.feeds td .state { max-width: 24px !important; overflow: hidden !important; }",
+  });
+  const selfClipViolations = await layoutBoundsViolations(clipPage, { checkTableHorizontalFit: true });
+  assert.ok(
+    selfClipViolations.some((v) => v.includes("Checks failing")),
+    `expected self-clipped status label violation, got ${JSON.stringify(selfClipViolations)}`,
+  );
+  await selfClipStyle.evaluate((el) => el.remove());
+
+  // Also verify clipping a failed-check status label inside the provider inspector fails.
+  await clipPage.goto(liveURL + "/providers");
+  const clipProviderRow = await assertPopulatedLiveRow(clipPage, {
+    rowText: "GitHub Lists",
+    statusText: "Failing",
+    requireTime: true,
+    contextLabel: "baseline /providers before inspector clip check",
+  });
+  await clipProviderRow.locator("a.row-link").tap();
+  await clipPage.locator("aside.inspector .check-history li", { hasText: "Failed" }).first().waitFor({ state: "visible" });
+  const inspectorClipStyle = await clipPage.addStyleTag({
+    content:
+      "aside.inspector .check-history .row > span.red { display: inline-block !important; max-width: 18px !important; white-space: nowrap !important; overflow: hidden !important; }",
+  });
+  const inspectorClipViolations = await layoutBoundsViolations(clipPage);
+  assert.ok(
+    inspectorClipViolations.some((v) => v.includes("Failed")),
+    `expected clipped inspector status label violation, got ${JSON.stringify(inspectorClipViolations)}`,
+  );
+  await inspectorClipStyle.evaluate((el) => el.remove());
+
+  // 2. Removing query, feed, provider, or failed-check fixtures fails the exact same populated flow helpers.
+  const emptyListsPage = await browser.newPage({ isMobile: true, hasTouch: true, viewport: { width: 320, height: 844 } });
+  t.after(() => emptyListsPage.close());
+  emptyListsPage.setDefaultTimeout(5_000);
+  await installLiveCoreStub(emptyListsPage, {
+    startSignedIn: true,
+    populated: true,
+    fixtures: {
+      logs: [],
+      feeds: [],
+      feedStatuses: [],
+      feedProviders: [],
+      feedProviderStatuses: [],
+    },
+  });
+  await assert.rejects(
+    () => verifyLiveQueryPhoneFlow(emptyListsPage, 320, { timeout: 500 }),
+    /Timeout/,
+    "missing query fixture must fail verifyLiveQueryPhoneFlow",
+  );
+  await assert.rejects(
+    () => verifyLiveFeedPhoneFlow(emptyListsPage, 320, { timeout: 500 }),
+    /Timeout/,
+    "missing feed fixture must fail verifyLiveFeedPhoneFlow",
+  );
+  await assert.rejects(
+    () => verifyLiveProviderPhoneFlow(emptyListsPage, 320, { timeout: 500 }),
+    /Timeout/,
+    "missing provider fixture must fail verifyLiveProviderPhoneFlow",
+  );
+
+  const missingCheckPage = await browser.newPage({ isMobile: true, hasTouch: true, viewport: { width: 320, height: 844 } });
+  t.after(() => missingCheckPage.close());
+  missingCheckPage.setDefaultTimeout(5_000);
+  await installLiveCoreStub(missingCheckPage, {
+    startSignedIn: true,
+    populated: true,
+    fixtures: { providerChecks: { "gh-lists": [] } },
+  });
+  await assert.rejects(
+    () => verifyLiveProviderPhoneFlow(missingCheckPage, 320, { timeout: 500 }),
+    /Timeout/,
+    "missing failed-check fixture must fail verifyLiveProviderPhoneFlow",
+  );
+});
+
+test("live ui/dist handles real Core writes, 422 inline errors, theme saves, WS event refresh, API error isolation, keyboard, and logout", async (t) => {
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
   t.after(() => page.close());
   page.setDefaultTimeout(10_000);
@@ -986,12 +1679,7 @@ test("live ui/dist handles real Core writes, 422 inline errors, theme saves, WS 
   await page.getByRole("button", { name: "Retry" }).click();
   await page.getByText("live admin endpoint ready").waitFor();
 
-  // 6. Mobile drawer navigation and real DELETE /session logout.
-  await page.setViewportSize({ width: 390, height: 844 });
-  await page.getByRole("button", { name: /More/ }).click();
-  await page.getByRole("dialog", { name: "Navigation" }).getByRole("link", { name: "Administration" }).click();
-  await page.getByRole("heading", { name: "Administration", level: 1 }).waitFor();
-
+  // 6. Real DELETE /session logout on the active signed-in session.
   await page.getByRole("button", { name: "Account menu" }).click();
   await page.getByRole("menuitem", { name: "Log out" }).click();
   await page.getByRole("heading", { name: "Sign in to Picket" }).waitFor();
