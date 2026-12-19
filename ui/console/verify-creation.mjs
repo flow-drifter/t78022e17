@@ -319,11 +319,27 @@ try {
   assert.equal(await disabledCheck.getAttribute("aria-disabled"), "true");
   assert.equal(await disabledCheck.evaluate((el) => el.disabled), false);
   await panel.getByRole("tab", { name: "Overview", exact: true }).focus();
+  const focusStop = () => disabledCheck.evaluate((check) => {
+    const active = document.activeElement;
+    if (active === check) return "Check now";
+    if (active.matches(".time-trigger")) return "timestamp";
+    if (active.matches('[role="tab"][aria-selected="true"]')) return "Overview";
+    if (active.matches('[role="tabpanel"]')) return "tab panel";
+    return active.tagName;
+  });
+  const focusPath = [await focusStop()];
   for (let i = 0; i < 20; i++) {
+    // One Tab must leave the open Last check hint. Rapid presses can mask a focus loop.
+    const leavingTimestamp = focusPath.at(-1) === "timestamp";
+    if (leavingTimestamp) await tooltip.waitFor();
     await page.keyboard.press("Tab");
-    if (await disabledCheck.evaluate((el) => document.activeElement === el)) break;
+    const stop = await focusStop();
+    focusPath.push(stop);
+    if (leavingTimestamp || stop === "Check now") break;
   }
-  assert.equal(await disabledCheck.evaluate((el) => document.activeElement === el), true);
+  assert.deepEqual(focusPath.slice(-2), ["timestamp", "Check now"], `Tab path: ${focusPath.join(" -> ")}`);
+  await tooltip.waitFor({ state: "hidden" });
+  assert.equal(await focusStop(), "Check now", `Focus after Tab path: ${focusPath.join(" -> ")}`);
   const checkHint = page.getByRole("tooltip").filter({ hasText: "Enable this provider in Settings to check it." });
   await checkHint.waitFor();
   await page.keyboard.press("Escape");
@@ -333,6 +349,19 @@ try {
   await page.keyboard.press("Space");
   await checkHint.waitFor({ state: "hidden" });
   assert.equal(await page.getByText("Checking…").count(), 0);
+
+  // A hint reopened by hover must also let Tab through and close.
+  await page.keyboard.press("Shift+Tab");
+  assert.equal(await focusStop(), "timestamp");
+  await tooltip.waitFor();
+  await page.keyboard.press("Escape");
+  await tooltip.waitFor({ state: "hidden" });
+  await panel.locator(".time-trigger:focus").hover();
+  await tooltip.waitFor();
+  await page.keyboard.press("Tab");
+  assert.equal(await focusStop(), "Check now");
+  await tooltip.waitFor({ state: "hidden" });
+
   // Restore HaGeZi enabled state for subsequent steps.
   await panel.getByRole("tab", { name: "Settings", exact: true }).click();
   await panel.getByRole("switch", { name: "Enabled" }).click();
