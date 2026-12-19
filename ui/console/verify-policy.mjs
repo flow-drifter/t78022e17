@@ -294,8 +294,8 @@ try {
   await show("bundles/allow-common");
   await followLink("Suricata downloads");
   const download = p.locator(".subscription code");
-  const archive = "https://core.example:8444/lists/allow-common.suricata.tar.gz";
-  const original = "https://core.example:8444/lists/allow-common.rules";
+  const archive = "https://picket.home.arpa:8444/lists/allow-common.suricata.tar.gz";
+  const original = "https://picket.home.arpa:8444/lists/allow-common.rules";
   assert.equal(await download.innerText(), archive);
   await show("bundles/allow-common");
   await panel.getByRole("tab", { name: "Settings" }).click();

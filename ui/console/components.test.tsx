@@ -4,9 +4,10 @@ import { useState } from "react";
 import "@testing-library/jest-dom/vitest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { Administration } from "./administration";
 import { BrowserIntegration } from "./browser";
 import { hasDraft, useDiscardPrompt } from "./drafts";
-import { preset, session, type Go } from "./model";
+import { coreHosts, preset, session, type Go } from "./model";
 import { TimePicker } from "./period";
 import { ListSearch } from "./primitives";
 import { Backup, LanCA } from "./recovery";
@@ -94,31 +95,54 @@ describe("BrowserIntegration, Backup, LanCA, and SystemStatus components", () =>
     }
   });
 
-  it("renders Backup sample download and toggles Systemd vs Docker offline recovery commands", () => {
-    const data = session().read();
-    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:sample");
-    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
-    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+  it("renders Backup sample download request status, conditional recovery commands, and refused-archive next steps", () => {
+    vi.useFakeTimers();
+    try {
+      const data = session().read();
+      vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:sample");
+      const revoke = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+      vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
 
-    render(<Backup data={data} />);
-    expect(screen.getByText(/sudo systemctl stop picket-core/)).toBeInTheDocument();
-    const docker = screen.getByRole("button", { name: "Docker" });
-    expect(docker).toHaveAttribute("aria-pressed", "false");
-    fireEvent.click(docker);
-    expect(docker).toHaveAttribute("aria-pressed", "true");
-    expect(screen.getByText(/docker stop picket-core/)).toBeInTheDocument();
+      render(<Backup data={data} />);
+      const systemdCmd = document.querySelector("pre")?.textContent ?? "";
+      expect(systemdCmd).toMatch(/sudo systemctl stop picket-core && \\/);
+      expect(systemdCmd).toMatch(/picket-core recover .* && \\\nsudo systemctl start picket-core/);
+      expect(screen.getByText(/If the archive is refused, leave Core stopped/i)).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Download sample" }));
-    expect(screen.getByRole("status")).toHaveTextContent(/Sample downloaded/);
+      const docker = screen.getByRole("button", { name: "Docker" });
+      expect(docker).toHaveAttribute("aria-pressed", "false");
+      fireEvent.click(docker);
+      expect(docker).toHaveAttribute("aria-pressed", "true");
+      const dockerCmd = document.querySelector("pre")?.textContent ?? "";
+      expect(dockerCmd).toMatch(/docker stop picket-core && \\/);
+      expect(dockerCmd).toMatch(/recover .* && \\\ndocker start picket-core/);
+
+      fireEvent.click(screen.getByRole("button", { name: "Download sample" }));
+      expect(screen.getByRole("status")).toHaveTextContent(/Sample download requested/);
+      expect(screen.getByRole("status")).not.toHaveTextContent(/Sample downloaded/);
+
+      vi.advanceTimersByTime(1000);
+      expect(revoke).toHaveBeenCalledWith("blob:sample");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
-  it("validates LAN CA permitted zones and requires two-step confirmation before replacing the root", () => {
+  it("labels demo LAN CA example fingerprint, warns against installing fixtures, validates zones, and requires explicit confirmation after rotation", () => {
     const demo = session();
     const data = demo.read();
     const changed = vi.fn();
+    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:demo-ca");
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+
     render(<LanCA ctx={{ demo, data, changed, go: noopGo }} />);
     const adminPage = document.querySelector(".admin-page");
     if (adminPage) adminPage.scrollTo = vi.fn();
+
+    expect(screen.getByText(/Example SHA-256 fingerprint \(sample only\)/)).toBeInTheDocument();
+    expect(screen.getByText(/Do not install demo downloads/)).toBeInTheDocument();
+    expect(screen.getByText(/generates inert sample files, not a usable certificate/)).toBeInTheDocument();
 
     const zones = screen.getByLabelText<HTMLInputElement>("Permitted zones");
     const initialZones = zones.value;
@@ -154,6 +178,72 @@ describe("BrowserIntegration, Backup, LanCA, and SystemStatus components", () =>
     fireEvent.click(screen.getByRole("button", { name: "Replace root" }));
     expect(changed).toHaveBeenCalledWith("Demo root replaced");
     expect(demo.ca.needsDownload).toBe(true);
+    expect(screen.getByText(/Download the replacement root before leaving this page/)).toBeInTheDocument();
+
+    // Clicking Download PEM or CRT only requests the download; reminder stays active if the user cancels.
+    fireEvent.click(screen.getByRole("button", { name: "Download PEM" }));
+    expect(changed).toHaveBeenLastCalledWith("Sample root download requested");
+    expect(demo.ca.needsDownload).toBe(true);
+    expect(screen.getByText(/Download the replacement root before leaving this page/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Download CRT" }));
+    expect(changed).toHaveBeenLastCalledWith("Sample root download requested");
+    expect(demo.ca.needsDownload).toBe(true);
+
+    // Explicit confirmation clears the replacement-root reminder.
+    fireEvent.click(screen.getByRole("button", { name: "I have the root file" }));
+    expect(demo.ca.needsDownload).toBe(false);
+    expect(changed).toHaveBeenLastCalledWith("Replacement root confirmed");
+    expect(screen.queryByText(/Download the replacement root before leaving this page/)).not.toBeInTheDocument();
+  });
+
+  it("derives administration, gateway, and download hosts consistently from the first permitted zone when Core names are empty and preserves explicit names", () => {
+    expect(coreHosts([], ["lab.arpa"])).toEqual(["picket.lab.arpa"]);
+    expect(coreHosts(["console.lab.arpa"], ["lab.arpa"])).toEqual(["console.lab.arpa"]);
+
+    const demo = session();
+    // Clear web.names so Core derives its default hostname from the first permitted zone.
+    demo.saveSettings({ web: { names: [] } }, demo.read().safety);
+    const initial = demo.read();
+    expect(initial.settings.settings.web?.names ?? []).toEqual([]);
+    expect(initial.adminUrl).toBe("https://picket.home.arpa:8443");
+    expect(initial.gatewayUrl).toBe("https://picket.home.arpa:7443");
+    expect(initial.browserLists(initial.profiles[0]!)?.not_covered_by_dns).toMatch(/^https:\/\/picket\.home\.arpa:8444\//);
+    expect(initial.bundles.find((b) => b.id === "block-common")?.archiveUrl).toBe(
+      "https://picket.home.arpa:8444/lists/block-common.suricata.tar.gz",
+    );
+
+    // Changing the first permitted zone to lab.arpa while Core names remain empty updates all example URLs and Administration validation together.
+    demo.ca.zones = ["lab.arpa", "home.arpa"];
+    const labData = demo.read();
+    expect(labData.adminUrl).toBe("https://picket.lab.arpa:8443");
+    expect(labData.gatewayUrl).toBe("https://picket.lab.arpa:7443");
+    expect(labData.browserLists(labData.profiles[0]!)?.not_covered_by_dns).toMatch(/^https:\/\/picket\.lab\.arpa:8444\//);
+    expect(labData.bundles.find((b) => b.id === "block-common")?.archiveUrl).toBe(
+      "https://picket.lab.arpa:8444/lists/block-common.suricata.tar.gz",
+    );
+
+    const changed = vi.fn();
+    render(<Administration ctx={{ demo, data: labData, changed, go: noopGo }} />);
+    expect(screen.getByLabelText("Core hostnames")).toHaveAttribute("placeholder", "picket.lab.arpa");
+
+    // Administration validates encrypted DNS against the derived picket.lab.arpa host.
+    const dnsInput = screen.getByLabelText("Encrypted DNS hostname");
+    fireEvent.change(dnsInput, { target: { value: "picket.lab.arpa" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(screen.getByRole("alert")).toHaveTextContent(/separate DNS hostname/);
+
+    // Explicit Core hostnames override the zone-derived default across all URLs.
+    fireEvent.change(screen.getByLabelText("Core hostnames"), { target: { value: "console.lab.arpa" } });
+    fireEvent.change(dnsInput, { target: { value: "dns.lab.arpa" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    const explicit = demo.read();
+    expect(explicit.adminUrl).toBe("https://console.lab.arpa:8443");
+    expect(explicit.gatewayUrl).toBe("https://console.lab.arpa:7443");
+    expect(explicit.browserLists(explicit.profiles[0]!)?.not_covered_by_dns).toMatch(/^https:\/\/console\.lab\.arpa:8444\//);
+    expect(explicit.bundles.find((b) => b.id === "block-common")?.archiveUrl).toBe(
+      "https://console.lab.arpa:8444/lists/block-common.suricata.tar.gz",
+    );
   });
 
   it("renders SystemStatus summary sections for Core, query log loss, background jobs, and storage", () => {
