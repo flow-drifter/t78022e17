@@ -848,3 +848,126 @@ async fn collect_runs_maintenance_and_keeps_rotated_secrets_across_restarts() {
         ["Bearer administrator-seed", "Bearer rotated-token-0001"]
     );
 }
+
+#[tokio::test]
+async fn collect_takes_the_first_seen_dates_a_download_gives() {
+    let body: Body = Arc::new(Mutex::new((
+        "# picket-first-seen: 2021-06-01\nold.example\n# picket-first-seen: none\nnew.example\n\
+         # picket-first-seen: 2999-01-01\nfuture.example\n# picket-first-seen: soon\nunreadable.example\n"
+            .into(),
+        "\"1\"".into(),
+    )));
+    let srv = list_server(body.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("x.sqlite");
+    let cfg = write_json(
+        dir.path(),
+        "cfg.json",
+        &json!({
+            "config": {"url": "https://lists.example/list.txt"},
+            "files": [{"file": "response", "format": "plain"}]
+        }),
+    );
+    let collect = ["collect", "--module", "http", "--config", s(&cfg), "--db", s(&db)];
+    run(&runner(&srv, &[]), &collect).await.unwrap();
+    let all = exported(&runner(&srv, &[]), &db, "response", &[]).await;
+    let date_of = |all: &[(String, String)], l: &str| all.iter().find(|(_, x)| x == l).unwrap().0.clone();
+    assert_eq!(date_of(&all, "old.example"), "2021-06-01T00:00:00.000000Z");
+    // `none`, an unreadable date and a future one: the check's time.
+    let now = date_of(&all, "new.example");
+    assert!(now.as_str() > "2026", "{now}");
+    assert_eq!(date_of(&all, "future.example"), now);
+    assert_eq!(date_of(&all, "unreadable.example"), now);
+
+    // A later date never moves a line's first date.
+    *body.lock().unwrap() = (
+        "# picket-first-seen: 2022-01-01\nold.example\n".into(),
+        "\"2\"".into(),
+    );
+    run(&runner(&srv, &[]), &collect).await.unwrap();
+    let all = exported(&runner(&srv, &[]), &db, "response", &[]).await;
+    assert_eq!(date_of(&all, "old.example"), "2021-06-01T00:00:00.000000Z");
+}
+
+#[tokio::test]
+async fn a_misp_provider_lists_its_events_and_keeps_each_attributes_date() {
+    const UUID: &str = "5e6b322a-9f80-4e2f-9f2a-1c0d2b3a4f01";
+    let index = json!([{"id": "2", "uuid": UUID, "info": "Scanning  infrastructure", "timestamp": "1797674400", "published": false}]);
+    let event = json!({"Event": {"uuid": UUID, "timestamp": "1797674400", "Attribute": [
+        {"type": "ip-dst", "to_ids": true, "timestamp": "1797672600", "value": "203.0.113.253"},
+        {"type": "domain", "to_ids": true, "timestamp": "1797672600",
+         "first_seen": "2026-11-01T08:00:00.000000+00:00", "value": "evil.example"}
+    ]}});
+    let srv = TestServer::start(&["misp.example"], move |seen| {
+        if seen.header("authorization") != Some("k-misp-test") {
+            return Reply::status(403);
+        }
+        match seen.path.as_str() {
+            "/events/index" => Reply::ok(index.to_string()).header("content-type", "application/json"),
+            p if p == format!("/events/view/{UUID}") => {
+                Reply::ok(event.to_string()).header("content-type", "application/json")
+            }
+            _ => Reply::status(404),
+        }
+    })
+    .await;
+    let env = [("PICKET_SECRET_MISP_KEY", "k-misp-test")];
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("misp.sqlite");
+    let config = json!({"url": "https://misp.example", "headers": {"Authorization": "${secret:misp_key}"}});
+
+    // Without `files`, `check` lists the events by title; `collect` needs files.
+    let cfg = write_json(dir.path(), "list.json", &json!({"config": config}));
+    let out = run(
+        &runner(&srv, &env),
+        &["check", "--module", "misp", "--config", s(&cfg)],
+    )
+    .await
+    .unwrap();
+    assert!(
+        out.contains(
+            "listed 1 files (name those to check in the config's `files`):\n  Scanning infrastructure\n"
+        ),
+        "{out}"
+    );
+    let e = run(
+        &runner(&srv, &env),
+        &["collect", "--module", "misp", "--config", s(&cfg), "--db", s(&db)],
+    )
+    .await
+    .unwrap_err();
+    assert!(e.contains("name the files to collect"), "{e}");
+
+    // One event: each value keeps its attribute's date.
+    let cfg = write_json(
+        dir.path(),
+        "cfg.json",
+        &json!({"config": config, "files": [{"file": "Scanning infrastructure"}]}),
+    );
+    let out = run(
+        &runner(&srv, &env),
+        &["collect", "--module", "misp", "--config", s(&cfg), "--db", s(&db)],
+    )
+    .await
+    .unwrap();
+    assert!(
+        out.contains("Scanning infrastructure: changed, 3 lines (3 new)"),
+        "{out}"
+    );
+    let all = exported(&runner(&srv, &env), &db, "Scanning infrastructure", &[]).await;
+    // Core's download client sends its default User-Agent.
+    assert!(
+        srv.seen()
+            .iter()
+            .all(|r| r.all("user-agent") == [picket_provider_sdk::USER_AGENT])
+    );
+    let pair = |d: &str, l: &str| (d.to_owned(), l.to_owned());
+    assert_eq!(
+        all,
+        [
+            pair("2026-11-01T08:00:00.000000Z", "*.evil.example"),
+            pair("2026-11-01T08:00:00.000000Z", "evil.example"),
+            pair("2026-12-19T09:30:00.000000Z", "203.0.113.253"),
+        ]
+    );
+}

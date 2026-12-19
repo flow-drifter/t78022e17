@@ -2062,6 +2062,7 @@ dependencies = [
  "picket-download-alphamountain",
  "picket-download-github",
  "picket-download-http",
+ "picket-download-misp",
  "picket-lookup",
  "picket-lookup-dns",
  "picket-lookup-http-json",
@@ -2180,6 +2181,23 @@ dependencies = [
  "sha2",
  "tokio",
  "tokio-util",
+ "url",
+]
+
+[[package]]
+name = "picket-download-misp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "http",
+ "jiff",
+ "picket-provider-sdk",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
  "url",
 ]
 

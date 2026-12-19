@@ -12,7 +12,7 @@
 //! | [`logs`] | hourly partitions and log ingest; attribution by replay, unchecked cold lookups, the wire check, retro-match, trial checks, alert evidence, the query-log API (core.md §6, §9, §12) |
 //! | [`metrics`] | heartbeat metrics in `metrics.db`, core's log-pipeline series, charts, the Prometheus export (core.md §10) |
 //! | [`feeds`] | feed providers and their feeds: checks and downloads through download modules, triggers (SQS included), new provider feeds, schedules, staleness, ingest and diff, update gates, rule policy, presets, manual files, export and import (feeds.md, feed-scheduling.md) |
-//! | [`modules`] | the download modules: the trait, the `build.rs` registry, `github`, `http`, `alphamountain_threat_1000` (providers.md §1–§3) |
+//! | [`modules`] | the download modules: the trait, the `build.rs` registry, `github`, `http`, `alphamountain_threat_1000`, `misp` |
 //! | [`compiler`] | bundle builds: incremental and full shard builds, deltas, compaction, tiering, guardrails, compile-time warnings, versions, per-edge heads within budgets, retention (bundles.md §1–§7) |
 //! | [`lists`] | browser lists: per bundle and per profile (pruned and full), served under `/lists/*` (bundles.md §8) |
 //! | [`lookups`] | async lookups, retries and re-checks (`lookup_queue`), the verdict store, verdict sets, self-tests, `category_answered` from provider Blocks, the lookup UI endpoints (core.md §7) |

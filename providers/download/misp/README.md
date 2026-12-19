@@ -1,0 +1,49 @@
+# `misp` download provider
+
+The events of a [MISP](https://www.misp-project.org/) server, one file per event. Each file is a
+`plain` list of the event's network attributes, and each value keeps its attribute's date.
+
+- **Config:** `{url, headers?, types?, to_ids_only: true, published_only: false}`.
+  - `url`: the server's `https://` base URL, such as `https://misp.example.org` (a path prefix is
+    kept).
+  - `headers`: MISP's API key goes in `Authorization`, written as `${secret:name}`. As with
+    `http`, any header but `Accept-Language`, `Cache-Control`, `Pragma` and `User-Agent` holds
+    only secret references and goes to the server's host only. The module sets `Accept` and
+    `Content-Type` itself.
+  - `types`: the attribute types to keep. Leave it out for all the module reads: `domain`,
+    `domain|ip`, `hostname`, `hostname|port`, `ip-dst`, `ip-dst|port`, `ip-src`, `ip-src|port`.
+  - `to_ids_only`: keep only attributes with the IDS flag, the ones MISP marks fit for detection.
+  - `published_only`: list only published events. Off by default, so an event with changes not
+    yet published (MISP shows their dates in red with `*`) is listed too. Names are given over
+    every event first, so publishing or unpublishing one never renames another.
+- **Files:** one per event the key can see, named by the event's title. White space and control
+  characters become single spaces, `/` becomes `-`, and the name is cut to 128 characters (a
+  feed takes its file's name). Events that share a title are ordered by id: the first keeps it,
+  each later one gets ` [<uuid>]` after it. `files` selects which events become feeds; none do by
+  default. A renamed event is another file: the old one's feed reports it missing, and the new
+  title is listed in its place. Deleting or renaming the first of several events that share a
+  title gives the title to the next one.
+- **Check:** one `GET /events/index` lists the events with their `timestamp`, the time the event
+  or any of its attributes last changed. An event whose timestamp and filter are the ones its
+  file was converted with is unchanged without another request. Any other is fetched
+  (`GET /events/view/<uuid>`) and converted. MISP stamps an edit when it starts and commits it
+  later, so a timestamp less than a minute before the server's answer (its `Date`) isn't kept:
+  the next check reads the event again. The converted values are those of the kept types,
+  not deleted, in the event and its objects. A `domain` is written twice, as the name and as
+  `*.name` (name and subdomains, as MISP's RPZ export reads it). A `hostname` is written as the
+  name, and an `ip-*` value as an address or CIDR; a composite type gives its name or address
+  without the port. Values are lowercased and duplicates removed.
+- **Dates:** each value is written under a `picket-first-seen` line with its attribute's
+  `first_seen`, else its `timestamp` (the date MISP shows beside it). A value that several
+  attributes give takes the earliest. Core never moves an entry's first-seen date later.
+- `version`: the SHA-256 of the converted list. An event change that leaves the values and
+  their dates alone (a comment, a skipped type) is `Unchanged`; editing a kept attribute moves
+  its `timestamp`, and so its date when it has no `first_seen`. `updated_at`: the event's
+  timestamp.
+- The file's state keeps the counts of the last conversion: attributes read, kept and skipped
+  (deleted, other types, not for IDS, unreadable). The feed's `plain` parser checks every value.
+- In `picket-provider-run` and its Docker image, `check --module misp` without `files` lists the
+  event titles to choose from, and `collect` keeps each value's date.
+
+`src/tests/` holds a recorded index and event (`index.json`, `event-2.json`), the list the event
+converts to (`event-2.txt`), and runs the provider against a local HTTPS server.

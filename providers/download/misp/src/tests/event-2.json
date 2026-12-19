@@ -1,0 +1,34 @@
+{
+  "Event": {
+    "id": "2",
+    "uuid": "5e6b322a-9f80-4e2f-9f2a-1c0d2b3a4f01",
+    "info": "Scanning infrastructure",
+    "timestamp": "1797674400",
+    "published": false,
+    "Attribute": [
+      {"id": "11", "type": "ip-dst", "category": "Network activity", "to_ids": true, "deleted": false, "timestamp": "1797672600", "first_seen": null, "value": "203.0.113.253"},
+      {"id": "12", "type": "ip-dst", "category": "Network activity", "to_ids": true, "deleted": false, "timestamp": "1797672600", "value": "2001:db8:f001:e100:8e26:2d02:1878:0"},
+      {"id": "13", "type": "ip-dst", "category": "Network activity", "to_ids": true, "deleted": false, "timestamp": "1797672600", "value": "198.51.100.64"},
+      {"id": "14", "type": "ip-dst", "category": "Network activity", "to_ids": true, "deleted": false, "timestamp": "1797672600", "value": "2001:db8:1821:631::a"},
+      {"id": "15", "type": "domain", "to_ids": true, "timestamp": "1797672600", "first_seen": "2026-11-01T08:00:00.000000+00:00", "value": "Evil.Example."},
+      {"id": "16", "type": "hostname", "to_ids": true, "timestamp": "1790812800", "value": "evil.example"},
+      {"id": "17", "type": "hostname", "to_ids": true, "timestamp": "1797595200", "value": "c2.evil.example"},
+      {"id": "18", "type": "domain|ip", "to_ids": "1", "timestamp": "1797595200", "value": "dropper.example|198.51.100.7"},
+      {"id": "19", "type": "ip-dst|port", "to_ids": 1, "timestamp": "1797595200", "value": "2001:db8::5|443"},
+      {"id": "20", "type": "url", "to_ids": true, "timestamp": "1797595200", "value": "https://evil.example/x"},
+      {"id": "21", "type": "hostname", "to_ids": false, "timestamp": "1797595200", "value": "benign.example"},
+      {"id": "22", "type": "ip-src", "to_ids": true, "deleted": true, "timestamp": "1797595200", "value": "203.0.113.9"},
+      {"id": "23", "type": "hostname", "to_ids": true, "timestamp": "1797595200", "value": "bad value"},
+      {"id": "24", "type": "hostname|port", "to_ids": true, "timestamp": "1797595200", "value": "no-port.example"}
+    ],
+    "Object": [
+      {"name": "domain-ip", "deleted": false, "Attribute": [
+        {"type": "domain", "object_relation": "domain", "to_ids": true, "timestamp": "1797487200", "value": "objdomain.example"},
+        {"type": "ip-dst", "object_relation": "ip", "to_ids": true, "timestamp": "1797487200", "value": "192.0.2.0/24"}
+      ]},
+      {"name": "domain-ip", "deleted": true, "Attribute": [
+        {"type": "hostname", "to_ids": true, "timestamp": "1797487200", "value": "gone.example"}
+      ]}
+    ]
+  }
+}

@@ -1,0 +1,8 @@
+[
+  {"id": "2", "org_id": "1", "date": "2026-12-19", "info": "Scanning infrastructure", "uuid": "5E6B322A-9F80-4E2F-9F2A-1C0D2B3A4F01", "published": false, "analysis": "0", "attribute_count": "14", "orgc_id": "1", "timestamp": "1797674400", "distribution": "1", "Org": {"id": "1", "name": "ORGNAME"}, "EventTag": []},
+  {"id": "3", "info": "Phishing kit / login pages", "uuid": "7c1f0d8e-3b2a-4c5d-8e9f-0a1b2c3d4e02", "published": true, "timestamp": "1797595200"},
+  {"id": "5", "info": "Scanning infrastructure", "uuid": "9a8b7c6d-5e4f-4a3b-2c1d-0e9f8a7b6c03", "published": true, "timestamp": 1797487200},
+  {"id": "6", "info": "No UUID", "timestamp": "1797487200"},
+  {"id": "8", "info": "Bad UUID", "uuid": "../../users/view/1", "timestamp": "1797487200"},
+  {"Event": {"id": "7", "info": "  Multi\nline\ttitle ", "uuid": "0f1e2d3c-4b5a-4968-8776-655443322104", "published": true, "timestamp": "1796083200"}}
+]

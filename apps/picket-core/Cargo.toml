@@ -44,6 +44,7 @@ picket-download.workspace = true
 picket-download-alphamountain.workspace = true
 picket-download-github.workspace = true
 picket-download-http.workspace = true
+picket-download-misp.workspace = true
 picket-lookup-dns.workspace = true
 picket-lookup-http-json.workspace = true
 # named proxy routes for core's own DNS clients (#66)

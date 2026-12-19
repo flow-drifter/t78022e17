@@ -2623,8 +2623,9 @@ async fn editing_the_provider_clears_last_and_checks_configs() {
         .iter()
         .map(|m| m["id"].as_str().unwrap())
         .collect();
-    assert_eq!(ids, vec!["alphamountain_threat_1000", "github", "http"]);
+    assert_eq!(ids, vec!["alphamountain_threat_1000", "github", "http", "misp"]);
     assert_eq!(mods[1]["lists_files"], true);
+    assert_eq!(mods[3]["lists_files"], true);
 }
 
 #[tokio::test(flavor = "multi_thread")]

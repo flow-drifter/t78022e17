@@ -18,6 +18,7 @@ use anyhow::{Context, Result, bail};
 use jiff::Timestamp;
 use picket_download::{FeedFormat, LastRun};
 use picket_provider_sdk::time::{format_micros, parse};
+use picket_rules::formats::{Directive, parse_directive};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::Value;
 
@@ -283,8 +284,10 @@ pub fn put_record(
 }
 
 /// Records a new download of `file` (its lines, those of `format` that aren't comments, read
-/// from `path`) as seen at `now`, and makes it the file's current list. Returns how many lines it
-/// holds and how many were new.
+/// from `path`) as seen at `now`, and makes it the file's current list. A line is first seen at
+/// `now`, or, under a `picket-first-seen` directive, at the directive's date clamped to `now`,
+/// as core reads a download (an unreadable directive or `none` goes back to `now`); the earliest
+/// date wins. Returns how many lines it holds and how many were new.
 pub fn record_download(
     tx: &Transaction<'_>,
     file: &str,
@@ -292,26 +295,32 @@ pub fn record_download(
     path: &Path,
     now: Timestamp,
 ) -> Result<(u64, u64)> {
-    let now = ts(now);
+    let seen = ts(now);
+    let mut first: Option<String> = None;
     let mut lines = 0u64;
     let mut new = 0u64;
-    let mut count = |line: &str| -> Result<()> {
-        lines += 1;
-        if put_record(tx, file, line, &now, Some(&now))? {
-            new += 1;
-        }
-        Ok(())
-    };
     let reader = std::io::BufReader::new(
         std::fs::File::open(path).with_context(|| format!("cannot read the staged file of {file}"))?,
     );
-    for_each_line(reader, format, |line| match line {
-        Line::Entry(l) => count(l),
-        Line::Comment(_) => Ok(()),
+    for_each_line(reader, format, |line| {
+        match line {
+            Line::Entry(l) => {
+                lines += 1;
+                if put_record(tx, file, l, first.as_deref().unwrap_or(&seen), Some(&seen))? {
+                    new += 1;
+                }
+            }
+            Line::Comment(body) => match parse_directive(body, now) {
+                Some(Directive::Date(t)) => first = Some(ts(t)),
+                Some(Directive::Reset | Directive::Invalid) => first = None,
+                None => {}
+            },
+        }
+        Ok(())
     })?;
     tx.execute(
         "UPDATE files SET seen_at = ?2 WHERE name = ?1",
-        params![file, now],
+        params![file, seen],
     )?;
     Ok((lines, new))
 }
