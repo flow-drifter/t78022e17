@@ -3,7 +3,7 @@ import { escapeControl } from "../src/lib/text";
 import { hasControlCharacter, PASSWORD_CONTROL_HINT, validateNewPassword } from "../src/lib/password";
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Server, Clock, Download, Funnel, FingerprintPattern, KeyRound } from "lucide-react";
-import { corePortDefaults, isDnsLabel } from "./model";
+import { coreHosts, corePortDefaults, isDnsLabel } from "./model";
 import { CopyValue } from "./copy";
 import { PROCESSES, SEVERITIES, WINDOWS, WINDOW_SECONDS } from "../src/features/diagnostics/search";
 import { InlineEdit } from "./actions";
@@ -43,7 +43,7 @@ function Access({ ctx }: { ctx: Context }) {
   function apply() {
     const names = [...new Set(values.names.split(/[\s,]+/).filter(Boolean).map(host))];
     const dns = values.dns.trim() ? host(values.dns) : "";
-    const hosts = names.length ? names : ["picket." + (zones[0] ?? "home.arpa")];
+    const hosts = coreHosts(names, zones);
     if (dns && (zones.includes(dns) || hosts.some((name) => name === dns || name.slice(name.indexOf(".") + 1) === dns)))
       throw Error("Choose a separate DNS hostname whose wildcard certificate cannot cover Core.");
     if (files && (!values.cert.trim() || !values.key.trim() || values.cert.trim() === values.key.trim()))

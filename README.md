@@ -72,10 +72,17 @@ Edges answer core's names with the addresses in `web.addresses`, or with core's 
 addresses when none is set. In a container those are the container's, so declare the host's.
 
 With managed TLS (the default), the certificate covers core's names and no addresses: the LAN CA
-can't sign any. Install its root (`/lanca/ca.pem`, or `/lanca/ca.crt`) on each client, fetched over
-a connection you trust and checked against the fingerprint under Settings → LAN CA, and open
-`https://picket.home.arpa:8443/`. A client that doesn't use an edge for DNS needs a DNS record for
-that name. Opening core by address still works, with a certificate warning;
+can't sign any. Fetch the root from the downloads port (`/lanca/ca.pem` or `/lanca/ca.crt`, port
+8444 by default, or the plain-HTTP downloads port if enabled), or copy `<data-dir>/lanca/ca.crt`
+from core's host over SSH. Before installing the root on any client, verify its DER SHA-256
+fingerprint through a trusted channel to the running core — on core's host with
+`sudo openssl x509 -in /var/lib/picket-core/lanca/ca.crt -outform DER | sha256sum`, or under
+Manage → LAN CA in the live console from a browser that already trusts core's certificate (never
+after clicking through an unverified TLS warning, and never from the offline demo). Compare that
+digest against the downloaded file (`sha256sum picket-lan-ca.crt` for DER, or
+`openssl x509 -in picket-lan-ca.pem -outform DER | sha256sum` for PEM), then install the root
+and open `https://picket.home.arpa:8443/`. A client that doesn't use an edge for DNS needs a DNS
+record for that name. Opening core by address still works, with a certificate warning;
 verified HTTPS by address needs `web.tls = file` with a certificate that covers it.
 
 ## Isolating Core services

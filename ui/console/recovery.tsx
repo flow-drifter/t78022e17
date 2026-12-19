@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { ArchiveArrowUp, Download, FingerprintPattern, Router, Globe, MonitorSmartphone, Terminal } from "lucide-react";
 import { CopyValue } from "./copy";
 import { derFingerprint } from "../src/lib/pem";
+import { offlineRecoveryCommand } from "../src/lib/recovery";
 import { GatewayLabel, Note, SettingsGroup } from "./shared";
 import type { DetailProps } from "./inventory";
 import type { Data } from "./model";
@@ -41,6 +42,7 @@ export function LanCA({ ctx }: { ctx: Pick<DetailProps, "demo" | "data" | "chang
   const ca = demo.ca;
   const [zones, setZones] = useState(ca.zones.join(", "));
   const [review, confirm] = useState(false);
+  const [needsDownload, setNeedsDownload] = useState(ca.needsDownload);
   const [hash, setHash] = useState("");
   const bytes = `Picket preview root ${ca.version} for ${ca.zones.join(", ")}. Sample only.`;
   useEffect(() => {
@@ -60,7 +62,7 @@ export function LanCA({ ctx }: { ctx: Pick<DetailProps, "demo" | "data" | "chang
         .map((z) => z.replace(/\.$/, ""))
         .filter(Boolean),
     ),
-  ).sort((a, b) => a.localeCompare(b));
+  );
   const { web, edge_dns } = data.settings.settings;
   const names = [...(web?.names ?? []), ...(edge_dns?.name ? [edge_dns.name] : [])];
   const outside = names.find((name) => !proposed.some((zone) => name.endsWith("." + zone)));
@@ -74,8 +76,7 @@ export function LanCA({ ctx }: { ctx: Pick<DetailProps, "demo" | "data" | "chang
         "-----BEGIN CERTIFICATE-----\n" + btoa(bytes).replace(/.{64}/g, "$&\n") + "\n-----END CERTIFICATE-----\n",
         "application/x-pem-file",
       );
-    ca.needsDownload = false;
-    changed("Sample root downloaded");
+    changed("Sample root download requested");
   }
   return (
     <div className="browser-integration admin-page">
@@ -84,8 +85,31 @@ export function LanCA({ ctx }: { ctx: Pick<DetailProps, "demo" | "data" | "chang
           <FingerprintPattern />
           Root certificate
         </h2>
-        <p>Trust this root on devices that use Picket’s HTTPS, DoH or DoT services. Demo downloads are inert samples.</p>
-        {ca.needsDownload && <Note severity="warning">Download the replacement root before leaving this page.</Note>}
+        <p>
+          This offline demo generates inert sample files, not a usable certificate. Obtain and verify the real LAN CA
+          root from your running Core instance before trusting it on devices.
+        </p>
+        {needsDownload && (
+          <Note
+            severity="warning"
+            title="Download the replacement root"
+            action={
+              <button
+                type="button"
+                className="text-link"
+                onClick={() => {
+                  ca.needsDownload = false;
+                  setNeedsDownload(false);
+                  changed("Replacement root confirmed");
+                }}
+              >
+                I have the root file
+              </button>
+            }
+          >
+            Download the replacement root before leaving this page, then confirm once you have saved the file.
+          </Note>
+        )}
         <div className="row">
           <button className="action primary" onClick={() => download(true)}>
             <Download />
@@ -96,13 +120,14 @@ export function LanCA({ ctx }: { ctx: Pick<DetailProps, "demo" | "data" | "chang
           </button>
         </div>
         <div className="subscription">
-          <small>SHA-256 fingerprint</small>
-          {hash && <CopyValue key={hash} value={hash} label="Copy fingerprint" />}
+          <small>Example SHA-256 fingerprint (sample only)</small>
+          {hash && <CopyValue key={hash} value={hash} label="Copy example fingerprint" />}
         </div>
         <SettingsGroup title="Device trust" icon={MonitorSmartphone}>
           <p>
-            Compare the downloaded root’s fingerprint with this value before installing it. Add the root to each device’s trusted
-            certificates and any separate browser trust store. Check the connection before removing a previous root.
+            Do not install demo downloads. On a live Core instance, verify the downloaded root’s SHA-256 fingerprint
+            against your running Core over a trusted channel before adding it to device or browser trust stores, and
+            check connections before removing a previous root.
           </p>
         </SettingsGroup>
       </section>
@@ -170,6 +195,7 @@ export function LanCA({ ctx }: { ctx: Pick<DetailProps, "demo" | "data" | "chang
               ca.version++;
               ca.zones = proposed;
               ca.needsDownload = true;
+              setNeedsDownload(true);
               setZones(ca.zones.join(", "));
               setHash("");
               confirm(false);
@@ -187,14 +213,8 @@ export function LanCA({ ctx }: { ctx: Pick<DetailProps, "demo" | "data" | "chang
 
 export function Backup({ data }: { data: Data }) {
   const [container, setContainer] = useState(false);
-  const [saved, setSaved] = useState(false);
-  const command = container
-    ? `docker stop picket-core
-docker run --rm -v <data-dir>:/var/lib/picket-core -v /path/to/backup.tar.zst:/backup.tar.zst:ro picket-core:<version> recover --data-dir /var/lib/picket-core --archive /backup.tar.zst
-docker start picket-core`
-    : `sudo systemctl stop picket-core
-sudo -u picket-core picket-core recover --data-dir /var/lib/picket-core --archive /path/to/backup.tar.zst
-sudo systemctl start picket-core`;
+  const [requested, setRequested] = useState(false);
+  const command = offlineRecoveryCommand(container);
   return (
     <div className="browser-integration admin-page">
       <section>
@@ -217,14 +237,15 @@ sudo systemctl start picket-core`;
               },
             };
             saveFile("picket-backup-preview.json", JSON.stringify(sample, null, 2), "application/json");
-            setSaved(true);
+            setRequested(true);
           }}
         >
           <Download />
           Download sample
         </button>
         <output className="status-text">
-          {saved ? "Sample downloaded. " : ""}The demo exports a JSON summary. Recovery requires a core archive.
+          {requested ? "Sample download requested. Check your browser downloads. " : ""}The demo exports a JSON summary.
+          Recovery requires a core archive.
         </output>
       </section>
       <section>
@@ -246,6 +267,11 @@ sudo systemctl start picket-core`;
           Replace the example paths{container ? " and image version" : ""}. The service user must be able to read the archive.
         </p>
         <pre>{command}</pre>
+        <p>
+          Core starts only if <code>recover</code> accepts the archive. If the archive is refused, leave Core stopped,
+          check the error output, and fix the archive or release mismatch before retrying — or start the existing
+          instance explicitly if you decide not to restore.
+        </p>
         <p>
           Check the service logs after startup. Recovery replaces the instance identity and LAN CA, keeps the current admin
           password and starts with empty query logs and charts.

@@ -1,10 +1,30 @@
+import { createHash } from "node:crypto";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import openapi from "@/api/openapi.json";
+import { rootCertificate } from "@/lib/pem";
 import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply, type Call } from "@/test/mock-api";
+import { HOME_CA_PEM } from "../../demo/home-ca";
 import { LiveApp } from "./app";
 import { SETTING_DEFAULTS, corePortDefaults } from "./defaults";
+
+const [ROOT_PEM_1, ROOT_PEM_2] = [
+  ...HOME_CA_PEM.matchAll(/-----BEGIN CERTIFICATE-----[^-]+-----END CERTIFICATE-----/g),
+].map((m) => m[0]);
+
+function certDerAndFp(pem: string) {
+  const parsed = rootCertificate(pem);
+  if ("why" in parsed) throw new Error(parsed.why);
+  return {
+    der: parsed.der,
+    pem: parsed.pem,
+    fp: `SHA256:${createHash("sha256").update(parsed.der).digest("hex")}`,
+  };
+}
+
+const ROOT_1 = certDerAndFp(ROOT_PEM_1!);
+const ROOT_2 = certDerAndFp(ROOT_PEM_2!);
 
 function renderLive(path: string) {
   window.history.replaceState(null, "", path);
@@ -18,7 +38,7 @@ function baseIdentity(overrides: Record<string, unknown> = {}) {
     version: "0.1.0",
     dataset: "ds-1",
     fingerprint: "SHA256:corefingerprint1234567890",
-    lanca_fingerprint: "SHA256:rootfp1",
+    lanca_fingerprint: ROOT_1.fp,
     lanca_zones: ["home.arpa"],
     plain_http: false,
     services: {
@@ -39,14 +59,14 @@ function baseSettingsView(overrides: Record<string, unknown> = {}) {
     read_only: [] as string[],
     release_keys: [],
     lanca: {
-      fingerprint: "SHA256:rootfp1",
+      fingerprint: ROOT_1.fp,
       zones: ["home.arpa"],
       created_at: "2026-12-01T00:00:00Z",
       download: "/lanca/ca.crt",
-      pem: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+      pem: ROOT_1.pem,
       clock_synced: true,
       listeners: [
-        { edge_id: "e-1", edge_name: "Home gateway", listener: "doh", state: "current", root: "SHA256:rootfp1" },
+        { edge_id: "e-1", edge_name: "Home gateway", listener: "doh", state: "current", root: ROOT_1.fp },
         { edge_id: "e-1", edge_name: "Home gateway", listener: "dot", state: "other_root", root: "SHA256:oldroot" },
       ],
     },
@@ -269,17 +289,26 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
     expect(await screen.findByRole("heading", { name: "LAN CA" })).toBeInTheDocument();
   });
 
-  it("derives LAN CA downloads from Core, rejects empty zones without hostnames, and performs same-zone rotation via POST /lanca/rotate", async () => {
-    let rootFp = "SHA256:rootfp1";
+  it("derives LAN CA downloads from Core, verifies live fingerprint and download against the same DER bytes, requires explicit confirmation after rotation, and refuses mismatched PEM", async () => {
+    let activeRoot = ROOT_1;
+    const savedBlobs: Blob[] = [];
+    vi.spyOn(URL, "createObjectURL").mockImplementation((obj) => {
+      if (obj instanceof Blob) savedBlobs.push(obj);
+      return `blob:live-${savedBlobs.length}`;
+    });
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+
     const api = mockApi([
-      { method: "GET", path: "/identity", pure: true, body: () => baseIdentity({ lanca_fingerprint: rootFp }) },
+      { method: "GET", path: "/identity", pure: true, body: () => baseIdentity({ lanca_fingerprint: activeRoot.fp }) },
       {
         method: "GET",
         path: "/settings",
         pure: true,
         body: () => {
           const v = baseSettingsView();
-          v.lanca.fingerprint = rootFp;
+          v.lanca.fingerprint = activeRoot.fp;
+          v.lanca.pem = activeRoot.pem;
           v.settings.web.names = [];
           v.settings.edge_dns.name = "";
           return v;
@@ -290,11 +319,12 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
         path: "/lanca/rotate",
         body: (c: Call) => {
           const b = c.body as { rotate_from: string; zones?: string[] };
-          expect(b.rotate_from).toBe("SHA256:rootfp1");
+          expect(b.rotate_from).toBe(ROOT_1.fp);
           expect(b.zones).toBeUndefined();
-          rootFp = "SHA256:rootfp2";
+          activeRoot = ROOT_2;
           const v = baseSettingsView({ version: "v2" });
-          v.lanca.fingerprint = rootFp;
+          v.lanca.fingerprint = activeRoot.fp;
+          v.lanca.pem = activeRoot.pem;
           v.settings.web.names = [];
           v.settings.edge_dns.name = "";
           return v;
@@ -302,16 +332,33 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
       },
     ]);
 
-    renderLive("/ca");
+    const { unmount } = renderLive("/ca");
     await screen.findByRole("heading", { name: "LAN CA" });
 
-    // Downloads derive strictly from Core's identity.services.root and downloads_http, while
-    // Download PEM uses the locally available PEM so it keeps working even right after rotation.
-    const crtLink = await screen.findByRole("link", { name: "Download CRT" });
-    expect(crtLink.getAttribute("href")).toBe("https://192.0.2.10:8444/lanca/ca.crt");
-    expect(screen.getByRole("button", { name: "Download PEM" })).toBeInTheDocument();
+    // When Core provides lanca.pem, both Download PEM and Download CRT serve the exact same
+    // checked DER bytes matching the displayed SHA-256 fingerprint, while the HTTP fallback derives from Core.
+    expect(await screen.findByText(ROOT_1.fp)).toBeInTheDocument();
+    const pemBtn = screen.getByRole("button", { name: "Download PEM" });
+    const crtBtn = screen.getByRole("button", { name: "Download CRT" });
+    const httpFallbackLink = screen.getByRole("link", { name: "Download CRT (HTTP)" });
+    expect(httpFallbackLink.getAttribute("href")).toBe("http://192.0.2.10:8080/lanca/ca.crt");
+    await waitFor(() => expect(pemBtn).toBeEnabled());
+    await waitFor(() => expect(crtBtn).toBeEnabled());
     expect(screen.getByText("DOH: Current root")).toBeInTheDocument();
     expect(screen.getByText("DOT: Previous root")).toBeInTheDocument();
+
+    fireEvent.click(pemBtn);
+    fireEvent.click(crtBtn);
+    expect(savedBlobs).toHaveLength(2);
+    const parsedInitialPem = rootCertificate(await savedBlobs[0]!.text());
+    expect("der" in parsedInitialPem).toBe(true);
+    if ("der" in parsedInitialPem) {
+      expect(Array.from(parsedInitialPem.der)).toEqual(Array.from(ROOT_1.der));
+      expect(`SHA256:${createHash("sha256").update(parsedInitialPem.der).digest("hex")}`).toBe(ROOT_1.fp);
+    }
+    const initialCrtBytes = new Uint8Array(await savedBlobs[1]!.arrayBuffer());
+    expect(Array.from(initialCrtBytes)).toEqual(Array.from(ROOT_1.der));
+    expect(`SHA256:${createHash("sha256").update(initialCrtBytes).digest("hex")}`).toBe(ROOT_1.fp);
 
     // Empty zones are rejected even when web.names and edge_dns.name are empty.
     const zonesInput = screen.getByLabelText("Permitted zones");
@@ -324,10 +371,78 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
     fireEvent.click(screen.getByRole("button", { name: "Rotate root" }));
     fireEvent.click(await screen.findByRole("button", { name: "Replace root" }));
     expect(await screen.findByText(/LAN CA root rotated/i)).toBeInTheDocument();
-    expect(await screen.findByText("SHA256:rootfp2")).toBeInTheDocument();
-    // Replacement PEM remains directly downloadable without needing a fresh HTTPS connection.
-    expect(screen.getByRole("button", { name: "Download PEM" })).toHaveClass("primary");
+    expect(await screen.findByText(ROOT_2.fp)).toBeInTheDocument();
+    expect(screen.getByText("Download the replacement root")).toBeInTheDocument();
+
+    // Replacement PEM and CRT both download directly from the checked ROOT_2 DER bytes,
+    // and clicking download does not clear the reminder until explicit confirmation.
+    const rotatedPemBtn = screen.getByRole("button", { name: "Download PEM" });
+    const rotatedCrtBtn = screen.getByRole("button", { name: "Download CRT" });
+    expect(rotatedPemBtn).toHaveClass("primary");
+    await waitFor(() => expect(rotatedPemBtn).toBeEnabled());
+    await waitFor(() => expect(rotatedCrtBtn).toBeEnabled());
+
+    fireEvent.click(rotatedPemBtn);
+    fireEvent.click(rotatedCrtBtn);
+    expect(savedBlobs).toHaveLength(4);
+    const parsedRotatedPem = rootCertificate(await savedBlobs[2]!.text());
+    expect("der" in parsedRotatedPem).toBe(true);
+    if ("der" in parsedRotatedPem) {
+      expect(Array.from(parsedRotatedPem.der)).toEqual(Array.from(ROOT_2.der));
+    }
+    const rotatedCrtBytes = new Uint8Array(await savedBlobs[3]!.arrayBuffer());
+    expect(Array.from(rotatedCrtBytes)).toEqual(Array.from(ROOT_2.der));
+    expect(`SHA256:${createHash("sha256").update(rotatedCrtBytes).digest("hex")}`).toBe(ROOT_2.fp);
+
+    // Reminder remains visible after clicks until explicitly confirmed.
+    expect(screen.getByText("Download the replacement root")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "I have the root file" }));
+    expect(screen.queryByText("Download the replacement root")).not.toBeInTheDocument();
     expect(api.calls.filter((c) => c.method === "POST" && c.path === "/lanca/rotate")).toHaveLength(1);
+    unmount();
+
+    // When Core omits lanca.pem, Download CRT and Download PEM fall back to Core's identity.services.root URLs.
+    mockApi([
+      { method: "GET", path: "/identity", pure: true, body: () => baseIdentity({ lanca_fingerprint: ROOT_1.fp }) },
+      {
+        method: "GET",
+        path: "/settings",
+        pure: true,
+        body: () => {
+          const v = baseSettingsView();
+          v.lanca.pem = "";
+          return v;
+        },
+      },
+    ]);
+    const fallbackView = renderLive("/ca");
+    const fallbackCrtLink = await screen.findByRole("link", { name: "Download CRT" });
+    expect(fallbackCrtLink.getAttribute("href")).toBe("https://192.0.2.10:8444/lanca/ca.crt");
+    expect(screen.getByRole("link", { name: "Download PEM" }).getAttribute("href")).toBe(
+      "https://192.0.2.10:8444/lanca/ca.pem",
+    );
+    fallbackView.unmount();
+
+    // Mismatched lanca.pem vs lanca.fingerprint triggers verification alert and hides all downloads.
+    mockApi([
+      { method: "GET", path: "/identity", pure: true, body: () => baseIdentity({ lanca_fingerprint: ROOT_2.fp }) },
+      {
+        method: "GET",
+        path: "/settings",
+        pure: true,
+        body: () => {
+          const v = baseSettingsView();
+          v.lanca.fingerprint = ROOT_2.fp;
+          v.lanca.pem = ROOT_1.pem;
+          return v;
+        },
+      },
+    ]);
+    renderLive("/ca");
+    expect(await screen.findByText("Root certificate verification failed")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Download PEM" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Download CRT" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Download CRT" })).not.toBeInTheDocument();
   });
 
   it("allows single-label and zone-change rotation on default installs where edge_dns.name is not stored, and opens a secret named 'new' without colliding with /new/secrets", async () => {
@@ -486,7 +601,14 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
     expect(savedCalls[0]?.body.max_age_s).toBe(900);
   });
 
-  it("shows live recovery history and handles backup download busy errors", async () => {
+  it("shows live recovery history, conditional recovery commands, backup cancellation, and busy errors", async () => {
+    let backupMode: "busy" | "cancel" | "ok" = "busy";
+    let observedAbort = false;
+
+    const createObjectUrl = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:backup");
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+
     mockApi([
       { method: "GET", path: "/identity", pure: true, body: () => baseIdentity() },
       {
@@ -518,13 +640,63 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
       },
     ]);
 
+    const mockFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/instance/backup") && backupMode !== "busy") {
+        const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+        if (backupMode === "cancel") {
+          return new Promise<Response>((_resolve, reject) => {
+            signal?.addEventListener("abort", () => {
+              observedAbort = true;
+              reject(new DOMException("Aborted", "AbortError"));
+            });
+          });
+        }
+        return Promise.resolve(
+          new Response(new Uint8Array([0x28, 0xb5, 0x2f, 0xfd]), {
+            status: 200,
+            headers: {
+              "content-type": "application/zstd",
+              "content-disposition": 'attachment; filename="picket-backup.tar.zst"',
+            },
+          }),
+        );
+      }
+      return mockFetch(input, init);
+    });
+
     renderLive("/backup");
     await screen.findByRole("heading", { name: "Backup and recovery" });
     expect(await screen.findByText("ds-1")).toBeInTheDocument();
     expect(screen.getByText("completed")).toBeInTheDocument();
 
+    // Recovery examples chain stop && recover && start and document refused-archive next steps.
+    expect(screen.getByText(/sudo systemctl stop picket-core && \\/)).toBeInTheDocument();
+    expect(screen.getByText(/If the archive is refused, leave Core stopped/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Docker" }));
+    expect(screen.getByText(/docker stop picket-core && \\/)).toBeInTheDocument();
+    expect(screen.getByText(/docker start picket-core/)).toBeInTheDocument();
+
+    // 409 busy error.
     fireEvent.click(screen.getByRole("button", { name: "Download backup" }));
     expect(await screen.findByText(/Another instance backup is already in progress/i)).toBeInTheDocument();
+
+    // Cancelling an in-flight backup download aborts the request and never reports success.
+    backupMode = "cancel";
+    fireEvent.click(screen.getByRole("button", { name: "Download backup" }));
+    const cancelBtn = await screen.findByRole("button", { name: "Cancel" });
+    fireEvent.click(cancelBtn);
+    expect(await screen.findByText("Backup download cancelled.")).toBeInTheDocument();
+    expect(observedAbort).toBe(true);
+    expect(createObjectUrl).not.toHaveBeenCalled();
+
+    // Completing the transfer requests the browser save without claiming final disk save succeeded.
+    backupMode = "ok";
+    fireEvent.click(screen.getByRole("button", { name: "Download backup" }));
+    expect(await screen.findByText(/check your browser downloads to confirm it saved/i)).toBeInTheDocument();
+    expect(screen.queryByText("Backup archive downloaded.")).not.toBeInTheDocument();
+    expect(createObjectUrl).toHaveBeenCalledTimes(1);
   });
 
   it("renames local secret display_name without rotating value, keeps external secrets read-only, and enforces delete protection", async () => {

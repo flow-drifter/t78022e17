@@ -182,7 +182,7 @@ try {
     assert.equal(await reconnect.count(), 0);
     await btn("Cancel");
     await fill("Administration port", "9443");
-    assert.equal(await reconnect.locator("code").innerText(), "https://core.example:9443");
+    assert.equal(await reconnect.locator("code").innerText(), "https://picket.home.arpa:9443");
     await btn("Cancel");
     assert.equal(await reconnect.count(), 0);
     await fill("Administration port", "8444");
@@ -192,10 +192,10 @@ try {
     await fill("Administration port", "9443");
     await fill("Downloads port", "9444");
     await save();
-    assert.equal(await reconnect.locator("code").innerText(), "https://core.example:9443");
+    assert.equal(await reconnect.locator("code").innerText(), "https://picket.home.arpa:9443");
     for (const pageName of ["Browser integration", "IDS integration"]) {
       await nav(pageName);
-      assert.match(await at(".subscription:not(.extension-address) code").first().innerText(), /^https:\/\/core.example:9444\//);
+      assert.match(await at(".subscription:not(.extension-address) code").first().innerText(), /^https:\/\/picket\.home\.arpa:9444\//);
     }
     await nav("Administration");
     for (const name of ["Administration port", "Downloads port"]) await btn("Reset " + name + " to default");
@@ -475,6 +475,10 @@ try {
       return readFile(await file.path(), "utf8");
     };
     assert.match(await download("Download PEM"), /BEGIN CERTIFICATE/);
+    page.once("dialog", (dialog) => dialog.dismiss());
+    await at(".manage-nav").getByRole("link", { name: "Backup and recovery" }).click();
+    assert.match(page.url(), /#ca$/);
+    await btn("I have the root file");
     await nav("Backup and recovery");
     assert.equal(JSON.parse(await download("Download sample")).preview, true);
     await btn("Docker");
@@ -492,7 +496,7 @@ try {
   assert.deepEqual(await at(".browser-integration h2").allInnerTexts(), ["Picket extension", "Browser lists"]);
   assert.equal(await at(".extension-build details[open]").count(), 0);
   const subscriptions = at(".subscription:not(.extension-address) code");
-  const base = "https://core.example:8444/lists/profiles/";
+  const base = "https://picket.home.arpa:8444/lists/profiles/";
   assert.equal(await at(".grid,.inspector").count(), 0);
   assert.deepEqual(await subscriptions.allTextContents(), [base + "default.txt"]);
   assert.equal(await field("Profile").locator(".profile").innerText(), "Default");
@@ -531,9 +535,9 @@ try {
   await nav("IDS integration");
   await choose("Bundle", "Common blocks · Block");
   await btn("Copy Suricata archive URL");
-  assert.equal(await page.evaluate(() => window.copiedURL), "https://core.example:8444/lists/block-common.suricata.tar.gz");
+  assert.equal(await page.evaluate(() => window.copiedURL), "https://picket.home.arpa:8444/lists/block-common.suricata.tar.gz");
   await btn("Copy Suricata rules URL");
-  assert.equal(await page.evaluate(() => window.copiedURL), "https://core.example:8444/lists/block-common.rules");
+  assert.equal(await page.evaluate(() => window.copiedURL), "https://picket.home.arpa:8444/lists/block-common.rules");
   const feedback = at(".suricata-download.subscription").getByRole("status");
   assert.equal(await feedback.innerText(), "Copied");
   await page.evaluate(() => {
