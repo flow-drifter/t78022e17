@@ -2174,6 +2174,8 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   color: var(--muted);
 }
 .popup {
+  /* Keep the tint independent of the darker blue used for highlighted text. */
+  --option-highlight: var(--blue);
   background: var(--surface2);
   border-radius: 10px;
   border: 1px solid var(--edge);
@@ -2238,7 +2240,10 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   color: var(--blue);
 }
 .option[data-highlighted] {
-  background: color-mix(in srgb, var(--blue) 13%, transparent);
+  background: color-mix(in srgb, var(--option-highlight) 13%, transparent);
+}
+:root[data-theme="light"] .option[data-highlighted] {
+  --blue: #085ab9;
 }
 .pop {
   width: 245px;

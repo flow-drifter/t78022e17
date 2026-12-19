@@ -155,7 +155,7 @@ describe("console theme palettes (styles.css)", () => {
   describe.each([
     ["dark", dark],
     ["light", light],
-  ])("%s theme WCAG contrast", (_name, palette) => {
+  ])("%s theme WCAG contrast", (name, palette) => {
     const textPairs = TEXT_TOKENS.flatMap((fg) => CORE_SURFACES.map((bg) => [fg, bg] as const));
     it.each(textPairs)("text token --%s on --%s reaches at least 4.5:1", (fg, bg) => {
       expect(contrast(palette[fg]!, palette[bg]!)).toBeGreaterThanOrEqual(4.5);
@@ -176,6 +176,30 @@ describe("console theme palettes (styles.css)", () => {
 
     it("active preset/navigation text --blue on --wash reaches at least 4.5:1", () => {
       expect(contrast(palette.blue!, palette.wash!)).toBeGreaterThanOrEqual(4.5);
+    });
+
+    it("keeps selected text and theme checks legible without weakening the popup highlight", () => {
+      expect(strippedCss).toMatch(/\.popup\s*\{[^}]*background:\s*var\(--surface2\)/);
+      expect(strippedCss).toMatch(/\.popup\s*\{[^}]*--option-highlight:\s*var\(--blue\)/);
+      expect(strippedCss).toMatch(/\.option\[data-selected\]\s*\{[^}]*color:\s*var\(--blue\)/);
+      expect(strippedCss).toMatch(/\.theme-menu \.option > span\s*\{[^}]*color:\s*var\(--blue\)/);
+      const selector = ".option[data-highlighted]";
+      const background = cssRules.findLast((rule) => rule.selectors.includes(selector))?.backgrounds.at(-1);
+      const expr = background?.match(/^color-mix\((.+)\)$/)?.[1];
+      const tint = parseColorMixBackground(expr ?? "");
+      expect(tint).toMatchObject({ toneVar: "option-highlight", baseSurface: null });
+      const blue = name === "light" ? tokens(':root[data-theme="light"] ' + selector).blue : palette.blue;
+      const fg = hexToRgb(blue!);
+      const popup = hexToRgb(palette.surface2!);
+      const highlighted = mixSrgb(hexToRgb(palette.blue!), popup, tint!.pct / 100);
+      // Rounding the tint to 8-bit RGB can push small multi-select metadata below 4.5:1.
+      const rounded = highlighted.map((channel) => Math.round(channel * 255) / 255) as Rgb;
+      for (const bg of [highlighted, rounded]) {
+        expect(contrastRgb(fg, bg)).toBeGreaterThanOrEqual(4.5);
+        expect(contrastRgb(hexToRgb(palette.muted!), bg)).toBeGreaterThanOrEqual(4.5);
+      }
+      // Preserve the existing keyboard highlight against the surrounding popup.
+      expect(contrastRgb(highlighted, popup)).toBeGreaterThanOrEqual(name === "light" ? 1.2 : 1.24);
     });
   });
 
