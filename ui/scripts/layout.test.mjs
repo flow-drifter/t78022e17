@@ -1106,6 +1106,29 @@ test("demo invalid links, prototype keys, missing record IDs, and unavailable se
   assert.deepEqual(errors, []);
 });
 
+for (const mode of ["live", "demo"]) {
+  test(`${mode} keeps Manage collapsed across Back and Forward within Manage`, async (t) => {
+    const page = await browser.newPage({ viewport: { width: 800, height: 800 } });
+    t.after(() => page.close());
+    page.setDefaultTimeout(10_000);
+    if (mode === "live") await installLiveCoreStub(page, { startSignedIn: true });
+    await page.goto(mode === "live" ? liveURL + "/providers" : demoURL + "#providers");
+    const manage = page.getByRole("navigation", { name: "Manage" });
+    await manage.getByRole("button", { name: "Collapse Manage" }).click();
+    await manage.getByRole("link", { name: "Upstreams" }).click();
+    const expand = manage.getByRole("button", { name: "Expand Manage" });
+    const upstreams = page.getByRole("heading", { name: "Upstreams", level: 1 });
+    await upstreams.waitFor();
+    assert.ok(await expand.isVisible());
+    await page.goBack();
+    await page.getByRole("heading", { name: "Feed providers", level: 1 }).waitFor();
+    assert.ok(await expand.isVisible());
+    await page.goForward();
+    await upstreams.waitFor();
+    assert.ok(await expand.isVisible());
+  });
+}
+
 test("demo navigation preserves retained time windows, list scroll position beside details, and reload state", async (t) => {
   const page = await browser.newPage({ viewport: { width: 1280, height: 700 } });
   t.after(() => page.close());
