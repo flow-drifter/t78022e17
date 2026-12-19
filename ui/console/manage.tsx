@@ -706,10 +706,28 @@ function SourceToggleField({
           ? "PEM pins this specific console certificate. CA uses a trust store to verify the certificate and the name or IP address in the console URL."
           : "Text saves the identifier here. Secret uses the value of a saved credential."} />
         <fieldset className="segments" aria-label={isConsole ? "Certificate verification" : title + " source"}>
-          <button type="button" aria-pressed={!stored} onClick={() => { if (stored) clearError?.(); update(key); }}>
+          <button
+            type="button"
+            aria-pressed={!stored}
+            onClick={() => {
+              if (stored) {
+                clearError?.();
+              }
+              update(key);
+            }}
+          >
             {isConsole ? "PEM" : "Text"}
           </button>
-          <button type="button" aria-pressed={stored} onClick={() => { if (!stored) clearError?.(); update(key, draft[key] ?? initial[key] ?? ""); }}>
+          <button
+            type="button"
+            aria-pressed={stored}
+            onClick={() => {
+              if (!stored) {
+                clearError?.();
+              }
+              update(key, draft[key] ?? initial[key] ?? "");
+            }}
+          >
             {isConsole ? "CA" : "Secret"}
           </button>
         </fieldset>

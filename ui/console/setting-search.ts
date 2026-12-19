@@ -152,11 +152,13 @@ function indexCatalogItem(page: Area, item: Data[Area][number], add: AddSetting)
 // Group a setting once per editor. Only offer saved objects that have the setting.
 export function settingIndex(data: Data) {
   const index = new Map<string, SettingHit>();
-  const add: AddSetting = (page, item, label, aliases = "", field = label, section) => {
+  const add: AddSetting = (page, item, label, aliases, field, section) => {
+    const aliasText = aliases ?? "";
+    const fieldName = field ?? label;
     const key = page + "/" + label;
     const { text, unit } = settingCaption(label);
     const hit = index.get(key) ?? {
-      page, name: text, field, aliases: unit ? label + " " + aliases : aliases, id: section, targets: item ? [] : undefined,
+      page, name: text, field: fieldName, aliases: unit ? label + " " + aliasText : aliasText, id: section, targets: item ? [] : undefined,
     };
     if (item) {
       hit.targets ??= [];

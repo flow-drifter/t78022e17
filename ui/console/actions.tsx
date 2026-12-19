@@ -437,10 +437,30 @@ function ListInputField({
       <div className="source-heading">
         {label}
         <fieldset className="segments" aria-label="Import source">
-          <button type="button" aria-pressed={!fromFile} onClick={() => { if (fromFile) clearError?.(); setFromFile(false); }}>
+          <button
+            type="button"
+            aria-pressed={!fromFile}
+            onClick={() => {
+              if (fromFile) {
+                clearError?.();
+              }
+              setFromFile(false);
+            }}
+          >
             {provider ? "Text" : "Rules"}
           </button>
-          <button type="button" aria-pressed={fromFile} onClick={() => { if (!fromFile) clearError?.(); setFromFile(true); }}>File</button>
+          <button
+            type="button"
+            aria-pressed={fromFile}
+            onClick={() => {
+              if (!fromFile) {
+                clearError?.();
+              }
+              setFromFile(true);
+            }}
+          >
+            File
+          </button>
         </fieldset>
       </div>
       {fromFile ? (

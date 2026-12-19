@@ -467,7 +467,7 @@ function AlertCheckSection({
 }: {
   a: Data["alerts"][number];
   open: boolean;
-  rejected?: Data["feeds"][number]["status"]["latest_run"];
+  rejected?: NonNullable<Data["feeds"][number]["status"]["latest_run"]>;
 }) {
   const parseFacts: FactRow[] = rejected?.parse ? [
     { label: "Feed update", value: `#${rejected.id}` },
@@ -540,7 +540,7 @@ function AlertCheckOrGuidance({
   a: Data["alerts"][number];
   d: AlertDetailsPayload;
   held?: NonNullable<Data["feeds"][number]["status"]["pending_update"]>;
-  rejected?: Data["feeds"][number]["status"]["latest_run"];
+  rejected?: NonNullable<Data["feeds"][number]["status"]["latest_run"]>;
   saved?: boolean;
 }) {
   const open = a.state === "open";
@@ -670,7 +670,7 @@ function resolveAlertContext(a: Data["alerts"][number], d: AlertDetailsPayload, 
     suggestion,
     saved: !!suggestion && data.rules.some((r) => r.feed === suggestion.feed && r.text === suggestion.line),
     held: feed && matchesUpdate(a, feed, feed.status.pending_update?.run) ? (feed.status.pending_update ?? undefined) : undefined,
-    rejected: feed && d.status === "rejected" && matchesUpdate(a, feed, feed.status.latest_run?.id) ? feed.status.latest_run : undefined,
+    rejected: feed && d.status === "rejected" && matchesUpdate(a, feed, feed.status.latest_run?.id) ? (feed.status.latest_run ?? undefined) : undefined,
     relatedFeeds: data.feeds.filter((f) => f.id !== feed?.id && (d.feeds?.some((m) => m.feed === f.id) || f.id === suggestion?.feed)),
     query,
     recorded: query && d.record ? data.queries.find((q) => q.id === d.record) : undefined,
