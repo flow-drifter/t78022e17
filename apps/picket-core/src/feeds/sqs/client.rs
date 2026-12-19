@@ -6,7 +6,7 @@ use std::sync::Arc;
 use aws_credential_types::credential_fn::provide_credentials_fn;
 use aws_credential_types::provider::error::CredentialsError;
 use aws_sdk_sqs::config::{
-    BehaviorVersion, IdentityCache, Region, StalledStreamProtectionConfig, retry::RetryConfig,
+    BehaviorVersion, Credentials, IdentityCache, Region, StalledStreamProtectionConfig, retry::RetryConfig,
 };
 use aws_sdk_sqs::error::{ConnectorError, ProvideErrorMetadata, SdkError};
 use aws_sdk_sqs::operation::delete_message_batch::DeleteMessageBatchOutput;
@@ -16,10 +16,11 @@ use aws_smithy_runtime_api::client::http::{
 };
 use aws_smithy_runtime_api::client::orchestrator::{HttpRequest, HttpResponse};
 use aws_smithy_types::body::SdkBody;
+use futures_util::future::BoxFuture;
 use tracing::instrument::WithSubscriber;
 
 use super::{DELETE_BATCH, DeleteRound, MessageIds, PollOwner, Received, SqsError, WAIT_SECONDS};
-use crate::modules::download::client::{HttpError, Req};
+use crate::modules::download::client::{Http, HttpError, Req};
 use crate::state::SharedState;
 
 const MAX_RECEIVE_MESSAGES: u8 = 10;
@@ -30,26 +31,92 @@ const RECEIVE_REPLY_LIMIT: usize = (6 * MAX_RECEIVE_MESSAGES as usize + 1) << 20
 const MAX_MESSAGE_ID: usize = 1024;
 const MAX_RECEIPT_HANDLE: usize = 8192;
 
-/// One client per task. Each operation reads the queue's route and current credentials.
-pub(super) fn client(
-    state: &SharedState,
-    owner: Arc<PollOwner>,
-    region: String,
-) -> Option<aws_sdk_sqs::Client> {
+type HttpProvider = Arc<dyn Fn() -> BoxFuture<'static, Result<Http, HttpError>> + Send + Sync>;
+type CredsProvider = Arc<dyn Fn() -> BoxFuture<'static, Result<Credentials, SqsError>> + Send + Sync>;
+
+/// An SQS client backed by Picket's HTTP transport, response limits, redirect refusal and
+/// sanitized diagnostics (decision record 0080). Shared by Core and the standalone provider runner.
+pub struct QueueClient {
+    client: aws_sdk_sqs::Client,
+    queue_url: String,
+}
+
+impl QueueClient {
+    /// Builds a client for a single queue with fixed credentials and a pre-built [`Http`] client.
+    pub fn new(
+        queue_url: String,
+        region: String,
+        http: Http,
+        access_key_id: String,
+        secret_access_key: String,
+    ) -> Option<Self> {
+        let http_provider: HttpProvider = Arc::new(move || {
+            let http = http.clone();
+            Box::pin(async move { Ok(http) })
+        });
+        let creds_provider: CredsProvider = Arc::new(move || {
+            let creds = Credentials::new(
+                access_key_id.clone(),
+                secret_access_key.clone(),
+                None,
+                None,
+                "picket",
+            );
+            Box::pin(async move { Ok(creds) })
+        });
+        Some(Self {
+            client: build_client(region, http_provider, creds_provider)?,
+            queue_url,
+        })
+    }
+
+    /// One client per Core poll task. Each operation reads the queue's route and current credentials.
+    pub(super) fn for_core(state: &SharedState, owner: Arc<PollOwner>, region: String) -> Option<Self> {
+        let queue_url = owner.queue.queue_url.clone();
+        let (http_state, http_owner) = (state.clone(), Arc::clone(&owner));
+        let http_provider: HttpProvider = Arc::new(move || {
+            let (state, owner) = (http_state.clone(), Arc::clone(&http_owner));
+            Box::pin(async move {
+                state
+                    .feeds
+                    .queue_http(&state, owner)
+                    .await
+                    .map_err(|err| HttpError::Refused(format!("cannot build the SQS HTTP client: {err}")))
+            })
+        });
+        let creds_state = state.clone();
+        let creds_provider: CredsProvider = Arc::new(move || {
+            let (state, owner) = (creds_state.clone(), Arc::clone(&owner));
+            Box::pin(async move { super::creds(&state, &owner.queue).await })
+        });
+        Some(Self {
+            client: build_client(region, http_provider, creds_provider)?,
+            queue_url,
+        })
+    }
+
+    /// Long-polls up to 10 messages (`WaitTimeSeconds = 20`) and validates their IDs and receipt
+    /// handles before returning any of them.
+    pub async fn receive(&self) -> Result<Vec<Received>, SqsError> {
+        receive(&self.client, &self.queue_url).await
+    }
+
+    /// Deletes `msgs` in batches of [`DELETE_BATCH`], separating transient failures from stale
+    /// receipt handles.
+    pub async fn delete_all(&self, msgs: &[MessageIds]) -> DeleteRound {
+        delete_all(&self.client, &self.queue_url, msgs).await
+    }
+}
+
+fn build_client(region: String, http: HttpProvider, creds: CredsProvider) -> Option<aws_sdk_sqs::Client> {
     let endpoint = url::Url::parse(&format!("https://sqs.{region}.amazonaws.com/")).ok()?;
     let connector = SharedHttpConnector::new(Transport {
-        state: state.clone(),
-        owner: Arc::clone(&owner),
+        http,
         endpoint: endpoint.clone(),
     });
-    let state = state.clone();
     let credentials = provide_credentials_fn(move || {
-        let (state, owner) = (state.clone(), Arc::clone(&owner));
-        async move {
-            super::creds(&state, &owner.queue)
-                .await
-                .map_err(CredentialsError::provider_error)
-        }
+        let creds = Arc::clone(&creds);
+        async move { creds().await.map_err(CredentialsError::provider_error) }
     });
     let config = aws_sdk_sqs::Config::builder()
         .behavior_version(BehaviorVersion::v2026_12_14())
@@ -67,8 +134,7 @@ pub(super) fn client(
 
 #[derive(Clone)]
 struct Transport {
-    owner: Arc<PollOwner>,
-    state: SharedState,
+    http: HttpProvider,
     endpoint: url::Url,
 }
 
@@ -112,12 +178,7 @@ impl Transport {
     async fn send(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
         let is_receive = request.headers().get("x-amz-target") == Some("AmazonSQS.ReceiveMessage");
         let req = build_request(&self.endpoint, &request)?;
-        let http = self
-            .state
-            .feeds
-            .queue_http(&self.state, Arc::clone(&self.owner))
-            .await
-            .map_err(|err| HttpError::Refused(format!("cannot build the SQS HTTP client: {err}")))?;
+        let http = (self.http)().await?;
         let mut resp = http.send_with_redirect_limit(req, 0).await?;
         let mut out = http::Response::new(());
         *out.status_mut() = resp.status;

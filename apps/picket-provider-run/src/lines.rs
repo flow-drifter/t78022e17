@@ -33,7 +33,7 @@ pub fn import(
     let now = Timestamp::now();
     let first_seen = first_seen.map(|t| t.min(now));
     let mut conn = db::open(db_path)?;
-    let tx = conn.transaction()?;
+    let tx = db::write_tx(&mut conn)?;
     db::ensure_file(&tx, file, format)?;
     let reader = std::io::BufReader::new(
         std::fs::File::open(path).with_context(|| format!("cannot read {}", path.display()))?,
