@@ -7268,7 +7268,7 @@ impl BundleManager {
             }
             other => other,
         };
-        let install = self.pages.lock_install(id).await;
+        let install = Arc::new(self.pages.lock_install(id).await);
         let Some(f) = self.pages.get(id) else {
             again.remove(id);
             return None;
@@ -7408,15 +7408,20 @@ impl BundleManager {
             }
         );
         if matches!(local, PageFileState::Short | PageFileState::Corrupt) {
-            store::remove(edge, &f.path);
+            store::remove(edge, &f.path, Some(Arc::clone(&install))).await;
         }
         self.verified
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(id);
-        let out =
-            store::refetch_page_file_locked(edge, &f.path, id, (f.size > 0).then_some(f.size), &install)
-                .await;
+        let out = store::refetch_page_file_locked(
+            edge,
+            &f.path,
+            id,
+            (f.size > 0).then_some(f.size),
+            Arc::clone(&install),
+        )
+        .await;
         self.pages.end_refetch(id);
         match out {
             Ok(()) => {

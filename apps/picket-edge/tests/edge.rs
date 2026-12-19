@@ -1480,6 +1480,58 @@ async fn restart_is_a_new_boot_with_totals_from_zero() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bundle_cache_write_failures_keep_verified_bytes_but_stop_moves() {
+    use picket_edge::bundles::store::{self, Tree};
+    use picket_edge::logs::spool::Loc;
+
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let r = start(&d, tuning(&d), |_| {}).await;
+    let edge = Arc::clone(&r.edge);
+    r.shutdown().await;
+
+    let bytes = b"verified object";
+    let id = picket_api::ids::object_id(bytes);
+    let head = picket_api::edge_api::keys::bundle_head("b", &id);
+    let blob = store::blob_key(&id);
+    core.with(|s| {
+        s.objects.insert(head.clone(), bytes.to_vec());
+        s.objects.insert(blob.clone(), bytes.to_vec());
+    });
+    // A regular file in the way makes directory creation fail even when running as root.
+    let root = d.data.join("bundles");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("b"), b"obstruction").unwrap();
+    edge.storage.recount();
+    let before = edge.storage.disk.get(Loc::DataDir);
+    for key in [&head, &blob] {
+        let fetched = store::fetch_bytes(&edge, &[], Some(&root), Tree::Hot, "b", &id, key, 1024)
+            .await
+            .unwrap();
+        assert_eq!(fetched, bytes);
+    }
+    let dest = store::head_path(&root, "b", &id);
+    let error = store::place(&edge, &[], &dest, &id, &head, 1024, true)
+        .await
+        .unwrap_err();
+    assert_eq!(error.stage, "store");
+    assert_eq!(edge.storage.disk.get(Loc::DataDir), before);
+
+    std::fs::remove_file(root.join("b")).unwrap();
+    std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    std::fs::write(&dest, vec![0; 65536]).unwrap();
+    edge.storage.recount();
+    store::place(&edge, &[], &dest, &id, &head, 1024, true)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(dest).unwrap(), bytes);
+    let charged = edge.storage.disk.get(Loc::DataDir);
+    edge.storage.recount();
+    assert_eq!(charged, edge.storage.disk.get(Loc::DataDir));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn downloads_verify_blake3_and_size_and_csr_posts() {
     let core = MockCore::start().await;
     let d = dirs();
@@ -1497,18 +1549,33 @@ async fn downloads_verify_blake3_and_size_and_csr_posts() {
     });
     let dir = d.data.join("bundles");
     std::fs::create_dir_all(&dir).unwrap();
+    let (send, charge) = tokio::sync::oneshot::channel();
     let p = client
-        .download_object(&format!("blobs/{good_id}"), &dir, &good_id, 1 << 20)
+        .download_object(
+            &format!("blobs/{good_id}"),
+            &dir,
+            &good_id,
+            1 << 20,
+            move |delta| {
+                send.send((std::thread::current().id(), delta)).unwrap();
+            },
+        )
         .await
         .unwrap();
     assert_eq!(std::fs::read(&p).unwrap(), good);
+    let (installer, delta) = charge.await.unwrap();
+    assert_ne!(installer, std::thread::current().id());
+    assert_eq!(
+        delta,
+        picket_edge::fsutil::allocated_bytes(&std::fs::metadata(&p).unwrap()) as i64
+    );
     let e = client
-        .download_object(&format!("blobs/{bad_id}"), &dir, &bad_id, 1 << 20)
+        .download_object(&format!("blobs/{bad_id}"), &dir, &bad_id, 1 << 20, |_| {})
         .await
         .unwrap_err();
     assert!(e.to_string().contains("blake3"), "{e}");
     let e = client
-        .download_object(&format!("blobs/{good_id}"), &dir, &good_id, 1000)
+        .download_object(&format!("blobs/{good_id}"), &dir, &good_id, 1000, |_| {})
         .await
         .unwrap_err();
     assert!(e.to_string().contains("over"), "{e}");
@@ -1523,7 +1590,7 @@ async fn downloads_verify_blake3_and_size_and_csr_posts() {
     );
     assert!(matches!(
         client
-            .download_object("blobs/missing", &dir, &good_id, 1 << 20)
+            .download_object("blobs/missing", &dir, &good_id, 1 << 20, |_| {})
             .await,
         Err(picket_edge::core_client::ClientError::NotFound)
     ));

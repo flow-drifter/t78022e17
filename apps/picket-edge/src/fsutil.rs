@@ -280,6 +280,20 @@ pub fn allocated_bytes(meta: &std::fs::Metadata) -> u64 {
     meta.blocks().saturating_mul(512)
 }
 
+/// Account for the blocks replaced by an atomic write in the same blocking task as the rename.
+pub(crate) fn accounted_write(
+    path: &Path,
+    write: impl FnOnce() -> io::Result<()>,
+    charge: impl FnOnce(i64),
+) -> io::Result<()> {
+    let before = std::fs::symlink_metadata(path).map_or(0, |m| allocated_bytes(&m));
+    write()?;
+    if let Ok(m) = std::fs::metadata(path) {
+        charge(byte_delta(allocated_bytes(&m), before));
+    }
+    Ok(())
+}
+
 /// The change from `before` to `after` bytes, saturating at the ends of `i64` (disk usage
 /// counters).
 pub fn byte_delta(after: u64, before: u64) -> i64 {

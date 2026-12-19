@@ -1470,6 +1470,46 @@ impl Ssd {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_local_bundle_copy_rechecks_the_ssd_and_keeps_the_bytes() {
+    use picket_edge::bundles::store::{self, Tree};
+
+    let d = dirs();
+    let s = ssd(&d);
+    write_edge_json(&d.config, None, json!({"ssd_dir": s.root}));
+    let mut t = tuning(&d, true);
+    s.tune(&mut t);
+    let r = start(&d, t).await;
+    assert!(wait_until(T, || r.edge.storage.ssd_passing()).await);
+
+    let bytes = b"local object";
+    let id = picket_api::ids::object_id(bytes);
+    let src = d.data.join("source");
+    let path = store::blob_path(&src, Tree::Hot, "b", &id);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, bytes).unwrap();
+    let dst = s.root.join("bundles");
+    std::fs::write(dst.join("b"), "obstruction").unwrap();
+    // Leave the mount table unchanged so only a requested check notices the failure
+    // before the periodic check in a minute.
+    s.ok.store(false, std::sync::atomic::Ordering::SeqCst);
+    let fetched = store::fetch_bytes(
+        &r.edge,
+        &[src],
+        Some(&dst),
+        Tree::Hot,
+        "b",
+        &id,
+        &store::blob_key(&id),
+        1024,
+    )
+    .await
+    .unwrap();
+    assert_eq!(fetched, bytes);
+    assert!(wait_until(T, || !r.edge.storage.ssd_passing()).await);
+    r.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn after_a_reboot_with_core_down_the_edge_starts_once_the_ssd_mounts() {
     let up = FakeUpstream::plain(ok_upstream()).await;
