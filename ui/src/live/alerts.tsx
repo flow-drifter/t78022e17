@@ -198,14 +198,12 @@ function replayPaddingMs(pointCount: number, rawSpan: number, retentionMs: numbe
   return Math.max(0, Math.min(60_000, Math.floor((retentionMs - rawSpan) / 2)));
 }
 
-function buildReplayWindow(
+function parseReplayTimestamps(
   firstSeen: string,
   lastSeen: string,
   details: Record<string, unknown>,
-  coverage: Coverage | undefined,
-): ReplayWindow {
-  const nowMs = Date.now();
-  const points = [
+): number[] {
+  return [
     firstSeen,
     lastSeen,
     strField(details, "answered_at"),
@@ -215,30 +213,34 @@ function buildReplayWindow(
     .filter((s): s is string => Boolean(s))
     .map((s) => Date.parse(s))
     .filter((ms) => !Number.isNaN(ms));
+}
 
-  const rawStartMs = points.length > 0 ? Math.min(...points) : nowMs - 3_600_000;
-  const rawEndMs = points.length > 0 ? Math.max(...points) : nowMs;
-  const retentionS = coverage?.query_logs.retention_s;
-  const retentionMs = typeof retentionS === "number" && retentionS > 0 ? retentionS * 1000 : null;
-  const padMs = replayPaddingMs(points.length, rawEndMs - rawStartMs, retentionMs);
-  let startMs = rawStartMs - padMs;
-  let endMs = rawEndMs + padMs;
-  if (endMs <= startMs) {
-    endMs = startMs + 120_000;
-  }
-
+function resolveReplayFloor(
+  coverage: Coverage | undefined,
+  nowMs: number,
+  retentionMs: number | null,
+): { floorMs: number | null; retainedFrom: string | undefined } {
   const retainedStr = coverage?.query_logs.retained_from;
   const retainedMs = retainedStr ? Date.parse(retainedStr) : Number.NaN;
-  let floorMs: number | null = null;
-  let retainedFrom: string | undefined;
   if (!Number.isNaN(retainedMs) && retainedStr) {
-    floorMs = retainedMs;
-    retainedFrom = retainedStr;
-  } else if (retentionMs !== null) {
-    floorMs = nowMs - retentionMs;
-    retainedFrom = formatReplayInstant(floorMs);
+    return { floorMs: retainedMs, retainedFrom: retainedStr };
   }
+  if (retentionMs !== null) {
+    const floorMs = nowMs - retentionMs;
+    return { floorMs, retainedFrom: formatReplayInstant(floorMs) };
+  }
+  return { floorMs: null, retainedFrom: undefined };
+}
 
+function clampReplayWindow(
+  rawStart: number,
+  rawEnd: number,
+  retentionMs: number | null,
+  floorMs: number | null,
+  retainedFrom: string | undefined,
+): ReplayWindow {
+  let startMs = rawStart;
+  let endMs = rawEnd <= rawStart ? rawStart + 120_000 : rawEnd;
   if (floorMs !== null && endMs <= floorMs) {
     return { status: "expired", retainedFrom };
   }
@@ -262,6 +264,23 @@ function buildReplayWindow(
   };
 }
 
+function buildReplayWindow(
+  firstSeen: string,
+  lastSeen: string,
+  details: Record<string, unknown>,
+  coverage: Coverage | undefined,
+): ReplayWindow {
+  const nowMs = Date.now();
+  const points = parseReplayTimestamps(firstSeen, lastSeen, details);
+  const rawStartMs = points.length > 0 ? Math.min(...points) : nowMs - 3_600_000;
+  const rawEndMs = points.length > 0 ? Math.max(...points) : nowMs;
+  const retentionS = coverage?.query_logs.retention_s;
+  const retentionMs = typeof retentionS === "number" && retentionS > 0 ? retentionS * 1000 : null;
+  const padMs = replayPaddingMs(points.length, rawEndMs - rawStartMs, retentionMs);
+  const { floorMs, retainedFrom } = resolveReplayFloor(coverage, nowMs, retentionMs);
+  return clampReplayWindow(rawStartMs - padMs, rawEndMs + padMs, retentionMs, floorMs, retainedFrom);
+}
+
 function replayMetaLabel(status: ReplayWindow["status"]): string {
   if (status === "partial") return "Retained part of alert interval";
   if (status === "expired") return "Recent retained queries";
@@ -270,8 +289,9 @@ function replayMetaLabel(status: ReplayWindow["status"]): string {
 
 function stripTrailingDots(name: string | undefined): string | undefined {
   if (!name) return undefined;
-  const trimmed = name.replace(/\.+$/, "");
-  return trimmed.length > 0 ? trimmed : undefined;
+  let end = name.length;
+  while (end > 0 && name[end - 1] === ".") end--;
+  return end > 0 ? name.slice(0, end) : undefined;
 }
 
 function buildActivationFacts(

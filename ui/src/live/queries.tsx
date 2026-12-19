@@ -45,7 +45,8 @@ type DecisionValue = (typeof DECISION_ITEMS)[number]["id"];
 type MatchMode = "suffix" | "exact" | "substring";
 
 const DECISION_IDS: readonly DecisionValue[] = DECISION_ITEMS.map((item) => item.id);
-const MATCHES: readonly MatchMode[] = ["suffix", "exact", "substring"];
+const MATCHES: ReadonlySet<string> = new Set<MatchMode>(["suffix", "exact", "substring"]);
+const CHART_TICK_SLOTS = [0, 1, 2, 3] as const;
 const MAX_EXPORT_PAGES = 10;
 const RFC3339_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
 
@@ -209,7 +210,7 @@ function decisionTone(decision: string): string {
 }
 
 function parseMatchParam(raw: string | undefined): MatchMode {
-  return MATCHES.includes(raw as MatchMode) ? (raw as MatchMode) : "suffix";
+  return raw && MATCHES.has(raw) ? (raw as MatchMode) : "suffix";
 }
 
 function shouldSelectLiveRow(event: ReactMouseEvent<HTMLTableRowElement>): boolean {
@@ -308,6 +309,40 @@ function buildScopeFilters(params: {
   return out;
 }
 
+function addLineToBuckets(
+  buckets: Map<number, Record<string, number>>,
+  line: LogTotals["over_time"][number],
+  rangeTo: number,
+): void {
+  const dec = line.labels.decision ?? "";
+  for (const [tSec, rawCount] of line.points) {
+    if (tSec * 1000 >= rangeTo) continue;
+    let bucket = buckets.get(tSec);
+    if (!bucket) {
+      bucket = {};
+      buckets.set(tSec, bucket);
+    }
+    if (typeof rawCount === "number" && Number.isFinite(rawCount) && rawCount > 0) {
+      bucket[dec] = (bucket[dec] ?? 0) + rawCount;
+    }
+  }
+}
+
+function buildDecisionParts(
+  counts: Record<string, number>,
+  active: ReadonlySet<string> | null,
+): { parts: ChartPart[]; total: number } {
+  const parts: ChartPart[] = [];
+  let total = 0;
+  for (const item of DECISION_ITEMS) {
+    if (active && !active.has(item.id)) continue;
+    const count = counts[item.id] ?? 0;
+    parts.push([item.barColour, count, item.label]);
+    total += count;
+  }
+  return { parts, total };
+}
+
 function buildQueryChartPoints(
   totals: LogTotals | undefined,
   range: TimeSpan,
@@ -320,18 +355,7 @@ function buildQueryChartPoints(
   const active = selectedDecisions.length > 0 ? new Set<string>(selectedDecisions) : null;
   const buckets = new Map<number, Record<string, number>>();
   for (const line of totals.over_time) {
-    const dec = line.labels.decision ?? "";
-    for (const [tSec, rawCount] of line.points) {
-      if (tSec * 1000 >= range.to) continue;
-      let bucket = buckets.get(tSec);
-      if (!bucket) {
-        bucket = {};
-        buckets.set(tSec, bucket);
-      }
-      if (typeof rawCount === "number" && Number.isFinite(rawCount) && rawCount > 0) {
-        bucket[dec] = (bucket[dec] ?? 0) + rawCount;
-      }
-    }
+    addLineToBuckets(buckets, line, range.to);
   }
   const sortedTimes = [...buckets.keys()].sort((a, b) => a - b);
   const points: ChartPoint[] = [];
@@ -340,15 +364,7 @@ function buildQueryChartPoints(
     const time = Math.max(range.from, rawStart);
     const end = Math.min(range.to, rawStart + stepMs);
     if (end <= time) continue;
-    const counts = buckets.get(tSec) ?? {};
-    const parts: ChartPart[] = [];
-    let total = 0;
-    for (const item of DECISION_ITEMS) {
-      if (active && !active.has(item.id)) continue;
-      const count = counts[item.id] ?? 0;
-      parts.push([item.barColour, count, item.label]);
-      total += count;
-    }
+    const { parts, total } = buildDecisionParts(buckets.get(tSec) ?? {}, active);
     points.push({ time, end, total, parts });
   }
   return points;
@@ -368,6 +384,35 @@ function buildChartSummary(
   return `${period} · ${fmt(visibleTotal)} ${noun} · ${fmt(countOf("block"))} blocked · ${fmt(countOf("refused"))} refused · ${fmt(countOf("servfail"))} failed · ${fmt(countOf("rewrite"))} rewritten`;
 }
 
+function namedFilterOption(
+  id: string | undefined,
+  name: string | undefined,
+  extra?: string,
+): FilterGroup["options"][number] | null {
+  if (!id) return null;
+  const text = extra ? `${name ?? ""} ${id} ${extra}` : `${name ?? ""} ${id}`;
+  return { id, text, label: escapeControl(name || id) };
+}
+
+function collectFilterOptions<T>(
+  items: readonly T[] | undefined,
+  toOption: (item: T) => FilterGroup["options"][number] | null,
+  activeId: string,
+): FilterGroup["options"] {
+  const options: FilterGroup["options"] = [];
+  const seen = new Set<string>();
+  for (const item of items ?? []) {
+    const option = toOption(item);
+    if (!option || seen.has(option.id)) continue;
+    seen.add(option.id);
+    options.push(option);
+  }
+  if (activeId && !seen.has(activeId)) {
+    options.push({ id: activeId, text: activeId, label: escapeControl(activeId) });
+  }
+  return options;
+}
+
 function buildFilterGroups(params: {
   devices: KnownDevice[] | undefined;
   profiles: ProfileDef[] | undefined;
@@ -378,63 +423,43 @@ function buildFilterGroups(params: {
   activeLookup: string;
   activeTrial: string;
 }): FilterGroup[] {
-  const deviceOpts: FilterGroup["options"] = [];
-  const seenDevices = new Set<string>();
-  for (const d of params.devices ?? []) {
-    if (seenDevices.has(d.id)) continue;
-    seenDevices.add(d.id);
-    const label = escapeControl(d.name || d.mac);
-    deviceOpts.push({ id: d.id, text: `${d.name ?? ""} ${d.mac} ${d.id}`, label });
-  }
-  if (params.activeDevice && !seenDevices.has(params.activeDevice)) {
-    const label = escapeControl(params.activeDevice);
-    deviceOpts.push({ id: params.activeDevice, text: params.activeDevice, label });
-  }
-
-  const profileOpts: FilterGroup["options"] = [];
-  const seenProfiles = new Set<string>();
-  for (const p of params.profiles ?? []) {
-    if (!p.id || seenProfiles.has(p.id)) continue;
-    seenProfiles.add(p.id);
-    const label = escapeControl(p.name || p.id);
-    profileOpts.push({ id: p.id, text: `${p.name ?? ""} ${p.id}`, label });
-  }
-  if (params.activeProfile && !seenProfiles.has(params.activeProfile)) {
-    const label = escapeControl(params.activeProfile);
-    profileOpts.push({ id: params.activeProfile, text: params.activeProfile, label });
-  }
-
-  const lookupOpts: FilterGroup["options"] = [];
-  const seenLookups = new Set<string>();
-  for (const p of params.lookups ?? []) {
-    if (!p.id || seenLookups.has(p.id)) continue;
-    seenLookups.add(p.id);
-    const label = escapeControl(p.name || p.id);
-    lookupOpts.push({ id: p.id, text: `${p.name ?? ""} ${p.id} ${p.module ?? ""}`, label });
-  }
-  if (params.activeLookup && !seenLookups.has(params.activeLookup)) {
-    const label = escapeControl(params.activeLookup);
-    lookupOpts.push({ id: params.activeLookup, text: params.activeLookup, label });
-  }
-
-  const trialOpts: FilterGroup["options"] = [];
-  const seenTrials = new Set<string>();
-  for (const b of params.bundles ?? []) {
-    if (!b.id || seenTrials.has(b.id)) continue;
-    seenTrials.add(b.id);
-    const label = escapeControl(b.name || b.id);
-    trialOpts.push({ id: b.id, text: `${b.name ?? ""} ${b.id}`, label });
-  }
-  if (params.activeTrial && !seenTrials.has(params.activeTrial)) {
-    const label = escapeControl(params.activeTrial);
-    trialOpts.push({ id: params.activeTrial, text: params.activeTrial, label });
-  }
-
   return [
-    { kind: "device", options: deviceOpts },
-    { kind: "profile", options: profileOpts },
-    { kind: "lookup", options: lookupOpts },
-    { kind: "trial", options: trialOpts },
+    {
+      kind: "device",
+      options: collectFilterOptions(
+        params.devices,
+        (d) => ({
+          id: d.id,
+          text: `${d.name ?? ""} ${d.mac} ${d.id}`,
+          label: escapeControl(d.name || d.mac),
+        }),
+        params.activeDevice,
+      ),
+    },
+    {
+      kind: "profile",
+      options: collectFilterOptions(
+        params.profiles,
+        (p) => namedFilterOption(p.id, p.name),
+        params.activeProfile,
+      ),
+    },
+    {
+      kind: "lookup",
+      options: collectFilterOptions(
+        params.lookups,
+        (p) => namedFilterOption(p.id, p.name, p.module),
+        params.activeLookup,
+      ),
+    },
+    {
+      kind: "trial",
+      options: collectFilterOptions(
+        params.bundles,
+        (b) => namedFilterOption(b.id, b.name),
+        params.activeTrial,
+      ),
+    },
   ];
 }
 
@@ -443,6 +468,46 @@ interface FilterChipItem {
   label: string;
   ariaLabel: string;
   onClear: () => void;
+}
+
+function makeNamedChip(
+  value: string,
+  labels: ReadonlyMap<string, string>,
+  config: { keyPrefix: string; labelPrefix: string; ariaPrefix: string; clear: () => void },
+): FilterChipItem | null {
+  if (!value) return null;
+  const name = labels.get(value) ?? escapeControl(value);
+  return {
+    key: `${config.keyPrefix}:${value}`,
+    label: `${config.labelPrefix}: ${name}`,
+    ariaLabel: `Clear ${config.ariaPrefix} filter ${name}`,
+    onClear: config.clear,
+  };
+}
+
+function buildQnameChip(
+  qname: string,
+  match: MatchMode,
+  flagged: ReadonlySet<string>,
+  onPatch: (patch: Partial<LiveFilters>, clearSearch?: boolean) => void,
+): { chip: FilterChipItem; inPopoverScope: boolean } | null {
+  const trimmed = qname.trim();
+  if (!trimmed) return null;
+  const shown = displayText(trimmed, flagged);
+  const prefixByMatch: Record<MatchMode, string> = {
+    suffix: "",
+    exact: "Exact: ",
+    substring: "Contains: ",
+  };
+  return {
+    chip: {
+      key: `qname:${match}:${trimmed}`,
+      label: `${prefixByMatch[match]}${shown}`,
+      ariaLabel: `Clear domain filter ${shown}`,
+      onClear: () => onPatch({ qname: undefined, match: undefined }, true),
+    },
+    inPopoverScope: match !== "suffix",
+  };
 }
 
 function buildActiveChips(params: {
@@ -464,101 +529,70 @@ function buildActiveChips(params: {
   edgeLabelById: ReadonlyMap<string, string>;
   onPatch: (patch: Partial<LiveFilters>, clearSearch?: boolean) => void;
 }): { popoverScopeChips: FilterChipItem[]; allChips: FilterChipItem[] } {
-  const popoverScopeChips: FilterChipItem[] = [];
-  const primaryChips: FilterChipItem[] = [];
+  const primaryCandidates = [
+    makeNamedChip(params.device, params.deviceLabelById, {
+      keyPrefix: "device",
+      labelPrefix: "Device",
+      ariaPrefix: "device",
+      clear: () => params.onPatch({ device: undefined }),
+    }),
+    makeNamedChip(params.profile, params.profileLabelById, {
+      keyPrefix: "profile",
+      labelPrefix: "Profile",
+      ariaPrefix: "profile",
+      clear: () => params.onPatch({ profile: undefined }),
+    }),
+    makeNamedChip(params.lookupProvider, params.lookupLabelById, {
+      keyPrefix: "lookup",
+      labelPrefix: "Lookup",
+      ariaPrefix: "lookup",
+      clear: () => params.onPatch({ lookup_provider: undefined }),
+    }),
+    makeNamedChip(params.wouldBlock, params.bundleLabelById, {
+      keyPrefix: "trial",
+      labelPrefix: "Trial",
+      ariaPrefix: "trial",
+      clear: () => params.onPatch({ would_block: undefined }),
+    }),
+  ];
 
-  if (params.device) {
-    const name = params.deviceLabelById.get(params.device) ?? escapeControl(params.device);
-    primaryChips.push({
-      key: `device:${params.device}`,
-      label: `Device: ${name}`,
-      ariaLabel: `Clear device filter ${name}`,
-      onClear: () => params.onPatch({ device: undefined }),
-    });
-  }
-  if (params.profile) {
-    const name = params.profileLabelById.get(params.profile) ?? escapeControl(params.profile);
-    primaryChips.push({
-      key: `profile:${params.profile}`,
-      label: `Profile: ${name}`,
-      ariaLabel: `Clear profile filter ${name}`,
-      onClear: () => params.onPatch({ profile: undefined }),
-    });
-  }
-  if (params.lookupProvider) {
-    const name = params.lookupLabelById.get(params.lookupProvider) ?? escapeControl(params.lookupProvider);
-    primaryChips.push({
-      key: `lookup:${params.lookupProvider}`,
-      label: `Lookup: ${name}`,
-      ariaLabel: `Clear lookup filter ${name}`,
-      onClear: () => params.onPatch({ lookup_provider: undefined }),
-    });
-  }
-  if (params.wouldBlock) {
-    const name = params.bundleLabelById.get(params.wouldBlock) ?? escapeControl(params.wouldBlock);
-    primaryChips.push({
-      key: `trial:${params.wouldBlock}`,
-      label: `Trial: ${name}`,
-      ariaLabel: `Clear trial filter ${name}`,
-      onClear: () => params.onPatch({ would_block: undefined }),
-    });
-  }
+  const escapedSource = params.sourceAddr.trim() ? escapeControl(params.sourceAddr.trim()) : "";
+  const popoverCandidates: (FilterChipItem | null)[] = [
+    makeNamedChip(params.edge, params.edgeLabelById, {
+      keyPrefix: "edge",
+      labelPrefix: "Gateway",
+      ariaPrefix: "gateway",
+      clear: () => params.onPatch({ edge: undefined }),
+    }),
+    params.device
+      ? null
+      : makeNamedChip(params.excludeDevice, params.deviceLabelById, {
+          keyPrefix: "exclude_device",
+          labelPrefix: "Excluding device",
+          ariaPrefix: "excluded device",
+          clear: () => params.onPatch({ exclude_device: undefined }),
+        }),
+    escapedSource
+      ? {
+          key: `source_addr:${escapedSource}`,
+          label: `Source IP: ${escapedSource}`,
+          ariaLabel: `Clear source address filter ${escapedSource}`,
+          onClear: () => params.onPatch({ source_addr: undefined }),
+        }
+      : null,
+    makeNamedChip(params.bundle, params.bundleLabelById, {
+      keyPrefix: "bundle",
+      labelPrefix: "Bundle",
+      ariaPrefix: "bundle",
+      clear: () => params.onPatch({ bundle: undefined }),
+    }),
+  ];
 
-  if (params.edge) {
-    const name = params.edgeLabelById.get(params.edge) ?? escapeControl(params.edge);
-    popoverScopeChips.push({
-      key: `edge:${params.edge}`,
-      label: `Gateway: ${name}`,
-      ariaLabel: `Clear gateway filter ${name}`,
-      onClear: () => params.onPatch({ edge: undefined }),
-    });
-  }
-  if (params.excludeDevice && !params.device) {
-    const name = params.deviceLabelById.get(params.excludeDevice) ?? escapeControl(params.excludeDevice);
-    popoverScopeChips.push({
-      key: `exclude_device:${params.excludeDevice}`,
-      label: `Excluding device: ${name}`,
-      ariaLabel: `Clear excluded device filter ${name}`,
-      onClear: () => params.onPatch({ exclude_device: undefined }),
-    });
-  }
-  if (params.sourceAddr.trim()) {
-    const addr = escapeControl(params.sourceAddr.trim());
-    popoverScopeChips.push({
-      key: `source_addr:${addr}`,
-      label: `Source IP: ${addr}`,
-      ariaLabel: `Clear source address filter ${addr}`,
-      onClear: () => params.onPatch({ source_addr: undefined }),
-    });
-  }
-  if (params.bundle) {
-    const name = params.bundleLabelById.get(params.bundle) ?? escapeControl(params.bundle);
-    popoverScopeChips.push({
-      key: `bundle:${params.bundle}`,
-      label: `Bundle: ${name}`,
-      ariaLabel: `Clear bundle filter ${name}`,
-      onClear: () => params.onPatch({ bundle: undefined }),
-    });
-  }
-
-  const trimmedQname = params.qname.trim();
-  if (trimmedQname) {
-    const shown = displayText(trimmedQname, params.flagged);
-    let prefix = "";
-    if (params.match === "exact") prefix = "Exact: ";
-    else if (params.match === "substring") prefix = "Contains: ";
-    const label = `${prefix}${shown}`;
-    const chip: FilterChipItem = {
-      key: `qname:${params.match}:${trimmedQname}`,
-      label,
-      ariaLabel: `Clear domain filter ${shown}`,
-      onClear: () => params.onPatch({ qname: undefined, match: undefined }, true),
-    };
-    if (params.match === "exact" || params.match === "substring") {
-      popoverScopeChips.push(chip);
-    } else {
-      primaryChips.push(chip);
-    }
+  const primaryChips = primaryCandidates.filter((c): c is FilterChipItem => c !== null);
+  const popoverScopeChips = popoverCandidates.filter((c): c is FilterChipItem => c !== null);
+  const qnameChip = buildQnameChip(params.qname, params.match, params.flagged, params.onPatch);
+  if (qnameChip) {
+    (qnameChip.inPopoverScope ? popoverScopeChips : primaryChips).push(qnameChip.chip);
   }
 
   return { popoverScopeChips, allChips: [...primaryChips, ...popoverScopeChips] };
@@ -603,7 +637,11 @@ function QueriesVolumeChart({
   if (points.length === 0 || (visibleTotal === 0 && !zoomed)) return null;
   const max = Math.max(1, ...points.map((p) => p.total ?? 0));
   const time = tickTime(range);
-  const tickIndices = [0, 1, 2, 3].map((i) => Math.min(points.length - 1, Math.floor((i * points.length) / 4)));
+  const ticks = CHART_TICK_SLOTS.map((slot) => {
+    const idx = Math.min(points.length - 1, Math.floor((slot * points.length) / 4));
+    const pt = points[idx];
+    return pt ? { key: `tick-${slot}-${pt.time}`, time: pt.time } : null;
+  }).filter((tick): tick is { key: string; time: number } => tick !== null);
   const summary = buildChartSummary(totals, range, selectedDecisions, visibleTotal);
 
   return (
@@ -620,10 +658,9 @@ function QueriesVolumeChart({
         points={points}
       />
       <div className={range.hours && !zoomed ? "ticks" : "ticks zoomed"}>
-        {tickIndices.map((idx, i) => {
-          const pt = points[idx];
-          return pt ? <span key={i}>{timestamp(pt.time, time(pt.time), { inline: true })}</span> : null;
-        })}
+        {ticks.map((tick) => (
+          <span key={tick.key}>{timestamp(tick.time, time(tick.time), { inline: true })}</span>
+        ))}
         <span>{timestamp(range.to, following ? "Now" : time(range.to), { inline: true })}</span>
       </div>
     </section>
