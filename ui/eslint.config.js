@@ -76,44 +76,6 @@ export default tseslint.config(
     },
   },
   {
-    // Rebuilt code stands on the shared patterns alone (DESIGN §10): not on the old shared
-    // components, which the old pages keep until they are rebuilt, and not on an old page.
-    // Patterns and the shell also stay free of features, except the two the shell is made of.
-    files: ["src/features/**/*.{ts,tsx}", "src/components/patterns/**/*.{ts,tsx}", "src/components/layout/**/*.{ts,tsx}", "src/routes/**/*.{ts,tsx}"],
-    ignores: ["**/*.test.{ts,tsx}"],
-    rules: {
-      "no-restricted-imports": [
-        "error",
-        {
-          patterns: [
-            { group: ["@/components/common/*"], message: "Use @/components/patterns: the old shared components are for pages not rebuilt yet (DESIGN §10)." },
-            { group: ["@/pages/*"], message: "A rebuilt feature does not import an old page: move what it needs into the feature or a pattern (DESIGN §10)." },
-          ],
-        },
-      ],
-    },
-  },
-  {
-    files: ["src/routes/**/*.{ts,tsx}"],
-    // A route module names the page it loads; until a page is rebuilt that is a file under pages/.
-    rules: { "no-restricted-imports": "off" },
-  },
-  {
-    files: ["src/components/patterns/**/*.{ts,tsx}"],
-    ignores: ["**/*.test.{ts,tsx}"],
-    rules: {
-      "no-restricted-imports": [
-        "error",
-        {
-          patterns: [
-            { group: ["@/components/common/*", "@/pages/*"], message: "Patterns do not depend on old pages or old shared components (DESIGN §10)." },
-            { group: ["@/features/*"], message: "A pattern knows no feature: take what it needs as props (DESIGN §10)." },
-          ],
-        },
-      ],
-    },
-  },
-  {
     files: ["*.config.{js,ts}", "demo/**/*.{ts,tsx}", "dev/**/*.ts", "console/**/*.{ts,tsx}"],
     extends: [js.configs.recommended, ...tseslint.configs.recommended],
     languageOptions: { ecmaVersion: 2023, globals: globals.node },

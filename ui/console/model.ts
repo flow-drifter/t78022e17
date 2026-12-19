@@ -276,6 +276,7 @@ export function session() {
   // Captured test listeners use temporary ports. Start this preview on Core defaults.
   const listeners = (sample["/settings"] as import("../src/api/schema").SettingsView).settings;
   if (listeners.web) listeners.web.port = corePortDefaults.web;
+  if (listeners.downloads) listeners.downloads.port = corePortDefaults.downloads;
   if (listeners.edge_api) listeners.edge_api.port = corePortDefaults.edge_api;
   const state = seed(sample, now);
   const aggregate = required(state.feeds.find((f) => f.id === "hagezi-light"), "aggregate feed");
@@ -1583,8 +1584,9 @@ export function session() {
       const id = "trial-" + demoId();
       const base = required(f.name, "feed name").trim();
       let name = base;
-      for (let i = 2; state.bundles.some((b) => b.def.name?.trim().toLowerCase() === name.toLowerCase()); i++)
-        name = `${base} (${i})`;
+      let i = 2;
+      while (state.bundles.some((b) => b.def.name?.trim().toLowerCase() === name.toLowerCase()))
+        name = `${base} (${i++})`;
       // A rejected profile save must not leave a generated bundle behind.
       this.editProfile(profile, { trial_bundles: [...trials, id] });
       this.createBundle({ id, name, purpose: "block", feeds: [{ feed }], trial_profile: profile });
@@ -1654,8 +1656,9 @@ export function session() {
       // UniFi group names and list URLs use this immutable label. A renamed profile
       // can free up its DNS name while its original group still exists.
       let id = profile.dns_name;
-      for (let i = 2; id === "none" || !isProfileId(id) || state.profiles.some((p) => p.id === id); i++) {
-        const suffix = `-${i}`;
+      let i = 2;
+      while (id === "none" || !isProfileId(id) || state.profiles.some((p) => p.id === id)) {
+        const suffix = `-${i++}`;
         id = profile.dns_name.slice(0, 63 - suffix.length).replace(/-+$/, "") + suffix;
       }
       api("/profiles", "POST", profileBody({ ...profile, id }));
@@ -1807,7 +1810,7 @@ export function session() {
         : { delete: n.bindings.map((b) => b.id) };
       const result = (request("preview", change) as PreviewView).edges.find((e) => e.edge === n.edge);
       if (!result) throw new Error("The demo did not return a preview for this gateway.");
-      return { changes: result.changes, save: () => request("bindings?read_id=" + encodeURIComponent(result.read_id), change) };
+      return { changes: result.changes, save: () => request("bindings?token=" + encodeURIComponent(result.token), change) };
     },
   };
 }

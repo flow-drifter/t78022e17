@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { afterAll, afterEach, vi } from "vitest";
+import { afterEach, vi } from "vitest";
 import { cleanup, configure } from "@testing-library/react";
 import { noteViolations, takeViolations } from "./mock-api";
 import { eventViolations } from "./contract";
@@ -30,22 +30,6 @@ polyfill(Blob.prototype, "stream", function (this: Blob) {
 // Blob: a request body goes as its stream (BrowserLikeRequest), and an object URL refers to
 // nothing (tests read what the page saves through test/downloads.ts).
 URL.createObjectURL = () => `blob:${window.location.origin}/${crypto.randomUUID()}`;
-
-// The routers the file's tests rendered settle before its environment goes (test/render.tsx).
-afterAll(async () => {
-  const routers = (globalThis as { __picketTestRouters?: { routers: Set<{ state: { status: string } }> } }).__picketTestRouters?.routers;
-  if (!routers) return;
-  // At most 2 s: a router that never settles doesn't hold the file up.
-  await vi
-    .waitFor(
-      () => {
-        if ([...routers].some((r) => r.state.status !== "idle")) throw new Error("a router is still loading");
-      },
-      { timeout: 2000, interval: 20 },
-    )
-    .catch(() => undefined);
-  routers.clear();
-});
 
 afterEach(() => {
   cleanup();

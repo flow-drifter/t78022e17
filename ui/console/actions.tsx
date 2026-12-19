@@ -343,6 +343,9 @@ export function InlineEdit({
       delete form.dataset.finishing;
     }
   }
+  function clearSourceError(target: EventTarget) {
+    if (target instanceof Element && target.closest('.source-heading button[aria-pressed="false"]')) setError("");
+  }
   return (
     <form
       className="inline-edit"
@@ -356,8 +359,9 @@ export function InlineEdit({
         if (group) group.open = true;
       }}
       onChange={() => setError("")}
-      onClick={(e) => {
-        if ((e.target as Element).closest('.source-heading button[aria-pressed="false"]')) setError("");
+      onClick={(e) => clearSourceError(e.target)}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " ") clearSourceError(e.target);
       }}
       onSubmit={(e) => {
         e.preventDefault();

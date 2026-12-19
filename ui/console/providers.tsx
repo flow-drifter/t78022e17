@@ -21,7 +21,7 @@ function listing({ item, ctx: { data, demo } }: Props) {
   const include = (item.values.pattern ?? []),
     exclude = (item.values.omit ?? []);
   const paths = github ? demo.listing(item).keys() : ["response"];
-  return [...new Set([...paths, ...feeds.flatMap((f) => f.file ?? [])])].sort().map((path) => {
+  return [...new Set([...paths, ...feeds.flatMap((f) => f.file ?? [])])].sort((a, b) => a.localeCompare(b)).map((path) => {
     const feed = feeds.find((f) => f.file === path);
     const inUse = feed && data.bundles.some((b) => b.feeds?.some((f) => f.feed === feed.id));
     const state = inUse

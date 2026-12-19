@@ -390,7 +390,7 @@ export function CatalogEditor({
         const provider = String(values.operator ?? "").trim();
         if (provider) names.add(provider);
       }
-      const options = [...names].sort();
+      const options = [...names].sort((a, b) => a.localeCompare(b));
       const typed = value.trim();
       const newName = providerName.test(typed) && !names.has(typed) ? typed : undefined;
       if (newName) options.push(newName);

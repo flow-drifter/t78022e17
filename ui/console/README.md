@@ -1,6 +1,8 @@
 # Picket console design review
 
-A separate, fully local prototype for trying navigation and information density before changing the shipped UI. The production app and the usual demo do not import this directory. The prototype uses React, Base UI, Lucide and a bundled copy of Inter. No external services or controller credentials are required.
+Core and the standalone build use these same screens with sample data. Changes never reach Core. Use sample credentials only. [Live administration is pending](https://github.com/flow-drifter/t78022e17/issues/993).
+
+The console uses React, Base UI, Lucide and a bundled copy of Inter. The CI layout job checks the redesigned console in Chromium, including navigation, settings and large inventories.
 
 See the [page-by-page demo review](DEMO-REVIEW.md) for agreed removals, gaps, recommendations and new behaviour.
 

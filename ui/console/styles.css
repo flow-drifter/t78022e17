@@ -324,6 +324,25 @@ small {
   margin: 0 5px;
   flex: none;
 }
+body:has(#demo-notice) {
+  display: grid;
+  height: 100dvh;
+  grid-template-rows: auto minmax(0, 1fr);
+}
+#demo-notice {
+  background: var(--surface2);
+  color: var(--ink);
+  font-size: 12px;
+  padding: 4px 12px;
+  text-align: center;
+}
+#demo-notice + #root .console {
+  height: 100%;
+}
+#demo-notice + #root .demo,
+#demo-notice + #root .demo + .separator {
+  display: none;
+}
 .console {
   --side: 202px;
   --pad: 24px;

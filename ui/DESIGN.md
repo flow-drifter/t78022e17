@@ -1,5 +1,7 @@
 # Picket web UI — design
 
+> Historical design for the retired screens. See the [current console](console/README.md) and [live integration checklist](https://github.com/flow-drifter/t78022e17/issues/932).
+
 The information architecture, route map, shared interaction patterns and acceptance journeys of
 the redesigned UI (#123). Vocabulary is fixed by
 [`docs/decisions/0002-product-terminology.md`](../docs/decisions/0002-product-terminology.md),

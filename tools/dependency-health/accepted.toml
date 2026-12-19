@@ -27,9 +27,6 @@
 
 # The project isn't on GitHub, by the repository URL its registry gives. A move is reported again.
 [unmapped]
-"git+https://code.haverbeke.berlin/codemirror/commands.git" = "CodeMirror moved to its author's own host"
-"git+https://code.haverbeke.berlin/codemirror/state.git" = "CodeMirror moved to its author's own host"
-"git+https://code.haverbeke.berlin/codemirror/view.git" = "CodeMirror moved to its author's own host"
 
 # npm marks the locked version as deprecated, by package and version.
 [deprecated]

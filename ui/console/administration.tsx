@@ -344,7 +344,7 @@ export function Diagnostics({ ctx, source = "core", search }: { ctx: Context; so
   // Keep a selection visible if its last entry ages out of the time window.
   const targets = edge
     ? PROCESSES.map(capitalise)
-    : [...new Set([...components, ...records.map((line) => line.target).filter(Boolean)])].sort();
+    : [...new Set([...components, ...records.map((line) => line.target).filter(Boolean)])].sort((a, b) => a.localeCompare(b));
   const groups: FilterGroup[] = [
     { kind: "severity", options: SEVERITIES.map((id) => ({ id, label: capitalise(id), text: id })) },
     { kind: "component", options: targets.map((id) => ({ id, label: escapeControl(id), text: id })) },

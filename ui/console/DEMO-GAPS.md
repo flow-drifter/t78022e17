@@ -2,7 +2,7 @@
 
 19 December 2026 · [Detailed page comparison](DEMO-REVIEW.md) · [Run the console](README.md)
 
-Links in the tables open the old demo on localhost. This pass checked the old route registry, nested editors, dialogs, tests and demo data against the new console. It covers what a person can see and do. Live service integration is a separate question.
+Links in the tables refer to the previous demo at revision `ed73878d`. This pass checked the old route registry, nested editors, dialogs, tests and demo data against the new console. It covers what a person can see and do. Live service integration is a separate question.
 
 ## 1. Agreed removals and simplifications
 

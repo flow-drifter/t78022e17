@@ -39,7 +39,7 @@ export function LanCA({ ctx }: { ctx: Pick<DetailProps, "demo" | "data" | "chang
         .map((z) => z.replace(/\.$/, ""))
         .filter(Boolean),
     ),
-  ).sort();
+  ).sort((a, b) => a.localeCompare(b));
   const { web, edge_dns } = data.settings.settings;
   const names = [...(web?.names ?? []), ...(edge_dns?.name ? [edge_dns.name] : [])];
   const outside = names.find((name) => !proposed.some((zone) => name.endsWith("." + zone)));

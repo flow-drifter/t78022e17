@@ -72,7 +72,7 @@ function CustomRange({ range, apply }: Props) {
       <small className={valid ? "" : "amber"}>Choose at least one minute within the last 72 hours.</small>
       <div className="row">
         <Popover.Close className="action secondary">Cancel</Popover.Close>
-        <button className="action primary" disabled={!valid}>
+        <button type="submit" className="action primary" disabled={!valid}>
           Apply
         </button>
       </div>
