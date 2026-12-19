@@ -398,11 +398,11 @@ try {
     await expandSettings("Check a name");
     await fill("Domain name", "ads.example.net");
     await btn("Check");
-    assert.match(await at(".check-result").innerText(), /Match.*HaGeZi Light/);
+    assert.match(await at(".check-result").innerText(), /Blocked.*Matched HaGeZi Light/s);
     assert.equal(await field("Check in").count(), 0);
     await fill("Domain name", "malware.example");
     await btn("Check");
-    assert.match(await at(".check-result").innerText(), /Match.*Local IDS rules/);
+    assert.match(await at(".check-result").innerText(), /Blocked.*Matched Local IDS rules/s);
     // This name matches a different bundle in the Kids profile.
     await fill("Domain name", "videos.example.tv");
     await btn("Check");
