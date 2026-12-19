@@ -843,7 +843,11 @@ async fn coverage(State(s): State<SharedState>) -> ApiResult<Json<Coverage>> {
         .await?;
     Ok(Json(Coverage {
         query_logs: StoreCoverage {
-            retained_from: oldest_log.map(|t| crate::util::ts(&t)),
+            retained_from: oldest_log.map(|hour| {
+                let cutoff =
+                    crate::util::window_start(s.clock.now(), settings.retention.short_term.as_duration());
+                crate::util::ts(&hour.max(cutoff))
+            }),
             retention_s: Some(settings.retention.short_term.as_secs()),
             sample_s: None,
         },

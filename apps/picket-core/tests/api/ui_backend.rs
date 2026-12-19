@@ -107,6 +107,30 @@ async fn ranges_are_explicit_and_say_what_they_read() {
     assert!(cov["query_logs"]["retention_s"].as_u64().unwrap() > 0, "{cov}");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn query_coverage_starts_at_the_later_of_partition_and_retention() {
+    use picket_core::logs::partition::hour_start;
+    let now = hour_start(&jiff::Timestamp::now()) + jiff::SignedDuration::from_mins(23);
+    let time = picket_core::clock::ManualTime::starting_at(now);
+    let c = common::start_core_at(Some(json!({"web":{"tls":"off"}})), &time).await;
+    let store = c.state.logs.writer().store();
+    let cutoff = now - c.state.settings().retention.short_term.as_duration();
+    let floor = || async {
+        let (status, cov) = get(&c, "/coverage").await;
+        assert_eq!(status, StatusCode::OK, "{cov}");
+        cov["query_logs"]["retained_from"].clone()
+    };
+    assert_eq!(floor().await, Value::Null);
+    let recent = hour_start(&now);
+    drop(store.open(&recent, true).unwrap());
+    assert_eq!(floor().await, ts(recent));
+    let oldest = hour_start(&cutoff);
+    drop(store.open(&oldest, true).unwrap());
+    assert_eq!(floor().await, ts(cutoff));
+    time.step_wall(oldest.duration_since(cutoff));
+    assert_eq!(floor().await, ts(oldest));
+}
+
 /// A-1: alerts in a range are those whose first..last seen overlaps it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn alerts_in_a_range_overlap_it() {
