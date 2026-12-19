@@ -33,6 +33,9 @@ pub const LOCAL: &str = "local";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct SecretEntry {
     pub name: String,
+    /// Optional human-readable label: editable on local secrets without changing `${secret:name}`
+    /// references; source-defined on external read-only sources.
+    pub display_name: Option<String>,
     /// The source that provides it (`local`: core's own store).
     pub source: String,
     /// The source takes new values for it here.
@@ -138,17 +141,18 @@ impl SecretSource for LocalSource {
         self.db
             .read(|c| {
                 let mut st = c.prepare(
-                    "SELECT name, length(value_enc), revision, updated_at FROM secrets ORDER BY name",
+                    "SELECT name, display_name, length(value_enc), revision, updated_at FROM secrets ORDER BY name",
                 )?;
                 let rows = st
                     .query_map([], |r| {
                         Ok(SecretEntry {
                             name: r.get(0)?,
+                            display_name: r.get(1)?,
                             source: LOCAL.into(),
                             writable: true,
-                            has_value: r.get::<_, i64>(1)? > 1,
-                            revision: Some(r.get(2)?),
-                            updated_at: Some(r.get(3)?),
+                            has_value: r.get::<_, i64>(2)? > 1,
+                            revision: Some(r.get(3)?),
+                            updated_at: Some(r.get(4)?),
                         })
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -208,6 +212,29 @@ impl Sources {
                 }
                 // Core's own store failing is core's failure.
                 Err(e) if i == 0 => return Err(e),
+                Err(e) => {
+                    tracing::warn!(source = s.id(), error = %e, "a secret source can't list its secrets")
+                }
+            }
+        }
+        Ok(out.into_values().collect())
+    }
+
+    /// Secrets provided by external (non-local) sources only. Returns immediately without touching
+    /// SQLite when no external sources are configured.
+    pub async fn list_external(&self) -> CoreResult<Vec<SecretEntry>> {
+        let others = self.others.load();
+        if others.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out: BTreeMap<String, SecretEntry> = BTreeMap::new();
+        for s in others.iter() {
+            match s.list().await {
+                Ok(entries) => {
+                    for e in entries {
+                        out.entry(e.name.clone()).or_insert(e);
+                    }
+                }
                 Err(e) => {
                     tracing::warn!(source = s.id(), error = %e, "a secret source can't list its secrets")
                 }
@@ -294,6 +321,7 @@ pub mod testing {
     pub struct ReadOnly {
         pub id: String,
         pub values: Mutex<BTreeMap<String, (String, String)>>,
+        pub display_names: Mutex<BTreeMap<String, String>>,
         pub fail: std::sync::atomic::AtomicBool,
     }
 
@@ -310,8 +338,10 @@ pub mod testing {
                 return Err(CoreError::Unavailable("down".into()));
             }
             let v = self.values.lock().map(|g| g.clone()).unwrap_or_default();
+            let labels = self.display_names.lock().map(|g| g.clone()).unwrap_or_default();
             Ok(v.into_iter()
                 .map(|(name, (_, rev))| SecretEntry {
+                    display_name: labels.get(&name).cloned(),
                     name,
                     source: self.id.clone(),
                     writable: false,

@@ -28,11 +28,11 @@ export const settingsSections: { id: string; name: string; icon: typeof Database
     icon: Database,
     fields: [
       {
-        key: "query_logs", label: "Short-term storage (days)", type: "days", max: 366,
+        key: "short_term", label: "Short-term storage (days)", type: "days", max: 366,
         includes: "Query logs, trial matches, detailed metrics and feed updates.",
       },
       {
-        key: "feed_checks", label: "Long-term storage (days)", type: "days", max: 366,
+        key: "long_term", label: "Long-term storage (days)", type: "days", max: 366,
         includes: "Feed checks, change summaries and resolved alerts. The clock starts when an alert is resolved.",
       },
     ],
@@ -142,18 +142,12 @@ function applySettingFieldToPatch(
   sectionId: string,
   field: SectionField,
   edit: Change,
-  retentionKeys: string[],
 ) {
   if (field.type === "duration") validateDurationEdit(edit);
   const value = parseSettingPatchValue(edit, field.type);
   patch[sectionId] ??= {};
   const group = patch[sectionId];
-  // Keep feed checks, raw downloads and DNSSEC results retention independent.
-  if (sectionId === "retention" && field.key === "query_logs") {
-    for (const key of retentionKeys) {
-      if (key !== "feed_checks" && key !== "raw_downloads_previous" && key !== "dnssec_results") group[key] = value;
-    }
-  } else if (field.key === "audit.enabled") {
+  if (field.key === "audit.enabled") {
     group.audit = { enabled: value };
   } else {
     group[field.key] = value;
@@ -163,7 +157,6 @@ function applySettingFieldToPatch(
 function buildSettingsPatch(
   sections: { id: string; fields: SectionField[] }[],
   edits: Record<string, Change>,
-  retentionKeys: string[],
   crosscheckEnabled: boolean | undefined,
 ) {
   const patch: Record<string, Record<string, unknown>> = {};
@@ -171,7 +164,7 @@ function buildSettingsPatch(
     for (const field of fields) {
       const edit = edits[field.path];
       if (edit === undefined || field.path === "resolver") continue;
-      applySettingFieldToPatch(patch, id, field, edit, retentionKeys);
+      applySettingFieldToPatch(patch, id, field, edit);
     }
   }
   if (!crosscheckEnabled && patch.crosscheck) patch.crosscheck.group = null;
@@ -332,7 +325,7 @@ export function SystemSettings({ ctx, section }: { ctx: Omit<DetailProps, "nameD
   }
   function apply() {
     validateGroupSelections();
-    const patch = buildSettingsPatch(sections, edits, Object.keys(settings.retention ?? {}), enabled);
+    const patch = buildSettingsPatch(sections, edits, enabled);
     demo.saveSettings(patch, safety, edits.resolver as string | null | undefined);
     setEdits({});
     changed("Changes saved");

@@ -1329,7 +1329,7 @@ async fn process_snapshot(
     let mut metrics = Vec::new();
     // Work due longer ago than the log retention window is dropped and counted, once the wall
     // clock can say so (README §2 Clocks).
-    let window = state.settings().retention.query_logs.as_duration();
+    let window = state.settings().retention.short_term.as_duration();
     let old = crate::queues::expiry_cutoff(now, window);
     let synced = state.clock.synced();
     let stale_need = synced && ctx.need.as_ref().is_some_and(|n| n.due_at < old);
@@ -1620,10 +1620,10 @@ async fn process_snapshot(
                 };
                 let (pid, nm) = (provider.to_string(), name.to_string());
                 let detail = detail.map(|d| (*d).clone());
-                let block_window = state.settings().retention.lookup_blocks.as_duration();
+                let block_window = state.settings().retention.short_term.as_duration();
                 let obtained_at = obtained_at.min(state.clock.now());
                 let (me, m2) = (state.alerts.clone(), model.clone());
-                let query_window = state.settings().retention.query_logs.as_duration();
+                let query_window = state.settings().retention.short_term.as_duration();
                 let answer_claim = snapshot.clone();
                 let decision_clock = state.clock.clone();
                 let lookups = state.lookups.clone();

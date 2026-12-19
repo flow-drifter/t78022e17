@@ -811,11 +811,11 @@ fn spawn_pruner(state: crate::state::SharedState) {
     });
 }
 
-/// Deletes metrics older than `retention.metrics`, keeping each series' newest older row (with
+/// Deletes metrics older than `retention.short_term`, keeping each series' newest older row (with
 /// the sample it was stored with, and each edge's newest older sample) as the baseline of the
-/// window's first interval (storage.md §4). A series with no value left in the window has no
+/// window's first interval. A series with no value left in the window has no
 /// first interval to need a baseline for: it goes with its rows, which frees its room in its
-/// edge's share (README §2, capped shares; a later value creates it again). Clock-gated like
+/// edge's capped share (a later value creates it again). Clock-gated like
 /// every retention delete (it runs inside the retention job).
 pub struct MetricsRetention {
     metrics_db: crate::db::Db,
@@ -846,7 +846,7 @@ impl RetentionHook for MetricsRetention {
 
     fn step<'a>(&'a self, cx: &'a crate::retention::RetentionCx) -> BoxFuture<'a, anyhow::Result<Step>> {
         Box::pin(async move {
-            let window = cx.settings.retention.metrics.as_duration();
+            let window = cx.settings.retention.short_term.as_duration();
             let cutoff = crate::util::window_start(cx.clock.now(), window).as_millisecond();
             let cache = self.series.clone();
             let n = self
@@ -997,7 +997,7 @@ mod tests {
     }
 
     /// #279: the metrics hook ages series out on core's clock: a series whose only value is at
-    /// core's time stays until that clock passes `retention.metrics`, then goes.
+    /// core's time stays until that clock passes `retention.short_term`, then goes.
     #[tokio::test]
     async fn metrics_retention_follows_core_clock() {
         use crate::retention::{RetentionCx, RetentionHook};
@@ -1037,7 +1037,7 @@ mod tests {
             .await
             .unwrap()
         };
-        let window = cx.settings.retention.metrics.as_duration();
+        let window = cx.settings.retention.short_term.as_duration();
         time.advance(window - std::time::Duration::from_secs(60));
         while hook.step(&cx).await.unwrap() == Step::More {}
         assert_eq!(left().await, 1, "kept inside the window on core's clock");

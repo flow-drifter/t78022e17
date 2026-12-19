@@ -759,6 +759,10 @@ pub struct ServiceUrls {
     pub downloads_http: Option<String>,
     /// The metrics export (`…/metrics`), when `metrics.enabled` is set.
     pub metrics: Option<String>,
+    /// The edge API / gateway enrolment address (`https://<ip>:<port>`), where edges connect
+    /// and pin Core's fingerprint (null when bound to a wildcard address, the console was reached
+    /// by hostname, and no literal IP is configured in `web.addresses`).
+    pub edge_api: Option<String>,
 }
 
 /// [`ServiceUrls`] for a browser that reached the administration port at `authority` (its
@@ -814,6 +818,30 @@ pub fn service_urls(state: &SharedState, authority: Option<&str>, tls: bool) -> 
             |u| u.trim_end_matches('/').to_owned(),
         )
     };
+    let edge_api_url = |at: SocketAddr| -> Option<String> {
+        let usable = |ip: IpAddr| {
+            !picket_api::is_unspecified(ip) && !ip.is_loopback() && (at.ip().is_ipv6() || ip.is_ipv4())
+        };
+        let ip = if !picket_api::is_unspecified(at.ip()) {
+            Some(at.ip())
+        } else if let Ok(ip) = host.parse::<IpAddr>()
+            && usable(ip)
+        {
+            Some(ip)
+        } else {
+            settings
+                .web
+                .addresses
+                .iter()
+                .filter_map(|raw| raw.parse::<IpAddr>().ok())
+                .find(|ip| usable(*ip))
+        }?;
+        let literal = match ip {
+            IpAddr::V6(v6) => format!("[{v6}]"),
+            v4 => v4.to_string(),
+        };
+        Some(format!("https://{literal}:{}", at.port()))
+    };
     ServiceUrls {
         downloads: Some(downloads(by_name.as_ref())),
         root: Some(downloads(by_name.as_ref().filter(|n| **n == host))),
@@ -821,6 +849,7 @@ pub fn service_urls(state: &SharedState, authority: Option<&str>, tls: bool) -> 
         metrics: running
             .metrics
             .map(|a| format!("{}/metrics", url(scheme, a, by_name.as_ref()))),
+        edge_api: state.edge_api.get().and_then(|a| edge_api_url(*a)),
     }
 }
 

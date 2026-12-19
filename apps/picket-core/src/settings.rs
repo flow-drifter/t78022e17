@@ -56,20 +56,9 @@ pub const KEYS: &[&str] = &[
     "edge_dns.doh_port",
     "firewall.grace_s",
     "lanca.zones",
-    "retention.query_logs",
-    "retention.metrics",
-    "retention.bundle_versions",
-    "retention.raw_downloads",
+    "retention.short_term",
+    "retention.long_term",
     "retention.raw_downloads_previous",
-    "retention.feed_entries",
-    "retention.feed_runs",
-    "retention.feed_checks",
-    "retention.lookup_blocks",
-    "retention.dnssec_results",
-    "retention.temp_allows",
-    "retention.config_changes",
-    "retention.edge_events",
-    "retention.safety_findings",
     "resolver",
     "feeds.max_download_mib",
     "feeds.max_per_provider",
@@ -372,53 +361,31 @@ impl Default for LancaSettings {
     }
 }
 
-/// Retention windows per data class (default 72 h, feed checks 60 days).
+/// Shared short-term and long-term retention windows (defaults 72h and 60d), plus the
+/// per-feed count limit for previous raw downloads (kept separate from time windows).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct RetentionSettings {
-    /// Query logs, attribution and would-blocks; also published configs, tombstones and edge spools.
-    pub query_logs: DurationStr,
-    pub metrics: DurationStr,
-    /// Bundle and verdict-set versions after the last edge stopped using them.
-    pub bundle_versions: DurationStr,
-    /// How long a feed's earlier downloads may be kept. The download its entries were last
-    /// read from is always kept.
-    pub raw_downloads: DurationStr,
-    /// The most earlier downloads kept per feed (0 to 64), the newest first.
+    /// Short-term history (default 72h): query logs, edge spools, trial matches, metrics,
+    /// superseded bundle and verdict-set versions, feed runs, closed feed entries, earlier raw
+    /// downloads, lookup blocks, DNSSEC results, ended temporary allows and expired grants,
+    /// configuration changes, edge events, UniFi topology and resolved safety findings.
+    pub short_term: DurationStr,
+    /// Long-term history (default 60d): feed provider checks, feed checks, feed change
+    /// summaries and resolved alerts (aged from resolution time).
+    pub long_term: DurationStr,
+    /// The most earlier raw downloads kept per feed (0 to 64), the newest first. The download
+    /// its entries were last read from is always kept.
     #[schemars(range(max = 64))]
     pub raw_downloads_previous: u32,
-    /// Feed entries a run removed: how long a moment in the past can still be explained.
-    pub feed_entries: DurationStr,
-    pub feed_runs: DurationStr,
-    /// Feed checks and changes.
-    pub feed_checks: DurationStr,
-    pub lookup_blocks: DurationStr,
-    pub dnssec_results: DurationStr,
-    pub temp_allows: DurationStr,
-    pub config_changes: DurationStr,
-    pub edge_events: DurationStr,
-    /// Resolved list safety findings and policy drops.
-    pub safety_findings: DurationStr,
 }
 
 impl Default for RetentionSettings {
     fn default() -> Self {
-        let d = DurationStr::hours(72);
         Self {
-            query_logs: d,
-            metrics: d,
-            bundle_versions: d,
-            raw_downloads: d,
+            short_term: DurationStr::hours(72),
+            long_term: DurationStr::days(60),
             raw_downloads_previous: 2,
-            feed_entries: d,
-            feed_runs: d,
-            feed_checks: DurationStr::days(60),
-            lookup_blocks: d,
-            dnssec_results: d,
-            temp_allows: d,
-            config_changes: d,
-            edge_events: d,
-            safety_findings: d,
         }
     }
 }
@@ -1154,19 +1121,8 @@ pub fn validate(s: &Settings) -> Vec<SettingIssue> {
     }
     let r = &s.retention;
     for (k, d) in [
-        ("retention.query_logs", r.query_logs),
-        ("retention.metrics", r.metrics),
-        ("retention.bundle_versions", r.bundle_versions),
-        ("retention.raw_downloads", r.raw_downloads),
-        ("retention.feed_entries", r.feed_entries),
-        ("retention.feed_runs", r.feed_runs),
-        ("retention.feed_checks", r.feed_checks),
-        ("retention.lookup_blocks", r.lookup_blocks),
-        ("retention.dnssec_results", r.dnssec_results),
-        ("retention.temp_allows", r.temp_allows),
-        ("retention.config_changes", r.config_changes),
-        ("retention.edge_events", r.edge_events),
-        ("retention.safety_findings", r.safety_findings),
+        ("retention.short_term", r.short_term),
+        ("retention.long_term", r.long_term),
     ] {
         if d.as_secs() < 3600 || d.as_secs() > 366 * 86_400 {
             err(k, "a retention window must be between 1h and 366d".into());
@@ -1336,8 +1292,9 @@ mod tests {
         assert_eq!(s.web.port, 8443);
         assert_eq!(s.edge_api.port, 7443);
         assert_eq!(s.lanca.zones, vec!["home.arpa"]);
-        assert_eq!(s.retention.query_logs.as_secs(), 72 * 3600);
-        assert_eq!(s.retention.feed_checks.as_secs(), 60 * 86_400);
+        assert_eq!(s.retention.short_term.as_secs(), 72 * 3600);
+        assert_eq!(s.retention.long_term.as_secs(), 60 * 86_400);
+        assert_eq!(s.retention.raw_downloads_previous, 2);
         assert!(!s.crosscheck.enabled);
         assert!(validate(&s).is_empty(), "{:?}", validate(&s));
         let v = serde_json::to_value(&s).unwrap();
@@ -1583,7 +1540,7 @@ mod tests {
         let mut c = c;
         let (s, rows) = Snapshot::default()
             .patched(
-                &serde_json::json!({"retention": {"query_logs": "48h", "temp_allows": "48h"}}),
+                &serde_json::json!({"retention": {"short_term": "48h", "long_term": "30d"}}),
                 false,
             )
             .unwrap();
@@ -1596,17 +1553,14 @@ mod tests {
         let loaded = load(&c).unwrap();
         assert_eq!(loaded, s);
         c.execute(
-            "UPDATE settings SET value_json = '\"bogus\"' WHERE key = 'retention.query_logs'",
+            "UPDATE settings SET value_json = '\"bogus\"' WHERE key = 'retention.short_term'",
             [],
         )
         .unwrap();
         let loaded = load(&c).unwrap();
-        assert_eq!(loaded.retention.query_logs.as_secs(), 72 * 3600);
-        assert_eq!(loaded.retention.temp_allows.as_secs(), 48 * 3600);
-        assert_eq!(
-            loaded.stored,
-            BTreeSet::from(["retention.temp_allows".to_string()])
-        );
+        assert_eq!(loaded.retention.short_term.as_secs(), 72 * 3600);
+        assert_eq!(loaded.retention.long_term.as_secs(), 30 * 86_400);
+        assert_eq!(loaded.stored, BTreeSet::from(["retention.long_term".to_string()]));
     }
 
     /// The version follows the values and the stored keys' names, not a stored value's spelling.
@@ -1616,13 +1570,13 @@ mod tests {
         let inherited = Snapshot::default();
         let pinned = patch(
             &inherited,
-            serde_json::json!({"retention": {"query_logs": "72h"}}),
+            serde_json::json!({"retention": {"short_term": "72h"}}),
         );
         assert_eq!(pinned.settings, inherited.settings);
         assert_ne!(pinned.version(), inherited.version());
-        let respelled = patch(&pinned, serde_json::json!({"retention": {"query_logs": "3d"}}));
+        let respelled = patch(&pinned, serde_json::json!({"retention": {"short_term": "3d"}}));
         assert_eq!(respelled.version(), pinned.version());
-        let unpinned = patch(&pinned, serde_json::json!({"retention": {"query_logs": null}}));
+        let unpinned = patch(&pinned, serde_json::json!({"retention": {"short_term": null}}));
         assert_eq!(unpinned.version(), inherited.version());
     }
 

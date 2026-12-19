@@ -1271,7 +1271,7 @@ impl crate::retention::RetentionHook for VerdictRetention {
         cx: &'a crate::retention::RetentionCx,
     ) -> crate::scheduler::BoxFuture<'a, anyhow::Result<crate::scheduler::Step>> {
         Box::pin(async move {
-            let window = cx.settings.retention.query_logs.as_duration();
+            let window = cx.settings.retention.short_term.as_duration();
             let now = cx.clock.now();
             let cutoff = crate::util::window_start(now, window);
             let day_cut = crate::util::day_key(&(now - jiff::SignedDuration::from_hours(24 * 2)));

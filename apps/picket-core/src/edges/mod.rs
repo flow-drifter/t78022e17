@@ -307,7 +307,7 @@ impl crate::retention::RetentionHook for EdgesRetention {
         cx: &'a crate::retention::RetentionCx,
     ) -> crate::scheduler::BoxFuture<'a, anyhow::Result<crate::scheduler::Step>> {
         Box::pin(async move {
-            let window = cx.settings.retention.query_logs.as_duration();
+            let window = cx.settings.retention.short_term.as_duration();
             let cutoff_at = crate::util::window_start(cx.clock.now(), window);
             let cutoff = crate::util::ts(&cutoff_at);
             let unifi_cutoff = crate::util::ts(&crate::util::window_start(
@@ -332,7 +332,7 @@ impl crate::retention::RetentionHook for EdgesRetention {
                     let tx = c.transaction()?;
                     // Expire activation windows once both their boundary (`closed_at`, or
                     // `started_at` for an open window whose close event was lost) and their newest
-                    // retained query record have passed `query_logs` retention (#153 §4).
+                    // retained query record have passed `retention.short_term`.
                     tx.execute(
                         "DELETE FROM activation_windows
                          WHERE max(coalesce(closed_at, started_at), coalesce(last_query_at, started_at)) < ?1",

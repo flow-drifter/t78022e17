@@ -56,7 +56,7 @@ describe("the demo's profiles and edges (#71)", () => {
     expect(view.provenance["cache.size_mib"]?.source).toBe("override");
     // Its other cache settings stay, from the defaults.
     expect(view.effective.cache).toMatchObject({ size_mib: 8, stale_ttl_s: 30, stale_max_s: 86_400, prefetch_min_hits: 3 });
-    expect(request("PUT", "/settings", { retention: { query_logs: "2d" } }).status).toBe(200);
+    expect(request("PUT", "/settings", { retention: { short_term: "2d" } }).status).toBe(200);
     expect(((request("GET", `/edges/${id}`).body as Rec).logging as Rec).retention_h).toBe(48);
     expect(((request("GET", `/edges/${id}/resolved`).body as View).effective.logging as Rec).retention_h).toBe(48);
     expect(request("PUT", "/settings", { web: null }).status).toBe(422);
@@ -71,7 +71,7 @@ describe("the demo's profiles and edges (#71)", () => {
     const { state, request } = demo();
     const e = state.edges[0]!.def;
     const id = e.id ?? "";
-    expect(request("PUT", "/settings", { retention: { query_logs: "2d" } }).status).toBe(200);
+    expect(request("PUT", "/settings", { retention: { short_term: "2d" } }).status).toBe(200);
     const draft = request("POST", "/edge-drafts/resolve", { logging: { retention_h: 5 } }).body as View;
     expect((draft.effective.logging as Rec).retention_h).toBe(48);
     const put = request("PUT", `/edges/${id}`, { name: e.name, key: e.key, limits: { client_qps: 50 } });
@@ -86,7 +86,7 @@ describe("the demo's profiles and edges (#71)", () => {
   it("follow core's durations for the log retention, approve an edge with the default budget", () => {
     const { state, request } = demo();
     for (const [retention, hours] of [["1w", 168], ["1d12h", 36]] as const) {
-      expect(request("PUT", "/settings", { retention: { query_logs: retention } }).status).toBe(200);
+      expect(request("PUT", "/settings", { retention: { short_term: retention } }).status).toBe(200);
       expect(((request("POST", "/edge-drafts/resolve", {}).body as View).effective.logging as Rec).retention_h).toBe(hours);
       const e = state.edges[0]!.def;
       expect(((request("GET", `/edges/${e.id ?? ""}`).body as Rec).logging as Rec).retention_h).toBe(hours);

@@ -575,7 +575,7 @@ pub async fn prune_progress(
     store: &super::LogStore,
     now: Timestamp,
 ) -> anyhow::Result<()> {
-    let window = settings.retention.query_logs.as_duration();
+    let window = settings.retention.short_term.as_duration();
     let cutoff = crate::util::window_start(now, window);
     let store = store.clone();
     db.write(move |c| {

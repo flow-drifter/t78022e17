@@ -88,12 +88,14 @@ pub struct ControllerView {
     pub updated_at: String,
 }
 
-fn controller_view(c: &Controller, model: &Model) -> ControllerView {
+fn controller_view(c: &Controller, model: &Model, secrets: &BTreeMap<String, bool>) -> ControllerView {
+    let api_key_set = model.secrets.get(&c.api_key_secret).is_some_and(|s| s.has_value)
+        || secrets.get(&c.api_key_secret).copied().unwrap_or(false);
     ControllerView {
         edge: c.edge.clone(),
         url: c.url.clone(),
         api_key_secret: c.api_key_secret.clone(),
-        api_key_set: model.secrets.get(&c.api_key_secret).is_some_and(|s| s.has_value),
+        api_key_set,
         generation: c.generation.clone(),
         trust_store: c.trust_store.clone(),
         pin_sha256: c.pin_sha256.clone(),
@@ -103,8 +105,29 @@ fn controller_view(c: &Controller, model: &Model) -> ControllerView {
     }
 }
 
+async fn external_secret_presence(s: &SharedState) -> CoreResult<BTreeMap<String, bool>> {
+    Ok(s.config
+        .secret_sources()
+        .list_external()
+        .await?
+        .into_iter()
+        .map(|e| (e.name, e.has_value))
+        .collect())
+}
+
 /// Checks `edge`'s controller body against `model`.
 pub fn check_controller(edge: &str, b: &ControllerBody, model: &Model, now: &str) -> CoreResult<Controller> {
+    check_controller_with_secrets(edge, b, model, &BTreeMap::new(), now)
+}
+
+/// Checks `edge`'s controller body against `model` and any external secret sources.
+fn check_controller_with_secrets(
+    edge: &str,
+    b: &ControllerBody,
+    model: &Model,
+    secrets: &BTreeMap<String, bool>,
+    now: &str,
+) -> CoreResult<Controller> {
     let bad = |m: String| Err(CoreError::Invalid(m));
     if !model.edges.contains_key(edge) {
         return bad(format!("edge: no edge {edge:?}"));
@@ -124,7 +147,7 @@ pub fn check_controller(edge: &str, b: &ControllerBody, model: &Model, now: &str
         }
         _ => return bad("url: https://<host>[:port], without a path, credentials or query".into()),
     };
-    if !model.secrets.contains_key(&b.api_key_secret) {
+    if !model.secrets.contains_key(&b.api_key_secret) && !secrets.contains_key(&b.api_key_secret) {
         return bad(format!(
             "api_key_secret: no secret {:?} (set it with PUT secrets/{{name}} first)",
             b.api_key_secret
@@ -180,10 +203,13 @@ fn no_controller(edge: &str) -> ApiError {
 
 async fn list_controllers(State(s): State<SharedState>) -> ApiResult<Json<Vec<ControllerView>>> {
     let model = s.config.model().await?;
+    let secrets = external_secret_presence(&s).await?;
     let all =
         s.db.read(|c| store::controllers(c).map_err(CoreError::from))
             .await?;
-    Ok(Json(all.iter().map(|c| controller_view(c, &model)).collect()))
+    Ok(Json(
+        all.iter().map(|c| controller_view(c, &model, &secrets)).collect(),
+    ))
 }
 
 async fn get_controller(
@@ -191,12 +217,13 @@ async fn get_controller(
     ApiPath(edge): ApiPath<String>,
 ) -> ApiResult<Json<ControllerView>> {
     let model = s.config.model().await?;
+    let secrets = external_secret_presence(&s).await?;
     let e = edge.clone();
     let c =
         s.db.read(move |c| store::controller(c, &e).map_err(CoreError::from))
             .await?
             .ok_or_else(|| no_controller(&edge))?;
-    Ok(Json(controller_view(&c, &model)))
+    Ok(Json(controller_view(&c, &model, &secrets)))
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -215,6 +242,8 @@ async fn put_controller(
     let now = crate::util::ts(&now_ts);
     let e = edge.clone();
     let alerts = s.alerts.clone();
+    let secrets = external_secret_presence(&s).await?;
+    let secrets_tx = secrets.clone();
     let (c, model, ch) =
         s.db.write(move |db| {
             let tx = db.transaction()?;
@@ -229,7 +258,7 @@ async fn put_controller(
                     ));
                 }
             }
-            let checked = check_controller(&e, &body, &model, &now)?;
+            let checked = check_controller_with_secrets(&e, &body, &model, &secrets_tx, &now)?;
             let c = store::put_controller(&tx, &checked)?;
             let mut ch = crate::alerts::Changes::default();
             crate::config::trust::reconcile_in(&tx, &alerts, &model, now_ts, &mut ch)?;
@@ -240,7 +269,7 @@ async fn put_controller(
         .await?;
     s.alerts.announce(ch);
     s.edges.publisher.trigger(Some(&edge));
-    Ok(Json(controller_view(&c, &model)))
+    Ok(Json(controller_view(&c, &model, &secrets)))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -388,6 +417,7 @@ fn ts_of(unix: i64) -> String {
 
 async fn status(State(s): State<SharedState>) -> ApiResult<Json<StatusView>> {
     let model = s.config.model().await?;
+    let secrets = external_secret_presence(&s).await?;
     let inputs = super::inputs(&s).await?;
     let edges: Vec<String> = inputs.controllers.keys().cloned().collect();
     let (reads, states, names) =
@@ -452,7 +482,7 @@ async fn status(State(s): State<SharedState>) -> ApiResult<Json<StatusView>> {
             Some(EdgeStatus {
                 edge: def.id.clone(),
                 name: def.name.clone(),
-                controller: controller_view(c, &model),
+                controller: controller_view(c, &model, &secrets),
                 ready: recent_read(c, complete.as_ref(), now).is_ok(),
                 last_read: last.map(read_view),
                 last_complete_read: complete.map(read_view),

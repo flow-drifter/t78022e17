@@ -1502,7 +1502,7 @@ fn add_chain_evidence_in(
 /// Drops items older than the retention window (core.md §8), counting their records `dropped`
 /// (the counts commit with the drop, README §2 Restarts).
 async fn drop_old(state: &SharedState) -> anyhow::Result<()> {
-    let window = state.settings().retention.query_logs.as_duration();
+    let window = state.settings().retention.short_term.as_duration();
     let now = state.clock.now();
     let cutoff = crate::queues::expiry_cutoff(now, window);
     let clock = state.clock.clone();

@@ -1583,3 +1583,123 @@ async fn a_badly_dated_bootstrap_web_certificate_is_reissued_once_the_clock_is_s
         stop.cancel();
     }
 }
+
+/// Explicit same-zone LAN CA rotation (`POST /lanca/rotate`) replaces the root while keeping
+/// the current zones, re-issues Core's managed web certificate and the online edge's DoH
+/// certificate, refuses stale `rotate_from` / `base_version` / unsynchronised clocks, and
+/// rejects empty LAN CA zones even when `web.names` and `edge_dns.name` are empty.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn same_zone_rotation_replaces_root_and_renews_web_and_edge_certs() {
+    let c = common::start_core(None).await; // managed web TLS
+    c.state.clock.pin(true);
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    let d = edge_dirs();
+    let (edge, _id) = approved_edge(&c, &d, "ucg-same-zone").await;
+
+    let root1 = c.state.lanca.load().fingerprint();
+    assert!(eventually(|| async { edge_root(&edge).as_deref() == Some(root1.as_str()) }).await);
+    assert!(eventually(|| async { lan_client_reaches(&c.state, &edge).await.is_ok() }).await);
+    let (_, initial) = get(&c, "/settings").await;
+    let v1 = initial["version"].as_str().unwrap().to_string();
+
+    // Rotate with the same zones (zones omitted).
+    let r = ui(&c, Method::POST, &format!("/lanca/rotate?base_version={v1}"))
+        .json(&json!({"rotate_from": root1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let body: Value = r.json().await.unwrap();
+    let root2 = body["lanca"]["fingerprint"].as_str().unwrap().to_string();
+    assert_ne!(root2, root1, "same-zone rotation issues a new root");
+    assert_eq!(body["settings"]["lanca"]["zones"], json!(["home.arpa"]));
+    assert_eq!(
+        body["stored"], initial["stored"],
+        "same-zone rotation does not change stored setting keys: {body}"
+    );
+
+    // Core's web certificate and both root downloads (/lanca/ca.crt and /lanca/ca.pem) switch.
+    let served = c
+        .state
+        .web_cert
+        .get()
+        .expect("managed web certificate")
+        .0
+        .load_full();
+    assert!(c.state.lanca.load().signed(served.cert[0].as_ref()));
+    let der = common::client()
+        .get(format!("{}/lanca/ca.crt", c.downloads("https")))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(picket_api::ids::cert_fingerprint(&der), root2);
+    let pem = common::client()
+        .get(format!("{}/lanca/ca.pem", c.downloads("https")))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let pem_der = picket_core::identity::pem_to_der(&pem, "CERTIFICATE").unwrap();
+    assert_eq!(picket_api::ids::cert_fingerprint(&pem_der), root2);
+
+    // The online edge re-issues from root2 and LAN clients trusting only root2 reach it.
+    assert!(
+        eventually(|| async { edge_root(&edge).as_deref() == Some(root2.as_str()) }).await,
+        "edge should re-issue from new root"
+    );
+    assert!(
+        eventually(|| async { lan_client_reaches(&c.state, &edge).await.is_ok() }).await,
+        "LAN client trusting only root2 should reach edge"
+    );
+
+    // Stale rotate_from -> 409 lanca_root_changed.
+    let r = ui(&c, Method::POST, "/lanca/rotate")
+        .json(&json!({"rotate_from": root1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+    let err: Value = r.json().await.unwrap();
+    assert_eq!(err["error"]["code"], "lanca_root_changed", "{err}");
+
+    // Stale base_version -> 409 settings_changed.
+    let (st, _) = put_settings(&c, json!({"dnssec": {"max_per_minute": 95}})).await;
+    assert_eq!(st, StatusCode::OK);
+    let r = ui(&c, Method::POST, &format!("/lanca/rotate?base_version={v1}"))
+        .json(&json!({"rotate_from": root2}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+    let err: Value = r.json().await.unwrap();
+    assert_eq!(err["error"]["code"], "settings_changed", "{err}");
+
+    // Unsynchronised clock -> 503.
+    c.state.clock.pin(false);
+    let r = ui(&c, Method::POST, "/lanca/rotate")
+        .json(&json!({"rotate_from": root2}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    c.state.clock.pin(true);
+
+    // Empty LAN CA zones are rejected even with no web.names and no edge_dns.name.
+    let (st, body) = put_settings(&c, json!({"web": {"names": []}, "edge_dns": {"name": ""}})).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let (st, body) = put_settings(&c, json!({"lanca": {"zones": [], "rotate_from": root2}})).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let r = ui(&c, Method::POST, "/lanca/rotate")
+        .json(&json!({"rotate_from": root2, "zones": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    edge.shutdown().await;
+}

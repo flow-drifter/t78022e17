@@ -179,7 +179,7 @@ async fn the_journal_lists_one_objects_changes() {
     )
     .await;
     assert!(page["items"].as_array().unwrap().is_empty(), "{page}");
-    // The journal keeps `retention.config_changes` (72 h): a range from before is clipped, one
+    // The journal keeps `retention.short_term` (default 72 h): a range from before is clipped, one
     // wholly before it is refused with the instant it holds from.
     let now = jiff::Timestamp::now();
     let (st, page) = get(
@@ -382,7 +382,7 @@ async fn a_settings_save_says_what_it_sets_in_motion() {
     assert_eq!(st, StatusCode::CREATED, "{out}");
     let revision = out["effects"]["revision"].as_i64().expect("a revision");
     let path = format!("/edges/{}/status", edge.id);
-    let body = json!({"retention": {"query_logs": "48h"}});
+    let body = json!({"retention": {"short_term": "48h"}});
     let (st, out) = send(&c, Method::PUT, "/settings", body).await;
     assert_eq!(st, StatusCode::OK, "{out}");
     let effects = &out["effects"];
@@ -1250,7 +1250,7 @@ async fn a_revoked_grant_stays_revoked_past_temp_allow_retention() {
                "ttl": {"min": 30, "max": 120}, "temporary_allows": {"self_service": true, "max_duration": max}})
     };
     let r = ui(c, Method::PUT, "/settings")
-        .json(&json!({"retention": {"temp_allows": "1d"}}))
+        .json(&json!({"retention": {"short_term": "1d"}}))
         .send()
         .await
         .unwrap();

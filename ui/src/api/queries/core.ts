@@ -7,7 +7,20 @@ import { ApiError } from "../errors";
 import { noteSessionView, session } from "../session";
 import { DEFAULT_DOWNLOAD_MIB, type DownloadCap } from "@/lib/import-file";
 import { fetchAllPages } from "../entities";
-import type { AccountPreferences, AccountView, Issue, Page, SecretView, SettingsView } from "../types";
+import type {
+  AccountPreferences,
+  AccountView,
+  Issue,
+  Page,
+  QueueStatus,
+  RecoveryView,
+  RefEntityKind,
+  References,
+  SecretMeta,
+  SecretValue,
+  SecretView,
+  SettingsView,
+} from "../types";
 import { qk, READ_ON_OPEN } from "./keys";
 import { serialised } from "./entities";
 import {
@@ -248,46 +261,152 @@ export class RotationAnswerLost extends Error {
 }
 
 /**
- * Rotates the LAN CA (core.md §11; PUT settings, core c58ba80): `{lanca: {zones, rotate_from}}`
- * alone, `rotate_from` the root the admin decided on, in the settings' write queue. Core's `409`
- * says by its code why: `lanca_root_changed` when that root is no longer the current one
- * (`StaleRoot`, with the settings read again); since #160 no rotation waits for a previous root.
- * An answer lost after core may have committed is `RotationAnswerLost` with the
- * settings read again. Resolves to core's answer, the settings view (a root that is still `from`
- * means core kept it: the zones were the ones it has).
+ * Rotates the LAN CA (`POST /lanca/rotate`): replaces the root with optional new `zones` (omit
+ * `zones` to keep the current zones while issuing a new root), `from` naming the root the admin
+ * decided on, in the settings' write queue. Core's `409` says by its code why:
+ * `lanca_root_changed` when that root is no longer the current one (`StaleRoot`), or
+ * `settings_changed` when `baseVersion` is stale (`StaleSettings`). An answer lost after core
+ * may have committed is `RotationAnswerLost` with the settings read again.
  */
 export function useRotateLanca() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ zones, from }: { zones: string[]; from: string }) =>
+    mutationFn: ({ zones, from, baseVersion }: { zones?: string[]; from: string; baseVersion?: string }) =>
       serialised("settings", async () => {
         let lost: ApiError;
         try {
-          const view = await request<Partial<SettingsView> | undefined>("PUT", "/settings", { body: { lanca: { zones, rotate_from: from } } });
+          const body = zones === undefined ? { rotate_from: from } : { rotate_from: from, zones };
+          const view = await request<Partial<SettingsView> | undefined>("POST", "/lanca/rotate", {
+            body,
+            query: baseVersion === undefined ? undefined : { base_version: baseVersion },
+          });
           if (typeof view?.lanca?.fingerprint === "string") return view as SettingsView;
           lost = new ApiError(200, "no_view", "Core's answer didn't carry the settings.");
         } catch (e) {
-          if (e instanceof ApiError && e.status === 409 && e.code === LANCA_ROOT_CHANGED) throw new StaleRoot(e, await fetchSettings().catch(() => null));
+          if (e instanceof ApiError && e.status === 409 && e.code === LANCA_ROOT_CHANGED) {
+            throw new StaleRoot(e, await fetchSettings().catch(() => null));
+          }
+          if (e instanceof ApiError && e.status === 409 && e.code === SETTINGS_CHANGED) {
+            throw new StaleSettings(e, await fetchSettings().catch(() => null));
+          }
           if (!answerLost(e)) throw e;
           lost = e as ApiError;
         }
         throw new RotationAnswerLost(lost, await fetchSettings().catch(() => null));
       }),
-    // Core answers with the settings view on the new root: the page has it at once. Core sends
-    // its `lanca rotated` event before this answer, so the settings read that event causes can show
-    // the new root while the request is out (the LAN CA form says nothing of a moved root then).
-    // The same for the settings read after a lost answer.
+    // Core answers with the settings view on the new root: the page has it at once.
     onSuccess: (view) => qc.setQueryData(qk.settings, view),
     onError: (e) => {
       if (e instanceof RotationAnswerLost && e.now) qc.setQueryData(qk.settings, e.now);
-      // The root core has now, at once: the form names it with the refusal.
       if (e instanceof StaleRoot && e.current) qc.setQueryData(qk.settings, e.current);
+      if (e instanceof StaleSettings && e.current) qc.setQueryData(qk.settings, e.current);
     },
     onSettled: () => {
       void qc.invalidateQueries({ queryKey: qk.settings });
       void qc.invalidateQueries({ queryKey: qk.issues });
       void qc.invalidateQueries({ queryKey: qk.identity });
     },
+  });
+}
+
+/** Instance recovery state and recent recovery operations (`GET instance/recovery`). */
+export function useInstanceRecovery(
+  opts: {
+    enabled?: boolean;
+    refetchInterval?: number | false | ((data: RecoveryView | undefined) => number | false);
+  } = {},
+) {
+  const interval = opts.refetchInterval;
+  return useQuery({
+    queryKey: qk.recovery,
+    queryFn: ({ signal }) => request<RecoveryView>("GET", "/instance/recovery", { signal }),
+    enabled: opts.enabled ?? true,
+    refetchInterval: typeof interval === "function" ? (q) => interval(q.state.data) : interval,
+  });
+}
+
+/** What uses a configuration object and what it uses (`GET references?kind&id`). */
+export function useReferences(kind: RefEntityKind, id: string | undefined, enabled = true) {
+  return useQuery({
+    queryKey: qk.references(kind, id ?? ""),
+    queryFn: ({ signal }) =>
+      request<References>("GET", "/references", { query: { kind, id: id ?? "" }, signal }),
+    enabled: enabled && Boolean(id),
+  });
+}
+
+/** Core's `409` code for `PUT secrets/{name}?revision=...` when the secret rotated or was deleted. */
+export const SECRET_CHANGED = "secret_changed";
+
+/** A secret write refused because the secret changed or was deleted since it was read. */
+export class StaleSecret extends Error {
+  constructor(readonly refusal: ApiError) {
+    super(refusal.message);
+  }
+}
+
+/** Creates, rotates, or renames a local secret (`PUT secrets/{name}`). */
+export function useSaveSecret() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      name,
+      createOnly,
+      revision,
+      ...body
+    }: { name: string; createOnly?: boolean; revision?: string } & SecretValue) =>
+      serialised(`secret/${name}`, async () => {
+        const query: Record<string, string | boolean> = {};
+        if (createOnly) query.create_only = true;
+        if (revision !== undefined) query.revision = revision;
+        try {
+          return await request<SecretMeta>("PUT", `/secrets/${encodeURIComponent(name)}`, {
+            body,
+            query: Object.keys(query).length > 0 ? query : undefined,
+          });
+        } catch (e) {
+          if (e instanceof ApiError && e.status === 409 && e.code === SECRET_CHANGED) {
+            throw new StaleSecret(e);
+          }
+          throw e;
+        }
+      }),
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: qk.secrets });
+      void qc.invalidateQueries({ queryKey: ["references"] });
+      void qc.invalidateQueries({ queryKey: ["unifi"] });
+      void qc.invalidateQueries({ queryKey: qk.issues });
+      void qc.invalidateQueries({ queryKey: qk.config("proxies") });
+      void qc.invalidateQueries({ queryKey: qk.config("sqs-queues") });
+    },
+  });
+}
+
+/** Deletes a local secret (`DELETE secrets/{name}`). */
+export function useDeleteSecret() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (name: string) =>
+      serialised(`secret/${name}`, () =>
+        request<undefined>("DELETE", `/secrets/${encodeURIComponent(name)}`),
+      ),
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: qk.secrets });
+      void qc.invalidateQueries({ queryKey: ["references"] });
+      void qc.invalidateQueries({ queryKey: ["unifi"] });
+      void qc.invalidateQueries({ queryKey: qk.issues });
+    },
+  });
+}
+
+/** Live poll status for one SQS queue (`GET sqs-queues/{id}/status`). */
+export function useSqsQueueStatus(id: string | undefined, enabled = true) {
+  return useQuery({
+    queryKey: qk.sqsQueueStatus(id ?? ""),
+    queryFn: ({ signal }) =>
+      request<QueueStatus>("GET", `/sqs-queues/${encodeURIComponent(id ?? "")}/status`, { signal }),
+    enabled: enabled && Boolean(id),
+    refetchInterval: 30_000,
   });
 }
 

@@ -1,0 +1,379 @@
+import { useState, type ReactNode } from "react";
+import { AlertTriangle, Trash2 } from "lucide-react";
+import { errorMessage } from "@/api/errors";
+import { useReferences } from "@/api/queries/core";
+import type { Alert, RefEntityKind, RefItem, References, SecretView, TrustStoreDef } from "@/api/types";
+import { escapeControl } from "@/lib/text";
+import { icons } from "../../console/icons";
+import { AlertIcon, LinkRow, Note, Section, State, UnavailableAction } from "../../console/primitives";
+import type { Go, Page } from "../../console/routes";
+import { mapWriteError } from "./write-feedback";
+
+export { liveListCount as liveCountText, shouldSelectLiveRow } from "./helpers";
+
+const KIND_PAGE: Record<RefEntityKind, Page> = {
+  edge: "unifi",
+  profile: "profiles",
+  upstream: "upstreams",
+  upstream_group: "groups",
+  proxy: "proxies",
+  sqs_queue: "queues",
+  trust_store: "stores",
+  forward_zone: "zones",
+  feed_provider: "providers",
+  feed: "feeds",
+  bundle: "bundles",
+  lookup_provider: "lookups",
+  secret: "secrets",
+  settings: "settings",
+};
+
+const KIND_LABEL: Record<RefEntityKind, string> = {
+  edge: "Gateway",
+  profile: "Profile",
+  upstream: "Upstream",
+  upstream_group: "Upstream group",
+  proxy: "Proxy",
+  sqs_queue: "SQS queue",
+  trust_store: "Trust store",
+  forward_zone: "Forward zone",
+  feed_provider: "Feed provider",
+  feed: "Feed",
+  bundle: "Bundle",
+  lookup_provider: "Lookup provider",
+  secret: "Secret",
+  settings: "Settings",
+};
+
+export function refKindLabel(kind: RefEntityKind): string {
+  return KIND_LABEL[kind];
+}
+
+export function secretDisplayName(secret: Pick<SecretView, "name" | "display_name">): string {
+  return secret.display_name?.trim() ? secret.display_name : secret.name;
+}
+
+export function alertDetailString(alert: Alert, key: string): string | undefined {
+  if (!alert.details || typeof alert.details !== "object" || Array.isArray(alert.details)) return undefined;
+  const val = (alert.details as Record<string, unknown>)[key];
+  return typeof val === "string" ? val : undefined;
+}
+
+function refRowMeta(item: RefItem): ReactNode {
+  const kind = refKindLabel(item.kind);
+  const role = item.field ? `${kind} · ${item.field}` : kind;
+  if (!item.exists) {
+    return (
+      <State tone="red">
+        <AlertTriangle size={12} aria-hidden /> Missing ({role})
+      </State>
+    );
+  }
+  return role;
+}
+
+function RefList({
+  title,
+  items,
+  emptyText,
+  go,
+}: {
+  title: string;
+  items: readonly RefItem[];
+  emptyText: string;
+  go: Go;
+}) {
+  return (
+    <Section title={title}>
+      {items.length === 0 ? (
+        <p>{emptyText}</p>
+      ) : (
+        items.map((item) => {
+          const page = KIND_PAGE[item.kind];
+          const Icon = icons[page];
+          const label = escapeControl(item.name || item.id);
+          const targetId = item.kind === "settings" ? undefined : item.id;
+          return (
+            <LinkRow
+              key={`${item.kind}:${item.id}:${item.field}:${item.role}`}
+              go={go}
+              page={page}
+              id={targetId}
+              label={label}
+              meta={refRowMeta(item)}
+              icon={<Icon size={16} />}
+            />
+          );
+        })
+      )}
+    </Section>
+  );
+}
+
+export function LiveReferences({
+  kind,
+  id,
+  go,
+  showUses = true,
+  emptyUsedBy = "Not referenced by any saved resource.",
+}: {
+  kind: RefEntityKind;
+  id: string;
+  go: Go;
+  showUses?: boolean;
+  emptyUsedBy?: string;
+}) {
+  const query = useReferences(kind, id);
+  if (query.isPending) {
+    return (
+      <Section title="Used by">
+        <p>Checking references…</p>
+      </Section>
+    );
+  }
+  if (query.isError && !query.data) {
+    return (
+      <Section title="Used by">
+        <Note
+          severity="warning"
+          title="Could not check references"
+          action={
+            <button type="button" className="text-link" onClick={() => void query.refetch()}>
+              Retry
+            </button>
+          }
+        >
+          <p>{errorMessage(query.error)}</p>
+        </Note>
+      </Section>
+    );
+  }
+  const refs = query.data;
+  const missingUses = refs.uses.filter((u) => !u.exists);
+  return (
+    <>
+      {missingUses.length > 0 && (
+        <Note severity="warning" title="Missing referenced resource">
+          <p>
+            This configuration points to{" "}
+            {missingUses.map((u) => `${refKindLabel(u.kind).toLowerCase()} "${escapeControl(u.id)}"`).join(", ")}{" "}
+            which does not currently exist in Core.
+          </p>
+        </Note>
+      )}
+      <RefList title="Used by" items={refs.used_by} emptyText={emptyUsedBy} go={go} />
+      {showUses && refs.uses.length > 0 && (
+        <RefList title="Uses" items={refs.uses} emptyText="No dependencies." go={go} />
+      )}
+    </>
+  );
+}
+
+export function ResourceAlertsSection({
+  alerts,
+  go,
+  title = "Operational alerts",
+}: {
+  alerts: readonly Alert[];
+  go: Go;
+  title?: string;
+}) {
+  if (alerts.length === 0) return null;
+  return (
+    <Section title={title}>
+      {alerts.map((alert) => {
+        const severity = alert.severity === "critical" || alert.severity === "warning" ? alert.severity : "info";
+        return (
+          <LinkRow
+            key={alert.id}
+            go={go}
+            page="alerts"
+            id={String(alert.id)}
+            label={escapeControl(alert.title)}
+            meta={escapeControl(alert.kind)}
+            icon={<AlertIcon severity={severity} state={alert.state} size={16} />}
+          />
+        );
+      })}
+    </Section>
+  );
+}
+
+function summarizeUsers(usedBy: readonly RefItem[]): string {
+  const labels = usedBy.slice(0, 3).map((u) => `${refKindLabel(u.kind)} "${u.name || u.id}"`);
+  const extra = usedBy.length > 3 ? ` and ${usedBy.length - 3} more` : "";
+  return `In use by ${labels.join(", ")}${extra}. Update or remove those references first.`;
+}
+
+export function EntityConflictBanner({
+  title,
+  message,
+  busy,
+  onReload,
+  onOverwrite,
+}: Readonly<{
+  title: string;
+  message: string;
+  busy: boolean;
+  onReload: () => void;
+  onOverwrite: () => void;
+}>) {
+  return (
+    <div role="alert">
+      <Note severity="warning" title={title}>
+        <p>{message}</p>
+        <div className="live-conflict-actions">
+          <button type="button" className="action secondary" onClick={onReload}>
+            Reload
+          </button>
+          <button type="button" className="action primary" disabled={busy} onClick={onOverwrite}>
+            Save mine over it
+          </button>
+        </div>
+      </Note>
+    </div>
+  );
+}
+
+export function InspectorErrorState({
+  title,
+  error,
+  onRetry,
+}: Readonly<{
+  title: string;
+  error: unknown;
+  onRetry: () => void;
+}>) {
+  return (
+    <Note severity="critical" title={title}>
+      <p>{errorMessage(error)}</p>
+      <div className="live-banner-actions">
+        <button type="button" className="action secondary" onClick={onRetry}>
+          Retry
+        </button>
+      </div>
+    </Note>
+  );
+}
+
+export function buildSecretOptions(
+  secrets: readonly SecretView[] | undefined,
+  referencedNames: readonly string[],
+  emptyLabel: string,
+): { value: string; label: string }[] {
+  const known = secrets ?? [];
+  const missing = referencedNames.filter(
+    (name, idx, arr) => Boolean(name) && arr.indexOf(name) === idx && !known.some((s) => s.name === name),
+  );
+  return [
+    { value: "", label: emptyLabel },
+    ...known.map((s) => ({ value: s.name, label: escapeControl(secretDisplayName(s)) })),
+    ...missing.map((name) => ({ value: name, label: `${escapeControl(name)} (missing)` })),
+  ];
+}
+
+export function buildStoreOptions(
+  stores: readonly TrustStoreDef[] | undefined,
+  currentStore: string,
+  defaultLabel: string,
+): { value: string; label: string }[] {
+  const known = stores ?? [];
+  return [
+    { value: "", label: defaultLabel },
+    ...known.map((t) => ({ value: t.id, label: escapeControl(t.name || t.id) })),
+    ...(currentStore && !known.some((t) => t.id === currentStore)
+      ? [{ value: currentStore, label: `${escapeControl(currentStore)} (missing)` }]
+      : []),
+  ];
+}
+
+export function LiveDeleteSection({
+  noun,
+  name,
+  references,
+  referencesPending,
+  referencesError,
+  disabledReason,
+  onDelete,
+}: {
+  noun: string;
+  name: string;
+  references: References | undefined;
+  referencesPending?: boolean;
+  referencesError?: boolean;
+  disabledReason?: string;
+  onDelete: () => Promise<void>;
+}) {
+  const [confirming, setConfirming] = useState(false);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+  const usedBy = references?.used_by ?? [];
+  let unresolvedReason: string | undefined;
+  if (referencesError) {
+    unresolvedReason = "Could not check references. Retry loading references before deleting.";
+  } else if (references === undefined && referencesPending !== false) {
+    unresolvedReason = "Checking references…";
+  }
+  const blockReason = disabledReason ?? unresolvedReason ?? (usedBy.length > 0 ? summarizeUsers(usedBy) : undefined);
+
+  async function confirmDelete() {
+    setError("");
+    setPending(true);
+    try {
+      await onDelete();
+    } catch (e) {
+      setError(mapWriteError(e).message);
+      setConfirming(false);
+    } finally {
+      setPending(false);
+    }
+  }
+
+  function renderDeleteControl() {
+    if (blockReason) {
+      return (
+        <UnavailableAction reason={blockReason}>
+          <Trash2 size={14} /> Delete {noun}
+        </UnavailableAction>
+      );
+    }
+    if (confirming) {
+      return (
+        <Note severity="warning" title={`Delete ${noun} "${escapeControl(name)}"?`}>
+          <p>This permanently removes the {noun} from Picket Core.</p>
+          <div className="live-conflict-actions">
+            <button type="button" className="action secondary" disabled={pending} onClick={() => setConfirming(false)}>
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="action danger"
+              disabled={pending}
+              onClick={() => void confirmDelete()}
+            >
+              {pending ? "Deleting…" : "Confirm delete"}
+            </button>
+          </div>
+        </Note>
+      );
+    }
+    return (
+      <button type="button" className="action secondary" onClick={() => setConfirming(true)}>
+        <Trash2 size={14} /> Delete {noun}
+      </button>
+    );
+  }
+
+  return (
+    <Section title="Delete">
+      {error && (
+        <div role="alert">
+          <Note severity="critical" title={`Could not delete ${noun}`}>
+            <p>{error}</p>
+          </Note>
+        </div>
+      )}
+      {renderDeleteControl()}
+    </Section>
+  );
+}

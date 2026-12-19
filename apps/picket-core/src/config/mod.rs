@@ -721,6 +721,20 @@ impl ConfigStore {
     }
 
     pub async fn set_secret(&self, name: String, value: String, actor: Actor) -> CoreResult<()> {
+        self.update_secret(name, Some(value), None, false, None, actor)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn update_secret(
+        &self,
+        name: String,
+        value: Option<String>,
+        display_name: Option<Option<String>>,
+        create_only: bool,
+        expected_revision: Option<String>,
+        actor: Actor,
+    ) -> CoreResult<model::SecretMeta> {
         self.writable_here(&name).await?;
         let key = self.secrets_key.clone();
         let p = self.publisher();
@@ -728,10 +742,23 @@ impl ConfigStore {
         self.db
             .write(move |c| {
                 let tx = c.transaction()?;
-                store::set_secret(&tx, clock.now(), key.as_deref(), &name, &value, &actor)?;
+                let dn = display_name.as_ref().map(Option::as_deref);
+                let meta = store::update_secret(
+                    &tx,
+                    clock.now(),
+                    key.as_deref(),
+                    &name,
+                    store::SecretUpdate {
+                        value: value.as_deref(),
+                        display_name: dn,
+                        create_only,
+                        expected_revision: expected_revision.as_deref(),
+                    },
+                    &actor,
+                )?;
                 tx.commit()?;
                 p.publish(c, None);
-                Ok::<_, CoreError>(())
+                Ok::<_, CoreError>(meta)
             })
             .await
     }

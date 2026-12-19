@@ -275,6 +275,11 @@ export type Alert = {
     kind: string;
     last_seen: string;
     /**
+     * When the alert entered `resolved`; null while open or reopened. Resolved alerts age out
+     * under `retention.long_term` from this instant.
+     */
+    resolved_at?: string | null;
+    /**
      * Resolved by hand, with its cause not seen to clear since: it can be reopened
      * (`POST alerts/{id}/reopen`). Always false for an open alert and for one core resolved.
      */
@@ -1587,8 +1592,8 @@ export type ConfigChangePage = {
      */
     next_cursor?: string | null;
     /**
-     * The range read (A-1); null without `from`. The journal keeps changes for
-     * `retention.config_changes`: a range from before that is clipped, one wholly before it is
+     * The range read; null without `from`. The journal keeps changes for
+     * `retention.short_term`: a range from before that is clipped, one wholly before it is
      * `422 range_not_retained`.
      */
     range?: RangeUsed | null;
@@ -1739,7 +1744,7 @@ export type ControllerView = {
  */
 export type Coverage = {
     /**
-     * Alerts (kept until deleted).
+     * Alerts (resolved alerts age out under `retention.long_term`; open alerts stay until resolved).
      */
     alerts: StoreCoverage;
     /**
@@ -2646,7 +2651,7 @@ export type EdgeDef = {
     key?: string;
     limits?: Limits;
     /**
-     * Spool and batch settings; `retention_h` always follows core's `retention.query_logs`.
+     * Spool and batch settings; `retention_h` always follows core's `retention.short_term`.
      */
     logging?: LoggingConfig;
     name?: string;
@@ -3037,7 +3042,7 @@ export type EdgeView = {
     key?: string;
     limits?: Limits;
     /**
-     * Spool and batch settings; `retention_h` always follows core's `retention.query_logs`.
+     * Spool and batch settings; `retention_h` always follows core's `retention.short_term`.
      */
     logging?: LoggingConfig;
     name?: string;
@@ -8364,45 +8369,27 @@ export type RetainedConfig = {
 };
 
 /**
- * Retention windows per data class (default 72 h, feed checks 60 days).
+ * Shared short-term and long-term retention windows (defaults 72h and 60d), plus the
+ * per-feed count limit for previous raw downloads (kept separate from time windows).
  */
 export type RetentionSettings = {
     /**
-     * Bundle and verdict-set versions after the last edge stopped using them.
+     * Long-term history (default 60d): feed provider checks, feed checks, feed change
+     * summaries and resolved alerts (aged from resolution time).
      */
-    bundle_versions?: Duration;
-    config_changes?: Duration;
-    dnssec_results?: Duration;
-    edge_events?: Duration;
+    long_term?: Duration;
     /**
-     * Feed checks and changes.
-     */
-    feed_checks?: Duration;
-    /**
-     * Feed entries a run removed: how long a moment in the past can still be explained.
-     */
-    feed_entries?: Duration;
-    feed_runs?: Duration;
-    lookup_blocks?: Duration;
-    metrics?: Duration;
-    /**
-     * Query logs, attribution and would-blocks; also published configs, tombstones and edge spools.
-     */
-    query_logs?: Duration;
-    /**
-     * How long a feed's earlier downloads may be kept. The download its entries were last
-     * read from is always kept.
-     */
-    raw_downloads?: Duration;
-    /**
-     * The most earlier downloads kept per feed (0 to 64), the newest first.
+     * The most earlier raw downloads kept per feed (0 to 64), the newest first. The download
+     * its entries were last read from is always kept.
      */
     raw_downloads_previous?: number;
     /**
-     * Resolved list safety findings and policy drops.
+     * Short-term history (default 72h): query logs, edge spools, trial matches, metrics,
+     * superseded bundle and verdict-set versions, feed runs, closed feed entries, earlier raw
+     * downloads, lookup blocks, DNSSEC results, ended temporary allows and expired grants,
+     * configuration changes, edge events, UniFi topology and resolved safety findings.
      */
-    safety_findings?: Duration;
-    temp_allows?: Duration;
+    short_term?: Duration;
 };
 
 /**
@@ -8583,6 +8570,22 @@ export type RolloutItem = {
      * Empty for the config and the envelope, else the bundle or the verdict set's provider.
      */
     target: string;
+};
+
+/**
+ * `POST lanca/rotate`: explicitly replaces the LAN CA root (keeping the current zones when
+ * `zones` is omitted or unchanged, or rotating to new `zones`).
+ */
+export type RotateLanca = {
+    /**
+     * The current LAN CA root's fingerprint (`lanca.fingerprint` in `GET settings`), confirming
+     * rotation to a new root that every device must trust again.
+     */
+    rotate_from: string;
+    /**
+     * Optional permitted DNS zones for the new root; omit to keep the current zones.
+     */
+    zones?: Array<string> | null;
 };
 
 /**
@@ -8846,6 +8849,11 @@ export type ScopeList = {
 
 export type SecretMeta = {
     /**
+     * Optional human-readable label for a local secret, separate from the `${secret:name}`
+     * reference key. Null when unset.
+     */
+    display_name?: string | null;
+    /**
      * The value itself is write-only and never returned.
      */
     has_value: boolean;
@@ -8879,15 +8887,28 @@ export type SecretOnEdge = {
 
 export type SecretValue = {
     /**
-     * The value; stored encrypted, never returned.
+     * Optional human-readable label for a local secret (1–128 characters without control
+     * characters), shown in the UI while `${secret:name}` references keep using `name`.
+     * Omit to keep the current display name; send null to clear it back to `name`.
      */
-    value: string;
+    display_name?: string | null;
+    /**
+     * The secret value; stored encrypted, never returned. Required when creating a new secret;
+     * omit or send null to update only `display_name` without rotating the stored value or
+     * revision.
+     */
+    value?: string | null;
 };
 
 /**
  * A secret for the Secrets page: never its value.
  */
 export type SecretView = {
+    /**
+     * Optional human-readable label: editable on local secrets without changing `${secret:name}`
+     * references; source-defined on external read-only sources.
+     */
+    display_name?: string | null;
     /**
      * Each edge whose config needs it, by edge name. Empty when no edge does (a provider that
      * runs on core only, or nothing uses it).
@@ -8997,6 +9018,12 @@ export type ServiceUrls = {
      * The plain-HTTP downloads port, when `downloads.http_port` is set.
      */
     downloads_http?: string | null;
+    /**
+     * The edge API / gateway enrolment address (`https://<ip>:<port>`), where edges connect
+     * and pin Core's fingerprint (null when bound to a wildcard address, the console was reached
+     * by hostname, and no literal IP is configured in `web.addresses`).
+     */
+    edge_api?: string | null;
     /**
      * The metrics export (`…/metrics`), when `metrics.enabled` is set.
      */
@@ -9263,65 +9290,23 @@ export type SettingsPatch = {
     };
     resolver?: Resolver | null;
     /**
-     * Retention windows per data class (default 72 h, feed checks 60 days).
+     * Shared short-term and long-term retention windows (defaults 72h and 60d), plus the
+     * per-feed count limit for previous raw downloads (kept separate from time windows).
      */
     retention?: {
         /**
          * A duration such as 30s, 2m, 24h, 7d or 1w
          */
-        bundle_versions?: Duration | null;
+        long_term?: Duration | null;
         /**
-         * A duration such as 30s, 2m, 24h, 7d or 1w
-         */
-        config_changes?: Duration | null;
-        /**
-         * A duration such as 30s, 2m, 24h, 7d or 1w
-         */
-        dnssec_results?: Duration | null;
-        /**
-         * A duration such as 30s, 2m, 24h, 7d or 1w
-         */
-        edge_events?: Duration | null;
-        /**
-         * A duration such as 30s, 2m, 24h, 7d or 1w
-         */
-        feed_checks?: Duration | null;
-        /**
-         * A duration such as 30s, 2m, 24h, 7d or 1w
-         */
-        feed_entries?: Duration | null;
-        /**
-         * A duration such as 30s, 2m, 24h, 7d or 1w
-         */
-        feed_runs?: Duration | null;
-        /**
-         * A duration such as 30s, 2m, 24h, 7d or 1w
-         */
-        lookup_blocks?: Duration | null;
-        /**
-         * A duration such as 30s, 2m, 24h, 7d or 1w
-         */
-        metrics?: Duration | null;
-        /**
-         * A duration such as 30s, 2m, 24h, 7d or 1w
-         */
-        query_logs?: Duration | null;
-        /**
-         * A duration such as 30s, 2m, 24h, 7d or 1w
-         */
-        raw_downloads?: Duration | null;
-        /**
-         * The most earlier downloads kept per feed (0 to 64), the newest first.
+         * The most earlier raw downloads kept per feed (0 to 64), the newest first. The download
+         * its entries were last read from is always kept.
          */
         raw_downloads_previous?: number | null;
         /**
          * A duration such as 30s, 2m, 24h, 7d or 1w
          */
-        safety_findings?: Duration | null;
-        /**
-         * A duration such as 30s, 2m, 24h, 7d or 1w
-         */
-        temp_allows?: Duration | null;
+        short_term?: Duration | null;
     };
     web?: {
         /**
@@ -10048,7 +10033,7 @@ export type TrialResults = {
     /**
      * When the bundle last joined the profile's trial bundles, from the change journal (A-19):
      * records from before were checked only if core had not checked them yet. Null when the
-     * journal doesn't say: it keeps `retention.config_changes` (72 h by default), so a trial
+     * journal doesn't say: it keeps `retention.short_term` (72 h by default), so a trial
      * that began before that has none.
      */
     observing_since?: string | null;
@@ -15937,6 +15922,61 @@ export type GetJobsResponses = {
 
 export type GetJobsResponse = GetJobsResponses[keyof GetJobsResponses];
 
+export type RotateLancaData = {
+    body: RotateLanca;
+    headers: {
+        'X-Picket-UI': '1';
+        /**
+         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
+         */
+        'X-Picket-Dataset'?: string;
+    };
+    path?: never;
+    query?: {
+        /**
+         * `version` from the GET settings the change was made from: the write is refused (409,
+         * `settings_changed`, nothing changes) when the settings changed since. Without it the write
+         * is unconditional.
+         */
+        base_version?: string;
+    };
+    url: '/api/ui/v1/lanca/rotate';
+};
+
+export type RotateLancaErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * `lanca_root_changed` when rotate_from no longer names the current root, or `settings_changed` when base_version is stale. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     */
+    409: Error;
+    /**
+     * `invalid` or `validation`: empty or invalid zones, or names in use the new zones would not cover. Nothing changed.
+     */
+    422: Error;
+    /**
+     * `unavailable`: core's wall clock isn't synchronised, so no new LAN CA root is made. Nothing changed. `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
+     */
+    503: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type RotateLancaError = RotateLancaErrors[keyof RotateLancaErrors];
+
+export type RotateLancaResponses = {
+    /**
+     * Success
+     */
+    200: SettingsView;
+};
+
+export type RotateLancaResponse = RotateLancaResponses[keyof RotateLancaResponses];
+
 export type SearchLogsData = {
     body?: never;
     path?: never;
@@ -17963,7 +18003,16 @@ export type PutSecretData = {
     path: {
         name: string;
     };
-    query?: never;
+    query?: {
+        /**
+         * When true, refuse with `409 secret_exists` if a local secret with this key already exists.
+         */
+        create_only?: boolean;
+        /**
+         * When set, refuse with `409 secret_changed` unless a local secret exists with this revision.
+         */
+        revision?: string;
+    };
     url: '/api/ui/v1/secrets/{name}';
 };
 
@@ -17973,7 +18022,7 @@ export type PutSecretErrors = {
      */
     401: Error;
     /**
-     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * Refused, by `error.code`: `secret_exists` when `create_only=true` and a local secret already exists, or `read_only_source` for a name another source provides. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -20659,6 +20708,7 @@ export interface components {
     Role: Role;
     Rollout: Rollout;
     RolloutItem: RolloutItem;
+    RotateLanca: RotateLanca;
     RulePolicy: RulePolicy;
     RuleType: RuleType;
     RunDetail: RunDetail;
@@ -20892,6 +20942,7 @@ export interface operations {
   downloadBackup: { method: "GET"; data: DownloadBackupData; response: DownloadBackupResponse };
   getRecovery: { method: "GET"; data: GetRecoveryData; response: GetRecoveryResponse };
   getJobs: { method: "GET"; data: GetJobsData; response: GetJobsResponse };
+  rotateLanca: { method: "POST"; data: RotateLancaData; response: RotateLancaResponse };
   searchLogs: { method: "GET"; data: SearchLogsData; response: SearchLogsResponse };
   getLogTotals: { method: "GET"; data: GetLogTotalsData; response: GetLogTotalsResponse };
   getLogRecord: { method: "GET"; data: GetLogRecordData; response: GetLogRecordResponse };

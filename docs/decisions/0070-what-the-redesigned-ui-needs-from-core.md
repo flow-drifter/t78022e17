@@ -185,7 +185,7 @@ together with "checked".
 
 `IdentityInfo.started_at`, an edge's `offline_since` and `alert_after_s` (A-51); one evidence copy
 and one DNSSEC result by id, and `AlertDetail.history_dropped` (A-61); `/config-changes?entity&
-entity_id` (A-32; a range clips to `retention.config_changes` like every ranged read); a lookup provider's limits and running instances, with the calls each edge has
+entity_id` (A-32; a range clips to `retention.short_term` like every ranged read); a lookup provider's limits and running instances, with the calls each edge has
 in flight (`lookups.inflight`) (A-27; no per-instance rate: the chart has it); `409 would_downgrade` for an update that would downgrade an edge (#184).
 
 ## Consequences

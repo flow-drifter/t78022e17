@@ -450,7 +450,7 @@ it into place (`StagedFile::compress`, `StagedFile::store`).
 
 **Which downloads are kept** (`feeds/retention.rs`). The hourly pass takes the download away
 from the runs that no longer keep theirs (`feed_runs.blob` becomes `NULL`; the run stays for
-`retention.feed_runs`), and then removes the feed files nothing names, whatever their age. A run
+`retention.short_term`, formerly `retention.feed_runs`), and then removes the feed files nothing names, whatever their age. A run
 keeps its download when it is
 
 - the feed's head download: the latest applied source run's, which a re-ingest and a rebuild
@@ -458,7 +458,7 @@ keeps its download when it is
 - the feed's newest download, applied or not (the next check is compared with it);
 - a held run's;
 - one of the `retention.raw_downloads_previous` (default 2, 0 to 64) newest other downloads,
-  while its run is inside `retention.raw_downloads` or is recorded by a retained bundle version
+  while its run is inside `retention.short_term` (formerly `retention.raw_downloads`) or is recorded by a retained bundle version
   or a bundle's last build.
 
 A deleted feed's runs keep none: its store is not rebuilt. A manual feed's file, a pending

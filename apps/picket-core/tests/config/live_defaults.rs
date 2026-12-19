@@ -664,7 +664,7 @@ async fn an_unreadable_profile_intent_gives_no_view_and_edge_drafts_follow_core_
         &c,
         Method::PUT,
         "/settings",
-        json!({"retention": {"query_logs": "2d"}}),
+        json!({"retention": {"short_term": "2d"}}),
     )
     .await;
     let v = ok(

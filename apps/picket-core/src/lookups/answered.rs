@@ -880,7 +880,7 @@ async fn check_claimed(
     unfinished: &mut Vec<i64>,
 ) -> anyhow::Result<()> {
     let model = state.lookups.model();
-    let window = state.settings().retention.query_logs.as_duration();
+    let window = state.settings().retention.short_term.as_duration();
     let store = crate::logs::LogStore::new(&state.data_dir);
     let mut new_rules = false;
     let checked = async {

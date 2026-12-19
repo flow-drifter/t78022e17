@@ -978,7 +978,7 @@ pub async fn step(state: &AppState, hour: Timestamp, model: Arc<Model>) -> anyho
             .read(move |c| Ok::<_, anyhow::Error>(progress_get(c, &hk)?))
             .await?
     };
-    let window = state.settings().retention.query_logs.as_duration();
+    let window = state.settings().retention.short_term.as_duration();
     let oldest = crate::util::window_start(now, window);
     let (step_records, _) = step_sizes(state);
     // 1. Records not in the hour's tables yet: the close, or late records.

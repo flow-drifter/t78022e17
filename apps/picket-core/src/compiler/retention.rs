@@ -5,7 +5,7 @@
 //! an edge an object naming it), named in an edge's current config object, or listed by an edge
 //! as active or previous (`edge_status`, short ids, any part of a head). Each run stamps the
 //! versions in use with `last_used_at`; a version not in use goes once `last_used_at` (or, for one
-//! no edge ran, the time it stopped being current) is older than `retention.bundle_versions`.
+//! no edge ran, the time it stopped being current) is older than `retention.short_term`.
 //! Its `bundle_version_blobs` rows go with it, and a bundle blob nothing names
 //! (`crate::blobs::unreferenced`: no retained version, nor a row of another kind) is deleted
 //! (its row, then its file) once it is an hour old and no build in progress names it
@@ -191,8 +191,8 @@ impl RetentionHook for BundleRetention {
 
     fn step<'a>(&'a self, cx: &'a crate::retention::RetentionCx) -> BoxFuture<'a, Result<Step>> {
         Box::pin(async move {
-            let window = cx.settings.retention.bundle_versions.as_duration();
-            let log_window = cx.settings.retention.query_logs.as_duration();
+            let window = cx.settings.retention.short_term.as_duration();
+            let log_window = window;
             let now = cx.clock.now();
             let cutoff = crate::util::ts(&crate::util::window_start(now, window));
             let log_cutoff = crate::util::ts(&crate::util::window_start(now, log_window));

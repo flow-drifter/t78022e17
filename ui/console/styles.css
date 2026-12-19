@@ -4649,3 +4649,47 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
   background: var(--canvas);
   font-size: 12px;
 }
+.list-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 0 var(--pad) 12px;
+  flex-wrap: wrap;
+}
+.settings-toolbar {
+  margin-bottom: 14px;
+}
+.enrolment-bar {
+  padding: 0 var(--pad) 12px;
+}
+.nested-create-dialog {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: min(460px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+  overflow: auto;
+  z-index: 60;
+}
+.nested-create-body {
+  padding: 16px;
+}
+.nested-create-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.cert-card {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  margin-bottom: 10px;
+}
+.upload-label {
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}

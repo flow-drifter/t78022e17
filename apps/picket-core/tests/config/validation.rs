@@ -2336,13 +2336,13 @@ fn saves_render_only_the_new_models_affected_edges() {
     )
     .unwrap();
     assert_eq!(take_render_count(), 1, "no before-model or warning renders");
-    c.settings(json!({"retention": {"query_logs": "48h"}})).unwrap();
+    c.settings(json!({"retention": {"short_term": "48h"}})).unwrap();
     assert_eq!(
         take_render_count(),
         2,
         "shared edge settings check each new object once"
     );
-    c.settings(json!({"retention": {"temp_allows": "48h"}})).unwrap();
+    c.settings(json!({"retention": {"long_term": "30d"}})).unwrap();
     assert_eq!(take_render_count(), 0, "core-only settings do not render");
 }
 

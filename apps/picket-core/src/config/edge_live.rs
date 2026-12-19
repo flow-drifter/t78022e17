@@ -4,7 +4,7 @@
 //!
 //! - **Managed** fields never inherit: identity (`id`, `name`, `key`, `created_at`), `unifi`
 //!   (this edge's UniFi network policies and controller), and `logging.retention_h`, which follows
-//!   core's `retention.query_logs` whatever is stored.
+//!   core's `retention.short_term` whatever is stored.
 //! - Everything else inherits key by key: `auto_update`, the memory budgets, `cache`, `limits`,
 //!   `logging`'s spool and batch settings and `firewall.ack_wait_ms`.
 //!

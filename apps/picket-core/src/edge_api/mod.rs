@@ -490,77 +490,109 @@ async fn admit(
     }
 }
 
-/// Starts the edge port on `edge_api.bind`, or on every address. Returns its bound address. With
-/// `any_port`, it binds port 0 instead (tests). Called inside the runtime (it spawns the server).
-pub fn start(state: SharedState, any_port: bool) -> Result<(SocketAddr, JoinHandle<()>)> {
+/// A bound edge API listener ready to accept edge connections ([`bind`]).
+pub struct BoundEdgeApi {
+    listener: TcpListener,
+    addr: SocketAddr,
+    acceptor: tokio_rustls::TlsAcceptor,
+}
+
+impl BoundEdgeApi {
+    /// Spawns the edge API server on the already-bound listener until shutdown.
+    pub fn serve(self, state: SharedState) -> (SocketAddr, JoinHandle<()>) {
+        let listener = self.listener;
+        let addr = self.addr;
+        let acceptor = self.acceptor;
+        let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        let per_ip = crate::net::PerIp::new(MAX_CONNECTIONS_PER_IP);
+        let unknown = Arc::new(UnknownKeys::default());
+        let shutdown = state.shutdown.clone();
+        let app = router(state.clone());
+        let h = tokio::spawn(async move {
+            loop {
+                let (stream, peer) = tokio::select! {
+                    _ = shutdown.cancelled() => return,
+                    r = listener.accept() => match r {
+                        Ok(x) => x,
+                        Err(_) => { tokio::time::sleep(Duration::from_millis(50)).await; continue; }
+                    },
+                };
+                let peer = crate::net::canonical_addr(peer);
+                let Ok(permit) = permits.clone().try_acquire_owned() else {
+                    continue;
+                };
+                let Some(share) = per_ip.try_acquire(peer.ip()) else {
+                    continue; // this IP holds its share of the port
+                };
+                let acceptor = acceptor.clone();
+                let state = state.clone();
+                let unknown = unknown.clone();
+                let app = app.clone();
+                tokio::spawn(async move {
+                    let conn_share = ConnShare(Arc::new((permit, share)));
+                    let Ok(Ok(tls)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await
+                    else {
+                        return;
+                    };
+                    let cert = tls
+                        .get_ref()
+                        .1
+                        .peer_certificates()
+                        .and_then(|c| c.first())
+                        .map(|c| c.to_vec());
+                    let Some(cert) = cert else { return };
+                    let Some(edge) = admit(&state, &unknown, &cert, peer).await else {
+                        return;
+                    };
+                    let router = app;
+                    let svc =
+                        hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+                            req.extensions_mut().insert(edge.clone());
+                            req.extensions_mut().insert(conn_share.clone());
+                            let router = router.clone();
+                            async move { router.oneshot(req.map(axum::body::Body::new)).await }
+                        });
+                    let builder = crate::web::conn_builder(&crate::web::ServeLimits {
+                        h2_streams: EDGE_H2_STREAMS,
+                        ..crate::web::ServeLimits::default()
+                    });
+                    let conn = builder.serve_connection_with_upgrades(
+                        TokioIo::new(WriteDeadline::new(tls, WRITE_STALL)),
+                        svc,
+                    );
+                    tokio::select! {
+                        _ = conn => {}
+                        _ = state.shutdown.cancelled() => {}
+                    }
+                });
+            }
+        });
+        (addr, h)
+    }
+}
+
+/// Binds the edge API port on `edge_api.bind` (or every address) and records its bound address
+/// in [`crate::state::AppState::edge_api`] without accepting connections yet. With `any_port`,
+/// binds port 0 instead (tests).
+pub fn bind(state: &SharedState, any_port: bool) -> Result<BoundEdgeApi> {
     let s = state.settings();
     let port = if any_port { 0 } else { s.edge_api.port };
     let listener: TcpListener = crate::web::bind(s.edge_api.bind, port)?;
     let addr = listener.local_addr()?;
-    let acceptor = tokio_rustls::TlsAcceptor::from(tls_config(&state)?);
-    let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-    let per_ip = crate::net::PerIp::new(MAX_CONNECTIONS_PER_IP);
-    let unknown = Arc::new(UnknownKeys::default());
-    let shutdown = state.shutdown.clone();
-    let app = router(state.clone());
-    let h = tokio::spawn(async move {
-        loop {
-            let (stream, peer) = tokio::select! {
-                _ = shutdown.cancelled() => return,
-                r = listener.accept() => match r {
-                    Ok(x) => x,
-                    Err(_) => { tokio::time::sleep(Duration::from_millis(50)).await; continue; }
-                },
-            };
-            let peer = crate::net::canonical_addr(peer);
-            let Ok(permit) = permits.clone().try_acquire_owned() else {
-                continue;
-            };
-            let Some(share) = per_ip.try_acquire(peer.ip()) else {
-                continue; // this IP holds its share of the port
-            };
-            let acceptor = acceptor.clone();
-            let state = state.clone();
-            let unknown = unknown.clone();
-            let app = app.clone();
-            tokio::spawn(async move {
-                let conn_share = ConnShare(Arc::new((permit, share)));
-                let Ok(Ok(tls)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await
-                else {
-                    return;
-                };
-                let cert = tls
-                    .get_ref()
-                    .1
-                    .peer_certificates()
-                    .and_then(|c| c.first())
-                    .map(|c| c.to_vec());
-                let Some(cert) = cert else { return };
-                let Some(edge) = admit(&state, &unknown, &cert, peer).await else {
-                    return;
-                };
-                let router = app;
-                let svc =
-                    hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
-                        req.extensions_mut().insert(edge.clone());
-                        req.extensions_mut().insert(conn_share.clone());
-                        let router = router.clone();
-                        async move { router.oneshot(req.map(axum::body::Body::new)).await }
-                    });
-                let builder = crate::web::conn_builder(&crate::web::ServeLimits {
-                    h2_streams: EDGE_H2_STREAMS,
-                    ..crate::web::ServeLimits::default()
-                });
-                let conn = builder
-                    .serve_connection_with_upgrades(TokioIo::new(WriteDeadline::new(tls, WRITE_STALL)), svc);
-                tokio::select! {
-                    _ = conn => {}
-                    _ = state.shutdown.cancelled() => {}
-                }
-            });
-        }
-    });
-    Ok((addr, h))
+    let acceptor = tokio_rustls::TlsAcceptor::from(tls_config(state)?);
+    #[expect(clippy::let_underscore_must_use, reason = "OnceLock: one bind per state")]
+    let _ = state.edge_api.set(addr);
+    Ok(BoundEdgeApi {
+        listener,
+        addr,
+        acceptor,
+    })
+}
+
+/// Starts the edge port on `edge_api.bind`, or on every address. Returns its bound address. With
+/// `any_port`, it binds port 0 instead (tests). Called inside the runtime (it spawns the server).
+pub fn start(state: SharedState, any_port: bool) -> Result<(SocketAddr, JoinHandle<()>)> {
+    Ok(bind(&state, any_port)?.serve(state))
 }
 
 /// A connection whose writes fail once they make no progress for `stall` ([`WRITE_STALL`]).

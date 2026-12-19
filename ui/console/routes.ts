@@ -181,6 +181,9 @@ export const LIVE_FILTER_KEYS = ["state", "severity", "area", "window", "process
 export type LiveFilterKey = (typeof LIVE_FILTER_KEYS)[number];
 export type LiveFilters = Partial<Record<LiveFilterKey, string>>;
 
+/** Reserved route sentinel for `/new/<page>` creation routes (cannot collide with valid Core slugs). */
+export const CREATE_ID = "$new";
+
 export interface LiveRoute {
   page: Page;
   id?: string;
@@ -218,6 +221,8 @@ function trimSlashes(value: string): string {
   return value.slice(start, end);
 }
 
+const LIVE_CREATE_PAGES = new Set<Page>(["secrets", "stores", "proxies", "queues"]);
+
 export function readLiveRoute(loc: Pick<Location, "pathname" | "search"> = window.location): LiveRoute {
   const rawPath = trimSlashes(loc.pathname);
   const rawQuery = loc.search.startsWith("?") ? loc.search.slice(1) : loc.search;
@@ -233,6 +238,21 @@ export function readLiveRoute(loc: Pick<Location, "pathname" | "search"> = windo
   const first = decodeSegment(firstRaw) ?? "";
   const second = decodeSegment(secondRaw);
   const third = decodeSegment(thirdRaw);
+
+  if (
+    first === "new" &&
+    second &&
+    !thirdRaw &&
+    Object.hasOwn(pages, second) &&
+    LIVE_CREATE_PAGES.has(second as Page)
+  ) {
+    return {
+      page: second as Page,
+      id: CREATE_ID,
+      tab: undefined,
+      search,
+    };
+  }
 
   if (!Object.hasOwn(pages, first)) {
     const range = parseRangeSearchOptional(params);
@@ -253,8 +273,6 @@ export function readLiveRoute(loc: Pick<Location, "pathname" | "search"> = windo
 }
 
 export function livePathOf({ page, id, search, filters, tab, range }: LiveRoute): string {
-  const mode = tab ? tabPaths.get(tab) : undefined;
-  const parts = [page, id, mode].filter((s): s is string => Boolean(s)).map(encodeURIComponent);
   const params = new URLSearchParams();
   if (search) params.set("q", search);
   const timeScoped = TIME_SCOPED_PAGES.has(page);
@@ -267,5 +285,10 @@ export function livePathOf({ page, id, search, filters, tab, range }: LiveRoute)
     writeRangeSearch(params, range);
   }
   const qs = params.toString();
+  if (id === CREATE_ID && LIVE_CREATE_PAGES.has(page)) {
+    return `/new/${encodeURIComponent(page)}` + (qs ? "?" + qs : "");
+  }
+  const mode = tab ? tabPaths.get(tab) : undefined;
+  const parts = [page, id, mode].filter((s): s is string => Boolean(s)).map(encodeURIComponent);
   return "/" + parts.join("/") + (qs ? "?" + qs : "");
 }

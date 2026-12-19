@@ -210,15 +210,16 @@ async fn listed_runs(c: &Core, feed: &str) -> Vec<i64> {
     ids
 }
 
-/// #171: an entry's age is the time of the run that closed it, which the entry carries. With
-/// runs kept a day and closed entries 30 days, passes two days on drop the row of the run that
-/// closed `b.example` and keep the entry (it used to go on the second pass, its age unknown
-/// without the run); once 30 days have passed, it goes.
+/// #171: an entry's age is the time of the run that closed it, which the entry carries. Under a
+/// single `retention.short_term` window, runs age by their download time first while closed entries
+/// carry their confirmation time (decision 0021): once earlier runs' download timestamps pass the
+/// window, retention drops the row of the run that closed `b.example` and keeps the entry until
+/// its own closing age passes 30 days.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_closed_entry_keeps_its_age_without_its_closing_runs_row() {
     let time = picket_core::clock::ManualTime::new();
     let c = common::start_core_with(
-        Some(json!({"web": {"tls": "off"}, "retention": {"feed_runs": "1d", "feed_entries": "30d"}})),
+        Some(json!({"web": {"tls": "off"}, "retention": {"short_term": "30d"}})),
         picket_core::run::StartOptions {
             release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
             time: Some(time.clone()),
@@ -265,6 +266,27 @@ async fn a_closed_entry_keeps_its_age_without_its_closing_runs_row() {
     let closer = b()[0].removed_run.unwrap() as i64;
     assert_eq!(closer, ids[1], "the second save closed b.example");
 
+    // Simulate earlier runs whose download timestamp preceded confirmation (e.g. a held download),
+    // so the closing `feed_runs` row ages out before the entry's 30-day closing age.
+    let older_download = picket_core::util::ts(
+        &time
+            .now()
+            .checked_sub(jiff::SignedDuration::from_hours(24 * 29))
+            .unwrap(),
+    );
+    let newest = ids[3];
+    c.state
+        .db
+        .write(move |db| {
+            db.execute(
+                "UPDATE feed_runs SET downloaded_at = ?1 WHERE feed_id = 'h' AND id < ?2",
+                rusqlite::params![older_download, newest],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+
     time.step_wall(jiff::SignedDuration::from_hours(48));
     retention_pass(&c).await;
     retention_pass(&c).await;
@@ -293,7 +315,7 @@ async fn a_closed_entry_keeps_its_age_without_its_closing_runs_row() {
 async fn a_recorded_sweep_keeps_the_applied_run_before_it() {
     let time = picket_core::clock::ManualTime::new();
     let c = common::start_core_with(
-        Some(json!({"web": {"tls": "off"}, "retention": {"feed_runs": "1d"}})),
+        Some(json!({"web": {"tls": "off"}, "retention": {"short_term": "1d"}})),
         picket_core::run::StartOptions {
             release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
             time: Some(time.clone()),

@@ -196,7 +196,7 @@ export function mockApi(routes: Route[] = []) {
     if (req.method === "POST" && path === "/profile-drafts/resolve") return respond(200, profileIntentView((body as Record<string, unknown> | undefined) ?? {}));
     if (req.method === "POST" && path === "/edge-drafts/resolve") {
       // The installation's retention as the settings served here hold it (the capture's otherwise).
-      const retention = (lookup("/settings") as { settings?: { retention?: { query_logs?: string } } } | undefined)?.settings?.retention?.query_logs;
+      const retention = (lookup("/settings") as { settings?: { retention?: { short_term?: string } } } | undefined)?.settings?.retention?.short_term;
       return respond(200, edgeIntentView((body as Record<string, unknown> | undefined) ?? {}, retention === undefined ? undefined : edgeRetentionH(retention)));
     }
     const localViewOf = req.method === "GET" ? /^\/(profiles|edges)\/([^/]+)\/resolved$/.exec(path) : null;

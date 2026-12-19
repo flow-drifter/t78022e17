@@ -717,7 +717,7 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
     // they are due in this turn.
     super::restamp(state).await?;
     let now = state.clock.now();
-    let window = settings.retention.query_logs.as_duration();
+    let window = settings.retention.short_term.as_duration();
     let cutoff = crate::queues::expiry_cutoff(now, window);
     // Items older than the retention window are dropped and counted (once the wall clock is
     // synchronised: a drop can't be undone, README §2 Clocks), as is everything queued while the

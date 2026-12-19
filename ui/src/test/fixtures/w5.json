@@ -28465,20 +28465,9 @@
     ]
    },
    "retention": {
-    "query_logs": "3d",
-    "metrics": "3d",
-    "bundle_versions": "3d",
-    "raw_downloads": "3d",
+    "long_term": "60d",
     "raw_downloads_previous": 2,
-    "feed_entries": "3d",
-    "feed_runs": "3d",
-    "feed_checks": "60d",
-    "lookup_blocks": "3d",
-    "dnssec_results": "3d",
-    "temp_allows": "3d",
-    "config_changes": "3d",
-    "edge_events": "3d",
-    "safety_findings": "3d"
+    "short_term": "3d"
    },
    "resolver": "system",
    "feeds": {
@@ -28674,20 +28663,9 @@
      ]
     },
     "retention": {
-     "query_logs": "3d",
-     "metrics": "3d",
-     "bundle_versions": "3d",
-     "raw_downloads": "3d",
+     "long_term": "60d",
      "raw_downloads_previous": 2,
-     "feed_entries": "3d",
-     "feed_runs": "3d",
-     "feed_checks": "60d",
-     "lookup_blocks": "3d",
-     "dnssec_results": "3d",
-     "temp_allows": "3d",
-     "config_changes": "3d",
-     "edge_events": "3d",
-     "safety_findings": "3d"
+     "short_term": "3d"
     },
     "resolver": "system",
     "feeds": {
@@ -28814,20 +28792,9 @@
     ]
    },
    "retention": {
-    "query_logs": "3d",
-    "metrics": "3d",
-    "bundle_versions": "3d",
-    "raw_downloads": "3d",
+    "long_term": "60d",
     "raw_downloads_previous": 2,
-    "feed_entries": "3d",
-    "feed_runs": "3d",
-    "feed_checks": "60d",
-    "lookup_blocks": "3d",
-    "dnssec_results": "3d",
-    "temp_allows": "3d",
-    "config_changes": "3d",
-    "edge_events": "3d",
-    "safety_findings": "3d"
+    "short_term": "3d"
    },
    "resolver": "system",
    "feeds": {
@@ -28963,20 +28930,9 @@
     ]
    },
    "retention": {
-    "query_logs": "3d",
-    "metrics": "3d",
-    "bundle_versions": "3d",
-    "raw_downloads": "3d",
+    "long_term": "60d",
     "raw_downloads_previous": 2,
-    "feed_entries": "3d",
-    "feed_runs": "3d",
-    "feed_checks": "60d",
-    "lookup_blocks": "3d",
-    "dnssec_results": "3d",
-    "temp_allows": "3d",
-    "config_changes": "3d",
-    "edge_events": "3d",
-    "safety_findings": "3d"
+    "short_term": "3d"
    },
    "resolver": "system",
    "feeds": {
@@ -29095,20 +29051,9 @@
     ]
    },
    "retention": {
-    "query_logs": "3d",
-    "metrics": "3d",
-    "bundle_versions": "3d",
-    "raw_downloads": "3d",
+    "long_term": "60d",
     "raw_downloads_previous": 2,
-    "feed_entries": "3d",
-    "feed_runs": "3d",
-    "feed_checks": "60d",
-    "lookup_blocks": "3d",
-    "dnssec_results": "3d",
-    "temp_allows": "3d",
-    "config_changes": "3d",
-    "edge_events": "3d",
-    "safety_findings": "3d"
+    "short_term": "3d"
    },
    "resolver": "system",
    "feeds": {
@@ -29248,20 +29193,9 @@
     ]
    },
    "retention": {
-    "query_logs": "3d",
-    "metrics": "3d",
-    "bundle_versions": "3d",
-    "raw_downloads": "3d",
+    "long_term": "60d",
     "raw_downloads_previous": 2,
-    "feed_entries": "3d",
-    "feed_runs": "3d",
-    "feed_checks": "60d",
-    "lookup_blocks": "3d",
-    "dnssec_results": "3d",
-    "temp_allows": "3d",
-    "config_changes": "3d",
-    "edge_events": "3d",
-    "safety_findings": "3d"
+    "short_term": "3d"
    },
    "resolver": "system",
    "feeds": {
@@ -30904,20 +30838,9 @@
     ]
    },
    "retention": {
-    "query_logs": "3d",
-    "metrics": "3d",
-    "bundle_versions": "3d",
-    "raw_downloads": "3d",
+    "long_term": "60d",
     "raw_downloads_previous": 2,
-    "feed_entries": "3d",
-    "feed_runs": "3d",
-    "feed_checks": "60d",
-    "lookup_blocks": "3d",
-    "dnssec_results": "3d",
-    "temp_allows": "3d",
-    "config_changes": "3d",
-    "edge_events": "3d",
-    "safety_findings": "3d"
+    "short_term": "3d"
    },
    "resolver": "system",
    "feeds": {

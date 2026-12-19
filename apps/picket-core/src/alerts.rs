@@ -3,10 +3,12 @@
 //!
 //! - **Dedupe:** the same `dedupe_key` increments `count` and `last_seen` and reopens a resolved
 //!   alert. Every raise and resolve writes an `alert_history` row (README §2, Alerts).
-//! - **Kept until deleted** in the UI, outside retention. The table is bounded: a new alert
+//! - **Retention:** open and reopened alerts stay until resolved or deleted. Resolved alerts
+//!   expire under `retention.long_term` (default 60d), aged from their latest `resolved_at`
+//!   instant ([`AlertRetention`]). The table is bounded: a new alert
 //!   beyond [`MAX_PER_KIND`] for its kind or [`MAX_TOTAL`] in all is dropped and counted (repeats
 //!   of existing alerts always count), an alert about an edge also beyond [`MAX_PER_EDGE_KIND`]
-//!   of its kind for that edge (README §2, capped shares: one edge can't take the kind's capacity
+//!   of its kind for that edge (one edge can't take the kind's capacity
 //!   from the others), and each alert keeps at most [`MAX_HISTORY`] history rows.
 //! - **In the caller's transaction:** [`Alerts::raise_in`], [`Alerts::resolve_in`],
 //!   [`Alerts::condition_in`] and [`Alerts::note_in`] change alerts inside another module's
@@ -297,6 +299,9 @@ pub struct Alert {
     /// Resolved by hand, with its cause not seen to clear since: it can be reopened
     /// (`POST alerts/{id}/reopen`). Always false for an open alert and for one core resolved.
     pub resolved_by_hand: bool,
+    /// When the alert entered `resolved`; null while open or reopened. Resolved alerts age out
+    /// under `retention.long_term` from this instant.
+    pub resolved_at: Option<String>,
 }
 
 /// Exact alert counts (`GET alerts/counts`, UI need A-20).
@@ -352,7 +357,7 @@ pub fn kind_names() -> Vec<&'static str> {
     KINDS.iter().map(|d| d.kind).collect()
 }
 
-const ALERT_COLUMNS: &str = "id, type, severity, kind, dedupe_key, title, details_json, edge_id, feed_id, bundle_id, first_seen, last_seen, count, state, feed_provider_id, resolved_by_hand";
+const ALERT_COLUMNS: &str = "id, type, severity, kind, dedupe_key, title, details_json, edge_id, feed_id, bundle_id, first_seen, last_seen, count, state, feed_provider_id, resolved_by_hand, resolved_at";
 
 /// A kind's area; a kind no longer in the catalogue (stored by an older release) is a health
 /// alert, as the UI files an unknown kind.
@@ -405,6 +410,7 @@ fn row_to_alert(r: &rusqlite::Row<'_>) -> rusqlite::Result<Alert> {
         state: p(r.get(13)?)?,
         feed_provider: r.get(14)?,
         resolved_by_hand: r.get(15)?,
+        resolved_at: r.get(16)?,
     })
 }
 
@@ -691,7 +697,7 @@ impl Alerts {
                 }
                 tx.execute(
                     &format!(
-                        "UPDATE alerts SET {count_expr}, last_seen = ?2, state = 'open', resolved_by_hand = 0, title = ?3,
+                        "UPDATE alerts SET {count_expr}, last_seen = ?2, state = 'open', resolved_by_hand = 0, resolved_at = NULL, title = ?3,
                             severity = ?4, details_json = ?5, {sets} WHERE id = ?1"
                     ),
                     args.as_slice(),
@@ -1228,7 +1234,7 @@ impl Alerts {
                     )));
                 }
                 tx.execute(
-                    "UPDATE alerts SET state = 'open', resolved_by_hand = 0 WHERE id = ?1",
+                    "UPDATE alerts SET state = 'open', resolved_by_hand = 0, resolved_at = NULL WHERE id = ?1",
                     [id],
                 )?;
                 tx.execute(
@@ -1678,8 +1684,8 @@ fn resolve_in_tx(
     now: &str,
 ) -> rusqlite::Result<Alert> {
     tx.execute(
-        "UPDATE alerts SET state = 'resolved', resolved_by_hand = ?2 WHERE id = ?1",
-        params![id, by_hand],
+        "UPDATE alerts SET state = 'resolved', resolved_by_hand = ?2, resolved_at = ?3 WHERE id = ?1",
+        params![id, by_hand, now],
     )?;
     tx.execute(
         "INSERT INTO alert_history(alert_id, at, change, detail_json) VALUES (?1, ?2, 'resolved', ?3)",
@@ -1691,6 +1697,76 @@ fn resolve_in_tx(
         [id],
         row_to_alert,
     )
+}
+
+/// Retention hook for resolved alerts: expires alerts whose `state = 'resolved'` and whose
+/// `resolved_at` is older than `retention.long_term`. Open and reopened alerts (`resolved_at` is
+/// NULL) are protected. Deletes each alert together with its history, evidence, and device
+/// context, then notifies the open-set cache, coalesced UI events, and evidence budget hook.
+pub struct AlertRetention {
+    alerts: Alerts,
+}
+
+impl AlertRetention {
+    pub fn new(alerts: Alerts) -> Self {
+        Self { alerts }
+    }
+
+    pub fn of(state: &crate::state::AppState) -> Self {
+        Self::new(state.alerts.clone())
+    }
+}
+
+/// Resolved alerts expired per retention step, bounding each writer turn.
+const ALERT_RETENTION_CHUNK: i64 = 500;
+
+impl crate::retention::RetentionHook for AlertRetention {
+    fn name(&self) -> &str {
+        "alerts"
+    }
+
+    fn step<'a>(
+        &'a self,
+        cx: &'a crate::retention::RetentionCx,
+    ) -> crate::scheduler::BoxFuture<'a, anyhow::Result<crate::scheduler::Step>> {
+        Box::pin(async move {
+            let window = cx.settings.retention.long_term.as_duration();
+            let cutoff = crate::util::ts(&crate::util::window_start(cx.clock.now(), window));
+            let db = self.alerts.db.clone();
+            let alerts = self.alerts.clone();
+            let deleted = db
+                .write(move |c| {
+                    let tx = c.transaction()?;
+                    let rows: Vec<(i64, String, String, i64)> = {
+                        let mut st = tx.prepare_cached(
+                            "SELECT id, dedupe_key, kind, count FROM alerts
+                             WHERE state = 'resolved' AND resolved_at IS NOT NULL AND resolved_at < ?1
+                             ORDER BY resolved_at, id
+                             LIMIT ?2",
+                        )?;
+                        st.query_map(params![cutoff, ALERT_RETENTION_CHUNK], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                        })?
+                        .collect::<rusqlite::Result<_>>()?
+                    };
+                    let mut ch = Changes::default();
+                    for (id, key, kind, count) in rows {
+                        delete_alert_rows_in(&tx, id)?;
+                        ch.deleted.push((id, key, kind, count));
+                    }
+                    tx.commit()?;
+                    let n = ch.deleted.len();
+                    alerts.committed(&ch);
+                    Ok::<_, anyhow::Error>(n)
+                })
+                .await?;
+            Ok(if crate::util::sat_i64(deleted) >= ALERT_RETENTION_CHUNK {
+                crate::scheduler::Step::More
+            } else {
+                crate::scheduler::Step::Done
+            })
+        })
+    }
 }
 
 #[cfg(test)]

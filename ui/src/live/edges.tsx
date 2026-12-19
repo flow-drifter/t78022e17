@@ -8,6 +8,7 @@ import {
   RefreshCw,
   Router,
   ScrollText,
+  ServerCog,
   ShieldAlert,
   Trash2,
   X,
@@ -15,7 +16,7 @@ import {
 import { ApiError, StaleEntity, errorMessage } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
 import { useOpenAlerts } from "@/api/queries/alerts";
-import { useSecrets } from "@/api/queries/core";
+import { useSecrets, useSettings } from "@/api/queries/core";
 import {
   saveEdgeComposed,
   useApprovePendingEdge,
@@ -70,6 +71,7 @@ import { assignmentReason } from "@/features/unifi/reasons";
 import { deepEqual } from "@/lib/merge";
 import { escapeControl } from "@/lib/text";
 import { DeviceArt, deviceKind } from "../../console/art";
+import { CopyValue } from "../../console/copy";
 import {
   Action,
   Choice,
@@ -85,14 +87,18 @@ import {
   SettingInput,
   State,
   Toggle,
+  type Dependency,
   type FactRow,
 } from "../../console/primitives";
 import { fmt, lowerLabel, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import type { TimeSpan } from "../../console/time-span";
+import { corePortDefaults } from "./defaults";
 import { LiveEdgeActivity, LiveEdgePerformance } from "./edge-telemetry";
+import { NestedCreateDialog } from "./nested-create";
 import { useLiveSession } from "./provider";
 import { shouldSelectLiveRow } from "./helpers";
+import { LiveReferences, secretDisplayName } from "./references";
 import { mapWriteError } from "./write-feedback";
 
 const UNIFI_DEVICE_PREFIX = "dev:";
@@ -143,6 +149,33 @@ function connectionBadgeTone(tone: string): string {
   if (tone === "ok") return "green";
   if (tone === "critical") return "red";
   return "amber";
+}
+
+function CoreEnrolmentSection({ title = "Connect to Core" }: Readonly<{ title?: string }>) {
+  const { identity } = useLiveSession();
+  const settingsQuery = useSettings();
+  if (!identity) return null;
+  const edgePort = settingsQuery.data?.settings.edge_api?.port ?? corePortDefaults.edge_api;
+  return (
+    <Section title={title} action={<ServerCog size={14} aria-hidden />}>
+      {identity.services.edge_api ? (
+        <div className="subscription">
+          <small>Core enrolment address</small>
+          <CopyValue label="Copy Core enrolment address" value={identity.services.edge_api} />
+        </div>
+      ) : (
+        <p>
+          Edges require Core's literal IP address on port <code>{edgePort}</code> (for example{" "}
+          <code>https://&lt;core-ip&gt;:{edgePort}</code>). Configure <code>web.addresses</code> or open the console by
+          IP address to show a copyable address.
+        </p>
+      )}
+      <div className="subscription">
+        <small>Core fingerprint</small>
+        <CopyValue label="Copy Core fingerprint" value={identity.fingerprint} />
+      </div>
+    </Section>
+  );
 }
 
 function PendingKeysBanner({
@@ -479,6 +512,7 @@ function NewEdgeInspector({ go, dismiss }: { go: Go; dismiss: () => void }) {
       </div>
       <div className="panel-body">
         <div className="tab-body">
+          <CoreEnrolmentSection title="Connect gateways to Core" />
           {pending.length > 0 && (
             <Section title="Pending keys">
               <p>Verify each key fingerprint against <code>picket-edge key</code> on the gateway before approving.</p>
@@ -947,15 +981,43 @@ interface ControllerDraft {
   maxAgeS: string;
 }
 
+const SHA256_HEX_RE = /^[0-9a-fA-F]{64}$/;
+
+function validateControllerFields(
+  url: string,
+  secretName: string,
+  trustStore: string,
+  pinSha256: string,
+  refresh: number,
+  maxAge: number,
+): Record<string, string> {
+  const errs: Record<string, string> = {};
+  if (!url.trim()) errs.url = "Enter the UniFi console HTTPS URL.";
+  if (!secretName.trim()) errs.api_key_secret = "Select or create the stored API key secret.";
+  const pin = pinSha256.trim();
+  if (pin && !SHA256_HEX_RE.test(pin)) {
+    errs.pin_sha256 = "Enter a 64-character hexadecimal SHA-256 certificate fingerprint.";
+  } else if (pin && trustStore.trim()) {
+    errs.pin_sha256 = "Choose either a trust store or a pinned SHA-256 certificate, not both.";
+  }
+  if (!Number.isInteger(refresh) || refresh < 60 || refresh > 3600) {
+    errs.refresh_s = "Refresh interval must be between 60 and 3600 seconds.";
+  }
+  if (!Number.isInteger(maxAge) || maxAge < 900 || maxAge > 604800 || maxAge < refresh * 2) {
+    errs.max_age_s = "Assignment max age must be 900–604800 seconds and at least 2× refresh.";
+  }
+  return errs;
+}
+
 function ControllerSettingsForm({
   edgeId,
   controller,
   onSaved,
-}: {
+}: Readonly<{
   edgeId: string;
   controller: ControllerView | undefined;
   onSaved: () => void;
-}) {
+}>) {
   const secretsQuery = useSecrets();
   const storesQuery = useEntities("trust-stores");
   const saveController = useSaveController();
@@ -971,6 +1033,7 @@ function ControllerSettingsForm({
   const [draft, setDraft] = useState<ControllerDraft | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [conflict, setConflict] = useState<string | null>(null);
+  const [nestedReq, setNestedReq] = useState<Dependency | null>(null);
 
   function patchDraft(patch: Partial<Omit<ControllerDraft, "baseRevision">>) {
     setDraft((prev) => {
@@ -1006,17 +1069,9 @@ function ControllerSettingsForm({
   async function handleSave(forceOverwrite = false) {
     setFieldErrors({});
     setConflict(null);
-    const errs: Record<string, string> = {};
-    if (!url.trim()) errs.url = "Enter the UniFi console HTTPS URL.";
-    if (!secretName.trim()) errs.api_key_secret = "Select or enter the stored API key secret name.";
     const refresh = Number(refreshS.trim());
     const maxAge = Number(maxAgeS.trim());
-    if (!Number.isInteger(refresh) || refresh < 60 || refresh > 3600) {
-      errs.refresh_s = "Refresh interval must be between 60 and 3600 seconds.";
-    }
-    if (!Number.isInteger(maxAge) || maxAge < 900 || maxAge > 604800 || maxAge < refresh * 2) {
-      errs.max_age_s = "Assignment max age must be 900–604800 seconds and at least 2× refresh.";
-    }
+    const errs = validateControllerFields(url, secretName, trustStore, pinSha256, refresh, maxAge);
     if (Object.keys(errs).length > 0) {
       setFieldErrors(errs);
       throw new Error("Fix the highlighted controller fields.");
@@ -1025,7 +1080,7 @@ function ControllerSettingsForm({
       url: url.trim(),
       api_key_secret: secretName.trim(),
       trust_store: trustStore.trim() || null,
-      pin_sha256: pinSha256.trim() || null,
+      pin_sha256: pinSha256.trim().toLowerCase() || null,
       refresh_s: refresh,
       max_age_s: maxAge,
     };
@@ -1045,10 +1100,17 @@ function ControllerSettingsForm({
     }
   }
 
-  const secretOptions = (secretsQuery.data ?? []).map((s) => ({ value: s.name, label: s.name }));
+  const secretOptions = (secretsQuery.data ?? []).map((s) => ({
+    value: s.name,
+    label: escapeControl(secretDisplayName(s)),
+  }));
+  const choiceSecretOptions =
+    secretName && !secretOptions.some((o) => o.value === secretName)
+      ? [{ value: secretName, label: escapeControl(secretName) }, ...secretOptions]
+      : [{ value: "", label: "Select secret…" }, ...secretOptions];
   const storeOptions = [
     { value: "", label: "Public roots / leaf pin" },
-    ...(storesQuery.data ?? []).map((s) => ({ value: s.id, label: s.name || s.id })),
+    ...(storesQuery.data ?? []).map((s) => ({ value: s.id, label: escapeControl(s.name || s.id) })),
   ];
 
   return (
@@ -1099,34 +1161,23 @@ function ControllerSettingsForm({
           {fieldErrors.url && <span className="field-error">{fieldErrors.url}</span>}
         </label>
         <div className="field">
-          API key secret name
-          {secretOptions.length > 0 ? (
-            <Choice
-              label="API key secret name"
-              value={secretName}
-              options={
-                secretName && !secretOptions.some((o) => o.value === secretName)
-                  ? [{ value: secretName, label: secretName }, ...secretOptions]
-                  : [{ value: "", label: "Select secret…" }, ...secretOptions]
-              }
-              onChange={(v) => patchDraft({ secretName: v })}
-            />
-          ) : (
-            <SettingInput
-              aria-label="API key secret name"
-              value={secretName}
-              placeholder="unifi_api_key"
-              onChange={(e) => patchDraft({ secretName: e.target.value })}
-            />
-          )}
+          <span>API key secret name</span>
+          <Choice
+            label="API key secret name"
+            value={secretName}
+            options={choiceSecretOptions}
+            create={{ page: "secrets", open: setNestedReq }}
+            onChange={(v) => patchDraft({ secretName: v })}
+          />
           {fieldErrors.api_key_secret && <span className="field-error">{fieldErrors.api_key_secret}</span>}
         </div>
         <div className="field">
-          Trust store
+          <span>Trust store</span>
           <Choice
             label="Trust store"
             value={trustStore}
             options={storeOptions}
+            create={{ page: "stores", open: setNestedReq }}
             onChange={(v) => patchDraft({ trustStore: v })}
           />
         </div>
@@ -1165,6 +1216,7 @@ function ControllerSettingsForm({
           {fieldErrors.max_age_s && <span className="field-error">{fieldErrors.max_age_s}</span>}
         </label>
       </InlineEdit>
+      <NestedCreateDialog request={nestedReq} onClose={() => setNestedReq(null)} />
     </Section>
   );
 }
@@ -1452,7 +1504,9 @@ function EdgeOverviewBody({
       <ExternalHealthSection status={status} />
       <ApGuardRolloutSection status={status} />
       <DnsEndpointsSection endpoints={status.dns_endpoints} />
+      <CoreEnrolmentSection />
       <EdgeControllerSummarySection unifiStatus={unifiStatus} controller={controller} />
+      <LiveReferences kind="edge" id={edgeId} go={go} />
 
       {conditions.length > 0 && (
         <Section title="Open conditions">

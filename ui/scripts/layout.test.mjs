@@ -61,9 +61,14 @@ const LIVE_CONNECTED_PAGES = new Set([
   "groups",
   "proxies",
   "lookups",
+  "stores",
+  "ca",
   "diagnostics",
   "settings",
   "admin",
+  "backup",
+  "secrets",
+  "queues",
 ]);
 
 let liveServer;
@@ -321,7 +326,7 @@ async function installLiveCoreStub(page, { startSignedIn = false } = {}) {
         version: "0.2.0",
         plain_http: false,
         lanca_zones: ["home.arpa"],
-        services: { downloads: "", root: "", downloads_http: null, metrics: null },
+        services: { downloads: "", root: "", downloads_http: null, metrics: null, edge_api: null },
       });
     }
     if (apiPath === "/settings" && req.method() === "GET") {
@@ -330,12 +335,18 @@ async function installLiveCoreStub(page, { startSignedIn = false } = {}) {
         stored: state.idle === "1h" ? [] : ["web.session_idle"],
         release_keys: ["RWLayoutKey1"],
         settings: {
-          web: { port: 8443, session_idle: state.idle, session_lifetime: "12h", names: ["picket.home.arpa"] },
+          web: { port: 8443, tls: "managed", session_idle: state.idle, session_lifetime: "12h", names: ["picket.home.arpa"] },
           downloads: { port: 8444 },
-          edge_api: { port: 8445 },
+          edge_api: { port: 7443 },
           edge_dns: { name: "dns.home.arpa" },
+          retention: { short_term: "3d", long_term: "60d", raw_downloads_previous: 2 },
+          feeds: { max_download_mib: 256, max_per_provider: 50 },
+          dnssec: { audit: { enabled: true }, group: "cloudflare", dedupe_window: "1d", max_per_minute: 120 },
+          crosscheck: { enabled: false, group: null, dedupe_window: "1d", max_per_minute: 60, negative: true, sinkhole: true },
+          resolver: "system",
+          metrics: { enabled: false, port: 9464, bind: null },
         },
-        lanca: { zones: ["home.arpa"], fingerprint: "SHA256:layout", clock_synced: true, listeners: [] },
+        lanca: { zones: ["home.arpa"], fingerprint: "SHA256:layout", pem: "", clock_synced: true, listeners: [] },
       });
     }
     if (apiPath === "/settings" && req.method() === "PUT") {
@@ -365,12 +376,18 @@ async function installLiveCoreStub(page, { startSignedIn = false } = {}) {
         stored: ["web.session_idle"],
         release_keys: ["RWLayoutKey1"],
         settings: {
-          web: { port: 8443, session_idle: state.idle, session_lifetime: "12h", names: ["picket.home.arpa"] },
+          web: { port: 8443, tls: "managed", session_idle: state.idle, session_lifetime: "12h", names: ["picket.home.arpa"] },
           downloads: { port: 8444 },
-          edge_api: { port: 8445 },
+          edge_api: { port: 7443 },
           edge_dns: { name: "dns.home.arpa" },
+          retention: { short_term: "3d", long_term: "60d", raw_downloads_previous: 2 },
+          feeds: { max_download_mib: 256, max_per_provider: 50 },
+          dnssec: { audit: { enabled: true }, group: "cloudflare", dedupe_window: "1d", max_per_minute: 120 },
+          crosscheck: { enabled: false, group: null, dedupe_window: "1d", max_per_minute: 60, negative: true, sinkhole: true },
+          resolver: "system",
+          metrics: { enabled: false, port: 9464, bind: null },
         },
-        lanca: { zones: ["home.arpa"], fingerprint: "SHA256:layout", clock_synced: true, listeners: [] },
+        lanca: { zones: ["home.arpa"], fingerprint: "SHA256:layout", pem: "", clock_synced: true, listeners: [] },
       });
     }
     if (apiPath === "/alerts" && req.method() === "GET") {
@@ -481,6 +498,21 @@ async function installLiveCoreStub(page, { startSignedIn = false } = {}) {
     if ((apiPath === "/queues" || apiPath === "/alert-kinds") && req.method() === "GET") {
       return json(200, []);
     }
+    if (
+      (apiPath === "/secrets" ||
+        apiPath === "/trust-stores" ||
+        apiPath === "/sqs-queues" ||
+        apiPath === "/forward-zones") &&
+      req.method() === "GET"
+    ) {
+      return json(200, { items: [], next_cursor: null });
+    }
+    if (apiPath === "/instance/recovery" && req.method() === "GET") {
+      return json(200, { dataset: "d-layout-1", current: null, recent: [] });
+    }
+    if (apiPath === "/references" && req.method() === "GET") {
+      return json(200, { used_by: [], uses: [] });
+    }
     if (apiPath === "/jobs" && req.method() === "GET") {
       return json(200, {
         snapshot_epoch: "ep-1",
@@ -498,7 +530,7 @@ async function installLiveCoreStub(page, { startSignedIn = false } = {}) {
       return json(200, {
         query_logs: { retained_from: null, retention_s: 259200, sample_s: null },
         metrics: { retained_from: null, retention_s: 259200, sample_s: 30 },
-        alerts: { retained_from: null, retention_s: null, sample_s: null },
+        alerts: { retained_from: null, retention_s: 5184000, sample_s: null },
         dnssec_results: { retained_from: null, retention_s: 259200, sample_s: null },
       });
     }
@@ -585,12 +617,6 @@ async function installLiveCoreStub(page, { startSignedIn = false } = {}) {
         ],
         next_cursor: null,
       });
-    }
-    if (
-      ["/trust-stores", "/secrets", "/forward-zones"].includes(apiPath) &&
-      req.method() === "GET"
-    ) {
-      return json(200, { items: [], next_cursor: null });
     }
     if (apiPath === "/dnssec/queue" && req.method() === "GET") {
       return json(200, {
@@ -822,6 +848,7 @@ test("live ui/dist handles real Core writes, 422 inline errors, theme saves, WS 
   await page.keyboard.press("Control+k");
   const finderInput = page.getByLabel("Search everywhere");
   await finderInput.fill("Live WS pushed");
+  await page.locator(".matches a", { hasText: "Live WS pushed alert" }).waitFor();
   await page.keyboard.press("Enter");
   await page.locator("aside.inspector").waitFor();
   await page.keyboard.press("Escape");

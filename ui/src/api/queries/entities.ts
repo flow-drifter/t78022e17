@@ -217,10 +217,15 @@ function refreshConfig(qc: ReturnType<typeof useQueryClient>, kind?: EntityKind)
   const own = qc.invalidateQueries({ queryKey: kind ? qk.config(kind) : ["config"] });
   void qc.invalidateQueries({ queryKey: qk.issues });
   void qc.invalidateQueries({ queryKey: qk.changes });
+  void qc.invalidateQueries({ queryKey: ["references"] });
   // Statuses derive from definitions.
   if (!kind || kind === "feeds" || kind === "feed-providers" || kind === "proxies" || kind === "sqs-queues") {
     void qc.invalidateQueries({ queryKey: ["feeds"] });
+    void qc.invalidateQueries({ queryKey: ["sqs-queues"] });
     invalidateProviders(qc);
+  }
+  if (!kind || kind === "trust-stores") {
+    void qc.invalidateQueries({ queryKey: ["unifi"] });
   }
   if (!kind || kind === "bundles" || kind === "feeds" || kind === "profiles") {
     void qc.invalidateQueries({ queryKey: ["bundles"] });

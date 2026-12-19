@@ -5,7 +5,7 @@
 //! - **The floor** of a store is the oldest run a reader may still ask it about: the oldest of
 //!   the runs retained bundle versions record, the runs each bundle's last build recorded, the
 //!   runs jobs in progress read at, and the state before the first run inside
-//!   `retention.feed_entries`.
+//!   `retention.short_term`.
 //! - **A merge** makes one segment of a store's deltas once there are more than eight. **A
 //!   fold** rewrites the store as one base, without the closed entries no reader can ask about
 //!   (closed at or below the floor), once the deltas reach a quarter of the base's bytes or
@@ -140,7 +140,7 @@ struct Work {
 }
 
 /// The oldest run a reader may still ask store `v` about (module docs). `cut` is the start of
-/// the `retention.feed_entries` window, in microseconds.
+/// the `retention.short_term` window, in microseconds.
 fn floor_of(v: &FeedView, recorded: &Recorded, pinned: Option<u64>, cut: i64) -> u64 {
     // Of the runs the store's entries name, those inside the window stay above the floor: the
     // state before the first of them is the oldest that can be asked about, and an entry is
@@ -222,7 +222,7 @@ impl MaintainCx {
 /// more are removed on the way.
 async fn next(cx: &MaintainCx) -> Result<Option<Box<Work>>> {
     let reg = cx.stores.entries.registry().clone();
-    let window = cx.settings.retention.feed_entries.as_duration();
+    let window = cx.settings.retention.short_term.as_duration();
     let cut = crate::util::window_start(cx.clock.now(), window).as_microsecond();
     let reg2 = reg.clone();
     // On the writer: the recorded runs are read, and a store removed, in order with the
