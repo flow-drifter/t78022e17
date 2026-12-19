@@ -19,7 +19,7 @@ schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 url.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["macros"] }
 
 [dev-dependencies]
 picket-provider-sdk = { workspace = true, features = ["testkit"] }

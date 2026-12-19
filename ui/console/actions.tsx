@@ -3,7 +3,7 @@ import { Action, ActionHint, InlineEdit, QuickActions, UnavailableAction, type A
 export { Action, ActionHint, InlineEdit, QuickActions, UnavailableAction };
 import { useFeedPolicy } from "./feed-policy";
 import { hasDraft } from "./drafts";
-import { creation, demoId, isArea, type Area } from "./catalog";
+import { creation, demoId, isArea, providerFixedFile, providerListsFiles, type Area } from "./catalog";
 import type { Duplicable } from "./layers";
 import { DnsAddresses, ProfilePolicy, useProfilePolicy } from "./profile-policy";
 import { icons } from "./icons";
@@ -603,8 +603,8 @@ export function FeedSettings({ feed, ctx, cancelNew }: { feed?: Feed; ctx: Detai
   const [provider, setProvider] = useState(feed?.provider ?? "");
   const [file, setFile] = useState(feed?.file ?? "");
   const source = ctx.data.providers.find((p) => p.id === provider);
-  const repository = !!source && (source.values.source === "GitHub" || source.values.source === "Emerging Threats Open");
-  const fixedFile = source?.values.source === "alphaMountain" ? "community-threat-1000" : "response";
+  const repository = !!source && providerListsFiles(source.values);
+  const fixedFile = source ? providerFixedFile(source.values) : "response";
   const path = repository ? file.trim() : fixedFile;
   const detected = source && ctx.demo.detectedFormat(source, path);
   const resolved = feed?.format ?? detected ?? choice ?? (!provider ? "adblock" : undefined);

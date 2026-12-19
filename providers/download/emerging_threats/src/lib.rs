@@ -9,8 +9,9 @@
 //!   needs content), fetches `emerging.rules.tar.gz`, verifies its MD5 against
 //!   `emerging.rules.tar.gz.md5`, extracts selected members via [`picket_provider_sdk::download::archive`],
 //!   and compares each member's SHA-256 against its previous run.
-//! - **Rate limits:** honours `Retry-After` on `429`/`503` and applies Emerging Threats' documented
-//!   30-minute cooldown when `429` arrives without a `Retry-After` header.
+//! - **Rate limits:** honours valid future `Retry-After` headers on `429`/`503` and applies
+//!   Emerging Threats' documented 30-minute cooldown when `429` arrives without a valid future
+//!   `Retry-After`.
 
 #![cfg_attr(
     test,
@@ -36,7 +37,7 @@ use picket_provider_sdk::download::http::{
 };
 use picket_provider_sdk::download::{
     CheckError, CheckOutcome, Ctx, DownloadModule, FeedFormat, FileCheck, Listing, Normalized, ProviderCheck,
-    config_of, dates, glob, parse_config, schema_of,
+    config_of, dates, parse_config, schema_of,
 };
 
 /// Proofpoint's published ET Open rules host.
@@ -385,20 +386,7 @@ impl DownloadModule for Module {
     }
 
     fn check_file(&self, _cfg: &Value, file: &str, pattern: bool) -> Result<(), String> {
-        if pattern {
-            glob::check(file)?;
-        }
-        let literal = if pattern {
-            file.replace(r"\*", "*")
-        } else {
-            file.to_owned()
-        };
-        let path = archive::safe_path(&literal, 1024).map_err(|e| e.to_string())?;
-        if path == literal {
-            Ok(())
-        } else {
-            Err("unsafe path".into())
-        }
+        archive::check_member_path(file, pattern)
     }
 
     fn formats(&self) -> &'static [FeedFormat] {
@@ -539,9 +527,28 @@ impl DownloadModule for Module {
             archive::extract_staged(ctx, staged_archive, Format::Tar, &cfg.archive_limits, needed).await?;
         let exact = archive_lm.as_ref().map(|(_, t)| *t);
         let outcomes = archive::build_outcomes(ctx, transfer_bytes, exact, extracted.staged, feeds)?;
+        // If `version.txt` advanced ahead of CDN propagation of `emerging.rules.tar.gz`, the
+        // archive MD5 still matches the previous run: keep the previous version metadata so the
+        // next check retries instead of latching the new version onto stale archive bytes.
+        let stale_archive = version.is_some()
+            && previous
+                .as_ref()
+                .and_then(|p| p.archive_md5.as_deref())
+                .is_some_and(|prev_md5| prev_md5 == actual_md5)
+            && previous.as_ref().and_then(|p| p.ruleset_version.as_deref()) != version.as_deref();
+        let (ruleset_version, version_etag, version_last_modified) = if stale_archive {
+            let prev = previous.as_ref();
+            (
+                prev.and_then(|p| p.ruleset_version.clone()),
+                prev.and_then(|p| p.version_etag.clone()),
+                prev.and_then(|p| p.version_last_modified.clone()),
+            )
+        } else {
+            (version, version_etag, version_last_modified)
+        };
         let new_state = State {
             source: Some(source),
-            ruleset_version: version,
+            ruleset_version,
             version_etag,
             version_last_modified,
             archive_etag,

@@ -19,8 +19,8 @@ reader in `picket-provider-sdk`.
      `<base>/open/suricata-<version>/emerging.rules.tar.gz`, verifies its MD5 against
      `emerging.rules.tar.gz.md5`, extracts selected members under `archive_limits`, and compares
      each member's SHA-256 against its previous run.
-- **Rate limiting:** honours `Retry-After` on `429` / `503` and applies Emerging Threats'
-  documented 30-minute cooldown when `429` arrives without a `Retry-After` header, sharing the
-  origin pause scope (`http:<origin>`).
+- **Rate limiting:** honours valid future `Retry-After` headers on `429` / `503` and applies
+  Emerging Threats' documented 30-minute cooldown when `429` arrives without a valid future
+  `Retry-After`, sharing the origin pause scope (`http:<origin>`).
 
 Run `cargo nextest run --locked -p picket-download-emerging-threats`.

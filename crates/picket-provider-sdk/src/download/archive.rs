@@ -350,6 +350,24 @@ pub fn safe_path(raw: &str, limit: usize) -> Result<String, ArchiveError> {
     Ok(parts.join("/"))
 }
 
+/// Validates an archive member path or glob pattern for [`crate::download::DownloadModule::check_file`].
+pub fn check_member_path(file: &str, pattern: bool) -> Result<(), String> {
+    if pattern {
+        super::glob::check(file)?;
+    }
+    let literal = if pattern {
+        file.replace(r"\*", "*")
+    } else {
+        file.to_owned()
+    };
+    let path = safe_path(&literal, 1024).map_err(|e| e.to_string())?;
+    if path == literal {
+        Ok(())
+    } else {
+        Err("unsafe path".into())
+    }
+}
+
 /// A directory's normalised path, `None` for the archive's top directory (`./`).
 fn dir_path(raw: &str, limit: usize) -> Result<Option<String>, ArchiveError> {
     let parts = segments(raw, limit)?;
