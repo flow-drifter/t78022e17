@@ -14,7 +14,6 @@ import {
 } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import { readOrder } from "@/api/order";
-import { useSecrets } from "@/api/queries/core";
 import { useDeleteEntity, useEntities, useModifyEntity, useSaveEntity } from "@/api/queries/entities";
 import { qk } from "@/api/queries/keys";
 import {
@@ -72,7 +71,7 @@ import { fmt, queryTime, type Go, type LinkProps, type SelectTab } from "../../c
 import { relativeTime, timestamp } from "../../console/time";
 import { bundleAcceptsFormat, feedFormatLabel } from "./download-url";
 import { useLiveSession } from "./provider";
-import { secretDisplayName } from "./references";
+import { applySource, ProviderSource, type SourceDraft } from "./provider-source";
 import { shouldSelectLiveRow } from "./resources";
 import { mapWriteError } from "./write-feedback";
 
@@ -449,56 +448,6 @@ function InstallPresetPanel() {
   );
 }
 
-type ProviderConfigFields = {
-  url: string;
-  owner: string;
-  repo: string;
-  branch: string;
-  secretName: string;
-  minRiskScore: string;
-  suricataVersion: string;
-  baseUrl: string;
-};
-
-function buildEmergingThreatsConfig(fields: ProviderConfigFields): Record<string, unknown> {
-  const version = fields.suricataVersion.trim() || "8.0.7";
-  if (!/^\d+(?:\.\d+){1,3}$/.test(version)) {
-    throw new Error("Suricata version must be a dotted numeric version (e.g. 8.0.7).");
-  }
-  return {
-    suricata_version: version,
-    ...(fields.baseUrl.trim() ? { base_url: fields.baseUrl.trim() } : {}),
-  };
-}
-
-function buildAlphaMountainConfig(fields: ProviderConfigFields): Record<string, unknown> {
-  const score = Number(fields.minRiskScore.trim() || "7.0");
-  if (!Number.isFinite(score) || score < 0 || score > 10) {
-    throw new Error("Minimum risk score must be a number between 0 and 10.");
-  }
-  return {
-    ...(fields.url.trim() ? { url: fields.url.trim() } : {}),
-    min_risk_score: score,
-  };
-}
-
-function buildProviderConfig(moduleId: string, fields: ProviderConfigFields): Record<string, unknown> {
-  if (moduleId === "github") {
-    return {
-      owner: fields.owner.trim(),
-      repo: fields.repo.trim(),
-      ...(fields.branch.trim() ? { branch: fields.branch.trim() } : {}),
-      ...(fields.secretName ? { token: `\${secret:${fields.secretName}}` } : {}),
-    };
-  }
-  if (moduleId === "emerging_threats") return buildEmergingThreatsConfig(fields);
-  if (moduleId === "alphamountain_threat_1000") return buildAlphaMountainConfig(fields);
-  return {
-    url: fields.url.trim(),
-    ...(fields.secretName ? { headers: { Authorization: `\${secret:${fields.secretName}}` } } : {}),
-  };
-}
-
 function buildProviderTrigger(
   kind: "dynamic" | "cron" | "sqs",
   cronExpr: string,
@@ -512,56 +461,27 @@ function buildProviderTrigger(
 function CreateProviderPanel({ go }: { go: Go }) {
   const { notify } = useLiveSession();
   const modulesQuery = useDownloadModules();
-  const secretsQuery = useSecrets();
   const queuesQuery = useEntities("sqs-queues");
   const saveProvider = useSaveEntity("feed-providers");
 
   const [name, setName] = useState("");
   const [moduleId, setModuleId] = useState("http");
-  const [url, setUrl] = useState("");
-  const [owner, setOwner] = useState("");
-  const [repo, setRepo] = useState("");
-  const [branch, setBranch] = useState("");
-  const [minRiskScore, setMinRiskScore] = useState("7.0");
-  const [suricataVersion, setSuricataVersion] = useState("8.0.7");
-  const [baseUrl, setBaseUrl] = useState("");
-  const [secretName, setSecretName] = useState("");
+  const [source, setSource] = useState<SourceDraft>({});
   const [triggerKind, setTriggerKind] = useState<"dynamic" | "cron" | "sqs">("dynamic");
   const [cronExpr, setCronExpr] = useState("0 * * * *");
   const [sqsQueue, setSqsQueue] = useState("");
 
   const modules = modulesQuery.data ?? [];
-  const secrets = secretsQuery.data ?? [];
   const queues = queuesQuery.data ?? [];
   const id = slugFromName(name);
-  const isGithub = moduleId === "github";
-  const isEmergingThreats = moduleId === "emerging_threats";
-  const isAlphaMountain = moduleId === "alphamountain_threat_1000";
 
   async function handleCreate() {
     if (!name.trim() || !id) throw new Error("Enter a provider name.");
-    const config = buildProviderConfig(moduleId, {
-      url,
-      owner,
-      repo,
-      branch,
-      secretName,
-      minRiskScore,
-      suricataVersion,
-      baseUrl,
-    });
     const trigger = buildProviderTrigger(triggerKind, cronExpr, sqsQueue);
 
     try {
       await saveProvider.mutateAsync({
-        body: {
-          id,
-          name: name.trim(),
-          module: moduleId,
-          enabled: true,
-          config,
-          trigger,
-        },
+        body: applySource({ id, name: name.trim(), module: moduleId, enabled: true, trigger }, source),
       });
       notify(`Created provider ${name.trim()}`);
       go("providers", id);
@@ -580,14 +500,7 @@ function CreateProviderPanel({ go }: { go: Go }) {
       onOpen={() => {
         setName("");
         setModuleId("http");
-        setUrl("");
-        setOwner("");
-        setRepo("");
-        setBranch("");
-        setMinRiskScore("7.0");
-        setSuricataVersion("8.0.7");
-        setBaseUrl("");
-        setSecretName("");
+        setSource({});
         setTriggerKind("dynamic");
         setCronExpr("0 * * * *");
         setSqsQueue("");
@@ -616,85 +529,11 @@ function CreateProviderPanel({ go }: { go: Go }) {
           }
           onChange={(next) => {
             setModuleId(next);
-            setSecretName("");
+            setSource(next === "emerging_threats" ? { config: { suricata_version: "8.0.7" } } : {});
           }}
         />
       </div>
-      {isGithub && (
-        <>
-          <label className="field">
-            <span>Repository owner</span>
-            <input value={owner} onChange={(e) => setOwner(e.target.value)} placeholder="org-name" />
-          </label>
-          <label className="field">
-            <span>Repository name</span>
-            <input value={repo} onChange={(e) => setRepo(e.target.value)} placeholder="lists" />
-          </label>
-          <label className="field">
-            <span>Branch (optional)</span>
-            <input value={branch} onChange={(e) => setBranch(e.target.value)} placeholder="main" />
-          </label>
-        </>
-      )}
-      {isEmergingThreats && (
-        <>
-          <label className="field">
-            <span>Suricata version</span>
-            <input
-              value={suricataVersion}
-              onChange={(e) => setSuricataVersion(e.target.value)}
-              placeholder="8.0.7"
-            />
-          </label>
-          <label className="field">
-            <span>Mirror base URL (optional; leave blank for rules.emergingthreats.net)</span>
-            <input
-              value={baseUrl}
-              onChange={(e) => setBaseUrl(e.target.value)}
-              placeholder="https://rules.emergingthreats.net"
-            />
-          </label>
-        </>
-      )}
-      {isAlphaMountain && (
-        <>
-          <label className="field">
-            <span>CSV URL (optional; leave blank for alphaMountain default)</span>
-            <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://files.alphamountain.ai/..." />
-          </label>
-          <label className="field">
-            <span>Minimum risk score (0–10)</span>
-            <input
-              type="number"
-              min={0}
-              max={10}
-              step="0.5"
-              value={minRiskScore}
-              onChange={(e) => setMinRiskScore(e.target.value)}
-            />
-          </label>
-        </>
-      )}
-      {!isGithub && !isEmergingThreats && !isAlphaMountain && (
-        <label className="field">
-          <span>Download URL</span>
-          <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://example.org/list.txt" />
-        </label>
-      )}
-      {!isAlphaMountain && !isEmergingThreats && (
-        <div className="field">
-          <span>{isGithub ? "GitHub token secret (optional)" : "Authorization header secret (optional)"}</span>
-          <Choice
-            label="Credential secret"
-            value={secretName}
-            options={[
-              { value: "", label: "None" },
-              ...secrets.map((s) => ({ value: s.name, label: escapeControl(secretDisplayName(s)) })),
-            ]}
-            onChange={setSecretName}
-          />
-        </div>
-      )}
+      <ProviderSource provider={{ module: moduleId }} draft={source} onChange={setSource} />
       <div className="field">
         <span>Check schedule</span>
         <Choice
@@ -1698,6 +1537,7 @@ function ProviderFilesTab({
 }
 
 interface ProviderSettingsDraft {
+  source?: SourceDraft;
   name?: string;
   enabled?: boolean;
   triggerKind?: "dynamic" | "cron" | "sqs";
@@ -1729,14 +1569,14 @@ function ProviderSettingsTab({ provider, go }: { provider: FeedProviderDef & { i
   const dirty =
     (draft.name !== undefined && draft.name.trim() !== (provider.name ?? "").trim()) ||
     (draft.enabled !== undefined && draft.enabled !== (provider.enabled !== false)) ||
-    triggerDirty;
+    triggerDirty || Object.keys(draft.source ?? {}).length > 0;
 
   async function handleSave() {
     try {
       await modifyProvider.mutateAsync({
         id: provider.id,
         change: (stored) => {
-          const next: FeedProviderDef = { ...stored };
+          const next = applySource(stored, draft.source ?? {});
           if (draft.name !== undefined) next.name = draft.name.trim();
           if (draft.enabled !== undefined) next.enabled = draft.enabled;
           if (triggerDirty) {
@@ -1770,6 +1610,8 @@ function ProviderSettingsTab({ provider, go }: { provider: FeedProviderDef & { i
           <input value={name} maxLength={100} onChange={(e) => setDraft((d) => ({ ...d, name: e.target.value }))} />
         </label>
         <Toggle label="Enabled" value={enabled} onChange={(v) => setDraft((d) => ({ ...d, enabled: v }))} />
+        <ProviderSource provider={provider} draft={draft.source ?? {}}
+          onChange={(source) => setDraft((d) => ({ ...d, source }))} />
         <div className="field">
           <span>Check schedule</span>
           <Choice
