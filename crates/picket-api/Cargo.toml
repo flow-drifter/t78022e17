@@ -12,6 +12,7 @@ workspace = true
 # `time` and the DNS server addressing in `edge_config` (#323): the provider SDK's, without its
 # module contract.
 picket-provider-sdk = { path = "../picket-provider-sdk", default-features = false }
+picket-helper-api = { workspace = true, features = ["schemars"] }
 serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 jiff.workspace = true
@@ -27,25 +28,16 @@ thiserror = { workspace = true, optional = true }
 webpki-roots = { workspace = true, optional = true }
 rustls-pki-types = { workspace = true, optional = true }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-object = { workspace = true, optional = true }
-
 [dev-dependencies]
 # the DoH path rule's test: `url` (core's client) and `http` (the edge's) read an accepted path alike
 url.workspace = true
 http.workspace = true
-# the diagnostics relay's test socket
-tempfile.workspace = true
 
 [features]
-package-ci = ["dep:object"]
+package-ci = ["picket-helper-api/package-ci"]
 # The golden timestamp tables (`time::golden`) for other crates' compatibility tests.
-testkit = []
+testkit = ["picket-helper-api/testkit"]
 # The secrets envelope (decision record 0131), for core and picket-edge.
 envelope = ["dep:aws-lc-rs", "dep:thiserror"]
 # Mozilla's roots less those with a TLS distrust-after date (`roots`, #73).
 roots = ["dep:webpki-roots", "dep:rustls-pki-types"]
-
-[package.metadata.cargo-machete]
-# `object` is compiled only under Linux with `--features package-ci`.
-ignored = ["object"]

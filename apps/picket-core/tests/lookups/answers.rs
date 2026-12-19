@@ -676,7 +676,7 @@ async fn check_records_feed_lookups_and_alerts_without_storing_queries() {
 
     let first = vec![s.check("bad.example.org", true, true, &[])];
     s.post(first.clone()).await;
-    let key = "category_answered:provider:q9:unrecorded:example.org";
+    let key = "category_answered:provider:q9:unrecorded:bad.example.org";
     // The alert commits with the Block; the lookup's row goes once its result is stored.
     wait_for(
         "the alert from core's own Block, and its row settled",
@@ -759,7 +759,7 @@ async fn check_answers_meet_unclaimed_blocks_and_late_answers() {
     ])
     .await;
     wait_for("the alert from the unclaimed Block", 10, || async {
-        s.alert_count("category_answered:provider:q9:unrecorded:one.org")
+        s.alert_count("category_answered:provider:q9:unrecorded:evil.one.org")
             .await
             == 1
     })
@@ -787,7 +787,7 @@ async fn check_answers_meet_unclaimed_blocks_and_late_answers() {
     s.post(vec![s.late("q9", "evil.two.org", "block", &now_ts())])
         .await;
     wait_for("the alert from the row", 10, || async {
-        s.alert_count("category_answered:provider:q9:unrecorded:two.org")
+        s.alert_count("category_answered:provider:q9:unrecorded:evil.two.org")
             .await
             == 1
     })
@@ -795,7 +795,7 @@ async fn check_answers_meet_unclaimed_blocks_and_late_answers() {
     let a =
         s.c.state
             .alerts
-            .get_by_key("category_answered:provider:q9:unrecorded:two.org")
+            .get_by_key("category_answered:provider:q9:unrecorded:evil.two.org")
             .await
             .unwrap()
             .unwrap();
@@ -844,7 +844,7 @@ async fn an_answer_without_a_record_meets_a_sync_attachments_later_block() {
         .await,
         1
     );
-    let key = "category_answered:provider:q9:unrecorded:three.org";
+    let key = "category_answered:provider:q9:unrecorded:evil.three.org";
     assert_eq!(s.alert_count(key).await, 0, "no Block yet");
     s.post(vec![s.late("q9", "evil.three.org", "block", &now_ts())])
         .await;
@@ -897,7 +897,7 @@ async fn an_answer_without_a_record_meets_a_block_after_a_clean() {
             .is_some_and(|p| p.config.checks.get("kids").is_some_and(|k| k.answers))
     })
     .await;
-    let key = "category_answered:provider:q9:unrecorded:example.org";
+    let key = "category_answered:provider:q9:unrecorded:flip.example.org";
     s.post(vec![s.check("flip.example.org", true, true, &[])]).await;
     wait_for("core's first lookup (Clean) to settle its row", 20, || async {
         s.module.calls() == 1 && q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await == 0
@@ -943,7 +943,7 @@ async fn an_answer_without_a_record_alerts_on_a_provider_the_profile_only_names(
     let mut other = s.late("q9", "evil.four.org", "block", &now_ts());
     other["profile"] = json!("default");
     s.post(vec![other]).await;
-    let key = "category_answered:provider:q9:unrecorded:four.org";
+    let key = "category_answered:provider:q9:unrecorded:evil.four.org";
     assert_eq!(s.alert_count(key).await, 1);
     let a = s.c.state.alerts.get_by_key(key).await.unwrap().unwrap();
     assert_eq!(a.details["unrecorded_answers"], 1);
@@ -1046,7 +1046,7 @@ async fn provider_alerts_each_device_and_keep_unrecorded_answers_apart() {
     assert_eq!(b.count, 1);
     assert_eq!(b.details["answered_at"], json!(at(2)));
     assert_eq!(b.details["source_addr"], "192.168.1.141");
-    let u = alert(unrecorded("first.example"))
+    let u = alert(unrecorded("bad.first.example"))
         .await
         .expect("the answer no record holds");
     assert_eq!(u.count, 1);
@@ -1112,5 +1112,279 @@ async fn provider_alerts_each_device_and_keep_unrecorded_answers_apart() {
         assert_eq!(a.count, 1, "{device}");
         assert_eq!(a.details["answered_at"], json!(at(secs)), "{device}");
     }
-    assert!(alert(unrecorded("second.example")).await.is_none());
+    assert!(alert(unrecorded("bad.second.example")).await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unrecorded_names_under_one_domain_local_and_private_reverse_answers_and_long_names() {
+    let s = Setup::new(
+        http_json(json!({})),
+        json!({"id": "kids", "name": "Kids", "traffic_alerts": {"lookup_providers": ["q9"]}}),
+        by_name(),
+    )
+    .await;
+    s.c.state
+        .config
+        .apply(
+            EntityKind::Profile,
+            Op::Create(json!({"id": "nolog", "name": "No log", "query_log": "none",
+                              "traffic_alerts": {"lookup_providers": ["q9"]}})),
+            Actor::cli(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        s.c.state
+            .lookups
+            .reloaded(&s.c.state, Duration::from_secs(10))
+            .await
+    );
+    let at = |secs: i64| common::logs::ts(Timestamp::now() - jiff::SignedDuration::from_secs(secs));
+
+    // 1. Unrecorded answers for distinct names under one domain get separate alerts.
+    s.post(vec![
+        s.late("q9", "a.shared.example", "block", &now_ts()),
+        s.late("q9", "b.shared.example", "block", &now_ts()),
+    ])
+    .await;
+    blocks_checked(&s.c).await;
+    s.post(vec![
+        json!({"t": "check", "ts": at(5), "boot": "b1", "seq": s.next(), "profile": "nolog",
+               "qname": "a.shared.example", "qtype": "A", "late": false, "answer": true, "retry": []}),
+        json!({"t": "check", "ts": at(4), "boot": "b1", "seq": s.next(), "profile": "nolog",
+               "qname": "b.shared.example", "qtype": "A", "late": false, "answer": true, "retry": []}),
+    ])
+    .await;
+    let key_a = picket_core::alerts::category_answered_key(
+        picket_core::alerts::AnsweredBy::Provider("q9"),
+        None,
+        "a.shared.example",
+    );
+    let key_b = picket_core::alerts::category_answered_key(
+        picket_core::alerts::AnsweredBy::Provider("q9"),
+        None,
+        "b.shared.example",
+    );
+    assert_ne!(key_a, key_b);
+    let alert_a =
+        s.c.state
+            .alerts
+            .get_by_key(&key_a)
+            .await
+            .unwrap()
+            .expect("a alert");
+    let alert_b =
+        s.c.state
+            .alerts
+            .get_by_key(&key_b)
+            .await
+            .unwrap()
+            .expect("b alert");
+    assert_eq!(alert_a.count, 1);
+    assert_eq!(alert_b.count, 1);
+
+    // 2. Local step-0 answers and private reverse PTR answers are excluded from answered-name scan.
+    let mut local_q = common::edge::query("b1", s.next(), &at(3), "printer.local.example", None);
+    local_q["profile"] = json!("kids");
+    local_q["reason"] = json!({"step": 0, "kind": "local", "stage": "query"});
+    let mut rev_q = common::edge::query("b1", s.next(), &at(3), "1.0.168.192.in-addr.arpa", None);
+    rev_q["profile"] = json!("kids");
+    rev_q["qtype"] = json!("PTR");
+    s.post(vec![local_q, rev_q]).await;
+    s.post(vec![
+        s.late("q9", "printer.local.example", "block", &now_ts()),
+        s.late("q9", "1.0.168.192.in-addr.arpa", "block", &now_ts()),
+    ])
+    .await;
+    blocks_checked(&s.c).await;
+    let local_alerts: i64 = q(
+        &s.c,
+        "SELECT count(*) FROM alerts WHERE kind = 'category_answered'
+           AND (dedupe_key LIKE '%printer.local.example%' OR dedupe_key LIKE '%in-addr.arpa%')",
+    )
+    .await;
+    assert_eq!(
+        local_alerts, 0,
+        "local step-0 and private reverse answers must not raise"
+    );
+
+    // 3. Extremely long escaped binary-label name (> 900 bytes, valid <=63-octet DNS labels)
+    // still raises an alert when blocked.
+    let seg = "\\001".repeat(58);
+    let long_name = format!("{seg}.{seg}.{seg}.{seg}.long.example");
+    assert!(long_name.len() > 900);
+    let mut long_q = common::edge::query("b1", s.next(), &at(2), &long_name, None);
+    long_q["profile"] = json!("kids");
+    long_q["device"] = json!("d".repeat(200));
+    s.post(vec![long_q]).await;
+    s.post(vec![s.late("q9", &long_name, "block", &now_ts())]).await;
+    blocks_checked(&s.c).await;
+    let edge = s.edge.id.clone();
+    let group = "d".repeat(200);
+    let long_key = picket_core::alerts::category_answered_key(
+        picket_core::alerts::AnsweredBy::Provider("q9"),
+        Some((&edge, &group)),
+        &long_name,
+    );
+    let long_alert =
+        s.c.state
+            .alerts
+            .get_by_key(&long_key)
+            .await
+            .unwrap()
+            .expect("long binary-label name must still raise alert");
+    assert_eq!(long_alert.count, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_alert_store_does_not_count_refused_answer_alerts() {
+    let s = Setup::new(
+        http_json(json!({})),
+        json!({"id": "kids", "name": "Kids"}),
+        by_name(),
+    )
+    .await;
+    stop_workers(&s.c).await;
+    let generation = s.generation("q9");
+    let name = "bad.capped.example";
+    insert_block(&s.c, name, &generation).await;
+    picket_core::lookups::answered::pass(&s.c.state).await.unwrap();
+
+    // Fill the category_answered per-kind cap so Alerts::raise_in refuses the new alert.
+    s.c.state
+        .db
+        .write(|c| {
+            c.execute(
+                "WITH RECURSIVE seq(n) AS (
+                     SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < ?1
+                 )
+                 INSERT INTO alerts(
+                     type, severity, kind, dedupe_key, title, details_json,
+                     first_seen, last_seen, count, state
+                 )
+                 SELECT
+                     'security', 'warning', 'category_answered',
+                     'category_answered:cap-' || n, 'cap', '{}',
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 1, 'resolved'
+                 FROM seq",
+                [picket_core::alerts::MAX_PER_KIND],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+
+    let rec = answer_in_partition(&s.c, &s.edge.id, 1, name);
+    let info = picket_core::lookups::ingest::QueryInfo::of(&rec, false);
+    let applied =
+        picket_core::lookups::ingest::apply(&s.c.state, &s.edge.id, &s.edge.fingerprint, vec![info], vec![])
+            .await
+            .unwrap()
+            .expect("the edge key holds");
+    assert_eq!(
+        applied.alerts, 0,
+        "refused alert must not increment applied.alerts"
+    );
+    assert_eq!(s.c.state.alerts.dropped(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_to_store_query_does_not_raise_answer_alert() {
+    let s = Setup::new(
+        http_json(json!({})),
+        json!({"id": "kids", "name": "Kids"}),
+        by_name(),
+    )
+    .await;
+    let generation = s.generation("q9");
+    let name = "bad.unstored.example";
+    insert_block(&s.c, name, &generation).await;
+    picket_core::lookups::answered::pass(&s.c.state).await.unwrap();
+
+    // Direct apply with stored = false raises no alert.
+    let q_rec: picket_api::logs::QueryRecord = serde_json::from_value(s.query(name)).unwrap();
+    let mut unstored = picket_core::lookups::ingest::QueryInfo::of(&q_rec, false);
+    unstored.stored = false;
+    let applied = picket_core::lookups::ingest::apply(
+        &s.c.state,
+        &s.edge.id,
+        &s.edge.fingerprint,
+        vec![unstored],
+        vec![],
+    )
+    .await
+    .unwrap()
+    .expect("the edge key holds");
+    assert_eq!(applied.alerts, 0);
+    assert!(
+        s.c.state
+            .alerts
+            .get_by_key(&s.ans_key("unstored.example"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // End-to-end log ingest: force seq 500 to fail partition storage while seq 501 stores.
+    let now = Timestamp::now();
+    let hour = picket_core::logs::partition::hour_start(&now);
+    let store = picket_core::logs::LogStore::new(&s.c.state.data_dir);
+    let part = store.open(&hour, true).unwrap().unwrap();
+    part.conn
+        .execute_batch(
+            "CREATE TRIGGER fail_seq_500 BEFORE INSERT ON events WHEN NEW.seq = 500
+             BEGIN SELECT RAISE(ABORT, 'injected store failure'); END;",
+        )
+        .unwrap();
+    drop(part);
+
+    let mut q_fail = s.query("bad.failonly.example");
+    q_fail["seq"] = json!(500);
+    q_fail["ts"] = json!(picket_api::time::format_micros(&now));
+    insert_block(&s.c, "bad.failonly.example", &generation).await;
+    picket_core::lookups::answered::pass(&s.c.state).await.unwrap();
+
+    let mut q_ok = s.query(name);
+    q_ok["seq"] = json!(501);
+    q_ok["ts"] = json!(picket_api::time::format_micros(&now));
+
+    let resp = s.edge.post_logs(&[q_fail, q_ok.clone()]).await;
+    assert_eq!(resp.status(), 200, "{}", resp.text().await.unwrap());
+    let part = store.open(&hour, false).unwrap().unwrap();
+    let stored_500: i64 = part
+        .conn
+        .query_row("SELECT count(*) FROM events WHERE seq = 500", [], |r| r.get(0))
+        .unwrap();
+    let stored_501: i64 = part
+        .conn
+        .query_row("SELECT count(*) FROM events WHERE seq = 501", [], |r| r.get(0))
+        .unwrap();
+    drop(part);
+    assert_eq!(stored_500, 0, "seq 500 must fail to store");
+    assert_eq!(stored_501, 1, "seq 501 must store");
+
+    // No alert linking to the unstored query; alert raised for the stored query.
+    assert!(
+        s.c.state
+            .alerts
+            .get_by_key(&s.ans_key("failonly.example"))
+            .await
+            .unwrap()
+            .is_none(),
+        "must not raise alert linking to a query that failed to reach storage"
+    );
+    let ok_alert =
+        s.c.state
+            .alerts
+            .get_by_key(&s.ans_key("unstored.example"))
+            .await
+            .unwrap()
+            .expect("stored query must raise alert");
+    assert_eq!(ok_alert.count, 1);
+
+    // Resending the stored query as a duplicate stays idempotent and keeps stored = true.
+    let resp2 = s.edge.post_logs(&[q_ok]).await;
+    assert_eq!(resp2.status(), 200, "{}", resp2.text().await.unwrap());
+    assert_eq!(s.alert_count(&s.ans_key("unstored.example")).await, 1);
 }

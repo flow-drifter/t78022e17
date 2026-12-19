@@ -428,6 +428,24 @@ fn lock_offline(dir: &Path) -> Result<(crate::instance::DataDirLock, crate::reco
     Ok((lock, journal))
 }
 
+/// Refuses an offline edit (`edit`, as a gerund) while an accepted recovery waits to be installed:
+/// the next start replaces core.db with the backup's, so the edit would be lost though the
+/// command reported success.
+fn refuse_while_accepted(journal: &crate::recovery::State, edit: &str) -> Result<(), ExitError> {
+    match journal
+        .current
+        .as_ref()
+        .filter(|op| op.phase == crate::recovery::Phase::Accepted)
+    {
+        Some(op) => Err(ExitError::config(format!(
+            "instance recovery {} is accepted and waiting to be installed, and it replaces core.db. \
+             Start core to install it before {edit}; nothing was changed",
+            op.id
+        ))),
+        None => Ok(()),
+    }
+}
+
 fn retry_upgrade(dir: &Path) -> Result<(), ExitError> {
     let (_lock, mut state) = lock_offline(dir)?;
     let target = picket_api::release_version();
@@ -535,9 +553,11 @@ fn recovery_ports(edge: u16) -> (u16, u16) {
 
 /// `reset-listeners`: the stored rows of [`LISTENER_KEYS`] removed, so the next start listens as
 /// a fresh instance does but on the edge port it had ([`recovery_ports`]), and the change
-/// journalled as the CLI's.
+/// journalled as the CLI's. Refused while a recovery waits to be installed: the next start would
+/// replace core.db, reset included.
 fn reset_listeners(data_dir: &Path) -> Result<(), ExitError> {
-    let (_lock, _) = lock_offline(data_dir)?;
+    let (_lock, journal) = lock_offline(data_dir)?;
+    refuse_while_accepted(&journal, "resetting the listeners")?;
     // core.db only, with the data directory as the last workspace, as for `passwd`.
     crate::db::schema::check_core_using(data_dir, &[data_dir.to_path_buf()])?;
     let opts = crate::db::DbOptions::core(data_dir);
@@ -721,7 +741,10 @@ fn edges_add(
     key: &str,
     modules: &crate::modules::Catalogues,
 ) -> Result<(), ExitError> {
-    let (_lock, _) = lock_offline(data_dir)?;
+    let (_lock, journal) = lock_offline(data_dir)?;
+    // Installing an accepted recovery replaces `edges` with the backup's, so an edge added here
+    // would disappear on the next start (docs/decisions/0240-instance-backup-and-restart-recovery.md).
+    refuse_while_accepted(&journal, "adding an edge")?;
     // core.db only, with the data directory as the last workspace, as for `passwd`.
     crate::db::schema::check_core_using(data_dir, &[data_dir.to_path_buf()])?;
     let key = crate::edges::normalize_key(key).map_err(|e| ExitError::new(2, e.to_string()))?;
@@ -788,5 +811,42 @@ mod tests {
         assert_eq!(recovery_ports(7443), (8443, 8444));
         assert_eq!(recovery_ports(8443), (8445, 8444));
         assert_eq!(recovery_ports(8444), (8443, 8445));
+    }
+
+    /// Corrupt bind-address rows fail closed in `load_refs`, and `reset-listeners` clears them so
+    /// core can start again.
+    #[test]
+    fn unreadable_bind_address_blocks_load_refs_and_reset_listeners_recovers() {
+        for key in ["web.bind", "downloads.bind", "metrics.bind", "edge_api.bind"] {
+            let dir = tempfile::tempdir().unwrap();
+            crate::instance::init(&crate::instance::InitOptions {
+                data_dir: dir.path().to_path_buf(),
+                web_port: None,
+                web_addresses: None,
+                downloads_port: None,
+                metrics_port: None,
+                edge_port: None,
+                lanca_zones: None,
+            })
+            .unwrap();
+            let opts = crate::db::DbOptions::core(dir.path());
+            {
+                let conn = crate::db::open_connection(&opts, 2048).unwrap();
+                conn.execute(
+                    "INSERT INTO settings(key, value_json) VALUES (?1, '\"not-an-ip\"')",
+                    [key],
+                )
+                .unwrap();
+                let err = crate::config::shared::load_refs(&conn).unwrap_err().to_string();
+                assert!(
+                    err.contains(key),
+                    "load_refs must refuse corrupt {key}: got {err}"
+                );
+            }
+            reset_listeners(dir.path()).unwrap();
+            let conn = crate::db::open_connection(&opts, 2048).unwrap();
+            crate::config::shared::load_refs(&conn)
+                .unwrap_or_else(|e| panic!("reset-listeners should recover {key}: {e}"));
+        }
     }
 }

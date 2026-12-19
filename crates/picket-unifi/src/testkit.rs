@@ -124,6 +124,8 @@ pub struct State {
     pub queries: Vec<(String, String)>,
     /// Requests without the right API key.
     pub unauthorised: usize,
+    /// `x-api-key` header seen on each request, in order.
+    pub api_keys: Vec<Option<String>>,
     next_id: u32,
     /// Creations answer without the new object's id.
     pub anonymous_creates: bool,
@@ -146,6 +148,8 @@ pub struct State {
     /// The next write (not a GET) is made, and its connection closed without a reply (the
     /// answer lost on the way).
     pub lose_write_reply: bool,
+    /// The next write (not a GET) is made, and its 2xx reply carries nonempty malformed JSON.
+    pub malformed_write_reply: bool,
     /// Every NAT list read is answered with this, 200.
     pub nat_list_reply: Option<Value>,
     /// One response per window, with a missing response simulating a stalled request.
@@ -629,11 +633,20 @@ impl Site {
         let Some(e) = &self.events else {
             return status(404);
         };
+        let (Some(from), Some(to)) = (body["timestampFrom"].as_i64(), body["timestampTo"].as_i64()) else {
+            return status(400);
+        };
+        if from > to {
+            return status(400);
+        }
+        let filtered: Vec<&Value> = e
+            .iter()
+            .filter(|ev| ev["timestamp"].as_i64().is_some_and(|t| (from..=to).contains(&t)))
+            .collect();
         let size = body["pageSize"].as_u64().unwrap() as usize;
-        let start = (size * body["pageNumber"].as_u64().unwrap() as usize).min(e.len());
-        let end = (start + size).min(e.len());
-        assert!(body["timestampFrom"].as_i64() <= body["timestampTo"].as_i64());
-        ok(json!({"data": &e[start..end]}))
+        let start = (size * body["pageNumber"].as_u64().unwrap() as usize).min(filtered.len());
+        let end = (start + size).min(filtered.len());
+        ok(json!({"data": &filtered[start..end]}))
     }
 
     fn timeline(&self, query: &str) -> Answer {
@@ -674,7 +687,12 @@ impl Site {
             return status(404);
         };
         u["name"] = body["name"].clone();
-        for c in self.sta.iter_mut().filter(|c| c["mac"] == u["mac"]) {
+        let mac = u["mac"].as_str().unwrap_or("").to_owned();
+        for c in self
+            .sta
+            .iter_mut()
+            .filter(|c| c["mac"].as_str().is_some_and(|m| m.eq_ignore_ascii_case(&mac)))
+        {
             c["name"] = body["name"].clone();
         }
         legacy(std::slice::from_ref(u))
@@ -1111,7 +1129,12 @@ async fn handle(req: Request<Incoming>, st: &Mutex<State>) -> Option<Response<Fu
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
     let query = req.uri().query().unwrap_or("").to_owned();
-    let authorised = req.headers().get("x-api-key").and_then(|v| v.to_str().ok()) == Some(KEY);
+    let api_key = req
+        .headers()
+        .get("x-api-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let authorised = api_key.as_deref() == Some(KEY);
     let body: Value = req
         .into_body()
         .collect()
@@ -1120,12 +1143,18 @@ async fn handle(req: Request<Incoming>, st: &Mutex<State>) -> Option<Response<Fu
         .and_then(|b| serde_json::from_slice(&b.to_bytes()).ok())
         .unwrap_or(Value::Null);
     let mut lost = false;
+    let mut malformed = false;
     let answer = {
         let mut s = st.lock().unwrap();
+        s.api_keys.push(api_key);
         s.log(&method, &path, &query);
         if method != Method::GET && s.lose_write_reply {
             s.lose_write_reply = false;
             lost = true;
+        }
+        if method != Method::GET && s.malformed_write_reply {
+            s.malformed_write_reply = false;
+            malformed = true;
         }
         if authorised
             && method == Method::GET
@@ -1144,7 +1173,11 @@ async fn handle(req: Request<Incoming>, st: &Mutex<State>) -> Option<Response<Fu
     if lost {
         return None;
     }
-    let body = body.map_or_else(Vec::new, |v| serde_json::to_vec(&v).unwrap());
+    let body = if malformed && (200..300).contains(&status) {
+        b"{malformed".to_vec()
+    } else {
+        body.map_or_else(Vec::new, |v| serde_json::to_vec(&v).unwrap())
+    };
     Some(
         Response::builder()
             .status(status)

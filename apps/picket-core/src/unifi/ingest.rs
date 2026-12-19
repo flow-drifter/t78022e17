@@ -126,12 +126,17 @@ where
     }
     let parsed = tokio::task::spawn_blocking(move || -> Result<O, (StatusCode, &'static str, String)> {
         let raw = if gzip {
-            crate::logs::decode::gunzip(&bytes, MAX_INVENTORY_BYTES).map_err(|e| {
-                (
+            crate::logs::decode::gunzip(&bytes, MAX_INVENTORY_BYTES).map_err(|e| match e {
+                crate::logs::decode::BatchError::TooLarge => (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "too_large",
+                    format!("the {what} is too large"),
+                ),
+                other => (
                     StatusCode::BAD_REQUEST,
                     "bad_body",
-                    format!("the body isn't gzip within bounds: {e}"),
-                )
+                    format!("the body isn't gzip within bounds: {other}"),
+                ),
             })?
         } else {
             bytes.to_vec()
@@ -188,10 +193,16 @@ pub async fn inventory(
             );
         }
     }
-    match store(&state, &peer.edge_id, inv).await {
-        Ok(ack) => {
-            if ack.stored {
+    let is_multi_site = inv
+        .error
+        .as_ref()
+        .is_some_and(|e| e.code == picket_api::unifi::MULTI_SITE);
+    match store(&state, &peer.edge_id, &peer.fingerprint, inv).await {
+        Ok(Some(ack)) => {
+            if ack.stored || is_multi_site {
                 state.edges.publisher.trigger(Some(&peer.edge_id));
+            }
+            if ack.stored {
                 let (dir, edge) = (state.data_dir.join("unifi-icons"), peer.edge_id.clone());
                 let listed =
                     tokio::task::spawn_blocking(move || super::icons::list_uploads(&dir, &edge, &uploads))
@@ -202,6 +213,7 @@ pub async fn inventory(
             }
             (StatusCode::OK, Json(ack)).into_response()
         }
+        Ok(None) => crate::edge_api::api::key_gone(),
         Err(CoreError::ConflictCode(NO_CONTROLLER, _)) => no_controller(),
         Err(CoreError::ConflictCode(STALE_GENERATION, m)) => {
             // The edge gets the generation in force.
@@ -223,16 +235,25 @@ fn lost_capability(had: &picket_api::unifi::Capabilities, now: &picket_api::unif
     (had.groups && !now.groups) || (had.tags && !now.tags) || (had.adoption && !now.adoption)
 }
 
-/// Stores a checked read (module docs).
-pub async fn store(state: &SharedState, edge: &str, inv: Inventory) -> Result<InventoryAck, CoreError> {
+/// Stores a checked read (module docs), returning `Ok(None)` when `key` no longer belongs to `edge`.
+pub async fn store(
+    state: &SharedState,
+    edge: &str,
+    key: &str,
+    inv: Inventory,
+) -> Result<Option<InventoryAck>, CoreError> {
     let now = state.clock.now();
     let edge_name = state.edges.hub.name_of(edge).unwrap_or_else(|| edge.to_owned());
     let edge = edge.to_owned();
+    let key = key.to_owned();
     let alerts = state.alerts.clone();
-    let (ack, ch) = state
+    let Some((ack, ch)) = state
         .db
         .write(move |c| {
             let tx = c.transaction()?;
+            if !crate::edges::status::key_holds(&tx, &edge, &key)? {
+                return Ok::<_, CoreError>(None);
+            }
             let mut ack = InventoryAck {
                 read_id: inv.read_id.clone(),
                 stored: false,
@@ -263,7 +284,7 @@ pub async fn store(state: &SharedState, edge: &str, inv: Inventory) -> Result<In
                 ));
             }
             if super::store::read_known(&tx, &inv.read_id)? {
-                return Ok::<_, CoreError>((ack, crate::alerts::Changes::default()));
+                return Ok(Some((ack, crate::alerts::Changes::default())));
             }
             let observed = if inv.clock_synced {
                 picket_api::time::clamp_to_now(inv.observed_at, now)
@@ -291,17 +312,30 @@ pub async fn store(state: &SharedState, edge: &str, inv: Inventory) -> Result<In
                 observed_s: &observed_s,
                 now,
             };
-            let (stored, lost) = store_complete_site(&tx, &ctx, &inv, &mut ch)?;
+            let (stored, lost, enriched) = store_complete_site(&tx, &ctx, &inv, &mut ch)?;
             ack.stored = stored;
+            if inv
+                .error
+                .as_ref()
+                .is_some_and(|e| e.code == picket_api::unifi::MULTI_SITE)
+            {
+                super::store::set_multi_site_refused(&tx, &edge, true)?;
+            } else if stored {
+                super::store::set_multi_site_refused(&tx, &edge, false)?;
+            }
             super::store::prune_reads(&tx, &edge)?;
             record_read_alert(&tx, &ctx, &inv, lost, &mut ch)?;
             tx.commit()?;
             alerts.committed(&ch);
-            Ok((ack, ch))
+            alerts.evidence_changed(c, &enriched);
+            Ok(Some((ack, ch)))
         })
-        .await?;
+        .await?
+    else {
+        return Ok(None);
+    };
     state.alerts.announce(ch);
-    Ok(ack)
+    Ok(Some(ack))
 }
 
 struct IngestCtx<'a> {
@@ -319,19 +353,20 @@ fn store_complete_site(
     ctx: &IngestCtx<'_>,
     inv: &Inventory,
     ch: &mut crate::alerts::Changes,
-) -> Result<(bool, bool), CoreError> {
+) -> Result<(bool, bool, crate::logs::evidence::Touched), CoreError> {
     let Some(s) = inv.site.as_ref().filter(|_| inv.complete) else {
-        return Ok((false, false));
+        return Ok((false, false, Default::default()));
     };
     let ahead = ctx.now.as_second().saturating_add(super::MAX_SKEW_S);
-    let newer = super::store::snapshot_observed(tx, ctx.edge)?
-        .and_then(|o| crate::util::parse_ts(&o))
-        .is_none_or(|o| o < ctx.observed || o.as_second() > ahead);
+    let prev_observed =
+        super::store::snapshot_observed(tx, ctx.edge)?.and_then(|o| crate::util::parse_ts(&o));
+    let recovered_future = prev_observed.is_some_and(|o| o.as_second() > ahead);
+    let newer = prev_observed.is_none_or(|o| o < ctx.observed || recovered_future);
     let lost = newer
         && super::store::site_capabilities(tx, ctx.edge)?
             .is_some_and(|had| lost_capability(&had, &inv.capabilities));
     if !newer || lost {
-        return Ok((false, lost));
+        return Ok((false, lost, Default::default()));
     }
     // A read that found no client groups on the controller says nothing of them.
     if inv.capabilities.groups {
@@ -345,13 +380,26 @@ fn store_complete_site(
         ctx.observed_s,
         ctx.controller.max_age_s,
     )?;
-    super::topology::store_membership(
+    if recovered_future {
+        super::topology::prune_future_membership(
+            tx,
+            &ctx.controller.generation,
+            &s.id,
+            ctx.observed.as_millisecond(),
+        )?;
+    }
+    let membership_changed = super::topology::store_membership(
         tx,
         &ctx.controller.generation,
         s,
         &inv.read_id,
         ctx.observed.as_millisecond(),
     )?;
+    let enriched = if recovered_future || membership_changed > 0 {
+        super::topology::enrich_in(tx, &ctx.controller.generation, &s.id, ctx.now.as_millisecond())?
+    } else {
+        Default::default()
+    };
     // Never verify controller writes from an unsynced read: its timestamps are not
     // in the same clock domain as the edge's `WriteResult.at`.
     if inv.clock_synced {
@@ -365,7 +413,7 @@ fn store_complete_site(
             inv.started_at,
         )?;
     }
-    Ok((true, false))
+    Ok((true, false, enriched))
 }
 
 fn record_read_alert(

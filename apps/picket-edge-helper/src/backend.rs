@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ipnet::IpNet;
-use picket_api::helper::{IfName, sets};
+use picket_helper_api::helper::{IfName, sets};
 
 use crate::ipset::client::NetlinkIpset;
 use crate::ipset::{CreateSpec, Elem, IpsetError, Member, SetHeader, SetMember};

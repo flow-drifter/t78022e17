@@ -13,7 +13,7 @@ import { lists, safetyChecks } from "./lists";
 import { protect, wouldBlocks } from "./protect";
 import { withSession } from "./session";
 import { demoRetentionH, withRevisions, withSettingsVersion, withSystem } from "./system";
-import { APPLY_MS, LISTED, PUBLISH_MS, hex, iso, lastSeenOf, logCursorKey, pageByKey, publishConfig, settleBuild, startBuild, type DemoBundle, type DemoState } from "./seed";
+import { APPLY_MS, LISTED, PUBLISH_MS, feedRuns, hex, iso, lastSeenOf, logCursorKey, pageByKey, publishConfig, settleBuild, startBuild, type DemoBundle, type DemoState } from "./seed";
 import { rolloutFromNamed, rolloutItem } from "../src/test/rollout";
 import { lookupsOf, traceOf } from "./trace";
 import { deviceIdOf, deviceMacOf, gatewayOf, uniFi } from "./unifi";
@@ -125,6 +125,11 @@ function bundleStatus(s: DemoState, b: DemoBundle, now: number, detail: boolean)
   const bytes = shards.reduce((n, x) => n + x.mem_bytes, 0);
   const captured = (s.fixtures["/bundle-status"] as { bundle: string; stats: object }[]).find((x) => x.bundle === "block-common");
   const online = Object.fromEntries(s.edges.map((e) => [e.def.id ?? "", e.online]));
+  const currentRuns = feedRuns(s, b);
+  const behind_feeds = Object.entries(currentRuns)
+    .filter(([feed, run]) => !Object.hasOwn(b.runs, feed) || b.runs[feed]! < run)
+    .map(([feed]) => feed)
+    .sort((a, b) => a.localeCompare(b));
   return {
     purpose: b.def.purpose,
     browser_list: null,
@@ -133,6 +138,7 @@ function bundleStatus(s: DemoState, b: DemoBundle, now: number, detail: boolean)
     bundle: b.def.id,
     error: null,
     feed_runs: b.runs,
+    behind_feeds,
     head: b.head,
     open_alerts: 0,
     stats: { ...captured?.stats, entries_read: keys, hot_keys: keys, hot_bytes: bytes, edge_mem_bytes: bytes, shards: shards.length },

@@ -88,24 +88,17 @@ pub fn start() -> Helper {
 }
 
 impl Helper {
-    /// The live members of a set as (src, dst, remaining seconds): of a per-device set, every
-    /// interface's.
+    /// The live members of an exact kernel set as (src, dst, remaining seconds). Per-device sets
+    /// must be queried with their interface suffix (e.g. `picket4-br0`), never merged across
+    /// interfaces, so grants on the wrong ingress fail assertions.
     pub fn members(&self, set: &str) -> Vec<(std::net::IpAddr, Option<std::net::IpAddr>, Option<u32>)> {
-        let names: Vec<String> = if set == "picket4" || set == "picket6" {
-            let prefix = format!("{set}-");
-            self.b
-                .st()
-                .sets
-                .keys()
-                .filter(|n| n.starts_with(&prefix))
-                .cloned()
-                .collect()
-        } else {
-            vec![set.to_string()]
-        };
-        names
-            .iter()
-            .flat_map(|n| self.b.members(n))
+        assert!(
+            set != "picket4" && set != "picket6",
+            "query per-interface set explicitly (e.g. \"{set}-br0\"), not merged \"{set}\""
+        );
+        self.b
+            .members(set)
+            .into_iter()
             .map(|(e, t)| (e.ip, e.ip2, t))
             .collect()
     }

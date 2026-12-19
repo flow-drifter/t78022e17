@@ -17,13 +17,14 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::panic::AssertUnwindSafe;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use jiff::Timestamp;
 use rusqlite::{ErrorCode, OptionalExtension, ToSql};
 use tokio::sync::{mpsc, oneshot};
 
 use super::partition::{LogStore, Partition};
+use crate::config::EdgeKeyLocks;
 
 /// Partitions kept open at once.
 const OPEN_PARTITIONS: usize = 4;
@@ -90,6 +91,7 @@ pub struct EventRow {
     pub assignment: Option<String>,
     pub refusal: Option<String>,
     pub device_key: Option<String>,
+    pub link: Option<i64>,
     /// Only the transition replay takes it (decision record 0043): it goes to
     /// [`super::partition::TRANSITION_ONLY`], not `events`.
     pub transition_only: bool,
@@ -97,6 +99,8 @@ pub struct EventRow {
 
 /// One partition's share of a batch.
 pub struct StoreJob {
+    pub edge_id: String,
+    pub key: String,
     pub hour: Timestamp,
     pub rows: Vec<EventRow>,
     /// The batch's answers by id (decoded wire), shared by every partition of the batch.
@@ -138,6 +142,9 @@ pub enum StoreError {
     /// Not the records' fault (disk full, I/O, …): the batch is retried by the edge.
     #[error("log storage unavailable: {0}")]
     System(String),
+    /// The submitting edge key was replaced, or the edge deleted, before this commit.
+    #[error("edge key is no longer registered")]
+    KeyGone,
 }
 
 /// Work on one existing partition, run on the writer thread ([`LogWriter::with_partition`]):
@@ -186,15 +193,60 @@ struct Open {
     version_sets: HashMap<String, i64>,
 }
 
+/// Read-only `core.db` handle and per-edge locks used by the writer thread to verify that an
+/// edge's key still holds before each partition commit.
+struct KeyChecker {
+    core_db: crate::db::DbOptions,
+    locks: EdgeKeyLocks,
+    conn: Option<rusqlite::Connection>,
+}
+
+impl KeyChecker {
+    fn new(core_db: crate::db::DbOptions, locks: EdgeKeyLocks) -> Self {
+        Self {
+            core_db,
+            locks,
+            conn: None,
+        }
+    }
+
+    fn open(&mut self) -> anyhow::Result<&rusqlite::Connection> {
+        if let Some(ref conn) = self.conn {
+            return Ok(conn);
+        }
+        let conn = crate::db::open_reader(&self.core_db)?;
+        Ok(self.conn.insert(conn))
+    }
+
+    fn key_holds(&mut self, edge: &str, key: &str) -> anyhow::Result<bool> {
+        let res = self
+            .open()
+            .and_then(|c| Ok(crate::edges::status::key_holds(c, edge, key)?));
+        if res.is_err() {
+            self.conn = None;
+        }
+        res
+    }
+
+    fn lock_edge(&self, edge: &str) -> Arc<Mutex<()>> {
+        self.locks.get(edge)
+    }
+}
+
 impl LogWriter {
     /// Starts the writer thread for the partitions under `store`.
-    pub fn start(store: LogStore) -> anyhow::Result<Self> {
+    pub fn start(
+        store: LogStore,
+        core_db: crate::db::DbOptions,
+        key_locks: EdgeKeyLocks,
+    ) -> anyhow::Result<Self> {
         let (tx, mut rx) = mpsc::channel::<Job>(QUEUE);
         let s2 = store.clone();
         std::thread::Builder::new()
             .name("log-writer".into())
             .spawn(move || {
                 let mut open: VecDeque<Open> = VecDeque::new();
+                let mut auth = KeyChecker::new(core_db, key_locks);
                 let mut deferred = None;
                 loop {
                     // Only one optional chunk can be in flight. Service normal work
@@ -211,11 +263,10 @@ impl LogWriter {
                     }
                     match job {
                         Job::Store(j, reply) => {
-                            let r =
-                                std::panic::catch_unwind(AssertUnwindSafe(|| store_job(&s2, &mut open, j)))
-                                    .unwrap_or_else(|_| {
-                                        Err(StoreError::System("the log writer panicked".into()))
-                                    });
+                            let r = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                                store_job(&s2, &mut open, &mut auth, j)
+                            }))
+                            .unwrap_or_else(|_| Err(StoreError::System("the log writer panicked".into())));
                             #[expect(
                                 clippy::let_underscore_must_use,
                                 reason = "best-effort channel send; receiver may have dropped"
@@ -667,6 +718,7 @@ fn insert_row(
         ("assignment", &row.assignment),
         ("refusal", &row.refusal),
         ("device_key", &row.device_key),
+        ("link", &row.link),
     ];
     p.insert("events", &values, false)?;
     Ok(RowOutcome::Inserted {
@@ -675,29 +727,73 @@ fn insert_row(
     })
 }
 
-/// Runs `f` in one transaction on the partition (explicit `BEGIN`/`COMMIT`, so `f` may borrow
-/// the partition mutably), rolling back on error.
-fn in_tx<T>(o: &mut Open, f: impl FnOnce(&mut Open) -> rusqlite::Result<T>) -> rusqlite::Result<T> {
-    o.part.conn.execute_batch("BEGIN IMMEDIATE")?;
-    match f(o) {
-        Ok(v) => match o.part.conn.execute_batch("COMMIT") {
+enum TxError {
+    KeyGone,
+    System { msg: String, close_part: bool },
+    Row(rusqlite::Error),
+}
+
+fn rollback(o: &mut Open) {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "best-effort transaction rollback after error"
+    )]
+    let _ = o.part.conn.execute_batch("ROLLBACK");
+    o.version_sets.clear();
+}
+
+fn classify_part_err(e: rusqlite::Error) -> TxError {
+    if is_system_error(&e) {
+        TxError::System {
+            msg: e.to_string(),
+            close_part: true,
+        }
+    } else {
+        TxError::Row(e)
+    }
+}
+
+/// Runs `f` in one transaction on the partition (explicit `BEGIN`/`COMMIT`, so `f` may borrow the
+/// partition mutably), verifying under `edge`'s key lock that `key` is still registered right
+/// before committing.
+fn commit_for_key<T>(
+    o: &mut Open,
+    auth: &mut KeyChecker,
+    edge: &str,
+    key: &str,
+    f: impl FnOnce(&mut Open) -> rusqlite::Result<T>,
+) -> Result<T, TxError> {
+    o.part
+        .conn
+        .execute_batch("BEGIN IMMEDIATE")
+        .map_err(classify_part_err)?;
+    let v = match f(o) {
+        Ok(v) => v,
+        Err(e) => {
+            rollback(o);
+            return Err(classify_part_err(e));
+        }
+    };
+    let lock = auth.lock_edge(edge);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    match auth.key_holds(edge, key) {
+        Ok(true) => match o.part.conn.execute_batch("COMMIT") {
             Ok(()) => Ok(v),
             Err(e) => {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort transaction rollback after error"
-                )]
-                let _ = o.part.conn.execute_batch("ROLLBACK");
-                Err(e)
+                rollback(o);
+                Err(classify_part_err(e))
             }
         },
+        Ok(false) => {
+            rollback(o);
+            Err(TxError::KeyGone)
+        }
         Err(e) => {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best-effort transaction rollback after error"
-            )]
-            let _ = o.part.conn.execute_batch("ROLLBACK");
-            Err(e)
+            rollback(o);
+            Err(TxError::System {
+                msg: format!("{e:#}"),
+                close_part: false,
+            })
         }
     }
 }
@@ -739,9 +835,14 @@ fn transition_totals(
     Ok(totals)
 }
 
-fn store_job(store: &LogStore, open: &mut VecDeque<Open>, job: StoreJob) -> Result<StoreOutcome, StoreError> {
+fn store_job(
+    store: &LogStore,
+    open: &mut VecDeque<Open>,
+    auth: &mut KeyChecker,
+    job: StoreJob,
+) -> Result<StoreOutcome, StoreError> {
     let hour = job.hour;
-    let mut out = store_rows(store, open, &job)?;
+    let mut out = store_rows(store, open, auth, &job)?;
     if let Some(o) = open.iter().find(|o| o.hour == hour) {
         out.totals = transition_totals(&o.part, &job.rows, &out).map_err(sys)?;
     }
@@ -751,11 +852,18 @@ fn store_job(store: &LogStore, open: &mut VecDeque<Open>, job: StoreJob) -> Resu
 fn store_rows(
     store: &LogStore,
     open: &mut VecDeque<Open>,
+    auth: &mut KeyChecker,
     job: &StoreJob,
 ) -> Result<StoreOutcome, StoreError> {
+    if !auth
+        .key_holds(&job.edge_id, &job.key)
+        .map_err(|e| StoreError::System(format!("{e:#}")))?
+    {
+        return Err(StoreError::KeyGone);
+    }
     let o = open_partition(store, open, job.hour)?;
     // First the whole share in one transaction.
-    let whole = in_tx(o, |o| {
+    let whole = commit_for_key(o, auth, &job.edge_id, &job.key, |o| {
         let mut out = StoreOutcome::default();
         let mut room = job.room.clone();
         for (i, row) in job.rows.iter().enumerate() {
@@ -765,30 +873,36 @@ fn store_rows(
     });
     match whole {
         Ok(out) => Ok(out),
-        Err(e) if is_system_error(&e) => {
-            // A cached handle may be broken; reopen next time.
-            open.retain(|x| x.hour != job.hour);
-            Err(sys(e))
+        Err(TxError::KeyGone) => Err(StoreError::KeyGone),
+        Err(TxError::System { msg, close_part }) => {
+            if close_part {
+                // A cached handle may be broken; reopen next time.
+                open.retain(|x| x.hour != job.hour);
+            }
+            Err(StoreError::System(msg))
         }
-        Err(_) => {
-            // core.md §6: retried record by record; one that still fails is dropped and counted.
-            o.version_sets.clear();
+        Err(TxError::Row(_)) => {
+            // Retry record by record; one that still fails is dropped and counted.
             let mut out = StoreOutcome::default();
             let mut room = job.room.clone();
             for (i, row) in job.rows.iter().enumerate() {
                 // A row that fails takes none of the room: it is spent on a copy.
                 let mut left = room.clone();
-                match in_tx(o, |o| insert_row(o, row, &job.answers, &mut left)) {
+                match commit_for_key(o, auth, &job.edge_id, &job.key, |o| {
+                    insert_row(o, row, &job.answers, &mut left)
+                }) {
                     Ok(result) => {
                         room = left;
                         out.record(i, result);
                     }
-                    Err(e) if is_system_error(&e) => {
-                        open.retain(|x| x.hour != job.hour);
-                        return Err(sys(e));
+                    Err(TxError::KeyGone) => return Err(StoreError::KeyGone),
+                    Err(TxError::System { msg, close_part }) => {
+                        if close_part {
+                            open.retain(|x| x.hour != job.hour);
+                        }
+                        return Err(StoreError::System(msg));
                     }
-                    Err(e) => {
-                        o.version_sets.clear();
+                    Err(TxError::Row(e)) => {
                         tracing::debug!(error = %e, "a log record failed to store; dropped");
                         out.failed += 1;
                     }
@@ -806,7 +920,12 @@ mod tests {
     #[tokio::test]
     async fn queued_primary_work_overtakes_a_delivery_update() {
         let dir = tempfile::tempdir().unwrap();
-        let writer = LogWriter::start(LogStore::new(dir.path())).unwrap();
+        let writer = LogWriter::start(
+            LogStore::new(dir.path()),
+            crate::db::DbOptions::core(dir.path()),
+            EdgeKeyLocks::default(),
+        )
+        .unwrap();
         let hour = Timestamp::now();
         let (release, gate) = std::sync::mpsc::channel::<()>();
         let (seen, mut order) = mpsc::unbounded_channel();

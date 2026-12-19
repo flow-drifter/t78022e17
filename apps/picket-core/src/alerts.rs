@@ -70,20 +70,40 @@ pub enum AnsweredBy<'a> {
     Provider(&'a str),
 }
 
+/// Maximum byte length of the name/domain segment in a `category_answered` dedupe key before
+/// hashing. Standard DNS names are at most 253 bytes; longer escaped binary-label names would
+/// otherwise push the dedupe key past [`MAX_KEY`] and cause the alert to be dropped.
+const MAX_CATEGORY_KEY_NAME: usize = 253;
+
+fn category_key_segment(raw: &str) -> std::borrow::Cow<'_, str> {
+    if raw.len() <= MAX_CATEGORY_KEY_NAME {
+        std::borrow::Cow::Borrowed(raw)
+    } else {
+        std::borrow::Cow::Owned(format!("blake3:{}", picket_api::ids::object_id(raw.as_bytes())))
+    }
+}
+
 /// The dedupe key of a `category_answered` alert: on (feed or provider, device, registrable
 /// domain; a name with none uses the full name). The device is the answer's edge and its
 /// [`crate::logs::evidence::group_of`] there, as `category_blocked` groups, so distinct devices
 /// asking for one name get alerts of their own. `None` is the answers no query record holds (a
-/// provider's `check` record answers): they name no device and share one alert per name.
+/// provider's `check` record answers): they name no device and share one alert per exact name.
 pub fn category_answered_key(by: AnsweredBy<'_>, device: Option<(&str, &str)>, name: &str) -> String {
     let (kind, id) = match by {
         AnsweredBy::Feed(f) => ("feed", f),
         AnsweredBy::Provider(p) => ("provider", p),
     };
-    let domain = crate::psl::grouping_key(name);
     match device {
-        Some((edge, group)) => format!("category_answered:{kind}:{id}:{edge}:{group}:{domain}"),
-        None => format!("category_answered:{kind}:{id}:unrecorded:{domain}"),
+        Some((edge, group)) => {
+            let domain = crate::psl::grouping_key(name);
+            let seg = category_key_segment(&domain);
+            format!("category_answered:{kind}:{id}:{edge}:{group}:{seg}")
+        }
+        None => {
+            let exact = name.trim().trim_end_matches('.').to_ascii_lowercase();
+            let seg = category_key_segment(&exact);
+            format!("category_answered:{kind}:{id}:unrecorded:{seg}")
+        }
     }
 }
 
@@ -1401,28 +1421,46 @@ impl Alerts {
         Ok(true)
     }
 
+    /// Reads an alert, its kept history, and its dropped-history count on `c`. Call inside a read
+    /// transaction so the alert and any joined tables (such as device context) share one snapshot.
+    pub(crate) fn get_in(c: &rusqlite::Connection, id: i64) -> CoreResult<(Alert, Vec<HistoryEntry>, i64)> {
+        let a = c
+            .query_row(
+                &format!("SELECT {ALERT_COLUMNS} FROM alerts WHERE id = ?1"),
+                [id],
+                row_to_alert,
+            )
+            .optional()?
+            .ok_or_else(|| CoreError::NotFound(format!("no alert {id}")))?;
+        let dropped: i64 = c.query_row("SELECT history_dropped FROM alerts WHERE id = ?1", [id], |r| {
+            r.get(0)
+        })?;
+        let mut st = c.prepare(
+            "SELECT at, change, detail_json FROM alert_history WHERE alert_id = ?1 ORDER BY id LIMIT 1000",
+        )?;
+        let h = st
+            .query_map([id], |r| {
+                Ok(HistoryEntry {
+                    at: r.get(0)?,
+                    change: r.get(1)?,
+                    detail: r
+                        .get::<_, Option<String>>(2)?
+                        .and_then(|s| serde_json::from_str(&s).ok()),
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok((a, h, dropped))
+    }
+
     /// An alert, its kept history (the first row and the newest, [`MAX_HISTORY`] in all) and how
-    /// many rows between them core dropped (A-61; 0 when the history is whole).
+    /// many rows between them core dropped (0 when the history is whole).
     pub async fn get(&self, id: i64) -> CoreResult<(Alert, Vec<HistoryEntry>, i64)> {
         self.db
             .read(move |c| {
-                let a = c
-                    .query_row(&format!("SELECT {ALERT_COLUMNS} FROM alerts WHERE id = ?1"), [id], row_to_alert)
-                    .optional()?
-                    .ok_or_else(|| CoreError::NotFound(format!("no alert {id}")))?;
-                let dropped: i64 =
-                    c.query_row("SELECT history_dropped FROM alerts WHERE id = ?1", [id], |r| r.get(0))?;
-                let mut st = c.prepare("SELECT at, change, detail_json FROM alert_history WHERE alert_id = ?1 ORDER BY id LIMIT 1000")?;
-                let h = st
-                    .query_map([id], |r| {
-                        Ok(HistoryEntry {
-                            at: r.get(0)?,
-                            change: r.get(1)?,
-                            detail: r.get::<_, Option<String>>(2)?.and_then(|s| serde_json::from_str(&s).ok()),
-                        })
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok::<_, CoreError>((a, h, dropped))
+                let tx = c.unchecked_transaction()?;
+                let out = Self::get_in(&tx, id)?;
+                tx.commit()?;
+                Ok::<_, CoreError>(out)
             })
             .await
     }
@@ -2207,5 +2245,32 @@ mod tests {
             RaiseSpec::new("dnssec_bogus", Severity::Critical, "k", "t", Value::Null).alert_type,
             AlertType::Security
         );
+    }
+
+    #[test]
+    fn category_answered_key_keeps_exact_unrecorded_names_and_bounds_long_names() {
+        let a = category_answered_key(AnsweredBy::Provider("p1"), None, "a.example.com.");
+        let b = category_answered_key(AnsweredBy::Provider("p1"), None, "B.Example.Com");
+        assert_eq!(a, "category_answered:provider:p1:unrecorded:a.example.com");
+        assert_eq!(b, "category_answered:provider:p1:unrecorded:b.example.com");
+        assert_ne!(a, b);
+
+        // Escaped binary-label name far longer than 253 bytes stays under MAX_KEY (1024).
+        let long_label = "\\001".repeat(240);
+        let long_name = format!("{long_label}.example.com");
+        assert!(long_name.len() > 900);
+        let max_id = "p".repeat(128);
+        let max_edge = "e".repeat(128);
+        let max_group = "g".repeat(256);
+        let dev_key = category_answered_key(
+            AnsweredBy::Provider(&max_id),
+            Some((&max_edge, &max_group)),
+            &long_name,
+        );
+        let unrec_key = category_answered_key(AnsweredBy::Provider(&max_id), None, &long_name);
+        assert!(dev_key.len() <= MAX_KEY, "len={}", dev_key.len());
+        assert!(unrec_key.len() <= MAX_KEY, "len={}", unrec_key.len());
+        assert!(dev_key.contains("blake3:"));
+        assert!(unrec_key.contains("blake3:"));
     }
 }

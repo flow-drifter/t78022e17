@@ -37,7 +37,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::hash::{Hash, Hasher};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 #[cfg(test)]
 use std::sync::atomic::{
     AtomicU64,
@@ -266,6 +266,7 @@ pub enum LocalMembership {
 pub struct Snapshot {
     table: Arc<Table>,
     fresh: bool,
+    local_addrs_truncated: bool,
     simulated: bool,
 }
 
@@ -273,6 +274,11 @@ impl Snapshot {
     /// True when this snapshot reflects a current, unexpired successful refresh.
     pub fn available(&self) -> bool {
         self.fresh
+    }
+
+    /// True when this snapshot is fresh and did not omit local addresses beyond [`MAX_ENTRIES`].
+    pub fn is_fresh_complete(&self) -> bool {
+        self.fresh && !self.local_addrs_truncated
     }
 
     /// True when `ip` is the directed broadcast address of an IPv4 subnet in this snapshot's
@@ -285,6 +291,30 @@ impl Snapshot {
     /// interface. On a simulated LAN loopback addresses are the clients.
     pub fn is_own(&self, ip: IpAddr) -> bool {
         self.table.addrs.contains_key(&ip) || (ip.is_loopback() && !self.simulated)
+    }
+
+    /// True when `ip` is this host's own on `ingress`: loopback (unless simulated), or a local
+    /// address in the last table read. For IPv6 unicast link-local addresses (`fe80::/10`), local
+    /// ownership is scoped to `ingress`: only interfaces holding `ip` count as own, while an
+    /// unscoped lookup (`ingress == None`) fails closed as own if any interface holds `ip`.
+    pub fn is_own_on(&self, ip: IpAddr, ingress: Option<u32>) -> bool {
+        let ip = ip.to_canonical();
+        if ip.is_loopback() && !self.simulated {
+            return true;
+        }
+        if let IpAddr::V6(v6) = ip
+            && v6.is_unicast_link_local()
+        {
+            return match ingress {
+                Some(link) => self
+                    .table
+                    .link_local_links
+                    .get(&v6)
+                    .is_some_and(|links| links.contains(&link)),
+                None => self.table.link_local_links.contains_key(&v6),
+            };
+        }
+        self.table.addrs.contains_key(&ip)
     }
 
     /// The table when this snapshot has current usable mappings: the edge maps an
@@ -318,6 +348,9 @@ pub struct Table {
     /// The local addresses configured on more than one interface: `addrs` can't tell which one
     /// such an address names.
     pub shared: HashSet<IpAddr>,
+    /// Every interface index holding each local IPv6 unicast link-local address (`fe80::/10`),
+    /// so link-local ownership is checked on the incoming link instead of across all links.
+    pub link_local_links: HashMap<Ipv6Addr, HashSet<u32>>,
     /// Each local address's network (address, prefix length) and interface, for the interface a
     /// client's traffic enters on (edge.md §12 "IP allow": the client's interface).
     pub nets: Vec<(ipnet::IpNet, u32)>,
@@ -327,7 +360,8 @@ pub struct Table {
 }
 
 impl Table {
-    /// The table with `broadcasts` derived from `nets` (at most [`MAX_ENTRIES`] of them).
+    /// The table with `broadcasts` derived from `nets` and `link_local_links` backfilled from
+    /// `addrs` (at most [`MAX_ENTRIES`] of each).
     fn with_broadcasts(mut self) -> Self {
         self.broadcasts = self
             .nets
@@ -337,6 +371,13 @@ impl Table {
                 _ => None,
             })
             .collect();
+        for (&ip, &link) in &self.addrs {
+            if let IpAddr::V6(v6) = ip
+                && v6.is_unicast_link_local()
+            {
+                self.link_local_links.entry(v6).or_default().insert(link);
+            }
+        }
         self
     }
 }
@@ -510,6 +551,9 @@ pub struct Interfaces {
     /// Counts the complete (`!local_addrs_truncated`) tables published, so bypass re-checks
     /// resume expansions deferred while local membership was uncertain.
     complete_inventory: watch::Sender<u64>,
+    /// Incremented on every refresh outcome (success, truncated, or failure), strictly after
+    /// releasing `state.write()`.
+    changes: watch::Sender<u64>,
     /// A fixed table stands in for the kernel's ([`crate::testkit`]).
     simulated: bool,
 }
@@ -520,7 +564,7 @@ impl Interfaces {
     }
 
     /// A fixed table in place of the kernel's, whose loopback addresses are LAN clients.
-    #[cfg(feature = "testkit")]
+    #[cfg(any(test, feature = "testkit"))]
     pub fn simulated(table: Table) -> Arc<Self> {
         let s = Self::with_clock(Monotonic::Std(Instant::now()), true);
         s.set(table);
@@ -530,11 +574,13 @@ impl Interfaces {
 
     fn with_clock(clock: Monotonic, simulated: bool) -> Arc<Self> {
         let (complete_inventory, _) = watch::channel(0);
+        let (changes, _) = watch::channel(0);
         Arc::new(Self {
             state: RwLock::new(State::default()),
             clock,
             refresh_now: Notify::new(),
             complete_inventory,
+            changes,
             simulated,
         })
     }
@@ -561,7 +607,14 @@ impl Interfaces {
         }
         for &(ip, prefix_len, index) in &addrs {
             let ip = ip.to_canonical();
-            table.addrs.insert(ip, index);
+            if table.addrs.insert(ip, index).is_some_and(|other| other != index) {
+                table.shared.insert(ip);
+            }
+            if let IpAddr::V6(v6) = ip
+                && v6.is_unicast_link_local()
+            {
+                table.link_local_links.entry(v6).or_default().insert(index);
+            }
             if let Ok(net) = ipnet::IpNet::new(ip, prefix_len) {
                 table.nets.push((net.trunc(), index));
             }
@@ -631,6 +684,7 @@ impl Interfaces {
         if !local_addrs_truncated {
             self.complete_inventory.send_modify(|n| *n = n.wrapping_add(1));
         }
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     /// Starts a refresh: gives its deadline, which also bounds the current mappings from here on.
@@ -646,9 +700,12 @@ impl Interfaces {
     /// Records a failed refresh: the mappings and the reported inventory are unavailable until a
     /// refresh succeeds. The last table stays for the exclusions read from it.
     pub fn mark_unavailable(&self) {
-        let mut st = self.write();
-        let now = self.clock.elapsed_ms();
-        st.fail(now);
+        {
+            let mut st = self.write();
+            let now = self.clock.elapsed_ms();
+            st.fail(now);
+        }
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     /// Publishes what a refresh read, or fails the refresh when `deadline_ms` has passed.
@@ -660,6 +717,8 @@ impl Interfaces {
         let now = self.clock.elapsed_ms();
         if now > deadline_ms {
             st.fail(now);
+            drop(st);
+            self.changes.send_modify(|n| *n = n.wrapping_add(1));
             anyhow::bail!(
                 "interface dump finished {} ms past its deadline",
                 now - deadline_ms
@@ -679,6 +738,7 @@ impl Interfaces {
         let st = self.read();
         Snapshot {
             fresh: st.is_fresh(self.clock.elapsed_ms()),
+            local_addrs_truncated: st.local_addrs_truncated,
             table: Arc::clone(&st.table),
             simulated: self.simulated,
         }
@@ -720,10 +780,42 @@ impl Interfaces {
         !st.local_addrs_truncated && st.is_fresh(self.clock.elapsed_ms())
     }
 
+    /// True when the interface table is currently fresh and complete (ready for host-dependent
+    /// startup and loop checks).
+    pub fn has_inventory(&self) -> bool {
+        self.has_fresh_complete_local_table()
+    }
+
+    /// Waits up to `limit` for a fresh, complete interface table to be stored (retrying past
+    /// transient failed refreshes within the budget), returning whether one is now available.
+    pub async fn first_read(&self, limit: Duration) -> bool {
+        if self.has_fresh_complete_local_table() {
+            return true;
+        }
+        let mut rx = self.complete_inventory.subscribe();
+        let wait = async {
+            loop {
+                if self.has_fresh_complete_local_table() {
+                    return true;
+                }
+                if rx.changed().await.is_err() {
+                    return self.has_fresh_complete_local_table();
+                }
+            }
+        };
+        tokio::time::timeout(limit, wait).await.unwrap_or(false)
+    }
+
     /// Subscribes to notifications emitted whenever a fresh, complete local-address table is
     /// published (strictly after releasing `state.write()`).
     pub fn subscribe_complete_inventory(&self) -> watch::Receiver<u64> {
         self.complete_inventory.subscribe()
+    }
+
+    /// Subscribes to notifications emitted on every refresh outcome (published or failed),
+    /// strictly after releasing `state.write()`.
+    pub fn subscribe_changes(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
     }
 
     /// Classifies whether `ip` is known to be one of the edge's own addresses, verified not to be
@@ -1501,6 +1593,16 @@ impl AddrCollector<'_> {
                 .is_some_and(|other| other != index)
             {
                 self.table.shared.insert(local);
+            }
+            if let IpAddr::V6(v6) = local
+                && v6.is_unicast_link_local()
+            {
+                let links = self.table.link_local_links.entry(v6).or_default();
+                if links.contains(&index) || links.len() < MAX_ENTRIES {
+                    links.insert(index);
+                } else {
+                    self.local_addrs_truncated = true;
+                }
             }
         } else {
             self.local_addrs_truncated = true;
@@ -3715,5 +3817,53 @@ mod tests {
         ]));
         assert!(ifs.is_local(new_own));
         assert!(allowable_ip(ext, &ifs));
+    }
+
+    #[test]
+    fn link_local_ipv6_ownership_is_scoped_by_ingress_link() {
+        let ifs = Interfaces::with_manual_clock();
+        ifs.refresh_simple_for_test(
+            vec![
+                Link {
+                    index: 10,
+                    name: "br10".into(),
+                    up: true,
+                    carrier: true,
+                    ..Default::default()
+                },
+                Link {
+                    index: 20,
+                    name: "br20".into(),
+                    up: true,
+                    carrier: true,
+                    ..Default::default()
+                },
+                Link {
+                    index: 30,
+                    name: "br30".into(),
+                    up: true,
+                    carrier: true,
+                    ..Default::default()
+                },
+            ],
+            vec![
+                (ip("fe80::1"), 64, 10),
+                (ip("fe80::1"), 64, 30),
+                (ip("fd00:10::1"), 64, 10),
+                (ip("192.168.20.1"), 24, 20),
+            ],
+        );
+        let snap = ifs.snapshot();
+        // Edge owns fe80::1 on br10 and br30, NOT on br20 (where a client may hold fe80::1).
+        assert!(snap.is_own_on(ip("fe80::1"), Some(10)));
+        assert!(snap.is_own_on(ip("fe80::1"), Some(30)));
+        assert!(!snap.is_own_on(ip("fe80::1"), Some(20)));
+        // Without ingress scope, link-local ownership fails closed as own.
+        assert!(snap.is_own_on(ip("fe80::1"), None));
+        // Non-link-local addresses remain owned regardless of ingress.
+        assert!(snap.is_own_on(ip("fd00:10::1"), Some(20)));
+        assert!(snap.is_own_on(ip("192.168.20.1"), Some(10)));
+        assert!(!snap.is_own_on(ip("fe80::2"), Some(10)));
+        assert!(!snap.is_own_on(ip("fe80::2"), None));
     }
 }

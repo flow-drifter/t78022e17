@@ -10,8 +10,8 @@
 use std::collections::HashMap;
 
 use ipnet::IpNet;
-use picket_api::edge_config::FwMode;
-use picket_api::helper::{IfName, sets};
+use picket_helper_api::FwMode;
+use picket_helper_api::helper::{IfName, sets};
 
 use super::layout::{self, CatchAll, DNS6, FWD, Found, MON, NetPlace, OUR_CHAINS, Scopes, is_ours};
 use super::model::{Chain, Table, norm_text};
@@ -171,7 +171,7 @@ pub struct IfFinding {
     /// The network's block, scope, guards and safety ([`layout::place_network`]).
     pub place: NetPlace,
     /// Whether the jump is in place in this table (read before any repair), and for `enforce`
-    /// `PICKET-FWD` with its guards too.
+    /// `PICKET-FWD` with its guards (or for `monitor`, `PICKET-MON` with its sets).
     pub jump_ok: bool,
 }
 
@@ -275,6 +275,9 @@ pub struct Plan {
     pub dns6_reached: Vec<(String, bool)>,
     /// Desired rule body for each needed Picket chain (`PICKET-FWD`, `PICKET-MON`, `PICKET-DNS6`).
     pub chain_rules: HashMap<&'static str, Vec<String>>,
+    /// Per-device kernel sets referenced by stale rules removed from `PICKET-FWD`/`PICKET-MON`
+    /// while disabled, so the engine can destroy them once unreferenced.
+    pub stale_pair_sets: Vec<String>,
 }
 
 impl Plan {
@@ -365,21 +368,68 @@ fn chain_shape_ok(c: &Chain, want: Option<&ChainWant>) -> bool {
     obs == des
 }
 
-/// Is `rule` in `chain` with exactly `base_before` base rules above it?
-fn in_place(t: &Table, chain: &str, rule: &str, base_before: usize) -> bool {
+/// True when `rule` occurs exactly once in `chain` with `base_before` base rules above it, and
+/// (for accepting `Enforce` jumps to `FWD`) no other rule anywhere in `t` jumps to `FWD` for
+/// traffic matching `iface` (catching duplicates or stray jumps above an administrator's deny).
+fn jump_in_place(t: &Table, chain: &str, rule: &str, base_before: usize, iface: &str, mode: FwMode) -> bool {
     let n = norm_text(rule);
     let Some(c) = t.chain(chain) else { return false };
-    let mut base = 0;
+    let mut base = 0usize;
+    let mut at_place = 0usize;
+    let mut total_exact = 0usize;
     for r in &c.rules {
         if is_ours(r) {
-            if base == base_before && r.norm().is_some_and(|x| x == n) {
-                return true;
+            if r.norm().is_some_and(|x| x == n) {
+                total_exact += 1;
+                if base == base_before {
+                    at_place += 1;
+                }
             }
         } else {
             base += 1;
         }
     }
-    false
+    if at_place != 1 || total_exact != 1 {
+        return false;
+    }
+    if mode != FwMode::Enforce {
+        return true;
+    }
+    let mut seen_expected = false;
+    for ch in &t.chains {
+        if OUR_CHAINS.contains(&ch.name.as_str()) {
+            continue;
+        }
+        for r in &ch.rules {
+            if r.target_name() != Some(FWD) {
+                continue;
+            }
+            if ch.name == chain && r.norm().is_some_and(|x| x == n) && !seen_expected {
+                seen_expected = true;
+                continue;
+            }
+            if r.spec().is_none_or(|s| layout::may_see(s.in_if.as_ref(), iface)) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Per-device set name (`picket4-*` / `picket6-*`) referenced by a rule in `PICKET-FWD`/`PICKET-MON`.
+fn rule_pair_set(r: &super::model::Rule, family: Family) -> Option<&str> {
+    let prefix = match family {
+        Family::V4 => "picket4-",
+        Family::V6 => "picket6-",
+    };
+    r.spec()?
+        .modules
+        .iter()
+        .filter(|m| m.name == "set")
+        .flat_map(|m| m.opts.iter())
+        .filter(|o| o.name == "--match-set")
+        .filter_map(|o| o.args.first().map(String::as_str))
+        .find(|name| name.starts_with(prefix))
 }
 
 /// Builds the plan for one family's filter table.
@@ -392,8 +442,8 @@ pub fn plan(t: &Table, w: &Want<'_>) -> Plan {
     //    describe the layout); only the jumps themselves wait for `enable`. Their states follow
     //    the chains' (step 2), which are written first.
     let mut wants: HashMap<String, ChainWant> = HashMap::new();
-    // (iface, chain, rule, index among the base rules)
-    let mut jump_place: Vec<(String, String, String, usize)> = Vec::new();
+    // (iface, chain, rule, index among the base rules, mode)
+    let mut jump_place: Vec<(String, String, String, usize, FwMode)> = Vec::new();
     let mut guards: Vec<String> = Vec::new();
     let mut jump_states: Vec<(Obj, ObjState)> = Vec::new();
     for (iface, mode) in w.interfaces {
@@ -431,9 +481,9 @@ pub fn plan(t: &Table, w: &Want<'_>) -> Plan {
                 if *mode == FwMode::Enforce {
                     guards.extend(place.guards.iter().cloned());
                 }
-                jump_ok = in_place(t, chain, &rule, *index);
+                jump_ok = jump_in_place(t, chain, &rule, *index, iface, *mode);
                 if !w.disabled {
-                    jump_place.push((iface.clone(), chain.clone(), rule, *index));
+                    jump_place.push((iface.clone(), chain.clone(), rule, *index, *mode));
                 }
             }
             _ => {
@@ -512,16 +562,44 @@ pub fn plan(t: &Table, w: &Want<'_>) -> Plan {
                 body.push_str(&format!("-A {name} {r}\n"));
             }
         }
+    } else {
+        // While disabled, keep existing chains and wanted per-device sets intact, but drop rules
+        // referencing per-device sets of removed interfaces so those sets can be destroyed and
+        // interfaces can be re-added safely before `enable`.
+        let v4 = w.family == Family::V4;
+        let wanted_sets: Vec<String> = pairs.iter().map(|i| sets::pair_set(v4, i)).collect();
+        for name in [FWD, MON] {
+            let Some(c) = t.chain(name) else { continue };
+            for r in &c.rules {
+                if let Some(set_name) = rule_pair_set(r, w.family)
+                    && !wanted_sets.iter().any(|s| s == set_name)
+                    && let Some(a) = r.args_text()
+                {
+                    body.push_str(&format!("-D {name} {a}\n"));
+                    if !p.stale_pair_sets.iter().any(|s| s == set_name) {
+                        p.stale_pair_sets.push(set_name.to_string());
+                    }
+                }
+            }
+        }
     }
 
     p.states.extend(jump_states);
     // An enforce network is only protected as its guards are: with `PICKET-FWD` not as wanted,
-    // a grant may skip an administrator deny.
+    // a grant may skip an administrator deny. Likewise, a monitor network is only active when
+    // `PICKET-MON` matches the expected chain rules.
     let fwd_ok = t
         .chain(FWD)
         .is_some_and(|c| chain_content_ok(c, &fwd_rules(w.family, &guards, &pairs)));
-    for f in p.findings.iter_mut().filter(|f| f.mode == FwMode::Enforce) {
-        f.jump_ok &= fwd_ok;
+    let mon_ok = t
+        .chain(MON)
+        .is_some_and(|c| chain_content_ok(c, &chain_rules(w.family, MON, &pairs)));
+    for f in &mut p.findings {
+        match f.mode {
+            FwMode::Enforce => f.jump_ok &= fwd_ok,
+            FwMode::Monitor => f.jump_ok &= mon_ok,
+            FwMode::Off => {}
+        }
     }
 
     // 3. Compare each chain and write deletions and insertions. Several insertion points in one
@@ -575,8 +653,8 @@ pub fn plan(t: &Table, w: &Want<'_>) -> Plan {
             .take_while(|r| is_dns6_jump(r))
             .any(|r| r.norm().is_some_and(|x| x == n))
     };
-    for (iface, chain, rule, idx) in &jump_place {
-        let state = if in_place(t, chain, rule, *idx) {
+    for (iface, chain, rule, idx, mode) in &jump_place {
+        let state = if jump_in_place(t, chain, rule, *idx, iface, *mode) {
             ObjState::Ok
         } else if present(chain, rule) {
             ObjState::Misplaced
@@ -611,10 +689,15 @@ pub fn plan(t: &Table, w: &Want<'_>) -> Plan {
                 .iter()
                 .any(|(o, st)| *o == Obj::Chain(DNS6) && *st == ObjState::Ok);
             let mut subnets = w.scopes.subnets.get(iface).cloned().unwrap_or_default();
-            subnets.push(IpNet::V6(ipnet::Ipv6Net::new_assert(
-                std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0),
-                64,
-            )));
+            // Only add link-local when global subnet information is present; when an interface
+            // has no global IPv6 subnet, keep `subnets` empty so `nat::hook_reached` treats
+            // earlier source-scoped ACCEPT rules conservatively instead of assuming only fe80::/64.
+            if !subnets.is_empty() {
+                subnets.push(IpNet::V6(ipnet::Ipv6Net::new_assert(
+                    std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0),
+                    64,
+                )));
+            }
             // What [`dns6_rules`] rejects at each hook.
             let input_dns = [(nat::Proto::Udp, 53), (nat::Proto::Tcp, 53)];
             let forward_dns_dot = [
@@ -850,5 +933,151 @@ mod tests {
             chain_rules(Family::V6, MON, &pairs)[2],
             "-i br0 -m set --match-set picket6-br0 src,dst -j RETURN"
         );
+    }
+
+    #[test]
+    fn dns6_reject_is_conservative_without_global_ipv6_subnet() {
+        let (input, forward) = layout::DNS6_HOOKS;
+        let build = |extra_fwd: &str| {
+            let mut text = format!(
+                "-P INPUT ACCEPT\n-P FORWARD ACCEPT\n-N PICKET-DNS6\n-N {input}\n-N {forward}\n\
+-A INPUT -j {input}\n{extra_fwd}-A FORWARD -j {forward}\n"
+            );
+            for (hook, block_dot) in [(input, false), (forward, true)] {
+                for r in dns6_rules("br0", block_dot) {
+                    text.push_str(&format!("-A {hook} {r}\n"));
+                }
+            }
+            for r in chain_rules(Family::V6, DNS6, &[]) {
+                text.push_str(&format!("-A {DNS6} {r}\n"));
+            }
+            Table::parse(&text).unwrap()
+        };
+        let dns6 = vec!["br0".to_string()];
+        let check = |t: &Table, scopes: &Scopes| {
+            let w = Want {
+                family: Family::V6,
+                interfaces: &[],
+                dns6: &dns6,
+                dns6_block_dot: true,
+                disabled: false,
+                scopes,
+            };
+            plan(t, &w).dns6_reached
+        };
+        // No global IPv6 subnet on br0: empty subnet list must still treat an earlier global
+        // source ACCEPT conservatively instead of assuming only fe80::/64 exists.
+        let mut no_global = Scopes::default();
+        no_global.subnets.insert("br0".into(), vec![]);
+        let earlier_global = "-A FORWARD -s 2001:db8:1::/64 -p udp -m udp --dport 53 -j ACCEPT\n";
+        assert_eq!(
+            check(&build(earlier_global), &no_global),
+            vec![("br0".to_string(), false)]
+        );
+        // Without any earlier source-scoped ACCEPT, an IPv4-only LAN still verifies.
+        assert_eq!(check(&build(""), &no_global), vec![("br0".to_string(), true)]);
+        // With a known global subnet, an unrelated subnet doesn't fail verification, while a
+        // matching global or link-local ACCEPT does.
+        let mut with_global = Scopes::default();
+        with_global
+            .subnets
+            .insert("br0".into(), vec!["2001:db8:1::/64".parse().unwrap()]);
+        let unrelated = "-A FORWARD -s 2001:db8:2::/64 -p udp -m udp --dport 53 -j ACCEPT\n";
+        let link_local = "-A FORWARD -s fe80::/64 -p udp -m udp --dport 53 -j ACCEPT\n";
+        assert_eq!(
+            check(&build(unrelated), &with_global),
+            vec![("br0".to_string(), true)]
+        );
+        assert_eq!(
+            check(&build(earlier_global), &with_global),
+            vec![("br0".to_string(), false)]
+        );
+        assert_eq!(
+            check(&build(link_local), &with_global),
+            vec![("br0".to_string(), false)]
+        );
+    }
+
+    #[test]
+    fn monitor_is_not_active_when_picket_mon_is_missing_or_incomplete() {
+        let ifs = vec![("eth1".to_string(), FwMode::Monitor)];
+        let w = Want {
+            family: Family::V4,
+            interfaces: &ifs,
+            dns6: &[],
+            dns6_block_dot: true,
+            disabled: false,
+            scopes: &Scopes::default(),
+        };
+        let placed = format!("{ZONE}-A ZW -i eth1 -j PICKET-MON\n{BLOCK_ALL}");
+        let ok = Table::parse(&format!("{placed}{}", picket_chains(Family::V4))).unwrap();
+        let p = plan(&ok, &w);
+        assert_eq!(p.findings[0].state(), "active");
+        assert!(p.findings[0].jump_ok);
+        // Missing PICKET-MON chain: jump alone cannot report Monitor active.
+        let missing_mon = Table::parse(&placed).unwrap();
+        let p = plan(&missing_mon, &w);
+        assert!(!p.findings[0].jump_ok);
+        assert_eq!(p.findings[0].state(), "unavailable");
+        assert!(p.restore.as_deref().is_some_and(|r| r.contains(":PICKET-MON")));
+        // Empty PICKET-MON chain: still unavailable and scheduled for repair.
+        let empty_mon = Table::parse(&format!("{placed}-N PICKET-MON\n")).unwrap();
+        let p = plan(&empty_mon, &w);
+        assert!(!p.findings[0].jump_ok);
+        assert_eq!(p.findings[0].state(), "unavailable");
+        assert!(p.restore.as_deref().is_some_and(|r| r.contains("-F PICKET-MON")));
+    }
+
+    #[test]
+    fn duplicate_or_stray_accepting_jump_above_deny_fails_verification() {
+        let ifs = vec![("eth1".to_string(), FwMode::Enforce)];
+        let w = Want {
+            family: Family::V4,
+            interfaces: &ifs,
+            dns6: &[],
+            dns6_block_dot: true,
+            disabled: false,
+            scopes: &Scopes::default(),
+        };
+        let deny = "-A ZW -d 203.0.113.0/24 -j REJECT\n";
+        let chains = picket_chains(Family::V4);
+        // Duplicate -i eth1 -j PICKET-FWD above an administrator deny alongside the valid jump below it.
+        let dup = Table::parse(&format!(
+            "{ZONE}-A ZW -i eth1 -j PICKET-FWD\n{deny}-A ZW -i eth1 -j PICKET-FWD\n{BLOCK_ALL}{chains}"
+        ))
+        .unwrap();
+        let p = plan(&dup, &w);
+        assert!(!p.findings[0].jump_ok);
+        assert_eq!(p.findings[0].state(), "unavailable");
+        assert!(!p.all_ok());
+        assert!(
+            p.states
+                .contains(&(Obj::Jump("eth1".into()), ObjState::Misplaced))
+        );
+        assert!(p.restore.as_deref().is_some_and(|r| r.contains("-D ZW")));
+        // Stray interface-less -j PICKET-FWD above the deny.
+        let stray_any = Table::parse(&format!(
+            "{ZONE}-A ZW -j PICKET-FWD\n{deny}-A ZW -i eth1 -j PICKET-FWD\n{BLOCK_ALL}{chains}"
+        ))
+        .unwrap();
+        let p = plan(&stray_any, &w);
+        assert!(!p.findings[0].jump_ok);
+        assert_eq!(p.findings[0].state(), "unavailable");
+        // Stray jump for eth1 in another chain (FORWARD).
+        let stray_chain = Table::parse(&format!(
+            "{ZONE}-A FORWARD -i eth1 -j PICKET-FWD\n{deny}-A ZW -i eth1 -j PICKET-FWD\n{BLOCK_ALL}{chains}"
+        ))
+        .unwrap();
+        let p = plan(&stray_chain, &w);
+        assert!(!p.findings[0].jump_ok);
+        assert_eq!(p.findings[0].state(), "unavailable");
+        // Sibling interface jump (-i eth2) does not invalidate eth1.
+        let sibling = Table::parse(&format!(
+            "{ZONE}-A ZW -i eth2 -j PICKET-FWD\n{deny}-A ZW -i eth1 -j PICKET-FWD\n{BLOCK_ALL}{chains}"
+        ))
+        .unwrap();
+        let p = plan(&sibling, &w);
+        assert!(p.findings[0].jump_ok);
+        assert_eq!(p.findings[0].state(), "active");
     }
 }

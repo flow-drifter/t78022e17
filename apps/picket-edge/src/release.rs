@@ -51,11 +51,11 @@ struct HandoffState {
 
 impl HandoffState {
     /// Records a finished download: the handoff, a refusal or the failure backoff.
-    fn record(&mut self, key: &Key, auto: bool, r: &std::result::Result<bool, JobError>) {
+    fn record(&mut self, key: &Key, auto: bool, r: &std::result::Result<JobOutcome, JobError>) {
         match r {
-            Ok(handed) => {
+            Ok(outcome) => {
                 self.failed.remove(key);
-                if *handed && auto {
+                if matches!(outcome, JobOutcome::Done) && auto {
                     let delay = self
                         .auto
                         .get(key)
@@ -109,7 +109,7 @@ impl Reservation {
     }
 
     /// Records the job's outcome and frees the slot.
-    fn finish(mut self, auto: bool, r: &std::result::Result<bool, JobError>) {
+    fn finish(mut self, auto: bool, r: &std::result::Result<JobOutcome, JobError>) {
         self.open = false;
         let mut g = lock_state(&self.st);
         self.free(&mut g);
@@ -130,6 +130,14 @@ impl Drop for Reservation {
             self.key.0
         );
     }
+}
+
+/// Outcome of a non-failing [`Job::run`].
+enum JobOutcome {
+    /// The updater acknowledged the release durably.
+    Done,
+    /// Stopped before handing off (why).
+    Later(&'static str),
 }
 
 /// Why a download failed.
@@ -179,7 +187,7 @@ impl Job {
         }
     }
 
-    async fn run(&self, handoff: &Mutex<HandoffState>) -> std::result::Result<bool, JobError> {
+    async fn run(&self, handoff: &Mutex<HandoffState>) -> std::result::Result<JobOutcome, JobError> {
         let before = self.edge.state.get();
         let (version, id) = &self.key;
         let bytes = self.metadata("manifest.json", MAX_MANIFEST).await?;
@@ -191,8 +199,14 @@ impl Job {
             .map_err(|e| JobError::Refused(e.into()))?;
         // A corrected signature clears the refusal even if staging fails before the receipt.
         lock_state(handoff).refused.remove(&self.key);
+        let transfer_id = loop {
+            let tid: u64 = rand::random();
+            if tid != 0 {
+                break tid;
+            }
+        };
         let pending = Pending {
-            transfer_id: rand::random(),
+            transfer_id,
             version: version.clone(),
             blake3: id.clone(),
             manifest: String::from_utf8(bytes.to_vec())?,
@@ -203,19 +217,30 @@ impl Job {
         // Opening the directory and syncing the handoff can block on flash storage.
         let bin = self.bin.clone();
         let releases = self.releases.clone();
-        let Some(dir) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let update_result = self.edge.update_result.clone();
+        let state_store = Arc::clone(&self.edge.state);
+        let version_check = version.clone();
+        enum Prep {
+            Ready(std::fs::File),
+            Later(&'static str),
+        }
+        let dir = match tokio::task::spawn_blocking(move || -> Result<Prep> {
             let dir = std::fs::File::open(bin)?;
             fsutil::create_dir_all_mode(&releases, 0o750)?;
             let path = releases.join("pending.json");
             if path.try_exists()? {
-                return Ok(None);
+                return Ok(Prep::Later("another handoff is pending"));
+            }
+            if crate::update::blocks_version(&state_store.get(), update_result.as_deref(), &version_check) {
+                return Ok(Prep::Later("the offered release was rolled back from"));
             }
             fsutil::atomic_write(&path, &serde_json::to_vec(&pending)?, WriteOpts::mode(0o640))?;
-            Ok(Some(dir))
+            Ok(Prep::Ready(dir))
         })
         .await??
-        else {
-            return Ok(false);
+        {
+            Prep::Ready(dir) => dir,
+            Prep::Later(why) => return Ok(JobOutcome::Later(why)),
         };
         let socket = format!(
             "/proc/self/fd/{}/{}",
@@ -227,19 +252,22 @@ impl Job {
             .context("updater timed out")??;
         tracing::info!("release {version} verified and durable");
         if let Some(id) = self.request_id.clone() {
-            // Commit the receipt while we own the transfer slot. If an updater
-            // result or a different request got there first, let result import
-            // settle this request. A fresh attempt takes its own snapshot.
+            // Commit the receipt while we own the transfer slot. If a result
+            // for this transfer or a different request settled first, leave
+            // state to result import.
             self.edge
                 .state
                 .update_async(move |s| {
-                    if s.update == before.update && s.applied.install_now == before.applied.install_now {
-                        s.set_install(id);
+                    if !s.has_seen_transfer(transfer_id)
+                        && s.applied.install_now == before.applied.install_now
+                        && !s.installs_seen.contains(&id)
+                    {
+                        s.set_install_transfer(id, transfer_id);
                     }
                 })
                 .await?;
         }
-        Ok(true)
+        Ok(JobOutcome::Done)
     }
 
     async fn transfer(&self, socket: &str, manifest: &Manifest) -> Result<()> {
@@ -348,6 +376,9 @@ impl ReleaseHandoff {
         if pending_path.try_exists()? {
             return Ok(Next::Later("another handoff is pending"));
         }
+        if crate::update::blocks_version(&edge.state.get(), edge.update_result.as_deref(), &offer.version) {
+            return Ok(Next::Later("the offered release was rolled back from"));
+        }
         let Some(bin) = self.bin.clone() else {
             return Ok(Next::Later("no installation directory"));
         };
@@ -400,7 +431,7 @@ impl ReleaseHandoff {
         job: Box<Job>,
         slot: Reservation,
         auto: bool,
-    ) -> tokio::task::JoinHandle<std::result::Result<bool, JobError>> {
+    ) -> tokio::task::JoinHandle<std::result::Result<JobOutcome, JobError>> {
         let wake = self.wake.clone();
         tokio::spawn(async move {
             let r = job.run(&slot.st).await;
@@ -427,8 +458,8 @@ impl ReleaseHandoff {
         let task = self.spawn(job, slot, false);
         let budget = edge.admin.timeout();
         match tokio::time::timeout(budget - budget / 4, task).await {
-            Ok(Ok(Ok(true))) => Ok(HandOff::Done),
-            Ok(Ok(Ok(false))) => Ok(HandOff::Later("another handoff is pending")),
+            Ok(Ok(Ok(JobOutcome::Done))) => Ok(HandOff::Done),
+            Ok(Ok(Ok(JobOutcome::Later(why)))) => Ok(HandOff::Later(why)),
             Ok(Ok(Err(e))) => Err(e.into_inner()),
             Ok(Err(e)) => Err(anyhow!("the download task ended: {e}")),
             Err(_) => Ok(HandOff::Downloading),
@@ -498,7 +529,6 @@ impl UpdateHandoff for ReleaseHandoff {
 /// `picket-edge update`: what is offered, and with `install`, hand it over now.
 pub async fn update_command(edge: &Arc<Edge>, install: bool) -> Result<serde_json::Value> {
     let offer = edge.convergence.load().release.clone();
-    let state = edge.state.get();
     let mut v = serde_json::json!({
         "running": picket_api::release_version(),
         "offered": offer.as_ref().map(|o| o.version.clone()),
@@ -510,11 +540,12 @@ pub async fn update_command(edge: &Arc<Edge>, install: bool) -> Result<serde_jso
         v["reason"] = "core offers no release".into();
         return Ok(v);
     };
+    let blocked = crate::update::blocks_version_async(edge, &offer.version).await;
     let reason = if !edge.local.updates_enabled {
         Some("updates_enabled is false in edge.json")
     } else if offer.version == picket_api::release_version() {
         Some("already running the offered release")
-    } else if state.rollback_from.as_deref() == Some(offer.version.as_str()) {
+    } else if blocked {
         Some("the offered release was rolled back from")
     } else if compare_versions(&offer.version, picket_api::release_version())
         != Some(std::cmp::Ordering::Greater)
@@ -641,9 +672,9 @@ mod tests {
         let st = Arc::new(Mutex::new(HandoffState::default()));
         let first = reserve(&st, &key());
         let second = reserve(&st, &key());
-        first.finish(false, &Ok(true));
+        first.finish(false, &Ok(JobOutcome::Done));
         assert_eq!(lock_state(&st).busy, Some((key(), second.token)));
-        second.finish(false, &Ok(true));
+        second.finish(false, &Ok(JobOutcome::Done));
         let g = lock_state(&st);
         assert!(g.busy.is_none());
         assert!(g.failed.is_empty(), "finished jobs don't back off");

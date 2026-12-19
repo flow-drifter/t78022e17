@@ -1,7 +1,7 @@
-// Edit forms against live data. Entities and settings have no server-side version check
-// (api.md §7), so a form keeps the value it was edited from (its base) and compares new data
-// with it: a clean form follows the new data, a dirty one keeps its draft and offers to reload
-// or to keep its changes on top of the new data.
+// Edit forms against live data. For entities without a server-side version check (and alongside
+// server revisions where core keeps one), a form keeps the value it was edited from (its base)
+// and compares new data with it: a clean form follows the new data, a dirty one keeps its draft
+// and offers to reload or to keep its changes on top of the new data.
 
 /** Structural equality of JSON values (object key order ignored). */
 export function deepEqual(a: unknown, b: unknown): boolean {

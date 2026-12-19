@@ -160,7 +160,7 @@ impl Held {
         }
         let first = first.expect("the helper confirms the entry");
         assert!(!first.late);
-        assert!(s._h.has("picket4", Some("192.168.1.10"), "93.184.216.34"));
+        assert!(s._h.has("picket4-br0", Some("192.168.1.10"), "93.184.216.34"));
         // From then on the answer needs nothing: it returns without waiting, whichever profile.
         for fw in [ProfileFirewall::default(), confirming()] {
             for _ in 0..3 {

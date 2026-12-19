@@ -66,9 +66,9 @@ fn bad_arguments_exit_2_and_change_nothing() {
 fn install_takes_the_binaries_next_to_it() {
     let w = World::new();
     for b in BINARIES {
-        std::fs::write(w.src.path().join(b), format!("#!{b} cli\n")).unwrap();
+        w.write_src_binary(w.src_dir(), b, format!("#!{b} cli\n"));
     }
-    let (code, out) = run(&w, Some(w.src.path()), &["install"]);
+    let (code, out) = run(&w, Some(w.src_dir()), &["install"]);
     assert_eq!(code, 0, "{out}");
     assert!(
         out.contains(&format!("picket-edge {} installed", crate::VERSION)),
@@ -81,7 +81,7 @@ fn install_takes_the_binaries_next_to_it() {
             format!("#!{b} cli\n")
         );
     }
-    let (code, out) = run(&w, Some(w.src.path()), &["install"]);
+    let (code, out) = run(&w, Some(w.src_dir()), &["install"]);
     assert_eq!(code, 0);
     assert!(out.ends_with("(nothing to change)\n"), "{out}");
     // Without its own directory, install has nothing to copy.

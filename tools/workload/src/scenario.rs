@@ -520,16 +520,37 @@ async fn binary(p: &Path) -> Result<Binary> {
     })
 }
 
-/// `N` different free ports of 127.0.0.1: all are held until the last is assigned.
-fn free_ports<const N: usize>() -> Result<[u16; N]> {
-    let mut held = Vec::with_capacity(N);
-    let mut ports = [0; N];
-    for port in &mut ports {
-        let socket = std::net::TcpListener::bind("127.0.0.1:0")?;
-        *port = socket.local_addr()?.port();
-        held.push(socket);
+/// `n` different free TCP+UDP ports of 127.0.0.1: all are held until the last is assigned, so
+/// neither Core, the edges, nor an already-bound UDP upstream or TCP controller can collide.
+fn alloc_ports(n: usize) -> Result<Vec<u16>> {
+    if n == 0 {
+        return Ok(Vec::new());
     }
-    Ok(ports)
+    let mut held_tcp = Vec::with_capacity(n);
+    let mut held_udp = Vec::with_capacity(n);
+    let mut ports = Vec::with_capacity(n);
+    for _ in 0..(n.saturating_mul(16).max(16)) {
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let port = tcp.local_addr()?.port();
+        if let Ok(udp) = std::net::UdpSocket::bind(("127.0.0.1", port)) {
+            ports.push(port);
+            if ports.len() == n {
+                return Ok(ports);
+            }
+            held_udp.push(udp);
+        }
+        held_tcp.push(tcp);
+    }
+    anyhow::bail!("could not allocate {n} free TCP+UDP ports on 127.0.0.1")
+}
+
+/// `N` different free ports of 127.0.0.1: all are held until the last is assigned.
+#[cfg(test)]
+fn free_ports<const N: usize>() -> Result<[u16; N]> {
+    let ports = alloc_ports(N)?;
+    ports
+        .try_into()
+        .map_err(|_| anyhow!("allocated port count mismatch"))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1037,8 +1058,16 @@ async fn run_cmd(bin: &Path, args: &[&str]) -> Result<String> {
 /// starts the edges.
 async fn setup(args: &RunArgs, p: &Profile, work: &Path, sampler: &Sampler) -> Result<Instance> {
     let core_dir = work.join("core");
-    let [web, edge_api, downloads, metrics] = free_ports()?;
+    let edge_count = p.edges.max(1);
     let upstream = Upstream::start(p.upstream_ttl)?;
+    let controller = Controller::start(&args.edge_bin).await?;
+    let mut all_ports = alloc_ports(4 + 3 * edge_count)?.into_iter();
+    let mut next_port = || {
+        all_ports
+            .next()
+            .ok_or_else(|| anyhow!("port allocation exhausted"))
+    };
+    let (web, edge_api, downloads, metrics) = (next_port()?, next_port()?, next_port()?, next_port()?);
     let core_dir_s = core_dir.display().to_string();
     let out = run_cmd(
         &args.core_bin,
@@ -1079,9 +1108,8 @@ async fn setup(args: &RunArgs, p: &Profile, work: &Path, sampler: &Sampler) -> R
             "updates_enabled": false,
         }))?,
     )?;
-    let controller = Controller::start(&args.edge_bin).await?;
     let mut edges = Vec::new();
-    for i in 0..p.edges.max(1) {
+    for i in 0..edge_count {
         let suffix = edge_suffix(i);
         let name = format!("edge{suffix}");
         let dir = work.join(&name);
@@ -1117,7 +1145,8 @@ async fn setup(args: &RunArgs, p: &Profile, work: &Path, sampler: &Sampler) -> R
         .await?
         .trim()
         .to_string();
-        let [dns, dot, doh] = free_ports()?.map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
+        let [dns, dot, doh] =
+            [next_port()?, next_port()?, next_port()?].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
         edges.push(EdgeProc {
             name,
             id,
@@ -1243,12 +1272,17 @@ async fn assign(inst: &Instance) -> Result<()> {
             || async { read().await.is_some() },
         )
         .await?;
-        let read = read().await.context("the edge's read is gone")?;
+        // A save sends back the token of the preview of the same change.
+        let change = json!({"upsert": [{"edge": e.id, "generation": controller["generation"],
+                "object": c["network"], "profile": "default"}]});
+        let preview = a.send(reqwest::Method::POST, "/unifi/preview", &change).await?;
+        let token = preview["edges"][0]["token"]
+            .as_str()
+            .context("the preview gives no token")?;
         a.send(
             reqwest::Method::POST,
-            &format!("/unifi/bindings?read_id={read}"),
-            &json!({"upsert": [{"edge": e.id, "generation": controller["generation"],
-                    "object": c["network"], "profile": "default"}]}),
+            &format!("/unifi/bindings?token={token}"),
+            &change,
         )
         .await?;
     }

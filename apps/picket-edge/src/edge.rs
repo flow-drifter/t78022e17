@@ -178,6 +178,8 @@ pub struct Edge {
     pub fetch_now: Arc<Notify>,
     /// Wakes the session loop to send a heartbeat now (tests, `status` freshness).
     pub heartbeat_now: Notify,
+    /// `bin/update-result.json`, written by the updater (`root:picket`, 0640).
+    pub update_result: Option<PathBuf>,
     /// A clean stop began: no activation attempt is marked under way from then (#56,
     /// [`crate::oom::stop`]).
     pub stopping: Arc<std::sync::atomic::AtomicBool>,
@@ -196,17 +198,17 @@ impl Edge {
     /// Publishes `state` as the active snapshot and adopts its config-local UniFi assignment slot
     /// so subsequent lookups stay consistent with the published configuration.
     pub fn publish_active(&self, state: Arc<ActiveState>) {
-        let prev_id = self.assignment.held().map(|h| h.lease.id.clone());
+        let prev_lease = self.assignment.held().map(|h| h.lease.clone());
         let slot = state.assignment.clone();
-        let next_id = slot
+        let next_lease = slot
             .as_deref()
             .and_then(crate::assignment::Slot::load)
-            .map(|h| h.lease.id.clone());
+            .map(|h| h.lease.clone());
         self.active.store(state);
         if let Some(slot) = slot {
             self.assignment.adopt_slot_if_changed(slot);
         }
-        if next_id != prev_id {
+        if next_lease != prev_lease {
             self.heartbeat_now.notify_one();
         }
     }

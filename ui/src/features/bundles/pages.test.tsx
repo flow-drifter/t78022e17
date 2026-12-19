@@ -25,7 +25,7 @@ function core(extra: Route[] = []) {
     ...extra,
     ...bundles.routes,
     ...profiles.routes,
-    { path: "/bundles/spare/status", body: { ...status, bundle: "spare", edges: {}, feed_runs: { "manual-block": 7 } } },
+    { path: "/bundles/spare/status", body: { ...status, bundle: "spare", edges: {}, feed_runs: { "manual-block": 7 }, behind_feeds: [] } },
     { path: "/bundles/spare/versions", body: base["/bundles/block-common/versions"] },
     { path: "/bundles/spare/safety-findings", body: base["/bundles/block-common/safety-findings"] },
     { path: "/bundles/allow-common/status", body: { ...status, bundle: "allow-common", purpose: "allow" } },
@@ -88,7 +88,7 @@ describe("a bundle's page", () => {
     const { calls } = core([
       {
         path: "/bundles/block-common/explain",
-        body: { bundle: "block-common", name: "ads.example", outcome: "block", step: null, feed_runs: { "manual-block": 7 }, matches: [{ feed: "manual-block", rule: "||ads.example^", line: 3, role: "decisive", level: null }] },
+        body: { bundle: "block-common", name: "ads.example", outcome: "block", step: null, feed_runs: { "manual-block": 7 }, built: "same", matches: [{ feed: "manual-block", rule: "||ads.example^", line: 3, role: "decisive", level: null }] },
       },
     ]);
     renderApp("/bundles/block-common");
@@ -264,7 +264,7 @@ describe("a bundle's settings", () => {
     const { calls } = core([
       {
         path: "/bundles/block-common/explain",
-        body: { bundle: "block-common", name: "ads.example", outcome: "block", step: null, feed_runs: { "manual-block": 7 }, matches: [{ feed: "manual-block", rule: "||ads.example^", line: 3, role: "decisive", level: null }] },
+        body: { bundle: "block-common", name: "ads.example", outcome: "block", step: null, feed_runs: { "manual-block": 7 }, built: "same", matches: [{ feed: "manual-block", rule: "||ads.example^", line: 3, role: "decisive", level: null }] },
       },
     ]);
     renderApp("/bundles/block-common/settings");
@@ -351,6 +351,58 @@ describe("a bundle's settings", () => {
     await user.click(within(feed).getByRole("checkbox", { name: "Browser rules" }));
     await user.click(screen.getByRole("button", { name: "Save bundle" }));
     await waitFor(() => expect((bundles.get("spare")?.feeds as Rec[])[0]!.rule_types).toEqual(["dns", "ip"]), T);
+  });
+
+  it("sends base_revision when saving bundle settings and keeps editing across an in-flight save", async () => {
+    const user = userEvent.setup();
+    const rev1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const rev2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const rev3 = "cccccccccccccccccccccccccccccccc";
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((r) => (releaseFirst = r));
+    let firstHeld = false;
+    let putCount = 0;
+    const { calls, bundles } = core([
+      {
+        method: "PUT",
+        path: "/bundles/spare",
+        body: async (c: Call) => {
+          putCount++;
+          if (putCount === 1) {
+            firstHeld = true;
+            await firstGate;
+          }
+          const nextRev = putCount === 1 ? rev2 : rev3;
+          const entity = { ...(c.body as Rec), revision: nextRev };
+          bundles.elsewhere("spare", () => entity);
+          return { id: "spare", entity, warnings: [] };
+        },
+      },
+    ]);
+    bundles.elsewhere("spare", (b) => ({ ...b, revision: rev1 }));
+    renderApp("/bundles/spare/settings");
+    const form = await screen.findByRole("form", { name: "Edit bundle" }, T);
+    const name = within(form).getByRole("textbox", { name: /^Name/ });
+    await user.clear(name);
+    await user.type(name, "Spare 1");
+    await user.click(screen.getByRole("button", { name: "Save bundle" }));
+    await waitFor(() => expect(firstHeld).toBe(true), T);
+
+    // Type more while the first save is in flight; when it lands with a new revision,
+    // the form must not report a false "changed elsewhere" conflict.
+    await user.type(name, "2");
+    releaseFirst();
+    await waitFor(() => expect(bundles.get("spare")?.revision).toBe(rev2), T);
+    // Let the post-save refetch settle.
+    await waitFor(() => expect(screen.getByRole("button", { name: "Save bundle" })).toBeEnabled(), T);
+    expect(screen.queryByText(/changed elsewhere/i)).toBeNull();
+
+    // The follow-up save uses the revision from the first save's refetch.
+    await user.click(screen.getByRole("button", { name: "Save bundle" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(2), T);
+    expect(mutations(calls)[0]!.query.get("base_revision")).toBe(rev1);
+    expect(mutations(calls)[1]!.query.get("base_revision")).toBe(rev2);
+    expect(mutations(calls)[1]!.body).toMatchObject({ name: "Spare 12" });
   });
 
   it("does not offer to delete a system bundle, nor one a profile still names, and says where to change that", async () => {

@@ -770,6 +770,9 @@ pub struct QueryRecord {
     /// own records. `None` when the edge doesn't say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_key: Option<String>,
+    /// The ingress link index the edge saw for the query, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<u32>,
     /// Log-text name (`names` module).
     #[serde(default)]
     pub qname: String,

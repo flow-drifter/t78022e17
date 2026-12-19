@@ -1,7 +1,8 @@
 //! Bundles: feeds compiled into one rule set for edges.
 //!
-//! - **Validation.** `system` is the system's to set. `hot`, the default tier, is stored as unset
-//!   on block bundles.
+//! - **Validation.** `system` is the system's to set, `revision` is computed on read (ignored on
+//!   save), and `trial_profile` is a feed trial's (`web::trials`): a public save keeps the stored
+//!   one. `hot`, the default tier, is stored as unset on block bundles.
 //! - **Storage.** The `bundles` row and its `bundle_feeds`. A delete ends a preset install
 //!   waiting to attach feeds to it.
 //! - **Sets off.** A build when the compiler's view of it changes, and the configuration objects
@@ -17,14 +18,35 @@ use crate::config::store::write_bundle;
 use crate::config::system;
 use crate::error::CoreResult;
 
+/// Content revision of a bundle definition (16 bytes of BLAKE3, rendered as 32 lowercase hex
+/// digits on [`BundleDef::revision`]). Changes whenever any stored field of the bundle changes.
+pub(crate) fn revision(b: &BundleDef) -> [u8; 16] {
+    revision_of_value(&serde_json::to_value(b).unwrap_or_default())
+}
+
+/// Content revision of a serialised [`BundleDef`] without its read-only `revision` field (as held
+/// in the [`Model`]).
+pub(crate) fn revision_of_value(v: &Value) -> [u8; 16] {
+    let bytes = serde_json::to_vec(v).unwrap_or_default();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&blake3::hash(&bytes).as_bytes()[..16]);
+    out
+}
+
 pub(crate) struct Bundle;
 
 impl Handler for Bundle {
     const KIND: EntityKind = EntityKind::Bundle;
     type Def = BundleDef;
 
+    fn revision(m: &Model, id: &str) -> Option<[u8; 16]> {
+        m.bundles.get(id).map(revision)
+    }
+
     fn decode(_m: &Model, body: Value, _cx: &mut Decode) -> CoreResult<BundleDef> {
         let mut b: BundleDef = parse(Self::KIND, body)?;
+        // Read-only: computed from the stored definition on read.
+        b.revision = None;
         // `hot` is the default tier; store it as unset so non-block bundles stay clean.
         for f in &mut b.feeds {
             if f.tier == Some(Tier::Hot) && b.purpose == BundlePurpose::Block {
@@ -38,8 +60,11 @@ impl Handler for Bundle {
         &mut def.id
     }
 
-    fn store(m: &mut Model, id: &str, mut b: BundleDef, _cx: &mut Decode) -> CoreResult<()> {
+    fn store(m: &mut Model, id: &str, mut b: BundleDef, cx: &mut Decode) -> CoreResult<()> {
         b.system = system::is_system(Self::KIND, id);
+        if !cx.opts.set_trial_profile {
+            b.trial_profile = m.bundles.get(id).and_then(|old| old.trial_profile.clone());
+        }
         m.bundles.insert(id.into(), b);
         Ok(())
     }

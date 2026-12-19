@@ -53,7 +53,7 @@ describe("a UniFi group member without a client record", () => {
 
   it("removes one membership once confirmed, and can be tried again after it failed", async () => {
     const user = userEvent.setup();
-    const failed: WriteView = { id: "w1", edge: "north", op, requested_at: seen, state: "failed", error: { code: "timeout", detail: "The controller did not answer." }, activation: [] };
+    const failed: WriteView = { id: "w1", generation: "current", edge: "north", op, requested_at: seen, state: "failed", error: { code: "timeout", detail: "The controller did not answer." }, activation: [] };
     const { calls } = open(true, [
       { method: "POST", path: "/unifi/writes", status: 202, body: { ...failed, state: "requested", error: null } },
       { method: "GET", path: "/unifi/writes", body: [failed] },

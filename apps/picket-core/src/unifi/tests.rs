@@ -142,6 +142,7 @@ fn controller(edge: &str) -> Controller {
         refresh_s: 300,
         max_age_s: 3600,
         updated_at: String::new(),
+        multi_site_refused: false,
     }
 }
 
@@ -520,18 +521,21 @@ fn each_integrated_edge_gets_its_own_controller() {
     assert_eq!(controller_secret(&c1).as_deref(), Some("unifi_key"));
 }
 
-#[test]
-fn bindings_are_checked() {
-    let m = model();
-    let i = inputs(standard());
-    let body = |edge: &str, object: &str, profile: &str, additional| BindingBody {
+fn binding_body(edge: &str, object: &str, profile: &str, additional: bool) -> BindingBody {
+    BindingBody {
         generation: "gen1".into(),
         id: None,
         edge: edge.into(),
         object: object.into(),
         profile: profile.into(),
         additional,
-    };
+    }
+}
+
+#[test]
+fn bindings_are_checked() {
+    let m = model();
+    let i = inputs(standard());
     let code = |r: CoreResult<Binding>| match r {
         Err(CoreError::ConflictCode(c, _)) => c.to_string(),
         Err(CoreError::Invalid(_)) => "invalid".into(),
@@ -539,23 +543,29 @@ fn bindings_are_checked() {
         Ok(_) => "ok".into(),
     };
     let check = |b: BindingBody| code(check_binding(&b, "x".into(), &m, &i, &i.bindings, "now"));
-    assert_eq!(check(body("e1", "iot", "kids", false)), "ok");
-    assert_eq!(check(body("e1", "iot", "kids", true)), "needs_network_profile");
-    assert_eq!(check(body("e1", "lan", "adults", false)), "binding_exists");
-    assert_eq!(check(body("e1", "lan", "kids", true)), "binding_exists");
-    assert_eq!(check(body("e1", "lan", "adults", true)), "ok");
+    assert_eq!(check(binding_body("e1", "iot", "kids", false)), "ok");
     assert_eq!(
-        check(body("e1", "g-kids", "kids", false)),
+        check(binding_body("e1", "iot", "kids", true)),
+        "needs_network_profile"
+    );
+    assert_eq!(
+        check(binding_body("e1", "lan", "adults", false)),
+        "binding_exists"
+    );
+    assert_eq!(check(binding_body("e1", "lan", "kids", true)), "binding_exists");
+    assert_eq!(check(binding_body("e1", "lan", "adults", true)), "ok");
+    assert_eq!(
+        check(binding_body("e1", "g-kids", "kids", false)),
         "object_missing",
         "a group isn't bound"
     );
-    assert_eq!(check(body("e1", "iot", "nope", false)), "invalid");
-    assert_eq!(check(body("e3", "lan", "kids", false)), "no_controller");
+    assert_eq!(check(binding_body("e1", "iot", "nope", false)), "invalid");
+    assert_eq!(check(binding_body("e3", "lan", "kids", false)), "no_controller");
     let mut none = inputs(standard());
     none.controllers.clear();
     assert_eq!(
         code(check_binding(
-            &body("e1", "iot", "kids", false),
+            &binding_body("e1", "iot", "kids", false),
             "x".into(),
             &m,
             &none,
@@ -565,7 +575,7 @@ fn bindings_are_checked() {
         "no_controller"
     );
     let ok = check_binding(
-        &body("e1", "iot", "adults", false),
+        &binding_body("e1", "iot", "adults", false),
         "x".into(),
         &m,
         &i,
@@ -583,12 +593,8 @@ fn a_preview_lists_what_would_change_on_the_edges_touched() {
     let p = preview(
         &BindingChanges {
             upsert: vec![BindingBody {
-                generation: "gen1".into(),
                 id: Some("b1".into()),
-                edge: "e1".into(),
-                object: "lan".into(),
-                profile: "adults".into(),
-                additional: false,
+                ..binding_body("e1", "lan", "adults", false)
             }],
             delete: vec![],
         },
@@ -880,20 +886,9 @@ fn disabled_networks_are_neither_offered_nor_assigned() {
     let a = issue(&i, &m, &m.edges["e1"]).unwrap().assignment;
     let ids: Vec<&str> = a.networks.iter().map(|n| n.id.as_str()).collect();
     assert_eq!(ids, ["lan"]);
-    let body = BindingBody {
-        generation: "gen1".into(),
-        id: None,
-        edge: "e1".into(),
-        object: "iot".into(),
-        profile: "kids".into(),
-        additional: false,
-    };
     for object in ["iot", "wan1"] {
         let r = check_binding(
-            &BindingBody {
-                object: object.into(),
-                ..body.clone()
-            },
+            &binding_body("e1", object, "kids", false),
             "x".into(),
             &m,
             &i,

@@ -372,7 +372,7 @@ The package workflow runs the following stages.
   data, identity and password must survive. Then `core-reboot` runs a real reboot (on both `amd64`
   and `arm64`) inside a booted Debian 13 (`trixie`) `systemd-nspawn` container from
   `https://deb.debian.org/debian` with `/var/lib/picket-core` and `/data/picket/var` on separate
-  ext4 mounts triggered solely by `RequiresMountsFor=`, verifying `picket-accounts` recreation before
+  ext4 mounts triggered solely by `RequiresMountsFor=`, verifying `picket-edge-accounts` recreation before
   the edge services, `picket-core-init`'s skip condition on second boot, accounts and permissions,
   core's API and UI, edge DNS filtering after the reboot, and host-to-guest diagnostic tooling
   (`systemctl -M`, `systemd-run -M`, and `journalctl --directory`). Note that `systemd-nspawn` runs

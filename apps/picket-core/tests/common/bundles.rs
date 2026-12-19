@@ -167,18 +167,18 @@ pub async fn settle(c: &Core, bundle: &str) -> Option<String> {
                 if c.state.compiler.busy(bundle) {
                     return false;
                 }
-                let snap = c
+                let changed = c
                     .state
                     .db
                     .read({
                         let spec = spec.clone();
                         let entries = c.state.entries.clone();
-                        move |_| Ok::<_, anyhow::Error>(spec::snapshot(&entries, &spec).runs)
+                        move |_| Ok::<_, anyhow::Error>(spec::snapshot(&entries, &spec).changed_runs)
                     })
                     .await
                     .unwrap();
-                // At its definition's hash too: a proposed split waits for its tiering dry run
-                // (bundles.md §2 Tiering), then builds.
+                // At its definition's hash too: a proposed split waits for its tiering dry run,
+                // then builds.
                 let b = bundle.to_string();
                 let row = c
                     .state
@@ -187,7 +187,11 @@ pub async fn settle(c: &Core, bundle: &str) -> Option<String> {
                     .await
                     .unwrap();
                 match row {
-                    Some(r) => r.status == "ok" && r.feed_runs == snap && r.definition_hash == spec.def_hash,
+                    Some(r) => {
+                        r.status == "ok"
+                            && spec::feeds_up_to_date(&r.feed_runs, &changed)
+                            && r.definition_hash == spec.def_hash
+                    }
                     None => false,
                 }
             }

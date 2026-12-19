@@ -521,6 +521,21 @@ pub const KINDS: &[KindDef] = &[
         NotRaised,
     ),
     k(
+        "edge_fw_ack_late",
+        O,
+        H,
+        "Late firewall confirmations",
+        "An edge repeatedly answered DNS queries before its firewall helper confirmed the temporary allow. A client may have tried to connect before the destination was reachable, though a late confirmation alone does not prove a connection failed.",
+        Now(
+            "Raised once at least 5 late firewall confirmations occur across at least 3 heartbeats spanning at least 30 s within 5 min.",
+        ),
+        Condition(
+            None,
+            "Resolved after 5 min of continuous heartbeat reporting with no late firewall confirmations.",
+        ),
+        NotRaised,
+    ),
+    k(
         "edge_fw_drift",
         O,
         H,

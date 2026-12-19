@@ -265,7 +265,8 @@ pub struct Rule {
 pub struct Entry {
     pub rule: Rule,
     /// The line as written (trimmed); for a hosts line with several names, its address and this
-    /// rule's name as written, a line that gives this rule alone.
+    /// rule's name as written, and for a Suricata rule with several addresses, a short rule for
+    /// this rule's address: a line that gives this rule alone.
     pub raw: String,
     /// 1-based line number (for MISP, the 1-based index in `list`).
     pub line_no: u64,

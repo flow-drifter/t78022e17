@@ -24,7 +24,7 @@ use picket_edge::dns::pipeline::{self, Admitted, Inbound};
 use picket_edge::dns::profiles::DeviceKey;
 use picket_edge::edge::Edge;
 use picket_edge::neighbours::{Change, Mac};
-use picket_edge::service::{self, Options, Running, Tuning};
+use picket_edge::service::{self, Running, Tuning};
 use picket_edge_helper::iptables::{Family, TableName};
 use picket_rules::matcher::BundlePurpose;
 
@@ -60,28 +60,16 @@ fn ok_upstream() -> impl Fn(&Msg, &[u8]) -> Act + Send + Sync + 'static {
 }
 
 fn tuning(d: &Dirs) -> Tuning {
-    let mut t = Tuning {
-        clock: Some(picket_edge::clock::Clock::fixed(true)),
-        neighbours: Some(picket_edge::neighbours::Neighbours::new()),
-        update_result: Some(d.result.clone()),
-        service: Some(false),
-        firmware_file: d.data.join("no-such-version-file"),
-        import_every: Duration::from_millis(200),
-        ..Default::default()
-    };
-    t.session.heartbeat = Duration::from_millis(200);
-    t.session.backoff_min = Duration::from_millis(50);
-    t.session.backoff_max = Duration::from_millis(200);
-    t.convergence.retry_min = Duration::from_millis(50);
-    t.convergence.retry_max = Duration::from_millis(200);
+    let mut t = crate::support::fast_tuning(d);
+    t.neighbours = Some(picket_edge::neighbours::Neighbours::new());
     t.convergence.every = Duration::from_millis(300);
-    t.shipper.tick = Duration::from_millis(50);
-    t.shipper.retry_min = Duration::from_millis(20);
-    t.shipper.retry_max = Duration::from_millis(100);
-    t.supervisor.min = Duration::from_millis(20);
     t.unifi.dnsfilter = vec![];
     t.unifi.dnsmasq = vec![];
     t
+}
+
+async fn start_service(d: &Dirs, t: Tuning) -> Running {
+    service::start(d.options(), t, |_| {}).await.unwrap()
 }
 
 /// The edge's config, with its controller.
@@ -353,46 +341,19 @@ impl Env {
         extension: bool,
     ) -> Heard {
         self.edge().dns.interfaces.set(table());
-        let msg = Q::new(name, qtype).bytes();
-        let out = pipeline::serve(
+        let out = serve_raw(
             self.edge(),
-            Inbound {
-                msg: &msg,
-                client,
-                ingress,
-                local,
-                listener: "lan-dns",
-                udp_payload: 1232,
-                proto,
-                named_profile: named,
-                extension,
-                internal: false,
-                admitted: Admitted::Here,
-            },
+            client,
+            local,
+            ingress,
+            proto,
+            named,
+            name,
+            qtype,
+            extension,
         )
         .await;
-        if out.named_refused {
-            return Heard::Forbidden;
-        }
-        if out.close {
-            assert!(out.reply.is_none() && proto == Proto::Dot, "{name}");
-            return Heard::Closed;
-        }
-        let m = parse(&out.reply.expect("a reply"));
-        if m.rcode == 5 {
-            // Over UDP a source on no network gets no reason, so the reply is no longer than its query.
-            let codes = m.ede_codes();
-            assert!(
-                codes == [18] || (codes.is_empty() && proto == Proto::Udp),
-                "{name}: {codes:?}"
-            );
-            Heard::Refused
-        } else if m.ede_codes().contains(&15) {
-            Heard::Blocked
-        } else {
-            assert_eq!(m.rcode, 0, "{name}");
-            Heard::Answered
-        }
+        classify_heard(out, proto, name)
     }
 
     /// The id of the block a query gets, served as [`Self::ask`] does.
@@ -405,24 +366,8 @@ impl Env {
         name: &str,
     ) -> String {
         self.edge().dns.interfaces.set(table());
-        let msg = Q::new(name, 1).bytes();
-        let out = pipeline::serve(
-            self.edge(),
-            Inbound {
-                msg: &msg,
-                client: SocketAddr::new(from.parse().unwrap(), 53_000),
-                ingress,
-                local: None,
-                listener: "lan-dns",
-                udp_payload: 1232,
-                proto,
-                named_profile: named,
-                extension: false,
-                internal: false,
-                admitted: Admitted::Here,
-            },
-        )
-        .await;
+        let client = SocketAddr::new(from.parse().unwrap(), 53_000);
+        let out = serve_raw(self.edge(), client, None, ingress, proto, named, name, 1, false).await;
         let m = parse(&out.reply.expect("a reply"));
         let ede = m.ede();
         assert_eq!(ede.first().map(|e| e.0), Some(15), "{name} blocked");
@@ -479,6 +424,98 @@ impl Env {
         .await;
         found.unwrap_or_else(|| panic!("no {kind} record for {qname}"))
     }
+
+    async fn restart(self) -> Self {
+        self.restart_with(|_| {}, tuning).await
+    }
+
+    async fn restart_with(
+        self,
+        before_start: impl FnOnce(&MockCore),
+        make_tuning: impl FnOnce(&Dirs) -> Tuning,
+    ) -> Self {
+        let Env { core, up, _d: d, r } = self;
+        r.shutdown().await;
+        before_start(&core);
+        let r = start_service(&d, make_tuning(&d)).await;
+        Env { core, up, _d: d, r }
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "a test query's whole description")]
+async fn serve_raw(
+    edge: &Edge,
+    client: SocketAddr,
+    local: Option<SocketAddr>,
+    ingress: Option<u32>,
+    proto: Proto,
+    named_profile: Option<&str>,
+    name: &str,
+    qtype: u16,
+    extension: bool,
+) -> pipeline::Outbound {
+    let msg = Q::new(name, qtype).bytes();
+    pipeline::serve(
+        edge,
+        Inbound {
+            msg: &msg,
+            client,
+            ingress,
+            local,
+            listener: "lan-dns",
+            udp_payload: 1232,
+            proto,
+            named_profile,
+            extension,
+            internal: false,
+            admitted: Admitted::Here,
+        },
+    )
+    .await
+}
+
+fn classify_heard(out: pipeline::Outbound, proto: Proto, name: &str) -> Heard {
+    if out.named_refused {
+        return Heard::Forbidden;
+    }
+    if out.close {
+        assert!(out.reply.is_none() && proto == Proto::Dot, "{name}");
+        return Heard::Closed;
+    }
+    let m = parse(&out.reply.expect("a reply"));
+    if m.rcode == 5 {
+        // Over UDP a source on no network gets no reason, so the reply is no longer than its query.
+        let codes = m.ede_codes();
+        assert!(
+            codes == [18] || (codes.is_empty() && proto == Proto::Udp),
+            "{name}: {codes:?}"
+        );
+        Heard::Refused
+    } else if m.ede_codes().contains(&15) {
+        Heard::Blocked
+    } else {
+        assert_eq!(m.rcode, 0, "{name}");
+        Heard::Answered
+    }
+}
+
+/// Repeatedly queries `name` from the LAN client until `stop` is set, counting each outcome.
+fn spawn_lan_asker(
+    env: &Arc<Env>,
+    stop: &Arc<std::sync::atomic::AtomicBool>,
+    name: &'static str,
+) -> tokio::task::JoinHandle<HashMap<Heard, u32>> {
+    let (env, stop) = (Arc::clone(env), Arc::clone(stop));
+    tokio::spawn(async move {
+        let mut heard: HashMap<Heard, u32> = HashMap::new();
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            let h = ask_lan(&env, name).await;
+            *heard.entry(h).or_default() += 1;
+            // About 500 a second: under the device's rate limit.
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        heard
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -511,17 +548,7 @@ async fn start_at(extra: Value, helper: Option<&std::path::Path>) -> Env {
     if let Some(h) = helper {
         t.firewall.socket = h.to_path_buf();
     }
-    let r = service::start(
-        Options {
-            config: Some(d.config.clone()),
-            data_dir: Some(d.data.clone()),
-            runtime_dir: d.run.clone(),
-        },
-        t,
-        |_| {},
-    )
-    .await
-    .unwrap();
+    let r = start_service(&d, t).await;
     let edge = Arc::clone(&r.edge);
     assert!(
         wait_until(T, || edge.active().object_id.as_deref() == Some(id.as_str())).await,
@@ -613,14 +640,17 @@ async fn the_assignment_matrix_decides_every_source() {
         (r["profile"].as_str(), r["selected"].as_str()),
         (Some("home"), Some("group_profile"))
     );
-    // Explaining a conflict must not create an alert for a simulated query.
+    // Explaining a conflict must find it without creating an alert for a simulated query.
     let key = format!("group:{}", mac_text(3));
-    let _ = picket_edge::dns::explain::explain(
+    let explained = picket_edge::dns::explain::explain(
         Arc::clone(&edge),
         json!({"name":"conflict.example","client":"192.168.10.7"}),
     )
     .await
     .unwrap();
+    assert_eq!(explained["decision"], "refused", "{explained}");
+    assert_eq!(explained["refusal"], "group_conflict", "{explained}");
+    assert_eq!(explained["device"]["key"], mac_text(3), "{explained}");
     assert!(!edge.conditions.is_set(CONFLICT, Some(&key)));
     // Several without it: refused, and alerted once per client.
     assert_eq!(udp("192.168.10.7", LAN, "conflict.example").await, Refused);
@@ -1055,7 +1085,12 @@ async fn assignments_that_stop_granting_end_their_allows() {
 
     // A lease that lapses while held: refused at its end, allows revoked, conflicts cleared.
     let id = env.assign(&assignment(), 8).await;
-    assert_eq!(picket_edge::assignment::have(&edge).as_deref(), Some(id.as_str()));
+    assert_eq!(
+        picket_edge::assignment::have(&edge)
+            .as_ref()
+            .map(|l| l.id.as_str()),
+        Some(id.as_str())
+    );
     edge.allows
         .upsert(allow("own", 1, "kids", "192.168.10.5"))
         .unwrap();
@@ -1139,21 +1174,7 @@ async fn a_replaced_assignment_grants_without_a_gap() {
     );
 
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let asker = {
-        let (env, stop) = (Arc::clone(&env), Arc::clone(&stop));
-        tokio::spawn(async move {
-            let mut heard: HashMap<Heard, u32> = HashMap::new();
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                let h = env
-                    .ask("192.168.10.5", Some(LAN), Proto::Udp, None, "ok.example")
-                    .await;
-                *heard.entry(h).or_default() += 1;
-                // About 500 a second: under the device's rate limit.
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            }
-            heard
-        })
-    };
+    let asker = spawn_lan_asker(&env, &stop, "ok.example");
     let watcher = {
         let (edge, stop) = (Arc::clone(&edge), Arc::clone(&stop));
         tokio::spawn(async move {
@@ -1202,20 +1223,13 @@ async fn a_replaced_assignment_grants_without_a_gap() {
 /// it is saved once it can.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_earlier_lease_end_holds_before_it_is_saved() {
-    use std::os::unix::fs::PermissionsExt;
     let env = start().await;
     let edge = Arc::clone(env.edge());
     env.assign(&assignment(), 3600).await;
-    let root = edge.layout.root.clone();
-    let mode = |m: u32| std::fs::set_permissions(&root, std::fs::Permissions::from_mode(m)).unwrap();
-    let before = std::fs::metadata(&root).unwrap().permissions().mode();
-    mode(0o555);
-    if std::fs::write(root.join("probe"), b"").is_ok() {
-        // Root writes whatever the mode says.
-        mode(before);
-        env.r.shutdown().await;
-        return;
-    }
+    let state = edge.layout.state_json();
+    // Replace `state.json` with a directory so saving fails even when running as root.
+    std::fs::remove_file(&state).unwrap();
+    std::fs::create_dir(&state).unwrap();
     // Only the end changes, as with a shorter maximum age.
     let lease = edge.assignment.held().unwrap().lease.clone();
     let end = lease.expires_at - 3000;
@@ -1226,7 +1240,7 @@ async fn an_earlier_lease_end_holds_before_it_is_saved() {
     let stored = || edge.state.get().unifi_assignment.as_ref().map(|l| l.expires_at);
     let early = wait_until(T, || ends() == Some(end)).await;
     let unsaved = stored();
-    mode(before);
+    std::fs::remove_dir(&state).unwrap();
     assert!(early, "{:?}", ends());
     assert_ne!(unsaved, Some(end));
     // The next round saves it.
@@ -1332,33 +1346,14 @@ async fn a_replacement_never_pairs_the_old_assignment_with_a_new_config_or_outli
     );
 
     // A restart (the replacement still unavailable) finds nothing to grant.
-    let Env { core, up, _d: d, r } = env;
     drop(edge);
-    r.shutdown().await;
-    let r = service::start(
-        Options {
-            config: Some(d.config.clone()),
-            data_dir: Some(d.data.clone()),
-            runtime_dir: d.run.clone(),
-        },
-        tuning(&d),
-        |_| {},
-    )
-    .await
-    .unwrap();
+    let env = env.restart().await;
     assert!(
-        r.edge.assignment.held().is_none(),
+        env.edge().assignment.held().is_none(),
         "nothing stored to grant on a restart"
     );
-    let env = Env { core, up, _d: d, r };
     assert!(wait_until(T, || env.edge().dns.interfaces.available()).await);
-    env.edge().neighbours.apply_on(&[(
-        Change::Upsert {
-            ip: "192.168.10.5".parse().unwrap(),
-            mac: mac(1),
-        },
-        LAN,
-    )]);
+    on_lan(env.edge());
     assert_eq!(
         env.ask("192.168.10.5", Some(LAN), Proto::Udp, None, "restarted.example")
             .await,
@@ -1394,39 +1389,86 @@ async fn a_query_uses_only_an_assignment_paired_with_its_own_config() {
 }
 
 /// A combined config and assignment update answers queries continuously with no refusal gap,
-/// never drops the active assignment or raises `unifi_assignment`, and keeps still-valid allows.
+/// never drops the active assignment or raises `unifi_assignment`, keeps still-valid allows,
+/// and preserves an authorized destination grant with its original kernel expiry across the swap
+/// and offline restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn combined_config_and_assignment_update_grants_without_a_gap() {
     use Heard::*;
     use picket_api::session::condition_kind::UNIFI_ASSIGNMENT;
     use picket_edge::assignment::Paired;
-    let env = Arc::new(start().await);
+    const GRANT_DST: &str = "93.184.216.35";
+    let h = Arc::new(helperkit::start());
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let make_cfg = |up: &FakeUpstream| {
+        let mut cfg = config(up, None);
+        cfg["unifi"]["networks"] = json!([{"network": "lan", "destination": "enforce"}]);
+        cfg["profiles"]["kids"]["firewall"] = json!({
+            "add_entries": true,
+            "granularity": "per_device",
+            "grace_s": 120
+        });
+        cfg
+    };
+    let r = start_on_links(&d, &h).await;
+    let env = Arc::new(Env { core, up, _d: d, r });
     let edge = Arc::clone(env.edge());
-    env.assign(&assignment(), 3600).await;
+    let (_, _, m1) = env.publish(&assignment(), 3600, make_cfg(&env.up), None);
+    let enforcing = |edge: &Arc<Edge>| {
+        edge.fw.view().active
+            && edge.fw.view().modes.contains_key("br10")
+            && edge.fw.state.load().rules_ok
+            && edge.assignment.held().is_some()
+    };
+    assert!(
+        wait_until(2 * T, || {
+            edge.active().object_id.as_deref() == Some(m1.as_str()) && enforcing(&edge)
+        })
+        .await,
+        "initial enforced config and assignment active"
+    );
+    env.bundles();
     edge.allows
         .upsert(allow("own", 1, "kids", "192.168.10.5"))
         .unwrap();
 
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let asker = {
-        let (env, stop) = (Arc::clone(&env), Arc::clone(&stop));
-        tokio::spawn(async move {
-            let mut heard: HashMap<Heard, u32> = HashMap::new();
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                let h = env
-                    .ask("192.168.10.5", Some(LAN), Proto::Udp, None, "ok.example")
-                    .await;
-                *heard.entry(h).or_default() += 1;
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            }
-            heard
-        })
+    // Establish an authorized destination grant for a distinct IP that the background asker
+    // (`ok.example` -> 93.184.216.34) will not refresh, and record its exact kernel expiry.
+    assert_eq!(
+        env.ask("192.168.10.5", Some(LAN), Proto::Udp, None, "grant.alt.example")
+            .await,
+        Answered
+    );
+    assert!(
+        wait_until(T, || h.has("picket4-br10", Some("192.168.10.5"), GRANT_DST)).await,
+        "initial destination grant present on br10: {:?}",
+        h.members("picket4-br10")
+    );
+    let grant_elem = picket_edge_helper::ipset::Elem::host_pair(
+        "192.168.10.5".parse().unwrap(),
+        GRANT_DST.parse().unwrap(),
+    );
+    let grant_expiry = || {
+        h.b.st()
+            .sets
+            .get("picket4-br10")
+            .and_then(|s| s.members.get(&grant_elem).copied())
+            .flatten()
     };
+    let original_expiry = grant_expiry().expect("initial monotonic kernel expiry");
+    let created_before = h.b.st().created.len();
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let asker = spawn_lan_asker(&env, &stop, "ok.example");
     let watcher = {
-        let (edge, stop) = (Arc::clone(&edge), Arc::clone(&stop));
+        let (edge, stop, h) = (Arc::clone(&edge), Arc::clone(&stop), Arc::clone(&h));
         tokio::spawn(async move {
             let mut saw_none = false;
             let mut saw_cond = false;
+            let mut saw_grant_missing = false;
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                 if edge.assignment.held().is_none() {
                     saw_none = true;
@@ -1439,13 +1481,16 @@ async fn combined_config_and_assignment_update_grants_without_a_gap() {
                 {
                     saw_cond = true;
                 }
+                if !h.has("picket4-br10", Some("192.168.10.5"), GRANT_DST) {
+                    saw_grant_missing = true;
+                }
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
-            (saw_none, saw_cond)
+            (saw_none, saw_cond, saw_grant_missing)
         })
     };
 
-    let mut cfg = config(&env.up, None);
+    let mut cfg = make_cfg(&env.up);
     cfg["logging"]["spool_after_s"] = 2.into();
     let mut next = assignment();
     next.clients.push(client(60, &["adults"]));
@@ -1463,40 +1508,50 @@ async fn combined_config_and_assignment_update_grants_without_a_gap() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let heard = asker.await.unwrap();
-    let (saw_none, saw_cond) = watcher.await.unwrap();
+    let (saw_none, saw_cond, saw_grant_missing) = watcher.await.unwrap();
     assert_eq!(heard.get(&Refused), None, "{heard:?}");
     assert!(heard.get(&Answered).copied().unwrap_or(0) > 20, "{heard:?}");
     assert!(!saw_none, "held assignment was never absent across the swap");
     assert!(!saw_cond, "unifi_assignment condition was never raised");
     assert!(
+        !saw_grant_missing,
+        "destination grant vanished from picket4-br10 during the combined swap"
+    );
+    assert_eq!(
+        grant_expiry(),
+        Some(original_expiry),
+        "destination grant must keep its original kernel expiry across the combined swap"
+    );
+    assert_eq!(
+        h.b.st().created.len(),
+        created_before,
+        "picket4-br10 must not be recreated during the combined swap"
+    );
+    assert!(
         edge.allows.list().iter().any(|a| a.allow_id == "own"),
         "still-valid allow survived the atomic swap"
     );
     let env = Arc::into_inner(env).expect("tasks finished");
-    // A restart without core keeps the atomically committed (C2, A2) pair from disk.
-    let Env { core, up, _d: d, r } = env;
+    // A restart without core keeps the atomically committed (C2, A2) pair from disk and
+    // preserves the authorized destination grant with its original kernel expiry.
     drop(edge);
-    r.shutdown().await;
-    core.with(|s| s.forbid_config = true);
-    let r = service::start(
-        Options {
-            config: Some(d.config.clone()),
-            data_dir: Some(d.data.clone()),
-            runtime_dir: d.run.clone(),
-        },
-        tuning(&d),
-        |_| {},
-    )
-    .await
-    .unwrap();
-    let held = r.edge.assignment.held().expect("held after restart");
+    let env = env
+        .restart_with(
+            |core| core.with(|s| s.forbid_config = true),
+            |d| links_tuning(d, &h),
+        )
+        .await;
+    let edge = Arc::clone(env.edge());
+    let held = edge.assignment.held().expect("held after restart");
     assert_eq!(held.lease.id, id);
     assert_eq!(held.paired, Paired::with(&c2));
-    let env = Env { core, up, _d: d, r };
-    let edge = Arc::clone(env.edge());
     assert!(wait_until(T, || edge.active().config_version.as_deref() == Some(c2.as_str())).await);
-    assert!(wait_until(T, || edge.dns.interfaces.available()).await);
-    on_lan(&edge);
+    assert!(wait_until(2 * T, || enforcing(&edge)).await);
+    assert_eq!(
+        grant_expiry(),
+        Some(original_expiry),
+        "destination grant kept its original kernel expiry across offline restart"
+    );
     env.bundles();
     assert_eq!(ask_lan(&env, "after-atomic-restart.example").await, Answered);
     env.r.shutdown().await;
@@ -1596,23 +1651,10 @@ async fn combined_update_with_failed_assignment_fetch_fails_closed() {
     assert!(edge.state.get().unifi_assignment.is_none());
 
     // Restart with the replacement still unavailable: nothing stored to grant.
-    let Env { core, up, _d: d, r } = env;
     drop(edge);
-    r.shutdown().await;
-    let r = service::start(
-        Options {
-            config: Some(d.config.clone()),
-            data_dir: Some(d.data.clone()),
-            runtime_dir: d.run.clone(),
-        },
-        tuning(&d),
-        |_| {},
-    )
-    .await
-    .unwrap();
-    assert!(r.edge.assignment.held().is_none());
-    let env = Env { core, up, _d: d, r };
+    let env = env.restart().await;
     let edge = Arc::clone(env.edge());
+    assert!(edge.assignment.held().is_none());
     assert!(wait_until(T, || edge.dns.interfaces.available()).await);
     on_lan(&edge);
     assert_eq!(ask_lan(&env, "restarted-failed.example").await, Refused);
@@ -1646,9 +1688,9 @@ async fn an_old_lease_that_cant_be_taken_out_stops_granting() {
     env.assign(&assignment(), 3600).await;
     assert_eq!(ask_lan(&env, "ok.example").await, Answered);
     let state = env._d.data.join("state.json");
-    let aside = env._d.data.join("state.json.aside");
-    std::fs::rename(&state, &aside).unwrap();
-    // A directory where the file was: every write of `state.json` fails.
+    // A directory where the file was: every write of `state.json` fails. Do not rename an older
+    // snapshot back on top when unblocking, as the convergence loop writes the new state itself.
+    std::fs::remove_file(&state).unwrap();
     std::fs::create_dir(&state).unwrap();
     let mut next = assignment();
     next.clients.push(client(60, &["adults"]));
@@ -1659,10 +1701,14 @@ async fn an_old_lease_that_cant_be_taken_out_stops_granting() {
     );
     assert_eq!(ask_lan(&env, "stopped.example").await, Refused);
     std::fs::remove_dir(&state).unwrap();
-    std::fs::rename(&aside, &state).unwrap();
     assert!(
         wait_until(T, || edge.assignment.held().is_some_and(|h| h.lease.id == id)).await,
         "then the new one is in"
+    );
+    let on_disk = picket_edge::state::StateStore::load(&state).unwrap().get();
+    assert_eq!(
+        on_disk.unifi_assignment.as_ref().map(|l| l.id.as_str()),
+        Some(id.as_str())
     );
     assert_eq!(ask_lan(&env, "replaced.example").await, Answered);
     env.r.shutdown().await;
@@ -1880,20 +1926,7 @@ async fn an_assignment_grants_only_under_the_config_it_was_paired_with() {
 
     // The same assignment with a new config: asked without pause, never refused.
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let asker = {
-        let (env, stop) = (Arc::clone(&env), Arc::clone(&stop));
-        tokio::spawn(async move {
-            let mut heard: HashMap<Heard, u32> = HashMap::new();
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                let h = env
-                    .ask("192.168.10.5", Some(LAN), Proto::Udp, None, "ok.example")
-                    .await;
-                *heard.entry(h).or_default() += 1;
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            }
-            heard
-        })
-    };
+    let asker = spawn_lan_asker(&env, &stop, "ok.example");
     let mut cfg = config(&env.up, None);
     cfg["logging"]["spool_after_s"] = 2.into();
     let (same, _, m) = env.publish(&assignment(), 3600, cfg, None);
@@ -1951,23 +1984,10 @@ async fn an_assignment_grants_only_under_the_config_it_was_paired_with() {
 
     // A restart while that config still can't be fetched brings nothing back.
     let env = Arc::into_inner(env).expect("the tasks are done");
-    let Env { core, up, _d: d, r } = env;
     drop(edge);
-    r.shutdown().await;
-    let r = service::start(
-        Options {
-            config: Some(d.config.clone()),
-            data_dir: Some(d.data.clone()),
-            runtime_dir: d.run.clone(),
-        },
-        tuning(&d),
-        |_| {},
-    )
-    .await
-    .unwrap();
-    assert!(r.edge.assignment.held().is_none(), "nothing held after a restart");
-    let env = Env { core, up, _d: d, r };
+    let env = env.restart().await;
     let edge = Arc::clone(env.edge());
+    assert!(edge.assignment.held().is_none(), "nothing held after a restart");
     assert!(wait_until(T, || edge.dns.interfaces.available()).await);
     on_lan(&edge);
     assert_eq!(ask_lan(&env, "restarted.example").await, Refused);
@@ -1991,26 +2011,14 @@ async fn an_assignment_grants_only_under_the_config_it_was_paired_with() {
     );
 
     // A restart grants it under that config only: the pairing comes back from state.json.
-    let Env { core, up, _d: d, r } = env;
     drop(edge);
-    r.shutdown().await;
-    core.with(|s| s.forbid_config = true);
-    let r = service::start(
-        Options {
-            config: Some(d.config.clone()),
-            data_dir: Some(d.data.clone()),
-            runtime_dir: d.run.clone(),
-        },
-        tuning(&d),
-        |_| {},
-    )
-    .await
-    .unwrap();
-    let held = r.edge.assignment.held().expect("held after a restart");
+    let env = env
+        .restart_with(|core| core.with(|s| s.forbid_config = true), tuning)
+        .await;
+    let edge = Arc::clone(env.edge());
+    let held = edge.assignment.held().expect("held after a restart");
     assert_eq!(held.lease.id, next_id);
     assert_eq!(held.paired, Paired::with(&z));
-    let env = Env { core, up, _d: d, r };
-    let edge = Arc::clone(env.edge());
     assert!(wait_until(T, || edge.active().config_version.as_deref() == Some(z.as_str())).await);
     assert!(wait_until(T, || edge.dns.interfaces.available()).await);
     on_lan(&edge);
@@ -2373,8 +2381,7 @@ async fn gateways_own_answers_never_enter_client_firewall_sets() {
     env.r.shutdown().await;
 }
 
-/// The edge of `d` on [`table`]'s links, its helper at `helper`.
-async fn start_on_links(d: &Dirs, helper: &helperkit::Helper) -> Running {
+fn links_tuning(d: &Dirs, helper: &helperkit::Helper) -> Tuning {
     let mut t = tuning(d);
     t.firewall.socket = helper.path.clone();
     t.interfaces = Some(picket_edge::dns::interfaces::Interfaces::simulated(table()));
@@ -2385,17 +2392,12 @@ async fn start_on_links(d: &Dirs, helper: &helperkit::Helper) -> Running {
         },
         LAN,
     )]);
-    service::start(
-        Options {
-            config: Some(d.config.clone()),
-            data_dir: Some(d.data.clone()),
-            runtime_dir: d.run.clone(),
-        },
-        t,
-        |_| {},
-    )
-    .await
-    .unwrap()
+    t
+}
+
+/// The edge of `d` on [`table`]'s links, its helper at `helper`.
+async fn start_on_links(d: &Dirs, helper: &helperkit::Helper) -> Running {
+    start_service(d, links_tuning(d, helper)).await
 }
 
 /// A restarted edge asks its helper for the same rules at once (#746): the jumps of a network in
@@ -2457,9 +2459,9 @@ async fn a_restart_keeps_an_enforced_network_and_what_it_opened() {
     let open = || {
         [DST, ALLOWED]
             .iter()
-            .all(|dst| h.has("picket4", Some("192.168.10.5"), dst))
+            .all(|dst| h.has("picket4-br10", Some("192.168.10.5"), dst))
     };
-    assert!(wait_until(T, open).await, "{:?}", h.members("picket4"));
+    assert!(wait_until(T, open).await, "{:?}", h.members("picket4-br10"));
     let chains = h.b.table(Family::V4, TableName::Filter).render("filter", false);
     assert!(
         chains.contains("br10") && chains.contains("picket4-br10"),
@@ -2492,11 +2494,444 @@ async fn a_restart_keeps_an_enforced_network_and_what_it_opened() {
         r.edge.fw.live_exp(&key(DST)).is_some(),
         "the edge knows the grant"
     );
-    assert!(open(), "{:?}", h.members("picket4"));
+    assert!(open(), "{:?}", h.members("picket4-br10"));
     let after = {
         let st = h.b.st();
         (st.created.len(), st.restores.len())
     };
     assert_eq!(after, before, "no set was made again and no rule changed");
     r.shutdown().await;
+}
+
+/// A client whose conflicting groups span queries on multiple networks produces one device-scoped
+/// warning whose detail does not pin the conflict to whichever network queried first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_conflict_across_networks_keeps_device_scoped_warning() {
+    use Heard::*;
+    let env = start().await;
+    let edge = Arc::clone(env.edge());
+    env.assign(&assignment(), 3600).await;
+    // Register the same conflicting MAC (`mac(3)`) on both LAN and IOT.
+    edge.neighbours.replace_on(&[
+        ("192.168.10.7".parse().unwrap(), mac(3), LAN),
+        ("192.168.20.7".parse().unwrap(), mac(3), IOT),
+    ]);
+    assert_eq!(
+        env.ask(
+            "192.168.10.7",
+            Some(LAN),
+            Proto::Udp,
+            None,
+            "lan-conflict.example"
+        )
+        .await,
+        Refused
+    );
+    assert_eq!(
+        env.ask(
+            "192.168.20.7",
+            Some(IOT),
+            Proto::Udp,
+            None,
+            "iot-conflict.example"
+        )
+        .await,
+        Refused
+    );
+    let key = format!("group:{}", mac_text(3));
+    let conflicts: Vec<_> = edge
+        .conditions
+        .snapshot()
+        .into_iter()
+        .filter(|c| c.kind == CONFLICT)
+        .collect();
+    assert_eq!(
+        conflicts.len(),
+        1,
+        "one site-wide warning per conflicting MAC: {conflicts:?}"
+    );
+    assert_eq!(conflicts[0].key.as_deref(), Some(key.as_str()));
+    let detail = conflicts[0].detail.as_ref().expect("conflict detail");
+    assert!(
+        detail.get("network").is_none(),
+        "conflict detail must not claim only the first network: {detail}"
+    );
+    assert_eq!(detail["profiles"], json!(["adults", "kids"]));
+    env.r.shutdown().await;
+}
+
+/// Startup loop detection waits for the first usable interface inventory before loading from
+/// disk, and `Interfaces::first_read` resolves as soon as the first table arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn startup_loop_detection_waits_for_first_interface_inventory() {
+    let ifs = picket_edge::dns::interfaces::Interfaces::new();
+    assert!(!ifs.has_inventory());
+    assert!(!ifs.first_read(Duration::from_millis(20)).await);
+    let bg = Arc::clone(&ifs);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        bg.set(table());
+    });
+    assert!(ifs.first_read(Duration::from_secs(2)).await);
+    assert!(ifs.has_inventory());
+
+    // A transient failed refresh does not abort `first_read` early: it keeps waiting within the
+    // budget until a fresh complete table arrives.
+    let retry_ifs = picket_edge::dns::interfaces::Interfaces::new();
+    let bg_retry = Arc::clone(&retry_ifs);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        bg_retry.mark_unavailable();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        bg_retry.set(table());
+    });
+    assert!(retry_ifs.first_read(Duration::from_secs(2)).await);
+    assert!(retry_ifs.has_inventory());
+
+    // A normal start with default host `Interfaces::new()` spawns `dns-interfaces` before
+    // `start_from_disk`, so the first interface inventory is ready by the time `start` returns.
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    core.set_config(&json!({}));
+    let r = start_service(&d, Tuning::default()).await;
+    assert!(
+        r.edge.dns.interfaces.has_inventory(),
+        "dns-interfaces must populate interface inventory during startup"
+    );
+    r.shutdown().await;
+}
+
+/// A failed interface refresh (`mark_unavailable`) wakes `network_dns::run`, invalidates ingress,
+/// and clears stale proven targets instead of leaving earlier ingress targets in place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_interface_refresh_clears_stale_proven_targets() {
+    let h = helperkit::start();
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let mut cfg = config(&up, None);
+    cfg["unifi"]["networks"] = json!([{
+        "network": "lan",
+        "redirect": true,
+        "destination": "off",
+        "ipv6": "reject"
+    }]);
+    let r = start_on_links(&d, &h).await;
+    let env = Env { core, up, _d: d, r };
+    let edge = Arc::clone(env.edge());
+    env.assign_with(&assignment(), 3600, cfg).await;
+    // Wait for config_active + refresh_ingress to resolve `lan` on a fresh interface table.
+    assert!(
+        wait_until(T, || {
+            let ing = edge.fw.ingress();
+            edge.fw.view().active && !ing.stale && ing.networks.get("lan").is_some_and(Result::is_ok)
+        })
+        .await,
+        "lan ingress must resolve on the fresh interface table"
+    );
+
+    // Wait for `network_dns::run`'s initial activation-triggered probe pass to complete before
+    // seeding the target, so an earlier pass cannot race and overwrite our seeded target.
+    let sentinel: std::net::SocketAddr = "192.0.2.1:5353".parse().unwrap();
+    edge.dns
+        .listeners
+        .set_proven_targets(std::collections::BTreeSet::from([sentinel]));
+    edge.dns.listeners.probe.notify_one();
+    assert!(
+        wait_until(T, || edge.dns.listeners.proven_targets().is_empty()).await,
+        "initial network_dns probe pass must settle before seeding the failure test target"
+    );
+
+    // Seed a proven target, then mark interfaces unavailable and verify the live `network_dns`
+    // loop wakes up, marks ingress stale, and clears proven targets without a manual step call.
+    let target: std::net::SocketAddr = "192.168.10.1:5335".parse().unwrap();
+    edge.dns
+        .listeners
+        .set_proven_targets(std::collections::BTreeSet::from([target]));
+    assert!(!edge.dns.listeners.proven_targets().is_empty());
+
+    edge.dns.interfaces.mark_unavailable();
+    assert!(
+        wait_until(T, || {
+            edge.fw.ingress().stale && edge.dns.listeners.proven_targets().is_empty()
+        })
+        .await,
+        "failed interface refresh must mark ingress stale and clear proven targets"
+    );
+    env.r.shutdown().await;
+}
+
+/// When a renewed assignment lease and a `granted_allows` request arrive in the same manifest
+/// after the previous lease expired, convergence applies the assignment before running requests
+/// so the grant is made rather than refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn granted_allow_arriving_with_renewed_lease_is_made_not_refused() {
+    use picket_api::edge_config::GRANT_MADE;
+    use picket_api::session::condition_kind::UNIFI_ASSIGNMENT;
+
+    let env = start().await;
+    let edge = Arc::clone(env.edge());
+    edge.dns.interfaces.set(table());
+    let src: IpAddr = "192.168.10.5".parse().unwrap();
+    edge.neighbours.replace_on(&[(src, mac(1), LAN)]);
+
+    // 1. Install a valid assignment, then expire its lease so `unifi_assignment: expired` is raised.
+    let mut cfg = config(&env.up, None);
+    cfg["profiles"]["kids"]["temporary_allows"] =
+        json!({"self_service": true, "max_duration": "1h", "max_active": 10, "rate_per_hour": 50});
+    let a = assignment();
+    env.assign_with(&a, 3600, cfg.clone()).await;
+    let (_, _, m1) = env.publish(&a, -1, cfg.clone(), None);
+    assert!(
+        wait_until(T, || {
+            edge.active().object_id.as_deref() == Some(m1.as_str())
+                && edge.conditions.is_set(UNIFI_ASSIGNMENT, Some("expired"))
+        })
+        .await,
+        "expired assignment observed: {:?}",
+        edge.conditions.snapshot()
+    );
+
+    // 2. Publish a single manifest containing BOTH a renewed lease AND a granted_allow.
+    let now = jiff::Timestamp::now().as_second();
+    cfg["granted_allows"] = json!([{
+        "id": "g-renewed00001",
+        "source_addr": src.to_string(),
+        "link": LAN,
+        "target": "allowed.example",
+        "subdomains": false,
+        "profile": "kids",
+        "block_time": now - 5,
+        "expires_at": now + 1800
+    }]);
+    let (_, _, m2) = env.publish(&a, 3600, cfg, None);
+    assert!(
+        wait_until(T, || {
+            edge.active().object_id.as_deref() == Some(m2.as_str())
+                && edge
+                    .state
+                    .get()
+                    .applied
+                    .grants
+                    .get("g-renewed00001")
+                    .map(String::as_str)
+                    == Some(GRANT_MADE)
+        })
+        .await,
+        "grant must be made once renewed assignment is applied first: {:?}",
+        edge.state.get().applied.grants
+    );
+    assert!(
+        edge.allows
+            .list()
+            .iter()
+            .any(|x| x.allow_id == "g-renewed00001" && x.target == "allowed.example")
+    );
+    env.r.shutdown().await;
+}
+
+async fn serve_keeping_table(
+    edge: &Edge,
+    client: SocketAddr,
+    ingress: Option<u32>,
+    proto: Proto,
+    name: &str,
+) -> Heard {
+    let out = serve_raw(edge, client, None, ingress, proto, None, name, 1, false).await;
+    classify_heard(out, proto, name)
+}
+
+/// A known MAC arriving on an unknown ingress (new VLAN) reaches `UnknownNetwork` and requests a
+/// rate-limited on-demand interface refresh instead of waiting for the 30 s periodic read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unknown_network_for_known_mac_requests_rate_limited_interface_refresh() {
+    let env = start().await;
+    let mut a = assignment();
+    a.networks[1].profile = Some("kids".into());
+    env.assign(&a, 3600).await;
+    let edge = env.edge();
+    assert!(
+        wait_until(T, || edge.dns.interfaces.report().is_some()).await,
+        "initial interface dump completes"
+    );
+    let mut complete = edge.dns.interfaces.subscribe_complete_inventory();
+    let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+    // Table currently knows only LAN (br10), not a newly added VLAN on link 999.
+    edge.dns.interfaces.set(Table {
+        names: HashMap::from([(LAN, "br10".into())]),
+        addrs: HashMap::from([(ip("192.168.10.1"), LAN)]),
+        nets: vec![("192.168.10.1/24".parse().unwrap(), LAN)],
+        ..Default::default()
+    });
+    edge.neighbours.replace_on(&[
+        (ip("198.51.100.5"), mac(1), 999),
+        (ip("192.168.20.5"), mac(1), IOT),
+    ]);
+    // Wait past the 2 s on-demand rate limit after `set()` updated `last_attempt_ms`
+    // (still ~28 s ahead of the 30 s periodic refresh).
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    complete.mark_unchanged();
+
+    // Known MAC on unknown ingress link -> UnknownNetwork -> triggers on-demand refresh immediately.
+    let c999 = SocketAddr::new(ip("198.51.100.5"), 53_000);
+    assert_eq!(
+        serve_keeping_table(edge, c999, Some(999), Proto::Udp, "newvlan.example").await,
+        Heard::Refused
+    );
+    assert_eq!(
+        env.record("q", "newvlan.example").await["refusal"],
+        "unknown_network"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), complete.changed())
+            .await
+            .is_ok(),
+        "UnknownNetwork must trigger an on-demand interface refresh before the 30 s periodic tick"
+    );
+
+    // A second miss immediately after is rate-limited (no immediate back-to-back dump).
+    edge.dns.interfaces.set(Table {
+        names: HashMap::from([(LAN, "br10".into())]),
+        addrs: HashMap::from([(ip("192.168.10.1"), LAN)]),
+        nets: vec![("192.168.10.1/24".parse().unwrap(), LAN)],
+        ..Default::default()
+    });
+    complete.mark_unchanged();
+    assert_eq!(
+        serve_keeping_table(edge, c999, Some(999), Proto::Udp, "newvlan2.example").await,
+        Heard::Refused
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(400), complete.changed())
+            .await
+            .is_err(),
+        "on-demand refresh must remain rate-limited"
+    );
+
+    // Once the refreshed table includes the new VLAN (IOT / br20), the client resolves cleanly.
+    edge.dns.interfaces.set(table());
+    let c20 = SocketAddr::new(ip("192.168.20.5"), 53_000);
+    assert_eq!(
+        serve_keeping_table(edge, c20, Some(IOT), Proto::Udp, "vlan-ready.example").await,
+        Heard::Answered
+    );
+    assert_eq!(env.record("q", "vlan-ready.example").await["profile"], "kids");
+    env.r.shutdown().await;
+}
+
+/// A client's IPv6 link-local address on another VLAN is not mistaken for the edge's own same
+/// link-local address on `br10`, and `explain` accepts the ingress link via `%zone` or `--interface`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ipv6_link_local_ownership_is_scoped_and_explain_accepts_ingress() {
+    let env = start().await;
+    let mut a = assignment();
+    a.networks[1].profile = Some("kids".into());
+    env.assign(&a, 3600).await;
+    let edge = Arc::clone(env.edge());
+    let v6_ll: std::net::Ipv6Addr = "fe80::1".parse().unwrap();
+
+    // Edge owns fe80::1 on br10 (LAN) and br30 (30), NOT on br20 (IOT).
+    let mut t = table();
+    t.names.insert(30, "br30".into());
+    t.addrs.insert(IpAddr::V6(v6_ll), LAN);
+    t.link_local_links
+        .insert(v6_ll, std::collections::HashSet::from([LAN, 30]));
+    edge.dns.interfaces.set(t);
+    // Client with MAC 2 (home profile) uses fe80::1 on br20 (IOT).
+    edge.neighbours.replace_on(&[(IpAddr::V6(v6_ll), mac(2), IOT)]);
+    let client_unscoped = SocketAddr::new(IpAddr::V6(v6_ll), 53_000);
+
+    // UDP query from fe80::1 arriving on br20 is identified as client mac(2), not the edge.
+    assert_eq!(
+        serve_keeping_table(&edge, client_unscoped, Some(IOT), Proto::Udp, "ll-udp.example").await,
+        Heard::Answered
+    );
+    let rec = env.record("q", "ll-udp.example").await;
+    assert_eq!(rec["profile"], "home");
+    assert_eq!(rec["network"], "iot");
+
+    // Scoped stream peer [fe80::1%20]:53000 extracts ingress via peer_ingress and also succeeds.
+    let scoped = SocketAddr::V6(std::net::SocketAddrV6::new(v6_ll, 53_000, 0, IOT));
+    assert_eq!(picket_edge::dns::assigned::peer_ingress(&scoped), Some(IOT));
+    assert_eq!(
+        serve_keeping_table(&edge, scoped, Some(IOT), Proto::Dot, "ll-dot.example").await,
+        Heard::Answered
+    );
+    assert_eq!(env.record("q", "ll-dot.example").await["profile"], "home");
+
+    // On br10 (where the edge owns fe80::1) and without ingress scope, fe80::1 stays local
+    // (fail closed without gateway origin proof).
+    assert_eq!(
+        serve_keeping_table(&edge, client_unscoped, Some(LAN), Proto::Udp, "ll-own.example").await,
+        Heard::Refused
+    );
+    assert_eq!(
+        env.record("q", "ll-own.example").await["refusal"],
+        "gateway_unverified"
+    );
+    // Over DoT with no profile named, a refused query closes the connection (and logs gateway_unverified).
+    assert_eq!(
+        serve_keeping_table(&edge, client_unscoped, None, Proto::Dot, "ll-unscoped.example").await,
+        Heard::Closed
+    );
+    assert_eq!(
+        env.record("q", "ll-unscoped.example").await["refusal"],
+        "gateway_unverified"
+    );
+
+    // `explain` without ingress fails closed; with %br20, %20, or interface: "br20" it resolves.
+    let unscoped = picket_edge::dns::explain::explain(
+        Arc::clone(&edge),
+        json!({"name": "example.com", "client": "fe80::1"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unscoped["decision"], "refused");
+    assert_eq!(unscoped["refusal"], "gateway_unverified");
+
+    for args in [
+        json!({"name": "example.com", "client": "fe80::1%br20"}),
+        json!({"name": "example.com", "client": "fe80::1%20"}),
+        json!({"name": "example.com", "client": "fe80::1", "interface": "br20"}),
+        json!({"name": "example.com", "client": "fe80::1", "interface": "20"}),
+        json!({"name": "example.com", "client": "fe80::1%br20", "interface": "br20"}),
+    ] {
+        let ex = picket_edge::dns::explain::explain(Arc::clone(&edge), args.clone())
+            .await
+            .unwrap_or_else(|e| panic!("explain {args} failed: {e:?}"));
+        assert_eq!(ex["profile"], "home", "{args} -> {ex}");
+        assert_eq!(ex["network"], "iot", "{args} -> {ex}");
+        assert_eq!(ex["ingress"], IOT, "{args} -> {ex}");
+        assert_eq!(ex["interface"], "br20", "{args} -> {ex}");
+    }
+
+    let own_ex = picket_edge::dns::explain::explain(
+        Arc::clone(&edge),
+        json!({"name": "example.com", "client": "fe80::1%br10"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(own_ex["decision"], "refused");
+    assert_eq!(own_ex["refusal"], "gateway_unverified");
+
+    // Bad ingress arguments are rejected with bad_args.
+    for bad in [
+        json!({"name": "example.com", "client": "192.168.10.5%br10"}),
+        json!({"name": "example.com", "client": "fe80::1%"}),
+        json!({"name": "example.com", "client": "fe80::1%no-such-if"}),
+        json!({"name": "example.com", "client": "fe80::1%999"}),
+        json!({"name": "example.com", "client": "fe80::1", "interface": "no-such-if"}),
+        json!({"name": "example.com", "client": "fe80::1", "interface": "999"}),
+        json!({"name": "example.com", "client": "fe80::1", "interface": "0"}),
+        json!({"name": "example.com", "client": "fe80::1%br10", "interface": "br20"}),
+    ] {
+        let err = picket_edge::dns::explain::explain(Arc::clone(&edge), bad.clone())
+            .await
+            .expect_err(&format!("expected bad_args for {bad}"));
+        assert_eq!(err.code, "bad_args", "{bad} -> {err:?}");
+    }
+
+    env.r.shutdown().await;
 }

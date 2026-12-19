@@ -178,19 +178,21 @@ pub struct Have {
     /// so core takes it as the approved edge's own; `None` while the edge has no usable key.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secrets_key: Option<EdgeSecretsKey>,
-    /// The UniFi assignment the edge applies now (#729), by id; `None` while it applies none.
+    /// The UniFi assignment lease the edge applies now (#729); `None` while it applies none.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub assignment: Option<String>,
+    pub assignment: Option<crate::unifi::AssignmentLease>,
 }
 
-/// An edge's secrets key, public half (decision record 0131).
+/// An edge's hybrid secrets key, public half (decision record 0131).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EdgeSecretsKey {
-    /// BLAKE3 of the 32 public bytes, as an object id.
+    /// BLAKE3 of the X25519 (32 B) and ML-KEM-768 (1,184 B) public key bytes, as an object id.
     pub id: String,
-    /// The X25519 public key, base64 without padding.
-    pub public: String,
+    /// The X25519 public key (32 bytes), base64 without padding.
+    pub x25519: String,
+    /// The ML-KEM-768 encapsulation key (1,184 bytes), base64 without padding.
+    pub mlkem768: String,
 }
 
 /// How far the edge is with the newest config object it knows of (#119). Written by the edge's

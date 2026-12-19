@@ -278,6 +278,22 @@ pub fn applied(inputs: &Inputs, model: &Model, def: &EdgeDef) -> Vec<AppliedNetw
     out.into_values().collect()
 }
 
+/// Whether Picket is actively removing any of `def`'s live managed DNS redirect rules on its
+/// current controller (`requests` marks them `remove: true` and `proven_now` allows removal).
+/// Rules left for an operator (controller removed, multi-site refusal withholding NAT requests,
+/// released after external edits, or unproven under another controller generation) and rules
+/// intentionally held in `wanted_keys` do not set this flag so port handovers cannot wedge
+/// indefinitely.
+pub fn cleanup_pending(inputs: &Inputs, model: &Model, def: &EdgeDef) -> bool {
+    let Some(c) = inputs.controller(&def.id).filter(|c| !c.multi_site_refused) else {
+        return false;
+    };
+    let keys = wanted_keys(inputs, model, def);
+    inputs.nat_rules.iter().any(|r| {
+        r.owner_edge == def.id && r.live() && r.proven_now(Some(&c.generation)) && !keys.contains(&r.key)
+    })
+}
+
 /// The keys whose rules `def` wants: every intent's, and both families' of a network whose profile
 /// doesn't apply now or whose policy is suspended. Its rules stay as they are until an operator
 /// decides, so its DNS fails closed.
@@ -320,9 +336,9 @@ pub fn intents(inputs: &Inputs, model: &Model, def: &EdgeDef) -> Vec<NatIntent> 
 
 /// The edge `def`'s NAT requests: its intents, and every rule Picket created on its
 /// controller that isn't gone, those nothing wants ([`wanted_keys`]) marked `remove`. Nothing for
-/// an edge without a controller.
+/// an edge without a controller or while a multi-site refusal holds.
 pub fn requests(inputs: &Inputs, model: &Model, def: &EdgeDef) -> (Vec<NatIntent>, Vec<NatRule>) {
-    if inputs.controller(&def.id).is_none() {
+    if inputs.controller(&def.id).is_none_or(|c| c.multi_site_refused) {
         return (Vec::new(), Vec::new());
     }
     let intents = intents(inputs, model, def);
@@ -632,7 +648,7 @@ pub struct PolicyRow {
     pub generation: Option<String>,
     /// Whether `PUT unifi/network-policies` takes a change of it.
     pub editable: bool,
-    /// The saved policy can only be removed because the network is missing, disabled or routed.
+    /// The saved policy can only be removed because the controller has no complete read yet or the network is missing, disabled or routed.
     pub off_only: bool,
     /// Why it isn't editable, or why its DNS can't be redirected, when so.
     pub reason: Option<String>,
@@ -746,11 +762,20 @@ fn fit(
         off_only: false,
         reason: Some(r.to_owned()),
     };
+    let off_only = |r: &str| Fit {
+        editable: has_policy,
+        off_only: has_policy,
+        reason: Some(if has_policy {
+            format!("{r}: its policy can only be turned off")
+        } else {
+            r.to_owned()
+        }),
+    };
     if inputs.controller(edge).is_none() {
         return no("the edge has no UniFi controller");
     }
     if !inputs.snapshots.contains_key(edge) {
-        return no("no complete read of the edge's controller yet");
+        return off_only("no complete read of the edge's controller yet");
     }
     let Some(n) = network else {
         return Fit {
@@ -760,15 +785,6 @@ fn fit(
                 "the network isn't in the edge's latest read: its policy can only be turned off".into(),
             ),
         };
-    };
-    let off_only = |r: &str| Fit {
-        editable: has_policy,
-        off_only: has_policy,
-        reason: Some(if has_policy {
-            format!("{r}: its policy can only be turned off")
-        } else {
-            r.to_owned()
-        }),
     };
     if !n.enabled {
         return off_only("the network is disabled in UniFi");
@@ -1032,6 +1048,7 @@ mod tests {
             refresh_s: 300,
             max_age_s: 86_400,
             updated_at: String::new(),
+            multi_site_refused: false,
         }
     }
 
@@ -1455,6 +1472,30 @@ mod tests {
                 "unproven",
             ),
         ];
+        assert!(cleanup_pending(&i, &m, &m.edges["a"]));
+        assert!(!cleanup_pending(&i, &m, &m.edges["b"]));
+        // Rules Picket will not remove (removed, released, unproven, or controller removed)
+        // must not hold `cleanup_pending` indefinitely.
+        for state in ["removed", "released", "unproven"] {
+            i.nat_rules[1].state = state.into();
+            assert!(!cleanup_pending(&i, &m, &m.edges["a"]), "state={state}");
+        }
+        i.nat_rules[1].state = "owned".into();
+        if let Some(c) = i.controllers.get_mut("a") {
+            c.multi_site_refused = true;
+        }
+        assert!(
+            !cleanup_pending(&i, &m, &m.edges["a"]),
+            "multi-site refusal withholds NAT removals and must not wedge cleanup_pending"
+        );
+        if let Some(c) = i.controllers.get_mut("a") {
+            c.multi_site_refused = false;
+        }
+        let saved_ctl = i.controllers.remove("a");
+        assert!(!cleanup_pending(&i, &m, &m.edges["a"]));
+        if let Some(c) = saved_ctl {
+            i.controllers.insert("a".into(), c);
+        }
         // Only the edge's own rules: the deleted edge's rule isn't on its controller.
         let (_, rules) = requests(&i, &m, &m.edges["a"]);
         let remove: BTreeMap<&str, bool> = rules.iter().map(|r| (r.marker.as_str(), r.remove)).collect();

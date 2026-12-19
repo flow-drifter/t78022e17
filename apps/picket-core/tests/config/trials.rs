@@ -1,0 +1,715 @@
+//! #664: a profile's trial of one feed, each operation one configuration change. A start creates
+//! the one-feed bundle and its trial membership together and leaves what the profile blocks as it
+//! was; a promotion into another block bundle and keeping the trial bundle both end the trial; a
+//! stop deletes a bundle its start created unless something else names it, and never one made
+//! otherwise. A stale or refused operation changes nothing.
+
+use crate::common;
+
+use common::bundles::{get, manual_feed, put_entity};
+use common::feeds::ui;
+use reqwest::{Method, StatusCode};
+use serde_json::{Value, json};
+
+async fn send(c: &common::Core, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+    let mut r = ui(c, method, path);
+    if let Some(body) = body {
+        r = r.json(&body);
+    }
+    let r = r.send().await.unwrap();
+    let st = r.status();
+    (st, r.json().await.unwrap_or(Value::Null))
+}
+
+/// The profile's revision, as its resolved view gives it.
+async fn revision(c: &common::Core, profile: &str) -> String {
+    let (st, v) = get(c, &format!("/profiles/{profile}/resolved")).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    v["revision"].as_str().unwrap().to_owned()
+}
+
+/// The profile's block and trial bundles.
+async fn lists(c: &common::Core, profile: &str) -> (Value, Value) {
+    let (_, p) = get(c, &format!("/profiles/{profile}")).await;
+    (p["block"].clone(), p["trial_bundles"].clone())
+}
+
+/// The bundle, or null when there is none.
+async fn bundle(c: &common::Core, id: &str) -> Value {
+    let (st, v) = get(c, &format!("/bundles/{id}")).await;
+    if st == StatusCode::NOT_FOUND {
+        return Value::Null;
+    }
+    assert_eq!(st, StatusCode::OK, "{v}");
+    v
+}
+
+/// Every bundle's id.
+async fn bundle_ids(c: &common::Core) -> Vec<String> {
+    let (_, v) = get(c, "/bundles?limit=500").await;
+    v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn feeds(b: &Value) -> Vec<&str> {
+    b["feeds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["feed"].as_str().unwrap())
+        .collect()
+}
+
+/// A core with feeds `ads` and `malware`, block bundle `base` of `malware`, allow bundle `allowed`
+/// of `ads`, and profile `kids` blocking with `base`.
+async fn setup() -> common::Core {
+    let c = common::views::core().await;
+    for feed in ["ads", "malware"] {
+        manual_feed(&c, feed, json!({})).await;
+    }
+    put_entity(
+        &c,
+        "bundles",
+        "base",
+        json!({"id": "base", "name": "Base", "purpose": "block", "feeds": [{"feed": "malware"}]}),
+    )
+    .await;
+    put_entity(
+        &c,
+        "bundles",
+        "allowed",
+        json!({"id": "allowed", "name": "Allowed", "purpose": "allow", "feeds": [{"feed": "ads"}]}),
+    )
+    .await;
+    put_entity(
+        &c,
+        "profiles",
+        "kids",
+        json!({"id": "kids", "name": "Kids", "block": ["base"]}),
+    )
+    .await;
+    c
+}
+
+/// Starts a trial of `feed` on `kids` at its revision now; its outcome.
+async fn start(c: &common::Core, feed: &str) -> Value {
+    let path = format!(
+        "/profiles/kids/trials?base_revision={}",
+        revision(c, "kids").await
+    );
+    let (st, out) = send(c, Method::POST, &path, Some(json!({"feed": feed}))).await;
+    assert_eq!(st, StatusCode::OK, "{out}");
+    out
+}
+
+const STALE: &str = "00000000000000000000000000000000";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trial_starts_without_enforcing_and_stops_without_leftovers() {
+    let c = setup().await;
+    let before = (revision(&c, "kids").await, bundle_ids(&c).await);
+    // A stale revision, or an unknown feed or profile: nothing is created.
+    let path = format!("/profiles/kids/trials?base_revision={STALE}");
+    let (st, v) = send(&c, Method::POST, &path, Some(json!({"feed": "ads"}))).await;
+    assert_eq!(
+        (st, &v["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("intent_changed")),
+        "{v}"
+    );
+    for (profile, feed, want) in [
+        ("kids", "nope", StatusCode::UNPROCESSABLE_ENTITY),
+        ("nope", "ads", StatusCode::NOT_FOUND),
+    ] {
+        let path = format!("/profiles/{profile}/trials");
+        let (st, v) = send(&c, Method::POST, &path, Some(json!({"feed": feed}))).await;
+        assert_eq!(st, want, "{v}");
+    }
+    assert_eq!((revision(&c, "kids").await, bundle_ids(&c).await), before);
+
+    let out = start(&c, "ads").await;
+    let trial = out["bundle"].as_str().unwrap().to_owned();
+    assert!(trial.starts_with("trial-ads-"), "{out}");
+    assert_eq!(
+        (&out["profile"], &out["deleted"]),
+        (&json!("kids"), &json!(false)),
+        "{out}"
+    );
+    assert_eq!(out["revision"], json!(revision(&c, "kids").await));
+    assert!(
+        out["effects"]["builds"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(trial)),
+        "{out}"
+    );
+    let b = bundle(&c, &trial).await;
+    assert_eq!(
+        (&b["purpose"], &b["trial_profile"]),
+        (&json!("block"), &json!("kids")),
+        "{b}"
+    );
+    assert_eq!(feeds(&b), ["ads"]);
+    // What the profile blocks is as it was.
+    assert_eq!(lists(&c, "kids").await, (json!(["base"]), json!([trial])));
+    // A second trial of the feed gets a bundle of its own; a save can't take the trial's mark.
+    let second = start(&c, "ads").await["bundle"].as_str().unwrap().to_owned();
+    assert_ne!(second, trial);
+    put_entity(
+        &c,
+        "bundles",
+        "mine",
+        json!({"id": "mine", "name": "Mine", "purpose": "block", "feeds": [{"feed": "ads"}], "trial_profile": "kids"}),
+    )
+    .await;
+    assert!(bundle(&c, "mine").await["trial_profile"].is_null());
+
+    // A stale stop changes nothing; a stop deletes the bundle its start created.
+    let stop = format!("/profiles/kids/trials/{trial}");
+    let (st, _) = send(&c, Method::DELETE, &format!("{stop}?base_revision={STALE}"), None).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    let path = format!("{stop}?base_revision={}", revision(&c, "kids").await);
+    let (st, out) = send(&c, Method::DELETE, &path, None).await;
+    assert_eq!(st, StatusCode::OK, "{out}");
+    assert_eq!(
+        (&out["bundle"], &out["deleted"]),
+        (&json!(trial), &json!(true)),
+        "{out}"
+    );
+    assert!(bundle(&c, &trial).await.is_null());
+    assert_eq!(lists(&c, "kids").await, (json!(["base"]), json!([second])));
+    let (st, v) = send(&c, Method::DELETE, &stop, None).await;
+    assert_eq!(
+        (st, &v["error"]["code"]),
+        (StatusCode::NOT_FOUND, &json!("not_found")),
+        "{v}"
+    );
+    // A stop sent again with the revision it read is stale, not a trial gone.
+    let (st, v) = send(&c, Method::DELETE, &path, None).await;
+    assert_eq!(
+        (st, &v["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("intent_changed")),
+        "{v}"
+    );
+    // A trial started again never takes the id, and so the results, of the one that ended.
+    assert_ne!(start(&c, "ads").await["bundle"], json!(trial));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trial_ends_promoted_into_a_block_bundle_or_kept() {
+    let c = setup().await;
+    let trial = start(&c, "ads").await["bundle"].as_str().unwrap().to_owned();
+    // Refused, or stale: the trial, its bundle and the target stay as they were.
+    let promote = format!("/profiles/kids/trials/{trial}/promote");
+    // Not another trial's bundle either: that trial's end could delete what the promotion added.
+    let other = start(&c, "malware").await["bundle"].as_str().unwrap().to_owned();
+    for into in ["allowed", trial.as_str(), "nope", other.as_str()] {
+        let (st, v) = send(&c, Method::POST, &promote, Some(json!({"into": into}))).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{into}: {v}");
+    }
+    let stale = format!("{promote}?base_revision={STALE}");
+    let (st, _) = send(&c, Method::POST, &stale, Some(json!({"into": "base"}))).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    let keep = format!("/profiles/kids/trials/{trial}/keep");
+    let (st, _) = send(&c, Method::POST, &format!("{keep}?base_revision={STALE}"), None).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(lists(&c, "kids").await, (json!(["base"]), json!([trial, other])));
+    assert_eq!(feeds(&bundle(&c, "base").await), ["malware"]);
+    assert!(!bundle(&c, &trial).await.is_null());
+    let (st, v) = send(
+        &c,
+        Method::DELETE,
+        &format!("/profiles/kids/trials/{other}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
+    // Promoted: the feed joins the block bundle, the trial ends and its bundle goes.
+    let path = format!("{promote}?base_revision={}", revision(&c, "kids").await);
+    let (st, out) = send(&c, Method::POST, &path, Some(json!({"into": "base"}))).await;
+    assert_eq!(st, StatusCode::OK, "{out}");
+    assert_eq!(
+        (&out["into"], &out["deleted"]),
+        (&json!("base"), &json!(true)),
+        "{out}"
+    );
+    assert_eq!(feeds(&bundle(&c, "base").await), ["malware", "ads"]);
+    assert_eq!(lists(&c, "kids").await, (json!(["base"]), json!([])));
+    assert!(bundle(&c, &trial).await.is_null());
+
+    // Kept: the profile blocks with the trial bundle itself, now an ordinary bundle.
+    let trial = start(&c, "malware").await["bundle"].as_str().unwrap().to_owned();
+    let path = format!(
+        "/profiles/kids/trials/{trial}/keep?base_revision={}",
+        revision(&c, "kids").await
+    );
+    let (st, out) = send(&c, Method::POST, &path, None).await;
+    assert_eq!(st, StatusCode::OK, "{out}");
+    assert_eq!(out["deleted"], false);
+    assert_eq!(lists(&c, "kids").await, (json!(["base", trial]), json!([])));
+    let b = bundle(&c, &trial).await;
+    assert!(b["trial_profile"].is_null(), "{b}");
+    let (st, _) = send(
+        &c,
+        Method::POST,
+        &format!("/profiles/kids/trials/{trial}/keep"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ending_a_trial_keeps_bundles_used_elsewhere_or_made_by_hand() {
+    let c = setup().await;
+    // A bundle made by hand and put on trial is never deleted.
+    put_entity(
+        &c,
+        "bundles",
+        "mine",
+        json!({"id": "mine", "name": "Mine", "purpose": "block", "feeds": [{"feed": "ads"}]}),
+    )
+    .await;
+    put_entity(
+        &c,
+        "profiles",
+        "kids",
+        json!({"id": "kids", "name": "Kids", "block": ["base"], "trial_bundles": ["mine"]}),
+    )
+    .await;
+    let (st, out) = send(&c, Method::DELETE, "/profiles/kids/trials/mine", None).await;
+    assert_eq!((st, &out["deleted"]), (StatusCode::OK, &json!(false)), "{out}");
+    assert!(!bundle(&c, "mine").await.is_null());
+
+    // A trial's bundle another profile blocks with stays, whether the trial stops or is promoted.
+    for promote in [false, true] {
+        let trial = start(&c, "ads").await["bundle"].as_str().unwrap().to_owned();
+        put_entity(
+            &c,
+            "profiles",
+            "teens",
+            json!({"id": "teens", "name": "Teens", "block": [trial]}),
+        )
+        .await;
+        let (st, out) = if promote {
+            let path = format!("/profiles/kids/trials/{trial}/promote");
+            send(&c, Method::POST, &path, Some(json!({"into": "base"}))).await
+        } else {
+            send(
+                &c,
+                Method::DELETE,
+                &format!("/profiles/kids/trials/{trial}"),
+                None,
+            )
+            .await
+        };
+        assert_eq!((st, &out["deleted"]), (StatusCode::OK, &json!(false)), "{out}");
+        // It stays as an ordinary bundle: no later trial's end deletes it.
+        assert!(bundle(&c, &trial).await["trial_profile"].is_null());
+        assert_eq!(lists(&c, "kids").await.1, json!([]));
+        assert_eq!(lists(&c, "teens").await.0, json!([trial]));
+    }
+
+    // Another profile's trial of it never deletes a bundle kids' trial created.
+    let trial = start(&c, "ads").await["bundle"].as_str().unwrap().to_owned();
+    put_entity(
+        &c,
+        "profiles",
+        "teens",
+        json!({"id": "teens", "name": "Teens", "trial_bundles": [trial]}),
+    )
+    .await;
+    let path = format!("/profiles/teens/trials/{trial}");
+    let (st, out) = send(&c, Method::DELETE, &path, None).await;
+    assert_eq!((st, &out["deleted"]), (StatusCode::OK, &json!(false)), "{out}");
+    assert_eq!(bundle(&c, &trial).await["trial_profile"], "kids");
+    assert_eq!(lists(&c, "kids").await.1, json!([trial]));
+}
+
+/// Journal entries for one bundle, newest first.
+async fn bundle_changes(c: &common::Core, id: &str) -> Vec<Value> {
+    let (st, v) = get(c, &format!("/config-changes?entity=bundle&entity_id={id}")).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    v["items"].as_array().unwrap().clone()
+}
+
+/// A profile whose stored intent can't be read is refused: rewriting it would drop what it sets.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_profile_with_an_unreadable_intent_starts_no_trial() {
+    let c = setup().await;
+    c.state
+        .db
+        .write(|db| {
+            db.execute(
+                "UPDATE profiles SET intent_json = '{broken' WHERE id = 'kids'",
+                [],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let before = bundle_ids(&c).await;
+    let (st, v) = send(
+        &c,
+        Method::POST,
+        "/profiles/kids/trials",
+        Some(json!({"feed": "ads"})),
+    )
+    .await;
+    assert_eq!(
+        (st, &v["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("intent_unreadable")),
+        "{v}"
+    );
+    assert_eq!(bundle_ids(&c).await, before);
+    assert_eq!(lists(&c, "kids").await, (json!(["base"]), json!([])));
+}
+
+/// #961: trial analysis checks at most 64 trial bundles per profile, so both a profile save and
+/// `POST profiles/{id}/trials` refuse a 65th (`too_many`) and leave nothing created.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_profile_refuses_more_than_the_analysis_limit_of_trial_bundles() {
+    let c = setup().await;
+    let max = picket_core::logs::trial::MAX_TRIAL_BUNDLES;
+    let mut trial_ids = Vec::with_capacity(max + 1);
+    for i in 0..=max {
+        let id = format!("tb-{i}");
+        put_entity(
+            &c,
+            "bundles",
+            &id,
+            json!({"id": id, "name": id, "purpose": "block", "feeds": [{"feed": "ads"}]}),
+        )
+        .await;
+        trial_ids.push(id);
+    }
+    // 64 trial bundles succeed.
+    let (st, v) = send(
+        &c,
+        Method::PUT,
+        "/profiles/kids",
+        Some(json!({"id": "kids", "name": "Kids", "block": ["base"], "trial_bundles": &trial_ids[..max]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
+    // A 65th via PUT profiles/{id} is refused with too_many.
+    let (st, v) = send(
+        &c,
+        Method::PUT,
+        "/profiles/kids",
+        Some(json!({"id": "kids", "name": "Kids", "block": ["base"], "trial_bundles": &trial_ids})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert!(
+        v["error"]["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["code"] == "too_many" && i["field"] == "trial_bundles"),
+        "{v}"
+    );
+
+    // A 65th via POST profiles/{id}/trials is also refused, and no bundle is left behind.
+    let before_bundles = bundle_ids(&c).await;
+    let (st, v) = send(
+        &c,
+        Method::POST,
+        "/profiles/kids/trials",
+        Some(json!({"feed": "ads"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert!(
+        v["error"]["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["code"] == "too_many" && i["field"] == "trial_bundles"),
+        "{v}"
+    );
+    assert_eq!(bundle_ids(&c).await, before_bundles);
+    assert_eq!(lists(&c, "kids").await.1.as_array().unwrap().len(), max);
+}
+
+/// #961: bundles carry a content revision checked by `PUT bundles/{id}?base_revision=` and by
+/// trial-ending operations' `bundle_revision`, so concurrent bundle edits aren't overwritten,
+/// promoted, enforced or deleted unseen.
+#[tokio::test(flavor = "multi_thread")]
+async fn bundle_revisions_guard_saves_and_trial_endings() {
+    let c = setup().await;
+    let base = bundle(&c, "base").await;
+    let base_rev = base["revision"].as_str().unwrap().to_owned();
+    assert_eq!(base_rev.len(), 32, "{base}");
+
+    // GET /bundles lists revisions too.
+    let (st, page) = get(&c, "/bundles?limit=50").await;
+    assert_eq!(st, StatusCode::OK, "{page}");
+    let listed = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["id"] == "base")
+        .unwrap();
+    assert_eq!(listed["revision"], base_rev);
+
+    // Malformed base_revision is 400; stale base_revision is 409 intent_changed and changes nothing.
+    let (st, _) = send(
+        &c,
+        Method::PUT,
+        "/bundles/base?base_revision=nope",
+        Some(json!({"id": "base", "name": "Changed", "purpose": "block", "feeds": [{"feed": "malware"}]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, v) = send(
+        &c,
+        Method::PUT,
+        &format!("/bundles/base?base_revision={STALE}"),
+        Some(json!({"id": "base", "name": "Changed", "purpose": "block", "feeds": [{"feed": "malware"}]})),
+    )
+    .await;
+    assert_eq!(
+        (st, &v["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("intent_changed")),
+        "{v}"
+    );
+    assert_eq!(bundle(&c, "base").await["name"], "Base");
+
+    // Current base_revision succeeds, ignores any `revision` sent in the body, and returns a new one.
+    let (st, saved) = send(
+        &c,
+        Method::PUT,
+        &format!("/bundles/base?base_revision={base_rev}"),
+        Some(json!({"id": "base", "name": "Base 2", "purpose": "block", "feeds": [{"feed": "malware"}], "revision": STALE})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{saved}");
+    let next_rev = saved["entity"]["revision"].as_str().unwrap().to_owned();
+    assert_eq!(next_rev.len(), 32);
+    assert_ne!(next_rev, base_rev);
+    assert_ne!(next_rev, STALE);
+    assert_eq!(bundle(&c, "base").await["revision"], next_rev);
+    // The previous revision is now stale.
+    let (st, v) = send(
+        &c,
+        Method::PUT,
+        &format!("/bundles/base?base_revision={base_rev}"),
+        Some(json!({"id": "base", "name": "Base 3", "purpose": "block", "feeds": [{"feed": "malware"}]})),
+    )
+    .await;
+    assert_eq!(
+        (st, &v["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("intent_changed")),
+        "{v}"
+    );
+
+    // Start a trial: outcome returns the trial bundle's revision.
+    let started = start(&c, "ads").await;
+    let trial = started["bundle"].as_str().unwrap().to_owned();
+    let trial_rev = started["bundle_revision"].as_str().unwrap().to_owned();
+    assert_eq!(trial_rev, bundle(&c, &trial).await["revision"]);
+    let profile_rev = started["revision"].as_str().unwrap().to_owned();
+
+    // Another operator adds a feed to the trial bundle; a public save also cannot clear trial_profile.
+    let (st, edited) = send(
+        &c,
+        Method::PUT,
+        &format!("/bundles/{trial}?base_revision={trial_rev}"),
+        Some(json!({
+            "id": trial,
+            "name": "ads",
+            "purpose": "block",
+            "feeds": [{"feed": "ads"}, {"feed": "malware"}],
+            "trial_profile": null,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{edited}");
+    assert_eq!(edited["entity"]["trial_profile"], "kids");
+    let edited_rev = edited["entity"]["revision"].as_str().unwrap().to_owned();
+    assert_ne!(edited_rev, trial_rev);
+
+    // Promote, keep and stop with the pre-edit bundle_revision are refused with 409 bundle_changed.
+    let promote = format!("/profiles/kids/trials/{trial}/promote");
+    let keep = format!("/profiles/kids/trials/{trial}/keep");
+    let stop = format!("/profiles/kids/trials/{trial}");
+    for (method, path, body) in [
+        (
+            Method::POST,
+            format!("{promote}?base_revision={profile_rev}&bundle_revision={trial_rev}"),
+            Some(json!({"into": "base"})),
+        ),
+        (
+            Method::POST,
+            format!("{keep}?base_revision={profile_rev}&bundle_revision={trial_rev}"),
+            None,
+        ),
+        (
+            Method::DELETE,
+            format!("{stop}?base_revision={profile_rev}&bundle_revision={trial_rev}"),
+            None,
+        ),
+    ] {
+        let (st, v) = send(&c, method, &path, body).await;
+        assert_eq!(
+            (st, &v["error"]["code"]),
+            (StatusCode::CONFLICT, &json!("bundle_changed")),
+            "{path}: {v}"
+        );
+    }
+    // Nothing changed: base didn't get ads, trial is still on kids, bundle still exists.
+    assert_eq!(feeds(&bundle(&c, "base").await), ["malware"]);
+    assert_eq!(lists(&c, "kids").await, (json!(["base"]), json!([trial])));
+    assert!(!bundle(&c, &trial).await.is_null());
+
+    // Malformed bundle_revision is 400; stale base_revision takes precedence over stale bundle_revision.
+    let (st, _) = send(
+        &c,
+        Method::POST,
+        &format!("{promote}?bundle_revision=bad"),
+        Some(json!({"into": "base"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, v) = send(
+        &c,
+        Method::POST,
+        &format!("{promote}?base_revision={STALE}&bundle_revision={trial_rev}"),
+        Some(json!({"into": "base"})),
+    )
+    .await;
+    assert_eq!(
+        (st, &v["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("intent_changed")),
+        "{v}"
+    );
+
+    // Re-read with the current bundle_revision: promote succeeds and returns null bundle_revision.
+    let (st, out) = send(
+        &c,
+        Method::POST,
+        &format!("{promote}?base_revision={profile_rev}&bundle_revision={edited_rev}"),
+        Some(json!({"into": "base"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{out}");
+    assert_eq!(out["deleted"], true);
+    assert!(out["bundle_revision"].is_null(), "{out}");
+    assert_eq!(feeds(&bundle(&c, "base").await), ["malware", "ads"]);
+}
+
+/// #961: starting a trial journals the bundle created with `trial_profile`, and ending it without
+/// deleting the bundle journals clearing `trial_profile`.
+#[tokio::test(flavor = "multi_thread")]
+async fn trial_ownership_changes_are_journaled() {
+    let c = setup().await;
+
+    // 1. Start -> keep: create records trial_profile = "kids"; keep records clearing it to null.
+    let started = start(&c, "ads").await;
+    let kept = started["bundle"].as_str().unwrap().to_owned();
+    let kept_rev = started["bundle_revision"].as_str().unwrap().to_owned();
+    let changes = bundle_changes(&c, &kept).await;
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    assert_eq!(changes[0]["diff"]["op"], "create", "{changes:?}");
+    assert_eq!(
+        changes[0]["diff"]["after"]["trial_profile"], "kids",
+        "{changes:?}"
+    );
+    assert!(
+        changes[0]["diff"]["after"].get("revision").is_none(),
+        "read-only revision is not journaled: {changes:?}"
+    );
+
+    let (st, out) = send(
+        &c,
+        Method::POST,
+        &format!(
+            "/profiles/kids/trials/{kept}/keep?base_revision={}&bundle_revision={kept_rev}",
+            started["revision"].as_str().unwrap()
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{out}");
+    let after_keep_rev = out["bundle_revision"].as_str().unwrap().to_owned();
+    assert_ne!(after_keep_rev, kept_rev);
+    assert_eq!(after_keep_rev, bundle(&c, &kept).await["revision"]);
+    let changes = bundle_changes(&c, &kept).await;
+    assert_eq!(changes.len(), 2, "{changes:?}");
+    assert_eq!(changes[0]["diff"]["op"], "update", "{changes:?}");
+    assert_eq!(
+        changes[0]["diff"]["changes"],
+        json!({"trial_profile": {"before": "kids", "after": null}}),
+        "{changes:?}"
+    );
+
+    // 2. Start -> stop/promote while another profile references the bundle: clearing is journaled.
+    for promote in [false, true] {
+        let started = start(&c, "ads").await;
+        let trial = started["bundle"].as_str().unwrap().to_owned();
+        let trial_rev = started["bundle_revision"].as_str().unwrap().to_owned();
+        put_entity(
+            &c,
+            "profiles",
+            "teens",
+            json!({"id": "teens", "name": "Teens", "block": [trial]}),
+        )
+        .await;
+        let (st, out) = if promote {
+            send(
+                &c,
+                Method::POST,
+                &format!("/profiles/kids/trials/{trial}/promote?bundle_revision={trial_rev}"),
+                Some(json!({"into": "base"})),
+            )
+            .await
+        } else {
+            send(
+                &c,
+                Method::DELETE,
+                &format!("/profiles/kids/trials/{trial}?bundle_revision={trial_rev}"),
+                None,
+            )
+            .await
+        };
+        assert_eq!((st, &out["deleted"]), (StatusCode::OK, &json!(false)), "{out}");
+        assert_eq!(
+            out["bundle_revision"],
+            bundle(&c, &trial).await["revision"],
+            "{out}"
+        );
+        let changes = bundle_changes(&c, &trial).await;
+        assert_eq!(changes.len(), 2, "{changes:?}");
+        assert_eq!(changes[0]["diff"]["op"], "update", "{changes:?}");
+        assert_eq!(
+            changes[0]["diff"]["changes"],
+            json!({"trial_profile": {"before": "kids", "after": null}}),
+            "{changes:?}"
+        );
+        assert_eq!(changes[1]["diff"]["op"], "create", "{changes:?}");
+        assert_eq!(
+            changes[1]["diff"]["after"]["trial_profile"], "kids",
+            "{changes:?}"
+        );
+    }
+
+    // 3. Start -> stop (deleted): delete records before.trial_profile = "kids".
+    let started = start(&c, "ads").await;
+    let gone = started["bundle"].as_str().unwrap().to_owned();
+    let (st, out) = send(&c, Method::DELETE, &format!("/profiles/kids/trials/{gone}"), None).await;
+    assert_eq!((st, &out["deleted"]), (StatusCode::OK, &json!(true)), "{out}");
+    assert!(out["bundle_revision"].is_null(), "{out}");
+    let changes = bundle_changes(&c, &gone).await;
+    assert_eq!(changes.len(), 2, "{changes:?}");
+    assert_eq!(changes[0]["diff"]["op"], "delete", "{changes:?}");
+    assert_eq!(
+        changes[0]["diff"]["before"]["trial_profile"], "kids",
+        "{changes:?}"
+    );
+}

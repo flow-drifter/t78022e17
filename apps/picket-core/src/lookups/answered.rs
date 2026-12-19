@@ -976,6 +976,11 @@ pub fn scan_answers(
     since: jiff::Timestamp,
     limit: i64,
 ) -> anyhow::Result<Vec<AnswerRef>> {
+    if picket_wire::QName::from_text(name)
+        .is_ok_and(|n| picket_wire::reverse::is_private_reverse(n.as_name()))
+    {
+        return Ok(Vec::new());
+    }
     let mut out = Vec::new();
     let since_hour = crate::logs::partition::hour_start(&since);
     let mut parts = store.list()?;
@@ -998,28 +1003,18 @@ pub fn scan_answers(
         )]
         let _ = c.busy_timeout(Duration::from_secs(2));
         let r = (|| -> anyhow::Result<Vec<AnswerRef>> {
-            // A partition reads every column alike: one it lacks reads as NULL (logs::partition).
-            let have = crate::logs::partition::table_columns(&c, "events")?;
-            let device_cols = [
-                "selected",
-                "mac",
-                "network",
-                "assignment",
-                "refusal",
-                "device_key",
-            ]
-            .map(|col| if have.contains(col) { col } else { "NULL" })
-            .join(", ");
-            let mut st = c.prepare(&format!(
-                "SELECT edge_id, boot, seq, ts, profile, client_ip, device, qname, {device_cols}
+            let mut st = c.prepare(
+                "SELECT edge_id, boot, seq, ts, profile, client_ip, device, qname,
+                        selected, mac, network, assignment, refusal, device_key
                  FROM events
                  WHERE qname = ?1 AND ts >= ?2 AND profile IN (SELECT value FROM json_each(?3))
                    AND rcode = 'NOERROR'
+                   AND (coalesce(step, -1) <> 0 OR coalesce(match_kind, '') <> 'local')
                    AND (decision = 'allow' OR (decision = 'rewrite' AND (coalesce(answers_json, '[]') <> '[]'
                         OR coalesce(targets_json, '[]') <> '[]' OR coalesce(cname_json, '[]') <> '[]'
                         OR response IS NOT NULL)))
-                 ORDER BY ts DESC, edge_id DESC, boot DESC, seq DESC LIMIT ?4"
-            ))?;
+                 ORDER BY ts DESC, edge_id DESC, boot DESC, seq DESC LIMIT ?4",
+            )?;
             st.query_map(params![name, since_s, profiles_json, limit], |r| {
                 Ok(AnswerRef {
                     edge: r.get(0)?,
@@ -1312,5 +1307,45 @@ mod tests {
             .unwrap();
         assert_eq!(n, 0);
         assert_eq!(bound_unrecorded_in(&tx).unwrap(), 0);
+    }
+
+    #[test]
+    fn scan_answers_reads_device_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::logs::LogStore::new(dir.path());
+        let at = jiff::Timestamp::from_second(1_800_000_123).unwrap();
+        let hour = crate::logs::partition::hour_start(&at);
+        let part = store.open(&hour, true).unwrap().unwrap();
+        let at_s = crate::util::ts(&at);
+        part.conn
+            .execute(
+                "INSERT INTO events(
+                     edge_id, boot, seq, ts, profile, client_ip, device, qname, qtype,
+                     decision, rcode, selected, mac, network, assignment, refusal, device_key
+                 ) VALUES (
+                     'e1', 'b1', 7, ?1, 'kids', '192.0.2.10', 'tablet', 'bad.example', 'A',
+                     'allow', 'NOERROR', 'group_profile', 'aa:00:00:00:00:01', 'lan',
+                     'asgn-1', NULL, 'mac:aa:00:00:00:00:01'
+                 )",
+                [&at_s],
+            )
+            .unwrap();
+        drop(part);
+
+        let profiles = ["kids".to_string()];
+        let since = at - jiff::SignedDuration::from_secs(60);
+        let found = scan_answers(&store, "bad.example", &profiles, since, 10).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].edge, "e1");
+        assert_eq!(found[0].seq, 7);
+        assert_eq!(found[0].asker.selected.as_deref(), Some("group_profile"));
+        assert_eq!(found[0].asker.mac.as_deref(), Some("aa:00:00:00:00:01"));
+        assert_eq!(found[0].asker.network.as_deref(), Some("lan"));
+        assert_eq!(found[0].asker.assignment.as_deref(), Some("asgn-1"));
+        assert_eq!(found[0].asker.refusal, None);
+        assert_eq!(
+            found[0].asker.device_key.as_deref(),
+            Some("mac:aa:00:00:00:00:01")
+        );
     }
 }

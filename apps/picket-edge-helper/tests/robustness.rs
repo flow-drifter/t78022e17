@@ -17,8 +17,6 @@
 mod common;
 
 use common::fx;
-use picket_api::edge_config::FwMode;
-use picket_api::helper::IfName;
 use picket_edge_helper::backend::{Backend, kernel_set};
 use picket_edge_helper::engine::kernel_sets;
 use picket_edge_helper::fake::FakeBackend;
@@ -33,6 +31,8 @@ use picket_edge_helper::iptables::plan::{Family, Want, plan};
 use picket_edge_helper::rules::Desired;
 use picket_edge_helper::server::{Request, parse_request};
 use picket_edge_helper::snapshot::{self, SNAP_FILE};
+use picket_helper_api::FwMode;
+use picket_helper_api::helper::IfName;
 
 /// xorshift64*: deterministic, no dependency.
 struct Rng(u64);
@@ -245,7 +245,7 @@ fn socket_requests_and_ip_addr_json() {
     let mut rng = Rng(0x5eed_0003);
     let frames: [&[u8]; 4] = [
         br#"{"type":"apply","id":1,"data":{"interfaces":[{"name":"br0","mode":"enforce"}],"redirect":[{"interfaces":["br0"],"port":5335,"ipv6":false}]}}"#,
-        br#"{"type":"ensure","id":2,"data":{"entries":[{"set":"picket4","src":"192.168.1.10","dst":"1.1.1.1","timeout_s":300},{"set":"picket-g6","dst":"2001:db8::1","timeout_s":0}]}}"#,
+        br#"{"type":"ensure","id":2,"data":{"entries":[{"set":"picket4","ingress":"br0","src":"192.168.1.10","dst":"1.1.1.1","timeout_s":300},{"set":"picket6","ingress":"br0","src":"2001:db8::10","dst":"2001:db8::1","timeout_s":300},{"set":"picket-g6","dst":"2001:db8::1","timeout_s":0}]}}"#,
         br#"{"type":"dump","id":3,"data":{"set":"picket6","cursor":"1.4096","limit":4096}}"#,
         br#"{"type":"hello","id":4,"data":{"proto_version":1,"events":false}}"#,
     ];
@@ -254,6 +254,17 @@ fn socket_requests_and_ip_addr_json() {
         Ok((_, Request::Apply(r))) => assert!(!r.redirect.is_empty()),
         other => panic!("the apply seed must parse: {other:?}"),
     }
+    match parse_request(frames[1]) {
+        Ok((_, Request::Ensure(r))) => {
+            assert_eq!(r.entries.len(), 3);
+            for e in &r.entries {
+                assert!(to_op(e, true).is_ok(), "ensure seed must be valid: {e:?}");
+            }
+        }
+        other => panic!("the ensure seed must parse: {other:?}"),
+    }
+    assert!(matches!(parse_request(frames[2]), Ok((_, Request::Dump(_)))));
+    assert!(matches!(parse_request(frames[3]), Ok((_, Request::Hello(_)))));
     for _ in 0..3000 {
         let seed = frames[rng.below(frames.len())];
         let f = mutate(&mut rng, seed);
@@ -264,7 +275,9 @@ fn socket_requests_and_ip_addr_json() {
             Ok((_, Request::Ensure(r))) => {
                 for e in &r.entries {
                     if let Ok(op) = to_op(e, true) {
-                        assert!((1..=picket_api::helper::MAX_TIMEOUT_S).contains(&op.timeout.unwrap()));
+                        assert!(
+                            (1..=picket_helper_api::helper::MAX_TIMEOUT_S).contains(&op.timeout.unwrap())
+                        );
                     }
                 }
             }

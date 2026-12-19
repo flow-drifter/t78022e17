@@ -49,6 +49,7 @@ use super::system;
 use super::validate::{self, Issue, Severity};
 use crate::error::{CoreError, CoreResult};
 
+pub(crate) use bundle::{revision as bundle_revision, revision_of_value as bundle_revision_value};
 use feed_provider::invalidate_provider_route;
 
 /// Who made a change (for the journal).
@@ -92,10 +93,15 @@ pub struct SaveOpts {
     /// Feed providers: the admin confirmed deleting the feeds an edit to `files` or `exclude`
     /// stops selecting (feeds.md §1 "asks first, then deletes them").
     pub delete_unselected: bool,
-    /// Profiles and edges (#71): the intent revision a read-modify-write was composed from
-    /// (`View.revision`). The save is refused (`409 intent_changed`) unless the entity still has
-    /// it, so nothing written between that read and this save is lost.
+    /// Profiles, edges and bundles: the revision a read-modify-write was composed from
+    /// (`View.revision` for profiles and edges, `BundleDef.revision` for bundles). The save is
+    /// refused (`409 intent_changed`) unless the entity still has it, so nothing written between
+    /// that read and this save is lost.
     pub base_revision: Option<[u8; 16]>,
+    /// Bundles (`web::trials`): take `trial_profile` from the body instead of keeping the stored
+    /// value, so trial start and end persist and journal ownership changes together. Public bundle
+    /// routes leave this `false`.
+    pub set_trial_profile: bool,
 }
 
 /// What a change produced.
@@ -239,8 +245,8 @@ pub(crate) trait Handler {
     /// Saves are checked against the preset they name ([`validate::preset_issues`]).
     const PRESETS: bool = false;
 
-    /// The revision of the entity's stored intent and definition, for a save conditional on it
-    /// ([`SaveOpts::base_revision`]); none for a kind that doesn't keep an intent this way.
+    /// The revision of the entity as last read, for a save conditional on it
+    /// ([`SaveOpts::base_revision`]); none for a kind without one.
     fn revision(_m: &Model, _id: &str) -> Option<[u8; 16]> {
         None
     }

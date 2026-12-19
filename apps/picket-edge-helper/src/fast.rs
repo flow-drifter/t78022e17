@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::time::{Duration, Instant};
 
-use picket_api::helper::{EnsureResponse, EntryFailure, MAX_TIMEOUT_S, SetEntry, sets};
+use picket_helper_api::helper::{EnsureResponse, EntryFailure, MAX_TIMEOUT_S, SetEntry, sets};
 use tokio::sync::oneshot;
 
 use crate::backend::{Backend, SetOp};
@@ -137,7 +137,12 @@ impl<B: Backend> Worker<B> {
                     self.shared.publish_set_full(op.set);
                 }
             }
-            no_set |= e.is_no_set();
+            if e.is_no_set() {
+                no_set = true;
+                if add {
+                    self.shared.record_no_set(&op.kernel_set());
+                }
+            }
             failed.push(EntryFailure {
                 index: *i,
                 reason: e.reason(),
@@ -204,7 +209,7 @@ pub fn spawn<B: Backend>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use picket_api::helper::IfName;
+    use picket_helper_api::helper::IfName;
 
     fn entry(set: &str, src: Option<&str>, dst: &str, t: u32) -> SetEntry {
         SetEntry {

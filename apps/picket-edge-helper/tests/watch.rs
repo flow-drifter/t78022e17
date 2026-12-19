@@ -20,8 +20,6 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
 use common::{fx, lan, redirect, req};
-use picket_api::edge_config::FwMode;
-use picket_api::helper::RulesRepaired;
 use picket_edge_helper::engine::{self, Cmd, Engine};
 use picket_edge_helper::fake::FakeBackend;
 use picket_edge_helper::fast;
@@ -33,6 +31,8 @@ use picket_edge_helper::rules::Desired;
 use picket_edge_helper::server::{self, Server, ServerConfig};
 use picket_edge_helper::shared::{Mailbox, Shared};
 use picket_edge_helper::watch::{LockWatch, watch_udapi};
+use picket_helper_api::FwMode;
+use picket_helper_api::helper::RulesRepaired;
 use tokio::sync::{oneshot, watch as tokio_watch};
 
 const WAN: &str = "UBIOS_LAN_WAN_USER";
@@ -359,7 +359,7 @@ fn nat_changes_detected_on_lock_close_and_self_restore_does_not_spin() {
     // Verify a failing restore followed immediately by a lock close (self-write) does NOT spin
     // at 250–500 ms.
     std::thread::sleep(Duration::from_millis(650));
-    h.b.push_restore_error(ExecError::Timeout);
+    h.b.push_restore_error(TableName::Filter, ExecError::Timeout);
     h.wipe_v4_filter();
     touch_lock_readonly(&h.lock_path);
     assert!(
@@ -439,7 +439,7 @@ fn udapi_state_atomic_replace_triggers_repair() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lock_and_state_burst_never_causes_busy_on_disable() {
-    let dir = tempfile::tempdir_in(picket_api::socket_test_base()).unwrap();
+    let dir = tempfile::tempdir_in(picket_helper_api::socket_test_base()).unwrap();
     let sock = dir.path().join("helper.sock");
     let lock_path = dir.path().join("xtables.lock");
     let state_path = dir.path().join("ubios-udapi-server.state");
@@ -670,7 +670,7 @@ fn failed_disable_retries_at_two_seconds_with_healthy_lock_watch() {
     std::thread::sleep(Duration::from_millis(650));
 
     // Fail the v4 restore during disable so the jump stays behind.
-    h.b.push_restore_error(ExecError::Timeout);
+    h.b.push_restore_error(TableName::Filter, ExecError::Timeout);
     let (dtx, drx) = oneshot::channel();
     h.etx.send(Cmd::Disable(dtx)).unwrap();
     let resp = drx.blocking_recv().unwrap();

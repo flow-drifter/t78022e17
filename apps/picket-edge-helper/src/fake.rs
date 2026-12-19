@@ -261,13 +261,13 @@ pub struct FakeState {
     pub wall_ms: i64,
     pub mono: Duration,
     pub uptime: Option<Duration>,
-    pub restore_errors: VecDeque<ExecError>,
+    /// Restore errors scoped to the table being restored so NAT cannot consume a filter fault.
+    pub restore_errors: VecDeque<(TableName, ExecError)>,
     pub save_errors: VecDeque<ExecError>,
     /// Tables whose reads keep failing.
     pub save_fail: Vec<(Family, TableName)>,
-    /// Families whose filter-table reads start failing after their next restore (a failed
-    /// read-back).
-    pub fail_reads_after_restore: Vec<Family>,
+    /// Tables whose reads start failing after their next restore (a failed read-back).
+    pub fail_reads_after_restore: Vec<(Family, TableName)>,
     pub restores: Vec<(Family, String)>,
     /// Every table read, in order.
     pub saves: Vec<(Family, TableName)>,
@@ -298,6 +298,10 @@ pub struct FakeState {
     pub add_ctl_cuts: VecDeque<usize>,
     /// Recorded `flush_dns_conntrack` calls, in order.
     pub conntrack_flushes: Vec<(Family, Vec<IpNet>)>,
+    /// Queued errors for `flush_dns_conntrack`, popped one per call.
+    pub conntrack_errors: VecDeque<ExecError>,
+    /// While set, every `flush_dns_conntrack` call fails with a timeout.
+    pub conntrack_fail: bool,
 }
 
 pub struct FakeBackend {
@@ -353,6 +357,8 @@ impl FakeBackend {
                 ctl_write_fail: Vec::new(),
                 add_ctl_cuts: VecDeque::new(),
                 conntrack_flushes: Vec::new(),
+                conntrack_errors: VecDeque::new(),
+                conntrack_fail: false,
             }),
             gate: Arc::new((Mutex::new(None), Condvar::new())),
             probe_hang: AtomicBool::new(false),
@@ -399,8 +405,8 @@ impl FakeBackend {
         }
     }
 
-    pub fn push_restore_error(&self, e: ExecError) {
-        self.st().restore_errors.push_back(e);
+    pub fn push_restore_error(&self, table: TableName, e: ExecError) {
+        self.st().restore_errors.push_back((table, e));
     }
 
     /// Creates or replaces a set the way UniFi does (one of its own, e.g.
@@ -763,22 +769,23 @@ impl Backend for FakeBackend {
             }
         }
         let mut st = self.st();
-        if let Some(e) = st.restore_errors.pop_front() {
-            return Err(e);
-        }
-        st.restores.push((f, text.to_string()));
-        if let Some(i) = st.fail_reads_after_restore.iter().position(|x| *x == f) {
-            st.fail_reads_after_restore.remove(i);
-            st.save_fail.push((f, TableName::Filter));
-        }
-        let sets = st.sets.clone();
-        let list_sets = st.list_sets.clone();
         // The table its `*table` line names, as iptables-restore reads it.
         let name = if text.lines().any(|l| l.trim() == "*nat") {
             TableName::Nat
         } else {
             TableName::Filter
         };
+        if let Some(i) = st.restore_errors.iter().position(|(t, _)| *t == name) {
+            let (_, e) = st.restore_errors.remove(i).unwrap();
+            return Err(e);
+        }
+        st.restores.push((f, text.to_string()));
+        if let Some(i) = st.fail_reads_after_restore.iter().position(|x| *x == (f, name)) {
+            st.fail_reads_after_restore.remove(i);
+            st.save_fail.push((f, name));
+        }
+        let sets = st.sets.clone();
+        let list_sets = st.list_sets.clone();
         let table = st.tables.entry((f, name)).or_default();
         table
             .apply(text, &sets, &list_sets)
@@ -798,8 +805,15 @@ impl Backend for FakeBackend {
     }
 
     fn flush_dns_conntrack(&self, family: Family, src_nets: &[IpNet]) -> Result<(), ExecError> {
+        let mut st = self.st();
+        if let Some(e) = st.conntrack_errors.pop_front() {
+            return Err(e);
+        }
+        if st.conntrack_fail {
+            return Err(ExecError::Timeout);
+        }
         if !src_nets.is_empty() {
-            self.st().conntrack_flushes.push((family, src_nets.to_vec()));
+            st.conntrack_flushes.push((family, src_nets.to_vec()));
         }
         Ok(())
     }
@@ -844,5 +858,33 @@ impl Backend for FakeBackend {
     fn remove_file(&self, name: &str) -> io::Result<()> {
         self.st().files.remove(name);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nat_restore_does_not_consume_filter_faults() {
+        let b = FakeBackend::new();
+        b.push_restore_error(TableName::Filter, ExecError::Timeout);
+        b.st()
+            .fail_reads_after_restore
+            .push((Family::V4, TableName::Filter));
+        // A NAT restore must succeed without consuming either filter fault.
+        b.restore(Family::V4, "*nat\nCOMMIT\n").unwrap();
+        assert!(b.st().save_fail.is_empty());
+        assert_eq!(b.st().restore_errors.len(), 1);
+        assert_eq!(b.st().fail_reads_after_restore.len(), 1);
+
+        // The first filter restore consumes the restore error; the second triggers save_fail.
+        assert!(matches!(
+            b.restore(Family::V4, "*filter\nCOMMIT\n"),
+            Err(ExecError::Timeout)
+        ));
+        assert!(b.st().save_fail.is_empty());
+        b.restore(Family::V4, "*filter\nCOMMIT\n").unwrap();
+        assert_eq!(b.st().save_fail, vec![(Family::V4, TableName::Filter)]);
     }
 }

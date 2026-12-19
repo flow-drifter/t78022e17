@@ -24,13 +24,15 @@
 //!
 //! **The updater writes**:
 //! - `/data/picket/bin/update-result.json` (`root:picket`, 0640, tmp → rename):
-//!   `{"result_id": "<16 hex>", "request_id": <copied from pending.json>, "outcome": "ok" |
-//!   "failed", "stage"?: "stage" | "verify" | "units" | "readiness" | "rollback" |
-//!   "superseded" | "pending", "version": "X.Y.Z" (empty for an invalid pending.json),
-//!   "at": "<RFC 3339, µs, Z>"}`. Each run writes at most one result, with a fresh random
-//!   `result_id`. A terminal result retires the request. Transport and local staging
-//!   failures are retryable. See docs/edge-release.md for the socket protocol and
-//!   the difference between starting a download and completing a handoff.
+//!   `{"result_id": "<16 hex>", "request_id": <copied from pending.json>, "transfer_id"?: <u64>,
+//!   "outcome": "ok" | "failed", "stage"?: "stage" | "verify" | "units" | "readiness" |
+//!   "rollback" | "superseded" | "pending", "version": "X.Y.Z" (empty for an invalid
+//!   pending.json), "at": "<RFC 3339, µs, Z>", "previous"?: [<earlier results>]}`. Each run
+//!   writes at most one result, with a fresh random `result_id`, and keeps earlier results in a
+//!   bounded `previous` list so a later outcome cannot hide an unimported failure. A terminal
+//!   result retires the request. Transport and local staging failures are retryable. See
+//!   docs/edge-release.md for the socket protocol and the difference between starting a download
+//!   and completing a handoff.
 //! - `/data/picket/bin/<version>/` and the three binaries inside it are `root:picket` 0750.
 //!   The root-owned `bin/current` symlink points to `<version>`. Only the current and
 //!   previous versions are kept.

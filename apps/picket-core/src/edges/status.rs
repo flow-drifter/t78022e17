@@ -20,7 +20,7 @@
 //!   acknowledgements (`applied`), the update record (`update`), and alerts.
 //! - Each report is stored in one writer transaction together with its alert effects (update
 //!   outcome, conditions, `edge_offline`, activations, `edge_crash_loop`,
-//!   `upstream_invalid_spike`), so alerts follow the reports in commit order and a crash never
+//!   `upstream_invalid_spike`, `edge_fw_ack_late`), so alerts follow the reports in commit order and a crash never
 //!   separates them (core.md §9; README §2 Restarts). The edge's live copy is updated right after
 //!   that commit, inside the writer. A report from a session a newer one replaced, or from a key
 //!   no longer registered for the edge (checked in the transaction; api.md §1 Key change),
@@ -43,7 +43,7 @@
 //!   against the current minimum, and `edge_tls_version_refused` resolving after a day without a
 //!   new refusal ([`TLS_REFUSED_QUIET`]; raised in `logs::ingest`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -575,17 +575,11 @@ fn apply_snapshot_in(
     Ok(())
 }
 
-/// True while `fingerprint` is `edge`'s registered key, read in `tx`: a report from a key
-/// replaced, or an edge deleted, by a commit before this one changes nothing (api.md §1).
-pub(crate) fn key_holds(tx: &Transaction<'_>, edge: &str, fingerprint: &str) -> rusqlite::Result<bool> {
-    Ok(tx
-        .query_row(
-            "SELECT 1 FROM edges WHERE id = ?1 AND key_sha256 = ?2",
-            params![edge, fingerprint],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some())
+/// True while `fingerprint` is `edge`'s registered key: a report from a key replaced, or an edge
+/// deleted, by a commit before this one changes nothing.
+pub(crate) fn key_holds(c: &rusqlite::Connection, edge: &str, fingerprint: &str) -> rusqlite::Result<bool> {
+    c.prepare_cached("SELECT 1 FROM edges WHERE id = ?1 AND key_sha256 = ?2")?
+        .exists(params![edge, fingerprint])
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -891,7 +885,7 @@ pub async fn on_hello(
             // A rule Picket created changed (#729): the edge's NAT requests follow.
             fx.rerender |=
                 crate::unifi::nat::note_rules(&tx, &edge_id, &h.applied.controller_nat_rules, &now_s)?;
-            crate::unifi::store::applied(&tx, &edge_id, h.have.assignment.as_deref(), &now_s)?;
+            crate::unifi::store::applied(&tx, &edge_id, h.have.assignment.as_ref(), &now_s)?;
             // The edge's secrets key, reported over this authenticated session: a new one has
             // its envelope sealed to it (decision record 0131).
             fx.rerender |= enroll_key(&tx, &edge_id, h.have.secrets_key.as_ref(), &now_s)?;
@@ -1092,14 +1086,10 @@ pub async fn on_heartbeat(
     let now_s = crate::util::ts(&now);
     hb.ts = picket_api::time::clamp_to_now(hb.ts, now);
     clamp_conditions(&mut hb.conditions, now);
-    if hb
+    let has_conflict = hb
         .conditions
         .iter()
-        .any(|c| c.kind == crate::unifi::CONFLICT_CONDITION)
-    {
-        let had = state.edges.hub.live(&edge.id).conditions;
-        crate::unifi::conflict_refresh(state, &edge.id, &had, &hb.conditions).await;
-    }
+        .any(|c| c.kind == crate::unifi::CONFLICT_CONDITION);
     // The interface report, when this heartbeat carries one, is merged into its own field: the
     // heartbeat replaces the last one whole, and most say nothing about interfaces.
     let interfaces = take_interfaces(&mut hb.interfaces, now);
@@ -1134,6 +1124,17 @@ pub async fn on_heartbeat(
             }
         });
         crate::lanca::rotation::note_cert_roots(state, &edge.id, sid, &hb.cert_roots, false);
+        if has_conflict {
+            crate::unifi::conflict_refresh(
+                state,
+                &edge.id,
+                sid,
+                &edge.fingerprint,
+                &prev.conditions,
+                &hb.conditions,
+            )
+            .await;
+        }
         return Ok(true);
     }
     // What to save with this heartbeat: its own report, else one an unstored heartbeat brought.
@@ -1145,7 +1146,8 @@ pub async fn on_heartbeat(
     let spike = spike_decision(state, &edge.id, prev.heartbeat.as_deref(), &hb);
     let alerts = state.alerts.clone();
     let coalesced = state.events.coalesced().clone();
-    let (edge_id, fp) = (edge.id.clone(), edge.fingerprint.clone());
+    let fw_ack_late = state.edges.fw_ack_late.clone();
+    let (edge_id, edge_name, fp) = (edge.id.clone(), edge.name.clone(), edge.fingerprint.clone());
     let hb2 = hb.clone();
     let clock = state.clock.clone();
     let out = state
@@ -1212,7 +1214,7 @@ pub async fn on_heartbeat(
             // follow.
             fx.rerender |=
                 crate::unifi::nat::note_targets(&tx, &edge_id, &hb2.unifi_networks, &now_s)? || rules;
-            crate::unifi::store::applied(&tx, &edge_id, hb2.have.assignment.as_deref(), &now_s)?;
+            crate::unifi::store::applied(&tx, &edge_id, hb2.have.assignment.as_ref(), &now_s)?;
             fx.rerender |= enroll_key(&tx, &edge_id, hb2.have.secrets_key.as_ref(), &now_s)?;
             crate::edges::publish::end_pins(&tx, &edge_id, &hb2.have, &now_s)?;
             fx.lags = converge(&tx, &edge_id, hb2.versions.as_ref(), &hb2.have, now)?;
@@ -1234,7 +1236,35 @@ pub async fn on_heartbeat(
             if let Some((spec, since, threshold)) = &spike {
                 alerts.condition_in(&tx, spec, *since, *threshold, now, &mut ch)?;
             }
+            let mono = clock.instant();
+            let (fw_late_next, fw_late_fx) =
+                fw_ack_late.stage(&edge_id, &hb2.boot, hb2.metrics.fw_ack_late, mono);
+            match fw_late_fx {
+                FwAckLateEffect::Active {
+                    observed,
+                    reports,
+                    window_s,
+                } => {
+                    let spec = fw_ack_late_spec(&edge_id, &edge_name, observed, reports, window_s);
+                    if alerts.condition_in(&tx, &spec, Some(now), Duration::ZERO, now, &mut ch)? {
+                        alerts.refresh_open_in(&tx, &spec, &mut ch)?;
+                    }
+                }
+                FwAckLateEffect::Resolve => {
+                    alerts.resolve_in(
+                        &tx,
+                        &fw_ack_late_key(&edge_id),
+                        Some(&json!({
+                            "cleared": crate::util::ts(&now),
+                            "recovery_window_s": FW_ACK_LATE_RECOVERY.as_secs(),
+                        })),
+                        &mut ch,
+                    )?;
+                }
+                FwAckLateEffect::None => {}
+            }
             tx.commit()?;
+            fw_ack_late.commit(&edge_id, fw_late_next);
             alerts.committed(&ch);
             revoke_acked_event(&coalesced, &edge_id, fx.acked);
             if fx.grants {
@@ -1308,6 +1338,17 @@ pub async fn on_heartbeat(
     store_lags(state, &edge.id, &fx.lags).await;
     fw_drift_gauges(state, &edge.id, &hb.conditions).await;
     crate::lanca::rotation::note_cert_roots(state, &edge.id, sid, &hb.cert_roots, false);
+    if has_conflict {
+        crate::unifi::conflict_refresh(
+            state,
+            &edge.id,
+            sid,
+            &edge.fingerprint,
+            &prev.conditions,
+            &hb.conditions,
+        )
+        .await;
+    }
     edge_status_event(state, &edge.id, "heartbeat");
     Ok(true)
 }
@@ -1332,10 +1373,12 @@ pub fn enroll_key(
         return Ok(false);
     }
     let n = tx.execute(
-        "INSERT INTO edge_keys(edge_id, key_id, public_key, enrolled_at) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(edge_id) DO UPDATE SET key_id = excluded.key_id, public_key = excluded.public_key,
+        "INSERT INTO edge_keys(edge_id, key_id, x25519_public, mlkem768_public, enrolled_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(edge_id) DO UPDATE SET key_id = excluded.key_id,
+            x25519_public = excluded.x25519_public, mlkem768_public = excluded.mlkem768_public,
             enrolled_at = excluded.enrolled_at WHERE edge_keys.key_id <> excluded.key_id",
-        params![edge, k.id, k.public, now],
+        params![edge, k.id, k.x25519, k.mlkem768, now],
     )?;
     if n > 0 {
         tracing::info!(edge, key = %picket_api::ids::short_id(&k.id), "edge secrets key enrolled");
@@ -1478,6 +1521,185 @@ fn resolve_activations_in(
         }
     }
     Ok(())
+}
+
+/// Sustained late firewall acknowledgement detection (`edge_fw_ack_late`).
+///
+/// Sliding observation window over which `fw_ack_late` increases are accumulated per edge.
+pub const FW_ACK_LATE_WINDOW: Duration = Duration::from_secs(5 * 60);
+/// Minimum total `fw_ack_late` increase within [`FW_ACK_LATE_WINDOW`] required to raise the alert.
+pub const FW_ACK_LATE_MIN_COUNT: u64 = 5;
+/// Minimum distinct heartbeat intervals with a positive `fw_ack_late` delta within
+/// [`FW_ACK_LATE_WINDOW`] required to raise the alert (filters out isolated delays and single bursts).
+pub const FW_ACK_LATE_MIN_REPORTS: usize = 3;
+/// Minimum span between the first and latest positive `fw_ack_late` sample in
+/// [`FW_ACK_LATE_WINDOW`] required to raise the alert (filters out closely spaced early heartbeats).
+pub const FW_ACK_LATE_MIN_SPAN: Duration = Duration::from_secs(30);
+/// Continuous healthy reporting duration (`delta == 0` with consecutive heartbeats within
+/// [`FW_ACK_LATE_MAX_GAP`]) required before resolving an open `edge_fw_ack_late` alert.
+pub const FW_ACK_LATE_RECOVERY: Duration = Duration::from_secs(5 * 60);
+/// Maximum gap between stored heartbeats treated as continuous reporting (matches
+/// [`super::OFFLINE_AFTER`]). A longer gap establishes a new baseline so missing reports neither
+/// raise an alert nor count towards recovery.
+pub const FW_ACK_LATE_MAX_GAP: Duration = super::OFFLINE_AFTER;
+
+/// Tracks per-edge `fw_ack_late` baselines and sliding windows across stored heartbeats.
+#[derive(Default)]
+pub struct FwAckLateTracker {
+    edges: Mutex<HashMap<String, FwAckLateState>>,
+}
+
+#[derive(Clone, Debug)]
+struct FwAckLateState {
+    boot: String,
+    last_count: u64,
+    last_at: tokio::time::Instant,
+    /// `(at, delta)` for intervals with `delta > 0` inside [`FW_ACK_LATE_WINDOW`].
+    samples: VecDeque<(tokio::time::Instant, u64)>,
+    /// Start of the current uninterrupted healthy run (`delta == 0`, gaps <= [`FW_ACK_LATE_MAX_GAP`]).
+    healthy_since: Option<tokio::time::Instant>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FwAckLateEffect {
+    None,
+    Active {
+        observed: u64,
+        reports: usize,
+        window_s: u64,
+    },
+    Resolve,
+}
+
+impl FwAckLateState {
+    fn baseline(boot: &str, count: u64, now: tokio::time::Instant) -> Self {
+        Self {
+            boot: boot.to_owned(),
+            last_count: count,
+            last_at: now,
+            samples: VecDeque::new(),
+            healthy_since: None,
+        }
+    }
+
+    fn prune(&mut self, now: tokio::time::Instant) {
+        while self
+            .samples
+            .front()
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) > FW_ACK_LATE_WINDOW)
+        {
+            self.samples.pop_front();
+        }
+    }
+
+    fn observe(&mut self, boot: &str, count: u64, now: tokio::time::Instant) -> FwAckLateEffect {
+        // New boot or counter regression starts a clean baseline.
+        if self.boot != boot || count < self.last_count {
+            *self = Self::baseline(boot, count, now);
+            return FwAckLateEffect::None;
+        }
+        // A reporting gap establishes a new baseline and clears earlier samples and healthy
+        // continuity so missing reports neither raise an alert nor count towards recovery.
+        if now.saturating_duration_since(self.last_at) > FW_ACK_LATE_MAX_GAP {
+            *self = Self::baseline(boot, count, now);
+            return FwAckLateEffect::None;
+        }
+        let delta = count - self.last_count;
+        self.last_count = count;
+        self.last_at = now;
+        self.prune(now);
+        if delta > 0 {
+            self.healthy_since = None;
+            self.samples.push_back((now, delta));
+            let reports = self.samples.len();
+            let observed = self
+                .samples
+                .iter()
+                .map(|(_, d)| *d)
+                .fold(0u64, u64::saturating_add);
+            let span = self
+                .samples
+                .front()
+                .map_or(Duration::ZERO, |(first, _)| now.saturating_duration_since(*first));
+            if reports >= FW_ACK_LATE_MIN_REPORTS
+                && observed >= FW_ACK_LATE_MIN_COUNT
+                && span >= FW_ACK_LATE_MIN_SPAN
+            {
+                return FwAckLateEffect::Active {
+                    observed,
+                    reports,
+                    window_s: FW_ACK_LATE_WINDOW.as_secs(),
+                };
+            }
+            return FwAckLateEffect::None;
+        }
+        let since = *self.healthy_since.get_or_insert(now);
+        if self.samples.is_empty() && now.saturating_duration_since(since) >= FW_ACK_LATE_RECOVERY {
+            FwAckLateEffect::Resolve
+        } else {
+            FwAckLateEffect::None
+        }
+    }
+}
+
+impl FwAckLateTracker {
+    /// Computes the next state and alert effect for `(edge, boot, count)` without mutating stored
+    /// state until [`Self::commit`] runs after the database transaction succeeds.
+    fn stage(
+        &self,
+        edge: &str,
+        boot: &str,
+        count: u64,
+        now: tokio::time::Instant,
+    ) -> (FwAckLateState, FwAckLateEffect) {
+        let prev = self
+            .edges
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(edge)
+            .cloned();
+        match prev {
+            None => (FwAckLateState::baseline(boot, count, now), FwAckLateEffect::None),
+            Some(mut state) => {
+                let fx = state.observe(boot, count, now);
+                (state, fx)
+            }
+        }
+    }
+
+    fn commit(&self, edge: &str, next: FwAckLateState) {
+        let mut m = self.edges.lock().unwrap_or_else(|e| e.into_inner());
+        if m.len() > 4096 && !m.contains_key(edge) {
+            m.clear();
+        }
+        m.insert(edge.to_owned(), next);
+    }
+
+    pub(crate) fn retain(&self, keep: impl Fn(&str) -> bool) {
+        let mut m = self.edges.lock().unwrap_or_else(|e| e.into_inner());
+        m.retain(|k, _| keep(k));
+    }
+}
+
+pub fn fw_ack_late_key(edge: &str) -> String {
+    format!("edge_fw_ack_late:{edge}")
+}
+
+fn fw_ack_late_spec(edge: &str, name: &str, observed: u64, reports: usize, window_s: u64) -> RaiseSpec {
+    let mins = window_s / 60;
+    RaiseSpec::new(
+        "edge_fw_ack_late",
+        Severity::Warning,
+        fw_ack_late_key(edge),
+        format!("Edge {name}: {observed} late firewall confirmations in the last {mins} min"),
+        json!({
+            "edge": edge,
+            "observed": observed,
+            "reports": reports,
+            "window_s": window_s,
+        }),
+    )
+    .edge(edge)
 }
 
 /// `upstream_invalid_spike` per edge: above 1 % of misses for 5 min raises; 5 min below
@@ -1656,6 +1878,7 @@ pub async fn watch_once(state: &SharedState) -> CoreResult<()> {
         tracing::warn!(error = %e, "UniFi snapshot check failed");
     }
     crate::lanca::rotation::forget_deleted_edges(state, &model);
+    state.edges.fw_ack_late.retain(|e| model.edges.contains_key(e));
     state.metrics.retain_cpu(|e| model.edges.contains_key(e));
     if let Err(e) = resolve_deleted_edges(state).await {
         tracing::warn!(error = %e, "resolving the alerts of deleted edges failed");
@@ -2611,19 +2834,121 @@ mod tests {
 
     #[test]
     fn assignment_changed_detects_new_and_cleared_assignments() {
-        let with = |id: Option<&str>| {
+        let lease = |id: &str, expires_at: i64| picket_api::unifi::AssignmentLease {
+            id: id.into(),
+            observed_at: 100,
+            expires_at,
+            read_id: Some("r1".into()),
+        };
+        let with = |l: Option<picket_api::unifi::AssignmentLease>| {
             let mut hb = Heartbeat::default();
-            hb.have.assignment = id.map(str::to_owned);
+            hb.have.assignment = l;
             hb
         };
         let none = with(None);
-        let a1 = with(Some("a1"));
-        let a2 = with(Some("a2"));
+        let a1 = with(Some(lease("a1", 1000)));
+        let a1_renewed = with(Some(lease("a1", 2000)));
+        let a2 = with(Some(lease("a2", 1000)));
         assert!(!assignment_changed(None, &none));
         assert!(assignment_changed(None, &a1));
         assert!(assignment_changed(Some(&none), &a1));
         assert!(!assignment_changed(Some(&a1), &a1));
+        assert!(assignment_changed(Some(&a1), &a1_renewed));
         assert!(assignment_changed(Some(&a1), &a2));
         assert!(assignment_changed(Some(&a1), &none));
+    }
+
+    #[test]
+    fn fw_ack_late_tracker_filters_isolated_and_burst_and_detects_sustained_and_recovery() {
+        let tracker = FwAckLateTracker::default();
+        let t0 = tokio::time::Instant::now();
+        let step = |edge: &str, boot: &str, count: u64, secs: u64| {
+            let (next, fx) = tracker.stage(edge, boot, count, t0 + Duration::from_secs(secs));
+            tracker.commit(edge, next);
+            fx
+        };
+
+        // First sample is always a baseline, even with a large existing count.
+        assert_eq!(step("e1", "b1", 100, 0), FwAckLateEffect::None);
+        // Isolated single late confirmation is ignored.
+        assert_eq!(step("e1", "b1", 101, 30), FwAckLateEffect::None);
+        assert_eq!(step("e1", "b1", 101, 60), FwAckLateEffect::None);
+
+        // Single large burst in one interval is ignored.
+        assert_eq!(step("e2", "b1", 0, 0), FwAckLateEffect::None);
+        assert_eq!(step("e2", "b1", 50, 30), FwAckLateEffect::None);
+        assert_eq!(step("e2", "b1", 50, 60), FwAckLateEffect::None);
+
+        // Sustained delays across 3 intervals totalling >= 5 raise; further delays refresh.
+        assert_eq!(step("e3", "b1", 10, 0), FwAckLateEffect::None);
+        assert_eq!(step("e3", "b1", 12, 30), FwAckLateEffect::None);
+        assert_eq!(step("e3", "b1", 14, 60), FwAckLateEffect::None);
+        assert_eq!(
+            step("e3", "b1", 16, 90),
+            FwAckLateEffect::Active {
+                observed: 6,
+                reports: 3,
+                window_s: FW_ACK_LATE_WINDOW.as_secs(),
+            }
+        );
+        assert_eq!(
+            step("e3", "b1", 19, 120),
+            FwAckLateEffect::Active {
+                observed: 9,
+                reports: 4,
+                window_s: FW_ACK_LATE_WINDOW.as_secs(),
+            }
+        );
+
+        // Healthy reporting starts at 150s; a gap > MAX_GAP must not count towards recovery.
+        assert_eq!(step("e3", "b1", 19, 150), FwAckLateEffect::None);
+        // 400s gap (> 90s): baseline resets, recovery must NOT trigger.
+        assert_eq!(step("e3", "b1", 19, 550), FwAckLateEffect::None);
+        // First continuous healthy interval starts recovery at 580s; still not recovered at 850s.
+        assert_eq!(step("e3", "b1", 19, 580), FwAckLateEffect::None);
+        for s in (610..=850).step_by(30) {
+            assert_eq!(step("e3", "b1", 19, s), FwAckLateEffect::None, "t={s}");
+        }
+        // At 880s (300s of continuous healthy reporting since 580s), resolves.
+        assert_eq!(step("e3", "b1", 19, 880), FwAckLateEffect::Resolve);
+    }
+
+    #[test]
+    fn fw_ack_late_tracker_resets_baseline_on_boot_change_regression_and_gap() {
+        let tracker = FwAckLateTracker::default();
+        let t0 = tokio::time::Instant::now();
+        let step = |edge: &str, boot: &str, count: u64, secs: u64| {
+            let (next, fx) = tracker.stage(edge, boot, count, t0 + Duration::from_secs(secs));
+            tracker.commit(edge, next);
+            fx
+        };
+
+        // Two late intervals, then a boot change resets the baseline.
+        assert_eq!(step("e1", "b1", 0, 0), FwAckLateEffect::None);
+        assert_eq!(step("e1", "b1", 3, 30), FwAckLateEffect::None);
+        assert_eq!(step("e1", "b1", 6, 60), FwAckLateEffect::None);
+        assert_eq!(step("e1", "b2", 20, 90), FwAckLateEffect::None);
+        assert_eq!(step("e1", "b2", 25, 120), FwAckLateEffect::None);
+
+        // Counter regression resets the baseline.
+        assert_eq!(step("e2", "b1", 50, 0), FwAckLateEffect::None);
+        assert_eq!(step("e2", "b1", 53, 30), FwAckLateEffect::None);
+        assert_eq!(step("e2", "b1", 56, 60), FwAckLateEffect::None);
+        assert_eq!(step("e2", "b1", 2, 90), FwAckLateEffect::None);
+        assert_eq!(step("e2", "b1", 10, 120), FwAckLateEffect::None);
+
+        // Reporting gap (> 90s) clears earlier samples and must not raise even if the counter
+        // jumped during the gap or increased once right after it.
+        assert_eq!(step("e3", "b1", 0, 0), FwAckLateEffect::None);
+        assert_eq!(step("e3", "b1", 3, 30), FwAckLateEffect::None);
+        assert_eq!(step("e3", "b1", 6, 60), FwAckLateEffect::None);
+        assert_eq!(step("e3", "b1", 50, 180), FwAckLateEffect::None);
+        assert_eq!(step("e3", "b1", 55, 210), FwAckLateEffect::None);
+
+        // Closely spaced early heartbeats within one interval (< 30s span) do not prematurely trip.
+        assert_eq!(step("e4", "b1", 0, 0), FwAckLateEffect::None);
+        assert_eq!(step("e4", "b1", 2, 1), FwAckLateEffect::None);
+        assert_eq!(step("e4", "b1", 4, 2), FwAckLateEffect::None);
+        assert_eq!(step("e4", "b1", 6, 3), FwAckLateEffect::None);
     }
 }

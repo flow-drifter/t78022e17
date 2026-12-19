@@ -164,9 +164,20 @@ pub struct Schema {
 /// unchanged full profile browser lists (#934); `bundles.suricata_rules` enables generated
 /// Suricata 8.0.7+ dataset rulesets per block or allow bundle, with persistent SID blocks in
 /// `suricata_sid_blocks` and published archive metadata in `suricata_lists` (#940).
+/// Version 62: `edge_keys` stores both hybrid public keys (`x25519_public`, `mlkem768_public`)
+/// for the v2 X25519 + ML-KEM-768 secrets envelope (decision record 0131).
+/// Version 63: a bundle a feed trial created records the profile it was made for
+/// (`bundles.trial_profile`, #664).
+/// Version 64: `edge_grants.link` stores the blocked query's ingress link index (#751).
+/// Version 65: `feed_store.last_changed_run` tracks the newest run that changed a feed's entries
+/// so no-change runs do not trigger bundle rebuilds (#955).
+/// Version 66: `unifi_controllers.multi_site_refused` records multi-site write refusal across
+/// pruning and failures (#768); `unifi_reads.seq` orders and prunes reads by arrival sequence
+/// (#748); `unifi_edge_state` records the edge's applied lease identity (`applied_observed_at`,
+/// `applied_expires_at`, `applied_read_id`) (#748, #809).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 61,
+    version: 66,
     sql: CORE_SQL,
 };
 
@@ -731,7 +742,9 @@ CREATE TABLE manual_files (
 ) STRICT;
 
 -- incarnation: drawn when the row is created and kept while it is edited, so a build tells a
--- bundle deleted and created again with its id from the one it read (#168).
+-- bundle deleted and created again with its id from the one it read (#168). trial_profile: the
+-- profile whose feed trial created the bundle (#664); ending that trial deletes it, or clears
+-- this when something else names it.
 CREATE TABLE bundles (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -741,7 +754,8 @@ CREATE TABLE bundles (
     hot_max_mib INTEGER,
     description TEXT NOT NULL DEFAULT '',
     suricata_rules INTEGER NOT NULL DEFAULT 0,
-    incarnation INTEGER NOT NULL DEFAULT (random())
+    incarnation INTEGER NOT NULL DEFAULT (random()),
+    trial_profile TEXT
 ) STRICT;
 
 -- position keeps the bundle definition's feed order.
@@ -875,6 +889,7 @@ CREATE TABLE feed_store (
     origin_id TEXT NOT NULL,
     first_run INTEGER NOT NULL DEFAULT 0,
     head_run INTEGER NOT NULL DEFAULT 0,
+    last_changed_run INTEGER NOT NULL DEFAULT 0,
     floor_run INTEGER NOT NULL DEFAULT 0,
     closed_run INTEGER,
     open_entries INTEGER NOT NULL DEFAULT 0,
@@ -1184,12 +1199,13 @@ CREATE TABLE edge_envelopes (
 ) STRICT;
 CREATE INDEX edge_envelopes_edge ON edge_envelopes(edge_id, created_at);
 
--- The secrets key each edge reported over its authenticated session (decision record 0131):
--- the public half core seals that edge's envelopes to.
+-- The hybrid secrets key each edge reported over its authenticated session (decision record 0131):
+-- the X25519 and ML-KEM-768 public keys core seals that edge's envelopes to.
 CREATE TABLE edge_keys (
     edge_id TEXT PRIMARY KEY,
     key_id TEXT NOT NULL,
-    public_key TEXT NOT NULL,
+    x25519_public TEXT NOT NULL,
+    mlkem768_public TEXT NOT NULL,
     enrolled_at TEXT NOT NULL
 ) STRICT;
 
@@ -1358,6 +1374,7 @@ CREATE TABLE edge_grants (
     grant_id TEXT NOT NULL,
     record_id TEXT NOT NULL,
     client TEXT NOT NULL,
+    link INTEGER,
     device TEXT,
     target TEXT NOT NULL,
     subdomains INTEGER NOT NULL,
@@ -2215,13 +2232,17 @@ CREATE TABLE unifi_controllers (
     -- The refresh core asks the edge for while it reports an assignment conflict (at most one new
     -- id per unifi::CONFLICT_REFRESH_S), and when it was set.
     refresh_id TEXT,
-    refresh_at TEXT
+    refresh_at TEXT,
+    -- Set when a read of this generation reports more than one site; cleared only by an accepted
+    -- complete read of a supported single-site controller (or when the controller changes).
+    multi_site_refused INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
--- The controller reads the edges sent: each edge's newest, and each a snapshot rests
--- on, are kept. observed_at is the edge's time, never later than received_at.
+-- The controller reads the edges sent: each edge's newest by arrival sequence (`seq`), and each a
+-- snapshot rests on, are kept. observed_at is the edge's time, never later than received_at.
 CREATE TABLE unifi_reads (
-    read_id TEXT PRIMARY KEY,
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    read_id TEXT NOT NULL UNIQUE,
     edge_id TEXT NOT NULL,
     started_at TEXT NOT NULL,
     observed_at TEXT NOT NULL,
@@ -2238,7 +2259,8 @@ CREATE TABLE unifi_reads (
     error_detail TEXT
 ) STRICT;
 CREATE INDEX unifi_reads_received ON unifi_reads(received_at);
-CREATE INDEX unifi_reads_edge ON unifi_reads(edge_id, complete, received_at);
+CREATE INDEX unifi_reads_edge_seq ON unifi_reads(edge_id, seq);
+CREATE INDEX unifi_reads_edge ON unifi_reads(edge_id, complete, seq);
 
 -- Each edge's last complete read of its controller's site: the snapshot its
 -- assignment is built from. body_json is the site's lists as read (`unifi::SiteInventory`).
@@ -2311,6 +2333,9 @@ CREATE TABLE unifi_edge_state (
     observed_at TEXT,
     issued_at TEXT,
     applied_id TEXT,
+    applied_observed_at INTEGER,
+    applied_expires_at INTEGER,
+    applied_read_id TEXT,
     applied_at TEXT,
     gateway_id TEXT
 ) STRICT;

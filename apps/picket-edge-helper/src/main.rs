@@ -8,8 +8,6 @@ use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
-use picket_api::diag_relay::{self, Relay};
-use picket_api::helper::DEFAULT_SOCKET;
 use picket_edge_helper::backend::RealBackend;
 use picket_edge_helper::engine::{self, Cmd, Engine};
 use picket_edge_helper::iptables;
@@ -17,13 +15,15 @@ use picket_edge_helper::server::{self, Server, ServerConfig};
 use picket_edge_helper::shared::Shared;
 use picket_edge_helper::watch::{self, LockWatch};
 use picket_edge_helper::{cli, fast, users};
+use picket_helper_api::diag_relay::{self, Relay};
+use picket_helper_api::helper::DEFAULT_SOCKET;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{oneshot, watch as tokio_watch};
 
 #[derive(Parser)]
 #[command(
     name = "picket-edge-helper",
-    version = picket_api::release_version(),
+    version = picket_helper_api::release_version(),
     about = "Picket's ipset and iptables helper"
 )]
 struct Cli {
@@ -76,7 +76,7 @@ enum OnOff {
 }
 
 /// Where `run`'s diagnostic lines go when stderr isn't a terminal: the edge's relay socket, else
-/// stderr (picket_api::diag_relay). Unset for `disable` and `enable`, whose callers read their
+/// stderr (picket_helper_api::diag_relay). Unset for `disable` and `enable`, whose callers read their
 /// stderr, and for a run on a terminal.
 static RELAY: OnceLock<Relay> = OnceLock::new();
 
@@ -168,8 +168,8 @@ fn main() -> ExitCode {
         Command::DnsBypass { state, socket } => control(
             &socket,
             match state {
-                OnOff::On => picket_api::helper::kind::DNS_BYPASS_ON,
-                OnOff::Off => picket_api::helper::kind::DNS_BYPASS_OFF,
+                OnOff::On => picket_helper_api::helper::kind::DNS_BYPASS_ON,
+                OnOff::Off => picket_helper_api::helper::kind::DNS_BYPASS_OFF,
             },
         ),
     };
@@ -185,30 +185,71 @@ fn main() -> ExitCode {
     }
 }
 
-fn control(socket: &Path, what: &str) -> anyhow::Result<()> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let r = rt.block_on(cli::control(socket, what))?;
-    let pending_disable = what == "disable" && !r.pending.is_empty();
-    let state = if pending_disable {
+fn dns_bypass_pending(pending: &[String]) -> bool {
+    pending.iter().any(|p| {
+        p.starts_with("bypass")
+            || p.starts_with("nat4:")
+            || p.starts_with("nat6:")
+            || p.starts_with("save4:")
+            || p.starts_with("save6:")
+            || p.starts_with("restore6:")
+            || p == "persist"
+    })
+}
+
+fn control_verdict(
+    what: &str,
+    r: &picket_helper_api::helper::ApplyResponse,
+) -> (&'static str, &'static str, Option<&'static str>) {
+    let pending_disable = what == picket_helper_api::helper::kind::DISABLE && !r.pending.is_empty();
+    let pending_bypass = matches!(
+        what,
+        picket_helper_api::helper::kind::DNS_BYPASS_ON | picket_helper_api::helper::kind::DNS_BYPASS_OFF
+    ) && dns_bypass_pending(&r.pending);
+    let fw_state = if pending_disable {
         "disable pending"
     } else if r.conditions.helper_disabled {
         "disabled"
     } else {
         "enabled"
     };
+    let bypass_state = if pending_bypass {
+        if r.conditions.dns_bypass {
+            "on pending"
+        } else {
+            "off pending"
+        }
+    } else if r.conditions.dns_bypass {
+        "on"
+    } else {
+        "off"
+    };
+    let err = if pending_disable {
+        Some("Firewall cleanup is unconfirmed. Keep the helper running and retry disable.")
+    } else if pending_bypass {
+        Some("DNS bypass change is unconfirmed. Keep the helper running and retry dns-bypass.")
+    } else {
+        None
+    };
+    (fw_state, bypass_state, err)
+}
+
+fn control(socket: &Path, what: &str) -> anyhow::Result<()> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let r = rt.block_on(cli::control(socket, what))?;
+    let (state, bypass_state, err) = control_verdict(what, &r);
     println!(
-        "firewall {state}; dns bypass {}; rules_ok={}",
-        if r.conditions.dns_bypass { "on" } else { "off" },
+        "firewall {state}; dns bypass {bypass_state}; rules_ok={}",
         r.rules_ok
     );
     if !r.pending.is_empty() {
         println!("pending (retried every 2 s): {}", r.pending.join(", "));
     }
     println!("{}", serde_json::to_string_pretty(&r.conditions)?);
-    if pending_disable {
-        bail!("Firewall cleanup is unconfirmed. Keep the helper running and retry disable.");
+    if let Some(msg) = err {
+        bail!("{msg}");
     }
     Ok(())
 }
@@ -428,7 +469,45 @@ mod tests {
         assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
         assert_eq!(
             err.to_string(),
-            format!("picket-edge-helper {}\n", picket_api::release_version())
+            format!("picket-edge-helper {}\n", picket_helper_api::release_version())
         );
+    }
+
+    #[test]
+    fn dns_bypass_control_verdict_errors_when_bypass_or_nat_work_is_pending() {
+        use picket_helper_api::helper::{ApplyResponse, Conditions, kind};
+        let resp = |dns_bypass: bool, pending: &[&str]| ApplyResponse {
+            ok: true,
+            rules_ok: true,
+            pending: pending.iter().map(|s| (*s).to_string()).collect(),
+            conditions: Conditions {
+                dns_bypass,
+                ..Default::default()
+            },
+        };
+        for tag in [
+            "bypass4:lock_timeout",
+            "bypass_filter6:unconfirmed",
+            "nat4:exec_timeout",
+            "nat6:lock_timeout",
+            "save6:exec_timeout",
+            "restore6:lock_timeout",
+            "persist",
+        ] {
+            let (_, bypass_state, err) = control_verdict(kind::DNS_BYPASS_ON, &resp(true, &[tag]));
+            assert_eq!(bypass_state, "on pending", "{tag}");
+            assert!(err.is_some(), "expected error for {tag}");
+            let (_, bypass_state, err) = control_verdict(kind::DNS_BYPASS_OFF, &resp(false, &[tag]));
+            assert_eq!(bypass_state, "off pending", "{tag}");
+            assert!(err.is_some(), "expected error for {tag}");
+        }
+        // Clean completion or unrelated pending work (e.g. address read) confirms dns-bypass.
+        let (_, bypass_state, err) = control_verdict(kind::DNS_BYPASS_ON, &resp(true, &[]));
+        assert_eq!(bypass_state, "on");
+        assert!(err.is_none());
+        let (_, bypass_state, err) =
+            control_verdict(kind::DNS_BYPASS_OFF, &resp(false, &["addresses:exec_timeout"]));
+        assert_eq!(bypass_state, "off");
+        assert!(err.is_none());
     }
 }

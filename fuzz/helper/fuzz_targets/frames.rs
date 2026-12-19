@@ -32,7 +32,7 @@ fn check(f: &[u8]) {
             for e in &r.entries {
                 if let Ok(op) = to_op(e, true) {
                     let t = op.timeout.unwrap();
-                    assert!((1..=picket_api::helper::MAX_TIMEOUT_S).contains(&t));
+                    assert!((1..=picket_helper_api::helper::MAX_TIMEOUT_S).contains(&t));
                 }
             }
         }

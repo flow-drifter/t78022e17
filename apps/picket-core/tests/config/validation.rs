@@ -200,6 +200,35 @@ fn trial_bundles() {
         ),
         "trial_in_sync_scope",
     );
+
+    // At most MAX_TRIAL_BUNDLES (64), matching what trial analysis checks.
+    let max = picket_core::logs::trial::MAX_TRIAL_BUNDLES;
+    let mut trial_ids = Vec::with_capacity(max + 1);
+    for i in 0..=max {
+        let id = format!("trial-b-{i}");
+        c.ok(EntityKind::Bundle, bundle(&id, "block", "adult-feed"));
+        trial_ids.push(id);
+    }
+    c.ok(
+        EntityKind::Profile,
+        json!({"id": "many-trials", "name": "Many trials", "trial_bundles": &trial_ids[..max]}),
+    );
+    let err = c
+        .update(
+            EntityKind::Profile,
+            "many-trials",
+            json!({"name": "Many trials", "trial_bundles": &trial_ids}),
+        )
+        .unwrap_err();
+    match err {
+        CoreError::Validation(issues) => assert!(
+            issues
+                .iter()
+                .any(|i| i.code == "too_many" && i.field.as_deref() == Some("trial_bundles")),
+            "expected too_many on trial_bundles, got {issues:?}"
+        ),
+        other => panic!("expected Validation, got {other:?}"),
+    }
 }
 
 #[test]

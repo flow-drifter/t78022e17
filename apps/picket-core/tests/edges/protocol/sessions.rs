@@ -157,6 +157,322 @@ async fn a_replacement_needs_its_own_hello_for_an_install() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn key_replacement_with_sync_provider_separates_retained_policy_in_preview() {
+    use picket_core::edges::{publish::HeldReason, status};
+
+    let (c, _dir, _) = super::super::release::core_with_releases(&[picket_api::VERSION]).await;
+    c.state
+        .config
+        .apply(
+            EntityKind::LookupProvider,
+            Op::Create(json!({
+                "id": "sync-lp",
+                "name": "Sync lookup",
+                "module": "http_json",
+                "config": {
+                    "url": "https://lookup.example/{domain}",
+                    "verdict": {"path": "$.risk", "block_if": ">= 7"}
+                },
+                "recheck": {"enabled": false}
+            })),
+            Actor::cli(),
+            None,
+        )
+        .await
+        .unwrap();
+    c.state
+        .config
+        .apply(
+            EntityKind::Profile,
+            Op::Create(json!({
+                "id": "kids",
+                "name": "Kids",
+                "lookup_providers": [{"provider": "sync-lp", "timing": "before_answer"}]
+            })),
+            Actor::cli(),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let old = FakeEdge::registered(&c, "edge-sync").await;
+    let (_ws_old, _) = old.session(hello("original")).await;
+    common::settled(&c).await;
+    let publisher = &c.state.edges.publisher;
+    publisher.render(&c.state, None).await.unwrap();
+
+    let preview_path = format!("/edges/{}/config", old.id);
+    let preview = || {
+        let c = &c;
+        let path = preview_path.clone();
+        async move {
+            let (code, body) = common::bundles::get(c, &path).await;
+            assert_eq!(code, reqwest::StatusCode::OK);
+            body
+        }
+    };
+    let pin_count = || {
+        let db = c.state.db.clone();
+        let id = old.id.clone();
+        async move {
+            db.read(move |conn| {
+                let pins: i64 =
+                    conn.query_row("SELECT count(*) FROM edge_pins WHERE edge_id = ?1", [&id], |r| {
+                        r.get(0)
+                    })?;
+                let max_seq: Option<i64> = conn.query_row(
+                    "SELECT max(served_seq) FROM edge_pins WHERE edge_id = ?1",
+                    [&id],
+                    |r| r.get(0),
+                )?;
+                Ok::<_, anyhow::Error>((pins, max_seq))
+            })
+            .await
+            .unwrap()
+        }
+    };
+
+    let (code, old_etag, old_manifest) = old.manifest(None).await;
+    assert_eq!(code, 200);
+    let old_preview = preview().await;
+    assert_eq!(old_preview["id"], old_manifest["config"]);
+    assert_eq!(old_preview["manifest_id"].as_str(), old_etag.as_deref());
+    assert_eq!(old_preview["manifest"], old_manifest);
+    assert_eq!(old_preview["manifest"]["release"]["version"], picket_api::VERSION);
+    assert!(old_preview["retained"].is_null(), "{old_preview}");
+    assert!(old_preview["held"].is_null(), "{old_preview}");
+    let retained_expected = json!({
+        "id": old_preview["id"],
+        "published_at": old_preview["published_at"],
+        "config": old_preview["config"],
+    });
+
+    // Replace A's key with B's and render before B reports its modules: the missing module holds
+    // the policy, B receives an update-only response with no release offer, and the preview keeps
+    // A's retained config separate from B's response manifest and ETag.
+    let new = FakeEdge::new(&c, "edge-sync");
+    replace_key(&c, &old.id, &new.fingerprint).await;
+    publisher.render(&c.state, None).await.unwrap();
+
+    let pins_before = pin_count().await;
+    let held_preview = preview().await;
+    assert_eq!(
+        pin_count().await,
+        pins_before,
+        "preview during missing-module hold must not pin"
+    );
+    assert!(held_preview["id"].is_null(), "{held_preview}");
+    assert!(held_preview["published_at"].is_null(), "{held_preview}");
+    assert!(held_preview["config"].is_null(), "{held_preview}");
+    assert!(held_preview["manifest"]["config"].is_null(), "{held_preview}");
+    assert!(held_preview["manifest"]["release"].is_null(), "{held_preview}");
+    assert!(
+        held_preview["manifest"]["requests"]["install_now"].is_null(),
+        "{held_preview}"
+    );
+    assert_eq!(held_preview["retained"], retained_expected);
+    assert_eq!(held_preview["held"]["reason"], "missing_module");
+    assert_eq!(
+        publisher.current(&old.id).unwrap().config_id,
+        retained_expected["id"],
+        "retained policy remains available for recovery"
+    );
+
+    let held_status = status::view(&c.state, &old.id).await.unwrap();
+    assert_eq!(held_status.config_held.unwrap().reason, HeldReason::MissingModule);
+    assert!(held_status.release.is_none() && held_status.release_state.offered.is_none());
+
+    let (code, b_etag, b_manifest) = new.manifest(None).await;
+    assert_eq!(code, 200);
+    assert_eq!(held_preview["manifest_id"].as_str(), b_etag.as_deref());
+    assert_eq!(held_preview["manifest"], b_manifest);
+
+    // Once B sends a hello without the required module, B gets its own release offer in an
+    // update-only response while the retained policy remains separate and held.
+    let mut without_mod = hello("b-no-mod");
+    without_mod["lookup_modules"] = json!([]);
+    let (ws_without, _) = new.session(without_mod).await;
+    publisher.render(&c.state, None).await.unwrap();
+    let offer_preview = preview().await;
+    let (code, offer_etag, offer_manifest) = new.manifest(b_etag.as_deref()).await;
+    assert_eq!(code, 200);
+    assert!(offer_preview["id"].is_null(), "{offer_preview}");
+    assert!(offer_preview["manifest"]["config"].is_null(), "{offer_preview}");
+    assert_eq!(
+        offer_preview["manifest"]["release"]["version"],
+        picket_api::VERSION
+    );
+    assert_eq!(offer_preview["retained"], retained_expected);
+    assert_eq!(offer_preview["held"]["reason"], "missing_module");
+    assert_eq!(offer_preview["manifest_id"].as_str(), offer_etag.as_deref());
+    assert_eq!(offer_preview["manifest"], offer_manifest);
+    let offer_status = status::view(&c.state, &old.id).await.unwrap();
+    assert_eq!(
+        offer_status.config_held.unwrap().reason,
+        HeldReason::MissingModule
+    );
+    assert_eq!(
+        offer_status.release.as_ref().unwrap()["version"],
+        picket_api::VERSION
+    );
+    drop(ws_without);
+
+    // Once B reports support for the lookup module, the retained policy recovers into the active
+    // response and `retained` / `held` clear.
+    let (_ws_with, _) = new.session(hello("b-supported")).await;
+    publisher.render(&c.state, None).await.unwrap();
+    let recovered_preview = preview().await;
+    let (code, recovered_etag, recovered_manifest) = new.manifest(offer_etag.as_deref()).await;
+    assert_eq!(code, 200);
+    assert_eq!(recovered_preview["id"], retained_expected["id"]);
+    assert_eq!(
+        recovered_preview["published_at"],
+        retained_expected["published_at"]
+    );
+    assert_eq!(recovered_preview["config"], retained_expected["config"]);
+    assert!(recovered_preview["retained"].is_null(), "{recovered_preview}");
+    assert!(recovered_preview["held"].is_null(), "{recovered_preview}");
+    assert_eq!(
+        recovered_preview["manifest_id"].as_str(),
+        recovered_etag.as_deref()
+    );
+    assert_eq!(recovered_preview["manifest"], recovered_manifest);
+    assert_eq!(
+        recovered_preview["manifest"]["release"]["version"],
+        picket_api::VERSION
+    );
+    let recovered_status = status::view(&c.state, &old.id).await.unwrap();
+    assert!(recovered_status.config_held.is_none());
+    assert_eq!(
+        recovered_status.release.as_ref().unwrap()["version"],
+        picket_api::VERSION
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn on_demand_refresh_bounds_retries_after_failure_and_recovers_in_background() {
+    use picket_core::edges::{publish::RETRY_AFTER, status};
+
+    let time = picket_core::clock::ManualTime::new();
+    let c = common::start_core_at(plain(), &time).await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let b = FakeEdge::registered(&c, "edge-b").await;
+    let bystander = FakeEdge::registered(&c, "edge-c").await;
+    common::settled(&c).await;
+
+    let inject_bad_request = |edge_id: &str| {
+        let db = c.state.db.clone();
+        let edge = edge_id.to_owned();
+        async move {
+            db.write(move |conn| {
+                conn.execute(
+                    "INSERT INTO edge_requests(edge_id, kind, request_id, requested_at)
+                     VALUES (?1, 'flush_dns', CAST(x'ff' AS TEXT), ?2)",
+                    [edge, picket_core::clock::host_now_ts()],
+                )?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        }
+    };
+    let clear_bad_request = |edge_id: &str| {
+        let db = c.state.db.clone();
+        let edge = edge_id.to_owned();
+        async move {
+            db.write(move |conn| {
+                conn.execute("DELETE FROM edge_requests WHERE edge_id = ?1", [edge])?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        }
+    };
+
+    // Inject a persistent per-edge render failure on `a`, commit a config change for all edges,
+    // and replace both `a`'s and `b`'s keys.
+    inject_bad_request(&a.id).await;
+    add_profile(&c, "while-a-fails").await;
+    let a2 = FakeEdge::new(&c, "edge-a");
+    let b2 = FakeEdge::new(&c, "edge-b");
+    replace_key(&c, &a.id, &a2.fingerprint).await;
+    replace_key(&c, &b.id, &b2.fingerprint).await;
+
+    // Concurrent fetches on failing `a2` never expose `a`'s previous-key decision and do not
+    // prevent prompt publication on valid replacement `b2`.
+    let (a2_results, b2_res) = tokio::join!(
+        futures_util::future::join_all((0..8).map(|_| a2.manifest(None))),
+        b2.manifest(None),
+    );
+    for (code, _, _) in &a2_results {
+        assert_eq!(*code, 500, "failing replacement must not serve stale decision");
+    }
+    assert_eq!(b2_res.0, 200, "healthy replacement's first fetch stays prompt");
+    assert!(b2_res.2["config"].is_string(), "{}", b2_res.2);
+    assert!(
+        a.http.get(a.url(&a.config_path())).send().await.is_err(),
+        "replaced key remains rejected"
+    );
+    let (code, preview) = common::bundles::get(&c, &format!("/edges/{}/config", a.id)).await;
+    assert_eq!(code, reqwest::StatusCode::OK);
+    assert!(
+        preview["manifest"].is_null() && preview["id"].is_null(),
+        "previous-key decision stays hidden from preview: {preview}"
+    );
+
+    // Wait for the background publisher to complete its debounced pass and publish the profile
+    // change to `bystander` while `a2` is still failing.
+    assert!(
+        eventually(|| async {
+            c.state
+                .edges
+                .publisher
+                .current(&bystander.id)
+                .is_some_and(|p| p.config.profiles.contains_key("while-a-fails"))
+        })
+        .await,
+        "healthy edge publishes through background loop while `a` fails"
+    );
+    // Clear the underlying failure while manual time has not moved: an immediate fetch stays in
+    // backoff instead of running another on-demand render right away.
+    clear_bad_request(&a.id).await;
+    assert_eq!(
+        a2.manifest(None).await.0,
+        500,
+        "on-demand refresh must stay bounded during the failure cooldown"
+    );
+
+    // Advance manual time so the background publisher retries and recovers `a2` without a restart
+    // or manual `publisher.render()` call.
+    assert!(
+        eventually(|| async {
+            if status::view(&c.state, &a.id).await.unwrap().config.is_some() {
+                return true;
+            }
+            time.advance(RETRY_AFTER);
+            false
+        })
+        .await,
+        "background publisher recovers `a2` once the error clears"
+    );
+    let (code, _, cfg) = a2.config(None).await;
+    assert_eq!(code, 200);
+    assert!(cfg["profiles"]["while-a-fails"].is_object(), "{cfg}");
+
+    // A valid replacement's first fetch is not blocked by the previous key's failure backoff.
+    inject_bad_request(&a.id).await;
+    let a3 = FakeEdge::new(&c, "edge-a");
+    replace_key(&c, &a.id, &a3.fingerprint).await;
+    assert_eq!(a3.manifest(None).await.0, 500);
+    clear_bad_request(&a.id).await;
+    let a4 = FakeEdge::new(&c, "edge-a");
+    replace_key(&c, &a.id, &a4.fingerprint).await;
+    let (code, _, manifest) = a4.manifest(None).await;
+    assert_eq!(code, 200, "fresh replacement key bypasses previous key's backoff");
+    assert!(manifest["config"].is_string(), "{manifest}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replacement_install_survives_a_render_waiting_for_requests() {
     use picket_core::edges::{publish::SharedInputs, render, requests::install_now};
 

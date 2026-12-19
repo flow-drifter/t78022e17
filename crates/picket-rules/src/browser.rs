@@ -745,6 +745,76 @@ pub fn exactly_cancels(canceller: &BrowserRule, rule: &BrowserRule) -> bool {
     }
 }
 
+/// What [`exactly_cancels`] compares, as one value: a canceller's [`BrowserRule::cancel_key`]
+/// is one of a rule's [`BrowserRule::cancelled_by`] keys exactly when it cancels that rule, so
+/// rules filed by those keys are found without comparing them one by one.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum CancelKey {
+    /// A network exception and the blocks it cancels: the pattern and options, `important` aside.
+    Exception(String, Vec<String>),
+    /// A `$badfilter` and the rules it cancels: their exception flag, pattern and options (the
+    /// canceller's `badfilter` aside).
+    Badfilter(bool, String, Vec<String>),
+    /// A cosmetic exception without domains and the blocks it cancels: kind and selector.
+    Cosmetic(Kind, String),
+    /// A cosmetic exception with domains and the blocks it cancels: also the domains.
+    CosmeticOn(Kind, String, Vec<CosmeticDomain>),
+}
+
+impl BrowserRule {
+    /// What this exception or `$badfilter` rule cancels exactly ([`CancelKey`]); `None` for
+    /// other rules.
+    pub fn cancel_key(&self) -> Option<CancelKey> {
+        match self {
+            BrowserRule::Network(n) if n.is_badfilter() => Some(CancelKey::Badfilter(
+                n.exception,
+                n.pattern.clone(),
+                n.option_set(&["badfilter"]),
+            )),
+            BrowserRule::Network(n) if n.exception => Some(CancelKey::Exception(
+                n.pattern.clone(),
+                n.option_set(&["important"]),
+            )),
+            BrowserRule::Cosmetic(c) if c.exception => Some(if c.domains.is_empty() {
+                CancelKey::Cosmetic(c.kind, c.comparable_body())
+            } else {
+                CancelKey::CosmeticOn(c.kind, c.comparable_body(), c.domains.clone())
+            }),
+            BrowserRule::Network(_) | BrowserRule::Cosmetic(_) => None,
+        }
+    }
+
+    /// The keys of the rules that cancel this one exactly ([`CancelKey`]).
+    pub fn cancelled_by(&self) -> Vec<CancelKey> {
+        match self {
+            BrowserRule::Network(n) if n.is_badfilter() => Vec::new(),
+            BrowserRule::Network(n) => {
+                let mut keys = vec![CancelKey::Badfilter(
+                    n.exception,
+                    n.pattern.clone(),
+                    n.option_set(&[]),
+                )];
+                if !n.exception {
+                    keys.push(CancelKey::Exception(
+                        n.pattern.clone(),
+                        n.option_set(&["important"]),
+                    ));
+                }
+                keys
+            }
+            BrowserRule::Cosmetic(c) if c.exception => Vec::new(),
+            BrowserRule::Cosmetic(c) => {
+                let body = c.comparable_body();
+                let mut keys = vec![CancelKey::Cosmetic(c.kind, body.clone())];
+                if !c.domains.is_empty() {
+                    keys.push(CancelKey::CosmeticOn(c.kind, body, c.domains.clone()));
+                }
+                keys
+            }
+        }
+    }
+}
+
 /// How an allow bundle writes one of its `browser` rules (bundles.md §8 "Allow bundles").
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AllowConversion {

@@ -35,7 +35,7 @@ use std::io::{self, Read};
 use std::net::IpAddr;
 use std::time::Duration;
 
-use picket_api::helper::{IfName, MAX_TIMEOUT_S, sets};
+use picket_helper_api::helper::{IfName, MAX_TIMEOUT_S, sets};
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
 use crate::backend::{Backend, SetOp, kernel_set};

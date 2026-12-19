@@ -386,7 +386,7 @@ fn a_capture_failure_leaves_a_retained_downgrade_in_place() {
     w.release("1.4.0", None);
     w.pending("1.4.0", Some("rollback"), true);
     // The installed unit exceeds the snapshot reader's size bound.
-    let oversized = w.real("/etc/systemd/system/picket-extra.service");
+    let oversized = w.real("/etc/systemd/system/picket-edge-extra.service");
     std::fs::File::create(&oversized)
         .unwrap()
         .set_len(1024 * 1024 + 1)
@@ -575,7 +575,7 @@ fn readiness_timeout_rolls_back() {
             "systemctl reenable picket-edge.service",
             "systemctl restart picket-edge-helper.service",
             "systemctl restart picket-edge.service",
-            "systemctl restart picket-accounts.service",
+            "systemctl restart picket-edge-accounts.service",
             "systemctl restart picket-edge-update.path",
         ]
     );
@@ -614,7 +614,7 @@ fn an_edge_refusing_an_incompatible_helper_never_reads_ready_and_rolls_back() {
             "systemctl reenable picket-edge.service",
             "systemctl restart picket-edge-helper.service",
             "systemctl restart picket-edge.service",
-            "systemctl restart picket-accounts.service",
+            "systemctl restart picket-edge-accounts.service",
             "systemctl restart picket-edge-update.path",
         ],
         "the rollback path"
@@ -837,6 +837,11 @@ fn update_preserves_picket_unifi_guard_units() {
         "picket-unifi-guard-check.timer",
         "[Timer]\nOnUnitActiveSec=10min\n[Install]\nWantedBy=timers.target\n",
     );
+    w.write_unit(
+        "picket-relay.service",
+        "[Service]\nExecStart=/usr/bin/picket-relay\n[Install]\nWantedBy=multi-user.target\n",
+    );
+    w.write_unit("picket-accounts.service", "[Service]\nExecStart=/usr/bin/true\n");
     w.sys.systemctl(&["daemon-reload"]).unwrap();
     w.sys
         .systemctl(&["enable", "picket-unifi-guard.service"])
@@ -848,6 +853,8 @@ fn update_preserves_picket_unifi_guard_units() {
     w.sys
         .systemctl(&["start", "picket-unifi-guard-check.timer"])
         .unwrap();
+    w.sys.systemctl(&["enable", "picket-relay.service"]).unwrap();
+    w.sys.systemctl(&["start", "picket-relay.service"]).unwrap();
     w.sys.clear_calls();
 
     let units = reshaped_units(&w);
@@ -859,11 +866,16 @@ fn update_preserves_picket_unifi_guard_units() {
     assert!(w.exists("/etc/systemd/system/picket-unifi-guard.service"));
     assert!(w.exists("/etc/systemd/system/picket-unifi-guard-check.service"));
     assert!(w.exists("/etc/systemd/system/picket-unifi-guard-check.timer"));
+    assert!(w.exists("/etc/systemd/system/picket-relay.service"));
+    assert!(w.exists("/etc/systemd/system/picket-accounts.service"));
     assert_eq!(w.sys.state("picket-unifi-guard.service"), "active");
     assert_eq!(w.sys.state("picket-unifi-guard-check.timer"), "active");
+    assert_eq!(w.sys.state("picket-relay.service"), "active");
     assert!(
-        !w.sys.calls().iter().any(|c| c.contains("picket-unifi-guard")),
-        "edge update must never touch picket-unifi-guard units: {:?}",
+        !w.sys.calls().iter().any(|c| c.contains("picket-unifi-guard")
+            || c.contains("picket-relay")
+            || c.contains("picket-accounts")),
+        "edge update must never touch sibling picket-* units: {:?}",
         w.sys.calls()
     );
 }
@@ -1718,4 +1730,45 @@ fn a_slow_failing_run_is_not_cut_short_by_systemd() {
         ["infinity"],
         "systemd would kill a run that takes {took:?}"
     );
+}
+
+/// #721: A failed rollback step can leave the snapshot behind after the first trigger retires.
+/// When a later request wakes recovery (restarting the edge and losing the waiting sender), its
+/// staging failure must preserve the earlier rollback result with its stable result_id rather
+/// than overwriting it.
+#[test]
+fn a_staging_failure_after_rollback_recovery_preserves_the_original_rollback_result() {
+    let w = installed();
+    w.sys.st.borrow_mut().ready = Ready::Except(vec!["1.5.0".into()]);
+    // Fail unit reenable during rollback while edge/helper still restart, so the snapshot stays
+    // behind after the first trigger retires.
+    w.sys.fail("systemctl reenable picket-edge.service", 4);
+    w.release("1.5.0", None);
+    w.pending("1.5.0", Some("req-1"), false);
+    let rollback = failed(&w, stage::ROLLBACK);
+    assert_eq!(rollback.request_id.as_deref(), Some("req-1"));
+    assert_eq!(rollback.version, "1.5.0");
+    assert!(rollback.transfer_id.is_some());
+    assert!(!w.pending_path().exists(), "first trigger retired");
+    assert!(w.snapshot_exists(), "snapshot kept for recovery");
+
+    // A second request arrives before the edge imports the rollback result. Recovery succeeds,
+    // restarts the edge, and the waiting request then fails at stage because its sender is gone.
+    w.release("1.6.0", None);
+    w.sys.st.borrow_mut().payloads.clear();
+    w.pending("1.6.0", Some("req-2"), false);
+    let staged = failed(&w, stage::STAGE);
+    assert_eq!(staged.request_id.as_deref(), Some("req-2"));
+    assert_eq!(staged.version, "1.6.0");
+    assert_ne!(staged.result_id, rollback.result_id);
+    assert_ne!(staged.transfer_id, rollback.transfer_id);
+    assert!(!w.snapshot_exists());
+    assert!(!w.pending_path().exists());
+    assert_eq!(w.current().as_deref(), Some("1.4.0"));
+    assert_eq!(w.results(), vec![rollback.clone(), staged.clone()]);
+
+    // Replaying req-1 is still recognized as duplicate even though staged (req-2) is latest.
+    w.pending("1.5.0", Some("req-1"), false);
+    assert_eq!(w.update(), RunEnd::Duplicate);
+    assert_eq!(w.results(), vec![rollback, staged]);
 }

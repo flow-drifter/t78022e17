@@ -23,28 +23,12 @@ const T: Duration = Duration::from_secs(30);
 const WAN: &str = "UBIOS_LAN_WAN_USER";
 
 fn tuning(d: &Dirs, socket: PathBuf) -> Tuning {
-    let mut t = Tuning {
-        clock: Some(picket_edge::clock::Clock::fixed(true)),
-        update_result: Some(d.data.join("no-update-result.json")),
-        service: Some(false),
-        firmware_file: d.data.join("no-such-version-file"),
-        ..Default::default()
-    };
-    picket_edge::testkit::simulate(&mut t);
+    let mut t = crate::support::simulated_tuning(&d.data);
     // Name the simulated LAN link `br0`, which the helper's UniFi filter fixture routes into
     // `UBIOS_LAN_WAN_USER`.
     t.interfaces = Some(picket_edge::dns::interfaces::Interfaces::simulated(
         picket_edge::testkit::link_table("br0"),
     ));
-    t.session.heartbeat = Duration::from_millis(300);
-    t.session.backoff_min = Duration::from_millis(50);
-    t.session.backoff_max = Duration::from_millis(300);
-    t.convergence.retry_min = Duration::from_millis(50);
-    t.convergence.retry_max = Duration::from_millis(300);
-    t.shipper.tick = Duration::from_millis(50);
-    t.shipper.retry_min = Duration::from_millis(20);
-    t.shipper.retry_max = Duration::from_millis(100);
-    t.supervisor.min = Duration::from_millis(20);
     t.firewall.socket = socket;
     t.firewall.reconnect = (Duration::from_millis(50), Duration::from_millis(300));
     t.firewall.unreachable_after = Duration::from_millis(300);
@@ -147,17 +131,27 @@ async fn br0_sets_ready(h: &helperkit::Helper) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn seeding_apply_and_answers_in_the_set_before_the_reply() {
     let h = helperkit::start();
-    // An entry from before this edge started (a helper that kept its rules and sets): seeded
-    // from `dump`.
+    // Pre-seed in monitor mode so `picket4-br0` exists for the pre-seeded entry without
+    // installing `PICKET-FWD` before the edge starts and applies its own `enforce` policy.
     let _: picket_api::helper::ApplyResponse = h
         .call(
             kind::APPLY,
             &serde_json::from_value::<picket_api::helper::ApplyRequest>(
-                json!({"interfaces": [{"name": "br0", "mode": "enforce"}]}),
+                json!({"interfaces": [{"name": "br0", "mode": "monitor"}]}),
             )
             .unwrap(),
         )
         .await;
+    assert!(
+        !h.rules(WAN).iter().any(|x| x.contains("-i br0 -j PICKET-FWD")),
+        "pre-seeding must not install PICKET-FWD before the edge starts: {:#?}",
+        h.rules(WAN)
+    );
+    assert!(
+        h.rules(WAN).iter().any(|x| x.contains("-i br0 -j PICKET-MON")),
+        "pre-seeding should start in monitor mode: {:#?}",
+        h.rules(WAN)
+    );
     let r0: EnsureResponse = h
         .call(
             kind::ENSURE,
@@ -184,10 +178,11 @@ async fn seeding_apply_and_answers_in_the_set_before_the_reply() {
     live(&r, &id).await;
     // `apply` once the config is active: the jump sits above the Block All.
     assert!(
-        wait_until(T, || h
-            .rules(WAN)
-            .iter()
-            .any(|x| x.contains("-i br0 -j PICKET-FWD")))
+        wait_until(T, || {
+            let rules = h.rules(WAN);
+            rules.iter().any(|x| x.contains("-i br0 -j PICKET-FWD"))
+                && !rules.iter().any(|x| x.contains("-i br0 -j PICKET-MON"))
+        })
         .await,
         "{:#?}",
         h.rules(WAN)
@@ -201,12 +196,12 @@ async fn seeding_apply_and_answers_in_the_set_before_the_reply() {
     let m = udp_q(addr(&r), &Q::new("www.example.com", 1)).await;
     assert_eq!(m.rcode, 0);
     assert!(
-        h.has("picket4", Some("127.0.0.1"), "93.184.216.34"),
+        h.has("picket4-br0", Some("127.0.0.1"), "93.184.216.34"),
         "{:?}",
-        h.members("picket4")
+        h.members("picket4-br0")
     );
     let t = h
-        .members("picket4")
+        .members("picket4-br0")
         .into_iter()
         .find(|(a, _, _)| *a == "127.0.0.1".parse::<IpAddr>().unwrap())
         .and_then(|(_, _, t)| t)
@@ -225,9 +220,9 @@ async fn seeding_apply_and_answers_in_the_set_before_the_reply() {
     let m = udp_q(addr(&r), &Q::new("picket.home.arpa", 1)).await;
     assert_eq!(m.ips(), ["198.51.100.9".parse::<IpAddr>().unwrap()]);
     assert!(
-        h.has("picket4", Some("127.0.0.1"), "198.51.100.9"),
+        h.has("picket4-br0", Some("127.0.0.1"), "198.51.100.9"),
         "{:?}",
-        h.members("picket4")
+        h.members("picket4-br0")
     );
     // A heartbeat carries the helper's numbers.
     assert!(
@@ -249,7 +244,7 @@ async fn the_reconcile_deletes_unknown_entries_and_a_recreated_set_is_refilled()
     live(&r, &id).await;
     br0_sets_ready(&h).await;
     let _ = udp_q(addr(&r), &Q::new("www.example.com", 1)).await;
-    assert!(h.has("picket4", Some("127.0.0.1"), "93.184.216.34"));
+    assert!(h.has("picket4-br0", Some("127.0.0.1"), "93.184.216.34"));
     // An entry the edge never asked for: the reconcile deletes it and holds `fw_drift`.
     let _: EnsureResponse = h
         .call(
@@ -266,7 +261,7 @@ async fn the_reconcile_deletes_unknown_entries_and_a_recreated_set_is_refilled()
         )
         .await;
     assert!(
-        wait_until(T, || !h.has("picket4", Some("10.0.0.77"), "5.6.7.8")).await,
+        wait_until(T, || !h.has("picket4-br0", Some("10.0.0.77"), "5.6.7.8")).await,
         "the unknown entry is deleted"
     );
     assert!(
@@ -276,14 +271,14 @@ async fn the_reconcile_deletes_unknown_entries_and_a_recreated_set_is_refilled()
         .await
     );
     assert!(
-        h.has("picket4", Some("127.0.0.1"), "93.184.216.34"),
+        h.has("picket4-br0", Some("127.0.0.1"), "93.184.216.34"),
         "the edge's own entry stays"
     );
     // The set is destroyed behind the helper's back (a reboot-like loss): the helper recreates
     // it empty and reports it; the edge re-sends its live entries.
     h.b.destroy_behind_back("picket4-br0");
     assert!(
-        wait_until(T, || h.has("picket4", Some("127.0.0.1"), "93.184.216.34")).await,
+        wait_until(T, || h.has("picket4-br0", Some("127.0.0.1"), "93.184.216.34")).await,
         "refilled after rules_repaired"
     );
     assert!(
@@ -318,7 +313,7 @@ async fn a_config_without_the_helper_replaces_one_with_it_only_after_an_empty_ap
     assert!(!r.edge.fw.needed());
     // Without the helper nothing is added.
     let _ = udp_q(addr(&r), &Q::new("other.example", 1)).await;
-    assert!(!h.has("picket4", Some("127.0.0.1"), "93.184.216.34"));
+    assert!(!h.has("picket4-br0", Some("127.0.0.1"), "93.184.216.34"));
     r.shutdown().await;
 }
 
@@ -534,14 +529,14 @@ async fn a_confirming_profile_fails_the_query_when_the_entry_cant_be_added() {
     assert!(wait_until(T, || r.edge.fw.state.load().connected).await);
     let m = udp_q(addr(&r), &Q::new("www.example.com", 1)).await;
     assert_eq!((m.rcode, m.ede()), (0, vec![]));
-    assert!(h.has("picket4", Some("127.0.0.1"), "93.184.216.34"));
+    assert!(h.has("picket4-br0", Some("127.0.0.1"), "93.184.216.34"));
     // No room for another entry.
     let room = |n: u32| h.b.st().sets.get_mut("picket4-br0").unwrap().maxelem = n;
-    room(h.members("picket4").len() as u32);
+    room(h.members("picket4-br0").len() as u32);
     let m = udp_q(addr(&r), &Q::new("full.example", 1)).await;
     assert_eq!(m.rcode, 2, "SERVFAIL, not an answer the client couldn't use");
     assert_eq!(m.ede(), vec![(0, "cause=fw_set_full".to_string())]);
-    assert!(!h.has("picket4", Some("127.0.0.1"), "198.51.100.7"));
+    assert!(!h.has("picket4-br0", Some("127.0.0.1"), "198.51.100.7"));
     let snap = r.edge.metrics.snapshot();
     assert_eq!((snap.fw_servfail["set_full"], snap.fw_ack_late), (1, 0));
     assert!(
@@ -569,7 +564,7 @@ async fn a_confirming_profile_fails_the_query_when_the_entry_cant_be_added() {
     room(65_536);
     let m = udp_q(addr(&r), &Q::new("full.example", 1)).await;
     assert_eq!((m.rcode, m.ede()), (0, vec![]));
-    assert!(h.has("picket4", Some("127.0.0.1"), "198.51.100.7"));
+    assert!(h.has("picket4-br0", Some("127.0.0.1"), "198.51.100.7"));
     r.shutdown().await;
 }
 

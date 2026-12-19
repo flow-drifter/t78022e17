@@ -58,23 +58,8 @@ fn dirs() -> Dirs {
 }
 
 fn tuning(d: &Dirs, synced: bool) -> Tuning {
-    let mut t = Tuning {
-        clock: Some(picket_edge::clock::Clock::fixed(synced)),
-        update_result: Some(d.data.join("no-update-result.json")),
-        service: Some(false),
-        firmware_file: d.data.join("no-such-version-file"),
-        ..Default::default()
-    };
-    picket_edge::testkit::simulate(&mut t);
-    t.session.heartbeat = Duration::from_millis(300);
-    t.session.backoff_min = Duration::from_millis(50);
-    t.session.backoff_max = Duration::from_millis(300);
-    t.convergence.retry_min = Duration::from_millis(50);
-    t.convergence.retry_max = Duration::from_millis(300);
-    t.shipper.tick = Duration::from_millis(50);
-    t.shipper.retry_min = Duration::from_millis(20);
-    t.shipper.retry_max = Duration::from_millis(100);
-    t.supervisor.min = Duration::from_millis(20);
+    let mut t = support::simulated_tuning(&d.data);
+    t.clock = Some(picket_edge::clock::Clock::fixed(synced));
     t.bundles.start_retry = Duration::from_millis(200);
     t.bundles.follow_every = Duration::from_millis(500);
     // The tests of single steps see each step's publication (0180); the object-level ones

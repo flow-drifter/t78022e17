@@ -526,7 +526,7 @@ fn policy_addrs(snap: &crate::neighbours::NeighbourMap, key: &DeviceKey, src: Op
     }
     if let Some((ip, l)) = src {
         let ip = ip.to_canonical();
-        if !v.iter().any(|(x, _)| *x == ip) {
+        if !v.iter().any(|&(x, xl)| x == ip && (l.is_none() || xl == l)) {
             v.push((ip, l));
         }
     }
@@ -671,6 +671,7 @@ fn evaluate_allow_policy(
     let Some(mac) = mac else {
         return (src.into_iter().collect(), None);
     };
+    let owned = policy_addrs(snap, key, None);
     let current: Vec<IpAddr> = snap
         .by_mac
         .get(&mac)
@@ -686,8 +687,8 @@ fn evaluate_allow_policy(
         .iter()
         .filter_map(|x| Some((x.parse().ok()?, None)))
         .collect();
-    let gov_addrs: Vec<Scoped> = if !current.is_empty() {
-        policy_addrs(snap, key, None)
+    let gov_addrs: Vec<Scoped> = if !owned.is_empty() {
+        owned
     } else if !listed.is_empty() {
         listed
     } else {
@@ -1056,7 +1057,7 @@ impl Bypass {
         a.expires_at = a.expires_at.min(max_end);
         if a.kind == AllowKind::Dns {
             let others = WireName::from_text(&a.target)
-                .map(|w| self.ring.name_blocks(key, w.wire()))
+                .map(|w| self.ring.name_blocks(key, w.wire(), a.profile.as_deref()))
                 .unwrap_or_default();
             let governing = std::iter::once((a.block_time, a.block_ttl))
                 .chain(others.into_iter().map(|(t, l)| (Some(t), Some(l))))
@@ -1232,6 +1233,14 @@ impl Bypass {
         if let Some(lim) = live_lim_all {
             self.recheck_batch_quotas(edge, text, plans, entries_len, counted, lim, check_now)?;
         }
+        if granted.iter().any(|g| !edge.fw.undo_still_held(&g.undo)) {
+            return Err(Refusal::new(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "the device's address moved while the allow was being granted",
+                fallback_entry,
+            ));
+        }
         Ok(check_now)
     }
 
@@ -1329,9 +1338,9 @@ impl Bypass {
             } else if let Some(bid) = &e.block_id {
                 mine.iter().find(|a| {
                     a.kind == AllowKind::Dns
+                        && block_profile.is_none_or(|p| a.profile.as_deref() == Some(p))
                         && (a.block_id.as_deref() == Some(bid.as_str())
-                            || (block_target.as_deref().is_some_and(|t| a.target == t)
-                                && block_profile.is_none_or(|p| a.profile.as_deref() == Some(p))))
+                            || block_target.as_deref().is_some_and(|t| a.target == t))
                 })
             } else if let Some(ip) = &e.ip {
                 let ip: IpAddr = ip
@@ -1459,9 +1468,9 @@ impl Bypass {
                 // rule) with a longer hold. The one whose hold ends last governs: the check and
                 // the stored countdown (`retry_after_s`) both use it.
                 let others = match (&block, existing) {
-                    (Some(b), _) => self.ring.name_blocks(key, &b.name),
+                    (Some(b), _) => self.ring.name_blocks(key, &b.name, block_profile.as_deref()),
                     (None, Some(x)) => WireName::from_text(&x.target)
-                        .map(|w| self.ring.name_blocks(key, w.wire()))
+                        .map(|w| self.ring.name_blocks(key, w.wire(), block_profile.as_deref()))
                         .unwrap_or_default(),
                     (None, None) => vec![],
                 };
@@ -1910,6 +1919,15 @@ impl Bypass {
         let Some(rt) = active_state.dns.clone() else {
             anyhow::bail!("no config is active");
         };
+        if let Err((why, _)) = edge.assignment.checked_in(
+            active_state.assignment.as_deref(),
+            rt.config.unifi.generation(),
+            active_state.config_version.as_deref(),
+            edge.clock.synced(),
+            crate::assignment::Now::read(),
+        ) {
+            anyhow::bail!("no usable UniFi assignment ({why})");
+        }
         let now = Timestamp::now();
         let all = edge.allows.list();
         let mut out: Vec<(String, String)> = Vec::new();
@@ -1932,14 +1950,15 @@ impl Bypass {
                     continue;
                 }
             };
-            let (_, device, key) = crate::dns::assigned::identity(edge, src, None);
+            let link = g.link.filter(|&l| l != 0);
+            let (_, device, key) = crate::dns::assigned::identity(edge, src, link);
             let name = device.log_name();
             if g.device.as_ref().is_some_and(|d| name.as_ref() != Some(d)) {
                 out.push(refuse("unknown_device"));
                 continue;
             }
             let text = key.text();
-            let addrs = policy_addrs(&edge.neighbours.snapshot(), &key, Some((src, None)));
+            let addrs = policy_addrs(&edge.neighbours.snapshot(), &key, Some((src, link)));
             let gov = governing(edge, &active_state, &rt, &key, &addrs);
             let Ok(profs) = allow_profiles(
                 edge,
@@ -2070,7 +2089,15 @@ impl Bypass {
                 false
             }
         };
-        startup || deferred || helper_deferred
+        let expansion = if !edge.fw.needed() {
+            edge.fw.take_expansion_catch_up();
+            false
+        } else if edge.fw.helper_grant_ready() {
+            edge.fw.take_expansion_catch_up()
+        } else {
+            false
+        };
+        startup || deferred || helper_deferred || expansion
     }
 
     fn next_timeout_retry_deadline(&self, edge: &Edge) -> Option<tokio::time::Instant> {
@@ -2442,7 +2469,8 @@ impl Bypass {
             added_keys: Vec::new(),
         };
         for (addr, keys, capped_end) in newly_granted {
-            let still_owned = post_snap.by_mac.get(&mac).is_some_and(|s| s.contains(&addr));
+            let still_owned = post_snap.by_mac.get(&mac).is_some_and(|s| s.contains(&addr))
+                && edge.fw.keys_held_on_link(mac, &keys, post_snap);
             if !still_owned {
                 invalidated.extend(keys.into_iter().map(|k| (n.device.clone(), k)));
                 continue;
@@ -3217,6 +3245,7 @@ impl Bypass {
             || !edge.dns.interfaces.has_fresh_complete_local_table()
             || self.startup_catch_up.load(Ordering::SeqCst)
             || self.skipped.load(Ordering::SeqCst)
+            || (edge.fw.needed() && edge.fw.has_expansion_catch_up())
         {
             return false;
         }
@@ -3359,6 +3388,7 @@ fn drop_moved_after_write<'a>(edge: &Edge, allows: impl IntoIterator<Item = &'a 
         if a.kind != AllowKind::Ip {
             continue;
         }
+        edge.fw.revoke_moved(&a.device, &allow_keys(a));
         let (kept, moved): (Vec<String>, Vec<String>) = a
             .addresses
             .iter()
@@ -3611,7 +3641,7 @@ impl RecentBlocks for RingHook {
         let hit = self
             .bypass
             .ring
-            .find_name(device, qn.wire())
+            .find_name(device, profile, qn.wire())
             .filter(|e| e.at.elapsed() < Duration::from_secs(e.hold_s()))
             .filter(|_| !self.allowed(device, profile, qn.as_name()));
         let r = if let Some(e) = hit {
@@ -3630,14 +3660,18 @@ impl RecentBlocks for RingHook {
         } else if query.qtype == rtype::PTR
             && let Some(ip) = reverse_ip(&qn.labels().collect::<Vec<_>>())
             && allowable_ip(ip, &self.interfaces)
-            && self.fw.ip_blocked_for(
-                &device_addrs(&self.neighbours, device, client),
-                ip,
-                match device {
-                    DeviceKey::Mac(m) => Some(*m),
-                    _ => None,
-                },
-            )
+            && {
+                let addrs = device_addrs(&self.neighbours, device, client);
+                addrs.contains(&client.to_canonical())
+                    && self.fw.ip_blocked_for(
+                        &addrs,
+                        ip,
+                        match device {
+                            DeviceKey::Mac(m) => Some(*m),
+                            _ => None,
+                        },
+                    )
+            }
         {
             // Only an IP a `PATCH` would accept (edge.md §12): the extension then never shows a
             // firewall block page for a loopback, multicast or edge address it can't lift.
@@ -4095,6 +4129,7 @@ pub(crate) mod tests {
             fetch_now: Arc::new(tokio::sync::Notify::new()),
             heartbeat_now: tokio::sync::Notify::new(),
             secrets,
+            update_result: None,
             stopping: Arc::new(AtomicBool::new(false)),
         });
         // br0's network, its clients under profile `lan`.
@@ -9185,5 +9220,813 @@ pub(crate) mod tests {
         req2.await
             .unwrap()
             .expect("true shortening of confirmed live same-owner temporary allow must stay permitted");
+    }
+
+    #[tokio::test]
+    async fn grant_waits_for_usable_assignment() {
+        use picket_api::edge_config::GrantedAllow;
+        use picket_api::unifi::AssignmentLease;
+
+        let cfg = test_bypass_cfg(true, false);
+        let (_dir, edge, bypass, _rt) = build_offline_test_edge(&cfg);
+        let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:11").unwrap();
+        let src: IpAddr = "192.168.1.10".parse().unwrap();
+        edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+        edge.neighbours.replace_on(&on_br0(&[(src, mac1)]));
+
+        // Expire the held assignment lease so assignment::checked_in fails.
+        let now = Timestamp::now().as_second();
+        let mut a = crate::testkit::assignment("lan", vec![]);
+        a.networks[0].subnets = vec!["192.168.1.1/24".into()];
+        edge.assignment.store(Some(crate::assignment::Held {
+            lease: AssignmentLease {
+                id: "expired".into(),
+                observed_at: now - 7200,
+                expires_at: now - 10,
+                read_id: None,
+            },
+            assignment: Arc::new(a.clone()),
+            paired: crate::assignment::Paired::with(CONFIG),
+            boot_expires: None,
+        }));
+
+        let g = GrantedAllow {
+            id: "g-000000000001".into(),
+            source_addr: src.to_string(),
+            link: Some(2),
+            device: None,
+            target: "ads.example".into(),
+            subdomains: false,
+            block_id: Some("blk00001".into()),
+            profile: Some("lan".into()),
+            block_time: Some(now - 5),
+            expires_at: now + 1800,
+        };
+
+        let err = bypass
+            .grant(&edge, std::slice::from_ref(&g))
+            .await
+            .expect_err("grant must bail instead of refusing when assignment is unusable");
+        assert!(err.to_string().contains("assignment"), "{err}");
+        assert!(
+            edge.allows.list().is_empty(),
+            "no allow created while assignment unusable"
+        );
+
+        // Once a valid assignment lease is restored, the same grant succeeds.
+        crate::testkit::hold(&edge, a, CONFIG);
+        let results = bypass.grant(&edge, &[g]).await.expect("grant succeeds");
+        assert_eq!(
+            results,
+            vec![(
+                "g-000000000001".to_string(),
+                picket_api::edge_config::GRANT_MADE.to_string()
+            )]
+        );
+        assert_eq!(edge.allows.list().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn lifting_same_block_id_under_second_profile_keeps_first_profile_allow() {
+        use crate::dns::BlockSource;
+        use picket_api::duration::DurationStr;
+        use picket_api::edge_config::{BlockResponse, Profile, TemporaryAllows};
+        use picket_api::logs::Stage;
+        use picket_wire::QName;
+
+        let mut cfg = test_bypass_cfg(true, false);
+        cfg.profiles.insert(
+            "adults".into(),
+            Profile {
+                temporary_allows: TemporaryAllows {
+                    self_service: true,
+                    max_duration: DurationStr::hours(1),
+                    ips: true,
+                    max_active: 10,
+                    rate_per_hour: 50,
+                },
+                ..Default::default()
+            },
+        );
+        let (_dir, edge, bypass, rt) = build_offline_test_edge(&cfg);
+        let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:12").unwrap();
+        let dev = "aa:bb:cc:dd:ee:12";
+        let key = DeviceKey::Mac(mac1);
+        let src: IpAddr = "192.168.1.10".parse().unwrap();
+        edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+        edge.neighbours.replace_on(&on_br0(&[(src, mac1)]));
+
+        let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
+        // Existing allow under profile "lan" with block_id "blk12345".
+        let existing = StoredAllow {
+            allow_id: "a-lan-existing".into(),
+            kind: AllowKind::Dns,
+            device: dev.into(),
+            device_name: None,
+            source_addr: src.to_string(),
+            target: "first.example".into(),
+            subdomains: Some(false),
+            profile: Some("lan".into()),
+            created_at: now,
+            expires_at: now + SignedDuration::from_secs(1800),
+            block_id: Some("blk12345".into()),
+            block_time: Some(now - SignedDuration::from_secs(10)),
+            block_ttl: Some(10),
+            addresses: vec![],
+            extra: Default::default(),
+        };
+        edge.allows.upsert(existing.clone()).unwrap();
+
+        // Device is now assigned profile "adults" and encounters the same block_id "blk12345".
+        let mut a = crate::testkit::assignment("adults", vec![]);
+        a.networks[0].subnets = vec!["192.168.1.1/24".into()];
+        crate::testkit::hold(&edge, a, CONFIG);
+
+        let bundle: Arc<str> = "block-common".into();
+        let head: Arc<str> = "0".repeat(64).into();
+        let prof_adults: Arc<str> = "adults".into();
+        let br = BlockResponse {
+            ttl: 10,
+            ..BlockResponse::default()
+        };
+        let qn = QName::from_text("second.example").unwrap();
+        bypass.ring.record(
+            &key,
+            &BlockNote {
+                block_id: "blk12345",
+                name: qn.as_name(),
+                stage: Stage::Query,
+                target: None,
+                source: BlockSource::Bundle {
+                    bundle: &bundle,
+                    head: &head,
+                },
+                response: &br,
+                profile: &prof_adults,
+            },
+        );
+
+        let entry = AllowEntry {
+            allow_id: None,
+            block_id: Some("blk12345".into()),
+            ip: None,
+            expires_at: now.as_second() + 1200,
+            subdomains: Some(false),
+        };
+        let views = bypass
+            .change(&edge, &rt, &key, (src, Some(2)), vec![entry], false, "extension")
+            .await
+            .expect("lifting block_id under second profile creates separate allow");
+        assert_eq!(views.len(), 2, "must return both profiles' allows: {views:?}");
+        assert!(views.iter().any(|v| v.allow_id == existing.allow_id));
+        assert!(
+            views
+                .iter()
+                .any(|v| v.allow_id != existing.allow_id && v.target == "second.example")
+        );
+
+        let all = edge.allows.list();
+        assert_eq!(all.len(), 2, "must keep both profiles' allows: {all:?}");
+        let lan_allow = all.iter().find(|x| x.allow_id == existing.allow_id).unwrap();
+        assert_eq!(lan_allow.profile.as_deref(), Some("lan"));
+        assert_eq!(lan_allow.target, "first.example");
+        assert_eq!(lan_allow.expires_at, existing.expires_at);
+        let adults_allow = all
+            .iter()
+            .find(|x| x.profile.as_deref() == Some("adults"))
+            .unwrap();
+        assert_eq!(adults_allow.target, "second.example");
+        assert_eq!(adults_allow.block_id.as_deref(), Some("blk12345"));
+    }
+
+    #[tokio::test]
+    async fn extension_probe_matches_profile_and_refuses_shared_client_ip_allow() {
+        use crate::dns::{BlockSource, RecentBlocks as _};
+        use picket_api::edge_config::BlockResponse;
+        use picket_api::logs::Stage;
+        use picket_wire::QName;
+
+        let cfg = test_bypass_cfg(true, true);
+        let (_dir, edge, bypass, _rt) = build_offline_test_edge(&cfg);
+        let _backend = edge
+            .fw
+            .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
+            .expect("manual backend");
+        edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+
+        let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:13").unwrap();
+        let mac2 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:14").unwrap();
+        let src_other: IpAddr = "192.168.1.10".parse().unwrap();
+        let src_own: IpAddr = "192.168.1.11".parse().unwrap();
+        // mac1 holds src_own on br0; mac2 holds src_other on br0.
+        edge.neighbours
+            .replace_on(&on_br0(&[(src_other, mac2), (src_own, mac1)]));
+
+        let key1 = DeviceKey::Mac(mac1);
+        let bundle: Arc<str> = "block-common".into();
+        let head: Arc<str> = "0".repeat(64).into();
+        let prof_guest: Arc<str> = "guest".into();
+        let prof_lan: Arc<str> = "lan".into();
+        let br = BlockResponse {
+            ttl: 60,
+            ..BlockResponse::default()
+        };
+        let qn = QName::from_text("blocked.example").unwrap();
+        bypass.ring.record(
+            &key1,
+            &BlockNote {
+                block_id: "gst11111",
+                name: qn.as_name(),
+                stage: Stage::Query,
+                target: None,
+                source: BlockSource::Bundle {
+                    bundle: &bundle,
+                    head: &head,
+                },
+                response: &br,
+                profile: &prof_guest,
+            },
+        );
+
+        let hook = RingHook {
+            bypass: Arc::clone(&bypass),
+            fw: Arc::clone(&edge.fw),
+            neighbours: Arc::clone(&edge.neighbours),
+            interfaces: Arc::clone(&edge.dns.interfaces),
+            allows: Arc::clone(&edge.allows),
+            clock: Arc::clone(&edge.clock),
+            allow_index: Arc::clone(&edge.dns.allow_index),
+        };
+
+        let make_query = |name: &str, qtype: u16| -> (Vec<u8>, Query) {
+            let n = QName::from_text(name).unwrap();
+            let mut buf = [0u8; 512];
+            let len = picket_wire::upstream::write_query(
+                &mut buf,
+                n.as_name(),
+                qtype,
+                picket_wire::types::class::IN,
+                &picket_wire::upstream::QueryParams {
+                    id: 0x1234,
+                    cd: false,
+                    do_bit: false,
+                    pad: false,
+                },
+            )
+            .unwrap();
+            let msg = buf[..len].to_vec();
+            let q = picket_wire::check_query(&msg).unwrap();
+            (msg, q)
+        };
+
+        // 1. Probing under "lan" must NOT return the ring entry recorded under "guest".
+        let (msg, q) = make_query("blocked.example", rtype::A);
+        let miss = hook.extension_probe(&key1, src_own, &q, &msg, &prof_lan).unwrap();
+        assert_eq!(miss[3] & 0x0f, rcode::NOERROR as u8);
+        assert_eq!(u16::from_be_bytes([miss[6], miss[7]]), 0, "miss has no answers");
+        assert!(
+            !miss.windows(8).any(|w| w == b"gst11111"),
+            "miss must not carry guest profile's block_id"
+        );
+
+        // Probing under "guest" DOES hit the "guest" ring entry (carrying its EDE block_id).
+        let hit = hook
+            .extension_probe(&key1, src_own, &q, &msg, &prof_guest)
+            .unwrap();
+        assert!(
+            hit.windows(8).any(|w| w == b"gst11111"),
+            "matching profile probe includes EDE block_id"
+        );
+
+        // 2. PTR probe for an external IP when `client` (`src_other`) is NOT in `mac1`'s
+        // addresses must NOT advertise a firewall block (NOERROR miss, not NXDOMAIN).
+        let (ptr_msg, ptr_q) = make_query("93.100.51.198.in-addr.arpa", rtype::PTR);
+        let refused_ptr = hook
+            .extension_probe(&key1, src_other, &ptr_q, &ptr_msg, &prof_lan)
+            .unwrap();
+        assert_eq!(
+            refused_ptr[3] & 0x0f,
+            rcode::NOERROR as u8,
+            "PTR probe from non-owned client IP must miss"
+        );
+        // From `src_own` (owned by `mac1` on enforcing br0), the same PTR probe reports NXDOMAIN.
+        let blocked_ptr = hook
+            .extension_probe(&key1, src_own, &ptr_q, &ptr_msg, &prof_lan)
+            .unwrap();
+        assert_eq!(
+            blocked_ptr[3] & 0x0f,
+            rcode::NXDOMAIN as u8,
+            "PTR probe from owned client IP on enforcing interface reports firewall block"
+        );
+    }
+
+    #[tokio::test]
+    async fn grant_lifts_block_for_link_local_and_overlapping_subnet_using_recorded_link() {
+        use picket_api::duration::DurationStr;
+        use picket_api::edge_config::{GrantedAllow, Profile, TemporaryAllows};
+        use picket_api::unifi::{Assignment, NetworkAssignment};
+
+        let mut cfg = test_bypass_cfg(true, false);
+        cfg.profiles.insert(
+            "guest".into(),
+            Profile {
+                temporary_allows: TemporaryAllows {
+                    self_service: true,
+                    max_duration: DurationStr::hours(1),
+                    ips: true,
+                    max_active: 10,
+                    rate_per_hour: 50,
+                },
+                ..Default::default()
+            },
+        );
+        let (_dir, edge, bypass, _rt) = build_offline_test_edge(&cfg);
+
+        // Two networks (br0=link 2 -> lan, br10=link 3 -> guest) sharing 192.168.1.0/24 and fe80::/64
+        // (with distinct gateway addresses so each link maps to its own network).
+        let mut tbl = crate::dns::interfaces::Table::default();
+        tbl.names.insert(2, Arc::from("br0"));
+        tbl.names.insert(3, Arc::from("br10"));
+        let gw_br0: IpAddr = "192.168.1.1".parse().unwrap();
+        let gw_br10: IpAddr = "192.168.1.254".parse().unwrap();
+        let net4 = ipnet::IpNet::new(gw_br0, 24).unwrap().trunc();
+        tbl.addrs.insert(gw_br0, 2);
+        tbl.addrs.insert(gw_br10, 3);
+        tbl.nets.push((net4, 2));
+        tbl.nets.push((net4, 3));
+        edge.dns.interfaces.set_with_local_uncertainty(tbl, false);
+
+        let a = Assignment {
+            site: "default".into(),
+            generation: crate::testkit::GENERATION.into(),
+            adoption_known: true,
+            networks: vec![
+                NetworkAssignment {
+                    id: "lan".into(),
+                    subnets: vec!["192.168.1.1/24".into()],
+                    profile: Some("lan".into()),
+                    ..Default::default()
+                },
+                NetworkAssignment {
+                    id: "guest".into(),
+                    subnets: vec!["192.168.1.254/24".into()],
+                    profile: Some("guest".into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        crate::testkit::hold(&edge, a, CONFIG);
+
+        let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:21").unwrap();
+        let mac2 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:22").unwrap();
+        let shared4: IpAddr = "192.168.1.10".parse().unwrap();
+        let shared_ll: IpAddr = "fe80::10".parse().unwrap();
+        edge.neighbours.replace_on(&[
+            (shared4, mac1, 2),
+            (shared4, mac2, 3),
+            (shared_ll, mac1, 2),
+            (shared_ll, mac2, 3),
+        ]);
+
+        let now = Timestamp::now().as_second();
+        let g_ll = GrantedAllow {
+            id: "g-000000000010".into(),
+            source_addr: shared_ll.to_string(),
+            link: Some(2),
+            device: None,
+            target: "ll.example".into(),
+            subdomains: false,
+            block_id: None,
+            profile: Some("lan".into()),
+            block_time: Some(now - 5),
+            expires_at: now + 1800,
+        };
+        let g_overlap = GrantedAllow {
+            id: "g-000000000011".into(),
+            source_addr: shared4.to_string(),
+            link: Some(3),
+            device: None,
+            target: "overlap.example".into(),
+            subdomains: false,
+            block_id: None,
+            profile: Some("guest".into()),
+            block_time: Some(now - 5),
+            expires_at: now + 1800,
+        };
+        let g_no_link = GrantedAllow {
+            id: "g-000000000012".into(),
+            source_addr: shared4.to_string(),
+            link: None,
+            device: None,
+            target: "ambiguous.example".into(),
+            subdomains: false,
+            block_id: None,
+            profile: Some("lan".into()),
+            block_time: Some(now - 5),
+            expires_at: now + 1800,
+        };
+
+        let res = bypass
+            .grant(&edge, &[g_ll, g_overlap, g_no_link])
+            .await
+            .expect("grant batch runs");
+        assert_eq!(
+            res[0],
+            (
+                "g-000000000010".into(),
+                picket_api::edge_config::GRANT_MADE.into()
+            )
+        );
+        assert_eq!(
+            res[1],
+            (
+                "g-000000000011".into(),
+                picket_api::edge_config::GRANT_MADE.into()
+            )
+        );
+        assert_ne!(
+            res[2].1,
+            picket_api::edge_config::GRANT_MADE,
+            "grant without link on overlapping subnet must refuse"
+        );
+
+        let all = edge.allows.list();
+        assert_eq!(all.len(), 2, "{all:?}");
+        let a_ll = all.iter().find(|x| x.allow_id == "g-000000000010").unwrap();
+        assert_eq!(a_ll.device, "aa:bb:cc:dd:ee:21");
+        assert_eq!(a_ll.profile.as_deref(), Some("lan"));
+        let a_ov = all.iter().find(|x| x.allow_id == "g-000000000011").unwrap();
+        assert_eq!(a_ov.device, "aa:bb:cc:dd:ee:22");
+        assert_eq!(a_ov.profile.as_deref(), Some("guest"));
+    }
+
+    #[tokio::test]
+    async fn recheck_keeps_dns_allow_alive_on_overlapping_subnets() {
+        use picket_api::duration::DurationStr;
+        use picket_api::edge_config::{Profile, TemporaryAllows};
+        use picket_api::unifi::{Assignment, NetworkAssignment};
+
+        let mut cfg = test_bypass_cfg(true, false);
+        cfg.profiles.insert(
+            "guest".into(),
+            Profile {
+                temporary_allows: TemporaryAllows {
+                    self_service: true,
+                    max_duration: DurationStr::hours(1),
+                    ips: true,
+                    max_active: 10,
+                    rate_per_hour: 50,
+                },
+                ..Default::default()
+            },
+        );
+        let (_dir, edge, bypass, _rt) = build_offline_test_edge(&cfg);
+
+        let mut tbl = crate::dns::interfaces::Table::default();
+        tbl.names.insert(2, Arc::from("br0"));
+        tbl.names.insert(3, Arc::from("br10"));
+        let net4: ipnet::IpNet = "192.168.1.0/24".parse().unwrap();
+        tbl.addrs.insert("192.168.1.1".parse().unwrap(), 2);
+        tbl.addrs.insert("192.168.1.254".parse().unwrap(), 3);
+        tbl.nets.push((net4, 2));
+        tbl.nets.push((net4, 3));
+        edge.dns.interfaces.set_with_local_uncertainty(tbl, false);
+
+        let a = Assignment {
+            site: "default".into(),
+            generation: crate::testkit::GENERATION.into(),
+            adoption_known: true,
+            networks: vec![
+                NetworkAssignment {
+                    id: "lan".into(),
+                    subnets: vec!["192.168.1.1/24".into()],
+                    profile: Some("lan".into()),
+                    ..Default::default()
+                },
+                NetworkAssignment {
+                    id: "guest".into(),
+                    subnets: vec!["192.168.1.254/24".into()],
+                    profile: Some("guest".into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        crate::testkit::hold(&edge, a, CONFIG);
+
+        let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:31").unwrap();
+        let mac2 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:32").unwrap();
+        let shared: IpAddr = "192.168.1.10".parse().unwrap();
+        // mac2 is listed last so by_ip[shared] == mac2, while mac1 still holds shared on link 2.
+        edge.neighbours
+            .replace_on(&[(shared, mac1, 2), (shared, mac2, 3)]);
+
+        let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
+        edge.allows
+            .upsert(StoredAllow {
+                allow_id: "a-overlap-dns".into(),
+                kind: AllowKind::Dns,
+                device: "aa:bb:cc:dd:ee:31".into(),
+                device_name: None,
+                source_addr: shared.to_string(),
+                target: "keep.example".into(),
+                subdomains: Some(false),
+                profile: Some("lan".into()),
+                created_at: now,
+                expires_at: now + SignedDuration::from_secs(1800),
+                block_id: None,
+                block_time: None,
+                block_ttl: None,
+                addresses: vec![],
+                extra: Default::default(),
+            })
+            .unwrap();
+
+        bypass.recheck(&edge, Scope::All).await;
+        assert!(
+            edge.allows.list().iter().any(|x| x.allow_id == "a-overlap-dns"),
+            "DNS allow for mac1 on link 2 must survive recheck even when mac2 owns shared IP on link 3"
+        );
+    }
+
+    #[tokio::test]
+    async fn other_profiles_cached_block_does_not_cause_too_short() {
+        use crate::dns::BlockSource;
+        use picket_api::edge_config::BlockResponse;
+        use picket_api::logs::Stage;
+        use picket_wire::QName;
+
+        let cfg = test_bypass_cfg(true, true);
+        let (_dir, edge, bypass, rt) = build_offline_test_edge(&cfg);
+        let mut backend = edge
+            .fw
+            .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
+            .expect("manual backend");
+        edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+
+        let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:41").unwrap();
+        let key = DeviceKey::Mac(mac1);
+        let src: IpAddr = "192.168.1.10".parse().unwrap();
+        let dst: IpAddr = "93.184.216.191".parse().unwrap();
+        edge.neighbours.replace_on(&on_br0(&[(src, mac1)]));
+
+        let bundle: Arc<str> = "block-common".into();
+        let head: Arc<str> = "0".repeat(64).into();
+        let prof_lan: Arc<str> = "lan".into();
+        let prof_other: Arc<str> = "other".into();
+        let qn = QName::from_text("ads.example").unwrap();
+        let br_short = BlockResponse {
+            ttl: 10,
+            ..BlockResponse::default()
+        };
+        let br_long = BlockResponse {
+            ttl: 600,
+            ..BlockResponse::default()
+        };
+
+        // 1. Standalone DNS allow under "lan": a 600s block cached under "other" must not cause
+        // too_short for a 120s allow under "lan" (whose own block has a 10s TTL / 65s hold).
+        bypass.ring.record(
+            &key,
+            &BlockNote {
+                block_id: "lan00001",
+                name: qn.as_name(),
+                stage: Stage::Query,
+                target: None,
+                source: BlockSource::Bundle {
+                    bundle: &bundle,
+                    head: &head,
+                },
+                response: &br_short,
+                profile: &prof_lan,
+            },
+        );
+        bypass.ring.record(
+            &key,
+            &BlockNote {
+                block_id: "oth00001",
+                name: qn.as_name(),
+                stage: Stage::Query,
+                target: None,
+                source: BlockSource::Bundle {
+                    bundle: &bundle,
+                    head: &head,
+                },
+                response: &br_long,
+                profile: &prof_other,
+            },
+        );
+
+        let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
+        let views = bypass
+            .change(
+                &edge,
+                &rt,
+                &key,
+                (src, Some(2)),
+                vec![AllowEntry {
+                    allow_id: None,
+                    block_id: Some("lan00001".into()),
+                    ip: None,
+                    expires_at: now.as_second() + 120,
+                    subdomains: Some(false),
+                }],
+                false,
+                "extension",
+            )
+            .await
+            .expect("other profile's 600s block must not cause too_short");
+        assert_eq!(views.len(), 1);
+        let allow_id = views[0].allow_id.clone();
+
+        // 2. Mid-batch recheck: while awaiting an IP allow ack, another profile's 600s block for
+        // the same name arrives in the ring; the batch must still succeed for "lan".
+        let entries = vec![
+            AllowEntry {
+                allow_id: None,
+                block_id: None,
+                ip: Some(dst.to_string()),
+                expires_at: now.as_second() + 180,
+                subdomains: None,
+            },
+            AllowEntry {
+                allow_id: Some(allow_id),
+                block_id: None,
+                ip: None,
+                expires_at: now.as_second() + 180,
+                subdomains: None,
+            },
+        ];
+        let req = tokio::spawn({
+            let (b, e, rt, k) = (
+                Arc::clone(&bypass),
+                Arc::clone(&edge),
+                Arc::clone(&rt),
+                key.clone(),
+            );
+            async move {
+                b.change(&e, &rt, &k, (src, Some(2)), entries, false, "extension")
+                    .await
+            }
+        });
+        let op = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+            .await
+            .expect("IP Ensure")
+            .unwrap();
+        bypass.ring.record(
+            &key,
+            &BlockNote {
+                block_id: "oth00002",
+                name: qn.as_name(),
+                stage: Stage::Query,
+                target: None,
+                source: BlockSource::Bundle {
+                    bundle: &bundle,
+                    head: &head,
+                },
+                response: &br_long,
+                profile: &prof_other,
+            },
+        );
+        op.ack_ok();
+        let batch_views = req
+            .await
+            .unwrap()
+            .expect("other profile's mid-batch block must not fail recheck_plan_target_and_expiry");
+        assert_eq!(batch_views.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn network_move_during_allow_grant_rolls_back_and_refuses() {
+        use picket_api::duration::DurationStr;
+        use picket_api::edge_config::{FwMode, Profile, TemporaryAllows};
+        use picket_api::unifi::{Assignment, NetworkAssignment};
+        use picket_api::unifi_nat::AppliedNetwork;
+
+        for dest_bypass_enabled in [false, true] {
+            let mut cfg = test_bypass_cfg(true, true);
+            cfg.profiles.insert(
+                "guest".into(),
+                Profile {
+                    temporary_allows: TemporaryAllows {
+                        self_service: dest_bypass_enabled,
+                        max_duration: DurationStr::secs(300),
+                        ips: dest_bypass_enabled,
+                        max_active: 10,
+                        rate_per_hour: 50,
+                    },
+                    ..Default::default()
+                },
+            );
+            cfg.unifi.networks.push(AppliedNetwork {
+                network: "guest".into(),
+                destination: FwMode::Enforce,
+                ..Default::default()
+            });
+
+            let (_dir, edge, bypass, rt) = build_offline_test_edge(&cfg);
+            let make_tbl = || {
+                let mut tbl = crate::dns::interfaces::Table::default();
+                tbl.names.insert(2, Arc::from("br0"));
+                tbl.names.insert(3, Arc::from("br10"));
+                let net4: ipnet::IpNet = "192.168.1.0/24".parse().unwrap();
+                tbl.addrs.insert("192.168.1.1".parse().unwrap(), 2);
+                tbl.addrs.insert("192.168.1.254".parse().unwrap(), 3);
+                tbl.nets.push((net4, 2));
+                tbl.nets.push((net4, 3));
+                tbl
+            };
+            edge.dns.interfaces.set_with_local_uncertainty(make_tbl(), false);
+
+            let a = Assignment {
+                site: "default".into(),
+                generation: crate::testkit::GENERATION.into(),
+                adoption_known: true,
+                networks: vec![
+                    NetworkAssignment {
+                        id: crate::testkit::NETWORK.into(),
+                        subnets: vec!["192.168.1.1/24".into()],
+                        profile: Some("lan".into()),
+                        ..Default::default()
+                    },
+                    NetworkAssignment {
+                        id: "guest".into(),
+                        subnets: vec!["192.168.1.254/24".into()],
+                        profile: Some("guest".into()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            };
+            let ingress = crate::network_dns::ingress(&cfg, Some(&a), &make_tbl());
+            crate::testkit::hold(&edge, a, CONFIG);
+            let mut backend = edge
+                .fw
+                .enable_manual_backend_for_test(&cfg, &ingress)
+                .expect("manual backend");
+
+            let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:51").unwrap();
+            let dev = "aa:bb:cc:dd:ee:51";
+            let key = DeviceKey::Mac(mac1);
+            let src: IpAddr = "192.168.1.10".parse().unwrap();
+            let dst: IpAddr = "93.184.216.192".parse().unwrap();
+            edge.neighbours.replace_on(&[(src, mac1, 2)]);
+
+            let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
+            let entry = AllowEntry {
+                allow_id: None,
+                block_id: None,
+                ip: Some(dst.to_string()),
+                expires_at: now.as_second() + 1800,
+                subdomains: None,
+            };
+            let req = tokio::spawn({
+                let (b, e, rt, k) = (
+                    Arc::clone(&bypass),
+                    Arc::clone(&edge),
+                    Arc::clone(&rt),
+                    key.clone(),
+                );
+                async move {
+                    b.change(&e, &rt, &k, (src, Some(2)), vec![entry], false, "extension")
+                        .await
+                }
+            });
+
+            let op = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+                .await
+                .expect("Ensure on br0")
+                .unwrap();
+            assert!(op.is_ensure() && op.key() == v4_pair_key(src, dst));
+
+            // While awaiting br0's ack, the device moves with the SAME IP from br0 (link 2) to
+            // br10 (link 3).
+            edge.neighbours.replace_on(&[(src, mac1, 3)]);
+            op.ack_ok();
+
+            let err = req
+                .await
+                .unwrap()
+                .expect_err("same-IP move to another network during allow grant must refuse");
+            assert!(
+                matches!(err.status, StatusCode::FORBIDDEN | StatusCode::CONFLICT),
+                "dest_bypass_enabled={dest_bypass_enabled}: {err:?}"
+            );
+            let undo = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+                .await
+                .expect("rollback Delete on br0")
+                .unwrap();
+            assert!(undo.is_delete() && undo.key() == v4_pair_key(src, dst));
+            undo.ack_ok();
+            assert!(
+                edge.allows.list().is_empty(),
+                "no allow committed after network move (dest_bypass_enabled={dest_bypass_enabled})"
+            );
+            assert!(
+                !edge.fw.holds_allow(dev, &v4_pair_key(src, dst)),
+                "br0 allow must be retired"
+            );
+        }
     }
 }

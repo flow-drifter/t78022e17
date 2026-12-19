@@ -204,11 +204,17 @@ pub async fn read_history(
     } else if reached {
         out.covered = Some((since_ms, now_ms));
     } else {
-        // More than the pages hold: what was read covers from its oldest event on.
-        out.covered = Some((oldest.max(since_ms), now_ms));
+        // More than the pages hold: page `MAX_HISTORY_PAGES` may hold more events sharing
+        // `oldest`, so drop events at `cut` and claim coverage strictly after `cut`.
+        let cut = oldest.max(since_ms);
+        out.events.retain(|e| e.at_ms > cut);
+        out.covered = cut
+            .checked_add(1)
+            .filter(|&from| from <= now_ms)
+            .map(|from| (from, now_ms));
         out.gaps.push(TopologyGap {
             from_ms: since_ms,
-            to_ms: oldest.max(since_ms),
+            to_ms: cut,
             reason: "truncated".into(),
         });
     }
@@ -258,18 +264,88 @@ pub fn places(site: &SiteInventory) -> BTreeMap<String, Place> {
     out
 }
 
-/// The snapshot events of `now` against `base` (module docs): every MAC when there is no base.
+/// True when history event `e` puts its MAC in the same place as snapshot `p`.
+fn event_matches_place(e: &TopologyEvent, p: &Place) -> bool {
+    let differs = |event: Option<&String>, place: Option<&String>| event.is_some() && event != place;
+    e.kind != TopologyKind::Disconnected
+        && e.wired == p.wired
+        && e.uplink.switch_mac == p.uplink.switch_mac
+        && e.uplink.port == p.uplink.port
+        && e.uplink.ap_mac == p.uplink.ap_mac
+        && !differs(e.uplink.essid.as_ref(), p.uplink.essid.as_ref())
+        && !differs(e.network.as_ref(), p.network.as_ref())
+}
+
+/// MACs in `now` whose intervening history changed their place while port history is unavailable:
+/// their current snapshot must be included even when `now == base`, so a device that left and
+/// returned to the same port is not left misplaced or disconnected.
+fn history_changed(now: &BTreeMap<String, Place>, history: &History, at_ms: i64) -> BTreeSet<String> {
+    if history.supported {
+        return BTreeSet::new();
+    }
+    let mut latest: BTreeMap<&str, (i64, bool)> = BTreeMap::new();
+    for e in &history.events {
+        if e.source != TopologySource::History || e.at_ms > at_ms {
+            continue;
+        }
+        let Some(p) = now.get(&e.mac) else {
+            continue;
+        };
+        let changed = !event_matches_place(e, p);
+        match latest.get_mut(e.mac.as_str()) {
+            Some((t, c)) if e.at_ms > *t => {
+                *t = e.at_ms;
+                *c = changed;
+            }
+            Some((t, c)) if e.at_ms == *t => {
+                *c |= changed;
+            }
+            Some(_) => {}
+            None => {
+                latest.insert(e.mac.as_str(), (e.at_ms, changed));
+            }
+        }
+    }
+    latest
+        .into_iter()
+        .filter(|(_, (_, changed))| *changed)
+        .map(|(m, _)| m.to_owned())
+        .collect()
+}
+
+/// MACs in `now` whose history events after `at_ms` changed their place while port history is
+/// unavailable: dropping them from the stored snapshot base forces the next read to re-emit their
+/// snapshot if they return to the same place after the history cursor advances past those events.
+pub fn post_snapshot_changed(now: &BTreeMap<String, Place>, history: &History, at_ms: i64) -> Vec<String> {
+    if history.supported {
+        return Vec::new();
+    }
+    let mut changed = BTreeSet::new();
+    for e in &history.events {
+        if e.source != TopologySource::History || e.at_ms <= at_ms {
+            continue;
+        }
+        if now.get(&e.mac).is_some_and(|p| !event_matches_place(e, p)) {
+            changed.insert(e.mac.clone());
+        }
+    }
+    changed.into_iter().collect()
+}
+
+/// The snapshot events of `now` against `base` (module docs): every MAC when there is no base,
+/// plus any MAC in `reemit` whose intervening history changed its place.
 /// Reserve snapshot space before filtering stale observations so that any
 /// move that suppresses an observation will fit in this same batch.
 fn snapshot_events(
     base: Option<&BTreeMap<String, Place>>,
     now: &BTreeMap<String, Place>,
+    reemit: &BTreeSet<String>,
     read_id: &str,
     at_ms: i64,
 ) -> Vec<TopologyEvent> {
     let mut out = Vec::new();
     for (m, p) in now {
-        if base.and_then(|b| b.get(m)) == Some(p) {
+        if !reemit.contains(m) && base.and_then(|b| b.get(m)) == Some(p) {
             continue;
         }
         out.push(TopologyEvent {
@@ -305,21 +381,24 @@ fn snapshot_events(
 }
 
 /// If a diff would lose departures, let Core infer them from the full
-/// inventory at this snapshot's time. Include even clients held for port lag.
+/// inventory at this snapshot's time. Include even clients held for port lag, and—when port
+/// history is unavailable—devices whose intervening history changed their place.
 pub fn snapshot(
     base: Option<&BTreeMap<String, Place>>,
     now: &BTreeMap<String, Place>,
+    history: Option<&History>,
     read_id: &str,
     at_ms: i64,
 ) -> (Vec<TopologyEvent>, Option<Vec<String>>) {
+    let reemit = history.map_or_else(BTreeSet::new, |h| history_changed(now, h, at_ms));
     if let Some(base) = base {
-        let diff = snapshot_events(Some(base), now, read_id, at_ms);
+        let diff = snapshot_events(Some(base), now, &reemit, read_id, at_ms);
         if diff.len() <= MAX_TOPOLOGY_EVENTS {
             return (diff, None);
         }
     }
     (
-        snapshot_events(None, now, read_id, at_ms),
+        snapshot_events(None, now, &reemit, read_id, at_ms),
         Some(now.keys().cloned().collect()),
     )
 }
@@ -513,23 +592,26 @@ pub fn batch(
         let room = MAX_TOPOLOGY_EVENTS - t.events.len();
         if h.events.len() > room {
             h.events.sort_by_key(|e| std::cmp::Reverse(e.at_ms));
-            let newest = h.events.first().map_or(h.since_ms, |e| e.at_ms);
+            let dropped_to = h.events[room].at_ms;
             h.events.truncate(room);
+            // Drop any kept events sharing the dropped millisecond so one millisecond is never
+            // split across kept events and the truncated gap.
+            h.events.retain(|e| e.at_ms > dropped_to);
             // Dropped, with or without an interval read in full: no event there is complete.
-            let (from, kept_from) = match h.covered {
-                Some((from, to)) => {
-                    let kept_from = h.events.last().map_or(to, |e| e.at_ms).clamp(from, to);
-                    h.covered = Some((kept_from, to));
-                    (from, kept_from)
+            let (from, gap_to) = match h.covered {
+                Some((from, to)) if dropped_to >= from => {
+                    let cut = dropped_to.min(to);
+                    h.covered = cut
+                        .checked_add(1)
+                        .filter(|&next| next <= to)
+                        .map(|next| (next, to));
+                    (from, cut)
                 }
-                None => (
-                    h.since_ms,
-                    h.events.last().map_or(newest, |e| e.at_ms).max(h.since_ms),
-                ),
+                Some(_) | None => (h.since_ms, dropped_to.max(h.since_ms)),
             };
             h.gaps.push(TopologyGap {
                 from_ms: from,
-                to_ms: kept_from,
+                to_ms: gap_to,
                 reason: "truncated".into(),
             });
         }
@@ -701,15 +783,16 @@ mod tests {
         .unwrap();
         let p1 = places(&site);
         assert_eq!(p1.len(), 2, "inactive clients aren't placed");
-        let first = snapshot_events(None, &p1, "r1", 10);
+        let none = BTreeSet::new();
+        let first = snapshot_events(None, &p1, &none, "r1", 10);
         assert_eq!(first.len(), 2);
         assert!(first.iter().any(|e| e.device && e.mac == "dd:00:00:00:00:01"));
-        assert!(snapshot_events(Some(&p1), &p1, "r2", 20).is_empty());
+        assert!(snapshot_events(Some(&p1), &p1, &none, "r2", 20).is_empty());
         let mut moved = site.clone();
         moved.clients[0].uplink.port = Some(4);
         moved.devices.clear();
         let p2 = places(&moved);
-        let diff = snapshot_events(Some(&p1), &p2, "r3", 30);
+        let diff = snapshot_events(Some(&p1), &p2, &none, "r3", 30);
         assert_eq!(diff.len(), 2);
         assert!(
             diff.iter()
@@ -840,9 +923,10 @@ mod tests {
             "a dropped move cannot override a snapshot"
         );
         let kept_from = 1000 + 10;
+        let dropped_to = kept_from - 1;
         assert_eq!(t.history_from_ms, Some(kept_from));
         assert_eq!(t.gaps.len(), 1);
-        assert_eq!((t.gaps[0].from_ms, t.gaps[0].to_ms), (500, kept_from));
+        assert_eq!((t.gaps[0].from_ms, t.gaps[0].to_ms), (500, dropped_to));
         assert!(t.check().is_ok(), "{:?}", t.check());
         // Without an interval read in full (no port timeline) the dropped part is a gap too.
         let h = History {
@@ -859,8 +943,101 @@ mod tests {
             .iter()
             .map(|g| (g.from_ms, g.to_ms, g.reason.as_str()))
             .collect();
-        assert_eq!(g, [(500, kept_from, "truncated")]);
+        assert_eq!(g, [(500, dropped_to, "truncated")]);
         assert!(t.check().is_ok(), "{:?}", t.check());
+    }
+
+    #[test]
+    fn batch_truncation_does_not_split_events_sharing_a_millisecond() {
+        let ev = |key: &str, at_ms: i64| TopologyEvent {
+            key: key.into(),
+            at_ms,
+            mac: "aa:00:00:00:00:01".into(),
+            kind: TopologyKind::Connected,
+            source: TopologySource::History,
+            ..Default::default()
+        };
+        let room = MAX_TOPOLOGY_EVENTS;
+        // Boundary millisecond 2000 appears both inside `..room` and in `room..`, plus newer
+        // events at 2001. None of the events at 2000 may survive, and coverage must begin at 2001.
+        let mut events = Vec::with_capacity(room + 5);
+        for i in 0..(room - 3) {
+            events.push(ev(&format!("new-{i}"), 2001));
+        }
+        for i in 0..8 {
+            events.push(ev(&format!("tie-{i}"), 2000));
+        }
+        let h = History {
+            events,
+            since_ms: 1000,
+            covered: Some((1000, 3000)),
+            gaps: vec![],
+            supported: true,
+        };
+        let t = batch("b-tie".into(), "g1", "s1", None, Some(h), None);
+        assert!(t.events.iter().all(|e| e.at_ms > 2000));
+        assert_eq!(t.events.len(), room - 3);
+        assert_eq!((t.history_from_ms, t.history_to_ms), (Some(2001), Some(3000)));
+        assert_eq!(t.gaps.len(), 1);
+        assert_eq!((t.gaps[0].from_ms, t.gaps[0].to_ms), (1000, 2000));
+        assert!(t.check().is_ok(), "{:?}", t.check());
+
+        // When all events share `to`, coverage becomes None instead of claiming `to`.
+        let all_at_to = (0..(room + 2)).map(|i| ev(&format!("at-to-{i}"), 3000)).collect();
+        let h = History {
+            events: all_at_to,
+            since_ms: 1000,
+            covered: Some((1000, 3000)),
+            gaps: vec![],
+            supported: true,
+        };
+        let t = batch("b-to".into(), "g1", "s1", None, Some(h), None);
+        assert!(t.events.is_empty());
+        assert_eq!((t.history_from_ms, t.history_to_ms), (None, None));
+        assert_eq!((t.gaps[0].from_ms, t.gaps[0].to_ms), (1000, 3000));
+        assert!(t.check().is_ok(), "{:?}", t.check());
+    }
+
+    #[tokio::test]
+    async fn page_truncation_does_not_split_events_sharing_a_millisecond() {
+        use picket_api::unifi::ControllerConfig;
+        use picket_unifi::testkit::{KEY, Server, Site};
+        let total = MAX_HISTORY_PAGES * HISTORY_PAGE + 2;
+        let mut events = Vec::with_capacity(total);
+        // First 5 events at 2001, remaining events all share millisecond 2000 across the page limit.
+        for i in 0..total {
+            let at = if i < 5 { 2001 } else { 2000 };
+            events.push(serde_json::json!({
+                "id": format!("e-{i}"),
+                "timestamp": at,
+                "event": "CLIENT_CONNECTED_WIRELESS",
+                "parameters": {
+                    "CLIENT": {"id": format!("00:00:00:00:{:02x}:{:02x}", i / 256, i % 256)},
+                    "DEVICE": {"id": "aa:bb:cc:dd:ee:01"},
+                    "NETWORK": {"id": "lan"}
+                }
+            }));
+        }
+        let site = Site {
+            id: "s1".into(),
+            name: "default".into(),
+            role: "admin".into(),
+            events: Some(events),
+            ..Default::default()
+        };
+        let srv = Server::start(vec![site], std::time::Duration::ZERO).await;
+        let cfg = ControllerConfig {
+            url: srv.url(),
+            pin_sha256: Some(srv.leaf_sha256.iter().map(|b| format!("{b:02x}")).collect()),
+            ..Default::default()
+        };
+        let client = ControllerClient::new(&cfg, KEY).unwrap();
+        let h = read_history(&client, "default", 1000, 3000).await.unwrap();
+        assert!(h.events.iter().all(|e| e.at_ms > 2000));
+        assert_eq!(h.events.len(), 5);
+        assert_eq!(h.covered, Some((2001, 3000)));
+        assert_eq!(h.gaps.len(), 1);
+        assert_eq!((h.gaps[0].from_ms, h.gaps[0].to_ms), (1000, 2000));
     }
 
     fn port_ev(key: &str, at: i64, mac: &str, port: Option<u16>) -> TopologyEvent {
@@ -989,7 +1166,7 @@ mod tests {
         let old = group(1);
         let now = group(2);
         assert!(old.len() + now.len() > MAX_TOPOLOGY_EVENTS);
-        let (events, macs) = snapshot(Some(&old), &now, "read", 100);
+        let (events, macs) = snapshot(Some(&old), &now, None, "read", 100);
         assert_eq!(events.len(), now.len());
         assert!(events.iter().all(|e| e.kind == TopologyKind::Observed));
         assert!(macs.as_ref().unwrap().iter().eq(now.keys()));
@@ -1065,7 +1242,7 @@ mod tests {
         assert_eq!(held.len(), 2, "{held:?}");
         assert_eq!(held["aa:00:00:00:00:01"].as_ref().unwrap().uplink.port, Some(4));
         assert_eq!(held["aa:00:00:00:00:02"], None, "unplugged");
-        let (mut ev, macs) = snapshot(None, &now, "r1", at);
+        let (mut ev, macs) = snapshot(None, &now, None, "r1", at);
         ev.retain(|e| !held.contains_key(&e.mac));
         assert_eq!(
             ev.iter().map(|e| e.mac.as_str()).collect::<Vec<_>>(),
@@ -1078,7 +1255,7 @@ mod tests {
             macs.as_ref().unwrap().as_slice(),
             ["aa:00:00:00:00:01", "aa:00:00:00:00:02", "aa:00:00:00:00:03"]
         );
-        assert_eq!(snapshot(Some(&base), &now, "r1", at).1, None);
+        assert_eq!(snapshot(Some(&base), &now, None, "r1", at).1, None);
         let mut b = batch("b1".into(), "g1", "s1", Some(("r1", at, ev)), None, None);
         b.snapshot_macs = macs;
         assert_eq!(b.check(), Ok(()));
@@ -1094,7 +1271,13 @@ mod tests {
         moved.insert("aa:00:00:00:00:01".into(), place(4, Some(true)));
         let held = stale(&moved, t.ports("g1", "s1"), at + 60_000);
         assert!(!held.contains_key("aa:00:00:00:00:01"));
-        let ev = snapshot_events(t.base("g1", "s1", at + 60_000), &moved, "r2", at + 60_000);
+        let ev = snapshot_events(
+            t.base("g1", "s1", at + 60_000),
+            &moved,
+            &BTreeSet::new(),
+            "r2",
+            at + 60_000,
+        );
         assert!(ev.iter().all(|e| e.mac != "aa:00:00:00:00:03"), "unchanged");
         let sent = ev.iter().find(|e| e.mac == "aa:00:00:00:00:01").unwrap();
         assert_eq!((sent.uplink.port, sent.name.as_deref()), (Some(4), Some("desk")));
@@ -1250,5 +1433,98 @@ mod tests {
             Some(complete(10))
         );
         assert_eq!(crate::state::TopologyCursor::get(c.as_ref(), "g1", "s1"), None);
+    }
+
+    #[test]
+    fn unchanged_wired_device_reemits_snapshot_after_intervening_history_without_port_history() {
+        let mac = "02:00:00:00:00:77".to_string();
+        let wired_port3 = Place {
+            device: false,
+            name: Some("Desk".into()),
+            network: Some("lan".into()),
+            wired: Some(true),
+            uplink: Uplink {
+                switch_mac: Some("02:00:00:00:00:aa".into()),
+                port: Some(3),
+                ..Default::default()
+            },
+            ips: vec!["192.0.2.77".parse().unwrap()],
+        };
+        let base = BTreeMap::from([(mac.clone(), wired_port3.clone())]);
+        let now = base.clone();
+
+        // Intervening Wi-Fi roam and disconnect while port history is unavailable.
+        let hist = History {
+            supported: false,
+            since_ms: 100,
+            events: vec![
+                TopologyEvent {
+                    key: "h:wifi".into(),
+                    at_ms: 150,
+                    mac: mac.clone(),
+                    kind: TopologyKind::Connected,
+                    source: TopologySource::History,
+                    wired: Some(false),
+                    uplink: Uplink {
+                        ap_mac: Some("02:00:00:00:00:bb".into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                TopologyEvent {
+                    key: "h:disc".into(),
+                    at_ms: 180,
+                    mac: mac.clone(),
+                    kind: TopologyKind::Disconnected,
+                    source: TopologySource::History,
+                    wired: Some(false),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let (ev, macs) = snapshot(Some(&base), &now, Some(&hist), "r2", 200);
+        assert_eq!(macs, None);
+        assert_eq!(ev.len(), 1, "device returning to same port must re-emit snapshot");
+        assert_eq!(ev[0].mac, mac);
+        assert_eq!(ev[0].uplink.port, Some(3));
+        assert_eq!(ev[0].wired, Some(true));
+
+        // When port history IS supported, the port timeline reports the return itself.
+        let supported_hist = History {
+            supported: true,
+            ..hist
+        };
+        let (ev_sup, _) = snapshot(Some(&base), &now, Some(&supported_hist), "r3", 200);
+        assert!(ev_sup.is_empty(), "port history covers returns when supported");
+
+        // A disconnect occurring just after the snapshot (at_ms < e.at_ms <= now_ms) is flagged so
+        // the stored base drops the MAC and the next read re-emits its snapshot on return.
+        let post_hist = History {
+            supported: false,
+            since_ms: 100,
+            events: vec![TopologyEvent {
+                key: "h:post-disc".into(),
+                at_ms: 205,
+                mac: mac.clone(),
+                kind: TopologyKind::Disconnected,
+                source: TopologySource::History,
+                wired: Some(false),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(post_snapshot_changed(&now, &post_hist, 200), vec![mac.clone()]);
+        assert!(
+            post_snapshot_changed(
+                &now,
+                &History {
+                    supported: true,
+                    ..post_hist
+                },
+                200,
+            )
+            .is_empty()
+        );
     }
 }

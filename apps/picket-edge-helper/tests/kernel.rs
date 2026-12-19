@@ -4,10 +4,10 @@
 //! the real `iptables-save`/`iptables-restore` through the engine.
 //!
 //! Without the opt-in it passes without running (a note on stderr). With it, a missing
-//! prerequisite fails the test instead of skipping: `unshare` and user namespaces, iptables and
-//! ip6tables (legacy or nft), and the netfilter modules loaded beforehand (a module can't load
-//! from inside the namespace). `scripts/helper-kernel-tests.sh` prepares a host and runs it for
-//! each backend; CI runs that (#199).
+//! prerequisite fails the test instead of skipping: `unshare` and `nsenter` (`util-linux`),
+//! `ip` (`iproute2`), user namespaces, iptables and ip6tables (legacy or nft), and the netfilter
+//! and `veth` kernel modules loaded beforehand (a module can't load from inside the namespace).
+//! `scripts/helper-kernel-tests.sh` prepares a host and runs it for each backend; CI runs that (#199).
 //!
 //! - `PICKET_HELPER_KERNEL_BACKEND=legacy|nft`: the backend the run must find behind
 //!   `iptables-restore` and `ip6tables-restore`, as the helper runs them; another fails the test.
@@ -32,11 +32,6 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use picket_api::edge_config::FwMode;
-use picket_api::helper::{
-    ApplyRequest, Conditions, DumpRequest, FwNetwork, IfName, InterfaceMode, LocalDst, RedirectCheck,
-    SetEntry, sets, sets::pair_set,
-};
 use picket_edge_helper::backend::{Backend, RealBackend, SetOp, kernel_set};
 use picket_edge_helper::dump::{self, DumpStore};
 use picket_edge_helper::engine::{Engine, Mode, kernel_sets};
@@ -49,6 +44,11 @@ use picket_edge_helper::iptables::plan::{chain_rules, dns6_rules};
 use picket_edge_helper::iptables::{Family, TableName};
 use picket_edge_helper::shared::Shared;
 use picket_edge_helper::snapshot;
+use picket_helper_api::FwMode;
+use picket_helper_api::helper::{
+    ApplyRequest, Conditions, DumpRequest, FwNetwork, IfName, InterfaceMode, LocalDst, RedirectCheck,
+    SetEntry, sets, sets::pair_set,
+};
 
 const INNER: &str = "PICKET_HELPER_KERNEL_INNER";
 /// The helper's `PATH` for iptables (`iptables::exec`): the backend found there is the one tested.
@@ -88,6 +88,18 @@ fn kernel() {
         return;
     }
     // Opted in: every prerequisite is required from here on.
+    for (cmd, arg, pkg) in [("ip", "-V", "iproute2"), ("nsenter", "--version", "util-linux")] {
+        let out = Command::new(cmd)
+            .arg(arg)
+            .output()
+            .unwrap_or_else(|e| panic!("{cmd} isn't runnable: {e}; install {pkg}"));
+        assert!(
+            out.status.success(),
+            "{cmd} {arg} failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
     let v4 = backend_of("iptables-restore").unwrap_or_else(|e| panic!("{e}"));
     let v6 = backend_of("ip6tables-restore").unwrap_or_else(|e| panic!("{e}"));
     eprintln!(
@@ -668,11 +680,17 @@ fn grant_namespaces() -> (Ns, Ns, Ns) {
     let mac = |dev: &str| format!("02:00:00:00:{:02x}:{:02x}", dev.as_bytes()[0], dev.as_bytes()[1]);
     for (ns, here, there) in [(&a, "a0", "a1"), (&b, "b0", "b1"), (&recv, "r0", "r1")] {
         let pid = ns.pid().to_string();
-        ip_in(
-            None,
-            &[
+        let veth = Command::new("ip")
+            .args([
                 "link", "add", here, "type", "veth", "peer", "name", there, "netns", &pid,
-            ],
+            ])
+            .output()
+            .unwrap_or_else(|e| panic!("ip isn't runnable: {e}; install iproute2"));
+        assert!(
+            veth.status.success(),
+            "creating veth pair {here}/{there} failed ({}): {} (ensure the `veth` kernel module is loaded or built in)",
+            veth.status,
+            String::from_utf8_lossy(&veth.stderr)
         );
         ip_in(None, &["link", "set", here, "address", &mac(here), "up"]);
         ip_in(

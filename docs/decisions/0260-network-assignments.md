@@ -107,12 +107,17 @@ stop DNS for the clients it applies to (#747). Core keeps sending the previous a
 and the networks page says which profile is missing and why.
 
 A read confirms only the assignment built from it, so nothing renews the previous one. Past its
-lease the edge would refuse every client. Core therefore sends the current assignment two minutes
-before that, and once the edge applies it only the clients of the missing profile lose DNS. An edge
-that can't reach core then refuses every client until it can. Switching earlier would survive a
-longer outage of core, but take DNS from the moved clients sooner. Core also sends the current
-assignment when there is no usable previous one, as after a change of controller. Every other assignment change waits too while
-the previous one is in use, including one that takes access away.
+lease the edge would refuse every client. Core therefore sends the current assignment earlier, by
+one fifth of the previous lease's lifetime, clamped to at least two minutes and at most twenty
+minutes before that lease ends (twenty minutes for the 24-hour default lifetime, which covers the
+edge's 15-minute-15-second reboot clock-floor allowance plus time for rendering and delivery; three
+minutes for the shortest 15-minute lifetime, so the previous assignment is still kept for 12
+minutes after a move). Once the edge applies the current assignment, only the clients of the
+missing profile lose DNS. An edge that can't reach core then refuses every client until it can.
+Switching earlier still would survive a longer outage of core, but take DNS from the moved clients
+sooner. Core also sends the current assignment when there is no usable previous one, as after a
+change of controller. Every other assignment change waits too while the previous one is in use,
+including one that takes access away.
 
 ## Investigating a query
 

@@ -407,10 +407,12 @@ impl std::fmt::Debug for Pin {
     }
 }
 
-/// The runs a job reads its feeds at, and the pin that keeps them readable.
+/// The runs a job reads its feeds at, the newest entry-changing run of each feed, and the pin
+/// that keeps the read runs readable.
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub runs: Runs,
+    pub changed_runs: Runs,
     pub pin: Pin,
 }
 
@@ -486,14 +488,15 @@ impl Entries {
         })
     }
 
-    /// The run to read each of `feeds` at now: its newest run that changed entries (0 for a feed
-    /// with none yet), or the deletion of a feed that had the id when that is newer, so a feed
-    /// created again under the id never shows the deleted one's entries. The pin holds those
-    /// runs readable: a fold keeps what they read until it is dropped.
+    /// Snapshots each of `feeds`: `runs` is its newest published run (0 for a feed with none yet,
+    /// or the deletion run of a deleted feed with the id when newer); `changed_runs` is its newest
+    /// run that changed entries (or that deletion run when newer). The pin holds `runs` readable:
+    /// a fold keeps what they read until it is dropped.
     pub fn snapshot<'a>(&self, feeds: impl IntoIterator<Item = &'a str>) -> Snapshot {
-        let (runs, pin) = self.reg.snapshot(feeds);
+        let (runs, changed_runs, pin) = self.reg.snapshot_with_changes(feeds);
         Snapshot {
             runs,
+            changed_runs,
             pin: Pin(Some(Arc::new(pin))),
         }
     }

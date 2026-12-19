@@ -4,8 +4,8 @@
 use std::fmt;
 use std::marker::PhantomData;
 
-use picket_api::edge_config::FwMode;
-use picket_api::helper::{ApplyRequest, InterfaceMode, RedirectCheck};
+use picket_helper_api::FwMode;
+use picket_helper_api::helper::{ApplyRequest, InterfaceMode, RedirectCheck};
 use serde::de::{self, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 

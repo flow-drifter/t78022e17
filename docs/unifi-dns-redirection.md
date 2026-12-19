@@ -128,9 +128,14 @@ redirect without a verified address reports incomplete coverage.
 ## Status
 
 Each family reports DNS interception (`redirect`, `reject`, `missing` or `unavailable`) and
-destination access (`active`, `no_block`, `partial` or `unavailable`) with a reason. Only the
-helper's current pass counts. A failed table or address read leaves the family unverified. A
-missing helper makes every family unavailable.
+destination access (`active`, `no_block`, `partial` or `unavailable`) with a reason. Redirect
+proofs require a fresh NAT table and gateway address read on the helper's current pass: any
+failed NAT table or address read immediately withholds redirect proof. Filter scopes
+(source-scoped destination blocks and IPv6 DNS reject proofs) refresh gateway addresses every
+60 seconds on filter-only re-assert passes and may reuse cached addresses for at most 180 seconds
+(inclusive) after a failed refresh while reporting the address failure as pending; once the cache
+exceeds 180 seconds, filter scopes also become unverified. A failed filter table read always
+leaves the family unverified. A missing helper makes every family unavailable.
 
 The edge reports each NAT intent separately (`verified`, `accepted`, `missing`,
 `conflict`, `unsupported`, `no_target`, `failed`) and each rule
@@ -180,11 +185,23 @@ unconfirmed update trial, the edge also mirrors its tracked and released NAT rul
 ## Lifecycle
 
 - **Port in use.** An edge that can't open its DNS port raises the critical alert
-  `edge_listener_failed`, naming the port. It keeps trying, and its networks get no DNS until it
-  succeeds or the port is changed.
-- **Port change.** The edge closes the old port when it opens the new one. Once the new port answers
-  over both UDP and TCP at each network's gateway address, the edge reports it and Picket moves
-  the rules. DNS on redirected networks fails until UniFi has applied them, normally a few seconds.
+  `edge_listener_failed`, naming the port, and keeps trying. If a previous plain DNS listener was
+  already serving on another port, the edge keeps that listener and its watchdog coverage active
+  until the replacement binds or the port is reverted; on a fresh start with no prior listener,
+  redirected networks get no DNS until the port opens or is changed.
+- **Port change.** The edge binds the new UDP and TCP port while keeping the previous plain DNS
+  listener answering. Once the new port answers over both UDP and TCP at each network's gateway
+  address, the edge holds and persists the target before reporting it so a second port change
+  before confirmation keeps every reported port available. The helper flushes port-53 UDP and TCP
+  conntrack entries once UniFi moves each DNAT rule, retrying unavailable subnets or flush errors
+  for up to 180 seconds while marking `conntrack_pending`. The edge releases the old port only
+  after a fresh interface read, listener probes and helper checks prove every redirected family on
+  every network reaches the current port with no conntrack flush or rule cleanup pending. Held
+  targets and retained listeners are saved in `state.json` so a restart mid-handover rebinds the
+  previous port until handover completes or redirection ends. At most eight unconfirmed retained
+  ports are kept concurrently (confirmed redirect ports and active bind-failure fallbacks are never
+  evicted); any long-lived TCP connection still pinned to a closed old port resets and reconnects
+  to the new port.
 - **Outage.** Core keeps the last target of an edge that stops reporting, so the redirect stays
   and DNS on that network fails closed. A helper that is unavailable makes coverage
   `unavailable`, never a proof.
@@ -199,9 +216,10 @@ unconfirmed update trial, the edge also mirrors its tracked and released NAT rul
   neither redirect nor IPv6 reject coverage is reported in place while it is on.
 - **Taking a network's profile away.** The intents go; the rules stay listed for removal and show as
   `cleanup_pending` on their network's row (a row of their own when the network is gone from
-  the read) until the edge reads the removal back. Removing the edge's controller leaves its
-  rules for a person to remove in UniFi and dismiss; an edge can't be deleted while it has a
-  controller.
+  the read) until the edge reads the removal back. Core sets `dns_cleanup_pending` in the edge's
+  config while a removed redirect still awaits cleanup, keeping any retained plain DNS listener
+  open until removal completes. Removing the edge's controller leaves its rules for a person to
+  remove in UniFi and dismiss; an edge can't be deleted while it has a controller.
 - **Untracked rules and explicit cleanup.** Live UniFi NAT rules and firewall policies carrying
   the `PicketEdge:` prefix without matching a tracked or released id in `<data_dir>/unifi-state.json`
   raise the alert-only conditions `unifi_nat:untracked` / `unifi_nat:dns_firewall_untracked`

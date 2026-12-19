@@ -72,10 +72,11 @@ impl RetentionHook for LogRetention {
             let cutoff = crate::util::window_start(now, window);
             let writer = self.writer.clone();
             let store = writer.store().clone();
-            let list = tokio::task::spawn_blocking(move || store.list()).await??;
-            for (hour, _) in list {
+            let hours = tokio::task::spawn_blocking(move || store.hours_on_disk()).await??;
+            for hour in hours {
                 // A partition holds an hour's records; it goes once that whole hour is past the
-                // window (ingest drops records older than the window on arrival).
+                // window (ingest drops records older than the window on arrival), and so does a
+                // `-wal` or `-shm` file left without it.
                 if picket_api::time::saturating_add(hour, jiff::SignedDuration::from_hours(1)) <= cutoff {
                     writer.delete(hour).await?;
                     // The progress kept for the partition goes with it (logs::analysis,

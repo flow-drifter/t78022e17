@@ -72,6 +72,7 @@ export type SafetyFindingKind = S["SafetyFindingKind"];
 export type SafetyFindingCounts = S["SafetyFindingCounts"];
 export type SafetyCheck = S["SafetyCheck"];
 export type ReferenceSafetyFindings = S["ReferenceSafetyFindings"];
+export type BuiltMatch = S["BuiltMatch"];
 export type Explanation = S["Explanation"];
 export type RequestMade = S["RequestMade"];
 export type DryRun = S["DryRun"];

@@ -114,7 +114,7 @@ export default tseslint.config(
     },
   },
   {
-    files: ["*.config.{js,ts}", "demo/**/*.{ts,tsx}", "console/**/*.{ts,tsx}"],
+    files: ["*.config.{js,ts}", "demo/**/*.{ts,tsx}", "dev/**/*.ts", "console/**/*.{ts,tsx}"],
     extends: [js.configs.recommended, ...tseslint.configs.recommended],
     languageOptions: { ecmaVersion: 2023, globals: globals.node },
     rules: {
@@ -149,7 +149,7 @@ export default tseslint.config(
     },
   },
   {
-    files: ["demo/**/*.{ts,tsx}"],
+    files: ["demo/**/*.{ts,tsx}", "dev/**/*.ts"],
     languageOptions: {
       parserOptions: { projectService: true, tsconfigRootDir: import.meta.dirname },
     },

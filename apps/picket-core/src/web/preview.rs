@@ -569,21 +569,26 @@ pub async fn preview(
     } else {
         None
     };
-    let unifi = crate::unifi::inputs(&s).await?;
+    let mut unifi = crate::unifi::inputs(&s).await?;
     let entries = s.entries.diagnostic();
     let core_ips = crate::net::local_lan_ips(&s.core_ips());
     let state = s.clone();
     let store = s.logs.writer().store().clone();
     let out =
         s.db.read(move |c| {
+            // Sample the wall clock after acquiring the database reader so lease expiry is judged
+            // consistently with observed edge state and stored assignment rows.
+            let now = state.clock.now();
+            unifi.now = now;
             let source = preview_source(&store, &state, &b, &unifi)?;
             let assigned = served_assignment(c, &b.edge, served.manifest.assignment.as_ref())?;
             let caches = replay::ReplayCaches::new(entries.clone());
             let evaluate = |policy: &PreviewPolicy| {
                 // Read observed edge state after acquiring the database reader, for this result.
                 let live = state.edges.hub.live(&b.edge);
-                let online = state.edges.hub.connected(&b.edge)
-                    && crate::edges::status::online(&live, state.clock.now());
+                let eval_now = state.clock.now();
+                let online =
+                    state.edges.hub.connected(&b.edge) && crate::edges::status::online(&live, eval_now);
                 evaluate(
                     c,
                     &entries,
@@ -591,6 +596,7 @@ pub async fn preview(
                     &current,
                     proposed.as_ref(),
                     &unifi,
+                    eval_now,
                     &core_ips,
                     assigned.as_ref(),
                     &served.config_id,
@@ -598,8 +604,7 @@ pub async fn preview(
                     &served.manifest.bundles,
                     &live,
                     online,
-                    source.mac.as_deref(),
-                    source.address,
+                    &source,
                     &b,
                     qt,
                     policy,
@@ -687,38 +692,180 @@ fn mac_at(unifi: &crate::unifi::Inputs, edge: &str, ip: IpAddr) -> Option<String
     at.all(|m| m == mac).then(|| mac.clone())
 }
 
-/// Places the source in `a` as the edge would: on the network that holds its address, else the
-/// one the controller lists the client on. `None` when it can't be placed: the edge reads the
-/// MAC and the network from its own links, and a gateway's profile needs proof that the query is
-/// the gateway's own.
+/// Canonicalizes a subnet string (converting IPv4-mapped IPv6 prefixes to IPv4) to match the
+/// edge's subnet table.
+fn parse_subnet(s: &str) -> Option<ipnet::IpNet> {
+    let n: ipnet::IpNet = s.trim().parse().ok()?;
+    let net = match (n.addr().to_canonical(), n) {
+        (IpAddr::V4(v4), ipnet::IpNet::V6(v6)) => {
+            ipnet::IpNet::V4(ipnet::Ipv4Net::new(v4, v6.prefix_len().checked_sub(96)?).ok()?)
+        }
+        _ => n,
+    };
+    Some(net.trunc())
+}
+
+/// The unique longest-prefix local (non-routed) network in `a` containing `ip`.
+/// Returns `Err(())` when two different local networks tie for the longest prefix.
+fn best_local(a: &Assignment, ip: IpAddr) -> Result<Option<&picket_api::unifi::NetworkAssignment>, ()> {
+    let mut best: Option<(&picket_api::unifi::NetworkAssignment, u8)> = None;
+    let mut tied = false;
+    for n in a.networks.iter().filter(|n| !n.routed) {
+        for net in n.subnets.iter().filter_map(|s| parse_subnet(s)) {
+            if !net.contains(&ip) {
+                continue;
+            }
+            let len = net.prefix_len();
+            match best {
+                None => {
+                    best = Some((n, len));
+                    tied = false;
+                }
+                Some((_, b)) if len > b => {
+                    best = Some((n, len));
+                    tied = false;
+                }
+                Some((prev, b)) if len == b && prev.id != n.id => tied = true,
+                _ => {}
+            }
+        }
+    }
+    if tied { Err(()) } else { Ok(best.map(|(n, _)| n)) }
+}
+
+/// The unique routed network in `a` containing `ip`, matching the edge's `only(&c.remote, ip)`.
+/// Returns `Err(())` when two or more distinct routed networks contain `ip`.
+fn only_routed(a: &Assignment, ip: IpAddr) -> Result<Option<&picket_api::unifi::NetworkAssignment>, ()> {
+    let mut found: Option<&picket_api::unifi::NetworkAssignment> = None;
+    for n in a.networks.iter().filter(|n| n.routed) {
+        if n.subnets
+            .iter()
+            .filter_map(|s| parse_subnet(s))
+            .any(|net| net.contains(&ip))
+        {
+            match found {
+                None => found = Some(n),
+                Some(prev) if prev.id == n.id => {}
+                Some(_) => return Err(()),
+            }
+        }
+    }
+    Ok(found)
+}
+
+struct Placed<'a> {
+    source: Source<'a>,
+    /// True when placement fell back to the newest controller inventory's client `network_id`.
+    used_inventory_network: bool,
+    /// True when placement selected or refused a routed subnet (rather than a local subnet tie).
+    routed: bool,
+}
+
+/// Places the source in `a` as the edge would: on a local subnet containing its address (refusing
+/// as `unknown_network` on an equally specific local tie without falling back to the inventory
+/// network), else on a routed subnet (refusing as `Source::Routed { network: None }` ->
+/// `unknown_network` when two routed networks both contain the address, matching the edge instead
+/// of falling back to the client's LAN network), else on the network the newest controller
+/// inventory lists the client on.
 fn place<'a>(
     a: &'a Assignment,
     unifi: &'a crate::unifi::Inputs,
     edge: &str,
     mac: Option<&'a str>,
     ip: Option<IpAddr>,
-) -> Option<Source<'a>> {
-    let mut holding = a.networks.iter().filter(|n| {
-        n.subnets.iter().any(|s| {
-            s.parse::<ipnet::IpNet>()
-                .is_ok_and(|net| ip.is_some_and(|ip| net.contains(&ip)))
-        })
-    });
-    let by_address = holding.next().filter(|_| holding.next().is_none());
-    // Over a tunnel the edge sees the address alone.
-    if let Some(n) = by_address.filter(|n| n.routed) {
-        return Some(Source::Routed { network: Some(&n.id) });
-    }
+) -> Option<Placed<'a>> {
+    let local_by_address = match ip.map(|ip| best_local(a, ip)) {
+        Some(Ok(Some(n))) => Some(n),
+        Some(Err(())) => {
+            // Two or more equally specific local networks contain `ip`: match the edge's
+            // `unknown_network` refusal (while still identifying non-gateway UniFi devices by MAC)
+            // instead of falling back to the inventory network.
+            if let Some(mac) = mac {
+                let device = a.device(mac);
+                if device.is_some_and(|d| d.is_gateway) {
+                    return None;
+                }
+                return Some(Placed {
+                    source: Source::Local { network: None, mac },
+                    used_inventory_network: false,
+                    routed: false,
+                });
+            }
+            return Some(Placed {
+                source: Source::Routed { network: None },
+                used_inventory_network: false,
+                routed: false,
+            });
+        }
+        Some(Ok(None)) => {
+            if let Some(ip) = ip {
+                match only_routed(a, ip) {
+                    Ok(Some(n)) => {
+                        return Some(Placed {
+                            source: Source::Routed { network: Some(&n.id) },
+                            used_inventory_network: false,
+                            routed: true,
+                        });
+                    }
+                    Err(()) => {
+                        // Two or more equally applicable routed networks contain `ip`: match the
+                        // edge's `unknown_network` refusal instead of falling back to the LAN.
+                        return Some(Placed {
+                            source: Source::Routed { network: None },
+                            used_inventory_network: false,
+                            routed: true,
+                        });
+                    }
+                    Ok(None) => {}
+                }
+            }
+            None
+        }
+        None => None,
+    };
     let mac = mac?;
-    let network = by_address.map(|n| n.id.as_str()).or_else(|| {
-        let inv = &unifi.snapshots.get(edge)?.inventory;
-        inv.clients.iter().find(|c| c.mac == mac)?.network_id.as_deref()
-    });
+    let (network, used_inventory_network) = match local_by_address {
+        Some(n) => (Some(n.id.as_str()), false),
+        None => {
+            let inv_net = unifi.snapshots.get(edge).and_then(|s| {
+                s.inventory
+                    .clients
+                    .iter()
+                    .find(|c| c.mac == mac)?
+                    .network_id
+                    .as_deref()
+            });
+            (inv_net, inv_net.is_some())
+        }
+    };
     let device = a.device(mac);
     if device.is_some_and(|d| d.is_gateway) {
         return None;
     }
-    (network.is_some() || device.is_some()).then_some(Source::Local { network, mac })
+    (network.is_some() || device.is_some()).then_some(Placed {
+        source: Source::Local { network, mac },
+        used_inventory_network,
+        routed: false,
+    })
+}
+
+fn describe_source(source: Option<Source<'_>>) -> String {
+    match source {
+        Some(Source::Local { network: Some(n), .. }) => format!("local network {n}"),
+        Some(Source::Local { network: None, .. }) => "local device without network".into(),
+        Some(Source::Routed { network: Some(n) }) => format!("routed network {n}"),
+        Some(Source::Routed { network: None }) => "ambiguous routed networks (unknown_network)".into(),
+        Some(Source::Unresolved) => "unresolved".into(),
+        None => "unplaced".into(),
+    }
+}
+
+fn describe_choice(choice: Option<&Result<picket_api::unifi::Choice, Refusal>>) -> String {
+    match choice {
+        Some(Ok(c)) => format!("profile {} ({})", c.profile, c.selected.as_str()),
+        Some(Err(r)) => format!("refused ({})", r.as_str()),
+        None => "unknown_source".into(),
+    }
 }
 
 /// The firewall entries an answer with `addresses` asks for.
@@ -837,6 +984,7 @@ fn evaluate(
     current: &Model,
     proposed: Option<&Model>,
     unifi: &crate::unifi::Inputs,
+    now: jiff::Timestamp,
     core_ips: &[IpAddr],
     served_assignment: Option<&(AssignmentLease, Assignment)>,
     config_id: &str,
@@ -844,12 +992,13 @@ fn evaluate(
     served_heads: &BTreeMap<String, String>,
     live: &crate::edges::hub::EdgeLive,
     online: bool,
-    mac: Option<&str>,
-    ip: Option<IpAddr>,
+    source: &PreviewSource,
     b: &PreviewBody,
     qt: u16,
     policy: &PreviewPolicy,
 ) -> ApiResult<PreviewResult> {
+    let raw_mac = source.mac.as_deref();
+    let ip = source.address;
     let versions = live.versions.as_ref();
     let is_proposed = matches!(policy, PreviewPolicy::Named(PreviewPolicyName::Proposed));
     let mut heads = served_heads.clone();
@@ -888,6 +1037,10 @@ fn evaluate(
                     .get(&b.edge)
                     .map(|def| crate::unifi::nat::applied(unifi, m, def))
                     .unwrap_or_default(),
+                dns_cleanup_pending: m
+                    .edges
+                    .get(&b.edge)
+                    .is_some_and(|def| crate::unifi::nat::cleanup_pending(unifi, m, def)),
                 ..Default::default()
             };
             let r = crate::edges::render::render(m, &b.edge, &state)
@@ -917,22 +1070,21 @@ fn evaluate(
         p.ttl.max = p.ttl.max.min(picket_api::edge_limits::TTL_MAX_S);
         p.ttl.min = p.ttl.min.min(p.ttl.max);
     }
-    let placed = assigned
+    let placed_info = assigned
         .as_ref()
-        .and_then(|(_, a)| place(a, unifi, &b.edge, mac, ip));
-    let mac = mac.filter(|_| !matches!(placed, Some(Source::Routed { .. })));
+        .and_then(|(_, a)| place(a, unifi, &b.edge, raw_mac, ip));
+    let placed = placed_info.as_ref().map(|p| p.source);
+    let used_inventory_network = placed_info.as_ref().is_some_and(|p| p.used_inventory_network);
+    let routed_source = placed_info.as_ref().is_some_and(|p| p.routed);
+    let mac = raw_mac.filter(|_| !routed_source);
+    let named = b
+        .profile
+        .as_deref()
+        .map(|label| cfg.profile_id_for_dns_name(label).unwrap_or(""));
     let choice = match &assigned {
         None => Some(Err(Refusal::AssignmentMissing)),
-        Some((lease, _)) if lease.expires_at <= unifi.now.as_second() => {
-            Some(Err(Refusal::AssignmentExpired))
-        }
-        Some((_, a)) => placed.map(|source| {
-            let named = b
-                .profile
-                .as_deref()
-                .map(|label| cfg.profile_id_for_dns_name(label).unwrap_or(""));
-            picket_api::unifi::select(a, source, named)
-        }),
+        Some((lease, _)) if lease.expires_at <= now.as_second() => Some(Err(Refusal::AssignmentExpired)),
+        Some((_, a)) => placed.map(|source| picket_api::unifi::select(a, source, named)),
     };
     let mut ev = Evaluator::new(
         c,
@@ -955,16 +1107,67 @@ fn evaluate(
     if is_proposed {
         ev.notes.push("Proposed policy uses saved configuration and available builds captured separately from serving policy; other saved changes or concurrent builds may also contribute to differences".into());
     }
+    if routed_source {
+        ev.unknown("A routed source also requires route-back proof on the edge (a stream such as TCP, DoT or DoH); a UDP datagram cannot supply that proof and is refused");
+    }
+    if !is_proposed && let Some((served_lease, _)) = &assigned {
+        if let Some(Source::Local {
+            network: Some(served_net),
+            mac: local_mac,
+        }) = placed
+            && let Some(inv_net) = unifi.snapshots.get(&b.edge).and_then(|s| {
+                s.inventory
+                    .clients
+                    .iter()
+                    .find(|c| c.mac == local_mac)?
+                    .network_id
+                    .as_deref()
+            })
+            && inv_net != served_net
+        {
+            ev.unknown(format!(
+                "The newest controller inventory places this client on network {inv_net}, which differs from network {served_net} in the assignment being served"
+            ));
+        }
+        let newest = current
+            .edges
+            .get(&b.edge)
+            .and_then(|def| crate::unifi::issue(unifi, current, def));
+        if let Some(newest) = newest.as_ref()
+            && (served_lease.id != newest.lease.id || served_lease.read_id != newest.lease.read_id)
+        {
+            let newest_placed = place(&newest.assignment, unifi, &b.edge, raw_mac, ip).map(|p| p.source);
+            let newest_choice =
+                newest_placed.map(|src| picket_api::unifi::select(&newest.assignment, src, named));
+            if newest_placed != placed || newest_choice != choice {
+                ev.unknown(format!(
+                    "The newest controller inventory places this source differently from the assignment being served (newest: {}, {}; served: {}, {})",
+                    describe_source(newest_placed),
+                    describe_choice(newest_choice.as_ref()),
+                    describe_source(placed),
+                    describe_choice(choice.as_ref()),
+                ));
+            } else if used_inventory_network || source.mac_from == MacFrom::Controller {
+                ev.unknown("The source's MAC or network was inferred from a newer controller inventory than the assignment being served");
+            }
+        }
+    }
     let applied_config = versions.map(|v| v.config.clone());
     let applied_heads = versions.map(|v| v.bundles.clone()).unwrap_or_default();
+    let assignment_confirmed = match assigned.as_ref() {
+        Some((lease, _)) => crate::unifi::lease_applied(live.have.assignment.as_ref(), lease),
+        None => live.have.assignment.is_none(),
+    };
     let confirmed = online
         && kind == PreviewKind::Serving
-        && applied_config.as_ref().is_some_and(|h| h.len() >= 16 && config_id.starts_with(h))
-        && live.have.assignment.as_deref() == assigned.as_ref().map(|(lease, _)| lease.id.as_str())
+        && applied_config
+            .as_ref()
+            .is_some_and(|h| h.len() >= 16 && config_id.starts_with(h))
+        && assignment_confirmed
         && heads.iter().all(|(id, h)| {
-            versions
-                .and_then(|v| v.bundles.get(id))
-                .is_some_and(|v| matches!(v,picket_api::logs::BundleVersion::Plain(p) if p.len() >= 16 && h.starts_with(p)))
+            versions.and_then(|v| v.bundles.get(id)).is_some_and(
+            |v| matches!(v,picket_api::logs::BundleVersion::Plain(p) if p.len() >= 16 && h.starts_with(p)),
+        )
         });
     let label = PolicyLabel {
         kind,

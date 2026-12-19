@@ -34,23 +34,7 @@ fn on_lan(changes: &[picket_edge::neighbours::Change]) -> Vec<(picket_edge::neig
 }
 
 fn tuning(d: &Dirs, socket: PathBuf) -> Tuning {
-    let mut t = Tuning {
-        clock: Some(picket_edge::clock::Clock::fixed(true)),
-        update_result: Some(d.data.join("no-update-result.json")),
-        service: Some(false),
-        firmware_file: d.data.join("no-such-version-file"),
-        ..Default::default()
-    };
-    picket_edge::testkit::simulate(&mut t);
-    t.session.heartbeat = Duration::from_millis(300);
-    t.session.backoff_min = Duration::from_millis(50);
-    t.session.backoff_max = Duration::from_millis(300);
-    t.convergence.retry_min = Duration::from_millis(50);
-    t.convergence.retry_max = Duration::from_millis(300);
-    t.shipper.tick = Duration::from_millis(50);
-    t.shipper.retry_min = Duration::from_millis(20);
-    t.shipper.retry_max = Duration::from_millis(100);
-    t.supervisor.min = Duration::from_millis(20);
+    let mut t = crate::support::simulated_tuning(&d.data);
     t.firewall.socket = socket;
     t.firewall.reconnect = (Duration::from_millis(50), Duration::from_millis(300));
     t.firewall.seed_wait = Duration::from_millis(500);
@@ -817,12 +801,12 @@ async fn ip_allows_go_through_the_firewall_and_the_ptr_probe_sees_them() {
     assert_eq!(v[0]["kind"], "ip");
     assert_eq!(v[0]["retry_after_s"], 0);
     assert!(
-        h.has("picket4", Some("127.0.0.1"), "1.2.3.4"),
+        h.has("picket4-lo", Some("127.0.0.1"), "1.2.3.4"),
         "{:?}",
-        h.members("picket4")
+        h.members("picket4-lo")
     );
     let t = h
-        .members("picket4")
+        .members("picket4-lo")
         .into_iter()
         .find(|(_, d, _)| *d == Some("1.2.3.4".parse().unwrap()))
         .and_then(|(_, _, t)| t)
@@ -846,9 +830,9 @@ async fn ip_allows_go_through_the_firewall_and_the_ptr_probe_sees_them() {
         .await;
     assert_eq!(st, 200);
     assert!(
-        wait_until(T, || !h.has("picket4", Some("127.0.0.1"), "1.2.3.4")).await,
+        wait_until(T, || !h.has("picket4-lo", Some("127.0.0.1"), "1.2.3.4")).await,
         "{:?}",
-        h.members("picket4")
+        h.members("picket4-lo")
     );
     e.r.shutdown().await;
 }
@@ -958,7 +942,7 @@ async fn a_failed_batch_leaves_existing_ip_allows_as_they_were() {
     let edge = Arc::clone(&e.r.edge);
     helper_takes_allows(&edge).await;
     let timeout_of = |ip: &str| {
-        h.members("picket4")
+        h.members("picket4-lo")
             .into_iter()
             .find(|(_, d, _)| *d == Some(ip.parse().unwrap()))
             .and_then(|(_, _, t)| t)
@@ -1180,26 +1164,26 @@ async fn a_moved_address_never_gets_the_old_devices_ip_allow_back() {
     let id = v[0]["allow_id"].as_str().unwrap().to_owned();
     let stored = || edge.allows.list().into_iter().find(|s| s.allow_id == id).unwrap();
     assert_eq!(stored().device, format_mac(&a));
-    assert!(h.has("picket4", Some("127.0.0.1"), "1.2.3.4"));
+    assert!(h.has("picket4-lo", Some("127.0.0.1"), "1.2.3.4"));
     // A DNS answer to device a too: its grant is the firewall's own per-device state, which only
     // the firewall's neighbour task carries to a's new address below, so seeing it there marks
     // that task's handling of the change as done (the bypass re-check handles the IP allow).
     udp_q(e.dns(), &Q::new("ok.example", 1)).await;
     assert!(
-        wait_until(T, || h.has("picket4", Some("127.0.0.1"), "93.184.216.34")).await,
+        wait_until(T, || h.has("picket4-lo", Some("127.0.0.1"), "93.184.216.34")).await,
         "{:?}",
-        h.members("picket4")
+        h.members("picket4-lo")
     );
     // The address moves to device b: a's allow and grant stop covering it.
     edge.neighbours
         .apply_on(&on_lan(&[Change::Upsert { ip: x, mac: b }]));
     assert!(
-        wait_until(T, || !h.has("picket4", Some("127.0.0.1"), "1.2.3.4")
-            && !h.has("picket4", Some("127.0.0.1"), "93.184.216.34")
+        wait_until(T, || !h.has("picket4-lo", Some("127.0.0.1"), "1.2.3.4")
+            && !h.has("picket4-lo", Some("127.0.0.1"), "93.184.216.34")
             && stored().addresses == ["127.0.0.3"])
         .await,
         "{:?} {:?}",
-        h.members("picket4"),
+        h.members("picket4-lo"),
         stored().addresses
     );
     // Device a gains another address: its allow and grant cover that one, and b's stays out.
@@ -1214,19 +1198,19 @@ async fn a_moved_address_never_gets_the_old_devices_ip_allow_back() {
     // (edge-firewall.md §1), not a lag: the fixed 500 ms sleep this replaces failed on a slow
     // runner whose store write (two fsyncs) took longer.
     assert!(
-        wait_until(T, || h.has("picket4", Some("127.0.0.2"), "1.2.3.4")
-            && h.has("picket4", Some("127.0.0.2"), "93.184.216.34")
+        wait_until(T, || h.has("picket4-lo", Some("127.0.0.2"), "1.2.3.4")
+            && h.has("picket4-lo", Some("127.0.0.2"), "93.184.216.34")
             && stored().addresses.iter().any(|s| s == "127.0.0.2"))
         .await,
         "a's new address isn't covered: {:?} {:?}",
-        h.members("picket4"),
+        h.members("picket4-lo"),
         stored().addresses
     );
     assert!(
-        !h.has("picket4", Some("127.0.0.1"), "1.2.3.4")
-            && !h.has("picket4", Some("127.0.0.1"), "93.184.216.34"),
+        !h.has("picket4-lo", Some("127.0.0.1"), "1.2.3.4")
+            && !h.has("picket4-lo", Some("127.0.0.1"), "93.184.216.34"),
         "b got a's allow back: {:?}",
-        h.members("picket4")
+        h.members("picket4-lo")
     );
     let mut addresses = stored().addresses;
     addresses.sort();
@@ -1507,9 +1491,10 @@ async fn a_refused_new_address_leaves_the_devices_other_new_address_covered() {
     // bypass lock, so the expansion has finished once it returns.
     edge.bypass.recheck_device(&edge, &format_mac(&a)).await;
     assert!(
-        h.has("picket4", Some("127.0.0.3"), "1.2.3.4") && !h.has("picket4", Some("127.0.0.2"), "1.2.3.4"),
+        h.has("picket4-lo", Some("127.0.0.3"), "1.2.3.4")
+            && !h.has("picket4-lo", Some("127.0.0.2"), "1.2.3.4"),
         "{:?}",
-        h.members("picket4")
+        h.members("picket4-lo")
     );
     let listed = stored().addresses;
     assert!(
@@ -1562,9 +1547,9 @@ async fn a_listed_address_whose_entry_was_taken_is_covered_again_by_a_recheck() 
         "the re-check grants it again"
     );
     assert!(
-        wait_until(T, || h.has("picket4", Some("127.0.0.1"), "1.2.3.4")).await,
+        wait_until(T, || h.has("picket4-lo", Some("127.0.0.1"), "1.2.3.4")).await,
         "{:?}",
-        h.members("picket4")
+        h.members("picket4-lo")
     );
     assert_eq!(stored().addresses, vec!["127.0.0.1".to_owned()]);
     e.r.shutdown().await;
@@ -1620,9 +1605,9 @@ async fn an_address_that_moves_during_the_ack_wait_is_not_stored_with_the_allow(
             let ((st, v), ()) = tokio::join!(req, mover);
             assert_eq!(st, 200, "{v}");
             assert!(
-                wait_until(T, || !h.has("picket4", Some("127.0.0.2"), "1.2.3.4")).await,
+                wait_until(T, || !h.has("picket4-lo", Some("127.0.0.2"), "1.2.3.4")).await,
                 "b got a's allow: {:?}",
-                h.members("picket4")
+                h.members("picket4-lo")
             );
             v
         }
@@ -1638,21 +1623,21 @@ async fn an_address_that_moves_during_the_ack_wait_is_not_stored_with_the_allow(
     assert_eq!(stored().addresses, vec![ys.clone()]);
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
-        !h.has("picket4", Some("127.0.0.2"), "1.2.3.4"),
+        !h.has("picket4-lo", Some("127.0.0.2"), "1.2.3.4"),
         "b got a's allow: {:?}",
-        h.members("picket4")
+        h.members("picket4-lo")
     );
-    assert!(h.has("picket4", Some("127.0.0.1"), "1.2.3.4"));
+    assert!(h.has("picket4-lo", Some("127.0.0.1"), "1.2.3.4"));
     // Device a gets x back (it gains it again): a re-check lists it again.
     edge.neighbours
         .apply_on(&on_lan(&[Change::Upsert { ip: x, mac: a }]));
     assert!(
         wait_until(T, || stored().addresses.contains(&xs)
-            && h.has("picket4", Some("127.0.0.2"), "1.2.3.4"))
+            && h.has("picket4-lo", Some("127.0.0.2"), "1.2.3.4"))
         .await,
         "{:?} {:?}",
         stored().addresses,
-        h.members("picket4")
+        h.members("picket4-lo")
     );
     // An extension while x moves again: the stored allow drops it and keeps y, at the new expiry.
     let until = now() + 1200;
@@ -1661,11 +1646,11 @@ async fn an_address_that_moves_during_the_ack_wait_is_not_stored_with_the_allow(
     assert_eq!(stored().expires_at.as_second(), until);
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
-        !h.has("picket4", Some("127.0.0.2"), "1.2.3.4"),
+        !h.has("picket4-lo", Some("127.0.0.2"), "1.2.3.4"),
         "b got a's allow: {:?}",
-        h.members("picket4")
+        h.members("picket4-lo")
     );
-    assert!(h.has("picket4", Some("127.0.0.1"), "1.2.3.4"));
+    assert!(h.has("picket4-lo", Some("127.0.0.1"), "1.2.3.4"));
     // allows.json holds the same.
     let file: Value = serde_json::from_slice(&std::fs::read(e._d.data.join("allows.json")).unwrap()).unwrap();
     let rec = file["allows"]
@@ -1791,7 +1776,7 @@ async fn missed_neighbour_events_are_made_up_by_a_full_recheck() {
         )
         .await;
     assert_eq!(st, 200, "{v}");
-    assert!(h.has("picket4", Some("127.0.0.1"), "1.2.3.4"));
+    assert!(h.has("picket4-lo", Some("127.0.0.1"), "1.2.3.4"));
     let mut burst = vec![Change::Upsert { ip: y, mac: a }];
     for i in 0..3000u32 {
         burst.push(Change::Upsert {
@@ -1801,9 +1786,9 @@ async fn missed_neighbour_events_are_made_up_by_a_full_recheck() {
     }
     edge.neighbours.apply_on(&on_lan(&burst));
     assert!(
-        wait_until(T, || h.has("picket4", Some("127.0.0.2"), "1.2.3.4")).await,
+        wait_until(T, || h.has("picket4-lo", Some("127.0.0.2"), "1.2.3.4")).await,
         "{:?}",
-        h.members("picket4")
+        h.members("picket4-lo")
     );
     e.r.shutdown().await;
 }
@@ -1853,9 +1838,9 @@ async fn an_expansion_allows_json_cannot_take_is_still_revoked_in_full() {
     edge.neighbours
         .apply_on(&on_lan(&[Change::Upsert { ip: y, mac: a }]));
     assert!(
-        wait_until(T, || h.has("picket4", Some("127.0.0.2"), "1.2.3.4")).await,
+        wait_until(T, || h.has("picket4-lo", Some("127.0.0.2"), "1.2.3.4")).await,
         "{:?}",
-        h.members("picket4")
+        h.members("picket4-lo")
     );
     // The profile turns IP allows off: the re-check revokes the allow on every address.
     activate_with(
@@ -1866,11 +1851,11 @@ async fn an_expansion_allows_json_cannot_take_is_still_revoked_in_full() {
     .await;
     assert!(wait_until(T, || edge.allows.list().is_empty()).await);
     assert!(
-        wait_until(T, || !h.has("picket4", Some("127.0.0.1"), "1.2.3.4")
-            && !h.has("picket4", Some("127.0.0.2"), "1.2.3.4"))
+        wait_until(T, || !h.has("picket4-lo", Some("127.0.0.1"), "1.2.3.4")
+            && !h.has("picket4-lo", Some("127.0.0.2"), "1.2.3.4"))
         .await,
         "the revoked allow's entries stay: {:?}",
-        h.members("picket4")
+        h.members("picket4-lo")
     );
     e.r.shutdown().await;
 }
@@ -1926,9 +1911,9 @@ async fn a_catch_up_both_shortens_and_expands_an_ip_allow() {
         stored().expires_at
     );
     assert!(
-        wait_until(T, || h.has("picket4", Some("127.0.0.2"), "1.2.3.4")).await,
+        wait_until(T, || h.has("picket4-lo", Some("127.0.0.2"), "1.2.3.4")).await,
         "{:?}",
-        h.members("picket4")
+        h.members("picket4-lo")
     );
     e.r.shutdown().await;
 }
@@ -1961,7 +1946,7 @@ async fn a_move_the_firewall_missed_still_takes_the_old_devices_entries_off() {
         .await;
     assert_eq!(st, 200, "{v}");
     let id = v[0]["allow_id"].as_str().unwrap().to_owned();
-    assert!(h.has("picket4", Some("127.0.0.1"), "1.2.3.4"));
+    assert!(h.has("picket4-lo", Some("127.0.0.1"), "1.2.3.4"));
     let mut burst = vec![Change::Upsert { ip: x, mac: b }];
     for i in 0..3000u32 {
         burst.push(Change::Upsert {
@@ -1971,9 +1956,9 @@ async fn a_move_the_firewall_missed_still_takes_the_old_devices_entries_off() {
     }
     edge.neighbours.apply_on(&on_lan(&burst));
     assert!(
-        wait_until(T, || !h.has("picket4", Some("127.0.0.1"), "1.2.3.4")).await,
+        wait_until(T, || !h.has("picket4-lo", Some("127.0.0.1"), "1.2.3.4")).await,
         "the new owner kept the old device's allow: {:?}",
-        h.members("picket4")
+        h.members("picket4-lo")
     );
     // The device's re-check may end the allow altogether: its source address isn't its own now.
     let stored = edge.allows.list().into_iter().find(|s| s.allow_id == id);
@@ -2043,7 +2028,11 @@ async fn unifi_local_networks_get_no_firewall_block_and_no_ip_allow() {
         assert_eq!(v["error"]["code"], "not_blocked", "{v}");
     }
     assert!(edge.allows.list().is_empty());
-    assert!(h.members("picket4").is_empty(), "{:?}", h.members("picket4"));
+    assert!(
+        h.members("picket4-lo").is_empty(),
+        "{:?}",
+        h.members("picket4-lo")
+    );
     // IPv6 has its own set; an IPv4 member doesn't make the same bits local in IPv6. Only the
     // device's IPv6 address counts there.
     let dual = [client, ip("::1")];
@@ -2063,7 +2052,7 @@ async fn unifi_local_networks_get_no_firewall_block_and_no_ip_allow() {
         )
         .await;
     assert_eq!(st, 200, "{v}");
-    assert!(h.has("picket4", Some("127.0.0.1"), "192.0.2.5"));
+    assert!(h.has("picket4-lo", Some("127.0.0.1"), "192.0.2.5"));
     // A network edit on the gateway shows at the helper's next pass.
     local4(&["203.0.113.0/26"]);
     assert!(
@@ -2306,7 +2295,7 @@ async fn temp_allow_caps_served_ttl_and_firewall_grant_to_remaining_lifetime() {
 
     // The firewall grant timeout must also be capped to <= 90 s.
     let fw_t = h
-        .members("picket4")
+        .members("picket4-lo")
         .into_iter()
         .find(|(_, dst, _)| *dst == Some("93.184.216.34".parse().unwrap()))
         .and_then(|(_, _, t)| t)
@@ -2327,5 +2316,86 @@ async fn temp_allow_caps_served_ttl_and_firewall_grant_to_remaining_lifetime() {
             rr.2
         );
     }
+    e.r.shutdown().await;
+}
+
+/// When an initial per-interface set creation fails during `Apply` and a subsequent IP-allow
+/// expansion hits fast-path `no_set`, a later `Apply` that succeeds in creating the set emits
+/// `rules_repaired { recreated_sets }` and the edge automatically retries the deferred expansion
+/// on the existing helper connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_set_allow_expansion_recovers_when_real_helper_apply_creates_set() {
+    use picket_edge::neighbours::Change;
+
+    let h = helperkit::start();
+    // Fail initial creation of `picket4-lo` so the helper's first Apply leaves it missing.
+    h.b.st().create_fail.push("picket4-lo".into());
+    let e = env(
+        json!({"self_service": true, "max_duration": "1h", "ips": true}),
+        Some(1000),
+        Some(h.path.clone()),
+    )
+    .await;
+    let edge = Arc::clone(&e.r.edge);
+    assert!(
+        wait_until(T, || edge.fw.state.load().connected
+            && !h.b.st().sets.contains_key("picket4-lo"))
+        .await
+    );
+
+    let mac = [0x02, 0, 0, 0, 1, 0x22];
+    let src1: IpAddr = "127.0.0.1".parse().unwrap();
+    let src2: IpAddr = "127.0.0.2".parse().unwrap();
+    // Seed only src1 first so adding src2 below emits a fresh NeighbourEvent::Gained and
+    // triggers an IP allow expansion attempt while `picket4-lo` is still missing.
+    edge.neighbours
+        .apply_on(&on_lan(&[Change::Upsert { ip: src1, mac }]));
+
+    let stored = picket_edge::allows::StoredAllow {
+        allow_id: "a-real-noset".into(),
+        kind: picket_api::logs::AllowKind::Ip,
+        device: "02:00:00:00:01:22".into(),
+        device_name: None,
+        source_addr: src1.to_string(),
+        target: "1.2.3.4".into(),
+        subdomains: None,
+        profile: Some("default".into()),
+        created_at: Timestamp::now(),
+        expires_at: Timestamp::from_second(now() + 1800).unwrap(),
+        block_id: None,
+        block_time: None,
+        block_ttl: None,
+        addresses: vec![src1.to_string()],
+        extra: Default::default(),
+    };
+    edge.allows.upsert(stored).unwrap();
+
+    // Wait until the edge's fast path is connected, then gain src2 while `picket4-lo` is missing
+    // so the fast-path `ensure` hits `no_set` and defers expansion until the set is created.
+    assert!(wait_until(T, || edge.fw.helper_grant_ready()).await);
+    edge.neighbours
+        .apply_on(&on_lan(&[Change::Upsert { ip: src2, mac }]));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!h.b.st().sets.contains_key("picket4-lo"));
+    assert!(!edge.allows.list()[0].addresses.contains(&src2.to_string()));
+
+    // Allow creation to succeed and let the helper's Apply create `picket4-lo` and emit
+    // `rules_repaired { recreated_sets: ["picket4"] }`.
+    h.b.st().create_fail.clear();
+    let mut cfg = config(
+        &e.up,
+        &e.head,
+        json!({"self_service": true, "max_duration": "1h", "ips": true}),
+        Some(1000),
+    );
+    cfg["unifi"]["networks"][0]["destination"] = json!("monitor");
+    let id2 = e.core.set_config(&cfg);
+    e.core.changed(&id2);
+    assert!(wait_until(T, || crate::support::live(&edge, id2.as_str())).await);
+    assert!(
+        wait_until(T, || h.has("picket4-lo", Some("127.0.0.2"), "1.2.3.4")).await,
+        "deferred IP allow expansion must recover when helper Apply creates picket4-lo: {:?}",
+        h.members("picket4-lo")
+    );
     e.r.shutdown().await;
 }

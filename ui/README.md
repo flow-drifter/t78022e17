@@ -22,12 +22,27 @@ npm run build     # type-check and build ui/dist
 npm test          # vitest: API client, schema forms, every page and the main flows
 ./node_modules/.bin/playwright-core install --only-shell chromium  # install the layout test browser once
 npm run test:layout  # check desktop, tablet and phone layouts in Chromium
-npm run dev       # dev server; proxies /api, /lists, /lanca to PICKET_CORE_DEV_URL
+npm run dev       # dev server; proxies /api to PICKET_CORE_DEV_URL
 ```
 
 `PICKET_CORE_DEV_URL` defaults to `https://127.0.0.1:8443`; a test instance runs as an ordinary
 user with `picket-core init --data-dir <dir> --web-port 18443 --edge-port 17443` and
 `picket-core run --data-dir <dir>` (the first admin password is in `<dir>/initial-password`).
+
+The proxy verifies core's certificate and host name, except when `PICKET_CORE_DEV_URL` names a
+loopback IP address (`127.0.0.0/8` or `[::1]`): a test instance's managed certificate names core,
+not the loopback address. A name such as `localhost` is always verified. Plain `http://` is
+accepted only for a loopback address. Anything else stops `npm run dev` with a message saying
+what is wrong. Builds, tests and `npm run demo` don't read the setting.
+
+To use a core on another machine, give a name its certificate holds and have Node trust the CA
+that issued it. For core's managed certificate that is its LAN CA root: `lanca/ca.crt` in core's
+data directory, or `/lanca/ca.pem` from its downloads port with its fingerprint checked against
+the LAN CA page's.
+
+```sh
+NODE_EXTRA_CA_CERTS=/path/to/picket-lan-ca.pem PICKET_CORE_DEV_URL=https://core.home.arpa:8443 npm run dev
+```
 
 ### Checking side-by-side fields
 
@@ -56,8 +71,8 @@ CI fails on drift: core's unit test `the_uis_document_is_the_codes` fails while
 `src/api/openapi.json` differs from the code's document, and the UI job fails while
 `src/api/schema.d.ts` differs from `npm run gen:api`'s output.
 
-The two version-scoped npm overrides keep Hey API’s generator on patched releases of
-`js-yaml` and `cross-spawn`. Remove them when the upstream pins are updated.
+The version-scoped npm overrides keep Hey API’s generator on patched releases of
+`js-yaml`, `cross-spawn` and `semver`. Remove them when the upstream pins are updated.
 
 Entity forms are rendered from the bundled document's component schemas, so a new field in core
 shows up in the UI after this step without UI code.
@@ -173,8 +188,9 @@ shows up in the UI after this step without UI code.
   root as not known yet (a later new root for the zones shows as done), none readable says how
   this browser gets the new root; a `200` naming the same root says nothing changed. The warning
   and the done alert say devices fail as soon as their edge re-issues, and, with `web.tls`
-  managed, that this browser loses the page on its next connection (install the root now, or get
-  it over `downloads.http_port`). No other settings form sends the zones, and "Keep my changes" never
+  managed, that this browser loses the page on its next connection (install the root now, accept
+  the browser's certificate warning once, read `lanca/ca.crt` in core's data directory, or get it
+  over `downloads.http_port` when set). No other settings form sends the zones, and "Keep my changes" never
   merges them.
 - Config export and restore: one export and one restore at a time (`409`), a document of at most
   1 GiB (`413`; a larger file is refused before it is sent), room on the data disk (`507`), and
@@ -252,16 +268,25 @@ mocked in `src/test/manual-core.ts`; other stateful mocks live with their tests.
 
 Fixtures are captured from real cores: `src/test/fixtures/core.json` (its `/settings` carries the
 LAN CA view in core c58ba80's shape), and the wave-5 answers in `src/test/fixtures/w5.json`
-(`src/test/core-w5.ts`), captured from core a3eb6d5 with data by `scripts/capture-w5.mjs` (manual
-feeds, a block and a trial bundle, a profile, clients, a disabled feed provider, a lookup provider
-and a block by it, records posted through the edge API by two fake edges, devices keyed by a
-former client's name and by the name of an entry without MACs, a session acknowledging a revoke
-and reporting its certificate's root, a LAN CA rotation with core's refusals, every kind of `limit`
-and the backtest's `days` and `k` out of range, a second core whose clock isn't synchronised,
-and the UI events core sent meanwhile, among them a burst of alerts raised and bulk-deleted whose
-`alert` events list only some). The lookup modules, the lookup provider (which names the quad9
-preset and sets nothing itself), its resolved view and the views of a `dns` draft with and
-without the preset were captured again for #12 from that release's core. The mock core answers
+(`src/test/core-w5.ts`), captured whole by `scripts/capture-w5.mjs` from a core built from this
+repository, with data (manual feeds, a block and a trial bundle, a profile, a disabled feed
+provider, a lookup provider asking a `quad9` group and a block by it, records posted through the
+edge API by two fake edges, a UniFi controller listing the tablet and two other MACs, devices keyed
+by names no controller lists, a session acknowledging a revoke and reporting its certificates'
+root, a LAN CA rotation with core's refusals, every kind of `limit` and the backtest's `days` and
+`k` out of range, a second core whose clock isn't synchronised, and the UI events core sent
+meanwhile, among them a burst of alerts raised and bulk-deleted whose `alert` events list only
+some). Run it from the repository root with a debug build of core, a new work directory (the
+script empties it) and the output file:
+
+```sh
+cargo build -p picket-core
+node ui/scripts/capture-w5.mjs target/debug/picket-core "$(mktemp -d)" ui/src/test/fixtures/w5.json
+```
+
+It replaces this machine's work directory, network addresses and MACs before it writes the file.
+`src/test/w5-shapes.test.ts` checks every capture against core's OpenAPI document, so a change to
+a captured answer's shape fails until the fixture is captured again. The mock core answers
 GETs from both when a test gives no route of its own; lookup providers with live defaults are
 mocked as intents, resolved from those captured layers, in `src/test/lookup-core.ts`; feed providers
 and feeds (#70) in `src/test/feed-core.ts`, from this release's defaults, the captured download

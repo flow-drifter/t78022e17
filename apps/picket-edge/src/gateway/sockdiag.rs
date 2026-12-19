@@ -39,6 +39,7 @@ pub struct Bound {
 
 const SOCK_DIAG_BY_FAMILY: u16 = 20;
 const NLM_F_REQUEST: u16 = 1;
+const NLM_F_DUMP_INTR: u16 = 0x10;
 const NLM_F_DUMP: u16 = 0x300;
 const NLMSG_ERROR: u16 = 2;
 const NLMSG_DONE: u16 = 3;
@@ -168,32 +169,49 @@ struct Parsed {
 }
 
 /// Parses the netlink messages in `buf`.
-fn parse(buf: &[u8]) -> Parsed {
+fn parse(buf: &[u8], dump: bool) -> Parsed {
     let mut p = Parsed::default();
     let mut at = 0;
     while at + HDR <= buf.len() {
-        let (Some(len), Some(kind)) = (u32_at(buf, at), u16_at(buf, at + 4)) else {
+        let (Some(len), Some(kind), Some(flags)) =
+            (u32_at(buf, at), u16_at(buf, at + 4), u16_at(buf, at + 6))
+        else {
             break;
         };
         let len = usize::try_from(len).unwrap_or(0);
         if len < HDR || at + len > buf.len() {
             break;
         }
+        if dump && (flags & NLM_F_DUMP_INTR) != 0 && p.error.is_none() {
+            p.error = Some(-4); // EINTR: dump was interrupted and may be incomplete
+        }
         let body = &buf[at + HDR..at + len];
         match kind {
-            NLMSG_DONE => p.done = true,
+            NLMSG_DONE => {
+                p.done = true;
+                let code = body
+                    .get(..4)
+                    .and_then(|b| b.try_into().ok())
+                    .map(i32::from_ne_bytes);
+                match code {
+                    Some(0) => {}
+                    Some(e) => p.error = Some(e),
+                    None => p.error = Some(-5), // EIO: truncated NLMSG_DONE
+                }
+            }
             NLMSG_ERROR => {
                 p.done = true;
                 let errno = body
                     .get(..4)
                     .and_then(|b| b.try_into().ok())
                     .map(i32::from_ne_bytes);
-                // ENOENT: no such socket. Anything else is a failure to look.
-                if let Some(e) = errno
-                    && e != 0
-                    && e != -2
-                {
-                    p.error = Some(e);
+                match errno {
+                    Some(0) => {}
+                    // ENOENT means "no such socket" only for single-socket lookups; on a dump
+                    // it indicates a missing diag module or failure to list sockets.
+                    Some(-2) if !dump => {}
+                    Some(e) => p.error = Some(e),
+                    None => p.error = Some(-5), // EIO: truncated NLMSG_ERROR
                 }
             }
             SOCK_DIAG_BY_FAMILY => p.sockets.extend(parse_msg(body)),
@@ -231,13 +249,16 @@ fn exchange(req: &[u8], dump: bool) -> Result<Vec<(SocketAddr, Owner)>, Unavaila
     loop {
         let (n, _) = rustix::net::recv(&fd, &mut buf[..], RecvFlags::empty())
             .map_err(|e| Unavailable(format!("sock_diag receive: {e}")))?;
-        let p = parse(&buf[..n.min(buf.len())]);
+        let p = parse(&buf[..n.min(buf.len())], dump);
         if let Some(e) = p.error {
             return Err(Unavailable(format!("sock_diag error {e}")));
         }
         out.extend(p.sockets);
-        if p.done || !dump || n == 0 {
+        if p.done || !dump {
             return Ok(out);
+        }
+        if n == 0 {
+            return Err(Unavailable("sock_diag dump ended without NLMSG_DONE".into()));
         }
     }
 }
@@ -346,23 +367,45 @@ mod tests {
         assert_eq!(parse_msg(&cut).unwrap().1.cgroup, None);
         assert!(parse_msg(&m[..MSG - 1]).is_none());
         // Framed: a message, then an error that is "none found", then one that isn't.
-        let frame = |kind: u16, body: &[u8]| {
+        let frame_with = |kind: u16, flags: u16, body: &[u8]| {
             let mut f = Vec::new();
             f.extend_from_slice(&u32::try_from(HDR + body.len()).unwrap().to_ne_bytes());
             f.extend_from_slice(&kind.to_ne_bytes());
-            f.extend_from_slice(&[0; 10]);
+            f.extend_from_slice(&flags.to_ne_bytes());
+            f.extend_from_slice(&[0; 8]);
             f.extend_from_slice(body);
             f
         };
+        let frame = |kind: u16, body: &[u8]| frame_with(kind, 0, body);
         let mut buf = frame(SOCK_DIAG_BY_FAMILY, &with);
         buf.extend(frame(NLMSG_ERROR, &(-2i32).to_ne_bytes()));
-        let p = parse(&buf);
+        let p = parse(&buf, false);
         assert_eq!(p.sockets.len(), 1);
         assert!(p.done && p.error.is_none());
+        // ENOENT on a dump must be treated as an error, not a complete empty list.
+        assert_eq!(parse(&buf, true).error, Some(-2));
         assert_eq!(
-            parse(&frame(NLMSG_ERROR, &(-13i32).to_ne_bytes())).error,
+            parse(&frame(NLMSG_ERROR, &(-13i32).to_ne_bytes()), false).error,
             Some(-13)
         );
+        // NLMSG_DONE carries an i32 status: 0 completes the dump, negative errno or truncation fails.
+        let mut ok_done = frame(SOCK_DIAG_BY_FAMILY, &with);
+        ok_done.extend(frame(NLMSG_DONE, &0i32.to_ne_bytes()));
+        let p = parse(&ok_done, true);
+        assert_eq!(p.sockets.len(), 1);
+        assert!(p.done && p.error.is_none());
+
+        let mut err_done = frame(SOCK_DIAG_BY_FAMILY, &with);
+        err_done.extend(frame(NLMSG_DONE, &(-12i32).to_ne_bytes()));
+        let p = parse(&err_done, true);
+        assert!(p.done);
+        assert_eq!(p.error, Some(-12));
+
+        let trunc_done = frame(NLMSG_DONE, &[]);
+        assert!(parse(&trunc_done, true).error.is_some());
+
+        let intr_dump = frame_with(SOCK_DIAG_BY_FAMILY, NLM_F_DUMP_INTR, &with);
+        assert!(parse(&intr_dump, true).error.is_some());
     }
 
     fn uid() -> u32 {

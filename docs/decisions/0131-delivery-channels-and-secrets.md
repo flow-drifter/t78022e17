@@ -177,9 +177,13 @@ config itself carries references, never values.
 
 **The envelope** (`picket-api::envelope`):
 
-- X25519 with an ephemeral key, then HKDF-SHA256, then ChaCha20-Poly1305.
+- Hybrid X25519 + ML-KEM-768 (format v2, `x25519-mlkem768-hkdf-sha256`): an ephemeral X25519
+  agreement and an ML-KEM-768 encapsulation produce two 32-byte shared secrets combined in
+  HKDF-SHA256 (binding both ciphertexts and both recipient public keys in the KDF info), then
+  ChaCha20-Poly1305. The envelope remains confidential if either primitive holds.
 - The plaintext is canonical `{name: value}`. The associated data is every other field: version,
-  algorithms, edge id, key id and per-name revisions. The id is the BLAKE3 of the document.
+  algorithms, edge id, key id, ephemeral X25519 public key, ML-KEM-768 ciphertext, nonce and
+  per-name revisions. The id is the BLAKE3 of the document.
 - The header is readable without the key, so core and the UI can show revisions without values.
 
 **Sealing.** For each render, core does one of the following:
@@ -202,11 +206,12 @@ config itself carries references, never values.
 - It seals **nothing** while the edge hasn't reported a key (`waiting_for_key`). It never falls
   back to plaintext.
 
-**The edge's key.** On first start the edge makes an X25519 key in `identity/secrets.key` (0600)
-and reports the public half as `have.secrets_key` over its mutually authenticated session. Core
-takes it as the approved edge's own key and stores it in `edge_keys`. Deleting the edge deletes
-that row, with the envelopes sealed to it and the edge's manifests. The rest of the key's life
-is handled like this:
+**The edge's key.** On first start the edge makes a hybrid X25519 + ML-KEM-768 key pair in
+`identity/secrets.key` (0600, storing both private halves and the ML-KEM-768 encapsulation key)
+and reports both public keys (`x25519` and `mlkem768`) with their combined BLAKE3 `id` as
+`have.secrets_key` over its mutually authenticated session. Core takes it as the approved edge's
+own key and stores both public keys in `edge_keys`. Deleting the edge deletes that row, with the
+envelopes sealed to it and the edge's manifests. The rest of the key's life is handled like this:
 
 - **Rotation:** `picket-edge secrets-key rotate`, also the admin command `secrets-key.rotate`.
   The old key becomes `secrets.key.previous`, so the envelope core sealed before it heard of the

@@ -499,9 +499,8 @@ describe("dnssec_queued reads the queue alone", () => {
       await waitFor(() => expect(queryClient.isFetching()).toBe(0), T);
       const [r0, q0] = [gets(calls, "/dnssec/results").length, gets(calls, "/dnssec/queue").length];
       const frame = capturedEvent("dnssec_queued");
-      // Core a3eb6d5 counts every change to the queue: here a check queued, then waiting for an
-      // edge DoH listener (the capture's core has none).
-      expect(frame.data).toEqual({ validation: 1, crosscheck: 0, joined: 0, retried: 0, waiting: 1, crosscheck_retried: 0, crosscheck_ended: 0, dropped: 0, stamped: 0 });
+      // Core counts every change to the queue: here a check queued.
+      expect(frame.data).toEqual({ validation: 1, crosscheck: 0, joined: 0, retried: 0, waiting: 0, crosscheck_retried: 0, crosscheck_ended: 0, dropped: 0, stamped: 0 });
       act(() => socket().emit(frame));
       await waitFor(() => expect(gets(calls, "/dnssec/queue")).toHaveLength(q0 + 1), T);
       await pause(300);
@@ -545,7 +544,8 @@ describe("DNSSEC: the queue, results by outcome, and paging", () => {
       const q = await screen.findByRole("table", { name: "DNSSEC queue" }, T);
       expect(within(q).getByText("www.example.com")).toBeInTheDocument();
       expect(within(q).getByText("Logged answer")).toBeInTheDocument();
-      expect(within(q).getByText("tablet")).toBeInTheDocument();
+      // The client as the record names it: the tablet's MAC.
+      expect(within(q).getByText("02:11:22:33:44:55")).toBeInTheDocument();
       expect(screen.getByText("1 queued.")).toBeInTheDocument();
     });
 

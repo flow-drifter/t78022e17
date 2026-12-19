@@ -443,7 +443,7 @@ fn only_in_if(s: &Spec) -> bool {
 
 /// Can a rule with this `-i` (or none) see `iface`'s packets? A negated match sees them unless
 /// it names `iface`.
-fn may_see(n: Option<&Neg>, iface: &str) -> bool {
+pub(super) fn may_see(n: Option<&Neg>, iface: &str) -> bool {
     n.is_none_or(|n| {
         let hit = match n.val.strip_suffix('+') {
             Some(prefix) => iface.starts_with(prefix),
@@ -810,6 +810,13 @@ pub fn unifi_local_set(t: &Table, iface: &str, external: &str) -> Result<String,
 /// Catch-all of a UniFi zone→External chain, and whether it shadows rules
 /// (`unifi_conflict: shadowed_rules`).
 pub fn unifi_catch_all(c: &Chain) -> (CatchAll, bool) {
+    let (ca, shadowed, _) = unifi_catch_all_with_index(c);
+    (ca, shadowed)
+}
+
+/// [`unifi_catch_all`] plus the base-rule index of the final policy (including `Partial`), used
+/// by [`place_network`] to scan strictly above the final zone policy for a network's own block.
+fn unifi_catch_all_with_index(c: &Chain) -> (CatchAll, bool, Option<usize>) {
     let base = Base::of(c);
     let specs = &base.specs;
     // An unparseable rule below the catch-all could be a later policy: no place can be proven.
@@ -820,6 +827,7 @@ pub fn unifi_catch_all(c: &Chain) -> (CatchAll, bool) {
                 c.name
             )),
             false,
+            None,
         )
     };
     let d_last = specs.len().saturating_sub(1);
@@ -863,17 +871,20 @@ pub fn unifi_catch_all(c: &Chain) -> (CatchAll, bool) {
                     found,
                 },
                 below || broad_above(p),
+                Some(index),
             );
         }
         if is_deny(s) && state_only(s).is_some() {
             if base.opaque_from(p + 1) {
                 return unknown_below();
             }
+            let index = log_run_start(specs, p);
             return (
                 CatchAll::Partial {
                     chain: c.name.clone(),
                 },
                 broad_above(p),
+                Some(index),
             );
         }
     }
@@ -883,10 +894,11 @@ pub fn unifi_catch_all(c: &Chain) -> (CatchAll, bool) {
         return (
             CatchAll::Unknown(format!("unparseable rule in {}", c.name)),
             false,
+            None,
         );
     }
     let Some(&last) = specs.last() else {
-        return (CatchAll::Unknown(format!("{} is empty", c.name)), false);
+        return (CatchAll::Unknown(format!("{} is empty", c.name)), false, None);
     };
     let d = specs.len() - 1;
     if !last.matches_everything() {
@@ -896,6 +908,7 @@ pub fn unifi_catch_all(c: &Chain) -> (CatchAll, bool) {
                 c.name
             )),
             false,
+            None,
         );
     }
     let found = match last.target_name() {
@@ -910,27 +923,35 @@ pub fn unifi_catch_all(c: &Chain) -> (CatchAll, bool) {
                     other.unwrap_or("no target")
                 )),
                 false,
+                None,
             );
         }
     };
+    let index = log_run_start(specs, d);
     (
         CatchAll::At {
             chain: c.name.clone(),
-            index: log_run_start(specs, d),
+            index,
             found,
         },
         broad_above(d),
+        Some(index),
     )
 }
 
 /// Where `iface`'s jump goes, and whether its chain shadows rules.
 pub fn place(t: &Table, iface: &str) -> (CatchAll, bool) {
+    let (ca, shadowed, _) = place_with_index(t, iface);
+    (ca, shadowed)
+}
+
+fn place_with_index(t: &Table, iface: &str) -> (CatchAll, bool, Option<usize>) {
     match unifi_external_chain(t, iface) {
         Ok(name) => match t.chain(&name) {
-            Some(c) => unifi_catch_all(c),
-            None => (CatchAll::Unknown(format!("no chain {name}")), false),
+            Some(c) => unifi_catch_all_with_index(c),
+            None => (CatchAll::Unknown(format!("no chain {name}")), false, None),
         },
-        Err(e) => (CatchAll::Unknown(e), false),
+        Err(e) => (CatchAll::Unknown(e), false, None),
     }
 }
 
@@ -1069,7 +1090,7 @@ fn cover(s: &Spec, iface: &str, scopes: &Scopes) -> Cover {
 /// The set names of `--match-set <set> src` matches on blanket denies in `iface`'s chain: the
 /// engine reads their members ([`Scopes::sets`]) before placing the network's jump.
 pub fn source_sets(t: &Table, iface: &str) -> Vec<String> {
-    let (CatchAll::At { chain, .. }, _) = place(t, iface) else {
+    let (CatchAll::At { chain, .. } | CatchAll::Partial { chain }, _) = place(t, iface) else {
         return Vec::new();
     };
     let Some(c) = t.chain(&chain) else {
@@ -1361,18 +1382,19 @@ fn proven_block(base: &Base<'_>, i: usize) -> bool {
 /// administrator denies below it are listed as guards. A block whose source set can't be read
 /// leaves the network without a place: which rule is its block would be a guess.
 pub fn place_network(t: &Table, iface: &str, scopes: &Scopes) -> NetPlace {
-    let (ca, shadowed) = place(t, iface);
-    let CatchAll::At { chain, index, .. } = &ca else {
-        return NetPlace::plain(ca, shadowed, iface);
+    let (ca, shadowed, scan_end) = place_with_index(t, iface);
+    let (chain, end) = match (&ca, scan_end) {
+        (CatchAll::At { chain, .. } | CatchAll::Partial { chain }, Some(end)) => (chain, end),
+        _ => return NetPlace::plain(ca, shadowed, iface),
     };
     let Some(c) = t.chain(chain) else {
         return NetPlace::plain(CatchAll::Unknown(format!("no chain {chain}")), shadowed, iface);
     };
     let base = Base::of(c);
     let specs = &base.specs;
-    // The network's own block above the chain's catch-all, if any.
+    // The network's own block above the chain's catch-all (or final state-limited policy), if any.
     let mut own = None;
-    for i in 0..(*index).min(specs.len()) {
+    for i in 0..end.min(specs.len()) {
         let s = specs[i];
         if base.opaque[i] || is_log(s) || !may_see(s.in_if.as_ref(), iface) {
             continue;
@@ -1421,10 +1443,13 @@ pub fn place_network(t: &Table, iface: &str, scopes: &Scopes) -> NetPlace {
                 Some(i),
             )
         }
-        None => (
-            ca.clone(),
-            (*index..specs.len()).find(|&i| !base.opaque[i] && !is_log(specs[i])),
-        ),
+        None => match &ca {
+            CatchAll::At { index, .. } => (
+                ca.clone(),
+                (*index..specs.len()).find(|&i| !base.opaque[i] && !is_log(specs[i])),
+            ),
+            _ => return NetPlace::plain(ca, shadowed, iface),
+        },
     };
     let mut p = NetPlace::plain(catch_all, shadowed, iface);
     if let Some(b) = block {
@@ -2155,5 +2180,76 @@ mod tests {
             assert!(unifi_local_set(&t, "br0", LAN_WAN).is_err(), "{extra}");
         }
         assert!(unifi_local_set(&chain(BLOCK_ALL), "br0", "UBIOS_LAN_LAN_USER").is_err());
+    }
+
+    #[test]
+    fn network_block_above_partial_zone_policy_is_found_and_guarded() {
+        let base_partial = include_str!("../../../../fixtures/unifi/filter-block-all-state-limited.rules");
+        let needle = "-A UBIOS_LAN_WAN_USER -m conntrack --ctstate NEW -m comment --comment \"FIREWALL_POLICY 30000 Block All new\" -j REJECT --reject-with icmp-port-unreachable";
+        assert!(base_partial.contains(needle));
+        // Insert a proven per-network block for br0 (CIDR) above a final state-limited policy
+        // (ESTABLISHED DROP) so place_network finds br0's block and guards the later state-limited deny.
+        let with_est = base_partial.replace(
+            needle,
+            "-A UBIOS_LAN_WAN_USER -s 192.168.1.0/24 -m comment --comment GEN_BLK_FP_br0 -j REJECT --reject-with icmp-port-unreachable\n-A UBIOS_LAN_WAN_USER -m conntrack --ctstate ESTABLISHED -m comment --comment \"FIREWALL_POLICY 30000 Block All est\" -j DROP",
+        );
+        let t = chain(&with_est);
+        let mut scopes = Scopes::default();
+        scopes
+            .subnets
+            .insert("br0".into(), vec!["192.168.1.0/24".parse().unwrap()]);
+        scopes
+            .subnets
+            .insert("br10".into(), vec!["192.168.10.0/24".parse().unwrap()]);
+        let p_br0 = place_network(&t, "br0", &scopes);
+        assert!(matches!(p_br0.catch_all, CatchAll::At { .. }), "{p_br0:?}");
+        assert!(p_br0.unsafe_reason.is_none(), "{p_br0:?}");
+        assert!(
+            p_br0
+                .guards
+                .iter()
+                .any(|g| g.contains("-i br0") && g.contains("ESTABLISHED")),
+            "later state-limited policy must be preserved as a guard: {:?}",
+            p_br0.guards
+        );
+        // br10 has no own block in this chain: remains Partial.
+        let p_br10 = place_network(&t, "br10", &scopes);
+        assert!(matches!(p_br10.catch_all, CatchAll::Partial { .. }), "{p_br10:?}");
+
+        // Set-scoped network block above a Partial policy: source_sets must also collect it.
+        let with_set = base_partial.replace(
+            needle,
+            "-A UBIOS_LAN_WAN_USER -m set --match-set UBIOS_GRP_br0 src -m comment --comment GEN_BLK_FP_br0 -j REJECT --reject-with icmp-port-unreachable\n-A UBIOS_LAN_WAN_USER -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment \"FIREWALL_POLICY 30000 Block All est\" -j DROP",
+        );
+        let t_set = chain(&with_set);
+        assert_eq!(
+            source_sets(&t_set, "br0"),
+            vec!["UBIOS_GRP_br0".to_string(), "UBIOS_GRP_iot".to_string()]
+        );
+        scopes.sets.insert(
+            "UBIOS_GRP_br0".into(),
+            Ok(vec!["192.168.1.0/24".parse().unwrap()]),
+        );
+        let p_set = place_network(&t_set, "br0", &scopes);
+        assert!(matches!(p_set.catch_all, CatchAll::At { .. }), "{p_set:?}");
+        assert!(
+            p_set
+                .guards
+                .iter()
+                .any(|g| g.contains("-i br0") && g.contains("RELATED,ESTABLISHED")),
+            "{:?}",
+            p_set.guards
+        );
+
+        // An unproven deny for br0 above Partial still fails closed as Unknown.
+        let with_unproven = base_partial.replace(
+            needle,
+            "-A UBIOS_LAN_WAN_USER -s 192.168.1.0/24 -j REJECT\n-A UBIOS_LAN_WAN_USER -m conntrack --ctstate ESTABLISHED -m comment --comment \"FIREWALL_POLICY 30000 Block All est\" -j DROP",
+        );
+        let p_unproven = place_network(&chain(&with_unproven), "br0", &scopes);
+        assert!(
+            matches!(p_unproven.catch_all, CatchAll::Unknown(_)),
+            "{p_unproven:?}"
+        );
     }
 }

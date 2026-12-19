@@ -948,6 +948,11 @@ export type BuildQueued = {
     queued: boolean;
 };
 
+/**
+ * Whether the rules Explain evaluated match the bundle's currently built version.
+ */
+export type BuiltMatch = 'same' | 'differs' | 'not_built';
+
 export type BundleDef = {
     /**
      * What the bundle is for, in plain text: at most 500 characters, no control characters.
@@ -967,6 +972,13 @@ export type BundleDef = {
     name?: string;
     purpose?: BundlePurpose;
     /**
+     * Content revision of this bundle definition (32 lowercase hex digits): pass as
+     * `base_revision` to `PUT bundles/{id}` or as `bundle_revision` to trial end operations so a
+     * write is refused (`409`) if the bundle changed since it was read (read-only; ignored on
+     * save).
+     */
+    revision?: string | null;
+    /**
      * Block and allow bundles only: publish a generated Suricata >= 8.0.7 dataset ruleset
      * archive at `/lists/<id>.suricata.tar.gz`.
      */
@@ -975,6 +987,12 @@ export type BundleDef = {
      * System bundles can be edited but not deleted (read-only).
      */
     system?: boolean;
+    /**
+     * The profile whose feed trial created this bundle (`POST profiles/{id}/trials`), null for
+     * any other. When that trial ends, the bundle is deleted unless something else names it; kept,
+     * or still named elsewhere, it becomes an ordinary bundle (read-only).
+     */
+    trial_profile?: string | null;
 };
 
 /**
@@ -999,6 +1017,12 @@ export type BundleDetail = {
      * or waiting.
      */
     attempt: number;
+    /**
+     * Member feeds whose entries changed after the last build's recorded run (or that are not in
+     * the last build yet). Empty when the built version already holds every member's current
+     * entries.
+     */
+    behind_feeds: Array<string>;
     /**
      * The browser list's URL path on the downloads port (`services` in GET identity), when the
      * bundle has one.
@@ -1162,6 +1186,12 @@ export type BundleStatus = {
      * or waiting.
      */
     attempt: number;
+    /**
+     * Member feeds whose entries changed after the last build's recorded run (or that are not in
+     * the last build yet). Empty when the built version already holds every member's current
+     * entries.
+     */
+    behind_feeds: Array<string>;
     /**
      * The browser list's URL path on the downloads port (`services` in GET identity), when the
      * bundle has one.
@@ -1510,13 +1540,14 @@ export type ConfigChangePage = {
 
 /**
  * The config core serves an edge now, exactly as the edge gets it, with the manifest that names
- * it (decision record 0131), and why a newer config is held back while it is. Neither holds a
- * secret value: the config carries `${secret:name}` references, and the manifest names the
- * sealed envelope by id.
+ * it (`docs/decisions/0131-delivery-channels-and-secrets.md`), any retained configuration kept
+ * separate during an update-only response, and why a newer config is held back while it is.
+ * Neither holds a secret value: the config carries `${secret:name}` references, and the manifest
+ * names the sealed envelope by id.
  */
 export type ConfigPreview = {
     /**
-     * The config as served; null while core serves the edge none.
+     * The config as served; null while core serves no config in the current response.
      */
     config: unknown;
     /**
@@ -1526,7 +1557,7 @@ export type ConfigPreview = {
     held?: EdgeConfigHeld | null;
     /**
      * The config's id: BLAKE3 of the bytes core serves (what the edge reports running). None
-     * while core serves the edge none.
+     * while core serves no config in the current response.
      */
     id?: string | null;
     /**
@@ -1534,9 +1565,9 @@ export type ConfigPreview = {
      */
     kept_bundles: Array<KeptBundle>;
     /**
-     * The manifest as served: the config's id, the envelope's id and key (never a value), the
-     * bundle and verdict-set heads, the release offer and the requests; null while core serves
-     * the edge none.
+     * The manifest as served: the config's id (or null for an update-only response), the
+     * envelope's id and key (never a value), the bundle and verdict-set heads, the release offer
+     * and the requests; null while core serves the edge none.
      */
     manifest: unknown;
     /**
@@ -1544,17 +1575,24 @@ export type ConfigPreview = {
      */
     manifest_id?: string | null;
     /**
-     * Bundles its profiles reference that have no head yet.
+     * Bundles its profiles reference that have no head yet; empty while core serves no config in
+     * the current response.
      */
     missing_heads: Array<string>;
     /**
-     * Secrets its sync providers reference that have no value.
+     * Secrets its sync providers reference that have no value; empty while core serves no config
+     * in the current response.
      */
     missing_secrets: Array<string>;
     /**
      * When core first published that config.
      */
     published_at?: string | null;
+    /**
+     * The last published configuration core retains for recovery and filtering while serving an
+     * update-only response (`manifest.config` is null); null otherwise.
+     */
+    retained?: RetainedConfig | null;
 };
 
 /**
@@ -1562,7 +1600,7 @@ export type ConfigPreview = {
  */
 export type ControllerBody = {
     /**
-     * The name of the secret holding the API key (set with `PUT secrets/{name}`; never returned).
+     * The name of the secret holding the API key (set with `PUT secrets/{name}`; responses return the secret name, never its value).
      */
     api_key_secret: string;
     /**
@@ -2628,9 +2666,15 @@ export type EdgePreview = {
     changes: Array<PreviewChange>;
     edge: string;
     /**
-     * The read behind the affected device list. Send as read_id when saving.
+     * The read behind the affected device list (empty without one).
      */
     read_id: string;
+    /**
+     * What this preview was worked out from: the edge, its controller generation and read, and
+     * all of its bindings. Send it as `token` to save these changes; the save is refused
+     * (`409 snapshot_changed`) if any of them changed meanwhile.
+     */
+    token: string;
     /**
      * More than 500 changes: the rest are left out.
      */
@@ -3382,6 +3426,10 @@ export type ExplainMatch = {
  * How the bundle's rules decide.
  */
 export type Explanation = {
+    /**
+     * Whether the bundle's currently built version already holds the evaluated content.
+     */
+    built: BuiltMatch;
     bundle: string;
     /**
      * The feed runs read (the feeds as they stand now, or the version's with `head=`).
@@ -6403,7 +6451,7 @@ export type PolicyRow = {
      */
     network: string;
     /**
-     * The saved policy can only be removed because the network is missing, disabled or routed.
+     * The saved policy can only be removed because the controller has no complete read yet or the network is missing, disabled or routed.
      */
     off_only: boolean;
     /**
@@ -7883,6 +7931,24 @@ export type ResolvesView = {
 };
 
 export type ResponseChecks = 'skip_after_allow' | 'all';
+
+/**
+ * The last published configuration core retains while serving an update-only response.
+ */
+export type RetainedConfig = {
+    /**
+     * The retained config object as stored (carries `${secret:name}` references, never secret values).
+     */
+    config: unknown;
+    /**
+     * The retained config's id: BLAKE3 of its canonical bytes.
+     */
+    id: string;
+    /**
+     * When core first published that config.
+     */
+    published_at: string;
+};
 
 /**
  * Retention windows per data class (default 72 h, feed checks 60 days).
@@ -9431,6 +9497,42 @@ export type TrialName = {
 };
 
 /**
+ * What a trial operation did.
+ */
+export type TrialOutcome = {
+    /**
+     * The trial's bundle, the one a start created or the one the operation ended: `bundle` of
+     * `GET trial-results`.
+     */
+    bundle: string;
+    /**
+     * The trial bundle's revision now (`GET /bundles/{bundle}`), for a conditional bundle save
+     * or trial end (`base_revision` / `bundle_revision`); null when the bundle was deleted.
+     */
+    bundle_revision?: string | null;
+    /**
+     * The trial's bundle was deleted: this profile's start created it and nothing else names it.
+     */
+    deleted: boolean;
+    /**
+     * What the change sets in motion; null when it couldn't be worked out.
+     */
+    effects?: Effects | null;
+    /**
+     * A promotion's block bundle.
+     */
+    into?: string | null;
+    /**
+     * The profile: `profile` of `GET trial-results`.
+     */
+    profile: string;
+    /**
+     * The profile's revision now, for its next conditional save (`base_revision`).
+     */
+    revision: string;
+};
+
+/**
  * A part of the trial's results that holds only some of the matches, and why (#128).
  */
 export type TrialPartial = {
@@ -9448,6 +9550,17 @@ export type TrialPartial = {
      * its counts and `devices_total`). `total` is never partial.
      */
     what: string;
+};
+
+/**
+ * `POST profiles/{id}/trials/{bundle}/promote`.
+ */
+export type TrialPromote = {
+    /**
+     * The block bundle the trial bundle's feeds join (those it doesn't hold already): every
+     * profile blocking with it enforces them. Not a bundle a trial created.
+     */
+    into: string;
 };
 
 /**
@@ -9512,6 +9625,16 @@ export type TrialRule = {
     feed: string;
     role: string;
     rule: string;
+};
+
+/**
+ * `POST profiles/{id}/trials`.
+ */
+export type TrialStart = {
+    /**
+     * The feed to trial: core creates a block bundle of it alone and puts that on trial.
+     */
+    feed: string;
 };
 
 /**
@@ -10224,6 +10347,10 @@ export type WriteView = {
      */
     edge: string;
     error?: ControllerError | null;
+    /**
+     * The controller generation this write was requested under.
+     */
+    generation: string;
     id: string;
     op: WriteOp;
     reported_at?: string | null;
@@ -10412,7 +10539,7 @@ export type ListAlertsData = {
         /**
          * An alert kind.
          */
-        kind?: 'dnssec_bogus' | 'upstream_disagrees' | 'category_answered' | 'category_blocked' | 'broad_allow' | 'upstream_invalid_spike' | 'edge_key_mismatch' | 'feed_rules_dropped' | 'feed_redirect_added' | 'ui_auth_failures' | 'edge_offline' | 'edge_update_failed' | 'edge_activation_failed' | 'recovery_unavailable' | 'edge_listener_failed' | 'edge_upstream_down' | 'edge_spool_evicting' | 'edge_memory_low' | 'edge_fw_set_full' | 'edge_fw_repairs' | 'edge_fw_drift' | 'edge_helper_unreachable' | 'edge_ssd_unavailable' | 'edge_diag_off_ssd' | 'edge_spool_off_ssd' | 'edge_cold_unchecked' | 'edge_crash_loop' | 'edge_panic' | 'edge_redirect_missing' | 'edge_unifi_conflict' | 'edge_fw_layout_unknown' | 'edge_fw_catch_all' | 'edge_helper_disabled' | 'edge_page_file_refetched' | 'edge_tls_version_refused' | 'edge_firmware_unsupported' | 'edge_firmware_check_failed' | 'edge_secrets_unavailable' | 'edge_oom_killed' | 'edge_unifi_assignment' | 'edge_unifi_nat' | 'edge_unifi_controller' | 'edge_unifi_assignment_conflict' | 'unifi_read_failed' | 'unifi_snapshot_stale' | 'unifi_snapshot_expired' | 'unifi_profile_object' | 'unifi_member_without_client' | 'edge_proxy_unreachable' | 'edge_external_health_failed' | 'edge_external_health_repaired' | 'proxy_unreachable' | 'release_invalid' | 'feed_provider_down' | 'feed_down' | 'feed_stale' | 'feed_added' | 'sqs_queue_down' | 'feed_provider_listing_incomplete' | 'feed_limit_reached' | 'feed_held' | 'feed_rebuilt' | 'bundle_build_failed' | 'bundle_over_budget' | 'bundle_cold_share' | 'broad_block' | 'allow_override' | 'bundle_guardrail' | 'safety_finding' | 'lookup_provider_down' | 'lookup_self_test_failed' | 'dnssec_unavailable' | 'lanca_listener_other_root' | 'trust_store_certificate_expiring' | 'trust_store_certificate_expired' | 'attribution_mismatch' | 'attribution_unavailable' | 'wire_mismatch' | 'transition_false_block' | 'transition_false_allow' | 'core_disk_low' | 'alert_evidence_full';
+        kind?: 'dnssec_bogus' | 'upstream_disagrees' | 'category_answered' | 'category_blocked' | 'broad_allow' | 'upstream_invalid_spike' | 'edge_key_mismatch' | 'feed_rules_dropped' | 'feed_redirect_added' | 'ui_auth_failures' | 'edge_offline' | 'edge_update_failed' | 'edge_activation_failed' | 'recovery_unavailable' | 'edge_listener_failed' | 'edge_upstream_down' | 'edge_spool_evicting' | 'edge_memory_low' | 'edge_fw_set_full' | 'edge_fw_repairs' | 'edge_fw_ack_late' | 'edge_fw_drift' | 'edge_helper_unreachable' | 'edge_ssd_unavailable' | 'edge_diag_off_ssd' | 'edge_spool_off_ssd' | 'edge_cold_unchecked' | 'edge_crash_loop' | 'edge_panic' | 'edge_redirect_missing' | 'edge_unifi_conflict' | 'edge_fw_layout_unknown' | 'edge_fw_catch_all' | 'edge_helper_disabled' | 'edge_page_file_refetched' | 'edge_tls_version_refused' | 'edge_firmware_unsupported' | 'edge_firmware_check_failed' | 'edge_secrets_unavailable' | 'edge_oom_killed' | 'edge_unifi_assignment' | 'edge_unifi_nat' | 'edge_unifi_controller' | 'edge_unifi_assignment_conflict' | 'unifi_read_failed' | 'unifi_snapshot_stale' | 'unifi_snapshot_expired' | 'unifi_profile_object' | 'unifi_member_without_client' | 'edge_proxy_unreachable' | 'edge_external_health_failed' | 'edge_external_health_repaired' | 'proxy_unreachable' | 'release_invalid' | 'feed_provider_down' | 'feed_down' | 'feed_stale' | 'feed_added' | 'sqs_queue_down' | 'feed_provider_listing_incomplete' | 'feed_limit_reached' | 'feed_held' | 'feed_rebuilt' | 'bundle_build_failed' | 'bundle_over_budget' | 'bundle_cold_share' | 'broad_block' | 'allow_override' | 'bundle_guardrail' | 'safety_finding' | 'lookup_provider_down' | 'lookup_self_test_failed' | 'dnssec_unavailable' | 'lanca_listener_other_root' | 'trust_store_certificate_expiring' | 'trust_store_certificate_expired' | 'attribution_mismatch' | 'attribution_unavailable' | 'wire_mismatch' | 'transition_false_block' | 'transition_false_allow' | 'core_disk_low' | 'alert_evidence_full';
         /**
          * Items per page (default 100, 1 to 500; else 400).
          */
@@ -11116,7 +11243,14 @@ export type PutBundlesData = {
     path: {
         id: string;
     };
-    query?: never;
+    query?: {
+        /**
+         * The `revision` of the bundle (`GET bundles/{id}`) the body was composed from. The save is
+         * refused with `409 intent_changed` unless the bundle still has it, so nothing written since
+         * that read is lost. Left out, the save is unconditional.
+         */
+        base_revision?: string;
+    };
     url: '/api/ui/v1/bundles/{id}';
 };
 
@@ -11126,7 +11260,7 @@ export type PutBundlesErrors = {
      */
     401: Error;
     /**
-     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `intent_changed`: base_revision no longer matches the bundle; read it again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -16355,6 +16489,274 @@ export type GetProfileResolvedResponses = {
 
 export type GetProfileResolvedResponse = GetProfileResolvedResponses[keyof GetProfileResolvedResponses];
 
+export type StartProfileTrialData = {
+    body: TrialStart;
+    headers: {
+        'X-Picket-UI': '1';
+        /**
+         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
+         */
+        'X-Picket-Dataset'?: string;
+    };
+    path: {
+        id: string;
+    };
+    query?: {
+        /**
+         * The `revision` of the resolved view (`GET …/{id}/resolved`) the body was composed from. The
+         * save is refused with `409 intent_changed` unless the entity still has it, so nothing
+         * written since that read is lost. Left out, the save is unconditional.
+         */
+        base_revision?: string;
+    };
+    url: '/api/ui/v1/profiles/{id}/trials';
+};
+
+export type StartProfileTrialErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * `not_found`: no such profile. Nothing changed.
+     */
+    404: Error;
+    /**
+     * `intent_changed`: base_revision no longer matches the profile; read its resolved view again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     */
+    409: Error;
+    /**
+     * `invalid`: no such feed, or the bundle can't hold it; `validation`: the configuration after the change would be invalid (such as too many trial bundles on the profile). Nothing changed.
+     */
+    422: Error;
+    /**
+     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
+     */
+    503: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type StartProfileTrialError = StartProfileTrialErrors[keyof StartProfileTrialErrors];
+
+export type StartProfileTrialResponses = {
+    /**
+     * Success
+     */
+    200: TrialOutcome;
+};
+
+export type StartProfileTrialResponse = StartProfileTrialResponses[keyof StartProfileTrialResponses];
+
+export type StopProfileTrialData = {
+    body?: never;
+    headers: {
+        'X-Picket-UI': '1';
+        /**
+         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
+         */
+        'X-Picket-Dataset'?: string;
+    };
+    path: {
+        id: string;
+        bundle: string;
+    };
+    query?: {
+        /**
+         * The `revision` of the profile's resolved view (`GET /profiles/{id}/resolved`) the action
+         * was decided from. Refused with `409 intent_changed` unless the profile still has it. Left
+         * out, the profile check is unconditional.
+         */
+        base_revision?: string;
+        /**
+         * The `revision` of the trial bundle (`GET /bundles/{bundle}`) the action was decided from.
+         * Refused with `409 bundle_changed` unless the trial bundle still has it, so edits to the
+         * trial bundle made meanwhile aren't promoted, enforced or deleted unseen. Left out, the
+         * bundle check is unconditional.
+         */
+        bundle_revision?: string;
+    };
+    url: '/api/ui/v1/profiles/{id}/trials/{bundle}';
+};
+
+export type StopProfileTrialErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * `not_found`: no such profile, or the bundle isn't on its trial. Nothing changed.
+     */
+    404: Error;
+    /**
+     * `intent_changed`: base_revision no longer matches the profile; `bundle_changed`: bundle_revision no longer matches the trial bundle; read them again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     */
+    409: Error;
+    /**
+     * `validation`: the configuration after the change would be invalid. Nothing changed.
+     */
+    422: Error;
+    /**
+     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
+     */
+    503: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type StopProfileTrialError = StopProfileTrialErrors[keyof StopProfileTrialErrors];
+
+export type StopProfileTrialResponses = {
+    /**
+     * Success
+     */
+    200: TrialOutcome;
+};
+
+export type StopProfileTrialResponse = StopProfileTrialResponses[keyof StopProfileTrialResponses];
+
+export type KeepProfileTrialData = {
+    body?: never;
+    headers: {
+        'X-Picket-UI': '1';
+        /**
+         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
+         */
+        'X-Picket-Dataset'?: string;
+    };
+    path: {
+        id: string;
+        bundle: string;
+    };
+    query?: {
+        /**
+         * The `revision` of the profile's resolved view (`GET /profiles/{id}/resolved`) the action
+         * was decided from. Refused with `409 intent_changed` unless the profile still has it. Left
+         * out, the profile check is unconditional.
+         */
+        base_revision?: string;
+        /**
+         * The `revision` of the trial bundle (`GET /bundles/{bundle}`) the action was decided from.
+         * Refused with `409 bundle_changed` unless the trial bundle still has it, so edits to the
+         * trial bundle made meanwhile aren't promoted, enforced or deleted unseen. Left out, the
+         * bundle check is unconditional.
+         */
+        bundle_revision?: string;
+    };
+    url: '/api/ui/v1/profiles/{id}/trials/{bundle}/keep';
+};
+
+export type KeepProfileTrialErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * `not_found`: no such profile, or the bundle isn't on its trial. Nothing changed.
+     */
+    404: Error;
+    /**
+     * `intent_changed`: base_revision no longer matches the profile; `bundle_changed`: bundle_revision no longer matches the trial bundle; read them again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     */
+    409: Error;
+    /**
+     * `validation`: the configuration after the change would be invalid. Nothing changed.
+     */
+    422: Error;
+    /**
+     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
+     */
+    503: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type KeepProfileTrialError = KeepProfileTrialErrors[keyof KeepProfileTrialErrors];
+
+export type KeepProfileTrialResponses = {
+    /**
+     * Success
+     */
+    200: TrialOutcome;
+};
+
+export type KeepProfileTrialResponse = KeepProfileTrialResponses[keyof KeepProfileTrialResponses];
+
+export type PromoteProfileTrialData = {
+    body: TrialPromote;
+    headers: {
+        'X-Picket-UI': '1';
+        /**
+         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
+         */
+        'X-Picket-Dataset'?: string;
+    };
+    path: {
+        id: string;
+        bundle: string;
+    };
+    query?: {
+        /**
+         * The `revision` of the profile's resolved view (`GET /profiles/{id}/resolved`) the action
+         * was decided from. Refused with `409 intent_changed` unless the profile still has it. Left
+         * out, the profile check is unconditional.
+         */
+        base_revision?: string;
+        /**
+         * The `revision` of the trial bundle (`GET /bundles/{bundle}`) the action was decided from.
+         * Refused with `409 bundle_changed` unless the trial bundle still has it, so edits to the
+         * trial bundle made meanwhile aren't promoted, enforced or deleted unseen. Left out, the
+         * bundle check is unconditional.
+         */
+        bundle_revision?: string;
+    };
+    url: '/api/ui/v1/profiles/{id}/trials/{bundle}/promote';
+};
+
+export type PromoteProfileTrialErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * `not_found`: no such profile, or the bundle isn't on its trial. Nothing changed.
+     */
+    404: Error;
+    /**
+     * `intent_changed`: base_revision no longer matches the profile; `bundle_changed`: bundle_revision no longer matches the trial bundle; read them again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     */
+    409: Error;
+    /**
+     * `invalid`: `into` isn't another block bundle, or is one a trial created; `validation`: the configuration after the change would be invalid. Nothing changed.
+     */
+    422: Error;
+    /**
+     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
+     */
+    503: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type PromoteProfileTrialError = PromoteProfileTrialErrors[keyof PromoteProfileTrialErrors];
+
+export type PromoteProfileTrialResponses = {
+    /**
+     * Success
+     */
+    200: TrialOutcome;
+};
+
+export type PromoteProfileTrialResponse = PromoteProfileTrialResponses[keyof PromoteProfileTrialResponses];
+
 export type ListProxiesData = {
     body?: never;
     path?: never;
@@ -17795,10 +18197,9 @@ export type SaveUnifiBindingsData = {
     path?: never;
     query: {
         /**
-         * The edge's controller read from the preview. Use an empty value only for removal without a
-         * current snapshot.
+         * The edge's `token` from the preview (`EdgePreview.token`).
          */
-        read_id: string;
+        token: string;
     };
     url: '/api/ui/v1/unifi/bindings';
 };
@@ -17809,11 +18210,11 @@ export type SaveUnifiBindingsErrors = {
      */
     401: Error;
     /**
-     * `no_controller` (the edge has none), `no_snapshot`, `object_missing`, `network_disabled` (a disabled or WAN network), `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `has_additional` (a network's own profile removed before its additional ones), `too_many_bindings`, `too_many_networks` (an edge redirects at most 64, each with a profile of its own), `controller_changed` or `snapshot_changed` (the controller, its snapshot or the edge's bindings changed meanwhile: preview again). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `no_controller` (the edge has none), `no_snapshot`, `object_missing`, `network_disabled` (a disabled or WAN network), `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `has_additional` (a network's own profile removed before its additional ones), `too_many_bindings`, `too_many_networks` (an edge redirects at most 64, each with a profile of its own), `controller_changed` (a binding names another controller), `snapshot_changed` (the edge's controller, snapshot or bindings are no longer those `token` names: preview again). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
-     * `invalid`: an unknown edge, profile or binding id, an `id` of another network's binding or given twice, or changes of no edge or several. Nothing changed.
+     * `invalid`: an unknown edge, profile or binding id, an `id` of another network's binding or given twice, or changes of no edge, of several or of another edge than the token names. Nothing changed.
      */
     422: Error;
     /**
@@ -17946,7 +18347,7 @@ export type PutUnifiControllerData = {
     };
     query?: {
         /**
-         * The controller revision displayed when editing, or "new" for initial setup.
+         * Optional controller revision (`generation@updated_at`), or `new` for initial setup.
          */
         revision?: string;
     };
@@ -18137,7 +18538,7 @@ export type PutUnifiNetworkPolicyErrors = {
      */
     401: Error;
     /**
-     * `no_controller`, `controller_changed` (read again), `no_snapshot`, `object_missing` (only the default policy is taken for a network gone from the read), `network_disabled`, `network_routed`. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `no_controller`, `controller_changed` (read again), `no_snapshot` (only the default policy is taken before the first complete read), `object_missing` (only the default policy is taken for a network gone from the read), `network_disabled`, `network_routed`. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -18266,7 +18667,7 @@ export type PreviewUnifiBindingsErrors = {
      */
     401: Error;
     /**
-     * As `POST unifi/bindings`, for the first upsert refused. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * As `POST unifi/bindings` (other than `snapshot_changed`), for the first refused upsert or removal (such as `has_additional`). `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -19110,6 +19511,7 @@ export interface components {
     BrowserList: BrowserList;
     BudgetFit: BudgetFit;
     BuildQueued: BuildQueued;
+    BuiltMatch: BuiltMatch;
     BundleDef: BundleDef;
     BundleDefPage: BundleDefPage;
     BundleDetail: BundleDetail;
@@ -19469,6 +19871,7 @@ export interface components {
     ResolverName: ResolverName;
     ResolvesView: ResolvesView;
     ResponseChecks: ResponseChecks;
+    RetainedConfig: RetainedConfig;
     RetentionSettings: RetentionSettings;
     ReviewAction: ReviewAction;
     ReviewBody: ReviewBody;
@@ -19539,9 +19942,12 @@ export interface components {
     TrafficAlerts: TrafficAlerts;
     TrialCoverage: TrialCoverage;
     TrialName: TrialName;
+    TrialOutcome: TrialOutcome;
     TrialPartial: TrialPartial;
+    TrialPromote: TrialPromote;
     TrialResults: TrialResults;
     TrialRule: TrialRule;
+    TrialStart: TrialStart;
     Trigger: Trigger;
     TrustStoreDef: TrustStoreDef;
     TrustStoreDefPage: TrustStoreDefPage;
@@ -19729,6 +20135,10 @@ export interface operations {
   getProfileLookupScopes: { method: "GET"; data: GetProfileLookupScopesData; response: GetProfileLookupScopesResponse };
   getProfileReach: { method: "GET"; data: GetProfileReachData; response: GetProfileReachResponse };
   getProfileResolved: { method: "GET"; data: GetProfileResolvedData; response: GetProfileResolvedResponse };
+  startProfileTrial: { method: "POST"; data: StartProfileTrialData; response: StartProfileTrialResponse };
+  stopProfileTrial: { method: "DELETE"; data: StopProfileTrialData; response: StopProfileTrialResponse };
+  keepProfileTrial: { method: "POST"; data: KeepProfileTrialData; response: KeepProfileTrialResponse };
+  promoteProfileTrial: { method: "POST"; data: PromoteProfileTrialData; response: PromoteProfileTrialResponse };
   listProxies: { method: "GET"; data: ListProxiesData; response: ListProxiesResponse };
   createProxies: { method: "POST"; data: CreateProxiesData; response: CreateProxiesResponse };
   deleteProxies: { method: "DELETE"; data: DeleteProxiesData; response: DeleteProxiesResponse };

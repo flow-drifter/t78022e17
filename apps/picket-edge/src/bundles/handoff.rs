@@ -27,20 +27,27 @@ impl BundleManager {
     /// The updater has synced the binaries. Keep the activation lock until it
     /// closes the socket on failure or restarts this service.
     pub(crate) async fn handoff(&self, edge: &Arc<Edge>, mut stream: UnixStream) -> Result<()> {
-        let guard = Arc::clone(&self.lock).lock_owned().await;
-        // Convergence publishes the new config under the activation lock,
-        // then saves its file and state entry immediately after releasing it.
-        if let Some(hash) = edge.active().config_hash.clone() {
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                while !edge.state.get().configs.iter().any(|c| c.hash == hash) {
+        // Convergence publishes a new config under the activation lock and persists
+        // it right after, and assignment transitions clear the stored lease while
+        // fetching or staging a replacement. Drop the activation lock while waiting
+        // so an in-flight pre-staged activation can finish and persist its pair.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let (guard, digest) = loop {
+            let guard = Arc::clone(&self.lock).lock_owned().await;
+            let source = Arc::clone(edge);
+            let res = tokio::task::spawn_blocking(move || policy(&source, true)).await?;
+            match res {
+                Ok(digest) => break (guard, digest),
+                Err(err) => {
+                    let waiting = should_wait_for_disk(edge);
+                    drop(guard);
+                    if !waiting || tokio::time::Instant::now() >= deadline {
+                        return Err(err);
+                    }
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 }
-            })
-            .await
-            .context("active configuration has not reached disk")?;
-        }
-        let source = Arc::clone(edge);
-        let digest = tokio::task::spawn_blocking(move || policy(&source, true)).await??;
+            }
+        };
         let listeners = crate::dns::listeners::bound_mask(edge)
             .await
             .context("listeners have not reconciled the active policy")?;
@@ -66,6 +73,16 @@ impl BundleManager {
     }
 }
 
+fn should_wait_for_disk(edge: &Edge) -> bool {
+    if edge.assignment.in_flight() {
+        return true;
+    }
+    edge.active()
+        .config_hash
+        .as_ref()
+        .is_some_and(|hash| !edge.state.get().configs.iter().any(|c| c.hash == *hash))
+}
+
 /// Check the choice a restart would make, even if a failed write left the
 /// running policy somewhere in the history. Leave payload validation to the trial.
 fn check_restart(edge: &Edge, active: &ActiveState) -> Result<()> {
@@ -78,27 +95,41 @@ fn check_restart(edge: &Edge, active: &ActiveState) -> Result<()> {
         );
         return Ok(());
     };
-    let selected = crate::convergence::load_stored(&edge.layout, &state)
-        .into_iter()
-        .find_map(|(sc, cfg, _)| {
-            let target = BundleManager::disk_config(&disk, &sc.hash, &cfg).ok()?;
-            crate::gateway::loops::check(edge, &target.policy).ok()?;
-            // A newer entry that startup cannot build does not outrank the running one.
-            if sc.hash != *config {
-                edge.dns.lookups.check_availability(&cfg).ok()?;
-                DnsRuntime::build(Arc::clone(&target.policy)).ok()?;
-                // prepare_set skips sets without a usable store. With one,
-                // a missing required set rejects this config on offline boot.
-                if let Some(root) = store::verdicts_root(edge) {
-                    for (name, id) in &target.verdict_sets {
-                        stored_set(&root, name, id).ok()?;
-                    }
-                }
+    let mut selected = None;
+    for (sc, cfg, _) in crate::convergence::load_stored(&edge.layout, &state) {
+        let Ok(target) = BundleManager::disk_config(&disk, &sc.hash, &cfg) else {
+            continue;
+        };
+        if let Err(reason) = crate::gateway::loops::check(edge, &target.policy) {
+            if sc.hash == *config {
+                anyhow::bail!("offline startup would not select the active configuration: {reason}");
             }
-            Some((sc.hash, target))
-        });
-    let (_, target) = selected
-        .filter(|(hash, _)| hash == config)
+            tracing::debug!(hash = %sc.hash, reason, "skipping stored config candidate");
+            continue;
+        }
+        // A newer entry that startup cannot build does not outrank the running one.
+        if sc.hash != *config {
+            if edge.dns.lookups.check_availability(&cfg).is_err()
+                || DnsRuntime::build(Arc::clone(&target.policy)).is_err()
+            {
+                continue;
+            }
+            // prepare_set skips sets without a usable store. With one,
+            // a missing required set rejects this config on offline boot.
+            if let Some(root) = store::verdicts_root(edge)
+                && target
+                    .verdict_sets
+                    .iter()
+                    .any(|(name, id)| stored_set(&root, name, id).is_err())
+            {
+                continue;
+            }
+        }
+        selected = Some((sc, target));
+        break;
+    }
+    let (selected_sc, target) = selected
+        .filter(|(sc, _)| sc.hash == *config)
         .context("offline startup would not select the active configuration")?;
 
     // A degraded boot retains the requested maps even when a bundle is absent
@@ -125,6 +156,25 @@ fn check_restart(edge: &Edge, active: &ActiveState) -> Result<()> {
                 "stored fallback for bundle {name} changed"
             );
         }
+    }
+    if let Some(generation) = target.policy.unifi.generation() {
+        // Deliberately require a usable live assignment AND matching usable disk pair before
+        // starting an update: offline startup must be able to enforce the active UniFi config,
+        // rather than rebooting into a failed-fetch / expired-lease state without a valid pair.
+        let synced = edge.clock.synced();
+        let now = crate::assignment::Now::read();
+        let live = edge
+            .assignment
+            .usable_in(active, synced, now)
+            .map_err(|why| anyhow::anyhow!("active UniFi assignment is not usable ({why})"))?;
+        let stored = crate::assignment::Assignments::load(&edge.layout, &state);
+        let disk_held = stored
+            .usable(Some(generation), Some(&selected_sc.object), synced, now)
+            .map_err(|why| anyhow::anyhow!("stored UniFi assignment is not usable offline ({why})"))?;
+        ensure!(
+            disk_held.lease == live.lease,
+            "stored UniFi assignment differs from the active assignment"
+        );
     }
     Ok(())
 }
@@ -173,7 +223,17 @@ pub(crate) fn policy(edge: &Edge, check_disk: bool) -> Result<[u8; 32]> {
         }
     }
     let verdicts: BTreeMap<_, _> = sets.iter().map(|(name, set)| (name, set.head.as_ref())).collect();
-    let bytes = serde_json::to_vec(&(config, heads, verdicts))?;
+    let assignment = active
+        .config
+        .as_ref()
+        .and_then(|c| c.policy.unifi.generation())
+        .and_then(|generation| {
+            let held = edge.assignment.held_in(&active)?;
+            (held.assignment.generation == generation
+                && held.paired.grants_under(active.config_version.as_deref()))
+            .then(|| held.lease.id.clone())
+        });
+    let bytes = serde_json::to_vec(&(config, heads, verdicts, assignment.as_deref()))?;
     Ok(*blake3::hash(&bytes).as_bytes())
 }
 
@@ -314,7 +374,7 @@ impl Trial {
     }
 
     fn confirmed(&self) -> Result<bool> {
-        Ok(crate::update::read_result(&self.result)?.is_some_and(|r| {
+        Ok(crate::update::read_results(&self.result)?.into_iter().any(|r| {
             r.result_id == self.id
                 && r.version == picket_api::release_version()
                 && r.outcome == picket_api::session::Outcome::Ok
@@ -345,5 +405,92 @@ impl Trial {
             }
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dns::interfaces::{Interfaces, Table};
+    use crate::service::{Options, Tuning, start};
+    use picket_api::edge_config::{EdgeConfig, Listener, ListenerProto, Upstream, UpstreamProtocol};
+    use std::net::IpAddr;
+
+    #[tokio::test]
+    async fn restart_candidate_selection_preserves_resolver_loop_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("edge.json");
+        let data_dir = dir.path().join("data");
+        let run_dir = dir.path().join("run");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::write(&cfg_path, b"{}").unwrap();
+
+        let ifs = Interfaces::simulated(Table::default());
+        let tuning = Tuning {
+            interfaces: Some(Arc::clone(&ifs)),
+            ..Default::default()
+        };
+        let r = start(
+            Options {
+                config: Some(cfg_path),
+                data_dir: Some(data_dir),
+                runtime_dir: run_dir,
+            },
+            tuning,
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        // Store and activate a config with wildcard listener 0.0.0.0:5399 + upstream 192.0.2.5:5399
+        // while 192.0.2.5 is not a local address yet.
+        let mut pol = EdgeConfig::default();
+        pol.listeners.push(Listener {
+            id: "wild".into(),
+            proto: ListenerProto::Dns,
+            bind: "0.0.0.0:5399".into(),
+            ..Default::default()
+        });
+        pol.upstreams.insert(
+            "peer".into(),
+            Upstream {
+                protocol: UpstreamProtocol::Udp,
+                ip: "192.0.2.5".parse::<IpAddr>().unwrap(),
+                port: 5399,
+                ..Default::default()
+            },
+        );
+        let bytes = serde_json::to_vec(&pol).unwrap();
+        let hash = picket_api::ids::object_id(&bytes);
+        crate::convergence::store_config_file(&r.edge.layout, &hash, &bytes).unwrap();
+        r.edge
+            .state
+            .update({
+                let hash = hash.clone();
+                move |s| crate::convergence::push_config(s, &hash)
+            })
+            .unwrap();
+        let desired = crate::desired::Desired {
+            policy: Arc::new(pol),
+            ..Default::default()
+        };
+        let mut active = (*r.edge.active()).clone();
+        active.config_hash = Some(hash);
+        active.config = Some(Arc::new(desired));
+        r.edge.publish_active(Arc::new(active));
+
+        // Now 192.0.2.5 becomes a local interface address, turning the active config into a loop.
+        let mut tbl = Table::default();
+        tbl.addrs.insert("192.0.2.5".parse().unwrap(), 2);
+        ifs.set(tbl);
+
+        let err = policy(&r.edge, true).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("resolver loop:") && msg.contains("\"peer\""),
+            "expected preserved resolver-loop reason, got: {msg}"
+        );
+        r.shutdown().await;
     }
 }

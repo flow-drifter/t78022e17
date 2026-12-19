@@ -228,12 +228,9 @@ function ChangeBinding({ change }: Readonly<{ change: BindingChanges }>) {
   });
   const save = useMutation({
     mutationFn: async () => {
-      // Removing a binding after its edge lost its controller has no inventory.
-      const read = preview.data?.edges[0]?.read_id;
-      if (read === undefined && !(remove && preview.data?.edges.length === 0)) {
-        throw new Error("Preview the assignment before saving.");
-      }
-      await unwrap(client.POST("/api/ui/v1/unifi/bindings", { params: { query: { read_id: read ?? "" } }, body: change }));
+      const token = preview.data?.edges[0]?.token;
+      if (token === undefined) throw new Error("Preview the assignment before saving.");
+      await unwrap(client.POST("/api/ui/v1/unifi/bindings", { params: { query: { token } }, body: change }));
     },
     onError: (error) => {
       if (error instanceof ApiError && ["controller_changed", "snapshot_changed"].includes(error.code)) {

@@ -4,7 +4,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { W5 } from "@/test/core-w5";
+import { KNOWN_DEVICES, W5 } from "@/test/core-w5";
 import { reply, type Call } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { clearFollows } from "@/features/rollout/follow";
@@ -22,7 +22,7 @@ const TRIAL = "/profiles/kids/trials/block-new";
 
 describe("a trial's results", () => {
   it("shows what the bundle would have blocked by name with the matching rules, the devices, and what a trial checks", async () => {
-    const { calls } = core();
+    const { calls } = core(undefined, [KNOWN_DEVICES]);
     renderApp(TRIAL);
     expect(await screen.findByRole("heading", { name: "Trial of block-new", level: 1 }, T)).toBeInTheDocument();
     const names = await screen.findByRole("table", { name: "Names it would have blocked" }, T);
@@ -34,7 +34,7 @@ describe("a trial's results", () => {
     expect(name.pathname).toBe("/queries");
     expect(Object.fromEntries(name.searchParams)).toMatchObject({ name: "sub.trial.example", match: "exact", profile: "kids", range: "24h" });
     const devices = screen.getByRole("table", { name: "Devices it would have affected" });
-    const all = new URL(within(devices).getByRole("link", { name: "All queries of tablet under this profile" }).getAttribute("href")!, "http://x");
+    const all = new URL((await within(devices).findByRole("link", { name: "All queries of tablet under this profile" }, T)).getAttribute("href")!, "http://x");
     expect(Object.fromEntries(all.searchParams)).toMatchObject({ device: "c-tablet", profile: "kids" });
     expect(all.searchParams.has("source")).toBe(false);
     expect(screen.getByText(/All its queries opens every query of the device under this profile, not only the matches/)).toBeInTheDocument();
@@ -196,7 +196,7 @@ describe("a trial's results", () => {
   });
 
   it("marks the device the reader came from, and says the trial is the whole profile's", async () => {
-    core(undefined, [{ method: "GET", path: "/unifi/known-devices", body: [{ id: "c-tablet", edge: "e1", mac: "02:aa:bb:cc:dd:01", name: "tablet", unifi_device: false }] }]);
+    core(undefined, [KNOWN_DEVICES]);
     renderApp(`${TRIAL}?device=c-tablet`);
     expect(await screen.findByText("You came here from the device tablet", undefined, T)).toBeInTheDocument();
     expect(screen.getByText(/A trial, and enforcing it, cover the whole profile, not this device alone\./)).toBeInTheDocument();

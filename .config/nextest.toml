@@ -13,6 +13,12 @@ fail-fast = { max-fail = 1, terminate = "immediate" }
 slow-timeout = { period = "60s", terminate-after = 5 }
 failure-output = "immediate-final"
 
+[profile.ci.junit]
+path = "junit.xml"
+report-name = "picket-ci"
+store-success-output = false
+store-failure-output = true
+
 # Start the longest Core integration tests early so each x86 shard can finish sooner.
 [[profile.ci.overrides]]
 filter = """

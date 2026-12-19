@@ -2433,3 +2433,80 @@ async fn declared_addresses_are_hosts_but_never_in_the_certificate() {
     assert_eq!(links("192.168.42.5"), (named.clone(), by_address));
     assert_eq!(links("picket.home.arpa"), (named.clone(), named));
 }
+
+/// With the operator's certificate (`web.tls = file`) for a name and the service ports bound to
+/// one address, the links name the HTTPS ports by a name the certificate covers rather than by
+/// the bind address it doesn't: the name the browser came by, or, when it came by address, the
+/// first of the certificate's names the `Host` allowlist takes. A public downloads URL still wins.
+#[tokio::test(flavor = "multi_thread")]
+async fn file_certificate_links_use_the_name_it_covers() {
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let mut ca = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_cert = ca.self_signed(&ca_key).unwrap();
+    let issuer = rcgen::Issuer::new(ca, ca_key);
+    let leaf_key = rcgen::KeyPair::generate().unwrap();
+    // Its first name isn't one of core's (`web.names`), so the Host allowlist would refuse it.
+    let leaf = rcgen::CertificateParams::new(vec!["other.test".to_owned(), "core.home.arpa".to_owned()])
+        .unwrap()
+        .signed_by(&leaf_key, &issuer)
+        .unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let (cert, key) = (files.path().join("web.crt"), files.path().join("web.key"));
+    std::fs::write(&cert, leaf.pem()).unwrap();
+    std::fs::write(&key, leaf_key.serialize_pem()).unwrap();
+    let c = start_core(Some(json!({
+        "web": {"tls": "file", "cert_file": cert, "key_file": key, "names": ["core.home.arpa"]},
+        "downloads": {"bind": "127.0.0.1"},
+        "metrics": {"enabled": true, "bind": "127.0.0.1"},
+    })))
+    .await;
+    let w = c.info.web;
+    let (downloads, metrics) = (w.downloads.port(), w.metrics.unwrap().port());
+    let urls = |host: &str| {
+        picket_core::web::service_urls(&c.state, Some(&format!("{host}:{}", w.admin.port())), true)
+    };
+    let named = urls("core.home.arpa");
+    let base = format!("https://core.home.arpa:{downloads}");
+    assert_eq!(named.downloads.as_deref(), Some(base.as_str()));
+    assert_eq!(named.root.as_deref(), Some(base.as_str()));
+    let metrics_url = format!("https://core.home.arpa:{metrics}/metrics");
+    assert_eq!(named.metrics.as_deref(), Some(metrics_url.as_str()));
+    // Each link passes a certificate check against the operator's CA.
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .tls_certs_only([reqwest::Certificate::from_pem(ca_cert.pem().as_bytes()).unwrap()])
+        .resolve("core.home.arpa", std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+        .build()
+        .unwrap();
+    for (url, want) in [
+        (format!("{base}/lanca/ca.crt"), Some(StatusCode::OK)),
+        (format!("{base}/lists/none.txt"), None),
+        (metrics_url, None),
+    ] {
+        let r = http
+            .get(&url)
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("{url}: {e:?}"));
+        assert_ne!(r.status(), StatusCode::FORBIDDEN, "{url}");
+        if let Some(want) = want {
+            assert_eq!(r.status(), want, "{url}");
+        }
+    }
+    let by_address = urls("127.0.0.1");
+    assert_eq!(
+        (&by_address.downloads, &by_address.metrics),
+        (&named.downloads, &named.metrics)
+    );
+    let r = ui(&c, reqwest::Method::PUT, "/api/ui/v1/settings")
+        .json(&json!({"downloads": {"public_url": "https://files.example"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(
+        urls("core.home.arpa").downloads.as_deref(),
+        Some("https://files.example")
+    );
+}

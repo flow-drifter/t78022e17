@@ -1325,6 +1325,79 @@ async fn a_revoked_grant_stays_revoked_past_temp_allow_retention() {
     assert!(v["items"].as_array().unwrap().is_empty(), "{v}");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn granted_allow_carries_blocked_query_link_index() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = common::logs::Setup::new_at(None, &time).await;
+    let c = &s.c;
+    let edge = s.edge.id.clone();
+    let at = time.now() - jiff::SignedDuration::from_secs(1);
+
+    let mut with_link = s.block("b1", 1, at, "linked.example", "linked.example");
+    with_link["reason"]["block_id"] = json!("blk-link");
+    with_link["link"] = json!(42);
+    let mut no_link = s.block("b1", 2, at, "unlinked.example", "unlinked.example");
+    no_link["reason"]["block_id"] = json!("blk-none");
+    no_link["link"] = json!(0);
+    s.post(vec![with_link, no_link]).await;
+
+    let (_, logs) = get(c, "/logs?profile=p1&limit=10").await;
+    let items = logs["items"].as_array().unwrap();
+    let id_of = |q: &str| {
+        items.iter().find(|i| i["qname"] == q).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let bypass = json!({
+        "id": "p1", "name": "p1", "block": ["b1"], "trial_bundles": ["trial-b"],
+        "ttl": {"min": 30, "max": 120},
+        "temporary_allows": {"self_service": true, "max_duration": "1h"}
+    });
+    common::bundles::put_entity(c, "profiles", "p1", bypass).await;
+
+    for (q, expected_link) in [("linked.example", Some(42u32)), ("unlinked.example", None)] {
+        let r = ui(c, Method::POST, &format!("/edges/{edge}/allows"))
+            .json(&json!({"record": id_of(q), "duration_s": 300}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{q}");
+        let g = r.json::<Value>().await.unwrap()["grant"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let manifest = || async {
+            let cur = c.state.edges.publisher.current(&edge).unwrap().id.clone();
+            let body: String = s
+                .scalar_core(&format!(
+                    "SELECT body_json FROM edge_manifests WHERE manifest_id = '{cur}'"
+                ))
+                .await;
+            serde_json::from_str::<Value>(&body).unwrap()
+        };
+        until("grant listed with expected link", || async {
+            let m = manifest().await;
+            m["requests"]["granted_allows"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|item| item["id"] == g.as_str()))
+        })
+        .await;
+        let m = manifest().await;
+        let entry = m["requests"]["granted_allows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == g.as_str())
+            .unwrap();
+        match expected_link {
+            Some(link) => assert_eq!(entry["link"], json!(link), "{entry}"),
+            None => assert!(entry.get("link").is_none(), "link=0 must be omitted: {entry}"),
+        }
+    }
+}
+
 /// #249: host swap series carry host scope, split disk vs. zram lines, report size limits when
 /// non-zero, and older heartbeats without swap fields omit them rather than reporting zero.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

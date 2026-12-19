@@ -18,13 +18,13 @@ use std::net::IpAddr;
 
 use common::*;
 use ipnet::IpNet;
-use picket_api::edge_config::FwMode;
-use picket_api::helper::{Conditions, FwNetwork};
 use picket_edge_helper::engine::Mode;
 use picket_edge_helper::ipset::{Elem, SetFamily, SetType};
 use picket_edge_helper::iptables::model::{Spec, Table};
 use picket_edge_helper::iptables::plan::chain_rules;
 use picket_edge_helper::iptables::{ExecError, Family, TableName};
+use picket_helper_api::FwMode;
+use picket_helper_api::helper::{Conditions, FwNetwork};
 
 const WAN: &str = "UBIOS_LAN_WAN_USER";
 const FWD: &str = "PICKET-FWD";
@@ -260,7 +260,22 @@ fn verdict(g: &Env, x: &Fam, granted: &[&str], iface: &str, src: &str, dst: &str
     let t = Table::parse(&g.b.table(x.f, TableName::Filter).render("filter", false)).unwrap();
     let global = x.f.global_set();
     let mut sets: HashMap<String, Vec<IpNet>> = HashMap::new();
-    sets.insert(x.set.into(), vec![x.br0_net.parse().unwrap()]);
+    for (name, s) in &g.b.st().sets {
+        if s.set_type == SetType::HashNet && s.family == x.set_family {
+            let nets: Vec<IpNet> = s
+                .members
+                .keys()
+                .filter(|e| !s.nomatch.contains(*e))
+                .map(|e| {
+                    let prefix = e.cidr.unwrap_or(if e.ip.is_ipv4() { 32 } else { 128 });
+                    IpNet::new(e.ip, prefix).unwrap()
+                })
+                .collect();
+            sets.insert(name.clone(), nets);
+        }
+    }
+    sets.entry(x.set.into())
+        .or_insert_with(|| vec![x.br0_net.parse().unwrap()]);
     sets.insert(
         global.into(),
         granted
@@ -279,7 +294,7 @@ fn verdict(g: &Env, x: &Fam, granted: &[&str], iface: &str, src: &str, dst: &str
         .expect("the zone chain decides")
 }
 
-fn both_enforce() -> picket_api::helper::ApplyRequest {
+fn both_enforce() -> picket_helper_api::helper::ApplyRequest {
     req(&[("br0", FwMode::Enforce), ("br10", FwMode::Enforce)])
 }
 
@@ -571,7 +586,7 @@ fn a_network_is_not_active_while_its_guards_are_missing() {
 
 // ---- family-scoped failures -----------------------------------------------------------------
 
-fn coverage<'a>(c: &'a Conditions, iface: &str, f: Family) -> &'a picket_api::helper::DnsCoverage {
+fn coverage<'a>(c: &'a Conditions, iface: &str, f: Family) -> &'a picket_helper_api::helper::DnsCoverage {
     c.dns_coverage
         .iter()
         .find(|d| d.interface == iface && d.family == f.label())
@@ -588,7 +603,7 @@ fn assert_states(c: &Conditions, f: Family, state: &str, reason: Option<&str>) {
 
 /// Both networks enforce, with the IPv6 DNS reject on both (a redirect without IPv6), and an
 /// Object Manager rule below IPv6's Block All only (an IPv6-only `shadowed_rules`).
-fn with_reject() -> (Env, picket_api::helper::ApplyRequest) {
+fn with_reject() -> (Env, picket_helper_api::helper::ApplyRequest) {
     let g = gateway("", "", [true, true]);
     let six = format!(
         "{}-A {WAN} -d 2001:db8:ee::/48 -m comment --comment \"GEN_BLK_FP lab\" -j DROP\n",
@@ -671,7 +686,7 @@ fn a_change_that_cant_be_verified_leaves_its_family_unavailable_until_read_back(
     // UniFi rewrites IPv4 (Picket's jumps gone) and the repair's restore fails: it may have
     // been applied in part, so IPv4 reports nothing it read before it.
     g.b.set_table(Family::V4, TableName::Filter, &table(&V4, ""));
-    g.b.push_restore_error(ExecError::Timeout);
+    g.b.push_restore_error(TableName::Filter, ExecError::Timeout);
     let rep = g.e.pass(Mode::Reassert);
     let why = "a change to the ipv4 filter table failed (exec_timeout) and may have been applied in part";
     assert_states(&rep.conditions, Family::V4, "unavailable", Some(why));
@@ -684,7 +699,7 @@ fn a_change_that_cant_be_verified_leaves_its_family_unavailable_until_read_back(
 
     // UniFi rewrites IPv6; the repair is written but can't be read back.
     g.b.set_table(Family::V6, TableName::Filter, &table(&V6, ""));
-    g.b.st().fail_reads_after_restore = vec![Family::V6];
+    g.b.st().fail_reads_after_restore = vec![(Family::V6, TableName::Filter)];
     let rep = g.e.pass(Mode::Reassert);
     let why = "the ipv6 filter table can't be read back after a change (exec_timeout)";
     assert_states(&rep.conditions, Family::V6, "unavailable", Some(why));
@@ -708,7 +723,7 @@ fn policy(id: u32, m: &str, target: &str) -> String {
 }
 
 /// br0 gets no accepting jump and reports why; br10, whose block is above none of it, is active.
-fn assert_br0_withheld(g: &Env, r: &picket_api::helper::ApplyResponse, needle: &str) {
+fn assert_br0_withheld(g: &Env, r: &picket_helper_api::helper::ApplyResponse, needle: &str) {
     for x in [&V4, &V6] {
         let n = net(&r.conditions, "br0", x.f);
         assert_eq!(n.state, "unavailable", "{n:?}");
@@ -884,11 +899,16 @@ fn several_source_sets_each_verified() {
     let lab_set = |x: &Fam| format!("{}_lab", x.set);
     for x in [&V4, &V6] {
         let (a, p) = x.br10_net.split_once('/').unwrap();
+        let br0_ip: IpAddr = x.br0_client.parse().unwrap();
+        let host_prefix = if br0_ip.is_ipv4() { 32 } else { 128 };
         g.b.put_set(
             &lab_set(x),
             SetType::HashNet,
             x.set_family,
-            &[(Elem::net(a.parse().unwrap(), p.parse().unwrap()), false)],
+            &[
+                (Elem::net(a.parse().unwrap(), p.parse().unwrap()), false),
+                (Elem::net(br0_ip, host_prefix), false),
+            ],
         );
         g.b.st().list_fail.push(lab_set(x));
     }
@@ -919,10 +939,24 @@ fn several_source_sets_each_verified() {
             pos(&rules, "20008 Block lab"),
             "{rules:#?}"
         );
-        // br0's grants still re-check it, and never reach the denied range.
+        // br0 keeps the guard for `_lab` so a br0 client listed in `_lab` cannot use a grant
+        // to bypass `20008 Block lab`, while an unlisted br0 client can reach the granted host.
+        assert!(
+            g.chain(x.f, FWD)
+                .contains(&format!("-i br0 -m set --match-set {}_lab src -j RETURN", x.set))
+        );
         assert_eq!(
-            verdict(&g, x, &[x.denied_host], "br0", x.br0_client, x.denied_host, 443),
+            verdict(&g, x, &[x.other_host], "br0", x.br0_client, x.other_host, 443),
             Verdict::Refuse
+        );
+        let unlisted = if x.f == Family::V4 {
+            "192.0.2.11"
+        } else {
+            "2001:db8:1::11"
+        };
+        assert_eq!(
+            verdict(&g, x, &[x.other_host], "br0", unlisted, x.other_host, 443),
+            Verdict::Accept
         );
     }
 }
@@ -947,8 +981,9 @@ fn insert_below(g: &Env, f: Family, after: &str, line: &str) {
 fn rule_edits_between_passes_are_caught_up_at_the_next_pass_in_both_families() {
     let mut g = gateway("", "", [true, true]);
     g.apply(&both_enforce());
-    // A new deny below br0's block: until the next pass the guard is missing and br0 reports
-    // nothing active; the pass adds the guard and the deny holds against a grant.
+    // A new deny below br0's block: until the next pass runs the guard is absent (while the
+    // previous pass's report stands); the next Reassert pass adds the guard so the deny holds
+    // against a grant.
     for x in [&V4, &V6] {
         insert_below(
             &g,
@@ -990,10 +1025,17 @@ fn rule_edits_between_passes_are_caught_up_at_the_next_pass_in_both_families() {
 #[test]
 fn transient_address_failure_withholds_redirect_proof_but_keeps_recent_filter_scopes() {
     let mut g = gateway("", "", [true, true]);
+    g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
+    g.b.set_table(Family::V6, TableName::Nat, &fx("nat6-redirect-present.rules"));
     let mut request = both_enforce();
     request.redirect = vec![common::redirect(true)];
     let r = g.apply(&request);
     assert_eq!(net(&r.conditions, "br0", Family::V4).state, "active");
+    assert!(
+        r.conditions.redirect_missing.is_empty(),
+        "redirect proof must be established before the address failure: {:?}",
+        r.conditions
+    );
     g.b.st().addr_fail = true;
     g.b.st().mono += std::time::Duration::from_secs(2);
     let r = g.e.pass(Mode::Reassert);
@@ -1039,4 +1081,98 @@ fn stale_addresses_never_verify_a_source_scoped_block() {
     g.e.pass(Mode::Reassert);
     let c = g.shared.snapshot().conditions;
     assert_eq!(net(&c, "br0", Family::V4).state, "active");
+}
+
+/// Documents and tests the filter-scope address cache boundaries:
+/// - Redirect proof immediately withholds on a failed address read (0 s age).
+/// - Filter scopes (source-scoped blocks and IPv6 DNS reject proofs) reuse cached addresses
+///   through 180 s inclusive and become unverified at 181 s.
+/// - Filter-only passes refresh addresses at the 60 s TTL and report `addresses:*` pending while
+///   keeping cached scopes valid until 180 s.
+#[test]
+fn filter_scope_cache_180s_boundary_mixed_redirect_and_60s_ttl() {
+    // 1. Exact 180 s inclusive boundary with mixed IPv4 redirect + IPv6 PICKET-DNS6 reject.
+    let mut g = gateway("", "", [true, true]);
+    g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
+    let mut req = both_enforce();
+    req.redirect = vec![common::redirect(false)]; // IPv4 redirect + IPv6 reject
+    let r = g.apply(&req);
+    assert_eq!(net(&r.conditions, "br0", Family::V4).state, "active");
+    assert_eq!(net(&r.conditions, "br0", Family::V6).state, "active");
+    assert!(r.conditions.redirect_missing.is_empty());
+    assert!(
+        r.conditions
+            .dns_coverage
+            .iter()
+            .any(|d| d.interface == "br0" && d.family == "ipv6" && d.coverage == "reject"),
+        "{:?}",
+        r.conditions.dns_coverage
+    );
+
+    // At 0 s after failure: IPv4 redirect proof fails immediately, while filter scopes (both
+    // source-scoped blocks and IPv6 reject coverage) remain valid.
+    g.b.st().addr_fail = true;
+    let r0 = g.e.pass(Mode::Reassert);
+    assert_eq!(r0.conditions.redirect_missing, vec!["ipv4"]);
+    assert_eq!(net(&r0.conditions, "br0", Family::V4).state, "active");
+    assert_eq!(net(&r0.conditions, "br0", Family::V6).state, "active");
+    assert!(
+        r0.conditions
+            .dns_coverage
+            .iter()
+            .any(|d| d.interface == "br0" && d.family == "ipv6" && d.coverage == "reject")
+    );
+
+    // At exact 180 s age (inclusive): filter scopes and IPv6 reject still valid.
+    g.b.st().mono += std::time::Duration::from_secs(180);
+    let r180 = g.e.pass(Mode::Reassert);
+    assert_eq!(r180.conditions.redirect_missing, vec!["ipv4"]);
+    assert_eq!(net(&r180.conditions, "br0", Family::V4).state, "active");
+    assert_eq!(net(&r180.conditions, "br0", Family::V6).state, "active");
+    assert!(
+        r180.conditions
+            .dns_coverage
+            .iter()
+            .any(|d| d.interface == "br0" && d.family == "ipv6" && d.coverage == "reject")
+    );
+
+    // At 181 s age (past 180 s max): filter scopes and IPv6 reject both become unverified.
+    g.b.st().mono += std::time::Duration::from_secs(1);
+    let r181 = g.e.pass(Mode::Reassert);
+    assert_eq!(net(&r181.conditions, "br0", Family::V4).state, "unavailable");
+    assert_eq!(net(&r181.conditions, "br0", Family::V6).state, "unavailable");
+    assert!(
+        r181.conditions
+            .dns_coverage
+            .iter()
+            .any(|d| d.interface == "br0" && d.family == "ipv6" && d.coverage == "missing"),
+        "{:?}",
+        r181.conditions.dns_coverage
+    );
+
+    // 2. Filter-only 60 s ADDR_TTL path: no refresh before 60 s, attempted at 60 s.
+    let mut g2 = gateway("", "", [true, true]);
+    let r = g2.apply(&both_enforce());
+    assert_eq!(net(&r.conditions, "br0", Family::V4).state, "active");
+    g2.b.st().addr_fail = true;
+    g2.b.st().mono += std::time::Duration::from_secs(59);
+    let r59 = g2.e.pass(Mode::Reassert);
+    assert!(
+        !r59.pending.iter().any(|p| p.starts_with("addresses:")),
+        "filter-only reassert must not refresh before 60 s TTL: {:?}",
+        r59.pending
+    );
+    assert_eq!(net(&r59.conditions, "br0", Family::V4).state, "active");
+    g2.b.st().mono += std::time::Duration::from_secs(1);
+    let r60 = g2.e.pass(Mode::Reassert);
+    assert!(
+        r60.pending.iter().any(|p| p.starts_with("addresses:")),
+        "filter-only reassert refreshes at 60 s TTL: {:?}",
+        r60.pending
+    );
+    assert!(r60.rules_ok, "cached filter scopes stay valid within 180 s");
+    assert_eq!(net(&r60.conditions, "br0", Family::V4).state, "active");
+    g2.b.st().mono += std::time::Duration::from_secs(121);
+    let r181 = g2.e.pass(Mode::Reassert);
+    assert_eq!(net(&r181.conditions, "br0", Family::V4).state, "unavailable");
 }

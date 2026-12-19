@@ -161,10 +161,14 @@ pub fn sanitize_have(h: &mut Have) {
         secrets_key,
         assignment,
     } = h;
-    if assignment
-        .as_deref()
-        .is_some_and(|a| !picket_api::ids::is_object_id(a))
-    {
+    if assignment.as_ref().is_some_and(|l| {
+        !picket_api::ids::is_object_id(&l.id)
+            || l.observed_at < 0
+            || l.expires_at < l.observed_at
+            || l.read_id
+                .as_deref()
+                .is_some_and(|r| !picket_api::unifi::is_object_id(r))
+    }) {
         *assignment = None;
     }
     ids(config);
@@ -382,7 +386,7 @@ fn sanitize_nat(
         cut(&mut v.key, 64);
         cut(&mut v.generation, 64);
         v.conflicts.retain(|c| picket_api::unifi::is_object_id(c));
-        v.conflicts.truncate(16);
+        v.conflicts.truncate(picket_api::unifi_nat::MAX_NAT_CONFLICTS);
         if let Some(e) = &mut v.error {
             cut(&mut e.code, 64);
             cut(&mut e.detail, 512);

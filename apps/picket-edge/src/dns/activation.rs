@@ -43,7 +43,7 @@ impl Activator for DnsActivator {
                 reason,
             };
         }
-        if let Err(reason) = crate::gateway::loops::check(edge, &t.config.policy) {
+        if let Err(reason) = crate::gateway::loops::check_async(edge, &t.config.policy).await {
             return crate::gateway::loops::activation_failure(&t.config.policy, reason);
         }
         if !t.config.bundles.is_empty() || !t.config.verdict_sets.is_empty() {
@@ -99,6 +99,7 @@ impl Activator for DnsActivator {
         }));
         edge.log_control.set_config(t.config.logging);
         edge.dns.listeners.wake.notify_one();
+        edge.dns.listeners.probe.notify_one();
         edge.bypass.notify_policy_ready();
         Activation::Active
     }

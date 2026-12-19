@@ -448,7 +448,7 @@ describe("a feed's settings", () => {
     renderApp("/feeds/pro/settings");
     form = await screen.findByRole("form", { name: "Edit feed" }, T);
     for (const name of [/^Unreadable lines/, /^Change limit/, /^Wait before confirming/, /^Large drop$/, /^Fewest entries/, /^Most entries/]) expect(within(form).getAllByLabelText(name).length).toBeGreaterThan(0);
-    const live = (f: Partial<FeedDef>) => gateSpecs(f as FeedDef).filter((s) => !s.applies || s.applies.applies).map((s) => s.path);
+    const live = (f: Partial<FeedDef>) => gateSpecs(f).filter((s) => !s.applies || s.applies.applies).map((s) => s.path);
     expect(live({ provider: null })).toEqual(["update_gates.max_parse_error_ratio"]);
     expect(live({ provider: "hagezi" })).toHaveLength(8);
   });

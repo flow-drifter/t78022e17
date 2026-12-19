@@ -1,52 +1,88 @@
-# Dependency boundary for picket-edge-helper (runs with CAP_NET_ADMIN and CAP_NET_RAW).
-# Checked by scripts/check-updater-deps.sh alongside apps/picket-edge-update/deny.toml.
+# The privileged firewall helper (CAP_NET_ADMIN / CAP_NET_RAW) manages ipsets, iptables rules,
+# netlink and its local Unix socket. No DNS, HTTP, TLS, crypto, SQLite, archives, schema
+# generation or full picket-api graph.
 #
-# The firewall helper listens only on a local Unix socket and talks to netlink/iptables.
-# Keep HTTP, TLS, DNS, crypto stacks, SQLite, archives, and non-helper Picket crates out of
-# its normal and build dependency graph.
+# Checked by scripts/check-updater-deps.sh, which runs cargo-deny's bans check scoped to this
+# crate (`--manifest-path apps/picket-edge-helper/Cargo.toml`) with this file as its config
+# (default features), and with a derived policy permitting only `object` for `--features
+# package-ci`. Every crate in the helper's resolved graph, on every target, through normal and
+# build dependencies (dev-dependencies excluded), must appear in `allow` below. The workspace-wide
+# policy (advisories, licences, duplicates, sources) stays in the root deny.toml.
+#
+# One entry per crate, with the reason it is acceptable. Versions come from Cargo.lock.
+# The wrapper fails when this file is missing or `allow`, as TOML parses it, names no crate
+# (commented-out entries don't count): an empty list would make cargo-deny allow every crate.
 
 [graph]
-targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+# No `targets`: every target, so a dependency gated on aarch64 (the gateway) is seen from x86_64.
 exclude-dev = true
 
 [bans]
+# Duplicates and wildcards are the root deny.toml's job; this file is only the allowlist.
 multiple-versions = "allow"
 wildcards = "allow"
-deny = [
-    { crate = "hyper", reason = "firewall helper has no HTTP stack" },
-    { crate = "hyper-util", reason = "firewall helper has no HTTP stack" },
-    { crate = "h2", reason = "firewall helper has no HTTP stack" },
-    { crate = "reqwest", reason = "firewall helper has no HTTP client" },
-    { crate = "axum", reason = "firewall helper has no web server" },
-    { crate = "tower", reason = "firewall helper has no HTTP middleware" },
-    { crate = "rustls", reason = "firewall helper has no TLS" },
-    { crate = "tokio-rustls", reason = "firewall helper has no TLS" },
-    { crate = "aws-lc-rs", reason = "firewall helper has no TLS/AEAD crypto" },
-    { crate = "aws-lc-sys", reason = "firewall helper has no TLS/AEAD crypto" },
-    { crate = "rcgen", reason = "firewall helper issues no certificates" },
-    { crate = "x509-parser", reason = "firewall helper parses no certificates" },
-    { crate = "hickory-proto", reason = "firewall helper has no DNS stack" },
-    { crate = "hickory-net", reason = "firewall helper has no DNS stack" },
-    { crate = "hickory-resolver", reason = "firewall helper has no DNS stack" },
-    { crate = "domain", reason = "firewall helper has no DNS stack" },
-    { crate = "tungstenite", reason = "firewall helper has no WebSockets" },
-    { crate = "tokio-tungstenite", reason = "firewall helper has no WebSockets" },
-    { crate = "quinn-udp", reason = "firewall helper has no UDP DNS listeners" },
-    { crate = "rusqlite", reason = "firewall helper has no SQLite database" },
-    { crate = "libsqlite3-sys", reason = "firewall helper has no SQLite database" },
-    { crate = "ruzstd", reason = "firewall helper handles no backup archives" },
-    { crate = "flate2", reason = "firewall helper handles no compressed feeds or archives" },
-    { crate = "argon2", reason = "firewall helper handles no passwords" },
-    { crate = "minisign-verify", reason = "firewall helper verifies no releases" },
-    { crate = "picket-download", reason = "firewall helper must stay decoupled from download code" },
-    { crate = "picket-lookup", reason = "firewall helper must stay decoupled from lookup code" },
-    { crate = "picket-proxy", reason = "firewall helper must stay decoupled from outbound proxies" },
-    { crate = "picket-rules", reason = "firewall helper must stay decoupled from rule compilation" },
-    { crate = "picket-bundle", reason = "firewall helper must stay decoupled from bundles" },
-    { crate = "picket-wire", reason = "firewall helper must stay decoupled from DNS wire parsing" },
-    { crate = "picket-unifi", reason = "firewall helper must stay decoupled from UniFi API clients" },
-    { crate = "picket-release", reason = "firewall helper must stay decoupled from release verification" },
-    { crate = "picket-schedule", reason = "firewall helper must stay decoupled from scheduling" },
-    { crate = "picket-core", reason = "firewall helper must stay decoupled from core" },
-    { crate = "picket-edge", reason = "firewall helper must stay decoupled from edge" },
+allow = [
+    { crate = "picket-edge-helper", reason = "the helper itself" },
+    { crate = "picket-helper-api", reason = "shared helper socket protocol and diagnostics relay types" },
+    { crate = "anyhow", reason = "CLI and startup error context" },
+    { crate = "thiserror", reason = "typed backend and protocol errors" },
+    { crate = "thiserror-impl", reason = "thiserror derive macro (compile time only)" },
+    { crate = "clap", reason = "CLI argument parsing" },
+    { crate = "clap_builder", reason = "clap runtime" },
+    { crate = "clap_derive", reason = "clap derive macro (compile time only)" },
+    { crate = "clap_lex", reason = "clap argument lexer" },
+    { crate = "anstyle", reason = "clap styling types" },
+    { crate = "heck", reason = "clap_derive case conversion (compile time only)" },
+    { crate = "serde", reason = "JSON protocol and state persistence" },
+    { crate = "serde_core", reason = "JSON (serde's core traits)" },
+    { crate = "serde_derive", reason = "JSON (derive macros; compile time only)" },
+    { crate = "serde_json", reason = "JSON protocol and state persistence" },
+    { crate = "itoa", reason = "serde_json integer formatting" },
+    { crate = "memchr", reason = "serde_json string scanning" },
+    { crate = "zmij", reason = "serde_json float formatting" },
+    { crate = "proc-macro2", reason = "proc-macro support (compile time only)" },
+    { crate = "quote", reason = "proc-macro support (compile time only)" },
+    { crate = "syn", reason = "proc-macro support (compile time only)" },
+    { crate = "unicode-ident", reason = "proc-macro2/syn identifiers (compile time only)" },
+    { crate = "ipnet", reason = "CIDR parsing and containment for firewall rules and ipsets" },
+    { crate = "netlink-sys", reason = "Linux netlink sockets for ipset" },
+    { crate = "netlink-packet-core", reason = "netlink message framing for ipset" },
+    { crate = "bytes", reason = "length-delimited Unix socket and netlink buffers" },
+    { crate = "tokio", reason = "Unix socket server and signal handling" },
+    { crate = "tokio-macros", reason = "tokio macros (compile time only)" },
+    { crate = "tokio-util", reason = "LengthDelimitedCodec for helper socket frames" },
+    { crate = "futures-core", reason = "tokio-util async traits" },
+    { crate = "futures-macro", reason = "futures-util macros (compile time only)" },
+    { crate = "futures-sink", reason = "tokio-util framed sink" },
+    { crate = "futures-task", reason = "futures-util task support" },
+    { crate = "futures-util", reason = "tokio-util framed stream helpers" },
+    { crate = "mio", reason = "tokio I/O reactor" },
+    { crate = "pin-project-lite", reason = "tokio/tracing pin projection" },
+    { crate = "signal-hook-registry", reason = "tokio Unix signal handling" },
+    { crate = "slab", reason = "futures-util slab allocator" },
+    { crate = "smallvec", reason = "tracing-subscriber" },
+    { crate = "socket2", reason = "tokio socket configuration" },
+    { crate = "tracing", reason = "structured diagnostics" },
+    { crate = "tracing-core", reason = "tracing core" },
+    { crate = "tracing-log", reason = "tracing-subscriber log bridge" },
+    { crate = "tracing-subscriber", reason = "diagnostics subscriber and env-filter" },
+    { crate = "log", reason = "netlink-sys, mio and tracing-log" },
+    { crate = "matchers", reason = "tracing-subscriber env-filter" },
+    { crate = "nu-ansi-term", reason = "tracing-subscriber fmt" },
+    { crate = "once_cell", reason = "tracing-subscriber and tracing-log" },
+    { crate = "regex-automata", reason = "tracing-subscriber env-filter via matchers" },
+    { crate = "regex-syntax", reason = "regex-automata" },
+    { crate = "sharded-slab", reason = "tracing-subscriber registry" },
+    { crate = "lazy_static", reason = "sharded-slab" },
+    { crate = "thread_local", reason = "tracing-subscriber registry" },
+    { crate = "sd-notify", reason = "systemd READY/STOPPING/WATCHDOG notifications" },
+    { crate = "rustix", reason = "safe inotify, poll, pipe, uid/gid and peer-credential syscalls" },
+    { crate = "linux-raw-sys", reason = "rustix Linux syscall bindings" },
+    { crate = "bitflags", reason = "rustix flag types" },
+    { crate = "cfg-if", reason = "libc and thread_local" },
+    { crate = "errno", reason = "rustix and signal-hook-registry system errors" },
+    { crate = "libc", reason = "tokio, netlink-sys, sd-notify and rustix bindings" },
+    { crate = "wasi", reason = "mio target-specific bindings" },
+    { crate = "windows-sys", reason = "tokio, mio, and rustix target-specific bindings" },
+    { crate = "windows-link", reason = "windows-sys target-specific bindings" },
 ]

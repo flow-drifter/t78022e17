@@ -22,10 +22,12 @@ describe("the current root and a zones change", () => {
     expect(within(root).getByRole("link", { name: /DER/ })).toHaveAttribute("href", "https://core.example:8444" + FRESH.lanca.download);
     expect(within(root).getByRole("link", { name: /PEM/ })).toHaveAttribute("href", "https://core.example:8444/lanca/ca.pem");
     expect(within(root).queryByText("—")).toBeNull();
-    // The edge serves a certificate from this root: nothing is behind.
+    // The edge's DoT and DoH serve certificates from this root: nothing is behind.
     const edges = screen.getByRole("region", { name: "Edge certificates" });
     expect(edges).toHaveTextContent("Every edge serves its certificates from the current root.");
-    expect(within(within(edges).getByRole("link", { name: "e1" }).closest("tr")!).getByText("Current root")).toBeInTheDocument();
+    const rows = within(edges).getAllByRole("link", { name: "e1" }).map((l) => l.closest("tr")!);
+    expect(rows).toHaveLength(2);
+    for (const row of rows) expect(within(row).getByText("Current root")).toBeInTheDocument();
   });
 
   it("changes the zones after a warning: one PUT of lanca.zones with the root it replaces, then the new root and what each edge serves; nothing holds up the next change", async () => {
@@ -70,13 +72,15 @@ describe("the current root and a zones change", () => {
     // The draft is now the zones as core keeps them.
     expect(within(zones.parentElement!).queryByText("HOME.ARPA.")).toBeNull();
     expect(within(zones.parentElement!).getByText("lan.example")).toBeInTheDocument();
-    // The settings read again: the edge still serves a certificate from the old root.
+    // The settings read again: the edge still serves certificates from the old root.
     const edges = screen.getByRole("region", { name: "Edge certificates" });
-    const row = (await within(edges).findByRole("link", { name: "e1" }, T)).closest("tr")!;
-    await waitFor(() => expect(within(row).getByText("Another root")).toBeInTheDocument(), T);
-    expect(within(row).getByRole("link", { name: "e1" })).toHaveAttribute("href", "/new/edge/e-5fe9fbe4");
-    expect(within(row).getByText(FRESH.lanca.fingerprint)).toBeInTheDocument();
-    expect(edges).toHaveTextContent("0 of 1 certificate is from the current root; 1 on another root.");
+    const edge = ROTATING.lanca.listeners[0]!.edge_id;
+    await waitFor(() => expect(within(edges).getAllByText("Another root")).toHaveLength(2), T);
+    for (const link of within(edges).getAllByRole("link", { name: "e1" })) {
+      expect(link).toHaveAttribute("href", `/new/edge/${edge}`);
+      expect(within(link.closest("tr")!).getByText(FRESH.lanca.fingerprint)).toBeInTheDocument();
+    }
+    expect(edges).toHaveTextContent("0 of 2 certificates are from the current root; 2 on another root.");
     // Its own rotation is no change "elsewhere": the draft is based on the new root.
     expect(screen.queryByTestId("lanca-moved")).toBeNull();
     // An edge behind holds nothing up (#160): another change can be made at once, and its
@@ -88,7 +92,7 @@ describe("the current root and a zones change", () => {
     const again = await screen.findByRole("alertdialog", undefined, T);
     expect(within(again).getByText("home.arpa, lan.example, more.example")).toBeInTheDocument();
     const behind = within(again).getByRole("list", { name: "Certificates not from the current root now" });
-    expect(within(behind).getByRole("listitem")).toHaveTextContent("DNS over TLS on e1: another root");
+    expect(within(behind).getAllByRole("listitem").map((li) => li.textContent)).toEqual(["DNS over HTTPS on e1: another root", "DNS over TLS on e1: another root"]);
     expect(again).toHaveTextContent("This does not hold the change up.");
     expect(within(again).getByRole("button", { name: "Make a new root" })).toBeEnabled();
   });
@@ -173,7 +177,7 @@ describe("a draft and the root it was edited against", () => {
     expect(within(zones.parentElement!).getByText("lan.example")).toBeInTheDocument();
     expect(screen.queryByTestId("lanca-moved")).toBeNull();
     act(() => release!());
-    expect(await within(screen.getByRole("region", { name: "Edge certificates" })).findByText("Another root", undefined, T)).toBeInTheDocument();
+    expect(await within(screen.getByRole("region", { name: "Edge certificates" })).findAllByText("Another root", undefined, T)).toHaveLength(2);
     expect(within(zones.parentElement!).getByText("lan.example")).toBeInTheDocument();
   });
 

@@ -263,7 +263,7 @@ function preview(u: Inventory, bindings: BindingView[], edge: string): PreviewVi
     if (JSON.stringify(a) === JSON.stringify(b)) return [];
     return [{ kind: isDevice(d) ? "device" : "client", id: d.mac, name: d.name, before: a, after: b }];
   });
-  return { bindings, edges: [{ edge, read_id: before, before, changes, truncated: false }] };
+  return { bindings, edges: [{ edge, read_id: before, token: before, before, changes, truncated: false }] };
 }
 
 function write(u: Inventory, { op, generation, edge }: WriteBody, status: StatusView, now: number): Answer {
@@ -292,7 +292,7 @@ function write(u: Inventory, { op, generation, edge }: WriteBody, status: Status
     made = { set_profiles: { kind: isDevice(d) ? "device_tag" : "client_group", mac, profile, allowed: d.allowed } };
   }
   u.revision++;
-  const receipt: WriteView = { id, edge, op: made, state: "verified", requested_at: iso(now), verified_at: iso(now),
+  const receipt: WriteView = { id, generation, edge, op: made, state: "verified", requested_at: iso(now), verified_at: iso(now),
     activation: status.edges.filter(e => e.edge === edge).map(e => ({ edge: e.edge, active: e.state === "active" })) };
   u.writes.unshift(receipt);
   return ok(receipt, 202);
@@ -434,8 +434,8 @@ export function uniFi(s: DemoState, method: string, seg: string[], q: URLSearchP
   if (resource === "network-policies" && method === "PUT") return savePolicy(s, body as NetworkPolicyBody, status, now);
   if (resource === "preview") return previewBindings(u, body as BindingChanges, now);
   if (resource === "bindings") {
-    if (!q.has("read_id")) return ok({ error: { code: "bad_request", message: "A preview read is required." } }, 400);
-    if (q.get("read_id") !== assignment(u)) return ok({ error: { code: "snapshot_changed", message: "Preview again after the inventory change." } }, 409);
+    if (!q.has("token")) return ok({ error: { code: "bad_request", message: "A preview token is required." } }, 400);
+    if (q.get("token") !== assignment(u)) return ok({ error: { code: "snapshot_changed", message: "Preview again after the inventory change." } }, 409);
     return saveBindings(u, body as BindingChanges, now);
   }
   return refuse("Unavailable in this demo.");

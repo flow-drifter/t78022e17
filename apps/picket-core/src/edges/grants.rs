@@ -307,14 +307,15 @@ pub async fn create(state: &AppState, edge: &str, body: GrantBody) -> CoreResult
                 id = new_grant_id();
             }
             tx.execute(
-                "INSERT INTO edge_grants(edge_id, grant_id, record_id, client, device, target, subdomains, block_id,
+                "INSERT INTO edge_grants(edge_id, grant_id, record_id, client, link, device, target, subdomains, block_id,
                     profile, block_time, requested_at, expires_at, state)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'requested')",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'requested')",
                 params![
                     edge_s,
                     id,
                     record,
                     rec.client_ip,
+                    rec.link.map(i64::from),
                     rec.device,
                     rec.qname,
                     body.subdomains,
@@ -349,7 +350,7 @@ fn unix(ts: &str) -> Option<i64> {
 /// The grants `edge`'s config object lists at `now` (module docs), oldest first.
 pub fn listed(c: &rusqlite::Connection, edge: &str, now: &str) -> rusqlite::Result<Vec<GrantedAllow>> {
     let mut st = c.prepare(&format!(
-        "SELECT g.grant_id, g.client, g.device, g.target, g.subdomains, g.block_id, g.profile, g.block_time,
+        "SELECT g.grant_id, g.client, g.link, g.device, g.target, g.subdomains, g.block_id, g.profile, g.block_time,
                 g.expires_at
          FROM edge_grants g WHERE g.edge_id = ?1 AND {} ORDER BY g.requested_at, g.grant_id LIMIT ?3",
         LISTED_SQL.replace("?now", "?2")
@@ -360,13 +361,17 @@ pub fn listed(c: &rusqlite::Connection, edge: &str, now: &str) -> rusqlite::Resu
             Ok(GrantedAllow {
                 id: r.get(0)?,
                 source_addr: r.get(1)?,
-                device: r.get(2)?,
-                target: r.get(3)?,
-                subdomains: r.get(4)?,
-                block_id: r.get(5)?,
-                profile: r.get(6)?,
-                block_time: r.get::<_, Option<String>>(7)?.as_deref().and_then(unix),
-                expires_at: unix(&r.get::<_, String>(8)?).unwrap_or(0),
+                link: r
+                    .get::<_, Option<i64>>(2)?
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&l| l != 0),
+                device: r.get(3)?,
+                target: r.get(4)?,
+                subdomains: r.get(5)?,
+                block_id: r.get(6)?,
+                profile: r.get(7)?,
+                block_time: r.get::<_, Option<String>>(8)?.as_deref().and_then(unix),
+                expires_at: unix(&r.get::<_, String>(9)?).unwrap_or(0),
             })
         },
     )?;

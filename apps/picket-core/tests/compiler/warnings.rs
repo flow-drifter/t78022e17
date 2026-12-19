@@ -198,6 +198,10 @@ async fn served_view(c: &Core, edge: &str) -> Value {
 async fn a_lowered_budget_keeps_the_current_config() {
     let c = core().await;
     let e = common::edge::FakeEdge::registered(&c, "e1").await;
+    // Core's startup work ends first. A system feed's first run landing after the build below
+    // (`canaries` is also in `block-common`) would replace `h`, and a system bundle's first build
+    // would publish a manifest that replaces `before`.
+    common::settled(&c).await;
     save(&c, "manual-block", "||blocked.example^\n").await;
     let h = build(&c, "block-common").await.unwrap();
     c.state.edges.publisher.render(&c.state, None).await.unwrap();
@@ -265,6 +269,10 @@ async fn a_lowered_budget_keeps_the_current_config() {
         Some("open")
     );
     set_budget(64).await;
+    // A configuration commit rebuilds the system bundles that are behind their feeds' first runs.
+    // With the hold lifted, such a build publishes a new manifest, which could land between the
+    // view and the publisher's copy that `served_view` compares it with.
+    common::settled(&c).await;
     c.state.edges.publisher.render(&c.state, None).await.unwrap();
     let after = c.state.edges.publisher.current(&e.id).unwrap();
     assert_ne!(after.id, before.id);

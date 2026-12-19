@@ -7,10 +7,10 @@
     reason = "integration test assertions"
 )]
 
-use picket_api::edge_config::FwMode;
-use picket_api::helper::{ApplyRequest, InterfaceMode, MAX_FRAME, RedirectCheck};
 use picket_edge_helper::rules::{Desired, MAX_INTERFACES};
 use picket_edge_helper::server::{Request, parse_request};
+use picket_helper_api::FwMode;
+use picket_helper_api::helper::{ApplyRequest, InterfaceMode, MAX_FRAME, RedirectCheck};
 use serde_json::json;
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 

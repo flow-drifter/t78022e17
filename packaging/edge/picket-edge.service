@@ -2,8 +2,8 @@
 # The next install or update overwrites edits: use a drop-in instead.
 [Unit]
 Description=Picket DNS filtering edge
-Wants=picket-accounts.service picket-edge-helper.service
-After=picket-accounts.service picket-edge-helper.service network.target
+Wants=picket-edge-accounts.service picket-edge-helper.service
+After=picket-edge-accounts.service picket-edge-helper.service network.target
 RequiresMountsFor=/data/picket {{DATA_DIR}}
 StartLimitIntervalSec=0
 

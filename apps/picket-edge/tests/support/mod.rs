@@ -123,6 +123,7 @@ impl ClientCertVerifier for AnyClient {
 
 /// A config GET's If-None-Match and the signal that lets its response through.
 pub type ConfigFetch = (Option<String>, oneshot::Sender<()>);
+type LogPost = (Vec<serde_json::Value>, oneshot::Sender<()>);
 
 /// What the mock recorded and what it serves.
 #[derive(Default)]
@@ -143,6 +144,7 @@ pub struct MockState {
     /// Each config fetch's `If-None-Match` header.
     pub fetches: Vec<Option<String>>,
     config_steps: Option<mpsc::UnboundedSender<ConfigFetch>>,
+    log_steps: Option<mpsc::UnboundedSender<LogPost>>,
     /// Status codes for the next log posts (default 200).
     pub log_script: VecDeque<u16>,
     /// The default log status once the script is empty.
@@ -370,7 +372,7 @@ impl MockCore {
     }
 
     /// The secrets key the edge reported last (`have.secrets_key`), if any.
-    pub fn edge_secrets_key(&self) -> Option<[u8; 32]> {
+    pub fn edge_secrets_key(&self) -> Option<picket_api::envelope::PublicKey> {
         self.with(|s| {
             s.heartbeats
                 .iter()
@@ -384,7 +386,11 @@ impl MockCore {
 
     /// Seals `values` (name → (revision, value)) for edge `e-01` to `key` and serves the
     /// envelope; returns its id.
-    pub fn seal_secrets(&self, key: &[u8; 32], values: &[(&str, &str, &str)]) -> String {
+    pub fn seal_secrets(
+        &self,
+        key: &picket_api::envelope::PublicKey,
+        values: &[(&str, &str, &str)],
+    ) -> String {
         let revs = values
             .iter()
             .map(|(n, r, _)| (n.to_string(), r.to_string()))
@@ -399,6 +405,18 @@ impl MockCore {
         let id = picket_api::ids::object_id(&bytes);
         self.with(|s| s.by_id.insert(id.clone(), bytes));
         id
+    }
+
+    /// Hands `POST /v1/logs` batches to the test before acknowledging them.
+    pub fn step_log_posts(&self) -> mpsc::UnboundedReceiver<LogPost> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.with(|s| s.log_steps = Some(tx));
+        rx
+    }
+
+    /// Stops holding `POST /v1/logs` batches; later ones are acknowledged immediately.
+    pub fn resume_log_posts(&self) {
+        self.with(|s| s.log_steps = None);
     }
 
     /// Hands config GETs to the test before responding to them.
@@ -520,21 +538,32 @@ async fn handle(
         {
             return Ok(resp(400, ""));
         }
-        let code = {
+        let (code, steps) = {
             let mut s = st.lock().unwrap();
-            s.log_script.pop_front().unwrap_or(s.log_default)
+            (
+                s.log_script.pop_front().unwrap_or(s.log_default),
+                s.log_steps.clone(),
+            )
         };
         if code != 200 {
             return Ok(resp(code, ""));
         }
-        let mut s = st.lock().unwrap();
-        s.log_batches += 1;
+        let mut parsed = Vec::new();
         let mut max = 0;
         for l in text.lines() {
             let v: serde_json::Value = serde_json::from_str(l).unwrap();
             max = max.max(v["seq"].as_u64().unwrap_or(0));
-            s.logs.push(v);
+            parsed.push(v);
         }
+        if let Some(steps) = steps {
+            let (tx, rx) = oneshot::channel();
+            if steps.send((parsed.clone(), tx)).is_ok() {
+                drop(rx.await);
+            }
+        }
+        let mut s = st.lock().unwrap();
+        s.log_batches += 1;
+        s.logs.extend(parsed);
         return Ok(resp(200, format!(r#"{{"acked":{{"boot":"x","seq":{max}}}}}"#)));
     }
     if let Some(key) = path.strip_prefix("/objects/") {
@@ -631,47 +660,72 @@ async fn handle(
             None => resp(404, ""),
         });
     }
-    if path == picket_api::edge_api::paths::UNIFI_INVENTORY {
+    if path == picket_api::edge_api::paths::UNIFI_INVENTORY
+        || path == picket_api::edge_api::paths::UNIFI_TOPOLOGY
+    {
+        if req.method() != http::Method::POST {
+            return Ok(resp(405, ""));
+        }
+        let ct_ok = req
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| {
+                v.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case("application/json")
+            });
+        let gz_ok = req
+            .headers()
+            .get(header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("gzip"));
+        if !ct_ok || !gz_ok {
+            return Ok(resp(400, ""));
+        }
         let body = req
             .into_body()
             .collect()
             .await
             .map(|b| b.to_bytes())
             .unwrap_or_default();
-        let mut text = String::new();
+        if body.len() > picket_api::unifi::MAX_INVENTORY_BYTES {
+            return Ok(resp(413, ""));
+        }
+        let mut raw = Vec::new();
+        let limit = picket_api::unifi::MAX_INVENTORY_BYTES as u64 + 1;
         if flate2::read::GzDecoder::new(&body[..])
-            .read_to_string(&mut text)
+            .take(limit)
+            .read_to_end(&mut raw)
             .is_err()
         {
             return Ok(resp(400, ""));
         }
-        let Ok(inv) = serde_json::from_str::<picket_api::unifi::Inventory>(&text) else {
-            return Ok(resp(400, ""));
-        };
-        let mut s = st.lock().unwrap();
-        let kept = inv.complete && s.keep_snapshot > 0;
-        s.keep_snapshot -= u32::from(kept);
-        let ack = serde_json::json!({"read_id": inv.read_id, "stored": inv.complete && !kept});
-        s.inventories.push(inv);
-        return Ok(resp(200, ack.to_string()));
-    }
-    if path == picket_api::edge_api::paths::UNIFI_TOPOLOGY {
-        let body = req
-            .into_body()
-            .collect()
-            .await
-            .map(|b| b.to_bytes())
-            .unwrap_or_default();
-        let mut text = String::new();
-        if flate2::read::GzDecoder::new(&body[..])
-            .read_to_string(&mut text)
-            .is_err()
-        {
-            return Ok(resp(400, ""));
+        if raw.len() > picket_api::unifi::MAX_INVENTORY_BYTES {
+            return Ok(resp(413, ""));
         }
-        let Ok(t) = serde_json::from_str::<picket_api::unifi::Topology>(&text) else {
+        if path == picket_api::edge_api::paths::UNIFI_INVENTORY {
+            let Ok(inv) = serde_json::from_slice::<picket_api::unifi::Inventory>(&raw) else {
+                return Ok(resp(400, ""));
+            };
+            if inv.check().is_err() {
+                return Ok(resp(422, ""));
+            }
+            let mut s = st.lock().unwrap();
+            let kept = inv.complete && s.keep_snapshot > 0;
+            s.keep_snapshot -= u32::from(kept);
+            let ack = serde_json::json!({"read_id": inv.read_id, "stored": inv.complete && !kept});
+            s.inventories.push(inv);
+            return Ok(resp(200, ack.to_string()));
+        }
+        let Ok(t) = serde_json::from_slice::<picket_api::unifi::Topology>(&raw) else {
             return Ok(resp(400, ""));
         };
+        if t.check().is_err() {
+            return Ok(resp(422, ""));
+        }
         let mut s = st.lock().unwrap();
         if s.topology_fail > 0 {
             s.topology_fail -= 1;
@@ -903,6 +957,16 @@ pub struct Dirs {
     pub result: PathBuf,
 }
 
+impl Dirs {
+    pub fn options(&self) -> picket_edge::service::Options {
+        picket_edge::service::Options {
+            config: Some(self.config.clone()),
+            data_dir: Some(self.data.clone()),
+            runtime_dir: self.run.clone(),
+        }
+    }
+}
+
 pub fn dirs() -> Dirs {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();
@@ -915,4 +979,51 @@ pub fn dirs() -> Dirs {
         _tmp: tmp,
         _run: run,
     }
+}
+
+/// Base test [`picket_edge::service::Tuning`] shared across edge integration tests: fixed
+/// synced clock, isolated update-result and firmware paths, no host service, and short
+/// session/convergence backoffs.
+pub fn base_tuning(data: &Path) -> picket_edge::service::Tuning {
+    let mut t = picket_edge::service::Tuning {
+        clock: Some(picket_edge::clock::Clock::fixed(true)),
+        update_result: Some(data.join("no-update-result.json")),
+        service: Some(false),
+        firmware_file: data.join("no-such-version-file"),
+        ..Default::default()
+    };
+    t.session.backoff_min = Duration::from_millis(50);
+    t.session.backoff_max = Duration::from_millis(300);
+    t.convergence.retry_min = Duration::from_millis(50);
+    t.convergence.retry_max = Duration::from_millis(300);
+    t
+}
+
+/// [`base_tuning`] with the simulated LAN harness (`testkit::simulate`) and fast
+/// heartbeat, shipper and supervisor intervals.
+pub fn simulated_tuning(data: &Path) -> picket_edge::service::Tuning {
+    let mut t = base_tuning(data);
+    picket_edge::testkit::simulate(&mut t);
+    t.session.heartbeat = Duration::from_millis(300);
+    t.shipper.tick = Duration::from_millis(50);
+    t.shipper.retry_min = Duration::from_millis(20);
+    t.shipper.retry_max = Duration::from_millis(100);
+    t.supervisor.min = Duration::from_millis(20);
+    t
+}
+
+/// [`base_tuning`] with 200 ms session, convergence and update-result import intervals,
+/// pointing `update_result` at `d.result`, plus fast shipper and supervisor ticks.
+pub fn fast_tuning(d: &Dirs) -> picket_edge::service::Tuning {
+    let mut t = base_tuning(&d.data);
+    t.update_result = Some(d.result.clone());
+    t.import_every = Duration::from_millis(200);
+    t.session.heartbeat = Duration::from_millis(200);
+    t.session.backoff_max = Duration::from_millis(200);
+    t.convergence.retry_max = Duration::from_millis(200);
+    t.shipper.tick = Duration::from_millis(50);
+    t.shipper.retry_min = Duration::from_millis(20);
+    t.shipper.retry_max = Duration::from_millis(100);
+    t.supervisor.min = Duration::from_millis(20);
+    t
 }

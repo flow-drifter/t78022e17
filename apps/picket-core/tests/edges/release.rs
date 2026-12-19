@@ -1344,3 +1344,225 @@ async fn upgrade_floor_withdraws_the_offer_and_keeps_the_last_policy() {
     assert_eq!(next["config"], manifest["config"]);
     assert!(next["requests"]["install_now"].is_null());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn config_preview_separates_retained_policy_from_withdrawal_response() {
+    use picket_core::edges::{publish::HeldReason, requests, status};
+
+    let (c, _dir, _) = core_with_releases(&[VERSION]).await;
+    let edge = FakeEdge::registered(&c, "held-preview").await;
+    common::settled(&c).await;
+    let preview_path = format!("/edges/{}/config", edge.id);
+    let preview = || {
+        let c = &c;
+        let path = preview_path.clone();
+        async move {
+            let (status, body) = common::bundles::get(c, &path).await;
+            assert_eq!(status, reqwest::StatusCode::OK);
+            body
+        }
+    };
+    let pins_and_seq = || {
+        let db = c.state.db.clone();
+        let edge_id = edge.id.clone();
+        async move {
+            db.read(move |conn| {
+                let mut st = conn.prepare(
+                    "SELECT kind, target, id, served_seq FROM edge_pins WHERE edge_id = ?1
+                     ORDER BY kind, target, id",
+                )?;
+                let pins: Vec<(String, String, String, i64)> = st
+                    .query_map([&edge_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                let mut st = conn.prepare(
+                    "SELECT manifest_id, served_seq FROM edge_manifests WHERE edge_id = ?1
+                     ORDER BY pub_seq",
+                )?;
+                let manifests: Vec<(String, Option<i64>)> = st
+                    .query_map([&edge_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok::<_, anyhow::Error>((pins, manifests))
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let revoke_acked = || {
+        let db = c.state.db.clone();
+        let edge_id = edge.id.clone();
+        async move {
+            db.read(move |conn| {
+                Ok::<_, anyhow::Error>(conn.query_row(
+                    "SELECT revoke_acked_at FROM temp_allows WHERE edge_id = ?1 AND allow_id = 'a-19'",
+                    [&edge_id],
+                    |r| r.get::<_, Option<String>>(0),
+                )?)
+            })
+            .await
+            .unwrap()
+        }
+    };
+
+    let (ws, _) = edge.session(hello("supported")).await;
+    let install_id = requests::install_now(&c.state, &edge.id, false).await.unwrap();
+    let publisher = &c.state.edges.publisher;
+    publisher.render(&c.state, None).await.unwrap();
+
+    // Before the hold: preview, status and authenticated fetch all agree, and reading the preview
+    // pins nothing.
+    let pins_before = pins_and_seq().await;
+    let before_preview = preview().await;
+    assert_eq!(
+        pins_and_seq().await,
+        pins_before,
+        "preview must not pin a response"
+    );
+    let (code, before_etag, before_manifest) = edge.manifest(None).await;
+    assert_eq!(code, 200);
+    assert_eq!(before_preview["id"], before_manifest["config"]);
+    assert_eq!(before_preview["manifest_id"].as_str(), before_etag.as_deref());
+    assert_eq!(before_preview["manifest"], before_manifest);
+    assert!(before_preview["retained"].is_null(), "{before_preview}");
+    assert!(before_preview["held"].is_null(), "{before_preview}");
+    assert_eq!(before_preview["manifest"]["release"]["version"], VERSION);
+    assert_eq!(
+        before_preview["manifest"]["requests"]["install_now"]["id"],
+        install_id
+    );
+    let before_status = status::view(&c.state, &edge.id).await.unwrap();
+    assert!(before_status.config_held.is_none());
+    assert_eq!(before_status.release.as_ref().unwrap()["version"], VERSION);
+    assert_eq!(before_status.release_state.offered.as_deref(), Some(VERSION));
+    let retained_expected = json!({
+        "id": before_preview["id"],
+        "published_at": before_preview["published_at"],
+        "config": before_preview["config"],
+    });
+
+    // Below the upgrade floor: preview exposes the withdrawal manifest and ETag separately from
+    // the retained configuration both before and after rendering, without pinning.
+    drop(ws);
+    let mut old = hello("below-floor");
+    old["edge_version"] = json!("0.0.0");
+    let (mut ws, _) = edge.session(old).await;
+    let pins_before_withdrawal = pins_and_seq().await;
+    let live_preview = preview().await;
+    assert_eq!(
+        pins_and_seq().await,
+        pins_before_withdrawal,
+        "pre-render withdrawal preview must not pin"
+    );
+    assert!(live_preview["id"].is_null(), "{live_preview}");
+    assert!(live_preview["published_at"].is_null(), "{live_preview}");
+    assert!(live_preview["config"].is_null(), "{live_preview}");
+    assert!(live_preview["manifest"]["config"].is_null(), "{live_preview}");
+    assert!(live_preview["manifest"]["release"].is_null(), "{live_preview}");
+    assert!(
+        live_preview["manifest"]["requests"]["install_now"].is_null(),
+        "{live_preview}"
+    );
+    assert_eq!(live_preview["retained"], retained_expected);
+    assert_eq!(live_preview["held"]["reason"], "unsupported_release");
+
+    publisher.render(&c.state, None).await.unwrap();
+    let held_preview = preview().await;
+    assert_eq!(held_preview, live_preview);
+    assert_eq!(
+        pins_and_seq().await,
+        pins_before_withdrawal,
+        "post-render withdrawal preview must not pin"
+    );
+    let (code, withdrawn_etag, withdrawal) = edge.manifest(before_etag.as_deref()).await;
+    assert_eq!(code, 200);
+    assert_eq!(held_preview["manifest_id"].as_str(), withdrawn_etag.as_deref());
+    assert_eq!(held_preview["manifest"], withdrawal);
+    let held_status = status::view(&c.state, &edge.id).await.unwrap();
+    assert_eq!(
+        held_status.config_held.unwrap().reason,
+        HeldReason::UnsupportedRelease
+    );
+    assert!(held_status.release.is_none() && held_status.release_state.offered.is_none());
+    assert_eq!(
+        publisher.current(&edge.id).unwrap().config_id,
+        retained_expected["id"]
+    );
+
+    // Pending revocation during withdrawal appears in the current response manifest and matches
+    // the edge's fetch without pinning or acknowledging the revocation.
+    let revoke = requests::revoke_allow(&c.state, &edge.id, "a-19").await.unwrap();
+    publisher.render(&c.state, None).await.unwrap();
+    let pins_before_revoke = pins_and_seq().await;
+    let revoke_preview = preview().await;
+    assert_eq!(
+        pins_and_seq().await,
+        pins_before_revoke,
+        "revocation preview must not pin"
+    );
+    assert!(revoke_acked().await.is_none(), "preview must not ack revocations");
+    assert!(revoke_preview["id"].is_null(), "{revoke_preview}");
+    assert!(revoke_preview["manifest"]["config"].is_null(), "{revoke_preview}");
+    assert!(
+        revoke_preview["manifest"]["release"].is_null(),
+        "{revoke_preview}"
+    );
+    assert_eq!(
+        revoke_preview["manifest"]["requests"]["revoked_allows"],
+        json!({"id": revoke, "allows": ["a-19"]})
+    );
+    assert_eq!(revoke_preview["retained"], retained_expected);
+    assert_eq!(revoke_preview["held"]["reason"], "unsupported_release");
+    let (code, revoke_etag, revoke_manifest) = edge.manifest(withdrawn_etag.as_deref()).await;
+    assert_eq!(code, 200);
+    assert_eq!(revoke_preview["manifest_id"].as_str(), revoke_etag.as_deref());
+    assert_eq!(revoke_preview["manifest"], revoke_manifest);
+
+    // Acknowledging the revocation clears it from both delivery and preview.
+    let mut hb = heartbeat("below-floor", Timestamp::now(), 3000, 0);
+    hb["applied"] = json!({"revoked_allows": revoke});
+    send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+    assert!(
+        eventually(|| async { edge.manifest(None).await.2["requests"]["revoked_allows"].is_null() }).await
+    );
+    publisher.render(&c.state, None).await.unwrap();
+    assert!(revoke_acked().await.is_some());
+    let acked_preview = preview().await;
+    let (code, acked_etag, acked_manifest) = edge.manifest(None).await;
+    assert_eq!(code, 200);
+    assert!(acked_preview["manifest"]["requests"]["revoked_allows"].is_null());
+    assert_eq!(acked_preview["manifest_id"].as_str(), acked_etag.as_deref());
+    assert_eq!(acked_preview["manifest"], acked_manifest);
+    assert_eq!(acked_preview["retained"], retained_expected);
+
+    // Recovery restores the retained policy to the active response and clears `retained` and `held`.
+    drop(ws);
+    let (_ws, _) = edge.session(hello("reinstalled")).await;
+    publisher.render(&c.state, None).await.unwrap();
+    let pins_before_recovery = pins_and_seq().await;
+    let recovered_preview = preview().await;
+    assert_eq!(
+        pins_and_seq().await,
+        pins_before_recovery,
+        "recovery preview must not pin"
+    );
+    assert_eq!(recovered_preview["id"], retained_expected["id"]);
+    assert_eq!(
+        recovered_preview["published_at"],
+        retained_expected["published_at"]
+    );
+    assert_eq!(recovered_preview["config"], retained_expected["config"]);
+    assert!(recovered_preview["retained"].is_null(), "{recovered_preview}");
+    assert!(recovered_preview["held"].is_null(), "{recovered_preview}");
+    assert_eq!(recovered_preview["manifest"]["release"]["version"], VERSION);
+    assert!(recovered_preview["manifest"]["requests"]["install_now"].is_null());
+    let (code, recovered_etag, recovered_manifest) = edge.manifest(None).await;
+    assert_eq!(code, 200);
+    assert_eq!(
+        recovered_preview["manifest_id"].as_str(),
+        recovered_etag.as_deref()
+    );
+    assert_eq!(recovered_preview["manifest"], recovered_manifest);
+    let recovered_status = status::view(&c.state, &edge.id).await.unwrap();
+    assert!(recovered_status.config_held.is_none());
+    assert_eq!(recovered_status.release.as_ref().unwrap()["version"], VERSION);
+    assert_eq!(recovered_status.release_state.offered.as_deref(), Some(VERSION));
+}

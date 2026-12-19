@@ -358,8 +358,11 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
     let log_control = Arc::new(LogControl::default());
 
     let core_ready = local.core_url.is_some() && local.core_key.is_some();
-    // The UniFi assignment the last run stored applies from the start, under its own lease.
-    let assignment = crate::assignment::Assignments::load(&layout, &state.get());
+    // The UniFi assignment and any retained plain DNS listeners the last run stored apply from
+    // the start.
+    let initial_state = state.get();
+    let assignment = crate::assignment::Assignments::load(&layout, &initial_state);
+    dns.listeners.seed_from_state(&initial_state);
     let initial_assignment_slot = assignment.slot();
     let local_core_url = local.core_url.as_ref().map(|u| u.text.clone());
     let origins = Arc::new(crate::gateway::origin::Origins::new(local.gateway_origin.clone()));
@@ -410,6 +413,7 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
         fetch_now,
         heartbeat_now: Notify::new(),
         secrets,
+        update_result: tuning.update_result.clone(),
         stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     });
 
@@ -490,12 +494,9 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
     // `active.json` (edge.md §2): the bundle heads a start from disk runs with.
     edge.bundles.load_record(&edge);
 
-    // The install id bookkeeping must precede any handoff (edge.md §14).
-    if let Err(e) = update::record_startup_install_id(state, tuning.update_result.as_deref()) {
-        tracing::warn!(
-            "recording the completed install id: {}",
-            crate::diag::cap_chain(&e)
-        );
+    // Record terminal install IDs and release blocks before any handoff.
+    if let Err(e) = update::record_startup_results(state, tuning.update_result.as_deref()) {
+        tracing::warn!("recording startup update results: {}", crate::diag::cap_chain(&e));
     }
 
     // Logging: the shipper drains the buffer; core when set up.
@@ -550,6 +551,10 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
         sup.spawn("storage", Kind::Background, move || Arc::clone(&s).run());
         let c = Arc::clone(clock);
         sup.spawn("clock", Kind::Background, move || Arc::clone(&c).run());
+        {
+            let ifs = Arc::clone(&edge.dns.interfaces);
+            sup.spawn("dns-interfaces", Kind::Background, move || Arc::clone(&ifs).run());
+        }
         if watch_neighbours {
             let n = Arc::clone(&edge.neighbours);
             sup.spawn("neighbours", Kind::Background, move || Arc::clone(&n).run());
@@ -590,12 +595,6 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
         sup.spawn("unifi-networks", Kind::Background, move || {
             crate::network_dns::run(Arc::clone(&e))
         });
-        if let Some(w) = edge.local.unifi_webhook.clone() {
-            let c = Arc::clone(&edge.controller);
-            sup.spawn("unifi-webhook", Kind::Background, move || {
-                crate::controller::webhook::run(Arc::clone(&c), w.clone())
-            });
-        }
         {
             let c = Arc::clone(&edge.conditions);
             let clk = Arc::clone(&edge.clock);
@@ -717,6 +716,7 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
         match t.check(&edge) {
             Ok(t) => {
                 confirm_on_admin.send_replace(t.bound_listeners == 0);
+                edge.dns.listeners.allow_webhook();
                 crate::dns::spawn(&edge, client.clone(), t.bound_listeners);
                 let e = Arc::clone(&edge);
                 sup.spawn("offline-handoff", Kind::Critical, move || {
@@ -736,6 +736,7 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
             Err(e) => tracing::error!("withholding DNS and readiness until rollback: {e}"),
         }
     } else {
+        edge.dns.listeners.allow_webhook();
         spawn_core(&edge, client, tuning.convergence, tuning.session);
     }
 
@@ -822,6 +823,7 @@ impl Running {
             reason = "best-effort channel send; receiver may have dropped"
         )]
         let _ = self.shutdown.send(true);
+        self.edge.dns.listeners.stop_all().await;
         if tokio::time::timeout(Duration::from_secs(20), self.shipper)
             .await
             .is_err()

@@ -71,7 +71,7 @@ pub fn in_bundle(
         return Ok(false);
     };
     let spec = Spec::of(def, model);
-    let crate::entries::Snapshot { runs, pin: _pin } = spec::snapshot(entries, &spec);
+    let crate::entries::Snapshot { runs, pin: _pin, .. } = spec::snapshot(entries, &spec);
     let view = View::new(entries, &spec, &runs);
     let mut bad = 0u64;
     let mut rules: Vec<Rule> = Vec::new();

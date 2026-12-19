@@ -65,6 +65,11 @@ Option 3, and explicit signals.
     its bundle running sends none: that build announces its own end, and its end resubmits the
     requests merged meanwhile.
   - `Compiler::pending()` is a snapshot for failure messages, with retry deadlines.
+  - `Feeds::activity()` is a `watch` counter, bumped whenever a manual feed starts, finishes, or
+    hands off follow-up work. `Feeds::manual_busy()` / `Feeds::busy_manual_feeds()` report whether
+    any manual feed still has an in-flight run, queued save, purge, or follow-up handoff (bridging
+    the gap between `trigger_manual` / `release` / `purge_done` and the heavy lane), and `is_idle`
+    requires `!s.feeds.manual_busy()`.
   - `Publisher::activity()` and `Publisher::idle()` show whether an edge config waits for, or
     is in, a render. A build's publication renders configs 300 ms later, and `settled` waits for
     that render too.
@@ -79,7 +84,8 @@ Option 3, and explicit signals.
 - **Test helpers** (`apps/picket-core/tests/common/wait.rs`, documented there and in
   `tests/common/mod.rs`):
   - `Signals::until` re-checks a condition after each change to any signal and panics after
-    600 s, naming the condition and what core had pending.
+    240 s (below nextest's 300 s termination limit so pending-work diagnostics print), naming the
+    condition and what core had pending.
   - `idle` and `settled` replace the 200 ms double-check.
   - `bundles::settle` is event-driven.
   - `next_build` awaits a bundle's next `BuildEvent`.
@@ -93,7 +99,7 @@ Option 3, and explicit signals.
 - Every caller of `settled`, `bundles::settle` and `bundles::build` now wakes on signals rather
   than 50–100 ms polls and a 200 ms quiet period.
 - A condition given to `Signals::until` must change together with a build, a heavy job, a
-  configuration commit or a subscriber's reaction to it, or it is never re-checked (the panic after 600 s names it). Other state,
+  configuration commit or a subscriber's reaction to it, or it is never re-checked (the panic after 240 s names it). Other state,
   such as edge sessions or downloads, still uses `bundles::wait` (polling) or that component's
   own signal.
 - With a `ManualTime`, only paths on the clock stand still. The feeds' 10 s dirty-set debounce,

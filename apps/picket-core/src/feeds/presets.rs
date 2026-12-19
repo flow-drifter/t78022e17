@@ -685,30 +685,37 @@ async fn bundle_feeds(
     mut out: Installed,
     actor: Actor,
 ) -> CoreResult<Installed> {
-    if let Some(b) = &p.bundle {
-        let model = state.config.model().await?;
-        if let Some(bundle) = model.bundles.get(b) {
-            let mut bundle = bundle.clone();
-            let mut added = false;
-            for f in &out.feeds {
-                if !bundle.feeds.iter().any(|x| &x.feed == f) {
-                    bundle.feeds.push(BundleFeed {
-                        feed: f.clone(),
-                        rule_types: None,
-                        tier: None,
-                    });
-                    added = true;
+    if let Some(b) = &p.bundle
+        && !out.feeds.is_empty()
+    {
+        let bundle_id = b.clone();
+        let feeds = out.feeds.clone();
+        let updated = state
+            .config
+            .apply_if(EntityKind::Bundle, actor, Default::default(), move |model| {
+                let Some(bundle) = model.bundles.get(&bundle_id) else {
+                    return Ok(None);
+                };
+                let mut bundle = bundle.clone();
+                let mut added = false;
+                for f in &feeds {
+                    if !bundle.feeds.iter().any(|x| &x.feed == f) {
+                        bundle.feeds.push(BundleFeed {
+                            feed: f.clone(),
+                            rule_types: None,
+                            tier: None,
+                        });
+                        added = true;
+                    }
                 }
-            }
-            if added {
+                if !added {
+                    return Ok(None);
+                }
                 let body = serde_json::to_value(&bundle).map_err(|e| CoreError::Other(e.into()))?;
-                state
-                    .config
-                    .apply(EntityKind::Bundle, Op::Update(b.clone(), body), actor, None)
-                    .await?;
-                out.bundle_added = true;
-            }
-        }
+                Ok(Some(Op::Update(bundle_id, body)))
+            })
+            .await?;
+        out.bundle_added = updated.is_some();
     }
     Ok(out)
 }
@@ -937,6 +944,297 @@ mod tests {
                 .as_deref()
                 .unwrap()
                 .contains("fc00::/7")
+        );
+    }
+
+    use super::super::discovery::tests::{config_revision, hold_writer, wait_pending};
+
+    async fn headless_state() -> (tempfile::TempDir, crate::run::Headless) {
+        let dir = tempfile::tempdir().unwrap();
+        crate::instance::init(&crate::instance::InitOptions {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        })
+        .unwrap();
+        let headless = crate::run::open_headless(
+            dir.path(),
+            tokio_util::sync::CancellationToken::new(),
+            crate::run::StartOptions::default(),
+        )
+        .await
+        .unwrap();
+        for preset_id in ["private-ipv4", "private-ipv6"] {
+            let fv = get(preset_id).unwrap().feed.clone().unwrap();
+            headless
+                .config
+                .apply(EntityKind::Feed, Op::Create(fv), Actor::cli(), None)
+                .await
+                .unwrap();
+        }
+        headless
+            .config
+            .apply(
+                EntityKind::Feed,
+                Op::Create(serde_json::json!({
+                    "id": "other-feed",
+                    "name": "Other",
+                    "category": "security",
+                    "format": "plain"
+                })),
+                Actor::cli(),
+                None,
+            )
+            .await
+            .unwrap();
+        (dir, headless)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bundle_feeds_preserves_concurrent_bundle_edits() {
+        let (_dir, headless) = headless_state().await;
+        let state = headless.state().clone();
+
+        let mut edited = state.config.model().await.unwrap().bundles["block-common"].clone();
+        edited.name = "Edited by operator".into();
+        edited.description = "Concurrent edit".into();
+        edited.suricata_rules = true;
+        edited.feeds.push(BundleFeed {
+            feed: "other-feed".into(),
+            rule_types: None,
+            tier: None,
+        });
+        let edited_body = serde_json::to_value(&edited).unwrap();
+
+        let (release, barrier) = hold_writer(&state).await;
+
+        let s1 = state.clone();
+        let op_edit = tokio::spawn(async move {
+            s1.config
+                .apply(
+                    EntityKind::Bundle,
+                    Op::Update("block-common".into(), edited_body),
+                    Actor::ui(None),
+                    None,
+                )
+                .await
+        });
+        wait_pending(&state, 1).await;
+
+        let s2 = state.clone();
+        let preset_add = tokio::spawn(async move {
+            let p = get("private-ipv4").unwrap();
+            bundle_feeds(
+                &s2,
+                p,
+                Installed {
+                    feeds: vec!["private-ipv4".into()],
+                    ..Default::default()
+                },
+                Actor::ui(None),
+            )
+            .await
+        });
+        wait_pending(&state, 2).await;
+
+        release.send(()).unwrap();
+        barrier.await.unwrap();
+        op_edit.await.unwrap().unwrap();
+        let installed = preset_add.await.unwrap().unwrap();
+
+        assert!(installed.bundle_added);
+        let bundle = state.config.model().await.unwrap().bundles["block-common"].clone();
+        assert_eq!(bundle.name, "Edited by operator");
+        assert_eq!(bundle.description, "Concurrent edit");
+        assert!(bundle.suricata_rules);
+        let feed_ids: Vec<&str> = bundle.feeds.iter().map(|f| f.feed.as_str()).collect();
+        assert_eq!(
+            feed_ids,
+            vec!["manual-block", "canaries", "other-feed", "private-ipv4"]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bundle_feeds_skips_write_when_feed_already_added_concurrently() {
+        let (_dir, headless) = headless_state().await;
+        let state = headless.state().clone();
+
+        let mut edited = state.config.model().await.unwrap().bundles["block-common"].clone();
+        edited.name = "Operator added preset feed".into();
+        edited.feeds.push(BundleFeed {
+            feed: "private-ipv4".into(),
+            rule_types: None,
+            tier: None,
+        });
+        let edited_body = serde_json::to_value(&edited).unwrap();
+        let rev_before = config_revision(&state).await;
+
+        let (release, barrier) = hold_writer(&state).await;
+
+        let s1 = state.clone();
+        let op_edit = tokio::spawn(async move {
+            s1.config
+                .apply(
+                    EntityKind::Bundle,
+                    Op::Update("block-common".into(), edited_body),
+                    Actor::ui(None),
+                    None,
+                )
+                .await
+        });
+        wait_pending(&state, 1).await;
+
+        let s2 = state.clone();
+        let preset_add = tokio::spawn(async move {
+            let p = get("private-ipv4").unwrap();
+            bundle_feeds(
+                &s2,
+                p,
+                Installed {
+                    feeds: vec!["private-ipv4".into()],
+                    ..Default::default()
+                },
+                Actor::ui(None),
+            )
+            .await
+        });
+        wait_pending(&state, 2).await;
+
+        release.send(()).unwrap();
+        barrier.await.unwrap();
+        op_edit.await.unwrap().unwrap();
+        let installed = preset_add.await.unwrap().unwrap();
+
+        assert!(!installed.bundle_added);
+        assert_eq!(
+            config_revision(&state).await,
+            rev_before + 1,
+            "only the operator edit should write a new configuration revision"
+        );
+        let bundle = state.config.model().await.unwrap().bundles["block-common"].clone();
+        assert_eq!(bundle.name, "Operator added preset feed");
+        let feed_ids: Vec<&str> = bundle.feeds.iter().map(|f| f.feed.as_str()).collect();
+        assert_eq!(feed_ids, vec!["manual-block", "canaries", "private-ipv4"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bundle_feeds_preserves_concurrent_manual_preset_installs() {
+        let (_dir, headless) = headless_state().await;
+        let state = headless.state().clone();
+
+        let (release, barrier) = hold_writer(&state).await;
+
+        let s1 = state.clone();
+        let v4 = tokio::spawn(async move {
+            bundle_feeds(
+                &s1,
+                get("private-ipv4").unwrap(),
+                Installed {
+                    feeds: vec!["private-ipv4".into()],
+                    ..Default::default()
+                },
+                Actor::ui(None),
+            )
+            .await
+        });
+        wait_pending(&state, 1).await;
+
+        let s2 = state.clone();
+        let v6 = tokio::spawn(async move {
+            bundle_feeds(
+                &s2,
+                get("private-ipv6").unwrap(),
+                Installed {
+                    feeds: vec!["private-ipv6".into()],
+                    ..Default::default()
+                },
+                Actor::ui(None),
+            )
+            .await
+        });
+        wait_pending(&state, 2).await;
+
+        release.send(()).unwrap();
+        barrier.await.unwrap();
+        let r4 = v4.await.unwrap().unwrap();
+        let r6 = v6.await.unwrap().unwrap();
+
+        assert!(r4.bundle_added);
+        assert!(r6.bundle_added);
+        let bundle = state.config.model().await.unwrap().bundles["block-common"].clone();
+        let feed_ids: Vec<&str> = bundle.feeds.iter().map(|f| f.feed.as_str()).collect();
+        assert_eq!(
+            feed_ids,
+            vec!["manual-block", "canaries", "private-ipv4", "private-ipv6"]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bundle_feeds_is_noop_when_bundle_deleted_concurrently() {
+        let (_dir, headless) = headless_state().await;
+        let state = headless.state().clone();
+
+        state
+            .config
+            .apply(
+                EntityKind::Bundle,
+                Op::Create(serde_json::json!({
+                    "id": "temp-block",
+                    "name": "Temp",
+                    "purpose": "block",
+                    "feeds": []
+                })),
+                Actor::cli(),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let (release, barrier) = hold_writer(&state).await;
+
+        let s1 = state.clone();
+        let delete = tokio::spawn(async move {
+            s1.config
+                .apply(
+                    EntityKind::Bundle,
+                    Op::Delete("temp-block".into()),
+                    Actor::ui(None),
+                    None,
+                )
+                .await
+        });
+        wait_pending(&state, 1).await;
+
+        let s2 = state.clone();
+        let preset_add = tokio::spawn(async move {
+            let mut p = get("private-ipv4").unwrap().clone();
+            p.bundle = Some("temp-block".into());
+            bundle_feeds(
+                &s2,
+                &p,
+                Installed {
+                    feeds: vec!["private-ipv4".into()],
+                    ..Default::default()
+                },
+                Actor::ui(None),
+            )
+            .await
+        });
+        wait_pending(&state, 2).await;
+
+        release.send(()).unwrap();
+        barrier.await.unwrap();
+        delete.await.unwrap().unwrap();
+        let installed = preset_add.await.unwrap().unwrap();
+
+        assert!(!installed.bundle_added);
+        assert!(
+            !state
+                .config
+                .model()
+                .await
+                .unwrap()
+                .bundles
+                .contains_key("temp-block")
         );
     }
 }

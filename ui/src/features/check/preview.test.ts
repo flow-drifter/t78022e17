@@ -2,10 +2,15 @@
 // edge's order (preview.ts). The cases are the edge's (apps/picket-edge/src/dns/filter.rs `ladder`,
 // pipeline.rs); core's query preview (API-NEEDS A-16, #183) is to answer the same table.
 import { describe, expect, it } from "vitest";
-import type { BundleStatus, Explanation, ForwardZoneDef, ProfileDef } from "@/api/types";
-import { answersWithRecords, bundlesToExplain, headline, isAddress, isLocalZone, outcomeName, previewFromLists, underZone, wireName, type LookupScope, type Preview } from "./preview";
+import type { Explanation, ForwardZoneDef, ProfileDef } from "@/api/types";
+import { answersWithRecords, bundlesToExplain, headline, isAddress, isLocalZone, outcomeName, previewFromLists, underZone, wireName, type Built, type LookupScope, type Preview } from "./preview";
 
-const explained = (outcome: unknown, matches: { feed: string; rule: string; line?: number | null }[] = [], feed_runs: Record<string, number> = { f: 1 }) => ({ outcome, matches, feed_runs }) as unknown as Explanation;
+const explained = (
+  outcome: unknown,
+  matches: { feed: string; rule: string; line?: number | null }[] = [],
+  feed_runs: Record<string, number> = { f: 1 },
+  built: Built = "same",
+) => ({ outcome, matches, feed_runs, built }) as unknown as Explanation;
 const none = explained("none");
 const block = explained("block", [{ feed: "ads", rule: "||ads.example^", line: 12 }]);
 const allow = explained("allow", [{ feed: "manual-allow", rule: "ads.example", line: 3 }]);
@@ -18,9 +23,9 @@ const profile = (p: Partial<ProfileDef>): ProfileDef => ({ id: "kids", name: "Ki
 const run = (
   p: Partial<ProfileDef>,
   explanations: Record<string, Explanation | undefined>,
-  more: { name?: string; zones?: ForwardZoneDef[]; lookups?: LookupScope[]; statuses?: Record<string, BundleStatus | undefined>; missing?: string[]; qtype?: string } = {},
+  more: { name?: string; zones?: ForwardZoneDef[]; lookups?: LookupScope[]; missing?: string[]; qtype?: string } = {},
 ): Preview =>
-  previewFromLists({ name: more.name ?? "ads.example", profile: profile(p), forwardZones: more.zones ?? [], explanations, statuses: more.statuses, missing: more.missing, qtype: more.qtype }, more.lookups);
+  previewFromLists({ name: more.name ?? "ads.example", profile: profile(p), forwardZones: more.zones ?? [], explanations, missing: more.missing, qtype: more.qtype }, more.lookups);
 const results = (p: Preview) => p.steps.map((s) => `${s.step}:${s.id}=${s.result}`);
 
 describe("the order the edge consults a profile's lists in", () => {
@@ -258,17 +263,13 @@ describe("bundles on trial, lookups and the checks of the answer", () => {
     expect(text(run({ block: ["b1"] }, { b1: exception }))).not.toMatch(/The answer is checked too/);
   });
 
-  it("compares what Explain read with the built version: feeds that ran since, or a bundle never built", () => {
-    const status = (feed_runs: Record<string, number>, head: string | null = "abc") => ({ bundle: "b1", head, feed_runs }) as unknown as BundleStatus;
-    const e = explained("block", [], { ads: 7, extra: 2 });
-    const built = (s: BundleStatus | undefined) => run({ block: ["b1"] }, { b1: e }, { statuses: s === undefined ? undefined : { b1: s } });
-    expect(built(status({ ads: 7, extra: 2 })).steps[0]!.built).toBe("same");
-    expect(built(status({ ads: 6, extra: 2 })).steps[0]!.built).toBe("differs");
-    expect(built(status({ ads: 7 })).steps[0]!.built).toBe("differs");
-    expect(built(status({}, null)).steps[0]!.built).toBe("not_built");
-    expect(built(undefined).steps[0]!.built).toBe("unknown");
-    expect(built(status({ ads: 6, extra: 2 })).could_change.join("\n")).toMatch(/The built version of b1 does not hold this list content yet/);
-    expect(built(status({ ads: 7, extra: 2 })).could_change.join("\n")).not.toMatch(/The built version of/);
+  it("surfaces Explain's built status: same, differs when feeds changed, or not_built", () => {
+    const withBuilt = (built: Built) => run({ block: ["b1"] }, { b1: explained("block", [], { ads: 7, extra: 2 }, built) });
+    expect(withBuilt("same").steps[0]!.built).toBe("same");
+    expect(withBuilt("differs").steps[0]!.built).toBe("differs");
+    expect(withBuilt("not_built").steps[0]!.built).toBe("not_built");
+    expect(withBuilt("differs").could_change.join("\n")).toMatch(/The built version of b1 does not hold this list content yet/);
+    expect(withBuilt("same").could_change.join("\n")).not.toMatch(/The built version of/);
   });
 
   it("is shaped like core's preview answer, and says its content is none of core's policies", () => {

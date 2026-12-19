@@ -107,9 +107,8 @@ pub struct QueryInfo {
     /// From a `check` record: no query record holds it, so no Block scan of the partitions finds
     /// its answer (module docs).
     pub unrecorded: bool,
-    /// Stored now (not a duplicate of an earlier batch's record in its partition). Informational:
-    /// whether the record's once-only effects are applied is `lookup_ingested`'s to say (module
-    /// docs), since a duplicate may be the resend of a batch whose lookup step failed.
+    /// Persisted in its partition (written now, or already present as a duplicate). Queries that
+    /// failed to reach storage keep `false`, so alerts do not link to missing rows.
     pub stored: bool,
 }
 
@@ -147,7 +146,7 @@ impl QueryInfo {
             asker: crate::logs::ingest::asker_of(q),
             lookups: q.lookups.clone(),
             unrecorded: false,
-            stored: false,
+            stored: true,
         }
     }
 
@@ -546,6 +545,9 @@ async fn apply_batch(
             }
             continue;
         }
+        if !q.stored {
+            continue;
+        }
         let alerting = super::traffic_lookup_providers(&model, prof);
         if !alerting.is_empty() {
             answers.push(AnswerCheck {
@@ -844,8 +846,8 @@ async fn apply_batch(
                             super::answered::raise_in(&me, &tx, &m2, &b, n, who, &mut ch)?
                         {
                             new_rules += usize::from(made_rule);
+                            out.alerts += 1;
                         }
-                        out.alerts += 1;
                     }
                 }
             }

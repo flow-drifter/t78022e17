@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use jiff::Timestamp;
 use picket_api::unifi::{
-    Capabilities, ControllerError, ControllerWrite, GroupKind, Inventory, ObjectRole, SiteInventory, WriteOp,
-    WriteResult, WriteState,
+    AssignmentLease, Capabilities, ControllerError, ControllerWrite, GroupKind, Inventory, ObjectRole,
+    SiteInventory, WriteOp, WriteResult, WriteState,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
@@ -36,17 +36,22 @@ pub struct InputRows {
     pub approvals: super::nat::Approvals,
 }
 
+/// Everything a render pass reads, from an already-open transaction or connection.
+pub fn load_inputs_from(c: &Connection) -> CoreResult<InputRows> {
+    Ok(InputRows {
+        controllers: controllers(c)?,
+        snapshots: snapshots(c)?,
+        bindings: bindings(c, None)?,
+        nat_targets: super::nat::load_targets(c)?,
+        nat_rules: super::nat::load_rules(c)?,
+        approvals: super::nat::load_approvals(c)?,
+    })
+}
+
 /// Everything a render pass reads, from one snapshot of the database.
 pub fn load_inputs(c: &Connection) -> CoreResult<InputRows> {
     let tx = c.unchecked_transaction()?;
-    let out = InputRows {
-        controllers: controllers(&tx)?,
-        snapshots: snapshots(&tx)?,
-        bindings: bindings(&tx, None)?,
-        nat_targets: super::nat::load_targets(&tx)?,
-        nat_rules: super::nat::load_rules(&tx)?,
-        approvals: super::nat::load_approvals(&tx)?,
-    };
+    let out = load_inputs_from(&tx)?;
     tx.commit()?;
     Ok(out)
 }
@@ -60,7 +65,7 @@ pub fn snapshot_reads(c: &Connection) -> rusqlite::Result<BTreeMap<String, Strin
 
 const CONTROLLER_COLUMNS: &str =
     "generation, edge_id, url, api_key_secret, trust_store_id, pin_sha256, refresh_s,
-    max_age_s, updated_at";
+    max_age_s, updated_at, multi_site_refused";
 
 fn controller_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Controller> {
     Ok(Controller {
@@ -73,6 +78,7 @@ fn controller_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Controller> {
         refresh_s: r.get(6)?,
         max_age_s: r.get::<_, i64>(7)?.try_into().unwrap_or(0),
         updated_at: r.get(8)?,
+        multi_site_refused: r.get(9)?,
     })
 }
 
@@ -122,7 +128,7 @@ fn renew(tx: &Transaction<'_>, column: &str, value: &str) -> rusqlite::Result<()
     for edge in edges {
         forget_controller(tx, &edge)?;
         tx.execute(
-            "UPDATE unifi_controllers SET generation = ?1 WHERE edge_id = ?2",
+            "UPDATE unifi_controllers SET generation = ?1, multi_site_refused = 0 WHERE edge_id = ?2",
             params![picket_api::ids::new_id64(), edge],
         )?;
     }
@@ -149,23 +155,25 @@ pub fn trust_store_changed(tx: &Transaction<'_>, id: &str) -> rusqlite::Result<(
 /// same controller ([`same_controller`]), else a new one starts and the old one's snapshot and
 /// reads go, in one transaction. Returns the controller as stored.
 pub fn put_controller(tx: &Transaction, v: &Controller) -> CoreResult<Controller> {
-    let generation = match controller(tx, &v.edge)? {
-        Some(old) if same_controller(&old, v) => old.generation,
+    let (generation, multi_site_refused) = match controller(tx, &v.edge)? {
+        Some(old) if same_controller(&old, v) => (old.generation, old.multi_site_refused),
         _ => {
             forget_controller(tx, &v.edge)?;
-            picket_api::ids::new_id64()
+            (picket_api::ids::new_id64(), false)
         }
     };
     let v = Controller {
         generation,
+        multi_site_refused,
         ..v.clone()
     };
     tx.execute(
         "INSERT INTO unifi_controllers(edge_id, generation, url, api_key_secret, trust_store_id, pin_sha256,
-            refresh_s, max_age_s, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            refresh_s, max_age_s, updated_at, multi_site_refused)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT(edge_id) DO UPDATE SET generation = ?2, url = ?3, api_key_secret = ?4,
-            trust_store_id = ?5, pin_sha256 = ?6, refresh_s = ?7, max_age_s = ?8, updated_at = ?9",
+            trust_store_id = ?5, pin_sha256 = ?6, refresh_s = ?7, max_age_s = ?8, updated_at = ?9,
+            multi_site_refused = ?10",
         params![
             v.edge,
             v.generation,
@@ -175,7 +183,8 @@ pub fn put_controller(tx: &Transaction, v: &Controller) -> CoreResult<Controller
             v.pin_sha256,
             v.refresh_s,
             crate::util::sat_i64(v.max_age_s),
-            v.updated_at
+            v.updated_at,
+            v.multi_site_refused,
         ],
     )?;
     // Shortening the lifetime revokes the tail of every current lease. Only a
@@ -556,10 +565,14 @@ pub fn assignment_body(c: &Connection, edge: &str, id: &str) -> rusqlite::Result
 pub fn applied(
     tx: &Transaction<'_>,
     edge: &str,
-    assignment: Option<&str>,
+    assignment: Option<&AssignmentLease>,
     now: &str,
 ) -> rusqlite::Result<()> {
-    if let Some(id) = assignment {
+    let id = assignment.map(|l| l.id.as_str());
+    let observed_at = assignment.map(|l| l.observed_at);
+    let expires_at = assignment.map(|l| l.expires_at);
+    let read_id = assignment.and_then(|l| l.read_id.as_deref());
+    if let Some(id) = id {
         tx.execute(
             "UPDATE unifi_assignments SET last_used_at = ?3 WHERE edge_id = ?1 AND assignment_id = ?2",
             params![edge, id, now],
@@ -568,16 +581,28 @@ pub fn applied(
     // A row only once the edge was issued or applies one: other edges report none at every
     // heartbeat.
     tx.execute(
-        "UPDATE unifi_edge_state SET applied_at = CASE WHEN applied_id IS ?2 THEN applied_at ELSE ?3 END,
-            applied_id = ?2
+        "UPDATE unifi_edge_state SET applied_at = CASE
+                WHEN applied_id IS ?2
+                 AND applied_observed_at IS ?3
+                 AND applied_expires_at IS ?4
+                 AND applied_read_id IS ?5
+                THEN applied_at
+                ELSE ?6
+            END,
+            applied_id = ?2,
+            applied_observed_at = ?3,
+            applied_expires_at = ?4,
+            applied_read_id = ?5
          WHERE edge_id = ?1",
-        params![edge, assignment, now],
+        params![edge, id, observed_at, expires_at, read_id, now],
     )?;
     if assignment.is_some() {
         tx.execute(
-            "INSERT INTO unifi_edge_state(edge_id, applied_id, applied_at) VALUES (?1, ?2, ?3)
+            "INSERT INTO unifi_edge_state(
+                edge_id, applied_id, applied_observed_at, applied_expires_at, applied_read_id, applied_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(edge_id) DO NOTHING",
-            params![edge, assignment, now],
+            params![edge, id, observed_at, expires_at, read_id, now],
         )?;
     }
     Ok(())
@@ -594,21 +619,48 @@ pub fn prune_assignments(tx: &Transaction<'_>, cutoff: &str) -> rusqlite::Result
     )
 }
 
-/// Per edge: (assignment issued, read it rests on, its observed_at, applied, applied_at).
-pub type EdgeStateRow = (
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-);
+/// Per edge: the assignment issued now and the lease the edge last reported applying.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EdgeStateRow {
+    pub assignment_id: Option<String>,
+    pub read_id: Option<String>,
+    pub observed_at: Option<String>,
+    pub applied_id: Option<String>,
+    pub applied_lease: Option<AssignmentLease>,
+    pub applied_at: Option<String>,
+}
 
 pub fn edge_states(c: &Connection) -> rusqlite::Result<BTreeMap<String, EdgeStateRow>> {
     let mut st = c.prepare(
-        "SELECT edge_id, assignment_id, read_id, observed_at, applied_id, applied_at FROM unifi_edge_state",
+        "SELECT edge_id, assignment_id, read_id, observed_at, applied_id, applied_observed_at,
+                applied_expires_at, applied_read_id, applied_at
+         FROM unifi_edge_state",
     )?;
     st.query_map([], |r| {
-        Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
+        let applied_id: Option<String> = r.get(4)?;
+        let applied_observed_at: Option<i64> = r.get(5)?;
+        let applied_expires_at: Option<i64> = r.get(6)?;
+        let applied_read_id: Option<String> = r.get(7)?;
+        let applied_lease = match (&applied_id, applied_observed_at, applied_expires_at) {
+            (Some(id), Some(observed_at), Some(expires_at)) => Some(AssignmentLease {
+                id: id.clone(),
+                observed_at,
+                expires_at,
+                read_id: applied_read_id,
+            }),
+            _ => None,
+        };
+        Ok((
+            r.get(0)?,
+            EdgeStateRow {
+                assignment_id: r.get(1)?,
+                read_id: r.get(2)?,
+                observed_at: r.get(3)?,
+                applied_id,
+                applied_lease,
+                applied_at: r.get(8)?,
+            },
+        ))
     })?
     .collect()
 }
@@ -656,25 +708,35 @@ fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ReadRow> {
     })
 }
 
-/// Whether a read of `edge`'s controller since its newest complete one reported more than one
-/// site: until a supported read completes, nothing new is written.
-pub fn multi_site_since_complete(c: &Connection, edge: &str) -> rusqlite::Result<bool> {
-    c.query_row(
-        "SELECT EXISTS (SELECT 1 FROM unifi_reads WHERE edge_id = ?1 AND error_code = ?2
-           AND received_at >= coalesce((SELECT max(received_at) FROM unifi_reads
-               WHERE edge_id = ?1 AND complete = 1), ''))",
-        params![edge, picket_api::unifi::MULTI_SITE],
+/// Whether a multi-site refusal currently holds for `edge`'s controller: set on a
+/// `multi_site_unsupported` read and cleared only by an accepted complete read of a supported
+/// controller (or controller replacement).
+pub fn multi_site_refused(c: &Connection, edge: &str) -> rusqlite::Result<bool> {
+    Ok(c.query_row(
+        "SELECT multi_site_refused FROM unifi_controllers WHERE edge_id = ?1",
+        [edge],
         |r| r.get(0),
     )
+    .optional()?
+    .unwrap_or(false))
 }
 
-/// `edge`'s newest read, and its newest complete one.
+/// Records or clears the multi-site refusal flag on `edge`'s controller.
+pub fn set_multi_site_refused(tx: &Transaction<'_>, edge: &str, refused: bool) -> rusqlite::Result<()> {
+    tx.execute(
+        "UPDATE unifi_controllers SET multi_site_refused = ?2 WHERE edge_id = ?1",
+        params![edge, refused],
+    )?;
+    Ok(())
+}
+
+/// `edge`'s newest read, and its newest complete one, ordered by arrival sequence (`seq`).
 pub fn last_reads(c: &Connection, edge: &str) -> rusqlite::Result<(Option<ReadRow>, Option<ReadRow>)> {
     let q = |filter: &str| {
         c.query_row(
             &format!(
                 "SELECT {READ_COLUMNS} FROM unifi_reads WHERE edge_id = ?1 {filter}
-                 ORDER BY received_at DESC, read_id LIMIT 1"
+                 ORDER BY seq DESC LIMIT 1"
             ),
             [edge],
             read_row,
@@ -727,12 +789,12 @@ pub fn insert_read(
 }
 
 /// Snapshot rows must point to the new read before pruning, even when the clock went back.
-/// Keeps `edge`'s newest reads.
+/// Keeps `edge`'s newest reads by arrival sequence (`seq`).
 pub fn prune_reads(tx: &Transaction, edge: &str) -> rusqlite::Result<()> {
     tx.execute(
         "DELETE FROM unifi_reads WHERE edge_id = ?1 AND read_id NOT IN (SELECT read_id FROM unifi_sites)
-           AND read_id NOT IN (SELECT read_id FROM unifi_reads WHERE edge_id = ?1
-               ORDER BY received_at DESC LIMIT 20)",
+           AND seq NOT IN (SELECT seq FROM unifi_reads WHERE edge_id = ?1
+               ORDER BY seq DESC LIMIT 20)",
         [edge],
     )?;
     Ok(())
@@ -992,22 +1054,46 @@ pub fn profile_exists(c: &Connection, id: &str) -> rusqlite::Result<bool> {
     )
 }
 
+/// Marks `requested` writes that no longer match existing profiles (`!still_wanted`) as
+/// `expired`, preserving valid cleanup writes and late-result handling (`state IN ('requested', 'expired')`).
+pub fn expire_unwanted_writes(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
+    let rows: Vec<WriteRow> = {
+        let mut st = tx.prepare(&format!(
+            "SELECT {WRITE_COLUMNS} FROM unifi_writes WHERE state = 'requested'"
+        ))?;
+        st.query_map([], write_row)?
+            .filter_map(Result::transpose)
+            .collect::<rusqlite::Result<_>>()?
+    };
+    let mut expired = 0;
+    for w in rows {
+        if !still_wanted(tx, &w.op)? {
+            expired += tx.execute(
+                "UPDATE unifi_writes SET state = 'expired' WHERE write_id = ?1 AND state = 'requested'",
+                [&w.id],
+            )?;
+        }
+    }
+    Ok(expired)
+}
+
 /// The writes `edge` is asked to make now. The edge asks again right before it makes each.
+/// Withheld while a multi-site refusal holds; filtered by [`still_wanted`] before applying
+/// [`picket_api::unifi::MAX_CONTROLLER_WRITES`] so obsolete rows cannot crowd newer writes out.
 pub fn listed_writes(c: &Connection, edge: &str, now: Timestamp) -> rusqlite::Result<Vec<ControllerWrite>> {
+    if multi_site_refused(c, edge)? {
+        return Ok(Vec::new());
+    }
     let mut st = c.prepare(&format!(
-        "SELECT {WRITE_COLUMNS} FROM unifi_writes w WHERE w.edge_id = ?1 AND {} ORDER BY w.requested_at, w.write_id LIMIT ?3",
+        "SELECT {WRITE_COLUMNS} FROM unifi_writes w WHERE w.edge_id = ?1 AND {} ORDER BY w.requested_at, w.write_id",
         listed_sql("?2")
     ))?;
-    let rows = st.query_map(
-        params![
-            edge,
-            ttl_cutoff(now),
-            crate::util::sat_i64(picket_api::unifi::MAX_CONTROLLER_WRITES)
-        ],
-        write_row,
-    )?;
+    let rows = st.query_map(params![edge, ttl_cutoff(now)], write_row)?;
     let mut out = Vec::new();
     for r in rows {
+        if out.len() >= picket_api::unifi::MAX_CONTROLLER_WRITES {
+            break;
+        }
         if let Some(w) = r?
             && still_wanted(c, &w.op)?
         {
@@ -1022,17 +1108,23 @@ pub fn listed_writes(c: &Connection, edge: &str, now: Timestamp) -> rusqlite::Re
     Ok(out)
 }
 
-/// How many writes are listed for `edge` now.
+/// How many deliverable writes are waiting for `edge` now (excluding requests made obsolete by
+/// profile deletion or recreation).
 pub fn waiting_writes(c: &Connection, edge: &str, now: Timestamp) -> rusqlite::Result<usize> {
-    let n: i64 = c.query_row(
-        &format!(
-            "SELECT count(*) FROM unifi_writes w WHERE w.edge_id = ?1 AND {}",
-            listed_sql("?2")
-        ),
-        params![edge, ttl_cutoff(now)],
-        |r| r.get(0),
-    )?;
-    Ok(usize::try_from(n).unwrap_or(0))
+    let mut st = c.prepare(&format!(
+        "SELECT {WRITE_COLUMNS} FROM unifi_writes w WHERE w.edge_id = ?1 AND {}",
+        listed_sql("?2")
+    ))?;
+    let rows = st.query_map(params![edge, ttl_cutoff(now)], write_row)?;
+    let mut count = 0;
+    for r in rows {
+        if let Some(w) = r?
+            && still_wanted(c, &w.op)?
+        {
+            count += 1;
+        }
+    }
+    Ok(count)
 }
 
 /// Each write acknowledgement or conflict can request a new read. An earlier
@@ -1163,8 +1255,10 @@ fn verify_by_snapshot(tx: &Transaction<'_>, id: &str) -> rusqlite::Result<()> {
     };
     if w.op.confirmed_by(&inv) {
         tx.execute(
-            "UPDATE unifi_writes SET state = 'verified', verified_read_id = ?2, verified_observed_at = ?3
-             WHERE write_id = ?1 AND verified_read_id IS NULL",
+            "UPDATE unifi_writes
+                SET state = 'verified', verified_read_id = ?2, verified_observed_at = ?3,
+                    error_code = NULL, error_detail = NULL
+              WHERE write_id = ?1 AND verified_read_id IS NULL",
             params![w.id, read_id, observed_at],
         )?;
     }
@@ -1203,8 +1297,10 @@ pub fn verify_writes(
     for w in rows {
         if made_before(w.written_at, started_at) && w.op.confirmed_by(inv) {
             n += tx.execute(
-                "UPDATE unifi_writes SET state = 'verified', verified_read_id = ?2, verified_observed_at = ?3
-                 WHERE write_id = ?1",
+                "UPDATE unifi_writes
+                    SET state = 'verified', verified_read_id = ?2, verified_observed_at = ?3,
+                        error_code = NULL, error_detail = NULL
+                  WHERE write_id = ?1",
                 params![w.id, read_id, observed_at],
             )?;
         }

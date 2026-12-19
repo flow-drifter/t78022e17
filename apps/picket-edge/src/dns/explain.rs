@@ -1,8 +1,8 @@
-//! `picket-edge explain <name> [--type A] [--client IP] [--profile DNS_NAME]`: the full
-//! ladder trace for a name with the bundle versions and the deciding rule, from the active state,
-//! offline (no upstream or provider is called).
+//! `picket-edge explain <name> [--type A] [--client IP[%IFACE]] [--interface IFACE] [--profile DNS_NAME]`:
+//! the full ladder trace for a name with the bundle versions and the deciding rule, from the
+//! active state, offline (no upstream or provider is called).
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -72,6 +72,74 @@ fn reason_json(b: &picket_bundle::Bundle, r: &picket_bundle::Reason, labels: &[&
     })
 }
 
+/// Parses a client address (`IP` or `IPv6%ZONE`) for `explain`.
+pub(crate) fn parse_client(raw: &str) -> Result<(IpAddr, Option<&str>), String> {
+    if let Some((addr, zone)) = raw.split_once('%') {
+        if zone.is_empty() {
+            return Err(format!("missing interface zone after '%' in {raw:?}"));
+        }
+        let v6: Ipv6Addr = addr.parse().map_err(|_| {
+            if addr.parse::<Ipv4Addr>().is_ok() {
+                format!("zone identifier is only valid for IPv6 addresses: {raw:?}")
+            } else {
+                format!("bad client address {raw:?}")
+            }
+        })?;
+        return Ok((IpAddr::V6(v6), Some(zone)));
+    }
+    let ip: IpAddr = raw.parse().map_err(|_| format!("bad client address {raw:?}"))?;
+    Ok((ip, None))
+}
+
+fn parse_client_arg(raw: Option<&str>) -> Result<(IpAddr, Option<&str>), AdminError> {
+    match raw {
+        None => Ok((IpAddr::V4(Ipv4Addr::LOCALHOST), None)),
+        Some(c) => parse_client(c).map_err(AdminError::bad_args),
+    }
+}
+
+fn resolve_interface_ref(spec: &str, table: &super::interfaces::Table) -> Result<u32, AdminError> {
+    if spec.is_empty() {
+        return Err(AdminError::bad_args("interface must not be empty"));
+    }
+    if let Some((&idx, _)) = table.names.iter().find(|(_, name)| name.as_ref() == spec) {
+        return Ok(idx);
+    }
+    if let Ok(idx) = spec.parse::<u32>() {
+        if idx == 0 {
+            return Err(AdminError::bad_args("interface index must be non-zero"));
+        }
+        if table.names.contains_key(&idx) {
+            return Ok(idx);
+        }
+    }
+    Err(AdminError::bad_args(format!("unknown interface {spec:?}")))
+}
+
+fn parse_ingress_arg(
+    args: &Value,
+    zone: Option<&str>,
+    table: &super::interfaces::Table,
+) -> Result<Option<u32>, AdminError> {
+    let from_zone = match zone {
+        Some(z) => Some(resolve_interface_ref(z, table)?),
+        None => None,
+    };
+    let from_iface = match args.get("interface") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(resolve_interface_ref(s, table)?),
+        Some(_) => return Err(AdminError::bad_args("interface must be a string")),
+    };
+    if let (Some(z), Some(i)) = (from_zone, from_iface)
+        && z != i
+    {
+        return Err(AdminError::bad_args(
+            "client zone and interface refer to different interfaces",
+        ));
+    }
+    Ok(from_zone.or(from_iface))
+}
+
 /// The `explain` admin command.
 pub async fn explain(edge: Arc<Edge>, args: Value) -> Result<Value, AdminError> {
     let name = args
@@ -86,26 +154,26 @@ pub async fn explain(edge: Arc<Edge>, args: Value) -> Result<Value, AdminError> 
             .or_else(|| t.parse().ok())
             .ok_or_else(|| AdminError::bad_args(format!("unknown type {t:?}")))?,
     };
-    let client: IpAddr = match args.get("client").and_then(Value::as_str) {
-        None => IpAddr::V4(Ipv4Addr::LOCALHOST),
-        Some(c) => c
-            .parse()
-            .map_err(|_| AdminError::bad_args(format!("bad client address {c:?}")))?,
+    let (client, client_zone) = match args.get("client") {
+        None | Some(Value::Null) => parse_client_arg(None)?,
+        Some(Value::String(c)) => parse_client_arg(Some(c))?,
+        Some(_) => return Err(AdminError::bad_args("client must be a string")),
     };
     let named = args.get("profile").and_then(Value::as_str);
     let active = edge.active();
     let Some(rt) = active.dns.clone() else {
         return Err(AdminError::new("not_ready", "no config is active yet"));
     };
+    let snap = edge.dns.interfaces.snapshot();
+    let ingress = parse_ingress_arg(&args, client_zone, snap.last_table())?;
     let src = client.to_canonical();
-    // As a stream query would get it (no ingress interface).
     let r = super::assigned::resolve_arrived_in(
         &edge,
         &active,
         &rt,
         active.config_version.as_deref(),
         src,
-        None,
+        ingress,
         named,
         None,
     );
@@ -121,6 +189,12 @@ pub async fn explain(edge: Arc<Edge>, args: Value) -> Result<Value, AdminError> 
         "selected": r.selected.map(|s| s.as_str()),
         "refusal": r.refusal.map(|s| s.as_str()),
     });
+    if let Some(link) = ingress {
+        out["ingress"] = json!(link);
+        if let Some(iface) = snap.last_table().names.get(&link) {
+            out["interface"] = json!(&**iface);
+        }
+    }
     let pid = match r.choice.clone() {
         Choice::Profile(p) => p,
         Choice::Refused | Choice::NamedRefused => {

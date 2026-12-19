@@ -69,8 +69,8 @@ pub struct NeighbourMap {
 /// One address's entries, by link: (interface index, MAC).
 pub type LinkEntries = smallvec::SmallVec<[(u32, Mac); 1]>;
 
-/// Most links one address is tracked on.
-pub const MAX_LINKS_PER_ADDRESS: usize = 4;
+/// Most links one address is tracked on: covers every network a site may hold.
+pub const MAX_LINKS_PER_ADDRESS: usize = picket_api::unifi::MAX_SITE_NETWORKS;
 
 impl NeighbourMap {
     /// The MAC `ip` has on link `link`.
@@ -130,13 +130,20 @@ pub struct Neighbours {
 #[derive(Default)]
 struct Departed {
     by_ip: HashMap<IpAddr, (Mac, u64)>,
+    by_link: HashMap<(u32, IpAddr), (Mac, u64)>,
     seq: u64,
 }
 
 impl Departed {
-    /// Notes `events`, which take the table to `next`: an address they take out of it departed
-    /// with its owner then, and one they put (back) in it hasn't.
-    fn note(&mut self, events: &[NeighbourEvent], next: &NeighbourMap) {
+    /// Notes `events` and per-link changes `link_changes`, which take the table to `next`: an
+    /// address (or `(link, address)` entry) they take out of it departed with its owner then, and
+    /// one they put (back) in it hasn't.
+    fn note(
+        &mut self,
+        events: &[NeighbourEvent],
+        link_changes: &[(u32, IpAddr, Option<Mac>)],
+        next: &NeighbourMap,
+    ) {
         for e in events {
             match *e {
                 NeighbourEvent::Lost { mac, ip } if !next.by_ip.contains_key(&ip) => {
@@ -149,12 +156,31 @@ impl Departed {
                 NeighbourEvent::Lost { .. } | NeighbourEvent::LinkChanged { .. } => {}
             }
         }
+        for &(link, ip, departed_mac) in link_changes {
+            match departed_mac {
+                Some(mac) if next.mac_on(link, &ip).is_none() => {
+                    self.seq += 1;
+                    self.by_link.insert((link, ip), (mac, self.seq));
+                }
+                None => {
+                    self.by_link.remove(&(link, ip));
+                }
+                Some(_) => {}
+            }
+        }
         if self.by_ip.len() > MAX_ADDRESSES {
             let mut seqs: Vec<u64> = self.by_ip.values().map(|&(_, s)| s).collect();
             let from = seqs.len() - MAX_ADDRESSES / 2;
             let (_, floor, _) = seqs.select_nth_unstable(from);
             let floor = *floor;
             self.by_ip.retain(|_, &mut (_, s)| s >= floor);
+        }
+        if self.by_link.len() > MAX_ADDRESSES {
+            let mut seqs: Vec<u64> = self.by_link.values().map(|&(_, s)| s).collect();
+            let from = seqs.len() - MAX_ADDRESSES / 2;
+            let (_, floor, _) = seqs.select_nth_unstable(from);
+            let floor = *floor;
+            self.by_link.retain(|_, &mut (_, s)| s >= floor);
         }
     }
 }
@@ -193,6 +219,20 @@ impl Neighbours {
             return None;
         }
         d.by_ip.get(&ip).map(|&(mac, _)| mac)
+    }
+
+    /// The owner an address had on `link` when that link's entry last left the table, while no
+    /// entry for `ip` is present on `link`. Read under the same lock as [`Self::departed`].
+    pub fn departed_on(&self, link: u32, ip: &IpAddr) -> Option<Mac> {
+        let ip = ip.to_canonical();
+        let d = self
+            .departed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.map.load().mac_on(link, &ip).is_some() {
+            return None;
+        }
+        d.by_link.get(&(link, ip)).map(|&(mac, _)| mac)
     }
 
     pub fn addresses_of(&self, mac: &Mac) -> Vec<IpAddr> {
@@ -238,14 +278,15 @@ impl Neighbours {
         }
         let mut next = NeighbourMap::clone(&self.map.load());
         let mut events = vec![];
+        let mut link_changes = vec![];
         for (c, link) in changes {
-            apply_one(&mut next, c, link, &mut events);
+            apply_one(&mut next, c, link, &mut events, &mut link_changes);
         }
         let mut d = self
             .departed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        d.note(&events, &next);
+        d.note(&events, &link_changes, &next);
         self.map.store(Arc::new(next));
         drop(d);
         for e in events {
@@ -272,64 +313,13 @@ impl Neighbours {
 
     fn replace_links(&self, entries: impl Iterator<Item = (IpAddr, Mac, Option<u32>)>) {
         let cur = self.map.load_full();
-        let mut next = NeighbourMap::default();
-        let mut events = vec![];
-        for (ip, mac, link) in entries.take(MAX_ADDRESSES) {
-            let ip = ip.to_canonical();
-            if let Some(old) = next.by_ip.insert(ip, mac)
-                && old != mac
-            {
-                remove_from_mac(&mut next, &old, &ip);
-            }
-            next.by_mac.entry(mac).or_default().insert(ip);
-            if let Some(l) = link {
-                set_link(&mut next, ip, l, mac);
-            }
-        }
-        for (ip, mac) in &next.by_ip {
-            if cur.by_ip.get(ip) != Some(mac) {
-                events.push(NeighbourEvent::Gained { mac: *mac, ip: *ip });
-            } else if next
-                .links_of(ip)
-                .iter()
-                .any(|(link, m)| m == mac && cur.mac_on(*link, ip) != Some(*m))
-            {
-                events.push(NeighbourEvent::LinkChanged { mac: *mac, ip: *ip });
-            }
-        }
-        // A new entry on one link of an address another link's device owns: its own device's
-        // sighting, announced as one.
-        for (ip, entries) in &next.links {
-            for &(link, m) in entries {
-                let e = NeighbourEvent::LinkChanged { mac: m, ip: *ip };
-                if next.by_ip.get(ip) != Some(&m) && cur.mac_on(link, ip) != Some(m) && !events.contains(&e) {
-                    events.push(e);
-                }
-            }
-        }
-        // An entry gone from one link while the address stays its owner's.
-        for (ip, entries) in &cur.links {
-            for &(link, m) in entries {
-                let e = NeighbourEvent::LinkChanged { mac: m, ip: *ip };
-                if next.mac_on(link, ip).is_none()
-                    && next.by_ip.contains_key(ip)
-                    && next.by_ip.get(ip) == cur.by_ip.get(ip)
-                    && !events.contains(&e)
-                {
-                    events.push(e);
-                }
-            }
-        }
-        for (ip, mac) in &cur.by_ip {
-            if next.by_ip.get(ip) != Some(mac) {
-                events.push(NeighbourEvent::Lost { mac: *mac, ip: *ip });
-            }
-        }
+        let next = build_neighbour_map(entries);
+        let (events, link_changes) = diff_neighbour_maps(&cur, &next);
         let mut d = self
             .departed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        d.note(&events, &next);
+        d.note(&events, &link_changes, &next);
         self.map.store(Arc::new(next));
         drop(d);
         for e in events {
@@ -505,64 +495,182 @@ fn parse_entry(m: &NeighbourMessage, new: bool) -> Option<Change> {
     }
 }
 
-fn apply_one(map: &mut NeighbourMap, c: Change, link: Option<u32>, events: &mut Vec<NeighbourEvent>) {
-    match c {
-        Change::Upsert { ip, mac } => {
-            let ip = ip.to_canonical();
-            if map.by_ip.len() >= MAX_ADDRESSES && !map.by_ip.contains_key(&ip) {
-                return;
-            }
-            let linked = link.is_some_and(|l| {
-                let changed = map.mac_on(l, &ip) != Some(mac);
-                set_link(map, ip, l, mac);
-                changed && map.mac_on(l, &ip) == Some(mac)
-            });
-            if map.by_ip.get(&ip) == Some(&mac) {
-                if linked {
-                    events.push(NeighbourEvent::LinkChanged { mac, ip });
-                }
-                return;
-            }
-            if let Some(old) = map.by_ip.insert(ip, mac) {
-                remove_from_mac(map, &old, &ip);
-                events.push(NeighbourEvent::Lost { mac: old, ip });
-            }
-            map.by_mac.entry(mac).or_default().insert(ip);
-            events.push(NeighbourEvent::Gained { mac, ip });
+fn build_neighbour_map(entries: impl Iterator<Item = (IpAddr, Mac, Option<u32>)>) -> NeighbourMap {
+    let mut next = NeighbourMap::default();
+    for (ip, mac, link) in entries.take(MAX_ADDRESSES) {
+        let ip = ip.to_canonical();
+        if let Some(l) = link
+            && !set_link(&mut next, ip, l, mac)
+        {
+            continue;
         }
-        Change::Remove { ip } => {
-            let ip = ip.to_canonical();
-            // Removed on one link while another still holds it: the address stays, its owner's
-            // while that owner still has an entry (a removal on a link without one changes
-            // nothing), else the last remaining link's device's.
-            let owner = map.by_ip.get(&ip).copied();
-            let mut left = None;
-            let mut gone = None;
-            match link {
-                Some(l) => {
-                    if let Some(v) = map.links.get_mut(&ip) {
-                        gone = v.iter().find_map(|e| (e.0 == l).then_some(e.1));
-                        v.retain(|e| e.0 != l);
-                        left = owner
-                            .filter(|o| v.iter().any(|e| e.1 == *o))
-                            .or_else(|| v.last().map(|e| e.1));
-                        if v.is_empty() {
-                            map.links.remove(&ip);
-                        }
-                    }
-                }
-                None => {
-                    map.links.remove(&ip);
+        next.by_ip.insert(ip, mac);
+    }
+    for (&ip, &mac) in &next.by_ip {
+        match next.links.get(&ip) {
+            Some(links) if !links.is_empty() => {
+                for &(_, m) in links {
+                    next.by_mac.entry(m).or_default().insert(ip);
                 }
             }
-            if let Some(mac) = left {
-                apply_one(map, Change::Upsert { ip, mac }, None, events);
-                if owner == Some(mac)
-                    && let Some(mac) = gone
-                {
-                    events.push(NeighbourEvent::LinkChanged { mac, ip });
-                }
-            } else if let Some(old) = map.by_ip.remove(&ip) {
+            _ => {
+                next.by_mac.entry(mac).or_default().insert(ip);
+            }
+        }
+    }
+    next
+}
+
+type LinkChange = (u32, IpAddr, Option<Mac>);
+
+fn diff_neighbour_maps(cur: &NeighbourMap, next: &NeighbourMap) -> (Vec<NeighbourEvent>, Vec<LinkChange>) {
+    let mut events = vec![];
+    for (ip, mac) in &next.by_ip {
+        if cur.by_ip.get(ip) != Some(mac) {
+            events.push(NeighbourEvent::Gained { mac: *mac, ip: *ip });
+        } else if next
+            .links_of(ip)
+            .iter()
+            .any(|(link, m)| m == mac && cur.mac_on(*link, ip) != Some(*m))
+        {
+            events.push(NeighbourEvent::LinkChanged { mac: *mac, ip: *ip });
+        }
+    }
+    diff_secondary_link_events(cur, next, &mut events);
+    for (ip, mac) in &cur.by_ip {
+        if next.by_ip.get(ip) != Some(mac) {
+            events.push(NeighbourEvent::Lost { mac: *mac, ip: *ip });
+        }
+    }
+    let link_changes = diff_link_changes(cur, next);
+    (events, link_changes)
+}
+
+fn diff_secondary_link_events(cur: &NeighbourMap, next: &NeighbourMap, events: &mut Vec<NeighbourEvent>) {
+    // A new entry on one link of an address another link's device owns: its own device's
+    // sighting, announced as one.
+    for (ip, entries) in &next.links {
+        for &(link, m) in entries {
+            let e = NeighbourEvent::LinkChanged { mac: m, ip: *ip };
+            if next.by_ip.get(ip) != Some(&m) && cur.mac_on(link, ip) != Some(m) && !events.contains(&e) {
+                events.push(e);
+            }
+        }
+    }
+    // An entry gone from one link while the address stays its owner's.
+    for (ip, entries) in &cur.links {
+        let same_owner = next.by_ip.contains_key(ip) && next.by_ip.get(ip) == cur.by_ip.get(ip);
+        if !same_owner {
+            continue;
+        }
+        for &(link, m) in entries {
+            let e = NeighbourEvent::LinkChanged { mac: m, ip: *ip };
+            if next.mac_on(link, ip).is_none() && !events.contains(&e) {
+                events.push(e);
+            }
+        }
+    }
+}
+
+fn diff_link_changes(cur: &NeighbourMap, next: &NeighbourMap) -> Vec<LinkChange> {
+    let mut link_changes = vec![];
+    for (ip, entries) in &cur.links {
+        for &(l, m) in entries {
+            if next.mac_on(l, ip).is_none() {
+                link_changes.push((l, *ip, Some(m)));
+            }
+        }
+    }
+    for (ip, entries) in &next.links {
+        for &(l, _) in entries {
+            link_changes.push((l, *ip, None));
+        }
+    }
+    link_changes
+}
+
+fn apply_one(
+    map: &mut NeighbourMap,
+    c: Change,
+    link: Option<u32>,
+    events: &mut Vec<NeighbourEvent>,
+    link_changes: &mut Vec<LinkChange>,
+) {
+    match c {
+        Change::Upsert { ip, mac } => apply_upsert(map, ip.to_canonical(), mac, link, events, link_changes),
+        Change::Remove { ip } => apply_remove(map, ip.to_canonical(), link, events, link_changes),
+    }
+}
+
+fn apply_upsert(
+    map: &mut NeighbourMap,
+    ip: IpAddr,
+    mac: Mac,
+    link: Option<u32>,
+    events: &mut Vec<NeighbourEvent>,
+    link_changes: &mut Vec<LinkChange>,
+) {
+    if map.by_ip.len() >= MAX_ADDRESSES && !map.by_ip.contains_key(&ip) {
+        return;
+    }
+    let linked = match link {
+        Some(l) => match upsert_link_entry(map, ip, l, mac, link_changes) {
+            Some(changed) => changed,
+            None => return,
+        },
+        None => false,
+    };
+    if map.by_ip.get(&ip) == Some(&mac) {
+        map.by_mac.entry(mac).or_default().insert(ip);
+        if linked {
+            events.push(NeighbourEvent::LinkChanged { mac, ip });
+        }
+        return;
+    }
+    replace_primary_owner(map, ip, mac, events);
+}
+
+fn upsert_link_entry(
+    map: &mut NeighbourMap,
+    ip: IpAddr,
+    link: u32,
+    mac: Mac,
+    link_changes: &mut Vec<LinkChange>,
+) -> Option<bool> {
+    let prev = map.mac_on(link, &ip);
+    if !set_link(map, ip, link, mac) {
+        return None;
+    }
+    link_changes.push((link, ip, None));
+    if let Some(old) = prev
+        && old != mac
+    {
+        remove_if_unlinked(map, &old, &ip);
+    }
+    Some(prev != Some(mac))
+}
+
+fn apply_remove(
+    map: &mut NeighbourMap,
+    ip: IpAddr,
+    link: Option<u32>,
+    events: &mut Vec<NeighbourEvent>,
+    link_changes: &mut Vec<LinkChange>,
+) {
+    // Removed on one link while another still holds it: the address stays, its owner's while that
+    // owner still has an entry (a removal on a link without one changes nothing), else the last
+    // remaining link's device's.
+    let owner = map.by_ip.get(&ip).copied();
+    let (left, gone) = remove_link_entries(map, ip, link, owner, link_changes);
+    match left {
+        Some(mac) if owner != Some(mac) => replace_primary_owner(map, ip, mac, events),
+        Some(_) => {
+            if let Some(mac) = gone {
+                events.push(NeighbourEvent::LinkChanged { mac, ip });
+            }
+        }
+        None => {
+            if let Some(old) = map.by_ip.remove(&ip) {
                 remove_from_mac(map, &old, &ip);
                 events.push(NeighbourEvent::Lost { mac: old, ip });
             }
@@ -570,13 +678,67 @@ fn apply_one(map: &mut NeighbourMap, c: Change, link: Option<u32>, events: &mut 
     }
 }
 
-/// Records `ip`'s entry on `link` as `mac`, within [`MAX_LINKS_PER_ADDRESS`].
-fn set_link(map: &mut NeighbourMap, ip: IpAddr, link: u32, mac: Mac) {
+fn remove_link_entries(
+    map: &mut NeighbourMap,
+    ip: IpAddr,
+    link: Option<u32>,
+    owner: Option<Mac>,
+    link_changes: &mut Vec<LinkChange>,
+) -> (Option<Mac>, Option<Mac>) {
+    let Some(l) = link else {
+        if let Some(v) = map.links.remove(&ip) {
+            for (l, m) in v {
+                link_changes.push((l, ip, Some(m)));
+                remove_from_mac(map, &m, &ip);
+            }
+        }
+        return (None, None);
+    };
+    let Some(v) = map.links.get_mut(&ip) else {
+        return (None, None);
+    };
+    let gone = v.iter().find_map(|e| (e.0 == l).then_some(e.1));
+    v.retain(|e| e.0 != l);
+    let left = owner
+        .filter(|o| v.iter().any(|e| e.1 == *o))
+        .or_else(|| v.last().map(|e| e.1));
+    if v.is_empty() {
+        map.links.remove(&ip);
+    }
+    if let Some(g) = gone {
+        link_changes.push((l, ip, Some(g)));
+        remove_if_unlinked(map, &g, &ip);
+    }
+    (left, gone)
+}
+
+fn replace_primary_owner(map: &mut NeighbourMap, ip: IpAddr, mac: Mac, events: &mut Vec<NeighbourEvent>) {
+    if let Some(old) = map.by_ip.insert(ip, mac) {
+        remove_if_unlinked(map, &old, &ip);
+        events.push(NeighbourEvent::Lost { mac: old, ip });
+    }
+    map.by_mac.entry(mac).or_default().insert(ip);
+    events.push(NeighbourEvent::Gained { mac, ip });
+}
+
+fn remove_if_unlinked(map: &mut NeighbourMap, mac: &Mac, ip: &IpAddr) {
+    if !map.links_of(ip).iter().any(|&(_, m)| m == *mac) {
+        remove_from_mac(map, mac, ip);
+    }
+}
+
+/// Records `ip`'s entry on `link` as `mac`, within [`MAX_LINKS_PER_ADDRESS`]. Returns `false`
+/// when `link` is new and `ip` already tracks [`MAX_LINKS_PER_ADDRESS`] links.
+fn set_link(map: &mut NeighbourMap, ip: IpAddr, link: u32, mac: Mac) -> bool {
     let v = map.links.entry(ip).or_default();
     if let Some(e) = v.iter_mut().find(|e| e.0 == link) {
         e.1 = mac;
+        true
     } else if v.len() < MAX_LINKS_PER_ADDRESS {
         v.push((link, mac));
+        true
+    } else {
+        false
     }
 }
 
@@ -848,5 +1010,91 @@ mod tests {
         n.replace(&[(ip2, b)]);
         assert_eq!(n.departed(&ip1), Some(b));
         assert!(n.addresses_of(&a).is_empty());
+    }
+
+    #[test]
+    fn per_link_addresses_of_keeps_shared_addresses_for_all_links() {
+        let n = Neighbours::new();
+        let (a, b): (Mac, Mac) = ([2, 0, 0, 0, 0, 1], [2, 0, 0, 0, 0, 2]);
+        let shared: IpAddr = "192.168.1.50".parse().unwrap();
+
+        // Incremental upsert on link 1 then link 2 keeps shared in both devices' addresses_of.
+        n.apply_on(&[(Change::Upsert { ip: shared, mac: a }, 1)]);
+        n.apply_on(&[(Change::Upsert { ip: shared, mac: b }, 2)]);
+        assert_eq!(n.addresses_of(&a), vec![shared]);
+        assert_eq!(n.addresses_of(&b), vec![shared]);
+        assert_eq!(n.snapshot().mac_on(1, &shared), Some(a));
+        assert_eq!(n.snapshot().mac_on(2, &shared), Some(b));
+
+        // Full table dump (replace_on) preserves both owners in by_mac too.
+        n.replace_on(&[(shared, a, 1), (shared, b, 2)]);
+        assert_eq!(n.addresses_of(&a), vec![shared]);
+        assert_eq!(n.addresses_of(&b), vec![shared]);
+
+        // Removing on link 2 drops shared from b but keeps it for a.
+        n.apply_on(&[(Change::Remove { ip: shared }, 2)]);
+        assert_eq!(n.addresses_of(&a), vec![shared]);
+        assert!(n.addresses_of(&b).is_empty());
+    }
+
+    #[test]
+    fn link_local_address_tracks_five_or_more_networks_up_to_cap() {
+        let n = Neighbours::new();
+        let ll: IpAddr = "fe80::1".parse().unwrap();
+        let count = 12usize;
+        let entries: Vec<(IpAddr, Mac, u32)> = (1..=count)
+            .map(|i| (ll, [2, 0, 0, 0, 0, i as u8], i as u32))
+            .collect();
+        n.replace_on(&entries);
+        let snap1 = n.snapshot();
+        for &(ip, mac, link) in &entries {
+            assert_eq!(snap1.mac_on(link, &ip), Some(mac), "link {link}");
+            assert_eq!(n.addresses_of(&mac), vec![ip], "mac on link {link}");
+        }
+        const { assert!(MAX_LINKS_PER_ADDRESS >= picket_api::unifi::MAX_SITE_NETWORKS) };
+
+        // Exceeding MAX_LINKS_PER_ADDRESS does not drop tracked links or corrupt by_mac.
+        let full: Vec<(IpAddr, Mac, u32)> = (1..=MAX_LINKS_PER_ADDRESS + 2)
+            .map(|i| (ll, [2, 0, 0, 0, (i >> 8) as u8, i as u8], i as u32))
+            .collect();
+        n.replace_on(&full);
+        let snap = n.snapshot();
+        assert_eq!(snap.links_of(&ll).len(), MAX_LINKS_PER_ADDRESS);
+        assert_eq!(snap.mac_on(1, &ll), Some(full[0].1));
+        assert_eq!(
+            snap.mac_on(MAX_LINKS_PER_ADDRESS as u32, &ll),
+            Some(full[MAX_LINKS_PER_ADDRESS - 1].1)
+        );
+        assert_eq!(snap.mac_on((MAX_LINKS_PER_ADDRESS + 1) as u32, &ll), None);
+        assert!(n.addresses_of(&full[MAX_LINKS_PER_ADDRESS].1).is_empty());
+    }
+
+    #[test]
+    fn per_link_departures_survive_shared_address_removal() {
+        let n = Neighbours::new();
+        let (a, b, c): (Mac, Mac, Mac) = ([2, 0, 0, 0, 0, 1], [2, 0, 0, 0, 0, 2], [2, 0, 0, 0, 0, 3]);
+        let shared: IpAddr = "192.168.1.50".parse().unwrap();
+        n.replace_on(&[(shared, a, 1), (shared, b, 2)]);
+        assert_eq!(n.departed_on(1, &shared), None);
+        assert_eq!(n.departed_on(2, &shared), None);
+
+        // Removing both links records per-link departures for both A on link 1 and B on link 2.
+        n.apply_on(&[(Change::Remove { ip: shared }, 1)]);
+        assert_eq!(n.departed_on(1, &shared), Some(a));
+        assert_eq!(n.departed_on(2, &shared), None);
+        n.apply_on(&[(Change::Remove { ip: shared }, 2)]);
+        assert_eq!(n.departed_on(1, &shared), Some(a));
+        assert_eq!(n.departed_on(2, &shared), Some(b));
+
+        // Replacing on link 1 with C clears link 1's departure without touching link 2's.
+        n.apply_on(&[(Change::Upsert { ip: shared, mac: c }, 1)]);
+        assert_eq!(n.departed_on(1, &shared), None);
+        assert_eq!(n.departed_on(2, &shared), Some(b));
+
+        // A dump removing both records both per-link departures in one step.
+        n.replace_on(&[(shared, a, 1), (shared, b, 2)]);
+        n.replace_on(&[]);
+        assert_eq!(n.departed_on(1, &shared), Some(a));
+        assert_eq!(n.departed_on(2, &shared), Some(b));
     }
 }

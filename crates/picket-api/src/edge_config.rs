@@ -52,6 +52,9 @@ pub struct EdgeConfig {
     pub lookup_providers: BTreeMap<String, LookupProviderConfig>,
     pub firewall: FirewallConfig,
     pub unifi: UnifiConfig,
+    /// A managed rule for a withdrawn network or family can still reach a held DNS listener.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dns_cleanup_pending: bool,
     pub logging: LoggingConfig,
     pub limits: Limits,
     pub memory: MemoryConfig,
@@ -961,14 +964,7 @@ pub struct LookupProviderConfig {
 // ---------------------------------------------------------------------------------------------
 // Firewall and UniFi (edge-firewall.md, edge-unifi.md §3)
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum FwMode {
-    Enforce,
-    #[default]
-    Monitor,
-    Off,
-}
+pub use picket_helper_api::FwMode;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -1135,6 +1131,9 @@ pub struct GrantedAllow {
     /// The blocked query's source address: the edge works out the device from it, as for a
     /// bypass API request from that address.
     pub source_addr: String,
+    /// The ingress link index recorded on the blocked query, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<u32>,
     /// The device the block's record named (its client name, else its MAC). The edge refuses
     /// the grant (`unknown_device`) when the address names another device now; null: no check.
     #[serde(skip_serializing_if = "Option::is_none")]

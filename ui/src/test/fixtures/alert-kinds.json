@@ -516,6 +516,31 @@
   "keeps_evidence": false
  },
  {
+  "kind": "edge_fw_ack_late",
+  "title": "Late firewall confirmations",
+  "description": "An edge repeatedly answered DNS queries before its firewall helper confirmed the temporary allow. A client may have tried to connect before the destination was reachable, though a late confirmation alone does not prove a connection failed.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised once at least 5 late firewall confirmations occur across at least 3 heartbeats spanning at least 30 s within 5 min."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": null,
+   "when": "Resolved after 5 min of continuous heartbeat reporting with no late firewall confirmations."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
   "kind": "edge_fw_drift",
   "title": "Firewall rules drifting",
   "description": "An edge reports its firewall rules keep differing from what Picket set.",

@@ -124,10 +124,14 @@ pub struct EdgeState {
     pub core_ips: Vec<std::net::IpAddr>,
     /// The edge's own UniFi controller, once it is connected (`crate::unifi::controller_config`).
     pub unifi_controller: Option<picket_api::unifi::ControllerConfig>,
+    /// The UniFi controller in the edge's currently published configuration, used to preserve the
+    /// last usable `api_key_revision` for the same generation when the secret is unreadable.
+    pub previous_unifi_controller: Option<picket_api::unifi::ControllerConfig>,
     /// The UniFi assignment issued to the edge now, whose lease is `requests.assignment`.
     pub unifi_issued: Option<std::sync::Arc<crate::unifi::Issued>>,
     /// The edge's networks as it applies them now (`crate::unifi::nat::applied`).
     pub unifi_networks: Vec<picket_api::unifi_nat::AppliedNetwork>,
+    pub dns_cleanup_pending: bool,
 }
 
 impl EdgeState {
@@ -673,10 +677,14 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
         networks: state.unifi_networks.clone(),
         controller: state.unifi_controller.clone(),
     };
+    cfg.dns_cleanup_pending = state.dns_cleanup_pending;
     // The key's revision binds it to this config: the envelope travels apart, and a newer key
-    // must not reach the controller an older config names.
+    // must not reach the controller an older config names. When the secret is temporarily
+    // unavailable, preserve the last usable revision only for the same controller generation.
     if let Some(c) = cfg.unifi.controller.as_mut() {
-        c.api_key_revision = api_key_revision(c, state).unwrap_or_default();
+        c.api_key_revision = api_key_revision(c, state)
+            .or_else(|| preserved_key_revision(c, state))
+            .unwrap_or_default();
     }
     cfg.logging = s.logging;
     cfg.logging.retention_h = log_retention_h(settings);
@@ -727,20 +735,35 @@ pub fn keep(
         .ok_or_else(|| RenderError::UnknownEdge(edge_id.into()))?;
     let mut config = config;
     withdraw_networks(&mut config, state);
-    // A key rotated meanwhile goes out with this config, and gives the controller a new
-    // generation: both go into it, while it still names the controller in force as it is.
-    if let Some(held) = config.unifi.controller.as_mut()
-        && let Some(now) = state.unifi_controller.as_ref()
-        && let Some(revision) = api_key_revision(held, state)
-        && *held
-            == (picket_api::unifi::ControllerConfig {
-                generation: held.generation.clone(),
-                api_key_revision: held.api_key_revision.clone(),
-                ..now.clone()
-            })
-    {
-        held.generation.clone_from(&now.generation);
-        held.api_key_revision = revision;
+    // Keep the controller in a held config in sync with the controller in force:
+    // - same controller identity (URL, key secret, trust settings, ignoring `refresh_s`):
+    //   adopt rotated generation/key revision when readable, preserve the working revision while
+    //   the same generation's secret is unavailable, or drop the controller if the generation
+    //   changed while the secret is unreadable;
+    // - replaced controller: adopt the new controller when its secret is readable, else remove the
+    //   old one so the edge stops polling the replaced console;
+    // - removed controller: remove it from the held config.
+    match (config.unifi.controller.take(), state.unifi_controller.as_ref()) {
+        (Some(mut held), Some(now)) if same_controller_identity(&held, now) => {
+            if let Some(revision) = api_key_revision(now, state) {
+                held.generation.clone_from(&now.generation);
+                held.api_key_revision = revision;
+                config.unifi.controller = Some(held);
+            } else if held.generation == now.generation {
+                if !controller_secret_unavailable(&held, state) {
+                    held.api_key_revision.clear();
+                }
+                config.unifi.controller = Some(held);
+            }
+        }
+        (_, Some(now)) => {
+            if let Some(revision) = api_key_revision(now, state) {
+                let mut next = now.clone();
+                next.api_key_revision = revision;
+                config.unifi.controller = Some(next);
+            }
+        }
+        (_, None) => {}
     }
     finish(edge, config, targets, state)
 }
@@ -809,6 +832,60 @@ pub fn is_edge_name(listeners: &[Listener], name: picket_wire::NameRef<'_>) -> b
         })
 }
 
+/// Whether `a` and `b` name the same controller URL, key secret and trust settings (ignoring
+/// non-identity settings like `refresh_s` and version fields `generation` / `api_key_revision`).
+pub(super) fn same_controller_identity(
+    a: &picket_api::unifi::ControllerConfig,
+    b: &picket_api::unifi::ControllerConfig,
+) -> bool {
+    (&a.url, &a.api_key, &a.trust_store, a.mozilla_roots, &a.pin_sha256)
+        == (&b.url, &b.api_key, &b.trust_store, b.mozilla_roots, &b.pin_sha256)
+}
+
+/// Whether `c`'s API key secret is currently `Read::Unavailable`.
+fn controller_secret_unavailable(c: &picket_api::unifi::ControllerConfig, state: &EdgeState) -> bool {
+    crate::unifi::controller_secret(c)
+        .is_some_and(|name| matches!(state.secrets.get(&name), Some(Read::Unavailable(_))))
+}
+
+/// The last usable `api_key_revision` for `c` when its secret is temporarily unavailable, only for
+/// the exact same controller generation and identity so a replacement controller never inherits
+/// its predecessor's key.
+fn preserved_key_revision(c: &picket_api::unifi::ControllerConfig, state: &EdgeState) -> Option<String> {
+    if !controller_secret_unavailable(c, state) {
+        return None;
+    }
+    let prev = state.previous_unifi_controller.as_ref()?;
+    (prev.generation == c.generation
+        && same_controller_identity(prev, c)
+        && !prev.api_key_revision.is_empty())
+    .then(|| prev.api_key_revision.clone())
+}
+
+/// Every secret name `cfg` references (lookup providers, proxies, and UniFi controller).
+fn secret_names(cfg: &EdgeConfig) -> BTreeSet<String> {
+    cfg.lookup_providers
+        .values()
+        .flat_map(|p| crate::config::model::secret_refs_in(&p.config))
+        .chain(
+            cfg.proxies
+                .values()
+                .flat_map(|p| p.secret_refs().map(str::to_owned).collect::<Vec<_>>()),
+        )
+        .chain(
+            cfg.unifi
+                .controller
+                .as_ref()
+                .and_then(crate::unifi::controller_secret),
+        )
+        .collect()
+}
+
+/// Whether `cfg` references any secret (lookup providers, proxies, or UniFi controller).
+pub(super) fn config_has_secrets(cfg: &EdgeConfig) -> bool {
+    !secret_names(cfg).is_empty()
+}
+
 /// The revision of the secret holding `c`'s API key, when its value can be read now.
 fn api_key_revision(c: &picket_api::unifi::ControllerConfig, state: &EdgeState) -> Option<String> {
     match state.secrets.get(&crate::unifi::controller_secret(c)?) {
@@ -824,7 +901,8 @@ fn api_key_revision(c: &picket_api::unifi::ControllerConfig, state: &EdgeState) 
 pub(super) fn withdraw_networks(cfg: &mut EdgeConfig, state: &EdgeState) -> bool {
     let same_controller =
         cfg.unifi.generation() == state.unifi_controller.as_ref().map(|c| c.generation.as_str());
-    let before = cfg.unifi.networks.clone();
+    let before = (cfg.dns_cleanup_pending, cfg.unifi.networks.clone());
+    cfg.dns_cleanup_pending = state.dns_cleanup_pending;
     for n in &mut cfg.unifi.networks {
         let mut keep = picket_api::unifi_nat::AppliedNetwork {
             network: n.network.clone(),
@@ -842,7 +920,7 @@ pub(super) fn withdraw_networks(cfg: &mut EdgeConfig, state: &EdgeState) -> bool
         }
         *n = keep;
     }
-    before != cfg.unifi.networks
+    before != (cfg.dns_cleanup_pending, cfg.unifi.networks.clone())
 }
 
 /// The offer and request follow the same rules even when the policy cannot be published.
@@ -881,23 +959,7 @@ fn finish(
     let mut unavailable_secrets = Vec::new();
     let mut secrets = BTreeMap::new();
     // The proxies' credentials go in the same envelope as the providers' (#66).
-    let names: BTreeSet<String> = cfg
-        .lookup_providers
-        .values()
-        .flat_map(|p| crate::config::model::secret_refs_in(&p.config))
-        .chain(
-            cfg.proxies
-                .values()
-                .flat_map(|p| p.secret_refs().map(str::to_owned).collect::<Vec<_>>()),
-        )
-        .chain(
-            cfg.unifi
-                .controller
-                .as_ref()
-                .and_then(crate::unifi::controller_secret),
-        )
-        .collect();
-    for n in names {
+    for n in secret_names(&cfg) {
         match state.secrets.get(&n) {
             Some(Read::Value { revision, .. }) => {
                 secrets.insert(n, revision.clone());
@@ -1938,12 +2000,14 @@ mod tests {
             network: "iot".into(),
             ..lan.clone()
         });
+        s.dns_cleanup_pending = true;
         let h = held(&s);
         let kept = AppliedNetwork {
             destination: FwMode::Off,
             ..lan.clone()
         };
         assert_eq!(h.config.unifi.networks, [kept]);
+        assert!(h.config.dns_cleanup_pending);
         assert_ne!(old.config_id, h.manifest.config);
         // Another controller with the same ids, or its profile taken away.
         let none = AppliedNetwork {
@@ -1958,8 +2022,9 @@ mod tests {
         assert_eq!(held(&s).config.unifi.networks, [none]);
     }
 
-    /// A controller key rotated while a config is held goes out with the held config, unless it
-    /// names another controller than the one in force.
+    /// A controller key rotated while a config is held goes out with the held config even after
+    /// non-identity settings (`refresh_s`) change; replacing the controller replaces or removes it
+    /// in the held config rather than keeping the old console.
     #[test]
     fn a_held_config_takes_the_rotated_controller_key() {
         let (m, mut s) = (model(), state());
@@ -1971,6 +2036,7 @@ mod tests {
             generation: "g1".into(),
             url: "https://192.0.2.1".into(),
             api_key: format!("{}unifi}}", picket_lookup::secrets::SECRET_PREFIX),
+            refresh_s: 300,
             ..Default::default()
         };
         s.unifi_controller = Some(controller.clone());
@@ -1978,23 +2044,87 @@ mod tests {
         let old = render(&m, "e-01", &s).unwrap();
         let held = |s: &EdgeState| {
             let held = keep(&m, "e-01", old.config.clone(), Targets::default(), s).unwrap();
-            assert_eq!(held.secrets["unifi"], "r2");
             let c = held.config.unifi.controller.unwrap();
-            (c.generation, c.api_key_revision)
+            (c.url, c.generation, c.api_key_revision, held.secrets)
         };
-        // Setting the key's secret also gives the controller a new generation.
+        // Changing refresh_s before rotating the key must not block key rotation while held.
         let rotated = picket_api::unifi::ControllerConfig {
             generation: "g2".into(),
-            ..controller
+            refresh_s: 120,
+            ..controller.clone()
         };
         s.secrets.insert("unifi".into(), value("r2"));
         s.unifi_controller = Some(rotated.clone());
-        assert_eq!(held(&s), ("g2".into(), "r2".into()));
+        let (url, generation, rev, secrets) = held(&s);
+        assert_eq!(
+            (url.as_str(), generation.as_str(), rev.as_str()),
+            ("https://192.0.2.1", "g2", "r2")
+        );
+        assert_eq!(secrets["unifi"], "r2");
+
+        // Replacing the controller replaces the held config's controller when its secret is readable.
         s.unifi_controller = Some(picket_api::unifi::ControllerConfig {
             url: "https://192.0.2.2".into(),
             ..rotated
         });
-        assert_eq!(held(&s), ("g1".into(), "r1".into()), "another controller's key");
+        let (url, generation, rev, secrets) = held(&s);
+        assert_eq!(
+            (url.as_str(), generation.as_str(), rev.as_str()),
+            ("https://192.0.2.2", "g2", "r2")
+        );
+        assert_eq!(secrets["unifi"], "r2");
+
+        // Replacing the controller when its secret is unavailable removes the old controller
+        // instead of keeping the replaced console or sending the old key to the new one.
+        s.secrets
+            .insert("unifi".into(), Read::Unavailable("vault down".into()));
+        let dropped = keep(&m, "e-01", old.config.clone(), Targets::default(), &s).unwrap();
+        assert!(dropped.config.unifi.controller.is_none());
+        assert!(!dropped.secrets.contains_key("unifi"));
+
+        // Same controller and generation with an unavailable secret preserves the last usable
+        // revision in both `keep` and `render`.
+        s.unifi_controller = Some(controller.clone());
+        let preserved_keep = keep(&m, "e-01", old.config.clone(), Targets::default(), &s).unwrap();
+        assert_eq!(
+            preserved_keep
+                .config
+                .unifi
+                .controller
+                .as_ref()
+                .unwrap()
+                .api_key_revision,
+            "r1"
+        );
+        s.previous_unifi_controller = old.config.unifi.controller.clone();
+        let preserved_render = render(&m, "e-01", &s).unwrap();
+        assert_eq!(
+            preserved_render
+                .config
+                .unifi
+                .controller
+                .as_ref()
+                .unwrap()
+                .api_key_revision,
+            "r1"
+        );
+        // A different generation never inherits the previous controller's key revision.
+        s.unifi_controller = Some(picket_api::unifi::ControllerConfig {
+            generation: "g2".into(),
+            url: "https://192.0.2.2".into(),
+            ..controller
+        });
+        let replaced_render = render(&m, "e-01", &s).unwrap();
+        assert_eq!(
+            replaced_render
+                .config
+                .unifi
+                .controller
+                .as_ref()
+                .unwrap()
+                .api_key_revision,
+            ""
+        );
     }
 
     /// #186 (decision record 0042): the checks of a profile whose `query_log` keeps no record of some

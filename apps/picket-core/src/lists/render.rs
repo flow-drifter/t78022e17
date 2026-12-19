@@ -13,21 +13,19 @@
 //! - **Warnings** ([`ListWarning`]): an exception or `$badfilter` from one feed exactly cancelling
 //!   a rule of another feed of the bundle; in a profile list, one block bundle's cancelling
 //!   another's; an allow-bundle rule whose host or every `$domain=` name DNS blocks.
-//! - **Exact cancellation** goes through an index ([`CancelIndex`]): each rule is filed under what
-//!   an exception that exactly cancels it must share with it (a network rule's pattern and option
-//!   values, a cosmetic rule's kind, selector and domains), so an exception meets only those
-//!   candidates, never its whole selector group ([`cancellations`] equals the plain scan,
-//!   [`cancellations_naive`], which the fuzz target checks).
+//! - **Exact cancellation** goes by key ([`CancelKey`]): a rule is cancelled exactly by the
+//!   exceptions and `$badfilter` rules whose key is one of its own, so no exception compares
+//!   itself with its selector group ([`cancellations`] equals the plain scan,
+//!   [`cancellations_naive`], which the fuzz target checks). A profile's blocks look up the keys
+//!   of its allows; a warning reads a bounded sample of each key's rules (`WarnIndex`).
 //! - **Steps** (core.md §3): both lists build through resumable builders ([`BundleListBuild`],
 //!   [`ProfileListBuild`]) that do at most a given amount of work per step (a DNS-oracle call
 //!   counts [`ORACLE_WORK`]), so a list job is a bounded step at a time.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use picket_rules::Kind;
 use picket_rules::browser::{
-    AllowConversion, CosmeticDomain, CosmeticRule, NetworkRule, allow_conversion, exactly_cancels,
-    redirect_rule_to_redirect,
+    AllowConversion, CancelKey, allow_conversion, exactly_cancels, redirect_rule_to_redirect,
 };
 pub use picket_rules::browser::{BrowserRule, parse_browser};
 
@@ -110,23 +108,29 @@ pub fn cancellations_naive(
     out
 }
 
-/// The rules (indices) each canceller exactly cancels, among those `scope` admits, through a
-/// [`CancelIndex`]; the same result as [`cancellations_naive`].
+/// The rules (indices) each canceller exactly cancels, among those `scope` admits, found by
+/// [`CancelKey`]; the same result as [`cancellations_naive`].
 pub fn cancellations(
     rules: &[BrowserRule],
     mut scope: impl FnMut(usize, usize) -> bool,
 ) -> Vec<(usize, Vec<usize>)> {
-    let mut index = CancelIndex::default();
+    let mut index: HashMap<CancelKey, Vec<usize>> = HashMap::new();
     for (j, r) in rules.iter().enumerate() {
-        index.add(j, r);
+        for key in r.cancelled_by() {
+            index.entry(key).or_default().push(j);
+        }
     }
     let mut out = Vec::new();
     for (i, c) in rules.iter().enumerate() {
+        let Some(key) = c.cancel_key() else {
+            continue;
+        };
         let hit: Vec<usize> = index
-            .candidates(c)
-            .iter()
+            .get(&key)
+            .into_iter()
+            .flatten()
             .copied()
-            .filter(|&j| j != i && scope(i, j) && exactly_cancels(c, &rules[j]))
+            .filter(|&j| j != i && scope(i, j))
             .collect();
         if !hit.is_empty() {
             out.push((i, hit));
@@ -135,111 +139,66 @@ pub fn cancellations(
     out
 }
 
-/// A network rule's option values as a set of `|`-separated, lowercased tokens. Two rules whose
-/// option sets [`exactly_cancels`] finds equal (aliases resolved, list values sorted and
-/// lowercased, `important` / `badfilter` aside) have the same tokens, whatever their written
-/// order or case, so the tokens may file the rule; they never decide alone. `important` and
-/// `badfilter` are left out because [`exactly_cancels`] may ignore them, though the parser
-/// accepts a value on them (`$badfilter=`).
-fn value_tokens(n: &NetworkRule) -> Vec<String> {
-    let mut v: Vec<String> = n
-        .options
-        .iter()
-        .filter(|o| o.name != "important" && o.name != "badfilter")
-        .filter_map(|o| o.value.as_deref())
-        .flat_map(|val| val.split('|'))
-        .map(str::to_ascii_lowercase)
-        .collect();
-    v.sort();
-    v.dedup();
-    v
-}
+/// How many cancelled rules a warning names.
+const SHOWN: usize = 5;
 
-/// A cosmetic rule's selector as exact cancellation compares it: for a scriptlet, its name
-/// (without `.js`) and its arguments.
-fn comparable_body(c: &CosmeticRule) -> String {
-    match c.scriptlet() {
-        Some((name, args)) => {
-            let name = name.strip_suffix(".js").unwrap_or(&name);
-            let mut s = format!("+js\u{0}{name}");
-            for a in args {
-                s.push('\u{0}');
-                s.push_str(&a);
-            }
-            s
-        }
-        None => c.body.clone(),
-    }
-}
-
-/// Network candidate key: pattern and option tokens.
-type NetKey = (String, Vec<String>);
-/// Cosmetic candidate key: kind and comparable selector.
-type CosKey = (Kind, String);
-
-/// Rules filed by what an exception that exactly cancels them shares with them (bundles.md §8
-/// "Exact cancellation"): an exception looks up only its candidates. Index lists stay in rule
-/// order, so results come in the order a plain scan gives.
+/// Rules filed by the keys of what cancels them ([`CancelKey`]), for warnings about cancellers
+/// from another source (feed or bundle). Of each key it keeps the first [`SHOWN`] rules of each of
+/// the first `SHOWN + 1` sources to have one, in order. That sample holds the first [`SHOWN`] rules
+/// of the key from sources other than any one source: a rule of a later source has [`SHOWN`]
+/// rules of other sources before it. So a warning names what the plain scan names, and no key's
+/// rules are read whole.
 #[derive(Default)]
-pub struct CancelIndex {
-    /// Network blocks (neither exception nor `$badfilter`): what a network exception cancels.
-    net_blocks: HashMap<NetKey, Vec<usize>>,
-    /// Network rules other than `$badfilter`, by exception flag: what a `$badfilter` names.
-    net_any: HashMap<(bool, NetKey), Vec<usize>>,
-    /// Cosmetic blocks: what a generic cosmetic exception cancels.
-    cos_any: HashMap<CosKey, Vec<usize>>,
-    /// Cosmetic blocks with their domains: what a cosmetic exception listing domains cancels.
-    cos_domains: HashMap<(CosKey, Vec<CosmeticDomain>), Vec<usize>>,
+struct WarnIndex {
+    /// Source names by number.
+    sources: HashMap<String, usize>,
+    /// The sample of each key: rule and source number.
+    by_key: HashMap<CancelKey, Vec<(usize, usize)>>,
 }
 
-impl CancelIndex {
-    /// Files rule `j`.
-    pub fn add(&mut self, j: usize, r: &BrowserRule) {
-        match r {
-            BrowserRule::Network(n) => {
-                if n.is_badfilter() {
-                    return;
-                }
-                let key = (n.pattern.clone(), value_tokens(n));
-                if !n.exception {
-                    self.net_blocks.entry(key.clone()).or_default().push(j);
-                }
-                self.net_any.entry((n.exception, key)).or_default().push(j);
+impl WarnIndex {
+    /// Files rule `j` of `source` under `keys` (its [`BrowserRule::cancelled_by`]).
+    fn add(&mut self, keys: Vec<CancelKey>, j: usize, source: &str) {
+        let s = match self.sources.get(source) {
+            Some(&s) => s,
+            None => {
+                let s = self.sources.len();
+                self.sources.insert(source.to_string(), s);
+                s
             }
-            BrowserRule::Cosmetic(c) => {
-                if c.exception {
-                    return;
+        };
+        for key in keys {
+            let sample = self.by_key.entry(key).or_default();
+            let keep = match sample.iter().filter(|e| e.1 == s).count() {
+                // A source new to the key: kept while it is one of the first `SHOWN + 1`.
+                0 => {
+                    let mut sources: Vec<usize> = sample.iter().map(|e| e.1).collect();
+                    sources.sort_unstable();
+                    sources.dedup();
+                    sources.len() <= SHOWN
                 }
-                let key = (c.kind, comparable_body(c));
-                self.cos_domains
-                    .entry((key.clone(), c.domains.clone()))
-                    .or_default()
-                    .push(j);
-                self.cos_any.entry(key).or_default().push(j);
+                n => n < SHOWN,
+            };
+            if keep {
+                sample.push((j, s));
             }
         }
     }
 
-    /// The rules `c` may cancel exactly (none unless it is an exception or a `$badfilter`).
-    pub fn candidates(&self, c: &BrowserRule) -> &[usize] {
-        let v = match c {
-            BrowserRule::Network(n) if n.is_badfilter() => self
-                .net_any
-                .get(&(n.exception, (n.pattern.clone(), value_tokens(n)))),
-            BrowserRule::Network(n) if n.exception => {
-                self.net_blocks.get(&(n.pattern.clone(), value_tokens(n)))
-            }
-            BrowserRule::Cosmetic(k) if k.exception => {
-                let key = (k.kind, comparable_body(k));
-                if k.domains.is_empty() {
-                    self.cos_any.get(&key)
-                } else {
-                    self.cos_domains.get(&(key, k.domains.clone()))
-                }
-            }
-            _ => None,
+    /// The first [`SHOWN`] rules `c` cancels exactly from sources other than `source`, in order.
+    fn first_others(&self, c: &BrowserRule, source: &str) -> Vec<usize> {
+        let Some(key) = c.cancel_key() else {
+            return Vec::new();
         };
-        v.map_or(&[], Vec::as_slice)
+        let s = self.sources.get(source).copied();
+        self.by_key
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .filter(|e| Some(e.1) != s)
+            .map(|e| e.0)
+            .take(SHOWN)
+            .collect()
     }
 }
 
@@ -259,7 +218,8 @@ pub struct BundleListBuild {
     seen: HashSet<String>,
     /// Kept rules: the rule and its source.
     kept: Vec<(BrowserRule, usize)>,
-    index: CancelIndex,
+    /// Kept rules by feed.
+    index: WarnIndex,
     out: BundleList,
 }
 
@@ -272,7 +232,7 @@ impl BundleListBuild {
             at: 0,
             seen: HashSet::new(),
             kept: Vec::new(),
-            index: CancelIndex::default(),
+            index: WarnIndex::default(),
             out: BundleList::default(),
         }
     }
@@ -312,30 +272,22 @@ impl BundleListBuild {
                     done += 1;
                 }
                 1 => {
-                    let Some((r, _)) = self.kept.get(self.at) else {
+                    let Some((r, si)) = self.kept.get(self.at) else {
                         self.stage = 2;
                         self.at = 0;
                         continue;
                     };
-                    self.index.add(self.at, r);
+                    self.index.add(r.cancelled_by(), self.at, &self.sources[*si].feed);
                     self.at += 1;
                     done += 1;
                 }
                 2 => {
-                    let i = self.at;
-                    let Some((c, si)) = self.kept.get(i) else {
+                    let Some((c, si)) = self.kept.get(self.at) else {
                         self.stage = 3;
                         continue;
                     };
-                    let feed = &self.sources[*si].feed;
-                    let cands = self.index.candidates(c);
-                    done += 1 + cands.len();
-                    let hit: Vec<usize> = cands
-                        .iter()
-                        .copied()
-                        .filter(|&j| j != i && self.sources[self.kept[j].1].feed != *feed)
-                        .filter(|&j| exactly_cancels(c, &self.kept[j].0))
-                        .collect();
+                    let hit = self.index.first_others(c, &self.sources[*si].feed);
+                    done += 1 + hit.len();
                     if !hit.is_empty() {
                         let src = &self.sources[*si];
                         self.out.warnings.push(ListWarning {
@@ -345,7 +297,6 @@ impl BundleListBuild {
                             feed: src.feed.clone(),
                             detail: hit
                                 .iter()
-                                .take(5)
                                 .map(|j| {
                                     let s = &self.sources[self.kept[*j].1];
                                     format!("{} ({})", s.text, s.feed)
@@ -482,10 +433,9 @@ enum PStage {
     Allows,
     /// The block bundles' rules, a rule two bundles share under the first.
     Blocks,
-    /// Every kept rule filed in the cancellation index (allows, then blocks).
+    /// The allows' keys, then each block checked against them (an allow cancelling it exactly
+    /// leaves it out) and filed by bundle.
     Index,
-    /// Blocks an allow cancels exactly.
-    AllowCancels,
     /// One block bundle's exception cancelling another's (warnings).
     BetweenBundles,
     /// Allows that DNS defeats.
@@ -521,8 +471,10 @@ pub struct ProfileListBuild {
     allows: Vec<(BrowserRule, usize, String)>,
     /// Kept blocks: the rule and its source.
     blocks: Vec<(BrowserRule, usize)>,
-    /// Over allows then blocks (block `k` is entry `allows.len() + k`).
-    index: CancelIndex,
+    /// The keys of what the allows cancel exactly.
+    allow_keys: HashSet<CancelKey>,
+    /// Blocks by bundle.
+    index: WarnIndex,
     cancelled: Vec<bool>,
     pruned_seen: HashSet<String>,
     out: ProfileLists,
@@ -543,7 +495,8 @@ impl ProfileListBuild {
             seen: HashSet::new(),
             allows: Vec::new(),
             blocks: Vec::new(),
-            index: CancelIndex::default(),
+            allow_keys: HashSet::new(),
+            index: WarnIndex::default(),
             cancelled: Vec::new(),
             pruned_seen: HashSet::new(),
             out: ProfileLists::default(),
@@ -597,52 +550,28 @@ impl ProfileListBuild {
                 }
                 PStage::Index => {
                     let j = self.at;
-                    let r = if j < self.allows.len() {
-                        &self.allows[j].0
-                    } else if let Some(b) = self.blocks.get(j - self.allows.len()) {
-                        &b.0
+                    let na = self.allows.len();
+                    if let Some((r, _, _)) = self.allows.get(j) {
+                        self.allow_keys.extend(r.cancel_key());
+                    } else if let Some((r, si)) = self.blocks.get(j - na) {
+                        let keys = r.cancelled_by();
+                        self.cancelled[j - na] = keys.iter().any(|k| self.allow_keys.contains(k));
+                        self.index.add(keys, j - na, &self.block_src[*si].bundle);
                     } else {
-                        self.next(PStage::AllowCancels);
+                        self.next(PStage::BetweenBundles);
                         continue;
-                    };
-                    self.index.add(j, r);
+                    }
                     self.at += 1;
                     done += 1;
                 }
-                PStage::AllowCancels => {
-                    // Blocks an allow cancels exactly are left out.
-                    let Some((c, _, _)) = self.allows.get(self.at) else {
-                        self.next(PStage::BetweenBundles);
-                        continue;
-                    };
-                    let cands = self.index.candidates(c);
-                    done += 1 + cands.len();
-                    let na = self.allows.len();
-                    for &j in cands {
-                        if j >= na && exactly_cancels(c, &self.blocks[j - na].0) {
-                            self.cancelled[j - na] = true;
-                        }
-                    }
-                    self.at += 1;
-                }
                 PStage::BetweenBundles => {
                     // Between block bundles (an exception applies to every list in the browser).
-                    let i = self.at;
-                    let Some((c, si)) = self.blocks.get(i) else {
+                    let Some((c, si)) = self.blocks.get(self.at) else {
                         self.next(PStage::Defeated);
                         continue;
                     };
-                    let na = self.allows.len();
-                    let bundle = &self.block_src[*si].bundle;
-                    let cands = self.index.candidates(c);
-                    done += 1 + cands.len();
-                    let hit: Vec<usize> = cands
-                        .iter()
-                        .filter(|&&j| j >= na && j - na != i)
-                        .map(|&j| j - na)
-                        .filter(|&k| self.block_src[self.blocks[k].1].bundle != *bundle)
-                        .filter(|&k| exactly_cancels(c, &self.blocks[k].0))
-                        .collect();
+                    let hit = self.index.first_others(c, &self.block_src[*si].bundle);
+                    done += 1 + hit.len();
                     if !hit.is_empty() {
                         let src = &self.block_src[*si];
                         self.out.warnings.push(ListWarning {
@@ -652,7 +581,6 @@ impl ProfileListBuild {
                             feed: src.feed.clone(),
                             detail: hit
                                 .iter()
-                                .take(5)
                                 .map(|k| {
                                     let s = &self.block_src[self.blocks[*k].1];
                                     format!("{} ({})", s.text, s.bundle)
@@ -1034,6 +962,261 @@ mod tests {
         let naive = cancellations_naive(&rules, |_, _| true);
         assert_eq!(naive, vec![(1, vec![0]), (3, vec![2])]);
         assert_eq!(cancellations(&rules, |_, _| true), naive);
+    }
+
+    /// The bundle list the plain scan gives: the lines, and a between-feeds warning naming the
+    /// first five rules each canceller cancels.
+    fn bundle_by_plain_scan(sources: &[Source]) -> BundleList {
+        let mut seen = HashSet::new();
+        let kept: Vec<&Source> = sources.iter().filter(|s| seen.insert(s.text.clone())).collect();
+        let rules: Vec<BrowserRule> = kept.iter().map(|s| parse_browser(&s.text)).collect();
+        let warnings = cancellations_naive(&rules, |i, j| kept[i].feed != kept[j].feed)
+            .into_iter()
+            .map(|(i, hit)| ListWarning {
+                kind: "between_feeds",
+                rule: kept[i].text.clone(),
+                bundle: kept[i].bundle.clone(),
+                feed: kept[i].feed.clone(),
+                detail: hit
+                    .iter()
+                    .take(5)
+                    .map(|&j| format!("{} ({})", kept[j].text, kept[j].feed))
+                    .collect(),
+            })
+            .collect();
+        BundleList {
+            lines: kept.iter().map(|s| s.text.clone()).collect(),
+            dropped: 0,
+            warnings,
+        }
+    }
+
+    /// A profile's full list, cancelled count and warnings as the plain scan gives them.
+    fn profile_by_plain_scan(allow: &[Source], block: &[Source]) -> (Vec<String>, u64, Vec<ListWarning>) {
+        let mut seen = HashSet::new();
+        let mut allows = Vec::new();
+        for s in allow {
+            if let AllowConversion::Written(t) | AllowConversion::Unchanged(t) =
+                allow_conversion(&parse_browser(&s.text))
+                && seen.insert(t.clone())
+            {
+                allows.push(t);
+            }
+        }
+        let blocks: Vec<&Source> = block.iter().filter(|s| seen.insert(s.text.clone())).collect();
+        let na = allows.len();
+        let rules: Vec<BrowserRule> = allows
+            .iter()
+            .map(|t| parse_browser(t))
+            .chain(blocks.iter().map(|s| parse_browser(&s.text)))
+            .collect();
+        let mut cancelled = vec![false; blocks.len()];
+        for (_, hit) in cancellations_naive(&rules, |i, j| i < na && j >= na) {
+            for j in hit {
+                cancelled[j - na] = true;
+            }
+        }
+        let warnings = cancellations_naive(&rules[na..], |i, j| blocks[i].bundle != blocks[j].bundle)
+            .into_iter()
+            .map(|(i, hit)| ListWarning {
+                kind: "between_bundles",
+                rule: blocks[i].text.clone(),
+                bundle: blocks[i].bundle.clone(),
+                feed: blocks[i].feed.clone(),
+                detail: hit
+                    .iter()
+                    .take(5)
+                    .map(|&k| format!("{} ({})", blocks[k].text, blocks[k].bundle))
+                    .collect(),
+            })
+            .collect();
+        let full = allows
+            .into_iter()
+            .chain(
+                blocks
+                    .iter()
+                    .zip(&cancelled)
+                    .filter(|(_, c)| !**c)
+                    .map(|(s, _)| s.text.clone()),
+            )
+            .collect();
+        (full, cancelled.iter().filter(|c| **c).count() as u64, warnings)
+    }
+
+    /// `abcdefghijklmnop.example` with the letters `i`'s bits pick in upper case: one name in
+    /// many spellings, which exact cancellation compares as one.
+    fn spell(i: usize) -> String {
+        let name: String = "abcdefghijklmnop"
+            .chars()
+            .enumerate()
+            .map(|(k, c)| {
+                if i >> k & 1 == 1 {
+                    c.to_ascii_uppercase()
+                } else {
+                    c
+                }
+            })
+            .collect();
+        format!("{name}.example")
+    }
+
+    /// Rule `i` of a mix that shares few cancellation keys among many texts: valueless options
+    /// that differ, equivalent spellings (option order, aliases, case), `important`,
+    /// `$badfilter`, and cosmetic rules with generic and listed-domain exceptions.
+    fn mixed(i: usize) -> String {
+        let (d, v) = (spell(i / 13), i / 13);
+        match i % 13 {
+            0 => format!("||a.example^$script,domain={d}"),
+            1 => format!("||a.example^$image,domain={d}"),
+            2 => format!("||a.example^$3p,domain={d},script"),
+            3 => format!("@@||a.example^$domain={d},script,third-party"),
+            4 => format!("@@||a.example^$image,domain={d},important"),
+            5 => format!("@@||a.example^$domain={d},script"),
+            6 => format!("||a.example^$script,domain={d},badfilter"),
+            7 => format!("@@||a.example^$domain={d},script,badfilter"),
+            8 => format!("d{v}.example##.ad"),
+            9 => format!("#@#+js(set{}, a, 1)", " ".repeat(v % 8)),
+            10 => format!("d{v}.example##+js(set.js, a, 1)"),
+            11 => format!("d{}.example#@#.ad", v % 3),
+            _ => "#@#.ad".to_string(),
+        }
+    }
+
+    /// Both builders give the plain scan's lists, cancellations and first five warning details:
+    /// one source, interleaved sources, more sources than a warning names, and sources in runs.
+    #[test]
+    fn lists_match_the_plain_scan() {
+        let mut seed = 7u64;
+        let mut next = move || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) as usize
+        };
+        for round in 0..24 {
+            let sources = [1, 2, 3, 9][round % 4];
+            let n = 300 + next() % 300;
+            let v: Vec<Source> = (0..n)
+                .map(|k| {
+                    let i = if round < 4 { k } else { next() % 400 };
+                    // Interleaved, or in runs of one source.
+                    let s = if round % 2 == 0 {
+                        k % sources
+                    } else {
+                        k * sources / n
+                    };
+                    src(&format!("b{s}"), &format!("f{s}"), &mixed(i))
+                })
+                .collect();
+            let b = bundle_list(false, &v);
+            assert_eq!(b, bundle_by_plain_scan(&v), "round {round}");
+            if sources > 1 {
+                assert!(b.warnings.iter().any(|w| w.detail.len() == 5), "round {round}");
+            }
+            let allow: Vec<Source> = v.iter().step_by(5).cloned().collect();
+            let block: Vec<Source> = v
+                .iter()
+                .enumerate()
+                .filter(|(k, _)| k % 5 != 0)
+                .map(|(_, s)| s.clone())
+                .collect();
+            let p = profile_lists(&allow, &block, &mut NoDns);
+            let (full, cancelled, warnings) = profile_by_plain_scan(&allow, &block);
+            assert_eq!(p.full, full, "round {round}");
+            assert_eq!(p.cancelled, cancelled, "round {round}");
+            assert!(cancelled > 0, "round {round}");
+            assert_eq!(p.warnings, warnings, "round {round}");
+        }
+    }
+
+    /// Steps of 2,048 work a bundle list and a profile list take, with 20 keys that each have
+    /// `m` blocks and `m` exceptions, from `sources` interleaved feeds (bundle list) or block
+    /// bundles (profile list, which also has `m` allows of each key, cancelling every block). A
+    /// step holds more than one rule's plain scan of its group, so the step count follows the
+    /// total work.
+    fn steps(m: usize, sources: usize) -> (usize, usize) {
+        let work = 2_048;
+        let (mut rules, mut allow) = (Vec::new(), Vec::new());
+        for key in 0..20 {
+            for i in 0..m {
+                let s = format!("s{}", i % sources);
+                let d = spell(i);
+                rules.push(src(&s, &s, &format!("||k{key}.example^$script,domain={d}")));
+                rules.push(src(&s, &s, &format!("@@||k{key}.example^$domain={d},script")));
+                allow.push(src(
+                    "allow",
+                    "allow",
+                    &format!("||k{key}.example^$script,domain={d}"),
+                ));
+            }
+        }
+        let mut b = BundleListBuild::new(false, rules.clone());
+        let mut bundle_steps = 1;
+        while !b.step(work) {
+            bundle_steps += 1;
+        }
+        let mut p = ProfileListBuild::new(allow, rules);
+        let mut profile_steps = 1;
+        while !p.step(&mut NoDns, work) {
+            profile_steps += 1;
+        }
+        assert_eq!(p.finish().cancelled, 20 * m as u64);
+        (bundle_steps, profile_steps)
+    }
+
+    /// Twice the exceptions against twice the rules of their key is twice the work, not four
+    /// times, in one source and in interleaved ones.
+    #[test]
+    fn doubling_both_sides_doubles_the_work() {
+        for sources in [1, 4] {
+            let (b1, p1) = steps(400, sources);
+            let (b2, p2) = steps(800, sources);
+            assert!(
+                b2 <= 2 * b1 + 2,
+                "bundle list, {sources} sources: {b1} then {b2} steps"
+            );
+            assert!(
+                p2 <= 2 * p1 + 2,
+                "profile list, {sources} sources: {p1} then {p2} steps"
+            );
+        }
+    }
+
+    /// An exception whose key has thousands of rules, in its own feed or bundle and in others,
+    /// costs a step no more than any rule: every step of the warning passes moves past at least
+    /// two rules, however large the key's group.
+    #[test]
+    fn a_large_group_does_not_hold_a_step() {
+        let work = 2 * (1 + SHOWN);
+        let mut rules: Vec<Source> = (0..4_000)
+            .map(|i| {
+                let s = if i % 2 == 0 { "s1" } else { "s2" };
+                src(s, s, &format!("||a.example^$script,domain={}", spell(i)))
+            })
+            .collect();
+        rules.extend((0..50).map(|i| src("s1", "s1", &format!("@@||a.example^$domain={},script", spell(i)))));
+        let mut b = BundleListBuild::new(false, rules.clone());
+        let mut checked = 0;
+        loop {
+            let (stage, at) = (b.stage, b.at);
+            if b.step(work) {
+                break;
+            }
+            if stage == 2 {
+                assert!(b.at >= at + 2, "bundle list: a step moved from {at} to {}", b.at);
+                checked += 1;
+            }
+        }
+        let mut p = ProfileListBuild::new(Vec::new(), rules);
+        loop {
+            let (stage, at) = (p.stage, p.at);
+            if p.step(&mut NoDns, work) {
+                break;
+            }
+            if stage == PStage::BetweenBundles && p.stage == PStage::BetweenBundles {
+                assert!(p.at >= at + 2, "profile list: a step moved from {at} to {}", p.at);
+                checked += 1;
+            }
+        }
+        assert!(checked > 600, "{checked}");
     }
 
     /// An exception meets only its candidates: 20,000 cosmetic rules and as many exceptions on

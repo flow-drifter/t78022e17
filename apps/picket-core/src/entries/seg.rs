@@ -3430,6 +3430,7 @@ mod tests {
             }
             let head = Head {
                 run: run.id,
+                changed: seg_row.is_some(),
                 open: [0; 3],
                 listed: [None; 3],
                 dropped_min: [None; 3],

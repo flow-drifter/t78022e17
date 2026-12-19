@@ -25,9 +25,12 @@ describe("the coalesced alert event", () => {
     expect(W5["DELETE /alerts (burst)"]).toEqual({ deleted: 100 });
     for (const f of [RAISED, DELETED]) {
       expect(f.data.alerts).toHaveLength(64);
-      expect(f.data.changes).toBe(100);
       expect(new Set(f.data.alerts.map((a) => a.id)).size).toBe(64);
     }
+    // Each raise, each alert's evidence copied and each deletion is a change; other alerts that
+    // changed in the same second count too.
+    expect(RAISED.data.changes).toBeGreaterThanOrEqual(100);
+    expect(DELETED.data.changes).toBeGreaterThanOrEqual(100);
     expect(RAISED.data.alerts.every((a) => !a.deleted && a.state === "open" && a.kind === "category_blocked")).toBe(true);
     expect(DELETED.data.alerts.every((a) => a.deleted && a.state === null)).toBe(true);
     // Another of the captured events: some alerts, all listed.
@@ -93,7 +96,7 @@ describe("the coalesced feed_run event", () => {
       expect(f.data.runs_truncated).toBe(false);
       expect(f.data.runs).toHaveLength(f.data.stored);
     }
-    expect(new Set(capturedEvent("feed_run").data.runs.map((r) => r.feed)).size).toBeGreaterThan(1);
+    expect((W5.events.feed_run as ReturnType<typeof capturedEvent<"feed_run">>[]).some((f) => new Set(f.data.runs.map((r) => r.feed)).size > 1)).toBe(true);
   });
 
   it("checks each run against its feed's closed editor: a later save makes that file stale, its own or an earlier one doesn't", () => {

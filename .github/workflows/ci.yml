@@ -25,6 +25,7 @@ on:
           - ui
           - browser-extension
           - container
+          - stress
 permissions:
   contents: read
 concurrency:
@@ -38,7 +39,7 @@ env:
   RUST_BACKTRACE: '1'
   # The edge side of the workspace. Its tests run natively on arm64 (edge-arm64), where the edge
   # ships. The x86_64 test shards run the rest.
-  EDGE_PACKAGES: picket-edge picket-edge-helper picket-edge-update picket-wire picket-rules picket-bundle picket-lookup picket-api
+  EDGE_PACKAGES: picket-edge picket-edge-helper picket-edge-update picket-wire picket-rules picket-bundle picket-lookup picket-api picket-helper-api
   # nextest's ci profile stops at the first failure. Every run but a PR's sets this, and the test
   # steps pass `--no-fail-fast`, so main reports every failing test.
   NEXTEST_NO_FAIL_FAST: ${{ github.event_name != 'pull_request' && 'true' || '' }}
@@ -302,6 +303,12 @@ jobs:
                 esac
                 ;;
               all) value=true ;;
+              stress)
+                case "$name" in
+                  rust|edge) value=true ;;
+                  *) value=false ;;
+                esac
+                ;;
               *) if [ "$group" = "$mode" ]; then value=true; else value=false; fi ;;
             esac
             [ "$value" = true ] || value=false
@@ -328,6 +335,7 @@ jobs:
         run: |
           python3 -m unittest scripts/test_check_python_deps.py
           python3 scripts/check-python-deps.py
+          python3 -m unittest scripts/test_ci_test_report.py
 
       - name: Install uv (pinned prebuilt)
         if: &test-python-icons github.event_name == 'push' || github.event_name == 'schedule' || inputs.jobs == 'all' || steps.filter.outputs.python_icons == 'true'
@@ -468,9 +476,9 @@ jobs:
       - name: cargo clippy (package-ci)
         if: needs.changes.outputs.full == 'true'
         run: >-
-          cargo clippy --profile ci -p picket-api -p picket-edge-update
+          cargo clippy --profile ci -p picket-helper-api -p picket-api -p picket-edge-helper -p picket-edge-update
           --all-targets --locked
-          --features picket-api/package-ci,picket-edge-update/package-ci -- -D warnings
+          --features picket-helper-api/package-ci,picket-api/package-ci,picket-edge-update/package-ci -- -D warnings
 
       - name: cargo doc (broken links fail)
         if: needs.changes.outputs.full == 'true'
@@ -643,6 +651,15 @@ jobs:
           --archive-file "$RUNNER_TEMP/rust-tests/rust-tests.tar.zst"
           --extract-to "$GITHUB_WORKSPACE" ${NEXTEST_NO_FAIL_FAST:+--no-fail-fast}
 
+      - name: Upload JUnit report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: junit-rust-x86_64-shard-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: ignore
+          retention-days: 14
+
       - *cancel-run
 
   edge-arm64:
@@ -739,6 +756,16 @@ jobs:
           --archive-file "$RUNNER_TEMP/arm-suite/edge-tests.tar.zst" --extract-to "$GITHUB_WORKSPACE"
           ${NEXTEST_NO_FAIL_FAST:+--no-fail-fast}
 
+      - name: Preserve Edge shard JUnit report
+        if: always()
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/junit"
+          if [ -f target/nextest/ci/junit.xml ]; then
+            mv target/nextest/ci/junit.xml "$RUNNER_TEMP/junit/edge-arm64-shard-${SHARD}.xml"
+          fi
+
       - name: Check waterfall allocations on arm64 (unoptimized CI timings)
         if: ${{ !cancelled() && matrix.shard == 1 && steps.fetch.outcome == 'success' }}
         run: >-
@@ -746,6 +773,23 @@ jobs:
           --binaries-metadata target/nextest/binaries-metadata.json --workspace-remap "$GITHUB_WORKSPACE"
           --target-dir-remap "$GITHUB_WORKSPACE/target" --run-ignored only --no-tests fail --no-capture
           -E 'binary_id(=picket-edge::alloc) & test(=waterfall_capture_cost)'
+
+      - name: Preserve Edge allocation JUnit report
+        if: always() && matrix.shard == 1
+        run: |
+          mkdir -p "$RUNNER_TEMP/junit"
+          if [ -f target/nextest/ci/junit.xml ]; then
+            mv target/nextest/ci/junit.xml "$RUNNER_TEMP/junit/edge-arm64-alloc-shard-1.xml"
+          fi
+
+      - name: Upload JUnit reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: junit-edge-arm64-shard-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/junit/*.xml
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Helper real-kernel tests (legacy and nft iptables)
         if: matrix.shard == 1
@@ -935,7 +979,7 @@ jobs:
         run: python3 -m unittest scripts/test_check_updater_deps.py -v
 
       # Also when the workspace-wide check fails (an unrelated advisory must not hide this one).
-      - name: Updater dependency allowlist (build-and-test.md §4)
+      - name: Privileged binary dependency policies
         if: ${{ !cancelled() && steps.install-deny.outcome == 'success' }}
         run: scripts/check-updater-deps.sh
 
@@ -1485,3 +1529,189 @@ jobs:
           echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
           echo "$NEEDS" | jq -e '.changes.result == "success"
             and ([.[].result] | all(. == "success" or . == "skipped"))' >/dev/null
+
+  # Bounded weekly flake-hunt pilot: stresses a rotating 1/8 slice of the already-compiled test
+  # archives under controlled CPU contention without blocking PRs or normal main pushes.
+  rust-stress:
+    name: Rust stress pilot (x86_64)
+    needs: [changes, rust-test-build]
+    if: >-
+      !cancelled() &&
+      (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.jobs == 'stress')) &&
+      needs.rust-test-build.outputs.archive != ''
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install cargo-nextest (pinned prebuilt)
+        run: scripts/install-ci-tool.sh cargo-nextest
+
+      - name: Download the compiled test suite
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.rust-test-build.outputs.archive }}
+          path: ${{ runner.temp }}/rust-tests
+
+      - name: Stress rotating Rust slice under CPU load
+        shell: bash
+        run: |
+          set -euo pipefail
+          week="$(date -u +%V)"
+          bucket="$(( (10#$week % 8) + 1 ))"
+          cores="$(nproc)"
+          load="$(( cores > 1 ? cores / 2 : 1 ))"
+          echo "Stressing hash:${bucket}/8 for 10m with ${load} background CPU spinner(s)"
+          spinners=()
+          cleanup() {
+            if [ "${#spinners[@]}" -gt 0 ]; then
+              kill "${spinners[@]}" 2>/dev/null || true
+            fi
+          }
+          trap cleanup EXIT
+          for _ in $(seq 1 "$load"); do
+            python3 -c 'while True: pass' &
+            spinners+=("$!")
+          done
+          cargo-nextest nextest run --profile ci --no-fail-fast --stress-duration 10m \
+            --partition "hash:${bucket}/8" \
+            --archive-file "$RUNNER_TEMP/rust-tests/rust-tests.tar.zst" \
+            --extract-to "$GITHUB_WORKSPACE" \
+            -E 'not (test(=compiler::bundles::parity_corpus_end_to_end) | test(/^storage::store_crash::.*_interrupted_anywhere_/) | test(=compiler::bundles::allow_keys_past_the_overlay_cap_publish_with_the_large_overrides_warning))'
+
+      - name: Upload stress JUnit report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: junit-stress-rust-x86_64-${{ github.run_attempt }}
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: ignore
+          retention-days: 14
+
+  edge-stress:
+    name: Edge stress pilot (arm64)
+    needs: [changes, edge-arm64]
+    if: >-
+      !cancelled() &&
+      (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.jobs == 'stress')) &&
+      needs.edge-arm64.outputs.archive != ''
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install cargo-nextest (pinned prebuilt)
+        run: scripts/install-ci-tool.sh cargo-nextest
+
+      - name: Download the compiled Edge test suite
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.edge-arm64.outputs.archive }}
+          path: ${{ runner.temp }}/arm-suite
+
+      - name: Stress rotating Edge slice under CPU load
+        shell: bash
+        run: |
+          set -euo pipefail
+          week="$(date -u +%V)"
+          bucket="$(( (10#$week % 8) + 1 ))"
+          cores="$(nproc)"
+          load="$(( cores > 1 ? cores / 2 : 1 ))"
+          echo "Stressing hash:${bucket}/8 for 10m with ${load} background CPU spinner(s)"
+          spinners=()
+          cleanup() {
+            if [ "${#spinners[@]}" -gt 0 ]; then
+              kill "${spinners[@]}" 2>/dev/null || true
+            fi
+          }
+          trap cleanup EXIT
+          for _ in $(seq 1 "$load"); do
+            python3 -c 'while True: pass' &
+            spinners+=("$!")
+          done
+          cargo-nextest nextest run --profile ci --no-fail-fast --stress-duration 10m \
+            --partition "hash:${bucket}/8" \
+            --archive-file "$RUNNER_TEMP/arm-suite/edge-tests.tar.zst" \
+            --extract-to "$GITHUB_WORKSPACE"
+
+      - name: Upload stress JUnit report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: junit-stress-edge-arm64-${{ github.run_attempt }}
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # Aggregates JUnit reports on main pushes, schedules and manual dispatches. Automatic issue
+  # creation stays gated behind vars.CI_TRACK_FLAKES so report classification can be verified first.
+  test-report:
+    name: CI test report
+    needs: [changes, rust-tests, edge-arm64-tests, rust-stress, edge-stress]
+    if: >-
+      always() && !cancelled() && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Download JUnit reports
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: junit-*-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/junit
+          merge-multiple: false
+
+      - name: Summarize test results and optionally track failures
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+          TRACK_ISSUES: ${{ vars.CI_TRACK_FLAKES == 'true' && 'true' || '' }}
+          RUST_RESULT: ${{ needs.rust-tests.result }}
+          EDGE_RESULT: ${{ needs.edge-arm64-tests.result }}
+          RUST_STRESS_RESULT: ${{ needs.rust-stress.result }}
+          EDGE_STRESS_RESULT: ${{ needs.edge-stress.result }}
+        run: |
+          set -euo pipefail
+          args=(
+            --junit-dir "$RUNNER_TEMP/junit"
+            --summary-file "$GITHUB_STEP_SUMMARY"
+            --run-url "$RUN_URL"
+          )
+          if [ "$RUST_RESULT" != "skipped" ]; then
+            for s in 1 2 3 4 5 6 7 8; do
+              args+=(--expected "junit-rust-x86_64-shard-${s}-")
+            done
+          fi
+          if [ "$EDGE_RESULT" != "skipped" ]; then
+            for s in 1 2 3 4 5 6 7 8; do
+              args+=(--expected "edge-arm64-shard-${s}.xml")
+            done
+            args+=(--expected "edge-arm64-alloc-shard-1.xml")
+          fi
+          if [ "$RUST_STRESS_RESULT" != "skipped" ]; then
+            args+=(--expected "junit-stress-rust-x86_64-")
+          fi
+          if [ "$EDGE_STRESS_RESULT" != "skipped" ]; then
+            args+=(--expected "junit-stress-edge-arm64-")
+          fi
+          if [ -n "$TRACK_ISSUES" ]; then
+            args+=(--track-issues)
+          fi
+          python3 scripts/ci-test-report.py "${args[@]}"

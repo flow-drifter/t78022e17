@@ -468,8 +468,7 @@ pub fn requests_of(v: &serde_json::Value) -> Requests {
     let list = |k: &str| {
         r.and_then(|f| f.get(k))
             .and_then(serde_json::Value::as_array)
-            .cloned()
-            .unwrap_or_default()
+            .map_or(&[][..], Vec::as_slice)
     };
     for i in list("controller_nat")
         .iter()
@@ -757,8 +756,9 @@ pub async fn secrets_from_disk(edge: &Edge) {
     }
 }
 
-/// How long a start from disk waits for the SSD's first check. It takes well under a second on
-/// a mounted drive, and DNS and the core session wait with it.
+/// How long an ordinary start from disk waits for the SSD's first check and the first interface
+/// read. Both finish well under a second on a healthy host, and DNS and the core session wait
+/// with them.
 const FIRST_SSD_CHECK: Duration = Duration::from_secs(2);
 
 /// Runs the newest stored config the activator accepts and returns the running config's ID.
@@ -771,7 +771,19 @@ pub async fn start_from_disk(edge: &Edge) -> Option<String> {
     } else {
         FIRST_SSD_CHECK
     };
-    edge.storage.first_check(limit).await;
+    let deadline = tokio::time::Instant::now() + limit;
+    let (_, have_interfaces) = tokio::join!(
+        edge.storage.first_check(limit),
+        edge.dns.interfaces.first_read(limit),
+    );
+    if !have_interfaces {
+        let active = edge.active();
+        if active.config.is_some() {
+            return active.config_hash.clone();
+        }
+        tracing::warn!("interface inventory not ready within {limit:?}; deferring stored config activation");
+        return None;
+    }
     secrets_from_disk(edge).await;
     let layout = edge.layout.clone();
     let state = edge.state.get();
@@ -779,43 +791,60 @@ pub async fn start_from_disk(edge: &Edge) -> Option<String> {
         .await
         .ok()?;
     let newest = stored.first().map(|(sc, _, _)| sc.hash.clone());
-    for (sc, cfg, _) in stored {
-        let target = ActivationTarget {
-            object_id: sc.object.clone(),
-            config_version: sc.object.clone(),
-            config_hash: sc.hash.clone(),
-            config: cfg,
-            config_changed: true,
-            from_disk: true,
-            attempt_id: None,
-            cautious: false,
-            assignment: None,
-        };
-        match edge.hooks.activator().activate(edge, &target).await {
-            Activation::Active => {
-                if newest.as_deref() != Some(sc.hash.as_str()) {
+    'select: loop {
+        for (sc, cfg, _) in &stored {
+            let target = ActivationTarget {
+                object_id: sc.object.clone(),
+                config_version: sc.object.clone(),
+                config_hash: sc.hash.clone(),
+                config: Arc::clone(cfg),
+                config_changed: true,
+                from_disk: true,
+                attempt_id: None,
+                cautious: false,
+                assignment: None,
+            };
+            match edge.hooks.activator().activate(edge, &target).await {
+                Activation::Active => {
+                    if newest.as_deref() != Some(sc.hash.as_str()) {
+                        tracing::warn!(
+                            "running an older stored config ({}): the newest can't run",
+                            picket_api::ids::short_id(&sc.object)
+                        );
+                    }
+                    return Some(sc.hash.clone());
+                }
+                Activation::Retry { reason, .. } if !edge.dns.interfaces.has_fresh_complete_local_table() => {
+                    let active = edge.active();
+                    if active.config.is_some() {
+                        return active.config_hash.clone();
+                    }
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if !remaining.is_zero() && edge.dns.interfaces.first_read(remaining).await {
+                        continue 'select;
+                    }
                     tracing::warn!(
-                        "running an older stored config ({}): the newest can't run",
+                        "stored config {} deferred while interface inventory is unavailable: {reason}",
+                        picket_api::ids::short_id(&sc.object)
+                    );
+                    return None;
+                }
+                Activation::Retry { reason, .. } | Activation::Failed { reason, .. } => {
+                    // Refused because a config already runs: nothing is wrong with this one, and
+                    // there is nothing left to start.
+                    let active = edge.active();
+                    if active.config.is_some() {
+                        return active.config_hash.clone();
+                    }
+                    tracing::warn!(
+                        "stored config {} can't run: {reason}",
                         picket_api::ids::short_id(&sc.object)
                     );
                 }
-                return Some(sc.hash);
-            }
-            Activation::Retry { reason, .. } | Activation::Failed { reason, .. } => {
-                // Refused because a config already runs: nothing is wrong with this one, and
-                // there is nothing left to start.
-                let active = edge.active();
-                if active.config.is_some() {
-                    return active.config_hash.clone();
-                }
-                tracing::warn!(
-                    "stored config {} can't run: {reason}",
-                    picket_api::ids::short_id(&sc.object)
-                );
             }
         }
+        return None;
     }
-    None
 }
 
 /// The convergence loop.
@@ -996,20 +1025,25 @@ impl Convergence {
         {
             tracing::warn!("applying release offer: {}", crate::diag::cap_chain(&e));
         }
-        // Requests and secrets first, each on its own: neither waits on the config (#154).
-        if let Err(e) = self.apply_requests().await {
-            tracing::warn!("applying requests: {}", crate::diag::cap_chain(&e));
-        }
         let Some(f) = self.latest.clone() else {
+            // Requests run even without a manifest (held revocations).
+            if let Err(e) = self.apply_requests().await {
+                tracing::warn!("applying requests: {}", crate::diag::cap_chain(&e));
+            }
             // A release-only reply superseded the last manifest: no write under its grant.
             self.edge.controller.withdraw();
             return;
         };
         self.apply_secrets(&f).await;
         self.edge.controller.set_requests(f.requests.controller.clone());
-        // Before the attempt too: the assignment in use is paired with the config at hand, so it
-        // keeps granting the moment that config runs.
+        // Apply the assignment before requests and the config attempt so a renewed lease
+        // arriving with a granted allow is already in place while requests (revocations,
+        // flushes) still run before config activation (#154).
         self.apply_assignment(&f).await;
+        if let Err(e) = self.apply_requests().await {
+            tracing::warn!("applying requests: {}", crate::diag::cap_chain(&e));
+        }
+        let assign_before = self.edge.assignment.held();
         let staged_assignment_failed = self.converge_config(&f).await;
         // After the activation attempt: the assignment is checked against the config that runs
         // now, whatever became of the one at hand. Skip an immediate duplicate fetch in the same
@@ -1018,6 +1052,15 @@ impl Convergence {
             self.edge.assignment.changed.notify_one();
         } else if let Some(f) = self.latest.clone() {
             self.apply_assignment(&f).await;
+            let assign_after = self.edge.assignment.held();
+            let assign_changed = match (&assign_before, &assign_after) {
+                (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+                (None, Some(_)) => true,
+                _ => false,
+            };
+            if assign_changed && let Err(e) = self.apply_open_grants().await {
+                tracing::warn!("applying granted allows: {}", crate::diag::cap_chain(&e));
+            }
         }
     }
 
@@ -1499,9 +1542,43 @@ impl Convergence {
         Ok(())
     }
 
+    /// Runs only still-open `granted_allows` after a post-activation assignment update brings a
+    /// new UniFi generation or lease online, without re-running flushes or revocations.
+    async fn apply_open_grants(&self) -> Result<()> {
+        let Some(req) = self.current_requests() else {
+            return Ok(());
+        };
+        let edge = &self.edge;
+        let state = edge.state.get();
+        let open: Vec<GrantedAllow> = req
+            .granted_allows
+            .iter()
+            .filter(|g| !state.applied.grants.contains_key(&g.id))
+            .cloned()
+            .collect();
+        if open.is_empty() {
+            return Ok(());
+        }
+        let done = edge.hooks.requests().grant_allows(edge, &open).await?;
+        if !done.is_empty() {
+            edge.state
+                .update_async(move |s| {
+                    let mut applied = s.applied.clone();
+                    applied.grants.extend(done);
+                    s.set_applied(applied);
+                })
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn apply_release(&self, offer: &ReleaseOffer) -> Result<()> {
         let edge = &self.edge;
         let state = edge.state.get();
+        let blocked = crate::update::blocks_version_async(edge, &offer.version).await;
+        let rollback_from = blocked
+            .then_some(offer.version.as_str())
+            .or(state.rollback_from.as_deref());
         let decision = match crate::update::replayed(Some(offer), &state.installs_seen) {
             // An old request offered again (a restored core): answered, never installed twice.
             Some(id) => InstallDecision::AppliedNothing(id),
@@ -1509,21 +1586,25 @@ impl Convergence {
                 Some(offer),
                 state.applied.install_now.as_deref(),
                 edge.local.updates_enabled,
-                state.rollback_from.as_deref(),
+                rollback_from,
                 picket_api::release_version(),
             ),
         };
+        let mut try_auto = true;
         let ack = match decision {
             InstallDecision::Ignore => None,
             InstallDecision::AppliedNothing(id) => Some(id),
             InstallDecision::HandOff(r) => {
+                // While an install_now request is waiting, do not let an automatic update
+                // claim the slot without carrying the request_id.
+                try_auto = false;
                 if let Err(e) = edge.hooks.handoff().hand_off(edge, &r, offer).await {
                     tracing::warn!("install_now {}: {}", r.id, crate::diag::cap_chain(&e));
                 }
                 None
             }
         };
-        if crate::release::auto_due(edge, offer, state.rollback_from.as_deref()) {
+        if try_auto && crate::release::auto_due(edge, offer, rollback_from) {
             match tokio::fs::try_exists(edge.layout.releases_dir().join("pending.json")).await {
                 Ok(true) => {}
                 Ok(false) => {
@@ -1603,10 +1684,12 @@ impl Convergence {
         // together atomically.
         let mut staged_assignment = None;
         let mut staged_assignment_failed = false;
+        let mut assignment_transition = None;
         if config_changed
             && let Some(target_gen) = config.policy.unifi.generation()
             && let Some(lease) = f.assignment.as_ref()
         {
+            assignment_transition = Some(edge.assignment.begin_transition());
             match crate::assignment::prepare_for_activation(
                 &edge,
                 &self.client,
@@ -1652,6 +1735,7 @@ impl Convergence {
             assignment: staged_assignment,
         };
         let outcome = edge.hooks.activator().activate(&edge, &target).await;
+        drop(assignment_transition);
         let done = matches!(outcome, Activation::Active);
         match outcome {
             Activation::Active => {
@@ -2401,5 +2485,130 @@ mod tests {
             unusable_stored(&layout, &state),
             vec![hashes[3].clone(), hashes[1].clone()]
         );
+    }
+
+    #[test]
+    fn manifest_nat_arrays_are_bounded_before_deserializing() {
+        let mut intents = vec![serde_json::json!({"bad": true}); picket_api::unifi_nat::MAX_NAT_INTENTS];
+        intents.push(serde_json::json!({
+            "key": "k-past-limit",
+            "generation": "g1",
+            "network": "lan",
+            "family": "ipv4",
+            "target": "192.168.1.1:53"
+        }));
+        let mut rules = vec![serde_json::json!({"bad": true}); picket_api::unifi_nat::MAX_NAT_RULES];
+        rules.push(serde_json::json!({
+            "marker": "0123456789abcdef",
+            "key": "k-past-limit",
+            "generation": "g1",
+            "edge": "e1",
+            "network": "lan",
+            "family": "ipv4",
+            "state": "owned",
+            "at": 1
+        }));
+        let f = manifest_with(
+            b"{}",
+            serde_json::json!({
+                "requests": {
+                    "controller_nat": intents,
+                    "controller_nat_rules": rules
+                }
+            }),
+        );
+        assert!(f.requests.controller.nat.is_empty());
+        assert!(f.requests.controller.nat_rules.is_empty());
+    }
+
+    #[tokio::test]
+    async fn start_from_disk_restarts_from_newest_when_inventory_drops_mid_loop() {
+        use crate::dns::interfaces::{Interfaces, Table};
+        use crate::hooks::{Activator, Component};
+        use crate::service::{Options, Tuning, start};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DropOnce {
+            dropped: AtomicBool,
+            seen: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Activator for DropOnce {
+            async fn activate(&self, edge: &Edge, target: &ActivationTarget) -> Activation {
+                self.seen.lock().unwrap().push(target.config_hash.clone());
+                if !self.dropped.swap(true, Ordering::SeqCst) {
+                    edge.dns.interfaces.mark_unavailable();
+                    let ifs = Arc::clone(&edge.dns.interfaces);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        ifs.set(Table::default());
+                    });
+                    return Activation::Retry {
+                        at: Box::new(Component::config()),
+                        stage: "resolver loop".into(),
+                        reason: "interface inventory is not fresh and complete yet".into(),
+                    };
+                }
+                Activation::Active
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("edge.json");
+        let data_dir = dir.path().join("data");
+        let run_dir = dir.path().join("run");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::write(&cfg_path, b"{}").unwrap();
+
+        let ifs = Interfaces::simulated(Table::default());
+        let r = start(
+            Options {
+                config: Some(cfg_path),
+                data_dir: Some(data_dir),
+                runtime_dir: run_dir,
+            },
+            Tuning {
+                interfaces: Some(Arc::clone(&ifs)),
+                ..Default::default()
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        // Store two valid configs (older then newer) so newest is first in state.configs.
+        let old_bytes = serde_json::to_vec(&serde_json::json!({"cache": {"size_mib": 1}})).unwrap();
+        let new_bytes = serde_json::to_vec(&serde_json::json!({"cache": {"size_mib": 2}})).unwrap();
+        let old_hash = picket_api::ids::object_id(&old_bytes);
+        let new_hash = picket_api::ids::object_id(&new_bytes);
+        store_config_file(&r.edge.layout, &old_hash, &old_bytes).unwrap();
+        store_config_file(&r.edge.layout, &new_hash, &new_bytes).unwrap();
+        r.edge
+            .state
+            .update({
+                let (oh, nh) = (old_hash.clone(), new_hash.clone());
+                move |s| {
+                    push_config(s, &oh);
+                    push_config(s, &nh);
+                }
+            })
+            .unwrap();
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        r.edge.hooks.set_activator(Box::new(DropOnce {
+            dropped: AtomicBool::new(false),
+            seen: Arc::clone(&seen),
+        }));
+
+        let selected = start_from_disk(&r.edge).await;
+        assert_eq!(selected.as_deref(), Some(new_hash.as_str()));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![new_hash.clone(), new_hash],
+            "must restart from newest instead of advancing to older candidate"
+        );
+        r.shutdown().await;
     }
 }

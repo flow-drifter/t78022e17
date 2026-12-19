@@ -28,8 +28,9 @@ use serde_json::{Value, json};
 
 use super::select::{CapacitySkipped, FilesView};
 use crate::alerts::Changes as AlertChanges;
-use crate::config::model::{EntityKind, FeedProviderDef, Model};
+use crate::config::model::{BundleFeed, EntityKind, FeedProviderDef, Model};
 use crate::config::{Actor, Op};
+use crate::error::CoreError;
 use crate::state::SharedState;
 use crate::web::error::{ApiError, ApiJson, ApiPath, ApiQuery, ApiResult};
 use crate::web::openapi::{Op as RouteOp, Routes};
@@ -352,7 +353,11 @@ async fn mark(s: &SharedState, feed: &str, action: &'static str) -> anyhow::Resu
         s.db.write(move |c| {
             let tx = c.transaction()?;
             tx.execute(
-                "UPDATE feed_state SET reviewed_at = ?2, review_action = ?3 WHERE feed_id = ?1",
+                "UPDATE feed_state
+                 SET reviewed_at = ?2,
+                     review_action = ?3,
+                     added_pending = CASE WHEN ?3 = 'keep' THEN 0 ELSE added_pending END
+                 WHERE feed_id = ?1",
                 params![feed, clock.now_ts(), action],
             )?;
             let mut ch = AlertChanges::default();
@@ -419,17 +424,30 @@ async fn review_one(
                 .await?;
         }
         ReviewAction::AddToBundle { add_to_bundle: b } => {
-            let mut body = crate::config::store::entity_for_ui(&m, EntityKind::Bundle, b)
-                .ok_or_else(|| ApiError::not_found(format!("no bundle {b:?}")))?;
-            let feeds = body["feeds"]
-                .as_array_mut()
-                .ok_or_else(|| ApiError::from(anyhow::anyhow!("bundle without feeds")))?;
-            if !feeds.iter().any(|x| x["feed"] == feed) {
-                feeds.push(json!({"feed": feed}));
-                s.config
-                    .apply(EntityKind::Bundle, Op::Update(b.clone(), body), actor, None)
-                    .await?;
-            }
+            let bundle_id = b.clone();
+            let feed_id = feed.to_string();
+            s.config
+                .apply_if(EntityKind::Bundle, actor, Default::default(), move |m| {
+                    if !m.feeds.contains_key(&feed_id) {
+                        return Err(CoreError::NotFound(format!("no feed {feed_id:?}")));
+                    }
+                    let mut bundle = m
+                        .bundles
+                        .get(&bundle_id)
+                        .cloned()
+                        .ok_or_else(|| CoreError::NotFound(format!("no bundle {bundle_id:?}")))?;
+                    if bundle.feeds.iter().any(|x| x.feed == feed_id) {
+                        return Ok(None);
+                    }
+                    bundle.feeds.push(BundleFeed {
+                        feed: feed_id,
+                        rule_types: None,
+                        tier: None,
+                    });
+                    let body = serde_json::to_value(&bundle).map_err(|e| CoreError::Other(e.into()))?;
+                    Ok(Some(Op::Update(bundle_id, body)))
+                })
+                .await?;
             mark(s, feed, "add_to_bundle").await?;
         }
     }
@@ -515,4 +533,342 @@ pub fn routes() -> Routes {
             .ok::<SkippedPage>(),
             skipped,
         )
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use std::time::Duration;
+
+    use serde_json::json;
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+    use crate::config::store;
+
+    async fn headless_state() -> (tempfile::TempDir, crate::run::Headless) {
+        let dir = tempfile::tempdir().unwrap();
+        crate::instance::init(&crate::instance::InitOptions {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        })
+        .unwrap();
+        let headless = crate::run::open_headless(
+            dir.path(),
+            CancellationToken::new(),
+            crate::run::StartOptions::default(),
+        )
+        .await
+        .unwrap();
+        // Fixed-file HTTP provider creates feed "prov" and its feed_state row immediately.
+        headless
+            .config
+            .apply(
+                EntityKind::FeedProvider,
+                Op::Create(json!({
+                    "id": "prov",
+                    "name": "Prov",
+                    "module": "http",
+                    "config": {"url": "https://example.invalid/list.txt"},
+                    "files": [{"match": "response", "feed": {"format": "plain", "category": "security"}}]
+                })),
+                Actor::cli(),
+                None,
+            )
+            .await
+            .unwrap();
+        headless
+            .config
+            .apply(
+                EntityKind::Feed,
+                Op::Create(json!({
+                    "id": "other-feed",
+                    "name": "Other",
+                    "category": "security",
+                    "format": "plain"
+                })),
+                Actor::cli(),
+                None,
+            )
+            .await
+            .unwrap();
+        (dir, headless)
+    }
+
+    pub(in crate::feeds) async fn hold_writer(
+        state: &SharedState,
+    ) -> (
+        std::sync::mpsc::Sender<()>,
+        impl std::future::Future<Output = anyhow::Result<()>>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let barrier = state
+            .db
+            .enqueue_write(move |_| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap_or_default();
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        entered_rx.await.unwrap();
+        (release_tx, barrier)
+    }
+
+    pub(in crate::feeds) async fn wait_pending(state: &SharedState, want: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while state.db.pending_writes() < want {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("expected writes to queue behind the writer barrier");
+    }
+
+    pub(in crate::feeds) async fn config_revision(state: &SharedState) -> i64 {
+        state
+            .db
+            .read(|c| Ok::<_, anyhow::Error>(store::revision(c)?))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn add_to_bundle_preserves_concurrent_bundle_edits() {
+        let (_dir, headless) = headless_state().await;
+        let state = headless.state().clone();
+
+        let mut edited = state.config.model().await.unwrap().bundles["block-common"].clone();
+        edited.name = "Edited by operator".into();
+        edited.description = "Concurrent edit".into();
+        edited.suricata_rules = true;
+        edited.feeds.push(BundleFeed {
+            feed: "other-feed".into(),
+            rule_types: None,
+            tier: None,
+        });
+        let edited_body = serde_json::to_value(&edited).unwrap();
+
+        let (release, barrier) = hold_writer(&state).await;
+
+        let s1 = state.clone();
+        let op_edit = tokio::spawn(async move {
+            s1.config
+                .apply(
+                    EntityKind::Bundle,
+                    Op::Update("block-common".into(), edited_body),
+                    Actor::ui(None),
+                    None,
+                )
+                .await
+        });
+        wait_pending(&state, 1).await;
+
+        let s2 = state.clone();
+        let add = tokio::spawn(async move {
+            review_one(
+                &s2,
+                "prov",
+                "prov",
+                &ReviewAction::AddToBundle {
+                    add_to_bundle: "block-common".into(),
+                },
+            )
+            .await
+        });
+        wait_pending(&state, 2).await;
+
+        release.send(()).unwrap();
+        barrier.await.unwrap();
+        op_edit.await.unwrap().unwrap();
+        add.await.unwrap().unwrap();
+
+        let bundle = state.config.model().await.unwrap().bundles["block-common"].clone();
+        assert_eq!(bundle.name, "Edited by operator");
+        assert_eq!(bundle.description, "Concurrent edit");
+        assert!(bundle.suricata_rules);
+        let feed_ids: Vec<&str> = bundle.feeds.iter().map(|f| f.feed.as_str()).collect();
+        assert_eq!(feed_ids, vec!["manual-block", "canaries", "other-feed", "prov"]);
+
+        let review_action: Option<String> = state
+            .db
+            .read(|c| {
+                Ok::<_, anyhow::Error>(c.query_row(
+                    "SELECT review_action FROM feed_state WHERE feed_id = 'prov'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(review_action.as_deref(), Some("add_to_bundle"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn add_to_bundle_skips_write_when_feed_already_added_concurrently() {
+        let (_dir, headless) = headless_state().await;
+        let state = headless.state().clone();
+
+        let mut edited = state.config.model().await.unwrap().bundles["block-common"].clone();
+        edited.name = "Operator added feed".into();
+        edited.feeds.push(BundleFeed {
+            feed: "prov".into(),
+            rule_types: None,
+            tier: None,
+        });
+        let edited_body = serde_json::to_value(&edited).unwrap();
+        let rev_before = config_revision(&state).await;
+
+        let (release, barrier) = hold_writer(&state).await;
+
+        let s1 = state.clone();
+        let op_edit = tokio::spawn(async move {
+            s1.config
+                .apply(
+                    EntityKind::Bundle,
+                    Op::Update("block-common".into(), edited_body),
+                    Actor::ui(None),
+                    None,
+                )
+                .await
+        });
+        wait_pending(&state, 1).await;
+
+        let s2 = state.clone();
+        let add = tokio::spawn(async move {
+            review_one(
+                &s2,
+                "prov",
+                "prov",
+                &ReviewAction::AddToBundle {
+                    add_to_bundle: "block-common".into(),
+                },
+            )
+            .await
+        });
+        wait_pending(&state, 2).await;
+
+        release.send(()).unwrap();
+        barrier.await.unwrap();
+        op_edit.await.unwrap().unwrap();
+        add.await.unwrap().unwrap();
+
+        assert_eq!(
+            config_revision(&state).await,
+            rev_before + 1,
+            "only the operator edit should write a new configuration revision"
+        );
+        let bundle = state.config.model().await.unwrap().bundles["block-common"].clone();
+        assert_eq!(bundle.name, "Operator added feed");
+        let feed_ids: Vec<&str> = bundle.feeds.iter().map(|f| f.feed.as_str()).collect();
+        assert_eq!(feed_ids, vec!["manual-block", "canaries", "prov"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn add_to_bundle_returns_not_found_when_bundle_deleted_concurrently() {
+        let (_dir, headless) = headless_state().await;
+        let state = headless.state().clone();
+
+        state
+            .config
+            .apply(
+                EntityKind::Bundle,
+                Op::Create(json!({
+                    "id": "temp-block",
+                    "name": "Temp",
+                    "purpose": "block",
+                    "feeds": []
+                })),
+                Actor::cli(),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let (release, barrier) = hold_writer(&state).await;
+
+        let s1 = state.clone();
+        let delete = tokio::spawn(async move {
+            s1.config
+                .apply(
+                    EntityKind::Bundle,
+                    Op::Delete("temp-block".into()),
+                    Actor::ui(None),
+                    None,
+                )
+                .await
+        });
+        wait_pending(&state, 1).await;
+
+        let s2 = state.clone();
+        let add = tokio::spawn(async move {
+            review_one(
+                &s2,
+                "prov",
+                "prov",
+                &ReviewAction::AddToBundle {
+                    add_to_bundle: "temp-block".into(),
+                },
+            )
+            .await
+        });
+        wait_pending(&state, 2).await;
+
+        release.send(()).unwrap();
+        barrier.await.unwrap();
+        delete.await.unwrap().unwrap();
+        let err = add.await.unwrap().unwrap_err();
+        assert_eq!(err.code, "not_found");
+        assert!(
+            !state
+                .config
+                .model()
+                .await
+                .unwrap()
+                .bundles
+                .contains_key("temp-block")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn add_to_bundle_returns_not_found_when_feed_deleted_concurrently() {
+        let (_dir, headless) = headless_state().await;
+        let state = headless.state().clone();
+
+        let (release, barrier) = hold_writer(&state).await;
+
+        let s1 = state.clone();
+        let delete = tokio::spawn(async move {
+            s1.config
+                .apply(EntityKind::Feed, Op::Delete("prov".into()), Actor::ui(None), None)
+                .await
+        });
+        wait_pending(&state, 1).await;
+
+        let s2 = state.clone();
+        let add = tokio::spawn(async move {
+            review_one(
+                &s2,
+                "prov",
+                "prov",
+                &ReviewAction::AddToBundle {
+                    add_to_bundle: "block-common".into(),
+                },
+            )
+            .await
+        });
+        wait_pending(&state, 2).await;
+
+        release.send(()).unwrap();
+        barrier.await.unwrap();
+        delete.await.unwrap().unwrap();
+        let err = add.await.unwrap().unwrap_err();
+        assert_eq!(err.code, "not_found");
+        assert!(
+            !state.config.model().await.unwrap().bundles["block-common"]
+                .feeds
+                .iter()
+                .any(|f| f.feed == "prov")
+        );
+    }
 }

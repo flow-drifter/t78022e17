@@ -66,7 +66,7 @@ export function includesDns(source: BundleFeed) {
 }
 
 export interface DemoBundle {
-  def: BundleDef & { suricata_rules?: boolean; trial_profile?: string };
+  def: BundleDef;
   /** Generation was enabled and no archive is available yet. Later builds keep the previous download. */
   suricataPending?: boolean;
   head: string;

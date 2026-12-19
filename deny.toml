@@ -16,7 +16,7 @@ ignore = []
 
 [licenses]
 # Permissive licences the graph uses. Unusual ones: CDLA-Permissive-2.0 (webpki-roots: Mozilla's
-# CA list, a data licence), BSL-1.0 (xxhash-rust), CC0-1.0 (notify), Unicode-3.0 (ICU4X under idna).
+# CA list, a data licence), BSL-1.0 (xxhash-rust), Unicode-3.0 (ICU4X under idna).
 allow = [
     "MIT",
     "Apache-2.0",
@@ -24,7 +24,6 @@ allow = [
     "ISC",
     "Zlib",
     "Unicode-3.0",
-    "CC0-1.0",
     "CDLA-Permissive-2.0",
     "BSL-1.0",
 ]
@@ -55,7 +54,6 @@ deny = [
         "picket-core",
         "picket-download",
         "picket-edge",
-        "picket-edge-helper",
         "picket-edge-update",
         "picket-lookup",
         "picket-provider-run",
@@ -63,6 +61,7 @@ deny = [
         "picket-schedule",
         "picket-wire",
     ], reason = "#323: host crate; modules use picket-provider-sdk" },
+    { crate = "picket-helper-api", wrappers = ["picket-api", "picket-edge-helper"], reason = "#323: host crate; modules use picket-provider-sdk" },
     { crate = "picket-rules", wrappers = ["picket-bundle", "picket-core", "picket-edge", "picket-provider-run"], reason = "#323: host crate; modules use picket-provider-sdk" },
     { crate = "picket-schedule", wrappers = ["picket-core"], reason = "#323: host crate; modules use picket-provider-sdk" },
     { crate = "picket-core", wrappers = ["picket-core", "picket-provider-run"], reason = "#323: the core application; #324: the runner runs modules on its services" },

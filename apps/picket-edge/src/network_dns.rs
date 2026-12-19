@@ -395,14 +395,19 @@ fn destination_status(fs: &mut FamilyStatus, helper: &HelperConditions, l: &Link
 
 /// The heartbeat's `unifi_networks`.
 pub fn report(edge: &Edge) -> Vec<NetworkStatus> {
-    let active = edge.active();
+    report_in(edge, &edge.active())
+}
+
+/// [`report`] evaluated against a specific [`crate::edge::ActiveState`] so the reported controller
+/// generation always belongs to the same active state as the policy being reported.
+pub fn report_in(edge: &Edge, active: &crate::edge::ActiveState) -> Vec<NetworkStatus> {
     let Some(cfg) = active.config.as_ref() else {
         return Vec::new();
     };
     let st = edge.fw.state.load();
     let generation = edge
         .assignment
-        .held()
+        .held_in(active)
         .map(|h| h.assignment.generation.clone())
         .unwrap_or_default();
     let mut out = status(
@@ -436,12 +441,48 @@ pub fn candidates(cfg: &EdgeConfig, ing: &Ingress, listeners: &[ListenerStatus])
     out
 }
 
+/// The redirect endpoints proven now, and whether every redirected network and family is: its
+/// ingress verified by a fresh read, the helper's last report proving its redirect reaches the
+/// listener the config names now ([`redirect_proven`]) with no port-53 conntrack flush pending,
+/// and that listener answering at its target (`probed`). A port only some networks or families
+/// reach is returned with `false`, keeping previously held ports open until all move.
+pub fn proven_redirects(
+    cfg: &EdgeConfig,
+    ing: &Ingress,
+    helper: &HelperConditions,
+    listeners: &[ListenerStatus],
+    probed: &BTreeSet<SocketAddr>,
+) -> (BTreeSet<SocketAddr>, bool) {
+    let mut endpoints = BTreeSet::new();
+    let mut all = !cfg.dns_cleanup_pending;
+    for p in policies(cfg).filter(|p| p.redirect) {
+        let Ok(l) = ing.verified(&p.network) else {
+            all = false;
+            continue;
+        };
+        for f in p.redirected() {
+            let cov = coverage(helper, &l.interface, *f);
+            match target(cfg, listeners, l, *f) {
+                Some(t)
+                    if probed.contains(&t)
+                        && cov.is_some_and(|d| redirect_proven(cfg, d) && !d.conntrack_pending) =>
+                {
+                    endpoints.insert(t);
+                }
+                _ => all = false,
+            }
+        }
+    }
+    (endpoints, all)
+}
+
 /// How often ingress is re-resolved without a change notice.
 const EVERY: Duration = Duration::from_secs(10);
 
-/// Keeps the helper's networks on the current ingress, and the targets redirects may reach probed.
+/// Keeps the helper's networks on the current ingress, probes redirect targets, and retains
+/// previous plain DNS listeners until the helper confirms every redirect has moved off them.
 pub async fn run(edge: Arc<Edge>) -> anyhow::Result<()> {
-    let mut inventory = edge.dns.interfaces.subscribe_complete_inventory();
+    let mut inventory = edge.dns.interfaces.subscribe_changes();
     let mut last_reported = report(&edge);
     let mut next_probe = tokio::time::Instant::now() + EVERY;
     loop {
@@ -453,7 +494,7 @@ pub async fn run(edge: Arc<Edge>) -> anyhow::Result<()> {
             () = edge.fw.status_changed.notified() => {}
             r = inventory.changed() => {
                 if r.is_err() {
-                    inventory = edge.dns.interfaces.subscribe_complete_inventory();
+                    inventory = edge.dns.interfaces.subscribe_changes();
                 }
                 probed = true;
             }
@@ -463,6 +504,7 @@ pub async fn run(edge: Arc<Edge>) -> anyhow::Result<()> {
             next_probe = tokio::time::Instant::now() + EVERY;
             n
         } else {
+            sync_handover(&edge, None).await;
             false
         };
         let current = report(&edge);
@@ -472,6 +514,61 @@ pub async fn run(edge: Arc<Edge>) -> anyhow::Result<()> {
                 edge.heartbeat_now.notify_one();
             }
         }
+    }
+}
+
+/// Whether `cfg` still needs previous plain DNS listeners held for redirects or pending rule
+/// removals.
+pub(crate) fn retains_redirect_ports(cfg: &EdgeConfig) -> bool {
+    policies(cfg).any(|p| p.redirect) || cfg.dns_cleanup_pending
+}
+
+/// Synchronises held/retained plain DNS listeners with the active config and helper proof.
+/// When `newly_probed` is provided, those targets are held and persisted before they can be
+/// reported to Core so a second port change before confirmation keeps every reported target open.
+async fn sync_handover(edge: &Edge, newly_probed: Option<&BTreeSet<SocketAddr>>) {
+    let active = edge.active();
+    let Some(cfg) = active.config.as_ref().map(|c| &c.policy) else {
+        return;
+    };
+    if !retains_redirect_ports(cfg) {
+        edge.dns.listeners.clear_held_targets();
+        edge.dns.listeners.release_unheld(edge).await;
+        edge.dns.listeners.persist_retained(edge).await;
+        return;
+    }
+    if let Some(probed) = newly_probed
+        && !probed.is_empty()
+    {
+        edge.dns.listeners.add_held_targets(probed);
+        edge.dns.listeners.persist_retained(edge).await;
+    }
+    let st = edge.fw.state.load();
+    let helper_ready = st.connected
+        && edge.fw.needed()
+        && st.apply_error.is_none()
+        && !st.conditions.helper_disabled
+        && !st.conditions.dns_bypass;
+    if !helper_ready {
+        return;
+    }
+    let listeners = edge.dns.listeners.status();
+    let probed_store = edge.dns.listeners.proven_targets();
+    let effective_probed: &BTreeSet<SocketAddr> = newly_probed.unwrap_or(&probed_store);
+    let (confirmed, all_moved) = proven_redirects(
+        cfg,
+        &edge.fw.ingress(),
+        &st.conditions,
+        &listeners,
+        effective_probed,
+    );
+    if all_moved {
+        edge.dns.listeners.set_confirmed_handover(confirmed);
+        edge.dns.listeners.release_unheld(edge).await;
+        edge.dns.listeners.persist_retained(edge).await;
+    } else if !confirmed.is_empty() {
+        edge.dns.listeners.note_confirmed_targets(&confirmed);
+        edge.dns.listeners.persist_retained(edge).await;
     }
 }
 
@@ -487,8 +584,8 @@ pub async fn step(edge: &Arc<Edge>) {
 
 /// One pass of [`run`]; returns whether `heartbeat_now` was already notified.
 async fn step_inner(edge: &Arc<Edge>) -> bool {
+    let mut updates = edge.dns.interfaces.subscribe_changes();
     refresh_ingress(edge);
-    let mut updates = edge.dns.interfaces.subscribe_complete_inventory();
     let active = edge.active();
     let Some(cfg) = active.config.as_ref().map(|c| &c.policy) else {
         return false;
@@ -497,14 +594,17 @@ async fn step_inner(edge: &Arc<Edge>) -> bool {
     let wanted = candidates(cfg, &edge.fw.ingress(), &edge.dns.listeners.status());
     let mut proven = BTreeSet::new();
     for t in wanted {
-        // A slow probe must not hold up enforcement on a changed link.
+        // A slow probe must not hold up enforcement on a changed or failed link read.
         // Discard incomplete proofs and let the outer subscription restart.
         let answered = tokio::select! {
             _ = updates.changed() => {
                 refresh_ingress(edge);
+                if edge.fw.ingress().stale || !edge.dns.interfaces.available() {
+                    edge.dns.listeners.set_proven_targets(BTreeSet::new());
+                }
                 return false;
             }
-            ok = crate::dns::pipeline::probe_listener(edge,t) => ok,
+            ok = crate::dns::pipeline::probe_listener(edge, t) => ok,
         };
         if answered {
             proven.insert(t);
@@ -512,17 +612,66 @@ async fn step_inner(edge: &Arc<Edge>) -> bool {
             tracing::debug!(target = %t, "the listener doesn't answer there yet");
         }
     }
+    if updates.has_changed().unwrap_or(true) || !edge.dns.interfaces.available() {
+        refresh_ingress(edge);
+        if edge.fw.ingress().stale || !edge.dns.interfaces.available() {
+            edge.dns.listeners.set_proven_targets(BTreeSet::new());
+        }
+        return false;
+    }
     if edge.active().config_version != active.config_version {
         // These proofs are the last config's: probe again for the one in force.
         edge.dns.listeners.probe.notify_one();
         return false;
     }
+    // Hold newly probed targets before advertising them to Core, and release obsolete ports once
+    // every redirect is confirmed on the replacement.
+    sync_handover(edge, Some(&proven)).await;
     if edge.dns.listeners.set_proven_targets(proven) {
-        // Redirects follow the target core knows, and DNS fails until they do.
+        // Redirects follow the target core knows.
         edge.heartbeat_now.notify_one();
         return true;
     }
     false
+}
+
+/// Configured redirect networks that actually have an active redirect (reported by the helper's
+/// `dns_coverage` or tracked as an active managed UniFi NAT rule).
+fn active_redirect_networks<'a>(
+    cfg: &'a EdgeConfig,
+    ing: &Ingress,
+    helper_conditions: &HelperConditions,
+    state: &crate::state::State,
+) -> Vec<&'a str> {
+    let rule_active = |r: &picket_api::unifi_nat::NatRule| {
+        use picket_api::unifi_nat::RuleState;
+        // Conservatively include unresolved creates (`Creating` / `Unknown`) and earlier
+        // generations: a redirect whose POST reply was lost or whose controller was replaced may
+        // still be redirecting client traffic on the gateway.
+        matches!(
+            r.state,
+            RuleState::Owned | RuleState::Creating | RuleState::Unknown
+        )
+    };
+    policies(cfg)
+        .filter(|p| p.redirect)
+        .filter(|p| {
+            let helper_redirect = ing.link(&p.network).is_ok_and(|l| {
+                helper_conditions
+                    .dns_coverage
+                    .iter()
+                    .any(|d| d.interface == l.interface && d.coverage == "redirect")
+            });
+            let nat_redirect = state
+                .applied
+                .controller_nat_rules
+                .values()
+                .chain(state.unifi_nat.values())
+                .any(|r| r.network == p.network && rule_active(r));
+            helper_redirect || nat_redirect
+        })
+        .map(|p| p.network.as_str())
+        .collect()
 }
 
 /// A clean stop: warns when networks' DNS is redirected to this edge by rules Picket manages,
@@ -532,10 +681,10 @@ pub fn warn_stop(edge: &Edge) {
     let Some(cfg) = active.config.as_ref().map(|c| &c.policy) else {
         return;
     };
-    let managed: Vec<&str> = policies(cfg)
-        .filter(|p| p.redirect)
-        .map(|p| p.network.as_str())
-        .collect();
+    let ing = edge.fw.ingress();
+    let fw_state = edge.fw.state.load();
+    let st = edge.state.get();
+    let managed = active_redirect_networks(cfg, &ing, &fw_state.conditions, &st);
     if managed.is_empty() {
         return;
     }
@@ -731,6 +880,7 @@ mod tests {
             family: family.into(),
             coverage: if port.is_some() { "redirect" } else { "missing" }.into(),
             listener: port.map(|port| ListenerTarget { port }),
+            conntrack_pending: false,
             reason: None,
         }
     }
@@ -938,5 +1088,220 @@ mod tests {
             assert!(apply_parts(&c, &ing).1.is_empty(), "{bind}");
             assert!(candidates(&c, &ing, &[bound(bind, bind)]).is_empty(), "{bind}");
         }
+    }
+
+    #[test]
+    fn warn_stop_includes_only_networks_with_active_redirects() {
+        use picket_api::unifi_nat::{Family, NatRule, RuleState};
+        let ing = link10();
+        let c = cfg(
+            vec![
+                pol("n10", true, Ipv6Dns::Reject, FwMode::Off),
+                pol("n20", true, Ipv6Dns::Reject, FwMode::Off),
+                pol("n30", false, Ipv6Dns::Reject, FwMode::Off),
+            ],
+            "[::]:53",
+        );
+        let empty_conds = HelperConditions::default();
+        let mut st = crate::state::State::default();
+        // Configured redirects that were never active (and non-active rule states) are omitted.
+        assert!(active_redirect_networks(&c, &ing, &empty_conds, &st).is_empty());
+        st.applied.controller_nat_rules.insert(
+            "fedcba9876543210".into(),
+            NatRule {
+                marker: "fedcba9876543210".into(),
+                key: "k20-removed".into(),
+                generation: String::new(),
+                edge: "e1".into(),
+                network: "n20".into(),
+                family: Family::Ipv4,
+                rule_id: Some("r-gone".into()),
+                state: RuleState::Removed,
+                remove: false,
+                error: None,
+                at: 1,
+            },
+        );
+        assert!(active_redirect_networks(&c, &ing, &empty_conds, &st).is_empty());
+
+        // Helper reporting `redirect` activates n10; an unresolved `Creating` NAT rule (even
+        // without rule_id or from an earlier generation) conservatively activates n20.
+        let conds = helper(vec![cov("br10", "ipv4", Some(53))]);
+        assert_eq!(active_redirect_networks(&c, &ing, &conds, &st), vec!["n10"]);
+
+        st.unifi_nat.insert(
+            "0123456789abcdef".into(),
+            NatRule {
+                marker: "0123456789abcdef".into(),
+                key: "k20".into(),
+                generation: "old-gen".into(),
+                edge: "e1".into(),
+                network: "n20".into(),
+                family: Family::Ipv4,
+                rule_id: None,
+                state: RuleState::Creating,
+                remove: false,
+                error: None,
+                at: 1,
+            },
+        );
+        assert_eq!(active_redirect_networks(&c, &ing, &empty_conds, &st), vec!["n20"]);
+        assert_eq!(
+            active_redirect_networks(&c, &ing, &conds, &st),
+            vec!["n10", "n20"]
+        );
+    }
+
+    #[tokio::test]
+    async fn report_in_uses_controller_generation_from_the_given_active_state() {
+        use crate::assignment::{Held, Slot};
+        use crate::dns::interfaces::{Interfaces, Table};
+        use crate::service::{Options, Tuning, start};
+        use picket_api::unifi::{Assignment, AssignmentLease};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("edge.json");
+        let data_dir = dir.path().join("data");
+        let run_dir = dir.path().join("run");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::write(&cfg_path, b"{}").unwrap();
+
+        let ifs = Interfaces::simulated(Table::default());
+        let tuning = Tuning {
+            interfaces: Some(Arc::clone(&ifs)),
+            ..Default::default()
+        };
+        let r = start(
+            Options {
+                config: Some(cfg_path),
+                data_dir: Some(data_dir),
+                runtime_dir: run_dir,
+            },
+            tuning,
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        let mk_active = |gen_id: &str| {
+            let a = Assignment {
+                generation: gen_id.into(),
+                ..Default::default()
+            };
+            let now = jiff::Timestamp::now().as_second();
+            let slot = Arc::new(Slot::new(Some(Arc::new(Held {
+                lease: AssignmentLease {
+                    id: format!("asgn-{gen_id}"),
+                    read_id: Some(format!("read-{gen_id}")),
+                    observed_at: now,
+                    expires_at: now + 3600,
+                },
+                assignment: Arc::new(a),
+                paired: crate::assignment::Paired {
+                    config: None,
+                    next: None,
+                },
+                boot_expires: None,
+            }))));
+            let desired = crate::desired::Desired {
+                policy: Arc::new(cfg(
+                    vec![pol("n10", true, Ipv6Dns::Reject, FwMode::Off)],
+                    "[::]:53",
+                )),
+                ..Default::default()
+            };
+            Arc::new(crate::edge::ActiveState {
+                config: Some(Arc::new(desired)),
+                assignment: Some(slot),
+                ..Default::default()
+            })
+        };
+
+        let first = mk_active("gen-1");
+        r.edge.publish_active(first);
+        let old_active = r.edge.active();
+        // Publish a second active state with generation gen-2.
+        let second = mk_active("gen-2");
+        r.edge.publish_active(second);
+
+        let old_rows = report_in(&r.edge, &old_active);
+        assert_eq!(old_rows.len(), 1);
+        assert_eq!(
+            old_rows[0].generation, "gen-1",
+            "report_in must read controller generation from the active state being reported"
+        );
+        let new_rows = report(&r.edge);
+        assert_eq!(new_rows.len(), 1);
+        assert_eq!(new_rows[0].generation, "gen-2");
+        r.shutdown().await;
+    }
+
+    #[test]
+    fn proven_redirects_wait_for_all_families_conntrack_flush_and_cleanup() {
+        let ing = link10();
+        let l = [bound("[::]:5353", "[::]:5353")];
+        let t4: SocketAddr = "192.168.10.1:5353".parse().unwrap();
+        let t6: SocketAddr = "[fd10::1]:5353".parse().unwrap();
+        let probed = BTreeSet::from([t4, t6]);
+
+        let c = cfg(
+            vec![pol("n10", true, Ipv6Dns::Redirect, FwMode::Off)],
+            "[::]:5353",
+        );
+        // Only IPv4 moved to 5353, IPv6 still on 53 -> not all moved.
+        let partial = helper(vec![
+            cov("br10", "ipv4", Some(5353)),
+            cov("br10", "ipv6", Some(53)),
+        ]);
+        assert_eq!(
+            proven_redirects(&c, &ing, &partial, &l, &probed),
+            (BTreeSet::from([t4]), false)
+        );
+
+        // Both moved to 5353, but IPv4 conntrack flush still pending -> not all moved.
+        let ct_pending = helper(vec![
+            DnsCoverage {
+                conntrack_pending: true,
+                ..cov("br10", "ipv4", Some(5353))
+            },
+            cov("br10", "ipv6", Some(5353)),
+        ]);
+        assert_eq!(
+            proven_redirects(&c, &ing, &ct_pending, &l, &probed),
+            (BTreeSet::from([t6]), false)
+        );
+
+        // Both moved and flushed -> all moved.
+        let both = helper(vec![
+            cov("br10", "ipv4", Some(5353)),
+            cov("br10", "ipv6", Some(5353)),
+        ]);
+        assert_eq!(
+            proven_redirects(&c, &ing, &both, &l, &probed),
+            (probed.clone(), true)
+        );
+
+        // Cleanup pending for a removed network holds release until cleared.
+        let mut pending = c.clone();
+        pending.dns_cleanup_pending = true;
+        assert_eq!(
+            proven_redirects(&pending, &ing, &both, &l, &probed),
+            (probed.clone(), false)
+        );
+
+        // With IPv6 rejected on a dual-stack listener, moving IPv4 alone completes handover.
+        let reject_v6 = cfg(vec![pol("n10", true, Ipv6Dns::Reject, FwMode::Off)], "[::]:5353");
+        let h_reject = helper(vec![
+            cov("br10", "ipv4", Some(5353)),
+            DnsCoverage {
+                coverage: "reject".into(),
+                ..cov("br10", "ipv6", None)
+            },
+        ]);
+        assert_eq!(
+            proven_redirects(&reject_v6, &ing, &h_reject, &l, &BTreeSet::from([t4])),
+            (BTreeSet::from([t4]), true)
+        );
     }
 }
