@@ -6716,41 +6716,7 @@ impl BundleManager {
                     true
                 } else if self.place_hot_files(edge, &dir).await.is_ok() {
                     edge.blocking(move |mgr, storage| {
-                        // The SSD can fail while files are placed or this job is queued.
-                        if !storage.ssd_passing() {
-                            return false;
-                        }
-                        let mut r = mgr.record();
-                        if let Some(there) = Record::load(&dir) {
-                            merge_configs(&mut r, there);
-                        }
-                        if let Err(e) = save_if_changed(&r, &dir) {
-                            tracing::warn!("writing {}/active.json: {}", dir.display(), crate::diag::cap(e));
-                            storage.recheck();
-                            return false;
-                        }
-                        if !storage.ssd_passing() {
-                            return false;
-                        }
-                        *mgr.lock_record() = r;
-                        if need_cleanup {
-                            if let Err(e) = std::fs::remove_dir_all(&emmc)
-                                && e.kind() != std::io::ErrorKind::NotFound
-                            {
-                                mgr.emmc_cleanup_pending.store(true, Relaxed);
-                                tracing::warn!(
-                                    "removing {}: {}; leaving bundle placement pending",
-                                    emmc.display(),
-                                    crate::diag::cap(e)
-                                );
-                                storage.recheck();
-                                return false;
-                            }
-                            mgr.emmc_cleanup_pending.store(false, Relaxed);
-                            storage.recount();
-                        }
-                        mgr.placed_lock().complete = true;
-                        true
+                        mgr.finish_ssd_move(storage, &dir, need_cleanup.then_some(emmc.as_path()))
                     })
                     .await
                     .unwrap_or_else(|e| {
@@ -6789,6 +6755,45 @@ impl BundleManager {
             }
         };
         self.placement_pending.store(!done, Relaxed);
+    }
+
+    /// Commit the SSD record and retire the eMMC copy in the same blocking job.
+    fn finish_ssd_move(&self, storage: &Storage, dir: &Path, cleanup: Option<&Path>) -> bool {
+        // The SSD can fail while files are placed or this job is queued.
+        if !storage.ssd_passing() {
+            return false;
+        }
+        let mut r = self.record();
+        if let Some(there) = Record::load(dir) {
+            merge_configs(&mut r, there);
+        }
+        if let Err(e) = save_if_changed(&r, dir) {
+            tracing::warn!("writing {}/active.json: {}", dir.display(), crate::diag::cap(e));
+            storage.recheck();
+            return false;
+        }
+        if !storage.ssd_passing() {
+            return false;
+        }
+        *self.lock_record() = r;
+        if let Some(emmc) = cleanup {
+            if let Err(e) = std::fs::remove_dir_all(emmc)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                self.emmc_cleanup_pending.store(true, Relaxed);
+                tracing::warn!(
+                    "removing {}: {}; leaving bundle placement pending",
+                    emmc.display(),
+                    crate::diag::cap(e)
+                );
+                storage.recheck();
+                return false;
+            }
+            self.emmc_cleanup_pending.store(false, Relaxed);
+            storage.recount();
+        }
+        self.placed_lock().complete = true;
+        true
     }
 
     fn placed_lock(&self) -> std::sync::MutexGuard<'_, Placed> {
