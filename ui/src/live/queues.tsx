@@ -4,7 +4,7 @@ import { StaleEntity, errorMessage } from "@/api/errors";
 import { useOpenAlerts } from "@/api/queries/alerts";
 import { useReferences, useSecrets, useSqsQueueStatus } from "@/api/queries/core";
 import { useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries/entities";
-import type { Alert, SqsQueueDef } from "@/api/types";
+import type { Alert, QueueStatus, SqsQueueDef } from "@/api/types";
 import { isSlug, slugFromName } from "@/lib/ids";
 import { secretNameOf, secretReference } from "@/lib/secret-refs";
 import { escapeControl } from "@/lib/text";
@@ -21,6 +21,7 @@ import {
   State,
   editMark,
   type Dependency,
+  type FactRow,
 } from "../../console/primitives";
 import { CREATE_ID, fmt, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { relativeTime } from "../../console/time";
@@ -483,6 +484,243 @@ function QueueForm({
   );
 }
 
+interface ActiveFailureSummary {
+  kind: "both" | "receive" | "delete" | "alert";
+  label: string;
+  description: string;
+}
+
+interface QueueActivitySummary {
+  badgeLabel: string;
+  badgeTone: "green" | "amber" | "red" | "gray";
+  badgeAttention?: boolean;
+  activityLabel: string;
+  skippedReason?: string;
+  receiveFailingSince?: string;
+  deleteFailingSince?: string;
+  activeFailure?: ActiveFailureSummary;
+  lastError?: string;
+  lastErrorAt?: string;
+}
+
+function activeFailureSummary(
+  receiveFailingSince: string | undefined,
+  deleteFailingSince: string | undefined,
+  alert: boolean,
+): ActiveFailureSummary | undefined {
+  if (receiveFailingSince && deleteFailingSince) {
+    return {
+      kind: "both",
+      label: "Receive and delete failing",
+      description: "SQS receive and delete requests are currently failing.",
+    };
+  }
+  if (receiveFailingSince) {
+    return {
+      kind: "receive",
+      label: "Receive failing",
+      description: "SQS receive requests are currently failing.",
+    };
+  }
+  if (deleteFailingSince) {
+    return {
+      kind: "delete",
+      label: "Delete failing",
+      description: "SQS message deletes are currently failing.",
+    };
+  }
+  if (alert) {
+    return {
+      kind: "alert",
+      label: "Polling failing",
+      description: "An active SQS queue failure alert is open.",
+    };
+  }
+  return undefined;
+}
+
+function trimmedText(value: string | null | undefined): string | undefined {
+  return value?.trim() || undefined;
+}
+
+function describePolledQueueActivity(
+  status: QueueStatus,
+  lastError: string | undefined,
+  lastErrorAt: string | undefined,
+): QueueActivitySummary {
+  const skippedReason = trimmedText(status.skipped_reason);
+  const receiveFailingSince = trimmedText(status.receive_failing_since);
+  const deleteFailingSince = trimmedText(status.delete_failing_since);
+  const activeFailure = activeFailureSummary(receiveFailingSince, deleteFailingSince, status.alert);
+  const problemTone = status.alert ? "red" : "amber";
+  const badgeAttention = status.alert || undefined;
+
+  if (skippedReason) {
+    const detail = activeFailure ? `; ${activeFailure.label.toLowerCase()}` : "";
+    return {
+      badgeLabel: "Polling skipped",
+      badgeTone: problemTone,
+      badgeAttention,
+      activityLabel: `Polling skipped (no usable route${detail})`,
+      skippedReason,
+      receiveFailingSince,
+      deleteFailingSince,
+      activeFailure,
+      lastError,
+      lastErrorAt,
+    };
+  }
+
+  if (activeFailure) {
+    return {
+      badgeLabel: activeFailure.kind === "both" ? "Failing" : activeFailure.label,
+      badgeTone: problemTone,
+      badgeAttention,
+      activityLabel: activeFailure.label,
+      receiveFailingSince,
+      deleteFailingSince,
+      activeFailure,
+      lastError,
+      lastErrorAt,
+    };
+  }
+
+  return {
+    badgeLabel: "Polling",
+    badgeTone: "green",
+    activityLabel: "Polling",
+    lastError,
+    lastErrorAt,
+  };
+}
+
+function describeQueueActivity(
+  status: QueueStatus | undefined,
+  isError: boolean,
+): QueueActivitySummary {
+  if (!status) {
+    return isError
+      ? { badgeLabel: "Status unavailable", badgeTone: "amber", activityLabel: "Status unavailable" }
+      : { badgeLabel: "Loading status…", badgeTone: "gray", activityLabel: "Loading status…" };
+  }
+
+  const lastError = trimmedText(status.last_error);
+  const lastErrorAt = trimmedText(status.last_error_at);
+
+  if (!status.polled) {
+    return {
+      badgeLabel: "Idle",
+      badgeTone: "gray",
+      activityLabel:
+        status.subscribers.length > 0 ? "Idle (no enabled subscribers)" : "Idle (no subscribers)",
+      lastError,
+      lastErrorAt,
+    };
+  }
+
+  return describePolledQueueActivity(status, lastError, lastErrorAt);
+}
+
+function buildQueueActivityRows(status: QueueStatus, activity: QueueActivitySummary): FactRow[] {
+  const waitingForPoll = status.polled && !activity.skippedReason && !activity.receiveFailingSince && !status.alert;
+  const emptyPollLabel = waitingForPoll ? "Waiting" : "None";
+  return [
+    { label: "State", value: activity.activityLabel },
+    ...(activity.receiveFailingSince
+      ? [{ label: "Receive failing since", value: relativeTime(activity.receiveFailingSince) }]
+      : []),
+    ...(activity.deleteFailingSince
+      ? [{ label: "Delete failing since", value: relativeTime(activity.deleteFailingSince) }]
+      : []),
+    {
+      label: "Last poll",
+      value: status.last_receive_at ? relativeTime(status.last_receive_at) : emptyPollLabel,
+    },
+    { label: "Last message", value: status.last_message_at ? relativeTime(status.last_message_at) : "None" },
+    { label: "Received", value: fmt(status.received) },
+    { label: "Matched", value: fmt(status.matched) },
+    { label: "Unmatched", value: fmt(status.unmatched) },
+    ...(status.unreadable > 0 ? [{ label: "Unreadable", value: fmt(status.unreadable) }] : []),
+    ...(activity.lastError && !activity.activeFailure
+      ? [
+          {
+            label: "Previous error",
+            value: (
+              <>
+                {escapeControl(activity.lastError)}
+                {activity.lastErrorAt && <> · {relativeTime(activity.lastErrorAt)}</>}
+              </>
+            ),
+          },
+        ]
+      : []),
+  ];
+}
+
+function QueueActivitySection({
+  status,
+  activity,
+  isError,
+  error,
+  onRetry,
+}: Readonly<{
+  status: QueueStatus | undefined;
+  activity: QueueActivitySummary;
+  isError: boolean;
+  error: unknown;
+  onRetry: () => void;
+}>) {
+  const retryButton = (
+    <button type="button" className="text-link" onClick={onRetry}>
+      Retry
+    </button>
+  );
+
+  return (
+    <Section title="Queue activity">
+      {!status &&
+        (isError ? (
+          <Note severity="warning" title="Could not load queue activity" action={retryButton}>
+            <p>{errorMessage(error)}</p>
+          </Note>
+        ) : (
+          <p>Loading queue status…</p>
+        ))}
+      {status && (
+        <>
+          {isError && (
+            <Note severity="warning" title="Could not refresh queue activity" action={retryButton}>
+              <p>{errorMessage(error)}</p>
+              <p>Showing the last read status.</p>
+            </Note>
+          )}
+          {activity.skippedReason && (
+            <Note severity="warning" title="Polling skipped">
+              <p>Core is skipping receives because no usable route is available.</p>
+              <p>{escapeControl(activity.skippedReason)}</p>
+            </Note>
+          )}
+          {activity.activeFailure && (
+            <Note severity={status.alert ? "critical" : "warning"} title={activity.activeFailure.label}>
+              <p>{activity.activeFailure.description}</p>
+              {activity.lastError && (
+                <p>
+                  Last error: {escapeControl(activity.lastError)}
+                  {activity.lastErrorAt && <> · {relativeTime(activity.lastErrorAt)}</>}
+                </p>
+              )}
+            </Note>
+          )}
+          <FactList rows={buildQueueActivityRows(status, activity)} />
+          {status.last_unreadable && (
+            <p>Last unreadable message · {escapeControl(status.last_unreadable)}</p>
+          )}
+        </>
+      )}
+    </Section>
+  );
+}
+
 export function LiveQueueInspector({
   queueId,
   tab,
@@ -553,53 +791,26 @@ export function LiveQueueInspector({
       );
     }
 
+    const activity = describeQueueActivity(status, statusQuery.isError);
+
     const overview = (
       <>
         <Identity icon={<Inbox size={22} />} title={escapeControl(queue.name || queue.id)}>
-          <State tone={status?.polled ? "green" : "gray"}>{status?.polled ? "Polling" : "Idle"}</State>
+          <State tone={activity.badgeTone} attention={activity.badgeAttention}>
+            {activity.badgeLabel}
+          </State>
+          {statusQuery.isError && status && <State tone="amber">Refresh failed</State>}
         </Identity>
 
         <ResourceAlertsSection alerts={matchingAlerts} go={go} title="Queue alerts" />
 
-        <Section title="Queue activity">
-          {statusQuery.isPending && !status && <p>Loading queue status…</p>}
-          {statusQuery.isError && !status && (
-            <Note
-              severity="warning"
-              title="Could not load queue activity"
-              action={
-                <button type="button" className="text-link" onClick={() => void statusQuery.refetch()}>
-                  Retry
-                </button>
-              }
-            >
-              <p>{errorMessage(statusQuery.error)}</p>
-            </Note>
-          )}
-          {status && (
-            <>
-              {status.last_error && (
-                <Note severity="warning" title="Last poll error">
-                  <p>{escapeControl(status.last_error)}</p>
-                </Note>
-              )}
-              <FactList
-                rows={[
-                  { label: "State", value: status.polled ? "Polling" : "Idle (no enabled subscribers)" },
-                  { label: "Last poll", value: status.last_receive_at ? relativeTime(status.last_receive_at) : "Waiting" },
-                  { label: "Last message", value: status.last_message_at ? relativeTime(status.last_message_at) : "None" },
-                  { label: "Received", value: fmt(status.received) },
-                  { label: "Matched", value: fmt(status.matched) },
-                  { label: "Unmatched", value: fmt(status.unmatched) },
-                  ...(status.unreadable > 0 ? [{ label: "Unreadable", value: fmt(status.unreadable) }] : []),
-                ]}
-              />
-              {status.last_unreadable && (
-                <p>Last unreadable message · {escapeControl(status.last_unreadable)}</p>
-              )}
-            </>
-          )}
-        </Section>
+        <QueueActivitySection
+          status={status}
+          activity={activity}
+          isError={statusQuery.isError}
+          error={statusQuery.error}
+          onRetry={() => void statusQuery.refetch()}
+        />
 
         <Section title="Queue details">
           <FactList
