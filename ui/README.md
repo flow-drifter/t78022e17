@@ -6,6 +6,8 @@ using the generated UI API contract (`src/api/`). The standalone demo (`npm run 
 simulator in `demo/` and shares the same shell and UI primitives. Build-time isolation checks keep
 demo fixtures, simulated accounts, and demo controls out of `ui/dist`.
 
+See the [live parity audit](console/LIVE-PARITY.md) for the status of each former screen and its tests.
+
 ## Commands
 
 Use the Node version pinned in the repository's `.node-version`. Run these commands in `ui`.
