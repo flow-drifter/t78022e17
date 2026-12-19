@@ -194,16 +194,21 @@ pub fn set_provider(tx: &Transaction<'_>, state: &Value, ok_at: Timestamp) -> Re
     Ok(())
 }
 
-/// Records that a check starting at `started` finished, clearing any pending SQS nudge that had
-/// already been recorded when the check began (`seen_nudge_seq`). A nudge that arrived while the
-/// check ran bumped `nudge_seq` and stays pending.
-pub fn finish_check(tx: &Transaction<'_>, started: Timestamp, seen_nudge_seq: i64) -> Result<()> {
+/// Records that a check starting at `started` finished. When `clear_nudge` is true, clears any
+/// pending SQS nudge that had already been recorded when the check began (`seen_nudge_seq`); a
+/// nudge that arrived while the check ran bumped `nudge_seq` and stays pending.
+pub fn finish_check(
+    tx: &Transaction<'_>,
+    started: Timestamp,
+    seen_nudge_seq: i64,
+    clear_nudge: bool,
+) -> Result<()> {
     tx.execute(
         "UPDATE provider
          SET last_check_at = ?1,
-             nudged_at = CASE WHEN nudge_seq = ?2 THEN NULL ELSE nudged_at END
+             nudged_at = CASE WHEN ?3 AND nudge_seq = ?2 THEN NULL ELSE nudged_at END
          WHERE id = 1",
-        params![ts(started), seen_nudge_seq],
+        params![ts(started), seen_nudge_seq, clear_nudge],
     )?;
     Ok(())
 }

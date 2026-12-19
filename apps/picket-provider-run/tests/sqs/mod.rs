@@ -1152,3 +1152,242 @@ async fn sqs_validation_proxy_and_interval_collect() {
     assert!(!out.contains("sqs route:"), "{out}");
     assert!(out.contains("response: changed, 3 lines (1 new)"), "{out}");
 }
+
+/// Covers the subtle concurrency and lifecycle edges:
+/// 1. A matching message received while a check is in flight survives check completion (`nudge_seq`),
+///    even without wall-clock advancement, and triggers a follow-up check after `min_interval`.
+/// 2. A server `429 Retry-After` cooldown holds back a pending SQS nudge past `min_interval`.
+/// 3. Shutdown interrupting a check mid-flight preserves the pending SQS nudge without recording
+///    a bogus failure.
+/// 4. Moving the provider's location resets `nudged_at` and runs a fresh check.
+#[tokio::test(flavor = "multi_thread")]
+async fn sqs_mid_check_nudge_cooldown_mid_check_shutdown_and_location_move() {
+    type Gate = (oneshot::Sender<()>, CancellationToken);
+    type ReceiveGate = (oneshot::Sender<()>, CancellationToken, String);
+    let q = Arc::new(Mutex::new(TestQueue::default()));
+    let body: Body = Arc::new(Mutex::new(("m1.example\n".into(), "\"1\"".into())));
+    let list_gate: Arc<Mutex<Option<Gate>>> = Arc::new(Mutex::new(None));
+    let receive_gate: Arc<Mutex<Option<ReceiveGate>>> = Arc::new(Mutex::new(None));
+    let rate_limit_secs: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
+
+    let (q2, body2, list_gate2, receive_gate2, rl2) = (
+        Arc::clone(&q),
+        Arc::clone(&body),
+        Arc::clone(&list_gate),
+        Arc::clone(&receive_gate),
+        Arc::clone(&rate_limit_secs),
+    );
+    let srv = TestServer::start(&[SQS_HOST, LISTS_HOST], move |seen: &Seen| {
+        if seen.host == SQS_HOST {
+            if seen.header("x-amz-target") == Some("AmazonSQS.ReceiveMessage")
+                && let Some((reached, release, msg_body)) = receive_gate2.lock().unwrap().take()
+            {
+                let _ = reached.send(());
+                let chunk = bytes::Bytes::from(
+                    json!({"Messages": [{
+                        "MessageId": "m-mid-check",
+                        "ReceiptHandle": "rh-m-mid-check-1",
+                        "MD5OfBody": "x",
+                        "Body": msg_body
+                    }]})
+                    .to_string(),
+                );
+                return Reply {
+                    status: 200,
+                    headers: vec![("content-type".into(), "application/x-amz-json-1.0".into())],
+                    body: ReplyBody::Gated { chunk, release },
+                };
+            }
+            let mut guard = q2.lock().unwrap();
+            return handle_sqs(&mut guard, seen);
+        }
+        if let Some(secs) = rl2.lock().unwrap().take() {
+            return Reply::status(429).header("retry-after", &secs.to_string());
+        }
+        if let Some((reached, release)) = list_gate2.lock().unwrap().take() {
+            let _ = reached.send(());
+            let (text, etag) = body2.lock().unwrap().clone();
+            return Reply {
+                status: 200,
+                headers: vec![
+                    ("content-type".into(), "text/plain".into()),
+                    ("etag".into(), etag),
+                ],
+                body: ReplyBody::Gated {
+                    chunk: bytes::Bytes::from(text),
+                    release,
+                },
+            };
+        }
+        let (text, etag) = body2.lock().unwrap().clone();
+        if seen.header("if-none-match") == Some(etag.as_str()) {
+            return Reply::status(304).header("etag", &etag);
+        }
+        Reply::ok(text).header("etag", &etag)
+    })
+    .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("x.sqlite");
+    q.lock().unwrap().db = Some(db.clone());
+    let cfg = write_json(dir.path(), "cfg.json", &base_sqs_cfg(json!([]), "2m", "1h"));
+    let collect_args = ["collect", "--module", "http", "--config", s(&cfg), "--db", s(&db)];
+
+    let time = ManualTime::new();
+    let proc = spawn_collect(
+        runner_with_time(&srv, modules(), &sqs_env(), time.clone()),
+        &collect_args,
+    );
+    wait_until("initial check", || run_count(&db) == 1).await;
+
+    // 1. Hold an SQS ReceiveMessage in flight, then start backstop check #2 and hold its HTTP
+    // response. Release the SQS message WHILE check #2 is in flight (with `ManualTime` frozen),
+    // then let check #2 finish: `nudge_seq` must preserve the mid-check nudge.
+    let release_receive = CancellationToken::new();
+    let (recv_in_flight_tx, recv_in_flight_rx) = oneshot::channel();
+    *receive_gate.lock().unwrap() = Some((
+        recv_in_flight_tx,
+        release_receive.clone(),
+        r#"{"mid": true}"#.to_owned(),
+    ));
+    tokio::time::timeout(Duration::from_secs(15), recv_in_flight_rx)
+        .await
+        .expect("timed out waiting for in-flight ReceiveMessage")
+        .unwrap();
+
+    *body.lock().unwrap() = ("m1.example\nm2.example\n".into(), "\"2\"".into());
+    let release_list = CancellationToken::new();
+    let (check_in_flight_tx, check_in_flight_rx) = oneshot::channel();
+    *list_gate.lock().unwrap() = Some((check_in_flight_tx, release_list.clone()));
+    time.advance(Duration::from_secs(60 * 60));
+    tokio::time::timeout(Duration::from_secs(15), check_in_flight_rx)
+        .await
+        .expect("timed out waiting for check #2 in flight")
+        .unwrap();
+
+    // Deliver the matching SQS message while check #2 is still running (same frozen timestamp).
+    release_receive.cancel();
+    wait_until("mid-check message deleted and nudged", || {
+        q.lock().unwrap().deleted.iter().any(|r| r == "rh-m-mid-check-1") && has_nudge(&db)
+    })
+    .await;
+
+    // Now let check #2 finish: it must NOT clear the mid-check nudge.
+    *body.lock().unwrap() = ("m1.example\nm2.example\nm3.example\n".into(), "\"3\"".into());
+    release_list.cancel();
+    wait_until("check #2 finished", || run_count(&db) == 2).await;
+    assert!(
+        has_nudge(&db),
+        "a nudge committed during a check must survive check completion"
+    );
+
+    // Advance past `min_interval` (2m): follow-up check #3 runs and clears the nudge.
+    time.advance(Duration::from_secs(2 * 60));
+    wait_until("follow-up check #3", || run_count(&db) == 3 && !has_nudge(&db)).await;
+
+    // 2. HTTP 429 Retry-After (5m > 2m min_interval) holds back a pending SQS nudge.
+    *rate_limit_secs.lock().unwrap() = Some(300);
+    q.lock().unwrap().push("m-rl", r#"{"rl": true}"#);
+    wait_until("m-rl deleted", || {
+        q.lock()
+            .unwrap()
+            .deleted
+            .iter()
+            .any(|r| r.starts_with("rh-m-rl-"))
+    })
+    .await;
+    time.advance(Duration::from_secs(2 * 60));
+    wait_until("rate-limited check #4", || run_count(&db) == 4 && !has_nudge(&db)).await;
+
+    *body.lock().unwrap() = (
+        "m1.example\nm2.example\nm3.example\nm4.example\n".into(),
+        "\"4\"".into(),
+    );
+    q.lock().unwrap().push("m-after-rl", r#"{"after_rl": true}"#);
+    wait_until("m-after-rl deleted", || {
+        q.lock()
+            .unwrap()
+            .deleted
+            .iter()
+            .any(|r| r.starts_with("rh-m-after-rl-"))
+    })
+    .await;
+    assert!(has_nudge(&db));
+    // 3m > 2m min_interval, but still inside the 5m Retry-After cooldown.
+    time.advance(Duration::from_secs(3 * 60));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(run_count(&db), 4, "Retry-After cooldown must hold back SQS nudge");
+
+    // Reaching 5m lets check #5 run.
+    time.advance(Duration::from_secs(2 * 60));
+    wait_until("post-cooldown check #5", || {
+        run_count(&db) == 5 && !has_nudge(&db)
+    })
+    .await;
+
+    // 3. Shutdown interrupting a check mid-flight preserves the pending nudge without recording a
+    // bogus failure.
+    q.lock().unwrap().push("m-shutdown", r#"{"shutdown": true}"#);
+    wait_until("m-shutdown deleted", || {
+        q.lock()
+            .unwrap()
+            .deleted
+            .iter()
+            .any(|r| r.starts_with("rh-m-shutdown-"))
+    })
+    .await;
+    let release_cancel_list = CancellationToken::new();
+    let (cancel_in_flight_tx, cancel_in_flight_rx) = oneshot::channel();
+    *list_gate.lock().unwrap() = Some((cancel_in_flight_tx, release_cancel_list.clone()));
+    time.advance(Duration::from_secs(2 * 60));
+    tokio::time::timeout(Duration::from_secs(15), cancel_in_flight_rx)
+        .await
+        .expect("timed out waiting for check #6 in flight")
+        .unwrap();
+
+    proc.stop().await;
+    release_cancel_list.cancel();
+    assert!(
+        has_nudge(&db),
+        "shutdown during an in-flight check must keep the pending nudge"
+    );
+    assert_eq!(run_count(&db), 5, "aborted check must not record a failed run");
+
+    // 4. Moving the provider's location resets `nudged_at` and runs a fresh check immediately.
+    let moved_cfg = write_json(
+        dir.path(),
+        "moved.json",
+        &json!({
+            "config": {"url": format!("https://{LISTS_HOST}/other-list.txt")},
+            "files": [{"file": "response", "format": "plain"}],
+            "sqs": {
+                "queue_url": TEST_QUEUE_URL,
+                "access_key_id": "${secret:aws_id}",
+                "secret_access_key": "${secret:aws_key}",
+                "min_interval": "2m",
+                "backstop": "1h"
+            }
+        }),
+    );
+    let proc = spawn_collect(
+        runner_with_time(&srv, modules(), &sqs_env(), time.clone()),
+        &[
+            "collect",
+            "--module",
+            "http",
+            "--config",
+            s(&moved_cfg),
+            "--db",
+            s(&db),
+        ],
+    );
+    wait_until("fresh check after location move", || {
+        run_count(&db) == 6 && !has_nudge(&db)
+    })
+    .await;
+    let out = proc.stop().await;
+    assert!(
+        out.contains("the provider's location changed: its state starts afresh"),
+        "{out}"
+    );
+}
