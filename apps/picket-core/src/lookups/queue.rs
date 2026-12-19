@@ -1415,10 +1415,16 @@ async fn process_group(
             .db
             .read(move |c| Ok::<_, anyhow::Error>(store::current_generation(c, &pid)?))
     })
-    .await?;
-    let moved = row_gen.as_deref() != Some(p.cache_generation.as_str())
-        || group.client.generation().as_ref() != p.cache_generation.as_str();
-    if moved || !state.clock.synced() {
+    .await;
+    let moved = row_gen.as_ref().is_ok_and(|generation| {
+        generation.as_deref() != Some(p.cache_generation.as_str())
+            || group.client.generation().as_ref() != p.cache_generation.as_str()
+    });
+    if row_gen.is_err() || moved || !state.clock.synced() {
+        // Shutdown can interrupt storage retries. Still attempt every unused refund.
+        if let Err(e) = row_gen {
+            error = Some(e);
+        }
         for row in ready {
             let mut outcome = if moved && state.clock.synced() {
                 Outcome::reload(state.lookups.now())
@@ -1426,10 +1432,13 @@ async fn process_group(
                 Outcome::default()
             };
             outcome.release_recheck = row.reserved;
-            retry_commit(state, slot, || {
+            if let Err(e) = retry_commit(state, slot, || {
                 finish(state, provider, &row.name, &row.snapshot, outcome.clone())
             })
-            .await?;
+            .await
+            {
+                error.get_or_insert(e);
+            }
         }
         return error.map_or(Ok(()), Err);
     }
