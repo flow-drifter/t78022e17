@@ -674,13 +674,14 @@ prepare_guard_release() (
 	output_dir=$2
 	guard_dir=${GUARD_TARGET_DIR:-$(unifi_guard_target_dir)}
 	release_dir="$output_dir/picket-unifi-guard-$release_version-aarch64"
-	mkdir -p -m 0755 "$release_dir" || return 1
+	mkdir -p "$release_dir" || return 1
+	chmod 0755 "$release_dir" || return 1
 	if [ -n "${strip_tool:-}" ]; then
 		gstrip=$strip_tool
 	elif [ "$host_arch" = aarch64 ]; then
-		gstrip=strip
+		gstrip="strip"
 	else
-		gstrip=aarch64-linux-gnu-strip
+		gstrip="aarch64-linux-gnu-strip"
 	fi
 	"$gstrip" --strip-all -o "$release_dir/picket-unifi-guard" "$guard_dir/picket-unifi-guard" || return 1
 	chmod 0755 "$release_dir/picket-unifi-guard" || return 1
