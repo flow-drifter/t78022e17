@@ -16701,6 +16701,13 @@
           "edge": {
             "type": "string"
           },
+          "id": {
+            "description": "Controller object ID of the client or device, when present in the snapshot.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "kind": {
             "$ref": "#/components/schemas/GroupKind",
             "description": "`client_group`: a client; `device_tag`: a UniFi device."

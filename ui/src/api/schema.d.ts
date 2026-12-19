@@ -7572,6 +7572,10 @@ export type ProfileLookupScopes = {
 export type ProfileMember = {
     edge: string;
     /**
+     * Controller object ID of the client or device, when present in the snapshot.
+     */
+    id?: string | null;
+    /**
      * `client_group`: a client; `device_tag`: a UniFi device.
      */
     kind: GroupKind;

@@ -1595,7 +1595,7 @@ async fn every_profile_gets_its_groups_and_tags_and_a_deleted_one_loses_them() {
     assert!(objects.iter().all(|o| o["state"] == "ready"), "{usage}");
     assert_eq!(
         usage[0]["members"],
-        json!([{"edge": e1.id, "kind": "client_group", "role": "profile", "mac": MAC1, "name": "Emma"}])
+        json!([{"edge": e1.id, "kind": "client_group", "role": "profile", "mac": MAC1, "id": "c-1", "name": "Emma"}])
     );
 
     // Editing a profile's DNS name keeps its UniFi objects and members on its internal id and
@@ -4709,5 +4709,79 @@ async fn write_view_exposes_generation_and_edge_deletion_exposes_pending_cleanup
                     .any(|n| n["state"] == "cleanup_pending" && n["marker"] == marker)
         }),
         "leftover redirect cleanup must remain exposed after edge deletion: {rows_after}"
+    );
+}
+
+#[tokio::test]
+async fn profile_usage_members_include_controller_ids_across_gateways_with_overlapping_addresses() {
+    let (c, e1, e2) = setup(json!({})).await;
+    connect(&c, &e2, json!({})).await;
+
+    let mut r1 = read("r1", Timestamp::now(), true, "Office Tablet");
+    r1["site"]["clients"] = json!([
+        {"id": "cli-e1", "mac": MAC1, "name": "Office Tablet", "ips": ["192.168.10.20"], "network_id": "lan", "groups": ["g-kids"], "active": true},
+        {"mac": MAC2, "name": "Legacy Printer", "ips": ["192.168.10.30"], "network_id": "lan", "groups": ["g-kids"], "active": true},
+        {"mac": "aa:00:00:00:00:03", "groups": ["g-kids"], "group_only": true}
+    ]);
+    r1["site"]["devices"] = json!([
+        {"id": "gw-e1", "mac": "dd:00:00:00:00:01", "name": "Office Gateway", "type": "udm", "adoption": "adopted", "is_gateway": true, "connected": true, "ips": ["192.168.10.1"]},
+        {"id": "ap-shared", "mac": "dd:00:00:00:00:02", "name": "Office AP", "type": "uap", "adoption": "adopted", "is_gateway": false, "connected": true, "ips": ["192.168.10.2"]}
+    ]);
+    r1["site"]["groups"] = json!([
+        {"id": "g-kids", "name": "Picket:Default:kids", "members": [MAC1, MAC2, "aa:00:00:00:00:03"]}
+    ]);
+    r1["site"]["tags"] = json!([
+        {"id": "t-kids", "name": "Picket:Default:kids", "members": ["dd:00:00:00:00:02"]},
+        {"id": "t-kids-allow", "name": "Picket:Allow:kids", "members": ["dd:00:00:00:00:01"]}
+    ]);
+    let (st, v) = post_read(&c, &e1, &r1).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
+    let mut r2 = read("r2", Timestamp::now(), true, "Cabin Tablet");
+    r2["site"]["clients"] = json!([
+        {"id": "cli-e2", "mac": "bb:00:00:00:00:01", "name": "Cabin Tablet", "ips": ["192.168.10.20"], "network_id": "lan", "groups": ["g-kids-2"], "active": true}
+    ]);
+    r2["site"]["devices"] = json!([
+        {"id": "ap-shared", "mac": "ee:00:00:00:00:02", "name": "Cabin AP", "type": "uap", "adoption": "adopted", "is_gateway": false, "connected": true, "ips": ["192.168.10.2"]}
+    ]);
+    r2["site"]["groups"] = json!([
+        {"id": "g-kids-2", "name": "Picket:Default:kids", "members": ["bb:00:00:00:00:01"]}
+    ]);
+    r2["site"]["tags"] = json!([
+        {"id": "t-kids-2", "name": "Picket:Default:kids", "members": ["ee:00:00:00:00:02"]}
+    ]);
+    let (st, v) = post_read(&c, &e2, &r2).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
+    let (st, usage) = get(&c, "/unifi/profile-usage?profile=kids").await;
+    assert_eq!(st, StatusCode::OK, "{usage}");
+    let members = usage[0]["members"].as_array().unwrap();
+    let find = |edge: &str, kind: &str, mac: &str| {
+        members
+            .iter()
+            .find(|m| m["edge"] == edge && m["kind"] == kind && m["mac"] == mac)
+            .unwrap_or_else(|| panic!("missing member ({edge}, {kind}, {mac}) in {members:?}"))
+    };
+    assert_eq!(find(&e1.id, "client_group", MAC1)["id"], json!("cli-e1"));
+    assert_eq!(find(&e1.id, "client_group", MAC2)["id"], Value::Null);
+    assert_eq!(
+        find(&e1.id, "client_group", "aa:00:00:00:00:03")["id"],
+        Value::Null
+    );
+    assert_eq!(
+        find(&e1.id, "device_tag", "dd:00:00:00:00:01")["id"],
+        json!("gw-e1")
+    );
+    assert_eq!(
+        find(&e1.id, "device_tag", "dd:00:00:00:00:02")["id"],
+        json!("ap-shared")
+    );
+    assert_eq!(
+        find(&e2.id, "client_group", "bb:00:00:00:00:01")["id"],
+        json!("cli-e2")
+    );
+    assert_eq!(
+        find(&e2.id, "device_tag", "ee:00:00:00:00:02")["id"],
+        json!("ap-shared")
     );
 }
