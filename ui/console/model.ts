@@ -53,7 +53,7 @@ import { demoRetentionH } from "../demo/system";
 import { trialStarted, wouldBlocks } from "../demo/protect";
 import { initInvestigate, trimStoreToCap } from "../demo/investigate";
 import { intents } from "../demo/intents";
-import { globMatches } from "../demo/lists";
+import { excludeFile, globMatches } from "../demo/lists";
 import { handle } from "../demo/api";
 import {
   CORE_RESOURCE_SERIES,
@@ -1320,8 +1320,7 @@ export function session() {
       client.effective.every((e) => !e.ordinary.profile || enabled(e.ordinary.profile))
     );
   }
-  function providerChecks(id: string) {
-    const at = Date.now();
+  function providerChecks(id: string, at: number) {
     const rows = checkHistory.get(id) ?? [];
     const checking = !!rows[0] && Date.parse(rows[0].t) > at;
     return { at, checking, rows: checking ? rows.slice(1) : rows, last: rows[checking ? 1 : 0] };
@@ -1370,24 +1369,7 @@ export function session() {
       startBuild(state, target, Date.now());
     }
   }
-  function removeOrIgnoreProviderFiles(
-    action: "ignore" | "remove",
-    paths: string[],
-    selected: FeedDef[],
-    omit: Set<string>,
-    removeFeed: (id: string) => void,
-  ) {
-    const inUse = selected.some((f) => state.bundles.some((b) => b.def.feeds?.some((m) => m.feed === f.id)));
-    if (action === "ignore" && inUse) {
-      throw Error("Remove feeds in use separately so you can review their bundles.");
-    }
-    for (const file of paths) omit.add(file);
-    for (const f of selected) {
-      if (action === "remove") removeFeed(required(f.id, "feed ID"));
-      else f.enabled = false;
-    }
-  }
-  function reconcileFeedAlerts() {
+  function reconcileFeedAlerts(at: number) {
     for (const [provider, id] of reviews) {
       const alert = state.alerts.find((a) => a.id === id);
       if (!alert || alert.state !== "open") continue;
@@ -1398,7 +1380,7 @@ export function session() {
     }
     for (const alert of state.alerts) {
       if (alert.kind !== "feed_provider_down" || alert.state !== "open" || !alert.feed_provider) continue;
-      const last = providerChecks(alert.feed_provider).last;
+      const last = providerChecks(alert.feed_provider, at).last;
       if (last?.ok && last.t > alert.last_seen) {
         alert.state = "resolved";
         investigation.history.get(alert.id)?.push({ at: last.t, change: "resolved", detail: null });
@@ -1425,10 +1407,10 @@ export function session() {
       investigation.history.get(paused.id)?.push({ at: new Date().toISOString(), change: "resolved", detail: null });
     }
   }
-  function buildFeedView(f: FeedDef) {
+  function buildFeedView(f: FeedDef, at: number) {
     const id = required(f.id, "feed ID");
     const feedStatus = api("/feeds/" + id + "/status") as FeedStatus;
-    const check = f.provider && f.id === "partner-threats" ? providerChecks(f.provider) : undefined;
+    const check = f.provider && f.id === "partner-threats" ? providerChecks(f.provider, at) : undefined;
     const failedCheck = check?.last?.ok === false ? check.last : undefined;
     const source: ImportedRule[] = investigation.rules.filter((r) => r.feed === f.id);
     applyFeedStatusOverrides(f, feedStatus, failedCheck, check?.rows, rejectedChecks, source);
@@ -1468,11 +1450,20 @@ export function session() {
     updateFiles(id: string, paths: string[], action: "add" | "ignore" | "remove", formats: Map<string, FeedFormat>, bundle?: string) {
       const provider = catalog.providers.find((p) => p.id === id);
       if (!provider) throw Error("The provider no longer exists.");
+      const selected = feedFiles(id).filter((f) => f.file && paths.includes(f.file));
+      if (action === "remove") {
+        for (const f of selected) this.remove("feeds", required(f.id, "feed ID"));
+      }
       const patterns = new Set(provider.values.pattern);
       const omit = new Set(provider.values.omit);
-      const selected = feedFiles(id).filter((f) => f.file && paths.includes(f.file));
       if (action === "add") addProviderFiles(provider, paths, selected, patterns, omit, formats, bundle);
-      else removeOrIgnoreProviderFiles(action, paths, selected, omit, (feedId) => this.remove("feeds", feedId));
+      if (action === "ignore") {
+        if (selected.some((f) => state.bundles.some((b) => b.def.feeds?.some((m) => m.feed === f.id)))) {
+          throw Error("Remove feeds in use separately so you can review their bundles.");
+        }
+        for (const file of paths) omit.add(file);
+        for (const f of selected) f.enabled = false;
+      }
       provider.values = { ...provider.values, pattern: [...patterns], omit: [...omit] };
       const cap = state.alerts.find((a) => a.kind === "feed_added" && a.feed_provider === id && a.severity === "warning");
       const skipped = (cap?.details as { skipped?: string[] } | undefined)?.skipped;
@@ -1678,6 +1669,7 @@ export function session() {
       return { ...view, items };
     },
     read() {
+      const readAt = Date.now();
       updateFirewallAlert();
       const clients = request("clients") as Station[];
       const managed = request("devices") as Station[];
@@ -1686,7 +1678,7 @@ export function session() {
       const profiles = [...state.profiles] as Profile[];
       const status = request("status") as StatusView;
       const policies = request("network-policies") as PolicyRow[];
-      const feeds = state.feeds.map(buildFeedView);
+      const feeds = state.feeds.map((f) => buildFeedView(f, readAt));
       const view = api("/settings") as import("../src/api/schema").SettingsView;
       const origin = new URL(required((sample["/identity"] as IdentityInfo).services.downloads, "download origin"));
       origin.hostname = coreHosts(view.settings.web?.names, ca.zones)[0];
@@ -1735,7 +1727,7 @@ export function session() {
           )
           .map((b) => b.id),
       );
-      reconcileFeedAlerts();
+      reconcileFeedAlerts(readAt);
       const groups = resolved("groups");
       const upstreams = [...resolved("upstreams"), ...presetServers()];
       reconcileCrosscheckAlert(view.settings.crosscheck, groups, upstreams, profiles);
@@ -1799,6 +1791,7 @@ export function session() {
       const lookups = resolved("lookups");
       return {
         ...catalog,
+        readAt,
         display,
         identity: core,
         adminUrl, gatewayUrl,
@@ -1869,19 +1862,19 @@ export function session() {
         now: now,
       };
     },
-    nextChange() {
+    nextChange(readAt: number) {
       const report = pendingReports[0];
       const pending = [
         ...(report ? [report.at] : []),
-        ...(retryAt > Date.now() ? [retryAt] : []),
-        ...[...checkHistory.values()].map((rows) => Date.parse(rows[0]?.t ?? "")).filter((t) => t > Date.now()),
+        ...(retryAt > readAt ? [retryAt] : []),
+        ...[...checkHistory.values()].map((rows) => Date.parse(rows[0]?.t ?? "")).filter((t) => t > readAt),
         ...investigation.reraise.values(),
         ...investigation.allows
           .filter((a) => a.state === "active")
           .map((a) => Date.parse(a.expires_at))
-          .filter((t) => t > Date.now()),
+          .filter((t) => t > readAt),
         ...state.bundles.flatMap((b) =>
-          b.next ? [b.next.builtAt, b.next.publishedAt, b.next.appliedAt].filter((t) => t > Date.now()) : [],
+          b.next ? [b.next.builtAt, b.next.publishedAt, b.next.appliedAt].filter((t) => t > readAt) : [],
         ),
       ];
       return pending.length ? Math.min(...pending) : undefined;
@@ -1937,9 +1930,15 @@ export function session() {
     },
     createFeed(f: FeedDef & { id: string }) {
       checkName("feeds", required(f.name, "feed name"));
-      if (f.provider) checkFeedLimit(f.provider, 1);
-      state.feeds.push({ ...f, system: false });
-
+      const file = f.provider ? f.file?.trim() : null;
+      if (f.provider) {
+        if (!file) throw Error("Enter a provider file.");
+        if (feedFiles(f.provider).some((feed) => feed.file === file)) {
+          throw Error("Another feed already uses this provider file.");
+        }
+        checkFeedLimit(f.provider, 1);
+      }
+      state.feeds.push({ ...f, file, system: false });
     },
     trialStarted(profile: string, bundle: string) {
       return trialStarted(state, profile, bundle);
@@ -2041,9 +2040,14 @@ export function session() {
     },
     remove(page: "feeds" | "profiles" | "bundles", id: string) {
       if (page !== "bundles") {
+        const feed = page === "feeds" ? state.feeds.find((f) => f.id === id) : undefined;
         api("/" + page + "/" + id, "DELETE");
         if (page === "profiles") { releaseTrials(id); refreshChecks(); }
         if (page === "feeds") {
+          const provider = catalog.providers.find((p) => p.id === feed?.provider);
+          if (provider && feed?.file) {
+            provider.values = { ...provider.values, omit: excludeFile(provider.values.omit, feed.file) };
+          }
           const i = captured.findIndex((f) => f.feed === id);
           if (i >= 0) captured.splice(i, 1);
           investigation.rules = investigation.rules.filter((r) => r.feed !== id);

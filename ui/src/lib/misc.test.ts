@@ -15,6 +15,16 @@ describe("cron (self-test schedules)", () => {
     expect(nextRuns("30 6 * * mon", 1, new Date("2026-11-23T10:00:00Z"))![0]!.toISOString()).toBe("2026-11-30T06:30:00.000Z");
   });
 
+  it.each(["*/15/2", "*/15/", "1-9-10", "1-9-", "0,1-9-10/2"])("rejects extra components in %s", (minute) => {
+    expect(parseCron(minute + " * * * *")).toBeNull();
+    expect(nextRuns(minute + " * * * *")).toBeNull();
+  });
+
+  it("keeps valid steps and ranges", () => {
+    expect([...parseCron("*/15 * * * *")!.minute]).toEqual([0, 15, 30, 45]);
+    expect([...parseCron("1-9/2 * * * mon-fri")!.minute]).toEqual([1, 3, 5, 7, 9]);
+  });
+
   it("rejects Object.prototype property names in macros and named fields", () => {
     for (const bad of ["constructor", "toString", "__proto__", "@constructor", "@toString", "@__proto__", "0 0 1 constructor *", "0 0 * * toString", "0 0 * * __proto__"]) {
       expect(parseCron(bad), bad).toBeNull();

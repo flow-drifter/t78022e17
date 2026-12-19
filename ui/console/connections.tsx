@@ -161,7 +161,7 @@ export function QueueHealth({ item, ctx }: Props) {
       <Section title="Subscribers">
         {!subscribers.length && <p>Choose this queue in a feed provider’s schedule.</p>}
         {subscribers.map((p) => {
-          const { last, checking } = demo.providerChecks(p.id);
+          const { last, checking } = demo.providerChecks(p.id, data.readAt);
           return (
             <LinkRow
               key={p.id}
