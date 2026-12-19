@@ -8,6 +8,7 @@ pub mod ctx;
 pub mod dates;
 pub mod glob;
 pub mod http;
+pub mod sqs;
 pub mod store;
 
 use jiff::Timestamp;
@@ -18,6 +19,7 @@ pub use crate::secrets::is_secret_ref;
 pub use crate::{parse_config, sanitize_for_message, schema_of};
 pub use ctx::{BlobFile, CooldownGate, Ctx, StageWriter, StagedFile, SyncStageWriter, WaitSlot};
 pub use http::{Header, HttpClient, HttpError, Req, Resp};
+pub use sqs::{SqsAttribute, SqsAttributeValue, SqsBodyError, SqsDelivery, SqsMessage};
 
 pub use crate::{HISTORY_CHANGES, HISTORY_DAYS};
 
@@ -186,6 +188,15 @@ pub trait DownloadModule: Send + Sync {
     /// The URL prefix all files of a provider with this config are under, so the UI can warn
     /// about two providers covering the same files.
     fn location(&self, cfg: &Value) -> String;
+    /// Whether `check()` reads SQS message payloads via [`Ctx::sqs`] / [`Ctx::sqs_messages`].
+    ///
+    /// False by default: hosts only track the trigger nudge and discard SQS message bodies after
+    /// matching `sqs.match` conditions. Override to `true` when the module inspects SQS payloads
+    /// (body, `MessageGroupId`, or `MessageAttributes`) to decide which files to redownload.
+    fn receives_sqs_messages(&self) -> bool {
+        false
+    }
+
     /// Whether `check()` can list a provider's files, so `files` can hold globs.
     fn lists_files(&self) -> bool {
         false

@@ -1,6 +1,8 @@
 # Build contexts at the repository root (packaging/docker/provider-run/Dockerfile): the sources,
-# without build output or dependencies.
+# without build output, dependencies, or local example credentials.
 **/target
 **/node_modules
+**/aws_access_key_id.txt
+**/aws_secret_access_key.txt
 ui/dist
 .git

@@ -62,7 +62,7 @@ CI (`packages.yml`) builds the default image and keeps it as a workflow artifact
 | Command | What it does |
 |---|---|
 | `check --module <id> --config cfg.json [--stage-dir <dir>]` | One download check. Prints the route, each file's outcome and version, and a changed file's staged path (left in `--stage-dir`, default the temporary directory), size and line count. Fails when a file's check failed. For a module that lists its files (`github`, `misp`), a config without `files` prints the files the provider lists instead, to choose from. |
-| `collect --module <id> --config cfg.json --db x.sqlite [--every 1h]` | A check now, then one each `--every` after each check started (`90s`, `30m`, `1h`, `1d`; a server's cooldown or rate limit waits longer), and the provider's maintenance tasks as they fall due in between. Without `--every`, one check, then the tasks due once it is done. Records every line in the database; prints each run. |
+| `collect --module <id> --config cfg.json --db x.sqlite [--every 1h]` | Runs download checks and the provider's maintenance tasks as they fall due, recording every line in SQLite and printing each run. With `--every` (`90s`, `30m`, `1h`, `1d`), runs now and then each `--every` (a server's cooldown or rate limit waits longer). With `sqs` in `cfg.json` (cannot be combined with `--every`), polls the queue with Core's SQS poller and runs checks on matching messages (subject to `min_interval`) and on `backstop` when idle. Without either, runs one check and any tasks due once it is done. |
 | `import --db x.sqlite --file <name> --format <fmt> [--first-seen <date>] <path>` | Loads an existing list into the database. |
 | `export --db x.sqlite --file <name> [--since <date>] [--until <date>] [--seen-since <date>]` | Writes a file Picket's feed import takes, to standard output. |
 | `lookup --module <id> --config cfg.json [--timeout 10s] <name>...` | Looks each name up and prints its verdict, its detail and how long it took. Fails when a lookup failed. |
@@ -101,6 +101,59 @@ reads the outcome from its output or the `runs` table. `PICKET_PROVIDER_RUN_LOG`
   `tls_server_name`, `authentication`, and `trust_store` for an HTTPS proxy's own certificate).
 - `trust_stores`: trust stores as in core's configuration.
 - `max_download_mib`: the download size cap, as core's `feeds.max_download_mib`.
+- `sqs` (optional, used by `collect` only): SQS trigger configuration:
+  - `queue_url`: `https://sqs.<region>.amazonaws.com/<12-digit account>/<queue name>` (standard or `.fifo`).
+  - `access_key_id`: IAM access key id (`16`–`128` letters and digits) or `${secret:name}`.
+  - `secret_access_key`: `${secret:name}` (never a literal value).
+  - `match` (optional): list of `{path, is}` JSONPath conditions (up to 16), all of which must hold for a message to trigger a check. An SNS notification's `Message` string is parsed and matched in place of its envelope. Omit or leave empty to trigger on every message.
+  - `backstop` (optional): fallback check interval when the queue is idle (`1m`–`7d`, default `1h`).
+  - `min_interval` (optional): minimum interval between two checks (`1m`–`7d`, or `0s`–`7d` for modules opting into `DownloadModule::receives_sqs_messages()`; default `2m`).
+  - `proxy` (optional): proxy for SQS requests (no direct fallback). Omit for direct HTTPS. SQS always uses the public Mozilla roots.
+
+## SQS trigger
+
+Add an `sqs` block to `cfg.json` to test SQS-triggered downloads without running Picket Core. The runner reuses Core's SQS client, long-poll loop, JSON/SNS matching, and receive/delete retry logic; existing download modules need no changes.
+
+- **Use a dedicated test queue.** Every message received from the queue is deleted (unmatched messages included), so never point the runner at a queue Picket Core is reading.
+- **Durable pending triggers and payloads.** New message IDs (`sqs_recent_ids`, up to 1,000 per queue URL), any pending trigger (`provider.nudged_at`), and (for modules whose `DownloadModule::receives_sqs_messages()` returns `true`) the matched message payloads (`body`, `SentTimestamp`, `MessageGroupId`, and `MessageAttributes`) are committed to SQLite *before* messages are deleted from SQS. A restart between receiving a message and running its check keeps the pending trigger and payloads, and redelivered message IDs do not re-trigger.
+- **Payload delivery.** Modules opting into `receives_sqs_messages()` read the accumulated messages via `ctx.sqs()` / `ctx.sqs_messages()` (including both SQS transport and SNS envelope `MessageAttributes` via `msg.attribute(name)` / `msg.all_attributes()`). Initial checks, backstop checks, and truncated bursts pass `None` from `ctx.sqs_messages()` to trigger a full check. Payloads are consumed only when a check completes cleanly; failures retain them and retry with backoff.
+- **Idle queues.** Backstop checks (`backstop`) and provider maintenance tasks continue on schedule when no messages arrive or while SQS requests are backing off.
+
+Example `cfg.json` with an SQS trigger:
+
+```json
+{
+  "provider": "example",
+  "config": {"url": "https://lists.example/domains.txt"},
+  "files": [{"file": "response", "format": "plain"}],
+  "sqs": {
+    "queue_url": "https://sqs.us-east-1.amazonaws.com/123456789012/picket-provider-test",
+    "access_key_id": "${secret:aws_access_key_id}",
+    "secret_access_key": "${secret:aws_secret_access_key}",
+    "match": [{"path": "$.list", "is": "== \"domains\""}],
+    "min_interval": "2m",
+    "backstop": "1h"
+  }
+}
+```
+
+### Docker Compose example (SQS)
+
+[`packaging/docker/provider-run/compose.sqs-example.yml`](../../packaging/docker/provider-run/compose.sqs-example.yml) runs `collect` against a dedicated SQS test queue with Docker secrets for the AWS credentials:
+
+```sh
+# Put cfg.json, aws_access_key_id.txt and aws_secret_access_key.txt in a directory outside
+# this checkout (so credentials never enter the Docker build context) and pass its absolute path:
+CONFIG_DIR="$HOME/picket-sqs-test" MODULE=http \
+  docker compose -f packaging/docker/provider-run/compose.sqs-example.yml up --build
+
+# Send a matching test message to trigger a check (subject to min_interval):
+aws sqs send-message \
+  --queue-url https://sqs.us-east-1.amazonaws.com/123456789012/picket-provider-test \
+  --message-body '{"list":"domains"}'
+```
+
+`check` does not poll SQS or resolve `sqs` secrets, so you can keep one `cfg.json` and still run one-off checks without AWS credentials set.
 
 ## Proxies
 
@@ -141,8 +194,8 @@ docker run --rm --network <proxy-network> -v "$PWD/cfg.json:/data/cfg.json:ro" \
 
 ## Secrets
 
-`cfg.json` holds only `${secret:name}` references, in the module's config and the proxy's
-`authentication`. The runner reads each value from the environment variable
+`cfg.json` holds only `${secret:name}` references, in the module's config, the proxy's
+`authentication`, and `sqs` (`secret_access_key`, optional `access_key_id`, and optional `sqs.proxy.authentication`). The runner reads each value from the environment variable
 `PICKET_SECRET_<NAME>` (the name upper-cased, every character but a letter or a digit as `_`:
 `${secret:api_key}` is `PICKET_SECRET_API_KEY`), or from the file `PICKET_SECRET_<NAME>_FILE`
 names (one trailing line break dropped), for Docker or Compose secrets under `/run/secrets/`:
@@ -186,9 +239,11 @@ Times are UTC, `YYYY-MM-DDTHH:MM:SS.ffffffZ`. The file is for one module (anothe
 - `files`: each file's `format`, the module's last run of it (`updated_at`, `version`, `state`),
   so conditional requests carry on after a restart, and `seen_at`, when its current list was last
   confirmed (its lines carry that `last_seen_at`; an import dates history and never changes it).
-- `provider`: the `module`, its `location` and its `state`. When the config points elsewhere (a
-  new location, as core starts a new epoch), the module's state and the files' last runs start
+- `provider`: the `module`, its `location`, its `state`, `last_ok_at`, `last_check_at`, `cooldown_until`, `failures`, and any pending SQS trigger (`nudged_at`, `nudge_seq`, `sqs_overflow_seq`). When the config points elsewhere (a
+  new location, as core starts a new epoch), the module's state, last check, cooldown, failure count, pending nudge, pending SQS payloads and the files' last runs start
   afresh; the records stay.
+- `sqs_recent_ids`: the last 1,000 SQS message IDs seen per `queue_url`, used to ignore redeliveries across restarts. Receipt handles and unmatched message bodies are never stored.
+- `feed_provider_sqs_messages`, `feed_provider_sqs_message_attributes`: matched SQS payloads persisted before deletion (same schema as core) for modules opting into `DownloadModule::receives_sqs_messages()`, cleared on clean check completion.
 
 - `provider_secrets`, `provider_tasks`: the provider's own secrets and maintenance tasks
   ([the SDK's README](../../crates/picket-provider-sdk/README.md#provider-secrets-and-maintenance-tasks)),

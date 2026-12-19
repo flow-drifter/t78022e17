@@ -1,4 +1,5 @@
 //! The SQS SDK uses the feed HTTP pool and DNS resolver, with operation-specific response limits.
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
@@ -6,20 +7,25 @@ use std::sync::Arc;
 use aws_credential_types::credential_fn::provide_credentials_fn;
 use aws_credential_types::provider::error::CredentialsError;
 use aws_sdk_sqs::config::{
-    BehaviorVersion, IdentityCache, Region, StalledStreamProtectionConfig, retry::RetryConfig,
+    BehaviorVersion, Credentials, IdentityCache, Region, StalledStreamProtectionConfig, retry::RetryConfig,
 };
 use aws_sdk_sqs::error::{ConnectorError, ProvideErrorMetadata, SdkError};
 use aws_sdk_sqs::operation::delete_message_batch::DeleteMessageBatchOutput;
-use aws_sdk_sqs::types::{DeleteMessageBatchRequestEntry, Message};
+use aws_sdk_sqs::types::{DeleteMessageBatchRequestEntry, Message, MessageSystemAttributeName};
 use aws_smithy_runtime_api::client::http::{
     HttpConnector, HttpConnectorFuture, SharedHttpConnector, http_client_fn,
 };
 use aws_smithy_runtime_api::client::orchestrator::{HttpRequest, HttpResponse};
 use aws_smithy_types::body::SdkBody;
+use futures_util::future::BoxFuture;
+use jiff::Timestamp;
+use picket_provider_sdk::download::sqs::{
+    MAX_ATTRIBUTES, MAX_MESSAGE_BYTES, SqsAttribute, SqsAttributeValue,
+};
 use tracing::instrument::WithSubscriber;
 
 use super::{DELETE_BATCH, DeleteRound, MessageIds, PollOwner, Received, SqsError, WAIT_SECONDS};
-use crate::modules::download::client::{HttpError, Req};
+use crate::modules::download::client::{Http, HttpError, Req};
 use crate::state::SharedState;
 
 const MAX_RECEIVE_MESSAGES: u8 = 10;
@@ -29,27 +35,97 @@ const SMALL_REPLY_LIMIT: usize = 1 << 20;
 const RECEIVE_REPLY_LIMIT: usize = (6 * MAX_RECEIVE_MESSAGES as usize + 1) << 20;
 const MAX_MESSAGE_ID: usize = 1024;
 const MAX_RECEIPT_HANDLE: usize = 8192;
+const MAX_GROUP_ID: usize = 128;
+const MAX_ATTRIBUTE_NAME: usize = 256;
+const MAX_ATTRIBUTE_TYPE: usize = 256;
 
-/// One client per task. Each operation reads the queue's route and current credentials.
-pub(super) fn client(
-    state: &SharedState,
-    owner: Arc<PollOwner>,
-    region: String,
-) -> Option<aws_sdk_sqs::Client> {
+type HttpProvider = Arc<dyn Fn() -> BoxFuture<'static, Result<Http, HttpError>> + Send + Sync>;
+type CredsProvider = Arc<dyn Fn() -> BoxFuture<'static, Result<Credentials, SqsError>> + Send + Sync>;
+
+/// An SQS client backed by Picket's HTTP transport, response limits, redirect refusal and
+/// sanitized diagnostics (`docs/decisions/0080-sqs-on-the-aws-sdk.md`). Shared by Core and the
+/// standalone provider runner.
+pub struct QueueClient {
+    client: aws_sdk_sqs::Client,
+    queue_url: String,
+}
+
+impl QueueClient {
+    /// Builds a client for a single queue with fixed credentials and a pre-built [`Http`] client.
+    pub fn new(
+        queue_url: String,
+        region: String,
+        http: Http,
+        access_key_id: String,
+        secret_access_key: String,
+    ) -> Option<Self> {
+        let http_provider: HttpProvider = Arc::new(move || {
+            let http = http.clone();
+            Box::pin(async move { Ok(http) })
+        });
+        let creds_provider: CredsProvider = Arc::new(move || {
+            let creds = Credentials::new(
+                access_key_id.clone(),
+                secret_access_key.clone(),
+                None,
+                None,
+                "picket",
+            );
+            Box::pin(async move { Ok(creds) })
+        });
+        Some(Self {
+            client: build_client(region, http_provider, creds_provider)?,
+            queue_url,
+        })
+    }
+
+    /// One client per Core poll task. Each operation reads the queue's route and current credentials.
+    pub(super) fn for_core(state: &SharedState, owner: Arc<PollOwner>, region: String) -> Option<Self> {
+        let queue_url = owner.queue.queue_url.clone();
+        let (http_state, http_owner) = (state.clone(), Arc::clone(&owner));
+        let http_provider: HttpProvider = Arc::new(move || {
+            let (state, owner) = (http_state.clone(), Arc::clone(&http_owner));
+            Box::pin(async move {
+                state
+                    .feeds
+                    .queue_http(&state, owner)
+                    .await
+                    .map_err(|err| HttpError::Refused(format!("cannot build the SQS HTTP client: {err}")))
+            })
+        });
+        let creds_state = state.clone();
+        let creds_provider: CredsProvider = Arc::new(move || {
+            let (state, owner) = (creds_state.clone(), Arc::clone(&owner));
+            Box::pin(async move { super::creds(&state, &owner.queue).await })
+        });
+        Some(Self {
+            client: build_client(region, http_provider, creds_provider)?,
+            queue_url,
+        })
+    }
+
+    /// Long-polls up to 10 messages (`WaitTimeSeconds = 20`) and validates their IDs and receipt
+    /// handles before returning any of them.
+    pub async fn receive(&self) -> Result<Vec<Received>, SqsError> {
+        receive(&self.client, &self.queue_url).await
+    }
+
+    /// Deletes `msgs` in batches of [`DELETE_BATCH`], separating transient failures from stale
+    /// receipt handles.
+    pub async fn delete_all(&self, msgs: &[MessageIds]) -> DeleteRound {
+        delete_all(&self.client, &self.queue_url, msgs).await
+    }
+}
+
+fn build_client(region: String, http: HttpProvider, creds: CredsProvider) -> Option<aws_sdk_sqs::Client> {
     let endpoint = url::Url::parse(&format!("https://sqs.{region}.amazonaws.com/")).ok()?;
     let connector = SharedHttpConnector::new(Transport {
-        state: state.clone(),
-        owner: Arc::clone(&owner),
+        http,
         endpoint: endpoint.clone(),
     });
-    let state = state.clone();
     let credentials = provide_credentials_fn(move || {
-        let (state, owner) = (state.clone(), Arc::clone(&owner));
-        async move {
-            super::creds(&state, &owner.queue)
-                .await
-                .map_err(CredentialsError::provider_error)
-        }
+        let creds = Arc::clone(&creds);
+        async move { creds().await.map_err(CredentialsError::provider_error) }
     });
     let config = aws_sdk_sqs::Config::builder()
         .behavior_version(BehaviorVersion::v2026_12_14())
@@ -67,8 +143,7 @@ pub(super) fn client(
 
 #[derive(Clone)]
 struct Transport {
-    owner: Arc<PollOwner>,
-    state: SharedState,
+    http: HttpProvider,
     endpoint: url::Url,
 }
 
@@ -112,12 +187,7 @@ impl Transport {
     async fn send(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
         let is_receive = request.headers().get("x-amz-target") == Some("AmazonSQS.ReceiveMessage");
         let req = build_request(&self.endpoint, &request)?;
-        let http = self
-            .state
-            .feeds
-            .queue_http(&self.state, Arc::clone(&self.owner))
-            .await
-            .map_err(|err| HttpError::Refused(format!("cannot build the SQS HTTP client: {err}")))?;
+        let http = (self.http)().await?;
         let mut resp = http.send_with_redirect_limit(req, 0).await?;
         let mut out = http::Response::new(());
         *out.status_mut() = resp.status;
@@ -191,9 +261,67 @@ fn extract_messages(raw: Option<Vec<Message>>) -> Result<Vec<Received>, SqsError
                 "SQS message has an invalid ID or receipt handle".into(),
             ));
         }
+        let sys_attrs = message.attributes.unwrap_or_default();
+        let sent_at = sys_attrs
+            .get(&MessageSystemAttributeName::SentTimestamp)
+            .and_then(|s| s.parse::<i64>().ok())
+            .and_then(|ms| Timestamp::from_millisecond(ms).ok());
+        let message_group_id = sys_attrs
+            .get(&MessageSystemAttributeName::MessageGroupId)
+            .cloned();
+        if let Some(ref g) = message_group_id
+            && g.len() > MAX_GROUP_ID
+        {
+            return Err(SqsError::Failed(
+                "SQS message has an oversized MessageGroupId".into(),
+            ));
+        }
+        let raw_attrs = message.message_attributes.unwrap_or_default();
+        if raw_attrs.len() > MAX_ATTRIBUTES {
+            return Err(SqsError::Failed(format!(
+                "SQS message has more than {MAX_ATTRIBUTES} attributes"
+            )));
+        }
+        let mut attributes = BTreeMap::new();
+        let mut total_bytes = message.body.as_deref().map_or(0, str::len);
+        for (name, val) in raw_attrs {
+            if name.is_empty() || name.len() > MAX_ATTRIBUTE_NAME {
+                return Err(SqsError::Failed(
+                    "SQS message attribute has an invalid name".into(),
+                ));
+            }
+            let data_type = val.data_type;
+            if data_type.is_empty() || data_type.len() > MAX_ATTRIBUTE_TYPE {
+                return Err(SqsError::Failed(
+                    "SQS message attribute has an invalid data type".into(),
+                ));
+            }
+            let attr_value = if let Some(s) = val.string_value {
+                SqsAttributeValue::String(s)
+            } else if let Some(b) = val.binary_value {
+                SqsAttributeValue::Binary(bytes::Bytes::from(b.into_inner()))
+            } else {
+                return Err(SqsError::Failed(
+                    "SQS message attribute is missing its value".into(),
+                ));
+            };
+            let attr = SqsAttribute::typed(data_type, attr_value);
+            total_bytes = total_bytes
+                .saturating_add(name.len())
+                .saturating_add(attr.byte_len());
+            attributes.insert(name, attr);
+        }
+        if total_bytes > MAX_MESSAGE_BYTES {
+            return Err(SqsError::Failed(format!(
+                "SQS message exceeds {MAX_MESSAGE_BYTES} bytes"
+            )));
+        }
         messages.push(Received {
             ids: MessageIds { id, receipt },
             body: message.body,
+            sent_at,
+            message_group_id,
+            attributes,
         });
     }
     Ok(messages)
@@ -205,6 +333,9 @@ pub(super) async fn receive(client: &aws_sdk_sqs::Client, queue: &str) -> Result
         .queue_url(queue)
         .max_number_of_messages(i32::from(MAX_RECEIVE_MESSAGES))
         .wait_time_seconds(i32::from(WAIT_SECONDS))
+        .message_system_attribute_names(MessageSystemAttributeName::SentTimestamp)
+        .message_system_attribute_names(MessageSystemAttributeName::MessageGroupId)
+        .message_attribute_names("All")
         .send()
         .with_subscriber(tracing::Dispatch::none())
         .await
@@ -449,6 +580,77 @@ mod tests {
             .receipt_handle("x".repeat(MAX_RECEIPT_HANDLE + 1))
             .build();
         assert!(extract_messages(Some(vec![valid, long_rh])).is_err());
+    }
+
+    #[test]
+    fn extract_messages_keeps_system_and_message_attributes_and_enforces_limits() {
+        use aws_sdk_sqs::types::MessageAttributeValue;
+        use aws_smithy_types::Blob;
+
+        let msg = Message::builder()
+            .message_id("m-attr")
+            .receipt_handle("rh-attr")
+            .body(r#"{"group":"g1"}"#)
+            .attributes(MessageSystemAttributeName::SentTimestamp, "1700000000123")
+            .attributes(MessageSystemAttributeName::MessageGroupId, "group-a")
+            .message_attributes(
+                "source_revision_token",
+                MessageAttributeValue::builder()
+                    .data_type("String")
+                    .string_value("rev-123")
+                    .build()
+                    .unwrap(),
+            )
+            .message_attributes(
+                "bin_attr",
+                MessageAttributeValue::builder()
+                    .data_type("Binary")
+                    .binary_value(Blob::new(vec![1_u8, 2, 3]))
+                    .build()
+                    .unwrap(),
+            )
+            .build();
+        let out = extract_messages(Some(vec![msg])).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].sent_at,
+            Timestamp::from_millisecond(1_700_000_000_123).ok()
+        );
+        assert_eq!(out[0].message_group_id.as_deref(), Some("group-a"));
+        assert_eq!(
+            out[0]
+                .attributes
+                .get("source_revision_token")
+                .and_then(SqsAttribute::as_str),
+            Some("rev-123")
+        );
+        assert_eq!(
+            out[0].attributes.get("bin_attr").and_then(SqsAttribute::as_bytes),
+            Some([1_u8, 2, 3].as_slice())
+        );
+
+        let oversized_body = Message::builder()
+            .message_id("m-big")
+            .receipt_handle("rh-big")
+            .body("x".repeat(MAX_MESSAGE_BYTES + 1))
+            .build();
+        assert!(extract_messages(Some(vec![oversized_body])).is_err());
+
+        let mut too_many = Message::builder()
+            .message_id("m-many")
+            .receipt_handle("rh-many")
+            .body("{}");
+        for i in 0..=MAX_ATTRIBUTES {
+            too_many = too_many.message_attributes(
+                format!("k{i}"),
+                MessageAttributeValue::builder()
+                    .data_type("String")
+                    .string_value("v")
+                    .build()
+                    .unwrap(),
+            );
+        }
+        assert!(extract_messages(Some(vec![too_many.build()])).is_err());
     }
 
     #[test]

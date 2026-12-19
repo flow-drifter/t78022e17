@@ -17,6 +17,7 @@ use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
 use super::http::{HttpClient, HttpError, Resp};
+use super::sqs::{SqsDelivery, SqsMessage};
 use super::store::{NoStore, Store};
 
 /// A blob in the store, with what `manual_files` records for it.
@@ -60,6 +61,9 @@ pub struct Ctx {
     cooldown: std::sync::Mutex<Option<Timestamp>>,
     /// The provider's own secrets and tasks ([`Ctx::store`]).
     store: Arc<dyn Store>,
+    /// Matched SQS messages accumulated for this check, for modules that opt in via
+    /// [`super::DownloadModule::receives_sqs_messages`].
+    sqs: Option<SqsDelivery>,
 }
 
 /// Core's side of a check's server cooldowns (providers.md §2): the provider's pause scope as
@@ -103,7 +107,31 @@ impl Ctx {
             gate: None,
             cooldown: std::sync::Mutex::new(None),
             store: Arc::new(NoStore),
+            sqs: None,
         }
+    }
+
+    /// Attaches the SQS messages that triggered this check (for modules whose
+    /// [`super::DownloadModule::receives_sqs_messages`] returns `true`).
+    pub fn with_sqs(mut self, delivery: SqsDelivery) -> Self {
+        self.sqs = Some(delivery);
+        self
+    }
+
+    /// The SQS delivery for this check, if it was triggered by SQS and the module opted into
+    /// [`super::DownloadModule::receives_sqs_messages`].
+    ///
+    /// `None` on initial checks, backstop checks, manual "Check now", config edits, non-SQS
+    /// triggers, and maintenance tasks.
+    pub fn sqs(&self) -> Option<&SqsDelivery> {
+        self.sqs.as_ref()
+    }
+
+    /// Convenience accessor returning the complete, non-empty slice of matched SQS messages for an
+    /// incremental check. Returns `None` whenever the module should perform a full check (initial
+    /// check, backstop, "Check now", edit, non-SQS run, or truncated pending buffer).
+    pub fn sqs_messages(&self) -> Option<&[SqsMessage]> {
+        self.sqs.as_ref().and_then(SqsDelivery::complete_messages)
     }
 
     /// The provider's own secrets and tasks, bound to it by the host ([`super::store`]).

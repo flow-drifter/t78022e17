@@ -96,6 +96,15 @@ impl Clock {
         }
     }
 
+    /// Reads the wall-clock and monotonic times from one sample, so deadlines computed from a
+    /// wall-clock target stay consistent even if [`ManualTime::advance`] runs immediately after.
+    pub fn sample(&self) -> (Timestamp, Instant) {
+        match &self.manual {
+            Some(m) => m.sample(),
+            None => (host_now(), Instant::now()),
+        }
+    }
+
     /// Waits until [`Clock::instant`] reaches `deadline`.
     pub async fn sleep_until(&self, deadline: Instant) {
         match &self.manual {
@@ -327,11 +336,19 @@ impl ManualTime {
     }
 
     pub fn now(&self) -> Timestamp {
+        self.sample().0
+    }
+
+    /// Reads the wall-clock and monotonic times under one borrow of the manual clock.
+    pub fn sample(&self) -> (Timestamp, Instant) {
         let (mono, wall) = *self.0.now.borrow();
         let by = SignedDuration::try_from(mono)
             .unwrap_or(SignedDuration::MAX)
             .saturating_add(wall);
-        picket_api::time::saturating_add(self.0.wall_origin, by)
+        (
+            picket_api::time::saturating_add(self.0.wall_origin, by),
+            self.at(mono),
+        )
     }
 
     /// Waits until the time is advanced to `deadline` (at once when it is there already).
