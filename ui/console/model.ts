@@ -2039,22 +2039,25 @@ export function session() {
       refreshChecks();
     },
     remove(page: "feeds" | "profiles" | "bundles", id: string) {
-      if (page !== "bundles") {
-        const feed = page === "feeds" ? state.feeds.find((f) => f.id === id) : undefined;
-        api("/" + page + "/" + id, "DELETE");
-        if (page === "profiles") { releaseTrials(id); refreshChecks(); }
-        if (page === "feeds") {
-          const provider = catalog.providers.find((p) => p.id === feed?.provider);
-          if (provider && feed?.file) {
-            provider.values = { ...provider.values, omit: excludeFile(provider.values.omit, feed.file) };
-          }
-          const i = captured.findIndex((f) => f.feed === id);
-          if (i >= 0) captured.splice(i, 1);
-          investigation.rules = investigation.rules.filter((r) => r.feed !== id);
-          mispTypes.delete(id);
-          files.delete(id);
-          refreshChecks();
+      if (page === "profiles") {
+        api("/profiles/" + id, "DELETE");
+        releaseTrials(id);
+        refreshChecks();
+        return;
+      }
+      if (page === "feeds") {
+        const feed = state.feeds.find((f) => f.id === id);
+        api("/feeds/" + id, "DELETE");
+        const provider = catalog.providers.find((p) => p.id === feed?.provider);
+        if (provider && feed?.file) {
+          provider.values = { ...provider.values, omit: excludeFile(provider.values.omit, feed.file) };
         }
+        const i = captured.findIndex((f) => f.feed === id);
+        if (i >= 0) captured.splice(i, 1);
+        investigation.rules = investigation.rules.filter((r) => r.feed !== id);
+        mispTypes.delete(id);
+        files.delete(id);
+        refreshChecks();
         return;
       }
       if (usesReference(safety, id)) throw Error("Remove this reference bundle from Settings → Safety checks first.");
