@@ -1,6 +1,6 @@
 import { QueryClient } from "@tanstack/react-query";
 import { qk } from "@/api/queries/keys";
-import { ApiError } from "@/api/errors";
+import { ApiError, isNotAvailable } from "@/api/errors";
 
 export function makeQueryClient(opts: { retry?: boolean } = {}) {
   const qc = new QueryClient({
@@ -12,7 +12,8 @@ export function makeQueryClient(opts: { retry?: boolean } = {}) {
           opts.retry === false
             ? false
             : (count, e) => {
-                // Client errors won't change on retry; network blips and 5xx get two more tries.
+                // Unbuilt endpoints/series and 4xx client errors won't change on retry; network blips and 5xx get two more tries.
+                if (isNotAvailable(e)) return false;
                 if (e instanceof ApiError && e.status >= 400 && e.status < 500) return false;
                 return count < 2;
               },

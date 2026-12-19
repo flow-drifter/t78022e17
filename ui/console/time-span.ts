@@ -1,10 +1,22 @@
-import { queryTime, windowTime } from "./routes";
-
 export interface TimeSpan {
   from: number;
   to: number;
   hours?: number;
 }
+
+const stamp = new Intl.DateTimeFormat("en-GB", {
+  day: "2-digit",
+  month: "short",
+  year: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+});
+
+export const queryTime = (t: number | string) => stamp.format(new Date(t)).replace(",", "");
+
+const tick = new Intl.DateTimeFormat("en-GB", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
+export const windowTime = (t: number) => tick.format(t).replace(",", "");
 
 export const SHORTEST_RANGE_MS = 60_000;
 export const MAX_RANGE_SPAN_MS = 366 * 86_400_000;
@@ -37,8 +49,8 @@ function parsePresetHours(raw: string | null): number | undefined {
   return (PRESET_HOURS as readonly number[]).includes(n) ? n : undefined;
 }
 
-/** Reads a `TimeSpan` from URL query params (`window=1h|6h|24h|48h|72h` or `from`/`to` RFC 3339). */
-export function parseRangeSearch(params: URLSearchParams, now = Date.now()): TimeSpan {
+/** Reads an explicit `TimeSpan` from URL query params, or `undefined` when none is set or valid. */
+export function parseRangeSearchOptional(params: URLSearchParams, now = Date.now()): TimeSpan | undefined {
   const win = parsePresetHours(params.get("window"));
   if (win !== undefined) return presetRange(win, now);
 
@@ -58,7 +70,12 @@ export function parseRangeSearch(params: URLSearchParams, now = Date.now()): Tim
       return { from, to };
     }
   }
-  return presetRange(DEFAULT_PRESET_HOURS, now);
+  return undefined;
+}
+
+/** Reads a `TimeSpan` from URL query params (`window=1h|6h|24h|48h|72h` or `from`/`to` RFC 3339). */
+export function parseRangeSearch(params: URLSearchParams, now = Date.now()): TimeSpan {
+  return parseRangeSearchOptional(params, now) ?? presetRange(DEFAULT_PRESET_HOURS, now);
 }
 
 /** Writes a non-default `TimeSpan` into URL query params, leaving default 24h URLs clean. */

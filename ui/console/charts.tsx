@@ -32,7 +32,7 @@ export function interval({ time, end }: Pick<ChartPoint, "time" | "end">) {
 }
 
 // Keep the primary series first in the tooltip and on top of the stack.
-function BarStack({ peak, values }: { peak: number; values: ChartPart[] }) {
+function BarStack({ peak, values }: Readonly<{ peak: number; values: readonly ChartPart[] }>) {
   const total = values.reduce((sum, [, count]) => sum + count, 0);
   if (!total) return null;
   return (
@@ -74,7 +74,11 @@ function nextChartIndex(key: string, current: number, length: number): number | 
   return null;
 }
 
-function MiniChartBars({ points, summary, peak }: { points: ChartPoint[]; summary: string; peak: number }) {
+function MiniChartBars({
+  points,
+  summary,
+  peak,
+}: Readonly<{ points: readonly ChartPoint[]; summary: string; peak: number }>) {
   return (
     <figure className="bars mini" aria-label={summary} title={summary}>
       {points.map((p) => (
@@ -86,7 +90,7 @@ function MiniChartBars({ points, summary, peak }: { points: ChartPoint[]; summar
   );
 }
 
-function ChartTooltipPoint({ point, unit }: { point: ChartPoint; unit: string }) {
+function ChartTooltipPoint({ point, unit }: Readonly<{ point: ChartPoint; unit: string }>) {
   return (
     <>
       <strong>{interval(point)}</strong>
@@ -124,14 +128,14 @@ function ChartTooltip({
   lo,
   hi,
   unit,
-}: {
-  points: ChartPoint[];
+}: Readonly<{
+  points: readonly ChartPoint[];
   point: ChartPoint;
   hover: number;
   lo: number;
   hi: number;
   unit: string;
-}) {
+}>) {
   const spanSelection = lo >= 0 && hi > lo ? { start: points[lo], end: points[hi] } : undefined;
   return (
     <div
@@ -159,8 +163,8 @@ export function ChartBars({
   threshold,
   className = "",
   zoom,
-}: {
-  points: ChartPoint[];
+}: Readonly<{
+  points: readonly ChartPoint[];
   summary: string;
   unit: string;
   mini?: boolean;
@@ -169,7 +173,7 @@ export function ChartBars({
   threshold?: ChartThreshold;
   className?: string;
   zoom?: { range: TimeSpan; select: (span: TimeSpan) => void };
-}) {
+}>) {
   const [hover, setHover] = useState<number | null>(null);
   const [anchor, setAnchor] = useState<number | null>(null);
   const touchStart = useRef(0);
@@ -326,12 +330,12 @@ export function ChangeChart({
   series,
   label,
   range,
-}: {
+}: Readonly<{
   series: readonly ChangeSeriesPoint[];
   label: string;
   range?: TimeSpan;
-}) {
-  const [selected, select] = useState<string[]>([]);
+}>) {
+  const [selected, setSelected] = useState<string[]>([]);
   const added = series.reduce((sum, row) => sum + (row.added ?? 0), 0);
   const removed = series.reduce((sum, row) => sum + (row.removed ?? 0), 0);
   const showAdded = !selected.length || selected.includes("Added");
@@ -346,7 +350,7 @@ export function ChangeChart({
           { id: "Removed", colour: "red" },
         ]}
         selected={selected}
-        onChange={select}
+        onChange={setSelected}
       >
         {(name) => (
           <>

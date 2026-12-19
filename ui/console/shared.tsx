@@ -1,5 +1,6 @@
 import { ChartTotal, DecisionFilters, decisionColours } from "./chart-filters";
-import {
+import { ChartBars, type ChartPart } from "./charts";
+export {
   ChangeChart,
   ChartBars,
   interval,
@@ -413,7 +414,7 @@ export function OfflineNotice({ edge, ctx, children }: { edge: string; ctx: { da
   );
 }
 
-export { decisionColours, ChangeChart, ChartBars, interval, type ChartPart, type ChartPoint, type ChartThreshold };
+export { decisionColours };
 export const decisionTone = (l: Log) => decisionColours[names[l.decision] ?? ""] ?? "gray";
 export function Outcome({ l }: { l: Log }) {
   return <State tone={decisionTone(l)}>{names[l.decision] || l.decision}</State>;

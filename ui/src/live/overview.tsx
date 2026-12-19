@@ -87,7 +87,9 @@ function DnsActivityCard({
 }>) {
   const [selected, setSelected] = useState<string[]>([]);
   const rangeParams = useMemo(() => metricsRangeParams(range), [range]);
-  const metricsQuery = useMetricsRange(OVERVIEW_DNS_SERIES, rangeParams, "all");
+  const metricsQuery = useMetricsRange(OVERVIEW_DNS_SERIES, rangeParams, "all", {
+    keepPrevious: Boolean(range.hours),
+  });
   const chart = metricsQuery.data;
 
   const summary = useMemo(
@@ -264,7 +266,9 @@ function RecordChangesCard({
   onRangeChange: (next: TimeSpan) => void;
 }>) {
   const rangeParams = useMemo(() => metricsRangeParams(range), [range]);
-  const metricsQuery = useMetricsRange(OVERVIEW_FEED_CHANGE_SERIES, rangeParams, "all");
+  const metricsQuery = useMetricsRange(OVERVIEW_FEED_CHANGE_SERIES, rangeParams, "all", {
+    keepPrevious: Boolean(range.hours),
+  });
   const chart = metricsQuery.data;
   const changes = useMemo(
     () => (chart ? buildOverviewRecordChanges(chart, range, { completedOnly: true, now: range.to }) : []),
@@ -292,6 +296,7 @@ function RecordChangesCard({
   } else {
     body = (
       <div className="large">
+        <ClippedRangeNote range={chart?.range} />
         {hasGaps && <p className="amber">Incomplete data · Stripes mark missing readings.</p>}
         <ChangeChart
           key={`${range.from}-${range.to}`}
@@ -316,6 +321,39 @@ function RecordChangesCard({
   );
 }
 
+function formatSeenDevicesCount(
+  isPending: boolean,
+  hasError: boolean,
+  data: { total: number; complete: boolean } | undefined,
+): string {
+  if (isPending) return "…";
+  if (hasError && !data) return "—";
+  if (!data) return "0";
+  return `${fmt(data.total)}${data.complete ? "" : "+"}`;
+}
+
+function formatConfiguredProfilesCount(
+  isPending: boolean,
+  hasError: boolean,
+  count: number | undefined,
+): string {
+  if (isPending) return "…";
+  if (hasError && count === undefined) return "—";
+  return fmt(count ?? 0);
+}
+
+function formatActiveProfilesCount(
+  isPending: boolean,
+  hasError: boolean,
+  expired: boolean,
+  count: number | undefined,
+): string {
+  if (isPending) return "…";
+  if ((hasError && count === undefined) || expired) return "—";
+  const n = count ?? 0;
+  return `${fmt(n)}${n >= 100 ? "+" : ""}`;
+}
+
 function ActiveDevicesAndProfilesCard({
   range,
   onRangeChange,
@@ -326,17 +364,23 @@ function ActiveDevicesAndProfilesCard({
   go: Go;
 }>) {
   const rangeParams = useMemo(() => metricsRangeParams(range), [range]);
-  const seenQuery = useSeenDevices({ ...rangeParams, limit: 1000 });
+  const keepPrevious = Boolean(range.hours);
+  const seenQuery = useSeenDevices({ ...rangeParams, limit: 1000 }, { keepPrevious });
   const unifiClientsQuery = useUnifiClients();
   const profilesQuery = useEntities("profiles");
-  const totalsQuery = useLogTotals({ ...rangeParams, most: true });
+  const totalsQuery = useLogTotals({ ...rangeParams, most: true }, { keepPrevious });
 
-  const seenTotal = seenQuery.data?.total ?? 0;
-  const seenComplete = seenQuery.data?.complete ?? true;
   const onlineClients = (unifiClientsQuery.data ?? []).filter((c) => c.active).length;
   const totalClients = unifiClientsQuery.data?.length ?? 0;
   const profiles = useMemo(() => profilesQuery.data ?? [], [profilesQuery.data]);
   const activeProfiles = totalsQuery.data?.most?.profiles ?? [];
+  const logsExpired = useMemo(() => {
+    const t = totalsQuery.data;
+    if (!t) return false;
+    const fromMs = Date.parse(t.from);
+    const toMs = Date.parse(t.to);
+    return Number.isFinite(fromMs) && Number.isFinite(toMs) && fromMs >= toMs;
+  }, [totalsQuery.data]);
 
   const profileNames = useMemo(() => {
     const map = new Map<string, string>();
@@ -346,7 +390,7 @@ function ActiveDevicesAndProfilesCard({
     return map;
   }, [profiles]);
 
-  const error = seenQuery.error ?? profilesQuery.error ?? totalsQuery.error;
+  const error = seenQuery.error ?? profilesQuery.error ?? totalsQuery.error ?? unifiClientsQuery.error;
 
   return (
     <section className="live-card">
@@ -360,28 +404,44 @@ function ActiveDevicesAndProfilesCard({
           title="Could not load active device and profile telemetry"
           onRetry={() => {
             void seenQuery.refetch();
+            void unifiClientsQuery.refetch();
             void profilesQuery.refetch();
             void totalsQuery.refetch();
           }}
           onResetRange={onRangeChange}
         />
       )}
+      <ClippedRangeNote range={seenQuery.data?.range} />
+      {logsExpired && totalsQuery.data && (
+        <Note severity="warning" title="Query logs outside retention">
+          <p>Query log activity for this range is no longer retained.</p>
+        </Note>
+      )}
       <FactList
         rows={[
           {
             label: `Active devices (${rangeLabel(range)})`,
-            value: seenQuery.isPending ? "…" : `${fmt(seenTotal)}${seenComplete ? "" : "+"}`,
+            value: formatSeenDevicesCount(seenQuery.isPending, Boolean(seenQuery.error), seenQuery.data),
           },
           ...(totalClients > 0
             ? [{ label: "Online UniFi clients", value: `${fmt(onlineClients)} / ${fmt(totalClients)}` }]
             : []),
           {
             label: "Configured profiles",
-            value: profilesQuery.isPending ? "…" : fmt(profiles.length),
+            value: formatConfiguredProfilesCount(
+              profilesQuery.isPending,
+              Boolean(profilesQuery.error),
+              profilesQuery.data?.length,
+            ),
           },
           {
             label: `Active profiles (${rangeLabel(range)})`,
-            value: totalsQuery.isPending ? "…" : fmt(activeProfiles.length),
+            value: formatActiveProfilesCount(
+              totalsQuery.isPending,
+              Boolean(totalsQuery.error),
+              logsExpired,
+              totalsQuery.data ? activeProfiles.length : undefined,
+            ),
           },
         ]}
       />

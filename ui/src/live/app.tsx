@@ -16,7 +16,7 @@ import type { ConnectionState } from "@/api/events";
 import { useAllAlerts, useOpenAlerts } from "@/api/queries/alerts";
 import { useEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
-import type { Alert, BundleDef, EdgeView, LookupProviderDef } from "@/api/types";
+import type { Alert, BundleDef, EdgeView, LookupProviderDef, ProfileDef } from "@/api/types";
 import { escapeControl } from "@/lib/text";
 import { hasDraft, useDiscardPrompt } from "../../console/drafts";
 import { icons } from "../../console/icons";
@@ -148,9 +148,22 @@ function collectAlertFinderResults(alerts: Alert[] | undefined, needle: string, 
   return capFinderGroup("alerts", ordered, term);
 }
 
+function collectProfileFinderResults(profiles: ProfileDef[] | undefined, needle: string, term: string): FinderResult[] {
+  const matches: FinderResult[] = [];
+  for (const p of profiles ?? []) {
+    const id = p.id ?? "";
+    const name = p.name || id;
+    if (id && (name.toLowerCase().includes(needle) || id.toLowerCase().includes(needle))) {
+      matches.push({ page: "profiles", id, name: escapeControl(name), detail: "Profile" });
+    }
+  }
+  return capFinderGroup("profiles", matches, term);
+}
+
 function buildFinderResults(
   term: string,
   edges: EdgeView[] | undefined,
+  profiles: ProfileDef[] | undefined,
   bundles: BundleDef[] | undefined,
   lookups: LookupProviderDef[] | undefined,
   alerts: Alert[] | undefined,
@@ -168,6 +181,7 @@ function buildFinderResults(
   const groups = [
     pageHits,
     collectEdgeFinderResults(edges, needle, trimmed),
+    collectProfileFinderResults(profiles, needle, trimmed),
     collectBundleFinderResults(bundles, needle, trimmed),
     collectLookupFinderResults(lookups, needle, trimmed),
     collectAlertFinderResults(alerts, needle, trimmed),
@@ -228,12 +242,21 @@ function LiveFinder({ go, close }: Readonly<{ go: Go; close: () => void }>) {
   const [term, setTerm] = useState("");
   const alertsQuery = useAllAlerts();
   const edgesQuery = useEdges();
+  const profilesQuery = useEntities("profiles");
   const bundlesQuery = useEntities("bundles");
   const lookupsQuery = useEntities("lookup-providers");
 
   const results = useMemo(
-    () => buildFinderResults(term, edgesQuery.data, bundlesQuery.data, lookupsQuery.data, alertsQuery.data),
-    [term, edgesQuery.data, bundlesQuery.data, lookupsQuery.data, alertsQuery.data],
+    () =>
+      buildFinderResults(
+        term,
+        edgesQuery.data,
+        profilesQuery.data,
+        bundlesQuery.data,
+        lookupsQuery.data,
+        alertsQuery.data,
+      ),
+    [term, edgesQuery.data, profilesQuery.data, bundlesQuery.data, lookupsQuery.data, alertsQuery.data],
   );
 
   return (
@@ -530,6 +553,9 @@ function LivePageContent({
       <LiveClientsPage
         selectedId={id}
         rowLink={rowLink("clients")}
+        selectRow={selectRow("clients")}
+        search={search}
+        onSearchChange={(next) => updateRoute({ search: next })}
         range={range}
         onRangeChange={onRangeChange}
       />
@@ -540,6 +566,9 @@ function LivePageContent({
       <LiveProfilesPage
         selectedId={id}
         rowLink={rowLink("profiles")}
+        selectRow={selectRow("profiles")}
+        search={search}
+        onSearchChange={(next) => updateRoute({ search: next })}
         range={range}
         onRangeChange={onRangeChange}
       />
@@ -631,14 +660,19 @@ function handleLivePopState(
   onCommit(next);
 }
 
+const PRESET_REFRESH_MS = 30_000;
+
 function useLiveRouter(
+  active: boolean,
   guard: (fn: () => void) => void,
   onClearManageMode: () => void,
   onCloseMenus: () => void,
 ) {
   const [route, setRoute] = useState<LiveRoute>(() => readLiveRoute());
-  const [defaultRange] = useState<TimeSpan>(() => presetRange(DEFAULT_PRESET_HOURS));
-  const range = route.range ?? defaultRange;
+  const [activeRange, setActiveRange] = useState<TimeSpan>(
+    () => route.range ?? presetRange(DEFAULT_PRESET_HOURS),
+  );
+  const range = route.range ?? activeRange;
   const { page, id, search, filters } = route;
 
   useLayoutEffect(() => {
@@ -646,10 +680,23 @@ function useLiveRouter(
     history.replaceState({ picketIndex: liveHistoryIndex }, "");
   }, []);
 
+  // Advance relative preset windows ("Last N hours") periodically so live views do not freeze at initial load time.
+  const presetHours = range.hours;
+  useEffect(() => {
+    if (!active || presetHours === undefined) return;
+    const timer = window.setInterval(() => {
+      const next = presetRange(presetHours, Date.now());
+      setActiveRange(next);
+      setRoute((cur) => (cur.range?.hours === presetHours ? { ...cur, range: next } : cur));
+    }, PRESET_REFRESH_MS);
+    return () => window.clearInterval(timer);
+  }, [active, presetHours]);
+
   function commitRoute(next: LiveRoute, replace = false) {
     if (page !== next.page && (!isManagement(page) || !isManagement(next.page))) {
       onClearManageMode();
     }
+    if (next.range) setActiveRange(next.range);
     setRoute(next);
     syncHistoryUrl(livePathOf(next), replace);
   }
@@ -663,14 +710,16 @@ function useLiveRouter(
     commitRoute({ ...route, ...patch }, true);
   }
 
+  const carriedRange = range.hours === DEFAULT_PRESET_HOURS ? undefined : range;
+
   const go: Go = Object.assign(
     (...args: Parameters<Go>) => {
-      navigate(destination(args, route.range));
+      navigate(destination(args, carriedRange));
       onCloseMenus();
     },
     {
       link: (...args: Parameters<Go>) => {
-        const next = destination(args, route.range);
+        const next = destination(args, carriedRange);
         return link(livePathOf(next), () => {
           navigate(next);
           onCloseMenus();
@@ -690,6 +739,7 @@ function useLiveRouter(
   );
 
   function setRange(nextRange: TimeSpan) {
+    setActiveRange(nextRange);
     commitRoute({ ...route, range: nextRange }, true);
   }
 
@@ -729,6 +779,7 @@ function useLiveRouter(
     const onPop = (event: PopStateEvent) =>
       handleLivePopState(event, page, id, (next) => {
         onClearManageMode();
+        if (next.range) setActiveRange(next.range);
         setRoute(next);
       });
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
@@ -788,6 +839,7 @@ function LiveAuthenticatedShell({
   const clearManageMode = useCallback(() => setManageMode(undefined), []);
 
   const { route, range, setRange, go, setTab, dismissInspector, rowLink, selectRow, updateRoute } = useLiveRouter(
+    active,
     guard,
     clearManageMode,
     () => {

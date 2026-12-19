@@ -321,6 +321,7 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
       const d = (ev.data ?? {}) as Partial<DnssecEvent>;
       refreshPagedLists(qc, { queryKey: qk.dnssecResults, predicate: (q) => dnssecResultsChanged(q.queryKey, d) });
       inv(qk.dnssecQueue);
+      inv(["queues"]);
       break;
     }
     case "dnssec_queued":
@@ -328,6 +329,7 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
       // joined, retried, waiting, cross-checks retried or ended, items dropped or stamped; every
       // change to `GET dnssec/queue` but a stored result, which sends `dnssec`): it reads again.
       inv(qk.dnssecQueue);
+      inv(["queues"]);
       break;
     case "lanca":
       // The LAN CA's root changed (LancaEvent: `rotated` by a zones change from any tab): the LAN

@@ -45,6 +45,9 @@ export function buildDecisionLinePoints(
       byDecision.set(decision, map);
     }
     for (const [ts, val] of line.points) {
+      // Clamp to the half-open [from, to) range so an exact step-boundary `to` does not add an extra bucket.
+      const tsMs = ts * 1000;
+      if (tsMs >= range.to) continue;
       timestamps.add(ts);
       if (val !== null && Number.isFinite(val)) {
         map.set(ts, (map.get(ts) ?? 0) + val);
@@ -69,12 +72,28 @@ export function buildDecisionLinePoints(
   return sorted.map((ts) => {
     const parts: ChartPart[] = [];
     let total = 0;
+    let hasMissing = false;
     for (const item of DECISION_ORDER) {
       if (selectedLabels.length > 0 && !selectedLabels.includes(item.label)) continue;
-      const v = byDecision.get(item.key)?.get(ts) ?? 0;
+      const map = byDecision.get(item.key);
+      if (!map?.has(ts)) continue;
+      const v = map.get(ts);
+      if (v === null || v === undefined) {
+        hasMissing = true;
+        continue;
+      }
       const count = Math.round(v);
       total += count;
       parts.push([item.bar, count, item.label]);
+    }
+    if (hasMissing) {
+      return {
+        time: ts * 1000,
+        end: ts * 1000 + stepMs,
+        total: null,
+        parts: [],
+        missing: true,
+      };
     }
     return {
       time: ts * 1000,
@@ -85,16 +104,29 @@ export function buildDecisionLinePoints(
   });
 }
 
+function classifyLogTotalsRetention(
+  totals: Pick<LogTotalsView, "from" | "to">,
+  range: TimeSpan,
+): "expired" | "clipped" | "full" {
+  const fromMs = Date.parse(totals.from);
+  const toMs = Date.parse(totals.to);
+  if (!Number.isFinite(fromMs) || !Number.isFinite(toMs)) return "full";
+  if (fromMs >= toMs) return "expired";
+  if (fromMs - range.from > 60_000) return "clipped";
+  return "full";
+}
+
 export function LiveDecisionSummary({
   totals,
   range,
   summaryLabel,
 }: Readonly<{
-  totals: Pick<LogTotalsView, "total" | "by_decision" | "over_time" | "step_s" | "complete">;
+  totals: Pick<LogTotalsView, "total" | "by_decision" | "over_time" | "step_s" | "complete" | "from" | "to">;
   range: TimeSpan;
   summaryLabel: string;
 }>) {
   const [selected, setSelected] = useState<string[]>([]);
+  const retentionState = useMemo(() => classifyLogTotalsRetention(totals, range), [totals, range]);
   const countsByLabel = useMemo(() => {
     const out = new Map<string, number>();
     for (const item of DECISION_ORDER) {
@@ -116,10 +148,24 @@ export function LiveDecisionSummary({
   );
   const first = points[0];
   const last = points.at(-1);
+  const hasGaps = points.some((p) => p.missing || p.total === null);
   const tick = tickTime(range);
+
+  if (retentionState === "expired") {
+    return (
+      <Note severity="warning" title="Outside retained query logs">
+        <p>Query logs for this range are no longer retained (oldest retained: {timestamp(totals.from)}).</p>
+      </Note>
+    );
+  }
 
   return (
     <>
+      {retentionState === "clipped" && (
+        <Note title="Showing retained query logs">
+          <p>Older query logs in this range are no longer retained. Showing from {timestamp(totals.from)}.</p>
+        </Note>
+      )}
       {!totals.complete && (
         <Note title="Partial log totals">
           <p>Core reached its partition scan limit for this range; older records are omitted.</p>
@@ -143,6 +189,11 @@ export function LiveDecisionSummary({
           </>
         )}
       </ChartFilters>
+      {hasGaps && (
+        <p className="amber">
+          {last?.missing || last?.total === null ? "Stale data" : "Incomplete data"} · Stripes mark missing readings.
+        </p>
+      )}
       <ChartBars
         unit="Queries"
         summary={`${summaryLabel} (${rangeLabel(range)})`}
@@ -150,8 +201,8 @@ export function LiveDecisionSummary({
       />
       {first && last && (
         <div className="ticks">
-          <span>{timestamp(first.time, tick(first.time))}</span>
-          <span>{timestamp(last.end ?? range.to, tick(last.end ?? range.to))}</span>
+          <span>{timestamp(first.time, tick(first.time), { inline: true })}</span>
+          <span>{timestamp(last.end ?? range.to, tick(last.end ?? range.to), { inline: true })}</span>
         </div>
       )}
     </>
@@ -164,27 +215,30 @@ function decisionLabelAndTone(decision: string): { label: string; tone: string }
   return { label, tone };
 }
 
+export interface RecentQueriesPaging {
+  hasNextPage: boolean;
+  loading: boolean;
+  loadingMore: boolean;
+  onLoadMore: () => void;
+}
+
 export function LiveRecentQueriesSection({
   records,
   isPending,
   error,
-  hasNextPage,
-  isFetchingNextPage,
-  onLoadMore,
+  paging,
   onRetry,
   onResetRange,
 }: Readonly<{
   records: readonly LogRecord[];
   isPending: boolean;
   error: unknown;
-  hasNextPage: boolean;
-  isFetchingNextPage: boolean;
-  onLoadMore: () => void;
+  paging: RecentQueriesPaging;
   onRetry: () => void;
   onResetRange?: (next: TimeSpan) => void;
 }>) {
   let body: ReactNode;
-  if (error) {
+  if (error && records.length === 0) {
     body = (
       <RangeErrorNote
         error={error}
@@ -193,7 +247,7 @@ export function LiveRecentQueriesSection({
         onResetRange={onResetRange}
       />
     );
-  } else if (isPending) {
+  } else if (isPending && records.length === 0) {
     body = <p>Loading recent queries…</p>;
   } else if (records.length === 0) {
     body = <p>No queries recorded in this time range.</p>;
@@ -220,15 +274,23 @@ export function LiveRecentQueriesSection({
             );
           })}
         </div>
-        {hasNextPage && (
+        {Boolean(error) && (
+          <RangeErrorNote
+            error={error}
+            title="Could not load more queries"
+            onRetry={paging.onLoadMore}
+            onResetRange={onResetRange}
+          />
+        )}
+        {paging.hasNextPage && (
           <div className="live-banner-actions">
             <button
               type="button"
               className="action secondary"
-              disabled={isFetchingNextPage}
-              onClick={onLoadMore}
+              disabled={paging.loading}
+              onClick={paging.onLoadMore}
             >
-              {isFetchingNextPage ? "Loading more…" : "Load more queries"}
+              {paging.loadingMore ? "Loading more…" : "Load more queries"}
             </button>
           </div>
         )}
@@ -265,7 +327,8 @@ export function LiveTopDomainsSection({
     >
       {items.length > 0 ? (
         <FactList
-          rows={items.slice(0, 10).map((item) => ({
+          rows={items.slice(0, 10).map((item, idx) => ({
+            key: `${idx}:${item.key}`,
             label: escapeControl(item.key),
             value: fmt(item.count),
           }))}
@@ -280,12 +343,18 @@ export function LiveTopDomainsSection({
 export function LiveEdgeActivity({
   edgeId,
   edge,
+  edgesLoading = false,
+  edgesError,
+  onRetryEdges,
   range,
   onRangeChange,
   go,
 }: Readonly<{
   edgeId: string;
   edge: EdgeView | undefined;
+  edgesLoading?: boolean;
+  edgesError?: unknown;
+  onRetryEdges?: () => void;
   range: TimeSpan;
   onRangeChange: (next: TimeSpan) => void;
   go: Go;
@@ -293,16 +362,21 @@ export function LiveEdgeActivity({
   const gatewayId = edge?.gateway_id ?? null;
   const [clientTraffic, setClientTraffic] = useState(false);
   const rangeParams = useMemo(() => metricsRangeParams(range), [range]);
+  const keepPrevious = Boolean(range.hours);
+  const ready = !edgesLoading && !(edgesError && !edge);
 
   const scopeFilter = useMemo(() => {
+    if (!ready) return null;
     if (!gatewayId) return { edge: edgeId };
     return clientTraffic
       ? { edge: edgeId, exclude_device: gatewayId }
       : { edge: edgeId, device: gatewayId };
-  }, [edgeId, gatewayId, clientTraffic]);
+  }, [ready, edgeId, gatewayId, clientTraffic]);
 
-  const totalsQuery = useLogTotals({ ...rangeParams, ...scopeFilter, most: true });
-  const logsQuery = useLogsPage({ ...rangeParams, ...scopeFilter }, { limit: 25 });
+  const totalsQuery = useLogTotals(scopeFilter ? { ...rangeParams, ...scopeFilter, most: true } : null, {
+    keepPrevious,
+  });
+  const logsQuery = useLogsPage(scopeFilter ? { ...rangeParams, ...scopeFilter } : null, { limit: 25 });
   const profilesQuery = useEntities("profiles");
 
   const profileNames = useMemo(() => {
@@ -320,6 +394,26 @@ export function LiveEdgeActivity({
   const totals = totalsQuery.data;
   const most = totals?.most ?? null;
   const profilesUsed = most?.profiles ?? [];
+
+  if (edgesLoading && !edge) {
+    return (
+      <Section title="DNS activity" action={<small>{rangeLabel(range)}</small>}>
+        <p>Loading gateway details…</p>
+      </Section>
+    );
+  }
+  if (edgesError && !edge) {
+    return (
+      <Section title="DNS activity" action={<small>{rangeLabel(range)}</small>}>
+        <RangeErrorNote
+          error={edgesError}
+          title="Could not load gateway details"
+          onRetry={() => onRetryEdges?.()}
+          onResetRange={onRangeChange}
+        />
+      </Section>
+    );
+  }
 
   let activityBody: ReactNode;
   if (totalsQuery.error) {
@@ -369,9 +463,12 @@ export function LiveEdgeActivity({
         records={records}
         isPending={logsQuery.isPending}
         error={logsQuery.error}
-        hasNextPage={logsQuery.hasNextPage}
-        isFetchingNextPage={logsQuery.isFetchingNextPage}
-        onLoadMore={() => void logsQuery.fetchNextPage()}
+        paging={{
+          hasNextPage: logsQuery.hasNextPage,
+          loading: logsQuery.isFetching,
+          loadingMore: logsQuery.isFetchingNextPage,
+          onLoadMore: () => void logsQuery.fetchNextPage(),
+        }}
         onRetry={() => void logsQuery.refetch()}
         onResetRange={onRangeChange}
       />
@@ -412,7 +509,10 @@ export function LiveEdgePerformance({
 }>) {
   const [tail, setTail] = useState(false);
   const rangeParams = useMemo(() => metricsRangeParams(range), [range]);
-  const metricsQuery = useMetricsRange(EDGE_PERFORMANCE_SERIES, rangeParams, edgeId, { enabled: hasReported });
+  const metricsQuery = useMetricsRange(EDGE_PERFORMANCE_SERIES, rangeParams, edgeId, {
+    enabled: hasReported,
+    keepPrevious: Boolean(range.hours),
+  });
   const chart = metricsQuery.data;
 
   const intervals = useMemo(

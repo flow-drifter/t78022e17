@@ -1,15 +1,14 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import {
   ArrowUpRight,
   Bell,
-  ChevronDown,
   Cpu,
   HardDrive,
   ListChecks,
   ScrollText,
   TriangleExclamationPoint,
-  type LucideIcon,
 } from "lucide-react";
+import { errorMessage } from "@/api/errors";
 import { useAlertKinds, useOpenAlerts } from "@/api/queries/alerts";
 import { useJobs } from "@/api/queries/core";
 import { useEdges } from "@/api/queries/edges";
@@ -17,7 +16,6 @@ import { useMetricsRange, useQueues } from "@/api/queries/metrics";
 import type { Alert, Chart, EdgeView } from "@/api/types";
 import {
   delayRowsFromCatalogue,
-  describeDelayTiming,
   diskAlertSummary,
   type CatalogueDelayRow,
   type DiskAlertSummary,
@@ -26,63 +24,36 @@ import {
   buildCoreResources,
   chartIntervals,
   CORE_STATUS_SERIES,
-  latestLineValueInIntervals,
   metricsRangeParams,
   summarizeLogDelivery,
   type CoreResourceSummary,
+  type ExpectedDeliveryEdge,
   type LogDeliverySummary,
   type StepInterval,
 } from "@/features/status/metrics";
-import {
-  buildQueueDepthHistory,
-  summarizeBackgroundQueues,
-  type BackgroundQueuesSummary,
-  type QueueHealthRow,
-} from "@/features/status/queues";
-import { formatBytes, formatSeconds } from "@/lib/format";
+import { summarizeBackgroundQueues, type BackgroundQueuesSummary } from "@/features/status/queues";
+import { formatBytes, formatSeconds, humanize } from "@/lib/format";
 import { escapeControl } from "@/lib/text";
-import { ChartFilters } from "../../console/chart-filters";
 import { ChartBars } from "../../console/charts";
 import { FactList, Note, SettingLabel, State, type FactRow } from "../../console/primitives";
 import { CorePerformance } from "../../console/resource-charts";
 import { fmt, type Go } from "../../console/routes";
+import {
+  buildQueueFacts,
+  buildStorageFacts,
+  deliveryLineKey,
+  deliveryLineLabel,
+  formatLostCount,
+  QueueDepthHistory,
+  QueueRowsList,
+  rangeSpanSuffix,
+  StatusRow,
+} from "../../console/status-parts";
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { isHistoricalRange, rangeLabel, tickTime, type TimeSpan } from "../../console/time-span";
 import { useLiveSession } from "./provider";
 import { ClippedRangeNote, RangeErrorNote } from "./time-range";
-
-function StatusRow({
-  icon: Icon,
-  title,
-  summary,
-  defaultOpen,
-  children,
-}: Readonly<{
-  icon: LucideIcon;
-  title: string;
-  summary: ReactNode;
-  defaultOpen?: boolean;
-  children: ReactNode;
-}>) {
-  return (
-    <details name="diagnostics" open={defaultOpen}>
-      <summary>
-        <Icon size={17} />
-        <strong>{title}</strong>
-        <span>{summary}</span>
-        <ChevronDown size={15} />
-      </summary>
-      <div className="diagnostics">{children}</div>
-    </details>
-  );
-}
-
-function size(bytes?: number | null): string {
-  if (bytes == null) return "—";
-  if (bytes >= 2 ** 30) return (bytes / 2 ** 30).toFixed(1) + " GiB";
-  return `${Math.round(bytes / 2 ** 20)} MiB`;
-}
 
 function LiveAlertLink({ id, title, go }: Readonly<{ id: number | string; title?: string; go: Go }>) {
   return (
@@ -92,172 +63,17 @@ function LiveAlertLink({ id, title, go }: Readonly<{ id: number | string; title?
   );
 }
 
-const laneKeys = [
-  { id: "Light lane (active)", colour: "blue", bar: "blue-fill" },
-  { id: "Heavy lane (waiting)", colour: "violet", bar: "violet" },
-] as const;
-
-function queueTone(row: QueueHealthRow): "red" | "amber" | "gray" | "green" {
-  if (row.tone === "critical") return "red";
-  if (row.tone === "warning") return "amber";
-  if (row.waitingReason !== null) return "gray";
-  return "green";
-}
-
-function queueCountsText(row: QueueHealthRow): string[] {
-  const parts: string[] = [];
-  if (row.state !== "sampling" && row.state !== "unavailable") {
-    parts.push(`${fmt(row.ready)} ready`);
-    if (row.delayed > 0) parts.push(`${fmt(row.delayed)} delayed`);
-    if (row.inFlight > 0) parts.push(`${fmt(row.inFlight)} running`);
-    if (row.oldestReadyS !== null && row.oldestReadyS > 0) {
-      parts.push(`oldest ${formatSeconds(row.oldestReadyS)}`);
-    }
-  }
-  if (row.droppedTotal > 0) parts.push(`${fmt(row.droppedTotal)} dropped`);
-  if (!row.sampledAt && row.state === "sampling") {
-    parts.push("first sample pending");
-  }
-  return parts;
-}
-
-function QueueCountsSummary({ row }: Readonly<{ row: QueueHealthRow }>) {
-  const parts = queueCountsText(row);
-  if (!parts.length && !row.sampledAt) return <>—</>;
-  return (
-    <>
-      {parts.join(" · ")}
-      {row.sampledAt && (
-        <>
-          {parts.length > 0 ? " · " : ""}sampled {relativeTime(row.sampledAt)}
-        </>
-      )}
-    </>
-  );
-}
-
-function rangeSpanSuffix(range: TimeSpan): string {
-  return range.hours ? `${range.hours}h` : "range";
-}
-
-function buildQueueLanePoint(
-  p: { time: number; end: number; light: number | null; heavy: number | null; total: number | null },
-  selected: readonly string[],
-) {
-  if (!selected.length) {
-    const parts: [string, number, string][] =
-      p.total === null
-        ? []
-        : [
-            ["blue-fill", p.light ?? 0, "Light lane (active)"],
-            ["violet", p.heavy ?? 0, "Heavy lane (waiting)"],
-          ];
-    return { time: p.time, end: p.end, total: p.total, parts };
-  }
-  const showLight = selected.includes("Light lane (active)");
-  const showHeavy = selected.includes("Heavy lane (waiting)");
-  const missing = (showLight && p.light === null) || (showHeavy && p.heavy === null);
-  const total = missing ? null : (showLight ? (p.light ?? 0) : 0) + (showHeavy ? (p.heavy ?? 0) : 0);
-  const parts: [string, number, string][] = [];
-  if (total !== null) {
-    if (showLight) parts.push(["blue-fill", p.light ?? 0, "Light lane (active)"]);
-    if (showHeavy) parts.push(["violet", p.heavy ?? 0, "Heavy lane (waiting)"]);
-  }
-  return { time: p.time, end: p.end, total, parts };
-}
-
-function LiveJobHistory({
-  chart,
-  intervals,
-  range,
-}: Readonly<{
-  chart: Chart | undefined;
-  intervals: StepInterval[];
-  range: TimeSpan;
-}>) {
-  const [selected, setSelected] = useState<string[]>([]);
-  const history = useMemo(
-    () => (chart ? buildQueueDepthHistory(chart, intervals) : null),
-    [chart, intervals],
-  );
-  const tick = tickTime(range);
-  if (!history) return <p>No queue readings in this time range.</p>;
-
-  const points = history.points.map((p) => buildQueueLanePoint(p, selected));
-
-  const first = points[0];
-  const last = points.at(-1);
-  const complete = points.flatMap((p) => (p.total === null ? [] : [p.total]));
-  if (!first || !last || !complete.length) return <p>No queue readings in this time range.</p>;
-
-  return (
-    <>
-      <div className="section-title">
-        <strong>Highest sampled · {fmt(Math.max(...complete))} active/waiting</strong>
-        <small>{rangeLabel(range)}</small>
-      </div>
-      <ChartFilters
-        label="Filter queue lanes"
-        className="decision-figures resource-key"
-        items={laneKeys}
-        selected={selected}
-        onChange={setSelected}
-      >
-        {(name) => (
-          <>
-            <i className="chart-key" />
-            {name}
-          </>
-        )}
-      </ChartFilters>
-      {complete.length !== points.length && (
-        <p className="amber">
-          {last.total === null ? "Stale data" : "Incomplete data"} · Stripes mark missing readings.
-        </p>
-      )}
-      <ChartBars
-        empty="No queued jobs"
-        summary={`Core queue depth (${rangeLabel(range)})`}
-        unit="Queue depth"
-        points={points}
-      />
-      <div className="ticks">
-        <span>{timestamp(first.time, tick(first.time))}</span>
-        <span>{timestamp(last.end, tick(last.end))}</span>
-      </div>
-    </>
-  );
-}
-
-function QueueRowsList({ rows }: Readonly<{ rows: QueueHealthRow[] }>) {
-  const { items, pager } = useListPage(rows, "queues", 6);
-  if (!rows.length) return null;
-  return (
-    <div className="status-queues">
-      {items.map((row) => (
-        <div className="status-queue-row" key={row.id}>
-          <div>
-            <strong>{escapeControl(row.name)}</strong>
-            <div>
-              <small>
-                <QueueCountsSummary row={row} />
-              </small>
-            </div>
-          </div>
-          <State tone={queueTone(row)} attention={row.needsIntervention}>
-            {row.statusLabel}
-          </State>
-        </div>
-      ))}
-      {pager}
-    </div>
-  );
-}
-
 function edgeDisplayName(edges: readonly EdgeView[], edgeId: string | null | undefined): string {
   if (!edgeId) return "Core";
   const found = edges.find((e) => e.id === edgeId);
   return escapeControl(found?.name || edgeId);
+}
+
+function humanizeThresholdSource(source: string): string {
+  if (source === "disk_size") return "Filesystem size";
+  if (source === "configured") return "Configured setting";
+  if (source === "fallback") return "Fallback default";
+  return humanize(escapeControl(source));
 }
 
 function LiveDeliveryRow({
@@ -265,24 +81,25 @@ function LiveDeliveryRow({
   edges,
   range,
   loading,
-  error,
-  onRetry,
-  onResetRange,
+  metricsError,
+  edgesError,
+  onRetryEdges,
 }: Readonly<{
   deliveryResult: LogDeliverySummary | null;
   edges: readonly EdgeView[];
   range: TimeSpan;
   loading: boolean;
-  error: unknown;
-  onRetry: () => void;
-  onResetRange: (next: TimeSpan) => void;
+  metricsError: unknown;
+  edgesError: unknown;
+  onRetryEdges: () => void;
 }>) {
   const suffix = rangeSpanSuffix(range);
   const windowText = rangeLabel(range);
   const tick = tickTime(range);
+  const unavailable = Boolean(metricsError || edgesError);
 
   let summary: ReactNode = loading ? "Loading…" : `No losses in ${suffix}`;
-  if (error) {
+  if (unavailable) {
     summary = <span className="amber">Unavailable</span>;
   } else if (deliveryResult?.gap) {
     summary = <span className="amber">{deliveryResult.gap}</span>;
@@ -290,7 +107,7 @@ function LiveDeliveryRow({
     summary = (
       <b>
         <TriangleExclamationPoint size={14} />
-        {fmt(deliveryResult.lost)} lost in {suffix}
+        {formatLostCount(deliveryResult.lost)} lost in {suffix}
       </b>
     );
   }
@@ -300,15 +117,10 @@ function LiveDeliveryRow({
   const lastPoint = deliveryResult?.points.at(-1);
 
   let body: ReactNode;
-  if (error) {
-    body = (
-      <RangeErrorNote
-        error={error}
-        title="Could not load query log delivery"
-        onRetry={onRetry}
-        onResetRange={onResetRange}
-      />
-    );
+  if (edgesError) {
+    body = <RangeErrorNote error={edgesError} title="Could not load gateway inventory" onRetry={onRetryEdges} />;
+  } else if (metricsError) {
+    body = <p className="amber">Query log delivery metrics are unavailable for this range.</p>;
   } else if (loading || !deliveryResult) {
     body = <p>Loading query log delivery metrics…</p>;
   } else {
@@ -329,11 +141,9 @@ function LiveDeliveryRow({
         {deliveryResult.lines.length > 0 ? (
           <FactList
             rows={deliveryResult.lines.map(({ line, total }) => ({
-              label:
-                edgeDisplayName(edges, line.edge) +
-                " · " +
-                (line.labels.reason ?? "dropped").replaceAll("_", " "),
-              value: total === null ? "—" : fmt(total),
+              key: deliveryLineKey(line),
+              label: deliveryLineLabel(line, edgeDisplayName(edges, line.edge)),
+              value: total === null ? "—" : formatLostCount(total),
             }))}
           />
         ) : (
@@ -350,8 +160,8 @@ function LiveDeliveryRow({
               }))}
             />
             <div className="ticks">
-              <span>{timestamp(firstPoint.time, tick(firstPoint.time))}</span>
-              <span>{timestamp(lastPoint.end, tick(lastPoint.end))}</span>
+              <span>{timestamp(firstPoint.time, tick(firstPoint.time), { inline: true })}</span>
+              <span>{timestamp(lastPoint.end, tick(lastPoint.end), { inline: true })}</span>
             </div>
           </>
         )}
@@ -377,7 +187,6 @@ function LiveBackgroundJobsRow({
   queuesError,
   onRetryQueues,
   metricsError,
-  onRetryMetrics,
   onResetRange,
 }: Readonly<{
   queueSummary: BackgroundQueuesSummary;
@@ -390,25 +199,10 @@ function LiveBackgroundJobsRow({
   queuesError: unknown;
   onRetryQueues: () => void;
   metricsError: unknown;
-  onRetryMetrics: () => void;
   onResetRange: (next: TimeSpan) => void;
 }>) {
   const needsAttention = queueSummary.attentionRows.length > 0 || queueSummary.relatedAlerts.length > 0;
-  const rows: FactRow[] = [
-    { label: historical ? "Light lane waiting (current)" : "Light lane waiting", value: fmt(queueSummary.lightWaiting) },
-    { label: historical ? "Light lane running (current)" : "Light lane running", value: fmt(queueSummary.lightInFlight) },
-    { label: historical ? "Heavy lane waiting (current)" : "Heavy lane waiting", value: fmt(queueSummary.heavyWaiting) },
-    {
-      label: historical ? "Heavy worker (current)" : "Heavy worker",
-      value: queueSummary.heavyRunning ? "Running" : "Idle",
-    },
-  ];
-  if (queueSummary.droppedUnavailable) {
-    rows.push({ label: "Dropped in range", value: "Unavailable" });
-  } else if (queueSummary.droppedTotal > 0) {
-    const detail = queueSummary.droppedByReason.map(([, label, count]) => `${label} (${fmt(count)})`).join(", ");
-    rows.push({ label: "Dropped in range", value: detail });
-  }
+  const rows = buildQueueFacts(queueSummary, historical);
 
   let summary: ReactNode;
   if (queuesError) {
@@ -458,7 +252,7 @@ function LiveBackgroundJobsRow({
                 </Note>
               ))}
               {queueSummary.attentionRows
-                .filter((row) => row.alerts.length === 0)
+                .filter((row) => row.interventionReasons.length > 0)
                 .map((row) => (
                   <Note
                     key={row.id}
@@ -473,14 +267,9 @@ function LiveBackgroundJobsRow({
         </>
       )}
       {metricsError ? (
-        <RangeErrorNote
-          error={metricsError}
-          title="Could not load queue depth history"
-          onRetry={onRetryMetrics}
-          onResetRange={onResetRange}
-        />
+        <p className="amber">Queue depth history is unavailable for this range.</p>
       ) : (
-        <LiveJobHistory chart={chart} intervals={intervals} range={range} />
+        <QueueDepthHistory chart={chart} intervals={intervals} range={range} headingPrefix="Highest sampled" />
       )}
       {!queuesError && <QueueRowsList rows={queueSummary.rows} />}
     </StatusRow>
@@ -493,50 +282,39 @@ function LiveStorageRow({
   chart,
   intervals,
   openAlerts,
+  historical,
+  thresholdPending,
   go,
   metricsError,
-  onRetryMetrics,
-  onResetRange,
 }: Readonly<{
   coreResources: CoreResourceSummary | null;
   diskAlert: DiskAlertSummary;
   chart: Chart | undefined;
   intervals: StepInterval[];
   openAlerts: readonly Alert[];
+  historical: boolean;
+  thresholdPending: boolean;
   go: Go;
   metricsError: unknown;
-  onRetryMetrics: () => void;
-  onResetRange: (next: TimeSpan) => void;
 }>) {
   const evidenceAlert = openAlerts.find((a) => a.kind === "alert_evidence_full" && a.state === "open");
-  const diskDelayNote = diskAlert.delay ? describeDelayTiming(diskAlert.delay) : null;
-  const thresholdText =
-    diskAlert.freeThresholdBytes !== null ? `${size(diskAlert.freeThresholdBytes)} free` : "Unavailable";
-  const freeText = size(coreResources?.diskFreeBytes);
+  const freeText = formatBytes(coreResources?.diskFreeBytes);
+  const freeSuffix = historical ? " free (at range end)" : " free";
 
-  const summary: ReactNode = diskAlert.openAlert ? (
-    <State attention tone={diskAlert.openAlert.severity === "critical" ? "red" : "amber"}>
-      {freeText} free · Low disk
-    </State>
-  ) : (
-    freeText + " free"
-  );
+  let summary: ReactNode;
+  if (metricsError && !coreResources) {
+    summary = <span className="amber">Unavailable</span>;
+  } else if (diskAlert.openAlert) {
+    summary = (
+      <State attention tone={diskAlert.openAlert.severity === "critical" ? "red" : "amber"}>
+        {freeText} free · Low disk
+      </State>
+    );
+  } else {
+    summary = freeText + freeSuffix;
+  }
 
-  const dbRows: FactRow[] = (chart?.series ?? [])
-    .filter((s) => s.name === "db_bytes")
-    .map((s) => ({
-      label: "Database · " + escapeControl(s.labels.db ?? "Unknown"),
-      value: size(latestLineValueInIntervals(s, intervals)),
-    }));
-
-  const rows: FactRow[] = [
-    { label: "Free space", value: size(coreResources?.diskFreeBytes) },
-    { label: "Disk capacity", value: size(coreResources?.diskSizeBytes) },
-    { label: "Core data directory", value: size(coreResources?.diskUsedBytes) },
-    { label: "Low-disk alert threshold", value: thresholdText },
-    ...(diskDelayNote ? [{ label: "Low-disk alert timing", value: diskDelayNote }] : []),
-    ...dbRows,
-  ];
+  const rows = buildStorageFacts(coreResources, diskAlert, chart, intervals, { historical, thresholdPending });
 
   return (
     <StatusRow icon={HardDrive} title="Storage" summary={summary}>
@@ -563,12 +341,7 @@ function LiveStorageRow({
         </div>
       )}
       {metricsError && !coreResources ? (
-        <RangeErrorNote
-          error={metricsError}
-          title="Could not load storage metrics"
-          onRetry={onRetryMetrics}
-          onResetRange={onResetRange}
-        />
+        <p className="amber">Storage metrics are unavailable for this range.</p>
       ) : (
         <FactList rows={rows} />
       )}
@@ -611,8 +384,11 @@ function LiveCatalogueThresholdsRow({
   let summary: ReactNode;
   if (error) summary = <span className="amber">Unavailable</span>;
   else if (loading) summary = "Loading…";
-  else if (overrideCount > 0) summary = `${fmt(overrideCount)} override${overrideCount === 1 ? "" : "s"} · ${thresholdLabel}`;
-  else summary = `Defaults · ${thresholdLabel}`;
+  else if (overrideCount > 0) {
+    summary = `${fmt(overrideCount)} override${overrideCount === 1 ? "" : "s"} · ${thresholdLabel}`;
+  } else {
+    summary = `Defaults · ${thresholdLabel}`;
+  }
 
   const { items, pager } = useListPage(delays, "alert delays", 8);
 
@@ -633,13 +409,14 @@ function LiveCatalogueThresholdsRow({
                   ? `${formatBytes(diskAlert.freeThresholdBytes)} free`
                   : "Unavailable",
             },
-            ...(diskAlert.source ? [{ label: "Threshold source", value: escapeControl(diskAlert.source) }] : []),
+            ...(diskAlert.source ? [{ label: "Threshold source", value: humanizeThresholdSource(diskAlert.source) }] : []),
           ]}
         />
         {items.length > 0 && (
           <>
             <FactList
               rows={items.map((row) => ({
+                key: row.kind,
                 label: escapeControl(row.title),
                 value: delayRowSummaryValue(row),
               }))}
@@ -668,11 +445,18 @@ export function LiveSystemStatus({
   go: Go;
 }>) {
   const { identity } = useLiveSession();
-  const rangeParams = useMemo(() => metricsRangeParams(range), [range]);
-  const historical = isHistoricalRange(range);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
-  const metricsQuery = useMetricsRange(CORE_STATUS_SERIES, rangeParams, "each");
-  const queuesQuery = useQueues(rangeParams);
+  const rangeParams = useMemo(() => metricsRangeParams(range), [range]);
+  const keepPrevious = Boolean(range.hours);
+  const historical = isHistoricalRange(range, nowMs);
+
+  const metricsQuery = useMetricsRange(CORE_STATUS_SERIES, rangeParams, "each", { keepPrevious });
+  const queuesQuery = useQueues(rangeParams, { keepPrevious });
   const jobsQuery = useJobs();
   const alertKindsQuery = useAlertKinds();
   const openAlertsQuery = useOpenAlerts();
@@ -691,10 +475,16 @@ export function LiveSystemStatus({
     [chart, intervals],
   );
   const deliveryResult = useMemo(() => {
-    if (!chart) return null;
-    const edgeIds = edges.map((e) => e.id ?? "").filter(Boolean);
-    return summarizeLogDelivery(chart, intervals, edgeIds);
-  }, [chart, intervals, edges]);
+    if (!chart || edgesQuery.isPending || edgesQuery.error) return null;
+    const expectedEdges: ExpectedDeliveryEdge[] = edges
+      .filter((e): e is EdgeView & { id: string } => Boolean(e.id && (e.status?.last_seen || e.status?.online)))
+      .map((e) => ({
+        id: e.id,
+        createdAt: e.created_at,
+        lastSeen: e.status?.last_seen ?? undefined,
+      }));
+    return summarizeLogDelivery(chart, intervals, expectedEdges);
+  }, [chart, intervals, edges, edgesQuery.isPending, edgesQuery.error]);
 
   const diskAlert = useMemo(
     () => diskAlertSummary(alertKindsQuery.data, openAlerts, coreResources?.diskSizeBytes ?? null),
@@ -709,11 +499,12 @@ export function LiveSystemStatus({
     [queuesQuery.data, jobsQuery.data, openAlerts],
   );
 
+  const rssLabel = historical ? "Core resident memory (at range end)" : "Core resident memory";
   const coreFacts: FactRow[] = [
     ...(identity?.started_at ? [{ label: "Started", value: relativeTime(identity.started_at) }] : []),
     ...(coreResources?.cpuCount != null ? [{ label: "Processor cores", value: fmt(coreResources.cpuCount) }] : []),
     ...(coreResources?.coreRssBytes != null
-      ? [{ label: "Core resident memory", value: formatBytes(coreResources.coreRssBytes) }]
+      ? [{ label: rssLabel, value: formatBytes(coreResources.coreRssBytes) }]
       : []),
     ...(coreResources?.containerMemLimitBytes != null
       ? [{ label: "Container memory limit", value: formatBytes(coreResources.containerMemLimitBytes) }]
@@ -724,14 +515,7 @@ export function LiveSystemStatus({
 
   let coreResourceBody: ReactNode;
   if (metricsQuery.error) {
-    coreResourceBody = (
-      <RangeErrorNote
-        error={metricsQuery.error}
-        title="Could not load Core resource metrics"
-        onRetry={() => void metricsQuery.refetch()}
-        onResetRange={onRangeChange}
-      />
-    );
+    coreResourceBody = <p className="amber">Core resource metrics are unavailable for this range.</p>;
   } else if (metricsQuery.isPending || !coreResources) {
     coreResourceBody = <p>Loading Core resource metrics…</p>;
   } else {
@@ -741,6 +525,29 @@ export function LiveSystemStatus({
   return (
     <div className="system-status">
       <div>
+        {metricsQuery.error && (
+          <RangeErrorNote
+            error={metricsQuery.error}
+            title="Could not load Core metrics"
+            onRetry={() => void metricsQuery.refetch()}
+            onResetRange={onRangeChange}
+          />
+        )}
+        {openAlertsQuery.error && (
+          <div role="alert">
+            <Note
+              severity="warning"
+              title="Open alert status unavailable"
+              action={
+                <button type="button" className="text-link" onClick={() => void openAlertsQuery.refetch()}>
+                  Retry
+                </button>
+              }
+            >
+              <p>{errorMessage(openAlertsQuery.error)}</p>
+            </Note>
+          </div>
+        )}
         <ClippedRangeNote range={chart?.range} />
         <StatusRow icon={Cpu} title="Picket Core" summary={versionSummary} defaultOpen>
           <FactList rows={coreFacts} />
@@ -759,10 +566,10 @@ export function LiveSystemStatus({
           deliveryResult={deliveryResult}
           edges={edges}
           range={range}
-          loading={metricsQuery.isPending}
-          error={metricsQuery.error}
-          onRetry={() => void metricsQuery.refetch()}
-          onResetRange={onRangeChange}
+          loading={metricsQuery.isPending || edgesQuery.isPending}
+          metricsError={metricsQuery.error}
+          edgesError={edgesQuery.error}
+          onRetryEdges={() => void edgesQuery.refetch()}
         />
         <LiveBackgroundJobsRow
           queueSummary={queueSummary}
@@ -775,7 +582,6 @@ export function LiveSystemStatus({
           queuesError={queuesQuery.error}
           onRetryQueues={() => void queuesQuery.refetch()}
           metricsError={metricsQuery.error}
-          onRetryMetrics={() => void metricsQuery.refetch()}
           onResetRange={onRangeChange}
         />
         <LiveStorageRow
@@ -784,10 +590,10 @@ export function LiveSystemStatus({
           chart={chart}
           intervals={intervals}
           openAlerts={openAlerts}
+          historical={historical}
+          thresholdPending={alertKindsQuery.isPending}
           go={go}
           metricsError={metricsQuery.error}
-          onRetryMetrics={() => void metricsQuery.refetch()}
-          onResetRange={onRangeChange}
         />
         <LiveCatalogueThresholdsRow
           delays={catalogueDelays}

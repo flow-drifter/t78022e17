@@ -97,7 +97,13 @@ export interface RecordChangeBucket {
   end: number;
   added: number | null;
   removed: number | null;
-  total: number | null;
+  changes: number | null;
+}
+
+export interface ExpectedDeliveryEdge {
+  id: string;
+  createdAt?: string | null;
+  lastSeen?: string | null;
 }
 
 export interface LogDeliveryLine {
@@ -700,11 +706,11 @@ export function buildOverviewRecordChanges(
     const rawAdded = addedMap.get(ts) ?? null;
     const rawRemoved = removedMap.get(ts) ?? null;
     if (rawAdded === null && rawRemoved === null) {
-      return { time, end, added: null, removed: null, total: null };
+      return { time, end, added: null, removed: null, changes: null };
     }
     const added = Math.round(rawAdded ?? 0);
     const removed = Math.round(rawRemoved ?? 0);
-    return { time, end, added, removed, total: added + removed };
+    return { time, end, added, removed, changes: added + removed };
   });
 }
 
@@ -725,14 +731,78 @@ function mapLineToIntervals(line: ChartLine, intervals: readonly StepInterval[])
   });
 }
 
-function collectExpectedEdges(series: readonly ChartLine[], expectedEdgeIds: readonly string[]): string[] {
-  const edges = new Set<string>(expectedEdgeIds.filter(Boolean));
-  for (const line of series) {
-    if ((line.name === "queries" || line.name === "logs.dropped") && line.edge) {
-      edges.add(line.edge);
+function parseFiniteTimestampMs(iso: string | null | undefined): number | null {
+  if (!iso) return null;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+interface EdgeDeliveryWindow {
+  id: string;
+  values: (number | null)[] | null;
+  expectStart: number;
+  expectEnd: number;
+}
+
+function normalizeExpectedEdges(
+  expectedEdges: readonly (string | ExpectedDeliveryEdge)[],
+): Map<string, ExpectedDeliveryEdge> {
+  const out = new Map<string, ExpectedDeliveryEdge>();
+  for (const entry of expectedEdges) {
+    if (typeof entry === "string") {
+      if (entry) out.set(entry, { id: entry });
+      continue;
     }
+    if (!entry.id) continue;
+    // Skip approved edges that have never reported a heartbeat yet.
+    if (entry.lastSeen === null) continue;
+    out.set(entry.id, entry);
   }
-  return [...edges];
+  return out;
+}
+
+function resolveEdgeWindow(
+  edgeId: string,
+  meta: ExpectedDeliveryEdge | undefined,
+  intervals: readonly StepInterval[],
+  vals: (number | null)[] | null,
+  dropLinesForEdge: readonly (number | null)[][],
+): EdgeDeliveryWindow | null {
+  if (intervals.length === 0) return null;
+  const firstIdx = vals ? vals.findIndex((v) => v !== null) : -1;
+  const lastIdx = vals ? vals.findLastIndex((v) => v !== null) : -1;
+
+  if (!meta) {
+    // Deleted or historical-only edge seen in chart series: only expect readings across its observed lifetime.
+    if (firstIdx !== -1) {
+      return { id: edgeId, values: vals, expectStart: firstIdx, expectEnd: lastIdx };
+    }
+    let firstDrop = intervals.length;
+    let lastDrop = -1;
+    for (const dropVals of dropLinesForEdge) {
+      const f = dropVals.findIndex((v) => v !== null);
+      const l = dropVals.findLastIndex((v) => v !== null);
+      if (f !== -1) firstDrop = Math.min(firstDrop, f);
+      if (l !== -1) lastDrop = Math.max(lastDrop, l);
+    }
+    if (lastDrop === -1) return null;
+    return { id: edgeId, values: vals, expectStart: firstDrop, expectEnd: lastDrop };
+  }
+
+  const createdMs = parseFiniteTimestampMs(meta.createdAt);
+  if (createdMs !== null) {
+    const createdIdx = intervals.findIndex((iv) => iv.end > createdMs);
+    if (createdIdx === -1) return null;
+    if (firstIdx !== -1) {
+      const start = createdIdx > 0 ? Math.max(createdIdx, firstIdx) : 0;
+      return { id: edgeId, values: vals, expectStart: start, expectEnd: intervals.length - 1 };
+    }
+    return { id: edgeId, values: vals, expectStart: createdIdx, expectEnd: intervals.length - 1 };
+  }
+
+  // Without createdAt, expect from first reported point inside the range (or full range if previously seen but silent).
+  const start = firstIdx !== -1 ? firstIdx : 0;
+  return { id: edgeId, values: vals, expectStart: start, expectEnd: intervals.length - 1 };
 }
 
 function classifyDeliveryGap(
@@ -748,48 +818,99 @@ function classifyDeliveryGap(
 
 /**
  * Evaluates query log delivery over `intervals` from an `edge=each` chart:
- * - Sums `log_dropped` and `logs.dropped` across every reported line.
- * - Verifies Core presence (`core_rss`) and every registered/seen gateway's heartbeat presence
- *   (`queries`), so a healthy zero-drop system reports `0` losses while any missing Core or
- *   gateway heartbeat leaves explicit gaps instead of a false zero.
+ * - Sums `log_dropped` (Core ingest) and `logs.dropped` (Edge shipper) across every reported line.
+ * - Verifies Core presence (`core_rss` or `core_disk_used`) and each reporting gateway's heartbeat
+ *   (`queries`) across its active lifetime in the range, avoiding false gaps before an edge existed
+ *   or after deletion while surfacing true dropouts and missing Core samples.
  */
 export function summarizeLogDelivery(
   chart: Pick<Chart, "step_s" | "series">,
   intervals: readonly StepInterval[],
-  expectedEdgeIds: readonly string[] = [],
+  expectedEdges: readonly (string | ExpectedDeliveryEdge)[] = [],
 ): LogDeliverySummary {
   const dropMetricNames = new Set(["log_dropped", "logs.dropped"]);
-  const lines: LogDeliveryLine[] = chart.series
+  const rawDropLines = chart.series
     .filter((line) => dropMetricNames.has(line.name))
-    .map((line) => {
-      const values = mapLineToIntervals(line, intervals);
-      return { line, values, total: sumStrict(values) };
-    });
+    .map((line) => ({ line, values: mapLineToIntervals(line, intervals) }));
 
-  const corePresenceLine = chart.series.find((line) => line.name === "core_rss");
-  const corePresent = corePresenceLine ? mapLineToIntervals(corePresenceLine, intervals) : null;
+  const corePresenceLines = chart.series
+    .filter((line) => line.name === "core_rss" || line.name === "core_disk_used")
+    .map((line) => mapLineToIntervals(line, intervals));
 
-  const allEdges = collectExpectedEdges(chart.series, expectedEdgeIds);
-  const edgePresence = new Map<string, (number | null)[] | null>();
-  for (const edgeId of allEdges) {
-    const qLine = chart.series.find((line) => line.name === "queries" && line.edge === edgeId);
-    edgePresence.set(edgeId, qLine ? mapLineToIntervals(qLine, intervals) : null);
+  const expectedMap = normalizeExpectedEdges(expectedEdges);
+  const allEdgeIds = new Set<string>(expectedMap.keys());
+  for (const line of chart.series) {
+    if ((line.name === "queries" || line.name === "logs.dropped") && line.edge) {
+      allEdgeIds.add(line.edge);
+    }
   }
 
-  const missingEdgeIds = allEdges.filter((edgeId) => {
-    const vals = edgePresence.get(edgeId);
-    return !vals || vals.some((v) => v === null);
-  });
+  const edgeWindows: EdgeDeliveryWindow[] = [];
+  const edgeWindowById = new Map<string, EdgeDeliveryWindow>();
+  for (const edgeId of allEdgeIds) {
+    const qLine = chart.series.find((line) => line.name === "queries" && line.edge === edgeId);
+    const vals = qLine ? mapLineToIntervals(qLine, intervals) : null;
+    const edgeDrops = rawDropLines
+      .filter((entry) => entry.line.name === "logs.dropped" && entry.line.edge === edgeId)
+      .map((entry) => entry.values);
+    const win = resolveEdgeWindow(edgeId, expectedMap.get(edgeId), intervals, vals, edgeDrops);
+    if (win) {
+      edgeWindows.push(win);
+      edgeWindowById.set(edgeId, win);
+    }
+  }
+
+  const missingEdgeIds = edgeWindows
+    .filter((win) => {
+      if (!win.values) return true;
+      for (let i = win.expectStart; i <= win.expectEnd; i++) {
+        if (win.values[i] === null) return true;
+      }
+      return false;
+    })
+    .map((win) => win.id);
+
+  const coreOkAt = intervals.map(
+    (_, i) => corePresenceLines.length > 0 && corePresenceLines.some((vals) => vals[i] !== null),
+  );
 
   const points: LogDeliveryPoint[] = intervals.map(({ time, end }, i) => {
-    const coreOk = corePresent ? corePresent[i] !== null : lines.length > 0;
-    const edgesOk = allEdges.every((edgeId) => {
-      const vals = edgePresence.get(edgeId);
-      return vals !== null && vals !== undefined && vals[i] !== null;
-    });
-    if (!coreOk || !edgesOk) return { time, end, total: null };
-    const stepTotal = lines.length ? sumStrict(lines.map((entry) => entry.values[i] ?? null)) : 0;
+    if (!coreOkAt[i]) return { time, end, total: null };
+    for (const win of edgeWindows) {
+      if (i >= win.expectStart && i <= win.expectEnd && (!win.values || win.values[i] === null)) {
+        return { time, end, total: null };
+      }
+    }
+    let stepTotal = 0;
+    for (const entry of rawDropLines) {
+      const v = entry.values[i];
+      if (v !== null && v !== undefined && Number.isFinite(v)) {
+        stepTotal += v;
+      }
+    }
     return { time, end, total: stepTotal };
+  });
+
+  const lines: LogDeliveryLine[] = rawDropLines.map(({ line, values }) => {
+    const edgeWin = line.name === "logs.dropped" && line.edge ? edgeWindowById.get(line.edge) : undefined;
+    let total = 0;
+    let incomplete = false;
+    for (let i = 0; i < intervals.length; i++) {
+      const sourceOk =
+        line.name === "log_dropped"
+          ? Boolean(coreOkAt[i])
+          : !edgeWin ||
+            i < edgeWin.expectStart ||
+            i > edgeWin.expectEnd ||
+            (edgeWin.values !== null && edgeWin.values[i] !== null);
+      if (!sourceOk) {
+        incomplete = true;
+        break;
+      }
+      const v = values[i];
+      if (v !== null && v !== undefined && Number.isFinite(v)) total += v;
+    }
+    return { line, values, total: incomplete ? null : total };
   });
 
   const end = intervals.at(-1)?.end ?? 0;

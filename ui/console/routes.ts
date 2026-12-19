@@ -1,4 +1,7 @@
 import type { MouseEventHandler } from "react";
+import { parseRangeSearchOptional, writeRangeSearch, type TimeSpan } from "./time-span";
+
+export { queryTime, windowTime } from "./time-span";
 
 export const catalogPages = {
   providers: "Feed providers",
@@ -154,20 +157,6 @@ export function age(t?: string | number | null, at = Date.now()): string {
   return `${Math.floor(minutes / 1440)}d ago`;
 }
 
-const stamp = new Intl.DateTimeFormat("en-GB", {
-  day: "2-digit",
-  month: "short",
-  year: "numeric",
-  hour: "2-digit",
-  minute: "2-digit",
-  second: "2-digit",
-});
-
-export const queryTime = (t: number | string) => stamp.format(new Date(t)).replace(",", "");
-
-const tick = new Intl.DateTimeFormat("en-GB", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
-export const windowTime = (t: number) => tick.format(t).replace(",", "");
-
 export function memory(b: number): string {
   if (b === 0) return "0 MB";
   if (b < 10000) return "<0.01 MB";
@@ -199,7 +188,7 @@ export interface LiveRoute {
   filters?: LiveFilters;
   tab?: string;
   notFound?: string;
-  range?: { from: number; to: number; hours?: number };
+  range?: TimeSpan;
 }
 
 function readLiveFilters(params: URLSearchParams, skipWindow: boolean): LiveFilters | undefined {
@@ -229,29 +218,6 @@ function trimSlashes(value: string): string {
   return value.slice(start, end);
 }
 
-function readRangeParam(params: URLSearchParams): { from: number; to: number; hours?: number } | undefined {
-  const win = params.get("window")?.trim();
-  if (win) {
-    const m = /^(\d+)h$/.exec(win);
-    const hours = m ? Number(m[1]) : NaN;
-    if (hours === 1 || hours === 6 || hours === 24 || hours === 48 || hours === 72) {
-      const to = Date.now();
-      return { from: to - hours * 3_600_000, to, hours };
-    }
-  }
-  const rawFrom = params.get("from");
-  const rawTo = params.get("to");
-  if (rawFrom && rawTo) {
-    const from = Date.parse(rawFrom);
-    const to = Date.parse(rawTo);
-    const span = to - from;
-    if (Number.isFinite(from) && Number.isFinite(to) && span >= 60_000 && span <= 366 * 86_400_000 && to <= Date.now() + 60_000) {
-      return { from, to };
-    }
-  }
-  return undefined;
-}
-
 export function readLiveRoute(loc: Pick<Location, "pathname" | "search"> = window.location): LiveRoute {
   const rawPath = trimSlashes(loc.pathname);
   const rawQuery = loc.search.startsWith("?") ? loc.search.slice(1) : loc.search;
@@ -259,7 +225,7 @@ export function readLiveRoute(loc: Pick<Location, "pathname" | "search"> = windo
   const search = params.get("q") ?? "";
   if (!rawPath) {
     const filters = readLiveFilters(params, true);
-    const range = readRangeParam(params);
+    const range = parseRangeSearchOptional(params);
     return { page: "overview", search, ...(filters ? { filters } : {}), ...(range ? { range } : {}) };
   }
 
@@ -269,13 +235,13 @@ export function readLiveRoute(loc: Pick<Location, "pathname" | "search"> = windo
   const third = decodeSegment(thirdRaw);
 
   if (!Object.hasOwn(pages, first)) {
-    const range = readRangeParam(params);
+    const range = parseRangeSearchOptional(params);
     return { page: "overview", search, ...(range ? { range } : {}), notFound: "/" + rawPath };
   }
   const page = first as Page;
   const timeScoped = TIME_SCOPED_PAGES.has(page);
   const filters = readLiveFilters(params, timeScoped);
-  const range = timeScoped ? readRangeParam(params) : undefined;
+  const range = timeScoped ? parseRangeSearchOptional(params) : undefined;
   return {
     page,
     id: second,
@@ -298,12 +264,7 @@ export function livePathOf({ page, id, search, filters, tab, range }: LiveRoute)
     if (value) params.set(key, value);
   }
   if (timeScoped && range) {
-    if (range.hours !== undefined) {
-      if (range.hours !== 24) params.set("window", `${range.hours}h`);
-    } else {
-      params.set("from", new Date(range.from).toISOString());
-      params.set("to", new Date(range.to).toISOString());
-    }
+    writeRangeSearch(params, range);
   }
   const qs = params.toString();
   return "/" + parts.join("/") + (qs ? "?" + qs : "");

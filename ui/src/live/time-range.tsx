@@ -22,43 +22,70 @@ function localTime(ms: number): string {
   return new Date(ms - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 19);
 }
 
+function validateCustomRange(from: number, to: number, checkedAt: number): string | null {
+  if (!Number.isFinite(from) || !Number.isFinite(to)) {
+    return "Enter valid start and end timestamps.";
+  }
+  const span = to - from;
+  if (span < SHORTEST_RANGE_MS) {
+    return "Choose a range of at least one minute.";
+  }
+  if (span > MAX_RANGE_SPAN_MS) {
+    return "Custom ranges cannot exceed 366 days.";
+  }
+  if (to > checkedAt + 60_000) {
+    return "End time cannot be in the future.";
+  }
+  return null;
+}
+
+function formatRetentionHint(
+  metricsRetentionS: number | null,
+  metricsRetainedFromMs: number | null,
+  logsRetentionS: number | null,
+): string | null {
+  const parts: string[] = [];
+  if (metricsRetentionS !== null && metricsRetainedFromMs !== null) {
+    parts.push(`Metrics retained ${formatSeconds(metricsRetentionS)} (from ${fullTime(metricsRetainedFromMs).split("\n")[0]})`);
+  } else if (metricsRetentionS !== null) {
+    parts.push(`Metrics retained ${formatSeconds(metricsRetentionS)}`);
+  }
+  if (logsRetentionS !== null && logsRetentionS !== metricsRetentionS) {
+    parts.push(`query logs ${formatSeconds(logsRetentionS)}`);
+  }
+  return parts.length > 0 ? parts.join(" · ") + "." : null;
+}
+
 function CustomRangeForm({
   range,
   retainedFromMs,
   retentionS,
+  logsRetentionS,
   apply,
 }: Readonly<{
   range: TimeSpan;
   retainedFromMs: number | null;
   retentionS: number | null;
+  logsRetentionS: number | null;
   apply: (range: TimeSpan) => void;
 }>) {
   const [start, setStart] = useState(() => localTime(range.from));
   const [end, setEnd] = useState(() => localTime(range.to));
-  const [openedAt] = useState(() => Date.now());
+  const [checkedAt, setCheckedAt] = useState(() => Date.now());
   const from = Date.parse(start);
   const to = Date.parse(end);
-  const span = to - from;
-  const valid =
-    Number.isFinite(from) &&
-    Number.isFinite(to) &&
-    span >= SHORTEST_RANGE_MS &&
-    span <= MAX_RANGE_SPAN_MS &&
-    to <= openedAt + 60_000;
-
-  let hint = "Choose a range of at least one minute ending no later than now.";
-  if (retentionS !== null && retainedFromMs !== null) {
-    hint = `Metrics retention is ${formatSeconds(retentionS)} (from ${fullTime(retainedFromMs).split("\n")[0]}).`;
-  } else if (retentionS !== null) {
-    hint = `Metrics retention is ${formatSeconds(retentionS)}.`;
-  }
+  const validationError = validateCustomRange(from, to, checkedAt);
+  const valid = validationError === null;
+  const retentionHint = formatRetentionHint(retentionS, retainedFromMs, logsRetentionS);
 
   return (
     <form
       className="range-form"
       onSubmit={(e) => {
         e.preventDefault();
-        if (valid) apply({ from, to });
+        const now = Date.now();
+        setCheckedAt(now);
+        if (validateCustomRange(from, to, now) === null) apply({ from, to });
       }}
     >
       <Popover.Title className="pop-title">Custom time range</Popover.Title>
@@ -68,9 +95,11 @@ function CustomRangeForm({
           type="datetime-local"
           required
           step={1}
-          max={localTime(openedAt)}
           value={start}
-          onChange={(e) => setStart(e.target.value)}
+          onChange={(e) => {
+            setStart(e.target.value);
+            setCheckedAt(Date.now());
+          }}
         />
       </label>
       <label>
@@ -79,12 +108,15 @@ function CustomRangeForm({
           type="datetime-local"
           required
           step={1}
-          max={localTime(openedAt)}
           value={end}
-          onChange={(e) => setEnd(e.target.value)}
+          onChange={(e) => {
+            setEnd(e.target.value);
+            setCheckedAt(Date.now());
+          }}
         />
       </label>
-      <small className={valid ? "" : "amber"}>{hint}</small>
+      {validationError && <small className="amber">{validationError}</small>}
+      {retentionHint && <small>{retentionHint}</small>}
       <div className="row">
         <Popover.Close className="action secondary">Cancel</Popover.Close>
         <button type="submit" className="action primary" disabled={!valid}>
@@ -108,6 +140,7 @@ export function LiveTimePicker({
   const retainedFromIso = coverage.data?.metrics.retained_from ?? null;
   const retainedFromMs = retainedFromIso ? Date.parse(retainedFromIso) : null;
   const retentionS = coverage.data?.metrics.retention_s ?? null;
+  const logsRetentionS = coverage.data?.query_logs.retention_s ?? null;
   const time = tickTime(range);
   const interval = time(range.from) + " – " + time(range.to);
 
@@ -144,6 +177,7 @@ export function LiveTimePicker({
                 range={range}
                 retainedFromMs={retainedFromMs !== null && Number.isFinite(retainedFromMs) ? retainedFromMs : null}
                 retentionS={retentionS}
+                logsRetentionS={logsRetentionS}
                 apply={choose}
               />
             ) : (
@@ -196,37 +230,41 @@ export function RangeErrorNote({
   if (isRangeNotRetained(error)) {
     const retainedFrom = retainedFromOf(error);
     return (
-      <Note severity="warning" title="Outside retained history">
-        <p>
-          {retainedFrom ? (
-            <>This range ends before the oldest data Core keeps ({timestamp(retainedFrom)}).</>
-          ) : (
-            errorMessage(error)
+      <div role="alert">
+        <Note severity="warning" title="Outside retained history">
+          <p>
+            {retainedFrom ? (
+              <>This range ends before the oldest data Core keeps ({timestamp(retainedFrom)}).</>
+            ) : (
+              errorMessage(error)
+            )}
+          </p>
+          {onResetRange && (
+            <div className="live-banner-actions">
+              <button
+                type="button"
+                className="action secondary"
+                onClick={() => onResetRange(presetRange(DEFAULT_PRESET_HOURS))}
+              >
+                Reset to last 24 hours
+              </button>
+            </div>
           )}
-        </p>
-        {onResetRange && (
-          <div className="live-banner-actions">
-            <button
-              type="button"
-              className="action secondary"
-              onClick={() => onResetRange(presetRange(DEFAULT_PRESET_HOURS))}
-            >
-              Reset to last 24 hours
-            </button>
-          </div>
-        )}
-      </Note>
+        </Note>
+      </div>
     );
   }
   return (
-    <Note severity="critical" title={title}>
-      <p>{errorMessage(error)}</p>
-      <div className="live-banner-actions">
-        <button type="button" className="action secondary" onClick={onRetry}>
-          Retry
-        </button>
-      </div>
-    </Note>
+    <div role="alert">
+      <Note severity="critical" title={title}>
+        <p>{errorMessage(error)}</p>
+        <div className="live-banner-actions">
+          <button type="button" className="action secondary" onClick={onRetry}>
+            Retry
+          </button>
+        </div>
+      </Note>
+    </div>
   );
 }
 

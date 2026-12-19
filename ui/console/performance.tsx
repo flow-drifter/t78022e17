@@ -1,9 +1,9 @@
 import { useMemo, useState } from "react";
 import { buildEdgePerformance, chartIntervals } from "../src/features/status/metrics";
 import type { Data, Session, TimeSpan } from "./model";
-import { CorePerformance, EdgePerformanceView } from "./resource-charts";
+import { EdgePerformanceView } from "./resource-charts";
 
-export { CorePerformance };
+export { CorePerformance } from "./resource-charts";
 
 export function EdgePerformance({
   edge,

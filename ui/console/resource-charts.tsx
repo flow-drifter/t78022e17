@@ -38,7 +38,13 @@ function diskThresholdNote(diskAlert: DiskAlertSummary | undefined): string | un
 function cachePointNote(hits: number | null, misses: number | null, noLookups: boolean): string | undefined {
   if (hits === null || misses === null) return undefined;
   if (noLookups) return "No cache lookups · 0 hits · 0 misses";
-  return `${fmt(hits)} hits · ${fmt(misses)} misses`;
+  return `${fmt(Math.round(hits))} hits · ${fmt(Math.round(misses))} misses`;
+}
+
+function formatStepDuration(stepS: number): string {
+  if (stepS >= 3600 && stepS % 3600 === 0) return `${stepS / 3600}-hour`;
+  if (stepS >= 60 && stepS % 60 === 0) return `${stepS / 60}-minute`;
+  return `${stepS}-second`;
 }
 
 function activeThreshold(
@@ -194,7 +200,7 @@ export function CorePerformance({
       ticks={
         <div className="ticks">
           {[summary.points[0]?.time, summary.points.at(-1)?.end].map(
-            (t) => t != null && <span key={t}>{timestamp(t, tick(t))}</span>,
+            (t) => t != null && <span key={t}>{timestamp(t, tick(t), { inline: true })}</span>,
           )}
         </div>
       }
@@ -231,12 +237,12 @@ export function EdgePerformanceView({
   const tick = tickTime(range);
   const ticks = (
     <div className="ticks">
-      {timestamp(start, tick(start))}
-      {timestamp(end, tick(end))}
+      {timestamp(start, tick(start), { inline: true })}
+      {timestamp(end, tick(end), { inline: true })}
     </div>
   );
   const metric = tail ? "99th percentile" : "Median";
-  const stepText = stepS >= 60 ? `${stepS / 60}-minute` : `${stepS}-second`;
+  const stepText = formatStepDuration(stepS);
   const memoryThresholds: MetricThresholdSet | undefined =
     perf.containerMemLimitBytes !== null
       ? {

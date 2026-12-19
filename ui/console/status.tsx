@@ -1,222 +1,34 @@
 import { required } from "../demo/required";
 import { timestamp, relativeTime } from "./time";
 import { useMemo, useState, type ReactNode } from "react";
-import { ChevronDown, Cpu, HardDrive, ListChecks, ScrollText, TriangleExclamationPoint, type LucideIcon } from "lucide-react";
+import { Cpu, HardDrive, ListChecks, ScrollText, TriangleExclamationPoint } from "lucide-react";
 import type { Chart } from "../src/api/schema";
-import { formatBytes, formatSeconds } from "../src/lib/format";
-import { describeDelayTiming, diskAlertSummary, type DiskAlertSummary } from "../src/features/status/catalogue";
+import { formatBytes } from "../src/lib/format";
+import { diskAlertSummary, type DiskAlertSummary } from "../src/features/status/catalogue";
 import {
   buildCoreResources,
   chartIntervals,
-  latestLineValueInIntervals,
   type CoreResourceSummary,
 } from "../src/features/status/metrics";
 import {
-  buildQueueDepthHistory,
   summarizeBackgroundQueues,
   type BackgroundQueuesSummary,
-  type QueueHealthRow,
 } from "../src/features/status/queues";
-import { fmt, rangeLabel, tickTime, type Data, type Go, type Session, type TimeSpan } from "./model";
+import { fmt, preset, rangeLabel, tickTime, type Data, type Go, type Session, type TimeSpan } from "./model";
 import { delivery } from "./delivery";
 import { CorePerformance } from "./performance";
 import { AlertLink, ChartBars, FactList, Note, SettingLabel, State, type FactRow } from "./shared";
-import { ChartFilters } from "./chart-filters";
-import { useListPage } from "./table";
-
-function StatusRow({
-  icon: Icon,
-  title,
-  summary,
-  children,
-}: Readonly<{
-  icon: LucideIcon;
-  title: string;
-  summary: ReactNode;
-  children: ReactNode;
-}>) {
-  return (
-    <details name="diagnostics">
-      <summary>
-        <Icon size={17} />
-        <strong>{title}</strong>
-        <span>{summary}</span>
-        <ChevronDown size={15} />
-      </summary>
-      <div className="diagnostics">{children}</div>
-    </details>
-  );
-}
-
-function size(bytes?: number | null) {
-  if (bytes == null) return "—";
-  if (bytes >= 2 ** 30) return (bytes / 2 ** 30).toFixed(1) + " GiB";
-  return `${Math.round(bytes / 2 ** 20)} MiB`;
-}
-
-const laneKeys = [
-  { id: "Light lane (active)", colour: "blue", bar: "blue-fill" },
-  { id: "Heavy lane (waiting)", colour: "violet", bar: "violet" },
-] as const;
-
-function queueTone(row: QueueHealthRow): "red" | "amber" | "gray" | "green" {
-  if (row.tone === "critical") return "red";
-  if (row.tone === "warning") return "amber";
-  if (row.waitingReason !== null) return "gray";
-  return "green";
-}
-
-function queueCountsText(row: QueueHealthRow): string[] {
-  const parts: string[] = [];
-  if (row.state !== "sampling" && row.state !== "unavailable") {
-    parts.push(`${fmt(row.ready)} ready`);
-    if (row.delayed > 0) parts.push(`${fmt(row.delayed)} delayed`);
-    if (row.inFlight > 0) parts.push(`${fmt(row.inFlight)} running`);
-    if (row.oldestReadyS !== null && row.oldestReadyS > 0) {
-      parts.push(`oldest ${formatSeconds(row.oldestReadyS)}`);
-    }
-  }
-  if (row.droppedTotal > 0) parts.push(`${fmt(row.droppedTotal)} dropped`);
-  if (!row.sampledAt && row.state === "sampling") {
-    parts.push("first sample pending");
-  }
-  return parts;
-}
-
-function QueueCountsSummary({ row }: Readonly<{ row: QueueHealthRow }>) {
-  const parts = queueCountsText(row);
-  if (!parts.length && !row.sampledAt) return <>—</>;
-  return (
-    <>
-      {parts.join(" · ")}
-      {row.sampledAt && (
-        <>
-          {parts.length > 0 ? " · " : ""}sampled {relativeTime(row.sampledAt)}
-        </>
-      )}
-    </>
-  );
-}
-
-function rangeSpanSuffix(range: TimeSpan): string {
-  return range.hours ? `${range.hours}h` : "range";
-}
-
-// Lane depths already cover the scheduler (light = active admitted work, heavy = waiting jobs).
-// Adding individual sub-queues would count work twice.
-function JobHistory({
-  chart,
-  intervals,
-  range,
-}: Readonly<{
-  chart: Chart;
-  intervals: { time: number; end: number }[];
-  range: TimeSpan;
-}>) {
-  const [selected, setSelected] = useState<string[]>([]);
-  const history = useMemo(() => buildQueueDepthHistory(chart, intervals), [chart, intervals]);
-  const tick = tickTime(range);
-  const points = history.points.map((p) => {
-    if (!selected.length) {
-      return {
-        time: p.time,
-        end: p.end,
-        total: p.total,
-        parts:
-          p.total === null
-            ? []
-            : [
-                ["blue-fill", p.light ?? 0, "Light lane (active)"] as [string, number, string],
-                ["violet", p.heavy ?? 0, "Heavy lane (waiting)"] as [string, number, string],
-              ],
-      };
-    }
-    const showLight = selected.includes("Light lane (active)");
-    const showHeavy = selected.includes("Heavy lane (waiting)");
-    const light = showLight ? p.light : 0;
-    const heavy = showHeavy ? p.heavy : 0;
-    const missing = (showLight && p.light === null) || (showHeavy && p.heavy === null);
-    const total = missing ? null : (light ?? 0) + (heavy ?? 0);
-    return {
-      time: p.time,
-      end: p.end,
-      total,
-      parts:
-        total === null
-          ? []
-          : [
-              ...(showLight ? [["blue-fill", p.light ?? 0, "Light lane (active)"] as [string, number, string]] : []),
-              ...(showHeavy ? [["violet", p.heavy ?? 0, "Heavy lane (waiting)"] as [string, number, string]] : []),
-            ],
-    };
-  });
-  const first = points[0];
-  const last = points.at(-1);
-  const complete = points.flatMap((p) => (p.total === null ? [] : [p.total]));
-  if (!first || !last || !complete.length) return <p>No queue readings in this time range.</p>;
-  return (
-    <>
-      <div className="section-title">
-        <strong>Peak · {fmt(Math.max(...complete))} active/waiting</strong>
-        <small>{rangeLabel(range)}</small>
-      </div>
-      <ChartFilters
-        label="Filter queue lanes"
-        className="decision-figures resource-key"
-        items={laneKeys}
-        selected={selected}
-        onChange={setSelected}
-      >
-        {(name) => (
-          <>
-            <i className="chart-key" />
-            {name}
-          </>
-        )}
-      </ChartFilters>
-      {complete.length !== points.length && (
-        <p className="amber">
-          {last.total === null ? "Stale data" : "Incomplete data"} · Stripes mark missing readings.
-        </p>
-      )}
-      <ChartBars
-        empty="No queued jobs"
-        summary={`Core queue depth (${rangeLabel(range)})`}
-        unit="Queue depth"
-        points={points}
-      />
-      <div className="ticks">
-        <span>{timestamp(first.time, tick(first.time))}</span>
-        <span>{timestamp(last.end, tick(last.end))}</span>
-      </div>
-    </>
-  );
-}
-
-function QueueRowsList({ rows }: Readonly<{ rows: QueueHealthRow[] }>) {
-  const { items, pager } = useListPage(rows, "queues", 6);
-  if (!rows.length) return null;
-  return (
-    <div className="status-queues">
-      {items.map((row) => (
-        <div className="status-queue-row" key={row.id}>
-          <div>
-            <strong>{row.name}</strong>
-            <div>
-              <small>
-                <QueueCountsSummary row={row} />
-              </small>
-            </div>
-          </div>
-          <State tone={queueTone(row)} attention={row.needsIntervention}>
-            {row.statusLabel}
-          </State>
-        </div>
-      ))}
-      {pager}
-    </div>
-  );
-}
+import {
+  buildQueueFacts,
+  buildStorageFacts,
+  deliveryLineKey,
+  deliveryLineLabel,
+  formatLostCount,
+  QueueDepthHistory,
+  QueueRowsList,
+  rangeSpanSuffix,
+  StatusRow,
+} from "./status-parts";
 
 function DeliveryStatusRow({
   deliveryResult,
@@ -239,7 +51,7 @@ function DeliveryStatusRow({
     summary = (
       <b>
         <TriangleExclamationPoint size={14} />
-        {fmt(lost)} lost in {suffix}
+        {formatLostCount(lost)} lost in {suffix}
       </b>
     );
   }
@@ -256,13 +68,14 @@ function DeliveryStatusRow({
         </p>
       )}
       <FactList
-        rows={lines.map(({ line, total }) => ({
-          label:
-            (data.edges.find((e) => e.id === line.edge)?.name ?? line.edge ?? "Core") +
-            " · " +
-            (line.labels.reason ?? "dropped").replaceAll("_", " "),
-          value: total === null ? "—" : fmt(total),
-        }))}
+        rows={lines.map(({ line, total }) => {
+          const edgeName = data.edges.find((e) => e.id === line.edge)?.name ?? line.edge ?? "Core";
+          return {
+            key: deliveryLineKey(line),
+            label: deliveryLineLabel(line, edgeName),
+            value: total === null ? "—" : formatLostCount(total),
+          };
+        })}
       />
       {last && lost !== 0 && (
         <>
@@ -272,8 +85,16 @@ function DeliveryStatusRow({
             points={points.map((p) => ({ ...p, parts: p.total === null ? [] : [["gold", p.total, "Lost"]] }))}
           />
           <div className="ticks">
-            <span>{timestamp(required(points[0], "first point").time, tick(required(points[0], "first point").time))}</span>
-            <span>{timestamp(required(points.at(-1), "last point").end, tick(required(points.at(-1), "last point").end))}</span>
+            <span>
+              {timestamp(required(points[0], "first point").time, tick(required(points[0], "first point").time), {
+                inline: true,
+              })}
+            </span>
+            <span>
+              {timestamp(required(points.at(-1), "last point").end, tick(required(points.at(-1), "last point").end), {
+                inline: true,
+              })}
+            </span>
           </div>
         </>
       )}
@@ -297,19 +118,7 @@ function BackgroundJobsStatusRow({
   go?: Go;
 }>) {
   const needsAttention = queueSummary.attentionRows.length > 0 || queueSummary.relatedAlerts.length > 0;
-  const rows: FactRow[] = [
-    { label: "Light lane waiting", value: fmt(queueSummary.lightWaiting) },
-    { label: "Light lane running", value: fmt(queueSummary.lightInFlight) },
-    { label: "Heavy lane waiting", value: fmt(queueSummary.heavyWaiting) },
-    { label: "Heavy worker", value: queueSummary.heavyRunning ? "Running" : "Idle" },
-  ];
-  if (queueSummary.droppedUnavailable) {
-    rows.push({ label: "Dropped in range", value: "Unavailable" });
-  } else if (queueSummary.droppedTotal > 0) {
-    const detail = queueSummary.droppedByReason.map(([, label, count]) => `${label} (${fmt(count)})`).join(", ");
-    rows.push({ label: "Dropped in range", value: detail });
-  }
-
+  const rows = buildQueueFacts(queueSummary);
   const summary: ReactNode = needsAttention ? (
     <State attention tone={queueSummary.tone === "critical" ? "red" : "amber"}>
       {fmt(queueSummary.waitingNow)} waiting · Needs attention
@@ -337,7 +146,7 @@ function BackgroundJobsStatusRow({
             );
           })}
           {queueSummary.attentionRows
-            .filter((row) => row.alerts.length === 0)
+            .filter((row) => row.interventionReasons.length > 0)
             .map((row) => (
               <Note
                 key={row.id}
@@ -349,7 +158,7 @@ function BackgroundJobsStatusRow({
             ))}
         </div>
       )}
-      <JobHistory chart={chart} intervals={intervals} range={range} />
+      <QueueDepthHistory chart={chart} intervals={intervals} range={range} headingPrefix="Peak" />
       <QueueRowsList rows={queueSummary.rows} />
     </StatusRow>
   );
@@ -371,30 +180,15 @@ function StorageStatusRow({
   go?: Go;
 }>) {
   const evidenceAlert = data.alerts.find((a) => a.kind === "alert_evidence_full" && a.state === "open");
-  const diskDelayNote = diskAlert.delay ? describeDelayTiming(diskAlert.delay) : null;
-  const thresholdText =
-    diskAlert.freeThresholdBytes !== null ? `${size(diskAlert.freeThresholdBytes)} free` : "Unavailable";
+  const freeText = formatBytes(coreResources.diskFreeBytes);
   const summary: ReactNode = diskAlert.openAlert ? (
     <State attention tone={diskAlert.openAlert.severity === "critical" ? "red" : "amber"}>
-      {size(coreResources.diskFreeBytes)} free · Low disk
+      {freeText} free · Low disk
     </State>
   ) : (
-    size(coreResources.diskFreeBytes) + " free"
+    freeText + " free"
   );
-
-  const rows: FactRow[] = [
-    { label: "Free space", value: size(coreResources.diskFreeBytes) },
-    { label: "Disk capacity", value: size(coreResources.diskSizeBytes) },
-    { label: "Core data directory", value: size(coreResources.diskUsedBytes) },
-    { label: "Low-disk alert threshold", value: thresholdText },
-    ...(diskDelayNote ? [{ label: "Low-disk alert timing", value: diskDelayNote }] : []),
-    ...chart.series
-      .filter((s) => s.name === "db_bytes")
-      .map((s) => ({
-        label: "Database · " + (s.labels.db ?? "Unknown"),
-        value: size(latestLineValueInIntervals(s, intervals)),
-      })),
-  ];
+  const rows = buildStorageFacts(coreResources, diskAlert, chart, intervals);
 
   return (
     <StatusRow icon={HardDrive} title="Storage" summary={summary}>
@@ -405,10 +199,7 @@ function StorageStatusRow({
             title={diskAlert.openAlert.title ?? diskAlert.openAlert.name ?? "Core disk space low"}
             action={
               go ? (
-                <AlertLink
-                  alert={data.alerts.find((a) => a.id === diskAlert.openAlert?.id)}
-                  go={go}
-                />
+                <AlertLink alert={data.alerts.find((a) => a.id === diskAlert.openAlert?.id)} go={go} />
               ) : undefined
             }
           >
@@ -436,25 +227,27 @@ function StorageStatusRow({
 export function SystemStatus({
   demo,
   data,
-  range,
+  range: propRange,
   go,
 }: Readonly<{
   demo: Session;
   data: Data;
-  range: TimeSpan;
+  range?: TimeSpan;
   go?: Go;
 }>) {
+  const [defaultRange] = useState<TimeSpan>(() => preset(24));
+  const range = propRange ?? defaultRange;
   const { core, jobs, chart, queues, alertKinds } = useMemo(
     () => demo.systemStatus(range),
     [demo, range],
   );
   const intervals = useMemo(
-    () => chartIntervals(chart, range, { completedOnly: true, now: Math.min(Date.now(), range.to) }),
+    () => chartIntervals(chart, range, { completedOnly: true, now: range.to }),
     [chart, range],
   );
   const deliveryResult = useMemo(
-    () => delivery(chart, Date.now(), intervals),
-    [chart, intervals],
+    () => delivery(chart, range.to, intervals),
+    [chart, range.to, intervals],
   );
   const coreResources = useMemo(
     () => buildCoreResources(chart, intervals),

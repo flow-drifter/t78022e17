@@ -1,9 +1,8 @@
 // Metric charts, retention coverage, and background queues.
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { client, unwrap } from "../http";
-import { ApiError, isNotAvailable } from "../errors";
+import { ApiError } from "../errors";
 import { isNotBuiltSeries, unknownSeriesOf } from "../availability";
-import type { components } from "../schema";
 import type { Chart, Window } from "../types";
 import { qk } from "./keys";
 
@@ -12,9 +11,6 @@ export interface MetricsTimeRange {
   from: string;
   to: string;
 }
-
-export type CoverageView = components["schemas"]["Coverage"];
-export type QueueRowView = components["schemas"]["QueueRow"];
 
 /** A chart, and the series asked for that this core doesn't record yet. */
 export type ChartData = Chart & { unavailable: string[] };
@@ -65,12 +61,6 @@ export async function fetchChartRange(
   );
 }
 
-function shouldRetryTelemetry(count: number, e: unknown): boolean {
-  if (isNotAvailable(e)) return false;
-  if (e instanceof ApiError && (e.status === 400 || e.status === 422)) return false;
-  return count < 2;
-}
-
 /** One chart's series over a preset window; each chart asks separately. */
 export function useMetrics(
   series: string[],
@@ -84,16 +74,18 @@ export function useMetrics(
     enabled: (opts.enabled ?? true) && series.length > 0,
     refetchInterval: opts.refetchInterval,
     placeholderData: keepPreviousData,
-    retry: shouldRetryTelemetry,
   });
 }
 
-/** One chart's series over an explicit `[from, to)` range. Does not mask 422 refusals with previous-range data. */
+/**
+ * One chart's series over an explicit `[from, to)` range. Keeps previous data only when asked
+ * (e.g. while a live preset window ticks forward); errors always surface immediately.
+ */
 export function useMetricsRange(
   series: readonly string[],
   range: MetricsTimeRange,
   edge: string,
-  opts: { enabled?: boolean; refetchInterval?: number } = {},
+  opts: { enabled?: boolean; refetchInterval?: number; keepPrevious?: boolean } = {},
 ) {
   const { from, to } = range;
   return useQuery({
@@ -101,7 +93,7 @@ export function useMetricsRange(
     queryFn: ({ signal }) => fetchChartRange(series, { from, to }, edge, signal),
     enabled: (opts.enabled ?? true) && series.length > 0,
     refetchInterval: opts.refetchInterval,
-    retry: shouldRetryTelemetry,
+    placeholderData: opts.keepPrevious ? keepPreviousData : undefined,
   });
 }
 
@@ -118,7 +110,7 @@ export function useCoverage(opts: { enabled?: boolean } = {}) {
 /** Background queue status and windowed drop counts (`GET /api/ui/v1/queues`) over `[from, to)`. */
 export function useQueues(
   range: MetricsTimeRange,
-  opts: { enabled?: boolean; refetchInterval?: number } = {},
+  opts: { enabled?: boolean; refetchInterval?: number; keepPrevious?: boolean } = {},
 ) {
   return useQuery({
     queryKey: qk.queues(range.from, range.to),
@@ -131,6 +123,6 @@ export function useQueues(
       ),
     enabled: opts.enabled ?? true,
     refetchInterval: opts.refetchInterval,
-    retry: shouldRetryTelemetry,
+    placeholderData: opts.keepPrevious ? keepPreviousData : undefined,
   });
 }

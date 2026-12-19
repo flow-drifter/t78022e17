@@ -416,9 +416,10 @@ describe("CPU, memory, disk normalisation and breakdown rules", () => {
       },
     );
     const changes = buildOverviewRecordChanges(changeChart, undefined, { now: (t2 + 300) * 1000 });
-    expect(changes[0]).toMatchObject({ added: 15, removed: 2, total: 17 });
-    expect(changes[1]).toMatchObject({ added: null, removed: null, total: null });
-    expect(changes[2]).toMatchObject({ added: 3, removed: 1, total: 4 });
+    expect(changes[0]).toMatchObject({ added: 15, removed: 2, changes: 17 });
+    expect("total" in changes[0]!).toBe(false);
+    expect(changes[1]).toMatchObject({ added: null, removed: null, changes: null });
+    expect(changes[2]).toMatchObject({ added: 3, removed: 1, changes: 4 });
   });
 });
 
@@ -534,5 +535,122 @@ describe("summarizeLogDelivery", () => {
     expect(res.gap).toBeUndefined();
     expect(res.lost).toBe(7);
     expect(res.lines).toHaveLength(2);
+  });
+
+  it("does not report false gaps before an edge existed, for never-seen edges, or after an edge was deleted", () => {
+    const three = [
+      { time: 1_700_000_000_000, end: 1_700_000_300_000 },
+      { time: 1_700_000_300_000, end: 1_700_000_600_000 },
+      { time: 1_700_000_600_000, end: 1_700_000_900_000 },
+    ];
+    const chart: Pick<Chart, "step_s" | "series"> = {
+      step_s: 300,
+      series: [
+        {
+          name: "core_rss",
+          labels: {},
+          edge: null,
+          points: [
+            [1_700_000_000, 64_000_000],
+            [1_700_000_300, 64_000_000],
+            [1_700_000_600, 64_000_000],
+          ],
+        },
+        {
+          name: "queries",
+          labels: {},
+          edge: "e-new",
+          points: [
+            [1_700_000_300, 4],
+            [1_700_000_600, 8],
+          ],
+        },
+        {
+          name: "queries",
+          labels: {},
+          edge: "e-deleted",
+          points: [
+            [1_700_000_000, 9],
+            [1_700_000_300, 7],
+          ],
+        },
+        {
+          name: "log_dropped",
+          labels: { reason: "too_old" },
+          edge: "e-new",
+          points: [[1_700_000_600, 3]],
+        },
+      ],
+    };
+
+    const res = summarizeLogDelivery(chart, three, [
+      {
+        id: "e-new",
+        createdAt: new Date(1_700_000_300_000).toISOString(),
+        lastSeen: new Date(1_700_000_900_000).toISOString(),
+      },
+      { id: "e-never", createdAt: new Date(1_700_000_000_000).toISOString(), lastSeen: null },
+    ]);
+    expect(res.gap).toBeUndefined();
+    expect(res.lost).toBe(3);
+    expect(res.missingEdgeIds).toEqual([]);
+  });
+
+  it("never accepts a drop line as Core presence when core_rss and core_disk_used are absent", () => {
+    const chart: Pick<Chart, "step_s" | "series"> = {
+      step_s: 300,
+      series: [
+        {
+          name: "logs.dropped",
+          labels: { reason: "spool_full" },
+          edge: "e-home",
+          points: [
+            [1_700_000_000, 0],
+            [1_700_000_300, 0],
+          ],
+        },
+        {
+          name: "queries",
+          labels: {},
+          edge: "e-home",
+          points: [
+            [1_700_000_000, 10],
+            [1_700_000_300, 12],
+          ],
+        },
+      ],
+    };
+    const res = summarizeLogDelivery(chart, intervals, ["e-home"]);
+    expect(res.gap).toBe("Data unavailable");
+    expect(res.lost).toBeNull();
+  });
+
+  it("accepts core_disk_used as Core presence fallback when core_rss is absent", () => {
+    const chart: Pick<Chart, "step_s" | "series"> = {
+      step_s: 300,
+      series: [
+        {
+          name: "core_disk_used",
+          labels: {},
+          edge: null,
+          points: [
+            [1_700_000_000, 1024],
+            [1_700_000_300, 1024],
+          ],
+        },
+        {
+          name: "queries",
+          labels: {},
+          edge: "e-home",
+          points: [
+            [1_700_000_000, 10],
+            [1_700_000_300, 12],
+          ],
+        },
+      ],
+    };
+    const res = summarizeLogDelivery(chart, intervals, ["e-home"]);
+    expect(res.gap).toBeUndefined();
+    expect(res.lost).toBe(0);
   });
 });

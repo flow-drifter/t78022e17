@@ -24,6 +24,7 @@ const CORE_STATUS_SERIES = new Set([
   "core_host_cpu_count",
   "core_host_mem_size",
   "core_host_mem_available",
+  "core_cgroup_mem_limit",
   "core_disk_free",
   "core_disk_size",
   "core_disk_used",
@@ -46,6 +47,7 @@ const EDGE_PERFORMANCE_SERIES = new Set([
   "cpu_ms.helper",
   "rss",
   "cgroup_mem.helper_rss",
+  "cgroup_mem_limit",
 ]);
 
 // Exact non-console MetricSeries names (live-deferred #1005 / Prometheus-only / retired chart walls).
@@ -73,7 +75,7 @@ const ACCOUNTED_NON_CONSOLE_SERIES = new Set([
   "disk.ssd_dir.used", "disk.ssd_dir.free", "disk.data_dir.size", "disk.data_dir.reserved",
   "disk.ssd_dir.size", "disk.ssd_dir.reserved", "disk.data_dir.floor", "disk.ssd_dir.floor",
   "disk.ssd_dir.parts", "host_swap_size", "host_swap_used", "host_zram_mem_used",
-  "cgroup_mem_limit", "cgroup_cpu_throttled_ms",
+  "cgroup_cpu_throttled_ms",
   // Core ingest, queues, verdict sets, evidence, DNSSEC, crosscheck & Core swap/storage (#1001/#1002/#1004/#1005)
   "log_records", "log_answer_missing", "log_checks", "feed_checks", "feed_records_added",
   "feed_records_deleted", "feed_records", "feed_parse_errors", "feed_held_runs",
@@ -82,7 +84,7 @@ const ACCOUNTED_NON_CONSOLE_SERIES = new Set([
   "wire_mismatch", "cold_missed_blocks", "attribution_self_checks", "evidence_bytes",
   "analysis_skipped", "dnssec_results", "dnssec_fallback", "dnssec_answers",
   "dnssec_coverage", "dnssec_dropped", "crosscheck", "core_host_swap_size",
-  "core_host_swap_used", "core_host_zram_mem_used", "core_cgroup_mem_limit",
+  "core_host_swap_used", "core_host_zram_mem_used",
   "store_bytes", "core_db_maintenance", "job_ms",
 ]);
 

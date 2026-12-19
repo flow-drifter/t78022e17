@@ -1,10 +1,11 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { makeQueryClient } from "@/lib/query-client";
 import { jobFrame } from "@/test/events";
 import { mockApi, reply, type Call } from "@/test/mock-api";
 import { openSocket, socket } from "@/test/sockets";
 import { LiveApp } from "./app";
+import { buildDecisionLinePoints } from "./edge-telemetry";
 
 function renderLive(path: string) {
   window.history.replaceState(null, "", path);
@@ -268,9 +269,10 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
             kind: "core_disk_low",
             title: "Core disk space low",
             description: "Free space is low",
+            type: "operational",
             area: "health",
-            resolves: "automatic",
-            from_logs: false,
+            resolves: { how: "automatic" },
+            from_query_records: false,
             keeps_evidence: false,
             delay: { applicable: true, default_s: 300, effective_s: 600, overridden: true, min_s: 0, max_s: 3600, measures: "low disk" },
             boundary: null,
@@ -667,5 +669,340 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     fireEvent.click(await screen.findByRole("link", { name: /Kids/i }));
     expect(await screen.findByText("Active devices reached")).toBeInTheDocument();
     expect(await screen.findByText("84")).toBeInTheDocument();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("advances relative preset windows periodically while leaving fixed historical ranges stationary", async () => {
+    const startMs = Date.parse("2026-11-24T12:00:00.000Z");
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+    vi.setSystemTime(startMs);
+
+    const seenToValues: string[] = [];
+    mockApi([
+      {
+        method: "GET",
+        path: "/metrics",
+        body: (c: Call) => {
+          const to = c.query.get("to") ?? "";
+          if ((c.query.get("series") ?? "").includes("queries")) seenToValues.push(to);
+          return {
+            step_s: 300,
+            range: makeChartRange(c.query.get("from") ?? "", to, 300),
+            series: [],
+          };
+        },
+      },
+      { method: "GET", path: "/devices", body: { items: [], total: 0, complete: true, next_cursor: null } },
+      { method: "GET", path: "/unifi/clients", body: [] },
+      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/logs/totals",
+        body: (c: Call) => ({
+          total: 0,
+          by_decision: { allow: 0, block: 0, refused: 0, rewrite: 0, servfail: 0 },
+          complete: true,
+          from: c.query.get("from") ?? "",
+          to: c.query.get("to") ?? "",
+          over_time: [],
+          step_s: 300,
+          most: { names: [], blocked_names: [], devices: [], profiles: [] },
+        }),
+      },
+      { method: "GET", path: "/alerts", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
+    ]);
+
+    renderLive("/overview?window=1h");
+    await waitFor(() => expect(seenToValues.length).toBeGreaterThanOrEqual(1));
+    const initialTo = seenToValues[0]!;
+
+    await act(async () => {
+      vi.advanceTimersByTime(31_000);
+    });
+
+    await waitFor(() => expect(seenToValues.some((t) => t > initialTo)).toBe(true));
+  });
+
+  it("prevents global top-domains cache leakage in Client inspector, allows MAC+IP fallback, and paginates Clients", async () => {
+    const baseMs = Math.floor(Date.now() / 300_000) * 300_000 - 3_600_000;
+    const t0 = Math.floor(baseMs / 1000);
+    const totalsCalls: Call[] = [];
+
+    mockApi([
+      {
+        method: "GET",
+        path: "/metrics",
+        body: (c: Call) => ({
+          step_s: 300,
+          range: makeChartRange(c.query.get("from") ?? "", c.query.get("to") ?? "", 300),
+          series: [],
+        }),
+      },
+      {
+        method: "GET",
+        path: "/devices",
+        body: (c: Call) => {
+          if (c.query.get("cursor") === "dev-page-2") {
+            return {
+              items: [
+                {
+                  key: "aa:bb:cc:dd:ee:99",
+                  mac: "aa:bb:cc:dd:ee:99",
+                  id: null,
+                  addresses: ["10.0.0.99"],
+                  macs: ["aa:bb:cc:dd:ee:99"],
+                  queries: 5,
+                  blocked: 1,
+                  last_seen: "2026-11-24T01:05:00Z",
+                  edge: "e-home",
+                },
+              ],
+              total: 2,
+              complete: false,
+              next_cursor: null,
+            };
+          }
+          return {
+            items: [
+              {
+                key: "aa:bb:cc:dd:ee:77",
+                mac: "aa:bb:cc:dd:ee:77",
+                id: null,
+                addresses: [],
+                macs: ["aa:bb:cc:dd:ee:77"],
+                queries: 10,
+                blocked: 0,
+                last_seen: "2026-11-24T01:05:00Z",
+                edge: "e-home",
+              },
+            ],
+            total: 2,
+            complete: false,
+            next_cursor: "dev-page-2",
+          };
+        },
+      },
+      { method: "GET", path: "/unifi/clients", body: [] },
+      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/logs/totals",
+        body: (c: Call) => {
+          totalsCalls.push(c);
+          const src = c.query.get("source_addr");
+          return {
+            total: src === "10.0.0.99" ? 5 : 999,
+            by_decision: { allow: src === "10.0.0.99" ? 4 : 999, block: src === "10.0.0.99" ? 1 : 0, refused: 0, rewrite: 0, servfail: 0 },
+            complete: true,
+            from: new Date(t0 * 1000).toISOString(),
+            to: new Date((t0 + 300) * 1000).toISOString(),
+            over_time: [],
+            step_s: 300,
+            most: {
+              names: [{ key: src === "10.0.0.99" ? "device-only.example" : "global-secret.example", count: 10 }],
+              blocked_names: [],
+              devices: [],
+              profiles: [],
+            },
+          };
+        },
+      },
+      { method: "GET", path: "/logs", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/alerts", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
+    ]);
+
+    // Populate Overview's unfiltered /logs/totals cache entry first.
+    renderLive("/overview");
+    await screen.findByRole("heading", { name: "Overview" });
+    await waitFor(() => expect(totalsCalls.length).toBeGreaterThanOrEqual(1));
+
+    // Navigate to Clients and open a MAC-only device with no controller ID and no IP.
+    fireEvent.click(screen.getByRole("link", { name: "Client Devices" }));
+    await screen.findByRole("heading", { name: "Client Devices" });
+    expect(await screen.findByText(/2\+ active/)).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("link", { name: /aa:bb:cc:dd:ee:77/i }));
+    expect(await screen.findByText(/Controller ID or source address is not available/i)).toBeInTheDocument();
+    // Must NEVER display Overview's cached global top domain!
+    expect(screen.queryByText("global-secret.example")).not.toBeInTheDocument();
+
+    // Load page 2 of devices -> open observed MAC+IP device -> filters by source_addr!
+    fireEvent.click(screen.getByRole("button", { name: "Load more devices" }));
+    fireEvent.click(await screen.findByRole("link", { name: /aa:bb:cc:dd:ee:99/i }));
+    expect(await screen.findByText("device-only.example")).toBeInTheDocument();
+    expect(totalsCalls.some((c) => c.query.get("source_addr") === "10.0.0.99")).toBe(true);
+  });
+
+  it("handles top-100 profile truncation honestly and surfaces reach 422 errors without redundant query-summary calls", async () => {
+    const baseMs = Math.floor(Date.now() / 300_000) * 300_000 - 3_600_000;
+    const t0 = Math.floor(baseMs / 1000);
+    const profiles = Array.from({ length: 101 }, (_, i) => ({ id: `p-${i + 1}`, name: `Profile ${i + 1}` }));
+    const top100 = Array.from({ length: 100 }, (_, i) => ({ key: `p-${i + 1}`, count: 200 - i }));
+
+    const api = mockApi([
+      { method: "GET", path: "/profiles", body: { items: profiles, next_cursor: null } },
+      {
+        method: "GET",
+        path: "/profiles/p-101/reach",
+        refuses: true,
+        body: () =>
+          reply(422, {
+            error: {
+              code: "range_not_retained",
+              message: "range ends before retained history",
+              details: { retained_from: "2026-11-23T00:00:00Z" },
+            },
+          }),
+      },
+      {
+        method: "GET",
+        path: "/logs/totals",
+        body: (c: Call) => {
+          const prof = c.query.get("profile");
+          if (prof === "p-101") {
+            return {
+              total: 0,
+              by_decision: { allow: 0, block: 0, refused: 0, rewrite: 0, servfail: 0 },
+              complete: true,
+              from: "2026-11-23T00:00:00Z",
+              to: "2026-11-22T00:00:00Z",
+              over_time: [],
+              step_s: 300,
+              most: { names: [], blocked_names: [], devices: [], profiles: [] },
+            };
+          }
+          return {
+            total: 10_000,
+            by_decision: { allow: 9_000, block: 1_000, refused: 0, rewrite: 0, servfail: 0 },
+            complete: true,
+            from: new Date(t0 * 1000).toISOString(),
+            to: new Date((t0 + 300) * 1000).toISOString(),
+            over_time: [],
+            step_s: 300,
+            most: { names: [], blocked_names: [], devices: [], profiles: top100 },
+          };
+        },
+      },
+      { method: "GET", path: "/alerts", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
+    ]);
+
+    renderLive("/profiles");
+    await screen.findByRole("heading", { name: "Profiles" });
+    expect(await screen.findByText("Showing top 100 active profiles")).toBeInTheDocument();
+    expect(screen.getByText(/100\+ active/)).toBeInTheDocument();
+
+    // Profile 101 outside top 100 shows "—", not "0".
+    const row101 = screen.getByRole("link", { name: "Profile 101" }).closest("tr")!;
+    expect(row101.textContent).toContain("—");
+
+    // Opening Profile 101 surfaces 422 reach error + expired logs notice, and NEVER calls /query-summary.
+    fireEvent.click(screen.getByRole("link", { name: "Profile 101" }));
+    expect(await screen.findByText("Outside retained history")).toBeInTheDocument();
+    expect(await screen.findByText("Outside retained query logs")).toBeInTheDocument();
+    expect(api.calls.some((c) => c.path === "/query-summary")).toBe(false);
+  });
+
+  it("disambiguates Core ingest vs Edge delivery drop lines, handles fractional drops, and shows a single metrics error banner", async () => {
+    const baseMs = Math.floor(Date.now() / 300_000) * 300_000 - 3_600_000;
+    const t0 = Math.floor(baseMs / 1000);
+    const t1 = t0 + 300;
+
+    mockApi([
+      {
+        method: "GET",
+        path: "/metrics",
+        body: (c: Call) => ({
+          step_s: 300,
+          range: makeChartRange(c.query.get("from") ?? "", c.query.get("to") ?? "", 300),
+          series: [
+            { name: "core_rss", labels: {}, edge: null, points: [[t0, 64_000_000], [t1, 64_000_000]] },
+            { name: "queries", labels: {}, edge: "e-home", points: [[t0, 10], [t1, 12]] },
+            { name: "log_dropped", labels: { reason: "too_old" }, edge: "e-home", points: [[t0, 0.4], [t1, 0]] },
+            { name: "logs.dropped", labels: { reason: "too_old" }, edge: "e-home", points: [[t0, 2], [t1, 0]] },
+          ],
+        }),
+      },
+      { method: "GET", path: "/queues", body: [] },
+      {
+        method: "GET",
+        path: "/jobs",
+        body: {
+          snapshot_epoch: "ep-1",
+          snapshot_seq: 1,
+          light_depth: 0,
+          light_dropped: 0,
+          heavy_depth: 0,
+          heavy_dropped: 0,
+          heavy_completed: 0,
+          heavy_failed: 0,
+          heavy_running: null,
+        },
+      },
+      { method: "GET", path: "/alert-kinds", body: [] },
+      { method: "GET", path: "/alerts", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/edges",
+        body: {
+          items: [
+            {
+              id: "e-home",
+              name: "Home gateway",
+              created_at: new Date((t0 - 3600) * 1000).toISOString(),
+              status: { edge: "e-home", online: true, last_seen: new Date(t1 * 1000).toISOString(), conditions: [] },
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+    ]);
+
+    renderLive("/health");
+    await screen.findByRole("heading", { name: "System status" });
+    expect(await screen.findByText("Core ingest (Home gateway) · too old")).toBeInTheDocument();
+    expect(screen.getByText("Home gateway · too old")).toBeInTheDocument();
+    expect(screen.getByText("<1")).toBeInTheDocument();
+  });
+
+  it("buildDecisionLinePoints preserves null gaps and drops exact-boundary trailing buckets", () => {
+    const t0 = 1_700_000_000;
+    const t1 = t0 + 300;
+    const t2 = t0 + 600;
+    const range = { from: t0 * 1000, to: t2 * 1000 };
+    const pts = buildDecisionLinePoints(
+      [
+        {
+          name: "decisions",
+          labels: { decision: "allow" },
+          edge: null,
+          points: [
+            [t0, 10],
+            [t1, null],
+            [t2, 5],
+          ],
+        },
+        {
+          name: "decisions",
+          labels: { decision: "block" },
+          edge: null,
+          points: [
+            [t0, 2],
+            [t1, null],
+            [t2, 1],
+          ],
+        },
+      ],
+      300,
+      range,
+      [],
+    );
+    expect(pts).toHaveLength(2);
+    expect(pts[0]).toMatchObject({ time: t0 * 1000, total: 12 });
+    expect(pts[1]).toMatchObject({ time: t1 * 1000, total: null, missing: true });
   });
 });

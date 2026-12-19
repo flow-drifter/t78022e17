@@ -1,64 +1,95 @@
 // Query log totals, paginated log reads, active devices, UniFi inventory, and profile reach.
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { keepPreviousData, useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { client, unwrap } from "../http";
-import { ApiError, isNotAvailable } from "../errors";
 import type { components } from "../schema";
 import type { LogRecord, Page, QueryParams } from "../types";
 import { qk } from "./keys";
 import type { MetricsTimeRange } from "./metrics";
 
 export type LogTotalsView = components["schemas"]["LogTotals"];
-export type DeviceListView = components["schemas"]["DeviceList"];
-export type ProfileReachView = components["schemas"]["Reach"];
 export type UnifiClientView = components["schemas"]["ClientView"];
-export type UnifiDeviceView = components["schemas"]["DeviceView"];
 
 export type LogTotalsFilter = Omit<QueryParams<"getLogTotals">, "window">;
 export type LogsPageFilter = Omit<QueryParams<"searchLogs">, "cursor">;
 export type SeenDevicesFilter = Omit<QueryParams<"listDevices">, "cursor">;
 
-function shouldRetryRead(count: number, e: unknown): boolean {
-  if (isNotAvailable(e)) return false;
-  if (e instanceof ApiError && (e.status === 400 || e.status === 404 || e.status === 422)) return false;
-  return count < 2;
-}
+const DISABLED_LOG_TOTALS_KEY = ["logs", "totals", "disabled"] as const;
+const DISABLED_LOGS_LIST_KEY = ["logs", "list", "disabled"] as const;
 
-/** Totals, decision breakdown, time buckets, and optional top lists from `GET /api/ui/v1/logs/totals`. */
-export function useLogTotals(filter: LogTotalsFilter, opts: { enabled?: boolean } = {}) {
+/**
+ * Totals, decision breakdown, time buckets, and optional top lists from `GET /api/ui/v1/logs/totals`.
+ * Pass `null` when a required filter is unavailable so this query never shares an unfiltered cache entry.
+ */
+export function useLogTotals(
+  filter: LogTotalsFilter | null,
+  opts: { enabled?: boolean; keepPrevious?: boolean } = {},
+) {
   return useQuery({
-    queryKey: qk.logTotals(filter),
-    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/logs/totals", { params: { query: filter }, signal })),
-    enabled: opts.enabled ?? true,
-    retry: shouldRetryRead,
+    queryKey: filter ? qk.logTotals(filter) : DISABLED_LOG_TOTALS_KEY,
+    queryFn: ({ signal }) => {
+      if (!filter) throw new Error("log totals filter is required");
+      return unwrap(client.GET("/api/ui/v1/logs/totals", { params: { query: filter }, signal }));
+    },
+    enabled: (opts.enabled ?? true) && filter !== null,
+    placeholderData: opts.keepPrevious ? keepPreviousData : undefined,
   });
 }
 
 /** Cursor-paginated query log records from `GET /api/ui/v1/logs`. */
-export function useLogsPage(filter: LogsPageFilter, opts: { enabled?: boolean; limit?: number } = {}) {
-  const limit = opts.limit ?? filter.limit ?? 25;
+export function useLogsPage(
+  filter: LogsPageFilter | null,
+  opts: { enabled?: boolean; limit?: number } = {},
+) {
+  const limit = opts.limit ?? filter?.limit ?? 25;
   return useInfiniteQuery({
-    enabled: opts.enabled ?? true,
-    queryKey: qk.logs({ ...filter, limit }),
-    queryFn: ({ pageParam, signal }) =>
-      unwrap(
+    enabled: (opts.enabled ?? true) && filter !== null,
+    queryKey: filter ? qk.logs({ ...filter, limit }) : DISABLED_LOGS_LIST_KEY,
+    queryFn: ({ pageParam, signal }) => {
+      if (!filter) throw new Error("logs filter is required");
+      return unwrap(
         client.GET("/api/ui/v1/logs", {
           params: { query: { ...filter, cursor: pageParam, limit } },
           signal,
         }),
-      ) as Promise<Page<LogRecord>>,
+      ) as Promise<Page<LogRecord>>;
+    },
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (last) => last.next_cursor ?? undefined,
-    retry: shouldRetryRead,
   });
 }
 
-/** Devices observed in retained query logs over a time range (`GET /api/ui/v1/devices`). */
-export function useSeenDevices(filter: SeenDevicesFilter, opts: { enabled?: boolean } = {}) {
+/** Single-page devices summary observed in retained query logs over a time range (`GET /api/ui/v1/devices`). */
+export function useSeenDevices(
+  filter: SeenDevicesFilter,
+  opts: { enabled?: boolean; keepPrevious?: boolean } = {},
+) {
   return useQuery({
     queryKey: qk.devices(filter),
     queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/devices", { params: { query: filter }, signal })),
     enabled: opts.enabled ?? true,
-    retry: shouldRetryRead,
+    placeholderData: opts.keepPrevious ? keepPreviousData : undefined,
+  });
+}
+
+/** Cursor-paginated devices observed in retained query logs (`GET /api/ui/v1/devices`). */
+export function useSeenDevicesPages(
+  filter: SeenDevicesFilter,
+  opts: { enabled?: boolean; limit?: number; keepPrevious?: boolean } = {},
+) {
+  const limit = opts.limit ?? filter.limit ?? 1000;
+  return useInfiniteQuery({
+    enabled: opts.enabled ?? true,
+    queryKey: qk.devices({ ...filter, limit, paged: true }),
+    queryFn: ({ pageParam, signal }) =>
+      unwrap(
+        client.GET("/api/ui/v1/devices", {
+          params: { query: { ...filter, cursor: pageParam, limit } },
+          signal,
+        }),
+      ),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (last) => last.next_cursor ?? undefined,
+    placeholderData: opts.keepPrevious ? keepPreviousData : undefined,
   });
 }
 
@@ -68,17 +99,6 @@ export function useUnifiClients(opts: { enabled?: boolean } = {}) {
     queryKey: qk.unifiClients,
     queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/unifi/clients", { signal })),
     enabled: opts.enabled ?? true,
-    retry: shouldRetryRead,
-  });
-}
-
-/** UniFi device snapshots (including gateways) from Core (`GET /api/ui/v1/unifi/devices`). */
-export function useUnifiDevices(opts: { enabled?: boolean } = {}) {
-  return useQuery({
-    queryKey: qk.unifiDevices,
-    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/unifi/devices", { signal })),
-    enabled: opts.enabled ?? true,
-    retry: shouldRetryRead,
   });
 }
 
@@ -87,7 +107,7 @@ export function useProfileReach(
   id: string | undefined,
   range: MetricsTimeRange,
   edge?: string,
-  opts: { enabled?: boolean } = {},
+  opts: { enabled?: boolean; keepPrevious?: boolean } = {},
 ) {
   return useQuery({
     queryKey: qk.profileReach(id ?? "", range.from, range.to, edge),
@@ -102,36 +122,6 @@ export function useProfileReach(
         }),
       ),
     enabled: (opts.enabled ?? true) && Boolean(id),
-    retry: shouldRetryRead,
-  });
-}
-
-/** Device or profile query summary (`GET /api/ui/v1/query-summary`). */
-export function useQuerySummary(
-  subject: { device?: string; profile?: string },
-  range: MetricsTimeRange,
-  edge?: string,
-  opts: { enabled?: boolean } = {},
-) {
-  const active = Boolean(subject.device || subject.profile);
-  const { from, to } = range;
-  return useQuery({
-    queryKey: [...qk.querySummary, subject, from, to, edge ?? "all"],
-    queryFn: ({ signal }) =>
-      unwrap(
-        client.GET("/api/ui/v1/query-summary", {
-          params: {
-            query: {
-              ...subject,
-              from,
-              to,
-              ...(edge ? { edge } : {}),
-            },
-          },
-          signal,
-        }),
-      ),
-    enabled: (opts.enabled ?? true) && active,
-    retry: shouldRetryRead,
+    placeholderData: opts.keepPrevious ? keepPreviousData : undefined,
   });
 }

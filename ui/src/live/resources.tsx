@@ -144,7 +144,7 @@ export function LiveEdgesPage({
   );
 }
 
-function EdgeActivationFailureSection({ failure, go }: { failure: ActivationFailure; go: Go }) {
+function EdgeActivationFailureSection({ failure, go }: Readonly<{ failure: ActivationFailure; go: Go }>) {
   const rows: FactRow[] = [];
   if (failure.component) rows.push({ label: "Component", value: escapeControl(failure.component) });
   if (failure.id) rows.push({ label: "Resource", value: escapeControl(failure.id) });
@@ -187,12 +187,12 @@ function EdgeStatusDetails({
   online,
   status,
   go,
-}: {
+}: Readonly<{
   edgeId: string;
   online: boolean;
   status: EdgeStatusView;
   go: Go;
-}) {
+}>) {
   const rel = releaseOf(status);
   const conditions = conditionsOf(status.conditions);
   const activation = status.activation;
@@ -245,7 +245,7 @@ export function LiveEdgeInspector({
   onRangeChange,
   go,
   dismiss,
-}: {
+}: Readonly<{
   edgeId: string;
   tab: string;
   setTab: SelectTab;
@@ -253,7 +253,7 @@ export function LiveEdgeInspector({
   onRangeChange: (next: TimeSpan) => void;
   go: Go;
   dismiss: () => void;
-}) {
+}>) {
   const edgesQuery = useEdges();
   const statusQuery = useEdgeStatus(edgeId);
   const edge = edgesQuery.data?.find((e) => e.id === edgeId);
@@ -325,6 +325,9 @@ export function LiveEdgeInspector({
                 <LiveEdgeActivity
                   edgeId={edgeId}
                   edge={edge}
+                  edgesLoading={edgesQuery.isPending}
+                  edgesError={edgesQuery.error}
+                  onRetryEdges={() => void edgesQuery.refetch()}
                   range={range}
                   onRangeChange={onRangeChange}
                   go={go}
@@ -451,7 +454,7 @@ function BundleInspectorBody({
   isError,
   error,
   onRetry,
-}: {
+}: Readonly<{
   bundleId: string;
   bundle: BundleDef | undefined;
   status: BundleStatus | undefined;
@@ -459,7 +462,7 @@ function BundleInspectorBody({
   isError: boolean;
   error: unknown;
   onRetry: () => void;
-}) {
+}>) {
   if (isPending) return <p>Loading bundle…</p>;
   if (isError && !bundle) {
     return (
@@ -521,7 +524,7 @@ function BundleInspectorBody({
   );
 }
 
-export function LiveBundleInspector({ bundleId, dismiss }: { bundleId: string; dismiss: () => void }) {
+export function LiveBundleInspector({ bundleId, dismiss }: Readonly<{ bundleId: string; dismiss: () => void }>) {
   const bundlesQuery = useEntities("bundles");
   const statusesQuery = useBundleStatuses();
   const bundle = bundlesQuery.data?.find((b) => b.id === bundleId);
@@ -642,7 +645,7 @@ export function LiveLookupsPage({
   );
 }
 
-export function LiveLookupInspector({ providerId, dismiss }: { providerId: string; dismiss: () => void }) {
+export function LiveLookupInspector({ providerId, dismiss }: Readonly<{ providerId: string; dismiss: () => void }>) {
   const providersQuery = useEntities("lookup-providers");
   const provider = providersQuery.data?.find((p) => p.id === providerId);
 
@@ -718,7 +721,7 @@ export function LiveLookupInspector({ providerId, dismiss }: { providerId: strin
   );
 }
 
-export function UnavailablePage({ page, go }: { page: Page; go: Go }) {
+export function UnavailablePage({ page, go }: Readonly<{ page: Page; go: Go }>) {
   return (
     <div className="live-scroll">
       <div className="unavailable-page">
@@ -746,7 +749,7 @@ export function UnavailablePage({ page, go }: { page: Page; go: Go }) {
   );
 }
 
-export function NotFoundPage({ path, go }: { path: string; go: Go }) {
+export function NotFoundPage({ path, go }: Readonly<{ path: string; go: Go }>) {
   return (
     <div className="live-scroll">
       <div className="unavailable-page">

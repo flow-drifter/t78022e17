@@ -258,3 +258,23 @@ async fn the_device_filters_take_the_controllers_id() {
     assert_eq!(known.len(), 3, "{v}");
     assert!(known.contains(&("c-other", OTHER, "name of c-other")), "{v}");
 }
+
+/// `GET /logs/totals?most=true` returns more than the default 10-item cap for `most.profiles`
+/// (up to 100) so the Profiles view gets per-profile totals without truncating at 10.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn log_totals_most_profiles_exceeds_default_ten_cap() {
+    let c = core().await;
+    let e = FakeEdge::registered(&c, "e1").await;
+    let records: Vec<Value> = (1..=15)
+        .map(|i| {
+            let profile = format!("prof-{i:02}");
+            q_rec(i, "a.example", "192.168.1.50", None, &profile)
+        })
+        .collect();
+    post(&e, &records).await;
+
+    let (st, v) = get(&c, "/logs/totals?window=1h&most=true").await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let profiles = v["most"]["profiles"].as_array().expect("most.profiles array");
+    assert_eq!(profiles.len(), 15, "{v}");
+}

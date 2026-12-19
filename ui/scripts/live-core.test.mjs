@@ -83,10 +83,12 @@ test("embedded live UI completes first login, short password setup, theme save, 
     if (message.type() === "error") errors.push(message.text());
   });
   page.on("response", (res) => {
+    const url = new URL(res.url());
     if (res.status() === 401) {
-      status401.push(`${res.request().method()} ${new URL(res.url()).pathname}`);
+      status401.push(`${res.request().method()} ${url.pathname}`);
     } else if (res.status() === 422) {
-      status422.push(`${res.request().method()} ${new URL(res.url()).pathname}`);
+      const historicalTag = url.searchParams.get("from")?.startsWith("2020-01-01") ? " (outside retention)" : "";
+      status422.push(`${res.request().method()} ${url.pathname}${historicalTag}`);
     }
   });
   page.on("websocket", (ws) => wsUrls.push(ws.url()));
@@ -265,8 +267,23 @@ test("embedded live UI completes first login, short password setup, theme save, 
   await page.getByText("Storage", { exact: true }).waitFor();
   await page.getByText("Alert thresholds & delays", { exact: true }).waitFor();
 
+  // Navigating to a non-time-scoped page does not leak ?window=6h into its URL.
+  await page.getByRole("link", { name: /^Alerts/ }).first().click();
+  await page.getByRole("heading", { name: "Alerts" }).waitFor();
+  assert.equal(new URL(page.url()).searchParams.has("window"), false);
+
+  // Explicit custom historical range older than retention triggers real Core 422 range_not_retained and recovers on Reset.
+  await page.goto(
+    core.adminUrl + "/health?from=2020-01-01T00:00:00.000Z&to=2020-01-01T02:00:00.000Z",
+  );
+  await page.getByRole("heading", { name: "System status" }).waitFor();
+  await page.getByText("Outside retained history").first().waitFor();
+  await page.getByRole("button", { name: "Reset to last 24 hours" }).first().click();
+  await page.getByText("Outside retained history").first().waitFor({ state: "detached" });
+
   await page.goto(core.adminUrl + "/clients");
   await page.getByRole("heading", { name: "Client Devices" }).waitFor();
+  assert.equal(await page.locator("tbody .time-trigger").count(), 0);
 
   await page.goto(core.adminUrl + "/profiles");
   await page.getByRole("heading", { name: "Profiles" }).waitFor();
@@ -340,9 +357,18 @@ test("embedded live UI completes first login, short password setup, theme save, 
   await page.locator('html[data-theme="dark"]').waitFor();
 
   // Only the expected 401s (initial unauthenticated GET /session + intentional wrong-password POST /session)
-  // and the expected 422 (intentional invalid session_idle PUT /settings validated by Core) should appear.
+  // and the expected 422s (intentional invalid PUT /settings + intentional out-of-retention 2020 /metrics & /queues)
+  // should appear.
   assert.deepEqual(status401, ["GET /api/ui/v1/session", "POST /api/ui/v1/session"]);
-  assert.deepEqual(status422, ["PUT /api/ui/v1/settings"]);
+  const unique422 = new Set(status422);
+  assert.deepEqual(
+    unique422,
+    new Set([
+      "PUT /api/ui/v1/settings",
+      "GET /api/ui/v1/metrics (outside retention)",
+      "GET /api/ui/v1/queues (outside retention)",
+    ]),
+  );
   const unexpectedErrors = errors.filter((e) => !/status of (401|422) \(/.test(e));
   assert.deepEqual(unexpectedErrors, []);
 });
