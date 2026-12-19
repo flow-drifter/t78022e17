@@ -40,8 +40,8 @@
     const WARN_SHIELD_SVG =
       '<svg class="ic-warn" viewBox="0 0 32 34" aria-hidden="true">' +
       '<path fill="var(--pg-warn-icon)" stroke="var(--pg-warn-edge)" stroke-width="1.2" d="M2 6 16 1l14 5v10c0 8-7 14-14 17C9 30 2 24 2 16z"/>' +
-      '<path d="M16 9.5v9.5" stroke="#1e2126" stroke-width="3.8" stroke-linecap="round"/>' +
-      '<circle cx="16" cy="25" r="2.3" fill="#1e2126"/>' +
+      '<path d="M16 9v8" stroke="#1e2126" stroke-width="3.8" stroke-linecap="round"/>' +
+      '<circle cx="16" cy="25.5" r="2.4" fill="#1e2126"/>' +
       "</svg>";
 
     let latestData = null;
