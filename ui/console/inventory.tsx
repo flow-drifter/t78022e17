@@ -313,6 +313,7 @@ function DeviceAccessBody({
   dns,
   profileNotice,
   refusesDefault,
+  hasExtras,
   extrasChanged,
   additional,
 }: {
@@ -332,13 +333,17 @@ function DeviceAccessBody({
   dns: ReactNode;
   profileNotice: ReactNode;
   refusesDefault: boolean;
+  hasExtras: boolean;
   extrasChanged: boolean;
   additional: ReactNode;
 }) {
   const { data } = ctx;
+  const overrideCount = Number(Boolean(profile)) + Number(hasExtras);
+  const showExtras = hasExtras || extrasChanged;
+  const hasPending = profile !== initial || (profile !== "?" && extrasChanged) || name !== d.name;
   return (
     <>
-      {network && <OverrideFilter title="Client settings" count={profile ? 1 : 0} pending={profile !== initial} ctx={ctx} />}
+      {network && <OverrideFilter title="Client settings" count={overrideCount} pending={hasPending} ctx={ctx} />}
       {(!filtered || name !== d.name) && <NameCard saved={d.name} name={name} set={setName} />}
       {pending ? <PendingAdoption /> : (
         <>
@@ -355,7 +360,7 @@ function DeviceAccessBody({
             profileNotice={profileNotice}
             refusesDefault={refusesDefault}
           />
-          {profile !== "?" && (!filtered || extrasChanged) && (
+          {profile !== "?" && (!filtered || showExtras) && (
             <Section title="Additional profiles" icon={ListPlus}>
               {additional}
               <p>{additionalHelp}</p>
@@ -488,6 +493,7 @@ function DeviceAccess({ d, ctx, edge }: { d: Station; ctx: DetailProps; edge?: D
         dns={dns}
         profileNotice={profileNotice}
         refusesDefault={refusesDefault}
+        hasExtras={profile !== "?" && extras.length > 0}
         extrasChanged={extrasChanged}
         additional={additional}
       />
