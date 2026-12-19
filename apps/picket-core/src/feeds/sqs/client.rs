@@ -35,7 +35,8 @@ type HttpProvider = Arc<dyn Fn() -> BoxFuture<'static, Result<Http, HttpError>> 
 type CredsProvider = Arc<dyn Fn() -> BoxFuture<'static, Result<Credentials, SqsError>> + Send + Sync>;
 
 /// An SQS client backed by Picket's HTTP transport, response limits, redirect refusal and
-/// sanitized diagnostics (decision record 0080). Shared by Core and the standalone provider runner.
+/// sanitized diagnostics (`docs/decisions/0080-sqs-on-the-aws-sdk.md`). Shared by Core and the
+/// standalone provider runner.
 pub struct QueueClient {
     client: aws_sdk_sqs::Client,
     queue_url: String,

@@ -48,6 +48,7 @@ pub async fn run(
         nudged,
         events,
         skipped_reason: None,
+        last_poll_state_error: None,
         last_receive_error: None,
         last_delete_error: None,
     };
@@ -63,6 +64,7 @@ struct RunnerPoller {
     nudged: Arc<Notify>,
     events: mpsc::Sender<String>,
     skipped_reason: Option<String>,
+    last_poll_state_error: Option<String>,
     last_receive_error: Option<String>,
     last_delete_error: Option<String>,
 }
@@ -93,14 +95,28 @@ impl PollHooks for RunnerPoller {
         })
         .await;
         match state {
-            Ok(Ok((_, true))) => PollReady::Paused,
-            Ok(Ok((seen, false))) => PollReady::Ready { seen, snapshot: () },
+            Ok(Ok((_, true))) => {
+                self.last_poll_state_error = None;
+                PollReady::Paused
+            }
+            Ok(Ok((seen, false))) => {
+                self.last_poll_state_error = None;
+                PollReady::Ready { seen, snapshot: () }
+            }
             Ok(Err(e)) => {
-                self.emit(format!("sqs: cannot read poll state: {}", error_text(&e)));
+                let msg = error_text(&e);
+                if self.last_poll_state_error.as_deref() != Some(msg.as_str()) {
+                    self.emit(format!("sqs: cannot read poll state: {msg}"));
+                    self.last_poll_state_error = Some(msg);
+                }
                 PollReady::Paused
             }
             Err(e) => {
-                self.emit(format!("sqs: cannot read poll state: {}", error_text(&e)));
+                let msg = error_text(&e);
+                if self.last_poll_state_error.as_deref() != Some(msg.as_str()) {
+                    self.emit(format!("sqs: cannot read poll state: {msg}"));
+                    self.last_poll_state_error = Some(msg);
+                }
                 PollReady::Paused
             }
         }

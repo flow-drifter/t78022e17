@@ -7,6 +7,8 @@
 #   cfg.json                   - provider config with an `sqs` block (see apps/picket-provider-run/README.md)
 #   aws_access_key_id.txt      - IAM access key id allowed sqs:ReceiveMessage and sqs:DeleteMessage
 #   aws_secret_access_key.txt  - matching IAM secret access key
+# The container runs as UID/GID 7444 (`picket`), so ensure `cfg.json` and the secret files are
+# readable by UID 7444 (bind-mounted files keep host ownership and permissions).
 #
 # Build and start (from the repository root):
 #   CONFIG_DIR=/path/to/workdir MODULE=http \

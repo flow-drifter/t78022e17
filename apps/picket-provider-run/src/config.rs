@@ -19,7 +19,9 @@ use picket_core::config::model::{ProxyAuth, ProxyDef, ProxyProtocol, SqsMatch, T
 use picket_core::config::routes::{ProxyDialer, http_route};
 use picket_core::config::shared::ProxyRef;
 use picket_core::config::trust::Roots;
-use picket_core::config::validate::{MAX_SQS_MATCH, parse_queue_url};
+use picket_core::config::validate::{
+    MAX_SQS_MATCH, is_valid_sqs_access_key_id, is_valid_trigger_interval, parse_queue_url,
+};
 use picket_core::feeds::sqs::{self, QueueClient};
 use picket_download::client::resolver::{Dialer, Dialers};
 use picket_download::client::{Http, HttpOptions, HttpRoute, ProxyTrust};
@@ -368,10 +370,7 @@ impl PreparedSqs {
         let Some((region, _, _)) = parse_queue_url(&sqs.queue_url) else {
             bail!("sqs.queue_url must be https://sqs.<region>.amazonaws.com/<12-digit account>/<queue name>");
         };
-        let literal_id = !sqs.access_key_id.contains("${")
-            && (16..=128).contains(&sqs.access_key_id.len())
-            && sqs.access_key_id.bytes().all(|b| b.is_ascii_alphanumeric());
-        if !literal_id && !picket_download::is_secret_ref(&sqs.access_key_id) {
+        if !is_valid_sqs_access_key_id(&sqs.access_key_id) {
             bail!(
                 "sqs.access_key_id must be an access key id (16 to 128 letters and digits) or a ${{secret:name}} reference"
             );
@@ -386,10 +385,10 @@ impl PreparedSqs {
         for (i, cond) in sqs.conditions.iter().enumerate() {
             conditions.push(sqs::condition(cond).map_err(|why| anyhow!("sqs.match[{i}]: {why}"))?);
         }
-        if !(60..=7 * 86_400).contains(&sqs.min_interval.as_secs()) {
+        if !is_valid_trigger_interval(sqs.min_interval) {
             bail!("sqs.min_interval must be 1m–7d");
         }
-        if !(60..=7 * 86_400).contains(&sqs.backstop.as_secs()) {
+        if !is_valid_trigger_interval(sqs.backstop) {
             bail!("sqs.backstop must be 1m–7d");
         }
         if let Some(p) = &sqs.proxy {

@@ -364,6 +364,9 @@ pub async fn collect(
         let RunOutcome::Done { wait, .. } = outcome else {
             return Ok(());
         };
+        if shutdown.is_cancelled() {
+            return Ok(());
+        }
         let Some(every) = every else {
             // Tasks the check made due at once run before the one check's run ends.
             maintain_due(&p, &staging, &store, &clock, shutdown.child_token(), out).await?;
@@ -496,7 +499,7 @@ async fn collect_sqs(
     let nudged = Arc::new(Notify::new());
     let (events_tx, mut events_rx) = mpsc::channel(128);
     let poll_cancel = shutdown.child_token();
-    let poller = tokio::spawn(sqs::run(
+    let mut poller = tokio::spawn(sqs::run(
         sqs_cfg.client,
         sqs_cfg.queue_url,
         sqs_cfg.conditions,
@@ -508,6 +511,7 @@ async fn collect_sqs(
         Arc::clone(&nudged),
         events_tx,
     ));
+    let mut poller_done = false;
 
     let result: Result<()> = async {
         let mut failures = 0u32;
@@ -518,6 +522,14 @@ async fn collect_sqs(
             drain_events(&mut events_rx, out)?;
             if shutdown.is_cancelled() {
                 return Ok(());
+            }
+            if !poller_done && poller.is_finished() {
+                poller_done = true;
+                match (&mut poller).await {
+                    Ok(()) if shutdown.is_cancelled() => return Ok(()),
+                    Ok(()) => bail!("SQS poller stopped unexpectedly"),
+                    Err(e) => bail!("SQS poller task failed: {e}"),
+                }
             }
             // Register the wake notification before reading `nudged_at` so a concurrent nudge
             // committed during this check cannot be missed.
@@ -573,6 +585,14 @@ async fn collect_sqs(
             let deadline = clock.instant() + sleep;
             tokio::select! {
                 () = shutdown.cancelled() => return Ok(()),
+                res = &mut poller, if !poller_done => {
+                    poller_done = true;
+                    match res {
+                        Ok(()) if shutdown.is_cancelled() => return Ok(()),
+                        Ok(()) => bail!("SQS poller stopped unexpectedly"),
+                        Err(e) => bail!("SQS poller task failed: {e}"),
+                    }
+                }
                 line = events_rx.recv(), if events_open => match line {
                     Some(line) => say(out, format_args!("{line}"))?,
                     None => events_open = false,
@@ -585,11 +605,13 @@ async fn collect_sqs(
     .await;
 
     poll_cancel.cancel();
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "poller task exits on cancellation; join error is not actionable during shutdown"
-    )]
-    let _ = poller.await;
+    if !poller_done {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "poller task exits on cancellation; join error is not actionable during shutdown"
+        )]
+        let _ = poller.await;
+    }
     if result.is_ok() {
         drain_events(&mut events_rx, out)?;
     }
@@ -667,8 +689,15 @@ async fn run_once(
     }
     let ctx = p.ctx(staging, clock, cancel.clone(), pstate.last_ok_at, Some(store));
     let (mut result, cooldown) = p.check(ctx, pstate.state.as_ref(), last).await;
-    // Do not record a partial/cancelled run or clear a pending SQS nudge on shutdown.
-    if cancel.is_cancelled() {
+    let cancelled = cancel.is_cancelled();
+    // If shutdown aborted the check before any file succeeded, skip recording a spurious
+    // cancellation failure and keep `last_check_at` and any pending SQS nudge as they were.
+    // Completed file results are always recorded so downloaded lines and rotated provider state
+    // are never dropped.
+    let any_file_ok = result
+        .as_ref()
+        .is_ok_and(|c| c.files.iter().any(|(_, r)| r.is_ok()));
+    if cancelled && !any_file_ok {
         return Ok((conn, RunOutcome::Cancelled));
     }
     // A server cooldown, or the latest rate limit the provider or a file met.
@@ -697,6 +726,7 @@ async fn run_once(
             started,
             finished,
             seen_nudge_seq,
+            cancelled,
             &route,
         )?;
         Ok((conn, lines, failed))
@@ -711,6 +741,10 @@ async fn run_once(
 
 /// Records a check's outcome for each file in one transaction; returns a line per file for the
 /// output and whether the check failed.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "persists a completed check's files, timestamps, route, and nudge sequence in one transaction"
+)]
 fn record(
     conn: &mut rusqlite::Connection,
     files: &[(String, FeedFormat)],
@@ -718,6 +752,7 @@ fn record(
     started: Timestamp,
     finished: Timestamp,
     seen_nudge_seq: i64,
+    cancelled: bool,
     route: &str,
 ) -> Result<(Vec<String>, bool)> {
     let tx = db::write_tx(conn)?;
@@ -811,7 +846,10 @@ fn record(
             }
         }
     }
-    db::finish_check(&tx, started, seen_nudge_seq)?;
+    // Keep any pending nudge if shutdown interrupted a file mid-check; a full check that completed
+    // right as shutdown arrived still served its nudge.
+    let clear_nudge = !cancelled || !failed;
+    db::finish_check(&tx, started, seen_nudge_seq, clear_nudge)?;
     tx.commit()?;
     Ok((lines, failed))
 }
