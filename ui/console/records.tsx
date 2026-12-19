@@ -14,24 +14,42 @@ import { relativeTime } from "./time";
 import { FactList, ListSearch, Pop, Toggle } from "./shared";
 import { DataTable, FilterPanel, SelectPage, limit, toggle } from "./table";
 
-function recordKindAt(feed: Feed, lines: SourceRow[], i: number, dns: number, ip: number) {
-  if (lines[i]?.comment) return "Comment";
+function actualRecordKind(feed: Feed, line: SourceRow) {
+  if (line.comment) return "Comment";
   if (feed.format === "suricata") return "IDS";
-  if (feed.provider) {
-    if (i < dns) return "DNS";
-    return i < dns + ip ? "IP" : "Browser";
-  }
-  const record = feed.recordKinds.get(ruleValue(lines[i]?.text ?? "", feed.format));
+  const record = feed.recordKinds.get(ruleValue(line.text, feed.format));
   if (record === "ip") return "IP";
   return record === "browser" ? "Browser" : "DNS";
 }
 
-function recordTextAt(feed: Feed, lines: SourceRow[], i: number, dns: number, ip: number) {
+function recordKindAt(
+  feed: Feed,
+  lines: SourceRow[],
+  i: number,
+  placeholderDns: number,
+  placeholderIp: number,
+) {
+  const line = lines[i];
+  if (line) return actualRecordKind(feed, line);
+  if (feed.format === "suricata") return "IDS";
+  const offset = i - lines.length;
+  if (offset < placeholderDns) return "DNS";
+  return offset < placeholderDns + placeholderIp ? "IP" : "Browser";
+}
+
+function recordTextAt(
+  feed: Feed,
+  lines: SourceRow[],
+  i: number,
+  placeholderDns: number,
+  placeholderIp: number,
+) {
   if (i < lines.length) return lines[i]?.text ?? "";
   if (feed.format === "suricata") return `Sample signature ${i + 1}`;
-  if (i < dns) return `||${feed.id}-${i + 1}.example^`;
-  if (i < dns + ip) return "192.0.2.0/24";
-  return `example.org##.promo-${i - dns - ip + 1}`;
+  const offset = i - lines.length;
+  if (offset < placeholderDns) return `||${feed.id}-${i + 1}.example^`;
+  if (offset < placeholderDns + placeholderIp) return "192.0.2.0/24";
+  return `example.org##.promo-${offset - placeholderDns - placeholderIp + 1}`;
 }
 
 function filterBrowseMatches(
@@ -62,9 +80,28 @@ function browse(feed: Feed, lines: SourceRow[], types: string[], query: string, 
   const totals = feed.status.totals;
   const dns = totals.dns ?? 0;
   const ip = totals.ip ?? 0;
-  const total = feed.provider ? Math.max(lines.length, dns + ip + (totals.browser ?? 0)) : lines.length;
-  const kind = (i: number) => recordKindAt(feed, lines, i, dns, ip);
-  const text = (i: number) => recordTextAt(feed, lines, i, dns, ip);
+  const browser = totals.browser ?? 0;
+  let actualDns = 0;
+  let actualIp = 0;
+  let actualBrowser = 0;
+  if (feed.provider && feed.format !== "suricata") {
+    for (const line of lines) {
+      const k = actualRecordKind(feed, line);
+      if (k === "IP") actualIp++;
+      else if (k === "Browser") actualBrowser++;
+      else if (k === "DNS") actualDns++;
+    }
+  }
+  const placeholderDns = feed.provider && feed.format !== "suricata" ? Math.max(0, dns - actualDns) : 0;
+  const placeholderIp = feed.provider && feed.format !== "suricata" ? Math.max(0, ip - actualIp) : 0;
+  const placeholderBrowser = feed.provider && feed.format !== "suricata" ? Math.max(0, browser - actualBrowser) : 0;
+  const total = feed.provider
+    ? feed.format === "suricata"
+      ? Math.max(lines.length, dns + ip + browser)
+      : lines.length + placeholderDns + placeholderIp + placeholderBrowser
+    : lines.length;
+  const kind = (i: number) => recordKindAt(feed, lines, i, placeholderDns, placeholderIp);
+  const text = (i: number) => recordTextAt(feed, lines, i, placeholderDns, placeholderIp);
   const term = query.trim().toLowerCase();
   const domain = term.replaceAll("[.]", ".");
   const filtering = types.length > 0 || !!term;

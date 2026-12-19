@@ -6,7 +6,7 @@ import core from "../src/test/fixtures/core.json";
 import kinds from "../src/test/fixtures/alert-kinds.json";
 import wave5 from "../src/test/fixtures/w5.json";
 import { handle, uiEvents } from "./api";
-import { PUBLISH_MS, seed } from "./seed";
+import { BUILD_MS, PUBLISH_MS, recordProviderImport, seed, startBuild } from "./seed";
 
 type Schemas = components["schemas"];
 
@@ -243,6 +243,30 @@ describe("a bundle's figures", () => {
     expect(read(request, 6_100)).toMatchObject({ keys: before + 1 - 184_000 + 73_990, building: true });
     expect(status(6_100).feed_runs["manual-block"]).toBe(run + 1);
     expect(status(9_000).feed_runs["manual-block"]).toBe(run + 2);
+  });
+
+  it("keeps provider import counts, accepted revisions and bundle builds aligned across repeated builds", () => {
+    const { state, request } = demo();
+    const before = read(request, 0);
+    const common = state.bundles.find((b) => b.def.id === "block-common")!;
+    recordProviderImport(state, "hagezi-light", state.startedAt + 1_000, { dns: 1, ip: 0, browser: 0 });
+    startBuild(state, common, state.startedAt + 1_000);
+
+    const status = request<Schemas["FeedStatus"]>("GET", "/feeds/hagezi-light/status", undefined, 1_000).body;
+    expect(status.totals).toEqual({ dns: 184_001, ip: 0, browser: 0 });
+    expect(status.latest_run?.id).toBe(12);
+    expect(request("GET", "/feeds/hagezi-light/runs/12", undefined, 1_000)).toMatchObject({
+      status: 200,
+      body: { run: { id: 12, kind: "import", status: "accepted", total: { dns: 184_001, ip: 0, browser: 0 } } },
+    });
+    expect(read(request, 1_000)).toEqual({ ...before, building: true });
+    expect(read(request, 1_000 + BUILD_MS)).toEqual({ ...before, keys: before.keys + 1 });
+    expect(request<Schemas["BundleDetail"]>("GET", "/bundles/block-common/status", undefined, 1_000 + BUILD_MS).body.feed_runs["hagezi-light"]).toBe(12);
+
+    // Rebuilding the bundle again keeps the updated provider count and revision instead of reverting to SEEDED_ENTRIES.
+    startBuild(state, common, state.startedAt + 10_000);
+    expect(read(request, 10_000 + BUILD_MS)).toEqual({ ...before, keys: before.keys + 1 });
+    expect(request<Schemas["BundleDetail"]>("GET", "/bundles/block-common/status", undefined, 10_000 + BUILD_MS).body.feed_runs["hagezi-light"]).toBe(12);
   });
 
   it("don't count an accepted update for a feed created again with a deleted one's id", () => {
