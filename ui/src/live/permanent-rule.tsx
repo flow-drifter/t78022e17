@@ -279,22 +279,31 @@ export function eligibleLiveManualFeeds(
  * Resolves manual Adblock feed destinations for a permanent rule, partitioning destinations that
  * beat an active rewrite in block-bundle order from those the rewrite still overrides.
  */
-export function resolveLivePermanentRuleDestinations(
-  feeds: readonly FeedDef[],
-  bundles: readonly BundleDef[],
-  profiles: readonly ProfileDef[],
-  action: Action,
-  log?: PermanentRuleLogContext,
-  blockingReach?: RuleReach,
-  ruleType: PermanentRuleType = "dns",
-  explanations?: Readonly<Record<string, Explanation | undefined>>,
-): LivePermanentRuleResolution {
-  const all = eligibleLiveManualFeeds(feeds, bundles, profiles, action, log, blockingReach, ruleType);
-  if (action !== "block" || ruleType !== "dns" || !log?.profile || !explanations) {
+export function resolveLivePermanentRuleDestinations(opts: {
+  feeds: readonly FeedDef[];
+  bundles: readonly BundleDef[];
+  profiles: readonly ProfileDef[];
+  action: Action;
+  log?: PermanentRuleLogContext;
+  blockingReach?: RuleReach;
+  ruleType?: PermanentRuleType;
+  explanations?: Readonly<Record<string, Explanation | undefined>>;
+}): LivePermanentRuleResolution {
+  const ruleType = opts.ruleType ?? "dns";
+  const all = eligibleLiveManualFeeds(
+    opts.feeds,
+    opts.bundles,
+    opts.profiles,
+    opts.action,
+    opts.log,
+    opts.blockingReach,
+    ruleType,
+  );
+  if (opts.action !== "block" || ruleType !== "dns" || !opts.log?.profile || !opts.explanations) {
     return { choices: all, overridden: [], rewrite: null };
   }
-  const profile = profiles.find((p) => p.id === log.profile);
-  const rewrite = findActiveLiveRewrite(profile, bundles, feeds, explanations, log.qtype);
+  const profile = opts.profiles.find((p) => p.id === opts.log?.profile);
+  const rewrite = findActiveLiveRewrite(profile, opts.bundles, opts.feeds, opts.explanations, opts.log.qtype);
   if (!rewrite) return { choices: all, overridden: [], rewrite: null };
   const blockOrder = profile?.block ?? [];
   const choices: ManualRuleDestination[] = [];
@@ -383,35 +392,48 @@ function makeRewriteExplainKey(
   };
 }
 
-async function explainBlockBundlesForRewrite(
-  key: RewriteExplainKey,
-  signal?: AbortSignal,
-): Promise<Record<string, Explanation | undefined>> {
-  const explanations = Object.create(null) as Record<string, Explanation | undefined>;
-  const bundleIds = key.bundles ? key.bundles.split(",") : [];
-  const query = {
+function explainQueryParamsOf(key: RewriteExplainKey) {
+  return {
     name: key.name,
     ...(key.qtype ? { qtype: key.qtype } : {}),
     ...(key.device ? { client: key.device } : {}),
     ...(key.sourceAddr ? { source_addr: key.sourceAddr } : {}),
     ...(key.ctag ? { tags: key.ctag } : {}),
   };
+}
+
+async function explainSingleBundleForRewrite(
+  bundleId: string,
+  query: ReturnType<typeof explainQueryParamsOf>,
+  signal?: AbortSignal,
+): Promise<Explanation | null> {
+  try {
+    return await unwrap(
+      client.GET("/api/ui/v1/bundles/{id}/explain", {
+        params: { path: { id: bundleId }, query },
+        signal,
+      }),
+    );
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    if (err instanceof ApiError && err.status === 404) return null;
+    throw new RewriteExplainError(bundleId, errorMessage(err), err);
+  }
+}
+
+async function explainBlockBundlesForRewrite(
+  key: RewriteExplainKey,
+  signal?: AbortSignal,
+): Promise<Record<string, Explanation | undefined>> {
+  const explanations = Object.create(null) as Record<string, Explanation | undefined>;
+  const bundleIds = key.bundles ? key.bundles.split(",") : [];
+  const query = explainQueryParamsOf(key);
   for (const bundleId of bundleIds) {
     if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
-    try {
-      const explanation = await unwrap(
-        client.GET("/api/ui/v1/bundles/{id}/explain", {
-          params: { path: { id: bundleId }, query },
-          signal,
-        }),
-      );
-      explanations[bundleId] = explanation;
-      if (activeRewriteKind(key.blockResponse, key.qtype, explanation.outcome) !== null) break;
-    } catch (err) {
-      if (signal?.aborted) throw err;
-      if (err instanceof ApiError && err.status === 404) continue;
-      throw new RewriteExplainError(bundleId, errorMessage(err), err);
-    }
+    const explanation = await explainSingleBundleForRewrite(bundleId, query, signal);
+    if (!explanation) continue;
+    explanations[bundleId] = explanation;
+    if (activeRewriteKind(key.blockResponse, key.qtype, explanation.outcome) !== null) break;
   }
   return explanations;
 }
@@ -904,7 +926,16 @@ export function LivePermanentRule({
   const { choices, overridden, rewrite } =
     checkingRewrite || explainError !== null
       ? { choices: [] as ManualRuleDestination[], overridden: [] as ManualRuleDestination[], rewrite: null }
-      : resolveLivePermanentRuleDestinations(feeds, bundles, profiles, action, log, blockingReach, ruleType, explanations);
+      : resolveLivePermanentRuleDestinations({
+          feeds,
+          bundles,
+          profiles,
+          action,
+          log,
+          blockingReach,
+          ruleType,
+          explanations,
+        });
 
   // When a confirmation panel is open, pin the reviewed destination rather than silently switching
   // to another feed if background refreshes invalidate the chosen one.

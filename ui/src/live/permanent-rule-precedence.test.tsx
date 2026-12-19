@@ -152,10 +152,18 @@ describe("live permanent-rule rewrite precedence model (#1102)", () => {
       ],
     );
 
-    const res = resolveLivePermanentRuleDestinations(feeds, bundles, profiles, "block", log, undefined, "dns", {
-      "block-common": makeExplanation("block-common", "search.example.com", "none"),
-      "block-kids": rewriteExplain,
-      "block-late": makeExplanation("block-late", "search.example.com", "none"),
+    const res = resolveLivePermanentRuleDestinations({
+      feeds,
+      bundles,
+      profiles,
+      action: "block",
+      log,
+      ruleType: "dns",
+      explanations: {
+        "block-common": makeExplanation("block-common", "search.example.com", "none"),
+        "block-kids": rewriteExplain,
+        "block-late": makeExplanation("block-late", "search.example.com", "none"),
+      },
     });
     expect(res.choices.map((c) => c.feed.id)).toEqual(["manual-block", "canaries"]);
     expect(res.overridden.map((c) => c.feed.id)).toEqual(["kids-video", "kids-social", "late-manual"]);
@@ -163,10 +171,18 @@ describe("live permanent-rule rewrite precedence model (#1102)", () => {
     expect(res.rewrite?.feedName).toBe("Video sites");
 
     // An exception in block-common bypasses it so block-kids still wins over every destination.
-    const bypassed = resolveLivePermanentRuleDestinations(feeds, bundles, profiles, "block", log, undefined, "dns", {
-      "block-common": makeExplanation("block-common", "search.example.com", "exception"),
-      "block-kids": rewriteExplain,
-      "block-late": makeExplanation("block-late", "search.example.com", "none"),
+    const bypassed = resolveLivePermanentRuleDestinations({
+      feeds,
+      bundles,
+      profiles,
+      action: "block",
+      log,
+      ruleType: "dns",
+      explanations: {
+        "block-common": makeExplanation("block-common", "search.example.com", "exception"),
+        "block-kids": rewriteExplain,
+        "block-late": makeExplanation("block-late", "search.example.com", "none"),
+      },
     });
     expect(bypassed.choices).toEqual([]);
     expect(bypassed.overridden.map((c) => c.feed.id)).toEqual([
@@ -178,9 +194,17 @@ describe("live permanent-rule rewrite precedence model (#1102)", () => {
     ]);
 
     // An earlier bundle already blocking keeps earlier destinations eligible and still excludes rewriting/later ones.
-    const earlierBlock = resolveLivePermanentRuleDestinations(feeds, bundles, profiles, "block", log, undefined, "dns", {
-      "block-common": makeExplanation("block-common", "search.example.com", "block"),
-      "block-kids": rewriteExplain,
+    const earlierBlock = resolveLivePermanentRuleDestinations({
+      feeds,
+      bundles,
+      profiles,
+      action: "block",
+      log,
+      ruleType: "dns",
+      explanations: {
+        "block-common": makeExplanation("block-common", "search.example.com", "block"),
+        "block-kids": rewriteExplain,
+      },
     });
     expect(earlierBlock.choices.map((c) => c.feed.id)).toEqual(["manual-block", "canaries"]);
     expect(earlierBlock.overridden.map((c) => c.feed.id)).toEqual(["kids-video", "kids-social", "late-manual"]);
@@ -190,9 +214,17 @@ describe("live permanent-rule rewrite precedence model (#1102)", () => {
       { id: "block-common", name: "Common blocks", purpose: "block", feeds: [{ feed: "manual-block", rule_types: ["ip"] }] },
       { id: "block-kids", name: "Kids: video and social", purpose: "block", feeds: [{ feed: "manual-block", rule_types: ["dns"] }, { feed: "kids-video" }] },
     ];
-    const ipOnlyRes = resolveLivePermanentRuleDestinations(feeds, ipOnlyEarlierBundles, profiles, "block", log, undefined, "dns", {
-      "block-common": makeExplanation("block-common", "search.example.com", "none"),
-      "block-kids": rewriteExplain,
+    const ipOnlyRes = resolveLivePermanentRuleDestinations({
+      feeds,
+      bundles: ipOnlyEarlierBundles,
+      profiles,
+      action: "block",
+      log,
+      ruleType: "dns",
+      explanations: {
+        "block-common": makeExplanation("block-common", "search.example.com", "none"),
+        "block-kids": rewriteExplain,
+      },
     });
     expect(ipOnlyRes.choices).toEqual([]);
     expect(ipOnlyRes.overridden.map((c) => c.feed.id)).toEqual(["manual-block", "kids-video"]);
@@ -216,16 +248,15 @@ describe("live permanent-rule rewrite precedence model (#1102)", () => {
     const nullIpProfiles: ProfileDef[] = [
       { id: "kids", name: "Kids", block_response: { type: "null_ip" }, block: ["block-common", "block-kids", "block-late"] },
     ];
-    const nullIpRes = resolveLivePermanentRuleDestinations(
+    const nullIpRes = resolveLivePermanentRuleDestinations({
       feeds,
       bundles,
-      nullIpProfiles,
-      "block",
-      { profile: "kids", qtype: "A", decision: "rewrite" },
-      undefined,
-      "dns",
+      profiles: nullIpProfiles,
+      action: "block",
+      log: { profile: "kids", qtype: "A", decision: "rewrite" },
+      ruleType: "dns",
       explanations,
-    );
+    });
     expect(nullIpRes.rewrite?.kind).toBe("host_mapping");
     expect(nullIpRes.choices.map((c) => c.feed.id)).toEqual(["manual-block", "canaries", "kids-video", "kids-social"]);
     expect(nullIpRes.overridden.map((c) => c.feed.id)).toEqual(["late-manual"]);
@@ -234,29 +265,27 @@ describe("live permanent-rule rewrite precedence model (#1102)", () => {
     const nxProfiles: ProfileDef[] = [
       { id: "kids", name: "Kids", block_response: { type: "nxdomain" }, block: ["block-common", "block-kids", "block-late"] },
     ];
-    const nxRes = resolveLivePermanentRuleDestinations(
+    const nxRes = resolveLivePermanentRuleDestinations({
       feeds,
       bundles,
-      nxProfiles,
-      "block",
-      { profile: "kids", qtype: "A" },
-      undefined,
-      "dns",
+      profiles: nxProfiles,
+      action: "block",
+      log: { profile: "kids", qtype: "A" },
+      ruleType: "dns",
       explanations,
-    );
+    });
     expect(nxRes.rewrite).toBeNull();
     expect(nxRes.overridden).toEqual([]);
 
-    const aaaaRes = resolveLivePermanentRuleDestinations(
+    const aaaaRes = resolveLivePermanentRuleDestinations({
       feeds,
       bundles,
-      nullIpProfiles,
-      "block",
-      { profile: "kids", qtype: "AAAA" },
-      undefined,
-      "dns",
+      profiles: nullIpProfiles,
+      action: "block",
+      log: { profile: "kids", qtype: "AAAA" },
+      ruleType: "dns",
       explanations,
-    );
+    });
     expect(aaaaRes.rewrite).toBeNull();
     expect(aaaaRes.overridden).toEqual([]);
   });
