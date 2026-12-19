@@ -300,9 +300,9 @@ try {
   assert.equal(await at('a.navlink[href="#alerts"]').count(), 1);
   const headerPositions = () =>
     at(".top .collapse, .top .separator, .top .global").evaluateAll((els) => els.map((el) => el.getBoundingClientRect().x));
-  const expandedPositions = await headerPositions();
+  const compactPositions = await headerPositions();
   await byLabel("Toggle navigation").click();
-  assert.deepEqual(await headerPositions(), expandedPositions);
+  assert.deepEqual(await headerPositions(), compactPositions);
   assert.ok(await at('a[href="#alerts"] b').isVisible());
   assert.equal(await at(".attention-list .attention").count(), 4);
   await followLink("View all 21 alerts");

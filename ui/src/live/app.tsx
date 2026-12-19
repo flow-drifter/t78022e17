@@ -40,12 +40,12 @@ import { icons } from "../../console/icons";
 import { AlertIcon, Note } from "../../console/primitives";
 import {
   cleanLiveFilters,
-  isManagement,
   link,
   livePathOf,
   navigationIndex,
   pages,
   readLiveRoute,
+  shouldResetManageMode,
   TIME_SCOPED_PAGES,
   type Go,
   type LinkProps,
@@ -1084,9 +1084,7 @@ function useLiveRouter(
   }, [active, presetHours]);
 
   function commitRoute(next: LiveRoute, replace = false) {
-    if (page !== next.page && (!isManagement(page) || !isManagement(next.page))) {
-      onClearManageMode();
-    }
+    if (shouldResetManageMode(page, next.page)) onClearManageMode();
     if (next.range) setActiveRange(next.range);
     setRoute(next);
     syncHistoryUrl(livePathOf(next), replace);
@@ -1170,7 +1168,7 @@ function useLiveRouter(
     const onPop = (event: PopStateEvent) =>
       handleLivePopState(event, page, id, (next) => {
         onClearDiscard();
-        onClearManageMode();
+        if (shouldResetManageMode(page, next.page)) onClearManageMode();
         if (next.range) setActiveRange(next.range);
         setRoute(next);
       });

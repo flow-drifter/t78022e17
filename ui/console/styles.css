@@ -3593,9 +3593,6 @@ input[type="number"]::-webkit-outer-spin-button {
   .console:has(.manage-nav) .inspector {
     max-width: calc(100% - var(--side) - var(--manage-width));
   }
-  .console:has(.manage-nav.auto):not(:has(.system-settings)) {
-    --manage-width: 54px;
-  }
 }
 @media (min-width: 600px) and (max-width: 689px) {
   .console:has(.manage-nav:not(.icons)) {

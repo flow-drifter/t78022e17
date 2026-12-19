@@ -140,6 +140,10 @@ export function isManagement(page: Page): boolean {
   return sections.some(([, items]) => items.includes(page));
 }
 
+export function shouldResetManageMode(from: Page, to: Page): boolean {
+  return from !== to && (!isManagement(from) || !isManagement(to));
+}
+
 export function hasTable(page: Page): page is List {
   return Object.hasOwn(titles, page);
 }
