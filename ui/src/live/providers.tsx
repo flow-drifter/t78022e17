@@ -23,6 +23,7 @@ import {
   useProbeProviderFiles,
   useProviderChecks,
   useProviderListing,
+  useProviderSkipped,
   useProviderStatus,
   useProviderStatuses,
 } from "@/api/queries/lists";
@@ -35,6 +36,7 @@ import type {
   FeedProviderDef,
   ProviderFile,
   ProviderStatus,
+  SkippedCounts,
 } from "@/api/types";
 import { FEED_FORMATS, moduleFormats } from "@/lib/feed-formats";
 import { slugFromName } from "@/lib/ids";
@@ -67,7 +69,39 @@ import { shouldSelectLiveRow } from "./resources";
 import { mapWriteError } from "./write-feedback";
 
 const LISTING_PAGE_LIMIT = 50;
+const SKIPPED_PAGE_LIMIT = 50;
 const MAX_PROBE_BATCH = 50;
+
+function skippedTotal(skipped: SkippedCounts | undefined): number {
+  if (!skipped) return 0;
+  return skipped.provider_cap + skipped.install_limit + skipped.pending;
+}
+
+function skippedLimitTotal(skipped: SkippedCounts | undefined): number {
+  if (!skipped) return 0;
+  return skipped.provider_cap + skipped.install_limit;
+}
+
+function skippedReasonBadge(reason: string): { label: string; tone: string } {
+  if (reason === "provider_cap") return { label: "Provider cap", tone: "amber" };
+  if (reason === "install_limit") return { label: "Install limit", tone: "amber" };
+  if (reason === "pending") return { label: "Pending", tone: "blue" };
+  return { label: escapeControl(reason), tone: "gray" };
+}
+
+function skippedSummaryParts(skipped: SkippedCounts): string[] {
+  const parts: string[] = [];
+  if (skipped.provider_cap > 0) {
+    parts.push(`${fmt(skipped.provider_cap)} over the per-provider cap (${fmt(skipped.cap)})`);
+  }
+  if (skipped.install_limit > 0) {
+    parts.push(`${fmt(skipped.install_limit)} over the installation feed limit (${fmt(skipped.limit)})`);
+  }
+  if (skipped.pending > 0) {
+    parts.push(`${fmt(skipped.pending)} waiting to be added`);
+  }
+  return parts;
+}
 
 function providerStatusBadge(
   provider: FeedProviderDef,
@@ -560,14 +594,23 @@ export function LiveProvidersPage({
   );
 }
 
+function skippedBannerTitle(skippedCount: number, hitLimitCount: number): string {
+  if (hitLimitCount > 0) {
+    return `${fmt(hitLimitCount)} selected ${hitLimitCount === 1 ? "file" : "files"} skipped due to feed limits`;
+  }
+  return `${fmt(skippedCount)} selected ${skippedCount === 1 ? "file" : "files"} waiting for feeds`;
+}
+
 function ProviderOverviewTab({
   provider,
   status,
   go,
+  onOpenFiles,
 }: {
   provider: FeedProviderDef & { id: string };
   status: ProviderStatus | undefined;
   go: Go;
+  onOpenFiles: () => void;
 }) {
   const { notify } = useLiveSession();
   const checksQuery = useProviderChecks(provider.id);
@@ -578,6 +621,9 @@ function ProviderOverviewTab({
   const badge = providerStatusBadge(provider, status);
   const ownedFeeds = (feedsQuery.data ?? []).filter((f) => f.provider === provider.id);
   const checks = checksQuery.data?.items ?? [];
+  const skipped = status?.skipped;
+  const skippedCount = skippedTotal(skipped);
+  const hitLimitCount = skippedLimitTotal(skipped);
 
   async function handleCheckNow() {
     setCheckError("");
@@ -608,6 +654,25 @@ function ProviderOverviewTab({
         </Note>
       )}
 
+      {skipped && skippedCount > 0 && (
+        <Note
+          severity={hitLimitCount > 0 ? "warning" : undefined}
+          title={skippedBannerTitle(skippedCount, hitLimitCount)}
+          action={
+            <button type="button" className="text-link" onClick={onOpenFiles}>
+              View skipped files
+            </button>
+          }
+        >
+          <p>{skippedSummaryParts(skipped).join("; ")}.</p>
+          {hitLimitCount > 0 && (
+            <p className="under">
+              Remove unused feeds or raise the per-provider cap in Settings, then check this provider again.
+            </p>
+          )}
+        </Note>
+      )}
+
       <Section title="Status">
         <FactList
           rows={[
@@ -615,6 +680,7 @@ function ProviderOverviewTab({
             { label: "Next check", value: status?.next_check ? timestamp(status.next_check) : "—" },
             { label: "Last check", value: status?.last_check ? relativeTime(status.last_check) : "—" },
             { label: "Feeds", value: fmt(ownedFeeds.length) },
+            ...(skippedCount > 0 ? [{ label: "Skipped files", value: fmt(skippedCount) }] : []),
             { label: "24h failures", value: fmt(status?.failures_24h ?? 0) },
           ]}
         />
@@ -719,6 +785,7 @@ function fileStateLabel(file: ProviderFile): { label: string; tone: string } {
   if (file.feed) return { label: "Feed", tone: "green" };
   if (file.no_feed === "provider_cap") return { label: "Provider cap", tone: "amber" };
   if (file.no_feed === "install_limit") return { label: "Install limit", tone: "amber" };
+  if (file.no_feed === "pending") return { label: "Pending", tone: "blue" };
   if (file.selected) return { label: "Selected", tone: "blue" };
   return { label: "Available", tone: "gray" };
 }
@@ -879,8 +946,86 @@ function buildApplyFilesBody(
   return { add: adds };
 }
 
+function ProviderSkippedFilesSection({
+  providerId,
+  statusSkipped,
+}: {
+  providerId: string;
+  statusSkipped: SkippedCounts;
+}) {
+  const [cursorStack, setCursorStack] = useState<string[]>([]);
+  const cursor = cursorStack.at(-1);
+  const skippedQuery = useProviderSkipped(providerId, {
+    limit: SKIPPED_PAGE_LIMIT,
+    ...(cursor ? { cursor } : {}),
+  });
+
+  const counts = skippedQuery.data?.counts ?? statusSkipped;
+  const summaryParts = skippedSummaryParts(counts);
+  const items = skippedQuery.data?.items ?? [];
+
+  return (
+    <Section title="Skipped files">
+      {summaryParts.length > 0 && (
+        <Note severity={skippedLimitTotal(counts) > 0 ? "warning" : undefined}>
+          <p>{summaryParts.join("; ")}.</p>
+        </Note>
+      )}
+      {skippedQuery.error && (
+        <Note severity="warning" title="Could not load skipped files">
+          <p>{errorMessage(skippedQuery.error)}</p>
+        </Note>
+      )}
+      {skippedQuery.isPending && <p>Loading skipped files…</p>}
+      {items.length > 0 && (
+        <div className="check-history">
+          <ol>
+            {items.map((item) => {
+              const reason = skippedReasonBadge(item.reason);
+              return (
+                <li key={item.file}>
+                  <div className="row">
+                    <code>{escapeControl(item.file)}</code>
+                    <State tone={reason.tone}>{reason.label}</State>
+                  </div>
+                </li>
+              );
+            })}
+          </ol>
+        </div>
+      )}
+      {(cursorStack.length > 0 || skippedQuery.data?.next_cursor) && (
+        <div className="pager">
+          <button
+            type="button"
+            className="icon"
+            aria-label="Previous skipped files page"
+            disabled={cursorStack.length === 0}
+            onClick={() => setCursorStack((prev) => prev.slice(0, -1))}
+          >
+            <ArrowLeft size={15} />
+          </button>
+          <button
+            type="button"
+            className="icon"
+            aria-label="Next skipped files page"
+            disabled={!skippedQuery.data?.next_cursor}
+            onClick={() => {
+              const nextCursor = skippedQuery.data?.next_cursor;
+              if (nextCursor) setCursorStack((prev) => [...prev, nextCursor]);
+            }}
+          >
+            <ArrowRight size={15} />
+          </button>
+        </div>
+      )}
+    </Section>
+  );
+}
+
 function ProviderFilesTab({
   provider,
+  status,
   feeds,
   bundles,
   listsFiles,
@@ -888,6 +1033,7 @@ function ProviderFilesTab({
   go,
 }: {
   provider: FeedProviderDef & { id: string };
+  status: ProviderStatus | undefined;
   feeds: readonly FeedDef[];
   bundles: readonly BundleDef[];
   listsFiles: boolean;
@@ -1011,8 +1157,13 @@ function ProviderFilesTab({
     }
   }
 
+  const hasSkipped = skippedTotal(status?.skipped) > 0;
+
   return (
     <div className="feed-records provider-files">
+      {hasSkipped && status?.skipped && (
+        <ProviderSkippedFilesSection providerId={provider.id} statusSkipped={status.skipped} />
+      )}
       {listsFiles && (
         <Section title="Prospective inclusion pattern">
           <p>
@@ -1362,13 +1513,24 @@ export function LiveProviderInspector({
     }
 
     const items: PanelItem[] = [
-      { label: "Overview", content: <ProviderOverviewTab provider={provider} status={statusQuery.data} go={go} /> },
+      {
+        label: "Overview",
+        content: (
+          <ProviderOverviewTab
+            provider={provider}
+            status={statusQuery.data}
+            go={go}
+            onOpenFiles={() => setTab("Files")}
+          />
+        ),
+      },
       {
         label: "Files",
         content: (
           <ProviderFilesTab
             key={provider.id}
             provider={provider}
+            status={statusQuery.data}
             feeds={feedsQuery.data ?? []}
             bundles={bundlesQuery.data ?? []}
             listsFiles={listsFiles}

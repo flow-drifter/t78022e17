@@ -13,7 +13,10 @@ import type {
   ListingPage,
   ProviderStatus,
   QueryParams,
+  ResolvedView,
+  RunDetail,
   SaveResult,
+  SkippedPage,
   SuricataCoveragePage,
   TrialOutcome,
   TrialResults,
@@ -61,6 +64,31 @@ export function useFeedRuns(id: string | undefined, query?: QueryParams<"listFee
     queryFn: ({ signal }) =>
       unwrap(client.GET("/api/ui/v1/feeds/{id}/runs", { params: { path: { id: id ?? "" }, query }, signal })),
     enabled: Boolean(id),
+  });
+}
+
+export function useFeedRun(id: string | undefined, run: number | undefined) {
+  return useQuery({
+    queryKey: qk.feed(id ?? "", `run:${run ?? ""}`),
+    queryFn: ({ signal }): Promise<RunDetail> =>
+      unwrap(
+        client.GET("/api/ui/v1/feeds/{id}/runs/{run}", {
+          params: { path: { id: id ?? "", run: run ?? 0 } },
+          signal,
+        }),
+      ),
+    enabled: Boolean(id && run !== undefined),
+    retry: false,
+  });
+}
+
+export function useFeedResolved(id: string | undefined, enabled = true) {
+  return useQuery({
+    queryKey: qk.feedResolved(id ?? ""),
+    queryFn: ({ signal }): Promise<ResolvedView> =>
+      unwrap(client.GET("/api/ui/v1/feeds/{id}/resolved", { params: { path: { id: id ?? "" } }, signal })),
+    enabled: Boolean(id) && enabled,
+    retry: false,
   });
 }
 
@@ -144,6 +172,19 @@ export function useProviderListing(
     queryKey: [...qk.provider(id ?? "", "listing"), query] as const,
     queryFn: ({ signal }): Promise<ListingPage> =>
       unwrap(client.GET("/api/ui/v1/feed-providers/{id}/listing", { params: { path: { id: id ?? "" }, query }, signal })),
+    enabled: Boolean(id) && enabled,
+  });
+}
+
+export function useProviderSkipped(
+  id: string | undefined,
+  query: QueryParams<"listFeedProviderSkipped"> = {},
+  enabled = true,
+) {
+  return useQuery({
+    queryKey: [...qk.provider(id ?? "", "skipped"), query] as const,
+    queryFn: ({ signal }): Promise<SkippedPage> =>
+      unwrap(client.GET("/api/ui/v1/feed-providers/{id}/skipped", { params: { path: { id: id ?? "" }, query }, signal })),
     enabled: Boolean(id) && enabled,
   });
 }

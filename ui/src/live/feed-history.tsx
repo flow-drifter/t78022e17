@@ -1,0 +1,616 @@
+import { useMemo, useState, type ReactNode } from "react";
+import { ArrowLeft, ArrowRight } from "lucide-react";
+import { ApiError, errorMessage } from "@/api/errors";
+import { useFeedRun, useFeedRuns, useFeedSummaries } from "@/api/queries/lists";
+import type {
+  ErrorSample,
+  FeedStatus,
+  ParseSummary,
+  PolicyDrop,
+  Resolution,
+  RunRow,
+  TypeChange,
+} from "@/api/types";
+import { sum } from "@/features/feeds/state";
+import { formatSeconds } from "@/lib/format";
+import { RULE_TYPE, UPDATE_GATE, UPDATE_KIND, UPDATE_STATUS } from "@/lib/terms";
+import { escapeControl } from "@/lib/text";
+import { Choice, FactList, Note, Section, State, type FactRow } from "../../console/primitives";
+import { fmt, type Go } from "../../console/routes";
+import { useListPage } from "../../console/table";
+import { relativeTime, timestamp } from "../../console/time";
+
+const RUNS_PAGE_LIMIT = 30;
+
+const POLICY_OPTION_LABELS: Record<string, string> = {
+  redirects: "Redirects",
+  client_rules: "Client rules",
+  browser_changes: "Browser changes",
+};
+
+function isoDayDaysAgo(days: number): string {
+  return new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10);
+}
+
+export function runStatusTone(statusKey: string): string {
+  if (statusKey === "accepted") return "green";
+  if (statusKey === "rejected") return "red";
+  if (statusKey === "held") return "amber";
+  return "gray";
+}
+
+export function runTimestamp(row: RunRow): string | null | undefined {
+  if (row.kind === "expire" || row.kind === "reingest") {
+    return row.confirmed_at ?? row.downloaded_at ?? row.updated_at;
+  }
+  return row.updated_at ?? row.downloaded_at ?? row.confirmed_at;
+}
+
+function gateLabel(gate: string | null | undefined): string | null {
+  if (!gate) return null;
+  return UPDATE_GATE[gate]?.label ?? escapeControl(gate);
+}
+
+function ruleTypeLabel(ruleType: string): string {
+  return RULE_TYPE[ruleType]?.label ?? escapeControl(ruleType);
+}
+
+function policyOptionLabel(option: string): string {
+  return option
+    .split(",")
+    .map((part) => {
+      const trimmed = part.trim();
+      return POLICY_OPTION_LABELS[trimmed] ?? escapeControl(trimmed);
+    })
+    .join(", ");
+}
+
+export function resolutionSummary(res: Resolution): ReactNode {
+  const byMap: Record<string, string> = {
+    check: "a confirming check",
+    download: "a newer download",
+    admin: "an administrator",
+    gates_changed: "a threshold change",
+  };
+  const by = byMap[res.by] ?? escapeControl(res.by);
+  const when = timestamp(res.at);
+  if (res.how === "accepted") return <>Accepted via {by} ({when})</>;
+  if (res.how === "discarded") return <>Discarded by {by} ({when})</>;
+  if (res.how === "superseded") return <>Superseded by run #{res.run} via {by} ({when})</>;
+  if (res.how === "rejected") {
+    const g = gateLabel(res.gate);
+    return <>Rejected{g ? ` (${g})` : ""} via {by} ({when})</>;
+  }
+  return <>{escapeControl(res.how)} via {by} ({when})</>;
+}
+
+function runCountsLine(row: RunRow): string {
+  const added = sum(row.added);
+  const removed = sum(row.removed);
+  const parts = [`+${fmt(added)} / -${fmt(removed)}`];
+  const parseErrors = row.parse?.errors ?? 0;
+  if (parseErrors > 0) parts.push(`${fmt(parseErrors)} unreadable`);
+  const dropped = Object.values(row.policy_dropped).reduce((a, b) => a + b, 0);
+  if (dropped > 0) parts.push(`${fmt(dropped)} policy dropped`);
+  const sigAdded = row.sig_added ?? 0;
+  const sigRemoved = row.sig_removed ?? 0;
+  if (sigAdded > 0 || sigRemoved > 0) {
+    parts.push(`IDS +${fmt(sigAdded)}/-${fmt(sigRemoved)}`);
+  }
+  return parts.join(" · ");
+}
+
+function SampleList({ title, samples }: { title: string; samples: readonly ErrorSample[] }) {
+  if (samples.length === 0) return null;
+  return (
+    <div className="run-detail-block">
+      <strong>{title}</strong>
+      <ul className="sample-list">
+        {samples.map((s, idx) => (
+          <li key={`${s.line_no}-${s.reason}-${idx}`}>
+            <span className="sample-meta">
+              Line {fmt(s.line_no)} · {escapeControl(s.reason)}
+            </span>
+            <code>{escapeControl(s.text)}</code>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function PolicyDropList({ drops }: { drops: readonly PolicyDrop[] }) {
+  if (drops.length === 0) return null;
+  return (
+    <div className="run-detail-block">
+      <strong>Dropped rule samples ({fmt(drops.length)})</strong>
+      <ul className="sample-list">
+        {drops.map((d) => (
+          <li key={d.id}>
+            <span className="sample-meta">
+              {policyOptionLabel(d.option)} · {escapeControl(d.status)}
+            </span>
+            <code>{escapeControl(d.raw)}</code>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function formatCountRecord(counts: Record<string, number> | undefined): string {
+  if (!counts) return "";
+  return Object.entries(counts)
+    .filter(([, n]) => n > 0)
+    .map(([k, n]) => `${escapeControl(k)}: ${fmt(n)}`)
+    .join(" · ");
+}
+
+function rebuildSummaryText(rb: NonNullable<ParseSummary["rebuild"]>): string {
+  const parts: string[] = [];
+  if (rb.why) parts.push(escapeControl(rb.why));
+  if (rb.entries_read !== undefined || rb.entries_before !== undefined) {
+    parts.push(`entries ${fmt(rb.entries_read ?? 0)}/${fmt(rb.entries_before ?? 0)}`);
+  }
+  if (rb.records_read !== undefined || rb.records_expected !== undefined) {
+    parts.push(`records ${fmt(rb.records_read ?? 0)}/${fmt(rb.records_expected ?? 0)}`);
+  }
+  if (rb.downloads !== undefined) parts.push(`downloads applied: ${fmt(rb.downloads)}`);
+  if (rb.downloads_skipped) parts.push(`downloads skipped: ${fmt(rb.downloads_skipped)}`);
+  return parts.join(" · ");
+}
+
+function parseDetailRows(parse: ParseSummary): FactRow[] {
+  const rows: FactRow[] = [];
+  if (parse.lines !== undefined || parse.rule_lines !== undefined) {
+    rows.push({
+      label: "Lines / rule lines",
+      value: `${fmt(parse.lines ?? 0)} / ${fmt(parse.rule_lines ?? 0)}`,
+    });
+  }
+  if (parse.kept !== undefined) rows.push({ label: "Entries kept", value: fmt(parse.kept) });
+  if (parse.errors !== undefined) rows.push({ label: "Unreadable lines", value: fmt(parse.errors) });
+  if (parse.misp_type) rows.push({ label: "MISP warninglist type", value: escapeControl(parse.misp_type) });
+  if (parse.expires_secs != null && parse.expires_secs > 0) {
+    rows.push({ label: "Declared expiry", value: formatSeconds(parse.expires_secs) });
+  }
+  const warningText = formatCountRecord(parse.warnings);
+  if (warningText) rows.push({ label: "Parse warnings", value: warningText });
+  const noticeText = formatCountRecord(parse.notices);
+  if (noticeText) rows.push({ label: "Parse notices", value: noticeText });
+  if (parse.suffix_snapshot) rows.push({ label: "Public suffix snapshot", value: escapeControl(parse.suffix_snapshot) });
+  if (parse.root_snapshot) rows.push({ label: "IANA root snapshot", value: escapeControl(parse.root_snapshot) });
+  if (parse.import_skipped && sum(parse.import_skipped) > 0) {
+    rows.push({
+      label: "Skipped import types",
+      value: `DNS ${fmt(parse.import_skipped.dns ?? 0)} · IP ${fmt(parse.import_skipped.ip ?? 0)} · Browser ${fmt(parse.import_skipped.browser ?? 0)}`,
+    });
+  }
+  const rebuildText = parse.rebuild ? rebuildSummaryText(parse.rebuild) : "";
+  if (rebuildText) rows.push({ label: "Rebuild summary", value: rebuildText });
+  return rows;
+}
+
+function ParseDetailsBlock({ parse }: Readonly<{ parse: ParseSummary }>) {
+  const rows = parseDetailRows(parse);
+  const errorSamples = parse.error_samples ?? [];
+  const noticeSamples = parse.notice_samples ?? [];
+  if (rows.length === 0 && errorSamples.length === 0 && noticeSamples.length === 0) return null;
+
+  return (
+    <div className="run-detail-block">
+      <strong>Parse summary</strong>
+      {rows.length > 0 && <FactList rows={rows} />}
+      <SampleList title={`Unreadable line samples (${fmt(errorSamples.length)})`} samples={errorSamples} />
+      <SampleList title={`Parse notice samples (${fmt(noticeSamples.length)})`} samples={noticeSamples} />
+    </div>
+  );
+}
+
+function TypeChangeSummaryList({ changes }: { changes: readonly TypeChange[] }) {
+  if (changes.length === 0) return null;
+  return (
+    <ul className="sample-list">
+      {changes.map((c) => {
+        const delta = c.added + c.removed;
+        return (
+          <li key={c.rule_type}>
+            <span>
+              <strong>{ruleTypeLabel(c.rule_type)}</strong>: +{fmt(c.added)} / -{fmt(c.removed)} ({fmt(delta)} changes
+              vs limit {fmt(c.limit)}, previous {fmt(c.previous)})
+            </span>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+export function FeedPendingUpdateBanner({
+  pending,
+  relatedAlertId,
+  go,
+  onInspectRun,
+}: {
+  pending: NonNullable<FeedStatus["pending_update"]>;
+  relatedAlertId: number | undefined;
+  go: Go;
+  onInspectRun?: (runId: number) => void;
+}) {
+  const gateInfo = pending.gate ? UPDATE_GATE[pending.gate] : undefined;
+  const when = pending.since ?? pending.downloaded_at;
+  const errorSamples = pending.parse?.error_samples ?? [];
+  const noticeSamples = pending.parse?.notice_samples ?? [];
+
+  return (
+    <Note
+      severity={pending.status === "rejected" ? "critical" : "warning"}
+      title={
+        <>
+          {pending.status === "rejected" ? "Update rejected" : "Update held"}
+          {gateInfo ? ` · ${gateInfo.label}` : ""}
+          {when ? <> · {relativeTime(when)}</> : null}
+        </>
+      }
+      action={
+        <span className="note-actions">
+          {onInspectRun && (
+            <button type="button" className="text-link" onClick={() => onInspectRun(pending.run)}>
+              View run #{pending.run} details
+            </button>
+          )}
+          {relatedAlertId !== undefined && (
+            <a className="text-link" {...go.link("alerts", String(relatedAlertId))}>
+              View alert
+            </a>
+          )}
+        </span>
+      }
+    >
+      <p>{escapeControl(pending.reason || gateInfo?.help || "The previous active version stays in use.")}</p>
+      {pending.in_use && (
+        <p className="under">
+          Active version in use: run #{pending.in_use.run} ({fmt(sum(pending.in_use.total))} entries
+          {pending.in_use.at ? <>, active {relativeTime(pending.in_use.at)}</> : null}).
+        </p>
+      )}
+      {pending.next.explanation && <p className="under">{escapeControl(pending.next.explanation)}</p>}
+      {pending.next.earliest && (
+        <p className="under">Earliest confirmation: {timestamp(pending.next.earliest)}</p>
+      )}
+      {pending.accept && (
+        <p className="under">
+          {pending.accept === "running"
+            ? "Accepted update is applying now."
+            : "Accepted update is queued behind the current job."}
+        </p>
+      )}
+      {pending.regate_queued && (
+        <p className="under">Re-evaluation after threshold changes is queued.</p>
+      )}
+      {pending.last_judged && (
+        <p className="under">Last evaluation: {resolutionSummary(pending.last_judged)}</p>
+      )}
+      <TypeChangeSummaryList changes={pending.changes} />
+      {pending.parse && (pending.parse.errors ?? 0) > 0 && (
+        <p className="under">
+          Parse errors: {fmt(pending.parse.errors ?? 0)} unreadable
+          {pending.parse.rule_lines !== undefined ? ` of ${fmt(pending.parse.rule_lines)} rule lines` : ""}.
+        </p>
+      )}
+      <SampleList title={`Unreadable line samples (${fmt(errorSamples.length)})`} samples={errorSamples} />
+      <SampleList title={`Parse notice samples (${fmt(noticeSamples.length)})`} samples={noticeSamples} />
+    </Note>
+  );
+}
+
+export function DailySummariesSection({ feedId }: { feedId: string }) {
+  const [days, setDays] = useState(30);
+  const from = useMemo(() => isoDayDaysAgo(days), [days]);
+  const summariesQuery = useFeedSummaries(feedId, { from });
+  const sorted = useMemo(
+    () => [...(summariesQuery.data ?? [])].sort((a, b) => b.day.localeCompare(a.day)),
+    [summariesQuery.data],
+  );
+  const { items, pager } = useListPage(sorted, "days", 14);
+
+  return (
+    <Section
+      title="Daily change summaries"
+      action={
+        <Choice
+          small
+          label="Summary range"
+          value={String(days)}
+          onChange={(v) => setDays(Number(v))}
+          options={[
+            { value: "7", label: "7 days" },
+            { value: "30", label: "30 days" },
+            { value: "90", label: "90 days" },
+          ]}
+        />
+      }
+    >
+      <p className="under">
+        Daily summaries stay on long-term retention after short-term run details expire.
+      </p>
+      {summariesQuery.isPending && <p>Loading daily summaries…</p>}
+      {summariesQuery.error && <Note severity="warning">{errorMessage(summariesQuery.error)}</Note>}
+      {!summariesQuery.isPending && sorted.length === 0 && (
+        <p className="muted">No daily summaries recorded in this window yet.</p>
+      )}
+      {items.length > 0 && (
+        <>
+          <div className="check-history">
+            <ol>
+              {items.map((row) => (
+                <li key={row.day}>
+                  <div className="row">
+                    <strong>{escapeControl(row.day)}</strong>
+                    <span>
+                      {fmt(row.active_total)} active
+                      {row.active_signatures > 0 ? ` · ${fmt(row.active_signatures)} IDS` : ""}
+                    </span>
+                  </div>
+                  <div className="under">
+                    +{fmt(row.added)} / -{fmt(row.removed)} · {fmt(row.applied_runs)} applied
+                    {row.held_runs > 0 ? ` · ${fmt(row.held_runs)} held` : ""}
+                    {row.rejected_runs > 0 ? ` · ${fmt(row.rejected_runs)} rejected` : ""}
+                    {row.parse_errors > 0 ? ` · ${fmt(row.parse_errors)} parse errors` : ""}
+                  </div>
+                </li>
+              ))}
+            </ol>
+          </div>
+          {pager}
+        </>
+      )}
+    </Section>
+  );
+}
+
+function runMetaRows(run: RunRow): FactRow[] {
+  const statusKey = run.status ?? "";
+  const kindKey = run.kind ?? "";
+  const statusLabel = statusKey ? (UPDATE_STATUS[statusKey]?.label ?? escapeControl(statusKey)) : "Unknown";
+  const kindLabel = kindKey ? (UPDATE_KIND[kindKey]?.label ?? escapeControl(kindKey)) : "Update";
+  const gLabel = gateLabel(run.gate);
+  const rows: FactRow[] = [
+    { label: "Status", value: <State tone={runStatusTone(statusKey)}>{statusLabel}</State> },
+    { label: "Kind", value: kindLabel },
+  ];
+  if (gLabel) rows.push({ label: run.gate_kind === "outcome" ? "Outcome" : "Gate", value: gLabel });
+  if (run.source_run) rows.push({ label: "Applied from run", value: `#${run.source_run}` });
+  if (run.resolution) rows.push({ label: "Resolution", value: resolutionSummary(run.resolution) });
+  if (run.updated_at) rows.push({ label: "Source updated", value: timestamp(run.updated_at) });
+  if (run.downloaded_at) rows.push({ label: "Downloaded / read", value: timestamp(run.downloaded_at) });
+  if (run.confirmed_at) rows.push({ label: "Applied / confirmed", value: timestamp(run.confirmed_at) });
+  if (run.version) rows.push({ label: "Version", value: <code>{escapeControl(run.version.slice(0, 16))}</code> });
+  return rows;
+}
+
+function runCountRows(run: RunRow): FactRow[] {
+  const formatDelta = (added: number, removed: number, total: number) =>
+    `+${fmt(added)} / -${fmt(removed)} (${fmt(total)} total)`;
+  const rows: FactRow[] = [
+    { label: RULE_TYPE.dns?.label ?? "DNS", value: formatDelta(run.added.dns ?? 0, run.removed.dns ?? 0, run.total.dns ?? 0) },
+    { label: RULE_TYPE.ip?.label ?? "IP", value: formatDelta(run.added.ip ?? 0, run.removed.ip ?? 0, run.total.ip ?? 0) },
+    {
+      label: RULE_TYPE.browser?.label ?? "Browser",
+      value: formatDelta(run.added.browser ?? 0, run.removed.browser ?? 0, run.total.browser ?? 0),
+    },
+  ];
+  const sigAdded = run.sig_added ?? 0;
+  const sigRemoved = run.sig_removed ?? 0;
+  const sigTotal = run.sig_total ?? 0;
+  if (sigAdded > 0 || sigRemoved > 0 || sigTotal > 0) {
+    rows.push({ label: "Suricata signatures", value: formatDelta(sigAdded, sigRemoved, sigTotal) });
+  }
+  return rows;
+}
+
+function FeedRunDetailPanel({
+  feedId,
+  runId,
+  onClose,
+}: Readonly<{
+  feedId: string;
+  runId: number;
+  onClose: () => void;
+}>) {
+  const detailQuery = useFeedRun(feedId, runId);
+
+  if (detailQuery.isPending) {
+    return (
+      <div className="run-detail">
+        <p>Loading run #{runId} details…</p>
+      </div>
+    );
+  }
+
+  if (detailQuery.error) {
+    const expired = detailQuery.error instanceof ApiError && detailQuery.error.status === 404;
+    return (
+      <div className="run-detail">
+        <Note
+          severity={expired ? undefined : "warning"}
+          title={expired ? `Run #${runId} details expired` : `Could not load run #${runId} details`}
+          action={
+            <button type="button" className="text-link" onClick={onClose}>
+              Dismiss
+            </button>
+          }
+        >
+          <p>
+            {expired
+              ? "Short-term run details are no longer kept for this run. Retained daily totals remain in Daily change summaries below."
+              : errorMessage(detailQuery.error)}
+          </p>
+        </Note>
+      </div>
+    );
+  }
+
+  const { run, policy_drops } = detailQuery.data;
+  const gateHelp = run.gate ? UPDATE_GATE[run.gate]?.help : undefined;
+  const policyCounts = Object.entries(run.policy_dropped).filter(([, count]) => count > 0);
+
+  return (
+    <section className="run-detail" aria-label={`Run #${run.id} details`}>
+      <div className="row run-detail-head">
+        <strong>Run #{run.id} details</strong>
+        <button type="button" className="text-link" onClick={onClose}>
+          Close details
+        </button>
+      </div>
+      {run.error && (
+        <Note severity={run.status === "rejected" ? "critical" : "warning"}>
+          <p>{escapeControl(run.error)}</p>
+          {gateHelp && <p className="under">{gateHelp}</p>}
+        </Note>
+      )}
+      <FactList rows={runMetaRows(run)} />
+      <div className="run-detail-block">
+        <strong>Entry counts</strong>
+        <FactList rows={runCountRows(run)} />
+      </div>
+      {run.parse && <ParseDetailsBlock parse={run.parse} />}
+      {(policyCounts.length > 0 || policy_drops.length > 0) && (
+        <div className="run-detail-block">
+          <strong>Rule policy drops</strong>
+          {policyCounts.length > 0 && (
+            <FactList
+              rows={policyCounts.map(([option, count]) => ({
+                label: policyOptionLabel(option),
+                value: fmt(count),
+              }))}
+            />
+          )}
+          <PolicyDropList drops={policy_drops} />
+        </div>
+      )}
+    </section>
+  );
+}
+
+export function FeedHistoryTab({
+  feedId,
+  selectedRunId,
+  onSelectRun,
+}: {
+  feedId: string;
+  selectedRunId: number | null;
+  onSelectRun: (runId: number | null) => void;
+}) {
+  const [cursorStack, setCursorStack] = useState<string[]>([]);
+  const cursor = cursorStack.at(-1);
+  const runsQuery = useFeedRuns(feedId, {
+    limit: RUNS_PAGE_LIMIT,
+    ...(cursor ? { cursor } : {}),
+  });
+
+  const runs = runsQuery.data?.items ?? [];
+  const selectedInPage = selectedRunId !== null && runs.some((r) => r.id === selectedRunId);
+
+  return (
+    <>
+      <Section title="Update history">
+        {runsQuery.isPending && <p>Loading update history…</p>}
+        {runsQuery.error && (
+          <Note severity="warning" title="Could not load update history">
+            <p>{errorMessage(runsQuery.error)}</p>
+          </Note>
+        )}
+        {selectedRunId !== null && !selectedInPage && !runsQuery.isPending && (
+          <FeedRunDetailPanel feedId={feedId} runId={selectedRunId} onClose={() => onSelectRun(null)} />
+        )}
+        {!runsQuery.isPending && !runsQuery.error && runs.length === 0 && (
+          <p className="muted">
+            No short-term run details are available for this feed. Any retained daily totals appear in Daily change
+            summaries below.
+          </p>
+        )}
+        {runs.length > 0 && (
+          <>
+            <div className="check-history">
+              <ol>
+                {runs.map((row) => {
+                  const statusKey = row.status ?? "";
+                  const kindKey = row.kind ?? "";
+                  const statusLabel = statusKey
+                    ? (UPDATE_STATUS[statusKey]?.label ?? escapeControl(statusKey))
+                    : "Unknown";
+                  const kindLabel = kindKey ? (UPDATE_KIND[kindKey]?.label ?? escapeControl(kindKey)) : "Update";
+                  const gLabel = gateLabel(row.gate);
+                  const when = runTimestamp(row);
+                  const expanded = selectedRunId === row.id;
+                  return (
+                    <li key={row.id}>
+                      <div className="row">
+                        <span>
+                          <strong>#{row.id}</strong> · {kindLabel}
+                          {when ? <> · {timestamp(when)}</> : null}
+                        </span>
+                        <span className="run-row-end">
+                          <State tone={runStatusTone(statusKey)}>{statusLabel}</State>
+                          <button
+                            type="button"
+                            className="text-link"
+                            aria-expanded={expanded}
+                            aria-label={expanded ? `Hide details for run #${row.id}` : `Details for run #${row.id}`}
+                            onClick={() => onSelectRun(expanded ? null : row.id)}
+                          >
+                            {expanded ? "Hide details" : "Details"}
+                          </button>
+                        </span>
+                      </div>
+                      <div className="under">
+                        {runCountsLine(row)}
+                        {gLabel ? ` · Gate: ${gLabel}` : ""}
+                      </div>
+                      {row.error && <div className="under">{escapeControl(row.error)}</div>}
+                      {expanded && (
+                        <FeedRunDetailPanel
+                          feedId={feedId}
+                          runId={row.id}
+                          onClose={() => onSelectRun(null)}
+                        />
+                      )}
+                    </li>
+                  );
+                })}
+              </ol>
+            </div>
+            {(cursorStack.length > 0 || runsQuery.data?.next_cursor) && (
+              <div className="pager">
+                <button
+                  type="button"
+                  className="icon"
+                  aria-label="Previous history page"
+                  disabled={cursorStack.length === 0}
+                  onClick={() => setCursorStack((prev) => prev.slice(0, -1))}
+                >
+                  <ArrowLeft size={15} />
+                </button>
+                <button
+                  type="button"
+                  className="icon"
+                  aria-label="Next history page"
+                  disabled={!runsQuery.data?.next_cursor}
+                  onClick={() => {
+                    const nextCursor = runsQuery.data?.next_cursor;
+                    if (nextCursor) setCursorStack((prev) => [...prev, nextCursor]);
+                  }}
+                >
+                  <ArrowRight size={15} />
+                </button>
+              </div>
+            )}
+          </>
+        )}
+      </Section>
+
+      <DailySummariesSection feedId={feedId} />
+    </>
+  );
+}

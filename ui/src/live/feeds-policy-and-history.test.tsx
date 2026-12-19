@@ -1,0 +1,1238 @@
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import type { FeedDef, FeedStatus, ResolvedView, RunDetail, RunRow } from "@/api/types";
+import { makeQueryClient } from "@/lib/query-client";
+import { mockApi, reply, type Call } from "@/test/mock-api";
+import { LiveApp } from "./app";
+import {
+  RESET_FIELD,
+  applyFeedSettingsDraft,
+  isFeedSettingsDirty,
+  parseCoreDuration,
+  resolveFeedLayers,
+  validateFeedSettings,
+} from "./feed-settings";
+
+function renderLive(path: string) {
+  window.history.replaceState(null, "", path);
+  const qc = makeQueryClient({ retry: false });
+  return { qc, ...render(<LiveApp queryClient={qc} />) };
+}
+
+function emptyMatchKinds() {
+  return {
+    dns_exact: 0,
+    dns_subdomains: 0,
+    dns_pattern: 0,
+    dns_regex: 0,
+    dns_rewrite: 0,
+    dns_exception: 0,
+    ip_literal: 0,
+    ip_range: 0,
+    browser_network: 0,
+    browser_cosmetic: 0,
+    browser_other: 0,
+  };
+}
+
+function baseFeedStatus(overrides: Partial<FeedStatus> & { feed: string; name: string }): FeedStatus {
+  return {
+    enabled: true,
+    manual: false,
+    provider: "gh-lists",
+    file: "lists/plain.txt",
+    busy: false,
+    failures: 0,
+    failures_24h: 0,
+    checks_24h: 4,
+    changes_7d: 2,
+    delay: { sample: { exact: 0, interval_only: 0 }, window_s: 604_800 },
+    hits_24h: { decisive: 10, also_matched: 2 },
+    totals: { dns: 100, ip: 0, browser: 0 },
+    original_signatures: 0,
+    active_by_kind: { ...emptyMatchKinds(), dns_exact: 100 },
+    applicable: {},
+    last_change: "2026-12-19T08:00:00Z",
+    last_check: "2026-12-19T12:00:00Z",
+    last_download: "2026-12-19T08:00:00Z",
+    next_check: "2026-12-19T13:00:00Z",
+    ...overrides,
+  };
+}
+
+function baseRunRow(overrides: Partial<RunRow> & { id: number; feed_id: string }): RunRow {
+  return {
+    kind: "download",
+    status: "accepted",
+    added: { dns: 10, ip: 0, browser: 0 },
+    removed: { dns: 2, ip: 0, browser: 0 },
+    total: { dns: 100, ip: 0, browser: 0 },
+    policy_dropped: {},
+    updated_at: "2026-12-19T08:00:00Z",
+    downloaded_at: "2026-12-19T08:00:05Z",
+    confirmed_at: "2026-12-19T08:00:10Z",
+    ...overrides,
+  };
+}
+
+const CORE_UPDATE_GATE_DEFAULTS = {
+  min_entries: 1,
+  max_entries: null,
+  max_change_ratio: 0.5,
+  min_change_allowance: 100,
+  confirm_after: "1h",
+  max_parse_error_ratio: 0.01,
+  reject_drop_ratio: 0.99,
+  reject_drop_min_entries: 100,
+} as const;
+
+const CORE_MODE_DEFAULTS = {
+  dns: { mode: "replace" as const },
+  ip: { mode: "replace" as const },
+  browser: { mode: "drop" as const },
+  suricata: { mode: "replace" as const },
+} as const;
+
+function makeResolvedView(stored: FeedDef, effective: FeedDef): ResolvedView {
+  const isManual = !stored.provider;
+  const inherited: FeedDef = {
+    format: stored.format,
+    format_options: {
+      strict_hostnames: false,
+      ...(stored.format === "plain" ? { domains_as: "exact" } : {}),
+    },
+    update_gates: { ...CORE_UPDATE_GATE_DEFAULTS },
+    modes: {
+      dns: { ...CORE_MODE_DEFAULTS.dns },
+      ip: { ...CORE_MODE_DEFAULTS.ip },
+      browser: { ...CORE_MODE_DEFAULTS.browser },
+      suricata: { ...CORE_MODE_DEFAULTS.suricata },
+    },
+    rule_policy: isManual
+      ? { redirects: "keep", client_rules: "keep", browser_changes: "keep" }
+      : { redirects: "drop", client_rules: "drop", browser_changes: "keep" },
+  };
+  return {
+    chain: [{ layer: "defaults" }, { layer: "feed", id: stored.id ?? null }],
+    stored,
+    inherited,
+    effective,
+    provenance: {},
+  };
+}
+
+describe("Core duration parser, feed validation, and stored-intent patch (#1070)", () => {
+  it("matches Core DurationStr::parse rules and rejects decimals, ms, spaces, and uppercase units", () => {
+    expect(parseCoreDuration("0")).toBe(0);
+    expect(parseCoreDuration("0s")).toBe(0);
+    expect(parseCoreDuration("30s")).toBe(30);
+    expect(parseCoreDuration("3600")).toBe(3600);
+    expect(parseCoreDuration("1h30m")).toBe(5400);
+    expect(parseCoreDuration("7d")).toBe(7 * 86_400);
+    expect(parseCoreDuration("1w")).toBe(7 * 86_400);
+    expect(parseCoreDuration("366d")).toBe(366 * 86_400);
+
+    expect(parseCoreDuration("")).toBeNull();
+    expect(parseCoreDuration("1.5h")).toBeNull();
+    expect(parseCoreDuration("500ms")).toBeNull();
+    expect(parseCoreDuration("1h 30m")).toBeNull();
+    expect(parseCoreDuration("1H")).toBeNull();
+    expect(parseCoreDuration("-5s")).toBeNull();
+  });
+
+  it("validates Core bounds, treats equivalent durations as clean, and applies minimal stored-intent patches", () => {
+    const stored: FeedDef = {
+      id: "plain-custom",
+      name: "Plain Custom",
+      format: "plain",
+      provider: "gh-lists",
+      file: "plain.txt",
+      format_options: { domains_as: "subdomains", strict_hostnames: true },
+      update_gates: {
+        max_change_ratio: 0.25,
+        confirm_after: "2h",
+        min_entries: null,
+        reject_drop_ratio: null,
+      },
+      modes: { dns: { mode: "aggregate", expire_after: "14d" } },
+      rule_policy: { redirects: "keep" },
+    };
+    const effective: FeedDef = {
+      ...stored,
+      update_gates: { ...CORE_UPDATE_GATE_DEFAULTS, ...stored.update_gates },
+      modes: {
+        dns: { mode: "aggregate", expire_after: "14d" },
+        ip: { mode: "replace" },
+        browser: { mode: "drop" },
+        suricata: { mode: "replace" },
+      },
+    };
+    const layers = resolveFeedLayers(makeResolvedView(stored, effective));
+
+    const badErrors = validateFeedSettings(
+      layers,
+      {
+        gates: {
+          confirm_after: "8d",
+          reject_drop_ratio: "0",
+          min_entries: "200",
+          max_entries: "100",
+          max_parse_error_ratio: "101",
+        },
+        modes: { dns: { mode: "aggregate", expire_after: "30m" } },
+      },
+      { format: "plain", isManual: false },
+    );
+    expect(badErrors["update_gates.confirm_after"]).toBeTruthy();
+    expect(badErrors["update_gates.reject_drop_ratio"]).toBeTruthy();
+    expect(badErrors["update_gates.max_entries"]).toBeTruthy();
+    expect(badErrors["update_gates.max_parse_error_ratio"]).toBeTruthy();
+    expect(badErrors["modes.dns"]).toBeTruthy();
+
+    // Malformed partial numeric input ("1e") fails validation rather than disabling nullable gates.
+    const partialErrors = validateFeedSettings(
+      layers,
+      { gates: { min_entries: "1e", reject_drop_ratio: "1e2" } },
+      { format: "plain", isManual: false },
+    );
+    expect(partialErrors["update_gates.min_entries"]).toBeTruthy();
+    expect(partialErrors["update_gates.reject_drop_ratio"]).toBeTruthy();
+
+    // Equivalent durations (120m === 2h, 2w === 14d) do not mark the form dirty.
+    expect(
+      isFeedSettingsDirty(
+        effective,
+        layers,
+        {
+          gates: { confirm_after: "120m" },
+          modes: { dns: { mode: "aggregate", expire_after: "2w" } },
+        },
+        { format: "plain", isManual: false },
+      ),
+    ).toBe(false);
+
+    // Editing only confirm_after preserves every other non-default override and rule_policy.
+    const patched = applyFeedSettingsDraft(
+      stored,
+      { gates: { confirm_after: "4h" } },
+      { format: "plain", isManual: false },
+    );
+    expect(patched).toEqual({
+      ...stored,
+      update_gates: {
+        max_change_ratio: 0.25,
+        confirm_after: "4h",
+        min_entries: null,
+        reject_drop_ratio: null,
+      },
+    });
+
+    // Resetting domains_as and switching DNS from aggregate to replace drops domains_as and expire_after cleanly.
+    const resetAndReplaced = applyFeedSettingsDraft(
+      stored,
+      {
+        domainsAs: RESET_FIELD,
+        gates: { reject_drop_ratio: RESET_FIELD },
+        modes: { dns: { mode: "replace", expire_after: "14d" } },
+      },
+      { format: "plain", isManual: false },
+    );
+    expect(resetAndReplaced.format_options).toEqual({ strict_hostnames: true });
+    expect(resetAndReplaced.update_gates).toEqual({
+      max_change_ratio: 0.25,
+      confirm_after: "2h",
+      min_entries: null,
+    });
+    expect(resetAndReplaced.modes).toEqual({ dns: { mode: "replace" } });
+
+    // Manual feed never writes provider-only gates even if provided.
+    const manualStored: FeedDef = { id: "man-1", name: "Manual", format: "plain" };
+    const manualPatched = applyFeedSettingsDraft(
+      manualStored,
+      { gates: { max_parse_error_ratio: "5", confirm_after: "3h", max_change_ratio: "10" } },
+      { format: "plain", isManual: true },
+    );
+    expect(manualPatched.update_gates).toEqual({ max_parse_error_ratio: 0.05 });
+  });
+});
+
+describe("live feed settings, run details/samples, manual reload alignment, and skipped provider files (#1070)", () => {
+  it("saves from a non-default starting policy preserving unchanged options, supports reset, and shows Core 422 errors", async () => {
+    let stored: FeedDef = {
+      id: "plain-policy",
+      name: "Plain Policy",
+      format: "plain",
+      category: "security",
+      provider: "gh-lists",
+      file: "lists/plain.txt",
+      enabled: true,
+      format_options: { domains_as: "subdomains", strict_hostnames: true },
+      update_gates: {
+        max_change_ratio: 0.25,
+        confirm_after: "2h",
+        min_entries: null,
+        reject_drop_ratio: null,
+      },
+      modes: { dns: { mode: "aggregate", expire_after: "14d" } },
+      rule_policy: { redirects: "keep" },
+    };
+    const buildEffective = (s: FeedDef): FeedDef => ({
+      ...s,
+      format_options: {
+        strict_hostnames: s.format_options?.strict_hostnames ?? false,
+        domains_as: s.format_options?.domains_as ?? "exact",
+      },
+      update_gates: { ...CORE_UPDATE_GATE_DEFAULTS, ...s.update_gates },
+      modes: {
+        dns: s.modes?.dns ?? { ...CORE_MODE_DEFAULTS.dns },
+        ip: s.modes?.ip ?? { ...CORE_MODE_DEFAULTS.ip },
+        browser: s.modes?.browser ?? { ...CORE_MODE_DEFAULTS.browser },
+        suricata: s.modes?.suricata ?? { ...CORE_MODE_DEFAULTS.suricata },
+      },
+    });
+
+    let failNextPut = false;
+    const api = mockApi([
+      {
+        method: "GET",
+        path: "/feeds",
+        pure: true,
+        body: () => ({ items: [buildEffective(stored)], next_cursor: null }),
+      },
+      { method: "GET", path: "/feed-status", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/feeds/plain-policy/status",
+        body: baseFeedStatus({
+          feed: "plain-policy",
+          name: "Plain Policy",
+          applicable: {
+            "format_options.domains_as": { applies: true },
+            "modes.dns": { applies: true },
+            "modes.ip": { applies: true },
+            "modes.browser": { applies: false, reason: "A plain list holds no browser rules" },
+            "modes.suricata": { applies: false, reason: "A plain list holds no Suricata signatures" },
+          },
+        }),
+      },
+      {
+        method: "GET",
+        path: "/feeds/plain-policy/resolved",
+        pure: true,
+        body: () => makeResolvedView(stored, buildEffective(stored)),
+      },
+      { method: "GET", path: "/feeds/plain-policy/summaries", body: [] },
+      { method: "GET", path: "/feeds/plain-policy/entries", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
+      {
+        method: "PUT",
+        path: "/feeds/plain-policy",
+        refuses: true,
+        body: (call: Call) => {
+          if (failNextPut) {
+            failNextPut = false;
+            return reply(422, {
+              error: {
+                code: "validation_failed",
+                message: "validation failed",
+                issues: [
+                  {
+                    severity: "error",
+                    entity: "feed",
+                    id: "plain-policy",
+                    field: "update_gates.confirm_after",
+                    code: "range",
+                    message: "confirm_after must be ≤ 7d",
+                  },
+                ],
+              },
+            });
+          }
+          stored = call.body as FeedDef;
+          return buildEffective(stored);
+        },
+      },
+    ]);
+
+    renderLive("/feeds/plain-policy/settings");
+
+    // Non-default starting policy values are displayed.
+    const changeLimit = await screen.findByLabelText<HTMLInputElement>("Change limit (%)");
+    const confirmAfter = screen.getByLabelText<HTMLInputElement>("Confirmation delay");
+    const dropRatio = screen.getByLabelText<HTMLInputElement>("Large drop (%)");
+    const minEntries = screen.getByLabelText<HTMLInputElement>("Fewest entries");
+    const dnsExpiry = screen.getByLabelText<HTMLInputElement>("Expire missing DNS rules after");
+
+    expect(changeLimit.value).toBe("25");
+    expect(confirmAfter.value).toBe("2h");
+    expect(dropRatio.value).toBe("");
+    expect(minEntries.value).toBe("");
+    expect(dnsExpiry.value).toBe("14d");
+    expect(screen.getByRole("switch", { name: "Strict hostnames" })).toHaveAttribute("aria-checked", "true");
+    expect(screen.queryByRole("combobox", { name: "Browser rules" })).not.toBeInTheDocument();
+
+    // Client validation blocks invalid values (including malformed "1e" in Fewest entries) before sending PUT.
+    fireEvent.change(minEntries, { target: { value: "1e" } });
+    expect(await screen.findByText(/whole number of 0 or more/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Apply Changes" })).toBeDisabled();
+    fireEvent.change(minEntries, { target: { value: "" } });
+
+    fireEvent.change(dropRatio, { target: { value: "0" } });
+    expect(await screen.findByText(/percentage above 0 and up to 100/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Apply Changes" })).toBeDisabled();
+
+    // Restore blank (disabled) and change only confirm_after -> 4h.
+    fireEvent.change(dropRatio, { target: { value: "" } });
+    fireEvent.change(confirmAfter, { target: { value: "4h" } });
+    expect(screen.getByRole("button", { name: "Apply Changes" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+
+    await waitFor(() => {
+      const put = api.calls.find((c) => c.method === "PUT" && c.path === "/feeds/plain-policy");
+      expect(put).toBeDefined();
+      expect(put?.body).toEqual({
+        id: "plain-policy",
+        name: "Plain Policy",
+        format: "plain",
+        category: "security",
+        provider: "gh-lists",
+        file: "lists/plain.txt",
+        enabled: true,
+        format_options: { domains_as: "subdomains", strict_hostnames: true },
+        update_gates: {
+          max_change_ratio: 0.25,
+          confirm_after: "4h",
+          min_entries: null,
+          reject_drop_ratio: null,
+        },
+        modes: { dns: { mode: "aggregate", expire_after: "14d" } },
+        rule_policy: { redirects: "keep" },
+      });
+    });
+
+    // Resetting Domain matching and Large drop removes those keys without touching strict_hostnames or rule_policy.
+    fireEvent.click(await screen.findByRole("button", { name: "Reset Domain matching to default" }));
+    fireEvent.click(screen.getByRole("button", { name: "Reset Large drop (%) to default" }));
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+
+    await waitFor(() => {
+      const puts = api.calls.filter((c) => c.method === "PUT" && c.path === "/feeds/plain-policy");
+      expect(puts).toHaveLength(2);
+      expect(puts[1]?.body).toMatchObject({
+        format_options: { strict_hostnames: true },
+        update_gates: { max_change_ratio: 0.25, confirm_after: "4h", min_entries: null },
+        rule_policy: { redirects: "keep" },
+      });
+      const body = puts[1]?.body as FeedDef;
+      expect(Object.hasOwn(body.format_options ?? {}, "domains_as")).toBe(false);
+      expect(Object.hasOwn(body.update_gates ?? {}, "reject_drop_ratio")).toBe(false);
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: "Apply Changes" })).not.toBeInTheDocument();
+    });
+
+    // Core 422 field error renders inline beside the field and opens the thresholds group.
+    failNextPut = true;
+    const confirmInput = screen.getByLabelText("Confirmation delay");
+    fireEvent.change(confirmInput, { target: { value: "6d" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    const confirmField = confirmInput.closest(".field")!;
+    expect(await within(confirmField as HTMLElement).findByText(/confirm_after must be ≤ 7d/i)).toBeInTheDocument();
+    expect(confirmInput.closest("details")).toHaveAttribute("open");
+  });
+
+  it("shows loading and error retry states when /resolved fails and supports Suricata aggregate expiry flow", async () => {
+    let stored: FeedDef = {
+      id: "suricata-ids",
+      name: "Suricata IDS",
+      format: "suricata",
+      category: "security",
+      provider: "gh-lists",
+      file: "ids.rules",
+      enabled: true,
+    };
+    const effectiveOf = (s: FeedDef): FeedDef => ({
+      ...s,
+      format_options: { strict_hostnames: false, ...s.format_options },
+      update_gates: { ...CORE_UPDATE_GATE_DEFAULTS, ...s.update_gates },
+      modes: {
+        dns: s.modes?.dns ?? { ...CORE_MODE_DEFAULTS.dns },
+        ip: s.modes?.ip ?? { ...CORE_MODE_DEFAULTS.ip },
+        browser: s.modes?.browser ?? { ...CORE_MODE_DEFAULTS.browser },
+        suricata: s.modes?.suricata ?? { ...CORE_MODE_DEFAULTS.suricata },
+      },
+    });
+
+    let failResolved = true;
+    const api = mockApi([
+      { method: "GET", path: "/feeds", pure: true, body: () => ({ items: [effectiveOf(stored)], next_cursor: null }) },
+      { method: "GET", path: "/feed-status", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/feeds/suricata-ids/status",
+        body: baseFeedStatus({
+          feed: "suricata-ids",
+          name: "Suricata IDS",
+          file: "ids.rules",
+          applicable: {
+            "format_options.domains_as": { applies: false, reason: "plain only" },
+            "modes.dns": { applies: true },
+            "modes.ip": { applies: true },
+            "modes.browser": { applies: false, reason: "adblock only" },
+            "modes.suricata": { applies: true },
+          },
+        }),
+      },
+      {
+        method: "GET",
+        path: "/feeds/suricata-ids/resolved",
+        refuses: true,
+        body: () => {
+          if (failResolved) {
+            return reply(503, { error: { code: "unavailable", message: "core busy" } });
+          }
+          return makeResolvedView(stored, effectiveOf(stored));
+        },
+      },
+      { method: "GET", path: "/feeds/suricata-ids/summaries", body: [] },
+      { method: "GET", path: "/feeds/suricata-ids/entries", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
+      {
+        method: "PUT",
+        path: "/feeds/suricata-ids",
+        body: (call: Call) => {
+          stored = call.body as FeedDef;
+          return effectiveOf(stored);
+        },
+      },
+    ]);
+
+    renderLive("/feeds/suricata-ids/settings");
+
+    // Failed /resolved renders an error note with Retry and hides the form so defaults are never guessed.
+    expect(await screen.findByText("Could not load feed settings")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Change limit (%)")).not.toBeInTheDocument();
+
+    failResolved = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    const suricataSelect = await screen.findByRole("combobox", { name: "Original Suricata signatures" });
+
+    // Switch Suricata mode to Keep adding (aggregate), validate bad expiry, then save valid expiry.
+    fireEvent.click(suricataSelect);
+    const aggOption = await screen.findByRole("option", { name: "Keep adding" });
+    fireEvent.pointerDown(aggOption);
+    fireEvent.mouseUp(aggOption);
+    fireEvent.click(aggOption);
+
+    const expiryInput = await screen.findByLabelText<HTMLInputElement>("Expire missing IDS rules after");
+    fireEvent.change(expiryInput, { target: { value: "30m" } });
+    expect(await screen.findByText(/expiry between 1h and 366d/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Apply Changes" })).toBeDisabled();
+
+    fireEvent.change(expiryInput, { target: { value: "30d" } });
+    expect(screen.getByRole("button", { name: "Apply Changes" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+
+    await waitFor(() => {
+      const put = api.calls.find((c) => c.method === "PUT" && c.path === "/feeds/suricata-ids");
+      expect(put?.body).toEqual({
+        id: "suricata-ids",
+        name: "Suricata IDS",
+        format: "suricata",
+        category: "security",
+        provider: "gh-lists",
+        file: "ids.rules",
+        enabled: true,
+        modes: { suricata: { mode: "aggregate", expire_after: "30d" } },
+      });
+    });
+  });
+
+  it("keeps manual-only overview and settings separate and saves manual thresholds without adding rule_policy or provider gates", async () => {
+    let manualStored: FeedDef = {
+      id: "manual-plain",
+      name: "Manual Plain",
+      format: "plain",
+      category: "privacy",
+      enabled: true,
+    };
+    const manualEffective = (s: FeedDef): FeedDef => ({
+      ...s,
+      format_options: { domains_as: "exact", strict_hostnames: false, ...s.format_options },
+      update_gates: { ...CORE_UPDATE_GATE_DEFAULTS, ...s.update_gates },
+      rule_policy: { redirects: "keep", client_rules: "keep", browser_changes: "keep", ...s.rule_policy },
+    });
+
+    const api = mockApi([
+      { method: "GET", path: "/feeds", pure: true, body: () => ({ items: [manualEffective(manualStored)], next_cursor: null }) },
+      { method: "GET", path: "/feed-status", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/feeds/manual-plain/status",
+        body: baseFeedStatus({
+          feed: "manual-plain",
+          name: "Manual Plain",
+          manual: true,
+          provider: null,
+          file: null,
+          last_check: null,
+          last_download: null,
+          next_check: null,
+          saved_at: "2026-12-19T09:00:00Z",
+          last_change: "2026-12-19T09:00:00Z",
+          version: "abcdef1234567890",
+          totals: { dns: 5, ip: 0, browser: 0 },
+          active_by_kind: { ...emptyMatchKinds(), dns_exact: 5 },
+        }),
+      },
+      {
+        method: "GET",
+        path: "/feeds/manual-plain/resolved",
+        pure: true,
+        body: () => makeResolvedView(manualStored, manualEffective(manualStored)),
+      },
+      { method: "GET", path: "/feeds/manual-plain/summaries", body: [] },
+      { method: "GET", path: "/feeds/manual-plain/entries", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
+      {
+        method: "PUT",
+        path: "/feeds/manual-plain",
+        body: (call: Call) => {
+          manualStored = call.body as FeedDef;
+          return manualEffective(manualStored);
+        },
+      },
+    ]);
+
+    renderLive("/feeds/manual-plain");
+    expect(await screen.findByText("Saved file")).toBeInTheDocument();
+    expect(screen.getByText("abcdef12")).toBeInTheDocument();
+    expect(screen.queryByText("Last check")).not.toBeInTheDocument();
+    expect(screen.queryByText("Last download")).not.toBeInTheDocument();
+    expect(screen.queryByText("Next check")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+    const parseInput = await screen.findByLabelText<HTMLInputElement>("Unreadable lines (%)");
+    expect(screen.getByRole("combobox", { name: "Domain matching" })).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: "Strict hostnames" })).toBeInTheDocument();
+    expect(screen.queryByLabelText("Change limit (%)")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Confirmation delay")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Large drop (%)")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Fewest entries")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Most entries")).not.toBeInTheDocument();
+
+    // Save Unreadable lines (%) on manual feed: sends only max_parse_error_ratio, no rule_policy or provider gates.
+    fireEvent.change(parseInput, { target: { value: "5" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => {
+      const put = api.calls.find((c) => c.method === "PUT" && c.path === "/feeds/manual-plain");
+      expect(put?.body).toEqual({
+        id: "manual-plain",
+        name: "Manual Plain",
+        format: "plain",
+        category: "privacy",
+        enabled: true,
+        update_gates: { max_parse_error_ratio: 0.05 },
+      });
+    });
+  });
+
+  it("displays successful, held, rejected, and expired run details with samples and retains daily summaries when runs expire", async () => {
+    const feed: FeedDef = {
+      id: "adblock-feed",
+      name: "Adblock Feed",
+      format: "adblock",
+      category: "security",
+      provider: "gh-lists",
+      file: "adblock.txt",
+      enabled: true,
+    };
+
+    const run54Rejected = baseRunRow({
+      id: 54,
+      feed_id: "adblock-feed",
+      status: "rejected",
+      gate: "parse_errors",
+      gate_kind: "gate",
+      error: "12 of 100 rule lines can't be read (12.00 % > 1.00 %)",
+      added: { dns: 0, ip: 0, browser: 0 },
+      removed: { dns: 0, ip: 0, browser: 0 },
+      total: { dns: 0, ip: 0, browser: 0 },
+      parse: {
+        lines: 120,
+        rule_lines: 100,
+        kept: 88,
+        errors: 12,
+        error_samples: [
+          { line_no: 14, reason: "invalid_host", text: "||bad host^.example" },
+          { line_no: 27, reason: "bad_modifier", text: "||ads.example^$unknownmod" },
+        ],
+        notices: { BroadBrowser: 1 },
+        notice_samples: [{ line_no: 42, reason: "BroadBrowser", text: "##.banner" }],
+        suffix_snapshot: "2026-12-01",
+      },
+      updated_at: "2026-12-19T12:00:00Z",
+    });
+
+    const run53Held = baseRunRow({
+      id: 53,
+      feed_id: "adblock-feed",
+      status: "held",
+      gate: "change_ratio",
+      gate_kind: "gate",
+      error: "DNS changed by 150 (limit 100)",
+      added: { dns: 150, ip: 0, browser: 0 },
+      removed: { dns: 0, ip: 0, browser: 0 },
+      total: { dns: 250, ip: 0, browser: 0 },
+      resolution: {
+        at: "2026-12-19T11:30:00Z",
+        by: "download",
+        how: "superseded",
+        run: 54,
+      },
+      updated_at: "2026-12-19T11:00:00Z",
+    });
+
+    const run52Accepted = baseRunRow({
+      id: 52,
+      feed_id: "adblock-feed",
+      status: "accepted",
+      added: { dns: 20, ip: 2, browser: 1 },
+      removed: { dns: 3, ip: 0, browser: 0 },
+      total: { dns: 100, ip: 4, browser: 2 },
+      policy_dropped: { redirects: 2 },
+      updated_at: "2026-12-19T10:00:00Z",
+    });
+
+    const run51Expired = baseRunRow({
+      id: 51,
+      feed_id: "adblock-feed",
+      kind: "expire",
+      status: "entries_expired",
+      added: { dns: 0, ip: 0, browser: 0 },
+      removed: { dns: 8, ip: 0, browser: 0 },
+      total: { dns: 83, ip: 2, browser: 1 },
+      updated_at: "2026-12-18T01:00:00Z",
+      confirmed_at: "2026-12-19T09:00:00Z",
+    });
+
+    const runDetails: Record<number, RunDetail> = {
+      54: { run: run54Rejected, policy_drops: [] },
+      53: { run: run53Held, policy_drops: [] },
+      52: {
+        run: run52Accepted,
+        policy_drops: [
+          {
+            id: 901,
+            option: "redirects",
+            raw: "||redir.example^$dnsrewrite=192.0.2.5",
+            status: "open",
+            first_run: 52,
+            last_seen_run: 52,
+          },
+        ],
+      },
+      51: { run: run51Expired, policy_drops: [] },
+    };
+
+    let statusMode: "held" | "rejected" | "expired_history" = "held";
+
+    mockApi([
+      { method: "GET", path: "/feeds", body: { items: [feed], next_cursor: null } },
+      { method: "GET", path: "/feed-status", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/feeds/adblock-feed/status",
+        pure: true,
+        body: () => {
+          if (statusMode === "held") {
+            return baseFeedStatus({
+              feed: "adblock-feed",
+              name: "Adblock Feed",
+              pending_update: {
+                run: 53,
+                status: "held",
+                gate: "change_ratio",
+                reason: "DNS changed by 150 (limit 100)",
+                actions: ["accept", "discard", "check_now"],
+                blob: "blob-53",
+                changes: [{ rule_type: "dns", added: 150, removed: 0, previous: 100, limit: 100 }],
+                in_use: { run: 52, at: "2026-12-19T10:00:00Z", total: { dns: 100, ip: 4, browser: 2 } },
+                next: {
+                  kind: "judged_again",
+                  earliest: "2026-12-19T12:00:00Z",
+                  explanation: "A confirming check after 1h can apply this update.",
+                  ways: ["same_content"],
+                },
+                regate_queued: false,
+                since: "2026-12-19T11:00:00Z",
+                downloaded_at: "2026-12-19T11:00:00Z",
+              },
+            });
+          }
+          if (statusMode === "rejected") {
+            return baseFeedStatus({
+              feed: "adblock-feed",
+              name: "Adblock Feed",
+              pending_update: {
+                run: 54,
+                status: "rejected",
+                gate: "parse_errors",
+                reason: "12 of 100 rule lines can't be read (12.00 % > 1.00 %)",
+                actions: ["discard", "check_now"],
+                blob: null,
+                changes: [],
+                in_use: { run: 52, at: "2026-12-19T10:00:00Z", total: { dns: 100, ip: 4, browser: 2 } },
+                next: { kind: "none", explanation: "Confirmation will not apply a rejected update.", ways: [] },
+                parse: run54Rejected.parse,
+                regate_queued: false,
+                since: null,
+                downloaded_at: "2026-12-19T12:00:00Z",
+              },
+            });
+          }
+          return baseFeedStatus({ feed: "adblock-feed", name: "Adblock Feed", pending_update: null });
+        },
+      },
+      {
+        method: "GET",
+        path: "/feeds/adblock-feed/runs",
+        pure: true,
+        body: () =>
+          statusMode === "expired_history"
+            ? { items: [], next_cursor: null }
+            : { items: [run54Rejected, run53Held, run52Accepted, run51Expired], next_cursor: null },
+      },
+      {
+        method: "GET",
+        path: /^\/feeds\/adblock-feed\/runs\/(\d+)$/,
+        refuses: true,
+        body: (call: Call) => {
+          const runId = Number(call.path.split("/").at(-1));
+          if (statusMode === "expired_history" || !Object.hasOwn(runDetails, runId)) {
+            return reply(404, { error: { code: "not_found", message: "run not found" } });
+          }
+          return runDetails[runId];
+        },
+      },
+      {
+        method: "GET",
+        path: "/feeds/adblock-feed/summaries",
+        body: [
+          {
+            feed_id: "adblock-feed",
+            day: "2026-12-18",
+            active_total: 86,
+            active_signatures: 0,
+            added: 5,
+            removed: 8,
+            applied_runs: 1,
+            held_runs: 0,
+            rejected_runs: 0,
+            parse_errors: 0,
+            updated_at: "2026-12-18T23:00:00Z",
+          },
+          {
+            feed_id: "adblock-feed",
+            day: "2026-12-19",
+            active_total: 106,
+            active_signatures: 0,
+            added: 23,
+            removed: 3,
+            applied_runs: 1,
+            held_runs: 1,
+            rejected_runs: 1,
+            parse_errors: 12,
+            updated_at: "2026-12-19T12:00:00Z",
+          },
+        ],
+      },
+      { method: "GET", path: "/feeds/adblock-feed/entries", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
+    ]);
+
+    // 1. Held update on Overview: shows change summary, in-use version, earliest confirmation, Accept button, and jump to run details.
+    const firstRender = renderLive("/feeds/adblock-feed");
+    expect(await screen.findByText(/Update held · Change limit/i)).toBeInTheDocument();
+    expect(screen.getByText(/Active version in use: run #52/i)).toBeInTheDocument();
+    expect(screen.getByText(/150 changes vs limit 100/i)).toBeInTheDocument();
+    expect(screen.getByText(/Earliest confirmation:/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Accept update" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "View run #53 details" }));
+    expect(await screen.findByText("Run #53 details")).toBeInTheDocument();
+    expect(screen.getByText(/Superseded by run #54/i)).toBeInTheDocument();
+
+    // 2. Successful run (#52) exposes per-type counts and policy drop samples.
+    fireEvent.click(screen.getByRole("button", { name: "Details for run #52" }));
+    expect(await screen.findByText("Run #52 details")).toBeInTheDocument();
+    expect(screen.getByText("||redir.example^$dnsrewrite=192.0.2.5")).toBeInTheDocument();
+
+    // 3. Expired entries run (#51) uses neutral gray state (not amber).
+    const expiredBadge = screen.getByText("Entries expired");
+    expect(expiredBadge.className).toContain("gray");
+
+    // 4. Rejected run (#54) exposes parse error samples, notice samples, and suffix snapshot in History.
+    fireEvent.click(screen.getByRole("button", { name: "Details for run #54" }));
+    expect(await screen.findByText("Run #54 details")).toBeInTheDocument();
+    expect(screen.getByText("||bad host^.example")).toBeInTheDocument();
+    expect(screen.getByText("||ads.example^$unknownmod")).toBeInTheDocument();
+    expect(screen.getByText("##.banner")).toBeInTheDocument();
+    expect(screen.getByText("2026-12-01")).toBeInTheDocument();
+
+    firstRender.unmount();
+
+    // 5. Rejected update on Overview shows error samples directly with counts and hides Accept update.
+    statusMode = "rejected";
+    const rejectedRender = renderLive("/feeds/adblock-feed");
+    expect(await screen.findByText(/Update rejected · Unreadable lines/i)).toBeInTheDocument();
+    expect(screen.getByText("Unreadable line samples (2)")).toBeInTheDocument();
+    expect(screen.getByText("||bad host^.example")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Accept update" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Discard update" })).toBeInTheDocument();
+    rejectedRender.unmount();
+
+    // 6. Expired short-term history: runs empty + 404 detail handled gracefully while daily summaries stay visible newest-first.
+    statusMode = "expired_history";
+    const expiredRender = renderLive("/feeds/adblock-feed/history");
+    expect(await screen.findByText(/No short-term run details are available/i)).toBeInTheDocument();
+    expect(await screen.findByText("2026-12-19")).toBeInTheDocument();
+    expect(screen.getByText("2026-12-18")).toBeInTheDocument();
+    const historyPanel = screen.getByRole("tabpanel");
+    const dayHeadings = within(historyPanel)
+      .getAllByText(/^2026-12-1[89]$/)
+      .map((el) => el.textContent);
+    expect(dayHeadings).toEqual(["2026-12-19", "2026-12-18"]);
+    expiredRender.unmount();
+
+    // Also verify 404 on a specific run detail after jumping from a stale pending run shows expired notice + summaries.
+    statusMode = "rejected";
+    const staleDetailRender = renderLive("/feeds/adblock-feed");
+    const jumpBtn = await screen.findByRole("button", { name: "View run #54 details" });
+    statusMode = "expired_history";
+    fireEvent.click(jumpBtn);
+    expect(await screen.findByText("Run #54 details expired")).toBeInTheDocument();
+    expect(screen.getByText(/Short-term run details are no longer kept/i)).toBeInTheDocument();
+    expect(await screen.findByText("2026-12-19")).toBeInTheDocument();
+    staleDetailRender.unmount();
+  });
+
+  it("aligns manual edit timestamps and counts with the active run after reload for accepted and rejected saves", async () => {
+    const manualFeed: FeedDef = {
+      id: "manual-check",
+      name: "Manual Check",
+      format: "adblock",
+      category: "mixed",
+      enabled: true,
+    };
+
+    let stage: "initial" | "accepted_reload" | "rejected_reload" | "first_rejected" = "initial";
+
+    const currentStatus = (): FeedStatus => {
+      if (stage === "initial") {
+        return baseFeedStatus({
+          feed: "manual-check",
+          name: "Manual Check",
+          manual: true,
+          provider: null,
+          file: null,
+          saved_at: "2026-12-19T10:00:00Z",
+          last_change: "2026-12-19T10:00:00Z",
+          version: "ver11111aaaa",
+          totals: { dns: 2, ip: 0, browser: 0 },
+          active_by_kind: { ...emptyMatchKinds(), dns_subdomains: 2 },
+        });
+      }
+      if (stage === "accepted_reload") {
+        return baseFeedStatus({
+          feed: "manual-check",
+          name: "Manual Check",
+          manual: true,
+          provider: null,
+          file: null,
+          saved_at: "2026-12-19T11:00:00Z",
+          last_change: "2026-12-19T11:00:00Z",
+          version: "ver22222bbbb",
+          totals: { dns: 3, ip: 0, browser: 0 },
+          active_by_kind: { ...emptyMatchKinds(), dns_subdomains: 3 },
+        });
+      }
+      if (stage === "rejected_reload") {
+        return baseFeedStatus({
+          feed: "manual-check",
+          name: "Manual Check",
+          manual: true,
+          provider: null,
+          file: null,
+          saved_at: "2026-12-19T12:00:00Z",
+          last_change: "2026-12-19T11:00:00Z",
+          version: "ver33333cccc",
+          totals: { dns: 3, ip: 0, browser: 0 },
+          active_by_kind: { ...emptyMatchKinds(), dns_subdomains: 3 },
+          latest_run: baseRunRow({
+            id: 12,
+            feed_id: "manual-check",
+            kind: "save",
+            status: "rejected",
+            gate: "parse_errors",
+            updated_at: "2026-12-19T12:00:00Z",
+          }),
+          pending_update: {
+            run: 12,
+            status: "rejected",
+            gate: "parse_errors",
+            reason: "2 of 2 rule lines can't be read (100.00 % > 1.00 %)",
+            actions: ["discard"],
+            blob: null,
+            changes: [],
+            next: { kind: "none", explanation: "Fix the file and save again.", ways: [] },
+            regate_queued: false,
+            since: null,
+            downloaded_at: "2026-12-19T12:00:00Z",
+          },
+        });
+      }
+      return baseFeedStatus({
+        feed: "manual-check",
+        name: "Manual Check",
+        manual: true,
+        provider: null,
+        file: null,
+        saved_at: "2026-12-19T12:30:00Z",
+        last_change: null,
+        version: "ver44444dddd",
+        totals: { dns: 0, ip: 0, browser: 0 },
+        active_by_kind: emptyMatchKinds(),
+        latest_run: baseRunRow({
+          id: 13,
+          feed_id: "manual-check",
+          kind: "save",
+          status: "rejected",
+          gate: "parse_errors",
+          updated_at: "2026-12-19T12:30:00Z",
+        }),
+      });
+    };
+
+    mockApi([
+      { method: "GET", path: "/feeds", body: { items: [manualFeed], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/feed-status",
+        pure: true,
+        body: () => ({ items: [currentStatus()], next_cursor: null }),
+      },
+      { method: "GET", path: "/feeds/manual-check/status", pure: true, body: () => currentStatus() },
+      {
+        method: "GET",
+        path: "/feeds/manual-check/file",
+        pure: true,
+        body: () => ({
+          content: "||one.example^\n||two.example^\n",
+          version: "ver11111aaaa",
+          saved_at: "2026-12-19T10:00:00Z",
+          size: 30,
+        }),
+      },
+      {
+        method: "PUT",
+        path: "/feeds/manual-check/file",
+        body: () => {
+          stage = "accepted_reload";
+          return { version: "ver22222bbbb", saved_at: "2026-12-19T11:00:00Z", size: 46 };
+        },
+      },
+      { method: "GET", path: "/feeds/manual-check/summaries", body: [] },
+      { method: "GET", path: "/feeds/manual-check/entries", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
+    ]);
+
+    // Save a manual edit from Records tab.
+    const editView = renderLive("/feeds/manual-check/records");
+    fireEvent.click(await screen.findByRole("button", { name: "Edit file" }));
+    const textarea = await screen.findByLabelText<HTMLTextAreaElement>("Manual feed rules");
+    await waitFor(() => expect(textarea.value).toContain("||one.example^"));
+    fireEvent.change(textarea, { target: { value: "||one.example^\n||two.example^\n||three.example^\n" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save file" }));
+    await waitFor(() => expect(screen.queryByLabelText("Manual feed rules")).not.toBeInTheDocument());
+    editView.unmount();
+
+    // Reload after accepted edit: Saved file, Last change, and Active entries align with the active run.
+    const reloadedAccepted = renderLive("/feeds/manual-check");
+    expect(await screen.findByText("ver22222")).toBeInTheDocument();
+    expect(screen.queryByText(/newer than active run/i)).not.toBeInTheDocument();
+    const detailsSection = screen.getByText("Details").closest("section")!;
+    expect(within(detailsSection).getByText("3")).toBeInTheDocument();
+    reloadedAccepted.unmount();
+
+    // Reload after rejected edit: Saved file flags newer version while Active entries stays 3.
+    stage = "rejected_reload";
+    const reloadedRejected = renderLive("/feeds/manual-check");
+    expect(await screen.findByText("ver33333")).toBeInTheDocument();
+    expect(screen.getByText(/newer than active run/i)).toBeInTheDocument();
+    const rejectedDetails = screen.getByText("Details").closest("section")!;
+    expect(within(rejectedDetails).getByText("3")).toBeInTheDocument();
+    reloadedRejected.unmount();
+
+    // Feeds table Updated column shows "—" (not the rejected latest_run timestamp) when no active run exists.
+    stage = "first_rejected";
+    const tableRender = renderLive("/feeds");
+    const row = (await screen.findByText("Manual Check")).closest("tr")!;
+    const cells = within(row).getAllByRole("cell");
+    expect(cells[4]).toHaveTextContent("0");
+    expect(cells[5]).toHaveTextContent("—");
+    tableRender.unmount();
+  });
+
+  it("surfaces skipped provider files on Overview and Files while keeping inclusion pattern changes prospective", async () => {
+    const api = mockApi([
+      {
+        method: "GET",
+        path: "/feed-providers",
+        body: {
+          items: [
+            {
+              id: "gh-capped",
+              name: "Capped Lists",
+              module: "github",
+              enabled: true,
+              trigger: { kind: "dynamic" },
+              files: [{ match: "domains/*.txt" }],
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/feed-provider-status",
+        body: { items: [], next_cursor: null },
+      },
+      {
+        method: "GET",
+        path: "/feed-providers/gh-capped/status",
+        body: {
+          provider: "gh-capped",
+          name: "Capped Lists",
+          module: "github",
+          enabled: true,
+          checking: false,
+          checks_24h: 3,
+          failures_24h: 0,
+          feeds: ["existing-feed"],
+          listing_incomplete: false,
+          skipped: { provider_cap: 2, install_limit: 1, pending: 1, cap: 50, limit: 500 },
+          trigger: "dynamic",
+        },
+      },
+      {
+        method: "GET",
+        path: "/feed-providers/gh-capped/checks",
+        body: { items: [], next_cursor: null },
+      },
+      {
+        method: "GET",
+        path: "/feed-providers/gh-capped/listing",
+        body: {
+          items: [
+            {
+              file: "domains/active.txt",
+              selected: true,
+              feed: "existing-feed",
+              no_feed: null,
+              confirmed_format: "plain",
+              detected_format: "plain",
+              detect_outcome: "detected",
+              detect_candidates: [],
+            },
+            {
+              file: "domains/queued.txt",
+              selected: true,
+              feed: null,
+              no_feed: "pending",
+              confirmed_format: null,
+              detected_format: "plain",
+              detect_outcome: "detected",
+              detect_candidates: [],
+            },
+          ],
+          prefixes: [],
+          next_cursor: null,
+          listing: { files: 2, complete: true, listed_at: "2026-12-19T12:00:00Z" },
+        },
+      },
+      {
+        method: "GET",
+        path: "/feed-providers/gh-capped/skipped",
+        body: (call: Call) =>
+          call.query.get("cursor") === "page-2"
+            ? {
+                counts: { provider_cap: 2, install_limit: 1, pending: 1, cap: 50, limit: 500 },
+                items: [{ file: "domains/over-install.txt", reason: "install_limit" }],
+                next_cursor: null,
+              }
+            : {
+                counts: { provider_cap: 2, install_limit: 1, pending: 1, cap: 50, limit: 500 },
+                items: [
+                  { file: "domains/over-cap-1.txt", reason: "provider_cap" },
+                  { file: "domains/queued.txt", reason: "pending" },
+                ],
+                next_cursor: "page-2",
+              },
+      },
+      {
+        method: "POST",
+        path: "/feed-providers/gh-capped/files/apply",
+        body: { applied: true },
+      },
+      {
+        method: "GET",
+        path: "/feeds",
+        body: {
+          items: [
+            {
+              id: "existing-feed",
+              name: "Existing Feed",
+              format: "plain",
+              provider: "gh-capped",
+              file: "domains/active.txt",
+              enabled: true,
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
+    ]);
+
+    renderLive("/providers/gh-capped");
+
+    // Overview surfaces skipped-file limit warnings and exact counts.
+    expect(await screen.findByText(/3 selected files skipped due to feed limits/i)).toBeInTheDocument();
+    expect(
+      screen.getByText(/2 over the per-provider cap \(50\); 1 over the installation feed limit \(500\); 1 waiting to be added/i),
+    ).toBeInTheDocument();
+
+    // Clicking View skipped files jumps to Files and loads paginated skipped files.
+    fireEvent.click(screen.getByRole("button", { name: "View skipped files" }));
+    expect(await screen.findByText("domains/over-cap-1.txt")).toBeInTheDocument();
+    expect(screen.getAllByText("Pending").length).toBeGreaterThanOrEqual(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Next skipped files page" }));
+    expect(await screen.findByText("domains/over-install.txt")).toBeInTheDocument();
+    expect(screen.getByText("Install limit")).toBeInTheDocument();
+
+    // Updating inclusion pattern remains prospective-only (sends only inclusion_pattern).
+    fireEvent.change(screen.getByLabelText("Inclusion pattern"), { target: { value: "lists/*.txt" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => {
+      const apply = api.calls.find((c) => c.method === "POST" && c.path === "/feed-providers/gh-capped/files/apply");
+      expect(apply?.body).toEqual({ inclusion_pattern: "lists/*.txt" });
+    });
+  });
+});
