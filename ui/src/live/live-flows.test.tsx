@@ -269,7 +269,7 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
             { id: "d1", at: "2026-11-24T01:02:00Z", severity: "error", text: "bundle shard checksum mismatch" },
           ],
           next_cursor: null,
-          gap: null,
+          gaps: [],
         },
       },
     ]);
@@ -511,7 +511,7 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
       {
         method: "GET",
         path: "/diagnostics/edges/e-home",
-        body: { items: [], next_cursor: null, gap: null },
+        body: { items: [], next_cursor: null, gaps: [] },
       },
       {
         method: "GET",

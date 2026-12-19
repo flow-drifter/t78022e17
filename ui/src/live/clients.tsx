@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import { ArrowUpRight, MonitorSmartphone, Network, Router, ShieldCheck, X } from "lucide-react";
+import { useOpenAlerts } from "@/api/queries/alerts";
 import { useEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
 import {
@@ -29,6 +30,7 @@ import type {
 } from "@/api/types";
 import { metricsRangeParams } from "@/features/status/metrics";
 import { assignmentReason } from "@/features/unifi/reasons";
+import { displayText, flaggedDomainsOf } from "@/lib/defang";
 import { escapeControl } from "@/lib/text";
 import { DeviceArt } from "../../console/art";
 import {
@@ -384,6 +386,8 @@ function ClientAllowsSection({
   go: Go;
 }) {
   const { notify } = useLiveSession();
+  const openAlerts = useOpenAlerts().data;
+  const flagged = useMemo(() => flaggedDomainsOf(openAlerts), [openAlerts]);
   const revokeMutation = useRevokeTempAllow();
   const [revokeError, setRevokeError] = useState("");
 
@@ -400,7 +404,7 @@ function ClientAllowsSection({
         <div key={a.allow_id} className="live-card">
           <FactList
             rows={[
-              { label: "Target", value: <code>{escapeControl(a.target || a.allow_id)}</code> },
+              { label: "Target", value: <code>{displayText(a.target || a.allow_id, flagged)}</code> },
               { label: "Kind", value: escapeControl(a.kind || "dns") },
               ...(a.profile ? [{ label: "Profile", value: escapeControl(a.profile) }] : []),
               {
@@ -449,7 +453,7 @@ function ClientAllowsSection({
             }
           >
             <p>
-              <code>{escapeControl(g.target)}</code>
+              <code>{displayText(g.target, flagged)}</code>
               {g.refusal ? ` · ${escapeControl(g.refusal)}` : ""}
               {g.state === "requested" ? " · Waiting for gateway confirmation." : ""}
             </p>

@@ -12,6 +12,11 @@ export const qk = {
   recovery: ["instance-recovery"] as const,
   session: ["session"] as const,
   diagnostics: (source: string, filter: object) => ["diagnostics", source, filter] as const,
+  diagSources: ["diagnostics", "sources"] as const,
+  logRecord: (id: string) => ["logs", "item", id] as const,
+  allowGrants: (filter: object) => ["allow-grants", filter] as const,
+  knownDevices: ["unifi", "known-devices"] as const,
+  alertCounts: ["alerts", "counts"] as const,
   settings: ["settings"] as const,
   issues: ["config", "issues"] as const,
   changes: ["config", "changes"] as const,
@@ -32,6 +37,8 @@ export const qk = {
    * alert's page reads it again for its own alert's events (features/alerts/evidence-data.ts).
    */
   alertEvidence: (id: number | string) => ["alert-evidence", String(id)] as const,
+  alertEvidenceCopy: (id: number | string, record: string) => ["alert-evidence", String(id), "copy", record] as const,
+  dnssecResult: (id: number) => ["dnssec-results", "item", id] as const,
   /** `GET temp-allows` per state, edge and device: `[…, state, edge, device]` (features/temporary-allows). */
   tempAllows: ["temp-allows"] as const,
   /** `GET query-summary`, a device's or a profile's view: `[…, subject, window, edge]` (features/devices/activity.tsx). */

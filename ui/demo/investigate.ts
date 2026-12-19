@@ -212,7 +212,13 @@ function alertHistory(s: DemoState) {
       const n = Math.max(1, a.count);
       raises = Array.from({ length: n }, (_, i) => (n === 1 ? first : Math.round(first + ((last - first) * i) / (n - 1))));
     }
-    const rows: HistoryRow[] = raises.map((at) => ({ at: iso(at), change: "raised", detail: a.details }));
+    const rows: HistoryRow[] = raises.map((at, i) => ({
+      at: iso(at),
+      change: "raised",
+      detail: copied.length > 0 && a.kind !== "category_answered" && records[i]
+        ? { ...(a.details as Rec), record: records[i].id }
+        : a.details,
+    }));
     if (a.state === "resolved") rows.push({ at: iso(Date.parse(a.last_seen) + 20 * MIN), change: "resolved", detail: null });
     history.set(a.id, rows);
   }
@@ -755,6 +761,54 @@ function evidence(inv: Investigate, s: DemoState, a: Alert, q: URLSearchParams) 
   };
 }
 
+function evidenceExport(inv: Investigate, s: DemoState, a: Alert, now: number) {
+  const d = (a.details ?? {}) as Rec;
+  const alertDetail = {
+    alert: a,
+    history: inv.history.get(a.id) ?? [],
+    history_dropped: 0,
+    device_context: s.unifi.alerts.get(a.id) ?? null,
+    device_id: deviceIdOf(s, d.device),
+  };
+  if (a.kind === "wire_mismatch") {
+    const captured = s.fixtures["/alerts/{wire_mismatch}/evidence"] as { examples: { record: Rec }[] };
+    const examples = captured.examples.map((e) => ({ ...e, record: { ...e.record, edge: a.edge, ts: a.first_seen }, at: a.first_seen }));
+    return {
+      exported_at: iso(now),
+      alert: alertDetail,
+      evidence: { items: [], total: 0, examples, counts: {}, incomplete: false, answers: [], rule: null },
+    };
+  }
+  const store = ensureAlertStore(inv, s, a, s.logs);
+  const rows = [...store.rows].sort((x, y) => y.rowId - x.rowId);
+  const { counts, incomplete } = buildEvidenceCounts(store);
+  const answers =
+    a.kind === "dnssec_bogus"
+      ? [{ answer_id: hex(`answer:${a.id}`, 16), source: "validator", wire: Buffer.from(`demo answer ${a.id}`).toString("base64"), records: ["dnssec-failed.example. 3600 IN DNSKEY 257 3 13 (demo key)", "www.dnssec-failed.example. 300 IN RRSIG A 13 3 300 (expired)"], decoded: null }]
+      : [];
+  return {
+    exported_at: iso(now),
+    alert: alertDetail,
+    evidence: {
+      items: rows.map(({ record: r }) => ({
+        ...r,
+        device_id: deviceIdOf(s, r.device),
+        age_s: null,
+        answer_id: null,
+        received_at: null,
+        lookups: lookupsOf(r),
+        versions: { bundles: {}, config: hex("config:1").slice(0, 16) },
+      })),
+      total: rows.length,
+      examples: [],
+      counts,
+      incomplete,
+      answers,
+      rule: typeof d.domain === "string" ? { domain: d.domain, ...(typeof d.device === "string" ? { device: d.device } : {}) } : null,
+    },
+  };
+}
+
 /** What a block bundle answers when the rule decides. */
 function blockOutcome(r: Rule): unknown {
   if (r.does === "allow") return "exception";
@@ -878,8 +932,9 @@ export function withInvestigate(inner: Inner): Inner {
       }
       const a = s.alerts.find((x) => String(x.id) === seg[1]);
       if (!a) return refuse(404, "not_found", "no such alert");
-      if (method === "GET" && seg.length === 2) return ok({ alert: a, device_id: deviceIdOf(s, (a.details as Rec | null)?.device), device_context: s.unifi.alerts.get(a.id), history: inv.history.get(a.id) ?? [] });
-      if (method === "GET" && seg[2] === "evidence") return ok(evidence(inv, s, a, q));
+      if (method === "GET" && seg.length === 2) return ok({ alert: a, device_id: deviceIdOf(s, (a.details as Rec | null)?.device), device_context: s.unifi.alerts.get(a.id), history: inv.history.get(a.id) ?? [], history_dropped: 0 });
+      if (method === "GET" && seg[2] === "evidence" && seg[3] === "export" && seg.length === 4) return ok(evidenceExport(inv, s, a, now));
+      if (method === "GET" && seg[2] === "evidence" && seg.length === 3) return ok(evidence(inv, s, a, q));
       if (method === "POST" && seg[2] === "resolve") {
         if (a.state === "open") {
           a.state = "resolved";

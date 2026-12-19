@@ -94,16 +94,20 @@ function TimingRow({
 }
 
 export function QueryTimeline({ log, lookups }: { log: Log; lookups: { id: string; name: string }[] }) {
-  const trace = traceOf(log);
-  const { spans, delivery } = trace;
+  const rawTrace = traceOf(log);
+  const spans = rawTrace.spans.map((span) =>
+    span.operation === "provider" && span.source ? { ...span, source: lookupId(span.source) } : span,
+  );
+  const trace = { ...rawTrace, spans };
+  const { delivery } = trace;
   function download() {
     const timeline = { id: log.id, ts: log.ts, trace, async_waterfall: log.async_waterfall ?? null };
     saveFile("picket-timeline-" + log.id + ".json", JSON.stringify(timeline, null, 2), "application/json");
   }
-  for (const span of spans) if (span.operation === "provider" && span.source) span.source = lookupId(span.source);
   const providerName = (id?: string | null) => lookups.find((p) => p.id === id)?.name ?? id;
   const total = delivery?.end_us ?? (log.us as { total: number }).total;
   const background = log.async_waterfall?.spans ?? [];
+  const asyncTruncated = !!log.async_waterfall?.truncated;
   const groups = [
     ["Request handling", ["admission", "query_filter", "answer_cache"]],
     ["Upstream DNS", ["resolution", "upstream_attempt"]],
@@ -168,14 +172,20 @@ export function QueryTimeline({ log, lookups }: { log: Log; lookups: { id: strin
             </div>
           );
         })}
+        {trace.truncated && (
+          <small>This request trace was truncated.</small>
+        )}
         <small>Select a step to see its start and finish times.</small>
       </section>
       <Section title="Background lookups" action={<small>Core · Async</small>}>
-        {!background.length ? (
+        {!background.length && !asyncTruncated ? (
           <small>No background checks recorded for this query.</small>
         ) : (
           <>
             <p>These checks run independently of the reply. Timing starts when core queues the work.</p>
+            {asyncTruncated && (
+              <small>Background timing trace was truncated.</small>
+            )}
             {background.map((s) => {
               if (s.queued_us == null || s.start_us == null || s.end_us == null)
                 return (

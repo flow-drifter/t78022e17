@@ -86,7 +86,7 @@ function linesOf(written: Written[], startedAt: number, now: number) {
 }
 
 /** One page of the lines the filters match, newest first. */
-function linesPage(written: Written[], s: DemoState, q: URLSearchParams, now: number): Answer {
+function linesPage(written: Written[], s: DemoState, q: URLSearchParams, now: number, edge = false): Answer {
   const least = SEVERITIES.indexOf((q.get("severity") ?? "trace") as Severity);
   const text = (q.get("q") ?? "").toLowerCase();
   const [from = null, to = null] = [q.get("from"), q.get("to")].map((t) => (t ? Date.parse(t) : null));
@@ -97,7 +97,8 @@ function linesPage(written: Written[], s: DemoState, q: URLSearchParams, now: nu
       (from === null || Date.parse(l.at) >= from) &&
       (to === null || Date.parse(l.at) < to),
   );
-  return { status: 200, body: { ...pageByKey(items, q, (l) => `${l.at}\u001f${l.id}`, 200, 200), gap: null } };
+  const page = pageByKey(items, q, (l) => `${l.at}\u001f${l.id}`, 200, 200);
+  return { status: 200, body: edge ? { ...page, gaps: [] } : { ...page, gap: null } };
 }
 
 /** `GET diagnostics/…`, or null for a path the demo doesn't answer (an export). */
@@ -118,7 +119,7 @@ export function diagnostics(s: DemoState, seg: string[], q: URLSearchParams, now
     if (!e) return { status: 404, body: { error: { code: "not_found", message: "no such edge" } } };
     if (!e.online) return { status: 503, body: { error: { code: "offline", message: "the edge isn't connected" } } };
     const process = (q.get("process") ?? "edge") as Process;
-    return linesPage([...EDGE[process], ...(process === "edge" ? (OWN[seg[2] ?? ""] ?? []) : [])], s, q, now);
+    return linesPage([...EDGE[process], ...(process === "edge" ? (OWN[seg[2] ?? ""] ?? []) : [])], s, q, now, true);
   }
   return null;
 }

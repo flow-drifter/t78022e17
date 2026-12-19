@@ -65,6 +65,27 @@ export type List = Exclude<
   "admin" | "diagnostics" | "overview" | "settings" | "health" | "browser" | "ids" | "ca" | "backup"
 >;
 
+export const LIVE_FILTER_KEYS = [
+  "state",
+  "severity",
+  "area",
+  "window",
+  "process",
+  "from",
+  "to",
+  "edge",
+  "device",
+  "source_addr",
+  "qname",
+  "match",
+  "decision",
+  "profile",
+  "bundle",
+  "would_block",
+] as const;
+export type LiveFilterKey = (typeof LIVE_FILTER_KEYS)[number];
+export type LiveFilters = Partial<Record<LiveFilterKey, string>>;
+
 export type LinkProps = { href: string; onClick: MouseEventHandler<HTMLAnchorElement> };
 type Navigation<T extends unknown[]> = ((...args: T) => void) & { link: (...args: T) => LinkProps };
 export type Go = Navigation<
@@ -72,8 +93,18 @@ export type Go = Navigation<
     page: Page,
     id?: string,
     search?: string,
-    tab?: "Settings" | "Files" | "Coverage" | "Records" | "History" | "Recorded evidence" | "Activity" | "Performance",
+    tab?:
+      | "Settings"
+      | "Files"
+      | "Coverage"
+      | "Records"
+      | "History"
+      | "Recorded evidence"
+      | "Activity"
+      | "Performance"
+      | "Timeline",
     field?: string,
+    filters?: LiveFilters,
   ]
 >;
 export type SelectTab = Navigation<[tab: string]>;
@@ -177,10 +208,6 @@ export function link(href: string, activate: () => void): LinkProps {
 
 export const TIME_SCOPED_PAGES = new Set<Page>(["overview", "health", "unifi", "clients", "profiles"]);
 
-export const LIVE_FILTER_KEYS = ["state", "severity", "area", "window", "process"] as const;
-export type LiveFilterKey = (typeof LIVE_FILTER_KEYS)[number];
-export type LiveFilters = Partial<Record<LiveFilterKey, string>>;
-
 /** Reserved route sentinel for `/new/<page>` creation routes (cannot collide with valid Core slugs). */
 export const CREATE_ID = "$new";
 
@@ -194,10 +221,24 @@ export interface LiveRoute {
   range?: TimeSpan;
 }
 
-function readLiveFilters(params: URLSearchParams, skipWindow: boolean): LiveFilters | undefined {
+export function cleanLiveFilters(raw?: LiveFilters): LiveFilters | undefined {
+  if (!raw) return undefined;
+  const out: LiveFilters = {};
+  for (const key of LIVE_FILTER_KEYS) {
+    const value = raw[key];
+    if (typeof value === "string" && value.length > 0) out[key] = value;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function isRangeFilterKey(key: LiveFilterKey): boolean {
+  return key === "window" || key === "from" || key === "to";
+}
+
+function readLiveFilters(params: URLSearchParams, skipRangeKeys: boolean): LiveFilters | undefined {
   const filters: LiveFilters = {};
   for (const key of LIVE_FILTER_KEYS) {
-    if (skipWindow && key === "window") continue;
+    if (skipRangeKeys && isRangeFilterKey(key)) continue;
     const value = params.get(key);
     if (value) filters[key] = value;
   }
@@ -277,7 +318,7 @@ export function livePathOf({ page, id, search, filters, tab, range }: LiveRoute)
   if (search) params.set("q", search);
   const timeScoped = TIME_SCOPED_PAGES.has(page);
   for (const key of LIVE_FILTER_KEYS) {
-    if (timeScoped && key === "window") continue;
+    if (timeScoped && isRangeFilterKey(key)) continue;
     const value = filters?.[key];
     if (value) params.set(key, value);
   }

@@ -89,6 +89,7 @@ type Evidence = ReturnType<DetailProps["demo"]["evidence"]>;
 type AlertHistoryEntry = Data["alerts"][number]["history"][number];
 
 type AlertDetailsPayload = {
+  edge?: string;
   name?: string;
   qname?: string;
   profile?: string;
@@ -115,6 +116,12 @@ type AlertDetailsPayload = {
   unrecorded_answers?: number;
   observed?: number;
   window_s?: number;
+  provider?: string;
+  paused_until?: string | null;
+  paused_on_core?: boolean;
+  paused_on_edges?: string[];
+  breaker_open_on_core?: boolean;
+  breaker_open_on_edges?: string[];
 };
 
 export function AlertInspector(props: AlertProps) {
@@ -172,9 +179,10 @@ function historyEventLabel(alert: Data["alerts"][number], entry: AlertHistoryEnt
   return "Reopened";
 }
 
-function AlertHistory({ alert, ctx, evidence }: AlertProps & { evidence: Evidence }) {
+function AlertHistory({ alert, ctx, evidence }: Readonly<AlertProps & { evidence: Evidence }>) {
   const edge = ctx.data.edges.find((e) => e.id === alert.edge);
   const events = alert.history.toReversed();
+  const dropped = (alert as { history_dropped?: number }).history_dropped ?? 0;
   if (
     isRedirectRepairKind(alert.kind) &&
     !(alert.kind === "dns_redirect_repaired" && events.some((e) => e.change === "resolved"))
@@ -192,13 +200,15 @@ function AlertHistory({ alert, ctx, evidence }: AlertProps & { evidence: Evidenc
         { label: alert.kind === "edge_fw_ack_late" ? "Detections" : "Occurrences", value: alert.count },
         { label: "Type", value: alert.type === "security" ? "Security" : "Operational" },
       ]} />
+      {dropped > 0 && (
+        <p>{fmt(dropped)} earlier history {dropped === 1 ? "entry was" : "entries were"} omitted between the first occurrence and the latest entries.</p>
+      )}
       <div className="check-history">
         <ol>
           {items.map((entry, i) => {
-            // Live block events share the query time. Replays happen at feed update time.
-            const matches = alert.kind === "category_blocked" && entry.change === "raised"
-              ? evidence.items.filter((q) => q.ts === entry.at) : [];
-            const query = matches.length === 1 ? ctx.data.queries.find((q) => q.id === matches[0]?.id) : undefined;
+            const recordId = (entry.detail as { record?: string } | null)?.record;
+            const inEvidence = recordId ? evidence.items.find((q) => q.id === recordId) : undefined;
+            const query = inEvidence ? ctx.data.queries.find((q) => q.id === inEvidence.id) : undefined;
             const label = historyEventLabel(alert, entry, start + i === events.length - 1);
             return (
               <li key={start + i} className="row">
@@ -347,6 +357,37 @@ function crosscheckMessage(open: boolean, status?: string) {
   if (open) return "Choose a separate provider for independent checks or finish changing device DNS. Checks resume automatically.";
   if (status === "disabled") return "Independent checks were turned off.";
   return "The providers are separate again. Independent checks resumed automatically.";
+}
+
+function senderNames(data: Data, onCore?: boolean, edgeIds?: string[]) {
+  const names: string[] = [];
+  if (onCore) names.push("Core");
+  for (const id of edgeIds ?? []) {
+    names.push(escapeControl(data.edges.find((e) => e.id === id)?.name ?? id));
+  }
+  return names.join(", ");
+}
+
+function LookupAlertSection({ kind, d, data }: { kind: string; d: AlertDetailsPayload; data: Data }) {
+  const pausedSenders = senderNames(data, d.paused_on_core, d.paused_on_edges);
+  const breakerSenders = senderNames(data, d.breaker_open_on_core, d.breaker_open_on_edges);
+  const rows: FactRow[] = [
+    ...(pausedSenders ? [{ label: "Paused senders", value: pausedSenders }] : []),
+    ...(breakerSenders ? [{ label: "Breaker open", value: breakerSenders }] : []),
+  ];
+  const retryAt = d.paused_until ?? d.retryAt;
+  const isDown = kind === "lookup_provider_down";
+  return (
+    <Section title={isDown ? "Lookup provider unavailable" : "Lookups paused"}>
+      <p>
+        {isDown
+          ? "Lookups are paused or their circuit breaker is open. Cached verdicts remain available."
+          : "Core paused background checks after repeated refusals. Cached verdicts remained available."}
+      </p>
+      {rows.length > 0 && <FactList rows={rows} />}
+      {retryAt && <p>Scheduled retry · {timestamp(retryAt)}</p>}
+    </Section>
+  );
 }
 
 function AlertResolutionButton({
@@ -545,12 +586,8 @@ function AlertSpecificSections({
         </Section>
       );
     case "lookup_paused":
-      return (
-        <Section title="Lookups paused">
-          <p>Core paused background checks after repeated refusals. Cached verdicts remained available.</p>
-          {d.retryAt && <p>Scheduled retry · {timestamp(d.retryAt)}</p>}
-        </Section>
-      );
+    case "lookup_provider_down":
+      return <LookupAlertSection kind={a.kind} d={d} data={data} />;
     case "safety_check_incomplete":
       return (
         <Section title="Check skipped">
@@ -774,13 +811,16 @@ function resolveAlertContext(a: Data["alerts"][number], d: AlertDetailsPayload, 
   const suggestion = d.add_to_manual_block;
   const domain = d.name || d.qname;
   const query = domain && !d.unrecorded_answers ? domain : undefined;
+  const alertEdge = d.edge ?? a.edge;
   return {
     open,
     network: repaired ? data.networks.find((n) => n.edge === a.edge && n.id === d.network) : undefined,
-    edge: data.edges.find((e) => e.id === a.edge),
+    edge: data.edges.find((e) => e.id === alertEdge),
     feed,
     bundle: data.bundles.find((b) => b.id === a.bundle),
-    device: data.clients.find((c) => (!a.edge || c.edge === a.edge) && c.mac === d.device),
+    device: alertEdge
+      ? data.clients.find((c) => c.edge === alertEdge && c.mac === d.device)
+      : data.clients.find((c) => c.mac === d.device),
     profile: data.profiles.find((p) => p.id === d.profile),
     suggestion,
     saved: !!suggestion && data.rules.some((r) => r.feed === suggestion.feed && r.text === suggestion.line),
@@ -791,7 +831,7 @@ function resolveAlertContext(a: Data["alerts"][number], d: AlertDetailsPayload, 
     recorded: query && d.record ? data.queries.find((q) => q.id === d.record) : undefined,
     provider: open && a.kind === "feed_added" ? data.providers.find((p) => p.id === a.feed_provider) : undefined,
     failedProvider: a.kind === "feed_provider_down" ? data.providers.find((p) => p.id === a.feed_provider) : undefined,
-    lookup: data.lookups.find((p) => p.id === d.lookup),
+    lookup: data.lookups.find((p) => p.id === (d.provider ?? d.lookup)),
   };
 }
 

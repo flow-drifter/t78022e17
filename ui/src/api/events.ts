@@ -245,6 +245,9 @@ const EVENT_KEPT: readonly (readonly unknown[])[] = [
   qk.config("feeds"),
   qk.config("feed-providers"),
   qk.edges,
+  qk.diagSources,
+  ["allow-grants"],
+  ["lookup-providers"],
   qk.settings,
   qk.identity,
   qk.tempAllows,
@@ -299,6 +302,7 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
       inv(qk.config("feeds"));
       inv(qk.config("feed-providers"));
       inv(["lookup-providers"]);
+      inv(["allow-grants"]);
       inv(qk.settings);
       break;
     case "edge_status": {
@@ -306,6 +310,7 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
       inv(["lookup-providers"]);
       inv(["upstreams"]);
       inv(["upstream-groups"]);
+      inv(qk.diagSources);
       const edge = field(ev.data, "edge");
       // The LAN CA view's listeners follow `lanca_served`, which core also sends when a session
       // starts or ends (#160): nothing of the settings is read for an edge's status.
@@ -318,6 +323,7 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
       // device and profile views, which list their allows (core's TempAllowEvent says so).
       const d = (ev.data ?? {}) as Partial<TempAllowEvent>;
       stale.push({ queryKey: qk.tempAllows, predicate: (q) => tempAllowsChanged(q.queryKey, d) });
+      inv(["allow-grants"]);
       inv(qk.querySummary);
       break;
     }

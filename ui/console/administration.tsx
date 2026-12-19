@@ -385,18 +385,18 @@ export function Diagnostics({ ctx, source = "core", search }: { ctx: Context; so
           ]}
           onChange={(id) => go("diagnostics", id)}
         />
+        <Choice
+          label="Log range"
+          value={range}
+          options={WINDOWS.map((w) => ({ value: w, label: "Last " + w }))}
+          onChange={(r) => {
+            setRange(r);
+            setNow(Date.now());
+            setOffset(0);
+          }}
+        />
         {!offline && (
           <>
-            <Choice
-              label="Log range"
-              value={range}
-              options={WINDOWS.map((w) => ({ value: w, label: "Last " + w }))}
-              onChange={(r) => {
-                setRange(r);
-                setNow(Date.now());
-                setOffset(0);
-              }}
-            />
             <Toggle
               label="Follow"
               value={follow}

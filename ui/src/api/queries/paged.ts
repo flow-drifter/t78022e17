@@ -8,8 +8,15 @@ export interface ListPage {
   next_cursor?: string | null;
   /** Why lines are missing, on the lists that say (diagnostics). */
   gap?: unknown;
+  /** Multiple gap reasons on one page (edge diagnostics). */
+  gaps?: unknown[];
   /** Set here, not by core: the page also holds older loaded rows (`withNewest`). */
   joined?: boolean;
+}
+
+function mergeGaps(a?: unknown[], b?: unknown[]): unknown[] | undefined {
+  if (!a?.length && !b?.length) return a ?? b;
+  return [...new Set([...(a ?? []), ...(b ?? [])])];
 }
 
 type ListData<P> = InfiniteData<P, string | undefined>;
@@ -47,8 +54,20 @@ export function withNewest<P extends ListPage>(data: ListData<P>, newest: ListDa
   const last = newest.pages.at(-1);
   if (fresh.size === 0 && last?.next_cursor != null) {
     const gap = newest.pages.find((p) => p.gap != null)?.gap;
+    const gaps = newest.pages.flatMap((p) => p.gaps ?? []);
     const [first, ...others] = data.pages;
-    return first && gap != null ? { ...data, pages: [{ ...first, gap: first.gap ?? gap }, ...others] } : data;
+    if (!first || (gap == null && gaps.length === 0)) return data;
+    return {
+      ...data,
+      pages: [
+        {
+          ...first,
+          ...(gap != null ? { gap: first.gap ?? gap } : {}),
+          ...(gaps.length > 0 ? { gaps: mergeGaps(first.gaps, gaps) } : {}),
+        },
+        ...others,
+      ],
+    };
   }
   const i = data.pages.findLastIndex((p) => p.items.some(shared));
   const page = data.pages[i];
@@ -57,8 +76,20 @@ export function withNewest<P extends ListPage>(data: ListData<P>, newest: ListDa
   const older = data.pages.slice(i + 1);
   // They reach the last loaded row: Load more goes on from there.
   if (rest.length === 0 && older.length === 0) return newest;
+  const mergedGaps = mergeGaps(page.gaps, last.gaps);
   return {
-    pages: [...newest.pages.slice(0, -1), { ...last, items: [...last.items, ...rest], next_cursor: page.next_cursor, gap: page.gap ?? last.gap, joined: true }, ...older],
+    pages: [
+      ...newest.pages.slice(0, -1),
+      {
+        ...last,
+        items: [...last.items, ...rest],
+        next_cursor: page.next_cursor,
+        gap: page.gap ?? last.gap,
+        ...(mergedGaps !== undefined ? { gaps: mergedGaps } : {}),
+        joined: true,
+      },
+      ...older,
+    ],
     pageParams: [...newest.pageParams, ...data.pageParams.slice(i + 1)],
   };
 }
@@ -108,13 +139,21 @@ async function readOnlyPage<P extends ListPage>(
   let page = await fetchPage(undefined, signal);
   if (!loaded?.items.length) return page;
   let gap = page.gap;
+  let gaps = page.gaps;
   const moreAfterNone = () => page.items.length === 0 && page.next_cursor != null;
   for (let read = 1; read < NEWEST_PAGES_MAX && moreAfterNone(); read++) {
     page = await fetchPage(page.next_cursor ?? undefined, signal);
     gap ??= page.gap;
+    gaps = mergeGaps(gaps, page.gaps);
   }
   const only = moreAfterNone() ? loaded : page;
-  return gap == null ? only : { ...only, gap: only.gap ?? gap };
+  const mergedGaps = mergeGaps(only.gaps, gaps);
+  if (gap == null && !mergedGaps?.length) return only;
+  return {
+    ...only,
+    ...(gap != null ? { gap: only.gap ?? gap } : {}),
+    ...(mergedGaps !== undefined ? { gaps: mergedGaps } : {}),
+  };
 }
 
 /** The paged lists on screen, and how each is told that rows were added. */

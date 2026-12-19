@@ -1,7 +1,10 @@
 import { useMemo, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import {
+  AlertTriangle,
   ArrowUpRight,
   Download,
+  Globe,
   Layers,
   Plus,
   Radar,
@@ -32,6 +35,7 @@ import {
   useUpdateEdgeRelease,
 } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
+import { qk } from "@/api/queries/keys";
 import {
   useControllers,
   useControllerStatus,
@@ -44,6 +48,7 @@ import {
 } from "@/api/queries/unifi";
 import type {
   ActivationFailure,
+  AllowGrant,
   ControllerBody,
   ControllerView,
   DnsEndpoint,
@@ -69,6 +74,7 @@ import {
 } from "@/features/edges/facts";
 import { assignmentReason } from "@/features/unifi/reasons";
 import { deepEqual } from "@/lib/merge";
+import { displayText, flaggedDomainsOf } from "@/lib/defang";
 import { escapeControl } from "@/lib/text";
 import { DeviceArt, deviceKind } from "../../console/art";
 import { CopyValue } from "../../console/copy";
@@ -1438,6 +1444,83 @@ function ApGuardRolloutSection({ status }: Readonly<{ status: EdgeStatusView }>)
   );
 }
 
+function EdgeRefusedAllowsSection({ edgeId, go }: Readonly<{ edgeId: string; go: Go }>) {
+  const openAlertsQuery = useOpenAlerts();
+  const flagged = useMemo(() => flaggedDomainsOf(openAlertsQuery.data), [openAlertsQuery.data]);
+  const grantsQuery = useQuery({
+    queryKey: qk.allowGrants({ edge: edgeId, state: "refused" }),
+    queryFn: ({ signal }) =>
+      unwrap(
+        client.GET("/api/ui/v1/allow-grants", {
+          params: { query: { edge: edgeId, state: "refused", limit: 50 } },
+          signal,
+        }),
+      ),
+    retry: false,
+  });
+
+  if (grantsQuery.error) {
+    return (
+      <Section title="Refused temporary allows">
+        <Note severity="warning" title="Could not load refused temporary allows">
+          <p>{errorMessage(grantsQuery.error)}</p>
+          <div className="live-banner-actions">
+            <button type="button" className="action secondary" onClick={() => void grantsQuery.refetch()}>
+              Retry
+            </button>
+          </div>
+        </Note>
+      </Section>
+    );
+  }
+
+  const refused: AllowGrant[] = (grantsQuery.data?.items ?? []).filter(
+    (g) => g.edge === edgeId && g.state === "refused",
+  );
+  const partial = Boolean(grantsQuery.data?.next_cursor);
+  if (refused.length === 0) return null;
+
+  return (
+    <Section title={`Refused temporary allows (${fmt(refused.length)}${partial ? "+" : ""})`}>
+      {refused.map((g) => {
+        const displayTarget = displayText(g.target, flagged);
+        return (
+          <div key={g.id}>
+            <FactList
+              rows={[
+                { label: "Request", value: escapeControl(g.id) },
+                { label: "Target", value: displayTarget },
+                { label: "Device", value: escapeControl(g.device || g.source_addr) },
+                ...(g.device_id ? [{ label: "Controller device ID", value: escapeControl(g.device_id) }] : []),
+                ...(g.refusal ? [{ label: "Refusal", value: escapeControl(g.refusal) }] : []),
+                { label: "Reported", value: g.reported_at ? timestamp(g.reported_at) : timestamp(g.requested_at) },
+              ]}
+            />
+            {g.alert_id != null && (
+              <LinkRow
+                go={go}
+                page="alerts"
+                id={String(g.alert_id)}
+                label={`Refusal alert #${g.alert_id}`}
+                meta="Alert"
+                icon={<AlertTriangle size={16} />}
+              />
+            )}
+            <LinkRow
+              go={go}
+              page="queries"
+              id={g.record}
+              label={`Blocked query · ${displayTarget}`}
+              meta="Query record"
+              icon={<Globe size={16} />}
+            />
+          </div>
+        );
+      })}
+    </Section>
+  );
+}
+
 function EdgeOverviewBody({
   edgeId,
   online,
@@ -1520,6 +1603,8 @@ function EdgeOverviewBody({
           })}
         </Section>
       )}
+
+      <EdgeRefusedAllowsSection edgeId={edgeId} go={go} />
 
       <Section title="Diagnostics">
         <LinkRow
