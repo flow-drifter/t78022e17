@@ -411,12 +411,23 @@ function profilesTable(data: Data, logs: Log[], range: TimeSpan): Table {
 }
 
 function feedStatusCell(state: ReturnType<typeof feedState>) {
+  if (!state) return cell("—", <State>—</State>);
   if (state === "off") return cell("Disabled", <State>Disabled</State>);
-  if (state === "failing" || state === "retry") {
-    return cell(state, <State attention={state === "failing"} tone={state === "retry" ? "amber" : "red"}>{FEED_STATE[state].label}</State>);
+  if (state === "held") return cell("Held", <State attention tone="amber">Held</State>);
+  const { label } = FEED_STATE[state];
+  if (state === "failing" || state === "rejected") {
+    return cell(label, <State attention tone="red">{label}</State>);
   }
-  const held = state === "held";
-  return cell(held ? "Held" : "Current", <State attention={held} tone={held ? "amber" : "green"}>{held ? "Held" : "Up to date"}</State>);
+  if (state === "retry") {
+    return cell(label, <State tone="amber">{label}</State>);
+  }
+  if (state === "busy") {
+    return cell(label, <State tone="blue">{label}</State>);
+  }
+  if (state === "empty") {
+    return cell(label, <State tone="gray">{label}</State>);
+  }
+  return cell(label, <State tone="green">{label}</State>);
 }
 
 function feedsTable(data: Data): Table {
@@ -448,7 +459,7 @@ function feedsTable(data: Data): Table {
       const held = state === "held";
       const status = [];
       if (!bundlesOf(f.id, data.bundles).length) status.push("Unused");
-      if (held || state === "failing" || state === "retry") status.push("Needs attention");
+      if (held || state === "failing" || state === "rejected" || state === "retry") status.push("Needs attention");
       const count = feedCount(f);
       const updated = f.status.last_change || f.status.latest_run?.confirmed_at;
       return {

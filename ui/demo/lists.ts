@@ -8,7 +8,7 @@ import { feedIntentView, feedView, providerIntentView, providerView } from "../s
 import type { Alert, FeedDef, FeedProviderDef } from "../src/api/types";
 import { connections, queueStatus } from "./connections";
 import type { RunRow } from "../src/api/schema";
-import { capturedStatus, HELD_CHANGE, HELD_ENTRIES, LISTED, SEEDED_ENTRIES, feedEntries, hex, iso, pageByKey, startBuild, type DemoState } from "./seed";
+import { baseProviderTotals, capturedStatus, HELD_CHANGE, HELD_ENTRIES, LISTED, latestProviderAccepted, nextProviderRunId, hex, iso, pageByKey, startBuild, type DemoState } from "./seed";
 
 interface Answer {
   status: number;
@@ -370,16 +370,21 @@ function listing(s: DemoState, l: Lists, p: FeedProviderDef, q: URLSearchParams)
 function feedStatus(s: DemoState, f: FeedDef, now: number) {
   const template = (s.fixtures["/feeds/manual-block/status"] ?? {}) as Record<string, unknown> & { latest_run?: Record<string, unknown> };
   const held = f.id === "hagezi-pro";
-  const total = { browser: 0, dns: SEEDED_ENTRIES, ip: 0 };
+  const baseTotal = baseProviderTotals(s, f);
+  const total = { browser: baseTotal.browser ?? 0, dns: baseTotal.dns ?? 0, ip: baseTotal.ip ?? 0 };
   const day = checksOf(f.provider, now).filter((c) => Date.parse(c.t) >= now - 24 * HOUR);
   const parse = (kept: number) => ({ ...((template.latest_run?.parse ?? {}) as object), lines: kept + 212, rule_lines: kept, kept, errors: 0, entries: { browser: 0, dns: kept, ip: 0 } });
   const applied = { ...template.latest_run, parse: parse(total.dns), id: 11, feed_id: f.id, status: "accepted", gate: null, error: null, source_run: null, total, added: { browser: 0, dns: 310, ip: 0 }, removed: { browser: 0, dns: 120, ip: 0 }, downloaded_at: iso(now - 26 * HOUR), confirmed_at: iso(now - 3 * HOUR), updated_at: iso(now - 26 * HOUR) };
   const { added, removed, previous, limit } = HELD_CHANGE;
   const heldRun = { ...applied, parse: parse(HELD_ENTRIES), id: 12, status: "held", gate: "change_ratio", error: `${added + removed} dns changes (+${added} −${removed}) against ${previous} entries, over the limit of ${limit}`, added: { browser: 0, dns: added, ip: 0 }, removed: { browser: 0, dns: removed, ip: 0 }, total: { browser: 0, dns: HELD_ENTRIES, ip: 0 }, downloaded_at: iso(now - 2 * HOUR), confirmed_at: null, updated_at: iso(now - 2 * HOUR) };
   const ended = s.ended[f.id ?? ""];
-  const resolution = ended ? { how: ended.how, by: "admin", run: ended.how === "accepted" ? 13 : 12, at: iso(ended.at) } : null;
-  const accepted = ended?.how === "accepted" ? [{ ...heldRun, id: 13, status: "accepted", gate: null, error: null, source_run: 12, resolution, updated_at: iso(ended.at) }] : [];
-  const runs = held ? [...accepted, { ...heldRun, resolution }, applied] : [applied];
+  const resolution = ended ? { how: ended.how, by: "admin", run: ended.run, at: iso(ended.at) } : null;
+  const accepted = ended?.how === "accepted" ? [{ ...heldRun, id: ended.run, status: "accepted", gate: null, error: null, source_run: 12, resolution, confirmed_at: iso(ended.at), updated_at: iso(ended.at) }] : [];
+  const imports = s.providerRuns.get(f.id ?? "") ?? [];
+  const runs = [...imports, ...(held ? [...accepted, { ...heldRun, resolution }, applied] : [applied])].sort((a, b) => (b.id as number) - (a.id as number));
+  const current = latestProviderAccepted(s, f);
+  const currentTotals = { browser: current.total.browser ?? 0, dns: current.total.dns ?? 0, ip: current.total.ip ?? 0 };
+  const inUseRow = runs.find((r) => r.id === current.run) ?? applied;
   const pending =
     held && !ended
       ? {
@@ -391,7 +396,7 @@ function feedStatus(s: DemoState, f: FeedDef, now: number) {
           downloaded_at: heldRun.downloaded_at,
           blob: hex("hagezi-pro-12"),
           changes: [{ rule_type: "dns", ...HELD_CHANGE }],
-          in_use: { run: 11, at: applied.confirmed_at, total },
+          in_use: { run: current.run, at: (inUseRow as { confirmed_at?: string | null }).confirmed_at ?? applied.confirmed_at, total: currentTotals },
           next: { kind: "judged_again", ways: ["same_content", "close_download"], earliest: iso(now - HOUR), explanation: "" },
           actions: ["accept", "discard", "check_now"],
           accept: null,
@@ -399,8 +404,9 @@ function feedStatus(s: DemoState, f: FeedDef, now: number) {
           last_judged: null,
         }
       : null;
+  const lastChange = current.at === undefined ? iso(now - 26 * HOUR) : iso(current.at);
   return {
-    status: { ...template, feed: f.id, name: f.name, provider: f.provider, file: f.file, manual: !f.provider, enabled: f.enabled !== false, version: null, pending_update: pending, latest_run: runs[0], totals: { browser: 0, dns: feedEntries(s, f), ip: 0 }, last_change: iso(now - 26 * HOUR), last_download: iso(now - (held ? 2 : 26) * HOUR), last_check: iso(now - 22 * MIN), last_ok: iso(now - 22 * MIN), next_check: iso(now + 13 * MIN), checks_24h: day.length, failures_24h: day.filter((c) => !c.ok).length, changes_7d: 5, hits_24h: hits(s, f.id ?? "", now), k: 2, pattern: "daily, most often around 04:00 UTC; about 5 changes a week", next_ask: iso(now + 13 * MIN), delay: { median_s: 540, p90_s: 1_320, sample: { exact: 5, interval_only: 0 }, window_s: 604_800 } },
+    status: { ...template, feed: f.id, name: f.name, provider: f.provider, file: f.file, manual: !f.provider, enabled: f.enabled !== false, version: null, original_signatures: 0, pending_update: pending, latest_run: runs[0], totals: currentTotals, last_change: lastChange, last_download: iso(now - (held ? 2 : 26) * HOUR), last_check: iso(now - 22 * MIN), last_ok: iso(now - 22 * MIN), next_check: iso(now + 13 * MIN), checks_24h: day.length, failures_24h: day.filter((c) => !c.ok).length, changes_7d: 5, hits_24h: hits(s, f.id ?? "", now), k: 2, pattern: "daily, most often around 04:00 UTC; about 5 changes a week", next_ask: iso(now + 13 * MIN), delay: { median_s: 540, p90_s: 1_320, sample: { exact: 5, interval_only: 0 }, window_s: 604_800 } },
     runs,
   };
 }
@@ -471,6 +477,7 @@ function manualFeed(s: DemoState, f: FeedDef, now: number) {
   const changed = edits[0]?.confirmed_at ?? saved?.last_change ?? null;
   const status = {
     ...saved, feed: id, name: f.name, manual: true, enabled: f.enabled !== false,
+    original_signatures: saved?.original_signatures ?? 0,
     latest_run: latest ?? null, version: latest?.version ?? null, last_change: changed,
     saved_at: edits[0]?.updated_at ?? saved?.saved_at ?? null,
     since_last_change_s: changed ? Math.max(0, Math.floor((now - Date.parse(changed)) / 1000)) : null,
@@ -567,6 +574,8 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
     if (f.system) return { status: 403, body: { error: { code: "forbidden", message: `feed "${f.id}" is a system feed` } } };
     s.feeds.splice(i, 1);
     s.manualRuns.delete(f.id ?? "");
+    s.providerRuns.delete(f.id ?? "");
+    s.providerTotals.delete(f.id ?? "");
     // A feed created again with its id starts from its defaults, not from what this one set.
     Reflect.deleteProperty(l.intents, `feeds/${f.id}`);
     const built = dropFeeds(s, new Set([f.id]), now);
@@ -594,16 +603,17 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
     const done = s.ended[f.id];
     if (seg[4] === "accept") {
       if (done?.how === "discarded") return { status: 409, body: { error: { code: "conflict", message: "update 12 no longer waits" } } };
+      const accepted = done ?? { how: "accepted" as const, at: now, run: nextProviderRunId(s, f) };
       if (!done) {
-        s.ended[f.id] = { how: "accepted", at: now };
+        s.ended[f.id] = accepted;
         // The bundles that use the feed are built again from the entries it has now.
         for (const b of s.bundles) if ((b.def.feeds ?? []).some((x) => x.feed === f.id)) startBuild(s, b, now);
       }
       publish();
-      return ok({ run: 12, state: "accepted", accepted_as: 13, gate: null, reason: null, resolution: { how: "accepted", by: "admin", run: 13, at: iso(done?.at ?? now) } });
+      return ok({ run: 12, state: "accepted", accepted_as: accepted.run, gate: null, reason: null, resolution: { how: "accepted", by: "admin", run: accepted.run, at: iso(accepted.at) } });
     }
     if (done?.how === "accepted") return { status: 409, body: { error: { code: "conflict", message: "update 12 no longer waits" } } };
-    s.ended[f.id] = done ?? { how: "discarded", at: now };
+    s.ended[f.id] = done ?? { how: "discarded", at: now, run: 12 };
     publish();
     return ok(feedStatus(s, f, now).runs.find((r) => r.id === 12));
   }

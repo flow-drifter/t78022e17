@@ -94,8 +94,12 @@ export interface DemoState {
   bundles: DemoBundle[];
   feeds: FeedDef[];
   manualRuns: Map<string, RunRow[]>;
-  /** How an admin ended a feed's held update: accepted or discarded, and when. */
-  ended: Record<string, { how: "accepted" | "discarded"; at: number }>;
+  /** Accepted import runs recorded on provider feeds, newest first. */
+  providerRuns: Map<string, RunRow[]>;
+  /** Seeded baseline totals for provider feeds whose initial counts differ from `SEEDED_ENTRIES`. */
+  providerTotals: Map<string, TypeCounts>;
+  /** How an admin ended a feed's held update: accepted or discarded, when, and its run id. */
+  ended: Record<string, { how: "accepted" | "discarded"; at: number; run: number }>;
   /** Bundles whose build ended since demo/api.ts `uiEvents` last reported them, oldest first. */
   builtSince: DemoBundle[];
   devices: SeenDevice[];
@@ -298,23 +302,84 @@ export function recordManualRun(s: DemoState, feed: string, now: number, added: 
   s.manualRuns.set(feed, rows);
 }
 
-export function feedEntries(s: DemoState, f: FeedDef, at = Infinity): number {
-  if (f.provider) {
-    const ended = s.ended[f.id ?? ""];
-    return ended?.how === "accepted" && ended.at <= at ? HELD_ENTRIES : SEEDED_ENTRIES;
+export function baseProviderTotals(s: DemoState, f: FeedDef): TypeCounts {
+  const id = f.id ?? "";
+  const seeded = s.providerTotals.get(id);
+  if (seeded) return { dns: seeded.dns ?? 0, ip: seeded.ip ?? 0, browser: seeded.browser ?? 0 };
+  if (f.format === "suricata" || f.format === "misp-warninglist") return { dns: 0, ip: 0, browser: 0 };
+  return { dns: SEEDED_ENTRIES, ip: 0, browser: 0 };
+}
+
+export function nextProviderRunId(s: DemoState, f: FeedDef): number {
+  const id = f.id ?? "";
+  const latest = s.providerRuns.get(id)?.[0]?.id ?? 0;
+  const ended = s.ended[id];
+  const acceptedRun = ended?.how === "accepted" ? ended.run : 0;
+  const base = id === "hagezi-pro" || id === "hagezi-fake" ? 12 : 11;
+  return Math.max(base, acceptedRun, latest) + 1;
+}
+
+export function latestProviderAccepted(s: DemoState, f: FeedDef, at = Infinity): { run: number; total: TypeCounts; at?: number } {
+  const id = f.id ?? "";
+  const imp = s.providerRuns.get(id)?.find((row) => Date.parse(row.confirmed_at ?? "") <= at);
+  const ended = s.ended[id];
+  const accepted =
+    ended?.how === "accepted" && ended.at <= at
+      ? { run: ended.run, total: { dns: HELD_ENTRIES, ip: 0, browser: 0 }, at: ended.at }
+      : undefined;
+  if (imp && (!accepted || imp.id > accepted.run)) {
+    return { run: imp.id, total: imp.total, at: Date.parse(imp.confirmed_at ?? "") };
   }
+  if (accepted) return accepted;
+  return { run: 11, total: baseProviderTotals(s, f) };
+}
+
+export function recordProviderImport(s: DemoState, feed: string, now: number, added: TypeCounts) {
+  const f = s.feeds.find((x) => x.id === feed);
+  if (!f?.provider) return;
+  const rows = s.providerRuns.get(feed) ?? [];
+  const before = latestProviderAccepted(s, f).total;
+  const id = nextProviderRunId(s, f);
+  const count = (type: keyof TypeCounts) => (before[type] ?? 0) + (added[type] ?? 0);
+  const at = iso(now);
+  const blob = hex(`import:${feed}:${id}`);
+  rows.unshift({
+    id,
+    feed_id: feed,
+    kind: "import",
+    status: "accepted",
+    blob,
+    version: blob.slice(0, 16),
+    confirmed_at: at,
+    updated_at: at,
+    downloaded_at: at,
+    added: { dns: added.dns ?? 0, ip: added.ip ?? 0, browser: added.browser ?? 0 },
+    removed: { dns: 0, ip: 0, browser: 0 },
+    policy_dropped: {},
+    total: { dns: count("dns"), ip: count("ip"), browser: count("browser") },
+  });
+  s.providerRuns.set(feed, rows);
+}
+
+export function feedTotals(s: DemoState, f: FeedDef, at = Infinity): TypeCounts {
+  if (f.provider) return { ...latestProviderAccepted(s, f, at).total };
   const id = f.id ?? "";
   const latest = s.manualRuns.get(id)?.find((row) => Date.parse(row.confirmed_at ?? "") <= at);
-  return latest?.total.dns ?? capturedStatus(s, id)?.totals.dns ?? 0;
+  const totals = latest?.total ?? capturedStatus(s, id)?.totals;
+  return { dns: totals?.dns ?? 0, ip: totals?.ip ?? 0, browser: totals?.browser ?? 0 };
+}
+
+export function feedEntries(s: DemoState, f: FeedDef, at = Infinity): number {
+  return feedTotals(s, f, at).dns ?? 0;
 }
 
 /**
  * The id of a feed's latest accepted run, as `GET feed-status` gives it (demo/lists.ts): a
- * provider feed's seeded update until its held update is accepted (`feedStatus`), and a manual
- * list's captured run, one more each time the demo added lines to it.
+ * provider feed's latest accepted update or import run, and a manual list's captured run,
+ * incremented each time lines are saved or imported.
  */
 export function feedRun(s: DemoState, f: FeedDef): number {
-  if (f.provider) return s.ended[f.id ?? ""]?.how === "accepted" ? 13 : 11;
+  if (f.provider) return latestProviderAccepted(s, f).run;
   const id = f.id ?? "";
   return s.manualRuns.get(id)?.[0]?.id ?? capturedStatus(s, id)?.latest_run?.id ?? 0;
 }
@@ -705,7 +770,7 @@ export function seed(fixtures: Fixtures, now = Date.now(), consoleIcon?: string)
   // The offline edge missed the last change: core names it, the edge has not applied it.
   config["e-cabin"] = { id: hex("config:1"), namedAt: now - 2 * HOUR, activeAt: null };
 
-  const state: DemoState = { startedAt: now, fixtures, unifi, edges, profiles, bundles, feeds, ended: {}, manualRuns: new Map(), builtSince: [], devices, logs, traffic, alerts, config, configSeq: 1, extension: placeholderBuilds };
+  const state: DemoState = { startedAt: now, fixtures, unifi, edges, profiles, bundles, feeds, ended: {}, manualRuns: new Map(), providerRuns: new Map(), providerTotals: new Map(), builtSince: [], devices, logs, traffic, alerts, config, configSeq: 1, extension: placeholderBuilds };
   attachLogWatcher(state);
   const { rules } = initInvestigate(state, now);
   // The first manual runs must predate both the kids’ bundle and the trial build.

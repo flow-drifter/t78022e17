@@ -48,7 +48,7 @@ export {
   type Page,
   type SelectTab,
 };
-import { feedRuns, includesDns, queryLogged, recordManualRun, seed, LISTED, hex, startBuild, type DemoBundle } from "../demo/seed";
+import { feedRuns, includesDns, queryLogged, recordManualRun, recordProviderImport, seed, LISTED, SEEDED_ENTRIES, hex, startBuild, type DemoBundle } from "../demo/seed";
 import { demoRetentionH } from "../demo/system";
 import { trialStarted, wouldBlocks } from "../demo/protect";
 import { initInvestigate, trimStoreToCap } from "../demo/investigate";
@@ -329,12 +329,22 @@ function prepareSeedState(
   for (const { def } of state.bundles) {
     if (def.purpose === "block" || def.purpose === "allow") def.suricata_rules = true;
   }
+  // The shared simulator seeds DNS counts only. Seed the demo's Suricata and browser baselines
+  // in DemoState so feed status, history, and bundle builds share one source of truth.
+  const communityTotals = sourceTotals(community.rules);
+  state.providerTotals.set(community.id, communityTotals);
+  state.providerTotals.set("partner-threats", { dns: SEEDED_ENTRIES, ip: 0, browser: 120 });
+  const idsBundle = state.bundles.find((b) => b.def.id === "ids-common");
+  if (idsBundle) {
+    idsBundle.built[ids.id] = sourceTotals(ids.rules).dns;
+    idsBundle.built[community.id] = communityTotals.dns;
+  }
   // The Block bundle also uses the extracted records. The simulator tracks built DNS counts.
   const common = required(state.bundles.find((b) => b.def.id === "block-common"), "block bundle");
   const sampleArchiveHead = common.head;
   common.def.feeds ??= [];
   common.def.feeds.push({ feed: ids.id, rule_types: ["dns", "ip"] });
-  common.built[ids.id] = ids.rules.filter((r) => r.name || r.recordKind === "regex").length;
+  common.built[ids.id] = sourceTotals(ids.rules).dns;
   // The proposed policy covers both names and addresses with the same switch.
   for (const p of state.profiles) {
     if (p.temporary_allows?.self_service) p.temporary_allows.ips = true;
@@ -825,23 +835,23 @@ function appendImportedRules(
 
 function recordImportTotals(params: {
   state: SeedState;
-  merged: Map<string, ImportedRule[]>;
   feed: string;
   provider: string | null | undefined;
   previous: ImportedRule[];
   entries: ImportedRule[];
-  known: Set<string>;
   replace: boolean;
   at: number;
 }) {
-  const { state, merged, feed, provider, previous, entries, known, replace, at } = params;
+  const { state, feed, provider, previous, entries, replace, at } = params;
   if (provider) {
-    merged.set(feed, [...(merged.get(feed) ?? []), ...entries]);
+    recordProviderImport(state, feed, at, sourceTotals(entries));
     return;
   }
-  const current = new Set(entries.map((r) => r.text));
-  const added = replace ? entries.filter((r) => !known.has(r.text)) : entries;
-  const removed = replace ? previous.filter((r) => !current.has(r.text)) : [];
+  const key = (r: ImportedRule) => `${r.text}\0${r.recordKind ?? ""}`;
+  const prevKeys = new Set(previous.map(key));
+  const nextKeys = new Set(entries.map(key));
+  const added = replace ? entries.filter((r) => !prevKeys.has(key(r))) : entries;
+  const removed = replace ? previous.filter((r) => !nextKeys.has(key(r))) : [];
   recordManualRun(state, feed, at, sourceTotals(added), sourceTotals(removed));
 }
 
@@ -880,7 +890,6 @@ function applyFeedStatusOverrides(
   checkRows: ProviderCheckView[] | undefined,
   rejectedChecks: CheckView[],
   source: ImportedRule[],
-  added: ImportedRule[] | undefined,
 ) {
   if (failedCheck) {
     status.failures = 3;
@@ -910,15 +919,8 @@ function applyFeedStatusOverrides(
       },
     };
   }
-  const special = f.format === "suricata" || f.format === "misp-warninglist";
-  if (special || (!f.provider && source.some((r) => r.recordKind))) {
-    status.totals = sourceTotals(source);
-  }
-  // The shared simulator seeds DNS counts only. Include browser rules in one sample feed.
-  if (f.id === "partner-threats") status.totals.browser = 120;
-  if (added) {
-    const totals = sourceTotals(added);
-    for (const kind of ["dns", "ip", "browser"] as const) status.totals[kind] = (status.totals[kind] ?? 0) + totals[kind];
+  if (f.format === "suricata") {
+    status.original_signatures = source.length;
   }
 }
 
@@ -1077,8 +1079,7 @@ export function session() {
     );
   }
   const captured = (sample["/feed-status"] as { items: { feed: string; totals: { dns: number } }[] }).items;
-  // Provider totals in the shared simulator are fixed snapshots.
-  const merged = new Map<string, ImportedRule[]>();
+  const mispTypes = new Map<string, string>();
   const files = new Map<string, string>();
   // Include console-only feeds in the seeded builds. The later social feed edit
   // below leaves the two bundles that use it waiting for their next build.
@@ -1430,7 +1431,7 @@ export function session() {
     const check = f.provider && f.id === "partner-threats" ? providerChecks(f.provider) : undefined;
     const failedCheck = check?.last?.ok === false ? check.last : undefined;
     const source: ImportedRule[] = investigation.rules.filter((r) => r.feed === f.id);
-    applyFeedStatusOverrides(f, feedStatus, failedCheck, check?.rows, rejectedChecks, source, merged.get(id));
+    applyFeedStatusOverrides(f, feedStatus, failedCheck, check?.rows, rejectedChecks, source);
     const modes: FeedModes | undefined = f.modes;
     const idsMode = f.format === "suricata" ? modes?.suricata?.mode ?? "replace" : undefined;
     const special = f.format === "suricata" || f.format === "misp-warninglist";
@@ -1443,12 +1444,12 @@ export function session() {
       format: required(f.format, "feed format"),
       status: feedStatus,
       source: f.provider || f.format === "misp-warninglist" ? undefined : files.get(id) ?? source.map((r) => r.text + "\n").join(""),
-      recordVersion: state.manualRuns.get(id)?.length ?? merged.get(id)?.length ?? 0,
+      recordVersion: state.manualRuns.get(id)?.length ?? state.providerRuns.get(id)?.length ?? 0,
       // One retained DNS example for the offline Aggregate view.
       retainedRule: id === "hagezi-light" && modes?.dns?.mode === "aggregate" ? "||ocsp.digicert.com^" : undefined,
       idsMode,
       idsRules: f.format === "suricata" ? source.length : undefined,
-      mispType: source[0]?.mispType,
+      mispType: mispTypes.get(id) ?? source[0]?.mispType,
       recordKinds: new Map(source.map((r) => [r.text, r.recordKind])),
       regex: special ? source.filter((r) => r.recordKind === "regex").length : undefined,
     };
@@ -2046,7 +2047,7 @@ export function session() {
           const i = captured.findIndex((f) => f.feed === id);
           if (i >= 0) captured.splice(i, 1);
           investigation.rules = investigation.rules.filter((r) => r.feed !== id);
-          merged.delete(id);
+          mispTypes.delete(id);
           files.delete(id);
           refreshChecks();
         }
@@ -2076,10 +2077,12 @@ export function session() {
       if (!provider && format && format !== "misp-warninglist") {
         updateManualFeedSource({ files, feed, format, previous, entries, known, replace, source });
       }
+      const mispType = entries[0]?.mispType ?? rules[0]?.mispType;
+      if (format === "misp-warninglist" && mispType) mispTypes.set(feed, mispType);
       if (replace) investigation.rules = investigation.rules.filter((r) => r.feed !== feed);
       appendImportedRules(investigation, seen, feed, previous, entries, replace);
       const at = Date.now();
-      recordImportTotals({ state, merged, feed, provider, previous, entries, known, replace, at });
+      recordImportTotals({ state, feed, provider, previous, entries, replace, at });
       refreshChecks();
       for (const b of state.bundles) {
         if (b.def.feeds?.some((m) => m.feed === feed)) startBuild(state, b, at);
