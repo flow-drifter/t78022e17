@@ -197,9 +197,11 @@ pub struct Schema {
 /// long-retention feed daily summaries (`feed_daily_summaries`), global category safety checks
 /// (removing `feeds.safety_check_against_json`), and durable trial start timestamps
 /// (`profile_trials`) (#1001–#1003).
+/// Version 74: `preset_pending` primary key is `(provider_id, preset_id)` so multiple presets
+/// can share one feed provider (e.g. Emerging Threats Open blocklist and IDS presets).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 73,
+    version: 74,
     sql: CORE_SQL,
 };
 
@@ -2413,21 +2415,23 @@ CREATE TABLE bundle_psl_hits (
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX bundle_psl_hits_suffix ON bundle_psl_hits(bundle_id, feed_id, icann, suffix);
 
--- preset_pending (feeds::presets, #76): a preset install whose feeds a listing adds later (a
--- GitHub provider's files exist only once it has listed them). One row per preset provider, so
--- at most one per shipped preset. source: the provider's source key at install; files_json: the
--- preset's files with no feed yet, each attached to bundle_id when its feed appears; state:
+-- preset_pending (feeds::presets, #76): a preset install whose feeds a listing adds later (for
+-- example a GitHub or Emerging Threats provider whose files exist only once it has listed them).
+-- One row per (provider_id, preset_id), so multiple presets sharing one provider track their own
+-- target bundle and files independently. source: the provider's source key at install; files_json:
+-- the preset's files with no feed yet, each attached to bundle_id when its feed appears; state:
 -- 'waiting', or why it stopped ('source_changed', 'bundle_missing', 'refused', with detail) until
 -- the preset is installed again or the provider deleted. The row goes once every file has its feed.
 CREATE TABLE preset_pending (
-    provider_id TEXT PRIMARY KEY,
+    provider_id TEXT NOT NULL,
     preset_id TEXT NOT NULL,
     bundle_id TEXT NOT NULL,
     source TEXT NOT NULL,
     files_json TEXT NOT NULL,
     state TEXT NOT NULL DEFAULT 'waiting',
     detail TEXT,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (provider_id, preset_id)
 ) STRICT;
 
 -- UniFi (#729, #741) ----------------------------------------------------------------------

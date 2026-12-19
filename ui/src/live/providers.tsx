@@ -36,7 +36,7 @@ import type {
   ProviderFile,
   ProviderStatus,
 } from "@/api/types";
-import { FEED_FORMATS } from "@/lib/feed-formats";
+import { FEED_FORMATS, moduleFormats } from "@/lib/feed-formats";
 import { slugFromName } from "@/lib/ids";
 import { CHECK_TRIGGER } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
@@ -68,7 +68,6 @@ import { mapWriteError } from "./write-feedback";
 
 const LISTING_PAGE_LIMIT = 50;
 const MAX_PROBE_BATCH = 50;
-const FORMAT_OPTIONS = FEED_FORMATS.map((value) => ({ value, label: feedFormatLabel(value) }));
 
 function providerStatusBadge(
   provider: FeedProviderDef,
@@ -157,7 +156,16 @@ function InstallPresetPanel() {
 
 function buildProviderConfig(
   moduleId: string,
-  fields: { url: string; owner: string; repo: string; branch: string; secretName: string; minRiskScore: string },
+  fields: {
+    url: string;
+    owner: string;
+    repo: string;
+    branch: string;
+    secretName: string;
+    minRiskScore: string;
+    suricataVersion: string;
+    baseUrl: string;
+  },
 ): Record<string, unknown> {
   if (moduleId === "github") {
     return {
@@ -165,6 +173,16 @@ function buildProviderConfig(
       repo: fields.repo.trim(),
       ...(fields.branch.trim() ? { branch: fields.branch.trim() } : {}),
       ...(fields.secretName ? { token: `\${secret:${fields.secretName}}` } : {}),
+    };
+  }
+  if (moduleId === "emerging_threats") {
+    const version = fields.suricataVersion.trim() || "8.0.7";
+    if (!/^\d+(?:\.\d+){1,3}$/.test(version)) {
+      throw new Error("Suricata version must be a dotted numeric version (e.g. 8.0.7).");
+    }
+    return {
+      suricata_version: version,
+      ...(fields.baseUrl.trim() ? { base_url: fields.baseUrl.trim() } : {}),
     };
   }
   if (moduleId === "alphamountain_threat_1000") {
@@ -207,6 +225,8 @@ function CreateProviderPanel({ go }: { go: Go }) {
   const [repo, setRepo] = useState("");
   const [branch, setBranch] = useState("");
   const [minRiskScore, setMinRiskScore] = useState("7.0");
+  const [suricataVersion, setSuricataVersion] = useState("8.0.7");
+  const [baseUrl, setBaseUrl] = useState("");
   const [secretName, setSecretName] = useState("");
   const [triggerKind, setTriggerKind] = useState<"dynamic" | "cron" | "sqs">("dynamic");
   const [cronExpr, setCronExpr] = useState("0 * * * *");
@@ -217,11 +237,21 @@ function CreateProviderPanel({ go }: { go: Go }) {
   const queues = queuesQuery.data ?? [];
   const id = slugFromName(name);
   const isGithub = moduleId === "github";
+  const isEmergingThreats = moduleId === "emerging_threats";
   const isAlphaMountain = moduleId === "alphamountain_threat_1000";
 
   async function handleCreate() {
     if (!name.trim() || !id) throw new Error("Enter a provider name.");
-    const config = buildProviderConfig(moduleId, { url, owner, repo, branch, secretName, minRiskScore });
+    const config = buildProviderConfig(moduleId, {
+      url,
+      owner,
+      repo,
+      branch,
+      secretName,
+      minRiskScore,
+      suricataVersion,
+      baseUrl,
+    });
     const trigger = buildProviderTrigger(triggerKind, cronExpr, sqsQueue);
 
     try {
@@ -257,6 +287,8 @@ function CreateProviderPanel({ go }: { go: Go }) {
         setRepo("");
         setBranch("");
         setMinRiskScore("7.0");
+        setSuricataVersion("8.0.7");
+        setBaseUrl("");
         setSecretName("");
         setTriggerKind("dynamic");
         setCronExpr("0 * * * *");
@@ -279,6 +311,8 @@ function CreateProviderPanel({ go }: { go: Go }) {
               : [
                   { value: "http", label: "http" },
                   { value: "github", label: "github" },
+                  { value: "emerging_threats", label: "emerging_threats" },
+                  { value: "alphamountain_threat_1000", label: "alphamountain_threat_1000" },
                 ]
           }
           onChange={(next) => {
@@ -303,6 +337,26 @@ function CreateProviderPanel({ go }: { go: Go }) {
           </label>
         </>
       )}
+      {isEmergingThreats && (
+        <>
+          <label className="field">
+            <span>Suricata version</span>
+            <input
+              value={suricataVersion}
+              onChange={(e) => setSuricataVersion(e.target.value)}
+              placeholder="8.0.7"
+            />
+          </label>
+          <label className="field">
+            <span>Mirror base URL (optional; leave blank for rules.emergingthreats.net)</span>
+            <input
+              value={baseUrl}
+              onChange={(e) => setBaseUrl(e.target.value)}
+              placeholder="https://rules.emergingthreats.net"
+            />
+          </label>
+        </>
+      )}
       {isAlphaMountain && (
         <>
           <label className="field">
@@ -322,13 +376,13 @@ function CreateProviderPanel({ go }: { go: Go }) {
           </label>
         </>
       )}
-      {!isGithub && !isAlphaMountain && (
+      {!isGithub && !isEmergingThreats && !isAlphaMountain && (
         <label className="field">
           <span>Download URL</span>
           <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://example.org/list.txt" />
         </label>
       )}
-      {!isAlphaMountain && (
+      {!isAlphaMountain && !isEmergingThreats && (
         <div className="field">
           <span>{isGithub ? "GitHub token secret (optional)" : "Authorization header secret (optional)"}</span>
           <Choice
@@ -671,6 +725,7 @@ function ProviderFilesBatchPanel({
   chosen,
   feeds,
   bundles,
+  formatOptions,
   action,
   onActionChange,
   manualFormats,
@@ -685,6 +740,7 @@ function ProviderFilesBatchPanel({
   chosen: readonly ProviderFile[];
   feeds: readonly FeedDef[];
   bundles: readonly BundleDef[];
+  formatOptions: readonly { value: string; label: string }[];
   action: FileBatchAction;
   onActionChange: (next: FileBatchAction) => void;
   manualFormats: ReadonlyMap<string, FeedFormat>;
@@ -748,7 +804,7 @@ function ProviderFilesBatchPanel({
             <Choice
               label={`Format for ${f.file}`}
               inherited="Choose format…"
-              options={FORMAT_OPTIONS}
+              options={formatOptions}
               value={manualFormats.get(f.file) ?? ""}
               onChange={(val) => onManualFormatChange(f.file, val as FeedFormat)}
             />
@@ -824,12 +880,14 @@ function ProviderFilesTab({
   feeds,
   bundles,
   listsFiles,
+  formatOptions,
   go,
 }: {
   provider: FeedProviderDef & { id: string };
   feeds: readonly FeedDef[];
   bundles: readonly BundleDef[];
   listsFiles: boolean;
+  formatOptions: readonly { value: string; label: string }[];
   go: Go;
 }) {
   const { notify } = useLiveSession();
@@ -1007,6 +1065,7 @@ function ProviderFilesTab({
             chosen={chosen}
             feeds={feeds}
             bundles={bundles}
+            formatOptions={formatOptions}
             action={action}
             onActionChange={(next) => {
               setAction(next);
@@ -1269,7 +1328,13 @@ export function LiveProviderInspector({
     (p): p is FeedProviderDef & { id: string } => p.id === providerId,
   );
   const mod = modulesQuery.data?.find((m) => m.id === provider?.module);
-  const listsFiles = mod ? mod.lists_files : provider?.module === "github";
+  const listsFiles = mod
+    ? mod.lists_files
+    : provider?.module === "github" || provider?.module === "emerging_threats";
+  const allowedFormats = useMemo(
+    () => moduleFormats(mod).map((value) => ({ value, label: feedFormatLabel(value) })),
+    [mod],
+  );
 
   function renderContent() {
     if (providersQuery.isPending) return <div className="tab-body"><p>Loading provider…</p></div>;
@@ -1303,6 +1368,7 @@ export function LiveProviderInspector({
             feeds={feedsQuery.data ?? []}
             bundles={bundlesQuery.data ?? []}
             listsFiles={listsFiles}
+            formatOptions={allowedFormats}
             go={go}
           />
         ),

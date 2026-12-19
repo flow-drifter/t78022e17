@@ -8,7 +8,7 @@ import { acceptsFeed, formatNames, formatOptions } from "./feed-files";
 import { globMatches } from "../demo/lists";
 import { nextRuns } from "../src/lib/cron";
 import { providerFailure, profileBundles } from "./model";
-import type { Entry } from "./catalog";
+import { providerAllowedFormats, providerFixedFile, providerListsFiles, type Entry } from "./catalog";
 import type { DetailProps } from "./inventory";
 import { ActionHint, QuickActions } from "./actions";
 import { AlertLink, Choice, ListSearch, Note, Pop } from "./shared";
@@ -35,14 +35,14 @@ function providerFileState(
 
 function listing({ item, ctx: { data, demo } }: Props) {
   const feeds = data.feeds.filter((f) => f.provider === item.id);
-  const github = item.values.source === "GitHub";
+  const lists = providerListsFiles(item.values);
   const include = item.values.pattern ?? [];
   const exclude = item.values.omit ?? [];
-  const paths = github ? demo.listing(item).keys() : ["response"];
+  const paths = lists ? demo.listing(item).keys() : [providerFixedFile(item.values)];
   return [...new Set([...paths, ...feeds.flatMap((f) => f.file ?? [])])].sort((a, b) => a.localeCompare(b)).map((path) => {
     const feed = feeds.find((f) => f.file === path);
     const inUse = !!feed && data.bundles.some((b) => b.feeds?.some((f) => f.feed === feed.id));
-    const state = providerFileState(path, feed, inUse, github, include, exclude);
+    const state = providerFileState(path, feed, inUse, lists, include, exclude);
     return { path, feed, state, format: feed?.format ?? demo.detectedFormat(item, path) };
   });
 }
@@ -124,6 +124,7 @@ function FileSelectionPanel({
   ambiguous,
   unresolved,
   formats,
+  allowedFormats,
   onFormatChange,
   bundles,
   target,
@@ -145,6 +146,7 @@ function FileSelectionPanel({
   ambiguous: ProviderFileRow[];
   unresolved: boolean;
   formats: Map<string, FeedFormat>;
+  allowedFormats?: readonly string[];
   onFormatChange: (path: string, format: FeedFormat) => void;
   bundles: DetailProps["data"]["bundles"];
   target: string;
@@ -187,7 +189,7 @@ function FileSelectionPanel({
           <Choice
             label={"Format for " + escapeControl(path)}
             inherited="Choose format…"
-            options={formatOptions}
+            options={allowedFormats ? formatOptions.filter((o) => allowedFormats.includes(o.value)) : formatOptions}
             value={formats.get(path) ?? ""}
             onChange={(value) => onFormatChange(path, value as FeedFormat)}
           />
@@ -340,6 +342,7 @@ export function ProviderFiles(props: Props & { editing: boolean }) {
             ambiguous={ambiguous}
             unresolved={unresolved}
             formats={formats}
+            allowedFormats={providerAllowedFormats(item.values)}
             onFormatChange={(path, value) => {
               setFormats(new Map(formats).set(path, value));
               if (!acceptsFeed(bundles.find((b) => b.id === target)?.purpose, value)) assign("");

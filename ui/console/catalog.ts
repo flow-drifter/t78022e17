@@ -75,7 +75,7 @@ const category: Field = { key: "category", label: "Category", options: ["Securit
 const genericCredential = "Generic credential";
 const dns = (v: Values) => v.module === "dns";
 const http = (v: Values) => v.module === "http_json";
-function authFields(applies: (v: Values) => boolean): Field[] {
+function authFields(applies: (v: Values) => boolean, credentials: (v: Values) => boolean = applies): Field[] {
   return [
     {
       key: "secret",
@@ -83,26 +83,49 @@ function authFields(applies: (v: Values) => boolean): Field[] {
       ref: "secrets",
       optional: true,
       empty: "No authentication",
-      when: applies,
+      when: credentials,
       section: "Authentication and routing",
     },
     {
       key: "auth",
       label: "Send as",
       options: ["Bearer token", "Custom header"],
-      when: (v) => applies(v) && v.source !== "GitHub" && !!v.secret,
+      when: (v) => credentials(v) && v.source !== "GitHub" && !!v.secret,
       section: "Authentication and routing",
     },
     {
       key: "header",
       label: "Header name",
       hint: "For example, X-API-Key",
-      when: (v) => applies(v) && v.source !== "GitHub" && !!v.secret && v.auth === "Custom header",
+      when: (v) => credentials(v) && v.source !== "GitHub" && !!v.secret && v.auth === "Custom header",
       section: "Authentication and routing",
     },
     { ...trust, when: applies, section: "Authentication and routing" },
     { ...proxy, empty: "Direct", when: applies, section: "Authentication and routing" },
   ];
+}
+export function providerModuleFor(source: Values["source"] | undefined): string {
+  if (source === "GitHub") return "github";
+  if (source === "Emerging Threats Open") return "emerging_threats";
+  if (source === "alphaMountain") return "alphamountain_threat_1000";
+  return "http";
+}
+export function providerSourceLabel(module?: string): string {
+  if (module === "github") return "GitHub";
+  if (module === "emerging_threats") return "Emerging Threats Open";
+  if (module === "alphamountain_threat_1000") return "alphaMountain";
+  return "HTTP";
+}
+export function providerListsFiles(values: Values): boolean {
+  return values.source === "GitHub" || values.source === "Emerging Threats Open";
+}
+export function providerFixedFile(values: Values): string {
+  return values.source === "alphaMountain" ? "community-threat-1000" : "response";
+}
+export function providerAllowedFormats(values: Values): readonly string[] | undefined {
+  if (values.source === "Emerging Threats Open") return ["plain", "suricata"];
+  if (values.source === "alphaMountain") return ["plain"];
+  return undefined;
 }
 const tunnel = (v: Values) => v.protocol === "mTLS tunnel";
 const proxyTLS = (v: Values) => tunnel(v) || v.protocol === "HTTPS";
@@ -121,17 +144,45 @@ export const specs: Record<Area, Spec> = {
     description: "Choose where to check for lists and how often to check them.",
     defaults: { source: "HTTP", enabled: "Yes", pattern: ["*.txt"] },
     fields: [
-      { key: "source", label: "Source", options: ["HTTP", "GitHub"] },
+      { key: "source", label: "Source", options: ["HTTP", "GitHub", "Emerging Threats Open", "alphaMountain"] },
       enabled,
       { key: "url", label: "Download URL", type: "url", when: (v) => v.source === "HTTP" },
       { key: "repo", label: "Repository", hint: "owner/repository", when: (v) => v.source === "GitHub" },
       { key: "branch", label: "Branch", optional: true, placeholder: "Use repository default", when: (v) => v.source === "GitHub" },
       {
+        key: "suricataVersion",
+        label: "Suricata version",
+        placeholder: "8.0.7",
+        when: (v) => v.source === "Emerging Threats Open",
+      },
+      {
+        key: "baseUrl",
+        label: "Mirror base URL",
+        type: "url",
+        optional: true,
+        placeholder: "https://rules.emergingthreats.net",
+        when: (v) => v.source === "Emerging Threats Open",
+      },
+      {
+        key: "minRiskScore",
+        label: "Minimum risk score",
+        placeholder: "7.0",
+        when: (v) => v.source === "alphaMountain",
+      },
+      {
+        key: "feedUrl",
+        label: "CSV URL",
+        type: "url",
+        optional: true,
+        placeholder: "Use alphaMountain default",
+        when: (v) => v.source === "alphaMountain",
+      },
+      {
         key: "pattern",
         label: "File patterns", help: "A pattern selects files for future checks. For example, lists/*.txt matches files directly in lists, while lists/**/*.txt also searches subfolders.",
         type: "patterns",
         section: "File selection",
-        when: (v) => v.source === "GitHub",
+        when: providerListsFiles,
       },
       {
         key: "omit",
@@ -139,12 +190,15 @@ export const specs: Record<Area, Spec> = {
         type: "patterns",
         optional: true,
         section: "File selection",
-        when: (v) => v.source === "GitHub",
+        when: providerListsFiles,
       },
       { key: "trigger", label: "Schedule", help: "Dynamic learns when feeds usually change. SQS checks when a queue message arrives. Fixed schedules and cron expressions use UTC." },
       { key: "cron", label: "Cron expression", when: (v) => v.trigger === "Cron" },
       { key: "queue", label: "SQS queue", help: "A message in this queue prompts Core to check the provider for new or updated files.", ref: "queues", when: (v) => v.trigger === "SQS" },
-      ...authFields(() => true),
+      ...authFields(
+        () => true,
+        (v) => v.source === "HTTP" || v.source === "GitHub",
+      ),
     ],
   },
   lookups: {
@@ -342,10 +396,22 @@ export function trustStore(item: Entry): Entry {
 }
 export const yes = (on?: boolean) => (on ? "Yes" : "No");
 export const protocols = { dot: "DoT", doh: "DoH", tcp: "TCP", udp: "UDP" };
-function providerSourceFields(p: FeedProviderDef, c: Record<string, string>): Values {
+function providerSourceFields(p: FeedProviderDef, c: Record<string, string | number | undefined>): Values {
   if (p.preset) return { preset: (p.preset as { id: string }).id };
-  if (p.module === "github") return { repo: `${c.owner}/${c.repo}`, branch: c.branch || "main" };
-  return { url: c.url ?? "" };
+  if (p.module === "github") return { repo: `${c.owner}/${c.repo}`, branch: String(c.branch || "main") };
+  if (p.module === "emerging_threats") {
+    return {
+      suricataVersion: String(c.suricata_version || "8.0.7"),
+      ...(c.base_url ? { baseUrl: String(c.base_url) } : {}),
+    };
+  }
+  if (p.module === "alphamountain_threat_1000") {
+    return {
+      minRiskScore: String(c.min_risk_score ?? "7.0"),
+      ...(c.url ? { feedUrl: String(c.url) } : {}),
+    };
+  }
+  return { url: String(c.url ?? "") };
 }
 
 function providerTriggerFields(trigger: FeedProviderDef["trigger"]): Values {
@@ -362,9 +428,9 @@ export function initialCatalog(
   const queue = required(SQS_QUEUES[0], "demo queue");
   return {
     providers: providers.map((p) => {
-      const c = p.config as Record<string, string>;
+      const c = p.config as Record<string, string | number | undefined>;
       return entry(required(p.id, "provider ID"), required(p.name, "provider name"), {
-        source: p.module === "github" ? "GitHub" : "HTTP",
+        source: providerSourceLabel(p.module),
         enabled: yes(p.enabled),
         ...providerSourceFields(p, c),
         pattern: p.files?.length ? p.files.map((f) => f.match) : ["*.txt"],

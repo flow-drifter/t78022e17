@@ -2,7 +2,7 @@
 // Only keys in the draft are explicit. An explicit value may equal its baseline.
 import { ownedOf, viewOf } from "../src/test/net-model";
 import type { ResolvedView } from "../src/api/types";
-import { lookupModules, protocols, yes, type Area, type Values, type Entry, type DnsRule } from "./catalog";
+import { lookupModules, protocols, providerModuleFor, yes, type Area, type Values, type Entry, type DnsRule } from "./catalog";
 import fixtures from "virtual:review-data";
 
 type Preset = { id: string; title: string; provider?: { module: string } };
@@ -13,7 +13,7 @@ export function presetLabel(page: Area, v: Values) {
 // The table knows the resource type before an editor has a source or module.
 const presetSources = {
   lookups: (v: Values) => lookupModules.find((m) => m.id === v.module)?.presets ?? [],
-  providers: (v: Values) => feeds.filter((f) => f.provider?.module === (v.source === "GitHub" ? "github" : "http")),
+  providers: (v: Values) => feeds.filter((f) => f.provider?.module === providerModuleFor(v.source)),
   upstreams: () => fixtures["/upstream-presets"] as Preset[],
   groups: () => fixtures["/upstream-group-presets"] as Preset[],
 };
@@ -125,13 +125,19 @@ function applyProviderLayer(
   fields: FieldWriter,
 ) {
   baseline.auth = "Bearer token";
-  const github = v.source === "GitHub";
-  const view = resolve("/download-modules/" + (github ? "github" : "http") + "/resolve", "POST", { preset });
-  fields(view, github ? { repo: "config.repo", branch: "config.branch" } : { url: "config.url" });
-  if (github) {
+  const mod = providerModuleFor(v.source);
+  const view = resolve("/download-modules/" + mod + "/resolve", "POST", { preset });
+  if (mod === "github") {
+    fields(view, { repo: "config.repo", branch: "config.branch" });
     if (!baseline.branch) sources.branch = "Repository default";
     const config = (view.inherited as { config: { owner?: string } }).config;
     if (config.owner) baseline.repo = config.owner + "/" + String(baseline.repo);
+  } else if (mod === "emerging_threats") {
+    fields(view, { suricataVersion: "config.suricata_version", baseUrl: "config.base_url" });
+  } else if (mod === "alphamountain_threat_1000") {
+    fields(view, { minRiskScore: "config.min_risk_score", feedUrl: "config.url" });
+  } else {
+    fields(view, { url: "config.url" });
   }
   fields(view, { trigger: "trigger.kind" });
   const trigger = (view.inherited as { trigger?: { cron?: string } }).trigger;

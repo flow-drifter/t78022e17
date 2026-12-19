@@ -42,6 +42,7 @@ picket-provider-sdk.workspace = true
 picket-download.workspace = true
 # the built-in modules (`modules::download`, `modules::lookup`)
 picket-download-alphamountain.workspace = true
+picket-download-emerging-threats.workspace = true
 picket-download-github.workspace = true
 picket-download-http.workspace = true
 picket-download-misp.workspace = true

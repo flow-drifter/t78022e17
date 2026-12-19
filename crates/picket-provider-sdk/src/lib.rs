@@ -3,8 +3,8 @@
 //! Picket crate (`deny.toml` enforces it for the built-in modules under `providers/`).
 //!
 //! - [`download`]: [`download::DownloadModule`], its check context [`download::Ctx`] (HTTP
-//!   client, staging, cooldowns, light-lane waits) and the helpers modules share: conditional
-//!   requests, date lines, `files` globs.
+//!   client, staging, cooldowns, light-lane waits) and the helpers modules share: streaming
+//!   archive readers ([`download::archive`]), conditional requests, date lines, `files` globs.
 //! - [`lookup`]: [`lookup::LookupModule`] and [`lookup::LookupCtx`] (HTTP client, DNS server
 //!   client, per-provider state, clock).
 //! - Shared: [`secrets`] (`${secret:name}` references), [`Clock`], [`Category`], module ids,

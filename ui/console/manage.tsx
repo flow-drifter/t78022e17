@@ -367,6 +367,34 @@ function validateProviderSave(values: Values, draft: Values) {
     }
     return;
   }
+  if (draft.source === "Emerging Threats Open") {
+    const version = String(draft.suricataVersion ?? "").trim();
+    if (!/^\d+(?:\.\d+){1,3}$/.test(version)) {
+      throw Error("Enter a dotted numeric Suricata version (for example, 8.0.7).");
+    }
+    const base = String(draft.baseUrl ?? "").trim();
+    if (base) {
+      const url = URL.parse(base);
+      if (!url || url.protocol !== "https:" || url.username || url.password || url.search || url.hash) {
+        throw Error("Enter an HTTPS mirror base URL without credentials, query or fragment.");
+      }
+    }
+    return;
+  }
+  if (draft.source === "alphaMountain") {
+    const score = Number(draft.minRiskScore);
+    if (!Number.isFinite(score) || score < 0 || score > 10) {
+      throw Error("Enter a minimum risk score between 0 and 10.");
+    }
+    const feedUrl = String(draft.feedUrl ?? "").trim();
+    if (feedUrl) {
+      const url = URL.parse(feedUrl);
+      if (!url || url.protocol !== "https:" || url.username || url.password) {
+        throw Error("Enter an HTTPS CSV URL without credentials.");
+      }
+    }
+    return;
+  }
   if (!/^[^/\s]+\/[^/\s]+$/.test(String(draft.repo))) {
     throw Error("Enter a GitHub repository as owner/repository.");
   }

@@ -603,8 +603,9 @@ export function FeedSettings({ feed, ctx, cancelNew }: { feed?: Feed; ctx: Detai
   const [provider, setProvider] = useState(feed?.provider ?? "");
   const [file, setFile] = useState(feed?.file ?? "");
   const source = ctx.data.providers.find((p) => p.id === provider);
-  const repository = source?.values.source === "GitHub";
-  const path = repository ? file.trim() : "response";
+  const repository = !!source && (source.values.source === "GitHub" || source.values.source === "Emerging Threats Open");
+  const fixedFile = source?.values.source === "alphaMountain" ? "community-threat-1000" : "response";
+  const path = repository ? file.trim() : fixedFile;
   const detected = source && ctx.demo.detectedFormat(source, path);
   const resolved = feed?.format ?? detected ?? choice ?? (!provider ? "adblock" : undefined);
   const format = resolved ?? "adblock";
@@ -636,7 +637,7 @@ export function FeedSettings({ feed, ctx, cancelNew }: { feed?: Feed; ctx: Detai
         ...changes,
         id,
         provider: provider || null,
-        file: provider ? file.trim() || "response" : null,
+        file: provider ? file.trim() || fixedFile : null,
         format,
       });
     }

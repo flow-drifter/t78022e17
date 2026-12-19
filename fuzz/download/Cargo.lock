@@ -522,30 +522,7 @@ name = "picket-download-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
- "picket-download-http",
-]
-
-[[package]]
-name = "picket-download-http"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "blake3",
- "bytes",
- "flate2",
- "hex",
- "http",
- "jiff",
  "picket-provider-sdk",
- "regex",
- "schemars",
- "serde",
- "serde_json",
- "sha2",
- "tokio",
- "tokio-util",
- "url",
 ]
 
 [[package]]
