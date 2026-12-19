@@ -362,7 +362,7 @@ impl SyncStageWriter {
             .file
             .take()
             .ok_or_else(|| std::io::Error::other("the staged file is closed"))?;
-        let f = f.into_inner().map_err(|e| e.into_error())?;
+        let f = f.into_inner().map_err(std::io::IntoInnerError::into_error)?;
         f.sync_all()?;
         drop(f);
         let path = std::mem::take(&mut self.path);

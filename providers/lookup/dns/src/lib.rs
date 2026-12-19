@@ -53,6 +53,7 @@ use picket_provider_sdk::lookup::{
 };
 
 pub use config::{Config, PLAIN_DNS_WARNING, RawConfig};
+use std::sync::PoisonError;
 
 /// The module id.
 pub const ID: &str = "dns";
@@ -76,7 +77,7 @@ impl ServerHealth {
     /// Server indexes in the order to try: those not skipped, in config order, then the skipped
     /// ones, in config order (tried only when every other one failed).
     pub fn order(&self, n: usize, now: Instant) -> Vec<usize> {
-        let mut g = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         g.resize(n, None);
         let skipped = |i: usize| g.get(i).copied().flatten().is_some_and(|until| now < until);
         let mut out: Vec<usize> = (0..n).filter(|&i| !skipped(i)).collect();
@@ -85,14 +86,14 @@ impl ServerHealth {
     }
 
     pub fn failed(&self, i: usize, now: Instant) {
-        let mut g = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(slot) = g.get_mut(i) {
             *slot = Some(now + SKIP_FAILED);
         }
     }
 
     pub fn ok(&self, i: usize) {
-        let mut g = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(slot) = g.get_mut(i) {
             *slot = None;
         }

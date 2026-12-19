@@ -135,7 +135,7 @@ function asReferencesInWords(text: string): string {
 export function withoutSecretSyntax(text: string): string;
 export function withoutSecretSyntax(text: string | undefined): string | undefined;
 export function withoutSecretSyntax(text: string | undefined): string | undefined {
-  if (text === undefined || !text.includes("${secret")) return text;
+  if (!text?.includes("${secret")) return text;
   return asReferencesInWords(text.replace(/(?:values )?may reference secrets as `\$\{secret:[^`]*\}`/gi, "may use stored secrets"))
     .replace(/`\$\{secret:[^`]*\}`\s+references?/g, "stored secrets")
     .replace(/a\s+`\$\{secret:[^`]*\}`\s+reference/g, "a stored secret")

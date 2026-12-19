@@ -65,6 +65,7 @@ use crate::logs::record::Rec;
 use crate::state::{AppState, SharedState};
 // Changes to the queues, for the coalesced `dnssec_queued` UI event (api.md §7).
 use crate::web::events::DnssecQueuedEvent as QueueChanges;
+use std::sync::PoisonError;
 
 /// The most items one turn takes.
 const TURN_ITEMS: usize = 64;
@@ -212,7 +213,11 @@ impl Dnssec {
 /// Starts the DNSSEC and cross-check loops.
 pub fn start(state: &SharedState, opts: &crate::modules::download::client::HttpOptions) {
     {
-        let mut g = state.dnssec.resolver.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = state
+            .dnssec
+            .resolver
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if g.is_none() {
             *g = Some(Arc::new(resolver::GroupResolver::new(Arc::downgrade(state))));
         }

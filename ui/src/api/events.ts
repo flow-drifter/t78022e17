@@ -381,11 +381,13 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
       }
       // Each listed run's feed's runs and entries; every feed's status, checks and schedule (a
       // check changes them without a run); every feed's views when the event lists only some.
-      stale.push({ queryKey: ["feeds"], predicate: (q) => feedRunsChanged(q.queryKey, runs, truncated) });
-      // Not a backtest: it replays history only when Run asks (core computes each in full, and a
-      // provider's multi-feed ingest sends run events for as long as it lasts), so Run stays
-      // usable meanwhile.
-      stale.push({ queryKey: ["feed-providers"], predicate: (q) => q.queryKey[2] !== "backtest" });
+      stale.push(
+        { queryKey: ["feeds"], predicate: (q) => feedRunsChanged(q.queryKey, runs, truncated) },
+        // Not a backtest: it replays history only when Run asks (core computes each in full, and a
+        // provider's multi-feed ingest sends run events for as long as it lasts), so Run stays
+        // usable meanwhile.
+        { queryKey: ["feed-providers"], predicate: (q) => q.queryKey[2] !== "backtest" },
+      );
       inv(qk.review);
       inv(qk.config("feeds"));
       inv(qk.config("feed-providers"));

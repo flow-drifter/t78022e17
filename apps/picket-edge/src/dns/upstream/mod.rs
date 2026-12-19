@@ -76,6 +76,7 @@ use picket_wire::{AnswerLimits, Invalid, ScrubbedAnswer, SentQuery, WireName};
 use super::trace::Trace;
 use crate::conditions::Conditions;
 use crate::metrics::{Metrics, UpstreamCounters};
+use std::sync::PoisonError;
 use transport::{Endpoint, Transport, TxError};
 
 /// Most upstreams and groups read from a config (README §2 Bounded).
@@ -146,7 +147,7 @@ impl RttStats {
         let old = self.ewma_us.load(Relaxed);
         let new = if old == 0 { us } else { (old * 7 + us) / 8 };
         self.ewma_us.store(new.max(1), Relaxed);
-        let mut g = self.samples.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.samples.lock().unwrap_or_else(PoisonError::into_inner);
         if g.0.len() == RTT_SAMPLES {
             g.0.pop_front();
         }
@@ -198,7 +199,7 @@ impl Breaker {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, BreakerState> {
-        self.0.lock().unwrap_or_else(|p| p.into_inner())
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Healthy (edge.md §6 Health: `upstream_down`, `status`): closed. An open breaker whose time
@@ -527,7 +528,7 @@ impl UpstreamPool {
             }
         }
         let mut groups = HashMap::new();
-        let mut gens = self.gens.lock().unwrap_or_else(|p| p.into_inner());
+        let mut gens = self.gens.lock().unwrap_or_else(PoisonError::into_inner);
         let mut next_gens = HashMap::new();
         let mut routed = 0usize;
         for (gid, g) in &cfg.upstream_groups {
@@ -591,7 +592,7 @@ impl UpstreamPool {
         self.groups.store(Arc::new(groups));
         // Groups that are gone hold no condition.
         let gone: Vec<String> = {
-            let mut d = self.down_since.lock().unwrap_or_else(|p| p.into_inner());
+            let mut d = self.down_since.lock().unwrap_or_else(PoisonError::into_inner);
             let groups = self.groups.load();
             let gone: Vec<String> = d.keys().filter(|g| !groups.contains_key(*g)).cloned().collect();
             d.retain(|g, _| groups.contains_key(g));
@@ -713,7 +714,7 @@ impl UpstreamPool {
         let mut set = vec![];
         let mut clear = vec![];
         {
-            let mut d = self.down_since.lock().unwrap_or_else(|p| p.into_inner());
+            let mut d = self.down_since.lock().unwrap_or_else(PoisonError::into_inner);
             for (id, g) in groups.iter() {
                 let down = g.upstreams.iter().all(|u| !u.healthy());
                 if down {

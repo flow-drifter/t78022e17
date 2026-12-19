@@ -1135,8 +1135,8 @@ try {
   await row("HaGeZi Light overlaps");
   assert.match(await panel.innerText(), /Block rule/);
   assert.match(await panel.innerText(), /Also listed in/);
-  assert.match(await panel.innerText(), /time.apple.com/);
-  assert.match(await panel.innerText(), /ocsp.digicert.com/);
+  assert.match(await panel.innerText(), /time\.apple\.com/);
+  assert.match(await panel.innerText(), /ocsp\.digicert\.com/);
   await nav("Settings");
   await btn("Reset Privacy to default");
   await save();

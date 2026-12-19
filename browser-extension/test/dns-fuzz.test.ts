@@ -941,7 +941,7 @@ describe('DoH replies at the input boundaries (seeded random)', () => {
         (c) => showBytes(c.bytes),
         (c) => {
           const { query, bytes } = c;
-          expect(bytes.length).toBe(c.size);
+          expect(bytes).toHaveLength(c.size);
           expect(parseReply(bytes, query)).toEqual(c.expected);
           // A well-formed reply is read to its last byte, so one byte short or one record more is truncated.
           expectDnsError(bytes.subarray(0, bytes.length - 1), query, 'truncated message');

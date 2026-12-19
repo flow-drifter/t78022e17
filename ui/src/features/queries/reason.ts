@@ -29,7 +29,7 @@ const STAGE: Record<string, string> = {
 
 /** What a stage looked at, in words. */
 export function stageText(stage: string | undefined): string {
-  return STAGE[stage ?? ""] ?? (stage ? `the ${stage.replace(/_/g, " ")} stage` : "the query");
+  return STAGE[stage ?? ""] ?? (stage ? `the ${stage.replaceAll("_", " ")} stage` : "the query");
 }
 
 export interface ReasonWords {
@@ -54,7 +54,8 @@ export function reasonWords(decision: string | undefined, reason: unknown, profi
     if (decision === "servfail") return { short: "No answer", sentence: "No answer could be produced, so the device got SERVFAIL." };
     return { short: "Not reported", sentence: "The edge did not report what decided this query." };
   }
-  const where = r.stage && r.stage !== "query" ? ` It matched ${stageText(r.stage)}${r.value ? ` (${r.value})` : ""}, not the name asked for.` : "";
+  const value = r.value ? ` (${r.value})` : "";
+  const where = r.stage && r.stage !== "query" ? ` It matched ${stageText(r.stage)}${value}, not the name asked for.` : "";
   const key = r.key ? ` on the entry ${r.key}` : "";
   if (r.kind === "temp_allow" || r.allow_id) {
     return {

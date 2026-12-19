@@ -49,6 +49,7 @@ use super::runtime::ListenerSpec;
 use crate::controller::webhook::{self, WebhookConfig};
 use crate::edge::Edge;
 use crate::state::RetainedDns;
+use std::sync::PoisonError;
 
 /// Most retained plain DNS listeners kept simultaneously across repeated unconfirmed port moves.
 /// Listeners serving confirmed redirects or acting as failed-bind fallbacks are never evicted.
@@ -185,7 +186,7 @@ impl BufPool {
     pub fn take(&self) -> Vec<u8> {
         self.free
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .pop()
             .unwrap_or_else(|| Vec::with_capacity(Self::KEEP))
     }
@@ -196,7 +197,7 @@ impl BufPool {
             return;
         }
         b.clear();
-        let mut g = self.free.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.free.lock().unwrap_or_else(PoisonError::into_inner);
         if g.len() < self.max {
             g.push(b);
         }
@@ -311,7 +312,11 @@ pub struct SelfTestMark<'a>(&'a ListenerManager);
 impl Drop for SelfTestMark<'_> {
     fn drop(&mut self) {
         self.0.self_test_port.store(0, Relaxed);
-        *self.0.self_test_src.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        *self
+            .0
+            .self_test_src
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
     }
 }
 
@@ -342,9 +347,7 @@ impl ListenerManager {
     }
 
     fn lock_retained(&self) -> std::sync::MutexGuard<'_, RetainedState> {
-        self.retained
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.retained.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Seeds held redirect targets and retained plain DNS listeners loaded from `state.json`
@@ -590,7 +593,7 @@ impl ListenerManager {
 
     /// Registers `src` as the test query's source until the mark drops.
     pub fn mark_self_test(&self, src: SocketAddr) -> SelfTestMark<'_> {
-        *self.self_test_src.lock().unwrap_or_else(|p| p.into_inner()) =
+        *self.self_test_src.lock().unwrap_or_else(PoisonError::into_inner) =
             Some(SocketAddr::new(src.ip().to_canonical(), src.port()));
         self.self_test_port.store(src.port(), Relaxed);
         SelfTestMark(self)
@@ -602,7 +605,7 @@ impl ListenerManager {
         let port = self.self_test_port.load(Relaxed);
         port != 0
             && from.port() == port
-            && *self.self_test_src.lock().unwrap_or_else(|p| p.into_inner())
+            && *self.self_test_src.lock().unwrap_or_else(PoisonError::into_inner)
                 == Some(SocketAddr::new(from.ip().to_canonical(), port))
     }
 

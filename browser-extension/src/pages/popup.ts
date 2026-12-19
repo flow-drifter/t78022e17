@@ -6,11 +6,19 @@
 // edge's clock (this device's plus the skew the background learnt), and listed again once one
 // runs out: this device's own clock may be off by any amount.
 
-import { describeError, DURATIONS, OUTCOME_UNKNOWN, type ApiError } from '../shared/api';
+import { describeError, DURATIONS, OUTCOME_UNKNOWN, type AllowView, type ApiError } from '../shared/api';
 import { send, type AllowList, type NewAllow, type State, type TabBlock } from '../shared/messages';
 import { DETECTION_ON_AFTER_RESTART } from '../shared/permissions';
 import { coreExtensionPage } from '../shared/settings';
 import { byId, clockTime, h, setText, span } from './dom';
+
+/** An active allow as the list shows it: the IP or name, and whether subdomains are included. */
+function allowLabel(a: AllowView): string {
+  if (a.kind === 'ip') {
+    return `${a.target} (IP)`;
+  }
+  return a.subdomains === true ? `${a.target} and subdomains` : a.target;
+}
 
 export interface PopupEnv {
   activeTabId(): Promise<number | null>;
@@ -43,7 +51,8 @@ export function blockSummary(b: TabBlock): string {
     return 'firewall';
   }
   if (b.lookup !== undefined) {
-    return `lookup ${b.lookup}${b.verdict === undefined ? '' : ` (${b.verdict})`}`;
+    const verdict = b.verdict === undefined ? '' : ` (${b.verdict})`;
+    return `lookup ${b.lookup}${verdict}`;
   }
   return b.bundle === undefined ? 'blocked' : `bundle ${b.bundle}`;
 }
@@ -138,7 +147,7 @@ export async function startPopup(env: PopupEnv = defaultEnv()): Promise<void> {
           }
         })();
       });
-      const label = a.kind === 'ip' ? `${a.target} (IP)` : a.subdomains === true ? `${a.target} and subdomains` : a.target;
+      const label = allowLabel(a);
       allowsList.append(
         h('li', {}, h('div', { class: 'row' }, h('span', { class: 'target', text: label }), end), left, err),
       );
@@ -253,12 +262,12 @@ export async function startPopup(env: PopupEnv = defaultEnv()): Promise<void> {
     const row = host === undefined ? undefined : rows.get(host);
     // An error status changed nothing (all or nothing); a 200 missing an allow did change the
     // rest; a lost reply may have changed everything asked for.
-    const outcome =
-      e.outcomeUnknown === true
-        ? `${OUTCOME_UNKNOWN} Check the active temporary allows below.`
-        : e.kind === 'not_applied'
-          ? ''
-          : 'Nothing was changed.';
+    let outcome = 'Nothing was changed.';
+    if (e.outcomeUnknown === true) {
+      outcome = `${OUTCOME_UNKNOWN} Check the active temporary allows below.`;
+    } else if (e.kind === 'not_applied') {
+      outcome = '';
+    }
     if (row !== undefined) {
       row.err.hidden = false;
       setText(row.err, describeError(e));

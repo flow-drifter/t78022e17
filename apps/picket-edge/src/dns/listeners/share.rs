@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::dns::profiles::DeviceKey;
 use crate::edge::Edge;
+use std::sync::PoisonError;
 
 /// Connections one source may hold across the stream listeners.
 pub const PER_SOURCE_CONNECTIONS: u32 = 32;
@@ -64,7 +65,7 @@ impl SourceShares {
     fn shard(&self, k: &DeviceKey) -> std::sync::MutexGuard<'_, HashMap<DeviceKey, Usage>> {
         self.shards[usize::try_from(self.hasher.hash_one(k) % SHARDS as u64).unwrap_or(0)]
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Takes one connection of `key`'s share, or `None` when it is used up.

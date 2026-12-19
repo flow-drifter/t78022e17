@@ -1625,133 +1625,6 @@ fn lines_append_schema(c: &mut Components) -> Value {
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// [`key_page`]'s cursor names the last key after a marker: a page ending at the empty key
-    /// continues past it; a cursor given before the marker still reads as its key.
-    #[tokio::test]
-    async fn key_pages_past_an_empty_key() {
-        let entries: std::collections::BTreeMap<String, u8> =
-            [(String::new(), 0), ("a.txt".into(), 1), ("b".into(), 2)].into();
-        let page = |cursor: Option<String>| {
-            let entries = &entries;
-            async move {
-                let q = PageQuery {
-                    cursor,
-                    limit: Some(1),
-                };
-                key_page(entries, &KeyPage::of(&q).unwrap(), |v| std::future::ready(Ok(*v)))
-                    .await
-                    .unwrap()
-            }
-        };
-        let p1 = page(None).await;
-        assert_eq!(p1.items, [0]);
-        let c1 = p1.next_cursor.unwrap();
-        assert_ne!(c1, "", "differs from no cursor");
-        let p2 = page(Some(c1)).await;
-        assert_eq!(p2.items, [1]);
-        let p3 = page(p2.next_cursor).await;
-        assert_eq!((p3.items, p3.next_cursor), (vec![2], None));
-        let old = page(Some(encode_cursor("a.txt"))).await;
-        assert_eq!(old.items, [2], "a cursor without the marker is the key");
-        assert!(cursor_key("!!").is_err());
-    }
-
-    #[test]
-    fn utf8_chunks_and_escaping() {
-        let (s, rest) = utf8_lossy_prefix("aé".as_bytes().split_at(2).0);
-        assert_eq!(s, "a");
-        assert_eq!(rest, vec![0xc3]);
-        let (s, rest) = utf8_lossy_prefix(b"a\xffb");
-        assert_eq!(s, "a\u{fffd}b");
-        assert!(rest.is_empty());
-        assert_eq!(escape_json("a\"b\\c\nd\u{1}"), "a\\\"b\\\\c\\nd\\u0001");
-    }
-
-    #[test]
-    fn a_feeds_hits_are_its_own_series_only() {
-        // core.md §6 `feed_hits{feed, role}`: a feed's 24 h hits sum its own two series within
-        // the window, never another feed's (one whose id it starts with included), nor another
-        // series carrying its label.
-        let d = tempfile::tempdir().unwrap();
-        let opts = crate::db::DbOptions::metrics(d.path());
-        crate::db::schema::create_fresh(&opts, &crate::db::schema::METRICS).unwrap();
-        let c = crate::db::open_connection(&opts, 1024).unwrap();
-        let since = 1_000_000;
-        let series = |name: &str, feed: &str, role: &str, points: &[(i64, f64)]| {
-            let l = crate::metrics::labels("", &[("feed", feed), ("role", role)]);
-            c.execute(
-                "INSERT INTO series(name, labels_json) VALUES (?1, ?2)",
-                rusqlite::params![name, serde_json::to_string(&l).unwrap()],
-            )
-            .unwrap();
-            let id = c.last_insert_rowid();
-            for (ts, v) in points {
-                c.execute(
-                    "INSERT INTO points(series_id, ts, value) VALUES (?1, ?2, ?3)",
-                    rusqlite::params![id, ts, v],
-                )
-                .unwrap();
-            }
-        };
-        series(
-            "feed_hits",
-            "a\"b",
-            "decisive",
-            &[(since - 1, 7.0), (since, 1.0), (since + 5, 2.0)],
-        );
-        series("feed_hits", "a\"b", "also_matched", &[(since + 1, 1.0)]);
-        series("feed_hits", "a", "decisive", &[(since + 1, 5.0)]);
-        series("trial_would_block", "a\"b", "decisive", &[(since + 1, 9.0)]);
-        let h = hits_in(&c, "a\"b", since).unwrap();
-        assert_eq!((h.decisive, h.also_matched), (3.0, 1.0));
-        let h = hits_in(&c, "a", since).unwrap();
-        assert_eq!((h.decisive, h.also_matched), (5.0, 0.0));
-        let h = hits_in(&c, "none", since).unwrap();
-        assert_eq!((h.decisive, h.also_matched), (0.0, 0.0));
-    }
-
-    /// The export's JSON answer is a feed export or a MISP file export, each branch requiring its
-    /// own fields; the imports still read `FeedExport` alone.
-    #[test]
-    fn export_response_describes_both_json_shapes() {
-        let d = crate::web::openapi::document();
-        let op =
-            |path: &str, method: &str| &d["paths"][format!("{}{path}", crate::web::openapi::PREFIX)][method];
-        let json = |at: &serde_json::Value| at["content"]["application/json"]["schema"].clone();
-        let export = json(&op("/feeds/{id}/export", "get")["responses"]["200"]);
-        let branches = export["oneOf"].as_array().expect("oneOf");
-        assert_eq!(branches.len(), 2, "{export}");
-        assert_eq!(branches[0]["allOf"][0]["$ref"], "#/components/schemas/FeedExport");
-        assert_eq!(
-            branches[0]["allOf"][1]["required"],
-            serde_json::json!(["picket_feed_export"])
-        );
-        assert_eq!(branches[1]["$ref"], "#/components/schemas/MispFeedExport");
-        let misp = &d["components"]["schemas"]["MispFeedExport"];
-        for f in ["name", "type", "picket_feed", "list", "picket_first_seen"] {
-            assert!(misp["properties"][f].is_object(), "{f}");
-            assert!(
-                misp["required"]
-                    .as_array()
-                    .unwrap()
-                    .contains(&serde_json::json!(f)),
-                "{f}"
-            );
-        }
-        let feed_export = serde_json::json!({"$ref": "#/components/schemas/FeedExport"});
-        assert_eq!(json(&op("/feeds/import", "post")["requestBody"]), feed_export);
-        assert_eq!(
-            json(&op("/feeds/{id}/import", "post")["requestBody"]),
-            feed_export
-        );
-        assert!(d["components"]["schemas"]["FeedExport"].get("required").is_none());
-    }
-}
-
 // ---------------------------------------------------------------------------------------------
 // Feed providers (providers.md §2–§3, feed-scheduling.md, core.md §12 Feed providers)
 
@@ -2818,5 +2691,132 @@ fn import_error(e: manual::SaveError) -> ApiError {
             ApiError::new(StatusCode::CONFLICT, "conflict", current)
         }
         e => save_error(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [`key_page`]'s cursor names the last key after a marker: a page ending at the empty key
+    /// continues past it; a cursor given before the marker still reads as its key.
+    #[tokio::test]
+    async fn key_pages_past_an_empty_key() {
+        let entries: std::collections::BTreeMap<String, u8> =
+            [(String::new(), 0), ("a.txt".into(), 1), ("b".into(), 2)].into();
+        let page = |cursor: Option<String>| {
+            let entries = &entries;
+            async move {
+                let q = PageQuery {
+                    cursor,
+                    limit: Some(1),
+                };
+                key_page(entries, &KeyPage::of(&q).unwrap(), |v| std::future::ready(Ok(*v)))
+                    .await
+                    .unwrap()
+            }
+        };
+        let p1 = page(None).await;
+        assert_eq!(p1.items, [0]);
+        let c1 = p1.next_cursor.unwrap();
+        assert_ne!(c1, "", "differs from no cursor");
+        let p2 = page(Some(c1)).await;
+        assert_eq!(p2.items, [1]);
+        let p3 = page(p2.next_cursor).await;
+        assert_eq!((p3.items, p3.next_cursor), (vec![2], None));
+        let old = page(Some(encode_cursor("a.txt"))).await;
+        assert_eq!(old.items, [2], "a cursor without the marker is the key");
+        assert!(cursor_key("!!").is_err());
+    }
+
+    #[test]
+    fn utf8_chunks_and_escaping() {
+        let (s, rest) = utf8_lossy_prefix("aé".as_bytes().split_at(2).0);
+        assert_eq!(s, "a");
+        assert_eq!(rest, vec![0xc3]);
+        let (s, rest) = utf8_lossy_prefix(b"a\xffb");
+        assert_eq!(s, "a\u{fffd}b");
+        assert!(rest.is_empty());
+        assert_eq!(escape_json("a\"b\\c\nd\u{1}"), "a\\\"b\\\\c\\nd\\u0001");
+    }
+
+    #[test]
+    fn a_feeds_hits_are_its_own_series_only() {
+        // core.md §6 `feed_hits{feed, role}`: a feed's 24 h hits sum its own two series within
+        // the window, never another feed's (one whose id it starts with included), nor another
+        // series carrying its label.
+        let d = tempfile::tempdir().unwrap();
+        let opts = crate::db::DbOptions::metrics(d.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::METRICS).unwrap();
+        let c = crate::db::open_connection(&opts, 1024).unwrap();
+        let since = 1_000_000;
+        let series = |name: &str, feed: &str, role: &str, points: &[(i64, f64)]| {
+            let l = crate::metrics::labels("", &[("feed", feed), ("role", role)]);
+            c.execute(
+                "INSERT INTO series(name, labels_json) VALUES (?1, ?2)",
+                rusqlite::params![name, serde_json::to_string(&l).unwrap()],
+            )
+            .unwrap();
+            let id = c.last_insert_rowid();
+            for (ts, v) in points {
+                c.execute(
+                    "INSERT INTO points(series_id, ts, value) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![id, ts, v],
+                )
+                .unwrap();
+            }
+        };
+        series(
+            "feed_hits",
+            "a\"b",
+            "decisive",
+            &[(since - 1, 7.0), (since, 1.0), (since + 5, 2.0)],
+        );
+        series("feed_hits", "a\"b", "also_matched", &[(since + 1, 1.0)]);
+        series("feed_hits", "a", "decisive", &[(since + 1, 5.0)]);
+        series("trial_would_block", "a\"b", "decisive", &[(since + 1, 9.0)]);
+        let h = hits_in(&c, "a\"b", since).unwrap();
+        assert_eq!((h.decisive, h.also_matched), (3.0, 1.0));
+        let h = hits_in(&c, "a", since).unwrap();
+        assert_eq!((h.decisive, h.also_matched), (5.0, 0.0));
+        let h = hits_in(&c, "none", since).unwrap();
+        assert_eq!((h.decisive, h.also_matched), (0.0, 0.0));
+    }
+
+    /// The export's JSON answer is a feed export or a MISP file export, each branch requiring its
+    /// own fields; the imports still read `FeedExport` alone.
+    #[test]
+    fn export_response_describes_both_json_shapes() {
+        let d = crate::web::openapi::document();
+        let op =
+            |path: &str, method: &str| &d["paths"][format!("{}{path}", crate::web::openapi::PREFIX)][method];
+        let json = |at: &serde_json::Value| at["content"]["application/json"]["schema"].clone();
+        let export = json(&op("/feeds/{id}/export", "get")["responses"]["200"]);
+        let branches = export["oneOf"].as_array().expect("oneOf");
+        assert_eq!(branches.len(), 2, "{export}");
+        assert_eq!(branches[0]["allOf"][0]["$ref"], "#/components/schemas/FeedExport");
+        assert_eq!(
+            branches[0]["allOf"][1]["required"],
+            serde_json::json!(["picket_feed_export"])
+        );
+        assert_eq!(branches[1]["$ref"], "#/components/schemas/MispFeedExport");
+        let misp = &d["components"]["schemas"]["MispFeedExport"];
+        for f in ["name", "type", "picket_feed", "list", "picket_first_seen"] {
+            assert!(misp["properties"][f].is_object(), "{f}");
+            assert!(
+                misp["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&serde_json::json!(f)),
+                "{f}"
+            );
+        }
+        let feed_export = serde_json::json!({"$ref": "#/components/schemas/FeedExport"});
+        assert_eq!(json(&op("/feeds/import", "post")["requestBody"]), feed_export);
+        assert_eq!(
+            json(&op("/feeds/{id}/import", "post")["requestBody"]),
+            feed_export
+        );
+        assert!(d["components"]["schemas"]["FeedExport"].get("required").is_none());
     }
 }

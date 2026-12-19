@@ -121,7 +121,8 @@ function enc(v: string): string {
 function extraText(b: RecentBlock): string {
   const t: string[] = [];
   if (b.rule.bundle !== undefined) {
-    t.push(`bundle=${enc(b.rule.bundle)}${b.rule.head === undefined ? '' : `@${enc(b.rule.head)}`}`);
+    const head = b.rule.head === undefined ? '' : `@${enc(b.rule.head)}`;
+    t.push(`bundle=${enc(b.rule.bundle)}${head}`);
   }
   if (b.rule.lookup !== undefined) {
     t.push(`lookup=${enc(b.rule.lookup)}`);

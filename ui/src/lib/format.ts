@@ -28,9 +28,12 @@ export function formatSeconds(s: number | null | undefined): string {
   return `${(s / 86400).toFixed(abs < 10 * 86400 ? 1 : 0)} d`;
 }
 
-export function parseTime(t: string | number | null | undefined): Date | null {
+/** A time as core sends it: RFC 3339 text, Unix seconds or milliseconds, or none. */
+export type TimeInput = string | number | null | undefined;
+
+export function parseTime(t: TimeInput): Date | null {
   if (t === null || t === undefined || t === "") return null;
-  const d = typeof t === "number" ? new Date(t < 1e12 ? t * 1000 : t) : new Date(t);
+  const d = new Date(typeof t === "number" && t < 1e12 ? t * 1000 : t);
   return Number.isNaN(d.getTime()) ? null : d;
 }
 
@@ -44,10 +47,11 @@ export function timeOrder(a: string | null | undefined, b: string | null | undef
   const ms = Date.parse(x) - Date.parse(y);
   if (ms !== 0 && !Number.isNaN(ms)) return Math.sign(ms);
   const frac = (t: string) => (/\.(\d+)/.exec(t)?.[1] ?? "").padEnd(9, "0");
-  return frac(x) < frac(y) ? -1 : frac(x) > frac(y) ? 1 : 0;
+  const [fa, fb] = [frac(x), frac(y)];
+  return Number(fa > fb) - Number(fa < fb);
 }
 
-export function formatTime(t: string | number | null | undefined): string {
+export function formatTime(t: TimeInput): string {
   const d = parseTime(t);
   if (!d) return "—";
   return d.toLocaleString(undefined, {
@@ -60,7 +64,7 @@ export function formatTime(t: string | number | null | undefined): string {
   });
 }
 
-export function formatRelative(t: string | number | null | undefined, now = Date.now()): string {
+export function formatRelative(t: TimeInput, now = Date.now()): string {
   const d = parseTime(t);
   if (!d) return "—";
   const diff = (d.getTime() - now) / 1000;

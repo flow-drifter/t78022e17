@@ -25,6 +25,7 @@ use picket_api::time::Timestamp;
 
 use crate::fsutil::{self, WriteOpts};
 use crate::logs::{LogProducer, placeholder_header};
+use std::sync::PoisonError;
 
 const MAX_FILE: u64 = 16 << 20;
 /// Most allows kept (50 per device by default; a bounded total over all devices).
@@ -221,7 +222,7 @@ impl AllowsStore {
         via: &str,
         hold: bool,
     ) -> Result<(Vec<StoredAllow>, bool)> {
-        let _g = self.write.lock().unwrap_or_else(|p| p.into_inner());
+        let _g = self.write.lock().unwrap_or_else(PoisonError::into_inner);
         let cur = self.current.load();
         let mut f = AllowsFile::clone(&cur);
         let (ended, kept): (Vec<StoredAllow>, Vec<StoredAllow>) =
@@ -285,7 +286,7 @@ impl AllowsStore {
             .map(|a| (a.allow_id.as_str(), a.device.as_str()))
             .collect();
         let landed = {
-            let _g = self.write.lock().unwrap_or_else(|p| p.into_inner());
+            let _g = self.write.lock().unwrap_or_else(PoisonError::into_inner);
             let mut f = AllowsFile::clone(&self.current.load());
             let mut changed = false;
             for a in &mut f.allows {
@@ -313,7 +314,7 @@ impl AllowsStore {
 
     /// Writes the memory to the file if the file lags it.
     pub fn flush(&self) -> Result<()> {
-        let _g = self.write.lock().unwrap_or_else(|p| p.into_inner());
+        let _g = self.write.lock().unwrap_or_else(PoisonError::into_inner);
         if !self.dirty() {
             return Ok(());
         }
@@ -351,7 +352,7 @@ impl AllowsStore {
 
     /// Adds or replaces an allow (by `allow_id`), without a log record.
     pub fn upsert(&self, a: StoredAllow) -> Result<()> {
-        let _g = self.write.lock().unwrap_or_else(|p| p.into_inner());
+        let _g = self.write.lock().unwrap_or_else(PoisonError::into_inner);
         let mut f = AllowsFile::clone(&self.current.load());
         if let Some(slot) = f.allows.iter_mut().find(|x| x.allow_id == a.allow_id) {
             let extra = std::mem::take(&mut slot.extra);
@@ -385,7 +386,7 @@ impl AllowsStore {
         action: AllowAction,
         via: &str,
     ) -> Result<Vec<StoredAllow>> {
-        let _g = self.write.lock().unwrap_or_else(|p| p.into_inner());
+        let _g = self.write.lock().unwrap_or_else(PoisonError::into_inner);
         let cur = self.current.load();
         let (ended, kept): (Vec<StoredAllow>, Vec<StoredAllow>) =
             cur.allows.iter().cloned().partition(|a| pick(a));

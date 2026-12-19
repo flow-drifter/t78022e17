@@ -36,6 +36,7 @@ use picket_lookup::{
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::modules::download::client::{HttpOptions, HttpRoute, ProxyWatch, RelayClient, Transport};
+use std::sync::PoisonError;
 
 /// Most response headers kept (README §2 Bounded).
 const MAX_HEADERS: usize = 100;
@@ -176,9 +177,7 @@ impl LiveOptions {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Current> {
-        self.current
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.current.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The options now, and their version.
@@ -319,7 +318,7 @@ impl CoreHttp {
 
     /// The client for the current options (rebuilt first when they changed).
     fn client(&self) -> Result<Built, HttpError> {
-        let mut g = self.built.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.built.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(live) = &self.live {
             let (v, opts) = live.for_provider(&self.provider);
             if v != g.0 {

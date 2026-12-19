@@ -9,8 +9,8 @@ type Rec = Record<string, unknown>;
 
 export const isPlain = (v: unknown): v is Rec => v !== null && typeof v === "object" && !Array.isArray(v);
 const FORBIDDEN = new Set(["__proto__", "constructor", "prototype"]);
-const segment = (key: string) => key.replace(/~/g, "~0").replace(/\./g, "~1");
-export const keysOf = (path: string) => path.split(".").map((k) => k.replace(/~1/g, ".").replace(/~0/g, "~"));
+const segment = (key: string) => key.replaceAll("~", "~0").replaceAll(".", "~1");
+export const keysOf = (path: string) => path.split(".").map((k) => k.replaceAll("~1", ".").replaceAll("~0", "~"));
 
 export function at(v: unknown, path: string): unknown {
   let cur = v;

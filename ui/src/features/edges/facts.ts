@@ -26,7 +26,7 @@ export function detailText(v: unknown): string | null {
   const pairs = Object.entries(v as Record<string, unknown>)
     .map(([k, x]) => [k, detailText(x)] as const)
     .filter(([, x]) => x !== null);
-  return pairs.length > 0 ? pairs.map(([k, x]) => `${k.replace(/_/g, " ")}: ${x}`).join("; ") : null;
+  return pairs.length > 0 ? pairs.map(([k, x]) => `${k.replaceAll("_", " ")}: ${x}`).join("; ") : null;
 }
 
 /** The open conditions in a status or a status summary, whatever shape the list has. */
@@ -158,16 +158,25 @@ export function eventWords(kind: string, detail: unknown): { title: string; text
       const c = term(EDGE_CONDITION, text(d.kind) ?? "");
       const on = text(d.key) ? ` (${d.key as string})` : "";
       const said = detailText(d.detail);
-      return { title: d.change === "cleared" ? "Condition cleared" : "Condition opened", text: `${c.label}${on}${said ? `. The edge said: ${said}` : ""}` };
+      const saidText = said ? `. The edge said: ${said}` : "";
+      return { title: d.change === "cleared" ? "Condition cleared" : "Condition opened", text: `${c.label}${on}${saidText}` };
     }
-    case "activated":
-      return { title, text: `Started using ${versionSubject(d)}${d.part && d.part !== "head" ? ` (part ${detailText(d.part)})` : ""}, version ${short(d.head ?? d.config ?? d.bundle)}.` };
-    case "activation_failed":
-      return { title, text: `Could not apply ${versionSubject(d)}, version ${short(d.head)}${d.stage ? `, at the step "${detailText(d.stage)}"` : ""}: ${detailText(d.reason) ?? "the edge gave no reason"}. Its rollout status shows what it serves now.` };
+    case "activated": {
+      const part = d.part && d.part !== "head" ? ` (part ${detailText(d.part)})` : "";
+      return { title, text: `Started using ${versionSubject(d)}${part}, version ${short(d.head ?? d.config ?? d.bundle)}.` };
+    }
+    case "activation_failed": {
+      const step = d.stage ? `, at the step "${detailText(d.stage)}"` : "";
+      return { title, text: `Could not apply ${versionSubject(d)}, version ${short(d.head)}${step}: ${detailText(d.reason) ?? "the edge gave no reason"}. Its rollout status shows what it serves now.` };
+    }
     case "update_ok":
       return { title, text: d.version ? `Now running ${detailText(d.version)}.` : null };
-    case "update_failed":
-      return { title, text: `${d.version ? `Version ${detailText(d.version)}` : "The update"} failed${d.stage ? ` at the step "${detailText(d.stage)}"` : ""}${d.reason ? `: ${detailText(d.reason)}` : ""}. The edge keeps its previous software.` };
+    case "update_failed": {
+      const what = d.version ? `Version ${detailText(d.version)}` : "The update";
+      const step = d.stage ? ` at the step "${detailText(d.stage)}"` : "";
+      const reason = d.reason ? `: ${detailText(d.reason)}` : "";
+      return { title, text: `${what} failed${step}${reason}. The edge keeps its previous software.` };
+    }
     default:
       return { title, text: detailText(detail) };
   }

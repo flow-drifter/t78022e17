@@ -356,7 +356,7 @@ pub fn admit_in(
         return Ok(Admitted::Dropped);
     }
     let mut c = Context {
-        addrs: f.addrs.iter().take(8).map(|a| a.to_string()).collect(),
+        addrs: f.addrs.iter().take(8).map(ToString::to_string).collect(),
         ..Context::default()
     };
     c.join(&f.rec, f.rcode);

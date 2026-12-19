@@ -225,7 +225,9 @@ select {
   width: auto;
 }
 
+/* An <output>, inline by default. */
 .status {
+  display: block;
   margin: 12px 0;
   padding: 10px 12px;
   border-radius: 8px;

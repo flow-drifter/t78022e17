@@ -496,7 +496,9 @@ function alertRule(a: Alert): { domain: string; device: string | null } | null {
   if (a.kind === "wire_mismatch") return null;
   const d = (a.details ?? {}) as Rec;
   if (d.evidence_retained === false) return null;
-  const domain = typeof d.domain === "string" ? d.domain : typeof d.name === "string" ? d.name : null;
+  let domain: string | null = null;
+  if (typeof d.domain === "string") domain = d.domain;
+  else if (typeof d.name === "string") domain = d.name;
   if (!domain) return null;
   const device = typeof d.device === "string" ? d.device : null;
   return { domain, device };
@@ -785,11 +787,13 @@ function explain(s: DemoState, inv: Investigate, b: DemoBundle, q: URLSearchPara
   let built: "not_built" | "same" | "differs" = "differs";
   if (!b.head) built = "not_built";
   else if (same) built = "same";
+  let step: "rewrite" | "network" | null = null;
+  if (winner) step = winner.does === "rewrite" ? "rewrite" : "network";
   return {
     bundle: b.def.id,
     name,
     outcome,
-    step: winner ? (winner.does === "rewrite" ? "rewrite" : "network") : null,
+    step,
     feed_runs: runs,
     built,
     matches: hits.map((r) => ({ feed: r.feed, rule: r.text, line: r.line, role: r === winner ? "decisive" : "overridden", format: "adblock", rule_type: "dns", value: name })),
@@ -842,7 +846,7 @@ function withContext(s: DemoState, detail: Rec): Rec {
   const ts = Date.parse(String(detail.ts));
   return {
     ...detail,
-    versions: { ...(detail.versions as Rec | undefined), bundles: { ...((detail.versions as { bundles?: Rec } | undefined)?.bundles ?? {}), ...bundles } },
+    versions: { ...(detail.versions as Rec | undefined), bundles: { ...(detail.versions as { bundles?: Rec } | undefined)?.bundles, ...bundles } },
     received_at: cached ? iso(ts - 95 * SEC) : null,
     age_s: cached ? 95 : null,
   };

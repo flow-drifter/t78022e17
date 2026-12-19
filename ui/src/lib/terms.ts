@@ -681,7 +681,7 @@ export const ALERT_KIND: Record<string, string> = {
 
 /** The kind in words; a kind core added since is shown readable until it gets a label. */
 export function alertKindLabel(kind: string): string {
-  return (Object.hasOwn(ALERT_KIND, kind) ? ALERT_KIND[kind] : undefined) ?? kind.replace(/_/g, " ");
+  return (Object.hasOwn(ALERT_KIND, kind) ? ALERT_KIND[kind] : undefined) ?? kind.replaceAll("_", " ");
 }
 
 /**

@@ -112,6 +112,12 @@ version() {
 
 sha() { sha256sum "$1" | cut -d' ' -f1; }
 
+# The version BUILD-INFO.tsv in $out records.
+build_version() { sed -n 's/^version\t//p' "$out/BUILD-INFO.tsv"; }
+
+# The check every stage runs on the artifacts it built.
+check_manifest() { check "artifacts match the manifest" verify_manifest; }
+
 # The artifacts a stage reads must be the ones assemble recorded.
 verify_manifest() {
 	[ -f "$out/MANIFEST.sha256" ] || die "no $out/MANIFEST.sha256: run the assemble stage first"
@@ -173,14 +179,17 @@ check_safe_out_dir() {
 		reject_out_dir "refusing to empty $out ($norm_out)"
 	case "$norm_root/" in
 	"$norm_out"/*) reject_out_dir "refusing to empty $out ($norm_out), which contains $root" ;;
+	*) ;;
 	esac
 	case "$norm_home/" in
 	"$norm_out"/*) reject_out_dir "refusing to empty $out ($norm_out), which contains $norm_home" ;;
+	*) ;;
 	esac
 	# Inside the checkout, allow only subdirectories under target/ so .git or source trees cannot be deleted.
 	case "$norm_out" in
 	"$norm_root"/target/*) ;;
 	"$norm_root"/*) reject_out_dir "refusing to empty $out ($norm_out) inside checkout outside $norm_root/target/" ;;
+	*) ;;
 	esac
 	out=$norm_out
 }
@@ -762,9 +771,9 @@ has_entry() { # listing, mode, path
 }
 
 contents() {
-	check "artifacts match the manifest" verify_manifest
+	check_manifest
 	deb=$(deb_file)
-	v=$(sed -n 's/^version\t//p' "$out/BUILD-INFO.tsv")
+	v=$(build_version)
 	work=$(mktemp -d)
 	trap 'rm -rf "$work"; [ -z "${core_pid:-}" ] || kill "$core_pid" 2>/dev/null || true; write_summary' EXIT
 	dpkg-deb -I "$deb" > "$work/info"
@@ -827,7 +836,7 @@ EOF
 	base="https://127.0.0.1:$web_port"
 	check "core answers on its web port" wait_http "$base/" 60
 	# The UI's files are public; the API needs a session (decision 0009).
-	check "the API refuses a request without a session" test "$(core_curl -sS -o /dev/null -w '%{http_code}' "$base/api/ui/v1/session")" = 401
+	check "the API refuses a request without a session" test "$(core_status "$base/api/ui/v1/session")" = 401
 	check "sign in as admin (POST /api/ui/v1/session)" sign_in "$base" "$data/initial-password"
 	check "packaged download modules" check_modules download-modules "${PICKET_DOWNLOAD_IDS:-alphamountain_threat_1000 github http}"
 	check "packaged lookup modules" check_modules lookup-modules "${PICKET_LOOKUP_IDS:-dns http_json}"
@@ -836,12 +845,12 @@ EOF
 	asset=$(cd "$ui" && find assets -type f -name '*.js' | LC_ALL=C sort | head -n 1)
 	[ -n "$asset" ] || die "no hashed script in ui/dist/assets"
 	check "GET /$asset is the built asset" same_body "$base/$asset" "$ui/$asset"
-	check "a missing asset is 404, not HTML" test "$(core_curl -sS -o /dev/null -w '%{http_code}' "$base/assets/missing-0000.js")" = 404
+	check "a missing asset is 404, not HTML" test "$(core_status "$base/assets/missing-0000.js")" = 404
 	check "the UI API document is served to the session" api_document "$base"
 	downloads="https://127.0.0.1:$download_port"
 	check "downloads serve the LAN CA" same_body "$downloads/lanca/ca.pem" "$data/lanca/ca.crt"
-	check "downloads reject the administration API" test "$(core_curl -sS -o /dev/null -w '%{http_code}' "$downloads/api/ui/v1/session")" = 404
-	check "administration does not serve downloads" test "$(core_curl -sS -o /dev/null -w '%{http_code}' "$base/lanca/ca.pem")" = 404
+	check "downloads reject the administration API" test "$(core_status "$downloads/api/ui/v1/session")" = 404
+	check "administration does not serve downloads" test "$(core_status "$base/lanca/ca.pem")" = 404
 	kill "$core_pid"
 	wait "$core_pid" 2>/dev/null || true
 	core_pid=""
@@ -920,6 +929,8 @@ core_tls() {
 	done
 }
 core_curl() { core_tls && PICKET_CORE_TLS=$work/core-tls "$root/scripts/core-curl.sh" "$@"; }
+# The HTTP status core answers a request with (curl arguments).
+core_status() { core_curl -sS -o /dev/null -w '%{http_code}' "$@"; }
 
 # package-transitions.py with core's address, session cookie, LAN CA root, certificate name and
 # certificate. The certificate is a copy (core's files are root's): a long call (wait-applied)
@@ -971,7 +982,7 @@ print(json.dumps({"user": "admin", "password": pw}))
 	fi
 	rm -f "$work/sign-in.json"
 	grep -q 'picket-session' "$work/cookies" &&
-		[ "$(core_curl -sS -b "$work/cookies" -o /dev/null -w '%{http_code}' "$sign_in_base/api/ui/v1/session")" = 200 ]
+		[ "$(core_status -b "$work/cookies" "$sign_in_base/api/ui/v1/session")" = 200 ]
 }
 
 # --- C: core lifecycle ---------------------------------------------------------------------------
@@ -999,7 +1010,7 @@ apt_deb() { # apt-get arguments
 
 core_lifecycle() {
 	require_disposable
-	check "artifacts match the manifest" verify_manifest
+	check_manifest
 	deb=$(deb_file)
 	work=$(mktemp -d)
 	evidence_units="picket-core.service picket-core-init.service"
@@ -1056,7 +1067,7 @@ core_lifecycle() {
 # --- D: edge install -----------------------------------------------------------------------------
 
 edge_tarball() {
-	v=$(sed -n 's/^version\t//p' "$out/BUILD-INFO.tsv")
+	v=$(build_version)
 	printf '%s' "$out/edge/picket-edge-$v-$arch.tar.gz"
 }
 
@@ -1095,12 +1106,12 @@ unpack_release() {
 	rel_root=$(as_root mktemp -d)
 	as_root chmod 755 "$rel_root"
 	as_root tar --no-same-owner -xzf "$(edge_tarball)" -C "$rel_root"
-	printf '%s' "$rel_root/picket-edge-$(sed -n 's/^version\t//p' "$out/BUILD-INFO.tsv")-$arch"
+	printf '%s' "$rel_root/picket-edge-$(build_version)-$arch"
 }
 
 edge_install() {
 	require_disposable
-	check "artifacts match the manifest" verify_manifest
+	check_manifest
 	work=$(mktemp -d)
 	evidence_units="$EDGE_UNITS"
 	[ "${PICKET_PACKAGES_EDGE_DNS:-}" != 1 ] || evidence_units="$evidence_units picket-e2-upstream.service picket-e2-controller.service"
@@ -1112,7 +1123,7 @@ edge_install() {
 		rm -rf "$work"; [ -z "${rel_root:-}" ] || as_root rm -rf "$rel_root"' EXIT
 	check "UIDs/GIDs 880 and 881 free, no edge installed" edge_preflight
 	helper_modules
-	v=$(sed -n 's/^version\t//p' "$out/BUILD-INFO.tsv")
+	v=$(build_version)
 	rel_key_kind=$(sed -n 's/^release_key_kind\t//p' "$out/BUILD-INFO.tsv")
 	rel_key=$(sed -n 's/^release_key\t//p' "$out/BUILD-INFO.tsv")
 	if [ "${PICKET_PACKAGES_REQUIRE_SIGNATURE:-}" = 1 ] || [ "$rel_key_kind" = test-run-only ] || [ -z "$rel_key_kind" ] || [ -f "$(edge_tarball).minisig" ] || [ -n "$rel_key" ]; then
@@ -1304,7 +1315,7 @@ check_interrupted_recovery() { # cursor, version
 
 edge_update() {
 	require_disposable
-	check "artifacts match the manifest" verify_manifest
+	check_manifest
 	[ -e /data/picket/bin/current ] || die "no installed edge: run the edge-install stage first"
 	command -v minisign >/dev/null || die "needs minisign (apt-get install minisign)"
 	work=$(mktemp -d)
@@ -1315,7 +1326,7 @@ edge_update() {
 			as_root rm -f "$e1_dropin"
 			as_root systemctl daemon-reload
 		fi' EXIT
-	v=$(sed -n 's/^version\t//p' "$out/BUILD-INFO.tsv")
+	v=$(build_version)
 	unpack_release >"$work/rel"
 	rel=$(cat "$work/rel")
 	vn=$(next_version "$v")
@@ -1396,7 +1407,7 @@ e2() { e2_at "$CORE_BASE" "$@"; }
 require_pair() {
 	vn=$(sed -n 's/^next_version\t//p' "$out/BUILD-INFO.tsv")
 	[ -n "$vn" ] || die "no adjacent release in $out: assemble with PICKET_PACKAGES_PAIR=1"
-	v=$(sed -n 's/^version\t//p' "$out/BUILD-INFO.tsv")
+	v=$(build_version)
 }
 
 next_deb() {
@@ -1487,7 +1498,7 @@ clear_offline_restart() {
 
 core_offline() {
 	require_disposable
-	check "artifacts match the manifest" verify_manifest
+	check_manifest
 	require_pair
 	work=$(mktemp -d)
 	evidence_units="picket-core.service $EDGE_UNITS picket-e2-upstream.service picket-e2-controller.service"
@@ -1567,7 +1578,7 @@ core_offline() {
 
 core_rollback() {
 	require_disposable
-	check "artifacts match the manifest" verify_manifest
+	check_manifest
 	require_pair
 	work=$(mktemp -d)
 	evidence_units="picket-core.service $EDGE_UNITS picket-e2-upstream.service picket-e2-controller.service"
@@ -1935,6 +1946,7 @@ boot_reboot_guest() { # boot_number
 			say "guest boot $1 reached state: $st (${i}s)"
 			return 0
 			;;
+		*) ;;
 		esac
 		if ! as_root systemctl is-active --quiet "$guest_unit.service"; then
 			say "guest boot $1 unit exited early; console log:"
@@ -2326,13 +2338,13 @@ verify_reboot_journal_read() {
 
 core_reboot() {
 	require_disposable
-	check "artifacts match the manifest" verify_manifest
+	check_manifest
 	command -v systemd-nspawn >/dev/null || die "core-reboot needs systemd-nspawn (apt-get install systemd-container)"
 	command -v mmdebstrap >/dev/null || die "core-reboot needs mmdebstrap (apt-get install mmdebstrap)"
 	command -v mkfs.ext4 >/dev/null || die "core-reboot needs mkfs.ext4 (apt-get install e2fsprogs)"
 	[ -r /usr/share/keyrings/debian-archive-keyring.gpg ] || die "core-reboot needs debian-archive-keyring (apt-get install debian-archive-keyring)"
 	deb=$(deb_file)
-	v=$(sed -n 's/^version\t//p' "$out/BUILD-INFO.tsv")
+	v=$(build_version)
 	work=$(mktemp -d /tmp/picket-reboot.XXXXXX)
 	chmod 0700 "$work"
 	rootfs="$work/rootfs"

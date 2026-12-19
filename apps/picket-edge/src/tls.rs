@@ -21,6 +21,7 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
 use crate::identity::{self, Identity};
+use std::sync::PoisonError;
 
 /// How the verifier treats core's key.
 #[derive(Clone, Debug)]
@@ -61,12 +62,18 @@ impl CoreVerifier {
 
     /// The fingerprint whose handshake signature verified (TOFU), if any.
     pub fn verified_fingerprint(&self) -> Option<String> {
-        self.verified.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        self.verified
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// The fingerprint core presented the last time it didn't match the pin.
     pub fn last_mismatch(&self) -> Option<String> {
-        self.mismatch.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        self.mismatch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     fn check_validity(cert: &CertificateDer<'_>, now: UnixTime) -> Result<(), TlsError> {
@@ -87,7 +94,7 @@ impl CoreVerifier {
 
     fn record_verified(&self, cert: &CertificateDer<'_>) {
         if let Ok(fp) = identity::cert_fingerprint(cert) {
-            *self.verified.lock().unwrap_or_else(|p| p.into_inner()) = Some(fp);
+            *self.verified.lock().unwrap_or_else(PoisonError::into_inner) = Some(fp);
         }
     }
 }
@@ -109,7 +116,7 @@ impl ServerCertVerifier for CoreVerifier {
                 let got: [u8; 32] = sha256(&spki);
                 if &got != want {
                     let presented = picket_api::ids::fingerprint_from_hash(&got);
-                    *self.mismatch.lock().unwrap_or_else(|p| p.into_inner()) = Some(presented);
+                    *self.mismatch.lock().unwrap_or_else(PoisonError::into_inner) = Some(presented);
                     return Err(TlsError::InvalidCertificate(
                         CertificateError::ApplicationVerificationFailure,
                     ));

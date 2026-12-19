@@ -256,7 +256,8 @@ function newFeedConflicts(query: URLSearchParams, body: unknown): string[] {
   if (q("category") !== null && has("category") && q("category") !== d.category) refuse("category", `the export declares ${String(d.category)}`);
   if (q("safety_check_against") !== null && has("safety_check_against")) {
     const category = q("category") ?? (typeof d.category === "string" ? d.category : "mixed");
-    const applied = (Array.isArray(d.safety_check_against) ? d.safety_check_against : category === "security" ? ["warn-common"] : []) as string[];
+    const fallback = category === "security" ? ["warn-common"] : [];
+    const applied = (Array.isArray(d.safety_check_against) ? d.safety_check_against : fallback) as string[];
     if (!sameBundles(applied, warnList(q("safety_check_against") ?? ""))) refuse("safety_check_against", `the export's applies as ${JSON.stringify(applied)}`);
   }
   if (has("rule_policy")) {
@@ -343,7 +344,7 @@ export function isCoreCursor(c: string): boolean {
   if (!/^[A-Za-z0-9_-]+$/.test(c) || c.length % 4 === 1) return false;
   const digit = (ch: string) => "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".indexOf(ch);
   const extra = c.length % 4;
-  if (extra && digit(c[c.length - 1]!) & (extra === 2 ? 0b1111 : 0b11)) return false;
+  if (extra && digit(c.at(-1)!) & (extra === 2 ? 0b1111 : 0b11)) return false;
   try {
     new TextDecoder("utf-8", { fatal: true }).decode(Buffer.from(c, "base64url"));
     return true;
@@ -373,7 +374,7 @@ function lancaZones(lookup?: Lookup): string[] | null {
 }
 
 /** lanca::normalize_zones, as far as equality goes: trimmed, lowercase, no trailing dot, sorted, deduplicated. */
-const normZones = (z: unknown) => (Array.isArray(z) ? [...new Set(z.map((x) => String(x).trim().toLowerCase().replace(/\.$/, "")))].sort() : null);
+const normZones = (z: unknown) => (Array.isArray(z) ? [...new Set(z.map((x) => String(x).trim().toLowerCase().replace(/\.$/, "")))].sort((a, b) => Number(a > b) - Number(a < b)) : null);
 
 /** lanca::is_dns_name, roughly: labels of letters, digits and hyphens, not starting or ending with a hyphen. */
 const isDnsName = (z: string) => z.length <= 253 && z.split(".").every((l) => /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(l));
@@ -523,7 +524,7 @@ export function refusalViolations(method: string, path: string, status: number, 
   const codes = known[status]!;
   if (codes.length === 0) return [`${method} ${found!.template}: core's handler never answers ${status}`];
   if (typeof code !== "string" || !codes.includes(code)) return [`${method} ${found!.template}: core's ${status} has code ${codes.join(" or ")}, not ${JSON.stringify(code)}`];
-  const want = predicted.map((v) => new RegExp(`^\\S+ \\S+: ${status} ([a-z_]+): `).exec(v)?.[1]).find((c) => c !== undefined && codes.includes(c));
+  const want = predicted.map((v) => new RegExp(String.raw`^\S+ \S+: ${status} ([a-z_]+): `).exec(v)?.[1]).find((c) => c !== undefined && codes.includes(c));
   if (want !== undefined && code !== want) return [`${method} ${found!.template}: core answers this request ${status} ${want}, not ${JSON.stringify(code)}`];
   return [];
 }
@@ -596,7 +597,10 @@ function alertAreaViolations(alert: unknown): string[] {
   const { kind, area } = alert as { kind?: unknown; area?: unknown };
   if (typeof kind !== "string") return [];
   const want = KIND_AREA.get(kind);
-  if (want !== undefined ? area !== want : area !== "traffic" && area !== "lists" && area !== "health") return [`an alert of kind ${kind} has area ${JSON.stringify(area)}${want ? `, core says ${want}` : ""}`];
+  if (want !== undefined ? area !== want : area !== "traffic" && area !== "lists" && area !== "health") {
+    const said = want ? `, core says ${want}` : "";
+    return [`an alert of kind ${kind} has area ${JSON.stringify(area)}${said}`];
+  }
   return [];
 }
 
@@ -695,7 +699,7 @@ function mediaViolations(method: string, template: string, reqBody: Schema | und
   const takes = Object.keys((reqBody?.content as Record<string, unknown> | undefined) ?? {});
   if (takes.length === 0) return [];
   const [essence = "", ...params] = (type ?? "").split(";").map((s) => s.trim().toLowerCase());
-  const charset = params.find((p) => p.startsWith("charset="))?.slice(8).replace(/"/g, "");
+  const charset = params.find((p) => p.startsWith("charset="))?.slice(8).replaceAll('"', "");
   const ok = (takes.includes(essence) || (isJsonType(essence) && takes.includes("application/json"))) && (charset === undefined || ["utf-8", "utf8", "us-ascii"].includes(charset));
   return ok ? [] : [`${method} ${template}: 415 core takes ${takes.join(" or ")}, not ${JSON.stringify(type)}`];
 }

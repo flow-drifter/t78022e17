@@ -45,6 +45,7 @@ use tokio_rustls::server::TlsStream;
 use crate::dns::profiles::DeviceKey;
 use crate::edge::Edge;
 use crate::logs::fields;
+use std::sync::PoisonError;
 
 /// At most one `tls_version_refused` event per listener and device this often.
 pub const REFUSAL_EVERY: Duration = Duration::from_secs(3600);
@@ -257,7 +258,7 @@ pub struct TlsRefusals {
 
 impl TlsRefusals {
     fn table(&self) -> std::sync::MutexGuard<'_, Table> {
-        self.table.lock().unwrap_or_else(|p| p.into_inner())
+        self.table.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Notes one refusal of `device` on `listener` at `now`; returns the events due.

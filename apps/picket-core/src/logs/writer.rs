@@ -25,6 +25,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::partition::{LogStore, Partition};
 use crate::config::EdgeKeyLocks;
+use std::sync::PoisonError;
 
 /// Partitions kept open at once.
 const OPEN_PARTITIONS: usize = 4;
@@ -775,7 +776,7 @@ fn commit_for_key<T>(
         }
     };
     let lock = auth.lock_edge(edge);
-    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
     match auth.key_holds(edge, key) {
         Ok(true) => match o.part.conn.execute_batch("COMMIT") {
             Ok(()) => Ok(v),

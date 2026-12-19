@@ -81,6 +81,7 @@ use crate::alerts::{Changes, RaiseSpec, Severity};
 use crate::scheduler::{Priority, Submitted};
 use crate::state::{AppState, SharedState};
 pub use build::Request;
+use std::sync::PoisonError;
 
 /// The heavy-lane job kind of a bundle build (coalesced per bundle).
 pub const JOB_KIND: &str = "bundle_build";
@@ -262,7 +263,7 @@ impl Compiler {
     pub fn fail_next_build(&self, bundle: &str, error: &str) {
         self.inject_failure
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .insert(bundle.to_string(), error.to_string());
     }
 
@@ -273,20 +274,20 @@ impl Compiler {
         *self
             .ancestor_cache_cap
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = cap;
+            .unwrap_or_else(PoisonError::into_inner) = cap;
     }
 
     pub(crate) fn ancestor_cache_cap(&self) -> usize {
         self.ancestor_cache_cap
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .unwrap_or(build::ANCESTOR_CACHE_CAP)
     }
 
     pub(crate) fn take_injected_failure(&self, bundle: &str) -> Option<String> {
         self.inject_failure
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .remove(bundle)
     }
 
@@ -354,27 +355,27 @@ impl Compiler {
     /// Gives the compiler what publishes its committed builds ([`publication`]): core's at
     /// start; tests may watch them instead.
     pub fn set_publication(&self, p: Arc<dyn publication::Publication>) {
-        *self
-            .publication
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(p);
+        *self.publication.write().unwrap_or_else(PoisonError::into_inner) = Some(p);
     }
 
     pub(crate) fn publication(&self) -> Option<Arc<dyn publication::Publication>> {
         self.publication
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
 
     /// Awaits `pause` inside the next build's commit, right before its write (tests).
     #[doc(hidden)]
     pub fn pause_next_commit(&self, pause: futures_util::future::BoxFuture<'static, ()>) {
-        *self.commit_pause.lock().unwrap_or_else(|p| p.into_inner()) = Some(pause);
+        *self.commit_pause.lock().unwrap_or_else(PoisonError::into_inner) = Some(pause);
     }
 
     pub(crate) fn take_commit_pause(&self) -> Option<futures_util::future::BoxFuture<'static, ()>> {
-        self.commit_pause.lock().unwrap_or_else(|p| p.into_inner()).take()
+        self.commit_pause
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
     }
 
     /// Awaits `pause` in the next [`tier::submit_dry_runs`], right before it registers a due
@@ -384,13 +385,13 @@ impl Compiler {
         *self
             .dry_run_register_pause
             .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(pause);
+            .unwrap_or_else(PoisonError::into_inner) = Some(pause);
     }
 
     pub(crate) fn take_dry_run_register_pause(&self) -> Option<futures_util::future::BoxFuture<'static, ()>> {
         self.dry_run_register_pause
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .take()
     }
 
@@ -410,7 +411,7 @@ impl Compiler {
 
     /// The lock of `bundle`'s dry-run steps.
     pub(crate) fn dry_run_lock(&self, bundle: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut m = self.dry_run_locks.lock().unwrap_or_else(|p| p.into_inner());
+        let mut m = self.dry_run_locks.lock().unwrap_or_else(PoisonError::into_inner);
         if m.len() > 256 {
             m.retain(|_, l| Arc::strong_count(l) > 1);
         }

@@ -40,6 +40,7 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 
 use super::route::{Opened, Route};
 use super::transport::{TxError, question_matches};
+use std::sync::PoisonError;
 
 /// Most queries in flight per connection (edge.md §6).
 pub const MAX_INFLIGHT: usize = 128;
@@ -166,10 +167,7 @@ impl StreamTransport {
     }
 
     fn current(&self) -> Option<Arc<Conn>> {
-        let mut g = self
-            .conn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut g = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
         // A tunnel opened with proxy credentials since rotated isn't reused.
         if let (Some(c), Some(r)) = (g.as_ref(), &self.route)
             && !c.opened.as_ref().is_some_and(|o| r.is_current(o))
@@ -182,7 +180,7 @@ impl StreamTransport {
 
     fn drop_conn(&self, c: &Arc<Conn>) {
         c.closed.store(true, Relaxed);
-        let mut g = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
         if g.as_ref().is_some_and(|x| Arc::ptr_eq(x, c)) {
             *g = None;
         }
@@ -199,7 +197,7 @@ impl StreamTransport {
             return Ok(c);
         }
         {
-            let b = self.backoff.lock().unwrap_or_else(|p| p.into_inner());
+            let b = self.backoff.lock().unwrap_or_else(PoisonError::into_inner);
             if b.next_allowed.is_some_and(|t| Instant::now() < t) {
                 return Err(TxError::Connect("reconnect backing off".into()));
             }
@@ -207,11 +205,11 @@ impl StreamTransport {
         let limit = deadline.min(Instant::now() + CONNECT_TIMEOUT);
         match tokio::time::timeout_at(limit.into(), self.open(limit)).await {
             Ok(Ok(c)) => {
-                let mut b = self.backoff.lock().unwrap_or_else(|p| p.into_inner());
+                let mut b = self.backoff.lock().unwrap_or_else(PoisonError::into_inner);
                 b.next_allowed = None;
                 b.delay = BACKOFF_MIN;
                 drop(b);
-                *self.conn.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::clone(&c));
+                *self.conn.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&c));
                 Ok(c)
             }
             Ok(Err(e)) => {
@@ -226,7 +224,7 @@ impl StreamTransport {
     }
 
     fn failed_connect(&self) {
-        let mut b = self.backoff.lock().unwrap_or_else(|p| p.into_inner());
+        let mut b = self.backoff.lock().unwrap_or_else(PoisonError::into_inner);
         let jitter = 0.8 + rand::random::<f64>() * 0.4;
         b.next_allowed = Some(Instant::now() + b.delay.mul_f64(jitter));
         b.delay = (b.delay * 2).min(BACKOFF_MAX);

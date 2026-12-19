@@ -450,7 +450,9 @@ pub fn machine() -> Machine {
         / 1024;
     let read = |p: &str| std::fs::read_to_string(p).ok().map(|s| s.trim().to_string());
     Machine {
-        cpus: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
+        cpus: std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1),
         cpu_model,
         mem_total_mib,
         kernel: read("/proc/sys/kernel/osrelease").unwrap_or_default(),

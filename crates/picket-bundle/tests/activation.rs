@@ -15,7 +15,7 @@ use picket_rules::compile::Part;
 use picket_rules::matcher::{BundlePurpose, Outcome};
 
 fn built(lines: &[&str], part_of: Option<PartOf<'_>>) -> BuiltBundle {
-    let rules = parse_rules(&lines.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    let rules = parse_rules(&lines.iter().map(ToString::to_string).collect::<Vec<_>>());
     let c = compile_rules(&rules, &CompileOptions::new(BundlePurpose::Block, Some(psl())));
     let mut o = BuildOptions::new("act", BundlePurpose::Block);
     o.part_of = part_of;

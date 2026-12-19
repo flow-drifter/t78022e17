@@ -55,7 +55,8 @@ export function edgeStatus(over: Rec = {}, opts: { applied?: boolean; edge?: str
 
 /** `EdgeStatusView.release_state` (#184): what the edge runs, what core offers it, and what core says is next. */
 export function releaseState(running: string | null, offered: string | null, next: EdgeStatusView["release_state"]["next"]): EdgeStatusView["release_state"] {
-  const relation = next === "none" ? (running && offered ? "same" : "unknown") : next === "downgrade" ? "edge_newer" : next === "updates_disabled" ? "edge_older" : "edge_older";
+  let relation: EdgeStatusView["release_state"]["relation"] = next === "downgrade" ? "edge_newer" : "edge_older";
+  if (next === "none") relation = running && offered ? "same" : "unknown";
   return { core_version: offered ?? "0.1.0", offered, running, relation, next };
 }
 

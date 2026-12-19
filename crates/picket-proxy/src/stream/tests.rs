@@ -92,15 +92,19 @@ fn plain(addr: SocketAddr, credentials: Option<(&str, &str)>) -> HttpConnect {
 
 #[tokio::test]
 async fn connect_sends_authority_host_and_credentials_and_keeps_bytes_after_a_split_head() {
+    use base64::Engine as _;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let route = plain(listener.local_addr().unwrap(), Some(("user", "pass")));
+    let route = plain(listener.local_addr().unwrap(), Some(("dummy_user", "dummy_pass")));
     let server = tokio::spawn(async move {
         let (mut conn, _) = listener.accept().await.unwrap();
         conn.set_nodelay(true).unwrap();
+        let basic = base64::engine::general_purpose::STANDARD.encode("dummy_user:dummy_pass");
         assert_eq!(
             request(&mut conn).await,
-            "CONNECT 192.0.2.53:853 HTTP/1.1\r\nHost: 192.0.2.53:853\r\n\
-             Proxy-Authorization: Basic dXNlcjpwYXNz\r\n\r\n"
+            format!(
+                "CONNECT 192.0.2.53:853 HTTP/1.1\r\nHost: 192.0.2.53:853\r\n\
+                 Proxy-Authorization: Basic {basic}\r\n\r\n"
+            )
         );
         // The head arrives in pieces, the last with the tunnel's first bytes.
         for piece in [

@@ -19,6 +19,7 @@ use crate::ipset::{CreateSpec, Elem, IpsetError, Member, SetHeader, SetMember};
 use crate::iptables::exec;
 use crate::iptables::nat::IfAddr;
 use crate::iptables::{ExecError, Family, TableName};
+use std::sync::PoisonError;
 
 /// One add or delete. Set names are always one of Picket's own (validated before this).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,7 +126,7 @@ impl RealBackend {
         slot: &Mutex<Option<NetlinkIpset>>,
         f: impl FnOnce(&mut NetlinkIpset) -> Result<T, IpsetError>,
     ) -> Result<T, IpsetError> {
-        let mut g = slot.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = slot.lock().unwrap_or_else(PoisonError::into_inner);
         let sock = match g.take() {
             Some(s) => s,
             None => NetlinkIpset::open()?,
@@ -138,7 +139,7 @@ impl RealBackend {
     }
 
     fn batch(slot: &Mutex<Option<NetlinkIpset>>, ops: &[SetOp], add: bool) -> Vec<Result<(), IpsetError>> {
-        let mut g = slot.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = slot.lock().unwrap_or_else(PoisonError::into_inner);
         let sock = match g.take() {
             Some(s) => s,
             None => match NetlinkIpset::open() {
@@ -302,7 +303,7 @@ impl Backend for RealBackend {
                 .open(&tmp)?;
             let mut w = io::BufWriter::with_capacity(64 * 1024, f);
             write(&mut w)?;
-            let f = w.into_inner().map_err(|e| e.into_error())?;
+            let f = w.into_inner().map_err(std::io::IntoInnerError::into_error)?;
             f.sync_all()?;
             fs::rename(&tmp, self.path(name))?;
             File::open(&self.state_dir)?.sync_all()

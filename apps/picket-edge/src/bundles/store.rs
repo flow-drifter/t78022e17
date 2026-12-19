@@ -534,7 +534,7 @@ fn copy_file(src: &Path, dest: &Path) -> std::io::Result<()> {
     fsutil::create_dir_all_mode(dir, 0o750)?;
     let name = dest
         .file_name()
-        .and_then(|n| n.to_str())
+        .and_then(std::ffi::OsStr::to_str)
         .ok_or_else(|| std::io::Error::other("a file with no name"))?;
     let tmp = dir.join(fsutil::tmp_name(name));
     let r = (|| {

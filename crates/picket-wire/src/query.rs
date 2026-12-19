@@ -213,7 +213,7 @@ pub enum QueryError {
 
 impl QueryError {
     /// Every [`Self::counter`] name, so counters can be registered up front.
-    pub const COUNTERS: [&'static str; 5] = ["header_unreadable", "qr_set", "notimp", "formerr", "badvers"];
+    pub const COUNTERS: [&str; 5] = ["header_unreadable", "qr_set", "notimp", "formerr", "badvers"];
 
     /// The rcode of the reply, or `None` when there is none.
     pub fn rcode(&self) -> Option<u16> {

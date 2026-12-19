@@ -4,6 +4,7 @@
 
 use crate::scheduler::BoxFuture;
 use crate::state::SharedState;
+use std::sync::PoisonError;
 
 pub trait Scan {
     type Cursor: Send;
@@ -62,7 +63,7 @@ pub fn exhausted<K: Eq + std::hash::Hash>(
     budget: u32,
     cap: usize,
 ) -> bool {
-    let mut counts = attempts.lock().unwrap_or_else(|e| e.into_inner());
+    let mut counts = attempts.lock().unwrap_or_else(PoisonError::into_inner);
     if counts.len() >= cap && !counts.contains_key(&key) {
         counts.clear();
     }

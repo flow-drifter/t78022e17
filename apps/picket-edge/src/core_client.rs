@@ -33,6 +33,7 @@ use crate::identity::Identity;
 use crate::local_config::CoreUrl;
 use crate::logs::shipper::{LogSink, PostOutcome};
 use crate::tls::{self, CoreVerifier};
+use std::sync::PoisonError;
 
 /// Largest WebSocket message accepted from core.
 pub const MAX_WS_MESSAGE: usize = 1 << 20;
@@ -172,7 +173,7 @@ impl CoreClient {
     }
 
     fn pooled(&self) -> Option<SendRequest<Full<Bytes>>> {
-        let mut idle = self.idle.lock().unwrap_or_else(|p| p.into_inner());
+        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
         while let Some(s) = idle.pop() {
             if !s.is_closed() && s.is_ready() {
                 return Some(s);
@@ -185,7 +186,7 @@ impl CoreClient {
         if s.is_closed() {
             return;
         }
-        let mut idle = self.idle.lock().unwrap_or_else(|p| p.into_inner());
+        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
         if idle.len() < POOL_MAX {
             idle.push(s);
         }

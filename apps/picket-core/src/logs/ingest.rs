@@ -75,6 +75,7 @@ use crate::alerts::{Alerts, Changes, RaiseSpec, Severity};
 use crate::clock::Clock;
 use crate::edges::hub::{Hub, UpdateRecord};
 use crate::state::AppState;
+use std::sync::PoisonError;
 
 /// Batches being decoded and stored at once, across edges.
 pub const SLOTS: usize = 4;
@@ -226,7 +227,7 @@ impl Ingest {
     }
 
     fn edge_slot(&self, edge: &str) -> Arc<Semaphore> {
-        let mut m = self.per_edge.lock().unwrap_or_else(|p| p.into_inner());
+        let mut m = self.per_edge.lock().unwrap_or_else(PoisonError::into_inner);
         if m.len() > 4096 {
             m.retain(|_, s| s.available_permits() == 0);
         }

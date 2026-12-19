@@ -84,6 +84,7 @@ use crate::firewall::FwClient;
 use crate::firewall::shadow::{FwKey, SetId};
 use crate::neighbours::Neighbours;
 use ring::{Entry, Ring, Source};
+use std::sync::PoisonError;
 
 /// The bypass API's path.
 pub const PATH: &str = "/v1/temporary-allows";
@@ -265,7 +266,7 @@ struct Waiting {
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        let mut g = self.map.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.map.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(n) = g.get_mut(&self.device) {
             *n -= 1;
             if *n == 0 {
@@ -813,7 +814,7 @@ impl Bypass {
 
     /// A place in the queue for `ops`, or `None` when it is full (in total or for the device).
     fn queue(&self, device: &str) -> Option<Waiting> {
-        let mut g = self.waiting.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
         let total: usize = g.values().sum();
         let mine = g.get(device).copied().unwrap_or(0);
         if total >= MAX_WAITING || mine >= MAX_WAITING_PER_DEVICE {
@@ -828,7 +829,7 @@ impl Bypass {
 
     /// Requests in the last hour by `device`, after pruning older ones.
     fn rate_count(&self, device: &str) -> usize {
-        let mut g = self.rates.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.rates.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(q) = g.get_mut(device) else { return 0 };
         while q
             .front()
@@ -840,7 +841,7 @@ impl Bypass {
     }
 
     fn rate_add(&self, device: &str, n: usize) {
-        let mut g = self.rates.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.rates.lock().unwrap_or_else(PoisonError::into_inner);
         if g.len() >= MAX_RATE_DEVICES && !g.contains_key(device) {
             g.retain(|_, q| q.back().is_some_and(|t| t.elapsed() < Duration::from_secs(3600)));
             if g.len() >= MAX_RATE_DEVICES {
@@ -1587,7 +1588,7 @@ impl Bypass {
                                 profile: None,
                                 block_time: None,
                                 block_ttl: None,
-                                addresses: addrs.iter().map(|a| a.to_string()).collect(),
+                                addresses: addrs.iter().map(ToString::to_string).collect(),
                                 created_at: now,
                                 expires_at: end,
                                 extra: Default::default(),
@@ -2038,13 +2039,13 @@ impl Bypass {
     fn deferred_helper_epoch(&self) -> std::sync::MutexGuard<'_, Option<u64>> {
         self.deferred_helper_epoch
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn deferred_timeout_retry(&self) -> std::sync::MutexGuard<'_, Option<TimeoutRetry>> {
         self.deferred_timeout_retry
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn timeout_retry_base(&self) -> Duration {

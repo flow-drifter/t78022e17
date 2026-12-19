@@ -201,7 +201,7 @@ impl CsrSigner {
         Self {
             ca_key_pem: kp.serialize_pem(),
             ca_cert_pem: cert.pem(),
-            dns_names: names.iter().map(|s| s.to_string()).collect(),
+            dns_names: names.iter().map(ToString::to_string).collect(),
             not_before,
         }
     }

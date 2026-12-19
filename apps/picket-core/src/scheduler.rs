@@ -507,21 +507,21 @@ impl HeavyLane {
     }
 
     pub(crate) fn take_full_by_kind(&self) -> HashMap<String, u64> {
-        std::mem::take(&mut *self.inner.full.lock().unwrap_or_else(|p| p.into_inner()))
+        std::mem::take(&mut *self.inner.full.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     pub(crate) fn timings(&self, kind: Option<&str>) -> Timings {
         self.inner
             .timings
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .get(kind.unwrap_or("heavy"))
             .copied()
             .unwrap_or_default()
     }
 
     fn record_times(&self, kind: &str, sample: Timings) {
-        let mut times = self.inner.timings.lock().unwrap_or_else(|p| p.into_inner());
+        let mut times = self.inner.timings.lock().unwrap_or_else(PoisonError::into_inner);
         times.insert("heavy".into(), sample);
         if crate::queues::registry::ALL.iter().any(|q| q.is_heavy_kind(kind)) {
             times.insert(kind.to_owned(), sample);
@@ -544,7 +544,7 @@ impl HeavyLane {
 
     /// Waiting jobs in the order the scheduler would select them at this instant.
     pub fn queue_view(&self, kind: Option<&str>) -> HeavyQueue {
-        let q = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
+        let q = self.inner.queue.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
         let mut jobs: Vec<_> = q
             .iter()
@@ -934,7 +934,7 @@ impl LightLane {
             .first()
             .map(|k| job_kind(k))
             .unwrap_or_else(|| "light".into());
-        let keys: Arc<[String]> = keys.iter().map(|k| k.to_string()).collect();
+        let keys: Arc<[String]> = keys.iter().map(ToString::to_string).collect();
         let snapshot = self.snapshot.clone();
         // Capture the guard before spawn: abort can drop a task before its first poll.
         let queued = Instant::now();
@@ -942,7 +942,7 @@ impl LightLane {
         let key = (queued, self.sequence.fetch_add(1, Ordering::Relaxed));
         self.queued_at
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .insert(key);
         let waiting_for_slot = WaitingForSlot {
             lane: self.clone(),
@@ -962,7 +962,7 @@ impl LightLane {
             let _held = slot.clone();
             let started = Instant::now();
             let out = f(slot).await;
-            *timing.lock().unwrap_or_else(|p| p.into_inner()) = Timings {
+            *timing.lock().unwrap_or_else(PoisonError::into_inner) = Timings {
                 wait_ms: Some(picket_api::duration::as_millis_u64(started - queued)),
                 run_ms: Some(picket_api::duration::as_millis_u64(started.elapsed())),
             };
@@ -998,13 +998,13 @@ impl LightLane {
     pub(crate) fn oldest_wait(&self) -> Option<Duration> {
         self.queued_at
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .first()
             .map(|(t, _)| t.elapsed())
     }
 
     pub(crate) fn timings(&self) -> Timings {
-        *self.timing.lock().unwrap_or_else(|p| p.into_inner())
+        *self.timing.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn running(&self) -> usize {
@@ -1075,7 +1075,7 @@ impl Drop for WaitingForSlot {
         self.lane
             .queued_at
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .remove(&self.key);
     }
 }

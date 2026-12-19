@@ -81,6 +81,7 @@ use picket_wire::types::ede_code;
 use serde::{Deserialize, Serialize};
 
 use crate::clock::Clock;
+use std::sync::PoisonError;
 
 /// The most a validation may take (requests included, `dnssec.max_per_minute` waits not) before
 /// it counts as a failed request.
@@ -1837,7 +1838,7 @@ pub fn parse_name(text: &str) -> Option<Name> {
     if labels.iter().any(|l| l.is_empty() || l.len() > 63) {
         return None;
     }
-    let mut n = Name::from_labels(labels.iter().map(|l| l.as_slice())).ok()?;
+    let mut n = Name::from_labels(labels.iter().map(Vec::as_slice)).ok()?;
     n.set_fqdn(true);
     Some(n.to_lowercase())
 }
@@ -1974,7 +1975,7 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
         }
     };
     let (outcome, err_text, result, decided) = looked.verdict();
-    let mut t = std::mem::take(&mut *trace.lock().unwrap_or_else(|p| p.into_inner()));
+    let mut t = std::mem::take(&mut *trace.lock().unwrap_or_else(PoisonError::into_inner));
     // The deciding lookup's proof errors, response and signatures; else whatever the validation
     // saw.
     let diag = decided.and_then(|i| diags.into_iter().nth(i)).unwrap_or_default();

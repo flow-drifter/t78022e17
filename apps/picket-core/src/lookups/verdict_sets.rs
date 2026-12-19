@@ -60,6 +60,7 @@ use super::store;
 use crate::config::Model;
 use crate::scheduler::Priority;
 use crate::state::{AppState, SharedState};
+use std::sync::PoisonError;
 
 /// Most changed rows one delta carries; a larger backlog rebuilds the base instead (the edge reads
 /// at most 512 Ki ops per delta).
@@ -125,7 +126,7 @@ impl SetsState {
             && self
                 .verified_indexes
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .get(provider)
                 == Some(&current)
         {
@@ -140,7 +141,7 @@ impl SetsState {
         if stable {
             self.verified_indexes
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .insert(provider.to_owned(), current);
         }
         Ok(())
@@ -359,7 +360,7 @@ async fn stale_verdict_heads(
             .sets
             .verified_heads
             .lock()
-            .unwrap_or_else(|p| p.into_inner());
+            .unwrap_or_else(PoisonError::into_inner);
         verified.retain(|provider, _| sync.iter().any(|p| p == provider));
         sync.iter()
             .filter_map(|p| {
@@ -402,7 +403,7 @@ async fn stale_verdict_heads(
         .sets
         .verified_heads
         .lock()
-        .unwrap_or_else(|p| p.into_inner());
+        .unwrap_or_else(PoisonError::into_inner);
     for (p, head_id, seed) in ok_heads {
         verified.insert(p, (head_id, seed));
     }
@@ -429,7 +430,7 @@ pub async fn plan(state: &SharedState) -> Result<()> {
         .sets
         .verified_indexes
         .lock()
-        .unwrap_or_else(|p| p.into_inner())
+        .unwrap_or_else(PoisonError::into_inner)
         .retain(|provider, _| sync.contains(provider));
     let sync2 = sync.clone();
     let (rows, maxes) = state

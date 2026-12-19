@@ -1987,6 +1987,15 @@ async fn dot_fixture() -> (std::net::SocketAddr, String, Arc<std::sync::atomic::
     (addr, cert.pem(), accepts)
 }
 
+/// The `Proxy-Authorization` value for `user_pass` (`user:password`).
+fn basic(user_pass: &str) -> String {
+    use base64::Engine as _;
+    format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(user_pass)
+    )
+}
+
 /// An HTTP CONNECT proxy on loopback that admits only `require`'s current `Proxy-Authorization`
 /// and records each one it was sent. A destination name is connected to at loopback.
 async fn auth_proxy(
@@ -2051,7 +2060,7 @@ async fn auth_proxy(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_routed_group_restarts_offline_and_follows_a_credential_rotation() {
     let (dot, dot_pem, dot_accepts) = dot_fixture().await;
-    let require = Arc::new(std::sync::Mutex::new("Basic ZWRnZTpvbmU=".to_owned())); // edge:one
+    let require = Arc::new(std::sync::Mutex::new(basic("edge:one")));
     let (proxy, seen) = auth_proxy(Arc::clone(&require)).await;
     let core = MockCore::start().await;
     let d = dirs();
@@ -2100,7 +2109,7 @@ async fn a_routed_group_restarts_offline_and_follows_a_credential_rotation() {
         }
     };
     assert!(ask(&edge).await, "resolved through the proxy");
-    assert_eq!(*seen.lock().unwrap(), ["Basic ZWRnZTpvbmU="]);
+    assert_eq!(*seen.lock().unwrap(), [basic("edge:one")]);
     r.shutdown().await;
     drop(core);
 
@@ -2131,7 +2140,7 @@ async fn a_routed_group_restarts_offline_and_follows_a_credential_rotation() {
     assert!(wait_until(T, || core.edge_secrets_key().is_some()).await);
     assert!(wait_until(T, || edge.dns.pool.group("g").is_some()).await);
     assert!(ask(&edge).await);
-    *require.lock().unwrap() = "Basic ZWRnZTp0d28=".to_owned(); // edge:two
+    *require.lock().unwrap() = basic("edge:two");
     let key = core.edge_secrets_key().unwrap();
     let env2 = core.seal_secrets(&key, &[("relay_pw", "r2", "two")]);
     let m2 = core.set_config(&routed(Some(&env2)));
@@ -2141,7 +2150,7 @@ async fn a_routed_group_restarts_offline_and_follows_a_credential_rotation() {
     assert!(ask(&edge).await, "resolved with the rotated credential");
     assert_eq!(
         seen.lock().unwrap().last().map(String::as_str),
-        Some("Basic ZWRnZTp0d28=")
+        Some(basic("edge:two").as_str())
     );
 
     // The proxy refuses (a credential it no longer takes): the query fails and nothing reaches
@@ -2218,7 +2227,7 @@ async fn a_proxied_lookup_provider_restarts_offline_and_follows_a_credential_rot
     use picket_lookup::{Source, SyncRequest, SyncResult};
     let (dot, dot_pem, _) = dot_fixture().await;
     let (api, api_pem, api_accepts) = api_fixture().await;
-    let require = Arc::new(std::sync::Mutex::new("Basic ZWRnZTpvbmU=".to_owned())); // edge:one
+    let require = Arc::new(std::sync::Mutex::new(basic("edge:one")));
     let (proxy, seen) = auth_proxy(Arc::clone(&require)).await;
     let core = MockCore::start().await;
     let d = dirs();
@@ -2281,7 +2290,7 @@ async fn a_proxied_lookup_provider_restarts_offline_and_follows_a_credential_rot
     );
     let a = look(&edge, "one.example").await;
     assert!(called(&a), "looked up through the proxy: {a:?}");
-    assert_eq!(*seen.lock().unwrap(), ["Basic ZWRnZTpvbmU="]);
+    assert_eq!(*seen.lock().unwrap(), [basic("edge:one")]);
     r.shutdown().await;
     drop(core);
 
@@ -2313,7 +2322,7 @@ async fn a_proxied_lookup_provider_restarts_offline_and_follows_a_credential_rot
     assert!(wait_until(T, || edge.dns.lookups.get("api").is_some()).await);
     assert!(wait_until(T, || edge.secrets.held().envelope.is_some()).await);
     assert!(called(&look(&edge, "three.example").await));
-    *require.lock().unwrap() = "Basic ZWRnZTp0d28=".to_owned(); // edge:two
+    *require.lock().unwrap() = basic("edge:two");
     let key = core.edge_secrets_key().unwrap();
     let env2 = core.seal_secrets(&key, &[("relay_pw", "r2", "two")]);
     let m2 = core.set_config(&proxied(Some(&env2)));
@@ -2324,7 +2333,7 @@ async fn a_proxied_lookup_provider_restarts_offline_and_follows_a_credential_rot
     assert!(called(&a), "looked up with the rotated credential: {a:?}");
     assert_eq!(
         seen.lock().unwrap().last().map(String::as_str),
-        Some("Basic ZWRnZTp0d28=")
+        Some(basic("edge:two").as_str())
     );
 
     // The proxy refuses (a credential it no longer takes): the lookup fails and nothing reaches

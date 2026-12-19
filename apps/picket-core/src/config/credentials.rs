@@ -105,7 +105,7 @@ fn literal(s: &str) -> bool {
     !s.trim().is_empty() && !only_secret_refs(s)
 }
 
-/// `Bearer abc`, `Basic dXNlcjpwYXNz`, … with something other than references after the scheme.
+/// `Bearer abc`, `Basic <base64>`, … with something other than references after the scheme.
 fn scheme_literal(s: &str) -> bool {
     let t = s.trim_start();
     ["bearer", "basic", "token", "digest", "bot", "apikey"]
@@ -432,10 +432,12 @@ mod tests {
 
     #[test]
     fn masking_keeps_references_and_hides_the_rest() {
+        use base64::Engine as _;
+        let basic = base64::engine::general_purpose::STANDARD.encode("dummy_user:dummy_pass");
         let v = json!({
             "url": "https://u:p@api.example/v1?apikey=abc&q=1#f",
             "headers": {"Authorization": "Bearer abc", "X-Ref": "${secret:x}", "Accept": "text/plain"},
-            "other": "Basic dXNlcjpwYXNz"
+            "other": format!("Basic {basic}")
         });
         let m = mask(&v);
         assert_eq!(
@@ -447,7 +449,7 @@ mod tests {
         assert_eq!(m["headers"]["Accept"], "text/plain");
         assert_eq!(m["other"], MASK);
         let text = m.to_string();
-        for leak in ["u:p", "apikey=abc", "Bearer abc", "dXNlcjpwYXNz"] {
+        for leak in ["u:p", "apikey=abc", "Bearer abc", basic.as_str()] {
             assert!(!text.contains(leak), "{leak} left in {text}");
         }
         // A masked value saved back is refused like any literal (it isn't a reference).

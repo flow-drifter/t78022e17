@@ -23,6 +23,7 @@ use std::sync::Mutex;
 use picket_api::Histogram;
 
 use crate::state::AppState;
+use std::sync::PoisonError;
 
 /// Directory entries the data-directory walk visits at most (README §2 Bounded): past it the
 /// size counts what it saw.
@@ -285,7 +286,7 @@ pub async fn write(state: &AppState, base: &CpuBase) {
         state.scheduler.heavy.stats().dropped,
     ];
     let prev = std::mem::replace(
-        &mut *base.lane_drops.lock().unwrap_or_else(|e| e.into_inner()),
+        &mut *base.lane_drops.lock().unwrap_or_else(PoisonError::into_inner),
         totals,
     );
     let synced = state.clock.synced();

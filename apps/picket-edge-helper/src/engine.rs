@@ -32,6 +32,7 @@ use crate::rules::{Desired, RULES_FILE, RULES_MAX, RulesFile};
 use crate::shared::{Shared, WAKE_FAST, WAKE_LOCK, WAKE_STATE, WAKE_WATCH_EVENT};
 use crate::snapshot::{self, SNAP_FILE};
 use crate::watch::LockWatch;
+use std::sync::PoisonError;
 
 /// Fast interval for netlink set checks, and the full table re-assert interval when no lock watch
 /// is active or the engine has pending or unverified work.
@@ -799,7 +800,7 @@ impl<B: Backend> Engine<B> {
             self.shared
                 .counters
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .add(add[0], add[1]);
         }
     }

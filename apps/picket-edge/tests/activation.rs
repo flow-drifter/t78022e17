@@ -30,6 +30,7 @@ use picket_api::logs::BundleVersion;
 use picket_api::time::Timestamp;
 use picket_bundle::verdict::VerdictKind;
 use picket_edge::service::{self, Options, Running, Tuning};
+use std::sync::PoisonError;
 use support::{MockCore, wait_until, write_edge_json};
 
 /// How long a wait lasts. A busy machine can keep these tests short of CPU, but not of disk
@@ -3711,7 +3712,7 @@ async fn queries_held_across_back_to_back_swaps() {
     let b1 = build_sharded("b", &v1, None, 2);
     assert!(b1.head.shards.len() >= 2, "several hot shards");
     let id1 = publish(&core, &b1.head, &b1.blobs);
-    let mut v2: Vec<String> = v1.iter().map(|s| s.to_string()).collect();
+    let mut v2: Vec<String> = v1.iter().map(ToString::to_string).collect();
     v2.extend((0..20).map(|i| format!("||n{i}.example^")));
     let v2: Vec<&str> = v2.iter().map(String::as_str).collect();
     let (h2, s2, _, _) = incremental(&b1.head, &b1.blobs, &b1.hot_keys, &b1.cold_keys, &v2, None, 1);
@@ -7491,7 +7492,7 @@ async fn in_flight_query_across_shared_lookup_reconfig_is_judged_against_o() {
                 )]
                 let _ = release_rx
                     .lock()
-                    .unwrap_or_else(|p| p.into_inner())
+                    .unwrap_or_else(PoisonError::into_inner)
                     .recv_timeout(T);
             }
             read()
@@ -10792,7 +10793,7 @@ fn remove_named(root: &std::path::Path, names: &[String]) -> usize {
             n += remove_named(&p, names);
         } else if p
             .file_name()
-            .and_then(|f| f.to_str())
+            .and_then(std::ffi::OsStr::to_str)
             .is_some_and(|f| names.iter().any(|x| x == f))
             && std::fs::remove_file(&p).is_ok()
         {

@@ -153,7 +153,7 @@ pub fn install(root: &Root, sys: &dyn System, opts: &InstallOptions) -> Result<I
 
     // Record the restarts we owe before copying any binary or switching bin/current.
     let differing = binaries_differing(&bin, &mut source, current.as_deref())?;
-    owed.add(&bin, sys, differing.iter().map(|b| b.to_string()), [])?;
+    owed.add(&bin, sys, differing.iter().map(ToString::to_string), [])?;
     copy_binaries(&bin, sys, &mut source, &opts.version, &mut rep)?;
     if current.as_deref() != Some(opts.version.as_str()) {
         bin.symlink_atomic(sys, CURRENT, Path::new(&opts.version))
@@ -466,7 +466,7 @@ fn write_units(
         bin,
         sys,
         [],
-        retired.iter().chain(&to_write).map(|n| n.to_string()),
+        retired.iter().chain(&to_write).map(ToString::to_string),
     )?;
     for u in &retired {
         sd.disable_now(u)?;

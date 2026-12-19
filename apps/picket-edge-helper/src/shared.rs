@@ -16,13 +16,14 @@ use picket_helper_api::helper::{ApplyResponse, Conditions, InterfaceMode, RulesR
 use tokio::sync::{Notify, oneshot};
 
 use crate::rules::Desired;
+use std::sync::PoisonError;
 
 /// Longest `missing` list kept in one merged `rules_repaired`.
 const MAX_MISSING: usize = 256;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     // A panic elsewhere must not poison the helper's shared state.
-    m.lock().unwrap_or_else(|p| p.into_inner())
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The helper's current findings, as `hello` and `status` report them.

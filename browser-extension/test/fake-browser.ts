@@ -28,7 +28,12 @@ export class FakeEvent<F extends Fn = Fn> {
 export class FakeArea {
   data = new Map<string, unknown>();
   get = vi.fn(async (keys?: string | string[] | null): Promise<Record<string, unknown>> => {
-    const list = keys === undefined || keys === null ? [...this.data.keys()] : typeof keys === 'string' ? [keys] : keys;
+    let list: string[];
+    if (keys === undefined || keys === null) {
+      list = [...this.data.keys()];
+    } else {
+      list = typeof keys === 'string' ? [keys] : keys;
+    }
     const out: Record<string, unknown> = {};
     for (const k of list) {
       if (this.data.has(k)) {

@@ -480,12 +480,14 @@ async fn plain_members_and_unknown_proxies_refuse_the_group() {
 /// a new one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_credential_rotation_replaces_the_routed_connection() {
+    use base64::Engine as _;
     let dot = dot_server().await;
     let f = proxy(Kind::Http).await;
-    // `edge:one` and `edge:two`.
-    let basic = |p: &str| match p {
-        "one" => "Basic ZWRnZTpvbmU=".to_owned(),
-        _ => "Basic ZWRnZTp0d28=".to_owned(),
+    let basic = |p: &str| {
+        format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("edge:{p}"))
+        )
     };
     *f.require.lock().unwrap() = Some(basic("one"));
     let cfg = |proxy: Option<&str>| {

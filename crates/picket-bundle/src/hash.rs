@@ -62,6 +62,7 @@ pub mod testkit {
     use std::sync::{Arc, OnceLock, RwLock};
 
     use super::KeyHash;
+    use std::sync::PoisonError;
 
     struct Override {
         seed: u64,
@@ -89,7 +90,7 @@ pub mod testkit {
         let mut entries = FORCED
             .get_or_init(RwLock::default)
             .write()
-            .unwrap_or_else(|p| p.into_inner());
+            .unwrap_or_else(PoisonError::into_inner);
         entries.push(Arc::clone(&entry));
         LIVE.store(entries.len(), Ordering::Release);
         Guard(entry)
@@ -99,7 +100,7 @@ pub mod testkit {
         if LIVE.load(Ordering::Acquire) == 0 {
             return None;
         }
-        let entries = FORCED.get()?.read().unwrap_or_else(|p| p.into_inner());
+        let entries = FORCED.get()?.read().unwrap_or_else(PoisonError::into_inner);
         entries
             .iter()
             .rev()
@@ -110,7 +111,7 @@ pub mod testkit {
     impl Drop for Guard {
         fn drop(&mut self) {
             if let Some(entries) = FORCED.get() {
-                let mut entries = entries.write().unwrap_or_else(|p| p.into_inner());
+                let mut entries = entries.write().unwrap_or_else(PoisonError::into_inner);
                 entries.retain(|e| !Arc::ptr_eq(e, &self.0));
                 LIVE.store(entries.len(), Ordering::Release);
             }

@@ -19,7 +19,7 @@ use picket_bundle::writer::{DeltaTarget, KeyChange, key_delta};
 use picket_rules::matcher::BundlePurpose;
 
 fn rules(v: &[&str]) -> Vec<picket_rules::Rule> {
-    parse_rules(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    parse_rules(&v.iter().map(ToString::to_string).collect::<Vec<_>>())
 }
 
 #[test]

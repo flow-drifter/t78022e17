@@ -22,6 +22,7 @@ use crate::time::Timestamp;
 use crate::upstream::UpstreamProtocol;
 use crate::{Clock, header_names, url_for_logs};
 use serde::de::DeserializeOwned;
+use std::sync::PoisonError;
 use tokio_util::sync::CancellationToken;
 
 // ---------------------------------------------------------------------------------------------
@@ -296,7 +297,7 @@ impl LookupCtx {
     /// per type, created on first use. It lives as long as this context: a config change
     /// starts over.
     pub fn state<T: Default + Send + Sync + 'static>(&self) -> Arc<T> {
-        let mut map = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut map = self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
         let entry = map
             .entry(TypeId::of::<T>())
             .or_insert_with(|| Arc::new(T::default()) as Arc<dyn Any + Send + Sync>);
@@ -319,7 +320,7 @@ impl LookupCtx {
         T: DeserializeOwned + Send + Sync + 'static,
     {
         let slot = self.state::<ParsedSlot<T>>();
-        let mut guard = slot.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = slot.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((raw, parsed)) = guard.as_ref()
             && raw == cfg
         {

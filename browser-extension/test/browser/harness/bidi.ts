@@ -99,7 +99,7 @@ export class Bidi {
     }
     const v = r.result?.value;
     if (typeof v !== 'string') {
-      throw new Error(`evaluation returned ${JSON.stringify(r.result)}`);
+      throw new TypeError(`evaluation returned ${JSON.stringify(r.result)}`);
     }
     return JSON.parse(v) as T;
   }

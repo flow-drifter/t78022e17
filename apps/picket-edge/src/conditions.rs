@@ -16,6 +16,7 @@ use picket_api::session::Condition;
 use picket_api::time::Timestamp;
 
 use crate::logs::{LogProducer, placeholder_header};
+use std::sync::PoisonError;
 
 type Key = (String, Option<String>);
 
@@ -55,7 +56,7 @@ impl Conditions {
     /// Sets a condition. A new one gets `since` = now and an `appeared` record; one that holds
     /// already keeps its `since`, and a changed detail is reported as a new `appeared` record.
     pub fn set(&self, kind: &str, key: Option<&str>, detail: Option<serde_json::Value>) {
-        let _g = self.write.lock().unwrap_or_else(|p| p.into_inner());
+        let _g = self.write.lock().unwrap_or_else(PoisonError::into_inner);
         let k: Key = (kind.to_owned(), key.map(str::to_owned));
         let cur = self.map.load();
         let now = Timestamp::now();
@@ -90,7 +91,7 @@ impl Conditions {
 
     /// Clears a condition if it holds.
     pub fn clear(&self, kind: &str, key: Option<&str>) {
-        let _g = self.write.lock().unwrap_or_else(|p| p.into_inner());
+        let _g = self.write.lock().unwrap_or_else(PoisonError::into_inner);
         let k: Key = (kind.to_owned(), key.map(str::to_owned));
         let cur = self.map.load();
         if !cur.contains_key(&k) {
@@ -126,7 +127,7 @@ impl Conditions {
         kinds: &[&str],
         current: &[(String, Option<String>, Option<serde_json::Value>)],
     ) {
-        let mut claims = self.claims.lock().unwrap_or_else(|p| p.into_inner());
+        let mut claims = self.claims.lock().unwrap_or_else(PoisonError::into_inner);
         let mut touched: BTreeSet<Key> = BTreeSet::new();
         for (key, by) in claims.iter_mut() {
             if kinds.contains(&key.0.as_str())

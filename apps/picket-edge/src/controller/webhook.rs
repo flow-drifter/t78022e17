@@ -26,6 +26,7 @@ use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
 use super::Controller;
+use std::sync::PoisonError;
 
 /// Most connections served at once.
 pub const MAX_CONNECTIONS: usize = 16;
@@ -130,7 +131,11 @@ impl Hook {
             return reply(StatusCode::METHOD_NOT_ALLOWED);
         }
         let ok = Self::presented(&req).is_some_and(|t| blake3::hash(t.as_bytes()) == self.token);
-        let lock = |m: &Mutex<Bucket>| m.lock().unwrap_or_else(|p| p.into_inner()).take(Instant::now());
+        let lock = |m: &Mutex<Bucket>| {
+            m.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(Instant::now())
+        };
         if !ok {
             return reply(if lock(&self.refusals) {
                 StatusCode::UNAUTHORIZED

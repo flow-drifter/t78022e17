@@ -69,7 +69,7 @@ const V2_CHANGES: &[&str] = &["||new.example^", "||cold4.example^", "@@||198.51.
 const V2_REMOVED: &[&str] = &["||cold2.example^", "|exact.example^"];
 
 fn rules(lines: &[&str], plain: &[&str]) -> Vec<picket_rules::Rule> {
-    let mut out = parse_rules(&lines.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    let mut out = parse_rules(&lines.iter().map(ToString::to_string).collect::<Vec<_>>());
     let cfg = ParseConfig::new(
         Format::Plain,
         DomainsAs::Exact,

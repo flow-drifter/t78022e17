@@ -400,7 +400,7 @@ export function inspectImport(text: string, whole = true): ImportInfo {
     if (kind === "json-export") return { kind, declared: settingsFrom(parseObject(json.values.get("feed"))) };
     if (kind === "misp-export") {
       const s = settingsFrom(parseObject(json.values.get("picket_feed")));
-      return { kind, declared: { ...(s ?? {}), format: "misp-warninglist" }, partial };
+      return { kind, declared: { ...s, format: "misp-warninglist" }, partial };
     }
     if (kind === "misp-list") return { kind, declared: { format: "misp-warninglist" }, partial };
     return { kind, declared: null, partial };
@@ -508,7 +508,8 @@ export async function importBody(src: ImportSourceValue): Promise<{ body: Blob; 
   const lineFormat = info.kind === "list" || info.kind === "file-export";
   const keys = info.partial && !lineFormat ? new TopLevelKeys() : null;
   const header = info.partial && lineFormat ? new HeaderReader() : null;
-  const onText = keys ? (t: string) => keys.push(t) : header ? (t: string) => header.push(t) : undefined;
+  const sink = keys ?? header;
+  const onText = sink ? (t: string) => sink.push(t) : undefined;
   const kindNow = (): ImportKind => {
     if (keys) return keys.kind();
     if (!header) return info.kind;
@@ -532,6 +533,11 @@ async function startsWithBom(file: Blob): Promise<boolean> {
   return head.length === 3 && head.every((b, i) => b === BOM[i]);
 }
 
+/** A file's size in bytes, not counting a leading byte order mark. */
+async function fileSizeWithoutBom(file: File): Promise<number> {
+  return file.size - ((await startsWithBom(file)) ? BOM.length : 0);
+}
+
 /**
  * Why core would refuse an import for its size (`413`), told before the file is read (api.md §7):
  * a JSON export may be up to 32 times the download size cap; any other file is sent as it is and
@@ -542,7 +548,7 @@ export async function importSizeProblem(src: ImportSourceValue, cap: DownloadCap
   const info = src.info ?? inspectImport(src.text.slice(0, HEAD_BYTES), src.text.length <= HEAD_BYTES);
   const asIs = info.kind === "json-export";
   const limit = asIs ? cap.bytes * BODY_FACTOR : cap.bytes;
-  const size = src.file ? src.file.size - ((await startsWithBom(src.file)) ? BOM.length : 0) : utf8Length(textWithoutBom(src.text));
+  const size = src.file ? await fileSizeWithoutBom(src.file) : utf8Length(textWithoutBom(src.text));
   if (size <= limit) return null;
   // Sizes that round alike are given in bytes too.
   const close = formatBytes(size) === formatBytes(limit);

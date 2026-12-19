@@ -1711,7 +1711,7 @@ async fn put_file(c: &Core, feed: &str, content: &str, base: Option<&str>) -> re
 
 /// Files in `staging/` (uploads spool and stage there; nothing may stay after a refusal).
 fn staged(c: &Core) -> usize {
-    std::fs::read_dir(c.state.data_dir.join("staging")).map_or(0, |d| d.count())
+    std::fs::read_dir(c.state.data_dir.join("staging")).map_or(0, Iterator::count)
 }
 
 /// #144: a save's body is the file as it is (`text/plain` or `application/octet-stream`, gzip

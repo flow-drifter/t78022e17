@@ -297,12 +297,15 @@ pub fn o_nofollow() -> i32 {
 
 /// Splits a path into (parent directory, file name).
 pub fn split(path: &Path) -> io::Result<(&Path, &str)> {
-    let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("bad file path {}", path.display()),
-        )
-    })?;
+    let name = path
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("bad file path {}", path.display()),
+            )
+        })?;
     let dir = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),

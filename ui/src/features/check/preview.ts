@@ -57,6 +57,14 @@ export type PreviewDecision =
   | { kind: "none"; exception: string | null }
   | { kind: "unknown"; bundle: string };
 
+/** Why a trial bundle's match isn't counted, by what decided the name before it. */
+function trialNotCounted(kind: PreviewDecision["kind"]): string {
+  if (kind === "allow") return "Not counted: an allow bundle answers this name.";
+  if (kind === "unknown") return "An earlier bundle could not be checked.";
+  if (kind === "replace") return "Not counted: the profile's own lists refuse this name (a rewrite to an error or an empty answer counts as a block).";
+  return "Not counted: the profile's own lists already block this name.";
+}
+
 export interface Preview {
   /** What the answer was computed from. Core's preview offers applied, published and draft; this is none of them. */
   policy: { kind: "current_feed_content" };
@@ -142,7 +150,7 @@ const inBundle = (e: Explanation | undefined): boolean | null => (e ? !["none", 
 /** The profile's forward zone that is the longest suffix of the name (pipeline.rs `longest_match`). */
 function forwardZoneFor(name: string, profile: ProfileDef, zones: ForwardZoneDef[]): ForwardZoneDef | null {
   const mine = (profile.forward_zones ?? []).map((id) => zones.find((z) => z.id === id)).filter((z): z is ForwardZoneDef => !!z?.zone && underZone(name, z.zone));
-  return mine.sort((x, y) => labels(y.zone ?? "").length - labels(x.zone ?? "").length)[0] ?? null;
+  return mine.toSorted((x, y) => labels(y.zone ?? "").length - labels(x.zone ?? "").length)[0] ?? null;
 }
 
 /** Every bundle Explain must be asked about for a profile: its allow, block and trial bundles, and the bundles its lookups' scopes name. */
@@ -232,7 +240,10 @@ export function previewFromLists(input: PreviewInput, lookups: LookupScope[] = [
       continue;
     }
     if (decision) {
-      steps.push(bundleStep("block_bundle", b, "skipped", decision.kind === "allow" ? "Allow bundles are checked before block bundles." : decision.kind === "unknown" ? "An earlier bundle could not be checked." : "An earlier block bundle decided."));
+      let why = "An earlier block bundle decided.";
+      if (decision.kind === "allow") why = "Allow bundles are checked before block bundles.";
+      else if (decision.kind === "unknown") why = "An earlier bundle could not be checked.";
+      steps.push(bundleStep("block_bundle", b, "skipped", why));
       continue;
     }
     if (!e) {
@@ -262,7 +273,7 @@ export function previewFromLists(input: PreviewInput, lookups: LookupScope[] = [
     const e = explanations[b];
     if (gone.has(b)) steps.push({ step: "trial_bundle", id: b, result: "skipped", note: GONE });
     else if (!e) steps.push(bundleStep("trial_bundle", b, "unknown"));
-    else if (!answered) steps.push(bundleStep("trial_bundle", b, "skipped", decision.kind === "allow" ? "Not counted: an allow bundle answers this name." : decision.kind === "unknown" ? "An earlier bundle could not be checked." : decision.kind === "replace" ? "Not counted: the profile's own lists refuse this name (a rewrite to an error or an empty answer counts as a block)." : "Not counted: the profile's own lists already block this name."));
+    else if (!answered) steps.push(bundleStep("trial_bundle", b, "skipped", trialNotCounted(decision.kind)));
     else if (["block", "rewrite", "host_mapping"].includes(outcomeName(e.outcome))) steps.push(bundleStep("trial_bundle", b, "would_block", "Recorded as “would block”; the reply does not change. Core matches a trial bundle's built version."));
     else steps.push(bundleStep("trial_bundle", b, "passes"));
   }
@@ -277,14 +288,15 @@ export function previewFromLists(input: PreviewInput, lookups: LookupScope[] = [
     else if (decision.kind === "block" || decision.kind === "replace") steps.push({ step: "lookup", id: l.provider, result: "skipped", note: "The lists already decided." });
     else if (decision.kind === "unknown") steps.push({ step: "lookup", id: l.provider, result: "unknown" });
     else {
-      const skip = l.skips.map(within);
+      const skip = new Set(l.skips.map(within));
       const only = l.onlyIn.map((group) => group.map(within));
-      if (skip.includes(true)) steps.push({ step: "lookup", id: l.provider, result: "skipped", note: "The name is in a bundle this lookup skips." });
+      if (skip.has(true)) steps.push({ step: "lookup", id: l.provider, result: "skipped", note: "The name is in a bundle this lookup skips." });
       else if (only.some((g) => g.length > 0 && g.every((x) => x === false))) steps.push({ step: "lookup", id: l.provider, result: "skipped", note: "The name is not in the bundles this lookup is limited to." });
-      else if (skip.includes(null) || only.some((g) => g.includes(null))) steps.push({ step: "lookup", id: l.provider, result: "unknown", note: "A bundle of its scope could not be checked." });
+      else if (skip.has(null) || only.some((g) => g.includes(null))) steps.push({ step: "lookup", id: l.provider, result: "unknown", note: "A bundle of its scope could not be checked." });
       else if (qtype && (qtype === "ANY" || (l.qtypes && !l.qtypes.some((t) => t.toUpperCase() === qtype)))) {
         // Outside its query types (and for ANY) the provider is not called; a verdict it already gave for the name still applies from the edge's cache (pipeline.rs `run_lookups`).
-        const covers = qtype === "ANY" ? "no provider is asked for ANY" : `its scope covers ${l.qtypes?.length ? l.qtypes.join(", ") : "no query type"}`;
+        const types = l.qtypes?.length ? l.qtypes.join(", ") : "no query type";
+        const covers = qtype === "ANY" ? "no provider is asked for ANY" : `its scope covers ${types}`;
         steps.push({ step: "lookup", id: l.provider, result: "skipped", note: `Not asked for ${qtype} queries: ${covers}. A verdict it already gave for this name can still apply.` });
         could.push(`The lookup provider ${l.provider} is not asked for ${qtype} queries, but a verdict it already gave for this name can still block it.`);
       } else {
@@ -320,7 +332,9 @@ export function headline(p: Preview, name: string, profileName: string): string 
   const d = p.decision;
   const first = (bundle: string) => {
     const m = p.steps.find((s) => s.id === bundle && s.result === "decides")?.matches?.[0];
-    return m ? ` (feed ${m.feed}, rule ${m.rule}${m.line !== null && m.line !== undefined ? `, line ${m.line}` : ""})` : "";
+    if (!m) return "";
+    const line = m.line !== null && m.line !== undefined ? `, line ${m.line}` : "";
+    return ` (feed ${m.feed}, rule ${m.rule}${line})`;
   };
   switch (d.kind) {
     case "local":

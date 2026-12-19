@@ -39,6 +39,7 @@ use picket_lookup::{
 use super::resolve::Resolver;
 use super::upstream::transport::{Endpoint, Transport, TxError};
 use crate::logs::{LogProducer, placeholder_header};
+use std::sync::PoisonError;
 
 /// Most DNS servers one provider keeps transports for (providers.md §5: 1–8 servers).
 const MAX_SERVERS: usize = 16;
@@ -84,7 +85,7 @@ impl EdgeDnsClient {
             ),
         };
         let key = (ep, server.proxy.clone());
-        let mut g = self.transports.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.transports.lock().unwrap_or_else(PoisonError::into_inner);
         // A proxy edited since is a new route: its transport is built again.
         if let Some(t) = g.get(&key).filter(|t| match (&t.route, &route) {
             (None, None) => true,
@@ -249,7 +250,7 @@ impl EdgeConnections {
                 )
                 .routed(spec.proxy.as_deref(), spec.dns_group.as_deref()),
             );
-            let mut made = me.http.lock().unwrap_or_else(|p| p.into_inner());
+            let mut made = me.http.lock().unwrap_or_else(PoisonError::into_inner);
             made.retain(|_, w| w.strong_count() > 0);
             made.insert(provider.to_owned(), Arc::downgrade(&http));
             Connections {
@@ -345,12 +346,12 @@ impl Lookups {
     /// breakers and verdict sets stay. A reference with no value leaves its client making no calls
     /// (its cache tiers still answer).
     pub fn set_secrets(&self, values: Arc<BTreeMap<String, String>>) {
-        let _g = self.configure_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _g = self.configure_lock.lock().unwrap_or_else(PoisonError::into_inner);
         if **self.secrets.load() == *values {
             return;
         }
         self.secrets.store(Arc::clone(&values));
-        let specs = self.specs.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let specs = self.specs.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let clients = self.clients.load_full();
         for (id, c) in clients.iter() {
             if let Some(spec) = specs.get(id) {
@@ -361,7 +362,7 @@ impl Lookups {
 
     /// Applies a config (edge.md §13 "Lookup clients survive config activations").
     pub fn configure(&self, cfg: &EdgeConfig) {
-        let _g = self.configure_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _g = self.configure_lock.lock().unwrap_or_else(PoisonError::into_inner);
         let secrets = self.secrets.load_full();
         let mut specs = HashMap::new();
         self.levels.store(Arc::new(
@@ -414,7 +415,7 @@ impl Lookups {
             }
         }
         // Dropped providers: keep their running totals (api.md §3 running totals).
-        let mut retired = self.retired.lock().unwrap_or_else(|p| p.into_inner());
+        let mut retired = self.retired.lock().unwrap_or_else(PoisonError::into_inner);
         for (id, c) in old.iter() {
             if !next.contains_key(id) {
                 let m = c.metrics();
@@ -424,11 +425,15 @@ impl Lookups {
         }
         drop(retired);
         self.clients.store(Arc::new(next));
-        *self.specs.lock().unwrap_or_else(|p| p.into_inner()) = specs;
+        *self.specs.lock().unwrap_or_else(PoisonError::into_inner) = specs;
         // `old` still holds every dropped provider's client, and through it its HTTP client.
         drop(old);
         // Forget HTTP clients no provider holds any more (#44).
-        let mut made = self.connections.http.lock().unwrap_or_else(|p| p.into_inner());
+        let mut made = self
+            .connections
+            .http
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         made.retain(|_, w| w.strong_count() > 0);
     }
 
@@ -449,7 +454,11 @@ impl Lookups {
     /// How many times `provider`'s live HTTP client built its TLS configuration (0 or 1); `None`
     /// without a live client (#44).
     pub fn http_tls_builds(&self, provider: &str) -> Option<u32> {
-        let made = self.connections.http.lock().unwrap_or_else(|p| p.into_inner());
+        let made = self
+            .connections
+            .http
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         made.get(provider).and_then(Weak::upgrade).map(|c| c.tls_builds())
     }
 
@@ -476,7 +485,7 @@ impl Lookups {
     /// The heartbeat's `lookups` (api.md §3): running totals per provider.
     pub fn metrics(&self) -> BTreeMap<String, LookupMetrics> {
         let mut out: BTreeMap<String, LookupMetrics> = BTreeMap::new();
-        let retired = self.retired.lock().unwrap_or_else(|p| p.into_inner());
+        let retired = self.retired.lock().unwrap_or_else(PoisonError::into_inner);
         for (id, m) in retired.iter() {
             out.insert(id.clone(), m.clone());
         }

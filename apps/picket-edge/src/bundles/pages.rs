@@ -24,6 +24,7 @@ use arc_swap::ArcSwap;
 use picket_bundle::page::{PAGE_SIZE, PageReader};
 
 use crate::metrics::Metrics;
+use std::sync::PoisonError;
 
 /// Whose page file it is.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -76,7 +77,7 @@ impl FilePages {
     /// Only currently held or waiting installations keep their locks alive.
     pub(super) async fn lock_install(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
         let lock = {
-            let mut installs = self.installs.lock().unwrap_or_else(|p| p.into_inner());
+            let mut installs = self.installs.lock().unwrap_or_else(PoisonError::into_inner);
             installs.retain(|_, lock| lock.strong_count() > 0);
             let slot = installs.entry(id.to_owned()).or_default();
             match slot.upgrade() {
@@ -97,7 +98,7 @@ impl FilePages {
     }
 
     fn update(&self, f: impl FnOnce(&mut HashMap<String, PageFile>)) {
-        let _g = self.write.lock().unwrap_or_else(|p| p.into_inner());
+        let _g = self.write.lock().unwrap_or_else(PoisonError::into_inner);
         let mut next = HashMap::clone(&self.files.load());
         f(&mut next);
         self.files.store(Arc::new(next));
@@ -252,7 +253,7 @@ impl Drop for InFlight {
         {
             self.abandoned
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .remove(&self.id);
         }
     }
@@ -284,7 +285,7 @@ impl ReadGate {
     fn stalled(&self) -> bool {
         self.abandoned
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .values()
             .any(|at| at.elapsed() >= self.floor)
     }
@@ -324,7 +325,7 @@ impl ReadGate {
             Err(_) => {
                 // Recorded before the state changes hands, so the read's removal never comes
                 // first.
-                let lock = || self.abandoned.lock().unwrap_or_else(|p| p.into_inner());
+                let lock = || self.abandoned.lock().unwrap_or_else(PoisonError::into_inner);
                 lock().insert(id, std::time::Instant::now());
                 if state
                     .compare_exchange(RUNNING, ABANDONED, AcqRel, Acquire)
@@ -373,7 +374,7 @@ impl RefetchQueue {
     /// Asks for page file `id` to be fetched again. Never blocks: with the queue full the
     /// request is dropped, and the next failing read asks again.
     pub fn request(&self, id: &str) {
-        let mut g = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         if g.files.len() >= MAX_REFETCH_QUEUE || !g.files.insert(id.to_owned()) {
             return;
         }
@@ -384,7 +385,7 @@ impl RefetchQueue {
 
     /// Keep at most half of all slots for automatic retries, leaving room for new failures.
     pub(super) fn reserve_retry(&self, id: &str) -> bool {
-        let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         if pending.automatic.contains(id) {
             return true;
         }
@@ -403,7 +404,7 @@ impl RefetchQueue {
 
     /// The request for `id` was handled: a later failing read may ask again.
     pub fn done(&self, id: &str) {
-        let mut g = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         g.automatic.remove(id);
         g.files.remove(id);
     }
@@ -497,7 +498,7 @@ mod tests {
                 clippy::let_underscore_must_use,
                 reason = "test synchronization channel where peer may already have exited"
             )]
-            let _ = rx.lock().unwrap_or_else(|p| p.into_inner()).recv();
+            let _ = rx.lock().unwrap_or_else(PoisonError::into_inner).recv();
         }
     }
 

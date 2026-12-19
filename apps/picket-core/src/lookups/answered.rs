@@ -88,6 +88,7 @@ use serde_json::{Value, json};
 use crate::alerts::{AnsweredBy, Changes, RaiseSpec};
 use crate::config::Model;
 use crate::state::{AppState, SharedState};
+use std::sync::PoisonError;
 
 /// Blocks checked per pass.
 const BATCH: i64 = 64;
@@ -601,7 +602,7 @@ impl ScanHolds {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Held> {
-        self.held.lock().unwrap_or_else(|p| p.into_inner())
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// What the running scans of (provider, name) hold.

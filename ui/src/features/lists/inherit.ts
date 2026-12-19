@@ -24,10 +24,10 @@ export function isPlain(v: unknown): v is Record<string, unknown> {
 const isBranch = (v: unknown) => isPlain(v) && Object.keys(v).length > 0;
 
 /** A key as one segment of a dotted path: `~` as `~0` and `.` as `~1`, as core writes provenance paths (`config::layers::segment`), so a key holding a dot (a header such as `X.Api.Key`) stays one segment. */
-export const segment = (key: string) => key.replace(/~/g, "~0").replace(/\./g, "~1");
+export const segment = (key: string) => key.replaceAll("~", "~0").replaceAll(".", "~1");
 
 /** The keys of a dotted path (see `segment`). */
-export const keysOf = (path: string) => path.split(".").map((k) => k.replace(/~1/g, ".").replace(/~0/g, "~"));
+export const keysOf = (path: string) => path.split(".").map((k) => k.replaceAll("~1", ".").replaceAll("~0", "~"));
 
 /** Paths in one order wherever a list of them is kept or compared (a form's paths set here). */
 export const byPath = (a: string, b: string) => a.localeCompare(b);

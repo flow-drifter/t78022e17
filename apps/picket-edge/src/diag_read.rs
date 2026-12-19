@@ -502,7 +502,7 @@ impl<'a> Files<'a> {
             } else {
                 self.buf.get(p - 1) == Some(&b'\n')
             };
-            at_line && self.buf.get(p).is_some_and(|c| c.is_ascii_digit())
+            at_line && self.buf.get(p).is_some_and(u8::is_ascii_digit)
         });
         for p in starts {
             let line = self.buf.get(p..).unwrap_or_default();

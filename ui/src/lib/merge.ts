@@ -109,7 +109,7 @@ function setAt(v: Record<string, unknown>, path: string[], x: unknown): void {
       cur = child;
     }
   }
-  const last = path[path.length - 1];
+  const last = path.at(-1);
   if (last === undefined) return;
   if (x === undefined) Reflect.deleteProperty(cur, last);
   else setOwn(cur, last, x);

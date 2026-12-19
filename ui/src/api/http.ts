@@ -1,7 +1,7 @@
 import type { operations } from "./schema";
 import { currentPageDataset } from "./dataset";
 import { session } from "./session";
-import { ApiError, networkError, toApiError } from "./errors";
+import { networkError, toApiError } from "./errors";
 
 export const API_BASE = "/api/ui/v1";
 
@@ -121,7 +121,8 @@ export function buildUrl(path: string, query?: RequestOptions["query"]): string 
     }
   }
   const s = qs.toString();
-  return `${API_BASE}${path}${s ? `?${s}` : ""}`;
+  const search = s ? `?${s}` : "";
+  return `${API_BASE}${path}${search}`;
 }
 
 async function readBody(r: Response): Promise<unknown> {
@@ -260,4 +261,4 @@ export function saveBlob(blob: Blob, name: string) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export { ApiError };
+export { ApiError } from "./errors";

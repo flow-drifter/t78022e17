@@ -1018,7 +1018,7 @@ impl<'a> FilesView<'a> {
             (Some(m), _) => files_without_listing(p, m.as_ref()).unwrap_or_default(),
         };
         if module.is_some() {
-            files.extend(by_file.keys().map(|f| f.to_string()));
+            files.extend(by_file.keys().map(ToString::to_string));
         }
         files.sort_unstable();
         files.dedup();
@@ -1095,7 +1095,7 @@ impl<'a> FilesView<'a> {
             .module
             .as_ref()
             .is_some_and(|m| selects(self.p, m.as_ref(), file).is_some());
-        (selected, self.by_file.get(file).map(|f| f.to_string()))
+        (selected, self.by_file.get(file).map(ToString::to_string))
     }
 }
 

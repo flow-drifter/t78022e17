@@ -60,6 +60,7 @@ use crate::alerts::{Alerts, Changes, RaiseSpec, Severity};
 use crate::edges::hub::{EdgeLive, HelloInfo, Registered, SessionInfo, UpdateRecord};
 use crate::error::{CoreError, CoreResult};
 use crate::state::{AppState, SharedState};
+use std::sync::PoisonError;
 
 /// How often the watcher runs.
 pub const WATCH_EVERY: Duration = Duration::from_secs(15);
@@ -1655,7 +1656,7 @@ impl FwAckLateTracker {
         let prev = self
             .edges
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .get(edge)
             .cloned();
         match prev {
@@ -1668,7 +1669,7 @@ impl FwAckLateTracker {
     }
 
     fn commit(&self, edge: &str, next: FwAckLateState) {
-        let mut m = self.edges.lock().unwrap_or_else(|e| e.into_inner());
+        let mut m = self.edges.lock().unwrap_or_else(PoisonError::into_inner);
         if m.len() > 4096 && !m.contains_key(edge) {
             m.clear();
         }
@@ -1676,7 +1677,7 @@ impl FwAckLateTracker {
     }
 
     pub(crate) fn retain(&self, keep: impl Fn(&str) -> bool) {
-        let mut m = self.edges.lock().unwrap_or_else(|e| e.into_inner());
+        let mut m = self.edges.lock().unwrap_or_else(PoisonError::into_inner);
         m.retain(|k, _| keep(k));
     }
 }
