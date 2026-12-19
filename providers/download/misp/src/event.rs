@@ -111,9 +111,16 @@ pub fn is_uuid(s: &str) -> bool {
 }
 
 /// The events of an `/events/index` answer, and how many it listed without a UUID or a
-/// timestamp (skipped: they can't be fetched or compared).
-pub fn parse_index(body: &[u8]) -> Result<(Vec<Event>, u64), serde_json::Error> {
-    let items: Vec<IndexItem> = serde_json::from_slice(body)?;
+/// timestamp (skipped: they can't be fetched or compared). An answer that isn't such JSON is
+/// `InvalidData`.
+pub fn parse_index<R: Read>(r: R) -> io::Result<(Vec<Event>, u64)> {
+    let items: Vec<IndexItem> =
+        serde_json::from_reader(BufReader::with_capacity(64 * 1024, r)).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("the event index isn't MISP JSON: {e}"),
+            )
+        })?;
     let mut seen = BTreeSet::new();
     let mut events = Vec::with_capacity(items.len());
     let mut skipped = 0u64;
@@ -333,7 +340,9 @@ fn seen_at(a: &Attr, event: Option<Timestamp>) -> Option<Timestamp> {
 /// Reads an event (`{"Event": …}`, as `/events/view/<uuid>` answers) and writes the values of
 /// the attributes `filter` keeps as a `plain` list, each under a `picket-first-seen` line with
 /// its date ([`seen_at`]; the earliest of a value's attributes). `uuid` names the event in the
-/// list's first comment. A document that isn't such JSON is `InvalidData`.
+/// list's first comment. Nothing else goes in the list, so only a change of the values or their
+/// dates changes it (the counts are in the provider's state). A document that isn't such JSON is
+/// `InvalidData`.
 pub fn convert<R: Read>(
     r: R,
     uuid: &str,
@@ -408,14 +417,6 @@ pub fn convert<R: Read>(
         write(line.as_bytes())?;
         write(b"\n")?;
     }
-    let c = &counts;
-    write(
-        format!(
-            "# attributes {}, kept {} as {} lines; skipped: deleted {}, other types {}, not for IDS {}, unreadable {}\n",
-            c.attributes, c.kept, c.lines, c.deleted, c.other_type, c.not_ids, c.unreadable
-        )
-        .as_bytes(),
-    )?;
     Ok(Converted {
         uuid: ev.uuid.map(|u| u.to_ascii_lowercase()),
         timestamp: ev_ts,

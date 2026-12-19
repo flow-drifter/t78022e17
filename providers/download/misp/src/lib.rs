@@ -5,20 +5,22 @@
 //!   server's `https://` base URL. MISP takes its API key in `Authorization`, written as
 //!   `${secret:name}`; like `http`, a header other than the plain ones (`User-Agent`, …) holds
 //!   only references and goes to the server's host only.
-//! - **Files:** one per event the key can see (only published ones with `published_only`),
-//!   named by its title ([`event::names`]): a provider lists them, and `files` selects which
+//! - **Files:** one per event the key can see, named by its title ([`event::names`], over every
+//!   event, so publishing or unpublishing one never renames another); with `published_only`,
+//!   only the published ones are listed. A provider lists them, and `files` selects which
 //!   become feeds (none by default). A renamed event is another file: the old one is Missing.
 //!   **Location:** the URL.
 //! - **Check:** one `GET /events/index` lists the events, with each event's `timestamp` (the
-//!   time it or any of its attributes last changed). An event whose timestamp and filter are the
-//!   ones its file was last converted with is `Unchanged` without a request; any other is
+//!   second it or any of its attributes last changed). An event whose timestamp and filter are
+//!   the ones its file was last converted with is `Unchanged` without a request; any other is
 //!   fetched (`GET /events/view/<uuid>`) and converted ([`event::convert`]): the values of the
 //!   attributes of [`event::TYPES`] (or `types`) with the IDS flag (unless `to_ids_only` is
 //!   false), not deleted, in the event and its objects. Each value is written under a
-//!   `picket-first-seen` line with its attribute's `first_seen`, else its `timestamp`.
-//! - `version` = the SHA-256 of the converted list (an event change that leaves it alone is
-//!   `Unchanged`); `updated_at` = the event's timestamp.
-//! - A `429` or `503` with a valid `Retry-After` is `RateLimited`, scoped to the server's origin.
+//!   `picket-first-seen` line with its attribute's `first_seen`, else its `timestamp`. A
+//!   timestamp in the second the server answered in (its `Date`) isn't kept: a change later in
+//!   that second wouldn't move it, so the next check fetches the event again.
+//! - `version` = the SHA-256 of the converted list (an event change that leaves the values and
+//!   their dates alone is `Unchanged`); `updated_at` = the event's timestamp.
 
 #![cfg_attr(
     test,
@@ -47,6 +49,16 @@ use picket_provider_sdk::download::{
 
 /// The most extra headers a provider may send.
 const MAX_HEADERS: usize = 32;
+/// Headers the module or the HTTP client sets.
+const SET_BY_THE_CLIENT: &[&str] = &[
+    "accept",
+    "accept-encoding",
+    "connection",
+    "content-length",
+    "content-type",
+    "host",
+    "transfer-encoding",
+];
 
 fn yes() -> bool {
     true
@@ -95,8 +107,8 @@ impl Config {
 pub struct State {
     /// The event converted, lowercase.
     pub uuid: String,
-    /// Its timestamp then.
-    pub timestamp: i64,
+    /// Its timestamp then; `None` when it was the second the server answered in.
+    pub timestamp: Option<i64>,
     pub filter: Filter,
     /// SHA-256 of the list written.
     pub sha256: String,
@@ -149,55 +161,23 @@ fn status_error(resp: &Resp) -> CheckError {
     }
 }
 
-/// A server cooldown: a `429` or `503` with a valid `Retry-After` after `now`, bounded.
-fn cooldown_of(resp: &Resp, now: Timestamp) -> Option<Timestamp> {
-    if !matches!(resp.status.as_u16(), 429 | 503) {
-        return None;
-    }
-    let until = dates::retry_after(resp.header("retry-after")?, now)?;
-    dates::bound_cooldown(until, now)
-}
-
 impl Module {
-    /// Sends a request unless the provider's pause scope cools down; a cooldown the answer
-    /// asks for is `RateLimited`.
-    async fn send(&self, ctx: &Ctx, req: Req) -> Result<Resp, CheckError> {
-        if let Some(until) = ctx.cooldown() {
-            return Err(CheckError::RateLimited { until });
-        }
-        let resp = tokio::select! {
-            biased;
-            _ = ctx.cancel.cancelled() => return Err(HttpError::Cancelled.into()),
-            response = ctx.http.send(req) => response?,
-        };
-        let now = Timestamp::now().max(ctx.now);
-        if let Some(until) = cooldown_of(&resp, now) {
-            resp.discard();
-            ctx.note_cooldown(until);
-            return Err(CheckError::RateLimited { until });
-        }
-        Ok(resp)
-    }
-
-    /// The events `/events/index` lists.
+    /// The events `/events/index` lists: staged (bounded by the download cap, a `text/html`
+    /// answer refused), then read off the async threads.
     async fn index(&self, ctx: &Ctx, c: &Config, base: &Url) -> Result<Vec<Event>, CheckError> {
         let url = base.join("events/index").map_err(failed)?;
-        let resp = self.send(ctx, get(url, &c.headers)?).await?;
+        let resp = ctx.http.send(get(url, &c.headers)?).await?;
         if resp.status != http::StatusCode::OK {
             return Err(status_error(&resp));
         }
-        if resp.is_html() {
-            return Err(failed(
-                "the server answered with text/html (a login or error page), not MISP's JSON",
-            ));
-        }
-        let body = resp
-            .bytes_limited(usize::try_from(ctx.max_download).unwrap_or(usize::MAX))
-            .await?;
-        let (events, skipped) = tokio::task::spawn_blocking(move || event::parse_index(&body))
-            .await
-            .map_err(|e| failed(format_args!("reading the event index failed: {e}")))?
-            .map_err(|e| failed(format_args!("the event index isn't MISP JSON: {e}")))?;
+        let body = ctx.stage(resp).await?;
+        let path = body.path().to_path_buf();
+        let (events, skipped) = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+            event::parse_index(std::fs::File::open(&path)?)
+        })
+        .await
+        .map_err(|e| failed(format_args!("reading the event index failed: {e}")))?
+        .map_err(|e| failed(format_args!("cannot read the event index: {e}")))?;
         if skipped > 0 {
             tracing::info!(provider = %ctx.provider_id, skipped, "MISP events without a UUID or timestamp skipped");
         }
@@ -217,7 +197,7 @@ impl Module {
         let prev: Option<State> = last.and_then(|l| serde_json::from_value(l.state.clone()).ok());
         if let Some(p) = &prev
             && p.uuid == ev.uuid
-            && p.timestamp == ev.timestamp
+            && p.timestamp == Some(ev.timestamp)
             && p.filter == filter
         {
             return Ok(CheckOutcome::Unchanged {
@@ -229,13 +209,17 @@ impl Module {
         }
         // `ev.uuid` passed `is_uuid`: nothing in it can leave the path.
         let url = base.join(&format!("events/view/{}", ev.uuid)).map_err(failed)?;
-        let resp = self.send(ctx, get(url, &c.headers)?).await?;
+        let resp = ctx.http.send(get(url, &c.headers)?).await?;
         if resp.status == http::StatusCode::NOT_FOUND {
             return Err(CheckError::Missing);
         }
         if resp.status != http::StatusCode::OK {
             return Err(status_error(&resp));
         }
+        let served = resp
+            .header("date")
+            .and_then(dates::parse_http_date)
+            .map(|t| t.as_second());
         let body = ctx.stage(resp).await?;
         let bytes = body.size() + HEAD_COST;
         let mut out = ctx
@@ -258,7 +242,7 @@ impl Module {
         let timestamp = conv.timestamp.unwrap_or(ev.timestamp);
         let state = State {
             uuid: ev.uuid.clone(),
-            timestamp,
+            timestamp: served.is_none_or(|d| timestamp < d).then_some(timestamp),
             filter,
             sha256: plain.sha256().to_string(),
             counts: conv.counts,
@@ -331,41 +315,21 @@ impl DownloadModule for Module {
         serde_json::json!({"format": "plain"})
     }
 
-    /// The server's origin: a rate limit on one MISP server never pauses another.
-    fn pause_scope(&self, cfg: &Value) -> String {
-        let url = cfg.get("url").and_then(Value::as_str).unwrap_or_default();
-        Url::parse(url).map_or_else(
-            |_| "misp".to_string(),
-            |u| format!("misp:{}", u.origin().ascii_serialization()),
-        )
-    }
-
     fn normalize_config(&self, cfg: &Value) -> Result<Normalized, String> {
         let c: Config = parse_config(cfg)?;
-        base_url(&c.url)?;
+        let base = base_url(&c.url)?;
         if c.headers.len() > MAX_HEADERS {
             return Err(format!("at most {MAX_HEADERS} headers"));
         }
-        for (k, v) in &c.headers {
-            if http::HeaderName::from_bytes(k.as_bytes()).is_err() {
-                return Err(format!("headers: {k:?} is not a header name"));
-            }
-            if matches!(
-                k.to_ascii_lowercase().as_str(),
-                "host"
-                    | "accept"
-                    | "content-type"
-                    | "accept-encoding"
-                    | "content-length"
-                    | "transfer-encoding"
-                    | "connection"
-            ) {
-                return Err(format!("headers: {k} is set by the module"));
-            }
-            if v.len() > 4096 {
-                return Err(format!("headers: the value of {k} is longer than 4096 bytes"));
-            }
+        if let Some(k) = c
+            .headers
+            .keys()
+            .find(|k| SET_BY_THE_CLIENT.iter().any(|h| h.eq_ignore_ascii_case(k)))
+        {
+            return Err(format!("headers: {k} is set by the module"));
         }
+        // The request a check sends: a bad header name or value fails here, at save.
+        get(base, &c.headers).map_err(|e| format!("headers: {e}"))?;
         if let Some(types) = &c.types {
             if types.is_empty() {
                 return Err("types: name at least one attribute type, or leave it out for all".into());
@@ -394,26 +358,21 @@ impl DownloadModule for Module {
     ) -> Result<ProviderCheck, CheckError> {
         let c: Config = config_of(cfg)?;
         let base = base_url(&c.url).map_err(failed)?;
-        let mut events = self.index(ctx, &c, &base).await?;
+        // Every event is named, so whether one is published never renames another.
+        let mut named = event::names(self.index(ctx, &c, &base).await?);
         if c.published_only {
-            events.retain(|e| e.published);
+            named.retain(|_, e| e.published);
         }
-        let named = event::names(events);
         let listing = Listing {
             files: named.keys().cloned().collect(),
             whole: true,
         };
         let mut files = Vec::with_capacity(feeds.len());
-        let mut limited: Option<Timestamp> = None;
         for f in feeds {
-            let out = match (limited, named.get(&f.file)) {
-                (Some(until), _) => Err(CheckError::RateLimited { until }),
-                (None, None) => Err(CheckError::Missing),
-                (None, Some(ev)) => self.check_event(ctx, &c, &base, ev, f.last.as_ref()).await,
+            let out = match named.get(&f.file) {
+                None => Err(CheckError::Missing),
+                Some(ev) => self.check_event(ctx, &c, &base, ev, f.last.as_ref()).await,
             };
-            if let Err(CheckError::RateLimited { until }) = &out {
-                limited = Some(*until);
-            }
             files.push((f.file.clone(), out));
         }
         Ok(ProviderCheck {

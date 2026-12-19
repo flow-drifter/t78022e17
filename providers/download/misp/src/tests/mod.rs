@@ -92,19 +92,19 @@ async fn lists_each_event_as_a_file_named_by_its_title() {
     assert_eq!(seen[0].header("accept"), Some("application/json"));
     assert_eq!(seen[0].header("authorization"), Some("test-key"));
 
-    // Without the unpublished event 2, event 5 takes the title.
+    // Published only: the unpublished event 2 is left out, and event 5 keeps its name, so
+    // publishing or editing event 2 never moves a feed to another event.
     let mut published = cfg();
     published["published_only"] = json!(true);
     let (out, listing) = check(&ctx(&srv, &d), &published, "Scanning infrastructure", None).await;
     assert_eq!(
         listing.unwrap().files,
         vec![
-            "Multi line title",
-            "Phishing kit - login pages",
-            "Scanning infrastructure"
+            "Multi line title".to_string(),
+            "Phishing kit - login pages".into(),
+            format!("Scanning infrastructure [{UUID_5}]"),
         ]
     );
-    // Event 5 isn't on the server: its file is Missing.
     assert!(matches!(out, Err(CheckError::Missing)), "{out:?}");
 }
 
@@ -130,6 +130,7 @@ async fn converts_an_event_keeping_each_attributes_date() {
     let (last, text) = last_of(out);
     assert_eq!(text, EVENT_2_LIST);
     assert_eq!(last.state["uuid"], UUID_2);
+    assert_eq!(last.state["timestamp"], 1797674400);
     assert_eq!(last.state["counts"]["kept"], 11);
     let seen = srv.seen();
     assert_eq!(seen[1].path, format!("/events/view/{UUID_2}"));
@@ -143,6 +144,17 @@ async fn converts_an_event_keeping_each_attributes_date() {
         "{out:?}"
     );
     assert_eq!(srv.seen().len(), 1, "the index only");
+
+    // The title now names another event, with the same timestamp: fetched again.
+    let mut moved = last.clone();
+    moved.state["uuid"] = json!(UUID_5);
+    srv.clear();
+    let (out, _) = check(&ctx(&srv, &d), &cfg(), "Scanning infrastructure", Some(&moved)).await;
+    assert!(
+        matches!(out, Ok(CheckOutcome::Unchanged { state: Some(_), .. })),
+        "{out:?}"
+    );
+    assert_eq!(srv.seen().len(), 2, "the index and the event");
 
     // Another filter converts again.
     let mut ip_dst = cfg();
@@ -183,10 +195,41 @@ async fn a_renamed_or_removed_event_is_missing() {
     assert!(matches!(out, Err(CheckError::Missing)), "{out:?}");
 }
 
+/// A timestamp in the second the server answered in isn't kept: an edit later in that second
+/// wouldn't move it.
 #[tokio::test]
-async fn refusals_and_cooldowns() {
+async fn an_event_read_in_the_second_it_changed_is_read_again() {
+    let srv = TestServer::start(&[HOST], |s: &Seen| match s.path.as_str() {
+        "/events/index" => Reply::ok(INDEX),
+        p if p == format!("/events/view/{UUID_2}") => {
+            Reply::ok(EVENT_2).header("date", "Sat, 19 Dec 2026 10:00:00 GMT")
+        }
+        // Another event's answer.
+        p if p == format!("/events/view/{UUID_5}") => Reply::ok(EVENT_2),
+        _ => Reply::status(404),
+    })
+    .await;
+    let d = Staging::new();
+    let (out, _) = check(&ctx(&srv, &d), &cfg(), "Scanning infrastructure", None).await;
+    let (last, _) = last_of(out.unwrap());
+    assert_eq!(last.state["timestamp"], Value::Null);
+    srv.clear();
+    let (out, _) = check(&ctx(&srv, &d), &cfg(), "Scanning infrastructure", Some(&last)).await;
+    assert!(
+        matches!(out, Ok(CheckOutcome::Unchanged { state: Some(_), .. })),
+        "{out:?}"
+    );
+    assert_eq!(srv.seen().len(), 2, "the index and the event");
+
+    let other = format!("Scanning infrastructure [{UUID_5}]");
+    let (out, _) = check(&ctx(&srv, &d), &cfg(), &other, None).await;
+    let e = out.unwrap_err();
+    assert!(e.to_string().contains("another event"), "{e}");
+}
+
+#[tokio::test]
+async fn refusals() {
     let srv = TestServer::start(&[HOST], |s: &Seen| match s.header("authorization") {
-        Some("slow") => Reply::status(429).header("retry-after", "120"),
         Some("login") => Reply::ok("<html>login</html>").header("content-type", "text/html"),
         _ => Reply::status(403),
     })
@@ -207,13 +250,6 @@ async fn refusals_and_cooldowns() {
         .await
         .unwrap_err();
     assert!(e.to_string().contains("text/html"), "{e}");
-    let c = ctx(&srv, &d);
-    let e = Module
-        .check(&c, &with_key("slow"), None, &feeds, &[])
-        .await
-        .unwrap_err();
-    assert!(matches!(e, CheckError::RateLimited { .. }), "{e:?}");
-    assert!(c.take_cooldown().is_some());
 }
 
 #[test]
@@ -238,6 +274,10 @@ fn configs() {
             json!({"url": "https://misp.example", "headers": {"Accept": "text/plain"}}),
             "set by the module",
         ),
+        (
+            json!({"url": "https://misp.example", "headers": {"Bad Header": "x"}}),
+            "not a header name",
+        ),
         (json!({"url": "https://misp.example", "extra": 1}), "extra"),
     ] {
         let e = ok(bad.clone()).unwrap_err();
@@ -255,7 +295,6 @@ fn configs() {
         Module.location(&json!({"url": "https://MISP.example:443/misp"})),
         Module.location(&json!({"url": "https://misp.example/misp/"}))
     );
-    assert_eq!(Module.pause_scope(&cfg()), "misp:https://misp.example");
     assert!(Module.lists_files());
     assert_eq!(Module.formats(), &[FeedFormat::Plain]);
     assert!(

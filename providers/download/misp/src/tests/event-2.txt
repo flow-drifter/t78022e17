@@ -18,4 +18,3 @@ dropper.example
 2001:db8:1821:631::a
 2001:db8:f001:e100:8e26:2d02:1878:0
 203.0.113.253
-# attributes 17, kept 11 as 14 lines; skipped: deleted 2, other types 1, not for IDS 1, unreadable 2

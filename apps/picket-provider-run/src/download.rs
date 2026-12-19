@@ -134,6 +134,10 @@ fn files_of(m: &dyn DownloadModule, stored: &Value, files: &[FileSpec]) -> Resul
             .map(|(file, template)| Ok((file, Some(default_format(&template)?))))
             .collect::<Result<_>>()?;
         if defaults.is_empty() {
+            if m.can_list(stored) {
+                // `check` lists the provider's files to choose from; `collect` refuses.
+                return Ok(Vec::new());
+            }
             bail!("name the files to check in the config's `files`");
         }
         defaults
@@ -205,6 +209,25 @@ pub async fn check(
             return Err(anyhow!("{}", error_text(&e)));
         }
     };
+    if p.files.is_empty() {
+        let Some(listing) = &check.listing else {
+            bail!("the module listed no files: name the files to check in the config's `files`");
+        };
+        say(
+            out,
+            format_args!(
+                "listed {} files (name those to check in the config's `files`):",
+                listing.files.len()
+            ),
+        )?;
+        for f in &listing.files {
+            say(
+                out,
+                format_args!("  {}", picket_provider_sdk::sanitize_for_message(f, 1024)),
+            )?;
+        }
+        return Ok(());
+    }
     let mut failed = 0;
     for (file, _) in &p.files {
         match Provider::outcome(&mut check, file) {
@@ -260,6 +283,11 @@ pub async fn collect(
     out: &mut (dyn Write + Send),
 ) -> Result<()> {
     let p = Provider::new(runner, module, config)?;
+    if p.files.is_empty() {
+        bail!(
+            "name the files to collect in the config's `files` (`check` without them lists the provider's files)"
+        );
+    }
     let mut conn = db::open(db_path)?;
     let location = p.module.epoch_key(&p.stored);
     // One transaction: a file refused here leaves the database bound as it was.
