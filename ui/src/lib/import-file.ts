@@ -400,7 +400,7 @@ export function inspectImport(text: string, whole = true): ImportInfo {
     if (kind === "json-export") return { kind, declared: settingsFrom(parseObject(json.values.get("feed"))) };
     if (kind === "misp-export") {
       const s = settingsFrom(parseObject(json.values.get("picket_feed")));
-      return { kind, declared: { ...(s ?? {}), format: "misp-warninglist" }, partial };
+      return { kind, declared: { ...s, format: "misp-warninglist" }, partial };
     }
     if (kind === "misp-list") return { kind, declared: { format: "misp-warninglist" }, partial };
     return { kind, declared: null, partial };

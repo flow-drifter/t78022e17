@@ -842,7 +842,7 @@ function withContext(s: DemoState, detail: Rec): Rec {
   const ts = Date.parse(String(detail.ts));
   return {
     ...detail,
-    versions: { ...(detail.versions as Rec | undefined), bundles: { ...((detail.versions as { bundles?: Rec } | undefined)?.bundles ?? {}), ...bundles } },
+    versions: { ...(detail.versions as Rec | undefined), bundles: { ...(detail.versions as { bundles?: Rec } | undefined)?.bundles, ...bundles } },
     received_at: cached ? iso(ts - 95 * SEC) : null,
     age_s: cached ? 95 : null,
   };

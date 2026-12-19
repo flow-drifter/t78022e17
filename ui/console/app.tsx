@@ -37,6 +37,7 @@ import {
   Check,
   Command,
   Search,
+  Settings2,
 } from "lucide-react";
 import { catalogPages, type Area, isArea, newKind } from "./catalog";
 import { CatalogEditor } from "./manage";
@@ -46,7 +47,6 @@ import { CoverageDetails, IdsIntegration } from "./ids";
 import { SystemStatus } from "./status";
 import { fieldPath, settingIndex, revealSetting, type SettingHit } from "./setting-search";
 import { SystemSettings, settingsSections } from "./settings";
-import { Settings2 } from "lucide-react";
 import { icons } from "./icons";
 import { Brand } from "./art";
 import { Details } from "./details";

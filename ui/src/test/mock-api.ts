@@ -159,7 +159,7 @@ export function mockApi(routes: Route[] = []) {
     // holds (core's adoption of a provider without a recorded intent, decision record 0220).
     const draft = /^\/lookup-modules\/([^/]+)\/resolve$/.exec(path);
     // Only the `dns` module's defaults are captured: another module is not answered.
-    if (req.method === "POST" && draft?.[1] === "dns") return respond(200, resolveIntent({ ...((body as Record<string, unknown> | undefined) ?? {}), module: "dns" }));
+    if (req.method === "POST" && draft?.[1] === "dns") return respond(200, resolveIntent({ ...(body as Record<string, unknown> | undefined), module: "dns" }));
     const resolvedOf = req.method === "GET" ? /^\/lookup-providers\/([^/]+)\/resolved$/.exec(path) : null;
     const adopted = resolvedOf ? lookup(`/lookup-providers/${resolvedOf[1]}`) : undefined;
     if (adopted && typeof adopted === "object") return respond(200, resolveIntent(adopted as Record<string, unknown>));

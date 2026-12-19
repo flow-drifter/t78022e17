@@ -152,10 +152,10 @@ const DEFAULTS = schemaDefault(PROFILE_SCHEMA) as Required<ProfileDef>;
 /** The profile's values with core's defaults where it sets none, and the paths it sets here (`$overrides`). */
 export function valuesOf(p: Partial<ProfileDef> | undefined, overrides: readonly string[] = []): ProfileValues {
   const d = DEFAULTS;
-  const br = { ...d.block_response, ...(p?.block_response ?? {}) };
-  const by = { ...d.temporary_allows, ...(p?.temporary_allows ?? {}) };
-  const fw = { ...d.firewall, ...(p?.firewall ?? {}) };
-  const ttl = { ...d.ttl, ...(p?.ttl ?? {}) };
+  const br = { ...d.block_response, ...p?.block_response };
+  const by = { ...d.temporary_allows, ...p?.temporary_allows };
+  const fw = { ...d.firewall, ...p?.firewall };
+  const ttl = { ...d.ttl, ...p?.ttl };
   return {
     id: p?.id ?? "",
     name: p?.name ?? "",

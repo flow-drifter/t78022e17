@@ -15,10 +15,9 @@ import { Autocomplete } from "@base-ui/react/autocomplete";
 import { ChevronDown, Database, Plus, X, Settings, FlaskConical, ListFilter, KeyRound, ListOrdered } from "lucide-react";
 import { icons } from "./icons";
 import { MAX_TTL_S, scopeRefusal } from "../src/features/lookup-providers/policy";
-import { derFingerprint, rootCertificate } from "../src/lib/pem";
+import { derFingerprint, rootCertificate, pemProblem } from "../src/lib/pem";
 import { escapeControl } from "../src/lib/text";
 import { required } from "../demo/required";
-import { pemProblem } from "../src/lib/pem";
 import { isIpAddress } from "../src/lib/ip";
 import { useDraftId, Duplicate, DeleteResource, InlineEdit, MembershipChoices, NameCard } from "./actions";
 import {

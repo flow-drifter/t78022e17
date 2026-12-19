@@ -74,7 +74,7 @@ export function lookupCore(initial: Rec[] = [(W5["/lookup-providers/q9/resolved"
     { method: "GET", path: "/lookup-providers", pure: true, body: () => page(items.map((s) => resolveIntent(s).effective)) },
     { method: "GET", path: one, pure: true, body: (c: Call) => effective(idOf(c)) ?? missing() },
     { method: "GET", path: /^\/lookup-providers\/([^/]+)\/resolved$/, pure: true, body: (c: Call) => (find(idOf(c, /^\/lookup-providers\/([^/]+)\/resolved$/)) ? resolveIntent(find(idOf(c, /^\/lookup-providers\/([^/]+)\/resolved$/))!) : missing()) },
-    { method: "POST", path: "/lookup-modules/dns/resolve", body: (c: Call) => resolveIntent({ ...((c.body as Rec | undefined) ?? {}), module: "dns" }) },
+    { method: "POST", path: "/lookup-modules/dns/resolve", body: (c: Call) => resolveIntent({ ...(c.body as Rec | undefined), module: "dns" }) },
     {
       method: "PUT",
       path: one,

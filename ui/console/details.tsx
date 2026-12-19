@@ -62,9 +62,11 @@ import {
   QueryList,
   Section,
   State,
+  DeviceLabel,
+  GatewayLabel,
+  UnknownDevice,
 } from "./shared";
 import { DeviceDetails, NetworkDetails, StationList, TopDomains, type DetailProps } from "./inventory";
-import { DeviceLabel, GatewayLabel, UnknownDevice } from "./shared";
 
 export function profileRole(p: Profile, id: string) {
   if (p.trial_bundles?.includes(id)) return "Trial";
@@ -463,19 +465,17 @@ export function FeedDetails({ f, ctx }: { f: Feed; ctx: DetailProps }) {
                 </Note>
               )}
               {pending && (
-                <>
-                  <Note
-                    severity="warning"
-                    title={<>Update held · {relativeTime(pending.since)}</>}
-                    action={<AlertLink alert={heldAlert} go={go} />}
-                  >
-                    <p>
-                      {pending.gate === "change_ratio"
-                        ? "This update exceeds the change limit. The previous version is still in use."
-                        : escapeControl(pending.reason ?? "")}
-                    </p>
-                  </Note>
-                </>
+                <Note
+                  severity="warning"
+                  title={<>Update held · {relativeTime(pending.since)}</>}
+                  action={<AlertLink alert={heldAlert} go={go} />}
+                >
+                  <p>
+                    {pending.gate === "change_ratio"
+                      ? "This update exceeds the change limit. The previous version is still in use."
+                      : escapeControl(pending.reason ?? "")}
+                  </p>
+                </Note>
               )}
               {(canTrial || pending) && <QuickActions>
                 {pending && <HeldActions feed={f} ctx={ctx} />}
