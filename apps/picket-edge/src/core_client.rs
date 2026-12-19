@@ -311,14 +311,15 @@ impl CoreClient {
     }
 
     /// Streams `GET /objects/<key>` into `dir/<expected_blake3>` (tmp → fsync → rename), at most
-    /// `max` bytes, verifying the BLAKE3 before the rename. For page files,
-    /// which are never read into memory.
+    /// `max` bytes, verifying the BLAKE3 before the rename. Charge the change in allocated
+    /// bytes after the directory sync, even if the caller stops waiting during installation.
     pub async fn download_object(
         &self,
         key: &str,
         dir: &Path,
         expected_blake3: &str,
         max: u64,
+        charge: impl FnOnce(i64) + Send + 'static,
     ) -> Result<PathBuf, ClientError> {
         check_key(key)?;
         if !picket_api::ids::is_object_id(expected_blake3) {
@@ -349,10 +350,21 @@ impl CoreClient {
             f.sync_all()
                 .await
                 .map_err(|e| ClientError::Io(crate::diag::cap(e)))?;
-            tokio::fs::rename(&tmp_path, &final_path)
-                .await
-                .map_err(|e| ClientError::Io(crate::diag::cap(e)))?;
-            crate::fsutil::fsync_dir(dir).map_err(|e| ClientError::Io(crate::diag::cap(e)))?;
+            // Once the rename starts, cancellation must not interrupt the directory sync.
+            let (tmp, dest, dir) = (tmp_path.clone(), final_path.clone(), dir.to_owned());
+            tokio::task::spawn_blocking(move || {
+                crate::fsutil::accounted_write(
+                    &dest,
+                    || {
+                        std::fs::rename(tmp, &dest)?;
+                        crate::fsutil::fsync_dir(&dir)
+                    },
+                    charge,
+                )
+            })
+            .await
+            .map_err(|e| ClientError::Io(crate::diag::cap(e)))?
+            .map_err(|e| ClientError::Io(crate::diag::cap(e)))?;
             Ok(())
         })
         .await

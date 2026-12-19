@@ -280,6 +280,21 @@ pub fn allocated_bytes(meta: &std::fs::Metadata) -> u64 {
     meta.blocks().saturating_mul(512)
 }
 
+/// Account for the blocks replaced by an atomic write in the same blocking task as the rename.
+pub(crate) fn accounted_write(
+    path: &Path,
+    write: impl FnOnce() -> io::Result<()>,
+    charge: impl FnOnce(i64),
+) -> io::Result<()> {
+    let before = std::fs::symlink_metadata(path).map_or(0, |m| allocated_bytes(&m));
+    // A failed directory sync still leaves the replacement at the destination.
+    let result = write();
+    if let Ok(m) = std::fs::symlink_metadata(path) {
+        charge(byte_delta(allocated_bytes(&m), before));
+    }
+    result
+}
+
 /// The change from `before` to `after` bytes, saturating at the ends of `i64` (disk usage
 /// counters).
 pub fn byte_delta(after: u64, before: u64) -> i64 {
@@ -351,6 +366,28 @@ pub fn resolve(base: &Path, rel: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn accounted_write_charges_a_replacement_even_when_directory_sync_fails() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("blob");
+        let tmp = d.path().join("replacement");
+        std::fs::write(&path, [1; 8192]).unwrap();
+        std::fs::write(&tmp, []).unwrap();
+        let before = allocated_bytes(&std::fs::metadata(&path).unwrap());
+        let mut charged = None;
+        let error = accounted_write(
+            &path,
+            || {
+                std::fs::rename(tmp, &path)?;
+                Err(io::Error::other("directory sync failed"))
+            },
+            |delta| charged = Some(delta),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "directory sync failed");
+        assert_eq!(charged, Some(byte_delta(0, before)));
+    }
 
     #[test]
     fn atomic_write_sets_mode_and_cleans_up() {
