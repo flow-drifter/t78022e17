@@ -335,26 +335,6 @@ async function installLiveCoreStub(page, { startSignedIn = false, edgeDns = { na
         services: { downloads: "", root: "", downloads_http: null, metrics: null, edge_api: null },
       });
     }
-    if (apiPath === "/settings" && req.method() === "GET") {
-      return json(200, {
-        version: state.settingsVersion,
-        stored: state.idle === "1h" ? [] : ["web.session_idle"],
-        release_keys: ["RWLayoutKey1"],
-        settings: {
-          web: { port: 8443, tls: "managed", session_idle: state.idle, session_lifetime: "12h", names: ["picket.home.arpa"] },
-          downloads: { port: 8444 },
-          edge_api: { port: 7443 },
-          edge_dns: edgeDns,
-          retention: { short_term: "3d", long_term: "60d", raw_downloads_previous: 2 },
-          feeds: { max_download_mib: 256, max_per_provider: 50 },
-          dnssec: { audit: { enabled: true }, group: "cloudflare", dedupe_window: "1d", max_per_minute: 120 },
-          crosscheck: { enabled: false, group: null, dedupe_window: "1d", max_per_minute: 60, negative: true, sinkhole: true },
-          resolver: "system",
-          metrics: { enabled: false, port: 9464, bind: null },
-        },
-        lanca: { zones: ["home.arpa"], fingerprint: "SHA256:layout", pem: "", clock_synced: true, listeners: [] },
-      });
-    }
     if (apiPath === "/settings" && req.method() === "PUT") {
       state.putDatasetHeaders.push(req.headers()["x-picket-dataset"] ?? null);
       const body = req.postDataJSON();
@@ -377,9 +357,11 @@ async function installLiveCoreStub(page, { startSignedIn = false, edgeDns = { na
       }
       if (body?.web?.session_idle) state.idle = body.web.session_idle;
       state.settingsVersion = "v2";
+    }
+    if (apiPath === "/settings" && (req.method() === "GET" || req.method() === "PUT")) {
       return json(200, {
         version: state.settingsVersion,
-        stored: ["web.session_idle"],
+        stored: state.idle === "1h" ? [] : ["web.session_idle"],
         release_keys: ["RWLayoutKey1"],
         settings: {
           web: { port: 8443, tls: "managed", session_idle: state.idle, session_lifetime: "12h", names: ["picket.home.arpa"] },
