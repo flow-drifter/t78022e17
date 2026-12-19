@@ -50,6 +50,10 @@ use picket_provider_sdk::download::{
 
 /// The most extra headers a provider may send.
 const MAX_HEADERS: usize = 32;
+/// The most bytes read from a 401/403 response body to extract MISP's JSON `message`.
+const MAX_ERROR_BODY: usize = 8 * 1024;
+/// The longest server refusal reason kept in an error message.
+const MAX_REASON: usize = 200;
 /// How long before the server's answer (its `Date`) an event timestamp must be for the fast
 /// path to trust it. MISP stamps an edit when it starts handling it and commits it later, so an
 /// answer in the same second, or just after, may not hold an edit stamped then.
@@ -156,14 +160,50 @@ fn get(url: Url, headers: &BTreeMap<String, String>) -> Result<Req, HttpError> {
     Ok(r)
 }
 
-/// A failed check for an answer that isn't `200`; MISP's refusals name the key.
-fn status_error(resp: &Resp) -> CheckError {
+/// Extracts MISP's `message` from a 401/403 JSON error body, redacting secrets before shortening
+/// and escaping control characters. Returns `None` when the body isn't JSON or has no non-empty
+/// string `message`.
+fn refusal_reason(body: &[u8], headers: &BTreeMap<String, String>) -> Option<String> {
+    let doc: Value = serde_json::from_slice(body).ok()?;
+    let raw = doc.get("message").and_then(Value::as_str)?;
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let mut msg = picket_provider_sdk::secrets::redact_line(raw);
+    // Fallback if a credential header value isn't in the process-wide resolved list (evicted or
+    // passed directly without `secrets::resolve`); `"header"` is a synthetic label.
+    let creds: Vec<(String, String)> = headers
+        .iter()
+        .filter(|(k, v)| !v.is_empty() && !LITERAL_HEADERS.iter().any(|h| h.eq_ignore_ascii_case(k)))
+        .map(|(_, v)| ("header".to_owned(), v.clone()))
+        .collect();
+    if !creds.is_empty() {
+        msg = picket_provider_sdk::secrets::Redactor::new(creds).redact(&msg);
+    }
+    let msg = msg.trim();
+    Some(picket_provider_sdk::sanitize_for_message(msg, MAX_REASON))
+}
+
+/// A failed check for an answer that isn't `200`; MISP's 401/403 refusals include the server's
+/// `message` when the body gives one, falling back to the API-key hint otherwise.
+async fn status_error(ctx: &Ctx, resp: Resp, headers: &BTreeMap<String, String>) -> CheckError {
     match resp.status.as_u16() {
-        401 | 403 => failed(format_args!(
-            "the MISP server refused the request (HTTP {}): check the API key in the Authorization header",
-            resp.status.as_u16()
-        )),
-        _ => bad_status(resp),
+        status @ (401 | 403) => {
+            let body = tokio::select! {
+                biased;
+                () = ctx.cancel.cancelled() => return HttpError::Cancelled.into(),
+                res = resp.bytes_limited(MAX_ERROR_BODY) => res.ok(),
+            };
+            match body.and_then(|b| refusal_reason(&b, headers)) {
+                Some(msg) => failed(format_args!(
+                    "the MISP server refused the request (HTTP {status}): {msg}"
+                )),
+                None => failed(format_args!(
+                    "the MISP server refused the request (HTTP {status}): check the API key in the Authorization header"
+                )),
+            }
+        }
+        _ => bad_status(&resp),
     }
 }
 
@@ -174,7 +214,7 @@ impl Module {
         let url = base.join("events/index").map_err(failed)?;
         let resp = ctx.http.send(get(url, &c.headers)?).await?;
         if resp.status != http::StatusCode::OK {
-            return Err(status_error(&resp));
+            return Err(status_error(ctx, resp, &c.headers).await);
         }
         let body = ctx.stage(resp).await?;
         let path = body.path().to_path_buf();
@@ -220,7 +260,7 @@ impl Module {
             return Err(CheckError::Missing);
         }
         if resp.status != http::StatusCode::OK {
-            return Err(status_error(&resp));
+            return Err(status_error(ctx, resp, &c.headers).await);
         }
         let served = resp
             .header("date")
